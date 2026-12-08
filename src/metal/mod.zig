@@ -5,6 +5,7 @@ pub const pipeline = @import("pipeline.zig");
 pub const profiler = @import("profiler.zig");
 pub const photon_kernels = @import("photon_kernels.zig");
 pub const int8_kernels = @import("int8_kernels.zig");
+pub const train_kernels = @import("train_kernels.zig");
 pub const photon_weights = @import("photon_weights.zig");
 pub const photon_runtime = @import("photon_runtime.zig");
 
@@ -29,6 +30,7 @@ pub const ProfileSummary = profiler.ProfileSummary;
 
 pub const BufferSlice = photon_kernels.BufferSlice;
 pub const PhotonKernelLib = photon_kernels.PhotonKernelLib;
+pub const TrainKernelLib = train_kernels.TrainKernelLib;
 pub const TransformerLayerConfig = photon_kernels.TransformerLayerConfig;
 pub const TransformerLayerBuffers = photon_kernels.TransformerLayerBuffers;
 pub const TransformerScratchBuffers = photon_kernels.TransformerScratchBuffers;

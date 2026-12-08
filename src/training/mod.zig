@@ -2,6 +2,7 @@ pub const autograd = @import("autograd.zig");
 pub const baseline = @import("baseline.zig");
 pub const corpus = @import("corpus.zig");
 pub const trainer = @import("trainer.zig");
+pub const metal_trainer = @import("metal_trainer.zig");
 
 pub const StackConfig = autograd.StackConfig;
 pub const ParamGradSlice = autograd.ParamGradSlice;
@@ -32,3 +33,10 @@ pub const exportLearnedCheckpointBytes = trainer.exportLearnedCheckpointBytes;
 pub const generateTextPhoton = trainer.generateTextPhoton;
 pub const generateTextVanilla = trainer.generateTextVanilla;
 pub const evalMultiPromptDrift = trainer.evalMultiPromptDrift;
+
+pub const MetalPhotonTrainer = metal_trainer.MetalPhotonTrainer;
+pub const MetalTrainOptions = metal_trainer.MetalTrainOptions;
+pub const photonForwardBackwardMetal = metal_trainer.photonForwardBackwardMetal;
+pub const trainPhotonMetal = metal_trainer.trainPhotonMetal;
+pub const fetchWikiText2Split = metal_trainer.fetchWikiText2Split;
+pub const loadWikiText2ByteSplit = metal_trainer.loadWikiText2ByteSplit;

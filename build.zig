@@ -146,6 +146,37 @@ pub fn build(b: *std.Build) void {
     const install_int8_metallib = b.addInstallFile(photon_int8_metallib, "share/refract/photon_int8.metallib");
     b.getInstallStep().dependOn(&install_int8_metallib.step);
 
+    // Compile kernels/photon_train.metal -> photon_train.air -> photon_train.metallib via Xcode Metal toolchain.
+    // Use -fno-fast-math for strict FP32 gradient parity against the CPU autograd oracle.
+    const compile_train_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O2",
+        "-fno-fast-math",
+        "-c",
+    });
+    compile_train_air.addFileArg(b.path("kernels/photon_train.metal"));
+    compile_train_air.addArg("-o");
+    const photon_train_air = compile_train_air.addOutputFileArg("photon_train.air");
+
+    const link_train_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        metal_min_flag,
+    });
+    link_train_metallib.addFileArg(photon_train_air);
+    link_train_metallib.addArg("-o");
+    const photon_train_metallib = link_train_metallib.addOutputFileArg("photon_train.metallib");
+
+    const install_train_metallib = b.addInstallFile(photon_train_metallib, "share/refract/photon_train.metallib");
+    b.getInstallStep().dependOn(&install_train_metallib.step);
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
@@ -204,6 +235,9 @@ pub fn build(b: *std.Build) void {
     refract_mod.addAnonymousImport("photon_int8_metallib", .{
         .root_source_file = photon_int8_metallib,
     });
+    refract_mod.addAnonymousImport("photon_train_metallib", .{
+        .root_source_file = photon_train_metallib,
+    });
 
     // CLI executable (`refract`).
     const exe_mod = b.createModule(.{
@@ -252,6 +286,13 @@ pub fn build(b: *std.Build) void {
     const train_cmd = b.addRunArtifact(train_exe);
     train_cmd.addPassthruArgs();
     train_step.dependOn(&train_cmd.step);
+
+    // `zig build train-scale -- <args>` (Metal GPU-accelerated scaled native PHOTON training on WikiText-2)
+    const train_scale_step = b.step("train-scale", "Run Metal GPU-accelerated scaled native PHOTON training on WikiText-2");
+    const train_scale_cmd = b.addRunArtifact(train_exe);
+    train_scale_cmd.addArg("--scale");
+    train_scale_cmd.addPassthruArgs();
+    train_scale_step.dependOn(&train_scale_cmd.step);
 
     // `zig build convert -- <args>` (C2-SMOL135M Pure-Zig Dense-to-PHOTON conversion & distillation)
     const convert_mod = b.createModule(.{
