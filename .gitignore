@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+*.air
+*.metallib
+*.o
+*.dSYM/
+.DS_Store

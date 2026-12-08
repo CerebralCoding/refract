@@ -1,0 +1,42 @@
+pub const CoreError = error{
+    UnsupportedDType,
+    UnsupportedRank,
+    InvalidShape,
+    ShapeOverflow,
+    ByteSizeOverflow,
+    InvalidStride,
+    StrideOverflow,
+    IndexOutOfBounds,
+    IncompatibleBroadcast,
+    NonContiguous,
+    InvalidAlignment,
+    BufferTooSmall,
+    ByteOffsetOutOfBounds,
+    NotHostAccessible,
+    ReadOnlyViolation,
+    InvalidSliceRange,
+    InvalidAxis,
+    ElementCountMismatch,
+    DTypeMismatch,
+    UnsupportedOperation,
+};
+
+pub const MetalError = error{
+    DeviceUnavailable,
+    CommandQueueCreationFailed,
+    BufferAllocationFailed,
+    BufferSizeExceedsDeviceMax,
+    LibraryLoadFailed,
+    FunctionNotFound,
+    PipelineCreationFailed,
+    CommandBufferCreationFailed,
+    CommandEncoderCreationFailed,
+    CommandExecutionFailed,
+    InvalidThreadgroupSize,
+    InvalidBufferBinding,
+    PrivateBufferNotCpuAccessible,
+    InvalidTransferRange,
+    Metal4Unavailable,
+};
+
+pub const Error = CoreError || MetalError;

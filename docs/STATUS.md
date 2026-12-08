@@ -1,0 +1,60 @@
+# Refract Project Status
+
+Last updated: 2026-12-08
+Current Gate: **G0 — Research and Contracts (COMPLETE — Ready for Gate Sign-Off / G1 Launch)**
+Parallel Track: **C0 — Conversion Evidence (COMPLETE)**
+
+## 1. Gate G0 & Track C0 Task Table
+
+| Task ID | Owner | Status | Audit Status | Owned Deliverables | Evidence / Notes |
+|---|---|---|---|---|---|
+| `G0-GATE` | `gate-reviewer` | Done | **PASS** | [PLAN.md](PLAN.md), [STATUS.md](STATUS.md), [sources.lock.md](../research/sources.lock.md) | All 5 G0/C0 tasks independently audited; 4 defects caught & verified fixed in `G0-SPEC`; consolidated `sources.lock.md` & `STATUS.md` complete |
+| `G0-SPEC` | `paper-spec` | Done | **PASS** (after #15/#16 fixes) | [PHOTON_SPEC.md](PHOTON_SPEC.md), [PAPER_DISCREPANCIES.md](../research/PAPER_DISCREPANCIES.md), [sources_paper.md](../research/sources_paper.md) | Audited #14 → 4 defects + 2 guards fixed in #16 & re-verified: exact 600M/900M/1.2B + 5 tiny config param counts, Table 18 Candidate A resolved, Appendix A.1 masks, Convention-P parity, Eager vs App. B.2 Def. B.2 HierGen separation, RecGen $L\ge 3$/partial-prompt buffers, exact RMSNorm fixed-point G3 fixture |
+| `G0-MOTE` | `mote-ref` | Done | **PASS** | [MOTE_REFERENCE.md](MOTE_REFERENCE.md), [sources_mote.md](../research/sources_mote.md) | Audited #11: pinned SHA `2495ed5729c65e553203e9fd2a26523a4d11a739`, full LICENSE/NOTICE audit (caught missing upstream `LICENSE-APACHE-2.0`), all 8 Mandate §5 rows mapped, general infra vs Qwen4 separated, zero Mote code in repo |
+| `G0-VERIFY` | `photon-verify` | Done | **PASS** | [VERIFICATION.md](../research/VERIFICATION.md), [EXPOSURE_LOG.md](../research/EXPOSURE_LOG.md), [sources_verification.md](../research/sources_verification.md) | Audited #10: strict clean-room sanitization verified (zero V1–V4 code/comments/identifiers), V3 noncommercial license hard-stop & V2 unlicensed source hard-stop honored, V4 metadata-only, FM-01..FM-10 cross-checked against `PHOTON_SPEC.md` |
+| `C0-CONV` | `conv-research` | Done | **PASS** | [CONVERSION.md](../research/CONVERSION.md), [sources_conversion.md](../research/sources_conversion.md) | Audited #12: P4 vendor claims strictly tagged unverified, anti-bot gate on `global.fujitsu` honored (not bypassed), comprehensive negative search log (GH/HF/arXiv/patents), falsifiable Refract hypotheses H1–H6, Apache-2.0 tiny dense baseline (`SmolLM2-135M`) selected, zero V3/core-spec contamination |
+| `G0-INFRA` | `infra-metal` | Done | **PASS** | [build.zig](../build.zig), [build.zig.zon](../build.zig.zon), [README.md](../README.md), `src/core/**`, `src/metal/**`, [probe.metal](../kernels/probe.metal), `tests/**`, [TENSOR_ABI.md](TENSOR_ABI.md) | Audited #13: independently verified `zig build` (MSL 4.1), `zig build test -Dmetal-std=metal4.0 --summary all` (10/10 pass live on Apple M5 Max), `zig build run -- probe` (`PASS`, 0.0 error on vec_add/dot, exact driver residency tracking), verified git hooks & zero Mote imports |
+
+## 2. Subsequent Phases Overview
+
+| Phase | Name | Status | Gate Dependency |
+|---|---|---|---|
+| G1 | Mathematical Baseline (CPU Oracle & Model IO) | **Unblocked (Ready to Launch)** | `G0-GATE` PASS |
+| G2 | HierGen CPU Reference | Planned | G1 pass |
+| G3 | RecGen CPU Reference | Planned | G2 pass |
+| G4 | Metal Parity | Planned | G3 + `G4-KERNELS` pass |
+| G5 | Learned Model | Planned | G4 pass |
+| G6 | Performance & Concurrency | Planned | G5 pass |
+| G7 | Packaging & Release | Planned | G6 pass |
+| C1–C3 | Conversion Design, Experiments & Eval | **C1 Unblocked (Parallel Track)** | `C0-CONV` + `G0-SPEC` PASS |
+
+## 3. Verification Evidence Log
+
+- **Initial repository state (2026-12-08):** New repository on branch `main` (no commits yet; only `docs/MANDATE.md` present at start).
+- **`G0-VERIFY` audit (PASS, 2026-12-08):** Audited [VERIFICATION.md](../research/VERIFICATION.md), [EXPOSURE_LOG.md](../research/EXPOSURE_LOG.md), and [sources_verification.md](../research/sources_verification.md). Verified zero V1–V4 code/comment/identifier leakage; V1 (`fdcd225a98d04b58d7f2802f790c1b44d7c84417`, MIT), V2 (`971d080ac8f8fd6ec1ce27a79db28644a7e3e889`, no license — zero source code inspected), V3 (`efd1df053737df94b5e3160e5e486eada078c938`, Noncommercial 1.2 — hard stop after `LICENSE`/`README.md`), V4 (`c305031e8c39d60571055dec1a78128ebb2d6533`, metadata only).
+- **`G0-MOTE` audit (PASS, 2026-12-08):** Audited [MOTE_REFERENCE.md](MOTE_REFERENCE.md) and [sources_mote.md](../research/sources_mote.md). Verified pinned SHA `2495ed5729c65e553203e9fd2a26523a4d11a739`, LICENSE/NOTICE audit (MIT + mixed MIT/Apache-2.0 third-party notices + missing upstream `LICENSE-APACHE-2.0`), zero Mote code imported into repo, all 8 Mandate §5 rows mapped, general Apple Silicon infra separated from Qwen4-35B-A3B machinery.
+- **`C0-CONV` audit (PASS, 2026-12-08):** Audited [CONVERSION.md](../research/CONVERSION.md) and [sources_conversion.md](../research/sources_conversion.md). Verified strict separation of P4 vendor claims vs Refract hypotheses (H1–H6), negative search log across GitHub/HF/arXiv/patents, anti-bot gate compliance, zero V3/V4 inspection, Apache-2.0 tiny dense baseline (`SmolLM2-135M`) with Apple M5 Max feasibility, and 5-arm evaluation/negative-result protocol.
+- **`G0-INFRA` audit (PASS, 2026-12-08):** Independently executed and verified:
+  - `zig build` (sandboxed, exit 0, MSL 4.1 via `xcrun --toolchain Metal metal`)
+  - `zig build test -Dmetal-std=metal4.0 --summary all` (unsandboxed for GPU, exit 0, **10/10 tests passed** live on Apple M5 Max in 94ms)
+  - `zig build run -- probe` (unsandboxed for GPU, exit 0, `self_test_status: PASS`, `vec_add_f32 max_abs_err=0.000e0`, `dot_2stage_f32 abs_err=0.000e0`, `private_blit verified=true`, `driver_current_allocated_bytes 458752 -> 1294336 -> 458752`, `live_buffers=0`)
+  - `git hook list prepare-commit-msg` / `commit-msg` (`no-claude-attribution-message`) and `reference-transaction` (`no-claude-attribution-transaction`)
+  - `rg -i "mote|ddalcu|gguf|mlx-serve|omlx|llama\.cpp" src kernels tests build.zig build.zig.zon` (0 matches — zero Mote code leakage)
+  - Metal 4 / MSL 4.1 capability audit verified in [TENSOR_ABI.md](TENSOR_ABI.md) (`MTLGPUFamilyMetal4=true`, `MTL4CommandQueue=true`, `MTL4Compiler=true`, `MTLTensor=true`, `MTLTensorAttachments=true`, `supports_bfloat16=true`).
+- **`G0-SPEC` audit (PASS after revisions, 2026-12-08):** Independently verified digit-by-digit parameter counts for 600M (`646,399,104`), 900M (`907,162,368`), 1.2B (`1,229,531,520`), and all 5 tiny configs (`48,032` / `95,680` / `94,080` / `72,704` / `13,376`), Table 18 Candidate A (`7,376,640` each), Appendix A.1 masks, and Tables 2 & 4 benchmark cross-check. Cross-checked against sanitized `research/VERIFICATION.md` FM-01..FM-10, identified 4 defects + 2 edge-case guards (#15), verified all fixes in #16 across [PHOTON_SPEC.md](PHOTON_SPEC.md) and [PAPER_DISCREPANCIES.md](../research/PAPER_DISCREPANCIES.md).
+- **`G0-GATE` consolidation (2026-12-08):** Consolidated all 4 `research/sources_*.md` logs into authoritative [sources.lock.md](../research/sources.lock.md) and finalized [PLAN.md](PLAN.md) & [STATUS.md](STATUS.md).
+
+## 4. Active Blockers
+
+- **None blocking Gate G1 launch.**
+- *(Non-blocking external note)*: Direct HTTP retrieval of `global.fujitsu` P3/P4 pages is gated by Vercel Security Checkpoint / HTTP 429 (not bypassed); if verbatim press-release footnotes beyond Mandate §14 + search-indexed coverage are ever needed, the human owner may supply them directly.
+
+## 5. Owner-Decision Queue
+
+| # | Decision Item | Status | Recommendation / Options |
+|---|---|---|---|
+| 1 | **Zig & Metal/MSL toolchain pin** | **Resolved & Verified (Board #8 & #9)** | Zig `0.17.1` verified installed; latest SDK Metal/MSL verified as **Metal 4 / MSL 4.1 (`-std=metal4.1`)** on Xcode `27.2` (`-std=metal4.0` also verified). Keep Metal 3+ command submission + MSL 4.1 shaders for `G0`/`G4` parity; evaluate `MTL4CommandQueue`/`MTLTensor` in `G4+`/`G6`. |
+| 2 | **Table 18 (1.2B) converter ambiguity** | **Resolved Mathematically (No Blocker)** | Candidate A (`in=1920, out=1920, R=2`, `7,376,640` params each, exact Table 18 total `1,229,531,520`) is uniquely forced by stack shapes and exact `numel()` sums (`9728/2432` proved to be draft LaTeX typos). Confirm only if owner wishes to deviate. |
+| 3 | **macOS deployment target** | **Optional Owner Confirmation** | Host is macOS `27.2.1` (Apple M5 Max, Xcode `27.2`). Confirm whether to keep default native host target (`macOS 27.2+`) or explicitly pin a lower deployment target (e.g., `macOS 26.0+` for Metal 4 / M1–M4 compatibility) in `build.zig`. |
+| 4 | **Licensing / external material boundaries** | **Audited (No Blocker)** | Zero third-party code or weights imported; V3 (Noncommercial 1.2), V2 (All Rights Reserved), V4 (unlicensed weights), and Mote (`E1`, mixed MIT/Apache-2.0 with missing upstream `LICENSE-APACHE-2.0`) strictly kept out of Refract. |
+| 5 | **C0/G0 `PHOTON_SPEC.md` default choices (`chunker_type=rmsnorm_linear`, `start_latent_mode=learned`, normative `.hier_gen` eager schedule)** | **Info / Sign-Off** | All three are configurable in the schema (`pos_linear`/`linear`, `zeros`, optional `.hier_gen_meta`) and verified against P1; proceed to Gate G1 unless owner prefers different defaults. |

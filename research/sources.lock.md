@@ -1,0 +1,96 @@
+# Refract Authoritative Source Provenance Lock
+
+- **Lock Version:** Gate G0 Final (`2026-12-08`)
+- **Maintainer:** `gate-reviewer` (Task `G0-GATE`)
+- **Consolidated From:**
+  - [sources_paper.md](sources_paper.md) (`G0-SPEC`, `paper-spec`)
+  - [sources_mote.md](sources_mote.md) (`G0-MOTE`, `mote-ref`)
+  - [sources_verification.md](sources_verification.md) (`G0-VERIFY`, `photon-verify`)
+  - [sources_conversion.md](sources_conversion.md) (`C0-CONV`, `conv-research`)
+- **Clean-Room & Exposure Register:** [EXPOSURE_LOG.md](EXPOSURE_LOG.md)
+- **Storage Policy:** All fetched PDFs, HTML snapshots, and read-only external repository clones were inspected strictly in isolated agent scratch storage outside `/Users/sebastian/Developer/refract`. Zero third-party code, shaders, scripts, or model weights were imported into the Refract repository.
+
+---
+
+## 1. Primary Normative & Historical PHOTON Sources (P1–P4)
+
+| Source ID | Title / Artifact | Canonical URL | Access Date | Pinned Revision / Version | Local Artifact SHA-256 (Outside Git) | License | Clean-Room Role & Status |
+|---|---|---|---|---|---|---|---|
+| **P1-PDF** | *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation* (ACL 2026 Final PDF, pp. 38365–38383, App. A–D) | `https://aclanthology.org/2026.acl-long.1778.pdf` | 2026-12-08 | ACL 2026 Long Papers, DOI `10.18653/v1/2026.acl-long.1778` (July 2026) | `e70b896dbb1f68c45387cb0b93c5d5acc395b25e36c8e55c555cabc61ebcc715` | CC BY 4.0 | **Normative baseline**; retrieved & fully inspected (text, Tables 1–18, App. A–D, 300 DPI renders of Figs. 1–2) |
+| **P1-META** | ACL Anthology Landing Page & BibTeX | `https://aclanthology.org/2026.acl-long.1778/` | 2026-12-08 | Site build 2026-12-07 (`5c25b5e`) | `f04b61e3986062032bcbc021209a1139113adfcfb251ee6146250195b50b87fd` | CC BY 4.0 | Retrieved & inspected (no official code repo linked) |
+| **P1-CHK** | ACL 2026 Responsible NLP Checklist | `https://aclanthology.org/attachments/2026.acl-long.1778.checklist.pdf` | 2026-12-08 | ACL 2026 attachment | `1af118dcf78d1beabab10d40cbf9e5a883a75d733d00ed0fcef94a6c06110721` | CC BY 4.0 | Retrieved & inspected (confirms no code/weights URL, single-seed point estimates) |
+| **P2-ABS** | arXiv Abstract & History (`2512.20687`) | `https://arxiv.org/abs/2512.20687` | 2026-12-08 | v1 (2025-12-22), v2 (2026-01-08) | `c1631695cd6db6760f3563af919b92f0203684abd8a659bf8cac34a73b551f3d` | CC BY-NC-ND 4.0 | Retrieved & inspected |
+| **P2-V1** | arXiv Preprint v1 PDF | `https://arxiv.org/pdf/2512.20687v1` | 2026-12-08 | `2512.20687v1` (`2025-12-22T19:26:59Z`) | `91004bb9bfe7e885c477d01ddec11336f33e52c4abf12650955df3e8702506fb` | CC BY-NC-ND 4.0 | Retrieved & diffed against v2 and P1 |
+| **P2-V2-PDF** | arXiv Preprint v2 PDF | `https://arxiv.org/pdf/2512.20687v2` | 2026-12-08 | `2512.20687v2` (`2026-01-08T01:32:26Z`) | `855474ed8dd831b87551522ba15900b909e36702d516aa79093ed02846dfb46a` | CC BY-NC-ND 4.0 | Retrieved & diffed against v1 and P1 |
+| **P2-V2-HTML** | arXiv Preprint v2 LaTeXML HTML | `https://arxiv.org/html/2512.20687v2` | 2026-12-08 | `2512.20687v2` | `a239fe75decc1a9dc0acddc928c7a5ed9e469d9876b90caf8bd9f939320497db` | CC BY-NC-ND 4.0 | Retrieved & inspected (LaTeX formula verification) |
+| **P2-HF** | Hugging Face Papers Entry | `https://huggingface.co/papers/2512.20687` | 2026-12-08 | Snapshot 2026-12-08 | `3b87aeaa79cd5d297b119678db06e44a7593f8d0367ffbd7ac6325e638069ce4` | Platform metadata | Retrieved & inspected (no official code/weights linked) |
+| **P2-AUTH** | Yuma Ichikawa Homepage + Software Page | `https://yuma-ichikawa.github.io/` & `.../software.html` | 2026-12-08 | Snapshot 2026-12-08 | `index`: `e86c5c4545ffd73c43beca24cc77cdecffa988eb3a25cfde13afbd9f60142bd9`<br>`software`: `c130d1bbea31dd509e600b5f2eeeb3216555f0f6f2e73a84b6162c720713af18` | Personal website | Retrieved & inspected (ACL 2026 Oral listed; no PHOTON code link) |
+| **P3** | Fujitsu Original PHOTON Article (June 2026) | `https://global.fujitsu/en-global/technology/research/article/topics/202606-photon-architecture` | 2026-12-08 | June 2026 | *(not downloaded — blocked)* | Fujitsu copyright | **Blocked by anti-bot / WAF** (`HTTP 429` / Vercel Security Checkpoint; **not bypassed**); non-normative |
+| **P4-EN / P4-JA** | Fujitsu Kozuchi PHOTON Press Release (2026-12-04) | `https://global.fujitsu/en-global/pr/news/2026/12/04-02` & `.../ja-jp/pr/news/2026/12/04-02` | 2026-12-08 | 2026-12-04 | *(not downloaded — blocked)* | Fujitsu copyright | **Blocked by anti-bot / WAF** (`HTTP 429` / Vercel Security Checkpoint; **not bypassed**); vendor-reported unverified claims audited via Mandate §14 + public search-indexed press coverage |
+
+---
+
+## 2. Engineering Reference (E1 — Blueprint Only)
+
+| Source ID | Repository | Canonical URL | Access Date | Pinned Commit SHA | Artifact SHA-256 (Outside Git) | Verified License | Clean-Room Boundary |
+|---|---|---|---|---|---|---|---|
+| **E1** | Mote (`ddalcu/mote`) | `https://github.com/ddalcu/mote` (SSH clone `git@github.com:ddalcu/mote.git` to isolated scratch) | 2026-12-08 | `2495ed5729c65e553203e9fd2a26523a4d11a739` (`main`, `2026-12-07T23:33:35-05:00`) | `LICENSE`: `c82be9c0c612502d6f1b887d8f11d70fe86bd168a8416e6bf16ceb381a8c45f6`<br>`NOTICE`: `5f5518bb3f398f96584440ba345fc0f9bcfc365df4689edd229c2f9db469215a`<br>`build.sh`: `9ff72b06b31386ee7943ea2b208fd197daa658f0a6856676d49ddad67f2c18a` | **MIT** (Mote own code) + third-party **MIT** (`mlx-serve`, `llama.cpp`, `pi`, `ds4.c`, Apple MLX) & **Apache-2.0** (`oMLX`, `mrab-regex`). **Upstream defect:** `LICENSE-APACHE-2.0` referenced but missing at pinned SHA. | **Architectural blueprint ONLY** (`mote-ref` inspected; zero code/shaders/scripts copied into Refract; confirmed by `gate-reviewer` audit) |
+
+---
+
+## 3. Unofficial PHOTON Implementations (V1–V4 — Quarantined to `photon-verify` ONLY)
+
+> **STRICT ISOLATION:** Only `photon-verify` accessed metadata/permitted docs below. No other agent accessed V1–V4 source trees. Zero code, comments, identifiers, or weights from V1–V4 exist in Refract.
+
+| Source ID | Repository / Hub | Canonical URL | Access Date | Pinned SHA / Revision | Verified License | Inspection Scope & Enforcement |
+|---|---|---|---|---|---|---|
+| **V1** | `arumada-5u/verify-photon` | `https://github.com/arumada-5u/verify-photon` | 2026-12-08 | `fdcd225a98d04b58d7f2802f790c1b44d7c84417` (`main`, `2026-08-26T13:59:47Z`) | **MIT** (`LICENSE` blob `c2f318ae...`, repo code only; excludes paper rights) | `photon-verify` inspected metadata, `LICENSE`, `README.md`, `docs/photon_framework_design.md`, 1.2B manifest, quality summary, param/causality test specs; distilled strictly into sanitized [VERIFICATION.md](VERIFICATION.md). **No code reuse.** |
+| **V2** | `Chiytako/photon-experiment` | `https://github.com/Chiytako/photon-experiment` | 2026-12-08 | `971d080ac8f8fd6ec1ce27a79db28644a7e3e889` (`main`, `2026-07-10T04:04:40Z`) | **None / Unspecified** (`license: null`, no `LICENSE` file → **All Rights Reserved**) | **HARD STOP before source code.** Metadata, tree listing, `README.md`, commit messages ONLY; **zero source code inspected**. |
+| **V3** | `kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver` | `https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver` | 2026-12-08 | `efd1df053737df94b5e3160e5e486eada078c938` (`main`, pushed `2026-12-08T07:43:10Z`) | **PHOTON Rebuilt Noncommercial No-Fee License 1.2** (`NOASSERTION`; prohibits commercial/commercially-oriented use; sticky noncommercial derivative restriction; no patent grant) | **HARD STOP at `LICENSE` & `README.md`.** Zero source code, converter, or runtime files inspected; **strictly prohibited** in Refract. |
+| **V4** | `Kiyo1130/Inkling2-mini-unlock-PHOTON` | `https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON` | 2026-12-08 | `c305031e8c39d60571055dec1a78128ebb2d6533` (`2026-12-07T06:44:51Z`) | **None / Unspecified** on HF card (couples third-party GGUF base model + V3 noncommercial runtime; ~35.29 GB) | **Metadata / card / `SHA256SUMS` ONLY** (upstream recorded `.photon` digest `c22cad7d2218b2842ac0fda60468b59d281d0527fe50f9e3ffcd63bec9eef2f3`, unverified). **Zero weights downloaded.** |
+
+---
+
+## 4. Adjacent Research & Architecture-Conversion Literature
+
+| Source ID | Title / Repo | Canonical URL | Access Date | Revision / Commit SHA | Local Artifact SHA-256 | License | Role |
+|---|---|---|---|---|---|---|---|
+| **ADJ-BT** | *Block Transformer* (`arXiv:2406.02657v2` abs & HTML) + `itsnamgyu/block-transformer` | `https://arxiv.org/abs/2406.02657`, `https://arxiv.org/html/2406.02657v2`, `https://github.com/itsnamgyu/block-transformer` | 2026-12-08 | `2406.02657v2` (2024-11-01); repo `17842dd3248657591a15e3daa72eee50ea7cf131` | abs: `2c517177...`<br>HTML: `8764a72b6c2634aff76923b66634025ab3c856cb3d356bd6705ef3b8a5ee3631`<br>`base.py`: `511722c5...`<br>`block_transformer.py`: `41bb2f86...`<br>`LICENSE`: `8db70f86...` | CC BY 4.0 (paper) / MIT (repo) | Primary baseline; verified `Conv1d(D, R*D, k=1, bias=True)` with `R=2` and App. P uptraining precedent (zero code copied) |
+| **ADJ-MB** | *MEGABYTE* (`arXiv:2305.07185v2`) + `lucidrains/MEGABYTE-pytorch` | `https://arxiv.org/abs/2305.07185`, `https://github.com/lucidrains/MEGABYTE-pytorch` | 2026-12-08 | `2305.07185v2` (2023-05-19); repo `21eec73ae6e9268ad5b77be3c5dd5cbd7daeaa4d` | abs: `8f5cd432...` | CC BY 4.0 / MIT | Comparative multiscale baseline (metadata pinned) |
+| **ADJ-HNET** | *H-Net* (`arXiv:2507.07955v2`) + `goombalab/hnet` | `https://arxiv.org/abs/2507.07955`, `https://github.com/goombalab/hnet` | 2026-12-08 | `2507.07955v2` (2025-07-15); repo `3673fe1217ebeb0d1438c7c71d58d32bdd190ec2` | abs: `afabdc44...` | CC BY 4.0 / MIT | Comparative dynamic-chunking baseline (out of baseline scope) |
+| **CONV-1..4** | *MOHAWK* (`2408.10189`), *Mamba in the Llama* (`2408.15237`), *LoLCATs* (`2410.10254`), *SUPRA* (`2405.06640`) | `https://arxiv.org/abs/{2408.10189,2408.15237,2410.10254,2405.06640}` | 2026-12-08 | arXiv metadata | Abstract metadata verified | arXiv / CC | Comparative conversion literature for Track C0–C3 |
+
+---
+
+## 5. Audited Public Model Metadata (Conversion Track C0 — Zero Weights Downloaded)
+
+### P4-Referenced Open-Weight Base Models (`config.json` & HF API Metadata Only)
+| Model ID | Canonical URL | Pinned HF Commit SHA (2026-12-08) | Verified License | Exact `safetensors.total` |
+|---|---|---|---|---:|
+| `poolside/Laguna-S-2.1` | `https://huggingface.co/poolside/Laguna-S-2.1` | `0f573140834b11cfac0c2af97a101a7a69a13e22` | `openmdw-1.1` | `117,561,977,600` |
+| `thinkingmachines/Inkling-2-Small` | `https://huggingface.co/thinkingmachines/Inkling-2-Small` | `885d78bfca61a7e9a498e33cfa7ad35850533b8c` | `apache-2.0` | `594,050,672,720` |
+| `google/gemma-4-26B-A4B` | `https://huggingface.co/google/gemma-4-26B-A4B` | `24548b62aa021d562695c04aaf7758a1ea47990b` | `apache-2.0` | `25,805,936,206` |
+
+### Candidate Tiny Dense Baselines for Track C1–C3 (Ungated, Apache-2.0, Metadata Only)
+| Model ID | Pinned HF Commit SHA (2026-12-08) | Verified License | Exact `safetensors.total` | Proposed Role |
+|---|---|---|---:|---|
+| `HuggingFaceTB/SmolLM2-135M` | `93efa2f097d58c2a74874c7e644dbc9b0cee75a2` | `apache-2.0` | `134,515,008` | Primary dense base |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `12fd25f77366fa6b3b4b768ec3050bf629380bac` | `apache-2.0` | `134,515,008` | Primary instruct pair |
+| `HuggingFaceTB/SmolLM2-360M` | `f8027fd0eaeea54caa13c31d31b9fdc459c38b49` | `apache-2.0` | `361,821,120` | Secondary 32-layer scale check |
+| `HuggingFaceTB/SmolLM2-360M-Instruct` | `a10cc1512eabd3dde888204e902eca88bddb4951` | `apache-2.0` | `361,821,120` | Secondary instruct pair |
+| `Qwen/Qwen2.5-0.5B` | `060db6499f32faf8b98477b0a26969ef7d8b9987` | `apache-2.0` | `494,032,768` | Evaluated alternative |
+| `Qwen/Qwen3-0.6B` / `-Base` | `c1899de289a04d12100db370d81485cdf75e47ca` / `da87bfb608c14b7cf20ba1ce41287e8de496c0cd` | `apache-2.0` | `751,632,384` | Secondary Qwen3 architecture check |
+| `EleutherAI/pythia-160m` | `50f5173d932e8e61f858120bcb800b97af589f46` | `apache-2.0` | `212,654,688` | Control (untied emb, partial RoPE) |
+
+---
+
+## 6. Unsuccessful Fetches, Restricted Actions & Negative Search Ledger
+
+All unsuccessful queries and negative results on `2026-12-08` are recorded honestly without asserting global non-existence or patent clearance:
+
+1. **`global.fujitsu` P3 & P4 direct HTTP fetches**: Blocked by WAF / Vercel Security Checkpoint (`HTTP 429` / anti-bot challenge). **Not bypassed** per operational guidelines. Non-normative announcement figures corroborated via Mandate §14 and public search-indexed press coverage only.
+2. **Official Fujitsu / author PHOTON code repositories**: Audited `yuma-ichikawa.github.io` (+ `software.html`), all 20 repos of `Yuma-Ichikawa`, all 112 public repos of `FujitsuResearch`, and branches of `FujitsuResearch/{vllm,llama.cpp}` → **0 official PHOTON repos/branches located** (absence of public evidence).
+3. **Official Fujitsu PHOTON checkpoints (Hugging Face)**: Audited `author=Fujitsu`, `author=FujitsuResearch`, `search=Fujitsu`, `search=Kozuchi`, `search=PHOTON`, and `huggingface.co/papers/2512.20687` → **0 official Fujitsu PHOTON weights located**.
+4. **Follow-up conversion papers & patents**: `export.arxiv.org` API returned **HTTP 503** (transient error; compensated via `site:arxiv.org` web search). Searches across arXiv, ACL Anthology, co-authors, Google Patents, WIPO PATENTSCOPE, USPTO, and Japanese patent terms returned **0 follow-up conversion papers and 0 published Fujitsu PHOTON patents** (note: 18-month patent publication lag means **zero patent clearance is claimed**).
+5. **Upstream Mote missing artifacts (`E1` @ `2495ed57...`)**: `LICENSE-APACHE-2.0` (referenced by `LICENSE`/`NOTICE`/`README.md`), `PLAN.md`, and `tests/ref.py` are absent from the upstream repo tree.
+6. **Intentionally skipped / blocked inspections**: V2 source code (no license / All Rights Reserved), V3 source code (restrictive `PHOTON Rebuilt Noncommercial No-Fee License 1.2`), V4 `.photon` binary (~35.29 GB unlicensed container), and Mote external weights/tools (`mlx-serve`, `llmprobe`, Qwen4 GGUFs) were intentionally NOT fetched or incorporated.
