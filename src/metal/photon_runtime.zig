@@ -303,6 +303,7 @@ fn encodeCopyFloats(
 ) RuntimeError!void {
     if (rows == 0 or dim == 0) return;
     try kernels.encodeChunkConcat(enc, src, dst, 1, rows, dim, 0);
+    enc.memoryBarrier();
 }
 
 fn encodeChunker(
@@ -343,12 +344,14 @@ fn encodeChunker(
         },
         .pos_linear => |w| {
             try kernels.encodeAddRowBroadcast(enc, input, w.pos_emb, scratch_normed, num_chunks, flat_in);
+            enc.memoryBarrier();
             try kernels.encodeLinear(enc, scratch_normed, w.proj_weight, w.proj_bias, out, num_chunks, d_out, flat_in);
         },
         .linear => |w| {
             try kernels.encodeLinear(enc, input, w.proj_weight, w.proj_bias, out, num_chunks, d_out, flat_in);
         },
     }
+    enc.memoryBarrier();
 }
 
 fn encodeTransformerStack(
@@ -406,6 +409,7 @@ fn encodeTransformerStack(
 
     const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
     try kernels.encodeRmsNorm(enc, last_h, stack.finalNorm(), out, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
     kv_cache.len = new_len;
 }
 
@@ -685,8 +689,8 @@ pub const MetalSession = struct {
         var logits_readback = try device.allocShared(cfg.vocab_size * @sizeOf(f32));
         errdefer logits_readback.deinit();
 
-        const last_logits = try allocator.alloc(f32, cfg.vocab_size);
-        errdefer allocator.free(last_logits);
+        // Zero-copy Apple Silicon UMA view directly backed by `.shared` `logits_readback`.
+        const last_logits = try logits_readback.asSliceMut(f32);
         @memset(last_logits, 0.0);
 
         return .{
@@ -749,7 +753,6 @@ pub const MetalSession = struct {
         self.token_staging.deinit();
         self.logits_readback.deinit();
 
-        self.allocator.free(self.last_logits);
         self.retained_tokens.deinit(self.allocator);
     }
 
@@ -940,6 +943,7 @@ pub const MetalSession = struct {
                 r_l,
                 d_dec,
             );
+            enc.memoryBarrier();
             self.counters.converter_invocations[lvl] += 1;
 
             try encodeTransformerStack(
@@ -1129,7 +1133,7 @@ pub const MetalSession = struct {
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         {
-            var enc = try cmd.beginComputeEncoder();
+            var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
             // 1. Bottom-up full-chunks-only encoder prefill (l = 1 .. L)
@@ -1158,6 +1162,7 @@ pub const MetalSession = struct {
                             cfg.vocab_size,
                             cfg.d_0_enc,
                         );
+                        enc.memoryBarrier();
                         try encodeChunker(
                             self.kernels,
                             &enc,
@@ -1275,6 +1280,7 @@ pub const MetalSession = struct {
                     r_l,
                     d_dec,
                 );
+                enc.memoryBarrier();
                 self.counters.converter_invocations[lvl] += 1;
 
                 // Assemble `[U^(l); open_history]` inside `local_in`.
@@ -1295,6 +1301,7 @@ pub const MetalSession = struct {
                             cfg.vocab_size,
                             d_0_dec,
                         );
+                        enc.memoryBarrier();
                     } else {
                         const open_buf = &self.open_enc_states[lvl].?;
                         try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), hist_dst, open_len, d_dec);
@@ -1373,7 +1380,6 @@ pub const MetalSession = struct {
 
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill");
         self.recordCommandTiming(sample, true, 1);
-        try self.logits_readback.readSlice(f32, self.last_logits);
 
         // Post-prefill RecGen residency release (PHOTON_SPEC §5.1 Step 3).
         if (self.config.mode == .rec_gen) {
@@ -1390,8 +1396,15 @@ pub const MetalSession = struct {
         self.is_prefilled = true;
     }
 
-    /// Eager Teacher-Forced HierGen single-token GPU update (batched in 1 CommandBuffer).
-    fn ingestTokenEager(self: *MetalSession, tok: u32, phase: IngestPhase) RuntimeError!void {
+    /// Encodes Eager Teacher-Forced HierGen single-token GPU update into an active `CommandBuffer`/`ComputeEncoder`.
+    /// Returns the profiling label for this update path.
+    fn encodeIngestTokenEager(
+        self: *MetalSession,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        tok: u32,
+        phase: IngestPhase,
+    ) RuntimeError![]const u8 {
         const cfg = &self.weights.config;
         const num_levels = cfg.num_levels;
         const top_lvl = num_levels - 1;
@@ -1406,227 +1419,223 @@ pub const MetalSession = struct {
         if (self.open_tokens_len < cfg.chunk_sizes[0]) {
             try self.token_staging.writeSlice(u32, &.{tok});
 
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoder();
-                errdefer enc.end();
-
-                const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
-                try self.kernels.encodeEmbedLookup(
-                    &enc,
-                    BufferSlice.whole(&self.token_staging),
-                    self.weights.decEmbed(),
-                    tok_emb,
-                    1,
-                    cfg.vocab_size,
-                    d_0_dec,
-                );
-                try self.encodeStepLocalDecoder(&enc, 0, tok_emb, self.activeTokenRecSlice());
-                try self.kernels.encodeLinear(
-                    &enc,
-                    self.activeTokenRecSlice(),
-                    self.weights.lmHead(),
-                    null,
-                    BufferSlice.whole(&self.logits_readback),
-                    1,
-                    cfg.vocab_size,
-                    d_0_dec,
-                );
-                enc.end();
-            }
-
-            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "hiergen_intra_chunk");
-            self.recordCommandTiming(sample, phase == .prefill, 1);
-            try self.logits_readback.readSlice(f32, self.last_logits);
-            return;
+            const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
+            try self.kernels.encodeEmbedLookup(
+                enc,
+                BufferSlice.whole(&self.token_staging),
+                self.weights.decEmbed(),
+                tok_emb,
+                1,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            enc.memoryBarrier();
+            try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
+            try self.kernels.encodeLinear(
+                enc,
+                self.activeTokenRecSlice(),
+                self.weights.lmHead(),
+                null,
+                BufferSlice.whole(&self.logits_readback),
+                1,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            return "hiergen_intra_chunk";
         }
 
-        // Case B: Level-1 chunk boundary — bottom-up cascade + top-down refresh in ONE CommandBuffer!
+        // Case B: Level-1 chunk boundary — bottom-up cascade + top-down refresh.
         const c_0 = cfg.chunk_sizes[0];
         try self.token_staging.writeSlice(u32, self.open_tokens[0..c_0]);
 
-        // Pre-validate required encoder weights before opening command buffer.
         const enc_embed_w = try self.weights.encEmbed();
         const chunker_0_w = try self.weights.chunker(0);
         const encoder_0_w = try self.weights.encoder(0);
 
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
+        const x0_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.x0_buf);
+        const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
+        const enc_vec_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.enc_vec);
+        const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
+
+        // Level 0 (1-based l = 1)
         {
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
+            const d_before = cmd.dispatch_count;
+            try self.kernels.encodeEmbedLookup(
+                enc,
+                BufferSlice.whole(&self.token_staging),
+                enc_embed_w,
+                x0_slice,
+                c_0,
+                cfg.vocab_size,
+                cfg.d_0_enc,
+            );
+            enc.memoryBarrier();
+            try encodeChunker(
+                self.kernels,
+                enc,
+                chunker_0_w,
+                x0_slice,
+                chunk_norm_slice,
+                agg_slice,
+                1,
+                c_0,
+                cfg.d_0_enc,
+                d_model,
+                cfg.norm_eps,
+            );
+            self.counters.chunker_invocations[0] += 1;
+            switch (phase) {
+                .prefill => self.counters.chunker_prefill_invocations[0] += 1,
+                .decode => self.counters.chunker_decode_invocations[0] += 1,
+            }
 
-            const x0_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.x0_buf);
-            const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
-            const enc_vec_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.enc_vec);
-            const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
+            try encodeTransformerStack(
+                self.kernels,
+                enc,
+                cfg,
+                encoder_0_w,
+                self.decode_layout.tf,
+                &self.decode_arena,
+                &self.enc_kv[0],
+                agg_slice,
+                enc_vec_slice,
+                1,
+            );
+            self.counters.encoder_invocations[0] += 1;
+            switch (phase) {
+                .prefill => self.counters.enc_prefill_invocations[0] += 1,
+                .decode => self.counters.enc_decode_invocations[0] += 1,
+            }
+            self.counters.cache_updates[0] += 1;
+            self.open_tokens_len = 0;
 
-            // Level 0 (1-based l = 1)
-            {
+            if (phase == .decode) {
+                const delta = cmd.dispatch_count - d_before;
+                if (top_lvl == 0) {
+                    self.gpu_stats.top_encoder_decode_dispatches += delta;
+                } else {
+                    self.gpu_stats.lower_encoder_decode_dispatches += delta;
+                }
+            }
+        }
+
+        var max_lvl: usize = 0;
+        if (num_levels > 1) {
+            const dst_off = @as(u64, @intCast(self.open_enc_counts[1] * d_model)) * @sizeOf(f32);
+            try encodeCopyFloats(
+                self.kernels,
+                enc,
+                enc_vec_slice,
+                BufferSlice.at(&self.open_enc_states[1].?, dst_off),
+                1,
+                d_model,
+            );
+            self.open_enc_counts[1] += 1;
+
+            var lvl: usize = 1;
+            while (lvl < num_levels and self.open_enc_counts[lvl] == cfg.chunk_sizes[lvl]) : (lvl += 1) {
+                max_lvl = lvl;
+                const c_l = cfg.chunk_sizes[lvl];
+                const chunker_w = try self.weights.chunker(lvl);
+                const encoder_w = try self.weights.encoder(lvl);
                 const d_before = cmd.dispatch_count;
-                try self.kernels.encodeEmbedLookup(
-                    &enc,
-                    BufferSlice.whole(&self.token_staging),
-                    enc_embed_w,
-                    x0_slice,
-                    c_0,
-                    cfg.vocab_size,
-                    cfg.d_0_enc,
-                );
+
                 try encodeChunker(
                     self.kernels,
-                    &enc,
-                    chunker_0_w,
-                    x0_slice,
+                    enc,
+                    chunker_w,
+                    BufferSlice.whole(&self.open_enc_states[lvl].?),
                     chunk_norm_slice,
                     agg_slice,
                     1,
-                    c_0,
-                    cfg.d_0_enc,
+                    c_l,
+                    d_model,
                     d_model,
                     cfg.norm_eps,
                 );
-                self.counters.chunker_invocations[0] += 1;
+                self.counters.chunker_invocations[lvl] += 1;
                 switch (phase) {
-                    .prefill => self.counters.chunker_prefill_invocations[0] += 1,
-                    .decode => self.counters.chunker_decode_invocations[0] += 1,
+                    .prefill => self.counters.chunker_prefill_invocations[lvl] += 1,
+                    .decode => self.counters.chunker_decode_invocations[lvl] += 1,
                 }
 
                 try encodeTransformerStack(
                     self.kernels,
-                    &enc,
+                    enc,
                     cfg,
-                    encoder_0_w,
+                    encoder_w,
                     self.decode_layout.tf,
                     &self.decode_arena,
-                    &self.enc_kv[0],
+                    &self.enc_kv[lvl],
                     agg_slice,
                     enc_vec_slice,
                     1,
                 );
-                self.counters.encoder_invocations[0] += 1;
+                self.counters.encoder_invocations[lvl] += 1;
                 switch (phase) {
-                    .prefill => self.counters.enc_prefill_invocations[0] += 1,
-                    .decode => self.counters.enc_decode_invocations[0] += 1,
+                    .prefill => self.counters.enc_prefill_invocations[lvl] += 1,
+                    .decode => self.counters.enc_decode_invocations[lvl] += 1,
                 }
-                self.counters.cache_updates[0] += 1;
-                self.open_tokens_len = 0;
+                self.counters.cache_updates[lvl] += 1;
+                self.open_enc_counts[lvl] = 0;
 
                 if (phase == .decode) {
                     const delta = cmd.dispatch_count - d_before;
-                    if (top_lvl == 0) {
+                    if (lvl == top_lvl) {
                         self.gpu_stats.top_encoder_decode_dispatches += delta;
                     } else {
                         self.gpu_stats.lower_encoder_decode_dispatches += delta;
                     }
                 }
-            }
 
-            var max_lvl: usize = 0;
-            if (num_levels > 1) {
-                const dst_off = @as(u64, @intCast(self.open_enc_counts[1] * d_model)) * @sizeOf(f32);
-                try encodeCopyFloats(
-                    self.kernels,
-                    &enc,
-                    enc_vec_slice,
-                    BufferSlice.at(&self.open_enc_states[1].?, dst_off),
-                    1,
-                    d_model,
-                );
-                self.open_enc_counts[1] += 1;
-
-                var lvl: usize = 1;
-                while (lvl < num_levels and self.open_enc_counts[lvl] == cfg.chunk_sizes[lvl]) : (lvl += 1) {
-                    max_lvl = lvl;
-                    const c_l = cfg.chunk_sizes[lvl];
-                    const chunker_w = try self.weights.chunker(lvl);
-                    const encoder_w = try self.weights.encoder(lvl);
-                    const d_before = cmd.dispatch_count;
-
-                    try encodeChunker(
+                if (lvl + 1 < num_levels) {
+                    const next_off = @as(u64, @intCast(self.open_enc_counts[lvl + 1] * d_model)) * @sizeOf(f32);
+                    try encodeCopyFloats(
                         self.kernels,
-                        &enc,
-                        chunker_w,
-                        BufferSlice.whole(&self.open_enc_states[lvl].?),
-                        chunk_norm_slice,
-                        agg_slice,
-                        1,
-                        c_l,
-                        d_model,
-                        d_model,
-                        cfg.norm_eps,
-                    );
-                    self.counters.chunker_invocations[lvl] += 1;
-                    switch (phase) {
-                        .prefill => self.counters.chunker_prefill_invocations[lvl] += 1,
-                        .decode => self.counters.chunker_decode_invocations[lvl] += 1,
-                    }
-
-                    try encodeTransformerStack(
-                        self.kernels,
-                        &enc,
-                        cfg,
-                        encoder_w,
-                        self.decode_layout.tf,
-                        &self.decode_arena,
-                        &self.enc_kv[lvl],
-                        agg_slice,
+                        enc,
                         enc_vec_slice,
+                        BufferSlice.at(&self.open_enc_states[lvl + 1].?, next_off),
                         1,
+                        d_model,
                     );
-                    self.counters.encoder_invocations[lvl] += 1;
-                    switch (phase) {
-                        .prefill => self.counters.enc_prefill_invocations[lvl] += 1,
-                        .decode => self.counters.enc_decode_invocations[lvl] += 1,
-                    }
-                    self.counters.cache_updates[lvl] += 1;
-                    self.open_enc_counts[lvl] = 0;
-
-                    if (phase == .decode) {
-                        const delta = cmd.dispatch_count - d_before;
-                        if (lvl == top_lvl) {
-                            self.gpu_stats.top_encoder_decode_dispatches += delta;
-                        } else {
-                            self.gpu_stats.lower_encoder_decode_dispatches += delta;
-                        }
-                    }
-
-                    if (lvl + 1 < num_levels) {
-                        const next_off = @as(u64, @intCast(self.open_enc_counts[lvl + 1] * d_model)) * @sizeOf(f32);
-                        try encodeCopyFloats(
-                            self.kernels,
-                            &enc,
-                            enc_vec_slice,
-                            BufferSlice.at(&self.open_enc_states[lvl + 1].?, next_off),
-                            1,
-                            d_model,
-                        );
-                        self.open_enc_counts[lvl + 1] += 1;
-                    }
+                    self.open_enc_counts[lvl + 1] += 1;
                 }
             }
-
-            // Top-down refresh
-            if (max_lvl == top_lvl) {
-                try encodeCopyFloats(self.kernels, &enc, enc_vec_slice, self.activeRecSlice(top_lvl), 1, d_model);
-                try self.encodeCascadeTopDownFrom(&enc, top_lvl);
-            } else {
-                const adv_lvl = max_lvl + 1;
-                try self.encodeStepLocalDecoder(&enc, adv_lvl, enc_vec_slice, self.activeRecSlice(max_lvl));
-                try self.encodeCascadeTopDownFrom(&enc, max_lvl);
-            }
-
-            enc.end();
         }
 
-        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "hiergen_chunk_boundary");
-        self.recordCommandTiming(sample, phase == .prefill, 1);
-        try self.logits_readback.readSlice(f32, self.last_logits);
+        // Top-down refresh
+        if (max_lvl == top_lvl) {
+            try encodeCopyFloats(self.kernels, enc, enc_vec_slice, self.activeRecSlice(top_lvl), 1, d_model);
+            try self.encodeCascadeTopDownFrom(enc, top_lvl);
+        } else {
+            const adv_lvl = max_lvl + 1;
+            try self.encodeStepLocalDecoder(enc, adv_lvl, enc_vec_slice, self.activeRecSlice(max_lvl));
+            try self.encodeCascadeTopDownFrom(enc, max_lvl);
+        }
+        return "hiergen_chunk_boundary";
     }
 
-    /// Formal Appendix B.2 Def. B.2 Meta-Context HierGen single-token GPU update (batched in 1 CommandBuffer).
-    fn ingestTokenMeta(self: *MetalSession, tok: u32) RuntimeError!void {
+    fn ingestTokenEager(self: *MetalSession, tok: u32, phase: IngestPhase) RuntimeError!void {
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var label: []const u8 = "hiergen_intra_chunk";
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            label = try self.encodeIngestTokenEager(&cmd, &enc, tok, phase);
+            enc.end();
+        }
+        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, label);
+        self.recordCommandTiming(sample, phase == .prefill, 1);
+    }
+
+    /// Encodes Formal Appendix B.2 Def. B.2 Meta-Context HierGen single-token update into an active encoder.
+    fn encodeIngestTokenMeta(
+        self: *MetalSession,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        tok: u32,
+    ) RuntimeError![]const u8 {
         const cfg = &self.weights.config;
         const num_levels = cfg.num_levels;
         const top_lvl = num_levels - 1;
@@ -1643,40 +1652,29 @@ pub const MetalSession = struct {
         if (self.open_tokens_len < cfg.chunk_sizes[0]) {
             try self.token_staging.writeSlice(u32, &.{tok});
 
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoder();
-                errdefer enc.end();
-
-                const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
-                try self.kernels.encodeEmbedLookup(
-                    &enc,
-                    BufferSlice.whole(&self.token_staging),
-                    self.weights.decEmbed(),
-                    tok_emb,
-                    1,
-                    cfg.vocab_size,
-                    d_0_dec,
-                );
-                try self.encodeStepLocalDecoder(&enc, 0, tok_emb, self.activeTokenRecSlice());
-                try self.kernels.encodeLinear(
-                    &enc,
-                    self.activeTokenRecSlice(),
-                    self.weights.lmHead(),
-                    null,
-                    BufferSlice.whole(&self.logits_readback),
-                    1,
-                    cfg.vocab_size,
-                    d_0_dec,
-                );
-                enc.end();
-            }
-
-            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "hiergen_meta_intra");
-            self.recordCommandTiming(sample, false, 1);
-            try self.logits_readback.readSlice(f32, self.last_logits);
-            return;
+            const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
+            try self.kernels.encodeEmbedLookup(
+                enc,
+                BufferSlice.whole(&self.token_staging),
+                self.weights.decEmbed(),
+                tok_emb,
+                1,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            enc.memoryBarrier();
+            try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
+            try self.kernels.encodeLinear(
+                enc,
+                self.activeTokenRecSlice(),
+                self.weights.lmHead(),
+                null,
+                BufferSlice.whole(&self.logits_readback),
+                1,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            return "hiergen_meta_intra";
         }
 
         // Level-1 chunk completed.
@@ -1693,24 +1691,12 @@ pub const MetalSession = struct {
 
         // Case B1: Intra-meta-context boundary (hat-fed top-down advance, zero encoder calls!).
         if (max_lvl < top_lvl) {
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoder();
-                errdefer enc.end();
-
-                const adv_lvl = max_lvl + 1;
-                const adv_out = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
-                try self.encodeStepLocalDecoder(&enc, adv_lvl, self.activeRecSlice(max_lvl), adv_out);
-                try encodeCopyFloats(self.kernels, &enc, adv_out, self.activeRecSlice(max_lvl), 1, d_model);
-                try self.encodeCascadeTopDownFrom(&enc, max_lvl);
-                enc.end();
-            }
-
-            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "hiergen_meta_hat_step");
-            self.recordCommandTiming(sample, false, 1);
-            try self.logits_readback.readSlice(f32, self.last_logits);
-            return;
+            const adv_lvl = max_lvl + 1;
+            const adv_out = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
+            try self.encodeStepLocalDecoder(enc, adv_lvl, self.activeRecSlice(max_lvl), adv_out);
+            try encodeCopyFloats(self.kernels, enc, adv_out, self.activeRecSlice(max_lvl), 1, d_model);
+            try self.encodeCascadeTopDownFrom(enc, max_lvl);
+            return "hiergen_meta_hat_step";
         }
 
         // Case B2: Meta-context boundary (`max_lvl == L - 1`): bottom-up re-encode buffered tokens.
@@ -1720,132 +1706,124 @@ pub const MetalSession = struct {
 
         const enc_embed_w = try self.weights.encEmbed();
 
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        {
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
+        const prev_a = BufferSlice.at(&self.decode_arena, self.decode_layout.meta_prev_a);
+        const prev_b = BufferSlice.at(&self.decode_arena, self.decode_layout.meta_prev_b);
+        const combined_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.meta_combined);
+        const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
+        const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
 
-            const prev_a = BufferSlice.at(&self.decode_arena, self.decode_layout.meta_prev_a);
-            const prev_b = BufferSlice.at(&self.decode_arena, self.decode_layout.meta_prev_b);
-            const combined_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.meta_combined);
-            const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
-            const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
-
-            const embed_before = cmd.dispatch_count;
-            try self.kernels.encodeEmbedLookup(
-                &enc,
-                BufferSlice.whole(&self.token_staging),
-                enc_embed_w,
-                prev_a,
-                pending_n,
-                cfg.vocab_size,
-                cfg.d_0_enc,
-            );
-            if (top_lvl == 0) {
-                self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - embed_before;
-            } else {
-                self.gpu_stats.lower_encoder_decode_dispatches += cmd.dispatch_count - embed_before;
-            }
-
-            var prev_is_a = true;
-            var prev_count: usize = pending_n;
-
-            for (0..num_levels) |lvl| {
-                const c_l = cfg.chunk_sizes[lvl];
-                const in_dim = cfg.chunkerInputDim(lvl);
-                const chunker_w = try self.weights.chunker(lvl);
-                const encoder_w = try self.weights.encoder(lvl);
-
-                const open_cnt = if (lvl == 0) 0 else self.open_enc_counts[lvl];
-                const combined_cnt = open_cnt + prev_count;
-                std.debug.assert(combined_cnt > 0 and combined_cnt % c_l == 0);
-                const num_chunks = combined_cnt / c_l;
-
-                const cur_prev = if (prev_is_a) prev_a else prev_b;
-                const next_dst = if (prev_is_a) prev_b else prev_a;
-
-                const d_before = cmd.dispatch_count;
-                const chunker_in: BufferSlice = if (open_cnt == 0)
-                    cur_prev
-                else blk: {
-                    const open_buf = &self.open_enc_states[lvl].?;
-                    try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), combined_slice, open_cnt, in_dim);
-                    const tail_off = self.decode_layout.meta_combined + @as(u64, @intCast(open_cnt * in_dim)) * @sizeOf(f32);
-                    try encodeCopyFloats(
-                        self.kernels,
-                        &enc,
-                        cur_prev,
-                        BufferSlice.at(&self.decode_arena, tail_off),
-                        prev_count,
-                        in_dim,
-                    );
-                    break :blk combined_slice;
-                };
-                if (lvl > 0) self.open_enc_counts[lvl] = 0;
-
-                try encodeChunker(
-                    self.kernels,
-                    &enc,
-                    chunker_w,
-                    chunker_in,
-                    chunk_norm_slice,
-                    agg_slice,
-                    num_chunks,
-                    c_l,
-                    in_dim,
-                    d_model,
-                    cfg.norm_eps,
-                );
-                self.counters.chunker_invocations[lvl] += @intCast(num_chunks);
-                self.counters.chunker_decode_invocations[lvl] += @intCast(num_chunks);
-
-                try encodeTransformerStack(
-                    self.kernels,
-                    &enc,
-                    cfg,
-                    encoder_w,
-                    self.decode_layout.tf,
-                    &self.decode_arena,
-                    &self.enc_kv[lvl],
-                    agg_slice,
-                    next_dst,
-                    num_chunks,
-                );
-                self.counters.encoder_invocations[lvl] += @intCast(num_chunks);
-                self.counters.enc_decode_invocations[lvl] += @intCast(num_chunks);
-                self.counters.cache_updates[lvl] += @intCast(num_chunks);
-
-                const delta = cmd.dispatch_count - d_before;
-                if (lvl == top_lvl) {
-                    self.gpu_stats.top_encoder_decode_dispatches += delta;
-                } else {
-                    self.gpu_stats.lower_encoder_decode_dispatches += delta;
-                }
-
-                prev_is_a = !prev_is_a;
-                prev_count = num_chunks;
-            }
-
-            std.debug.assert(prev_count == 1);
-            self.meta_pending_len = 0;
-
-            const final_vec = if (prev_is_a) prev_a else prev_b;
-            try encodeCopyFloats(self.kernels, &enc, final_vec, self.activeRecSlice(top_lvl), 1, d_model);
-            try self.encodeCascadeTopDownFrom(&enc, top_lvl);
-
-            enc.end();
+        const embed_before = cmd.dispatch_count;
+        try self.kernels.encodeEmbedLookup(
+            enc,
+            BufferSlice.whole(&self.token_staging),
+            enc_embed_w,
+            prev_a,
+            pending_n,
+            cfg.vocab_size,
+            cfg.d_0_enc,
+        );
+        enc.memoryBarrier();
+        if (top_lvl == 0) {
+            self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - embed_before;
+        } else {
+            self.gpu_stats.lower_encoder_decode_dispatches += cmd.dispatch_count - embed_before;
         }
 
-        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "hiergen_meta_boundary");
-        self.recordCommandTiming(sample, false, 1);
-        try self.logits_readback.readSlice(f32, self.last_logits);
+        var prev_is_a = true;
+        var prev_count: usize = pending_n;
+
+        for (0..num_levels) |lvl| {
+            const c_l = cfg.chunk_sizes[lvl];
+            const in_dim = cfg.chunkerInputDim(lvl);
+            const chunker_w = try self.weights.chunker(lvl);
+            const encoder_w = try self.weights.encoder(lvl);
+
+            const open_cnt = if (lvl == 0) 0 else self.open_enc_counts[lvl];
+            const combined_cnt = open_cnt + prev_count;
+            std.debug.assert(combined_cnt > 0 and combined_cnt % c_l == 0);
+            const num_chunks = combined_cnt / c_l;
+
+            const cur_prev = if (prev_is_a) prev_a else prev_b;
+            const next_dst = if (prev_is_a) prev_b else prev_a;
+
+            const d_before = cmd.dispatch_count;
+            const chunker_in: BufferSlice = if (open_cnt == 0)
+                cur_prev
+            else blk: {
+                const open_buf = &self.open_enc_states[lvl].?;
+                try encodeCopyFloats(self.kernels, enc, BufferSlice.whole(open_buf), combined_slice, open_cnt, in_dim);
+                const tail_off = self.decode_layout.meta_combined + @as(u64, @intCast(open_cnt * in_dim)) * @sizeOf(f32);
+                try encodeCopyFloats(
+                    self.kernels,
+                    enc,
+                    cur_prev,
+                    BufferSlice.at(&self.decode_arena, tail_off),
+                    prev_count,
+                    in_dim,
+                );
+                break :blk combined_slice;
+            };
+            if (lvl > 0) self.open_enc_counts[lvl] = 0;
+
+            try encodeChunker(
+                self.kernels,
+                enc,
+                chunker_w,
+                chunker_in,
+                chunk_norm_slice,
+                agg_slice,
+                num_chunks,
+                c_l,
+                in_dim,
+                d_model,
+                cfg.norm_eps,
+            );
+            self.counters.chunker_invocations[lvl] += @intCast(num_chunks);
+            self.counters.chunker_decode_invocations[lvl] += @intCast(num_chunks);
+
+            try encodeTransformerStack(
+                self.kernels,
+                enc,
+                cfg,
+                encoder_w,
+                self.decode_layout.tf,
+                &self.decode_arena,
+                &self.enc_kv[lvl],
+                agg_slice,
+                next_dst,
+                num_chunks,
+            );
+            self.counters.encoder_invocations[lvl] += @intCast(num_chunks);
+            self.counters.enc_decode_invocations[lvl] += @intCast(num_chunks);
+            self.counters.cache_updates[lvl] += @intCast(num_chunks);
+
+            const delta = cmd.dispatch_count - d_before;
+            if (lvl == top_lvl) {
+                self.gpu_stats.top_encoder_decode_dispatches += delta;
+            } else {
+                self.gpu_stats.lower_encoder_decode_dispatches += delta;
+            }
+
+            prev_is_a = !prev_is_a;
+            prev_count = num_chunks;
+        }
+
+        std.debug.assert(prev_count == 1);
+        self.meta_pending_len = 0;
+
+        const final_vec = if (prev_is_a) prev_a else prev_b;
+        try encodeCopyFloats(self.kernels, enc, final_vec, self.activeRecSlice(top_lvl), 1, d_model);
+        try self.encodeCascadeTopDownFrom(enc, top_lvl);
+        return "hiergen_meta_boundary";
     }
 
-    /// Normative Sequential-Token `RecGen` single-token GPU update (PHOTON_SPEC §5.3 Step 1).
-    /// Structurally NEVER accesses `enc_embed`, `chunker[0..L-2]`, `encoder[0..L-2]`, or `enc_kv[0..L-2]`.
-    /// Batched into ONE Metal command buffer (`0` lower-encoder dispatches!).
-    fn ingestTokenRecGen(self: *MetalSession, tok: u32) RuntimeError!void {
+    /// Encodes Sequential-Token `RecGen` single-token update into an active encoder (0 lower-encoder dispatches!).
+    fn encodeIngestTokenRecGen(
+        self: *MetalSession,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        tok: u32,
+    ) RuntimeError![]const u8 {
         const cfg = &self.weights.config;
         const num_levels = cfg.num_levels;
         const top_lvl = num_levels - 1;
@@ -1871,134 +1849,18 @@ pub const MetalSession = struct {
             if (self.open_tokens_len < c_top) {
                 try self.token_staging.writeSlice(u32, &.{tok});
 
-                var cmd = try self.device.beginCommandBuffer();
-                defer cmd.deinit();
-                {
-                    var enc = try cmd.beginComputeEncoder();
-                    errdefer enc.end();
-
-                    // Capture previous `active_token_rec` before overwriting with next step output.
-                    try encodeCopyFloats(
-                        self.kernels,
-                        &enc,
-                        self.activeTokenRecSlice(),
-                        BufferSlice.at(bottleneck_buf, b_off),
-                        1,
-                        d_0_dec,
-                    );
-
-                    const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
-                    try self.kernels.encodeEmbedLookup(
-                        &enc,
-                        BufferSlice.whole(&self.token_staging),
-                        self.weights.decEmbed(),
-                        tok_emb,
-                        1,
-                        cfg.vocab_size,
-                        d_0_dec,
-                    );
-                    try self.encodeStepLocalDecoder(&enc, 0, tok_emb, self.activeTokenRecSlice());
-                    try self.kernels.encodeLinear(
-                        &enc,
-                        self.activeTokenRecSlice(),
-                        self.weights.lmHead(),
-                        null,
-                        BufferSlice.whole(&self.logits_readback),
-                        1,
-                        cfg.vocab_size,
-                        d_0_dec,
-                    );
-                    enc.end();
-                }
-
-                const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "recgen_l1_intra");
-                self.recordCommandTiming(sample, false, 1);
-                try self.logits_readback.readSlice(f32, self.last_logits);
-                return;
-            }
-
-            // Top-level chunk completed (`open_bottleneck_len == C_1`).
-            std.debug.assert(self.open_bottleneck_len == c_top);
-            self.open_tokens_len = 0;
-
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoder();
-                errdefer enc.end();
-
                 try encodeCopyFloats(
                     self.kernels,
-                    &enc,
+                    enc,
                     self.activeTokenRecSlice(),
                     BufferSlice.at(bottleneck_buf, b_off),
                     1,
                     d_0_dec,
                 );
 
-                const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
-                const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
-
-                const d_before = cmd.dispatch_count;
-                try encodeChunker(
-                    self.kernels,
-                    &enc,
-                    self.weights.topChunker(),
-                    BufferSlice.whole(bottleneck_buf),
-                    chunk_norm_slice,
-                    agg_slice,
-                    1,
-                    c_top,
-                    d_0_dec,
-                    d_model,
-                    cfg.norm_eps,
-                );
-                self.counters.chunker_invocations[0] += 1;
-                self.counters.chunker_decode_invocations[0] += 1;
-
-                try encodeTransformerStack(
-                    self.kernels,
-                    &enc,
-                    cfg,
-                    self.weights.topEncoder(),
-                    self.decode_layout.tf,
-                    &self.decode_arena,
-                    &self.enc_kv[0],
-                    agg_slice,
-                    self.activeRecSlice(0),
-                    1,
-                );
-                self.counters.encoder_invocations[0] += 1;
-                self.counters.enc_decode_invocations[0] += 1;
-                self.counters.cache_updates[0] += 1;
-                self.counters.recgen_bottleneck_updates += 1;
-                self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
-
-                self.open_bottleneck_len = 0;
-                try self.encodeCascadeTopDownFrom(&enc, 0);
-                enc.end();
-            }
-
-            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "recgen_l1_boundary");
-            self.recordCommandTiming(sample, false, 1);
-            try self.logits_readback.readSlice(f32, self.last_logits);
-            return;
-        }
-
-        // General L >= 2 RecGen schedule (PHOTON_SPEC §5.3 Step 1).
-        // Case A: Intra-chunk token (`open_tokens_len < C_1`) — advances ONLY `dec[0]`.
-        if (self.open_tokens_len < cfg.chunk_sizes[0]) {
-            try self.token_staging.writeSlice(u32, &.{tok});
-
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoder();
-                errdefer enc.end();
-
                 const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
                 try self.kernels.encodeEmbedLookup(
-                    &enc,
+                    enc,
                     BufferSlice.whole(&self.token_staging),
                     self.weights.decEmbed(),
                     tok_emb,
@@ -2006,9 +1868,10 @@ pub const MetalSession = struct {
                     cfg.vocab_size,
                     d_0_dec,
                 );
-                try self.encodeStepLocalDecoder(&enc, 0, tok_emb, self.activeTokenRecSlice());
+                enc.memoryBarrier();
+                try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
                 try self.kernels.encodeLinear(
-                    &enc,
+                    enc,
                     self.activeTokenRecSlice(),
                     self.weights.lmHead(),
                     null,
@@ -2017,16 +1880,94 @@ pub const MetalSession = struct {
                     cfg.vocab_size,
                     d_0_dec,
                 );
-                enc.end();
+                return "recgen_l1_intra";
             }
 
-            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "recgen_intra_chunk");
-            self.recordCommandTiming(sample, false, 1);
-            try self.logits_readback.readSlice(f32, self.last_logits);
-            return;
+            std.debug.assert(self.open_bottleneck_len == c_top);
+            self.open_tokens_len = 0;
+
+            try encodeCopyFloats(
+                self.kernels,
+                enc,
+                self.activeTokenRecSlice(),
+                BufferSlice.at(bottleneck_buf, b_off),
+                1,
+                d_0_dec,
+            );
+
+            const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
+            const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
+
+            const d_before = cmd.dispatch_count;
+            try encodeChunker(
+                self.kernels,
+                enc,
+                self.weights.topChunker(),
+                BufferSlice.whole(bottleneck_buf),
+                chunk_norm_slice,
+                agg_slice,
+                1,
+                c_top,
+                d_0_dec,
+                d_model,
+                cfg.norm_eps,
+            );
+            self.counters.chunker_invocations[0] += 1;
+            self.counters.chunker_decode_invocations[0] += 1;
+
+            try encodeTransformerStack(
+                self.kernels,
+                enc,
+                cfg,
+                self.weights.topEncoder(),
+                self.decode_layout.tf,
+                &self.decode_arena,
+                &self.enc_kv[0],
+                agg_slice,
+                self.activeRecSlice(0),
+                1,
+            );
+            self.counters.encoder_invocations[0] += 1;
+            self.counters.enc_decode_invocations[0] += 1;
+            self.counters.cache_updates[0] += 1;
+            self.counters.recgen_bottleneck_updates += 1;
+            self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
+
+            self.open_bottleneck_len = 0;
+            try self.encodeCascadeTopDownFrom(enc, 0);
+            return "recgen_l1_boundary";
         }
 
-        // Case B: Level-1 chunk boundary — ZERO calls to lower encoders!
+        // General L >= 2 RecGen schedule (PHOTON_SPEC §5.3 Step 1).
+        if (self.open_tokens_len < cfg.chunk_sizes[0]) {
+            try self.token_staging.writeSlice(u32, &.{tok});
+
+            const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
+            try self.kernels.encodeEmbedLookup(
+                enc,
+                BufferSlice.whole(&self.token_staging),
+                self.weights.decEmbed(),
+                tok_emb,
+                1,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            enc.memoryBarrier();
+            try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
+            try self.kernels.encodeLinear(
+                enc,
+                self.activeTokenRecSlice(),
+                self.weights.lmHead(),
+                null,
+                BufferSlice.whole(&self.logits_readback),
+                1,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            return "recgen_intra_chunk";
+        }
+
+        // Level-1 chunk boundary — ZERO calls to lower encoders!
         self.open_tokens_len = 0;
         const total_ingested: usize = @intCast(self.counters.tokens_ingested);
         var max_lvl: usize = 0;
@@ -2038,87 +1979,72 @@ pub const MetalSession = struct {
             }
         }
 
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        {
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
-
-            // Bottleneck capture rule for all L >= 2 (PHOTON_SPEC §5.3 Step 1).
-            if (max_lvl >= top_lvl - 1) {
-                const b_off = @as(u64, @intCast(self.open_bottleneck_len * d_model)) * @sizeOf(f32);
-                try encodeCopyFloats(
-                    self.kernels,
-                    &enc,
-                    self.activeRecSlice(top_lvl - 1),
-                    BufferSlice.at(bottleneck_buf, b_off),
-                    1,
-                    d_model,
-                );
-                self.open_bottleneck_len += 1;
-            }
-
-            if (max_lvl < top_lvl) {
-                // Subcase B1: Intra-meta-context hat-fed advance only (0 encoder dispatches!).
-                const adv_lvl = max_lvl + 1;
-                const adv_out = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
-                try self.encodeStepLocalDecoder(&enc, adv_lvl, self.activeRecSlice(max_lvl), adv_out);
-                try encodeCopyFloats(self.kernels, &enc, adv_out, self.activeRecSlice(max_lvl), 1, d_model);
-                try self.encodeCascadeTopDownFrom(&enc, max_lvl);
-            } else {
-                // Subcase B2: Meta-context complete — advance ONLY top chunker[L-1] & top encoder[L-1]!
-                const c_top = cfg.chunk_sizes[top_lvl];
-                std.debug.assert(self.open_bottleneck_len == c_top);
-
-                const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
-                const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
-
-                const d_before = cmd.dispatch_count;
-                try encodeChunker(
-                    self.kernels,
-                    &enc,
-                    self.weights.topChunker(),
-                    BufferSlice.whole(bottleneck_buf),
-                    chunk_norm_slice,
-                    agg_slice,
-                    1,
-                    c_top,
-                    d_model,
-                    d_model,
-                    cfg.norm_eps,
-                );
-                self.counters.chunker_invocations[top_lvl] += 1;
-                self.counters.chunker_decode_invocations[top_lvl] += 1;
-
-                try encodeTransformerStack(
-                    self.kernels,
-                    &enc,
-                    cfg,
-                    self.weights.topEncoder(),
-                    self.decode_layout.tf,
-                    &self.decode_arena,
-                    &self.enc_kv[top_lvl],
-                    agg_slice,
-                    self.activeRecSlice(top_lvl),
-                    1,
-                );
-                self.counters.encoder_invocations[top_lvl] += 1;
-                self.counters.enc_decode_invocations[top_lvl] += 1;
-                self.counters.cache_updates[top_lvl] += 1;
-                self.counters.recgen_bottleneck_updates += 1;
-                self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
-
-                self.open_bottleneck_len = 0;
-                try self.encodeCascadeTopDownFrom(&enc, top_lvl);
-            }
-
-            enc.end();
+        if (max_lvl >= top_lvl - 1) {
+            const b_off = @as(u64, @intCast(self.open_bottleneck_len * d_model)) * @sizeOf(f32);
+            try encodeCopyFloats(
+                self.kernels,
+                enc,
+                self.activeRecSlice(top_lvl - 1),
+                BufferSlice.at(bottleneck_buf, b_off),
+                1,
+                d_model,
+            );
+            self.open_bottleneck_len += 1;
         }
 
-        const label = if (max_lvl == top_lvl) "recgen_meta_boundary" else "recgen_chunk_boundary";
-        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, label);
-        self.recordCommandTiming(sample, false, 1);
-        try self.logits_readback.readSlice(f32, self.last_logits);
+        if (max_lvl < top_lvl) {
+            const adv_lvl = max_lvl + 1;
+            const adv_out = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
+            try self.encodeStepLocalDecoder(enc, adv_lvl, self.activeRecSlice(max_lvl), adv_out);
+            try encodeCopyFloats(self.kernels, enc, adv_out, self.activeRecSlice(max_lvl), 1, d_model);
+            try self.encodeCascadeTopDownFrom(enc, max_lvl);
+            return "recgen_chunk_boundary";
+        }
+
+        const c_top = cfg.chunk_sizes[top_lvl];
+        std.debug.assert(self.open_bottleneck_len == c_top);
+
+        const agg_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.agg);
+        const chunk_norm_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.chunk_normed);
+
+        const d_before = cmd.dispatch_count;
+        try encodeChunker(
+            self.kernels,
+            enc,
+            self.weights.topChunker(),
+            BufferSlice.whole(bottleneck_buf),
+            chunk_norm_slice,
+            agg_slice,
+            1,
+            c_top,
+            d_model,
+            d_model,
+            cfg.norm_eps,
+        );
+        self.counters.chunker_invocations[top_lvl] += 1;
+        self.counters.chunker_decode_invocations[top_lvl] += 1;
+
+        try encodeTransformerStack(
+            self.kernels,
+            enc,
+            cfg,
+            self.weights.topEncoder(),
+            self.decode_layout.tf,
+            &self.decode_arena,
+            &self.enc_kv[top_lvl],
+            agg_slice,
+            self.activeRecSlice(top_lvl),
+            1,
+        );
+        self.counters.encoder_invocations[top_lvl] += 1;
+        self.counters.enc_decode_invocations[top_lvl] += 1;
+        self.counters.cache_updates[top_lvl] += 1;
+        self.counters.recgen_bottleneck_updates += 1;
+        self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
+
+        self.open_bottleneck_len = 0;
+        try self.encodeCascadeTopDownFrom(enc, top_lvl);
+        return "recgen_meta_boundary";
     }
 
     /// Incrementally appends external tokens into an active session without sampling (PHOTON_SPEC §6.2).
@@ -2179,8 +2105,15 @@ pub const MetalSession = struct {
         }
     }
 
-    /// Executes a single autoregressive decode step from `self.last_logits`.
-    pub fn stepToken(self: *MetalSession) RuntimeError!StepResult {
+    pub const PreparedDecodeStep = struct {
+        result: StepResult,
+        needs_gpu: bool,
+    };
+
+    /// Samples the next token from `self.last_logits` and updates EOS/emitted bookkeeping
+    /// without submitting a GPU command buffer yet. Paired with `encodePreparedDecodeStep`
+    /// so `ConcurrentScheduler` can batch multiple active sessions into ONE Metal `CommandBuffer`.
+    pub fn beginDecodeStep(self: *MetalSession) RuntimeError!PreparedDecodeStep {
         if (self.cancelled) return error.Cancelled;
         if (!self.is_prefilled) return error.SessionNotPrefilled;
         if (self.counters.eos_hit) return error.AlreadyStoppedAtEos;
@@ -2198,23 +2131,83 @@ pub const MetalSession = struct {
         if (is_eos) {
             self.counters.eos_hit = true;
             return .{
-                .token = tok,
-                .is_eos = true,
-                .position = pos,
+                .result = .{
+                    .token = tok,
+                    .is_eos = true,
+                    .position = pos,
+                },
+                .needs_gpu = false,
             };
         }
 
-        switch (self.config.mode) {
-            .hier_gen => try self.ingestTokenEager(tok, .decode),
-            .hier_gen_meta => try self.ingestTokenMeta(tok),
-            .rec_gen => try self.ingestTokenRecGen(tok),
+        return .{
+            .result = .{
+                .token = tok,
+                .is_eos = false,
+                .position = pos,
+            },
+            .needs_gpu = true,
+        };
+    }
+
+    /// Encodes a prepared non-EOS decode step into caller-provided `cmd`/`enc`.
+    /// Returns the dispatch count added by this session and the profiling label.
+    pub fn encodePreparedDecodeStep(
+        self: *MetalSession,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        step: PreparedDecodeStep,
+    ) RuntimeError!struct { label: []const u8, dispatches: u32 } {
+        if (!step.needs_gpu) return .{ .label = "eos", .dispatches = 0 };
+        const before = cmd.dispatch_count;
+        const label = switch (self.config.mode) {
+            .hier_gen => try self.encodeIngestTokenEager(cmd, enc, step.result.token, .decode),
+            .hier_gen_meta => try self.encodeIngestTokenMeta(cmd, enc, step.result.token),
+            .rec_gen => try self.encodeIngestTokenRecGen(cmd, enc, step.result.token),
+        };
+        return .{ .label = label, .dispatches = cmd.dispatch_count - before };
+    }
+
+    /// Records timing attribution for a session whose decode step ran inside a shared batched command buffer.
+    pub fn recordBatchedDecodeTiming(
+        self: *MetalSession,
+        dispatches: u32,
+        shared_sample: TimingSample,
+        batch_size: usize,
+    ) void {
+        const denom: u64 = @max(@as(u64, @intCast(batch_size)), 1);
+        self.gpu_stats.decode_command_buffers += 1;
+        if (1 > self.gpu_stats.max_command_buffers_per_step) {
+            self.gpu_stats.max_command_buffers_per_step = 1;
+        }
+        self.gpu_stats.total_dispatches += dispatches;
+        self.gpu_stats.total_gpu_ns += shared_sample.gpu_duration_ns / denom;
+        self.gpu_stats.total_host_encode_ns += shared_sample.host_encode_ns / denom;
+        self.gpu_stats.total_host_submit_to_complete_ns += shared_sample.host_submit_to_complete_ns / denom;
+        if (shared_sample.gpu_timestamps_valid) {
+            self.gpu_stats.valid_gpu_timestamp_samples += 1;
+        }
+    }
+
+    /// Executes a single autoregressive decode step from `self.last_logits`.
+    pub fn stepToken(self: *MetalSession) RuntimeError!StepResult {
+        const prepared = try self.beginDecodeStep();
+        if (!prepared.needs_gpu) return prepared.result;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var label: []const u8 = "decode_step";
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            const encoded = try self.encodePreparedDecodeStep(&cmd, &enc, prepared);
+            label = encoded.label;
+            enc.end();
         }
 
-        return .{
-            .token = tok,
-            .is_eos = false,
-            .position = pos,
-        };
+        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, label);
+        self.recordCommandTiming(sample, false, 1);
+        return prepared.result;
     }
 
     /// Runs multi-step autoregressive generation up to `options.max_new_tokens`, stopping cleanly

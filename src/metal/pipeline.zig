@@ -117,11 +117,36 @@ pub const Pipeline = struct {
     }
 };
 
+pub const CommandQueue = struct {
+    device: *Device,
+    handle: c.QueueHandle,
+
+    pub fn init(device: *Device) MetalError!CommandQueue {
+        const handle = c.refract_metal_queue_create(device.handle) orelse
+            return error.CommandQueueCreationFailed;
+        return .{
+            .device = device,
+            .handle = handle,
+        };
+    }
+
+    pub fn deinit(self: *CommandQueue) void {
+        if (self.handle == null) return;
+        c.refract_metal_queue_release(self.handle);
+        self.handle = null;
+    }
+
+    pub fn beginCommandBuffer(self: *const CommandQueue) MetalError!CommandBuffer {
+        return CommandBuffer.initOnQueue(self.device, self.handle);
+    }
+};
+
 pub const ComputeEncoder = struct {
     pub const max_bindings: usize = 31;
 
     cmd: *CommandBuffer,
     handle: c.ComputeEncoderHandle,
+    is_concurrent: bool = false,
 
     fn validateThreadgroup(self: *const ComputeEncoder, pipeline: *const Pipeline, tg: [3]u64) MetalError!void {
         if (tg[0] == 0 or tg[1] == 0 or tg[2] == 0) return error.InvalidThreadgroupSize;
@@ -228,6 +253,13 @@ pub const ComputeEncoder = struct {
         self.cmd.dispatch_count += 1;
     }
 
+    /// Inserts a buffer-scope memory barrier when encoding into a concurrent compute encoder.
+    /// No-op for standard serial compute encoders.
+    pub fn memoryBarrier(self: *ComputeEncoder) void {
+        if (!self.is_concurrent or self.handle == null) return;
+        c.refract_metal_compute_memory_barrier(self.handle);
+    }
+
     pub fn end(self: *ComputeEncoder) void {
         if (self.handle == null) return;
         c.refract_metal_compute_end(self.handle);
@@ -239,17 +271,23 @@ pub const CommandBuffer = struct {
     device: *Device,
     handle: c.CommandBufferHandle,
     created_ns: u64,
+    submit_ns: u64 = 0,
     dispatch_count: u32,
     committed: bool,
 
     pub fn init(device: *Device) MetalError!CommandBuffer {
+        return initOnQueue(device, device.queue);
+    }
+
+    pub fn initOnQueue(device: *Device, queue: c.QueueHandle) MetalError!CommandBuffer {
         const start_ns = profiler_mod.hostTimeNs();
-        const handle = c.refract_metal_cmd_create(device.queue) orelse
+        const handle = c.refract_metal_cmd_create(queue) orelse
             return error.CommandBufferCreationFailed;
         return .{
             .device = device,
             .handle = handle,
             .created_ns = start_ns,
+            .submit_ns = 0,
             .dispatch_count = 0,
             .committed = false,
         };
@@ -267,6 +305,17 @@ pub const CommandBuffer = struct {
         return .{
             .cmd = self,
             .handle = enc,
+            .is_concurrent = false,
+        };
+    }
+
+    pub fn beginComputeEncoderConcurrent(self: *CommandBuffer) MetalError!ComputeEncoder {
+        const enc = c.refract_metal_cmd_begin_compute_concurrent(self.handle) orelse
+            return error.CommandEncoderCreationFailed;
+        return .{
+            .cmd = self,
+            .handle = enc,
+            .is_concurrent = true,
         };
     }
 
@@ -289,19 +338,27 @@ pub const CommandBuffer = struct {
         }
     }
 
-    pub fn commitAndWait(
+    /// Commits this command buffer asynchronously without blocking the host CPU.
+    pub fn commit(self: *CommandBuffer) MetalError!void {
+        self.submit_ns = profiler_mod.hostTimeNs();
+        if (!c.refract_metal_cmd_commit(self.handle)) {
+            return error.CommandExecutionFailed;
+        }
+        self.committed = true;
+    }
+
+    /// Waits for a previously `commit()`-ed command buffer to finish and records timing.
+    pub fn wait(
         self: *CommandBuffer,
         profiler: ?*Profiler,
         label: []const u8,
     ) MetalError!TimingSample {
-        const submit_ns = profiler_mod.hostTimeNs();
-        const encode_ns = submit_ns -| self.created_ns;
+        const encode_ns = self.submit_ns -| self.created_ns;
 
         var timing: c.CommandTiming = undefined;
         var err_buf: [512]u8 = @splat(0);
-        const ok = c.refract_metal_cmd_commit_and_wait(self.handle, &timing, &err_buf, err_buf.len);
+        const ok = c.refract_metal_cmd_wait(self.handle, &timing, &err_buf, err_buf.len);
         const complete_ns = profiler_mod.hostTimeNs();
-        self.committed = true;
 
         if (!ok) {
             return error.CommandExecutionFailed;
@@ -313,7 +370,7 @@ pub const CommandBuffer = struct {
         const sample = TimingSample{
             .label = label,
             .host_encode_ns = encode_ns,
-            .host_submit_to_complete_ns = complete_ns -| submit_ns,
+            .host_submit_to_complete_ns = complete_ns -| self.submit_ns,
             .kernel_schedule_duration_ns = sched.ns,
             .gpu_duration_ns = gpu.ns,
             .dispatch_count = self.dispatch_count,
@@ -323,5 +380,14 @@ pub const CommandBuffer = struct {
             p.record(sample);
         }
         return sample;
+    }
+
+    pub fn commitAndWait(
+        self: *CommandBuffer,
+        profiler: ?*Profiler,
+        label: []const u8,
+    ) MetalError!TimingSample {
+        try self.commit();
+        return self.wait(profiler, label);
     }
 };

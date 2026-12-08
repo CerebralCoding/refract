@@ -185,4 +185,23 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run core Tensor ABI and Apple Silicon Metal parity tests");
     test_step.dependOn(&run_tests.step);
+
+    // `zig build bench`
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "refract", .module = refract_mod },
+            .{ .name = "build_options", .module = build_options_mod },
+        },
+    });
+    const bench_exe = b.addExecutable(.{
+        .name = "refract-bench",
+        .root_module = bench_mod,
+    });
+    const bench_cmd = b.addRunArtifact(bench_exe);
+    bench_cmd.addPassthruArgs();
+    const bench_step = b.step("bench", "Run reproducible Apple Silicon Metal PHOTON benchmarks");
+    bench_step.dependOn(&bench_cmd.step);
 }

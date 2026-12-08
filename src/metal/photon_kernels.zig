@@ -644,6 +644,7 @@ pub const PhotonKernelLib = struct {
         if (num_chunks == 0) return;
         const flat_in = std.math.mul(usize, chunk_size, d_in) catch return error.InvalidThreadgroupSize;
         try self.encodeRmsNorm(enc, input, norm_weight, scratch_normed, num_chunks, flat_in, norm_eps);
+        enc.memoryBarrier();
         try self.encodeLinear(enc, scratch_normed, proj_weight, proj_bias, out, num_chunks, d_out, flat_in);
     }
 
@@ -772,15 +773,18 @@ pub const PhotonKernelLib = struct {
 
         // 1. Attention RMSNorm
         try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
 
-        // 2-4. Q, K, V linear projections
+        // 2-4. Q, K, V linear projections (independent; execute in parallel under concurrent encoder)
         try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
         try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
         try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        enc.memoryBarrier();
 
-        // 5-6. In-place RoPE on Q and K
+        // 5-6. In-place RoPE on Q and K (independent; execute in parallel under concurrent encoder)
         try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
         try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+        enc.memoryBarrier();
 
         // 7. GPU-side KV cache append
         try self.encodeKvCacheAppend(
@@ -795,6 +799,7 @@ pub const PhotonKernelLib = struct {
             cache_offset,
             kv_cache.max_seq,
         );
+        enc.memoryBarrier();
 
         // 8. Causal multi-head / GQA SDPA
         try self.encodeCausalSdpa(
@@ -810,27 +815,35 @@ pub const PhotonKernelLib = struct {
             cfg.head_dim,
             pos_offset,
         );
+        enc.memoryBarrier();
 
         // 9. Output projection W_o
         try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+        enc.memoryBarrier();
 
         // 10. Attention residual add: mid = input + sub_out
         try self.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+        enc.memoryBarrier();
 
         // 11. FFN RMSNorm
         try self.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
 
-        // 12-13. SwiGLU Gate and Up projections
+        // 12-13. SwiGLU Gate and Up projections (independent; execute in parallel under concurrent encoder)
         try self.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
         try self.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        enc.memoryBarrier();
 
         // 14. SwiGLU gating: ffn_gate = silu(ffn_gate) * ffn_up
         try self.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
 
         // 15. Down projection W_down
         try self.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        enc.memoryBarrier();
 
         // 16. FFN residual add: out = mid + sub_out
         try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+        enc.memoryBarrier();
     }
 };

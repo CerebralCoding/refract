@@ -138,6 +138,8 @@ RefractMetalCommandBuffer refract_metal_cmd_create(RefractMetalQueue queue);
 void refract_metal_cmd_release(RefractMetalCommandBuffer cmd);
 
 RefractMetalComputeEncoder refract_metal_cmd_begin_compute(RefractMetalCommandBuffer cmd);
+RefractMetalComputeEncoder refract_metal_cmd_begin_compute_concurrent(RefractMetalCommandBuffer cmd);
+void refract_metal_compute_memory_barrier(RefractMetalComputeEncoder encoder);
 void refract_metal_compute_dispatch_threads(
     RefractMetalComputeEncoder encoder,
     RefractMetalPipeline pipeline,
@@ -175,6 +177,15 @@ bool refract_metal_cmd_encode_blit_copy(
     RefractMetalBuffer dst,
     uint64_t dst_offset,
     uint64_t size
+);
+
+bool refract_metal_cmd_commit(RefractMetalCommandBuffer cmd);
+
+bool refract_metal_cmd_wait(
+    RefractMetalCommandBuffer cmd,
+    RefractMetalCommandTiming *out_timing,
+    char *err_buf,
+    size_t err_buf_len
 );
 
 bool refract_metal_cmd_commit_and_wait(

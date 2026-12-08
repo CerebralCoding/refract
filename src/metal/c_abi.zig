@@ -121,6 +121,8 @@ pub extern "c" fn refract_metal_cmd_create(queue: QueueHandle) CommandBufferHand
 pub extern "c" fn refract_metal_cmd_release(cmd: CommandBufferHandle) void;
 
 pub extern "c" fn refract_metal_cmd_begin_compute(cmd: CommandBufferHandle) ComputeEncoderHandle;
+pub extern "c" fn refract_metal_cmd_begin_compute_concurrent(cmd: CommandBufferHandle) ComputeEncoderHandle;
+pub extern "c" fn refract_metal_compute_memory_barrier(encoder: ComputeEncoderHandle) void;
 pub extern "c" fn refract_metal_compute_dispatch_threads(
     encoder: ComputeEncoderHandle,
     pipeline: PipelineHandle,
@@ -160,6 +162,13 @@ pub extern "c" fn refract_metal_cmd_encode_blit_copy(
     size: u64,
 ) bool;
 
+pub extern "c" fn refract_metal_cmd_commit(cmd: CommandBufferHandle) bool;
+pub extern "c" fn refract_metal_cmd_wait(
+    cmd: CommandBufferHandle,
+    out_timing: ?*CommandTiming,
+    err_buf: ?[*]u8,
+    err_buf_len: usize,
+) bool;
 pub extern "c" fn refract_metal_cmd_commit_and_wait(
     cmd: CommandBufferHandle,
     out_timing: ?*CommandTiming,

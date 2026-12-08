@@ -16,6 +16,7 @@ pub const Buffer = buffer.Buffer;
 
 pub const Library = pipeline.Library;
 pub const Pipeline = pipeline.Pipeline;
+pub const CommandQueue = pipeline.CommandQueue;
 pub const CommandBuffer = pipeline.CommandBuffer;
 pub const ComputeEncoder = pipeline.ComputeEncoder;
 pub const BufferBinding = pipeline.BufferBinding;
@@ -46,6 +47,7 @@ pub const MetalMemoryReport = photon_runtime.MetalMemoryReport;
 pub const MetalSessionReleaseReport = photon_runtime.MetalSessionReleaseReport;
 pub const MetalFullReleaseReport = photon_runtime.MetalFullReleaseReport;
 pub const MetalSession = photon_runtime.MetalSession;
+pub const PreparedDecodeStep = photon_runtime.MetalSession.PreparedDecodeStep;
 pub const MetalLevelTrace = photon_runtime.MetalLevelTrace;
 pub const MetalForwardTrace = photon_runtime.MetalForwardTrace;
 pub const forwardTraceMetal = photon_runtime.forwardTraceMetal;

@@ -154,6 +154,10 @@ pub const Device = struct {
         return pipeline_mod.CommandBuffer.init(self);
     }
 
+    pub fn createCommandQueue(self: *Device) MetalError!pipeline_mod.CommandQueue {
+        return pipeline_mod.CommandQueue.init(self);
+    }
+
     pub fn recordBufferAlloc(self: *Device, mode: buffer_mod.StorageMode, logical: u64, allocated: u64) void {
         switch (mode) {
             .shared => {

@@ -407,6 +407,29 @@ RefractMetalComputeEncoder refract_metal_cmd_begin_compute(RefractMetalCommandBu
     }
 }
 
+RefractMetalComputeEncoder refract_metal_cmd_begin_compute_concurrent(RefractMetalCommandBuffer cmd) {
+    if (cmd == NULL) {
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd;
+        id<MTLComputeCommandEncoder> enc =
+            [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (enc == nil) {
+            return NULL;
+        }
+        return (RefractMetalComputeEncoder)CFBridgingRetain(enc);
+    }
+}
+
+void refract_metal_compute_memory_barrier(RefractMetalComputeEncoder encoder) {
+    if (encoder == NULL) {
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
 static void bind_compute_args(
     id<MTLComputeCommandEncoder> enc,
     id<MTLComputePipelineState> pipe,
@@ -515,7 +538,18 @@ bool refract_metal_cmd_encode_blit_copy(
     }
 }
 
-bool refract_metal_cmd_commit_and_wait(
+bool refract_metal_cmd_commit(RefractMetalCommandBuffer cmd) {
+    if (cmd == NULL) {
+        return false;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd;
+        [cb commit];
+        return true;
+    }
+}
+
+bool refract_metal_cmd_wait(
     RefractMetalCommandBuffer cmd,
     RefractMetalCommandTiming *out_timing,
     char *err_buf,
@@ -526,7 +560,6 @@ bool refract_metal_cmd_commit_and_wait(
     }
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd;
-        [cb commit];
         [cb waitUntilCompleted];
 
         MTLCommandBufferStatus status = [cb status];
@@ -543,4 +576,16 @@ bool refract_metal_cmd_commit_and_wait(
         }
         return true;
     }
+}
+
+bool refract_metal_cmd_commit_and_wait(
+    RefractMetalCommandBuffer cmd,
+    RefractMetalCommandTiming *out_timing,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!refract_metal_cmd_commit(cmd)) {
+        return false;
+    }
+    return refract_metal_cmd_wait(cmd, out_timing, err_buf, err_buf_len);
 }
