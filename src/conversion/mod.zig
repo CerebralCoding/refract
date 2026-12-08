@@ -1,6 +1,7 @@
 pub const teacher = @import("teacher.zig");
 pub const init = @import("init.zig");
 pub const calibrate = @import("calibrate.zig");
+pub const metal_distill = @import("metal_distill.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;
@@ -34,10 +35,19 @@ pub const MaskedGrads = calibrate.MaskedGrads;
 pub const DistillLossConfig = calibrate.DistillLossConfig;
 pub const CalibrateConfig = calibrate.CalibrateConfig;
 pub const CalibrateSummary = calibrate.CalibrateSummary;
+pub const fetchHfDatasetPages = calibrate.fetchHfDatasetPages;
 pub const loadWikiTextSplit = calibrate.loadWikiTextSplit;
+pub const loadWikiTextSplitParallel = calibrate.loadWikiTextSplitParallel;
 pub const buildPackedWindows = calibrate.buildPackedWindows;
 pub const precomputeTeacherDistillCache = calibrate.precomputeTeacherDistillCache;
 pub const calibratePhoton = calibrate.calibratePhoton;
 pub const evalPhotonFast = calibrate.evalPhotonFast;
 pub const generatePhotonBpeText = calibrate.generatePhotonBpeText;
 pub const evalBpeRolloutDrift = calibrate.evalBpeRolloutDrift;
+
+pub const MetalTeacherRunner = metal_distill.MetalTeacherRunner;
+pub const MetalDistillEngine = metal_distill.MetalDistillEngine;
+pub const MetalDistillConfig = metal_distill.MetalDistillConfig;
+pub const DistillTargetSource = metal_distill.DistillTargetSource;
+pub const calibratePhotonMetal = metal_distill.calibratePhotonMetal;
+pub const photonForwardBackwardDistillMetal = metal_distill.photonForwardBackwardDistillMetal;

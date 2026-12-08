@@ -2,6 +2,7 @@ const std = @import("std");
 const refract = @import("refract");
 
 const core = refract.core;
+const metal = refract.metal;
 const model = refract.model;
 const photon = refract.photon;
 const generation = refract.generation;
@@ -10,6 +11,7 @@ const conversion = refract.conversion;
 const teacher = conversion.teacher;
 const conv_init = conversion.init;
 const calibrate = conversion.calibrate;
+const metal_distill = conversion.metal_distill;
 
 fn makeTinyTeacher(allocator: std.mem.Allocator, seed: u64) !teacher.TeacherWeights {
     const cfg = teacher.TeacherConfig{
@@ -525,4 +527,428 @@ test "conversion: Arm B frozen-backbone gradient mask guarantees zero backbone m
         try arm_c_w.levels[1].converter.weight.asSliceConst(f32),
         try loaded.weights.levels[1].converter.weight.asSliceConst(f32),
     ));
+}
+
+fn maxAbsVal(s: []const f32) f32 {
+    var m: f32 = 0.0;
+    for (s) |v| {
+        const a = @abs(v);
+        if (a > m) m = a;
+    }
+    return m;
+}
+
+fn checkMaskedGradParity(
+    mask: *const calibrate.TrainableMask,
+    cpu_g: *const calibrate.MaskedGrads,
+    gpu_g: *const photon.PhotonWeights,
+    tol: f32,
+) !void {
+    // 1. Embeddings, LM Head, Start Latent
+    if (mask.enc_embed) {
+        try std.testing.expect(maxSliceDiff(cpu_g.enc_embed.?, try gpu_g.enc_embed.asSliceConst(f32)) <= tol);
+    } else {
+        try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gpu_g.enc_embed.asSliceConst(f32)));
+    }
+    if (mask.dec_embed) {
+        try std.testing.expect(maxSliceDiff(cpu_g.dec_embed.?, try gpu_g.dec_embed.asSliceConst(f32)) <= tol);
+    } else {
+        try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gpu_g.dec_embed.asSliceConst(f32)));
+    }
+    if (mask.lm_head) {
+        try std.testing.expect(maxSliceDiff(cpu_g.lm_head.?, try gpu_g.lm_head.asSliceConst(f32)) <= tol);
+    } else {
+        try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gpu_g.lm_head.asSliceConst(f32)));
+    }
+    if (gpu_g.start_latent) |*sl| {
+        if (mask.start_latent) {
+            try std.testing.expect(maxSliceDiff(cpu_g.start_latent.?, try sl.asSliceConst(f32)) <= tol);
+        } else {
+            try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try sl.asSliceConst(f32)));
+        }
+    }
+
+    // 2. Per-level chunker, encoder layers, converter, decoder layers, final norms
+    for (gpu_g.levels, cpu_g.levels, 0..) |*gl, *cl, lvl| {
+        switch (gl.chunker) {
+            .concat => {},
+            .rmsnorm_linear => |*gc| {
+                if (mask.chunker[lvl]) {
+                    try std.testing.expect(maxSliceDiff(cl.chunker_norm.?, try gc.norm_weight.asSliceConst(f32)) <= tol);
+                    try std.testing.expect(maxSliceDiff(cl.chunker_proj_w.?, try gc.proj_weight.asSliceConst(f32)) <= tol);
+                    try std.testing.expect(maxSliceDiff(cl.chunker_proj_b.?, try gc.proj_bias.asSliceConst(f32)) <= tol);
+                } else {
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.norm_weight.asSliceConst(f32)));
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.proj_weight.asSliceConst(f32)));
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.proj_bias.asSliceConst(f32)));
+                }
+            },
+            .pos_linear => |*gc| {
+                if (mask.chunker[lvl]) {
+                    try std.testing.expect(maxSliceDiff(cl.chunker_pos.?, try gc.pos_emb.asSliceConst(f32)) <= tol);
+                    try std.testing.expect(maxSliceDiff(cl.chunker_proj_w.?, try gc.proj_weight.asSliceConst(f32)) <= tol);
+                    try std.testing.expect(maxSliceDiff(cl.chunker_proj_b.?, try gc.proj_bias.asSliceConst(f32)) <= tol);
+                } else {
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.pos_emb.asSliceConst(f32)));
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.proj_weight.asSliceConst(f32)));
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.proj_bias.asSliceConst(f32)));
+                }
+            },
+            .linear => |*gc| {
+                if (mask.chunker[lvl]) {
+                    try std.testing.expect(maxSliceDiff(cl.chunker_proj_w.?, try gc.proj_weight.asSliceConst(f32)) <= tol);
+                    try std.testing.expect(maxSliceDiff(cl.chunker_proj_b.?, try gc.proj_bias.asSliceConst(f32)) <= tol);
+                } else {
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.proj_weight.asSliceConst(f32)));
+                    try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gc.proj_bias.asSliceConst(f32)));
+                }
+            },
+        }
+
+        for (gl.encoder.layers, cl.enc_layers, 0..) |*g_lay, *maybe_c_lay, li| {
+            if (mask.isEncLayerTrainable(lvl, li)) {
+                const c_lay = &maybe_c_lay.*.?;
+                try std.testing.expect(maxSliceDiff(c_lay.attn_norm, try g_lay.attn_norm.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_q, try g_lay.w_q.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_k, try g_lay.w_k.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_v, try g_lay.w_v.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_o, try g_lay.w_o.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.ffn_norm, try g_lay.ffn_norm.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_gate, try g_lay.w_gate.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_up, try g_lay.w_up.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_down, try g_lay.w_down.asSliceConst(f32)) <= tol);
+            } else {
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.attn_norm.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_q.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_k.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_v.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_o.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.ffn_norm.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_gate.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_up.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_down.asSliceConst(f32)));
+            }
+        }
+        if (mask.enc_final_norm[lvl]) {
+            try std.testing.expect(maxSliceDiff(cl.enc_final_norm.?, try gl.encoder.final_norm.asSliceConst(f32)) <= tol);
+        } else {
+            try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gl.encoder.final_norm.asSliceConst(f32)));
+        }
+
+        if (mask.converter[lvl]) {
+            try std.testing.expect(maxSliceDiff(cl.conv_w.?, try gl.converter.weight.asSliceConst(f32)) <= tol);
+            try std.testing.expect(maxSliceDiff(cl.conv_b.?, try gl.converter.bias.asSliceConst(f32)) <= tol);
+        } else {
+            try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gl.converter.weight.asSliceConst(f32)));
+            try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gl.converter.bias.asSliceConst(f32)));
+        }
+
+        for (gl.decoder.layers, cl.dec_layers, 0..) |*g_lay, *maybe_c_lay, li| {
+            if (mask.isDecLayerTrainable(lvl, li)) {
+                const c_lay = &maybe_c_lay.*.?;
+                try std.testing.expect(maxSliceDiff(c_lay.attn_norm, try g_lay.attn_norm.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_q, try g_lay.w_q.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_k, try g_lay.w_k.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_v, try g_lay.w_v.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_o, try g_lay.w_o.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.ffn_norm, try g_lay.ffn_norm.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_gate, try g_lay.w_gate.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_up, try g_lay.w_up.asSliceConst(f32)) <= tol);
+                try std.testing.expect(maxSliceDiff(c_lay.w_down, try g_lay.w_down.asSliceConst(f32)) <= tol);
+            } else {
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.attn_norm.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_q.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_k.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_v.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_o.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.ffn_norm.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_gate.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_up.asSliceConst(f32)));
+                try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try g_lay.w_down.asSliceConst(f32)));
+            }
+        }
+        if (mask.dec_final_norm[lvl]) {
+            try std.testing.expect(maxSliceDiff(cl.dec_final_norm.?, try gl.decoder.final_norm.asSliceConst(f32)) <= tol);
+        } else {
+            try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gl.decoder.final_norm.asSliceConst(f32)));
+        }
+    }
+}
+
+test "conversion metal: dense teacher forward parity & Phase 1/Phase 2 CPU-vs-Metal distillation gradient parity (<= 1e-4, zero leaks)" {
+    const allocator = std.testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var train_kernels = try metal.TrainKernelLib.init(&device);
+    defer train_kernels.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var tw = try makeTinyTeacher(allocator, 2026);
+    defer tw.deinit();
+
+    const seq0 = [_]u32{ 1, 7, 13, 2, 19, 31, 4, 8, 25, 11, 3, 17, 29, 6, 14, 9 };
+    const seq1 = [_]u32{ 5, 18, 2, 27, 10, 3, 22, 15, 8, 33, 12, 1, 40, 7, 16, 20 };
+    const batch = [_][]const u32{ &seq0, &seq1 };
+    const v = tw.config.vocab_size;
+
+    // 1. Dense Teacher GPU forwardLogits + evalTeacherTokenNll + empirical layer mean parity vs CPU (`<= 1e-4`).
+    {
+        var t_runner = try metal_distill.MetalTeacherRunner.init(allocator, &device, &train_kernels, &photon_kernels, null, &tw);
+        defer t_runner.deinit();
+
+        const cpu_logits0 = try allocator.alloc(f32, seq0.len * v);
+        defer allocator.free(cpu_logits0);
+        const cpu_logits1 = try allocator.alloc(f32, seq1.len * v);
+        defer allocator.free(cpu_logits1);
+        try teacher.forwardLogits(allocator, &tw, &seq0, cpu_logits0, 2);
+        try teacher.forwardLogits(allocator, &tw, &seq1, cpu_logits1, 2);
+
+        const gpu_logits = try t_runner.forwardBatchLogits(&batch);
+        try std.testing.expect(maxSliceDiff(cpu_logits0, gpu_logits.data[0 .. seq0.len * v]) <= 1e-4);
+        try std.testing.expect(maxSliceDiff(cpu_logits1, gpu_logits.data[seq0.len * v .. 2 * seq0.len * v]) <= 1e-4);
+
+        const cpu_eval = try teacher.evalTeacherTokenNll(allocator, &tw, &batch, 2);
+        const gpu_eval = try t_runner.evalTeacherTokenNllMetal(&batch, 2);
+        try std.testing.expect(@abs(cpu_eval.token_nll - gpu_eval.token_nll) <= 1e-4);
+        try std.testing.expectEqual(cpu_eval.total_targets, gpu_eval.total_targets);
+
+        const cpu_mean = try teacher.computeEmpiricalLayerMean(allocator, &tw, &batch, 3, 2);
+        defer allocator.free(cpu_mean);
+        const gpu_mean = try t_runner.computeEmpiricalLayerMeanMetal(&batch, 3);
+        defer allocator.free(gpu_mean);
+        try std.testing.expect(maxSliceDiff(cpu_mean, gpu_mean) <= 1e-4);
+    }
+
+    // 2. Partition student from teacher and precompute deterministic top-K teacher targets
+    const target_cfg = try conv_init.buildL2TargetConfig(tw.config, 2, 4, 4, 2, 2);
+    var student_w = try conv_init.initPhotonFromTeacher(allocator, &tw, target_cfg, .{
+        .seed = 42,
+        .use_svd_enc_embed = true,
+        .num_threads = 2,
+    });
+    defer student_w.deinit();
+
+    var distill_cache = try calibrate.precomputeTeacherDistillCache(allocator, &tw, &batch, 2.0, 16, 2);
+    defer distill_cache.deinit();
+
+    const distill_cfg = calibrate.DistillLossConfig{
+        .lambda_ce = 0.5,
+        .lambda_kl = 0.5,
+        .temperature = 2.0,
+        .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true },
+    };
+
+    // 3. Phase 1 Parity: Frozen-Backbone Adapters Only (`armBAdaptersOnly`) -> exact 0.0 backbone grad + <= 1e-4 adapter grad!
+    {
+        const p1_mask = calibrate.TrainableMask.armBAdaptersOnly(&target_cfg);
+        var cpu_grads = try calibrate.MaskedGrads.allocZeroed(allocator, &target_cfg, &p1_mask);
+        defer cpu_grads.deinit();
+        var gpu_grads = try photon.PhotonWeights.allocZeroed(allocator, target_cfg);
+        defer gpu_grads.deinit();
+
+        const cpu_res = try calibrate.photonForwardBackwardDistill(
+            allocator,
+            &student_w,
+            &cpu_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+        );
+        const gpu_res = try metal_distill.photonForwardBackwardDistillMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_w,
+            &p1_mask,
+            &gpu_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+        );
+
+        try std.testing.expect(@abs(cpu_res.token_nll - gpu_res.token_nll) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.kl_loss - gpu_res.kl_loss) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.rec_loss - gpu_res.rec_loss) <= 1e-4);
+        try checkMaskedGradParity(&p1_mask, &cpu_grads, &gpu_grads, 1e-4);
+    }
+
+    // 4. Phase 2 Parity (All Backbone Unfrozen, Vocab Frozen) AND (100% Unfrozen including Vocab)
+    //    Verified across BOTH top-K teacher KL AND full-vocab online GPU teacher KL!
+    const unfreeze_modes = [_]bool{ false, true };
+    for (unfreeze_modes) |unfreeze_vocab| {
+        const p2_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, unfreeze_vocab);
+        var cpu_grads = try calibrate.MaskedGrads.allocZeroed(allocator, &target_cfg, &p2_mask);
+        defer cpu_grads.deinit();
+        var gpu_grads = try photon.PhotonWeights.allocZeroed(allocator, target_cfg);
+        defer gpu_grads.deinit();
+
+        const cpu_res = try calibrate.photonForwardBackwardDistill(
+            allocator,
+            &student_w,
+            &cpu_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+        );
+        const gpu_res = try metal_distill.photonForwardBackwardDistillMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_w,
+            &p2_mask,
+            &gpu_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+        );
+
+        try std.testing.expect(@abs(cpu_res.token_nll - gpu_res.token_nll) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.kl_loss - gpu_res.kl_loss) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.rec_loss - gpu_res.rec_loss) <= 1e-4);
+        try checkMaskedGradParity(&p2_mask, &cpu_grads, &gpu_grads, 1e-4);
+    }
+
+    // 5. Full-Vocab Online GPU Teacher KL parity: verify online full-vocab KL matches CPU top-V (K == vocab_size)!
+    {
+        const full_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, true);
+        var full_cache = try calibrate.precomputeTeacherDistillCache(allocator, &tw, &batch, 2.0, v, 2);
+        defer full_cache.deinit();
+
+        var cpu_grads = try calibrate.MaskedGrads.allocZeroed(allocator, &target_cfg, &full_mask);
+        defer cpu_grads.deinit();
+        const cpu_res = try calibrate.photonForwardBackwardDistill(
+            allocator,
+            &student_w,
+            &cpu_grads,
+            &seq0,
+            full_cache.windowIds(0),
+            full_cache.windowProbs(0),
+            full_cache.top_k,
+            distill_cfg,
+            1.0,
+        );
+
+        var t_runner = try metal_distill.MetalTeacherRunner.init(allocator, &device, &train_kernels, &photon_kernels, null, &tw);
+        defer t_runner.deinit();
+        var engine = try metal_distill.MetalDistillEngine.init(allocator, &device, &train_kernels, &photon_kernels, null, target_cfg);
+        defer engine.deinit();
+        try engine.params.uploadWeights(&student_w);
+        engine.params.zeroAllGrads();
+
+        const single_batch = [_][]const u32{&seq0};
+        const t_logits = try t_runner.forwardBatchLogits(&single_batch);
+        const gpu_res = try engine.forwardBackwardBatchDistill(
+            &single_batch,
+            &full_mask,
+            .{ .online_teacher_logits = t_logits.slice },
+            distill_cfg,
+            1.0,
+            true,
+        );
+        var gpu_grads = try photon.PhotonWeights.allocZeroed(allocator, target_cfg);
+        defer gpu_grads.deinit();
+        try engine.params.downloadAllGrads(&gpu_grads);
+
+        try std.testing.expect(@abs(cpu_res.token_nll - gpu_res.token_nll) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.kl_loss - gpu_res.kl_loss) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.rec_loss - gpu_res.rec_loss) <= 1e-4);
+        try checkMaskedGradParity(&full_mask, &cpu_grads, &gpu_grads, 1e-4);
+    }
+
+    // 6. End-to-End 2-Stage Metal Distillation Loop (Phase 1 frozen exact 0.0 + Phase 2 loss reduction)
+    {
+        var t_runner = try metal_distill.MetalTeacherRunner.init(allocator, &device, &train_kernels, &photon_kernels, null, &tw);
+        defer t_runner.deinit();
+
+        var p1_w = try student_w.clone(allocator);
+        defer p1_w.deinit();
+        const p1_mask = calibrate.TrainableMask.armBAdaptersOnly(&target_cfg);
+        const p1_sum = try metal_distill.calibratePhotonMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            &p1_w,
+            p1_mask,
+            &batch,
+            &t_runner,
+            null,
+            &batch,
+            .{
+                .steps = 6,
+                .batch_size = 2,
+                .seed = 301,
+                .adapter_lr = 5e-3,
+                .min_lr = 1e-3,
+                .backbone_lr_scale = 0.0,
+                .warmup_steps = 1,
+                .distill = distill_cfg,
+                .log_every = 0,
+            },
+            null,
+        );
+        try std.testing.expect(p1_sum.final_step_nll < p1_sum.initial_step_nll);
+        // Frozen weights strictly untouched after Phase 1 GPU AdamW updates!
+        try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(try student_w.lm_head.asSliceConst(f32), try p1_w.lm_head.asSliceConst(f32)));
+        try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+            try student_w.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+            try p1_w.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+        ));
+
+        // Phase 2 unfrozen GPU distillation updates backbone & lowers NLL further
+        var p2_w = try p1_w.clone(allocator);
+        defer p2_w.deinit();
+        const p2_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, false);
+        const p2_sum = try metal_distill.calibratePhotonMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            &p2_w,
+            p2_mask,
+            &batch,
+            &t_runner,
+            null,
+            &batch,
+            .{
+                .steps = 6,
+                .batch_size = 2,
+                .seed = 302,
+                .adapter_lr = 3e-3,
+                .min_lr = 5e-4,
+                .backbone_lr_scale = 0.25,
+                .warmup_steps = 1,
+                .distill = distill_cfg,
+                .log_every = 0,
+            },
+            null,
+        );
+        try std.testing.expect(p2_sum.final_step_nll < p2_sum.initial_step_nll);
+        try std.testing.expect(maxSliceDiff(
+            try p1_w.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+            try p2_w.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+        ) > 0.0);
+        try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(try p1_w.lm_head.asSliceConst(f32), try p2_w.lm_head.asSliceConst(f32)));
+    }
+
+    // 7. Strict zero Metal buffer leak verification!
+    try std.testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }

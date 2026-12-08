@@ -42,6 +42,52 @@ struct BatchedRopeParams {
     uint _pad;
 };
 
+struct BatchedAttnParams {
+    uint num_seqs;
+    uint seq_len;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint save_probs; // 1 = write attn_probs [num_seqs, n_heads, tri_len], 0 = skip
+    float scale;     // 1.0f / sqrt(head_dim)
+    uint _pad;
+};
+
+struct CrossEntropyKlParams {
+    uint num_seqs;
+    uint seq_len;
+    uint valid_len;
+    uint vocab_size;
+    uint top_k;       // 0 = pure CE (for topk kernel); ignored by full_kl kernel
+    uint do_backward; // 1 = write d_logits, 0 = eval only
+    float scale_ce;
+    float scale_kl;
+    float inv_tau;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct GradNormParams {
+    uint count;
+    uint _pad;
+};
+
+struct AdamWStepParams {
+    uint count;
+    float lr;
+    float beta1;
+    float beta2;
+    float inv_bc1;
+    float inv_bc2;
+    float eps;
+    float weight_decay; // 0.0f when decay == false
+    float clip_scale;
+    uint zero_grad; // 1 = zero grad[gid] after update
+    uint _pad0;
+    uint _pad1;
+};
+
 // ---------------------------------------------------------------------------
 // 1. Forward Tiled SIMD-group GEMM:
 //    Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]
@@ -611,5 +657,888 @@ kernel void residual_add_save_f32(
         if (params.flag != 0u) {
             saved[gid] = v;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Batched Causal GQA Attention Forward (Training & Teacher)
+//     Grid: tg_grid = (seq_len, n_heads, num_seqs), tg = (32, 1, 1) (1 SIMD group).
+//     Supports arbitrary head_dim (register fast-path for head_dim <= 256) and
+//     arbitrary seq_len (threadgroup scores fast-path for seq_len <= 512).
+// ---------------------------------------------------------------------------
+
+kernel void batched_causal_attn_fwd_f32(
+    device const float* q_rot [[buffer(0)]],
+    device const float* k_rot [[buffer(1)]],
+    device const float* v_buf [[buffer(2)]],
+    device float* ctx_buf [[buffer(3)]],
+    device float* attn_probs [[buffer(4)]],
+    constant BatchedAttnParams& params [[buffer(5)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint q_pos = tg_id.x;
+    const uint head = tg_id.y;
+    const uint s_idx = tg_id.z;
+    if (q_pos >= params.seq_len || head >= params.n_heads || s_idx >= params.num_seqs) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint n_heads = params.n_heads;
+    const uint n_kv_heads = params.n_kv_heads;
+    const uint seq_len = params.seq_len;
+    const uint group_size = n_heads / n_kv_heads;
+    const uint kv_h = head / group_size;
+
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_heads * (size_t)head_dim;
+    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t q_row_off = q_seq_base + ((size_t)q_pos * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+    device const float* q_vec = q_rot + q_row_off;
+    device float* out_vec = ctx_buf + q_row_off;
+
+    const size_t tri_len = (size_t)seq_len * (size_t)(seq_len + 1u) / 2u;
+    const size_t row_tri_off = (size_t)q_pos * (size_t)(q_pos + 1u) / 2u;
+    const size_t prob_base = ((size_t)s_idx * (size_t)n_heads + (size_t)head) * tri_len + row_tri_off;
+
+    float q_reg[8];
+    float out_reg[8];
+    const uint n_regs = (head_dim <= 256u) ? ((head_dim + 31u) >> 5) : 0u;
+    for (uint r = 0u; r < n_regs; ++r) {
+        const uint d = lane + r * 32u;
+        q_reg[r] = (d < head_dim) ? q_vec[d] : 0.0f;
+        out_reg[r] = 0.0f;
+    }
+
+    threadgroup float scores_tg[512];
+    const bool use_tg_scores = (seq_len <= 512u);
+
+    if (use_tg_scores) {
+        float max_score = -INFINITY;
+        for (uint k_pos = 0u; k_pos <= q_pos; ++k_pos) {
+            device const float* k_vec =
+                k_rot + kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            float partial = 0.0f;
+            if (n_regs > 0u) {
+                for (uint r = 0u; r < n_regs; ++r) {
+                    const uint d = lane + r * 32u;
+                    if (d < head_dim) {
+                        partial += q_reg[r] * k_vec[d];
+                    }
+                }
+            } else {
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    partial += q_vec[d] * k_vec[d];
+                }
+            }
+            const float s = simd_sum(partial) * params.scale;
+            if (lane == 0u) {
+                scores_tg[k_pos] = s;
+            }
+            if (s > max_score) {
+                max_score = s;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float local_sum = 0.0f;
+        for (uint k_pos = lane; k_pos <= q_pos; k_pos += 32u) {
+            const float e = exp(scores_tg[k_pos] - max_score);
+            scores_tg[k_pos] = e;
+            local_sum += e;
+        }
+        const float sum_exp = simd_sum(local_sum);
+        const float inv_sum = 1.0f / sum_exp;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (n_regs > 0u) {
+            for (uint k_pos = 0u; k_pos <= q_pos; ++k_pos) {
+                const float prob = scores_tg[k_pos] * inv_sum;
+                if (params.save_probs != 0u && lane == 0u) {
+                    attn_probs[prob_base + k_pos] = prob;
+                }
+                device const float* v_vec =
+                    v_buf + kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+                for (uint r = 0u; r < n_regs; ++r) {
+                    const uint d = lane + r * 32u;
+                    if (d < head_dim) {
+                        out_reg[r] += prob * v_vec[d];
+                    }
+                }
+            }
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) {
+                    out_vec[d] = out_reg[r];
+                }
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                out_vec[d] = 0.0f;
+            }
+            for (uint k_pos = 0u; k_pos <= q_pos; ++k_pos) {
+                const float prob = scores_tg[k_pos] * inv_sum;
+                if (params.save_probs != 0u && lane == 0u) {
+                    attn_probs[prob_base + k_pos] = prob;
+                }
+                device const float* v_vec =
+                    v_buf + kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    out_vec[d] += prob * v_vec[d];
+                }
+            }
+        }
+    } else {
+        // Fallback for seq_len > 512: exact 2-pass online softmax with zero TG memory limit.
+        float m_val = -INFINITY;
+        float l_val = 0.0f;
+        for (uint k_pos = 0u; k_pos <= q_pos; ++k_pos) {
+            device const float* k_vec =
+                k_rot + kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            float partial = 0.0f;
+            if (n_regs > 0u) {
+                for (uint r = 0u; r < n_regs; ++r) {
+                    const uint d = lane + r * 32u;
+                    if (d < head_dim) partial += q_reg[r] * k_vec[d];
+                }
+            } else {
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    partial += q_vec[d] * k_vec[d];
+                }
+            }
+            const float s = simd_sum(partial) * params.scale;
+            const float m_new = max(m_val, s);
+            l_val = l_val * exp(m_val - m_new) + exp(s - m_new);
+            m_val = m_new;
+        }
+        const float inv_sum = 1.0f / l_val;
+
+        if (n_regs == 0u) {
+            for (uint d = lane; d < head_dim; d += 32u) out_vec[d] = 0.0f;
+        }
+        for (uint k_pos = 0u; k_pos <= q_pos; ++k_pos) {
+            device const float* k_vec =
+                k_rot + kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            device const float* v_vec =
+                v_buf + kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            float partial = 0.0f;
+            if (n_regs > 0u) {
+                for (uint r = 0u; r < n_regs; ++r) {
+                    const uint d = lane + r * 32u;
+                    if (d < head_dim) partial += q_reg[r] * k_vec[d];
+                }
+            } else {
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    partial += q_vec[d] * k_vec[d];
+                }
+            }
+            const float s = simd_sum(partial) * params.scale;
+            const float prob = exp(s - m_val) * inv_sum;
+            if (params.save_probs != 0u && lane == 0u) {
+                attn_probs[prob_base + k_pos] = prob;
+            }
+            if (n_regs > 0u) {
+                for (uint r = 0u; r < n_regs; ++r) {
+                    const uint d = lane + r * 32u;
+                    if (d < head_dim) out_reg[r] += prob * v_vec[d];
+                }
+            } else {
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    out_vec[d] += prob * v_vec[d];
+                }
+            }
+        }
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) out_vec[d] = out_reg[r];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12a. Batched Causal GQA Attention Backward (dQ + dot_pd)
+//      Grid: tg_grid = (seq_len, n_heads, num_seqs), tg = (32, 1, 1).
+//      Computes dot_pd = dot(d_ctx, ctx) = sum_{k<=q} prob[q,k] * dot(d_ctx, v[k]),
+//      stores dot_pd_out[(s, q, head)], and writes exact dq[(s, q, head, :)].
+// ---------------------------------------------------------------------------
+
+kernel void batched_causal_attn_bwd_dq_f32(
+    device const float* k_rot [[buffer(0)]],
+    device const float* v_buf [[buffer(1)]],
+    device const float* attn_probs [[buffer(2)]],
+    device const float* ctx_buf [[buffer(3)]],
+    device const float* d_ctx [[buffer(4)]],
+    device float* dq [[buffer(5)]],
+    device float* dot_pd_out [[buffer(6)]],
+    constant BatchedAttnParams& params [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint q_pos = tg_id.x;
+    const uint head = tg_id.y;
+    const uint s_idx = tg_id.z;
+    if (q_pos >= params.seq_len || head >= params.n_heads || s_idx >= params.num_seqs) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint n_heads = params.n_heads;
+    const uint n_kv_heads = params.n_kv_heads;
+    const uint seq_len = params.seq_len;
+    const uint group_size = n_heads / n_kv_heads;
+    const uint kv_h = head / group_size;
+
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_heads * (size_t)head_dim;
+    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t q_row_off = q_seq_base + ((size_t)q_pos * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+    device const float* do_vec = d_ctx + q_row_off;
+    device const float* ctx_vec = ctx_buf + q_row_off;
+    device float* dq_vec = dq + q_row_off;
+
+    const size_t tri_len = (size_t)seq_len * (size_t)(seq_len + 1u) / 2u;
+    const size_t row_tri_off = (size_t)q_pos * (size_t)(q_pos + 1u) / 2u;
+    const size_t prob_base = ((size_t)s_idx * (size_t)n_heads + (size_t)head) * tri_len + row_tri_off;
+
+    float do_reg[8];
+    float dq_reg[8];
+    const uint n_regs = (head_dim <= 256u) ? ((head_dim + 31u) >> 5) : 0u;
+    float dot_pd_partial = 0.0f;
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            const float dv_val = (d < head_dim) ? do_vec[d] : 0.0f;
+            do_reg[r] = dv_val;
+            dq_reg[r] = 0.0f;
+            if (d < head_dim) {
+                dot_pd_partial += dv_val * ctx_vec[d];
+            }
+        }
+    } else {
+        for (uint d = lane; d < head_dim; d += 32u) {
+            dot_pd_partial += do_vec[d] * ctx_vec[d];
+            dq_vec[d] = 0.0f;
+        }
+    }
+    const float dot_pd = simd_sum(dot_pd_partial);
+    if (lane == 0u) {
+        dot_pd_out[((size_t)s_idx * (size_t)seq_len + (size_t)q_pos) * (size_t)n_heads + (size_t)head] = dot_pd;
+    }
+
+    for (uint k_pos = 0u; k_pos <= q_pos; ++k_pos) {
+        const size_t kv_off = kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+        device const float* k_vec = k_rot + kv_off;
+        device const float* v_vec = v_buf + kv_off;
+        const float prob = attn_probs[prob_base + k_pos];
+
+        float dp_partial = 0.0f;
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) dp_partial += do_reg[r] * v_vec[d];
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                dp_partial += do_vec[d] * v_vec[d];
+            }
+        }
+        const float dp = simd_sum(dp_partial);
+        const float d_score = prob * (dp - dot_pd) * params.scale;
+
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) dq_reg[r] += d_score * k_vec[d];
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                dq_vec[d] += d_score * k_vec[d];
+            }
+        }
+    }
+
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < head_dim) dq_vec[d] = dq_reg[r];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12b. Batched Causal GQA Attention Backward (dK + dV, zero atomics)
+//      Grid: tg_grid = (seq_len, n_kv_heads, num_seqs), tg = (32, 1, 1).
+//      Accumulates exact GQA dK and dV across all heads in kv_h's group and
+//      all q_pos >= k_pos deterministically with zero atomic contention.
+// ---------------------------------------------------------------------------
+
+kernel void batched_causal_attn_bwd_dkv_f32(
+    device const float* q_rot [[buffer(0)]],
+    device const float* v_buf [[buffer(1)]],
+    device const float* attn_probs [[buffer(2)]],
+    device const float* d_ctx [[buffer(3)]],
+    device const float* dot_pd_buf [[buffer(4)]],
+    device float* dk [[buffer(5)]],
+    device float* dv [[buffer(6)]],
+    constant BatchedAttnParams& params [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint k_pos = tg_id.x;
+    const uint kv_h = tg_id.y;
+    const uint s_idx = tg_id.z;
+    if (k_pos >= params.seq_len || kv_h >= params.n_kv_heads || s_idx >= params.num_seqs) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint n_heads = params.n_heads;
+    const uint n_kv_heads = params.n_kv_heads;
+    const uint seq_len = params.seq_len;
+    const uint group_size = n_heads / n_kv_heads;
+
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_heads * (size_t)head_dim;
+    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t kv_row_off = kv_seq_base + ((size_t)k_pos * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+    device const float* v_vec = v_buf + kv_row_off;
+    device float* dk_vec = dk + kv_row_off;
+    device float* dv_vec = dv + kv_row_off;
+
+    const size_t tri_len = (size_t)seq_len * (size_t)(seq_len + 1u) / 2u;
+
+    float v_reg[8];
+    float dk_reg[8];
+    float dv_reg[8];
+    const uint n_regs = (head_dim <= 256u) ? ((head_dim + 31u) >> 5) : 0u;
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            v_reg[r] = (d < head_dim) ? v_vec[d] : 0.0f;
+            dk_reg[r] = 0.0f;
+            dv_reg[r] = 0.0f;
+        }
+    } else {
+        for (uint d = lane; d < head_dim; d += 32u) {
+            dk_vec[d] = 0.0f;
+            dv_vec[d] = 0.0f;
+        }
+    }
+
+    for (uint h_off = 0u; h_off < group_size; ++h_off) {
+        const uint head = kv_h * group_size + h_off;
+        const size_t head_prob_base = ((size_t)s_idx * (size_t)n_heads + (size_t)head) * tri_len;
+
+        for (uint q_pos = k_pos; q_pos < seq_len; ++q_pos) {
+            const size_t q_row_off = q_seq_base + ((size_t)q_pos * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+            device const float* q_vec = q_rot + q_row_off;
+            device const float* do_vec = d_ctx + q_row_off;
+
+            const size_t row_tri_off = (size_t)q_pos * (size_t)(q_pos + 1u) / 2u;
+            const float prob = attn_probs[head_prob_base + row_tri_off + k_pos];
+            const float dot_pd =
+                dot_pd_buf[((size_t)s_idx * (size_t)seq_len + (size_t)q_pos) * (size_t)n_heads + (size_t)head];
+
+            float dp_partial = 0.0f;
+            if (n_regs > 0u) {
+                for (uint r = 0u; r < n_regs; ++r) {
+                    const uint d = lane + r * 32u;
+                    if (d < head_dim) {
+                        const float do_v = do_vec[d];
+                        dp_partial += do_v * v_reg[r];
+                        dv_reg[r] += prob * do_v;
+                    }
+                }
+            } else {
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    const float do_v = do_vec[d];
+                    dp_partial += do_v * v_vec[d];
+                    dv_vec[d] += prob * do_v;
+                }
+            }
+            const float dp = simd_sum(dp_partial);
+            const float d_score = prob * (dp - dot_pd) * params.scale;
+
+            if (n_regs > 0u) {
+                for (uint r = 0u; r < n_regs; ++r) {
+                    const uint d = lane + r * 32u;
+                    if (d < head_dim) {
+                        dk_reg[r] += d_score * q_vec[d];
+                    }
+                }
+            } else {
+                for (uint d = lane; d < head_dim; d += 32u) {
+                    dk_vec[d] += d_score * q_vec[d];
+                }
+            }
+        }
+    }
+
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < head_dim) {
+                dk_vec[d] = dk_reg[r];
+                dv_vec[d] = dv_reg[r];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Fused Softmax + Cross-Entropy + Optional Top-K Teacher KL Distillation
+//     Grid: tg_grid = (num_seqs * seq_len, 1, 1), tg = (256, 1, 1).
+//     Exact Convention P: position p = 0 (and p >= valid_len) is unsupervised
+//     and its d_logits row is zeroed. Uses Kahan summation for FP64-like accuracy
+//     over 49,152-vocab softmax denominators.
+// ---------------------------------------------------------------------------
+
+kernel void cross_entropy_topk_kl_f32(
+    device const float* logits [[buffer(0)]],
+    device const uint* tokens [[buffer(1)]],
+    device const uint* distill_ids [[buffer(2)]],
+    device const float* distill_probs [[buffer(3)]],
+    device float* d_logits [[buffer(4)]],
+    device float* row_nll_out [[buffer(5)]],
+    device float* row_kl_out [[buffer(6)]],
+    constant CrossEntropyKlParams& params [[buffer(7)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint total_rows = params.num_seqs * params.seq_len;
+    if (tg_id >= total_rows) {
+        return;
+    }
+
+    const uint b = tg_id / params.seq_len;
+    const uint p = tg_id % params.seq_len;
+    const size_t row_off = (size_t)tg_id * (size_t)params.vocab_size;
+
+    if (p == 0u || p >= params.valid_len) {
+        if (params.do_backward != 0u) {
+            device float* d_row = d_logits + row_off;
+            for (uint v = tid; v < params.vocab_size; v += tg_size) {
+                d_row[v] = 0.0f;
+            }
+        }
+        if (tid == 0u) {
+            row_nll_out[tg_id] = 0.0f;
+            row_kl_out[tg_id] = 0.0f;
+        }
+        return;
+    }
+
+    threadgroup float sg_buf1[32];
+    threadgroup float sg_buf2[32];
+
+    device const float* row = logits + row_off;
+    const bool use_kl = (params.top_k > 0u && params.scale_kl > 0.0f);
+
+    // Pass 1: exact row max
+    float local_max = -INFINITY;
+    for (uint v = tid; v < params.vocab_size; v += tg_size) {
+        const float val = row[v];
+        if (val > local_max) local_max = val;
+    }
+    const float sg_max = simd_max(local_max);
+    if (simd_lane == 0u) sg_buf1[simd_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float v_lane = (simd_lane < simd_groups) ? sg_buf1[simd_lane] : -INFINITY;
+        const float tot_max = simd_max(v_lane);
+        if (simd_lane == 0u) sg_buf1[0] = tot_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float max_val = sg_buf1[0];
+
+    // Pass 2: Kahan-summed sum_exp1 (and sum_expt if use_kl)
+    float sum1 = 0.0f;
+    float comp1 = 0.0f;
+    float sumt = 0.0f;
+    float compt = 0.0f;
+    for (uint v = tid; v < params.vocab_size; v += tg_size) {
+        const float diff = row[v] - max_val;
+        const float e1 = exp(diff);
+        const float y1 = e1 - comp1;
+        const float t1 = sum1 + y1;
+        comp1 = (t1 - sum1) - y1;
+        sum1 = t1;
+
+        if (use_kl) {
+            const float et = exp(diff * params.inv_tau);
+            const float yt = et - compt;
+            const float tt = sumt + yt;
+            compt = (tt - sumt) - yt;
+            sumt = tt;
+        }
+    }
+    const float sg_s1 = simd_sum(sum1);
+    if (simd_lane == 0u) sg_buf1[simd_id] = sg_s1;
+    if (use_kl) {
+        const float sg_st = simd_sum(sumt);
+        if (simd_lane == 0u) sg_buf2[simd_id] = sg_st;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float l1 = (simd_lane < simd_groups) ? sg_buf1[simd_lane] : 0.0f;
+        const float tot1 = simd_sum(l1);
+        if (simd_lane == 0u) sg_buf1[0] = tot1;
+        if (use_kl) {
+            const float lt = (simd_lane < simd_groups) ? sg_buf2[simd_lane] : 0.0f;
+            const float tott = simd_sum(lt);
+            if (simd_lane == 0u) sg_buf2[0] = tott;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float total_sum1 = sg_buf1[0];
+    const float inv_sum1 = 1.0f / total_sum1;
+    const float total_sumt = use_kl ? sg_buf2[0] : 1.0f;
+    const float inv_sumt = use_kl ? (1.0f / total_sumt) : 0.0f;
+
+    // Pass 3: write dense softmax gradient contribution
+    if (params.do_backward != 0u) {
+        device float* d_row = d_logits + row_off;
+        for (uint v = tid; v < params.vocab_size; v += tg_size) {
+            const float diff = row[v] - max_val;
+            const float p1 = exp(diff) * inv_sum1;
+            if (use_kl) {
+                const float pt = exp(diff * params.inv_tau) * inv_sumt;
+                d_row[v] = p1 * params.scale_ce + pt * params.scale_kl;
+            } else {
+                d_row[v] = p1 * params.scale_ce;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+
+    // Sparse target & top-K teacher subtractions + exact scalar losses (thread 0, race-free)
+    if (tid == 0u) {
+        const uint target = tokens[tg_id];
+        const float lse1 = max_val + log(total_sum1);
+        row_nll_out[tg_id] = lse1 - row[target];
+        if (params.do_backward != 0u) {
+            d_logits[row_off + target] -= params.scale_ce;
+        }
+
+        float kl_acc = 0.0f;
+        if (use_kl) {
+            const float lset = max_val * params.inv_tau + log(total_sumt);
+            const size_t k_off = ((size_t)b * (size_t)(params.seq_len - 1u) + (size_t)(p - 1u)) * (size_t)params.top_k;
+            for (uint ki = 0u; ki < params.top_k; ++ki) {
+                const uint tid_k = distill_ids[k_off + ki];
+                const float q = distill_probs[k_off + ki];
+                if (params.do_backward != 0u) {
+                    d_logits[row_off + tid_k] -= q * params.scale_kl;
+                }
+                if (q > 1e-12f) {
+                    const float log_p_t = row[tid_k] * params.inv_tau - lset;
+                    kl_acc += q * (log(q) - log_p_t);
+                }
+            }
+        }
+        row_kl_out[tg_id] = max(0.0f, kl_acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Fused Exact Full-Vocab Cross-Entropy + Online Teacher KL Distillation
+//     Grid: tg_grid = (num_seqs * seq_len, 1, 1), tg = (256, 1, 1).
+//     Aligns student_logits[b, p] with teacher_logits[b, p - 1] (Convention P).
+//     Zero top-K truncation error and zero CPU readback of 49,152-vocab logits!
+// ---------------------------------------------------------------------------
+
+kernel void cross_entropy_full_kl_f32(
+    device const float* student_logits [[buffer(0)]],
+    device const uint* tokens [[buffer(1)]],
+    device const float* teacher_logits [[buffer(2)]],
+    device float* d_logits [[buffer(3)]],
+    device float* row_nll_out [[buffer(4)]],
+    device float* row_kl_out [[buffer(5)]],
+    constant CrossEntropyKlParams& params [[buffer(6)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint total_rows = params.num_seqs * params.seq_len;
+    if (tg_id >= total_rows) {
+        return;
+    }
+
+    const uint b = tg_id / params.seq_len;
+    const uint p = tg_id % params.seq_len;
+    const size_t s_row_off = (size_t)tg_id * (size_t)params.vocab_size;
+
+    if (p == 0u || p >= params.valid_len) {
+        if (params.do_backward != 0u) {
+            device float* d_row = d_logits + s_row_off;
+            for (uint v = tid; v < params.vocab_size; v += tg_size) {
+                d_row[v] = 0.0f;
+            }
+        }
+        if (tid == 0u) {
+            row_nll_out[tg_id] = 0.0f;
+            row_kl_out[tg_id] = 0.0f;
+        }
+        return;
+    }
+
+    threadgroup float sg_buf1[32];
+    threadgroup float sg_buf2[32];
+    threadgroup float sg_buf3[32];
+
+    const size_t t_row_off = ((size_t)b * (size_t)params.seq_len + (size_t)(p - 1u)) * (size_t)params.vocab_size;
+    device const float* s_row = student_logits + s_row_off;
+    device const float* t_row = teacher_logits + t_row_off;
+    const bool use_kl = (params.scale_kl > 0.0f);
+
+    // Pass 1: student max & teacher max
+    float s_lmax = -INFINITY;
+    float t_lmax = -INFINITY;
+    for (uint v = tid; v < params.vocab_size; v += tg_size) {
+        const float sv = s_row[v];
+        if (sv > s_lmax) s_lmax = sv;
+        if (use_kl) {
+            const float tv = t_row[v];
+            if (tv > t_lmax) t_lmax = tv;
+        }
+    }
+    const float sg_smax = simd_max(s_lmax);
+    if (simd_lane == 0u) sg_buf1[simd_id] = sg_smax;
+    if (use_kl) {
+        const float sg_tmax = simd_max(t_lmax);
+        if (simd_lane == 0u) sg_buf2[simd_id] = sg_tmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float sl = (simd_lane < simd_groups) ? sg_buf1[simd_lane] : -INFINITY;
+        const float sm = simd_max(sl);
+        if (simd_lane == 0u) sg_buf1[0] = sm;
+        if (use_kl) {
+            const float tl = (simd_lane < simd_groups) ? sg_buf2[simd_lane] : -INFINITY;
+            const float tm = simd_max(tl);
+            if (simd_lane == 0u) sg_buf2[0] = tm;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s_max = sg_buf1[0];
+    const float t_max = use_kl ? sg_buf2[0] : 0.0f;
+
+    // Pass 2: Kahan-summed denominators
+    float s_sum1 = 0.0f, s_c1 = 0.0f;
+    float s_sumt = 0.0f, s_ct = 0.0f;
+    float t_sumt = 0.0f, t_ct = 0.0f;
+    for (uint v = tid; v < params.vocab_size; v += tg_size) {
+        const float sdiff = s_row[v] - s_max;
+        const float e1 = exp(sdiff);
+        const float y1 = e1 - s_c1;
+        const float tmp1 = s_sum1 + y1;
+        s_c1 = (tmp1 - s_sum1) - y1;
+        s_sum1 = tmp1;
+
+        if (use_kl) {
+            const float est = exp(sdiff * params.inv_tau);
+            const float ys = est - s_ct;
+            const float tmps = s_sumt + ys;
+            s_ct = (tmps - s_sumt) - ys;
+            s_sumt = tmps;
+
+            const float ett = exp((t_row[v] - t_max) * params.inv_tau);
+            const float yt = ett - t_ct;
+            const float tmpt = t_sumt + yt;
+            t_ct = (tmpt - t_sumt) - yt;
+            t_sumt = tmpt;
+        }
+    }
+    const float sg_ss1 = simd_sum(s_sum1);
+    if (simd_lane == 0u) sg_buf1[simd_id] = sg_ss1;
+    if (use_kl) {
+        const float sg_sst = simd_sum(s_sumt);
+        const float sg_tst = simd_sum(t_sumt);
+        if (simd_lane == 0u) {
+            sg_buf2[simd_id] = sg_sst;
+            sg_buf3[simd_id] = sg_tst;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float l1 = (simd_lane < simd_groups) ? sg_buf1[simd_lane] : 0.0f;
+        const float tot1 = simd_sum(l1);
+        if (simd_lane == 0u) sg_buf1[0] = tot1;
+        if (use_kl) {
+            const float ls = (simd_lane < simd_groups) ? sg_buf2[simd_lane] : 0.0f;
+            const float lt = (simd_lane < simd_groups) ? sg_buf3[simd_lane] : 0.0f;
+            const float tots = simd_sum(ls);
+            const float tott = simd_sum(lt);
+            if (simd_lane == 0u) {
+                sg_buf2[0] = tots;
+                sg_buf3[0] = tott;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float tot_s1 = sg_buf1[0];
+    const float inv_s1 = 1.0f / tot_s1;
+    const float tot_st = use_kl ? sg_buf2[0] : 1.0f;
+    const float tot_tt = use_kl ? sg_buf3[0] : 1.0f;
+    const float inv_st = use_kl ? (1.0f / tot_st) : 0.0f;
+    const float inv_tt = use_kl ? (1.0f / tot_tt) : 0.0f;
+    const float log_st = use_kl ? log(tot_st) : 0.0f;
+    const float log_tt = use_kl ? log(tot_tt) : 0.0f;
+
+    // Pass 3: write full-vocab gradient + reduce exact full-vocab KL
+    float local_kl = 0.0f;
+    float kl_comp = 0.0f;
+    device float* d_row = d_logits + s_row_off;
+    for (uint v = tid; v < params.vocab_size; v += tg_size) {
+        const float sdiff = s_row[v] - s_max;
+        if (use_kl) {
+            const float tdiff = t_row[v] - t_max;
+            const float s_scaled = sdiff * params.inv_tau;
+            const float t_scaled = tdiff * params.inv_tau;
+            const float p_st = exp(s_scaled) * inv_st;
+            const float p_tt = exp(t_scaled) * inv_tt;
+            if (params.do_backward != 0u) {
+                const float p_s1 = exp(sdiff) * inv_s1;
+                d_row[v] = p_s1 * params.scale_ce + (p_st - p_tt) * params.scale_kl;
+            }
+            if (p_tt > 1e-12f) {
+                const float term = p_tt * ((t_scaled - log_tt) - (s_scaled - log_st));
+                const float yk = term - kl_comp;
+                const float tk = local_kl + yk;
+                kl_comp = (tk - local_kl) - yk;
+                local_kl = tk;
+            }
+        } else if (params.do_backward != 0u) {
+            const float p_s1 = exp(sdiff) * inv_s1;
+            d_row[v] = p_s1 * params.scale_ce;
+        }
+    }
+
+    if (use_kl) {
+        const float sg_kl = simd_sum(local_kl);
+        if (simd_lane == 0u) sg_buf1[simd_id] = sg_kl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            const float lk = (simd_lane < simd_groups) ? sg_buf1[simd_lane] : 0.0f;
+            const float totk = simd_sum(lk);
+            if (simd_lane == 0u) sg_buf1[0] = totk;
+        }
+    }
+    if (params.do_backward != 0u) {
+        threadgroup_barrier(mem_flags::mem_device);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const uint target = tokens[tg_id];
+        row_nll_out[tg_id] = (s_max + log(tot_s1)) - s_row[target];
+        row_kl_out[tg_id] = use_kl ? max(0.0f, sg_buf1[0]) : 0.0f;
+        if (params.do_backward != 0u) {
+            d_row[target] -= params.scale_ce;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. GPU Gradient Squared-Norm Partial Reduction
+//     Grid: tg_grid = (num_tgs, 1, 1), tg = (256, 1, 1).
+//     Each threadgroup grid-strides `grad[0..count)` and writes partial sum_sq.
+// ---------------------------------------------------------------------------
+
+kernel void grad_norm_sq_f32(
+    device const float* grad [[buffer(0)]],
+    device float* partial_sums [[buffer(1)]],
+    constant GradNormParams& params [[buffer(2)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float sg_buf[32];
+
+    const size_t stride = (size_t)num_tgs * (size_t)tg_size;
+    float sum = 0.0f;
+    float comp = 0.0f;
+    for (size_t i = (size_t)tg_id * (size_t)tg_size + (size_t)tid; i < (size_t)params.count; i += stride) {
+        const float g = grad[i];
+        const float y = g * g - comp;
+        const float t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+    }
+
+    const float sg_sum = simd_sum(sum);
+    if (simd_lane == 0u) sg_buf[simd_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float v = (simd_lane < simd_groups) ? sg_buf[simd_lane] : 0.0f;
+        const float tot = simd_sum(v);
+        if (simd_lane == 0u) {
+            partial_sums[tg_id] = tot;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. GPU Decoupled AdamW Optimizer Step (with optional fused gradient zeroing)
+// ---------------------------------------------------------------------------
+
+kernel void adamw_step_f32(
+    device float* param [[buffer(0)]],
+    device float* grad [[buffer(1)]],
+    device float* m_buf [[buffer(2)]],
+    device float* v_buf [[buffer(3)]],
+    constant AdamWStepParams& params [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < params.count) {
+        const float g = grad[gid] * params.clip_scale;
+        const float m_new = params.beta1 * m_buf[gid] + (1.0f - params.beta1) * g;
+        const float v_new = params.beta2 * v_buf[gid] + (1.0f - params.beta2) * g * g;
+        m_buf[gid] = m_new;
+        v_buf[gid] = v_new;
+
+        const float m_hat = m_new * params.inv_bc1;
+        const float v_hat = v_new * params.inv_bc2;
+        float w = param[gid];
+        if (params.weight_decay > 0.0f) {
+            w *= (1.0f - params.lr * params.weight_decay);
+        }
+        param[gid] = w - params.lr * m_hat / (sqrt(v_hat) + params.eps);
+        if (params.zero_grad != 0u) {
+            grad[gid] = 0.0f;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. Fast GPU Zero Fill
+// ---------------------------------------------------------------------------
+
+kernel void zero_f32(
+    device float* dst [[buffer(0)]],
+    constant GradNormParams& params [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < params.count) {
+        dst[gid] = 0.0f;
     }
 }

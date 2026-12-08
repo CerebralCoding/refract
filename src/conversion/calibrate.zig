@@ -24,6 +24,7 @@ pub const Error = teacher.Error ||
         InvalidCorpusJson,
         InvalidDistillConfig,
         NoTrainableParameters,
+        HttpFetchFailed,
     };
 
 fn nowNs() u64 {
@@ -43,14 +44,108 @@ fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// Loads all `<prefix>*.json` HF Datasets Server row slices from `corpus_dir`, extracts non-empty
-/// `rows[i].row.text` strings in deterministic sorted file order, and encodes them with `tok`.
-pub fn loadWikiTextSplit(
+fn fileExists(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) bool {
+    var f = dir.openFile(io, sub_path, .{}) catch return false;
+    f.close(io);
+    return true;
+}
+
+/// Fetches `num_pages` (100 rows/page) of any HF Datasets Server dataset (e.g. `Salesforce/wikitext`
+/// or `HuggingFaceFW/fineweb-edu`) into `cache_dir` using pure Zig `std.http.Client`.
+/// Skips pages already cached on disk.
+pub fn fetchHfDatasetPages(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cache_dir: []const u8,
+    dataset_url_encoded: []const u8,
+    config_url_encoded: []const u8,
+    split_name: []const u8,
+    file_prefix: []const u8,
+    num_pages: usize,
+    start_page: usize,
+    log_writer: ?*std.Io.Writer,
+) !usize {
+    try std.Io.Dir.cwd().createDirPath(io, cache_dir);
+    var dir = try std.Io.Dir.cwd().openDir(io, cache_dir, .{});
+    defer dir.close(io);
+
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    var fetched: usize = 0;
+    for (0..num_pages) |p_idx| {
+        const page = start_page + p_idx;
+        const offset = page * 100;
+        const fname = try std.fmt.allocPrint(allocator, "{s}{d:0>5}.json", .{ file_prefix, offset });
+        defer allocator.free(fname);
+
+        if (fileExists(io, dir, fname)) continue;
+
+        const url = try std.fmt.allocPrint(
+            allocator,
+            "https://datasets-server.huggingface.co/rows?dataset={s}&config={s}&split={s}&offset={d}&length=100",
+            .{ dataset_url_encoded, config_url_encoded, split_name, offset },
+        );
+        defer allocator.free(url);
+
+        var attempt: usize = 0;
+        var ok_written = false;
+        while (attempt < 8) : (attempt += 1) {
+            var body: std.Io.Writer.Allocating = .init(allocator);
+            defer body.deinit();
+
+            const res = client.fetch(.{
+                .location = .{ .url = url },
+                .response_writer = &body.writer,
+            }) catch {
+                var ts = std.c.timespec{ .sec = @intCast(attempt + 1), .nsec = 0 };
+                _ = std.c.nanosleep(&ts, null);
+                continue;
+            };
+
+            if (res.status == .too_many_requests or @backingInt(res.status) >= 500) {
+                var ts = std.c.timespec{ .sec = @intCast((attempt + 1) * 5), .nsec = 0 };
+                _ = std.c.nanosleep(&ts, null);
+                continue;
+            }
+            if (res.status != .ok) return error.HttpFetchFailed;
+            const payload = body.written();
+            if (payload.len < 16) return error.HttpFetchFailed;
+
+            try dir.writeFile(io, .{ .sub_path = fname, .data = payload });
+            fetched += 1;
+            ok_written = true;
+            // Polite pacing to stay under HF Datasets Server rate limits.
+            var pace = std.c.timespec{ .sec = 0, .nsec = 250_000_000 };
+            _ = std.c.nanosleep(&pace, null);
+            break;
+        }
+        if (!ok_written) return error.HttpFetchFailed;
+
+        if (log_writer) |lw| {
+            if (fetched % 10 == 0 or p_idx + 1 == num_pages) {
+                lw.print("  [fetch] {s}: {d}/{d} pages checked ({d} newly downloaded)\n", .{
+                    file_prefix,
+                    p_idx + 1,
+                    num_pages,
+                    fetched,
+                }) catch {};
+                lw.flush() catch {};
+            }
+        }
+    }
+    return fetched;
+}
+
+/// Loads all `<prefix>*.json` HF Datasets Server row slices from `corpus_dir` in deterministic
+/// sorted file order, tokenizes in parallel across CPU threads with `tok`, and returns flat token IDs.
+pub fn loadWikiTextSplitParallel(
     allocator: std.mem.Allocator,
     io: std.Io,
     corpus_dir: []const u8,
     file_prefix: []const u8,
     tok: *const model.BpeTokenizer,
+    num_threads: usize,
 ) (Error || std.Io.Dir.OpenError || std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error)![]u32 {
     var dir = try std.Io.Dir.cwd().openDir(io, corpus_dir, .{ .iterate = true });
     defer dir.close(io);
@@ -76,55 +171,174 @@ pub fn loadWikiTextSplit(
         }
     }.cmp);
 
-    var all_tokens: std.ArrayList(u32) = .empty;
-    errdefer all_tokens.deinit(allocator);
-
-    for (filenames.items) |fname| {
-        const bytes = try dir.readFileAlloc(io, fname, allocator, .unlimited);
-        defer allocator.free(bytes);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidCorpusJson,
-        };
-        defer parsed.deinit();
-
-        const root = switch (parsed.value) {
-            .object => |o| o,
-            else => return error.InvalidCorpusJson,
-        };
-        const rows_val = root.get("rows") orelse return error.InvalidCorpusJson;
-        const rows_arr = switch (rows_val) {
-            .array => |a| a,
-            else => return error.InvalidCorpusJson,
-        };
-
-        for (rows_arr.items) |item| {
-            const item_obj = switch (item) {
-                .object => |o| o,
-                else => continue,
-            };
-            const row_val = item_obj.get("row") orelse continue;
-            const row_obj = switch (row_val) {
-                .object => |o| o,
-                else => continue,
-            };
-            const text_val = row_obj.get("text") orelse continue;
-            const text = switch (text_val) {
-                .string => |s| s,
-                else => continue,
-            };
-            const trimmed = std.mem.trim(u8, text, " \t\r\n");
-            if (trimmed.len == 0) continue;
-
-            const ids = try tok.encode(allocator, text);
-            defer allocator.free(ids);
-            try all_tokens.appendSlice(allocator, ids);
-        }
+    const file_bytes = try allocator.alloc([]u8, filenames.items.len);
+    var fb_init: usize = 0;
+    defer {
+        for (file_bytes[0..fb_init]) |b| allocator.free(b);
+        allocator.free(file_bytes);
+    }
+    for (filenames.items, 0..) |fname, i| {
+        file_bytes[i] = try dir.readFileAlloc(io, fname, allocator, .unlimited);
+        fb_init += 1;
     }
 
-    if (all_tokens.items.len < 2) return error.EmptyCorpus;
-    return all_tokens.toOwnedSlice(allocator);
+    const per_file_tokens = try allocator.alloc([]u32, filenames.items.len);
+    for (per_file_tokens) |*s| s.* = &.{};
+    defer {
+        for (per_file_tokens) |s| if (s.len > 0) allocator.free(s);
+        allocator.free(per_file_tokens);
+    }
+
+    const n_threads = @max(1, @min(num_threads, @min(16, filenames.items.len)));
+    const Worker = struct {
+        allocator: std.mem.Allocator,
+        tok: *const model.BpeTokenizer,
+        file_bytes: []const []u8,
+        out_tokens: [][]u32,
+        start: usize,
+        end: usize,
+        err_out: *?Error,
+
+        fn run(ctx: @This()) void {
+            for (ctx.start..ctx.end) |fi| {
+                var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, ctx.file_bytes[fi], .{}) catch |err| {
+                    ctx.err_out.* = switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.InvalidCorpusJson,
+                    };
+                    return;
+                };
+                defer parsed.deinit();
+
+                const root = switch (parsed.value) {
+                    .object => |o| o,
+                    else => {
+                        ctx.err_out.* = error.InvalidCorpusJson;
+                        return;
+                    },
+                };
+                const rows_val = root.get("rows") orelse {
+                    ctx.err_out.* = error.InvalidCorpusJson;
+                    return;
+                };
+                const rows_arr = switch (rows_val) {
+                    .array => |a| a,
+                    else => {
+                        ctx.err_out.* = error.InvalidCorpusJson;
+                        return;
+                    },
+                };
+
+                var list: std.ArrayList(u32) = .empty;
+                errdefer list.deinit(ctx.allocator);
+
+                for (rows_arr.items) |item| {
+                    const item_obj = switch (item) {
+                        .object => |o| o,
+                        else => continue,
+                    };
+                    const row_val = item_obj.get("row") orelse continue;
+                    const row_obj = switch (row_val) {
+                        .object => |o| o,
+                        else => continue,
+                    };
+                    const text_val = row_obj.get("text") orelse continue;
+                    const text = switch (text_val) {
+                        .string => |s| s,
+                        else => continue,
+                    };
+                    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+                    if (trimmed.len == 0) continue;
+
+                    const ids = ctx.tok.encode(ctx.allocator, text) catch |e| {
+                        ctx.err_out.* = e;
+                        return;
+                    };
+                    defer ctx.allocator.free(ids);
+                    list.appendSlice(ctx.allocator, ids) catch |e| {
+                        ctx.err_out.* = e;
+                        return;
+                    };
+                }
+                ctx.out_tokens[fi] = list.toOwnedSlice(ctx.allocator) catch |e| {
+                    ctx.err_out.* = e;
+                    return;
+                };
+            }
+        }
+    };
+
+    var errs: [16]?Error = @splat(null);
+    var handles: [16]?std.Thread = @splat(null);
+    const chunk = (filenames.items.len + n_threads - 1) / n_threads;
+
+    for (1..n_threads) |t| {
+        const start = t * chunk;
+        if (start >= filenames.items.len) break;
+        const end = @min(start + chunk, filenames.items.len);
+        handles[t] = std.Thread.spawn(.{}, Worker.run, .{Worker{
+            .allocator = allocator,
+            .tok = tok,
+            .file_bytes = file_bytes,
+            .out_tokens = per_file_tokens,
+            .start = start,
+            .end = end,
+            .err_out = &errs[t],
+        }}) catch null;
+        if (handles[t] == null) {
+            Worker.run(.{
+                .allocator = allocator,
+                .tok = tok,
+                .file_bytes = file_bytes,
+                .out_tokens = per_file_tokens,
+                .start = start,
+                .end = end,
+                .err_out = &errs[t],
+            });
+        }
+    }
+    Worker.run(.{
+        .allocator = allocator,
+        .tok = tok,
+        .file_bytes = file_bytes,
+        .out_tokens = per_file_tokens,
+        .start = 0,
+        .end = @min(chunk, filenames.items.len),
+        .err_out = &errs[0],
+    });
+
+    for (1..n_threads) |t| {
+        if (handles[t]) |h| h.join();
+    }
+    for (0..n_threads) |t| {
+        if (errs[t]) |e| return e;
+    }
+
+    var total_len: usize = 0;
+    for (per_file_tokens) |s| total_len += s.len;
+    if (total_len < 2) return error.EmptyCorpus;
+
+    const merged = try allocator.alloc(u32, total_len);
+    var pos: usize = 0;
+    for (per_file_tokens) |s| {
+        if (s.len > 0) {
+            @memcpy(merged[pos .. pos + s.len], s);
+            pos += s.len;
+        }
+    }
+    return merged;
+}
+
+/// Loads all `<prefix>*.json` HF Datasets Server row slices from `corpus_dir`, extracts non-empty
+/// `rows[i].row.text` strings in deterministic sorted file order, and encodes them with `tok`.
+pub fn loadWikiTextSplit(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    corpus_dir: []const u8,
+    file_prefix: []const u8,
+    tok: *const model.BpeTokenizer,
+) (Error || std.Io.Dir.OpenError || std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error)![]u32 {
+    return loadWikiTextSplitParallel(allocator, io, corpus_dir, file_prefix, tok, 1);
 }
 
 /// Builds deterministic windows of length `seq_len` stepped by `stride` (capped at `max_windows` if > 0).
@@ -450,6 +664,21 @@ pub const TrainableMask = struct {
         for (0..cfg.num_levels) |lvl| {
             mask.enc_layer_mask[lvl] = interfaceLayerBits(cfg.n_layers, 1);
             mask.dec_layer_mask[lvl] = interfaceLayerBits(cfg.n_layers, if (lvl == 0) 3 else 1);
+        }
+        return mask;
+    }
+
+    /// Phase 2 (Full Backbone Unfreeze for Multi-Million-Token GPU Distillation):
+    /// Unfreezes ALL adapters AND ALL `n_layers` Transformer layers across every encoder and decoder stack.
+    /// Optionally unfreezes `dec_embed` and `lm_head` when `unfreeze_vocab == true`.
+    pub fn phase2FullBackbone(cfg: *const PhotonConfig, unfreeze_vocab: bool) TrainableMask {
+        var mask = armBAdaptersOnly(cfg);
+        mask.dec_embed = unfreeze_vocab;
+        mask.lm_head = unfreeze_vocab;
+        const all_bits: u64 = if (cfg.n_layers >= 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(cfg.n_layers)) - 1);
+        for (0..cfg.num_levels) |lvl| {
+            mask.enc_layer_mask[lvl] = all_bits;
+            mask.dec_layer_mask[lvl] = all_bits;
         }
         return mask;
     }

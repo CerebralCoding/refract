@@ -59,12 +59,62 @@ pub const BatchedRopeParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const BatchedAttnParams = extern struct {
+    num_seqs: u32,
+    seq_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    save_probs: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
+pub const CrossEntropyKlParams = extern struct {
+    num_seqs: u32,
+    seq_len: u32,
+    valid_len: u32,
+    vocab_size: u32,
+    top_k: u32,
+    do_backward: u32,
+    scale_ce: f32,
+    scale_kl: f32,
+    inv_tau: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const GradNormParams = extern struct {
+    count: u32,
+    _pad: u32 = 0,
+};
+
+pub const AdamWStepParams = extern struct {
+    count: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    eps: f32,
+    weight_decay: f32,
+    clip_scale: f32,
+    zero_grad: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
     std.debug.assert(@sizeOf(TrainRmsNormParams) == 16);
     std.debug.assert(@sizeOf(TrainElemParams) == 8);
     std.debug.assert(@sizeOf(BatchedRopeParams) == 32);
+    std.debug.assert(@sizeOf(BatchedAttnParams) == 32);
+    std.debug.assert(@sizeOf(CrossEntropyKlParams) == 48);
+    std.debug.assert(@sizeOf(GradNormParams) == 8);
+    std.debug.assert(@sizeOf(AdamWStepParams) == 48);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -92,6 +142,14 @@ pub const TrainKernelLib = struct {
     silu_mul_bwd_f32: Pipeline,
     batched_rope_f32: Pipeline,
     residual_add_save_f32: Pipeline,
+    batched_causal_attn_fwd_f32: Pipeline,
+    batched_causal_attn_bwd_dq_f32: Pipeline,
+    batched_causal_attn_bwd_dkv_f32: Pipeline,
+    cross_entropy_topk_kl_f32: Pipeline,
+    cross_entropy_full_kl_f32: Pipeline,
+    grad_norm_sq_f32: Pipeline,
+    adamw_step_f32: Pipeline,
+    zero_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!TrainKernelLib {
         return initFromData(device, photon_train_metallib_bytes);
@@ -131,6 +189,30 @@ pub const TrainKernelLib = struct {
         var residual_add_save_f32 = try library.createPipeline("residual_add_save_f32");
         errdefer residual_add_save_f32.deinit();
 
+        var batched_causal_attn_fwd_f32 = try library.createPipeline("batched_causal_attn_fwd_f32");
+        errdefer batched_causal_attn_fwd_f32.deinit();
+
+        var batched_causal_attn_bwd_dq_f32 = try library.createPipeline("batched_causal_attn_bwd_dq_f32");
+        errdefer batched_causal_attn_bwd_dq_f32.deinit();
+
+        var batched_causal_attn_bwd_dkv_f32 = try library.createPipeline("batched_causal_attn_bwd_dkv_f32");
+        errdefer batched_causal_attn_bwd_dkv_f32.deinit();
+
+        var cross_entropy_topk_kl_f32 = try library.createPipeline("cross_entropy_topk_kl_f32");
+        errdefer cross_entropy_topk_kl_f32.deinit();
+
+        var cross_entropy_full_kl_f32 = try library.createPipeline("cross_entropy_full_kl_f32");
+        errdefer cross_entropy_full_kl_f32.deinit();
+
+        var grad_norm_sq_f32 = try library.createPipeline("grad_norm_sq_f32");
+        errdefer grad_norm_sq_f32.deinit();
+
+        var adamw_step_f32 = try library.createPipeline("adamw_step_f32");
+        errdefer adamw_step_f32.deinit();
+
+        var zero_f32 = try library.createPipeline("zero_f32");
+        errdefer zero_f32.deinit();
+
         return .{
             .library = library,
             .matmul_f32 = matmul_f32,
@@ -143,10 +225,26 @@ pub const TrainKernelLib = struct {
             .silu_mul_bwd_f32 = silu_mul_bwd_f32,
             .batched_rope_f32 = batched_rope_f32,
             .residual_add_save_f32 = residual_add_save_f32,
+            .batched_causal_attn_fwd_f32 = batched_causal_attn_fwd_f32,
+            .batched_causal_attn_bwd_dq_f32 = batched_causal_attn_bwd_dq_f32,
+            .batched_causal_attn_bwd_dkv_f32 = batched_causal_attn_bwd_dkv_f32,
+            .cross_entropy_topk_kl_f32 = cross_entropy_topk_kl_f32,
+            .cross_entropy_full_kl_f32 = cross_entropy_full_kl_f32,
+            .grad_norm_sq_f32 = grad_norm_sq_f32,
+            .adamw_step_f32 = adamw_step_f32,
+            .zero_f32 = zero_f32,
         };
     }
 
     pub fn deinit(self: *TrainKernelLib) void {
+        self.zero_f32.deinit();
+        self.adamw_step_f32.deinit();
+        self.grad_norm_sq_f32.deinit();
+        self.cross_entropy_full_kl_f32.deinit();
+        self.cross_entropy_topk_kl_f32.deinit();
+        self.batched_causal_attn_bwd_dkv_f32.deinit();
+        self.batched_causal_attn_bwd_dq_f32.deinit();
+        self.batched_causal_attn_fwd_f32.deinit();
         self.residual_add_save_f32.deinit();
         self.batched_rope_f32.deinit();
         self.silu_mul_bwd_f32.deinit();
@@ -341,8 +439,8 @@ pub const TrainKernelLib = struct {
         );
     }
 
-    /// Encodes training RMSNorm backward input gradient `dx` and weight gradient `dw`.
-    pub fn encodeRmsNormBwd(
+    /// Encodes training RMSNorm backward input gradient `dx` and optional weight gradient `dw`.
+    pub fn encodeRmsNormBwdOptionalWeight(
         self: *const TrainKernelLib,
         enc: *ComputeEncoder,
         x: BufferSlice,
@@ -350,7 +448,7 @@ pub const TrainKernelLib = struct {
         inv_rms_buf: BufferSlice,
         dy: BufferSlice,
         dx: BufferSlice,
-        dw: BufferSlice,
+        dw: ?BufferSlice,
         rows: usize,
         dim: usize,
         accumulate_dx: bool,
@@ -379,19 +477,51 @@ pub const TrainKernelLib = struct {
             &.{BytesBinding.fromValue(TrainRmsNormParams, &dx_params, 5)},
         );
 
-        const dw_params = TrainRmsNormParams{
-            .rows = try checkedU32(rows),
-            .dim = try checkedU32(dim),
-            .eps = 0.0,
-            .accumulate = if (accumulate_dw) 1 else 0,
-        };
-        const dw_grid_x: u64 = divCeilU64(@intCast(dim), 32);
-        try enc.dispatchThreadgroups(
-            &self.rmsnorm_bwd_dw_f32,
-            .{ dw_grid_x, 1, 1 },
-            .{ 128, 1, 1 },
-            &.{ x.binding(0), inv_rms_buf.binding(1), dy.binding(2), dw.binding(3) },
-            &.{BytesBinding.fromValue(TrainRmsNormParams, &dw_params, 4)},
+        if (dw) |dw_slice| {
+            const dw_params = TrainRmsNormParams{
+                .rows = try checkedU32(rows),
+                .dim = try checkedU32(dim),
+                .eps = 0.0,
+                .accumulate = if (accumulate_dw) 1 else 0,
+            };
+            const dw_grid_x: u64 = divCeilU64(@intCast(dim), 32);
+            try enc.dispatchThreadgroups(
+                &self.rmsnorm_bwd_dw_f32,
+                .{ dw_grid_x, 1, 1 },
+                .{ 128, 1, 1 },
+                &.{ x.binding(0), inv_rms_buf.binding(1), dy.binding(2), dw_slice.binding(3) },
+                &.{BytesBinding.fromValue(TrainRmsNormParams, &dw_params, 4)},
+            );
+        }
+    }
+
+    /// Encodes training RMSNorm backward input gradient `dx` and weight gradient `dw`.
+    pub fn encodeRmsNormBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        weight: BufferSlice,
+        inv_rms_buf: BufferSlice,
+        dy: BufferSlice,
+        dx: BufferSlice,
+        dw: BufferSlice,
+        rows: usize,
+        dim: usize,
+        accumulate_dx: bool,
+        accumulate_dw: bool,
+    ) MetalError!void {
+        return self.encodeRmsNormBwdOptionalWeight(
+            enc,
+            x,
+            weight,
+            inv_rms_buf,
+            dy,
+            dx,
+            dw,
+            rows,
+            dim,
+            accumulate_dx,
+            accumulate_dw,
         );
     }
 
@@ -482,6 +612,314 @@ pub const TrainKernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{ h.binding(0), sub.binding(1), saved_slice.binding(2) },
             &.{BytesBinding.fromValue(TrainElemParams, &params, 3)},
+        );
+    }
+
+    /// Encodes GPU batched causal GQA attention forward (1 SIMD group per `(q_pos, head, seq)`).
+    pub fn encodeBatchedCausalAttnFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        q_rot: BufferSlice,
+        k_rot: BufferSlice,
+        v_buf: BufferSlice,
+        ctx_buf: BufferSlice,
+        attn_probs: ?BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        if (self.batched_causal_attn_fwd_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+
+        const params = BatchedAttnParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .save_probs = if (attn_probs != null) 1 else 0,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const probs_slice = attn_probs orelse ctx_buf;
+
+        try enc.dispatchThreadgroups(
+            &self.batched_causal_attn_fwd_f32,
+            .{ @intCast(seq_len), @intCast(n_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{ q_rot.binding(0), k_rot.binding(1), v_buf.binding(2), ctx_buf.binding(3), probs_slice.binding(4) },
+            &.{BytesBinding.fromValue(BatchedAttnParams, &params, 5)},
+        );
+    }
+
+    /// Encodes GPU batched causal GQA attention backward (two race-free dispatches: `dQ + dot_pd`, barrier, `dK + dV`).
+    pub fn encodeBatchedCausalAttnBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        q_rot: BufferSlice,
+        k_rot: BufferSlice,
+        v_buf: BufferSlice,
+        attn_probs: BufferSlice,
+        ctx_buf: BufferSlice,
+        d_ctx: BufferSlice,
+        dot_pd_scratch: BufferSlice,
+        dq: BufferSlice,
+        dk: BufferSlice,
+        dv: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        if (self.batched_causal_attn_bwd_dq_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+
+        const params = BatchedAttnParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .save_probs = 1,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.batched_causal_attn_bwd_dq_f32,
+            .{ @intCast(seq_len), @intCast(n_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{
+                k_rot.binding(0),
+                v_buf.binding(1),
+                attn_probs.binding(2),
+                ctx_buf.binding(3),
+                d_ctx.binding(4),
+                dq.binding(5),
+                dot_pd_scratch.binding(6),
+            },
+            &.{BytesBinding.fromValue(BatchedAttnParams, &params, 7)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.batched_causal_attn_bwd_dkv_f32,
+            .{ @intCast(seq_len), @intCast(n_kv_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{
+                q_rot.binding(0),
+                v_buf.binding(1),
+                attn_probs.binding(2),
+                d_ctx.binding(3),
+                dot_pd_scratch.binding(4),
+                dk.binding(5),
+                dv.binding(6),
+            },
+            &.{BytesBinding.fromValue(BatchedAttnParams, &params, 7)},
+        );
+    }
+
+    /// Encodes fused GPU softmax + cross-entropy + optional top-K teacher KL distillation.
+    pub fn encodeCrossEntropyTopKKl(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        tokens: BufferSlice,
+        distill_ids: ?BufferSlice,
+        distill_probs: ?BufferSlice,
+        d_logits: BufferSlice,
+        row_nll_out: BufferSlice,
+        row_kl_out: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        valid_len: usize,
+        vocab_size: usize,
+        top_k: usize,
+        do_backward: bool,
+        scale_ce: f32,
+        scale_kl: f32,
+        inv_tau: f32,
+    ) MetalError!void {
+        const total_rows = std.math.mul(usize, num_seqs, seq_len) catch return error.InvalidThreadgroupSize;
+        if (total_rows == 0 or vocab_size == 0) return;
+
+        const params = CrossEntropyKlParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .valid_len = try checkedU32(valid_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .do_backward = if (do_backward) 1 else 0,
+            .scale_ce = scale_ce,
+            .scale_kl = scale_kl,
+            .inv_tau = inv_tau,
+        };
+
+        const simd_w: u64 = @max(@as(u64, 1), self.cross_entropy_topk_kl_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.cross_entropy_topk_kl_f32.max_total_threads_per_threadgroup);
+        const aligned_v = divCeilU64(@intCast(vocab_size), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_v));
+
+        const ids_slice = distill_ids orelse tokens;
+        const probs_slice = distill_probs orelse logits;
+
+        try enc.dispatchThreadgroups(
+            &self.cross_entropy_topk_kl_f32,
+            .{ @intCast(total_rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                logits.binding(0),
+                tokens.binding(1),
+                ids_slice.binding(2),
+                probs_slice.binding(3),
+                d_logits.binding(4),
+                row_nll_out.binding(5),
+                row_kl_out.binding(6),
+            },
+            &.{BytesBinding.fromValue(CrossEntropyKlParams, &params, 7)},
+        );
+    }
+
+    /// Encodes fused GPU exact full-vocab cross-entropy + online dense teacher KL distillation.
+    pub fn encodeCrossEntropyFullKl(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        student_logits: BufferSlice,
+        tokens: BufferSlice,
+        teacher_logits: BufferSlice,
+        d_logits: BufferSlice,
+        row_nll_out: BufferSlice,
+        row_kl_out: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        valid_len: usize,
+        vocab_size: usize,
+        do_backward: bool,
+        scale_ce: f32,
+        scale_kl: f32,
+        inv_tau: f32,
+    ) MetalError!void {
+        const total_rows = std.math.mul(usize, num_seqs, seq_len) catch return error.InvalidThreadgroupSize;
+        if (total_rows == 0 or vocab_size == 0) return;
+
+        const params = CrossEntropyKlParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .valid_len = try checkedU32(valid_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = 0,
+            .do_backward = if (do_backward) 1 else 0,
+            .scale_ce = scale_ce,
+            .scale_kl = scale_kl,
+            .inv_tau = inv_tau,
+        };
+
+        const simd_w: u64 = @max(@as(u64, 1), self.cross_entropy_full_kl_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.cross_entropy_full_kl_f32.max_total_threads_per_threadgroup);
+        const aligned_v = divCeilU64(@intCast(vocab_size), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_v));
+
+        try enc.dispatchThreadgroups(
+            &self.cross_entropy_full_kl_f32,
+            .{ @intCast(total_rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                student_logits.binding(0),
+                tokens.binding(1),
+                teacher_logits.binding(2),
+                d_logits.binding(3),
+                row_nll_out.binding(4),
+                row_kl_out.binding(5),
+            },
+            &.{BytesBinding.fromValue(CrossEntropyKlParams, &params, 6)},
+        );
+    }
+
+    /// Encodes GPU gradient squared-norm partial reduction into `partial_sums[0..num_tgs)`.
+    pub fn encodeGradNormSq(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        grad: BufferSlice,
+        partial_sums: BufferSlice,
+        count: usize,
+        num_tgs: usize,
+    ) MetalError!void {
+        if (count == 0 or num_tgs == 0) return;
+        const params = GradNormParams{
+            .count = try checkedU32(count),
+        };
+        const tg_x: u64 = @min(@as(u64, 256), self.grad_norm_sq_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.grad_norm_sq_f32,
+            .{ @intCast(num_tgs), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ grad.binding(0), partial_sums.binding(1) },
+            &.{BytesBinding.fromValue(GradNormParams, &params, 2)},
+        );
+    }
+
+    /// Encodes GPU decoupled AdamW update for a single parameter tensor slice.
+    pub fn encodeAdamWStep(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        param: BufferSlice,
+        grad: BufferSlice,
+        m_buf: BufferSlice,
+        v_buf: BufferSlice,
+        count: usize,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        inv_bc1: f32,
+        inv_bc2: f32,
+        eps: f32,
+        weight_decay: f32,
+        clip_scale: f32,
+        zero_grad: bool,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = AdamWStepParams{
+            .count = try checkedU32(count),
+            .lr = lr,
+            .beta1 = beta1,
+            .beta2 = beta2,
+            .inv_bc1 = inv_bc1,
+            .inv_bc2 = inv_bc2,
+            .eps = eps,
+            .weight_decay = weight_decay,
+            .clip_scale = clip_scale,
+            .zero_grad = if (zero_grad) 1 else 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.adamw_step_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.adamw_step_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ param.binding(0), grad.binding(1), m_buf.binding(2), v_buf.binding(3) },
+            &.{BytesBinding.fromValue(AdamWStepParams, &params, 4)},
+        );
+    }
+
+    /// Encodes GPU zero-fill over `count` FP32 elements.
+    pub fn encodeZero(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dst: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = GradNormParams{
+            .count = try checkedU32(count),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.zero_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.zero_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{dst.binding(0)},
+            &.{BytesBinding.fromValue(GradNormParams, &params, 1)},
         );
     }
 };
