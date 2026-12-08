@@ -1,7 +1,7 @@
 # Refract Project Status
 
 Last updated: 2026-12-08
-Current Gate: **G3 — RecGen CPU Reference (In Progress)** & **G4-KERNELS — Audited PASS (Ready to Land)** (Gate G2 landed at `a10a78b`, 40/40 tests pass)
+Current Gate: **G3 — RecGen CPU Reference (AUDITED PASS — Ready to Land)** (`G4-KERNELS` landed & pushed at `dd71ad8`, 47/47 tests pass)
 Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 1. Gate G0 & Track C0 Task Table
@@ -28,8 +28,8 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 | Task ID | Owner | Workspace | Status | Audit Status | Owned Deliverables | Evidence / Notes |
 |---|---|---|---|---|---|---|
 | `G2-HIER` | `gen-cpu` | Landed (`a10a78b`) | Done | **PASS** | `src/generation/**`, `tests/hiergen_test.zig` | Audited #33 & landed #38 (`a10a78b`, unified 40/40 pass on Apple M5 Max) |
-| `G3-REC` | `gen-cpu` | `share` (from `8bb050e2`) | In Progress | Pending | `src/generation/recgen.zig`, `tests/recgen_test.zig` | Assigned in board #36 |
-| `G4-KERNELS` | `metal-kernels` | `share` (`af428520`) | Done | **PASS** | `kernels/photon_ops.metal`, `src/metal/photon_kernels.zig`, `build.zig`, `tests/kernels_test.zig` | Audited #37: independently verified `zig build` (MSL 4.1 & MSL 4.0, `-fno-fast-math`), `zig build test --summary all` (**36/36 pass** on Apple M5 Max, `3s`, zero leaks), single-CB 16/32-dispatch Transformer block parity (`<=1e-4`), strict causality, zero Mote code leakage |
+| `G3-REC` | `gen-cpu` | `share` (`9d164ada`) | Done | **PASS** | `src/generation/recgen.zig`, `tests/recgen_test.zig` | Audited #43: independently ran `zig build` & `zig build test --summary all` (**47/47 pass** on Apple M5 Max, 13s, zero leaks), verified Theorem B.6 exact-consistency (`L=2,3`) & first-meta-context identity, quantified drift, physical lower-encoder KV+weight release (`0` bytes post-prefill, bit-exact post-release decode), `>=10*B` cache scaling, `L=1` guards, clean-room hygiene |
+| `G4-KERNELS` | `metal-kernels` | Landed (`dd71ad8`) | Done | **PASS** | `kernels/photon_ops.metal`, `src/metal/photon_kernels.zig`, `build.zig`, `tests/kernels_test.zig` | Audited #37, landed #41 (`dd71ad8`, unified 47/47 pass on Apple M5 Max), pushed to `origin` (#44) |
 
 ## 4. Subsequent Phases Overview
 
@@ -37,8 +37,8 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 |---|---|---|---|
 | G1 | Mathematical Baseline (CPU Oracle & Model IO) | **Landed (`b8870c1`, 29/29 pass)** | `G0-GATE` PASS (`495c805`) |
 | G2 | HierGen CPU Reference | **Landed (`a10a78b`, 40/40 pass)** | G1 landed (`b8870c1`) |
-| G3 | RecGen CPU Reference | **In Progress** | G2 landed (`a10a78b`) |
-| G4 | Metal Kernels & End-to-End Parity | **G4-KERNELS Audited PASS (Ready to Land)**; G4-PARITY after G3 | G0-INFRA + G1 landed (`b8870c1`); G4-PARITY after G3 |
+| G3 | RecGen CPU Reference | **Audited PASS (Ready to Land)** | G2 landed (`a10a78b`) |
+| G4 | Metal Kernels & End-to-End Parity | **G4-KERNELS Landed (`dd71ad8`)**; G4-PARITY unblocked after G3 landing | G3 + `G4-KERNELS` landed |
 | G5 | Learned Model | Planned | G4 pass |
 | G6 | Performance & Concurrency | Planned | G5 pass |
 | G7 | Packaging & Release | Planned | G6 pass |
@@ -46,6 +46,8 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 5. Verification Evidence Log
 
+- **Gate G4-KERNELS landed & pushed (`698ff1f`, `dd71ad8`, 2026-12-08):** Unified `main` verified with `zig build` (MSL 4.1 & 4.0) and `zig build test --summary all` (**47/47 tests pass** live on Apple M5 Max, `7s`, `MaxRSS: 141M`); pushed `main` to SSH `origin` (`git@github.com:CerebralCoding/refract.git`).
+- **`G3-REC` audit (PASS, 2026-12-08):** Independently audited commit `9d164ada8d95252c6862b774ff946fa9050c54bd` on `swarm-gen-cpu-6c346916` (`8 files, +1978 / -156`, human author, zero AI attribution, untouched `src/metal/**`/`kernels/**`/`build.zig`). Verified `zig build` (exit 0, sandboxed) and `zig build test --summary all` (unsandboxed on Apple M5 Max: **47/47 tests passed**, `13s`, `MaxRSS: 149M`, zero leaks), verified Theorem B.6 exact-consistency (`<=1e-5` on `L=2` & `L=3`), first-meta-context bit-identity vs `.hier_gen_meta`, quantified drift on non-consistent weights, physical lower-encoder KV+weight release (`0` bytes + bit-identical post-release decode), explicit `LowerEncodersReleased` / `fallback_reencode_count`, `>=10*B` cache scaling, `L=1` guards, and clean-room hygiene (`rg` 0 matches).
 - **Gate G2 landed on `main` (`e39dba2`, `a10a78b`, 2026-12-08):** Unified `main` verified with `zig build` (exit 0) and `zig build test --summary all` (**40/40 tests pass** live on Apple M5 Max, `6s`, zero leaks).
 - **`G4-KERNELS` audit (PASS, 2026-12-08):** Independently audited commit `af428520f585409c899feb7695f48a84fbe28529` on `swarm-metal-kernels-8bb75169` (`6 files, +3144 lines`, human author, zero AI attribution). Verified `zig build` (MSL 4.1, `-fno-fast-math`, exit 0), `zig build -Dmetal-std=metal4.0` (exit 0), `zig build test --summary all` (unsandboxed on Apple M5 Max: **36/36 tests passed**, `3s`, `MaxRSS: 101M`, zero buffer leaks), verified all 12 independently authored MSL FP32 kernels, strict NaN future-KV causality, tiled `simdgroup_float8x8` bounds safety, single-CB 16/32-dispatch Transformer block parity (`<=1e-4`), and clean-room hygiene (`rg` 0 matches).
 - **Gate G1 & Track C1 landed on `main` (`5179614`, `1f7207f`, `b8870c1`, 2026-12-08):** Unified `main` verified with `zig build` (exit 0), `zig build test --summary all` (**29/29 tests pass** live on Apple M5 Max, zero leaks), and `zig build run -- probe` (`PASS`).
