@@ -33,6 +33,13 @@ pub const SMOLPHOTON_L2_U7_ADAPTER_PARAMS: u64 = 9_740_160;
 /// Exact `SmolPHOTON-L2-U7` lower-encoder parameter count released in RecGen (`enc_embed` + `enc[1]`).
 pub const SMOLPHOTON_L2_U7_LOWER_ENCODER_PARAMS: u64 = 31_859_136;
 
+/// Exact zero-drop `SmolPHOTON-360M-L2-U8` parameter count (32 layers = 4 stacks x 8 layers, 0 dropped).
+pub const SMOLPHOTON_360M_L2_U8_EXACT_PARAMS: u64 = 428_188_800;
+/// Exact `SmolPHOTON-360M-L2-U8` Arm B frozen-backbone adapter trainable parameter count.
+pub const SMOLPHOTON_360M_L2_U8_ADAPTER_PARAMS: u64 = 19_182_720;
+/// Exact `SmolPHOTON-360M-L2-U8` lower-encoder parameter count released in RecGen (`enc_embed` + `enc[1]`).
+pub const SMOLPHOTON_360M_L2_U8_LOWER_ENCODER_PARAMS: u64 = 90_456_000;
+
 /// Canonical `SmolPHOTON-L2-U7` configuration (`L=2, C=[4,4], R=[2,2], D_0_enc=144, D=576, d_ff=1536, 9/3 GQA, n_layers=7`).
 pub fn smolPhotonL2U7Config() PhotonConfig {
     return PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
@@ -50,6 +57,118 @@ pub fn smolPhotonL2U7Config() PhotonConfig {
         .chunker_type = .rmsnorm_linear,
         .start_latent_mode = .learned,
     }) catch unreachable;
+}
+
+/// Canonical zero-drop `SmolPHOTON-360M-L2-U8` configuration (`L=2, C=[4,4], R=[2,2], D_0_enc=240, D=960, d_ff=2560, 15/5 GQA, n_layers=8`).
+pub fn smolPhoton360ML2U8Config() PhotonConfig {
+    return PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
+        .vocab_size = 49152,
+        .d_0_enc = 240,
+        .d_model = 960,
+        .d_ff = 2560,
+        .n_heads = 15,
+        .n_kv_heads = 5,
+        .head_dim = 64,
+        .n_layers = 8,
+        .rope_theta = 100000.0,
+        .norm_eps = 1e-5,
+        .level1_chunker_type = .concat,
+        .chunker_type = .rmsnorm_linear,
+        .start_latent_mode = .learned,
+    }) catch unreachable;
+}
+
+pub const ConversionPreset = enum {
+    auto,
+    smol135m,
+    smol360m,
+
+    pub fn parse(text: []const u8) ?ConversionPreset {
+        if (std.mem.eql(u8, text, "auto")) return .auto;
+        if (std.mem.eql(u8, text, "smol135m")) return .smol135m;
+        if (std.mem.eql(u8, text, "smol360m")) return .smol360m;
+        return null;
+    }
+
+    pub fn name(self: ConversionPreset) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .smol135m => "smol135m",
+            .smol360m => "smol360m",
+        };
+    }
+};
+
+pub const TargetSpec = struct {
+    resolved_preset: ConversionPreset,
+    target_cfg: PhotonConfig,
+    mapping: LayerMapping,
+    dropped_layers: usize,
+    top_enc_teacher_layer: usize,
+    teacher_label: []const u8,
+    target_label: []const u8,
+    file_prefix: []const u8,
+};
+
+/// Resolves an `L=2` (`C=[4,4], R=[2,2]`) PHOTON conversion target from any `LlamaForCausalLM`
+/// `TeacherConfig` and optional explicit `--preset <auto|smol135m|smol360m>`.
+pub fn resolveTargetSpec(
+    teacher_cfg: TeacherConfig,
+    preset: ConversionPreset,
+) (InitError || photon.PhotonError)!TargetSpec {
+    switch (preset) {
+        .smol135m => {
+            if (!teacher_cfg.isSmolLm2_135M()) return error.IncompatibleDimensions;
+            const target_cfg = smolPhotonL2U7Config();
+            const mapping = try computeLayerMapping(teacher_cfg.n_layers, target_cfg.n_layers);
+            return .{
+                .resolved_preset = .smol135m,
+                .target_cfg = target_cfg,
+                .mapping = mapping,
+                .dropped_layers = mapping.droppedLayers(teacher_cfg.n_layers),
+                .top_enc_teacher_layer = mapping.topEncoderTeacherLayer(),
+                .teacher_label = "SmolLM2-135M",
+                .target_label = "SmolPHOTON-L2-U7",
+                .file_prefix = "smolphoton-l2-u7",
+            };
+        },
+        .smol360m => {
+            if (!teacher_cfg.isSmolLm2_360M()) return error.IncompatibleDimensions;
+            const target_cfg = smolPhoton360ML2U8Config();
+            const mapping = try computeLayerMapping(teacher_cfg.n_layers, target_cfg.n_layers);
+            return .{
+                .resolved_preset = .smol360m,
+                .target_cfg = target_cfg,
+                .mapping = mapping,
+                .dropped_layers = mapping.droppedLayers(teacher_cfg.n_layers),
+                .top_enc_teacher_layer = mapping.topEncoderTeacherLayer(),
+                .teacher_label = "SmolLM2-360M",
+                .target_label = "SmolPHOTON-360M-L2-U8",
+                .file_prefix = "smolphoton-360m-l2-u8",
+            };
+        },
+        .auto => {
+            if (teacher_cfg.isSmolLm2_135M()) {
+                return resolveTargetSpec(teacher_cfg, .smol135m);
+            }
+            if (teacher_cfg.isSmolLm2_360M()) {
+                return resolveTargetSpec(teacher_cfg, .smol360m);
+            }
+            const n_per_stack = teacher_cfg.n_layers / 4;
+            const target_cfg = try buildL2TargetConfig(teacher_cfg, n_per_stack, 4, 4, 2, 2);
+            const mapping = try computeLayerMapping(teacher_cfg.n_layers, n_per_stack);
+            return .{
+                .resolved_preset = .auto,
+                .target_cfg = target_cfg,
+                .mapping = mapping,
+                .dropped_layers = mapping.droppedLayers(teacher_cfg.n_layers),
+                .top_enc_teacher_layer = mapping.topEncoderTeacherLayer(),
+                .teacher_label = "LlamaForCausalLM",
+                .target_label = "PHOTON-L2",
+                .file_prefix = "photon-l2",
+            };
+        },
+    }
 }
 
 /// Constructs a validated `L=2` PHOTON target config derived from any dense `TeacherConfig`.
@@ -103,10 +222,19 @@ pub const LayerMapping = struct {
     dec2_start: usize,
     dec1_start: usize,
     layers_per_stack: usize,
+
+    pub fn droppedLayers(self: LayerMapping, teacher_layers: usize) usize {
+        return teacher_layers - 4 * self.layers_per_stack;
+    }
+
+    pub fn topEncoderTeacherLayer(self: LayerMapping) usize {
+        return self.enc2_start + self.layers_per_stack - 1;
+    }
 };
 
 /// Canonical symmetric teacher-layer partition for `L=2` uniform-stack PHOTON (`CONVERSION_DESIGN.md` §1.2):
-/// For `N=30, n=7`: `enc[1]=0..6`, `enc[2]=7..13`, drops middle `14..15`, `dec[2]=16..22`, `dec[1]=23..29`.
+/// - For `N=30, n=7`: `enc[1]=0..6`, `enc[2]=7..13`, drops middle `14..15`, `dec[2]=16..22`, `dec[1]=23..29`.
+/// - For `N=32, n=8`: `enc[1]=0..7`, `enc[2]=8..15`, zero dropped layers, `dec[2]=16..23`, `dec[1]=24..31`.
 pub fn computeLayerMapping(teacher_layers: usize, layers_per_stack: usize) InitError!LayerMapping {
     if (layers_per_stack == 0 or teacher_layers < 4 * layers_per_stack) {
         return error.InsufficientTeacherLayers;

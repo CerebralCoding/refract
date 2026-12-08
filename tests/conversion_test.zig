@@ -128,6 +128,180 @@ test "conversion: exact SmolLM2-135M and SmolPHOTON-L2-U7 parameter counts and c
     try std.testing.expectEqual(@as(usize, 7), mapping.enc2_start);
     try std.testing.expectEqual(@as(usize, 16), mapping.dec2_start);
     try std.testing.expectEqual(@as(usize, 23), mapping.dec1_start);
+    try std.testing.expectEqual(@as(usize, 2), mapping.droppedLayers(30));
+    try std.testing.expectEqual(@as(usize, 13), mapping.topEncoderTeacherLayer());
+
+    const spec_auto = try conv_init.resolveTargetSpec(parsed_cfg, .auto);
+    try std.testing.expectEqual(conv_init.ConversionPreset.smol135m, spec_auto.resolved_preset);
+    try std.testing.expectEqual(@as(usize, 2), spec_auto.dropped_layers);
+    try std.testing.expectEqualStrings("smolphoton-l2-u7", spec_auto.file_prefix);
+}
+
+test "conversion: exact SmolLM2-360M and zero-drop SmolPHOTON-360M-L2-U8 parameter counts, preset resolution, and 32-layer partition" {
+    const allocator = std.testing.allocator;
+
+    const t_cfg = teacher.TeacherConfig.smolLm2_360M();
+    try t_cfg.validate();
+    try std.testing.expectEqual(@as(u64, 361_821_120), t_cfg.totalParams());
+
+    const json_360m =
+        \\{
+        \\  "architectures": ["LlamaForCausalLM"],
+        \\  "attention_bias": false,
+        \\  "attention_dropout": 0.0,
+        \\  "bos_token_id": 0,
+        \\  "eos_token_id": 0,
+        \\  "hidden_act": "silu",
+        \\  "hidden_size": 960,
+        \\  "initializer_range": 0.02,
+        \\  "intermediate_size": 2560,
+        \\  "is_llama_config": true,
+        \\  "max_position_embeddings": 8192,
+        \\  "model_type": "llama",
+        \\  "num_attention_heads": 15,
+        \\  "num_hidden_layers": 32,
+        \\  "num_key_value_heads": 5,
+        \\  "pretraining_tp": 1,
+        \\  "rms_norm_eps": 1e-05,
+        \\  "rope_interleaved": false,
+        \\  "rope_scaling": null,
+        \\  "rope_theta": 100000,
+        \\  "tie_word_embeddings": true,
+        \\  "torch_dtype": "bfloat16",
+        \\  "vocab_size": 49152
+        \\}
+    ;
+    const parsed_cfg = try teacher.TeacherConfig.parseConfigJson(allocator, json_360m);
+    try std.testing.expectEqual(@as(u64, 361_821_120), parsed_cfg.totalParams());
+    try std.testing.expectEqual(@as(usize, 64), parsed_cfg.head_dim);
+    try std.testing.expect(parsed_cfg.isSmolLm2_360M());
+
+    // Automatic config.json detection AND explicit `--preset smol360m` resolve zero-drop SmolPHOTON-360M-L2-U8.
+    const spec_auto = try conv_init.resolveTargetSpec(parsed_cfg, .auto);
+    const spec_explicit = try conv_init.resolveTargetSpec(parsed_cfg, .smol360m);
+    try std.testing.expectEqual(conv_init.ConversionPreset.smol360m, spec_auto.resolved_preset);
+    try std.testing.expectEqual(conv_init.ConversionPreset.smol360m, spec_explicit.resolved_preset);
+    try std.testing.expectEqual(@as(usize, 0), spec_auto.dropped_layers);
+    try std.testing.expectEqual(@as(usize, 15), spec_auto.top_enc_teacher_layer);
+    try std.testing.expectEqualStrings("smolphoton-360m-l2-u8", spec_auto.file_prefix);
+    try std.testing.expectError(error.IncompatibleDimensions, conv_init.resolveTargetSpec(parsed_cfg, .smol135m));
+
+    // Exact zero-drop 32-layer partition: enc[1]=0..7, enc[2]=8..15, dec[2]=16..23, dec[1]=24..31.
+    try std.testing.expectEqual(@as(usize, 0), spec_auto.mapping.enc1_start);
+    try std.testing.expectEqual(@as(usize, 8), spec_auto.mapping.enc2_start);
+    try std.testing.expectEqual(@as(usize, 16), spec_auto.mapping.dec2_start);
+    try std.testing.expectEqual(@as(usize, 24), spec_auto.mapping.dec1_start);
+    try std.testing.expectEqual(@as(usize, 8), spec_auto.mapping.layers_per_stack);
+
+    // Exact total parameter count (428,188,800) via both param_count and canonical RFRT v1 manifest!
+    const p_cfg = spec_auto.target_cfg;
+    try p_cfg.validate();
+    try std.testing.expectEqual(@as(usize, 240), p_cfg.d_0_enc);
+    try std.testing.expectEqual(@as(usize, 960), p_cfg.d_model);
+    try std.testing.expectEqual(@as(usize, 2560), p_cfg.d_ff);
+    try std.testing.expectEqual(@as(usize, 15), p_cfg.n_heads);
+    try std.testing.expectEqual(@as(usize, 5), p_cfg.n_kv_heads);
+    try std.testing.expectEqual(@as(usize, 8), p_cfg.n_layers);
+
+    const breakdown = try photon.param_count.compute(&p_cfg);
+    try std.testing.expectEqual(conv_init.SMOLPHOTON_360M_L2_U8_EXACT_PARAMS, breakdown.total);
+    try std.testing.expectEqual(@as(u64, 428_188_800), breakdown.total);
+
+    const meta = try generation.configToMeta(&p_cfg, 8192);
+    var manifest = try model.generateExpectedManifest(allocator, &meta);
+    defer manifest.deinit();
+    try std.testing.expectEqual(@as(u64, 428_188_800), try manifest.totalParameters());
+
+    // Exact lower-encoder releasable count (90,456,000): enc_embed (11,796,480) + enc[1] 8 layers (78,658,560) + norm (960).
+    var lower_enc_params: u64 = 0;
+    for (manifest.tensors) |t| {
+        if (t.group == .lower_encoder) {
+            lower_enc_params += @intCast(t.shape.numel() catch unreachable);
+        }
+    }
+    try std.testing.expectEqual(conv_init.SMOLPHOTON_360M_L2_U8_LOWER_ENCODER_PARAMS, lower_enc_params);
+    try std.testing.expectEqual(@as(u64, 90_456_000), lower_enc_params);
+    // Resident decode params (337,732,800) are strictly fewer than the 361,821,120-param dense teacher!
+    try std.testing.expectEqual(@as(u64, 337_732_800), breakdown.total - lower_enc_params);
+    try std.testing.expect(breakdown.total - lower_enc_params < t_cfg.totalParams());
+
+    // Exact Arm B adapter count (19,182,720):
+    // enc_embed (11,796,480) + chunker[2] (3,691,200) + conv[1] (1,845,120) + conv[2] (1,845,120) + start_latent (960) + 4*final_norm (3,840).
+    const expected_adapters: u64 = breakdown.enc_embed +
+        breakdown.levels[1].chunker +
+        breakdown.levels[0].converter +
+        breakdown.levels[1].converter +
+        breakdown.start_latent +
+        4 * @as(u64, p_cfg.d_model);
+    try std.testing.expectEqual(conv_init.SMOLPHOTON_360M_L2_U8_ADAPTER_PARAMS, expected_adapters);
+    try std.testing.expectEqual(@as(u64, 19_182_720), expected_adapters);
+
+    // Generic LlamaForCausalLM auto-detection (e.g. 24-layer custom teacher -> zero-drop n_layers=6/stack).
+    const generic_cfg = teacher.TeacherConfig{
+        .vocab_size = 32000,
+        .d_model = 512,
+        .d_ff = 1536,
+        .n_heads = 8,
+        .n_kv_heads = 4,
+        .head_dim = 64,
+        .n_layers = 24,
+        .rope_theta = 500000.0,
+        .norm_eps = 1e-5,
+        .tie_word_embeddings = false,
+    };
+    const generic_spec = try conv_init.resolveTargetSpec(generic_cfg, .auto);
+    try std.testing.expectEqual(conv_init.ConversionPreset.auto, generic_spec.resolved_preset);
+    try std.testing.expectEqual(@as(usize, 6), generic_spec.target_cfg.n_layers);
+    try std.testing.expectEqual(@as(usize, 128), generic_spec.target_cfg.d_0_enc);
+    try std.testing.expectEqual(@as(usize, 0), generic_spec.dropped_layers);
+    try std.testing.expectEqual(@as(usize, 11), generic_spec.top_enc_teacher_layer);
+
+    // Zero-drop layer cloning verification on a tiny 8-layer teacher (`n_layers=2` per stack, 0 dropped).
+    const tiny8_cfg = teacher.TeacherConfig{
+        .vocab_size = 48,
+        .d_model = 32,
+        .d_ff = 64,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 8,
+        .rope_theta = 100000.0,
+        .norm_eps = 1e-5,
+        .tie_word_embeddings = true,
+    };
+    var tw8 = try teacher.TeacherWeights.allocZeroed(allocator, tiny8_cfg);
+    defer tw8.deinit();
+    var rng = reference.DeterministicRng.init(360);
+    for (try tw8.embed_tokens.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+    @memset(try tw8.final_norm.asSliceMut(f32), 1.0);
+    for (tw8.layers, 0..) |*lay, li| {
+        @memset(try lay.attn_norm.asSliceMut(f32), 1.0);
+        @memset(try lay.ffn_norm.asSliceMut(f32), 1.0);
+        @memset(try lay.w_q.asSliceMut(f32), @as(f32, @floatFromInt(li + 1)) * 0.125);
+        @memset(try lay.w_k.asSliceMut(f32), 0.01);
+        @memset(try lay.w_v.asSliceMut(f32), 0.01);
+        @memset(try lay.w_o.asSliceMut(f32), 0.01);
+        @memset(try lay.w_gate.asSliceMut(f32), 0.01);
+        @memset(try lay.w_up.asSliceMut(f32), 0.01);
+        @memset(try lay.w_down.asSliceMut(f32), 0.01);
+    }
+    const spec8 = try conv_init.resolveTargetSpec(tiny8_cfg, .auto);
+    try std.testing.expectEqual(@as(usize, 0), spec8.dropped_layers);
+    var pw8 = try conv_init.initPhotonFromTeacher(allocator, &tw8, spec8.target_cfg, .{
+        .seed = 42,
+        .use_svd_enc_embed = true,
+        .num_threads = 2,
+    });
+    defer pw8.deinit();
+    // Every teacher layer 0..7 is preserved contiguously across enc[1], enc[2], dec[2], dec[1]!
+    try std.testing.expectEqual(@as(f32, 0.125), (try pw8.levels[0].encoder.layers[0].w_q.asSliceConst(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 0.250), (try pw8.levels[0].encoder.layers[1].w_q.asSliceConst(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 0.375), (try pw8.levels[1].encoder.layers[0].w_q.asSliceConst(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 0.500), (try pw8.levels[1].encoder.layers[1].w_q.asSliceConst(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 0.625), (try pw8.levels[1].decoder.layers[0].w_q.asSliceConst(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 0.750), (try pw8.levels[1].decoder.layers[1].w_q.asSliceConst(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 0.875), (try pw8.levels[0].decoder.layers[0].w_q.asSliceConst(f32))[0]);
+    try std.testing.expectEqual(@as(f32, 1.000), (try pw8.levels[0].decoder.layers[1].w_q.asSliceConst(f32))[0]);
 }
 
 test "conversion: tiny teacher forward, KV-cached parity, and L=2 PHOTON partitioning + SVD init" {

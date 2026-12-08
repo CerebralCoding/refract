@@ -14,6 +14,7 @@ const CliOptions = struct {
     hf_dir: []const u8 = "/Users/sebastian/Developer/refract/zig-out/hf-cache/SmolLM2-135M",
     corpus_dir: []const u8 = "/Users/sebastian/Developer/refract/zig-out/hf-cache/wikitext2",
     out_dir: []const u8 = "/Users/sebastian/Developer/refract/zig-out/models",
+    preset: conv_init.ConversionPreset = .auto,
     seq_len: usize = 64,
     batch_size: usize = 8,
     train_windows_cap: usize = 256,
@@ -51,6 +52,10 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.out_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--preset")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.preset = conv_init.ConversionPreset.parse(args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--seq-len")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -143,7 +148,7 @@ fn printEscaped(out: *Io.Writer, text: []const u8) !void {
     }
 }
 
-/// Computes max absolute difference across all frozen Arm B weights (`dec_embed`, `lm_head`, and all 28 Transformer layers).
+/// Computes max absolute difference across all frozen Arm B weights (`dec_embed`, `lm_head`, and all Transformer layers).
 fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.PhotonWeights) !f32 {
     var max_diff: f32 = 0.0;
     const sliceDiff = struct {
@@ -198,18 +203,19 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_fw.interface;
 
     const opts = parseArgs(args) catch {
-        try out.writeAll("Usage: refract-convert [--hf-dir <dir>] [--corpus-dir <dir>] [--out-dir <dir>] [--seq-len <T>] [--batch <B>] [--arm-b-steps <N>] [--arm-c-steps <N>] [--threads <K>]\n");
+        try out.writeAll("Usage: refract-convert [--preset <auto|smol135m|smol360m>] [--hf-dir <dir>] [--corpus-dir <dir>] [--out-dir <dir>] [--seq-len <T>] [--batch <B>] [--arm-b-steps <N>] [--arm-c-steps <N>] [--threads <K>]\n");
         try out.flush();
         std.process.exit(2);
     } orelse {
         try out.writeAll(
-            \\Refract C2-SMOL135M Pure-Zig Dense-to-PHOTON Conversion & Distillation Pipeline
+            \\Refract Pure-Zig Dense LlamaForCausalLM -> PHOTON Conversion & Distillation Pipeline
             \\
             \\Usage:
             \\  zig build convert -Doptimize=ReleaseFast -- [options]
             \\
             \\Options:
-            \\  --hf-dir <dir>         SmolLM2-135M directory (config.json, tokenizer.json, model.safetensors)
+            \\  --preset <auto|smol135m|smol360m>  Target PHOTON preset (default: auto from config.json)
+            \\  --hf-dir <dir>         HF teacher directory (config.json, tokenizer.json, model.safetensors)
             \\  --corpus-dir <dir>     WikiText-2 HF Datasets Server JSON directory (train_*.json, val_*.json)
             \\  --out-dir <dir>        Output directory for validated RFRT v1 .rfrt checkpoints
             \\  --seq-len <T>          Sequence length divisible by 16 (default: 64)
@@ -217,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --train-windows <N>    Max training windows for distillation cache (default: 256)
             \\  --eval-windows <N>     Held-out validation windows (default: 24)
             \\  --arm-b-steps <N>      Arm B frozen-backbone adapter steps (default: 120)
-            \\  --arm-c-steps <N>      Arm C selective-unfreeze steps per alpha (default: 120)
+            \\  --arm-c-steps <N>      Arm C selective-unfreeze steps per alpha (0 to skip; default: 120)
             \\  --adapter-lr <F>       Arm B peak adapter LR (default: 0.001)
             \\  --arm-c-lr <F>         Arm C peak adapter LR (default: 0.0005)
             \\  --alpha <F>            Primary L_rec weight (default: 0.25)
@@ -235,21 +241,7 @@ pub fn main(init: std.process.Init) !void {
     const num_threads = if (opts.threads > 0) opts.threads else teacher.defaultThreadCount(16);
     const t_pipeline_start = nowNs();
 
-    try out.print("=== Refract C2-SMOL135M Pure-Zig SmolLM2-135M -> SmolPHOTON-L2-U7 Conversion ===\n", .{});
-    try out.print("hf_dir={s}\ncorpus_dir={s}\nout_dir={s}\n", .{ opts.hf_dir, opts.corpus_dir, opts.out_dir });
-    try out.print("threads={d} seq_len={d} batch={d} arm_b_steps={d} arm_c_steps={d} alpha={d:.2} tau={d:.1} seed={d}\n\n", .{
-        num_threads,
-        opts.seq_len,
-        opts.batch_size,
-        opts.arm_b_steps,
-        opts.arm_c_steps,
-        opts.alpha,
-        opts.distill_temp,
-        opts.seed,
-    });
-    try out.flush();
-
-    // 1. Load BPE Tokenizer & SmolLM2-135M Teacher
+    // 1. Load BPE Tokenizer & Dense LlamaForCausalLM Teacher
     const t_load_start = nowNs();
     var hf_dir = try Io.Dir.cwd().openDir(io, opts.hf_dir, .{});
     defer hf_dir.close(io);
@@ -259,13 +251,53 @@ pub fn main(init: std.process.Init) !void {
     var t_weights = try teacher.TeacherWeights.loadFromDir(gpa, io, opts.hf_dir);
     defer t_weights.deinit();
 
-    try out.print("[1/6] Loaded SmolLM2-135M teacher ({d} params, {d} layers, D={d}, d_ff={d}, GQA={d}/{d}, V={d}, tied={}) + BPE tokenizer ({d} vocab, {d} merges) in {d:.2}s\n", .{
+    const spec = try conv_init.resolveTargetSpec(t_weights.config, opts.preset);
+    const target_cfg = spec.target_cfg;
+    const max_seq_len_u32: u32 = @intCast(t_weights.config.max_position_embeddings);
+    const total_steps_label: usize = if (opts.arm_c_steps > 0) 6 else 5;
+
+    try out.print("=== Refract Pure-Zig {s} -> {s} Conversion (preset={s}, resolved={s}) ===\n", .{
+        spec.teacher_label,
+        spec.target_label,
+        opts.preset.name(),
+        spec.resolved_preset.name(),
+    });
+    try out.print("hf_dir={s}\ncorpus_dir={s}\nout_dir={s}\n", .{ opts.hf_dir, opts.corpus_dir, opts.out_dir });
+    try out.print("threads={d} seq_len={d} batch={d} arm_b_steps={d} arm_c_steps={d} alpha={d:.2} tau={d:.1} seed={d}\n", .{
+        num_threads,
+        opts.seq_len,
+        opts.batch_size,
+        opts.arm_b_steps,
+        opts.arm_c_steps,
+        opts.alpha,
+        opts.distill_temp,
+        opts.seed,
+    });
+    try out.print("partition: L=2 C=[4,4] R=[2,2] D_0_enc={d} D={d} d_ff={d} n_layers={d}/stack enc1={d}..{d} enc2={d}..{d} dec2={d}..{d} dec1={d}..{d} dropped_layers={d}\n\n", .{
+        target_cfg.d_0_enc,
+        target_cfg.d_model,
+        target_cfg.d_ff,
+        target_cfg.n_layers,
+        spec.mapping.enc1_start,
+        spec.mapping.enc1_start + spec.mapping.layers_per_stack - 1,
+        spec.mapping.enc2_start,
+        spec.mapping.enc2_start + spec.mapping.layers_per_stack - 1,
+        spec.mapping.dec2_start,
+        spec.mapping.dec2_start + spec.mapping.layers_per_stack - 1,
+        spec.mapping.dec1_start,
+        spec.mapping.dec1_start + spec.mapping.layers_per_stack - 1,
+        spec.dropped_layers,
+    });
+    try out.print("[1/{d}] Loaded {s} teacher ({d} params, {d} layers, D={d}, d_ff={d}, GQA={d}/{d}, head_dim={d}, V={d}, tied={}) + BPE tokenizer ({d} vocab, {d} merges) in {d:.2}s\n", .{
+        total_steps_label,
+        spec.teacher_label,
         t_weights.totalParams(),
         t_weights.config.n_layers,
         t_weights.config.d_model,
         t_weights.config.d_ff,
         t_weights.config.n_heads,
         t_weights.config.n_kv_heads,
+        t_weights.config.head_dim,
         t_weights.config.vocab_size,
         t_weights.config.tie_word_embeddings,
         tok.vocabSize(),
@@ -286,7 +318,8 @@ pub fn main(init: std.process.Init) !void {
     const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.seq_len, opts.seq_len, opts.eval_windows_cap);
     defer gpa.free(val_windows);
 
-    try out.print("[2/6] Tokenized WikiText-2 (Salesforce/wikitext wikitext-2-raw-v1): train_tokens={d} ({d} windows x {d}), val_tokens={d} ({d} held-out windows x {d}) in {d:.2}s\n", .{
+    try out.print("[2/{d}] Tokenized WikiText-2 (Salesforce/wikitext wikitext-2-raw-v1): train_tokens={d} ({d} windows x {d}), val_tokens={d} ({d} held-out windows x {d}) in {d:.2}s\n", .{
+        total_steps_label,
         train_tokens.len,
         train_windows.len,
         opts.seq_len,
@@ -316,7 +349,9 @@ pub fn main(init: std.process.Init) !void {
     const arm0_prose_text = try tok.decode(gpa, arm0_prose_ids);
     defer gpa.free(arm0_prose_text);
 
-    try out.print("[3/6] Arm 0 (Teacher SmolLM2-135M): val_nll={d:.4} val_ppl={d:.3} (targets={d}) in {d:.2}s\n", .{
+    try out.print("[3/{d}] Arm 0 (Teacher {s}): val_nll={d:.4} val_ppl={d:.3} (targets={d}) in {d:.2}s\n", .{
+        total_steps_label,
+        spec.teacher_label,
         arm0_eval.token_nll,
         arm0_eval.perplexity,
         arm0_eval.total_targets,
@@ -331,14 +366,19 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("\"\n");
     try out.flush();
 
-    // Compute empirical mean hidden state of teacher layer 13 for `start_latent` initialization
+    // Compute empirical mean hidden state of top encoder teacher layer for `start_latent` initialization
     const calib_count = @min(val_windows.len, 4);
-    const start_latent_mean = try teacher.computeEmpiricalLayerMean(gpa, &t_weights, train_windows[0..@min(train_windows.len, @max(calib_count, 4))], 13, num_threads);
+    const start_latent_mean = try teacher.computeEmpiricalLayerMean(
+        gpa,
+        &t_weights,
+        train_windows[0..@min(train_windows.len, @max(calib_count, 4))],
+        spec.top_enc_teacher_layer,
+        num_threads,
+    );
     defer gpa.free(start_latent_mean);
 
-    // 4. Arm A: Zero-Init Control (`SmolPHOTON-L2-U7`, 165,485,952 params, 0 gradient steps)
+    // 4. Arm A: Zero-Init Control (0 gradient steps)
     const t_arma_start = nowNs();
-    const target_cfg = conv_init.smolPhotonL2U7Config();
     var arm_a_w = try conv_init.initPhotonFromTeacher(gpa, &t_weights, target_cfg, .{
         .seed = opts.seed,
         .use_svd_enc_embed = true,
@@ -347,14 +387,16 @@ pub fn main(init: std.process.Init) !void {
     });
     defer arm_a_w.deinit();
 
+    var fname_buf: [160]u8 = undefined;
+    const arm_a_fname = std.fmt.bufPrint(&fname_buf, "{s}-zero-init.rfrt", .{spec.file_prefix}) catch unreachable;
     const arm_a_export = try conv_init.exportConvertedCheckpointFile(
         gpa,
         io,
         &arm_a_w,
         opts.out_dir,
-        "smolphoton-l2-u7-zero-init.rfrt",
+        arm_a_fname,
         opts.seed,
-        8192,
+        max_seq_len_u32,
     );
     const arm_a_eval = try calibrate.evalPhotonFast(gpa, &arm_a_w, val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, num_threads);
     const arm_a_drift = try calibrate.evalBpeRolloutDrift(gpa, &arm_a_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens);
@@ -363,8 +405,11 @@ pub fn main(init: std.process.Init) !void {
     const arm_a_rec_text = try calibrate.generatePhotonBpeText(gpa, &arm_a_w, &tok, .rec_gen, opts.prompt, opts.gen_tokens);
     defer gpa.free(arm_a_rec_text);
 
-    try out.print("[4/6] Arm A (Zero-Init Control): params={d} val_nll={d:.4} val_ppl={d:.3} val_lrec={d:.4} drift_kl={d:.4} agree={d:.1}% sha256={s} ({d:.2}s)\n", .{
+    try out.print("[4/{d}] Arm A (Zero-Init {s}): params={d} bytes={d} val_nll={d:.4} val_ppl={d:.3} val_lrec={d:.4} drift_kl={d:.4} agree={d:.1}% sha256={s} ({d:.2}s)\n", .{
+        total_steps_label,
+        spec.target_label,
         arm_a_export.total_params,
+        arm_a_export.byte_size,
         arm_a_eval.token_nll,
         arm_a_eval.perplexity,
         arm_a_eval.rec_loss,
@@ -382,7 +427,7 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("\"\n");
     try out.flush();
 
-    // Precompute teacher top-K soft targets once for Arm B & Arm C distillation
+    // Precompute teacher top-K soft targets once for Arm B (& optional Arm C) distillation
     const t_distill_start = nowNs();
     try out.print("\n[Precompute] Caching teacher top-{d} soft targets (tau={d:.1}) for {d} train windows...\n", .{
         calibrate.DISTILL_TOP_K,
@@ -402,12 +447,13 @@ pub fn main(init: std.process.Init) !void {
     try out.print("  Done in {d:.2}s.\n\n", .{formatSec(nowNs() -| t_distill_start)});
     try out.flush();
 
-    // 5. Arm B: Frozen-Backbone Adapter Calibration (9,740,160 trainable params)
+    // 5. Arm B: Frozen-Backbone Adapter Calibration
     var arm_b_w = try arm_a_w.clone(gpa);
     defer arm_b_w.deinit();
 
     const arm_b_mask = calibrate.TrainableMask.armBAdaptersOnly(&target_cfg);
-    try out.print("[5/6] Arm B (Frozen-Backbone Adapter Calibration: trainable={d} / {d}, alpha={d:.2}, steps={d})...\n", .{
+    try out.print("[5/{d}] Arm B (Frozen-Backbone Adapter Calibration: trainable={d} / {d}, alpha={d:.2}, steps={d})...\n", .{
+        total_steps_label,
         arm_b_mask.countTrainableParams(&arm_b_w),
         arm_b_w.totalParams(),
         opts.alpha,
@@ -445,22 +491,29 @@ pub fn main(init: std.process.Init) !void {
     );
 
     const frozen_delta = try maxFrozenDelta(&arm_a_w, &arm_b_w);
+    const arm_b_fname = std.fmt.bufPrint(&fname_buf, "{s}-arm-b.rfrt", .{spec.file_prefix}) catch unreachable;
     const arm_b_export = try conv_init.exportConvertedCheckpointFile(
         gpa,
         io,
         &arm_b_w,
         opts.out_dir,
-        "smolphoton-l2-u7-arm-b.rfrt",
+        arm_b_fname,
         opts.seed + 100,
-        8192,
+        max_seq_len_u32,
     );
     const arm_b_drift = try calibrate.evalBpeRolloutDrift(gpa, &arm_b_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens);
+    const arm_b_meta_drift = try calibrate.evalBpeRolloutDrift(gpa, &arm_b_w, &tok, opts.prompt, .hier_gen_meta, .rec_gen, opts.drift_tokens);
     const arm_b_hier_text = try calibrate.generatePhotonBpeText(gpa, &arm_b_w, &tok, .hier_gen, opts.prompt, opts.gen_tokens);
     defer gpa.free(arm_b_hier_text);
     const arm_b_rec_text = try calibrate.generatePhotonBpeText(gpa, &arm_b_w, &tok, .rec_gen, opts.prompt, opts.gen_tokens);
     defer gpa.free(arm_b_rec_text);
+    const arm_b_prose_hier = try calibrate.generatePhotonBpeText(gpa, &arm_b_w, &tok, .hier_gen, prose_prompt, opts.gen_tokens);
+    defer gpa.free(arm_b_prose_hier);
+    const arm_b_prose_rec = try calibrate.generatePhotonBpeText(gpa, &arm_b_w, &tok, .rec_gen, prose_prompt, opts.gen_tokens);
+    defer gpa.free(arm_b_prose_rec);
 
-    try out.print("  Arm B Done: val_nll={d:.4} val_ppl={d:.3} val_lrec={d:.4} frozen_max_delta={e:.2} drift_kl={d:.4} agree={d:.1}% sha256={s} ({d:.2}s)\n", .{
+    try out.print("  Arm B Done: bytes={d} val_nll={d:.4} val_ppl={d:.3} val_lrec={d:.4} frozen_max_delta={e:.2} drift_kl={d:.4} agree={d:.1}% sha256={s} ({d:.2}s)\n", .{
+        arm_b_export.byte_size,
         arm_b_summary.val_eval.token_nll,
         arm_b_summary.val_eval.perplexity,
         arm_b_summary.val_eval.rec_loss,
@@ -470,14 +523,69 @@ pub fn main(init: std.process.Init) !void {
         arm_b_export.formatHex(),
         formatSec(arm_b_summary.elapsed_ns),
     });
-    try out.writeAll("      Arm B HierGen: \"");
+    try out.writeAll("      Arm B HierGen [p1]: \"");
     try printEscaped(out, opts.prompt);
     try printEscaped(out, arm_b_hier_text);
-    try out.writeAll("\"\n      Arm B RecGen : \"");
+    try out.writeAll("\"\n      Arm B RecGen  [p1]: \"");
     try printEscaped(out, opts.prompt);
     try printEscaped(out, arm_b_rec_text);
+    try out.writeAll("\"\n      Arm B HierGen [p2]: \"");
+    try printEscaped(out, prose_prompt);
+    try printEscaped(out, arm_b_prose_hier);
+    try out.writeAll("\"\n      Arm B RecGen  [p2]: \"");
+    try printEscaped(out, prose_prompt);
+    try printEscaped(out, arm_b_prose_rec);
     try out.writeAll("\"\n\n");
     try out.flush();
+
+    if (opts.arm_c_steps == 0) {
+        try out.print("=== Final {s} -> {s} Summary Table (Held-Out WikiText-2, {d} targets) ===\n", .{
+            spec.teacher_label,
+            spec.target_label,
+            arm0_eval.total_targets,
+        });
+        try out.print("arm                       | params      | trainable  | val_nll | val_ppl  | val_lrec | hier_rec_kl | max_logit | cos_dist | agree\n", .{});
+        try out.print("--------------------------+-------------+------------+---------+----------+----------+-------------+-----------+----------+------\n", .{});
+        try out.print("Arm 0 (Teacher)           | {d:11} | {d:10} | {d:7.4} | {d:8.3} | {d:8.4} |           - |         - |        - |     -\n", .{
+            t_weights.totalParams(),
+            @as(u64, 0),
+            arm0_eval.token_nll,
+            arm0_eval.perplexity,
+            arm0_eval.rec_loss,
+        });
+        try out.print("Arm A (Zero-Init)         | {d:11} | {d:10} | {d:7.4} | {d:8.3} | {d:8.4} | {d:11.4} | {d:9.4} | {d:8.4} | {d:4.1}%\n", .{
+            arm_a_export.total_params,
+            @as(u64, 0),
+            arm_a_eval.token_nll,
+            arm_a_eval.perplexity,
+            arm_a_eval.rec_loss,
+            arm_a_drift.mean_kl_divergence,
+            arm_a_drift.max_logit_abs_diff,
+            arm_a_drift.mean_rec_cosine_distance,
+            arm_a_drift.token_agreement_rate * 100.0,
+        });
+        try out.print("Arm B (Adapters Frozen)   | {d:11} | {d:10} | {d:7.4} | {d:8.3} | {d:8.4} | {d:11.4} | {d:9.4} | {d:8.4} | {d:4.1}%\n", .{
+            arm_b_export.total_params,
+            arm_b_summary.trainable_params,
+            arm_b_summary.val_eval.token_nll,
+            arm_b_summary.val_eval.perplexity,
+            arm_b_summary.val_eval.rec_loss,
+            arm_b_drift.mean_kl_divergence,
+            arm_b_drift.max_logit_abs_diff,
+            arm_b_drift.mean_rec_cosine_distance,
+            arm_b_drift.token_agreement_rate * 100.0,
+        });
+        try out.print("Arm B (meta vs rec a={d:.2}) |           - |          - |       - |        - |        - | {d:11.4} | {d:9.4} | {d:8.4} | {d:4.1}%\n", .{
+            opts.alpha,
+            arm_b_meta_drift.mean_kl_divergence,
+            arm_b_meta_drift.max_logit_abs_diff,
+            arm_b_meta_drift.mean_rec_cosine_distance,
+            arm_b_meta_drift.token_agreement_rate * 100.0,
+        });
+        try out.print("\nTotal conversion wall-clock: {d:.2}s\n", .{formatSec(nowNs() -| t_pipeline_start)});
+        try out.flush();
+        return;
+    }
 
     // 6a. Arm C (alpha = 0.0 ablation — Selective Unfreeze starting from Arm B)
     const arm_c_mask = calibrate.TrainableMask.armCSelectiveUnfreeze(&target_cfg);
@@ -520,14 +628,15 @@ pub fn main(init: std.process.Init) !void {
         },
         out,
     );
+    const arm_c_a0_fname = std.fmt.bufPrint(&fname_buf, "{s}-arm-c-alpha0.rfrt", .{spec.file_prefix}) catch unreachable;
     const arm_c_a0_export = try conv_init.exportConvertedCheckpointFile(
         gpa,
         io,
         &arm_c_a0_w,
         opts.out_dir,
-        "smolphoton-l2-u7-arm-c-alpha0.rfrt",
+        arm_c_a0_fname,
         opts.seed + 200,
-        8192,
+        max_seq_len_u32,
     );
     const arm_c_a0_drift = try calibrate.evalBpeRolloutDrift(gpa, &arm_c_a0_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens);
     const arm_c_a0_hier_text = try calibrate.generatePhotonBpeText(gpa, &arm_c_a0_w, &tok, .hier_gen, opts.prompt, opts.gen_tokens);
@@ -553,7 +662,7 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("\"\n\n");
     try out.flush();
 
-    // 6b. Arm C (alpha = 0.25 primary — Selective Unfreeze starting from Arm B)
+    // 6b. Arm C (alpha = opts.alpha primary — Selective Unfreeze starting from Arm B)
     var arm_c_w = try arm_b_w.clone(gpa);
     defer arm_c_w.deinit();
 
@@ -593,14 +702,15 @@ pub fn main(init: std.process.Init) !void {
         },
         out,
     );
+    const arm_c_fname = std.fmt.bufPrint(&fname_buf, "{s}-arm-c.rfrt", .{spec.file_prefix}) catch unreachable;
     const arm_c_export = try conv_init.exportConvertedCheckpointFile(
         gpa,
         io,
         &arm_c_w,
         opts.out_dir,
-        "smolphoton-l2-u7-arm-c.rfrt",
+        arm_c_fname,
         opts.seed + 201,
-        8192,
+        max_seq_len_u32,
     );
     const arm_c_drift = try calibrate.evalBpeRolloutDrift(gpa, &arm_c_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens);
     const arm_c_meta_drift = try calibrate.evalBpeRolloutDrift(gpa, &arm_c_w, &tok, opts.prompt, .hier_gen_meta, .rec_gen, opts.drift_tokens);
@@ -638,17 +748,21 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("\"\n\n");
 
     // Final Summary Table
-    try out.print("=== Final C2-SMOL135M Summary Table (Held-Out WikiText-2, {d} targets) ===\n", .{arm0_eval.total_targets});
+    try out.print("=== Final {s} -> {s} Summary Table (Held-Out WikiText-2, {d} targets) ===\n", .{
+        spec.teacher_label,
+        spec.target_label,
+        arm0_eval.total_targets,
+    });
     try out.print("arm                       | params      | trainable  | val_nll | val_ppl  | val_lrec | hier_rec_kl | max_logit | cos_dist | agree\n", .{});
     try out.print("--------------------------+-------------+------------+---------+----------+----------+-------------+-----------+----------+------\n", .{});
-    try out.print("Arm 0 (Teacher SmolLM2)   | {d:11} | {d:10} | {d:7.4} | {d:8.3} | {d:8.4} |           - |         - |        - |     -\n", .{
+    try out.print("Arm 0 (Teacher)           | {d:11} | {d:10} | {d:7.4} | {d:8.3} | {d:8.4} |           - |         - |        - |     -\n", .{
         t_weights.totalParams(),
         @as(u64, 0),
         arm0_eval.token_nll,
         arm0_eval.perplexity,
         arm0_eval.rec_loss,
     });
-    try out.print("Arm A (Zero-Init L2-U7)   | {d:11} | {d:10} | {d:7.4} | {d:8.3} | {d:8.4} | {d:11.4} | {d:9.4} | {d:8.4} | {d:4.1}%\n", .{
+    try out.print("Arm A (Zero-Init)         | {d:11} | {d:10} | {d:7.4} | {d:8.3} | {d:8.4} | {d:11.4} | {d:9.4} | {d:8.4} | {d:4.1}%\n", .{
         arm_a_export.total_params,
         @as(u64, 0),
         arm_a_eval.token_nll,

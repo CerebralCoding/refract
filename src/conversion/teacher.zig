@@ -64,6 +64,43 @@ pub const TeacherConfig = struct {
         };
     }
 
+    /// Canonical `HuggingFaceTB/SmolLM2-360M` configuration (`f8027fd0eaeea54caa13c31d31b9fdc459c38b49`).
+    pub fn smolLm2_360M() TeacherConfig {
+        return .{
+            .vocab_size = 49152,
+            .d_model = 960,
+            .d_ff = 2560,
+            .n_heads = 15,
+            .n_kv_heads = 5,
+            .head_dim = 64,
+            .n_layers = 32,
+            .rope_theta = 100000.0,
+            .norm_eps = 1e-5,
+            .max_position_embeddings = 8192,
+            .tie_word_embeddings = true,
+            .bos_token_id = 0,
+            .eos_token_id = 0,
+        };
+    }
+
+    pub fn matchesGeometry(self: *const TeacherConfig, other: TeacherConfig) bool {
+        return self.vocab_size == other.vocab_size and
+            self.d_model == other.d_model and
+            self.d_ff == other.d_ff and
+            self.n_heads == other.n_heads and
+            self.n_kv_heads == other.n_kv_heads and
+            self.head_dim == other.head_dim and
+            self.n_layers == other.n_layers;
+    }
+
+    pub fn isSmolLm2_135M(self: *const TeacherConfig) bool {
+        return self.matchesGeometry(smolLm2_135M());
+    }
+
+    pub fn isSmolLm2_360M(self: *const TeacherConfig) bool {
+        return self.matchesGeometry(smolLm2_360M());
+    }
+
     pub fn validate(self: *const TeacherConfig) TeacherError!void {
         if (self.vocab_size == 0 or self.d_model == 0 or self.d_ff == 0) {
             return error.InvalidDimension;
@@ -126,12 +163,21 @@ pub const TeacherConfig = struct {
         if (root.get("attention_bias")) |ab| {
             switch (ab) {
                 .bool => |b| if (b) return error.UnsupportedBiasConfig,
+                .null => {},
+                else => return error.InvalidConfigJson,
+            }
+        }
+        if (root.get("mlp_bias")) |mb| {
+            switch (mb) {
+                .bool => |b| if (b) return error.UnsupportedBiasConfig,
+                .null => {},
                 else => return error.InvalidConfigJson,
             }
         }
         if (root.get("rope_interleaved")) |ri| {
             switch (ri) {
                 .bool => |b| if (b) return error.UnsupportedRopeConfig,
+                .null => {},
                 else => return error.InvalidConfigJson,
             }
         }
@@ -154,8 +200,14 @@ pub const TeacherConfig = struct {
 
         const rope_theta: f32 = if (root.get("rope_theta")) |rt|
             jsonF32(rt) orelse return error.InvalidConfigJson
-        else
-            10000.0;
+        else if (root.get("rope_parameters")) |rp| switch (rp) {
+            .object => |rp_obj| if (rp_obj.get("rope_theta")) |rt|
+                jsonF32(rt) orelse return error.InvalidConfigJson
+            else
+                10000.0,
+            .null => 10000.0,
+            else => return error.InvalidConfigJson,
+        } else 10000.0;
 
         const norm_eps: f32 = if (root.get("rms_norm_eps")) |ne|
             jsonF32(ne) orelse return error.InvalidConfigJson
