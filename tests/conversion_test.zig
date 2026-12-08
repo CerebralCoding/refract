@@ -952,3 +952,281 @@ test "conversion metal: dense teacher forward parity & Phase 1/Phase 2 CPU-vs-Me
     // 7. Strict zero Metal buffer leak verification!
     try std.testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+fn checkAllFinite(s: []const f32) bool {
+    for (s) |v| {
+        if (!std.math.isFinite(v)) return false;
+    }
+    return true;
+}
+
+test "conversion metal: BF16-NAX mixed-precision L=2 PHOTON distillation parity vs FP32 & --resume RFRT v1 round-trip" {
+    const allocator = std.testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var train_kernels = try metal.TrainKernelLib.init(&device);
+    defer train_kernels.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    if (device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16) {
+        try std.testing.expect(train_kernels.hasBf16Nax());
+    }
+    if (!train_kernels.hasBf16Nax()) {
+        return;
+    }
+
+    var tw = try makeTinyTeacher(allocator, 3030);
+    defer tw.deinit();
+
+    const seq0 = [_]u32{ 1, 7, 13, 2, 19, 31, 4, 8, 25, 11, 3, 17, 29, 6, 14, 9 };
+    const seq1 = [_]u32{ 5, 18, 2, 27, 10, 3, 22, 15, 8, 33, 12, 1, 40, 7, 16, 20 };
+    const batch = [_][]const u32{ &seq0, &seq1 };
+
+    // 1. Online BF16-NAX dense teacher logits vs FP32 teacher logits
+    {
+        var t_f32 = try metal_distill.MetalTeacherRunner.initWithPrecision(allocator, &device, &train_kernels, &photon_kernels, null, &tw, .f32);
+        defer t_f32.deinit();
+        var t_bf16 = try metal_distill.MetalTeacherRunner.initWithPrecision(allocator, &device, &train_kernels, &photon_kernels, null, &tw, .bf16_nax);
+        defer t_bf16.deinit();
+
+        try std.testing.expectEqual(metal_distill.TrainPrecision.bf16_nax, t_bf16.precision);
+
+        const f32_logits = try t_f32.forwardBatchLogits(&batch);
+        const bf16_logits = try t_bf16.forwardBatchLogits(&batch);
+        try std.testing.expect(checkAllFinite(bf16_logits.data));
+        try std.testing.expect(maxSliceDiff(f32_logits.data, bf16_logits.data) <= 5e-2);
+
+        const eval_f32 = try t_f32.evalTeacherTokenNllMetal(&batch, 2);
+        const eval_bf16 = try t_bf16.evalTeacherTokenNllMetal(&batch, 2);
+        try std.testing.expect(@abs(eval_f32.token_nll - eval_bf16.token_nll) <= 2e-2);
+    }
+
+    // 2. Single-step L=2 PHOTON BF16-NAX vs FP32 distillation parity (both Phase 1 frozen & Phase 2 unfrozen vocab)
+    const target_cfg = try conv_init.buildL2TargetConfig(tw.config, 2, 4, 4, 2, 2);
+    var student_w = try conv_init.initPhotonFromTeacher(allocator, &tw, target_cfg, .{
+        .seed = 42,
+        .use_svd_enc_embed = true,
+        .num_threads = 2,
+    });
+    defer student_w.deinit();
+
+    var distill_cache = try calibrate.precomputeTeacherDistillCache(allocator, &tw, &batch, 2.0, 16, 2);
+    defer distill_cache.deinit();
+
+    const distill_cfg = calibrate.DistillLossConfig{
+        .lambda_ce = 0.5,
+        .lambda_kl = 0.5,
+        .temperature = 2.0,
+        .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true },
+    };
+
+    // Phase 1: frozen backbone exact 0.0 under BF16-NAX + close loss/grads vs FP32
+    {
+        const p1_mask = calibrate.TrainableMask.armBAdaptersOnly(&target_cfg);
+        var f32_grads = try photon.PhotonWeights.allocZeroed(allocator, target_cfg);
+        defer f32_grads.deinit();
+        var bf16_grads = try photon.PhotonWeights.allocZeroed(allocator, target_cfg);
+        defer bf16_grads.deinit();
+
+        const r_f32 = try metal_distill.photonForwardBackwardDistillMetalWithPrecision(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_w,
+            &p1_mask,
+            &f32_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+            .f32,
+        );
+        const r_bf16 = try metal_distill.photonForwardBackwardDistillMetalWithPrecision(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_w,
+            &p1_mask,
+            &bf16_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+            .bf16_nax,
+        );
+
+        try std.testing.expect(@abs(r_f32.token_nll - r_bf16.token_nll) <= 2e-2);
+        try std.testing.expect(@abs(r_f32.kl_loss - r_bf16.kl_loss) <= 2e-2);
+        try std.testing.expect(@abs(r_f32.rec_loss - r_bf16.rec_loss) <= 2e-2);
+
+        // Frozen layers strictly 0.0 under BF16-NAX
+        try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try bf16_grads.lm_head.asSliceConst(f32)));
+        try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try bf16_grads.dec_embed.asSliceConst(f32)));
+        try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try bf16_grads.levels[0].decoder.layers[0].w_q.asSliceConst(f32)));
+        // Trainable adapter grads match FP32 closely and are finite
+        try std.testing.expect(checkAllFinite(try bf16_grads.levels[0].converter.weight.asSliceConst(f32)));
+        try std.testing.expect(maxSliceDiff(
+            try f32_grads.levels[0].converter.weight.asSliceConst(f32),
+            try bf16_grads.levels[0].converter.weight.asSliceConst(f32),
+        ) <= 2e-2);
+    }
+
+    // Phase 2 (unfrozen vocab): BF16-NAX step parity vs FP32
+    {
+        const p2_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, true);
+        var f32_grads = try photon.PhotonWeights.allocZeroed(allocator, target_cfg);
+        defer f32_grads.deinit();
+        var bf16_grads = try photon.PhotonWeights.allocZeroed(allocator, target_cfg);
+        defer bf16_grads.deinit();
+
+        const r_f32 = try metal_distill.photonForwardBackwardDistillMetalWithPrecision(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_w,
+            &p2_mask,
+            &f32_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+            .f32,
+        );
+        const r_bf16 = try metal_distill.photonForwardBackwardDistillMetalWithPrecision(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_w,
+            &p2_mask,
+            &bf16_grads,
+            &seq0,
+            distill_cache.windowIds(0),
+            distill_cache.windowProbs(0),
+            distill_cache.top_k,
+            distill_cfg,
+            1.0,
+            .bf16_nax,
+        );
+
+        try std.testing.expect(@abs(r_f32.token_nll - r_bf16.token_nll) <= 2e-2);
+        try std.testing.expect(@abs(r_f32.kl_loss - r_bf16.kl_loss) <= 2e-2);
+        try std.testing.expect(@abs(r_f32.rec_loss - r_bf16.rec_loss) <= 2e-2);
+        try std.testing.expect(checkAllFinite(try bf16_grads.lm_head.asSliceConst(f32)));
+        try std.testing.expect(maxSliceDiff(
+            try f32_grads.lm_head.asSliceConst(f32),
+            try bf16_grads.lm_head.asSliceConst(f32),
+        ) <= 2e-2);
+        try std.testing.expect(maxSliceDiff(
+            try f32_grads.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+            try bf16_grads.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+        ) <= 2e-2);
+    }
+
+    // 3. End-to-End BF16-NAX Distillation + RFRT v1 `--resume` Checkpoint Round-Trip
+    {
+        var t_bf16 = try metal_distill.MetalTeacherRunner.initWithPrecision(allocator, &device, &train_kernels, &photon_kernels, null, &tw, .bf16_nax);
+        defer t_bf16.deinit();
+
+        var part1_w = try student_w.clone(allocator);
+        defer part1_w.deinit();
+
+        const full_vocab_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, true);
+        const s1 = try metal_distill.calibratePhotonMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            &part1_w,
+            full_vocab_mask,
+            &batch,
+            &t_bf16,
+            null,
+            &batch,
+            .{
+                .steps = 5,
+                .batch_size = 2,
+                .seed = 401,
+                .adapter_lr = 4e-3,
+                .min_lr = 1e-3,
+                .backbone_lr_scale = 0.25,
+                .vocab_lr_scale = 0.15,
+                .warmup_steps = 1,
+                .distill = distill_cfg,
+                .log_every = 0,
+                .precision = .bf16_nax,
+            },
+            null,
+        );
+        try std.testing.expect(s1.final_step_nll < s1.initial_step_nll);
+        // Verify unfrozen vocab updated with differential LR
+        try std.testing.expect(maxSliceDiff(try student_w.lm_head.asSliceConst(f32), try part1_w.lm_head.asSliceConst(f32)) > 0.0);
+        try std.testing.expect(maxSliceDiff(try student_w.dec_embed.asSliceConst(f32), try part1_w.dec_embed.asSliceConst(f32)) > 0.0);
+
+        // Save to validated RFRT v1 bytes & reload (simulating --resume <checkpoint.rfrt>)
+        const ckpt_bytes = try generation.saveWeightsToBytes(allocator, &part1_w, .{
+            .provenance_seed = 401,
+            .max_seq_len = 256,
+        });
+        defer allocator.free(ckpt_bytes);
+
+        var resumed = try generation.loadWeightsFromBytes(allocator, ckpt_bytes);
+        defer resumed.deinit();
+        try std.testing.expect(!resumed.provenance.is_synthetic_fixture);
+        try std.testing.expect(!resumed.weights.is_synthetic_fixture);
+
+        // Exact starting loss verification before resuming!
+        var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(allocator, &device, &train_kernels, &photon_kernels, null, target_cfg, .f32);
+        defer eval_eng.deinit();
+        try eval_eng.uploadWeights(&part1_w);
+        const eval_before_save = try eval_eng.evalWindowsMetal(&batch, distill_cfg.loss_cfg, 2);
+        try eval_eng.uploadWeights(&resumed.weights);
+        const eval_after_reload = try eval_eng.evalWindowsMetal(&batch, distill_cfg.loss_cfg, 2);
+        try std.testing.expect(@abs(eval_before_save.token_nll - eval_after_reload.token_nll) <= 1e-6);
+        try std.testing.expect(@abs(eval_before_save.rec_loss - eval_after_reload.rec_loss) <= 1e-6);
+
+        // Resume BF16-NAX distillation seamlessly for 5 more steps & confirm continued decrease!
+        const s2 = try metal_distill.calibratePhotonMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            &resumed.weights,
+            full_vocab_mask,
+            &batch,
+            &t_bf16,
+            null,
+            &batch,
+            .{
+                .steps = 5,
+                .batch_size = 2,
+                .seed = 402,
+                .adapter_lr = 3e-3,
+                .min_lr = 5e-4,
+                .backbone_lr_scale = 0.25,
+                .vocab_lr_scale = 0.15,
+                .warmup_steps = 1,
+                .distill = distill_cfg,
+                .log_every = 0,
+                .precision = .bf16_nax,
+            },
+            null,
+        );
+        try std.testing.expect(s2.val_eval.token_nll < eval_after_reload.token_nll);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}

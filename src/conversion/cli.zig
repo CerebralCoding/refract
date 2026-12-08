@@ -32,6 +32,8 @@ const Backend = enum {
 
 const CliOptions = struct {
     backend: Backend = .metal,
+    train_precision: metal_distill.TrainPrecision = .bf16_nax,
+    resume_path: ?[]const u8 = null,
     hf_dir: []const u8 = "/Users/sebastian/Developer/refract/zig-out/hf-cache/SmolLM2-135M",
     corpus_dir: []const u8 = "/Users/sebastian/Developer/refract/zig-out/hf-cache/wikitext2",
     val_corpus_dir: ?[]const u8 = null,
@@ -44,6 +46,7 @@ const CliOptions = struct {
     train_windows_cap: usize = 0, // 0 = unlimited on metal, defaults to 256 on cpu
     eval_windows_cap: usize = 32,
     phase1_steps: usize = 200,
+    phase1_steps_explicit: bool = false,
     phase2_steps: usize = 800,
     phase2_full: bool = true,
     unfreeze_vocab: bool = false,
@@ -51,6 +54,7 @@ const CliOptions = struct {
     adapter_lr: f32 = 3e-3,
     phase2_lr: f32 = 6e-4,
     backbone_lr_scale: f32 = 0.2,
+    vocab_lr_scale: f32 = 0.15,
     lambda_ce: f32 = 0.5,
     lambda_kl: f32 = 0.5,
     distill_temp: f32 = 2.0,
@@ -63,6 +67,7 @@ const CliOptions = struct {
     seed: u64 = 42,
     prompt: []const u8 = "The history of science is",
     bench_speedup: bool = false,
+    bench_only: bool = false,
     fetch_wikitext_pages: usize = 0,
     fetch_fineweb_pages: usize = 0,
     fetch_only: bool = false,
@@ -79,6 +84,14 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.backend = Backend.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--train-precision")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.train_precision = metal_distill.TrainPrecision.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--resume")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.resume_path = args[i];
         } else if (std.mem.eql(u8, arg, "--hf-dir")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -127,6 +140,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase1_steps = try std.fmt.parseInt(usize, args[i], 10);
+            opts.phase1_steps_explicit = true;
         } else if (std.mem.eql(u8, arg, "--phase2-steps") or std.mem.eql(u8, arg, "--arm-c-steps")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -151,6 +165,10 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.backbone_lr_scale = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--vocab-lr-scale")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.vocab_lr_scale = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--lambda-ce")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -197,6 +215,9 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.prompt = args[i];
         } else if (std.mem.eql(u8, arg, "--bench-speedup")) {
             opts.bench_speedup = true;
+        } else if (std.mem.eql(u8, arg, "--bench-only")) {
+            opts.bench_speedup = true;
+            opts.bench_only = true;
         } else if (std.mem.eql(u8, arg, "--fetch-wikitext-pages")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -214,6 +235,9 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
     if (opts.seq_len < 16 or opts.seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.eval_seq_len < 16 or opts.eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.batch_size == 0) return error.InvalidArguments;
+    if (opts.resume_path != null and !opts.phase1_steps_explicit) {
+        opts.phase1_steps = 0;
+    }
     return opts;
 }
 
@@ -288,13 +312,39 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
     return max_diff;
 }
 
-/// Benchmarks exact 1-step CPU vs Metal GPU forward+backward throughput on the loaded student model.
+fn configsCompatible(a: photon.PhotonConfig, b: photon.PhotonConfig) bool {
+    if (a.vocab_size != b.vocab_size or
+        a.d_0_enc != b.d_0_enc or
+        a.d_model != b.d_model or
+        a.d0Dec() != b.d0Dec() or
+        a.d_ff != b.d_ff or
+        a.n_heads != b.n_heads or
+        a.n_kv_heads != b.n_kv_heads or
+        a.head_dim != b.head_dim or
+        a.n_layers != b.n_layers or
+        a.num_levels != b.num_levels or
+        a.start_latent_mode != b.start_latent_mode)
+    {
+        return false;
+    }
+    for (0..a.num_levels) |lvl| {
+        if (a.chunk_sizes[lvl] != b.chunk_sizes[lvl] or
+            a.prefix_lens[lvl] != b.prefix_lens[lvl] or
+            a.chunkerTypeAt(lvl) != b.chunkerTypeAt(lvl))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Benchmarks exact 1-step CPU vs Metal FP32 GPU vs Metal BF16-NAX GPU forward+backward throughput on the loaded student & teacher.
 fn runGpuVsCpuSpeedupBench(
     allocator: std.mem.Allocator,
     device: *metal.Device,
     train_kernels: *const metal.TrainKernelLib,
     photon_kernels: *const metal.PhotonKernelLib,
-    teacher_runner: *metal_distill.MetalTeacherRunner,
+    t_weights: *const teacher.TeacherWeights,
     weights: *const photon.PhotonWeights,
     mask: *const calibrate.TrainableMask,
     batch_windows: []const []const u32,
@@ -307,37 +357,106 @@ fn runGpuVsCpuSpeedupBench(
     const targets_per_step = batch_size * (seq_len - 1);
     const inv_b: f32 = 1.0 / @as(f32, @floatFromInt(batch_size));
 
-    try out.print("\n[Speedup Benchmark] Measuring exact 1-step CPU ({d} threads) vs Metal GPU ({s}) on {d} params (B={d}, T={d}, {d} targets/step)...\n", .{
+    try out.print("\n[Speedup Benchmark] Measuring exact 1-step CPU ({d} threads) vs Metal FP32 vs Metal BF16-NAX ({s}) on {d} params (B={d}, T={d}, {d} targets/step, trainable={d})...\n", .{
         num_threads,
         device.info.name(),
         weights.totalParams(),
         batch_size,
         seq_len,
         targets_per_step,
+        mask.countTrainableParams(weights),
     });
     try out.flush();
 
-    // 1. Metal GPU 1-step (1 warmup + 2 timed steps, both student-only AND online teacher + student)
-    var engine = try metal_distill.MetalDistillEngine.init(allocator, device, train_kernels, photon_kernels, null, weights.config);
-    defer engine.deinit();
-    try engine.params.uploadWeights(weights);
-    engine.params.zeroAllGrads();
+    // 1. Metal FP32 GPU 1-step (1 warmup + 2 timed steps averaged)
+    var fp32_ce_ms: f64 = 0.0;
+    var fp32_full_ms: f64 = 0.0;
+    var fp32_ce_nll: f64 = 0.0;
+    var fp32_full_nll: f64 = 0.0;
+    var fp32_full_kl: f64 = 0.0;
+    {
+        var t_f32 = try metal_distill.MetalTeacherRunner.initWithPrecision(allocator, device, train_kernels, photon_kernels, null, t_weights, .f32);
+        defer t_f32.deinit();
+        var eng_f32 = try metal_distill.MetalDistillEngine.initWithPrecision(allocator, device, train_kernels, photon_kernels, null, weights.config, .f32);
+        defer eng_f32.deinit();
+        try eng_f32.uploadWeights(weights);
+        eng_f32.params.zeroAllGrads();
 
-    // Warmup
-    _ = try engine.forwardBackwardBatchDistill(batch_windows, mask, .none, distill_cfg, inv_b, true);
+        // Warmup
+        _ = try eng_f32.forwardBackwardBatchDistill(batch_windows, mask, .none, distill_cfg, inv_b, true);
+        const tw_warm = try t_f32.forwardBatchLogits(batch_windows);
+        _ = try eng_f32.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_logits = tw_warm.slice }, distill_cfg, inv_b, true);
 
-    engine.params.zeroAllGrads();
-    const t_gpu_ce_start = nowNs();
-    const gpu_ce_res = try engine.forwardBackwardBatchDistill(batch_windows, mask, .none, distill_cfg, inv_b, true);
-    const gpu_ce_ns = nowNs() -| t_gpu_ce_start;
+        const n_reps: usize = 2;
+        var ce_ns_total: u64 = 0;
+        for (0..n_reps) |_| {
+            eng_f32.params.zeroAllGrads();
+            const t0 = nowNs();
+            const r = try eng_f32.forwardBackwardBatchDistill(batch_windows, mask, .none, distill_cfg, inv_b, true);
+            ce_ns_total += nowNs() -| t0;
+            fp32_ce_nll = r.token_nll;
+        }
+        fp32_ce_ms = (@as(f64, @floatFromInt(ce_ns_total)) / @as(f64, @floatFromInt(n_reps))) * 1e-6;
 
-    engine.params.zeroAllGrads();
-    const t_gpu_full_start = nowNs();
-    const t_logits = try teacher_runner.forwardBatchLogits(batch_windows);
-    const gpu_kl_res = try engine.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_logits = t_logits.slice }, distill_cfg, inv_b, true);
-    const gpu_full_ns = nowNs() -| t_gpu_full_start;
+        var full_ns_total: u64 = 0;
+        for (0..n_reps) |_| {
+            eng_f32.params.zeroAllGrads();
+            const t0 = nowNs();
+            const tl = try t_f32.forwardBatchLogits(batch_windows);
+            const r = try eng_f32.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_logits = tl.slice }, distill_cfg, inv_b, true);
+            full_ns_total += nowNs() -| t0;
+            fp32_full_nll = r.token_nll;
+            fp32_full_kl = r.kl_loss;
+        }
+        fp32_full_ms = (@as(f64, @floatFromInt(full_ns_total)) / @as(f64, @floatFromInt(n_reps))) * 1e-6;
+    }
 
-    // 2. Pure-CPU 1-step (multi-threaded across `batch_size` windows, identical to CPU `calibratePhoton`)
+    // 2. Metal BF16-NAX GPU 1-step (when Apple10 + Metal4 + BF16 available)
+    var has_nax_bench = false;
+    var nax_ce_ms: f64 = 0.0;
+    var nax_full_ms: f64 = 0.0;
+    var nax_ce_nll: f64 = 0.0;
+    var nax_full_nll: f64 = 0.0;
+    var nax_full_kl: f64 = 0.0;
+    if (train_kernels.hasBf16Nax()) {
+        has_nax_bench = true;
+        var t_bf16 = try metal_distill.MetalTeacherRunner.initWithPrecision(allocator, device, train_kernels, photon_kernels, null, t_weights, .bf16_nax);
+        defer t_bf16.deinit();
+        var eng_bf16 = try metal_distill.MetalDistillEngine.initWithPrecision(allocator, device, train_kernels, photon_kernels, null, weights.config, .bf16_nax);
+        defer eng_bf16.deinit();
+        try eng_bf16.uploadWeights(weights);
+        eng_bf16.params.zeroAllGrads();
+
+        // Warmup
+        _ = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .none, distill_cfg, inv_b, true);
+        const tw_warm = try t_bf16.forwardBatchLogits(batch_windows);
+        _ = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_logits = tw_warm.slice }, distill_cfg, inv_b, true);
+
+        const n_reps: usize = 3;
+        var ce_ns_total: u64 = 0;
+        for (0..n_reps) |_| {
+            eng_bf16.params.zeroAllGrads();
+            const t0 = nowNs();
+            const r = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .none, distill_cfg, inv_b, true);
+            ce_ns_total += nowNs() -| t0;
+            nax_ce_nll = r.token_nll;
+        }
+        nax_ce_ms = (@as(f64, @floatFromInt(ce_ns_total)) / @as(f64, @floatFromInt(n_reps))) * 1e-6;
+
+        var full_ns_total: u64 = 0;
+        for (0..n_reps) |_| {
+            eng_bf16.params.zeroAllGrads();
+            const t0 = nowNs();
+            const tl = try t_bf16.forwardBatchLogits(batch_windows);
+            const r = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_logits = tl.slice }, distill_cfg, inv_b, true);
+            full_ns_total += nowNs() -| t0;
+            nax_full_nll = r.token_nll;
+            nax_full_kl = r.kl_loss;
+        }
+        nax_full_ms = (@as(f64, @floatFromInt(full_ns_total)) / @as(f64, @floatFromInt(n_reps))) * 1e-6;
+    }
+
+    // 3. Pure-CPU 1-step (multi-threaded across `batch_size` windows, identical to CPU `calibratePhoton`)
     const n_workers = @max(1, @min(num_threads, @min(16, batch_size)));
     const worker_grads = try allocator.alloc(calibrate.MaskedGrads, n_workers);
     var wg_init: usize = 0;
@@ -450,32 +569,51 @@ fn runGpuVsCpuSpeedupBench(
     const cpu_nll = cpu_nll_sum / @as(f64, @floatFromInt(batch_size));
 
     const cpu_ms = @as(f64, @floatFromInt(cpu_ns)) * 1e-6;
-    const gpu_ce_ms = @as(f64, @floatFromInt(gpu_ce_ns)) * 1e-6;
-    const gpu_full_ms = @as(f64, @floatFromInt(gpu_full_ns)) * 1e-6;
     const cpu_tps = @as(f64, @floatFromInt(targets_per_step)) / (cpu_ms * 1e-3);
-    const gpu_ce_tps = @as(f64, @floatFromInt(targets_per_step)) / (gpu_ce_ms * 1e-3);
-    const gpu_full_tps = @as(f64, @floatFromInt(targets_per_step)) / (gpu_full_ms * 1e-3);
+    const fp32_ce_tps = @as(f64, @floatFromInt(targets_per_step)) / (fp32_ce_ms * 1e-3);
+    const fp32_full_tps = @as(f64, @floatFromInt(targets_per_step)) / (fp32_full_ms * 1e-3);
 
-    try out.print("  CPU ({d} threads, student fwd+bwd)       : {d:8.2} ms/step | {d:8.1} tok/s | nll={d:.5}\n", .{
+    try out.print("  CPU ({d} threads, student fwd+bwd)            : {d:9.2} ms/step | {d:9.1} tok/s | nll={d:.5}\n", .{
         n_workers,
         cpu_ms,
         cpu_tps,
         cpu_nll,
     });
-    try out.print("  Metal GPU (student fwd+bwd, CE+L_rec)   : {d:8.2} ms/step | {d:8.1} tok/s | nll={d:.5} | speedup={d:.2}x | nll_diff={e:.2}\n", .{
-        gpu_ce_ms,
-        gpu_ce_tps,
-        gpu_ce_res.token_nll,
-        cpu_ms / @max(gpu_ce_ms, 1e-6),
-        @abs(cpu_nll - gpu_ce_res.token_nll),
+    try out.print("  Metal FP32 (student fwd+bwd, CE+L_rec)       : {d:9.2} ms/step | {d:9.1} tok/s | nll={d:.5} | vs_cpu={d:5.2}x | nll_diff={e:.2}\n", .{
+        fp32_ce_ms,
+        fp32_ce_tps,
+        fp32_ce_nll,
+        cpu_ms / @max(fp32_ce_ms, 1e-6),
+        @abs(cpu_nll - fp32_ce_nll),
     });
-    try out.print("  Metal GPU (online teacher + full-KL bwd): {d:8.2} ms/step | {d:8.1} tok/s | nll={d:.5} kl={d:.4} | speedup_vs_cpu_student={d:.2}x\n\n", .{
-        gpu_full_ms,
-        gpu_full_tps,
-        gpu_kl_res.token_nll,
-        gpu_kl_res.kl_loss,
-        cpu_ms / @max(gpu_full_ms, 1e-6),
+    try out.print("  Metal FP32 (online teacher + full-KL + bwd)  : {d:9.2} ms/step | {d:9.1} tok/s | nll={d:.5} kl={d:.4} | vs_cpu={d:5.2}x\n", .{
+        fp32_full_ms,
+        fp32_full_tps,
+        fp32_full_nll,
+        fp32_full_kl,
+        cpu_ms / @max(fp32_full_ms, 1e-6),
     });
+    if (has_nax_bench) {
+        const nax_ce_tps = @as(f64, @floatFromInt(targets_per_step)) / (nax_ce_ms * 1e-3);
+        const nax_full_tps = @as(f64, @floatFromInt(targets_per_step)) / (nax_full_ms * 1e-3);
+        try out.print("  Metal BF16-NAX (student fwd+bwd, CE+L_rec)   : {d:9.2} ms/step | {d:9.1} tok/s | nll={d:.5} | vs_fp32={d:5.2}x | vs_cpu={d:6.2}x | nll_diff={e:.2}\n", .{
+            nax_ce_ms,
+            nax_ce_tps,
+            nax_ce_nll,
+            fp32_ce_ms / @max(nax_ce_ms, 1e-6),
+            cpu_ms / @max(nax_ce_ms, 1e-6),
+            @abs(fp32_ce_nll - nax_ce_nll),
+        });
+        try out.print("  Metal BF16-NAX (online teacher + full-KL+bwd): {d:9.2} ms/step | {d:9.1} tok/s | nll={d:.5} kl={d:.4} | vs_fp32={d:5.2}x | vs_cpu={d:6.2}x\n", .{
+            nax_full_ms,
+            nax_full_tps,
+            nax_full_nll,
+            nax_full_kl,
+            fp32_full_ms / @max(nax_full_ms, 1e-6),
+            cpu_ms / @max(nax_full_ms, 1e-6),
+        });
+    }
+    try out.writeAll("\n");
     try out.flush();
 }
 
@@ -502,6 +640,8 @@ pub fn main(init: std.process.Init) !void {
             \\
             \\Options:
             \\  --backend <metal|cpu>          Execution backend (default: metal)
+            \\  --train-precision <bf16-nax|f32>  Metal training precision (default: bf16-nax, auto-fallback to f32)
+            \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT v1 checkpoint
             \\  --preset <auto|smol135m|smol360m>  Target PHOTON preset (default: auto)
             \\  --hf-dir <dir>                 HF teacher directory (config.json, tokenizer.json, model.safetensors)
             \\  --corpus-dir <dir>             Training corpus directory (train_*.json)
@@ -513,20 +653,22 @@ pub fn main(init: std.process.Init) !void {
             \\  --batch-size <B> / --batch <B> Sequences per optimizer step (default: 16)
             \\  --train-windows <N>            Max training windows (0 = unlimited on metal; default: 0)
             \\  --eval-windows <N>             Held-out validation windows (default: 32)
-            \\  --phase1-steps <N>             Phase 1 frozen-backbone adapter warmup steps (default: 200)
+            \\  --phase1-steps <N>             Phase 1 frozen-backbone adapter warmup steps (default: 200; 0 if --resume)
             \\  --phase2-steps <N>             Phase 2 unfrozen distillation steps (0 to skip; default: 800)
             \\  --phase2-full / --phase2-selective  Unfreeze all 28/32 layers vs 10 interface layers (default: full)
             \\  --unfreeze-vocab               Also unfreeze dec_embed & lm_head in Phase 2 (default: frozen)
             \\  --adapter-lr <F>               Phase 1 peak adapter LR (default: 0.003)
             \\  --phase2-lr <F>                Phase 2 peak adapter LR (default: 0.0006)
             \\  --backbone-lr-scale <F>        Differential LR multiplier for pretrained layers (default: 0.2)
+            \\  --vocab-lr-scale <F>           Differential LR multiplier for unfrozen dec_embed/lm_head (default: 0.15)
             \\  --lambda-ce <F>                Hard-label CE weight (default: 0.5)
             \\  --lambda-kl <F>                Teacher KL distillation weight (default: 0.5)
             \\  --temp <F>                     Distillation temperature (default: 2.0)
             \\  --alpha <F>                    Recursive consistency L_rec weight (default: 0.25)
             \\  --log-every <N>                Log interval in steps (0 = auto)
             \\  --eval-every <N>               Mid-training held-out validation PPL eval interval (0 = end only)
-            \\  --bench-speedup                Measure exact 1-step CPU vs Metal GPU speedup before training
+            \\  --bench-speedup                Measure exact 1-step CPU vs Metal FP32 vs BF16-NAX speedup before training
+            \\  --bench-only                   Exit after running --bench-speedup benchmark
             \\  --fetch-wikitext-pages <N>     Fetch N train pages (100 rows/page) of WikiText-2 into --corpus-dir
             \\  --fetch-fineweb-pages <N>      Fetch N train pages (100 rows/page) of FineWeb-Edu into --corpus-dir
             \\  --fetch-only                   Exit after fetching corpus pages
@@ -609,33 +751,45 @@ pub fn main(init: std.process.Init) !void {
         if (metal_dev) |*d| d.deinit();
     }
 
+    var effective_precision: metal_distill.TrainPrecision = .f32;
     if (opts.backend == .metal) {
         metal_dev = try metal.Device.initDefault();
         train_kernels = try metal.TrainKernelLib.init(&metal_dev.?);
         photon_kernels = try metal.PhotonKernelLib.init(&metal_dev.?);
-        teacher_runner = try metal_distill.MetalTeacherRunner.init(
+        effective_precision = metal_distill.TrainPrecision.resolve(opts.train_precision, &train_kernels.?);
+        teacher_runner = try metal_distill.MetalTeacherRunner.initWithPrecision(
             gpa,
             &metal_dev.?,
             &train_kernels.?,
             &photon_kernels.?,
             null,
             &t_weights,
+            effective_precision,
         );
     }
 
-    try out.print("=== Refract Pure-Zig/Metal {s} -> {s} Distillation (backend={s}, preset={s}) ===\n", .{
+    try out.print("=== Refract Pure-Zig/Metal {s} -> {s} Distillation (backend={s}, precision={s}, preset={s}) ===\n", .{
         spec.teacher_label,
         spec.target_label,
         opts.backend.name(),
+        effective_precision.name(),
         spec.resolved_preset.name(),
     });
     if (metal_dev) |*d| {
-        try out.print("gpu={s} (apple_family={d}, unified_mem={}, metal4={})\n", .{
+        try out.print("gpu={s} (apple_family={d}, unified_mem={}, metal4={}, bf16={}, nax_bf16_active={})\n", .{
             d.info.name(),
             d.info.highest_apple_family,
             d.info.has_unified_memory,
             d.info.supports_metal4,
+            d.info.supports_bfloat16,
+            effective_precision == .bf16_nax,
         });
+        if (opts.train_precision == .bf16_nax and effective_precision == .f32) {
+            try out.writeAll("NOTE: --train-precision bf16-nax auto-fell back to f32 (requires Apple10 + Metal 4 + BF16).\n");
+        }
+    }
+    if (opts.resume_path) |rp| {
+        try out.print("resume_checkpoint={s}\n", .{rp});
     }
     try out.print("hf_dir={s}\ncorpus_dir={s}\nval_corpus_dir={s}\nout_dir={s}\n", .{
         opts.hf_dir,
@@ -643,13 +797,15 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} phase1_steps={d} phase2_steps={d} phase2_full={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} phase1_steps={d} phase2_steps={d} phase2_full={} unfreeze_vocab={} vocab_lr_scale={d:.2} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
         opts.phase1_steps,
         opts.phase2_steps,
         opts.phase2_full,
+        opts.unfreeze_vocab,
+        opts.vocab_lr_scale,
         opts.alpha,
         opts.lambda_ce,
         opts.lambda_kl,
@@ -755,32 +911,56 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("\"\n");
     try out.flush();
 
-    // Empirical mean hidden state of top encoder teacher layer for `start_latent`
-    const mean_wins = train_windows[0..@min(train_windows.len, 8)];
-    const start_latent_mean = if (teacher_runner) |*tr|
-        try tr.computeEmpiricalLayerMeanMetal(mean_wins, spec.top_enc_teacher_layer)
-    else
-        try teacher.computeEmpiricalLayerMean(gpa, &t_weights, mean_wins, spec.top_enc_teacher_layer, num_threads);
-    defer gpa.free(start_latent_mean);
-
-    // 4. Arm A: Zero-Init Control (0 gradient steps)
+    // 4. Starting Student Weights: either --resume <checkpoint.rfrt> OR fresh Zero-Init from Teacher
     const t_arma_start = nowNs();
-    var arm_a_w = try conv_init.initPhotonFromTeacher(gpa, &t_weights, target_cfg, .{
-        .seed = opts.seed,
-        .use_svd_enc_embed = true,
-        .start_latent_mean = start_latent_mean,
-        .num_threads = num_threads,
-    });
+    var arm_a_w: photon.PhotonWeights = undefined;
+    if (opts.resume_path) |rp| {
+        var loaded = try generation.loadWeightsFromFile(gpa, Io.Dir.cwd(), io, rp);
+        errdefer loaded.deinit();
+        if (!configsCompatible(loaded.weights.config, target_cfg)) {
+            return error.IncompatibleHierarchyConfig;
+        }
+        arm_a_w = loaded.weights;
+        var hex_buf: [64]u8 = undefined;
+        const hex_chars = "0123456789abcdef";
+        for (loaded.sha256, 0..) |b, bi| {
+            hex_buf[bi * 2] = hex_chars[b >> 4];
+            hex_buf[bi * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        try out.print("[4/5] Resumed {s} from {s} (params={d}, is_synthetic_fixture={}, sha256={s})\n", .{
+            spec.target_label,
+            rp,
+            arm_a_w.totalParams(),
+            arm_a_w.is_synthetic_fixture,
+            hex_buf[0..64],
+        });
+    } else {
+        // Empirical mean hidden state of top encoder teacher layer for `start_latent`
+        const mean_wins = train_windows[0..@min(train_windows.len, 8)];
+        const start_latent_mean = if (teacher_runner) |*tr|
+            try tr.computeEmpiricalLayerMeanMetal(mean_wins, spec.top_enc_teacher_layer)
+        else
+            try teacher.computeEmpiricalLayerMean(gpa, &t_weights, mean_wins, spec.top_enc_teacher_layer, num_threads);
+        defer gpa.free(start_latent_mean);
+
+        arm_a_w = try conv_init.initPhotonFromTeacher(gpa, &t_weights, target_cfg, .{
+            .seed = opts.seed,
+            .use_svd_enc_embed = true,
+            .start_latent_mean = start_latent_mean,
+            .num_threads = num_threads,
+        });
+    }
     defer arm_a_w.deinit();
 
+    // Always evaluate starting checkpoint in exact FP32 for strict apples-to-apples WikiText-2 PPL comparison!
     const arm_a_eval = if (opts.backend == .metal) blk: {
-        var eval_eng = try metal_distill.MetalDistillEngine.init(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg);
+        var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg, .f32);
         defer eval_eng.deinit();
-        try eval_eng.params.uploadWeights(&arm_a_w);
+        try eval_eng.uploadWeights(&arm_a_w);
         break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
     } else try calibrate.evalPhotonFast(gpa, &arm_a_w, val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, num_threads);
 
-    try out.print("[4/5] Zero-Init {s}: params={d} val_nll={d:.4} val_ppl={d:.3} val_lrec={d:.4} ({d:.2}s)\n", .{
+    try out.print("[4/5] Initial {s} (FP32 held-out eval): params={d} val_nll={d:.4} val_ppl={d:.3} val_lrec={d:.4} ({d:.2}s)\n", .{
         spec.target_label,
         arm_a_w.totalParams(),
         arm_a_eval.token_nll,
@@ -803,7 +983,7 @@ pub fn main(init: std.process.Init) !void {
         .loss_cfg = .{ .alpha = opts.alpha, .stop_grad_target = true },
     };
 
-    // Optional GPU-vs-CPU 1-step speedup benchmark
+    // Optional GPU-vs-CPU 1-step speedup benchmark (CPU vs Metal FP32 vs Metal BF16-NAX)
     if (opts.bench_speedup and opts.backend == .metal) {
         const b_count = @min(opts.batch_size, train_windows.len);
         try runGpuVsCpuSpeedupBench(
@@ -811,7 +991,7 @@ pub fn main(init: std.process.Init) !void {
             &metal_dev.?,
             &train_kernels.?,
             &photon_kernels.?,
-            &teacher_runner.?,
+            &t_weights,
             &arm_a_w,
             &phase2_mask,
             train_windows[0..b_count],
@@ -819,6 +999,16 @@ pub fn main(init: std.process.Init) !void {
             num_threads,
             out,
         );
+        if (opts.bench_only) {
+            if (metal_dev) |*d| {
+                try out.print("Metal device accounting before teardown: live_buffers={d} peak_allocated={d} B\n", .{
+                    d.accounting.live_buffer_count,
+                    d.accounting.peak_allocated_bytes,
+                });
+            }
+            try out.flush();
+            return;
+        }
     }
 
     // Precompute teacher top-K cache ONLY on CPU backend (Metal uses exact full-vocab online GPU teacher!)
@@ -892,6 +1082,7 @@ pub fn main(init: std.process.Init) !void {
             .adapter_lr = opts.adapter_lr,
             .min_lr = opts.adapter_lr * 0.1,
             .backbone_lr_scale = 0.0,
+            .vocab_lr_scale = 0.0,
             .weight_decay = 0.01,
             .grad_clip_norm = 1.0,
             .warmup_steps = @max(opts.phase1_steps / 10, 1),
@@ -899,6 +1090,7 @@ pub fn main(init: std.process.Init) !void {
             .log_every = p1_log_every,
             .eval_every = p1_eval_every,
             .eval_batch_size = 8,
+            .precision = effective_precision,
         },
         out,
     ) else try calibrate.calibratePhoton(
@@ -950,7 +1142,8 @@ pub fn main(init: std.process.Init) !void {
         const p2_log_every = if (opts.log_every > 0) opts.log_every else @max(opts.phase2_steps / 16, 1);
         const p2_eval_every = if (opts.eval_every > 0) opts.eval_every else @max(opts.phase2_steps / 6, 1);
 
-        try out.print("\n[5b/5] Phase 2 (Unfrozen Distillation: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, adapter_lr={d:.5}, backbone_lr={d:.5})...\n", .{
+        try out.print("\n[5b/5] Phase 2 (Unfrozen Distillation [{s}]: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, adapter_lr={d:.5}, backbone_lr={d:.5}, vocab_lr={d:.5})...\n", .{
+            effective_precision.name(),
             phase2_mask.countTrainableParams(&final_w),
             final_w.totalParams(),
             opts.phase2_steps,
@@ -958,6 +1151,7 @@ pub fn main(init: std.process.Init) !void {
             opts.seq_len,
             opts.phase2_lr,
             opts.phase2_lr * opts.backbone_lr_scale,
+            if (opts.unfreeze_vocab) opts.phase2_lr * opts.vocab_lr_scale else @as(f32, 0.0),
         });
         try out.flush();
 
@@ -980,6 +1174,7 @@ pub fn main(init: std.process.Init) !void {
                 .adapter_lr = opts.phase2_lr,
                 .min_lr = opts.phase2_lr * 0.05,
                 .backbone_lr_scale = opts.backbone_lr_scale,
+                .vocab_lr_scale = opts.vocab_lr_scale,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.phase2_steps / 15, 1),
@@ -987,6 +1182,7 @@ pub fn main(init: std.process.Init) !void {
                 .log_every = p2_log_every,
                 .eval_every = p2_eval_every,
                 .eval_batch_size = 8,
+                .precision = effective_precision,
             },
             out,
         ) else try calibrate.calibratePhoton(
@@ -1004,6 +1200,7 @@ pub fn main(init: std.process.Init) !void {
                 .adapter_lr = opts.phase2_lr,
                 .min_lr = opts.phase2_lr * 0.05,
                 .backbone_lr_scale = opts.backbone_lr_scale,
+                .vocab_lr_scale = opts.vocab_lr_scale,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.phase2_steps / 15, 1),
@@ -1054,7 +1251,13 @@ pub fn main(init: std.process.Init) !void {
     const final_rec_p2 = try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .rec_gen, prompt2, opts.gen_tokens);
     defer gpa.free(final_rec_p2);
 
-    const final_eval = if (phase2_summary) |p2| p2.val_eval else phase1_summary.val_eval;
+    // Always evaluate final checkpoint in exact FP32 for apples-to-apples WikiText-2 PPL reporting!
+    const final_eval = if (opts.backend == .metal) blk: {
+        var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg, .f32);
+        defer eval_eng.deinit();
+        try eval_eng.uploadWeights(&final_w);
+        break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
+    } else if (phase2_summary) |p2| p2.val_eval else phase1_summary.val_eval;
     const total_toks = phase1_summary.tokens_processed + (if (phase2_summary) |p2| p2.tokens_processed else 0);
 
     try out.print("\n=== Exported Final Checkpoint ===\n", .{});

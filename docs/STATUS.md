@@ -1,8 +1,8 @@
 # Refract Project Status
 
 Last updated: 2026-12-08
-Current Gate: **Gate G7 — Packaging & Release (LANDED `4014b36`) + Track C2 GPU Distillation (`C2-GPU-DISTILL`, 94/94 tests pass)**
-Parallel Track: **C2 — Metal GPU Multi-Million-Token Conversion & Distillation (`SmolPHOTON-135M` & `SmolPHOTON-360M`)**
+Current Gate: **Gate G7 — Packaging & Release (LANDED `4014b36`) + Track C2 BF16-NAX Distillation (`C2-NAX-DISTILL`, 96/96 tests pass)**
+Parallel Track: **C2 — Apple M5+ BF16-NAX Mixed-Precision Conversion & Distillation (`SmolPHOTON-135M` `202.22` PPL & `SmolPHOTON-360M` `360.66` PPL)**
 
 ## 1. Gate G0 & Track C0 Task Table
 
@@ -51,7 +51,7 @@ Parallel Track: **C2 — Metal GPU Multi-Million-Token Conversion & Distillation
 | G5 | Learned Model | **Landed & Pushed (`ecb01d5`, 66/66 pass)** | G3 landed (`63291a6`) |
 | G6 | Performance & Concurrency | **Landed & Pushed (`ba3e887`, 70/70 pass)** | G4 landed (`88ec908`) |
 | G7 | Packaging & Release (`v0.1.0-prototype`) | **Landed & Pushed (`4014b36`, `macOS 26.0+` pinned, 73/73 pass)** | G5 & G6 landed |
-| C1–C3 | Conversion Design, Experiments & Eval | **C1–C2 GPU Distillation Complete (`94/94` tests pass; see [GPU_DISTILLATION.md](../research/GPU_DISTILLATION.md))** | `C1-PROTO` + `G1-MODELIO` + `G6-INT8-RUNTIME` landed |
+| C1–C3 | Conversion Design, Experiments & Eval | **C1–C2 BF16-NAX Distillation Complete (`96/96` tests pass; see [NAX_DISTILLATION.md](../research/NAX_DISTILLATION.md))** | `C1-PROTO` + `G1-MODELIO` + `G6-INT8-RUNTIME` landed |
 
 ## 5.1 Track C2 & Scaled GPU Training Summary
 
@@ -60,7 +60,8 @@ Parallel Track: **C2 — Metal GPU Multi-Million-Token Conversion & Distillation
 | `C2-SMOL135M` | `conv-135m` | Landed (`d5f380d`) | `src/conversion/**`, [CONVERSION_RESULTS.md](../research/CONVERSION_RESULTS.md) | CPU 135M conversion (`165.5M` params), Arm B `6,306.7` / Arm C `4,014.1` PPL, live M5 Max FP32 RecGen `346.1 tok/s` (`-142.6 MiB` driver drop) |
 | `SCALE-SMOL360` | `conv-360m` | Landed (`c113e12`) | `src/conversion/**`, [SCALE_SMOL360.md](../research/SCALE_SMOL360.md) | Zero-drop 32L `SmolPHOTON-360M-L2-U8` (`428.2M` params), CPU Arm B `5,549.5` PPL, live INT8 NAX `529.1 tok/s` (`469.7 MiB` live GPU) |
 | `SCALE-NATIVE-GPU` | `metal-train` | Landed (`47257c4`) | `kernels/photon_train.metal`, `src/metal/train_kernels.zig`, `src/training/metal_trainer.zig`, [SCALE_NATIVE.md](../research/SCALE_NATIVE.md) | `40.06×` GPU speedup on 10.1M byte-level PHOTON (`4.90M` tok WikiText-2, `val_bpb=2.6969`, `29.1×` lower meta-HierGen drift with `alpha=0.25`) |
-| `C2-GPU-DISTILL` | `gpu-distill` | In Audit (`94/94` pass) | `kernels/photon_train.metal` (+8 GPU kernels), `src/metal/train_kernels.zig`, `src/conversion/metal_distill.zig`, `src/conversion/{calibrate,cli,mod}.zig`, `tests/conversion_test.zig`, [GPU_DISTILLATION.md](../research/GPU_DISTILLATION.md) | **`20.11×` (135M) / `21.00×` (360M)** GPU student speedup (`11.67×–12.05×` w/ online dense teacher + exact full-49K-vocab KL); `5.36M`-tok WikiText-2+FineWeb-Edu corpus; 135M (`3.05M` tok) `4,014 -> 560.29` PPL (`val_lrec=0.1856`); 360M (`1.06M` tok) `5,550 -> 796.57` PPL (`val_lrec=0.1767`, meta `cos_dist=0.0076`, `75%` agree); standalone CLI `inspect`/`parity` PASS (`7.4e-5`/`5.2e-5`), `481.0` (135M `i8`) & `544.8` (360M `i8-nax16`) tok/s w/ `0` lower-encoder dispatches |
+| `C2-GPU-DISTILL` | `gpu-distill` | Landed (`55f2745`) | `kernels/photon_train.metal` (+8 GPU kernels), `src/metal/train_kernels.zig`, `src/conversion/metal_distill.zig`, `src/conversion/{calibrate,cli,mod}.zig`, `tests/conversion_test.zig`, [GPU_DISTILLATION.md](../research/GPU_DISTILLATION.md) | **`20.11×` (135M) / `21.00×` (360M)** GPU student speedup (`11.67×–12.05×` w/ online dense teacher + exact full-49K-vocab KL); `5.36M`-tok WikiText-2+FineWeb-Edu corpus; 135M (`3.05M` tok) `4,014 -> 560.29` PPL (`val_lrec=0.1856`); 360M (`1.06M` tok) `5,550 -> 796.57` PPL (`val_lrec=0.1767`, meta `cos_dist=0.0076`, `75%` agree); standalone CLI `inspect`/`parity` PASS (`7.4e-5`/`5.2e-5`), `481.0` (135M `i8`) & `544.8` (360M `i8-nax16`) tok/s w/ `0` lower-encoder dispatches |
+| `C2-NAX-DISTILL` | `nax-distill` | In Audit (`96/96` pass) | `kernels/photon_train.metal` (+4 BF16-NAX kernels), `src/metal/train_kernels.zig`, `src/conversion/{metal_distill,calibrate,cli}.zig`, `tests/{metal_train_test,conversion_test}.zig`, [NAX_DISTILLATION.md](../research/NAX_DISTILLATION.md) | Apple M5+ `mpp::tensor_ops::matmul2d` BF16-NAX mixed precision (`3.27×–5.85×` vs FP32 GPU, **`82.7×–158.1×`** vs 16-core CPU student; **`2.86×–5.80×`** vs FP32 GPU w/ online BF16 teacher + exact 49K-vocab KL), `--resume` + `--train-precision` + `--unfreeze-vocab` (`0.15×` vocab LR); `30.77M`-tok corpus; 135M (`+20.40M` tok, `23.45M` cum., `14,361 tok/s`) `560.29 ->` **`202.22` PPL** (`HierGenMeta` `cos_dist=0.0036`, `75.0%` agree); 360M (`+8.98M` tok, `10.03M` cum., `7,461 tok/s`) `796.57 ->` **`360.66` PPL** (`val_lrec=0.1484`); standalone CLI `inspect`/`parity` PASS (`6.1e-5`/`4.4e-5`), `826.9` (135M `i8-nax16`) & `330.8` (360M `i8`) tok/s w/ `0` lower-encoder dispatches |
 
 ## 6. Verification Evidence Log
 

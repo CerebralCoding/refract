@@ -150,6 +150,11 @@ pub const TrainKernelLib = struct {
     grad_norm_sq_f32: Pipeline,
     adamw_step_f32: Pipeline,
     zero_f32: Pipeline,
+    cast_f32_to_bf16: ?Pipeline,
+    matmul_bf16_nax_f32: ?Pipeline,
+    matmul_grad_x_bf16_nax_f32: ?Pipeline,
+    matmul_grad_w_bf16_nax_f32: ?Pipeline,
+    device_supports_bf16_nax: bool,
 
     pub fn init(device: *Device) MetalError!TrainKernelLib {
         return initFromData(device, photon_train_metallib_bytes);
@@ -213,6 +218,35 @@ pub const TrainKernelLib = struct {
         var zero_f32 = try library.createPipeline("zero_f32");
         errdefer zero_f32.deinit();
 
+        const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
+        var cast_f32_to_bf16: ?Pipeline = null;
+        errdefer if (cast_f32_to_bf16) |*p| p.deinit();
+        var matmul_bf16_nax_f32: ?Pipeline = null;
+        errdefer if (matmul_bf16_nax_f32) |*p| p.deinit();
+        var matmul_grad_x_bf16_nax_f32: ?Pipeline = null;
+        errdefer if (matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
+        var matmul_grad_w_bf16_nax_f32: ?Pipeline = null;
+        errdefer if (matmul_grad_w_bf16_nax_f32) |*p| p.deinit();
+
+        if (hw_bf16_nax) {
+            cast_f32_to_bf16 = library.createPipeline("cast_f32_to_bf16") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_bf16_nax_f32 = library.createPipeline("matmul_bf16_nax_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_grad_x_bf16_nax_f32 = library.createPipeline("matmul_grad_x_bf16_nax_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_grad_w_bf16_nax_f32 = library.createPipeline("matmul_grad_w_bf16_nax_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+        }
+
         return .{
             .library = library,
             .matmul_f32 = matmul_f32,
@@ -233,10 +267,19 @@ pub const TrainKernelLib = struct {
             .grad_norm_sq_f32 = grad_norm_sq_f32,
             .adamw_step_f32 = adamw_step_f32,
             .zero_f32 = zero_f32,
+            .cast_f32_to_bf16 = cast_f32_to_bf16,
+            .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
+            .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
+            .matmul_grad_w_bf16_nax_f32 = matmul_grad_w_bf16_nax_f32,
+            .device_supports_bf16_nax = hw_bf16_nax,
         };
     }
 
     pub fn deinit(self: *TrainKernelLib) void {
+        if (self.matmul_grad_w_bf16_nax_f32) |*p| p.deinit();
+        if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
+        if (self.matmul_bf16_nax_f32) |*p| p.deinit();
+        if (self.cast_f32_to_bf16) |*p| p.deinit();
         self.zero_f32.deinit();
         self.adamw_step_f32.deinit();
         self.grad_norm_sq_f32.deinit();
@@ -902,6 +945,16 @@ pub const TrainKernelLib = struct {
         );
     }
 
+    /// Returns true if the active device supports Apple10 + Metal 4 + BF16 NAX
+    /// and all BF16 NAX training pipelines loaded cleanly.
+    pub fn hasBf16Nax(self: *const TrainKernelLib) bool {
+        return self.device_supports_bf16_nax and
+            self.cast_f32_to_bf16 != null and
+            self.matmul_bf16_nax_f32 != null and
+            self.matmul_grad_x_bf16_nax_f32 != null and
+            self.matmul_grad_w_bf16_nax_f32 != null;
+    }
+
     /// Encodes GPU zero-fill over `count` FP32 elements.
     pub fn encodeZero(
         self: *const TrainKernelLib,
@@ -920,6 +973,146 @@ pub const TrainKernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{dst.binding(0)},
             &.{BytesBinding.fromValue(GradNormParams, &params, 1)},
+        );
+    }
+
+    /// Encodes vectorized FP32 -> BF16 RNE cast (`4` elements per thread).
+    pub fn encodeCastF32ToBf16(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        src_f32: BufferSlice,
+        dst_bf16: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+        const pipe = &(self.cast_f32_to_bf16 orelse return error.Metal4Unavailable);
+        const params = GradNormParams{
+            .count = try checkedU32(count),
+        };
+        const vec_threads: u64 = divCeilU64(@intCast(count), 4);
+        const tg_x: u64 = @min(vec_threads, @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            pipe,
+            .{ vec_threads, 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ src_f32.binding(0), dst_bf16.binding(1) },
+            &.{BytesBinding.fromValue(GradNormParams, &params, 2)},
+        );
+    }
+
+    /// Encodes Apple M5+ BF16 NAX forward GEMM:
+    /// `Y_f32[m, n] = X_bf16[m, k] @ W_bf16[n, k]^T + optional bias_f32[n]`.
+    pub fn encodeMatmulBf16Nax(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        x_bf16: BufferSlice,
+        w_bf16: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_bf16_nax_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        const params = TrainMatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .flags = if (bias != null) 1 else 0,
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), 64);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+        const bias_slice = bias orelse out_f32;
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * 4, 1, 1 },
+            &.{ x_bf16.binding(0), w_bf16.binding(1), bias_slice.binding(2), out_f32.binding(3) },
+            &.{BytesBinding.fromValue(TrainMatmulParams, &params, 4)},
+        );
+    }
+
+    /// Encodes Apple M5+ BF16 NAX backward input gradient GEMM:
+    /// `dX_f32[m, k] (+)= dY_bf16[m, n] @ W_bf16[n, k]`.
+    pub fn encodeMatmulGradXBf16Nax(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dy_bf16: BufferSlice,
+        w_bf16: BufferSlice,
+        dx_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) MetalError!void {
+        if (m == 0 or k == 0) return;
+        if (n == 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_grad_x_bf16_nax_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        const params = TrainMatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .flags = if (accumulate) 1 else 0,
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(k), 64);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * 4, 1, 1 },
+            &.{ dy_bf16.binding(0), w_bf16.binding(1), dx_f32.binding(2) },
+            &.{BytesBinding.fromValue(TrainMatmulParams, &params, 3)},
+        );
+    }
+
+    /// Encodes Apple M5+ BF16 NAX backward weight gradient GEMM:
+    /// `dW_f32[n, k] (+)= dY_bf16[m, n]^T @ X_bf16[m, k]`.
+    pub fn encodeMatmulGradWBf16Nax(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dy_bf16: BufferSlice,
+        x_bf16: BufferSlice,
+        dw_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+    ) MetalError!void {
+        if (n == 0 or k == 0) return;
+        if (m == 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_grad_w_bf16_nax_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        const params = TrainMatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .flags = if (accumulate) 1 else 0,
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(k), 64);
+        const tg_grid_y: u64 = divCeilU64(@intCast(n), 64);
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * 4, 1, 1 },
+            &.{ dy_bf16.binding(0), x_bf16.binding(1), dw_f32.binding(2) },
+            &.{BytesBinding.fromValue(TrainMatmulParams, &params, 3)},
         );
     }
 };

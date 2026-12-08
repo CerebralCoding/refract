@@ -1,4 +1,14 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define REFRACT_HAS_MPP_NAX 1
+#else
+#define REFRACT_HAS_MPP_NAX 0
+#endif
+
 using namespace metal;
 
 // ---------------------------------------------------------------------------
@@ -1542,3 +1552,272 @@ kernel void zero_f32(
         dst[gid] = 0.0f;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 18. Apple M5+ BF16 NAX Mixed-Precision Training Kernels
+//     Uses MSL 4.0/4.1 <metal_tensor> + mpp::tensor_ops::matmul2d with native
+//     bfloat x bfloat -> float accumulation (full 8-bit FP32 exponent -> zero
+//     loss scaling needed; master weights/grads/norms/softmax/AdamW stay FP32).
+// ---------------------------------------------------------------------------
+
+#if REFRACT_HAS_MPP_NAX
+
+kernel void cast_f32_to_bf16(
+    device const float* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant GradNormParams& params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const size_t base = (size_t)gid * 4u;
+    const size_t n = (size_t)params.count;
+    if (base + 3u < n) {
+        const float4 v = float4(*(device const packed_float4*)(src + base));
+        dst[base + 0u] = bfloat(v.x);
+        dst[base + 1u] = bfloat(v.y);
+        dst[base + 2u] = bfloat(v.z);
+        dst[base + 3u] = bfloat(v.w);
+    } else if (base < n) {
+        for (size_t i = base; i < n; ++i) {
+            dst[i] = bfloat(src[i]);
+        }
+    }
+}
+
+// Forward GEMM: Y[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T + optional bias[N]
+kernel void matmul_bf16_nax_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant TrainMatmulParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_N = 64;
+
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
+    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) {
+        return;
+    }
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_N,
+        static_cast<int>(dynamic_extent),
+        false, // transpose_left
+        true,  // transpose_right: W is row-major [N, K]
+        false, // relaxed_precision
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(w), dextents<int32_t, 2>(K, N));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        out, dextents<int32_t, 2>(N, M));
+
+    const bool has_bias = ((params.flags & 1u) != 0u);
+
+    if (block_m + TILE_M <= M && block_n + TILE_N <= N) {
+        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.slice<dynamic_extent, TILE_N>(0, block_n);
+        auto sC = tC.slice<TILE_N, TILE_M>(block_n, block_m);
+
+        if (!has_bias) {
+            op.run(sA, sB, sC);
+        } else {
+            auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+            op.run(sA, sB, cT);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    cT[i] += bias[gn];
+                }
+            }
+            cT.store(sC);
+        }
+    } else {
+        auto mA = tA.slice(0, block_m);
+        auto mB = tB.slice(0, block_n);
+        auto mC = tC.slice(block_n, block_m);
+
+        if (!has_bias) {
+            op.run(mA, mB, mC);
+        } else {
+            auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+            op.run(mA, mB, cT);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    if (gn < params.n && gm < params.m) {
+                        cT[i] += bias[gn];
+                    }
+                }
+            }
+            cT.store(mC);
+        }
+    }
+}
+
+// Backward Input Gradient GEMM: dX[M, K] (+)= dY_bf16[M, N] @ W_bf16[N, K]
+kernel void matmul_grad_x_bf16_nax_f32(
+    device const bfloat* dy [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant TrainMatmulParams& params [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_K = 64;
+
+    const int block_k = static_cast<int>(tg_id.x) * TILE_K;
+    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_k >= K || block_m >= M) {
+        return;
+    }
+
+    constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_K,
+        static_cast<int>(dynamic_extent),
+        false, // transpose_left: dY is [M, N]
+        false, // transpose_right: W is [N, K]
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_K,
+        static_cast<int>(dynamic_extent),
+        false,
+        false,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(dy), dextents<int32_t, 2>(N, M));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(w), dextents<int32_t, 2>(K, N));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        dx, dextents<int32_t, 2>(K, M));
+
+    const bool accum = ((params.flags & 1u) != 0u);
+
+    if (block_m + TILE_M <= M && block_k + TILE_K <= K) {
+        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.slice<TILE_K, dynamic_extent>(block_k, 0);
+        auto sC = tC.slice<TILE_K, TILE_M>(block_k, block_m);
+
+        if (accum) {
+            mpp::tensor_ops::matmul2d<desc_acc, execution_simdgroups<4>> op;
+            op.run(sA, sB, sC);
+        } else {
+            mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroups<4>> op;
+            op.run(sA, sB, sC);
+        }
+    } else {
+        auto mA = tA.slice(0, block_m);
+        auto mB = tB.slice(block_k, 0);
+        auto mC = tC.slice(block_k, block_m);
+
+        if (accum) {
+            mpp::tensor_ops::matmul2d<desc_acc, execution_simdgroups<4>> op;
+            op.run(mA, mB, mC);
+        } else {
+            mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroups<4>> op;
+            op.run(mA, mB, mC);
+        }
+    }
+}
+
+// Backward Weight Gradient GEMM: dW[N, K] (+)= dY_bf16[M, N]^T @ X_bf16[M, K]
+kernel void matmul_grad_w_bf16_nax_f32(
+    device const bfloat* dy [[buffer(0)]],
+    device const bfloat* x [[buffer(1)]],
+    device float* dw [[buffer(2)]],
+    constant TrainMatmulParams& params [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    constexpr int TILE_N = 64;
+    constexpr int TILE_K = 64;
+
+    const int block_k = static_cast<int>(tg_id.x) * TILE_K;
+    const int block_n = static_cast<int>(tg_id.y) * TILE_N;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_k >= K || block_n >= N) {
+        return;
+    }
+
+    constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_N,
+        TILE_K,
+        static_cast<int>(dynamic_extent),
+        true,  // transpose_left: dY is [M, N], logical left is [N, M]
+        false, // transpose_right: X is [M, K]
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_N,
+        TILE_K,
+        static_cast<int>(dynamic_extent),
+        true,
+        false,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(dy), dextents<int32_t, 2>(N, M));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x), dextents<int32_t, 2>(K, M));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        dw, dextents<int32_t, 2>(K, N));
+
+    const bool accum = ((params.flags & 1u) != 0u);
+
+    if (block_n + TILE_N <= N && block_k + TILE_K <= K) {
+        auto sA = tA.slice<TILE_N, dynamic_extent>(block_n, 0);
+        auto sB = tB.slice<TILE_K, dynamic_extent>(block_k, 0);
+        auto sC = tC.slice<TILE_K, TILE_N>(block_k, block_n);
+
+        if (accum) {
+            mpp::tensor_ops::matmul2d<desc_acc, execution_simdgroups<4>> op;
+            op.run(sA, sB, sC);
+        } else {
+            mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroups<4>> op;
+            op.run(sA, sB, sC);
+        }
+    } else {
+        auto mA = tA.slice(block_n, 0);
+        auto mB = tB.slice(block_k, 0);
+        auto mC = tC.slice(block_k, block_n);
+
+        if (accum) {
+            mpp::tensor_ops::matmul2d<desc_acc, execution_simdgroups<4>> op;
+            op.run(mA, mB, mC);
+        } else {
+            mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroups<4>> op;
+            op.run(mA, mB, mC);
+        }
+    }
+}
+
+#endif // REFRACT_HAS_MPP_NAX

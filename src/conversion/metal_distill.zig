@@ -35,6 +35,31 @@ pub const Error = calibrate.Error || MetalError || error{
     TeacherShapeMismatch,
 };
 
+pub const TrainPrecision = enum {
+    bf16_nax,
+    f32,
+
+    pub fn parse(text: []const u8) ?TrainPrecision {
+        if (std.mem.eql(u8, text, "bf16-nax")) return .bf16_nax;
+        if (std.mem.eql(u8, text, "f32")) return .f32;
+        return null;
+    }
+
+    pub fn name(self: TrainPrecision) []const u8 {
+        return switch (self) {
+            .bf16_nax => "bf16-nax",
+            .f32 => "f32",
+        };
+    }
+
+    pub fn resolve(requested: TrainPrecision, train_kernels: *const TrainKernelLib) TrainPrecision {
+        return switch (requested) {
+            .f32 => .f32,
+            .bf16_nax => if (train_kernels.hasBf16Nax()) .bf16_nax else .f32,
+        };
+    }
+};
+
 const ALIGN_BYTES: usize = 64;
 const MAX_GRAD_NORM_TGS_PER_TENSOR: usize = 32;
 
@@ -65,6 +90,11 @@ pub const SharedView = struct {
 pub const SharedU32View = struct {
     slice: BufferSlice,
     data: []u32,
+};
+
+pub const SharedU16View = struct {
+    slice: BufferSlice,
+    data: []u16,
 };
 
 const SharedArena = struct {
@@ -141,6 +171,19 @@ const SharedArena = struct {
         };
     }
 
+    fn allocU16s(self: *SharedArena, count: usize) SharedU16View {
+        const byte_len = @max(count * @sizeOf(u16), @sizeOf(u16));
+        const off = alignUp(self.cursor, ALIGN_BYTES);
+        const end = off + byte_len;
+        std.debug.assert(end <= self.capacity);
+        self.cursor = end;
+        const ptr: [*]u16 = @ptrCast(@alignCast(self.base_bytes.ptr + off));
+        return .{
+            .slice = BufferSlice.at(self.buf.?, @intCast(off)),
+            .data = ptr[0..count],
+        };
+    }
+
     fn sizeFloats(cursor: *usize, count: usize) void {
         const byte_len = @max(count * @sizeOf(f32), @sizeOf(f32));
         cursor.* = alignUp(cursor.*, ALIGN_BYTES) + byte_len;
@@ -148,6 +191,11 @@ const SharedArena = struct {
 
     fn sizeU32s(cursor: *usize, count: usize) void {
         const byte_len = @max(count * @sizeOf(u32), @sizeOf(u32));
+        cursor.* = alignUp(cursor.*, ALIGN_BYTES) + byte_len;
+    }
+
+    fn sizeU16s(cursor: *usize, count: usize) void {
+        const byte_len = @max(count * @sizeOf(u16), @sizeOf(u16));
         cursor.* = alignUp(cursor.*, ALIGN_BYTES) + byte_len;
     }
 };
@@ -168,18 +216,32 @@ const MetalLayerViews = struct {
     w_down: SharedView,
 };
 
+const MetalLayerBf16Views = struct {
+    w_q: SharedU16View,
+    w_k: SharedU16View,
+    w_v: SharedU16View,
+    w_o: SharedU16View,
+    w_gate: SharedU16View,
+    w_up: SharedU16View,
+    w_down: SharedU16View,
+};
+
 pub const MetalTeacherRunner = struct {
     allocator: std.mem.Allocator,
     device: *Device,
     train_kernels: *const TrainKernelLib,
     photon_kernels: *const PhotonKernelLib,
     profiler: ?*Profiler,
+    precision: TrainPrecision,
     config: TeacherConfig,
     weight_arena: SharedArena,
+    bf16_weight_arena: SharedArena,
     act_arena: SharedArena,
     embed_tokens: SharedView,
     lm_head: SharedView,
+    lm_head_bf16: ?SharedU16View,
     layers: []MetalLayerViews,
+    layers_bf16: ?[]MetalLayerBf16Views,
     final_norm: SharedView,
 
     pub fn init(
@@ -190,8 +252,21 @@ pub const MetalTeacherRunner = struct {
         profiler: ?*Profiler,
         weights: *const TeacherWeights,
     ) Error!MetalTeacherRunner {
+        return initWithPrecision(allocator, device, train_kernels, photon_kernels, profiler, weights, .f32);
+    }
+
+    pub fn initWithPrecision(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        photon_kernels: *const PhotonKernelLib,
+        profiler: ?*Profiler,
+        weights: *const TeacherWeights,
+        requested_precision: TrainPrecision,
+    ) Error!MetalTeacherRunner {
         const cfg = weights.config;
         try cfg.validate();
+        const precision = TrainPrecision.resolve(requested_precision, train_kernels);
 
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
@@ -257,25 +332,82 @@ pub const MetalTeacherRunner = struct {
         const final_norm = weight_arena.allocFloats(d);
         @memcpy(final_norm.data, try weights.final_norm.asSliceConst(f32));
 
+        var bf16_weight_arena = SharedArena.init(allocator);
+        errdefer bf16_weight_arena.deinit();
+        var lm_head_bf16: ?SharedU16View = null;
+        var layers_bf16: ?[]MetalLayerBf16Views = null;
+        errdefer if (layers_bf16) |lb| allocator.free(lb);
+
+        if (precision == .bf16_nax) {
+            var bf16_bytes: usize = 0;
+            SharedArena.sizeU16s(&bf16_bytes, cfg.vocab_size * d); // lm_head_bf16
+            for (0..cfg.n_layers) |_| {
+                SharedArena.sizeU16s(&bf16_bytes, q_dim * d);
+                SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
+                SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
+                SharedArena.sizeU16s(&bf16_bytes, d * q_dim);
+                SharedArena.sizeU16s(&bf16_bytes, cfg.d_ff * d);
+                SharedArena.sizeU16s(&bf16_bytes, cfg.d_ff * d);
+                SharedArena.sizeU16s(&bf16_bytes, d * cfg.d_ff);
+            }
+            try bf16_weight_arena.ensureCapacity(device, bf16_bytes);
+
+            lm_head_bf16 = bf16_weight_arena.allocU16s(cfg.vocab_size * d);
+            const lb = try allocator.alloc(MetalLayerBf16Views, cfg.n_layers);
+            layers_bf16 = lb;
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+
+            try train_kernels.encodeCastF32ToBf16(&enc, lm_head.slice, lm_head_bf16.?.slice, lm_head.data.len);
+            for (lb, layers) |*dl_bf16, *dl| {
+                dl_bf16.* = .{
+                    .w_q = bf16_weight_arena.allocU16s(q_dim * d),
+                    .w_k = bf16_weight_arena.allocU16s(kv_dim * d),
+                    .w_v = bf16_weight_arena.allocU16s(kv_dim * d),
+                    .w_o = bf16_weight_arena.allocU16s(d * q_dim),
+                    .w_gate = bf16_weight_arena.allocU16s(cfg.d_ff * d),
+                    .w_up = bf16_weight_arena.allocU16s(cfg.d_ff * d),
+                    .w_down = bf16_weight_arena.allocU16s(d * cfg.d_ff),
+                };
+                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_q.slice, dl_bf16.w_q.slice, dl.w_q.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_k.slice, dl_bf16.w_k.slice, dl.w_k.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_v.slice, dl_bf16.w_v.slice, dl.w_v.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_o.slice, dl_bf16.w_o.slice, dl.w_o.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_gate.slice, dl_bf16.w_gate.slice, dl.w_gate.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_up.slice, dl_bf16.w_up.slice, dl.w_up.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_down.slice, dl_bf16.w_down.slice, dl.w_down.data.len);
+            }
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "teacher_bf16_shadow_init");
+        }
+
         return .{
             .allocator = allocator,
             .device = device,
             .train_kernels = train_kernels,
             .photon_kernels = photon_kernels,
             .profiler = profiler,
+            .precision = precision,
             .config = cfg,
             .weight_arena = weight_arena,
+            .bf16_weight_arena = bf16_weight_arena,
             .act_arena = SharedArena.init(allocator),
             .embed_tokens = embed_tokens,
             .lm_head = lm_head,
+            .lm_head_bf16 = lm_head_bf16,
             .layers = layers,
+            .layers_bf16 = layers_bf16,
             .final_norm = final_norm,
         };
     }
 
     pub fn deinit(self: *MetalTeacherRunner) void {
+        if (self.layers_bf16) |lb| self.allocator.free(lb);
         self.allocator.free(self.layers);
         self.act_arena.deinit();
+        self.bf16_weight_arena.deinit();
         self.weight_arena.deinit();
     }
 
@@ -300,6 +432,9 @@ pub const MetalTeacherRunner = struct {
         SharedArena.sizeFloats(&bytes, total_rows * cfg.d_ff); // ffn_hidden
         if (need_logits) {
             SharedArena.sizeFloats(&bytes, total_rows * cfg.vocab_size); // logits
+        }
+        if (self.precision == .bf16_nax) {
+            SharedArena.sizeU16s(&bytes, total_rows * @max(d, @max(q_dim, cfg.d_ff))); // act_bf16
         }
         try self.act_arena.ensureCapacity(self.device, bytes + 4096);
     }
@@ -337,6 +472,10 @@ pub const MetalTeacherRunner = struct {
         const up = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const ffn_hidden = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const logits = self.act_arena.allocFloats(total_rows * cfg.vocab_size);
+        const act_bf16: ?SharedU16View = if (self.precision == .bf16_nax)
+            self.act_arena.allocU16s(total_rows * @max(d, @max(q_dim, cfg.d_ff)))
+        else
+            null;
 
         for (batch_tokens, 0..) |toks, b| {
             try photon.ops.embedLookup(
@@ -352,30 +491,65 @@ pub const MetalTeacherRunner = struct {
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
 
-        for (self.layers) |*lw| {
+        for (self.layers, 0..) |*lw, li| {
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.attn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
             try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
             enc.memoryBarrier();
             try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, ctx_buf.slice, ab, total_rows * q_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeResidualAddSave(&enc, h.slice, sub_out.slice, null, total_rows * d);
             enc.memoryBarrier();
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.ffn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            }
             enc.memoryBarrier();
             try self.photon_kernels.encodeSiluMul(&enc, gate.slice, up.slice, ffn_hidden.slice, total_rows * cfg.d_ff);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, ffn_hidden.slice, ab, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeResidualAddSave(&enc, h.slice, sub_out.slice, null, total_rows * d);
             enc.memoryBarrier();
@@ -383,7 +557,14 @@ pub const MetalTeacherRunner = struct {
 
         try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, self.final_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
         enc.memoryBarrier();
-        try self.train_kernels.encodeMatmul(&enc, normed.slice, self.lm_head.slice, null, logits.slice, total_rows, cfg.vocab_size, d);
+        if (self.precision == .bf16_nax) {
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.lm_head_bf16.?.slice, null, logits.slice, total_rows, cfg.vocab_size, d);
+        } else {
+            try self.train_kernels.encodeMatmul(&enc, normed.slice, self.lm_head.slice, null, logits.slice, total_rows, cfg.vocab_size, d);
+        }
 
         enc.end();
         _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "teacher_fwd_batch");
@@ -425,6 +606,10 @@ pub const MetalTeacherRunner = struct {
         const gate = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const up = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const ffn_hidden = self.act_arena.allocFloats(total_rows * cfg.d_ff);
+        const act_bf16: ?SharedU16View = if (self.precision == .bf16_nax)
+            self.act_arena.allocU16s(total_rows * @max(d, @max(q_dim, cfg.d_ff)))
+        else
+            null;
 
         for (windows, 0..) |toks, b| {
             try photon.ops.embedLookup(toks, self.embed_tokens.data, cfg.vocab_size, d, h.data[b * seq_len * d ..][0 .. seq_len * d]);
@@ -435,30 +620,65 @@ pub const MetalTeacherRunner = struct {
         var enc = try cmd.beginComputeEncoderConcurrent();
 
         const n_run = @min(capture_layer_idx + 1, self.layers.len);
-        for (self.layers[0..n_run]) |*lw| {
+        for (self.layers[0..n_run], 0..) |*lw, li| {
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.attn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
             try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
             enc.memoryBarrier();
             try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, ctx_buf.slice, ab, total_rows * q_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeResidualAddSave(&enc, h.slice, sub_out.slice, null, total_rows * d);
             enc.memoryBarrier();
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.ffn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            }
             enc.memoryBarrier();
             try self.photon_kernels.encodeSiluMul(&enc, gate.slice, up.slice, ffn_hidden.slice, total_rows * cfg.d_ff);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            if (self.precision == .bf16_nax) {
+                const lb = &self.layers_bf16.?[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, ffn_hidden.slice, ab, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeResidualAddSave(&enc, h.slice, sub_out.slice, null, total_rows * d);
             enc.memoryBarrier();
@@ -538,6 +758,10 @@ const MetalStackViews = struct {
     final_norm: SharedView,
 };
 
+const MetalStackBf16Views = struct {
+    layers: []MetalLayerBf16Views,
+};
+
 const MetalChunkerViews = union(photon.ChunkerType) {
     concat: void,
     rmsnorm_linear: struct {
@@ -568,6 +792,13 @@ const MetalLevelViews = struct {
     decoder: MetalStackViews,
 };
 
+const MetalLevelBf16Views = struct {
+    chunker_proj_weight: ?SharedU16View,
+    encoder: MetalStackBf16Views,
+    converter_weight: SharedU16View,
+    decoder: MetalStackBf16Views,
+};
+
 const MetalModelViews = struct {
     enc_embed: SharedView,
     dec_embed: SharedView,
@@ -576,11 +807,17 @@ const MetalModelViews = struct {
     levels: []MetalLevelViews,
 };
 
+const MetalModelBf16Views = struct {
+    lm_head: SharedU16View,
+    levels: []MetalLevelBf16Views,
+};
+
 const MetalDiffParamEntry = struct {
     param: SharedView,
     grad: SharedView,
     m: SharedView,
     v: SharedView,
+    bf16_shadow: ?SharedU16View,
     decay: bool,
     lr_scale: f32,
 };
@@ -590,8 +827,10 @@ const MetalParamArena = struct {
     config: PhotonConfig,
     param_arena: SharedArena,
     grad_arena: SharedArena,
+    bf16_arena: SharedArena,
     w: MetalModelViews,
     g: MetalModelViews,
+    w_bf16: ?MetalModelBf16Views,
 
     fn calcTotalBytes(cfg: *const PhotonConfig) usize {
         var cursor: usize = 0;
@@ -763,7 +1002,120 @@ const MetalParamArena = struct {
         allocator.free(mv.levels);
     }
 
-    fn init(allocator: std.mem.Allocator, device: *Device, cfg: PhotonConfig) Error!MetalParamArena {
+    fn calcTotalBf16Bytes(cfg: *const PhotonConfig) usize {
+        var cursor: usize = 0;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const d = cfg.d_model;
+        const d_0_dec = cfg.d0Dec();
+
+        SharedArena.sizeU16s(&cursor, cfg.vocab_size * d_0_dec); // lm_head
+
+        for (0..cfg.num_levels) |lvl| {
+            const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            if (cfg.chunkerTypeAt(lvl) != .concat) {
+                SharedArena.sizeU16s(&cursor, d * flat_in);
+            }
+            for (0..2) |_| {
+                for (0..cfg.n_layers) |_| {
+                    SharedArena.sizeU16s(&cursor, q_dim * d);
+                    SharedArena.sizeU16s(&cursor, kv_dim * d);
+                    SharedArena.sizeU16s(&cursor, kv_dim * d);
+                    SharedArena.sizeU16s(&cursor, d * q_dim);
+                    SharedArena.sizeU16s(&cursor, cfg.d_ff * d);
+                    SharedArena.sizeU16s(&cursor, cfg.d_ff * d);
+                    SharedArena.sizeU16s(&cursor, d * cfg.d_ff);
+                }
+            }
+            const conv_out = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
+            SharedArena.sizeU16s(&cursor, conv_out * d);
+        }
+        return cursor;
+    }
+
+    fn allocBf16Views(
+        allocator: std.mem.Allocator,
+        cfg: *const PhotonConfig,
+        arena: *SharedArena,
+    ) std.mem.Allocator.Error!MetalModelBf16Views {
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const d = cfg.d_model;
+        const d_0_dec = cfg.d0Dec();
+
+        const lm_head = arena.allocU16s(cfg.vocab_size * d_0_dec);
+        const levels = try allocator.alloc(MetalLevelBf16Views, cfg.num_levels);
+        var init_lvls: usize = 0;
+        errdefer {
+            for (levels[0..init_lvls]) |*lv| {
+                allocator.free(lv.encoder.layers);
+                allocator.free(lv.decoder.layers);
+            }
+            allocator.free(levels);
+        }
+
+        for (0..cfg.num_levels) |lvl| {
+            const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            const chunker_proj: ?SharedU16View = if (cfg.chunkerTypeAt(lvl) != .concat)
+                arena.allocU16s(d * flat_in)
+            else
+                null;
+
+            const enc_layers = try allocator.alloc(MetalLayerBf16Views, cfg.n_layers);
+            errdefer allocator.free(enc_layers);
+            for (enc_layers) |*l| {
+                l.* = .{
+                    .w_q = arena.allocU16s(q_dim * d),
+                    .w_k = arena.allocU16s(kv_dim * d),
+                    .w_v = arena.allocU16s(kv_dim * d),
+                    .w_o = arena.allocU16s(d * q_dim),
+                    .w_gate = arena.allocU16s(cfg.d_ff * d),
+                    .w_up = arena.allocU16s(cfg.d_ff * d),
+                    .w_down = arena.allocU16s(d * cfg.d_ff),
+                };
+            }
+
+            const conv_out = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
+            const converter_weight = arena.allocU16s(conv_out * d);
+
+            const dec_layers = try allocator.alloc(MetalLayerBf16Views, cfg.n_layers);
+            errdefer allocator.free(dec_layers);
+            for (dec_layers) |*l| {
+                l.* = .{
+                    .w_q = arena.allocU16s(q_dim * d),
+                    .w_k = arena.allocU16s(kv_dim * d),
+                    .w_v = arena.allocU16s(kv_dim * d),
+                    .w_o = arena.allocU16s(d * q_dim),
+                    .w_gate = arena.allocU16s(cfg.d_ff * d),
+                    .w_up = arena.allocU16s(cfg.d_ff * d),
+                    .w_down = arena.allocU16s(d * cfg.d_ff),
+                };
+            }
+
+            levels[lvl] = .{
+                .chunker_proj_weight = chunker_proj,
+                .encoder = .{ .layers = enc_layers },
+                .converter_weight = converter_weight,
+                .decoder = .{ .layers = dec_layers },
+            };
+            init_lvls += 1;
+        }
+
+        return .{
+            .lm_head = lm_head,
+            .levels = levels,
+        };
+    }
+
+    fn freeBf16Views(allocator: std.mem.Allocator, mv: *MetalModelBf16Views) void {
+        for (mv.levels) |*lv| {
+            allocator.free(lv.encoder.layers);
+            allocator.free(lv.decoder.layers);
+        }
+        allocator.free(mv.levels);
+    }
+
+    fn init(allocator: std.mem.Allocator, device: *Device, cfg: PhotonConfig, enable_bf16: bool) Error!MetalParamArena {
         const total_bytes = calcTotalBytes(&cfg);
 
         var param_arena = SharedArena.init(allocator);
@@ -775,26 +1127,84 @@ const MetalParamArena = struct {
         try grad_arena.ensureCapacity(device, total_bytes);
         @memset(grad_arena.base_bytes, 0);
 
+        var bf16_arena = SharedArena.init(allocator);
+        errdefer bf16_arena.deinit();
+        if (enable_bf16) {
+            try bf16_arena.ensureCapacity(device, calcTotalBf16Bytes(&cfg));
+        }
+
         var w = try allocViews(allocator, &cfg, &param_arena);
         errdefer freeViews(allocator, &w);
         var g = try allocViews(allocator, &cfg, &grad_arena);
         errdefer freeViews(allocator, &g);
+        var w_bf16: ?MetalModelBf16Views = if (enable_bf16)
+            try allocBf16Views(allocator, &cfg, &bf16_arena)
+        else
+            null;
+        errdefer if (w_bf16) |*b| freeBf16Views(allocator, b);
 
         return .{
             .allocator = allocator,
             .config = cfg,
             .param_arena = param_arena,
             .grad_arena = grad_arena,
+            .bf16_arena = bf16_arena,
             .w = w,
             .g = g,
+            .w_bf16 = w_bf16,
         };
     }
 
     fn deinit(self: *MetalParamArena) void {
+        if (self.w_bf16) |*b| freeBf16Views(self.allocator, b);
         freeViews(self.allocator, &self.g);
         freeViews(self.allocator, &self.w);
+        self.bf16_arena.deinit();
         self.grad_arena.deinit();
         self.param_arena.deinit();
+    }
+
+    pub fn syncAllBf16Shadows(
+        self: *const MetalParamArena,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        profiler: ?*Profiler,
+    ) Error!void {
+        const wb = self.w_bf16 orelse return;
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+
+        try train_kernels.encodeCastF32ToBf16(&enc, self.w.lm_head.slice, wb.lm_head.slice, self.w.lm_head.data.len);
+        for (self.w.levels, wb.levels) |*wl, *bl| {
+            switch (wl.chunker) {
+                .concat => {},
+                .rmsnorm_linear => |wc| try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
+                .pos_linear => |wc| try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
+                .linear => |wc| try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
+            }
+            for (wl.encoder.layers, bl.encoder.layers) |*lay, *blay| {
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
+            }
+            try train_kernels.encodeCastF32ToBf16(&enc, wl.converter.weight.slice, bl.converter_weight.slice, wl.converter.weight.data.len);
+            for (wl.decoder.layers, bl.decoder.layers) |*lay, *blay| {
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
+            }
+        }
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
     }
 
     pub fn zeroAllGrads(self: *MetalParamArena) void {
@@ -999,6 +1409,7 @@ const MetalDiffAdamW = struct {
         v_arena: *SharedArena,
         p: SharedView,
         g: SharedView,
+        bf16_shadow: ?SharedU16View,
         decay: bool,
         lr_scale: f32,
     ) std.mem.Allocator.Error!void {
@@ -1007,6 +1418,7 @@ const MetalDiffAdamW = struct {
             .grad = g,
             .m = m_arena.allocFloats(p.data.len),
             .v = v_arena.allocFloats(p.data.len),
+            .bf16_shadow = bf16_shadow,
             .decay = decay,
             .lr_scale = lr_scale,
         });
@@ -1031,17 +1443,18 @@ const MetalDiffAdamW = struct {
         v_arena: *SharedArena,
         wl: *const MetalLayerViews,
         gl: *const MetalLayerViews,
+        bl: ?*const MetalLayerBf16Views,
         lr_scale: f32,
     ) std.mem.Allocator.Error!void {
-        try appendEntry(allocator, list, m_arena, v_arena, wl.attn_norm, gl.attn_norm, false, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_q, gl.w_q, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_k, gl.w_k, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_v, gl.w_v, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_o, gl.w_o, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.ffn_norm, gl.ffn_norm, false, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_gate, gl.w_gate, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_up, gl.w_up, true, lr_scale);
-        try appendEntry(allocator, list, m_arena, v_arena, wl.w_down, gl.w_down, true, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.attn_norm, gl.attn_norm, null, false, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.w_q, gl.w_q, if (bl) |b| b.w_q else null, true, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.w_k, gl.w_k, if (bl) |b| b.w_k else null, true, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.w_v, gl.w_v, if (bl) |b| b.w_v else null, true, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.w_o, gl.w_o, if (bl) |b| b.w_o else null, true, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.ffn_norm, gl.ffn_norm, null, false, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.w_gate, gl.w_gate, if (bl) |b| b.w_gate else null, true, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.w_up, gl.w_up, if (bl) |b| b.w_up else null, true, lr_scale);
+        try appendEntry(allocator, list, m_arena, v_arena, wl.w_down, gl.w_down, if (bl) |b| b.w_down else null, true, lr_scale);
     }
 
     fn init(
@@ -1052,6 +1465,7 @@ const MetalDiffAdamW = struct {
         params: *const MetalParamArena,
         mask: *const TrainableMask,
         backbone_lr_scale: f32,
+        vocab_lr_scale: f32,
         config: training.AdamWConfig,
     ) Error!MetalDiffAdamW {
         var state_bytes: usize = 0;
@@ -1110,56 +1524,62 @@ const MetalDiffAdamW = struct {
         var list: std.ArrayList(MetalDiffParamEntry) = .empty;
         errdefer list.deinit(allocator);
 
-        if (mask.enc_embed) try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.enc_embed, params.g.enc_embed, true, 1.0);
-        if (mask.dec_embed) try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.dec_embed, params.g.dec_embed, true, backbone_lr_scale);
-        if (mask.lm_head) try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.lm_head, params.g.lm_head, true, backbone_lr_scale);
+        const wb_opt = params.w_bf16;
+        if (mask.enc_embed) try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.enc_embed, params.g.enc_embed, null, true, 1.0);
+        if (mask.dec_embed) try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.dec_embed, params.g.dec_embed, null, true, vocab_lr_scale);
+        if (mask.lm_head) try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.lm_head, params.g.lm_head, if (wb_opt) |wb| wb.lm_head else null, true, vocab_lr_scale);
         if (mask.start_latent) {
             if (params.w.start_latent) |sl| {
-                try appendEntry(allocator, &list, &m_arena, &v_arena, sl, params.g.start_latent.?, false, 1.0);
+                try appendEntry(allocator, &list, &m_arena, &v_arena, sl, params.g.start_latent.?, null, false, 1.0);
             }
         }
         for (params.w.levels, params.g.levels, 0..) |*wl, *gl, lvl| {
+            const bl_opt: ?*const MetalLevelBf16Views = if (wb_opt) |*wb| &wb.levels[lvl] else null;
             if (mask.chunker[lvl]) {
+                const proj_bf16: ?SharedU16View = if (bl_opt) |bl| bl.chunker_proj_weight else null;
                 switch (wl.chunker) {
                     .concat => {},
                     .rmsnorm_linear => |wc| {
                         const gc = gl.chunker.rmsnorm_linear;
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.norm_weight, gc.norm_weight, false, 1.0);
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_weight, gc.proj_weight, true, 1.0);
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_bias, gc.proj_bias, false, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.norm_weight, gc.norm_weight, null, false, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_weight, gc.proj_weight, proj_bf16, true, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_bias, gc.proj_bias, null, false, 1.0);
                     },
                     .pos_linear => |wc| {
                         const gc = gl.chunker.pos_linear;
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.pos_emb, gc.pos_emb, false, 1.0);
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_weight, gc.proj_weight, true, 1.0);
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_bias, gc.proj_bias, false, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.pos_emb, gc.pos_emb, null, false, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_weight, gc.proj_weight, proj_bf16, true, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_bias, gc.proj_bias, null, false, 1.0);
                     },
                     .linear => |wc| {
                         const gc = gl.chunker.linear;
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_weight, gc.proj_weight, true, 1.0);
-                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_bias, gc.proj_bias, false, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_weight, gc.proj_weight, proj_bf16, true, 1.0);
+                        try appendEntry(allocator, &list, &m_arena, &v_arena, wc.proj_bias, gc.proj_bias, null, false, 1.0);
                     },
                 }
             }
             for (wl.encoder.layers, gl.encoder.layers, 0..) |*w_lay, *g_lay, li| {
                 if (mask.isEncLayerTrainable(lvl, li)) {
-                    try appendLayer(allocator, &list, &m_arena, &v_arena, w_lay, g_lay, backbone_lr_scale);
+                    const b_lay: ?*const MetalLayerBf16Views = if (bl_opt) |bl| &bl.encoder.layers[li] else null;
+                    try appendLayer(allocator, &list, &m_arena, &v_arena, w_lay, g_lay, b_lay, backbone_lr_scale);
                 }
             }
             if (mask.enc_final_norm[lvl]) {
-                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.encoder.final_norm, gl.encoder.final_norm, false, 1.0);
+                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.encoder.final_norm, gl.encoder.final_norm, null, false, 1.0);
             }
             if (mask.converter[lvl]) {
-                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.converter.weight, gl.converter.weight, true, 1.0);
-                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.converter.bias, gl.converter.bias, false, 1.0);
+                const conv_bf16: ?SharedU16View = if (bl_opt) |bl| bl.converter_weight else null;
+                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.converter.weight, gl.converter.weight, conv_bf16, true, 1.0);
+                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.converter.bias, gl.converter.bias, null, false, 1.0);
             }
             for (wl.decoder.layers, gl.decoder.layers, 0..) |*w_lay, *g_lay, li| {
                 if (mask.isDecLayerTrainable(lvl, li)) {
-                    try appendLayer(allocator, &list, &m_arena, &v_arena, w_lay, g_lay, backbone_lr_scale);
+                    const b_lay: ?*const MetalLayerBf16Views = if (bl_opt) |bl| &bl.decoder.layers[li] else null;
+                    try appendLayer(allocator, &list, &m_arena, &v_arena, w_lay, g_lay, b_lay, backbone_lr_scale);
                 }
             }
             if (mask.dec_final_norm[lvl]) {
-                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.decoder.final_norm, gl.decoder.final_norm, false, 1.0);
+                try appendEntry(allocator, &list, &m_arena, &v_arena, wl.decoder.final_norm, gl.decoder.final_norm, null, false, 1.0);
             }
         }
 
@@ -1234,11 +1654,12 @@ const MetalDiffAdamW = struct {
         const inv_bc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @floatCast(b1), t_f)));
         const inv_bc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @floatCast(b2), t_f)));
 
-        // 2. GPU decoupled AdamW update (+ optional fused grad zeroing) across all trainable tensors in 1 concurrent CB.
+        // 2. GPU decoupled AdamW update (+ optional fused grad zeroing + in-CB BF16 shadow refresh) across all trainable tensors.
         {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoderConcurrent();
+            var has_bf16_shadows = false;
             for (self.entries) |e| {
                 const lr = base_lr * e.lr_scale;
                 const wd: f32 = if (e.decay) self.config.weight_decay else 0.0;
@@ -1259,6 +1680,15 @@ const MetalDiffAdamW = struct {
                     clip_scale,
                     zero_grads_after,
                 );
+                if (e.bf16_shadow != null) has_bf16_shadows = true;
+            }
+            if (has_bf16_shadows) {
+                enc.memoryBarrier();
+                for (self.entries) |e| {
+                    if (e.bf16_shadow) |shadow| {
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, e.param.slice, shadow.slice, e.param.data.len);
+                    }
+                }
             }
             enc.end();
             _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_adamw");
@@ -1371,6 +1801,7 @@ pub const MetalDistillEngine = struct {
     train_kernels: *const TrainKernelLib,
     photon_kernels: *const PhotonKernelLib,
     profiler: ?*Profiler,
+    precision: TrainPrecision,
     config: PhotonConfig,
     params: MetalParamArena,
     act_arena: SharedArena,
@@ -1385,8 +1816,21 @@ pub const MetalDistillEngine = struct {
         profiler: ?*Profiler,
         cfg: PhotonConfig,
     ) Error!MetalDistillEngine {
+        return initWithPrecision(allocator, device, train_kernels, photon_kernels, profiler, cfg, .f32);
+    }
+
+    pub fn initWithPrecision(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        photon_kernels: *const PhotonKernelLib,
+        profiler: ?*Profiler,
+        cfg: PhotonConfig,
+        requested_precision: TrainPrecision,
+    ) Error!MetalDistillEngine {
         try cfg.validate();
-        var params = try MetalParamArena.init(allocator, device, cfg);
+        const precision = TrainPrecision.resolve(requested_precision, train_kernels);
+        var params = try MetalParamArena.init(allocator, device, cfg, precision == .bf16_nax);
         errdefer params.deinit();
 
         return .{
@@ -1395,12 +1839,20 @@ pub const MetalDistillEngine = struct {
             .train_kernels = train_kernels,
             .photon_kernels = photon_kernels,
             .profiler = profiler,
+            .precision = precision,
             .config = cfg,
             .params = params,
             .act_arena = SharedArena.init(allocator),
             .scratch_arena = SharedArena.init(allocator),
             .layer_cache_pool = .empty,
         };
+    }
+
+    pub fn uploadWeights(self: *MetalDistillEngine, weights: *const PhotonWeights) Error!void {
+        try self.params.uploadWeights(weights);
+        if (self.precision == .bf16_nax) {
+            try self.params.syncAllBf16Shadows(self.device, self.train_kernels, self.profiler);
+        }
     }
 
     pub fn deinit(self: *MetalDistillEngine) void {
@@ -1421,12 +1873,14 @@ pub const MetalDistillEngine = struct {
         self: *MetalDistillEngine,
         cfg: StackConfig,
         stack_w: *const MetalStackViews,
+        stack_bf16: ?*const MetalStackBf16Views,
         input: SharedView,
         num_seqs: usize,
         seq_len: usize,
         pos_offset: usize,
         out: SharedView,
         sub_out: SharedView,
+        act_bf16: ?SharedU16View,
         save_probs: bool,
     ) Error!BatchedStackCache {
         const total_rows = num_seqs * seq_len;
@@ -1460,6 +1914,8 @@ pub const MetalDistillEngine = struct {
         @memcpy(h_final_in.data, input.data);
         @memcpy(layers[0].h_in.data, input.data);
 
+        const use_bf16 = (self.precision == .bf16_nax and stack_bf16 != null and act_bf16 != null);
+
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
@@ -1470,9 +1926,19 @@ pub const MetalDistillEngine = struct {
 
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, lw.attn_norm.slice, lc.attn_normed.slice, lc.attn_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_q.slice, null, lc.q_rot.slice, total_rows, q_dim, d);
-            try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_k.slice, null, lc.k_rot.slice, total_rows, kv_dim, d);
-            try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_v.slice, null, lc.v_buf.slice, total_rows, kv_dim, d);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, lc.q_rot.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, lc.k_rot.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, lc.v_buf.slice, total_rows, kv_dim, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_q.slice, null, lc.q_rot.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_k.slice, null, lc.k_rot.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_v.slice, null, lc.v_buf.slice, total_rows, kv_dim, d);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeBatchedRope(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
             try self.train_kernels.encodeBatchedRope(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
@@ -1491,18 +1957,43 @@ pub const MetalDistillEngine = struct {
                 cfg.head_dim,
             );
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, lc.ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ctx_buf.slice, ab, total_rows * q_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, lc.ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            }
             enc.memoryBarrier();
             try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, lc.h_mid.slice, total_rows * d);
             enc.memoryBarrier();
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, lw.ffn_norm.slice, lc.ffn_normed.slice, lc.ffn_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
-            try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ffn_normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
+            }
             enc.memoryBarrier();
             try self.photon_kernels.encodeSiluMul(&enc, lc.gate.slice, lc.up.slice, lc.ffn_hidden.slice, total_rows * cfg.d_ff);
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmul(&enc, lc.ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ffn_hidden.slice, ab, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, lc.ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            }
             enc.memoryBarrier();
 
             if (li + 1 < cfg.n_layers) {
@@ -1535,6 +2026,7 @@ pub const MetalDistillEngine = struct {
         cfg: StackConfig,
         stack_w: *const MetalStackViews,
         stack_g: *const MetalStackViews,
+        stack_bf16: ?*const MetalStackBf16Views,
         layer_mask: u64,
         final_norm_trainable: bool,
         cache: *const BatchedStackCache,
@@ -1550,6 +2042,10 @@ pub const MetalDistillEngine = struct {
         dq: SharedView,
         dk: SharedView,
         dv: SharedView,
+        bf16_a: ?SharedU16View,
+        bf16_b: ?SharedU16View,
+        bf16_c: ?SharedU16View,
+        bf16_x: ?SharedU16View,
     ) Error!void {
         const num_seqs = cache.num_seqs;
         const seq_len = cache.seq_len;
@@ -1559,6 +2055,7 @@ pub const MetalDistillEngine = struct {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const use_bf16 = (self.precision == .bf16_nax and stack_bf16 != null and bf16_a != null and bf16_b != null and bf16_c != null and bf16_x != null);
 
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
@@ -1589,23 +2086,57 @@ pub const MetalDistillEngine = struct {
             const trainable = (li < 64) and ((layer_mask & (@as(u64, 1) << @intCast(li))) != 0);
 
             // FFN backward: W_down -> SwiGLU -> W_gate + W_up -> ffn_norm -> W_o
-            try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_down.slice, d_ffn_hidden.slice, total_rows, d, cfg.d_ff, false);
-            if (trainable) {
-                try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ffn_hidden.slice, lg.w_down.slice, total_rows, d, cfg.d_ff, true);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ba = bf16_a.?.slice;
+                const bx = bf16_x.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dh.slice, ba, total_rows * d);
+                if (trainable) {
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ffn_hidden.slice, bx, total_rows * cfg.d_ff);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_down.slice, d_ffn_hidden.slice, total_rows, d, cfg.d_ff, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_down.slice, total_rows, d, cfg.d_ff, true);
+                }
+            } else {
+                try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_down.slice, d_ffn_hidden.slice, total_rows, d, cfg.d_ff, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ffn_hidden.slice, lg.w_down.slice, total_rows, d, cfg.d_ff, true);
+                }
             }
             enc.memoryBarrier();
 
             try self.train_kernels.encodeSiluMulBwd(&enc, lc.gate.slice, lc.up.slice, d_ffn_hidden.slice, d_gate.slice, d_up.slice, total_rows * cfg.d_ff);
             enc.memoryBarrier();
 
-            try self.train_kernels.encodeMatmulGradX(&enc, d_gate.slice, lw.w_gate.slice, d_normed.slice, total_rows, cfg.d_ff, d, false);
-            if (trainable) {
-                try self.train_kernels.encodeMatmulGradW(&enc, d_gate.slice, lc.ffn_normed.slice, lg.w_gate.slice, total_rows, cfg.d_ff, d, true);
-                try self.train_kernels.encodeMatmulGradW(&enc, d_up.slice, lc.ffn_normed.slice, lg.w_up.slice, total_rows, cfg.d_ff, d, true);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ba = bf16_a.?.slice;
+                const bb = bf16_b.?.slice;
+                const bx = bf16_x.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, d_gate.slice, ba, total_rows * cfg.d_ff);
+                try self.train_kernels.encodeCastF32ToBf16(&enc, d_up.slice, bb, total_rows * cfg.d_ff);
+                if (trainable) {
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ffn_normed.slice, bx, total_rows * d);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_gate.slice, d_normed.slice, total_rows, cfg.d_ff, d, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_gate.slice, total_rows, cfg.d_ff, d, true);
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bb, bx, lg.w_up.slice, total_rows, cfg.d_ff, d, true);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bb, lb.w_up.slice, d_normed.slice, total_rows, cfg.d_ff, d, true);
+            } else {
+                try self.train_kernels.encodeMatmulGradX(&enc, d_gate.slice, lw.w_gate.slice, d_normed.slice, total_rows, cfg.d_ff, d, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradW(&enc, d_gate.slice, lc.ffn_normed.slice, lg.w_gate.slice, total_rows, cfg.d_ff, d, true);
+                    try self.train_kernels.encodeMatmulGradW(&enc, d_up.slice, lc.ffn_normed.slice, lg.w_up.slice, total_rows, cfg.d_ff, d, true);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradX(&enc, d_up.slice, lw.w_up.slice, d_normed.slice, total_rows, cfg.d_ff, d, true);
             }
-            enc.memoryBarrier();
-
-            try self.train_kernels.encodeMatmulGradX(&enc, d_up.slice, lw.w_up.slice, d_normed.slice, total_rows, cfg.d_ff, d, true);
             enc.memoryBarrier();
 
             try self.train_kernels.encodeRmsNormBwdOptionalWeight(
@@ -1624,9 +2155,24 @@ pub const MetalDistillEngine = struct {
             enc.memoryBarrier();
 
             // Attention sublayer backward: W_o -> GPU Causal Attn Bwd -> RoPE Bwd -> W_q/k/v -> attn_norm
-            try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
-            if (trainable) {
-                try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ctx_buf.slice, lg.w_o.slice, total_rows, d, q_dim, true);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ba = bf16_a.?.slice;
+                const bx = bf16_x.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dh.slice, ba, total_rows * d);
+                if (trainable) {
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ctx_buf.slice, bx, total_rows * q_dim);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_o.slice, total_rows, d, q_dim, true);
+                }
+            } else {
+                try self.train_kernels.encodeMatmulGradX(&enc, dh.slice, lw.w_o.slice, d_ctx.slice, total_rows, d, q_dim, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradW(&enc, dh.slice, lc.ctx_buf.slice, lg.w_o.slice, total_rows, d, q_dim, true);
+                }
             }
             enc.memoryBarrier();
 
@@ -1654,18 +2200,41 @@ pub const MetalDistillEngine = struct {
             try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
             enc.memoryBarrier();
 
-            try self.train_kernels.encodeMatmulGradX(&enc, dq.slice, lw.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
-            if (trainable) {
-                try self.train_kernels.encodeMatmulGradW(&enc, dq.slice, lc.attn_normed.slice, lg.w_q.slice, total_rows, q_dim, d, true);
-                try self.train_kernels.encodeMatmulGradW(&enc, dk.slice, lc.attn_normed.slice, lg.w_k.slice, total_rows, kv_dim, d, true);
-                try self.train_kernels.encodeMatmulGradW(&enc, dv.slice, lc.attn_normed.slice, lg.w_v.slice, total_rows, kv_dim, d, true);
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ba = bf16_a.?.slice;
+                const bb = bf16_b.?.slice;
+                const bc = bf16_c.?.slice;
+                const bx = bf16_x.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dq.slice, ba, total_rows * q_dim);
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dk.slice, bb, total_rows * kv_dim);
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dv.slice, bc, total_rows * kv_dim);
+                if (trainable) {
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, bx, total_rows * d);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, lb.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, lg.w_q.slice, total_rows, q_dim, d, true);
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bb, bx, lg.w_k.slice, total_rows, kv_dim, d, true);
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, bc, bx, lg.w_v.slice, total_rows, kv_dim, d, true);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bb, lb.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bc, lb.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
+            } else {
+                try self.train_kernels.encodeMatmulGradX(&enc, dq.slice, lw.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
+                if (trainable) {
+                    try self.train_kernels.encodeMatmulGradW(&enc, dq.slice, lc.attn_normed.slice, lg.w_q.slice, total_rows, q_dim, d, true);
+                    try self.train_kernels.encodeMatmulGradW(&enc, dk.slice, lc.attn_normed.slice, lg.w_k.slice, total_rows, kv_dim, d, true);
+                    try self.train_kernels.encodeMatmulGradW(&enc, dv.slice, lc.attn_normed.slice, lg.w_v.slice, total_rows, kv_dim, d, true);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradX(&enc, dk.slice, lw.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradX(&enc, dv.slice, lw.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
             }
-            enc.memoryBarrier();
-
-            try self.train_kernels.encodeMatmulGradX(&enc, dk.slice, lw.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
-            enc.memoryBarrier();
-
-            try self.train_kernels.encodeMatmulGradX(&enc, dv.slice, lw.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
             enc.memoryBarrier();
 
             try self.train_kernels.encodeRmsNormBwdOptionalWeight(
@@ -1694,6 +2263,7 @@ pub const MetalDistillEngine = struct {
         batch_size: usize,
         seq_len: usize,
         top_k: usize,
+        enable_bf16: bool,
     ) photon.Error!struct { act_bytes: usize, scratch_bytes: usize } {
         const num_levels = cfg.num_levels;
         const d_model = cfg.d_model;
@@ -1807,6 +2377,17 @@ pub const MetalDistillEngine = struct {
         SharedArena.sizeFloats(&scr, max_stack_rows * d_model); // d_local_in
         SharedArena.sizeFloats(&scr, @max(max_conv_u, max_chunk_flat)); // d_u / d_chunk_aux
         SharedArena.sizeFloats(&scr, @max(max_chunk_flat, max_stack_rows * d_model)); // d_chunk_in / d_agg
+        if (enable_bf16) {
+            const max_act_a = @max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat));
+            const max_act_b = max_stack_rows * @max(d_model, @max(kv_dim, cfg.d_ff));
+            const max_act_c = max_stack_rows * @max(d_model, kv_dim);
+            const max_act_x = @max(max_act_a, batch_size * seq_len * d_0_dec);
+            SharedArena.sizeU16s(&scr, max_act_a); // bf16_a
+            SharedArena.sizeU16s(&scr, max_act_b); // bf16_b
+            SharedArena.sizeU16s(&scr, max_act_c); // bf16_c
+            SharedArena.sizeU16s(&scr, max_act_x); // bf16_x
+            SharedArena.sizeU16s(&scr, batch_size * seq_len * vocab_size); // bf16_d_logits
+        }
 
         return .{ .act_bytes = act + 4096, .scratch_bytes = scr + 4096 };
     }
@@ -1853,7 +2434,8 @@ pub const MetalDistillEngine = struct {
             .topk_cache => |tc| tc.top_k,
             else => 0,
         };
-        const sizes = try computeRequiredArenaBytes(cfg, batch_size, seq_len, top_k_alloc);
+        const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
+        const sizes = try computeRequiredArenaBytes(cfg, batch_size, seq_len, top_k_alloc, use_bf16);
         try self.act_arena.ensureCapacity(self.device, sizes.act_bytes);
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
@@ -1882,9 +2464,11 @@ pub const MetalDistillEngine = struct {
             );
         }
 
-        // Scratch for forward sub_out
+        // Scratch for forward sub_out (+ optional BF16 activation staging)
         self.scratch_arena.reset();
         var max_stack_rows: usize = 0;
+        var max_fwd_chunk_flat: usize = 0;
+        var max_fwd_conv_in: usize = 0;
         for (0..num_levels) |lvl| {
             const l = lvl + 1;
             const c_l = cfg.chunk_sizes[lvl];
@@ -1892,6 +2476,10 @@ pub const MetalDistillEngine = struct {
             const n_child = n_counts[l - 1];
             const q_l = q_counts[l];
             if (batch_size * q_l > max_stack_rows) max_stack_rows = batch_size * q_l;
+            const c_flat = batch_size * q_l * c_l * cfg.chunkerInputDim(lvl);
+            if (c_flat > max_fwd_chunk_flat) max_fwd_chunk_flat = c_flat;
+            const conv_in = batch_size * n_counts[l] * d_model;
+            if (conv_in > max_fwd_conv_in) max_fwd_conv_in = conv_in;
             const full_chunks = n_child / c_l;
             if (full_chunks > 0) {
                 const r = batch_size * full_chunks * (r_l + c_l - 1);
@@ -1904,6 +2492,14 @@ pub const MetalDistillEngine = struct {
             }
         }
         const fwd_sub_out = self.scratch_arena.allocFloats(max_stack_rows * d_model);
+        const fwd_act_bf16: ?SharedU16View = if (use_bf16) blk: {
+            const q_dim_f = cfg.n_heads * cfg.head_dim;
+            const max_elems = @max(
+                max_stack_rows * @max(d_model, @max(q_dim_f, cfg.d_ff)),
+                @max(max_fwd_chunk_flat, @max(max_fwd_conv_in, batch_size * seq_len * d_0_dec)),
+            );
+            break :blk self.scratch_arena.allocU16s(max_elems);
+        } else null;
 
         var level_caches: [MAX_LEVELS]BatchedLevelCache = undefined;
         for (0..num_levels) |lvl| {
@@ -1976,7 +2572,14 @@ pub const MetalDistillEngine = struct {
                     var enc = try cmd.beginComputeEncoderConcurrent();
                     try self.train_kernels.encodeRmsNormFwdTrain(&enc, packed_in.slice, cw.norm_weight.slice, normed.slice, inv_rms.slice, total_chunks, flat_in, cfg.norm_eps);
                     enc.memoryBarrier();
-                    try self.train_kernels.encodeMatmul(&enc, normed.slice, cw.proj_weight.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_chunks * flat_in);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, normed.slice, cw.proj_weight.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    }
                     enc.end();
                     _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_chunker");
                     c_cache.aux = normed;
@@ -1990,8 +2593,15 @@ pub const MetalDistillEngine = struct {
                     }
                     var cmd = try self.device.beginCommandBuffer();
                     defer cmd.deinit();
-                    var enc = try cmd.beginComputeEncoder();
-                    try self.train_kernels.encodeMatmul(&enc, shifted.slice, cw.proj_weight.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, shifted.slice, ab, total_chunks * flat_in);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, shifted.slice, cw.proj_weight.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    }
                     enc.end();
                     _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_chunker");
                     c_cache.aux = shifted;
@@ -1999,8 +2609,15 @@ pub const MetalDistillEngine = struct {
                 .linear => |cw| {
                     var cmd = try self.device.beginCommandBuffer();
                     defer cmd.deinit();
-                    var enc = try cmd.beginComputeEncoder();
-                    try self.train_kernels.encodeMatmul(&enc, packed_in.slice, cw.proj_weight.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, packed_in.slice, ab, total_chunks * flat_in);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, packed_in.slice, cw.proj_weight.slice, cw.proj_bias.slice, level_caches[lvl].agg_summaries.slice, total_chunks, d_model, flat_in);
+                    }
                     enc.end();
                     _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_chunker");
                 },
@@ -2010,12 +2627,14 @@ pub const MetalDistillEngine = struct {
             level_caches[lvl].enc_stack_cache = try self.batchedStackForwardGpu(
                 stack_cfg,
                 &self.params.w.levels[lvl].encoder,
+                if (use_bf16) &self.params.w_bf16.?.levels[lvl].encoder else null,
                 level_caches[lvl].agg_summaries,
                 batch_size,
                 q_l,
                 0,
                 level_caches[lvl].enc_states,
                 fwd_sub_out,
+                fwd_act_bf16,
                 do_backward,
             );
         }
@@ -2057,17 +2676,33 @@ pub const MetalDistillEngine = struct {
             {
                 var cmd = try self.device.beginCommandBuffer();
                 defer cmd.deinit();
-                var enc = try cmd.beginComputeEncoder();
-                try self.train_kernels.encodeMatmul(
-                    &enc,
-                    cond_latents.slice,
-                    self.params.w.levels[lvl].converter.weight.slice,
-                    self.params.w.levels[lvl].converter.bias.slice,
-                    level_caches[lvl].conv_prefixes.slice,
-                    batch_size * n_curr,
-                    r_l * d_dec,
-                    d_model,
-                );
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                if (use_bf16) {
+                    const ab = fwd_act_bf16.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, cond_latents.slice, ab, batch_size * n_curr * d_model);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulBf16Nax(
+                        &enc,
+                        ab,
+                        self.params.w_bf16.?.levels[lvl].converter_weight.slice,
+                        self.params.w.levels[lvl].converter.bias.slice,
+                        level_caches[lvl].conv_prefixes.slice,
+                        batch_size * n_curr,
+                        r_l * d_dec,
+                        d_model,
+                    );
+                } else {
+                    try self.train_kernels.encodeMatmul(
+                        &enc,
+                        cond_latents.slice,
+                        self.params.w.levels[lvl].converter.weight.slice,
+                        self.params.w.levels[lvl].converter.bias.slice,
+                        level_caches[lvl].conv_prefixes.slice,
+                        batch_size * n_curr,
+                        r_l * d_dec,
+                        d_model,
+                    );
+                }
                 enc.end();
                 _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_converter");
             }
@@ -2105,12 +2740,14 @@ pub const MetalDistillEngine = struct {
                 level_caches[lvl].dec_full_cache = try self.batchedStackForwardGpu(
                     stack_cfg,
                     &self.params.w.levels[lvl].decoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[lvl].decoder else null,
                     dec_in,
                     total_chunks,
                     local_len,
                     0,
                     dec_out,
                     fwd_sub_out,
+                    fwd_act_bf16,
                     do_backward,
                 );
 
@@ -2150,12 +2787,14 @@ pub const MetalDistillEngine = struct {
                 level_caches[lvl].dec_tail_cache = try self.batchedStackForwardGpu(
                     stack_cfg,
                     &self.params.w.levels[lvl].decoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[lvl].decoder else null,
                     dec_in,
                     batch_size,
                     local_len,
                     0,
                     dec_out,
                     fwd_sub_out,
+                    fwd_act_bf16,
                     do_backward,
                 );
 
@@ -2207,16 +2846,32 @@ pub const MetalDistillEngine = struct {
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoderConcurrent();
 
-            try self.train_kernels.encodeMatmul(
-                &enc,
-                level_caches[0].dec_reconstructions.slice,
-                self.params.w.lm_head.slice,
-                null,
-                logits.slice,
-                batch_size * seq_len,
-                vocab_size,
-                d_0_dec,
-            );
+            if (use_bf16) {
+                const ab = fwd_act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, level_caches[0].dec_reconstructions.slice, ab, batch_size * seq_len * d_0_dec);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(
+                    &enc,
+                    ab,
+                    self.params.w_bf16.?.lm_head.slice,
+                    null,
+                    logits.slice,
+                    batch_size * seq_len,
+                    vocab_size,
+                    d_0_dec,
+                );
+            } else {
+                try self.train_kernels.encodeMatmul(
+                    &enc,
+                    level_caches[0].dec_reconstructions.slice,
+                    self.params.w.lm_head.slice,
+                    null,
+                    logits.slice,
+                    batch_size * seq_len,
+                    vocab_size,
+                    d_0_dec,
+                );
+            }
             enc.memoryBarrier();
 
             switch (distill_src) {
@@ -2375,33 +3030,85 @@ pub const MetalDistillEngine = struct {
         }
         const d_u_buf = self.scratch_arena.allocFloats(@max(max_conv_u, max_chunk_flat));
         const d_chunk_in_buf = self.scratch_arena.allocFloats(@max(max_chunk_flat, max_stack_rows * d_model));
+        const bf16_a: ?SharedU16View = if (use_bf16)
+            self.scratch_arena.allocU16s(@max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat)))
+        else
+            null;
+        const bf16_b: ?SharedU16View = if (use_bf16)
+            self.scratch_arena.allocU16s(max_stack_rows * @max(d_model, @max(kv_dim, cfg.d_ff)))
+        else
+            null;
+        const bf16_c: ?SharedU16View = if (use_bf16)
+            self.scratch_arena.allocU16s(max_stack_rows * @max(d_model, kv_dim))
+        else
+            null;
+        const bf16_x: ?SharedU16View = if (use_bf16)
+            self.scratch_arena.allocU16s(@max(@max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat)), batch_size * seq_len * d_0_dec))
+        else
+            null;
+        const bf16_d_logits: ?SharedU16View = if (use_bf16)
+            self.scratch_arena.allocU16s(batch_size * seq_len * vocab_size)
+        else
+            null;
 
         // B1. LM head backward (skips massive [49152, D] dW GEMM when mask.lm_head == false!)
         {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoderConcurrent();
-            try self.train_kernels.encodeMatmulGradX(
-                &enc,
-                d_logits.slice,
-                self.params.w.lm_head.slice,
-                d_dec_recs[0].slice,
-                batch_size * seq_len,
-                vocab_size,
-                d_0_dec,
-                true,
-            );
-            if (mask.lm_head) {
-                try self.train_kernels.encodeMatmulGradW(
+            if (use_bf16) {
+                const b_dl = bf16_d_logits.?.slice;
+                const b_x = bf16_x.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, d_logits.slice, b_dl, batch_size * seq_len * vocab_size);
+                if (mask.lm_head) {
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, level_caches[0].dec_reconstructions.slice, b_x, batch_size * seq_len * d_0_dec);
+                }
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulGradXBf16Nax(
                     &enc,
-                    d_logits.slice,
-                    level_caches[0].dec_reconstructions.slice,
-                    self.params.g.lm_head.slice,
+                    b_dl,
+                    self.params.w_bf16.?.lm_head.slice,
+                    d_dec_recs[0].slice,
                     batch_size * seq_len,
                     vocab_size,
                     d_0_dec,
                     true,
                 );
+                if (mask.lm_head) {
+                    try self.train_kernels.encodeMatmulGradWBf16Nax(
+                        &enc,
+                        b_dl,
+                        b_x,
+                        self.params.g.lm_head.slice,
+                        batch_size * seq_len,
+                        vocab_size,
+                        d_0_dec,
+                        true,
+                    );
+                }
+            } else {
+                try self.train_kernels.encodeMatmulGradX(
+                    &enc,
+                    d_logits.slice,
+                    self.params.w.lm_head.slice,
+                    d_dec_recs[0].slice,
+                    batch_size * seq_len,
+                    vocab_size,
+                    d_0_dec,
+                    true,
+                );
+                if (mask.lm_head) {
+                    try self.train_kernels.encodeMatmulGradW(
+                        &enc,
+                        d_logits.slice,
+                        level_caches[0].dec_reconstructions.slice,
+                        self.params.g.lm_head.slice,
+                        batch_size * seq_len,
+                        vocab_size,
+                        d_0_dec,
+                        true,
+                    );
+                }
             }
             enc.end();
             _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_lm_head");
@@ -2487,6 +3194,7 @@ pub const MetalDistillEngine = struct {
                     stack_cfg,
                     &self.params.w.levels[lvl].decoder,
                     &self.params.g.levels[lvl].decoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[lvl].decoder else null,
                     mask.dec_layer_mask[lvl],
                     mask.dec_final_norm[lvl],
                     &level_caches[lvl].dec_full_cache.?,
@@ -2502,6 +3210,10 @@ pub const MetalDistillEngine = struct {
                     dq,
                     dk,
                     dv,
+                    bf16_a,
+                    bf16_b,
+                    bf16_c,
+                    bf16_x,
                 );
 
                 for (0..batch_size) |b| {
@@ -2539,6 +3251,7 @@ pub const MetalDistillEngine = struct {
                     stack_cfg,
                     &self.params.w.levels[lvl].decoder,
                     &self.params.g.levels[lvl].decoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[lvl].decoder else null,
                     mask.dec_layer_mask[lvl],
                     mask.dec_final_norm[lvl],
                     &level_caches[lvl].dec_tail_cache.?,
@@ -2554,6 +3267,10 @@ pub const MetalDistillEngine = struct {
                     dq,
                     dk,
                     dv,
+                    bf16_a,
+                    bf16_b,
+                    bf16_c,
+                    bf16_x,
                 );
 
                 for (0..batch_size) |b| {
@@ -2576,35 +3293,75 @@ pub const MetalDistillEngine = struct {
                 var cmd = try self.device.beginCommandBuffer();
                 defer cmd.deinit();
                 var enc = try cmd.beginComputeEncoderConcurrent();
-                try self.train_kernels.encodeMatmulGradX(
-                    &enc,
-                    d_u.slice,
-                    self.params.w.levels[lvl].converter.weight.slice,
-                    d_cond_accum.slice,
-                    batch_size * n_curr,
-                    r_l * d_dec,
-                    d_model,
-                    true,
-                );
-                if (mask.converter[lvl]) {
-                    try self.train_kernels.encodeMatmulGradW(
+                if (use_bf16) {
+                    const ba = bf16_a.?.slice;
+                    const bx = bf16_x.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, d_u.slice, ba, batch_size * n_curr * r_l * d_dec);
+                    if (mask.converter[lvl]) {
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, cond_latents.slice, bx, batch_size * n_curr * d_model);
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulGradXBf16Nax(
                         &enc,
-                        d_u.slice,
-                        cond_latents.slice,
-                        self.params.g.levels[lvl].converter.weight.slice,
+                        ba,
+                        self.params.w_bf16.?.levels[lvl].converter_weight.slice,
+                        d_cond_accum.slice,
                         batch_size * n_curr,
                         r_l * d_dec,
                         d_model,
                         true,
                     );
-                    try self.train_kernels.encodeBiasGrad(
+                    if (mask.converter[lvl]) {
+                        try self.train_kernels.encodeMatmulGradWBf16Nax(
+                            &enc,
+                            ba,
+                            bx,
+                            self.params.g.levels[lvl].converter.weight.slice,
+                            batch_size * n_curr,
+                            r_l * d_dec,
+                            d_model,
+                            true,
+                        );
+                        try self.train_kernels.encodeBiasGrad(
+                            &enc,
+                            d_u.slice,
+                            self.params.g.levels[lvl].converter.bias.slice,
+                            batch_size * n_curr,
+                            r_l * d_dec,
+                            true,
+                        );
+                    }
+                } else {
+                    try self.train_kernels.encodeMatmulGradX(
                         &enc,
                         d_u.slice,
-                        self.params.g.levels[lvl].converter.bias.slice,
+                        self.params.w.levels[lvl].converter.weight.slice,
+                        d_cond_accum.slice,
                         batch_size * n_curr,
                         r_l * d_dec,
+                        d_model,
                         true,
                     );
+                    if (mask.converter[lvl]) {
+                        try self.train_kernels.encodeMatmulGradW(
+                            &enc,
+                            d_u.slice,
+                            cond_latents.slice,
+                            self.params.g.levels[lvl].converter.weight.slice,
+                            batch_size * n_curr,
+                            r_l * d_dec,
+                            d_model,
+                            true,
+                        );
+                        try self.train_kernels.encodeBiasGrad(
+                            &enc,
+                            d_u.slice,
+                            self.params.g.levels[lvl].converter.bias.slice,
+                            batch_size * n_curr,
+                            r_l * d_dec,
+                            true,
+                        );
+                    }
                 }
                 enc.end();
                 _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_converter");
@@ -2650,6 +3407,7 @@ pub const MetalDistillEngine = struct {
                 stack_cfg,
                 &self.params.w.levels[lvl].encoder,
                 &self.params.g.levels[lvl].encoder,
+                if (use_bf16) &self.params.w_bf16.?.levels[lvl].encoder else null,
                 mask.enc_layer_mask[lvl],
                 mask.enc_final_norm[lvl],
                 &level_caches[lvl].enc_stack_cache.?,
@@ -2665,6 +3423,10 @@ pub const MetalDistillEngine = struct {
                 dq,
                 dk,
                 dv,
+                bf16_a,
+                bf16_b,
+                bf16_c,
+                bf16_x,
             );
 
             const d_prev_enc: SharedView = if (lvl == 0) d_enc_token_inputs else d_enc_states[lvl - 1];
@@ -2689,10 +3451,25 @@ pub const MetalDistillEngine = struct {
                     var cmd = try self.device.beginCommandBuffer();
                     defer cmd.deinit();
                     var enc = try cmd.beginComputeEncoderConcurrent();
-                    try self.train_kernels.encodeMatmulGradX(&enc, d_agg.slice, cw.proj_weight.slice, d_c_normed.slice, total_chunks, d_model, flat_in, false);
-                    if (chunk_train) {
-                        try self.train_kernels.encodeMatmulGradW(&enc, d_agg.slice, c_cache.aux.?.slice, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
-                        try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                    if (use_bf16) {
+                        const ba = bf16_a.?.slice;
+                        const bx = bf16_x.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, d_agg.slice, ba, total_chunks * d_model);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeCastF32ToBf16(&enc, c_cache.aux.?.slice, bx, total_chunks * flat_in);
+                        }
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, d_c_normed.slice, total_chunks, d_model, flat_in, false);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                        }
+                    } else {
+                        try self.train_kernels.encodeMatmulGradX(&enc, d_agg.slice, cw.proj_weight.slice, d_c_normed.slice, total_chunks, d_model, flat_in, false);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeMatmulGradW(&enc, d_agg.slice, c_cache.aux.?.slice, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                        }
                     }
                     enc.memoryBarrier();
                     try self.train_kernels.encodeRmsNormBwdOptionalWeight(
@@ -2716,10 +3493,25 @@ pub const MetalDistillEngine = struct {
                     var cmd = try self.device.beginCommandBuffer();
                     defer cmd.deinit();
                     var enc = try cmd.beginComputeEncoderConcurrent();
-                    try self.train_kernels.encodeMatmulGradX(&enc, d_agg.slice, cw.proj_weight.slice, d_chunk_in.slice, total_chunks, d_model, flat_in, false);
-                    if (chunk_train) {
-                        try self.train_kernels.encodeMatmulGradW(&enc, d_agg.slice, c_cache.aux.?.slice, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
-                        try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                    if (use_bf16) {
+                        const ba = bf16_a.?.slice;
+                        const bx = bf16_x.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, d_agg.slice, ba, total_chunks * d_model);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeCastF32ToBf16(&enc, c_cache.aux.?.slice, bx, total_chunks * flat_in);
+                        }
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, d_chunk_in.slice, total_chunks, d_model, flat_in, false);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                        }
+                    } else {
+                        try self.train_kernels.encodeMatmulGradX(&enc, d_agg.slice, cw.proj_weight.slice, d_chunk_in.slice, total_chunks, d_model, flat_in, false);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeMatmulGradW(&enc, d_agg.slice, c_cache.aux.?.slice, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                        }
                     }
                     enc.end();
                     _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_chunker");
@@ -2735,10 +3527,25 @@ pub const MetalDistillEngine = struct {
                     var cmd = try self.device.beginCommandBuffer();
                     defer cmd.deinit();
                     var enc = try cmd.beginComputeEncoderConcurrent();
-                    try self.train_kernels.encodeMatmulGradX(&enc, d_agg.slice, cw.proj_weight.slice, d_chunk_in.slice, total_chunks, d_model, flat_in, false);
-                    if (chunk_train) {
-                        try self.train_kernels.encodeMatmulGradW(&enc, d_agg.slice, c_cache.packed_in.?.slice, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
-                        try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                    if (use_bf16) {
+                        const ba = bf16_a.?.slice;
+                        const bx = bf16_x.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, d_agg.slice, ba, total_chunks * d_model);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeCastF32ToBf16(&enc, c_cache.packed_in.?.slice, bx, total_chunks * flat_in);
+                        }
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, d_chunk_in.slice, total_chunks, d_model, flat_in, false);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                        }
+                    } else {
+                        try self.train_kernels.encodeMatmulGradX(&enc, d_agg.slice, cw.proj_weight.slice, d_chunk_in.slice, total_chunks, d_model, flat_in, false);
+                        if (chunk_train) {
+                            try self.train_kernels.encodeMatmulGradW(&enc, d_agg.slice, c_cache.packed_in.?.slice, cg.proj_weight.slice, total_chunks, d_model, flat_in, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, d_agg.slice, cg.proj_bias.slice, total_chunks, d_model, true);
+                        }
                     }
                     enc.end();
                     _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_chunker");
@@ -2850,6 +3657,7 @@ pub const MetalDistillConfig = struct {
     adapter_lr: f32 = 1e-3,
     min_lr: f32 = 1e-4,
     backbone_lr_scale: f32 = 0.1,
+    vocab_lr_scale: f32 = 0.15,
     weight_decay: f32 = 0.01,
     grad_clip_norm: f32 = 1.0,
     warmup_steps: usize = 20,
@@ -2858,6 +3666,7 @@ pub const MetalDistillConfig = struct {
     /// If > 0, evaluates held-out validation PPL on GPU every `eval_every` steps!
     eval_every: usize = 0,
     eval_batch_size: usize = 8,
+    precision: TrainPrecision = .f32,
 };
 
 /// Runs Metal GPU-accelerated masked distillation on `weights` in-place.
@@ -2882,9 +3691,9 @@ pub fn calibratePhotonMetal(
     const trainable_params = mask.countTrainableParams(weights);
     if (trainable_params == 0) return error.NoTrainableParameters;
 
-    var engine = try MetalDistillEngine.init(allocator, device, train_kernels, photon_kernels, profiler, weights.config);
+    var engine = try MetalDistillEngine.initWithPrecision(allocator, device, train_kernels, photon_kernels, profiler, weights.config, cfg.precision);
     defer engine.deinit();
-    try engine.params.uploadWeights(weights);
+    try engine.uploadWeights(weights);
     engine.params.zeroAllGrads();
 
     const adamw_cfg = training.AdamWConfig{
@@ -2906,6 +3715,7 @@ pub fn calibratePhotonMetal(
         &engine.params,
         &mask,
         cfg.backbone_lr_scale,
+        cfg.vocab_lr_scale,
         adamw_cfg,
     );
     defer opt.deinit();
@@ -3066,10 +3876,45 @@ pub fn photonForwardBackwardDistillMetal(
     cfg_loss: DistillLossConfig,
     loss_scale: f32,
 ) Error!StepLossMetrics {
-    var engine = try MetalDistillEngine.init(allocator, device, train_kernels, photon_kernels, null, weights.config);
+    return photonForwardBackwardDistillMetalWithPrecision(
+        allocator,
+        device,
+        train_kernels,
+        photon_kernels,
+        weights,
+        mask,
+        all_grads_out,
+        tokens,
+        distill_ids,
+        distill_probs,
+        distill_top_k,
+        cfg_loss,
+        loss_scale,
+        .f32,
+    );
+}
+
+/// Precision-selectable single-step Metal GPU masked forward+backward entrypoint (`f32` or `bf16-nax`).
+pub fn photonForwardBackwardDistillMetalWithPrecision(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    train_kernels: *const TrainKernelLib,
+    photon_kernels: *const PhotonKernelLib,
+    weights: *const PhotonWeights,
+    mask: *const TrainableMask,
+    all_grads_out: *PhotonWeights,
+    tokens: []const u32,
+    distill_ids: ?[]const u32,
+    distill_probs: ?[]const f32,
+    distill_top_k: usize,
+    cfg_loss: DistillLossConfig,
+    loss_scale: f32,
+    precision: TrainPrecision,
+) Error!StepLossMetrics {
+    var engine = try MetalDistillEngine.initWithPrecision(allocator, device, train_kernels, photon_kernels, null, weights.config, precision);
     defer engine.deinit();
 
-    try engine.params.uploadWeights(weights);
+    try engine.uploadWeights(weights);
     engine.params.zeroAllGrads();
 
     const batch = [_][]const u32{tokens};

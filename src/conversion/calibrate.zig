@@ -111,6 +111,9 @@ pub fn fetchHfDatasetPages(
             if (res.status != .ok) return error.HttpFetchFailed;
             const payload = body.written();
             if (payload.len < 16) return error.HttpFetchFailed;
+            if (std.mem.indexOf(u8, payload, "\"rows\":[]") != null) {
+                return fetched;
+            }
 
             try dir.writeFile(io, .{ .sub_path = fname, .data = payload });
             fetched += 1;
@@ -1052,6 +1055,7 @@ fn collectDiffParamGrads(
     weights: *PhotonWeights,
     grads: *MaskedGrads,
     backbone_lr_scale: f32,
+    vocab_lr_scale: f32,
 ) Error![]DiffParamGrad {
     var list: std.ArrayList(DiffParamGrad) = .empty;
     errdefer list.deinit(allocator);
@@ -1060,10 +1064,10 @@ fn collectDiffParamGrads(
         try list.append(allocator, .{ .param = try weights.enc_embed.asSliceMut(f32), .grad = g, .decay = true, .lr_scale = 1.0 });
     }
     if (grads.dec_embed) |g| {
-        try list.append(allocator, .{ .param = try weights.dec_embed.asSliceMut(f32), .grad = g, .decay = true, .lr_scale = backbone_lr_scale });
+        try list.append(allocator, .{ .param = try weights.dec_embed.asSliceMut(f32), .grad = g, .decay = true, .lr_scale = vocab_lr_scale });
     }
     if (grads.lm_head) |g| {
-        try list.append(allocator, .{ .param = try weights.lm_head.asSliceMut(f32), .grad = g, .decay = true, .lr_scale = backbone_lr_scale });
+        try list.append(allocator, .{ .param = try weights.lm_head.asSliceMut(f32), .grad = g, .decay = true, .lr_scale = vocab_lr_scale });
     }
     if (grads.start_latent) |g| {
         if (weights.start_latent) |*sl| {
@@ -2419,6 +2423,7 @@ pub const CalibrateConfig = struct {
     adapter_lr: f32 = 1e-3,
     min_lr: f32 = 1e-4,
     backbone_lr_scale: f32 = 0.1,
+    vocab_lr_scale: f32 = 0.15,
     weight_decay: f32 = 0.01,
     grad_clip_norm: f32 = 1.0,
     warmup_steps: usize = 15,
@@ -2470,7 +2475,7 @@ pub fn calibratePhoton(
         wg_init += 1;
     }
 
-    const pairs = try collectDiffParamGrads(allocator, weights, &worker_grads[0], cfg.backbone_lr_scale);
+    const pairs = try collectDiffParamGrads(allocator, weights, &worker_grads[0], cfg.backbone_lr_scale, cfg.vocab_lr_scale);
     defer allocator.free(pairs);
 
     const adamw_cfg = training.AdamWConfig{
