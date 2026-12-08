@@ -22,8 +22,10 @@ pub const WeightsError = error{
     model.ValidateError ||
     std.mem.Allocator.Error;
 
-/// Alignment for packed tensor slices inside Metal weight buffers (matches TENSOR_ABI §2.1).
-const SLICE_ALIGN: u64 = 16;
+/// Alignment for packed FP32 tensor slices inside Metal weight buffers (matches TENSOR_ABI §2.1).
+const SLICE_ALIGN_F32: u64 = 16;
+/// Cacheline alignment for packed INT8 weight matrices & per-row scales (Apple Silicon L1/NAX friendly).
+const SLICE_ALIGN_I8: u64 = 64;
 
 fn alignUp(val: u64, alignment: u64) u64 {
     return (val + alignment - 1) & ~(alignment - 1);
@@ -34,14 +36,54 @@ fn checkedBytes(elems: usize) WeightsError!u64 {
     return @intCast(b);
 }
 
+fn checkedTypedBytes(elems: usize, comptime elem_size: usize) WeightsError!u64 {
+    const b = std.math.mul(usize, elems, elem_size) catch return error.ByteSizeOverflow;
+    return @intCast(b);
+}
+
+/// Device weight storage & compute precision for `MetalPhotonWeights` and `MetalSession`.
+pub const WeightPrecision = enum(u8) {
+    /// Exact FP32 weights (default; 100% unchanged baseline behavior).
+    f32 = 0,
+    /// Symmetric per-row INT8 linear projection weights (`i8` + `f32` scales) with exact FP32
+    /// RMSNorm weights, embeddings, biases, and start latents.
+    /// Uses `matvec_i8_per_row_f32` (`M == 1`), Apple M5+ NAX W8A32 `matmul_i8_nax_f32` (`M >= 8`),
+    /// and baseline `matmul_i8_per_row_f32` (`1 < M < 8` or non-Apple10).
+    i8_row = 1,
+    /// Symmetric per-row INT8 linear projection weights with FP16 activation casting on Apple M5+
+    /// NAX W8A16 (`cast_f32_to_f16` + `matmul_i8_nax_f16_f32` for `M >= 8`; `matvec_i8_per_row_f32`
+    /// for `M == 1` and `matmul_i8_per_row_f32` otherwise).
+    i8_row_f16 = 2,
+
+    pub fn isQuantizedI8(self: WeightPrecision) bool {
+        return self == .i8_row or self == .i8_row_f16;
+    }
+
+    pub fn name(self: WeightPrecision) []const u8 {
+        return switch (self) {
+            .f32 => "f32",
+            .i8_row => "i8",
+            .i8_row_f16 => "i8-nax16",
+        };
+    }
+
+    fn sliceAlign(self: WeightPrecision) u64 {
+        return if (self.isQuantizedI8()) SLICE_ALIGN_I8 else SLICE_ALIGN_F32;
+    }
+};
+
 pub const UploadOptions = struct {
     /// Target Metal storage mode for weight residency buffers (default `.private` GPU-resident).
     storage_mode: StorageMode = .private,
+    /// Weight precision mode (default `.f32`, 100% unchanged).
+    precision: WeightPrecision = .f32,
 };
 
 pub const MetalWeightsReleaseReport = struct {
-    /// Exact sum of logical FP32 tensor bytes freed from `lower_encoder_group`.
+    /// Exact sum of logical tensor bytes freed from `lower_encoder_group`.
     tensor_bytes_released: u64 = 0,
+    /// Equivalent FP32 reference tensor bytes freed from `lower_encoder_group`.
+    fp32_reference_bytes_released: u64 = 0,
     /// Metal buffer logical byte length freed (`MTLBuffer.length`).
     logical_bytes_released: u64 = 0,
     /// Metal buffer allocated byte size freed (`MTLBuffer.allocatedSize`).
@@ -56,46 +98,125 @@ pub const MetalWeightsReleaseReport = struct {
     driver_allocated_after: u64 = 0,
 };
 
+pub const WeightCompressionStats = struct {
+    precision: WeightPrecision,
+    /// Logical FP32 reference bytes across currently resident groups.
+    fp32_reference_bytes: u64,
+    /// Actual logical tensor bytes across currently resident groups (INT8 + scales + FP32 non-linear).
+    resident_tensor_bytes: u64,
+    /// Metal buffer logical bytes currently resident (`MTLBuffer.length`).
+    resident_logical_bytes: u64,
+    /// Metal buffer allocated bytes currently resident (`MTLBuffer.allocatedSize`).
+    resident_allocated_bytes: u64,
+    /// Exact FP32 bytes of linear matrices quantized at load time.
+    linear_fp32_bytes: u64,
+    /// Exact quantized (`i8` + `f32` scales) bytes of linear matrices quantized at load time.
+    linear_quantized_bytes: u64,
+    /// Number of linear projection matrices quantized to per-row INT8 (`0` for `.f32`).
+    quantized_matrix_count: usize,
+    /// Overall resident weight compression ratio (`fp32_reference_bytes / resident_tensor_bytes`).
+    overall_compression_ratio: f64,
+    /// Linear-only compression ratio (`linear_fp32_bytes / linear_quantized_bytes`).
+    linear_compression_ratio: f64,
+    /// Tracked `Device.accounting.totalAllocatedBytes()` delta added by loading these weights.
+    tracked_allocated_bytes_delta: u64,
+    /// Live `[MTLDevice currentAllocatedSize]` delta observed when loading these weights.
+    driver_allocated_bytes_delta: u64,
+};
+
+/// Linear projection weight view in a Metal residency buffer.
+pub const MetalLinearWeight = union(enum) {
+    f32: BufferSlice,
+    i8_row: struct {
+        weights: BufferSlice,
+        scales: BufferSlice,
+    },
+};
+
+pub const MatrixOffset = struct {
+    data: u64,
+    scales: u64 = 0,
+
+    pub fn linearWeight(self: MatrixOffset, buf: *const Buffer, precision: WeightPrecision) MetalLinearWeight {
+        return switch (precision) {
+            .f32 => .{ .f32 = BufferSlice.at(buf, self.data) },
+            .i8_row, .i8_row_f16 => .{ .i8_row = .{
+                .weights = BufferSlice.at(buf, self.data),
+                .scales = BufferSlice.at(buf, self.scales),
+            } },
+        };
+    }
+};
+
+pub const MetalTransformerLayerWeights = struct {
+    attn_norm: BufferSlice,
+    w_q: MetalLinearWeight,
+    w_k: MetalLinearWeight,
+    w_v: MetalLinearWeight,
+    w_o: MetalLinearWeight,
+    ffn_norm: BufferSlice,
+    w_gate: MetalLinearWeight,
+    w_up: MetalLinearWeight,
+    w_down: MetalLinearWeight,
+};
+
 pub const MetalChunkerSlices = union(enum) {
     concat: void,
     rmsnorm_linear: struct {
         norm_weight: BufferSlice,
-        proj_weight: BufferSlice,
+        proj_weight: MetalLinearWeight,
         proj_bias: BufferSlice,
     },
     pos_linear: struct {
         pos_emb: BufferSlice,
-        proj_weight: BufferSlice,
+        proj_weight: MetalLinearWeight,
         proj_bias: BufferSlice,
     },
     linear: struct {
-        proj_weight: BufferSlice,
+        proj_weight: MetalLinearWeight,
         proj_bias: BufferSlice,
     },
 };
 
 pub const MetalConverterSlices = struct {
-    weight: BufferSlice,
+    weight: MetalLinearWeight,
     bias: BufferSlice,
 };
 
 pub const MetalStackSlices = struct {
     buffer: *const Buffer,
+    precision: WeightPrecision,
     layers: []const LayerOffsets,
     final_norm_offset: u64,
 
     pub fn layerBuffers(self: MetalStackSlices, layer_idx: usize) TransformerLayerBuffers {
+        std.debug.assert(self.precision == .f32);
         const off = self.layers[layer_idx];
         return .{
             .attn_norm = BufferSlice.at(self.buffer, off.attn_norm),
-            .w_q = BufferSlice.at(self.buffer, off.w_q),
-            .w_k = BufferSlice.at(self.buffer, off.w_k),
-            .w_v = BufferSlice.at(self.buffer, off.w_v),
-            .w_o = BufferSlice.at(self.buffer, off.w_o),
+            .w_q = BufferSlice.at(self.buffer, off.w_q.data),
+            .w_k = BufferSlice.at(self.buffer, off.w_k.data),
+            .w_v = BufferSlice.at(self.buffer, off.w_v.data),
+            .w_o = BufferSlice.at(self.buffer, off.w_o.data),
             .ffn_norm = BufferSlice.at(self.buffer, off.ffn_norm),
-            .w_gate = BufferSlice.at(self.buffer, off.w_gate),
-            .w_up = BufferSlice.at(self.buffer, off.w_up),
-            .w_down = BufferSlice.at(self.buffer, off.w_down),
+            .w_gate = BufferSlice.at(self.buffer, off.w_gate.data),
+            .w_up = BufferSlice.at(self.buffer, off.w_up.data),
+            .w_down = BufferSlice.at(self.buffer, off.w_down.data),
+        };
+    }
+
+    pub fn layerWeights(self: MetalStackSlices, layer_idx: usize) MetalTransformerLayerWeights {
+        const off = self.layers[layer_idx];
+        return .{
+            .attn_norm = BufferSlice.at(self.buffer, off.attn_norm),
+            .w_q = off.w_q.linearWeight(self.buffer, self.precision),
+            .w_k = off.w_k.linearWeight(self.buffer, self.precision),
+            .w_v = off.w_v.linearWeight(self.buffer, self.precision),
+            .w_o = off.w_o.linearWeight(self.buffer, self.precision),
+            .ffn_norm = BufferSlice.at(self.buffer, off.ffn_norm),
+            .w_gate = off.w_gate.linearWeight(self.buffer, self.precision),
+            .w_up = off.w_up.linearWeight(self.buffer, self.precision),
+            .w_down = off.w_down.linearWeight(self.buffer, self.precision),
         };
     }
 
@@ -106,14 +227,14 @@ pub const MetalStackSlices = struct {
 
 pub const LayerOffsets = struct {
     attn_norm: u64,
-    w_q: u64,
-    w_k: u64,
-    w_v: u64,
-    w_o: u64,
+    w_q: MatrixOffset,
+    w_k: MatrixOffset,
+    w_v: MatrixOffset,
+    w_o: MatrixOffset,
     ffn_norm: u64,
-    w_gate: u64,
-    w_up: u64,
-    w_down: u64,
+    w_gate: MatrixOffset,
+    w_up: MatrixOffset,
+    w_down: MatrixOffset,
 };
 
 const StackOffsets = struct {
@@ -129,34 +250,34 @@ const ChunkerOffsets = union(enum) {
     concat: void,
     rmsnorm_linear: struct {
         norm_weight: u64,
-        proj_weight: u64,
+        proj_weight: MatrixOffset,
         proj_bias: u64,
     },
     pos_linear: struct {
         pos_emb: u64,
-        proj_weight: u64,
+        proj_weight: MatrixOffset,
         proj_bias: u64,
     },
     linear: struct {
-        proj_weight: u64,
+        proj_weight: MatrixOffset,
         proj_bias: u64,
     },
 
-    fn slices(self: ChunkerOffsets, buf: *const Buffer) MetalChunkerSlices {
+    fn slices(self: ChunkerOffsets, buf: *const Buffer, precision: WeightPrecision) MetalChunkerSlices {
         return switch (self) {
             .concat => .{ .concat = {} },
             .rmsnorm_linear => |o| .{ .rmsnorm_linear = .{
                 .norm_weight = BufferSlice.at(buf, o.norm_weight),
-                .proj_weight = BufferSlice.at(buf, o.proj_weight),
+                .proj_weight = o.proj_weight.linearWeight(buf, precision),
                 .proj_bias = BufferSlice.at(buf, o.proj_bias),
             } },
             .pos_linear => |o| .{ .pos_linear = .{
                 .pos_emb = BufferSlice.at(buf, o.pos_emb),
-                .proj_weight = BufferSlice.at(buf, o.proj_weight),
+                .proj_weight = o.proj_weight.linearWeight(buf, precision),
                 .proj_bias = BufferSlice.at(buf, o.proj_bias),
             } },
             .linear => |o| .{ .linear = .{
-                .proj_weight = BufferSlice.at(buf, o.proj_weight),
+                .proj_weight = o.proj_weight.linearWeight(buf, precision),
                 .proj_bias = BufferSlice.at(buf, o.proj_bias),
             } },
         };
@@ -164,21 +285,68 @@ const ChunkerOffsets = union(enum) {
 };
 
 const ConverterOffsets = struct {
-    weight: u64,
+    weight: MatrixOffset,
     bias: u64,
 };
 
 const GroupBuilder = struct {
+    precision: WeightPrecision,
+    slice_align: u64,
     cursor: u64 = 0,
     tensor_bytes: u64 = 0,
+    fp32_reference_bytes: u64 = 0,
+    quantized_matrix_count: usize = 0,
+    linear_fp32_bytes: u64 = 0,
+    linear_quantized_bytes: u64 = 0,
 
-    fn reserve(self: *GroupBuilder, elems: usize) WeightsError!u64 {
-        const bytes = try checkedBytes(elems);
-        const aligned = alignUp(self.cursor, SLICE_ALIGN);
+    fn init(precision: WeightPrecision) GroupBuilder {
+        return .{
+            .precision = precision,
+            .slice_align = precision.sliceAlign(),
+        };
+    }
+
+    fn reserveRaw(self: *GroupBuilder, bytes: u64) WeightsError!u64 {
+        const aligned = alignUp(self.cursor, self.slice_align);
         const end = std.math.add(u64, aligned, bytes) catch return error.ByteSizeOverflow;
         self.cursor = end;
-        self.tensor_bytes += bytes;
         return aligned;
+    }
+
+    fn reserveF32(self: *GroupBuilder, elems: usize) WeightsError!u64 {
+        const bytes = try checkedBytes(elems);
+        const aligned = try self.reserveRaw(bytes);
+        self.tensor_bytes += bytes;
+        self.fp32_reference_bytes += bytes;
+        return aligned;
+    }
+
+    fn reserveLinear(self: *GroupBuilder, rows: usize, cols: usize) WeightsError!MatrixOffset {
+        const elems = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
+        const fp32_bytes = try checkedBytes(elems);
+        if (!self.precision.isQuantizedI8()) {
+            const data_off = try self.reserveRaw(fp32_bytes);
+            self.tensor_bytes += fp32_bytes;
+            self.fp32_reference_bytes += fp32_bytes;
+            return .{ .data = data_off, .scales = 0 };
+        }
+
+        const i8_bytes = try checkedTypedBytes(elems, @sizeOf(i8));
+        const scale_bytes = try checkedTypedBytes(rows, @sizeOf(f32));
+        const data_off = try self.reserveRaw(i8_bytes);
+        const scale_off = try self.reserveRaw(scale_bytes);
+
+        const q_bytes = i8_bytes + scale_bytes;
+        self.tensor_bytes += q_bytes;
+        self.fp32_reference_bytes += fp32_bytes;
+        self.quantized_matrix_count += 1;
+        self.linear_fp32_bytes += fp32_bytes;
+        self.linear_quantized_bytes += q_bytes;
+
+        return .{
+            .data = data_off,
+            .scales = scale_off,
+        };
     }
 
     fn reserveStack(self: *GroupBuilder, allocator: std.mem.Allocator, cfg: *const PhotonConfig) WeightsError!StackOffsets {
@@ -192,18 +360,18 @@ const GroupBuilder = struct {
 
         for (layers) |*layer| {
             layer.* = .{
-                .attn_norm = try self.reserve(d),
-                .w_q = try self.reserve(q_dim * d),
-                .w_k = try self.reserve(kv_dim * d),
-                .w_v = try self.reserve(kv_dim * d),
-                .w_o = try self.reserve(d * q_dim),
-                .ffn_norm = try self.reserve(d),
-                .w_gate = try self.reserve(ff * d),
-                .w_up = try self.reserve(ff * d),
-                .w_down = try self.reserve(d * ff),
+                .attn_norm = try self.reserveF32(d),
+                .w_q = try self.reserveLinear(q_dim, d),
+                .w_k = try self.reserveLinear(kv_dim, d),
+                .w_v = try self.reserveLinear(kv_dim, d),
+                .w_o = try self.reserveLinear(d, q_dim),
+                .ffn_norm = try self.reserveF32(d),
+                .w_gate = try self.reserveLinear(ff, d),
+                .w_up = try self.reserveLinear(ff, d),
+                .w_down = try self.reserveLinear(d, ff),
             };
         }
-        const final_norm = try self.reserve(d);
+        const final_norm = try self.reserveF32(d);
         return .{
             .layers = layers,
             .final_norm = final_norm,
@@ -219,18 +387,18 @@ const GroupBuilder = struct {
         return switch (cfg.chunkerTypeAt(lvl)) {
             .concat => .{ .concat = {} },
             .rmsnorm_linear => .{ .rmsnorm_linear = .{
-                .norm_weight = try self.reserve(flat_in),
-                .proj_weight = try self.reserve(d_out * flat_in),
-                .proj_bias = try self.reserve(d_out),
+                .norm_weight = try self.reserveF32(flat_in),
+                .proj_weight = try self.reserveLinear(d_out, flat_in),
+                .proj_bias = try self.reserveF32(d_out),
             } },
             .pos_linear => .{ .pos_linear = .{
-                .pos_emb = try self.reserve(c_l * d_in),
-                .proj_weight = try self.reserve(d_out * flat_in),
-                .proj_bias = try self.reserve(d_out),
+                .pos_emb = try self.reserveF32(c_l * d_in),
+                .proj_weight = try self.reserveLinear(d_out, flat_in),
+                .proj_bias = try self.reserveF32(d_out),
             } },
             .linear => .{ .linear = .{
-                .proj_weight = try self.reserve(d_out * flat_in),
-                .proj_bias = try self.reserve(d_out),
+                .proj_weight = try self.reserveLinear(d_out, flat_in),
+                .proj_bias = try self.reserveF32(d_out),
             } },
         };
     }
@@ -238,13 +406,13 @@ const GroupBuilder = struct {
     fn reserveConverter(self: *GroupBuilder, cfg: *const PhotonConfig, lvl: usize) WeightsError!ConverterOffsets {
         const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
         return .{
-            .weight = try self.reserve(expanded * cfg.d_model),
-            .bias = try self.reserve(expanded),
+            .weight = try self.reserveLinear(expanded, cfg.d_model),
+            .bias = try self.reserveF32(expanded),
         };
     }
 
     fn totalLogicalBytes(self: GroupBuilder) usize {
-        return @intCast(@max(alignUp(self.cursor, SLICE_ALIGN), SLICE_ALIGN));
+        return @intCast(@max(alignUp(self.cursor, self.slice_align), self.slice_align));
     }
 };
 
@@ -255,47 +423,109 @@ fn writeHostTensorAt(dst_bytes: []u8, offset: u64, tensor: *const core.HostTenso
     @memcpy(dst_bytes[off .. off + src.len], src);
 }
 
+fn writeLinearF32SliceAt(
+    allocator: std.mem.Allocator,
+    dst_bytes: []u8,
+    offset: MatrixOffset,
+    precision: WeightPrecision,
+    f32_weights: []const f32,
+    rows: usize,
+    cols: usize,
+) WeightsError!void {
+    if (!precision.isQuantizedI8()) {
+        const src = std.mem.sliceAsBytes(f32_weights);
+        const off: usize = @intCast(offset.data);
+        if (off + src.len > dst_bytes.len) return error.BufferTooSmall;
+        @memcpy(dst_bytes[off .. off + src.len], src);
+        return;
+    }
+
+    var q = try core.quant.quantizeRowWiseI8(allocator, f32_weights, rows, cols);
+    defer q.deinit();
+
+    const data_src = std.mem.sliceAsBytes(q.data);
+    const data_off: usize = @intCast(offset.data);
+    if (data_off + data_src.len > dst_bytes.len) return error.BufferTooSmall;
+    @memcpy(dst_bytes[data_off .. data_off + data_src.len], data_src);
+
+    const scale_src = std.mem.sliceAsBytes(q.scales);
+    const scale_off: usize = @intCast(offset.scales);
+    if (scale_off + scale_src.len > dst_bytes.len) return error.BufferTooSmall;
+    @memcpy(dst_bytes[scale_off .. scale_off + scale_src.len], scale_src);
+}
+
+fn writeHostLinearAt(
+    allocator: std.mem.Allocator,
+    dst_bytes: []u8,
+    offset: MatrixOffset,
+    precision: WeightPrecision,
+    tensor: *const core.HostTensor,
+    rows: usize,
+    cols: usize,
+) WeightsError!void {
+    if (!precision.isQuantizedI8()) {
+        return writeHostTensorAt(dst_bytes, offset.data, tensor);
+    }
+    const f32_slice = try tensor.asSliceConst(f32);
+    return writeLinearF32SliceAt(allocator, dst_bytes, offset, precision, f32_slice, rows, cols);
+}
+
 fn writeStackFromPhoton(
+    allocator: std.mem.Allocator,
     dst_bytes: []u8,
     offsets: *const StackOffsets,
     stack: *const photon.TransformerStackWeights,
+    cfg: *const PhotonConfig,
+    precision: WeightPrecision,
 ) WeightsError!void {
+    const d = cfg.d_model;
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    const ff = cfg.d_ff;
+
     for (stack.layers, offsets.layers) |*layer, lo| {
         try writeHostTensorAt(dst_bytes, lo.attn_norm, &layer.attn_norm);
-        try writeHostTensorAt(dst_bytes, lo.w_q, &layer.w_q);
-        try writeHostTensorAt(dst_bytes, lo.w_k, &layer.w_k);
-        try writeHostTensorAt(dst_bytes, lo.w_v, &layer.w_v);
-        try writeHostTensorAt(dst_bytes, lo.w_o, &layer.w_o);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_q, precision, &layer.w_q, q_dim, d);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_k, precision, &layer.w_k, kv_dim, d);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_v, precision, &layer.w_v, kv_dim, d);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_o, precision, &layer.w_o, d, q_dim);
         try writeHostTensorAt(dst_bytes, lo.ffn_norm, &layer.ffn_norm);
-        try writeHostTensorAt(dst_bytes, lo.w_gate, &layer.w_gate);
-        try writeHostTensorAt(dst_bytes, lo.w_up, &layer.w_up);
-        try writeHostTensorAt(dst_bytes, lo.w_down, &layer.w_down);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_gate, precision, &layer.w_gate, ff, d);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_up, precision, &layer.w_up, ff, d);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_down, precision, &layer.w_down, d, ff);
     }
     try writeHostTensorAt(dst_bytes, offsets.final_norm, &stack.final_norm);
 }
 
 fn writeChunkerFromPhoton(
+    allocator: std.mem.Allocator,
     dst_bytes: []u8,
     offsets: ChunkerOffsets,
     chunker: *const photon.ChunkerWeights,
+    cfg: *const PhotonConfig,
+    lvl: usize,
+    precision: WeightPrecision,
 ) WeightsError!void {
+    const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+    const d_out = cfg.d_model;
+
     switch (offsets) {
         .concat => {},
         .rmsnorm_linear => |o| {
             const w = chunker.rmsnorm_linear;
             try writeHostTensorAt(dst_bytes, o.norm_weight, &w.norm_weight);
-            try writeHostTensorAt(dst_bytes, o.proj_weight, &w.proj_weight);
+            try writeHostLinearAt(allocator, dst_bytes, o.proj_weight, precision, &w.proj_weight, d_out, flat_in);
             try writeHostTensorAt(dst_bytes, o.proj_bias, &w.proj_bias);
         },
         .pos_linear => |o| {
             const w = chunker.pos_linear;
             try writeHostTensorAt(dst_bytes, o.pos_emb, &w.pos_emb);
-            try writeHostTensorAt(dst_bytes, o.proj_weight, &w.proj_weight);
+            try writeHostLinearAt(allocator, dst_bytes, o.proj_weight, precision, &w.proj_weight, d_out, flat_in);
             try writeHostTensorAt(dst_bytes, o.proj_bias, &w.proj_bias);
         },
         .linear => |o| {
             const w = chunker.linear;
-            try writeHostTensorAt(dst_bytes, o.proj_weight, &w.proj_weight);
+            try writeHostLinearAt(allocator, dst_bytes, o.proj_weight, precision, &w.proj_weight, d_out, flat_in);
             try writeHostTensorAt(dst_bytes, o.proj_bias, &w.proj_bias);
         },
     }
@@ -323,13 +553,54 @@ fn writeReaderTensorAt(
     @memcpy(dst_bytes[off .. off + src.len], src);
 }
 
+fn writeReaderLinearAt(
+    allocator: std.mem.Allocator,
+    dst_bytes: []u8,
+    offset: MatrixOffset,
+    precision: WeightPrecision,
+    reader: *const model.CheckpointReader,
+    comptime fmt: []const u8,
+    args: anytype,
+    rows: usize,
+    cols: usize,
+) WeightsError!void {
+    if (!precision.isQuantizedI8()) {
+        return writeReaderTensorAt(dst_bytes, offset.data, reader, fmt, args, &.{ rows, cols });
+    }
+
+    var name_buf: [model.MAX_TENSOR_NAME_LEN]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, fmt, args) catch return error.InvalidTensorName;
+
+    const entry = reader.findEntry(name) orelse return error.MissingTensor;
+    if (entry.dtype != .f32) return error.TensorDTypeMismatch;
+    const expected = try core.Shape.init(&.{ rows, cols });
+    if (!entry.shape.eql(expected)) return error.TensorShapeMismatch;
+
+    const src = try reader.tensorBytes(name);
+    const total = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
+    if (src.len != total * @sizeOf(f32)) return error.ElementCountMismatch;
+
+    if (std.mem.isAligned(@intFromPtr(src.ptr), @alignOf(f32))) {
+        const aligned: []align(@alignOf(f32)) const u8 = @alignCast(src);
+        const f32_slice = std.mem.bytesAsSlice(f32, aligned);
+        return writeLinearF32SliceAt(allocator, dst_bytes, offset, precision, f32_slice, rows, cols);
+    }
+
+    const tmp = try allocator.alloc(f32, total);
+    defer allocator.free(tmp);
+    @memcpy(std.mem.sliceAsBytes(tmp), src);
+    return writeLinearF32SliceAt(allocator, dst_bytes, offset, precision, tmp, rows, cols);
+}
+
 fn writeStackFromReader(
+    allocator: std.mem.Allocator,
     dst_bytes: []u8,
     offsets: *const StackOffsets,
     reader: *const model.CheckpointReader,
     cfg: *const PhotonConfig,
     l1: usize,
     comptime role: []const u8,
+    precision: WeightPrecision,
 ) WeightsError!void {
     const d = cfg.d_model;
     const q_dim = cfg.n_heads * cfg.head_dim;
@@ -338,24 +609,26 @@ fn writeStackFromReader(
 
     for (offsets.layers, 0..) |lo, i| {
         try writeReaderTensorAt(dst_bytes, lo.attn_norm, reader, "level.{d}." ++ role ++ ".layers.{d}.attn_norm.weight", .{ l1, i }, &.{d});
-        try writeReaderTensorAt(dst_bytes, lo.w_q, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, &.{ q_dim, d });
-        try writeReaderTensorAt(dst_bytes, lo.w_k, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, &.{ kv_dim, d });
-        try writeReaderTensorAt(dst_bytes, lo.w_v, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, &.{ kv_dim, d });
-        try writeReaderTensorAt(dst_bytes, lo.w_o, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, &.{ d, q_dim });
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_q, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, q_dim, d);
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_k, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, kv_dim, d);
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_v, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_o, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
         try writeReaderTensorAt(dst_bytes, lo.ffn_norm, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &.{d});
-        try writeReaderTensorAt(dst_bytes, lo.w_gate, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &.{ ff, d });
-        try writeReaderTensorAt(dst_bytes, lo.w_up, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &.{ ff, d });
-        try writeReaderTensorAt(dst_bytes, lo.w_down, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, &.{ d, ff });
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_gate, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_up, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_down, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, d, ff);
     }
     try writeReaderTensorAt(dst_bytes, offsets.final_norm, reader, "level.{d}." ++ role ++ ".final_norm.weight", .{l1}, &.{d});
 }
 
 fn writeChunkerFromReader(
+    allocator: std.mem.Allocator,
     dst_bytes: []u8,
     offsets: ChunkerOffsets,
     reader: *const model.CheckpointReader,
     cfg: *const PhotonConfig,
     lvl: usize,
+    precision: WeightPrecision,
 ) WeightsError!void {
     const l1 = lvl + 1;
     const c_l = cfg.chunk_sizes[lvl];
@@ -367,16 +640,16 @@ fn writeChunkerFromReader(
         .concat => {},
         .rmsnorm_linear => |o| {
             try writeReaderTensorAt(dst_bytes, o.norm_weight, reader, "level.{d}.chunker.norm.weight", .{l1}, &.{flat_in});
-            try writeReaderTensorAt(dst_bytes, o.proj_weight, reader, "level.{d}.chunker.proj.weight", .{l1}, &.{ d_out, flat_in });
+            try writeReaderLinearAt(allocator, dst_bytes, o.proj_weight, precision, reader, "level.{d}.chunker.proj.weight", .{l1}, d_out, flat_in);
             try writeReaderTensorAt(dst_bytes, o.proj_bias, reader, "level.{d}.chunker.proj.bias", .{l1}, &.{d_out});
         },
         .pos_linear => |o| {
             try writeReaderTensorAt(dst_bytes, o.pos_emb, reader, "level.{d}.chunker.pos_emb", .{l1}, &.{ c_l, d_in });
-            try writeReaderTensorAt(dst_bytes, o.proj_weight, reader, "level.{d}.chunker.proj.weight", .{l1}, &.{ d_out, flat_in });
+            try writeReaderLinearAt(allocator, dst_bytes, o.proj_weight, precision, reader, "level.{d}.chunker.proj.weight", .{l1}, d_out, flat_in);
             try writeReaderTensorAt(dst_bytes, o.proj_bias, reader, "level.{d}.chunker.proj.bias", .{l1}, &.{d_out});
         },
         .linear => |o| {
-            try writeReaderTensorAt(dst_bytes, o.proj_weight, reader, "level.{d}.chunker.proj.weight", .{l1}, &.{ d_out, flat_in });
+            try writeReaderLinearAt(allocator, dst_bytes, o.proj_weight, precision, reader, "level.{d}.chunker.proj.weight", .{l1}, d_out, flat_in);
             try writeReaderTensorAt(dst_bytes, o.proj_bias, reader, "level.{d}.chunker.proj.bias", .{l1}, &.{d_out});
         },
     }
@@ -408,6 +681,10 @@ fn finalizeGroupBuffer(
 /// - `core_decode_group`: `chunker[L-1]`, `encoder[L-1]`, `converter[0..L-1]`, `decoder[0..L-1]`,
 ///   `dec_embed`, `lm_head`, `start_latent`
 ///
+/// Supports both exact `.f32` storage (default) and symmetric per-row INT8 quantization
+/// (`.i8_row` / `.i8_row_f16`), quantizing all linear projection matrices while keeping RMSNorm
+/// weights, embeddings, biases, and start latents in exact FP32.
+///
 /// Calling `releaseLowerEncoders()` physically releases the Metal `MTLBuffer` backing
 /// `lower_encoder_group` (setting its handle to `null`), making accidental GPU access to lower
 /// encoder weights structurally impossible and measurably reducing Metal GPU memory residency.
@@ -416,6 +693,7 @@ pub const MetalPhotonWeights = struct {
     device: *Device,
     config: PhotonConfig,
     storage_mode: StorageMode,
+    precision: WeightPrecision,
     is_synthetic_fixture: bool,
 
     // Residency Group 1 (releasable for RecGen): enc_embed, chunker[0..L-2], encoder[0..L-2]
@@ -431,12 +709,19 @@ pub const MetalPhotonWeights = struct {
     converter_offsets: []ConverterOffsets, // length L
     decoder_offsets: []StackOffsets, // length L
     dec_embed_offset: u64,
-    lm_head_offset: u64,
+    lm_head_offset: MatrixOffset,
     start_latent_offset: u64,
 
-    // Exact byte accounting
+    // Exact byte & compression accounting
     lower_encoder_tensor_bytes: u64,
     core_decode_tensor_bytes: u64,
+    lower_encoder_fp32_reference_bytes: u64,
+    core_decode_fp32_reference_bytes: u64,
+    linear_fp32_bytes: u64,
+    linear_quantized_bytes: u64,
+    quantized_matrix_count: usize,
+    tracked_allocated_bytes_delta: u64,
+    driver_allocated_bytes_delta: u64,
     lower_encoder_bytes_released: u64,
     lower_encoder_tensor_bytes_released: u64,
     lower_encoders_released: bool,
@@ -452,18 +737,18 @@ pub const MetalPhotonWeights = struct {
         converter_offsets: []ConverterOffsets,
         decoder_offsets: []StackOffsets,
         dec_embed_offset: u64,
-        lm_head_offset: u64,
+        lm_head_offset: MatrixOffset,
         start_latent_offset: u64,
 
-        fn init(allocator: std.mem.Allocator, cfg: *const PhotonConfig) WeightsError!LayoutPlan {
+        fn init(allocator: std.mem.Allocator, cfg: *const PhotonConfig, precision: WeightPrecision) WeightsError!LayoutPlan {
             const num_levels = cfg.num_levels;
             const top_lvl = num_levels - 1;
 
-            var lower = GroupBuilder{};
-            var core_b = GroupBuilder{};
+            var lower = GroupBuilder.init(precision);
+            var core_b = GroupBuilder.init(precision);
 
             // Lower encoder group: enc_embed + chunker[0..L-2] + encoder[0..L-2]
-            const enc_embed_offset = try lower.reserve(cfg.vocab_size * cfg.d_0_enc);
+            const enc_embed_offset = try lower.reserveF32(cfg.vocab_size * cfg.d_0_enc);
 
             const lower_chunkers = try allocator.alloc(ChunkerOffsets, top_lvl);
             errdefer allocator.free(lower_chunkers);
@@ -502,10 +787,10 @@ pub const MetalPhotonWeights = struct {
                 dec_init += 1;
             }
 
-            const dec_embed_offset = try core_b.reserve(cfg.vocab_size * cfg.d0Dec());
-            const lm_head_offset = try core_b.reserve(cfg.vocab_size * cfg.d0Dec());
-            // Always allocate a `[d_model]` slot for start_latent (zero-filled when `.zeros`).
-            const start_latent_offset = try core_b.reserve(cfg.d_model);
+            const dec_embed_offset = try core_b.reserveF32(cfg.vocab_size * cfg.d0Dec());
+            const lm_head_offset = try core_b.reserveLinear(cfg.vocab_size, cfg.d0Dec());
+            // Always allocate a `[d_model]` FP32 slot for start_latent (zero-filled when `.zeros`).
+            const start_latent_offset = try core_b.reserveF32(cfg.d_model);
 
             return .{
                 .lower_builder = lower,
@@ -534,7 +819,8 @@ pub const MetalPhotonWeights = struct {
         }
     };
 
-    /// Uploads in-memory FP32 `photon.PhotonWeights` into explicit Metal residency groups.
+    /// Uploads in-memory FP32 `photon.PhotonWeights` into explicit Metal residency groups,
+    /// optionally quantizing all linear projections to symmetric per-row INT8 (`options.precision`).
     pub fn uploadFromPhotonWeights(
         allocator: std.mem.Allocator,
         device: *Device,
@@ -545,60 +831,71 @@ pub const MetalPhotonWeights = struct {
         const cfg = src.config;
         const num_levels = cfg.num_levels;
         const top_lvl = num_levels - 1;
+        const precision = options.precision;
 
-        var plan = try LayoutPlan.init(allocator, &cfg);
+        var plan = try LayoutPlan.init(allocator, &cfg, precision);
         errdefer plan.deinit(allocator);
 
-        var lower_staging = try device.allocShared(plan.lower_builder.totalLogicalBytes());
-        defer lower_staging.deinit();
-        const lower_bytes = try lower_staging.asBytesMut();
-        @memset(lower_bytes, 0);
+        const tracked_before = device.accounting.totalAllocatedBytes();
+        const driver_before = device.driverCurrentAllocatedBytes();
 
-        try writeHostTensorAt(lower_bytes, plan.enc_embed_offset, &src.enc_embed);
-        for (0..top_lvl) |lvl| {
-            try writeChunkerFromPhoton(lower_bytes, plan.lower_chunker_offsets[lvl], &src.levels[lvl].chunker);
-            try writeStackFromPhoton(lower_bytes, &plan.lower_encoder_offsets[lvl], &src.levels[lvl].encoder);
-        }
+        const finalized = blk: {
+            var lower_staging = try device.allocShared(plan.lower_builder.totalLogicalBytes());
+            defer lower_staging.deinit();
+            const lower_bytes = try lower_staging.asBytesMut();
+            @memset(lower_bytes, 0);
 
-        var core_staging = try device.allocShared(plan.core_builder.totalLogicalBytes());
-        defer core_staging.deinit();
-        const core_bytes = try core_staging.asBytesMut();
-        @memset(core_bytes, 0);
+            try writeHostTensorAt(lower_bytes, plan.enc_embed_offset, &src.enc_embed);
+            for (0..top_lvl) |lvl| {
+                try writeChunkerFromPhoton(allocator, lower_bytes, plan.lower_chunker_offsets[lvl], &src.levels[lvl].chunker, &cfg, lvl, precision);
+                try writeStackFromPhoton(allocator, lower_bytes, &plan.lower_encoder_offsets[lvl], &src.levels[lvl].encoder, &cfg, precision);
+            }
 
-        try writeChunkerFromPhoton(core_bytes, plan.top_chunker_offset, &src.levels[top_lvl].chunker);
-        try writeStackFromPhoton(core_bytes, &plan.top_encoder_offset, &src.levels[top_lvl].encoder);
-        for (0..num_levels) |lvl| {
-            try writeHostTensorAt(core_bytes, plan.converter_offsets[lvl].weight, &src.levels[lvl].converter.weight);
-            try writeHostTensorAt(core_bytes, plan.converter_offsets[lvl].bias, &src.levels[lvl].converter.bias);
-            try writeStackFromPhoton(core_bytes, &plan.decoder_offsets[lvl], &src.levels[lvl].decoder);
-        }
-        try writeHostTensorAt(core_bytes, plan.dec_embed_offset, &src.dec_embed);
-        try writeHostTensorAt(core_bytes, plan.lm_head_offset, &src.lm_head);
-        if (src.start_latent) |*sl| {
-            try writeHostTensorAt(core_bytes, plan.start_latent_offset, sl);
-        }
+            var core_staging = try device.allocShared(plan.core_builder.totalLogicalBytes());
+            defer core_staging.deinit();
+            const core_bytes = try core_staging.asBytesMut();
+            @memset(core_bytes, 0);
 
-        var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
-        errdefer lower_buf.deinit();
-        var core_buf = try finalizeGroupBuffer(device, &core_staging, options.storage_mode);
-        errdefer core_buf.deinit();
+            try writeChunkerFromPhoton(allocator, core_bytes, plan.top_chunker_offset, &src.levels[top_lvl].chunker, &cfg, top_lvl, precision);
+            try writeStackFromPhoton(allocator, core_bytes, &plan.top_encoder_offset, &src.levels[top_lvl].encoder, &cfg, precision);
+            for (0..num_levels) |lvl| {
+                const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
+                try writeHostLinearAt(allocator, core_bytes, plan.converter_offsets[lvl].weight, precision, &src.levels[lvl].converter.weight, expanded, cfg.d_model);
+                try writeHostTensorAt(core_bytes, plan.converter_offsets[lvl].bias, &src.levels[lvl].converter.bias);
+                try writeStackFromPhoton(allocator, core_bytes, &plan.decoder_offsets[lvl], &src.levels[lvl].decoder, &cfg, precision);
+            }
+            try writeHostTensorAt(core_bytes, plan.dec_embed_offset, &src.dec_embed);
+            try writeHostLinearAt(allocator, core_bytes, plan.lm_head_offset, precision, &src.lm_head, cfg.vocab_size, cfg.d0Dec());
+            if (src.start_latent) |*sl| {
+                try writeHostTensorAt(core_bytes, plan.start_latent_offset, sl);
+            }
 
-        const core_tensor_bytes = if (cfg.start_latent_mode == .zeros)
-            plan.core_builder.tensor_bytes - try checkedBytes(cfg.d_model)
-        else
-            plan.core_builder.tensor_bytes;
+            var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
+            errdefer lower_buf.deinit();
+            var core_buf = try finalizeGroupBuffer(device, &core_staging, options.storage_mode);
+            errdefer core_buf.deinit();
+            break :blk .{ .lower = lower_buf, .core = core_buf };
+        };
+
+        const tracked_after = device.accounting.totalAllocatedBytes();
+        const driver_after = device.driverCurrentAllocatedBytes();
+
+        const start_latent_omit = if (cfg.start_latent_mode == .zeros) try checkedBytes(cfg.d_model) else 0;
+        const core_tensor_bytes = plan.core_builder.tensor_bytes - start_latent_omit;
+        const core_fp32_bytes = plan.core_builder.fp32_reference_bytes - start_latent_omit;
 
         return .{
             .allocator = allocator,
             .device = device,
             .config = cfg,
             .storage_mode = options.storage_mode,
+            .precision = precision,
             .is_synthetic_fixture = src.is_synthetic_fixture,
-            .lower_encoder_buf = lower_buf,
+            .lower_encoder_buf = finalized.lower,
             .enc_embed_offset = plan.enc_embed_offset,
             .lower_chunker_offsets = plan.lower_chunker_offsets,
             .lower_encoder_offsets = plan.lower_encoder_offsets,
-            .core_decode_buf = core_buf,
+            .core_decode_buf = finalized.core,
             .top_chunker_offset = plan.top_chunker_offset,
             .top_encoder_offset = plan.top_encoder_offset,
             .converter_offsets = plan.converter_offsets,
@@ -608,14 +905,36 @@ pub const MetalPhotonWeights = struct {
             .start_latent_offset = plan.start_latent_offset,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = core_tensor_bytes,
+            .lower_encoder_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
+            .core_decode_fp32_reference_bytes = core_fp32_bytes,
+            .linear_fp32_bytes = plan.lower_builder.linear_fp32_bytes + plan.core_builder.linear_fp32_bytes,
+            .linear_quantized_bytes = plan.lower_builder.linear_quantized_bytes + plan.core_builder.linear_quantized_bytes,
+            .quantized_matrix_count = plan.lower_builder.quantized_matrix_count + plan.core_builder.quantized_matrix_count,
+            .tracked_allocated_bytes_delta = tracked_after -| tracked_before,
+            .driver_allocated_bytes_delta = driver_after -| driver_before,
             .lower_encoder_bytes_released = 0,
             .lower_encoder_tensor_bytes_released = 0,
             .lower_encoders_released = false,
         };
     }
 
+    /// Convenience helper: uploads in-memory FP32 `PhotonWeights` with symmetric per-row INT8
+    /// quantization (`.i8_row`) into explicit Metal residency groups.
+    pub fn uploadQuantizedI8(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        src: *const PhotonWeights,
+        storage_mode: StorageMode,
+    ) WeightsError!MetalPhotonWeights {
+        return uploadFromPhotonWeights(allocator, device, src, .{
+            .storage_mode = storage_mode,
+            .precision = .i8_row,
+        });
+    }
+
     /// Streams and validates tensors directly from an `RFRT` v1 `CheckpointReader` into Metal
     /// residency groups without materializing an intermediate host `PhotonWeights` copy.
+    /// Quantizes linear projection weights on the fly when `options.precision.isQuantizedI8()`.
     pub fn uploadFromCheckpointReader(
         allocator: std.mem.Allocator,
         device: *Device,
@@ -628,66 +947,76 @@ pub const MetalPhotonWeights = struct {
         const top_lvl = num_levels - 1;
         const d_model = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
+        const precision = options.precision;
 
-        var plan = try LayoutPlan.init(allocator, &cfg);
+        var plan = try LayoutPlan.init(allocator, &cfg, precision);
         errdefer plan.deinit(allocator);
 
-        var lower_staging = try device.allocShared(plan.lower_builder.totalLogicalBytes());
-        defer lower_staging.deinit();
-        const lower_bytes = try lower_staging.asBytesMut();
-        @memset(lower_bytes, 0);
-
-        try writeReaderTensorAt(lower_bytes, plan.enc_embed_offset, reader, "enc_embed.weight", .{}, &.{ cfg.vocab_size, cfg.d_0_enc });
-        for (0..top_lvl) |lvl| {
-            try writeChunkerFromReader(lower_bytes, plan.lower_chunker_offsets[lvl], reader, &cfg, lvl);
-            try writeStackFromReader(lower_bytes, &plan.lower_encoder_offsets[lvl], reader, &cfg, lvl + 1, "encoder");
-        }
-
-        var core_staging = try device.allocShared(plan.core_builder.totalLogicalBytes());
-        defer core_staging.deinit();
-        const core_bytes = try core_staging.asBytesMut();
-        @memset(core_bytes, 0);
-
-        try writeChunkerFromReader(core_bytes, plan.top_chunker_offset, reader, &cfg, top_lvl);
-        try writeStackFromReader(core_bytes, &plan.top_encoder_offset, reader, &cfg, top_lvl + 1, "encoder");
-        for (0..num_levels) |lvl| {
-            const l1 = lvl + 1;
-            const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
-            try writeReaderTensorAt(core_bytes, plan.converter_offsets[lvl].weight, reader, "level.{d}.converter.weight", .{l1}, &.{ expanded, d_model });
-            try writeReaderTensorAt(core_bytes, plan.converter_offsets[lvl].bias, reader, "level.{d}.converter.bias", .{l1}, &.{expanded});
-            try writeStackFromReader(core_bytes, &plan.decoder_offsets[lvl], reader, &cfg, l1, "decoder");
-        }
-        try writeReaderTensorAt(core_bytes, plan.dec_embed_offset, reader, "dec_embed.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
-        try writeReaderTensorAt(core_bytes, plan.lm_head_offset, reader, "lm_head.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
-        if (cfg.start_latent_mode == .learned) {
-            try writeReaderTensorAt(core_bytes, plan.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
-        }
-
-        const expected_core_tensor_bytes = if (cfg.start_latent_mode == .zeros)
-            plan.core_builder.tensor_bytes - try checkedBytes(d_model)
-        else
-            plan.core_builder.tensor_bytes;
-        const expected_total_params = (plan.lower_builder.tensor_bytes + expected_core_tensor_bytes) / @sizeOf(f32);
+        const start_latent_omit = if (cfg.start_latent_mode == .zeros) try checkedBytes(d_model) else 0;
+        const expected_core_tensor_bytes = plan.core_builder.tensor_bytes - start_latent_omit;
+        const expected_core_fp32_bytes = plan.core_builder.fp32_reference_bytes - start_latent_omit;
+        const expected_total_params = (plan.lower_builder.fp32_reference_bytes + expected_core_fp32_bytes) / @sizeOf(f32);
         if (expected_total_params != reader.totalParameters()) {
             return error.ParameterCountMismatch;
         }
 
-        var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
-        errdefer lower_buf.deinit();
-        var core_buf = try finalizeGroupBuffer(device, &core_staging, options.storage_mode);
-        errdefer core_buf.deinit();
+        const tracked_before = device.accounting.totalAllocatedBytes();
+        const driver_before = device.driverCurrentAllocatedBytes();
+
+        const finalized = blk: {
+            var lower_staging = try device.allocShared(plan.lower_builder.totalLogicalBytes());
+            defer lower_staging.deinit();
+            const lower_bytes = try lower_staging.asBytesMut();
+            @memset(lower_bytes, 0);
+
+            try writeReaderTensorAt(lower_bytes, plan.enc_embed_offset, reader, "enc_embed.weight", .{}, &.{ cfg.vocab_size, cfg.d_0_enc });
+            for (0..top_lvl) |lvl| {
+                try writeChunkerFromReader(allocator, lower_bytes, plan.lower_chunker_offsets[lvl], reader, &cfg, lvl, precision);
+                try writeStackFromReader(allocator, lower_bytes, &plan.lower_encoder_offsets[lvl], reader, &cfg, lvl + 1, "encoder", precision);
+            }
+
+            var core_staging = try device.allocShared(plan.core_builder.totalLogicalBytes());
+            defer core_staging.deinit();
+            const core_bytes = try core_staging.asBytesMut();
+            @memset(core_bytes, 0);
+
+            try writeChunkerFromReader(allocator, core_bytes, plan.top_chunker_offset, reader, &cfg, top_lvl, precision);
+            try writeStackFromReader(allocator, core_bytes, &plan.top_encoder_offset, reader, &cfg, top_lvl + 1, "encoder", precision);
+            for (0..num_levels) |lvl| {
+                const l1 = lvl + 1;
+                const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
+                try writeReaderLinearAt(allocator, core_bytes, plan.converter_offsets[lvl].weight, precision, reader, "level.{d}.converter.weight", .{l1}, expanded, d_model);
+                try writeReaderTensorAt(core_bytes, plan.converter_offsets[lvl].bias, reader, "level.{d}.converter.bias", .{l1}, &.{expanded});
+                try writeStackFromReader(allocator, core_bytes, &plan.decoder_offsets[lvl], reader, &cfg, l1, "decoder", precision);
+            }
+            try writeReaderTensorAt(core_bytes, plan.dec_embed_offset, reader, "dec_embed.weight", .{}, &.{ cfg.vocab_size, d_0_dec });
+            try writeReaderLinearAt(allocator, core_bytes, plan.lm_head_offset, precision, reader, "lm_head.weight", .{}, cfg.vocab_size, d_0_dec);
+            if (cfg.start_latent_mode == .learned) {
+                try writeReaderTensorAt(core_bytes, plan.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
+            }
+
+            var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
+            errdefer lower_buf.deinit();
+            var core_buf = try finalizeGroupBuffer(device, &core_staging, options.storage_mode);
+            errdefer core_buf.deinit();
+            break :blk .{ .lower = lower_buf, .core = core_buf };
+        };
+
+        const tracked_after = device.accounting.totalAllocatedBytes();
+        const driver_after = device.driverCurrentAllocatedBytes();
 
         return .{
             .allocator = allocator,
             .device = device,
             .config = cfg,
             .storage_mode = options.storage_mode,
+            .precision = precision,
             .is_synthetic_fixture = reader.provenance().is_synthetic_fixture,
-            .lower_encoder_buf = lower_buf,
+            .lower_encoder_buf = finalized.lower,
             .enc_embed_offset = plan.enc_embed_offset,
             .lower_chunker_offsets = plan.lower_chunker_offsets,
             .lower_encoder_offsets = plan.lower_encoder_offsets,
-            .core_decode_buf = core_buf,
+            .core_decode_buf = finalized.core,
             .top_chunker_offset = plan.top_chunker_offset,
             .top_encoder_offset = plan.top_encoder_offset,
             .converter_offsets = plan.converter_offsets,
@@ -697,10 +1026,32 @@ pub const MetalPhotonWeights = struct {
             .start_latent_offset = plan.start_latent_offset,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = expected_core_tensor_bytes,
+            .lower_encoder_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
+            .core_decode_fp32_reference_bytes = expected_core_fp32_bytes,
+            .linear_fp32_bytes = plan.lower_builder.linear_fp32_bytes + plan.core_builder.linear_fp32_bytes,
+            .linear_quantized_bytes = plan.lower_builder.linear_quantized_bytes + plan.core_builder.linear_quantized_bytes,
+            .quantized_matrix_count = plan.lower_builder.quantized_matrix_count + plan.core_builder.quantized_matrix_count,
+            .tracked_allocated_bytes_delta = tracked_after -| tracked_before,
+            .driver_allocated_bytes_delta = driver_after -| driver_before,
             .lower_encoder_bytes_released = 0,
             .lower_encoder_tensor_bytes_released = 0,
             .lower_encoders_released = false,
         };
+    }
+
+    /// Convenience helper: streams a validated `RFRT` v1 checkpoint directly into Metal residency
+    /// groups with explicit `WeightPrecision` (`.f32`, `.i8_row`, or `.i8_row_f16`).
+    pub fn uploadFromCheckpointWithPrecision(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        reader: *const model.CheckpointReader,
+        precision: WeightPrecision,
+        storage_mode: StorageMode,
+    ) WeightsError!MetalPhotonWeights {
+        return uploadFromCheckpointReader(allocator, device, reader, .{
+            .storage_mode = storage_mode,
+            .precision = precision,
+        });
     }
 
     /// Convenience helper: opens a validated `RFRT` v1 byte buffer and uploads directly to Metal.
@@ -749,6 +1100,7 @@ pub const MetalPhotonWeights = struct {
 
         if (self.lower_encoder_buf) |*buf| {
             report.tensor_bytes_released = self.lower_encoder_tensor_bytes;
+            report.fp32_reference_bytes_released = self.lower_encoder_fp32_reference_bytes;
             report.logical_bytes_released = buf.logical_bytes;
             report.allocated_bytes_released = buf.allocated_bytes;
 
@@ -758,6 +1110,7 @@ pub const MetalPhotonWeights = struct {
             self.lower_encoder_bytes_released += report.allocated_bytes_released;
             self.lower_encoder_tensor_bytes_released += report.tensor_bytes_released;
             self.lower_encoder_tensor_bytes = 0;
+            self.lower_encoder_fp32_reference_bytes = 0;
         }
 
         self.lower_encoders_released = true;
@@ -791,9 +1144,50 @@ pub const MetalPhotonWeights = struct {
         return lower_len + self.core_decode_buf.logical_bytes;
     }
 
-    /// Exact logical FP32 tensor bytes currently resident across live groups.
+    /// Exact logical tensor bytes currently resident across live groups.
     pub fn tensorBytes(self: *const MetalPhotonWeights) u64 {
         return self.lower_encoder_tensor_bytes + self.core_decode_tensor_bytes;
+    }
+
+    /// Equivalent FP32 reference tensor bytes currently resident across live groups.
+    pub fn fp32ReferenceBytes(self: *const MetalPhotonWeights) u64 {
+        return self.lower_encoder_fp32_reference_bytes + self.core_decode_fp32_reference_bytes;
+    }
+
+    /// Overall resident weight compression ratio (`fp32ReferenceBytes / tensorBytes`).
+    pub fn compressionRatio(self: *const MetalPhotonWeights) f64 {
+        const actual = self.tensorBytes();
+        if (actual == 0) return 1.0;
+        return @as(f64, @floatFromInt(self.fp32ReferenceBytes())) / @as(f64, @floatFromInt(actual));
+    }
+
+    /// Detailed FP32-vs-INT8 compression and Metal residency telemetry.
+    pub fn compressionStats(self: *const MetalPhotonWeights) WeightCompressionStats {
+        const fp32_ref = self.fp32ReferenceBytes();
+        const res_tensor = self.tensorBytes();
+        const overall_ratio: f64 = if (res_tensor > 0)
+            @as(f64, @floatFromInt(fp32_ref)) / @as(f64, @floatFromInt(res_tensor))
+        else
+            1.0;
+        const linear_ratio: f64 = if (self.linear_quantized_bytes > 0)
+            @as(f64, @floatFromInt(self.linear_fp32_bytes)) / @as(f64, @floatFromInt(self.linear_quantized_bytes))
+        else
+            1.0;
+
+        return .{
+            .precision = self.precision,
+            .fp32_reference_bytes = fp32_ref,
+            .resident_tensor_bytes = res_tensor,
+            .resident_logical_bytes = self.logicalBytes(),
+            .resident_allocated_bytes = self.allocatedBytes(),
+            .linear_fp32_bytes = self.linear_fp32_bytes,
+            .linear_quantized_bytes = self.linear_quantized_bytes,
+            .quantized_matrix_count = self.quantized_matrix_count,
+            .overall_compression_ratio = overall_ratio,
+            .linear_compression_ratio = linear_ratio,
+            .tracked_allocated_bytes_delta = self.tracked_allocated_bytes_delta,
+            .driver_allocated_bytes_delta = self.driver_allocated_bytes_delta,
+        };
     }
 
     /// Live Metal driver residency `[MTLDevice currentAllocatedSize]`.
@@ -813,7 +1207,7 @@ pub const MetalPhotonWeights = struct {
         std.debug.assert(lvl <= top_lvl);
         if (lvl == top_lvl) return self.topChunker();
         const buf = if (self.lower_encoder_buf) |*b| b else return error.LowerEncodersReleased;
-        return self.lower_chunker_offsets[lvl].slices(buf);
+        return self.lower_chunker_offsets[lvl].slices(buf, self.precision);
     }
 
     pub fn encoder(self: *const MetalPhotonWeights, lvl: usize) error{LowerEncodersReleased}!MetalStackSlices {
@@ -824,18 +1218,20 @@ pub const MetalPhotonWeights = struct {
         const stack = &self.lower_encoder_offsets[lvl];
         return .{
             .buffer = buf,
+            .precision = self.precision,
             .layers = stack.layers,
             .final_norm_offset = stack.final_norm,
         };
     }
 
     pub fn topChunker(self: *const MetalPhotonWeights) MetalChunkerSlices {
-        return self.top_chunker_offset.slices(&self.core_decode_buf);
+        return self.top_chunker_offset.slices(&self.core_decode_buf, self.precision);
     }
 
     pub fn topEncoder(self: *const MetalPhotonWeights) MetalStackSlices {
         return .{
             .buffer = &self.core_decode_buf,
+            .precision = self.precision,
             .layers = self.top_encoder_offset.layers,
             .final_norm_offset = self.top_encoder_offset.final_norm,
         };
@@ -844,7 +1240,7 @@ pub const MetalPhotonWeights = struct {
     pub fn converter(self: *const MetalPhotonWeights, lvl: usize) MetalConverterSlices {
         const o = self.converter_offsets[lvl];
         return .{
-            .weight = BufferSlice.at(&self.core_decode_buf, o.weight),
+            .weight = o.weight.linearWeight(&self.core_decode_buf, self.precision),
             .bias = BufferSlice.at(&self.core_decode_buf, o.bias),
         };
     }
@@ -853,6 +1249,7 @@ pub const MetalPhotonWeights = struct {
         const stack = &self.decoder_offsets[lvl];
         return .{
             .buffer = &self.core_decode_buf,
+            .precision = self.precision,
             .layers = stack.layers,
             .final_norm_offset = stack.final_norm,
         };
@@ -863,7 +1260,12 @@ pub const MetalPhotonWeights = struct {
     }
 
     pub fn lmHead(self: *const MetalPhotonWeights) BufferSlice {
-        return BufferSlice.at(&self.core_decode_buf, self.lm_head_offset);
+        std.debug.assert(self.precision == .f32);
+        return BufferSlice.at(&self.core_decode_buf, self.lm_head_offset.data);
+    }
+
+    pub fn lmHeadWeight(self: *const MetalPhotonWeights) MetalLinearWeight {
+        return self.lm_head_offset.linearWeight(&self.core_decode_buf, self.precision);
     }
 
     pub fn startLatent(self: *const MetalPhotonWeights) BufferSlice {

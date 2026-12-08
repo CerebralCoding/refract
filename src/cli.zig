@@ -40,6 +40,7 @@ pub const GenerateOpts = struct {
     tokenizer_path: ?[]const u8 = null,
     mode: generation.GenerationMode = .hier_gen,
     backend: Backend = .metal,
+    quant: metal.photon_weights.WeightPrecision = .f32,
     max_tokens: usize = 64,
     release_lower_encoders: bool = false,
     seed: u64 = 0,
@@ -124,6 +125,13 @@ fn parseBackend(text: []const u8) CliError!Backend {
     return error.InvalidArgument;
 }
 
+fn parseQuant(text: []const u8) CliError!metal.photon_weights.WeightPrecision {
+    if (std.mem.eql(u8, text, "f32")) return .f32;
+    if (std.mem.eql(u8, text, "i8")) return .i8_row;
+    if (std.mem.eql(u8, text, "i8-nax16")) return .i8_row_f16;
+    return error.InvalidArgument;
+}
+
 fn nextValue(args: []const []const u8, idx: *usize) CliError![]const u8 {
     if (idx.* + 1 >= args.len) return error.MissingArgument;
     idx.* += 1;
@@ -179,6 +187,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.mode = try parseMode(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--backend")) {
                 opts.backend = try parseBackend(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--quant")) {
+                opts.quant = try parseQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--max-tokens")) {
                 const raw = try nextValue(args, &i);
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -210,6 +220,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         }
 
         if (opts.release_lower_encoders and opts.mode != .rec_gen) {
+            return error.InvalidArgument;
+        }
+        if (opts.quant.isQuantizedI8() and opts.backend != .metal) {
             return error.InvalidArgument;
         }
         opts.model_path = model_path orelse return error.MissingArgument;
@@ -291,6 +304,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --tokenizer <path/to/tokenizer.json>   Hugging Face BPE tokenizer (required when vocab_size != 259)
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --backend <metal|cpu>                  Execution backend (default: metal)
+        \\  --quant <f32|i8|i8-nax16>              Weight precision on Metal (default: f32)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
         \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
         \\  --seed <S>                             Deterministic sampler seed (default: 0)
@@ -711,8 +725,11 @@ pub fn generateFromReaderWithTokenizer(
             var kernels = try metal.PhotonKernelLib.init(&device);
             defer kernels.deinit();
 
-            var weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, reader, .{});
+            var weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, reader, .{
+                .precision = opts.quant,
+            });
             defer weights.deinit();
+            const load_comp = weights.compressionStats();
 
             var session = try metal.MetalSession.init(allocator, &device, &kernels, &weights, sess_cfg);
             defer session.deinit();
@@ -754,6 +771,22 @@ pub fn generateFromReaderWithTokenizer(
                 try out.print("\n=== Refract Generation Stats ===\n", .{});
                 try out.print("backend                        : metal ({s})\n", .{device.info.name()});
                 try out.print("mode                           : {s}\n", .{modeName(opts.mode)});
+                try out.print("quant                          : {s} (compression={d:.2}x overall, {d:.2}x linear, fp32_ref={d}B -> resident={d}B, quantized_mats={d})\n", .{
+                    opts.quant.name(),
+                    load_comp.overall_compression_ratio,
+                    load_comp.linear_compression_ratio,
+                    load_comp.fp32_reference_bytes,
+                    load_comp.resident_tensor_bytes,
+                    load_comp.quantized_matrix_count,
+                });
+                if (opts.quant.isQuantizedI8()) {
+                    try out.print("int8_dispatches                : matvec={d} matmul={d} nax_w8a32={d} nax_w8a16={d}\n", .{
+                        session.gpu_stats.int8_matvec_dispatches,
+                        session.gpu_stats.int8_matmul_dispatches,
+                        session.gpu_stats.int8_nax_f32_dispatches,
+                        session.gpu_stats.int8_nax_f16_dispatches,
+                    });
+                }
                 try out.print("is_synthetic_fixture           : {}\n", .{prov.is_synthetic_fixture});
                 try out.print("prompt_tokens                  : {d}\n", .{prompt_ids.len});
                 try out.print("generated_tokens               : {d} (stop={s})\n", .{ gen_res.tokens.len, @tagName(gen_res.stop_reason) });
@@ -803,6 +836,13 @@ pub fn generateFromReaderWithTokenizer(
             }
         },
         .cpu => {
+            if (opts.quant.isQuantizedI8()) {
+                try out.print(
+                    "error: --quant {s} is only supported with --backend metal (CPU reference backend supports --quant f32 only)\n",
+                    .{opts.quant.name()},
+                );
+                return error.InvalidArgument;
+            }
             var loaded = try generation.loadWeightsFromReader(allocator, reader);
             defer loaded.deinit();
 

@@ -7,6 +7,7 @@ const Buffer = @import("buffer.zig").Buffer;
 const pipeline_mod = @import("pipeline.zig");
 const profiler_mod = @import("profiler.zig");
 const photon_kernels = @import("photon_kernels.zig");
+const int8_kernels = @import("int8_kernels.zig");
 const photon_weights = @import("photon_weights.zig");
 
 const CommandBuffer = pipeline_mod.CommandBuffer;
@@ -15,12 +16,17 @@ const Profiler = profiler_mod.Profiler;
 const TimingSample = profiler_mod.TimingSample;
 const BufferSlice = photon_kernels.BufferSlice;
 const PhotonKernelLib = photon_kernels.PhotonKernelLib;
+const Int8KernelLib = int8_kernels.Int8KernelLib;
 const TransformerLayerConfig = photon_kernels.TransformerLayerConfig;
 const TransformerScratchBuffers = photon_kernels.TransformerScratchBuffers;
 const KvCacheBuffers = photon_kernels.KvCacheBuffers;
 const MetalPhotonWeights = photon_weights.MetalPhotonWeights;
+const WeightPrecision = photon_weights.WeightPrecision;
+const MetalLinearWeight = photon_weights.MetalLinearWeight;
 const MetalChunkerSlices = photon_weights.MetalChunkerSlices;
+const MetalConverterSlices = photon_weights.MetalConverterSlices;
 const MetalStackSlices = photon_weights.MetalStackSlices;
+const MetalTransformerLayerWeights = photon_weights.MetalTransformerLayerWeights;
 const MetalWeightsReleaseReport = photon_weights.MetalWeightsReleaseReport;
 
 const PhotonConfig = photon.PhotonConfig;
@@ -51,11 +57,24 @@ fn checkedFloatBytes(elems: usize) RuntimeError!u64 {
     return @intCast(b);
 }
 
+fn checkedHalfBytes(elems: usize) RuntimeError!u64 {
+    const b = std.math.mul(usize, elems, @sizeOf(u16)) catch return error.ByteSizeOverflow;
+    return @intCast(b);
+}
+
 const ArenaPlanner = struct {
     cursor: u64 = 0,
 
     fn reserveFloats(self: *ArenaPlanner, elems: usize) RuntimeError!u64 {
         const bytes = try checkedFloatBytes(elems);
+        const aligned = alignUp(self.cursor, SLICE_ALIGN);
+        const end = std.math.add(u64, aligned, bytes) catch return error.ByteSizeOverflow;
+        self.cursor = end;
+        return aligned;
+    }
+
+    fn reserveHalfs(self: *ArenaPlanner, elems: usize) RuntimeError!u64 {
+        const bytes = try checkedHalfBytes(elems);
         const aligned = alignUp(self.cursor, SLICE_ALIGN);
         const end = std.math.add(u64, aligned, bytes) catch return error.ByteSizeOverflow;
         self.cursor = end;
@@ -235,6 +254,11 @@ pub const MetalGpuStats = struct {
     lower_encoder_decode_dispatches: u64 = 0,
     /// Dispatches executing top-level encoder ops (`chunker[L-1]`, `encoder[L-1]`) during decode steps.
     top_encoder_decode_dispatches: u64 = 0,
+    /// Per-row INT8 linear dispatch breakdown (`0` in `.f32` mode).
+    int8_matvec_dispatches: u64 = 0,
+    int8_matmul_dispatches: u64 = 0,
+    int8_nax_f32_dispatches: u64 = 0,
+    int8_nax_f16_dispatches: u64 = 0,
     total_gpu_ns: u64 = 0,
     total_host_encode_ns: u64 = 0,
     total_host_submit_to_complete_ns: u64 = 0,
@@ -293,6 +317,83 @@ const IngestPhase = enum {
     decode,
 };
 
+const LinearContext = struct {
+    kernels: *const PhotonKernelLib,
+    int8: ?*const Int8KernelLib = null,
+    precision: WeightPrecision = .f32,
+    f16_scratch: ?BufferSlice = null,
+    gpu_stats: ?*MetalGpuStats = null,
+
+    fn useNaxF16(self: LinearContext, m: usize) bool {
+        if (self.precision != .i8_row_f16) return false;
+        if (m < Int8KernelLib.nax_min_m) return false;
+        if (self.f16_scratch == null) return false;
+        const ik = self.int8 orelse return false;
+        return ik.hasNaxF16();
+    }
+
+    fn encodeLinear(
+        self: LinearContext,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: MetalLinearWeight,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) RuntimeError!void {
+        if (m == 0 or n == 0) return;
+        switch (w) {
+            .f32 => |w_f32| {
+                try self.kernels.encodeLinear(enc, x, w_f32, bias, out, m, n, k);
+            },
+            .i8_row => |w_i8| {
+                const ik = self.int8 orelse return error.LibraryLoadFailed;
+                if (m == 1) {
+                    try ik.encodeMatvecPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, 1, n, k);
+                    if (self.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+                } else if (self.useNaxF16(m)) {
+                    const x_f16 = self.f16_scratch.?;
+                    try ik.encodeCastF32ToF16(enc, x, x_f16, m * k);
+                    enc.memoryBarrier();
+                    try ik.encodeMatmulNaxPerRowF16(enc, x_f16, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    if (self.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 1;
+                } else if (m >= Int8KernelLib.nax_min_m and ik.hasNax()) {
+                    try ik.encodeMatmulNaxPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    if (self.gpu_stats) |gs| gs.int8_nax_f32_dispatches += 1;
+                } else {
+                    try ik.encodeMatmulPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    if (self.gpu_stats) |gs| gs.int8_matmul_dispatches += 1;
+                }
+            },
+        }
+    }
+
+    fn encodeConverter(
+        self: LinearContext,
+        enc: *ComputeEncoder,
+        latents: BufferSlice,
+        conv: MetalConverterSlices,
+        out: BufferSlice,
+        num_chunks: usize,
+        d_in: usize,
+        prefix_len: usize,
+        d_out: usize,
+    ) RuntimeError!void {
+        if (num_chunks == 0) return;
+        switch (conv.weight) {
+            .f32 => |w_f32| {
+                try self.kernels.encodeConverterProj(enc, latents, w_f32, conv.bias, out, num_chunks, d_in, prefix_len, d_out);
+            },
+            .i8_row => {
+                const expanded = std.math.mul(usize, prefix_len, d_out) catch return error.ShapeOverflow;
+                try self.encodeLinear(enc, latents, conv.weight, conv.bias, out, num_chunks, expanded, d_in);
+            },
+        }
+    }
+};
+
 fn encodeCopyFloats(
     kernels: *const PhotonKernelLib,
     enc: *ComputeEncoder,
@@ -307,7 +408,7 @@ fn encodeCopyFloats(
 }
 
 fn encodeChunker(
-    kernels: *const PhotonKernelLib,
+    lin: LinearContext,
     enc: *ComputeEncoder,
     chunker: MetalChunkerSlices,
     input: BufferSlice,
@@ -324,38 +425,145 @@ fn encodeChunker(
     switch (chunker) {
         .concat => {
             std.debug.assert(flat_in == d_out);
-            try kernels.encodeChunkConcat(enc, input, out, num_chunks, chunk_size, d_in, 0);
+            try lin.kernels.encodeChunkConcat(enc, input, out, num_chunks, chunk_size, d_in, 0);
         },
         .rmsnorm_linear => |w| {
-            try kernels.encodeChunkRmsNormProj(
-                enc,
-                input,
-                w.norm_weight,
-                w.proj_weight,
-                w.proj_bias,
-                scratch_normed,
-                out,
-                num_chunks,
-                chunk_size,
-                d_in,
-                d_out,
-                norm_eps,
-            );
+            try lin.kernels.encodeRmsNorm(enc, input, w.norm_weight, scratch_normed, num_chunks, flat_in, norm_eps);
+            enc.memoryBarrier();
+            try lin.encodeLinear(enc, scratch_normed, w.proj_weight, w.proj_bias, out, num_chunks, d_out, flat_in);
         },
         .pos_linear => |w| {
-            try kernels.encodeAddRowBroadcast(enc, input, w.pos_emb, scratch_normed, num_chunks, flat_in);
+            try lin.kernels.encodeAddRowBroadcast(enc, input, w.pos_emb, scratch_normed, num_chunks, flat_in);
             enc.memoryBarrier();
-            try kernels.encodeLinear(enc, scratch_normed, w.proj_weight, w.proj_bias, out, num_chunks, d_out, flat_in);
+            try lin.encodeLinear(enc, scratch_normed, w.proj_weight, w.proj_bias, out, num_chunks, d_out, flat_in);
         },
         .linear => |w| {
-            try kernels.encodeLinear(enc, input, w.proj_weight, w.proj_bias, out, num_chunks, d_out, flat_in);
+            try lin.encodeLinear(enc, input, w.proj_weight, w.proj_bias, out, num_chunks, d_out, flat_in);
         },
     }
     enc.memoryBarrier();
 }
 
+fn encodeTransformerLayerQuantized(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: TransformerLayerConfig,
+    weights: MetalTransformerLayerWeights,
+    scratch: TransformerScratchBuffers,
+    kv_cache: KvCacheBuffers,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+    pos_offset: usize,
+    cache_offset: usize,
+) RuntimeError!void {
+    if (seq_len == 0) return;
+    const kernels = lin.kernels;
+    const ik = lin.int8 orelse return error.LibraryLoadFailed;
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    const kv_len = std.math.add(usize, cache_offset, seq_len) catch return error.InvalidTransferRange;
+    if (kv_len > kv_cache.max_seq) return error.InvalidTransferRange;
+
+    const use_nax_f16 = lin.useNaxF16(seq_len);
+
+    // 1. Attention RMSNorm
+    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    // 2-4. Q, K, V linear projections (shared input cast once for W8A16 NAX; parallel under concurrent encoder)
+    if (use_nax_f16) {
+        const x_f16 = lin.f16_scratch.?;
+        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 3;
+    } else {
+        try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+    }
+    enc.memoryBarrier();
+
+    // 5-6. In-place RoPE on Q and K
+    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+    try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+    enc.memoryBarrier();
+
+    // 7. GPU-side KV cache append
+    try kernels.encodeKvCacheAppend(
+        enc,
+        scratch.k,
+        scratch.v,
+        kv_cache.k_cache,
+        kv_cache.v_cache,
+        seq_len,
+        cfg.n_kv_heads,
+        cfg.head_dim,
+        cache_offset,
+        kv_cache.max_seq,
+    );
+    enc.memoryBarrier();
+
+    // 8. Causal multi-head / GQA SDPA
+    try kernels.encodeCausalSdpa(
+        enc,
+        scratch.q,
+        kv_cache.k_cache,
+        kv_cache.v_cache,
+        scratch.attn_ctx,
+        seq_len,
+        kv_len,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.head_dim,
+        pos_offset,
+    );
+    enc.memoryBarrier();
+
+    // 9. Output projection W_o
+    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+    enc.memoryBarrier();
+
+    // 10. Attention residual add: mid = input + sub_out
+    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+
+    // 11. FFN RMSNorm
+    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    // 12-13. SwiGLU Gate and Up projections (shared input cast once for W8A16 NAX; parallel under concurrent encoder)
+    if (use_nax_f16) {
+        const x_f16 = lin.f16_scratch.?;
+        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_gate.i8_row.weights, weights.w_gate.i8_row.scales, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_up.i8_row.weights, weights.w_up.i8_row.scales, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 2;
+    } else {
+        try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+    }
+    enc.memoryBarrier();
+
+    // 14. SwiGLU gating: ffn_gate = silu(ffn_gate) * ffn_up
+    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+    enc.memoryBarrier();
+
+    // 15. Down projection W_down
+    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+    enc.memoryBarrier();
+
+    // 16. FFN residual add: out = mid + sub_out
+    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+}
+
 fn encodeTransformerStack(
-    kernels: *const PhotonKernelLib,
+    lin: LinearContext,
     enc: *ComputeEncoder,
     cfg: *const PhotonConfig,
     stack: MetalStackSlices,
@@ -393,22 +601,38 @@ fn encodeTransformerStack(
             h_b;
         const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
         const kv_bufs = try kv_cache.layerBuffers(layer_idx);
-        try kernels.encodeTransformerLayer(
-            enc,
-            layer_cfg,
-            stack.layerBuffers(layer_idx),
-            scratch,
-            kv_bufs,
-            layer_in,
-            layer_out,
-            seq_len,
-            cache_offset,
-            cache_offset,
-        );
+        if (stack.precision == .f32) {
+            try lin.kernels.encodeTransformerLayer(
+                enc,
+                layer_cfg,
+                stack.layerBuffers(layer_idx),
+                scratch,
+                kv_bufs,
+                layer_in,
+                layer_out,
+                seq_len,
+                cache_offset,
+                cache_offset,
+            );
+        } else {
+            try encodeTransformerLayerQuantized(
+                lin,
+                enc,
+                layer_cfg,
+                stack.layerWeights(layer_idx),
+                scratch,
+                kv_bufs,
+                layer_in,
+                layer_out,
+                seq_len,
+                cache_offset,
+                cache_offset,
+            );
+        }
     }
 
     const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
-    try kernels.encodeRmsNorm(enc, last_h, stack.finalNorm(), out, seq_len, cfg.d_model, cfg.norm_eps);
+    try lin.kernels.encodeRmsNorm(enc, last_h, stack.finalNorm(), out, seq_len, cfg.d_model, cfg.norm_eps);
     enc.memoryBarrier();
     kv_cache.len = new_len;
 }
@@ -453,9 +677,16 @@ const DecodeArenaLayout = struct {
     meta_prev_a: u64,
     meta_prev_b: u64,
     meta_combined: u64,
+    f16_scratch: u64,
+    has_f16_scratch: bool,
     total_bytes: usize,
 
-    fn plan(cfg: *const PhotonConfig, mode: GenerationMode, meta_size: usize) RuntimeError!DecodeArenaLayout {
+    fn plan(
+        cfg: *const PhotonConfig,
+        mode: GenerationMode,
+        meta_size: usize,
+        precision: WeightPrecision,
+    ) RuntimeError!DecodeArenaLayout {
         var max_local_win: usize = 1;
         var max_flat_in: usize = 1;
         for (0..cfg.num_levels) |lvl| {
@@ -497,6 +728,14 @@ const DecodeArenaLayout = struct {
         else
             0;
 
+        const need_f16 = precision == .i8_row_f16;
+        const f16_scratch = if (need_f16) blk: {
+            const q_dim = cfg.n_heads * cfg.head_dim;
+            const max_layer_in = @max(cfg.d_model, @max(q_dim, cfg.d_ff));
+            const max_f16_elems = @max(max_decode_seq * max_layer_in, max_meta_chunks * max_flat_in);
+            break :blk try planner.reserveHalfs(max_f16_elems);
+        } else 0;
+
         return .{
             .tf = tf,
             .agg = agg,
@@ -509,6 +748,8 @@ const DecodeArenaLayout = struct {
             .meta_prev_a = meta_prev_a,
             .meta_prev_b = meta_prev_b,
             .meta_combined = meta_combined,
+            .f16_scratch = f16_scratch,
+            .has_f16_scratch = need_f16,
             .total_bytes = planner.totalBytes(),
         };
     }
@@ -528,6 +769,8 @@ pub const MetalSession = struct {
     allocator: std.mem.Allocator,
     device: *Device,
     kernels: *const PhotonKernelLib,
+    int8_kernels: ?*const Int8KernelLib,
+    owned_int8_kernels: ?Int8KernelLib,
     weights: *const MetalPhotonWeights,
     config: SessionConfig,
     sampler: generation.Sampler,
@@ -591,6 +834,17 @@ pub const MetalSession = struct {
         weights: *const MetalPhotonWeights,
         config: SessionConfig,
     ) RuntimeError!MetalSession {
+        return initWithInt8Kernels(allocator, device, kernels, null, weights, config);
+    }
+
+    pub fn initWithInt8Kernels(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        kernels: *const PhotonKernelLib,
+        borrowed_int8_kernels: ?*const Int8KernelLib,
+        weights: *const MetalPhotonWeights,
+        config: SessionConfig,
+    ) RuntimeError!MetalSession {
         const cfg = &weights.config;
         try cfg.validate();
 
@@ -600,6 +854,12 @@ pub const MetalSession = struct {
         if (config.eos_token_id) |eos| {
             if (eos >= cfg.vocab_size) return error.InvalidSessionConfig;
         }
+
+        var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8() and borrowed_int8_kernels == null)
+            try Int8KernelLib.init(device)
+        else
+            null;
+        errdefer if (owned_int8) |*ik| ik.deinit();
 
         const sampler = try generation.Sampler.init(config.sampling);
         const num_levels = cfg.num_levels;
@@ -678,7 +938,7 @@ pub const MetalSession = struct {
         var state_buf = try device.allocPrivate(state_layout.total_bytes);
         errdefer state_buf.deinit();
 
-        const decode_layout = try DecodeArenaLayout.plan(cfg, config.mode, meta_size);
+        const decode_layout = try DecodeArenaLayout.plan(cfg, config.mode, meta_size, weights.precision);
         var decode_arena = try device.allocPrivate(decode_layout.total_bytes);
         errdefer decode_arena.deinit();
 
@@ -697,6 +957,8 @@ pub const MetalSession = struct {
             .allocator = allocator,
             .device = device,
             .kernels = kernels,
+            .int8_kernels = borrowed_int8_kernels,
+            .owned_int8_kernels = owned_int8,
             .weights = weights,
             .config = config,
             .sampler = sampler,
@@ -753,7 +1015,28 @@ pub const MetalSession = struct {
         self.token_staging.deinit();
         self.logits_readback.deinit();
 
+        if (self.owned_int8_kernels) |*ik| ik.deinit();
+
         self.retained_tokens.deinit(self.allocator);
+    }
+
+    fn int8Lib(self: *const MetalSession) ?*const Int8KernelLib {
+        if (self.int8_kernels) |k| return k;
+        if (self.owned_int8_kernels) |*k| return k;
+        return null;
+    }
+
+    fn decodeLinearContext(self: *MetalSession) LinearContext {
+        return .{
+            .kernels = self.kernels,
+            .int8 = self.int8Lib(),
+            .precision = self.weights.precision,
+            .f16_scratch = if (self.decode_layout.has_f16_scratch)
+                BufferSlice.at(&self.decode_arena, self.decode_layout.f16_scratch)
+            else
+                null,
+            .gpu_stats = &self.gpu_stats,
+        };
     }
 
     pub fn modelConfig(self: *const MetalSession) *const PhotonConfig {
@@ -930,13 +1213,13 @@ pub const MetalSession = struct {
             self.dec_kv[lvl].reset();
             self.counters.dec_kv_resets[lvl] += 1;
 
+            const lin = self.decodeLinearContext();
             const conv = self.weights.converter(lvl);
             const conv_out = self.activeConvSlice(lvl);
-            try self.kernels.encodeConverterProj(
+            try lin.encodeConverter(
                 enc,
                 self.activeRecSlice(lvl),
-                conv.weight,
-                conv.bias,
+                conv,
                 conv_out,
                 1,
                 d_model,
@@ -947,7 +1230,7 @@ pub const MetalSession = struct {
             self.counters.converter_invocations[lvl] += 1;
 
             try encodeTransformerStack(
-                self.kernels,
+                lin,
                 enc,
                 cfg,
                 self.weights.decoder(lvl),
@@ -967,10 +1250,10 @@ pub const MetalSession = struct {
                 try encodeCopyFloats(self.kernels, enc, last_vec, self.activeRecSlice(lvl - 1), 1, d_dec);
             } else {
                 try encodeCopyFloats(self.kernels, enc, last_vec, self.activeTokenRecSlice(), 1, d_0_dec);
-                try self.kernels.encodeLinear(
+                try lin.encodeLinear(
                     enc,
                     last_vec,
-                    self.weights.lmHead(),
+                    self.weights.lmHeadWeight(),
                     null,
                     BufferSlice.whole(&self.logits_readback),
                     1,
@@ -990,7 +1273,7 @@ pub const MetalSession = struct {
     ) RuntimeError!void {
         const cfg = &self.weights.config;
         try encodeTransformerStack(
-            self.kernels,
+            self.decodeLinearContext(),
             enc,
             cfg,
             self.weights.decoder(lvl),
@@ -1091,6 +1374,8 @@ pub const MetalSession = struct {
         var prefill_x0_off: u64 = 0;
         var prefill_agg_off: u64 = 0;
         var prefill_chunk_normed_off: u64 = 0;
+        var prefill_f16_off: u64 = 0;
+        var prefill_has_f16 = false;
         var prefill_enc_offs: [MAX_LEVELS]u64 = @splat(0);
 
         if (q_counts[1] > 0) {
@@ -1110,6 +1395,14 @@ pub const MetalSession = struct {
                 prefill_enc_offs[lvl] = try planner.reserveFloats(nf * d_model);
             }
             prefill_chunk_normed_off = try planner.reserveFloats(max_chunk_norm_elems);
+
+            if (self.weights.precision == .i8_row_f16) {
+                const q_dim = cfg.n_heads * cfg.head_dim;
+                const max_layer_in = @max(d_model, @max(q_dim, cfg.d_ff));
+                const max_f16_elems = @max(q1 * max_layer_in, max_chunk_norm_elems);
+                prefill_f16_off = try planner.reserveHalfs(max_f16_elems);
+                prefill_has_f16 = true;
+            }
 
             prefill_arena = try self.device.allocPrivate(planner.totalBytes());
         }
@@ -1142,6 +1435,13 @@ pub const MetalSession = struct {
                 const x0_slice = BufferSlice.at(arena_ref, prefill_x0_off);
                 const agg_slice = BufferSlice.at(arena_ref, prefill_agg_off);
                 const chunk_norm_slice = BufferSlice.at(arena_ref, prefill_chunk_normed_off);
+                const prefill_lin = LinearContext{
+                    .kernels = self.kernels,
+                    .int8 = self.int8Lib(),
+                    .precision = self.weights.precision,
+                    .f16_scratch = if (prefill_has_f16) BufferSlice.at(arena_ref, prefill_f16_off) else null,
+                    .gpu_stats = &self.gpu_stats,
+                };
 
                 for (0..num_levels) |lvl| {
                     const num_full = q_counts[lvl + 1];
@@ -1164,7 +1464,7 @@ pub const MetalSession = struct {
                         );
                         enc.memoryBarrier();
                         try encodeChunker(
-                            self.kernels,
+                            prefill_lin,
                             &enc,
                             chunker_w,
                             x0_slice,
@@ -1179,7 +1479,7 @@ pub const MetalSession = struct {
                     } else {
                         const prev_out = BufferSlice.at(arena_ref, prefill_enc_offs[lvl - 1]);
                         try encodeChunker(
-                            self.kernels,
+                            prefill_lin,
                             &enc,
                             chunker_w,
                             prev_out,
@@ -1197,7 +1497,7 @@ pub const MetalSession = struct {
 
                     const enc_out_slice = BufferSlice.at(arena_ref, prefill_enc_offs[lvl]);
                     try encodeTransformerStack(
-                        self.kernels,
+                        prefill_lin,
                         &enc,
                         cfg,
                         encoder_w,
@@ -1267,13 +1567,13 @@ pub const MetalSession = struct {
                 const open_len = r_counts[lvl];
                 const local_len = r_l + open_len;
 
+                const dec_lin = self.decodeLinearContext();
                 const conv = self.weights.converter(lvl);
                 const conv_out = self.activeConvSlice(lvl);
-                try self.kernels.encodeConverterProj(
+                try dec_lin.encodeConverter(
                     &enc,
                     self.activeRecSlice(lvl),
-                    conv.weight,
-                    conv.bias,
+                    conv,
                     conv_out,
                     1,
                     d_model,
@@ -1309,7 +1609,7 @@ pub const MetalSession = struct {
                 }
 
                 try encodeTransformerStack(
-                    self.kernels,
+                    dec_lin,
                     &enc,
                     cfg,
                     self.weights.decoder(lvl),
@@ -1328,10 +1628,10 @@ pub const MetalSession = struct {
                     try encodeCopyFloats(self.kernels, &enc, last_vec, self.activeRecSlice(lvl - 1), 1, d_dec);
                 } else {
                     try encodeCopyFloats(self.kernels, &enc, last_vec, self.activeTokenRecSlice(), 1, d_0_dec);
-                    try self.kernels.encodeLinear(
+                    try dec_lin.encodeLinear(
                         &enc,
                         last_vec,
-                        self.weights.lmHead(),
+                        self.weights.lmHeadWeight(),
                         null,
                         BufferSlice.whole(&self.logits_readback),
                         1,
@@ -1415,6 +1715,8 @@ pub const MetalSession = struct {
         self.open_tokens_len += 1;
         self.counters.tokens_ingested += 1;
 
+        const lin = self.decodeLinearContext();
+
         // Case A: Intra-chunk token — advances ONLY local decoder `dec[0]` (zero encoder dispatches!).
         if (self.open_tokens_len < cfg.chunk_sizes[0]) {
             try self.token_staging.writeSlice(u32, &.{tok});
@@ -1431,10 +1733,10 @@ pub const MetalSession = struct {
             );
             enc.memoryBarrier();
             try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
-            try self.kernels.encodeLinear(
+            try lin.encodeLinear(
                 enc,
                 self.activeTokenRecSlice(),
-                self.weights.lmHead(),
+                self.weights.lmHeadWeight(),
                 null,
                 BufferSlice.whole(&self.logits_readback),
                 1,
@@ -1471,7 +1773,7 @@ pub const MetalSession = struct {
             );
             enc.memoryBarrier();
             try encodeChunker(
-                self.kernels,
+                lin,
                 enc,
                 chunker_0_w,
                 x0_slice,
@@ -1490,7 +1792,7 @@ pub const MetalSession = struct {
             }
 
             try encodeTransformerStack(
-                self.kernels,
+                lin,
                 enc,
                 cfg,
                 encoder_0_w,
@@ -1541,7 +1843,7 @@ pub const MetalSession = struct {
                 const d_before = cmd.dispatch_count;
 
                 try encodeChunker(
-                    self.kernels,
+                    lin,
                     enc,
                     chunker_w,
                     BufferSlice.whole(&self.open_enc_states[lvl].?),
@@ -1560,7 +1862,7 @@ pub const MetalSession = struct {
                 }
 
                 try encodeTransformerStack(
-                    self.kernels,
+                    lin,
                     enc,
                     cfg,
                     encoder_w,
@@ -1648,6 +1950,8 @@ pub const MetalSession = struct {
         self.meta_pending_len += 1;
         self.counters.tokens_ingested += 1;
 
+        const lin = self.decodeLinearContext();
+
         // Case A: Intra-chunk token.
         if (self.open_tokens_len < cfg.chunk_sizes[0]) {
             try self.token_staging.writeSlice(u32, &.{tok});
@@ -1664,10 +1968,10 @@ pub const MetalSession = struct {
             );
             enc.memoryBarrier();
             try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
-            try self.kernels.encodeLinear(
+            try lin.encodeLinear(
                 enc,
                 self.activeTokenRecSlice(),
-                self.weights.lmHead(),
+                self.weights.lmHeadWeight(),
                 null,
                 BufferSlice.whole(&self.logits_readback),
                 1,
@@ -1766,7 +2070,7 @@ pub const MetalSession = struct {
             if (lvl > 0) self.open_enc_counts[lvl] = 0;
 
             try encodeChunker(
-                self.kernels,
+                lin,
                 enc,
                 chunker_w,
                 chunker_in,
@@ -1782,7 +2086,7 @@ pub const MetalSession = struct {
             self.counters.chunker_decode_invocations[lvl] += @intCast(num_chunks);
 
             try encodeTransformerStack(
-                self.kernels,
+                lin,
                 enc,
                 cfg,
                 encoder_w,
@@ -1838,6 +2142,7 @@ pub const MetalSession = struct {
         self.open_tokens_len += 1;
         self.counters.tokens_ingested += 1;
 
+        const lin = self.decodeLinearContext();
         const bottleneck_buf = &self.open_bottleneck.?;
 
         // Special case L == 1 (d_0_enc == d_0_dec): level 0 is the top bottleneck level.
@@ -1870,10 +2175,10 @@ pub const MetalSession = struct {
                 );
                 enc.memoryBarrier();
                 try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
-                try self.kernels.encodeLinear(
+                try lin.encodeLinear(
                     enc,
                     self.activeTokenRecSlice(),
-                    self.weights.lmHead(),
+                    self.weights.lmHeadWeight(),
                     null,
                     BufferSlice.whole(&self.logits_readback),
                     1,
@@ -1900,7 +2205,7 @@ pub const MetalSession = struct {
 
             const d_before = cmd.dispatch_count;
             try encodeChunker(
-                self.kernels,
+                lin,
                 enc,
                 self.weights.topChunker(),
                 BufferSlice.whole(bottleneck_buf),
@@ -1916,7 +2221,7 @@ pub const MetalSession = struct {
             self.counters.chunker_decode_invocations[0] += 1;
 
             try encodeTransformerStack(
-                self.kernels,
+                lin,
                 enc,
                 cfg,
                 self.weights.topEncoder(),
@@ -1954,10 +2259,10 @@ pub const MetalSession = struct {
             );
             enc.memoryBarrier();
             try self.encodeStepLocalDecoder(enc, 0, tok_emb, self.activeTokenRecSlice());
-            try self.kernels.encodeLinear(
+            try lin.encodeLinear(
                 enc,
                 self.activeTokenRecSlice(),
-                self.weights.lmHead(),
+                self.weights.lmHeadWeight(),
                 null,
                 BufferSlice.whole(&self.logits_readback),
                 1,
@@ -2009,7 +2314,7 @@ pub const MetalSession = struct {
 
         const d_before = cmd.dispatch_count;
         try encodeChunker(
-            self.kernels,
+            lin,
             enc,
             self.weights.topChunker(),
             BufferSlice.whole(bottleneck_buf),
@@ -2025,7 +2330,7 @@ pub const MetalSession = struct {
         self.counters.chunker_decode_invocations[top_lvl] += 1;
 
         try encodeTransformerStack(
-            self.kernels,
+            lin,
             enc,
             cfg,
             self.weights.topEncoder(),
@@ -2565,17 +2870,43 @@ pub fn forwardTraceMetal(
     }
     const max_stack_seq = @max(q_counts[1], max_local_win);
 
+    var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8())
+        try Int8KernelLib.init(device)
+    else
+        null;
+    defer if (owned_int8) |*ik| ik.deinit();
+
     var scratch_planner = ArenaPlanner{};
     const tf_layout = try TransformerScratchLayout.reserve(&scratch_planner, cfg, max_stack_seq);
     const chunk_norm_off = try scratch_planner.reserveFloats(max_chunk_norm_elems);
     const local_in_off = try scratch_planner.reserveFloats(max_local_win * d_model);
     const local_out_off = try scratch_planner.reserveFloats(max_local_win * d_model);
+    const need_f16 = weights.precision == .i8_row_f16;
+    const f16_scratch_off = if (need_f16) blk: {
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const max_layer_in = @max(d_model, @max(q_dim, cfg.d_ff));
+        const max_conv_in = n_counts[1] * d_model;
+        const max_lm_in = seq_len * d_0_dec;
+        const max_f16_elems = @max(
+            max_stack_seq * max_layer_in,
+            @max(max_chunk_norm_elems, @max(max_conv_in, max_lm_in)),
+        );
+        break :blk try scratch_planner.reserveHalfs(max_f16_elems);
+    } else 0;
 
     var scratch_buf = try device.allocPrivate(scratch_planner.totalBytes());
     defer scratch_buf.deinit();
 
     var shared_kv = try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, max_stack_seq);
     defer shared_kv.deinit();
+
+    const trace_lin = LinearContext{
+        .kernels = kernels,
+        .int8 = if (owned_int8) |*ik| ik else null,
+        .precision = weights.precision,
+        .f16_scratch = if (need_f16) BufferSlice.at(&scratch_buf, f16_scratch_off) else null,
+        .gpu_stats = null,
+    };
 
     var cmd = try device.beginCommandBuffer();
     defer cmd.deinit();
@@ -2604,7 +2935,7 @@ pub fn forwardTraceMetal(
             const enc_slice = BufferSlice.at(&out_buf, enc_offs[lvl]);
 
             try encodeChunker(
-                kernels,
+                trace_lin,
                 &enc,
                 try weights.chunker(lvl),
                 prev_slice,
@@ -2619,7 +2950,7 @@ pub fn forwardTraceMetal(
 
             shared_kv.reset();
             try encodeTransformerStack(
-                kernels,
+                trace_lin,
                 &enc,
                 cfg,
                 try weights.encoder(lvl),
@@ -2666,11 +2997,10 @@ pub fn forwardTraceMetal(
             const conv_slice = BufferSlice.at(&out_buf, conv_offs[lvl]);
             const conv_w = weights.converter(lvl);
 
-            try kernels.encodeConverterProj(
+            try trace_lin.encodeConverter(
                 &enc,
                 cond_slice,
-                conv_w.weight,
-                conv_w.bias,
+                conv_w,
                 conv_slice,
                 n_curr,
                 d_model,
@@ -2697,7 +3027,7 @@ pub fn forwardTraceMetal(
 
                 shared_kv.reset();
                 try encodeTransformerStack(
-                    kernels,
+                    trace_lin,
                     &enc,
                     cfg,
                     dec_w,
@@ -2716,10 +3046,10 @@ pub fn forwardTraceMetal(
         }
 
         // 5. LM output head: X_hat^(0) [T, D_0_dec] -> logits [T, V]
-        try kernels.encodeLinear(
+        try trace_lin.encodeLinear(
             &enc,
             BufferSlice.at(&out_buf, dec_offs[0]),
-            weights.lmHead(),
+            weights.lmHeadWeight(),
             null,
             BufferSlice.at(&out_buf, logits_off),
             seq_len,
