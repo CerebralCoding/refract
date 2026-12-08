@@ -1,7 +1,7 @@
 # Refract Project Status
 
 Last updated: 2026-12-08
-Current Gate: **Wave 4 — `G4-PARITY` AUDITED PASS (Ready to Land); `G5-TRAIN` In Progress** (G3 landed & pushed at `63291a6`, 54/54 tests pass)
+Current Gate: **Wave 4/5 — `G5-TRAIN` AUDITED PASS (Ready to Land); `G6-PERF` In Progress** (G4 landed & pushed at `88ec908`, 60/60 tests pass)
 Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 1. Gate G0 & Track C0 Task Table
@@ -31,12 +31,13 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 | `G3-REC` | `gen-cpu` | Landed (`63291a6`) | Done | **PASS** | `src/generation/recgen.zig`, `tests/recgen_test.zig` | Audited #43, landed & pushed #47 (`63291a6`, unified 54/54 pass on Apple M5 Max) |
 | `G4-KERNELS` | `metal-kernels` | Landed (`dd71ad8`) | Done | **PASS** | `kernels/photon_ops.metal`, `src/metal/photon_kernels.zig`, `build.zig`, `tests/kernels_test.zig` | Audited #37, landed #41 (`dd71ad8`, unified 47/47 pass on Apple M5 Max), pushed to `origin` (#44) |
 
-## 4. Gate G4-PARITY & Gate G5 Task Table (Wave 4 — In Progress)
+## 4. Gate G4-PARITY, G5 & G6 Task Table (Waves 4–5)
 
 | Task ID | Owner | Workspace | Status | Audit Status | Owned Deliverables | Evidence / Notes |
 |---|---|---|---|---|---|---|
-| `G4-PARITY` | `metal-runtime` | `share` (`70d5da1c`) | Done | **PASS** | `src/metal/photon_weights.zig`, `src/metal/photon_runtime.zig`, `src/metal/mod.zig`, `tests/metal_parity_test.zig` | Audited #51: independently ran `zig fmt --check`, `zig build` (MSL 4.1 & 4.0), and `zig build test --summary all` (**60/60 pass** live on Apple M5 Max, 21s, MaxRSS 209M, zero leaks); verified residency split & observable driver drop, batched 1-CB prefill/step, `<=1e-4` parity across 120 rollouts + intermediate trace + `RFRT` v1 + interleaved isolation, `0` lower-encoder dispatches in RecGen, clean-room hygiene |
-| `G5-TRAIN` | `train-research` | `share` (from `63291a6`) | In Progress | Pending | `src/training/**`, `tests/training_test.zig`, `research/TRAINING.md`, `build.zig` (`train` step) | Assigned #49: Pure-Zig FP32 autograd, matched Vanilla/Block baselines, consistency `alpha` sweep, `RFRT` v1 learned checkpoint & coherent generation |
+| `G4-PARITY` | `metal-runtime` | Landed (`88ec908`) | Done | **PASS** | `src/metal/photon_weights.zig`, `src/metal/photon_runtime.zig`, `src/metal/mod.zig`, `tests/metal_parity_test.zig` | Audited #51, landed & pushed #56 (`88ec908`, unified 60/60 pass on Apple M5 Max) |
+| `G5-TRAIN` | `train-research` | `share` (`e3280511`) | Done | **PASS** | `src/training/**`, `tests/training_test.zig`, `research/TRAINING.md`, `build.zig` (`train` step) | Audited #58: independently ran `zig fmt --check`, `zig build`, `zig build test --summary all` (**60/60 pass** live on Apple M5 Max, 0 leaks), and reproduced `zig build train -Doptimize=ReleaseFast` (**bit-for-bit identical** NLL/PPL/drift/completions & SHA-256 digests `72162435...`, `870bd444...`, `c6951f75...`); verified finite-diff grad checks, token-only PPL, overfit exact reproduction, RFRT v1 learned checkpoint round-trip, pure-Zig & clean-room hygiene |
+| `G6-PERF` | `metal-runtime` | `share` (from `70d5da1c`) | In Progress | Pending | `src/scheduler/**`, `benchmarks/**`, `tests/scheduler_test.zig`, `build.zig` (`bench` step) | Assigned #57: `MemoryBudget`, `ConcurrentScheduler`, profile-driven optimization, serialized Apple M5 Max benchmarks |
 
 ## 5. Subsequent Phases Overview
 
@@ -45,13 +46,16 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 | G1 | Mathematical Baseline (CPU Oracle & Model IO) | **Landed (`b8870c1`, 29/29 pass)** | `G0-GATE` PASS (`495c805`) |
 | G2 | HierGen CPU Reference | **Landed (`a10a78b`, 40/40 pass)** | G1 landed (`b8870c1`) |
 | G3 | RecGen CPU Reference | **Landed & Pushed (`63291a6`, 54/54 pass)** | G2 landed (`a10a78b`) |
-| G4 | Metal Kernels & End-to-End Parity | **`G4-KERNELS` Landed (`dd71ad8`); `G4-PARITY` Audited PASS (Ready to Land)** | G3 + `G4-KERNELS` landed |
-| G5 | Learned Model | **`G5-TRAIN` In Progress** | G3 landed (`63291a6`) |
-| G6 | Performance & Concurrency | Planned | G4 & G5 pass |
-| G7 | Packaging & Release | Planned | G6 pass |
+| G4 | Metal Kernels & End-to-End Parity | **Landed & Pushed (`88ec908`, 60/60 pass)** | G3 + `G4-KERNELS` landed |
+| G5 | Learned Model | **Audited PASS (Ready to Land)** | G3 landed (`63291a6`) |
+| G6 | Performance & Concurrency | **`G6-PERF` In Progress** | G4 landed (`88ec908`) |
+| G7 | Packaging & Release | Planned | G5 & G6 pass |
 | C1–C3 | Conversion Design, Experiments & Eval | **C1 Landed (`5179614`); C2 Ready** | `C1-PROTO` + `G1-MODELIO` landed |
 
 ## 6. Verification Evidence Log
+
+- **`G5-TRAIN` audit (PASS, 2026-12-08):** Independently audited commit `e3280511839aefc98cd5d606defa0c6853b96aab` on `swarm-train-research-bac8152c` (base `63291a6`, `11 files, +4361 lines`, human author, zero AI attribution, strict owned-file scope, zero binary `.rfrt` committed, active `no-claude-attribution-message` hook). Verified `zig fmt --check build.zig src tests` (exit 0), `zig build` (exit 0), `zig build test --summary all` (live Apple M5 Max: **60/60 tests passed**, `MaxRSS: 589M`, zero leaks), and independently reproduced `zig build train -Doptimize=ReleaseFast` (`1m3s`, exit 0), confirming **bit-for-bit identical** metrics, verbatim completions, and learned `RFRT` v1 (`is_synthetic_fixture=false`) SHA-256 digests (`photon_l1.rfrt`: `72162435...`, `photon_l2_alpha0.rfrt`: `870bd444...`, `photon_l2_alpha025.rfrt`: `c6951f75...`) against `research/TRAINING.md`. Verified exact central finite-difference gradient checks (PHOTON `alpha=0` with FM-03 non-zero `F^(L)` grad, `alpha=0.25` joint & `stop_grad_target=true`, all learned chunkers, GQA, and matched Vanilla Transformer), strictly token-only PPL invariance, Mandate §10 overfit exact byte reproduction (`NLL 0.00254 < 0.15`), matched-parameter (~138K) evaluation, honest tiny-scale limitations, and pure-Zig/clean-room hygiene (`rg` 0 matches).
+- **Gate G4 landed & pushed (`7d12a55`, `88ec908`, 2026-12-08):** Unified `main` verified with `zig build` (MSL 4.1), `zig build -Dmetal-std=metal4.0`, and `zig build test --summary all` (**60/60 tests pass** live on Apple M5 Max, `22s`, `MaxRSS: 209M`); pushed `main` to SSH `origin` (`git@github.com:CerebralCoding/refract.git`).
 
 - **`G4-PARITY` audit (PASS, 2026-12-08):** Independently audited commit `70d5da1ca10c42d39eb2a53bba31f0e80564c188` on `swarm-metal-runtime-61a5fa31` (base `63291a6`, `5 files, +4507 lines`, human author, zero AI attribution, strict owned-file scope). Verified `zig fmt --check src tests` (exit 0), `zig build` (MSL 4.1, exit 0), `zig build -Dmetal-std=metal4.0` (exit 0), and `zig build test --summary all` (unsandboxed on Apple M5 Max: **60/60 tests passed**, `21s`, `MaxRSS: 209M`, `live_buffer_count == 0`). Independently verified `MetalPhotonWeights` residency split (`lower_encoder_group` vs `core_decode_group`), physical Metal buffer release + live `[MTLDevice currentAllocatedSize]` drop (`driver_after < driver_before`), `error.LowerEncodersReleased` enforcement, batched 1-CB prefill/decode execution (`gpu_ns > 0`), CPU-vs-Metal parity (`<=1e-4`, 100% identical greedy tokens & `GenerationCounters` across 120 rollouts + intermediate `ForwardTrace` + `8*B+3` long-horizon + `RFRT` v1 direct upload + interleaved session isolation), `0` post-prefill lower-encoder dispatches in `.rec_gen`, active `no-claude-attribution-message` hook, and clean-room hygiene (`rg` 0 matches).
 - **Gate G3 landed & pushed (`fa94468`, `63291a6`, 2026-12-08):** Unified `main` verified with `zig build` and `zig build test --summary all` (**54/54 tests pass** live on Apple M5 Max); pushed `main` to SSH `origin` (`git@github.com:CerebralCoding/refract.git`).
