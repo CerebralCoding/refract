@@ -1,7 +1,7 @@
 # Refract Project Status
 
 Last updated: 2026-12-08
-Current Gate: **G3 — RecGen CPU Reference (AUDITED PASS — Ready to Land)** (`G4-KERNELS` landed & pushed at `dd71ad8`, 47/47 tests pass)
+Current Gate: **Wave 4 — `G4-PARITY` AUDITED PASS (Ready to Land); `G5-TRAIN` In Progress** (G3 landed & pushed at `63291a6`, 54/54 tests pass)
 Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 1. Gate G0 & Track C0 Task Table
@@ -28,23 +28,33 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 | Task ID | Owner | Workspace | Status | Audit Status | Owned Deliverables | Evidence / Notes |
 |---|---|---|---|---|---|---|
 | `G2-HIER` | `gen-cpu` | Landed (`a10a78b`) | Done | **PASS** | `src/generation/**`, `tests/hiergen_test.zig` | Audited #33 & landed #38 (`a10a78b`, unified 40/40 pass on Apple M5 Max) |
-| `G3-REC` | `gen-cpu` | `share` (`9d164ada`) | Done | **PASS** | `src/generation/recgen.zig`, `tests/recgen_test.zig` | Audited #43: independently ran `zig build` & `zig build test --summary all` (**47/47 pass** on Apple M5 Max, 13s, zero leaks), verified Theorem B.6 exact-consistency (`L=2,3`) & first-meta-context identity, quantified drift, physical lower-encoder KV+weight release (`0` bytes post-prefill, bit-exact post-release decode), `>=10*B` cache scaling, `L=1` guards, clean-room hygiene |
+| `G3-REC` | `gen-cpu` | Landed (`63291a6`) | Done | **PASS** | `src/generation/recgen.zig`, `tests/recgen_test.zig` | Audited #43, landed & pushed #47 (`63291a6`, unified 54/54 pass on Apple M5 Max) |
 | `G4-KERNELS` | `metal-kernels` | Landed (`dd71ad8`) | Done | **PASS** | `kernels/photon_ops.metal`, `src/metal/photon_kernels.zig`, `build.zig`, `tests/kernels_test.zig` | Audited #37, landed #41 (`dd71ad8`, unified 47/47 pass on Apple M5 Max), pushed to `origin` (#44) |
 
-## 4. Subsequent Phases Overview
+## 4. Gate G4-PARITY & Gate G5 Task Table (Wave 4 — In Progress)
+
+| Task ID | Owner | Workspace | Status | Audit Status | Owned Deliverables | Evidence / Notes |
+|---|---|---|---|---|---|---|
+| `G4-PARITY` | `metal-runtime` | `share` (`70d5da1c`) | Done | **PASS** | `src/metal/photon_weights.zig`, `src/metal/photon_runtime.zig`, `src/metal/mod.zig`, `tests/metal_parity_test.zig` | Audited #51: independently ran `zig fmt --check`, `zig build` (MSL 4.1 & 4.0), and `zig build test --summary all` (**60/60 pass** live on Apple M5 Max, 21s, MaxRSS 209M, zero leaks); verified residency split & observable driver drop, batched 1-CB prefill/step, `<=1e-4` parity across 120 rollouts + intermediate trace + `RFRT` v1 + interleaved isolation, `0` lower-encoder dispatches in RecGen, clean-room hygiene |
+| `G5-TRAIN` | `train-research` | `share` (from `63291a6`) | In Progress | Pending | `src/training/**`, `tests/training_test.zig`, `research/TRAINING.md`, `build.zig` (`train` step) | Assigned #49: Pure-Zig FP32 autograd, matched Vanilla/Block baselines, consistency `alpha` sweep, `RFRT` v1 learned checkpoint & coherent generation |
+
+## 5. Subsequent Phases Overview
 
 | Phase | Name | Status | Gate Dependency |
 |---|---|---|---|
 | G1 | Mathematical Baseline (CPU Oracle & Model IO) | **Landed (`b8870c1`, 29/29 pass)** | `G0-GATE` PASS (`495c805`) |
 | G2 | HierGen CPU Reference | **Landed (`a10a78b`, 40/40 pass)** | G1 landed (`b8870c1`) |
-| G3 | RecGen CPU Reference | **Audited PASS (Ready to Land)** | G2 landed (`a10a78b`) |
-| G4 | Metal Kernels & End-to-End Parity | **G4-KERNELS Landed (`dd71ad8`)**; G4-PARITY unblocked after G3 landing | G3 + `G4-KERNELS` landed |
-| G5 | Learned Model | Planned | G4 pass |
-| G6 | Performance & Concurrency | Planned | G5 pass |
+| G3 | RecGen CPU Reference | **Landed & Pushed (`63291a6`, 54/54 pass)** | G2 landed (`a10a78b`) |
+| G4 | Metal Kernels & End-to-End Parity | **`G4-KERNELS` Landed (`dd71ad8`); `G4-PARITY` Audited PASS (Ready to Land)** | G3 + `G4-KERNELS` landed |
+| G5 | Learned Model | **`G5-TRAIN` In Progress** | G3 landed (`63291a6`) |
+| G6 | Performance & Concurrency | Planned | G4 & G5 pass |
 | G7 | Packaging & Release | Planned | G6 pass |
 | C1–C3 | Conversion Design, Experiments & Eval | **C1 Landed (`5179614`); C2 Ready** | `C1-PROTO` + `G1-MODELIO` landed |
 
-## 5. Verification Evidence Log
+## 6. Verification Evidence Log
+
+- **`G4-PARITY` audit (PASS, 2026-12-08):** Independently audited commit `70d5da1ca10c42d39eb2a53bba31f0e80564c188` on `swarm-metal-runtime-61a5fa31` (base `63291a6`, `5 files, +4507 lines`, human author, zero AI attribution, strict owned-file scope). Verified `zig fmt --check src tests` (exit 0), `zig build` (MSL 4.1, exit 0), `zig build -Dmetal-std=metal4.0` (exit 0), and `zig build test --summary all` (unsandboxed on Apple M5 Max: **60/60 tests passed**, `21s`, `MaxRSS: 209M`, `live_buffer_count == 0`). Independently verified `MetalPhotonWeights` residency split (`lower_encoder_group` vs `core_decode_group`), physical Metal buffer release + live `[MTLDevice currentAllocatedSize]` drop (`driver_after < driver_before`), `error.LowerEncodersReleased` enforcement, batched 1-CB prefill/decode execution (`gpu_ns > 0`), CPU-vs-Metal parity (`<=1e-4`, 100% identical greedy tokens & `GenerationCounters` across 120 rollouts + intermediate `ForwardTrace` + `8*B+3` long-horizon + `RFRT` v1 direct upload + interleaved session isolation), `0` post-prefill lower-encoder dispatches in `.rec_gen`, active `no-claude-attribution-message` hook, and clean-room hygiene (`rg` 0 matches).
+- **Gate G3 landed & pushed (`fa94468`, `63291a6`, 2026-12-08):** Unified `main` verified with `zig build` and `zig build test --summary all` (**54/54 tests pass** live on Apple M5 Max); pushed `main` to SSH `origin` (`git@github.com:CerebralCoding/refract.git`).
 
 - **Gate G4-KERNELS landed & pushed (`698ff1f`, `dd71ad8`, 2026-12-08):** Unified `main` verified with `zig build` (MSL 4.1 & 4.0) and `zig build test --summary all` (**47/47 tests pass** live on Apple M5 Max, `7s`, `MaxRSS: 141M`); pushed `main` to SSH `origin` (`git@github.com:CerebralCoding/refract.git`).
 - **`G3-REC` audit (PASS, 2026-12-08):** Independently audited commit `9d164ada8d95252c6862b774ff946fa9050c54bd` on `swarm-gen-cpu-6c346916` (`8 files, +1978 / -156`, human author, zero AI attribution, untouched `src/metal/**`/`kernels/**`/`build.zig`). Verified `zig build` (exit 0, sandboxed) and `zig build test --summary all` (unsandboxed on Apple M5 Max: **47/47 tests passed**, `13s`, `MaxRSS: 149M`, zero leaks), verified Theorem B.6 exact-consistency (`<=1e-5` on `L=2` & `L=3`), first-meta-context bit-identity vs `.hier_gen_meta`, quantified drift on non-consistent weights, physical lower-encoder KV+weight release (`0` bytes + bit-identical post-release decode), explicit `LowerEncodersReleased` / `fallback_reencode_count`, `>=10*B` cache scaling, `L=1` guards, and clean-room hygiene (`rg` 0 matches).
@@ -72,12 +82,12 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 - **`G0-SPEC` audit (PASS after revisions, 2026-12-08):** Independently verified digit-by-digit parameter counts for 600M (`646,399,104`), 900M (`907,162,368`), 1.2B (`1,229,531,520`), and all 5 tiny configs (`48,032` / `95,680` / `94,080` / `72,704` / `13,376`), Table 18 Candidate A (`7,376,640` each), Appendix A.1 masks, and Tables 2 & 4 benchmark cross-check. Cross-checked against sanitized `research/VERIFICATION.md` FM-01..FM-10, identified 4 defects + 2 edge-case guards (#15), verified all fixes in #16 across [PHOTON_SPEC.md](PHOTON_SPEC.md) and [PAPER_DISCREPANCIES.md](../research/PAPER_DISCREPANCIES.md).
 - **`G0-GATE` consolidation (2026-12-08):** Consolidated all 4 `research/sources_*.md` logs into authoritative [sources.lock.md](../research/sources.lock.md) and finalized [PLAN.md](PLAN.md) & [STATUS.md](STATUS.md).
 
-## 6. Active Blockers
+## 7. Active Blockers
 
-- **None blocking Gate G1 launch.**
+- **None blocking Wave 4 (`G4-PARITY` & `G5-TRAIN`).**
 - *(Non-blocking external note)*: Direct HTTP retrieval of `global.fujitsu` P3/P4 pages is gated by Vercel Security Checkpoint / HTTP 429 (not bypassed); if verbatim press-release footnotes beyond Mandate §14 + search-indexed coverage are ever needed, the human owner may supply them directly.
 
-## 7. Owner-Decision Queue
+## 8. Owner-Decision Queue
 
 | # | Decision Item | Status | Recommendation / Options |
 |---|---|---|---|
