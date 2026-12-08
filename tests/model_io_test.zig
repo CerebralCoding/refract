@@ -1,0 +1,861 @@
+const std = @import("std");
+const testing = std.testing;
+const refract = @import("refract");
+const core = refract.core;
+const model = refract.model;
+
+const RawEntrySpec = struct {
+    name: []const u8,
+    dtype_tag: u8,
+    dims: []const u64,
+    payload_rel_offset: u64,
+    byte_size: u64,
+};
+
+const RawBuildOptions = struct {
+    magic: [4]u8 = model.MAGIC,
+    version: u32 = model.FORMAT_VERSION,
+    flags: u32 = model.FLAG_IS_SYNTHETIC_FIXTURE,
+    arch_tag: []const u8 = model.ARCH_TAG,
+    spec_version: []const u8 = model.DEFAULT_SPEC_VERSION,
+    seed: u64 = 12345,
+    payload_size_override: ?u64 = null,
+    payload_alignment: u32 = model.PAYLOAD_ALIGNMENT,
+    entries: []const RawEntrySpec,
+    recompute_sha256: bool = true,
+};
+
+fn writeU16Le(buf: []u8, off: usize, v: u16) void {
+    std.mem.writeInt(u16, buf[off..][0..2], v, .little);
+}
+
+fn writeU32Le(buf: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
+}
+
+fn writeU64Le(buf: []u8, off: usize, v: u64) void {
+    std.mem.writeInt(u64, buf[off..][0..8], v, .little);
+}
+
+/// Constructs a raw RFRT container with arbitrary custom table/header fields and a valid SHA-256
+/// trailer so negative tests prove structural/anti-spoofing rejection independent of checksums.
+fn buildRawCheckpoint(
+    allocator: std.mem.Allocator,
+    meta: model.HierarchyMeta,
+    opts: RawBuildOptions,
+) ![]align(64) u8 {
+    var table_size: u64 = 0;
+    var max_end: u64 = 0;
+    for (opts.entries) |e| {
+        table_size += 8 + @as(u64, e.dims.len) * 8 + 16 + e.name.len;
+        const end = std.math.add(u64, e.payload_rel_offset, e.byte_size) catch 0;
+        if (end > max_end) max_end = end;
+    }
+
+    const meta_offset: u64 = model.FIXED_HEADER_SIZE;
+    const meta_size: u64 = model.schema.META_BASE_SIZE + @as(u64, meta.num_levels) * model.schema.LEVEL_META_SIZE;
+    const table_offset = meta_offset + meta_size;
+    const payload_offset = try model.schema.alignUpU64(table_offset + table_size, model.PAYLOAD_ALIGNMENT);
+    const payload_size = opts.payload_size_override orelse try model.schema.alignUpU64(max_end, model.PAYLOAD_ALIGNMENT);
+    const trailer_offset = payload_offset + payload_size;
+    const total_size: usize = @intCast(trailer_offset + model.SHA256_SIZE);
+
+    const out = try allocator.alignedAlloc(u8, .@"64", total_size);
+    @memset(out, 0);
+
+    // Header
+    @memcpy(out[0..4], &opts.magic);
+    writeU32Le(out, 4, opts.version);
+    writeU32Le(out, 8, opts.flags);
+    writeU32Le(out, 12, model.FIXED_HEADER_SIZE);
+    const arch_len: usize = @min(opts.arch_tag.len, model.schema.ARCH_TAG_FIELD_LEN);
+    @memcpy(out[16 .. 16 + arch_len], opts.arch_tag[0..arch_len]);
+    const spec_len: usize = @min(opts.spec_version.len, model.schema.SPEC_VERSION_FIELD_LEN);
+    @memcpy(out[48 .. 48 + spec_len], opts.spec_version[0..spec_len]);
+    writeU64Le(out, 64, opts.seed);
+    writeU64Le(out, 72, meta_offset);
+    writeU64Le(out, 80, meta_size);
+    writeU64Le(out, 88, table_offset);
+    writeU64Le(out, 96, table_size);
+    writeU64Le(out, 104, payload_offset);
+    writeU64Le(out, 112, payload_size);
+    writeU32Le(out, 120, @intCast(opts.entries.len));
+    writeU32Le(out, 124, opts.payload_alignment);
+
+    // Metadata
+    const moff: usize = @intCast(meta_offset);
+    writeU32Le(out, moff + 0, meta.num_levels);
+    writeU32Le(out, moff + 4, meta.vocab_size);
+    writeU32Le(out, moff + 8, meta.enc_embed_dim);
+    writeU32Le(out, moff + 12, meta.dec_embed_dim);
+    writeU32Le(out, moff + 16, meta.max_seq_len);
+    writeU32Le(out, moff + 20, @bitCast(meta.rope_theta));
+    writeU32Le(out, moff + 24, @bitCast(meta.norm_eps));
+    out[moff + 28] = @backingInt(meta.start_latent_mode);
+    out[moff + 29] = @backingInt(meta.dtype);
+
+    for (0..meta.num_levels) |lvl| {
+        const lm = meta.levels[lvl];
+        const loff = moff + model.schema.META_BASE_SIZE + lvl * model.schema.LEVEL_META_SIZE;
+        writeU32Le(out, loff + 0, lm.chunk_size);
+        writeU32Le(out, loff + 4, lm.prefix_len);
+        writeU32Le(out, loff + 8, lm.hidden_dim);
+        writeU32Le(out, loff + 12, lm.d_ff);
+        writeU32Le(out, loff + 16, lm.n_heads);
+        writeU32Le(out, loff + 20, lm.n_kv_heads);
+        writeU32Le(out, loff + 24, lm.head_dim);
+        writeU32Le(out, loff + 28, lm.enc_layers);
+        writeU32Le(out, loff + 32, lm.dec_layers);
+        out[loff + 36] = @backingInt(lm.chunker_type);
+    }
+
+    // Table
+    var cursor: usize = @intCast(table_offset);
+    for (opts.entries) |e| {
+        writeU16Le(out, cursor, @intCast(e.name.len));
+        out[cursor + 2] = e.dtype_tag;
+        out[cursor + 3] = @intCast(e.dims.len);
+        writeU32Le(out, cursor + 4, 0);
+        cursor += 8;
+        for (e.dims) |d| {
+            writeU64Le(out, cursor, d);
+            cursor += 8;
+        }
+        writeU64Le(out, cursor, e.payload_rel_offset);
+        writeU64Le(out, cursor + 8, e.byte_size);
+        cursor += 16;
+        @memcpy(out[cursor .. cursor + e.name.len], e.name);
+        cursor += e.name.len;
+    }
+
+    if (opts.recompute_sha256) {
+        const t_off: usize = @intCast(trailer_offset);
+        const digest = model.computeTrailerSha256(out[0..t_off]);
+        @memcpy(out[t_off .. t_off + model.SHA256_SIZE], &digest);
+    }
+
+    return out;
+}
+
+fn manifestToRawEntries(
+    allocator: std.mem.Allocator,
+    manifest: *const model.ExpectedManifest,
+    dims_storage: *std.ArrayList(u64),
+) ![]RawEntrySpec {
+    const raw = try allocator.alloc(RawEntrySpec, manifest.tensors.len);
+    var rel_off: u64 = 0;
+
+    // Pre-size dims_storage so slices stay stable.
+    var total_dims: usize = 0;
+    for (manifest.tensors) |*t| total_dims += t.shape.rank;
+    try dims_storage.ensureTotalCapacity(allocator, total_dims);
+
+    for (manifest.tensors, 0..) |*t, i| {
+        const start_dim = dims_storage.items.len;
+        for (t.shape.slice()) |d| {
+            dims_storage.appendAssumeCapacity(@intCast(d));
+        }
+        const byte_size: u64 = @intCast(try t.byteSize());
+        raw[i] = .{
+            .name = t.name(),
+            .dtype_tag = @backingInt(t.dtype),
+            .dims = dims_storage.items[start_dim .. start_dim + t.shape.rank],
+            .payload_rel_offset = rel_off,
+            .byte_size = byte_size,
+        };
+        rel_off = try model.schema.alignUpU64(rel_off + byte_size, model.PAYLOAD_ALIGNMENT);
+    }
+    return raw;
+}
+
+test "exact parameter counts and canonical manifests match PHOTON_SPEC §8.2 and §8.3" {
+    const cases = [_]struct {
+        meta: model.HierarchyMeta,
+        expected_params: u64,
+        expected_meta_ctx: u64,
+    }{
+        .{ .meta = model.HierarchyMeta.tinyL1(), .expected_params = 48_032, .expected_meta_ctx = 4 },
+        .{ .meta = model.HierarchyMeta.tinyL2Uniform(), .expected_params = 95_680, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.tinyL2Nonuniform(), .expected_params = 94_080, .expected_meta_ctx = 6 },
+        .{ .meta = model.HierarchyMeta.tinyL3Nonuniform(), .expected_params = 72_704, .expected_meta_ctx = 12 },
+        .{ .meta = model.HierarchyMeta.tinyL2ExactRec(), .expected_params = 13_376, .expected_meta_ctx = 4 },
+        .{ .meta = model.HierarchyMeta.published600M(.zeros), .expected_params = 646_399_104, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published600M(.learned), .expected_params = 646_400_768, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published900M(.zeros), .expected_params = 907_162_368, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published900M(.learned), .expected_params = 907_164_160, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published1_2B(.zeros), .expected_params = 1_229_531_520, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published1_2B(.learned), .expected_params = 1_229_533_440, .expected_meta_ctx = 16 },
+    };
+
+    for (cases) |c| {
+        try c.meta.validate();
+        try testing.expectEqual(c.expected_meta_ctx, try c.meta.metaContextSize());
+        try testing.expectEqual(c.expected_params, try c.meta.totalParameters());
+
+        var manifest = try model.generateExpectedManifest(testing.allocator, &c.meta);
+        defer manifest.deinit();
+        try testing.expectEqual(c.expected_params, try manifest.totalParameters());
+        try testing.expectEqual(try c.meta.expectedTensorCount(), manifest.tensors.len);
+    }
+
+    // Verify pos_linear and linear chunker variants produce exact expected parameter deltas.
+    const pos_meta = try model.HierarchyMeta.initUniform(.{
+        .vocab_size = 32,
+        .enc_embed_dim = 8,
+        .hidden_dim = 16,
+        .d_ff = 32,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 1,
+        .chunk_sizes = &.{ 2, 2 },
+        .prefix_lens = &.{ 2, 2 },
+        .chunker_types = &.{ .concat, .pos_linear },
+    });
+    // pos_linear has identical param count to rmsnorm_linear (4D^2+5D -> C_2*D_1*D_2 + C_2*D_1 + D_2)
+    try testing.expectEqual(@as(u64, 13_376), try pos_meta.totalParameters());
+
+    const linear_meta = try model.HierarchyMeta.initUniform(.{
+        .vocab_size = 32,
+        .enc_embed_dim = 8,
+        .hidden_dim = 16,
+        .d_ff = 32,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 1,
+        .chunk_sizes = &.{ 2, 2 },
+        .prefix_lens = &.{ 2, 2 },
+        .chunker_types = &.{ .concat, .linear },
+    });
+    // linear omits the C_2 * D_1 = 32 norm/pos parameters
+    try testing.expectEqual(@as(u64, 13_376 - 32), try linear_meta.totalParameters());
+}
+
+test "round-trip serialization and deserialization for L=1, L=2, L=3, and nonuniform C=(2,3)" {
+    const configs = [_]struct {
+        name: []const u8,
+        meta: model.HierarchyMeta,
+        seed: u64,
+    }{
+        .{ .name = "tiny_l1.rfrt", .meta = model.HierarchyMeta.tinyL1(), .seed = 101 },
+        .{ .name = "tiny_l2_uniform.rfrt", .meta = model.HierarchyMeta.tinyL2Uniform(), .seed = 202 },
+        .{ .name = "tiny_l2_nonuniform.rfrt", .meta = model.HierarchyMeta.tinyL2Nonuniform(), .seed = 303 },
+        .{ .name = "tiny_l3_nonuniform.rfrt", .meta = model.HierarchyMeta.tinyL3Nonuniform(), .seed = 404 },
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for (configs) |cfg| {
+        const bytes_a = try model.serializeSyntheticFixture(testing.allocator, cfg.meta, cfg.seed);
+        defer testing.allocator.free(bytes_a);
+
+        // Determinism: identical seed produces byte-identical checkpoint.
+        const bytes_b = try model.serializeSyntheticFixture(testing.allocator, cfg.meta, cfg.seed);
+        defer testing.allocator.free(bytes_b);
+        try testing.expectEqualSlices(u8, bytes_a, bytes_b);
+
+        // Zero-copy borrowed read
+        var reader_mem = try model.CheckpointReader.openBorrowed(testing.allocator, bytes_a);
+        defer reader_mem.deinit();
+
+        try testing.expect(reader_mem.meta().eql(&cfg.meta));
+        try testing.expect(reader_mem.provenance().is_synthetic_fixture);
+        try testing.expectEqual(cfg.seed, reader_mem.provenance().seed);
+        try testing.expectEqualStrings(model.DEFAULT_SPEC_VERSION, reader_mem.provenance().specVersion());
+        try testing.expectEqual(try cfg.meta.totalParameters(), reader_mem.totalParameters());
+
+        // Write to disk and reload via openFile (64-byte aligned)
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = cfg.name, .data = bytes_a });
+        var reader_file = try model.CheckpointReader.openFile(testing.allocator, tmp.dir, testing.io, cfg.name);
+        defer reader_file.deinit();
+
+        try testing.expectEqualSlices(u8, &reader_mem.sha256(), &reader_file.sha256());
+        try testing.expectEqual(reader_mem.tensorCount(), reader_file.tensorCount());
+
+        // Verify every tensor is 64-byte aligned, zero-copy, and matches between memory and file reads.
+        for (reader_mem.entries()) |entry| {
+            const slice_mem = try reader_mem.tensorSlice(f32, entry.name);
+            const slice_file = try reader_file.tensorSlice(f32, entry.name);
+            try testing.expectEqual(@as(usize, 0), @intFromPtr(slice_mem.ptr) % model.PAYLOAD_ALIGNMENT);
+            try testing.expectEqual(@as(usize, 0), @intFromPtr(slice_file.ptr) % model.PAYLOAD_ALIGNMENT);
+            try testing.expectEqualSlices(f32, slice_mem, slice_file);
+
+            var host_view = try reader_file.tensorHostView(entry.name);
+            defer host_view.deinit();
+            try testing.expectEqual(core.Ownership.borrowed_const, host_view.ownership());
+            try testing.expectEqual(@as(usize, model.PAYLOAD_ALIGNMENT), host_view.desc.alignment);
+            const host_f32 = try host_view.asSliceConst(f32);
+            try testing.expectEqual(@intFromPtr(slice_file.ptr), @intFromPtr(host_f32.ptr));
+        }
+
+        // Verify key hierarchy-specific tensor names exist and are distinct.
+        try testing.expect(reader_file.findEntry("enc_embed.weight") != null);
+        try testing.expect(reader_file.findEntry("dec_embed.weight") != null);
+        try testing.expect(reader_file.findEntry("lm_head.weight") != null);
+        try testing.expect(reader_file.findEntry("start_latent") != null);
+        try testing.expect(reader_file.findEntry("level.1.encoder.final_norm.weight") != null);
+        try testing.expect(reader_file.findEntry("level.1.converter.weight") != null);
+        try testing.expect(reader_file.findEntry("level.1.decoder.final_norm.weight") != null);
+        if (cfg.meta.num_levels >= 2) {
+            try testing.expect(reader_file.findEntry("level.2.chunker.norm.weight") != null);
+            try testing.expect(reader_file.findEntry("level.2.encoder.final_norm.weight") != null);
+            try testing.expect(reader_file.findEntry("level.2.decoder.final_norm.weight") != null);
+        }
+        if (cfg.meta.num_levels >= 3) {
+            try testing.expect(reader_file.findEntry("level.3.chunker.proj.weight") != null);
+            try testing.expect(reader_file.findEntry("level.3.converter.bias") != null);
+        }
+    }
+}
+
+test "CheckpointWriter canonical ordering, f16/bf16 dtypes, and start_latent_mode=zeros" {
+    // BF16 with start_latent_mode = .zeros
+    var meta = model.HierarchyMeta.tinyL2ExactRec();
+    meta.dtype = .bf16;
+    meta.start_latent_mode = .zeros;
+
+    const fixture_bytes = try model.serializeSyntheticFixture(testing.allocator, meta, 777);
+    defer testing.allocator.free(fixture_bytes);
+
+    var r = try model.CheckpointReader.openBorrowed(testing.allocator, fixture_bytes);
+    defer r.deinit();
+    try testing.expect(r.findEntry("start_latent") == null);
+    const emb_bf16 = try r.tensorSlice(core.Bf16, "enc_embed.weight");
+    try testing.expectEqual(@as(usize, 32 * 8), emb_bf16.len);
+    try testing.expectError(error.DTypeMismatch, r.tensorSlice(f32, "enc_embed.weight"));
+
+    // Verify adding tensors in reverse order produces byte-identical output and works with writeToFile.
+    var rev_writer = try model.CheckpointWriter.init(testing.allocator, meta, model.Provenance.syntheticFixture(777));
+    defer rev_writer.deinit();
+    var idx = r.entries().len;
+    while (idx > 0) {
+        idx -= 1;
+        const e = r.entries()[idx];
+        var hv = try r.tensorHostView(e.name);
+        defer hv.deinit();
+        try rev_writer.addHostTensor(e.name, &hv);
+    }
+    const rev_bytes = try rev_writer.writeToOwnedBytes(testing.allocator);
+    defer testing.allocator.free(rev_bytes);
+    try testing.expectEqualSlices(u8, fixture_bytes, rev_bytes);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try rev_writer.writeToFile(testing.allocator, tmp.dir, testing.io, "rev_bf16.rfrt");
+    var r_file = try model.CheckpointReader.openFile(testing.allocator, tmp.dir, testing.io, "rev_bf16.rfrt");
+    defer r_file.deinit();
+    try testing.expectEqualSlices(u8, &r.sha256(), &r_file.sha256());
+
+    // Verify WeightGroup residency assignment matches PHOTON_SPEC.md §6.5.
+    try testing.expectEqual(model.WeightGroup.lower_encoder, r_file.findEntry("enc_embed.weight").?.group);
+    try testing.expectEqual(model.WeightGroup.lower_encoder, r_file.findEntry("level.1.encoder.final_norm.weight").?.group);
+    try testing.expectEqual(model.WeightGroup.top_encoder, r_file.findEntry("level.2.chunker.norm.weight").?.group);
+    try testing.expectEqual(model.WeightGroup.top_encoder, r_file.findEntry("level.2.encoder.final_norm.weight").?.group);
+    try testing.expectEqual(model.WeightGroup.decoder_and_head, r_file.findEntry("level.2.converter.weight").?.group);
+    try testing.expectEqual(model.WeightGroup.decoder_and_head, r_file.findEntry("dec_embed.weight").?.group);
+    try testing.expectEqual(model.WeightGroup.decoder_and_head, r_file.findEntry("lm_head.weight").?.group);
+
+    // F16 round-trip via openCopy
+    var meta_f16 = model.HierarchyMeta.tinyL1();
+    meta_f16.dtype = .f16;
+    const f16_bytes = try model.serializeSyntheticFixture(testing.allocator, meta_f16, 888);
+    defer testing.allocator.free(f16_bytes);
+
+    var r16 = try model.CheckpointReader.openCopy(testing.allocator, f16_bytes);
+    defer r16.deinit();
+    try testing.expectEqual(model.WeightGroup.top_encoder, r16.findEntry("enc_embed.weight").?.group);
+    const norm_f16 = try r16.tensorSlice(f16, "level.1.encoder.final_norm.weight");
+    try testing.expectEqual(@as(f16, 1.0), norm_f16[0]);
+}
+
+test "negative tests: anti-spoofing (GGUF, bad magic, plain Transformer arch, unsupported version)" {
+    const meta = model.HierarchyMeta.tinyL2ExactRec();
+    const valid = try model.serializeSyntheticFixture(testing.allocator, meta, 42);
+    defer testing.allocator.free(valid);
+
+    // 1. GGUF magic spoofing
+    {
+        const gguf_buf = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(gguf_buf);
+        @memcpy(gguf_buf[0..4], "GGUF");
+        try testing.expectError(error.UnsupportedFormatGguf, model.validateBytes(testing.allocator, gguf_buf));
+    }
+
+    // Minimal GGUF header
+    try testing.expectError(error.UnsupportedFormatGguf, model.validateBytes(testing.allocator, "GGUF\x03\x00\x00\x00"));
+
+    // 2. Unknown magic
+    {
+        const bad_magic = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(bad_magic);
+        @memcpy(bad_magic[0..4], "FAKE");
+        try testing.expectError(error.InvalidMagic, model.validateBytes(testing.allocator, bad_magic));
+    }
+
+    // 3. Unsupported version (v0 and v2)
+    {
+        const v2 = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(v2);
+        writeU32Le(v2, 4, 2);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v2));
+
+        writeU32Le(v2, 4, 0);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v2));
+    }
+
+    // 4. Plain Transformer architecture tag spoofing (even with valid SHA-256!)
+    var manifest = try model.generateExpectedManifest(testing.allocator, &meta);
+    defer manifest.deinit();
+    var dims_storage: std.ArrayList(u64) = .empty;
+    defer dims_storage.deinit(testing.allocator);
+    const raw_entries = try manifestToRawEntries(testing.allocator, &manifest, &dims_storage);
+    defer testing.allocator.free(raw_entries);
+
+    for ([_][]const u8{ "llama", "transformer", "qwen3", "photon-hierarchical-fake" }) |bad_arch| {
+        const spoofed = try buildRawCheckpoint(testing.allocator, meta, .{
+            .arch_tag = bad_arch,
+            .entries = raw_entries,
+        });
+        defer testing.allocator.free(spoofed);
+        try testing.expectError(error.UnsupportedArchitecture, model.validateBytes(testing.allocator, spoofed));
+    }
+}
+
+test "negative tests: missing, extra, duplicate, wrong shape, and wrong dtype tensors" {
+    const meta = model.HierarchyMeta.tinyL2ExactRec();
+    var manifest = try model.generateExpectedManifest(testing.allocator, &meta);
+    defer manifest.deinit();
+
+    var dims_storage: std.ArrayList(u64) = .empty;
+    defer dims_storage.deinit(testing.allocator);
+    const base_entries = try manifestToRawEntries(testing.allocator, &manifest, &dims_storage);
+    defer testing.allocator.free(base_entries);
+
+    // 1. Missing tensor (drop last tensor, valid SHA-256)
+    {
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{
+            .entries = base_entries[0 .. base_entries.len - 1],
+        });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.MissingTensor, model.validateBytes(testing.allocator, buf));
+
+        // Writer also rejects missing tensors
+        var writer = try model.CheckpointWriter.init(testing.allocator, meta, model.Provenance.syntheticFixture(1));
+        defer writer.deinit();
+        try testing.expectError(error.MissingTensor, writer.writeToOwnedBytes(testing.allocator));
+    }
+
+    // 2. Unexpected extra tensor (append bogus tensor, valid SHA-256)
+    {
+        var extra = try testing.allocator.alloc(RawEntrySpec, base_entries.len + 1);
+        defer testing.allocator.free(extra);
+        @memcpy(extra[0..base_entries.len], base_entries);
+        const last = base_entries[base_entries.len - 1];
+        const next_off = try model.schema.alignUpU64(last.payload_rel_offset + last.byte_size, model.PAYLOAD_ALIGNMENT);
+        const extra_dims = [_]u64{16};
+        extra[base_entries.len] = .{
+            .name = "bogus.extra.weight",
+            .dtype_tag = @backingInt(core.DType.f32),
+            .dims = &extra_dims,
+            .payload_rel_offset = next_off,
+            .byte_size = 16 * 4,
+        };
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = extra });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.UnexpectedTensor, model.validateBytes(testing.allocator, buf));
+
+        var writer = try model.CheckpointWriter.init(testing.allocator, meta, model.Provenance.syntheticFixture(1));
+        defer writer.deinit();
+        const vals: [16]f32 = @splat(0.0);
+        try testing.expectError(error.UnexpectedTensor, writer.addTypedSlice(f32, "bogus.extra.weight", &.{16}, &vals));
+    }
+
+    // 3. Duplicate tensor name (valid SHA-256)
+    {
+        var dup = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(dup);
+        @memcpy(dup, base_entries);
+        dup[1].name = dup[0].name;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = dup });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.DuplicateTensor, model.validateBytes(testing.allocator, buf));
+    }
+
+    // 4. Wrong shape (enc_embed.weight [32, 8] -> [32, 4], with matching byte_size and valid SHA-256)
+    {
+        var bad_shape = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(bad_shape);
+        @memcpy(bad_shape, base_entries);
+        const wrong_dims = [_]u64{ 32, 4 };
+        bad_shape[0].dims = &wrong_dims;
+        bad_shape[0].byte_size = 32 * 4 * 4;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = bad_shape });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.TensorShapeMismatch, model.validateBytes(testing.allocator, buf));
+    }
+
+    // 5. Wrong dtype (enc_embed.weight f16 instead of f32, with matching byte_size and valid SHA-256)
+    {
+        var bad_dt = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(bad_dt);
+        @memcpy(bad_dt, base_entries);
+        bad_dt[0].dtype_tag = @backingInt(core.DType.f16);
+        bad_dt[0].byte_size = 32 * 8 * 2;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = bad_dt });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.TensorDTypeMismatch, model.validateBytes(testing.allocator, buf));
+
+        // Unknown dtype tag (99)
+        bad_dt[0].dtype_tag = 99;
+        const buf_unknown = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = bad_dt });
+        defer testing.allocator.free(buf_unknown);
+        try testing.expectError(error.UnsupportedDType, model.validateBytes(testing.allocator, buf_unknown));
+    }
+}
+
+test "negative tests: overflow, unaligned offset, overlapping payload, truncation, and 1-bit corruption" {
+    const meta = model.HierarchyMeta.tinyL2ExactRec();
+    var manifest = try model.generateExpectedManifest(testing.allocator, &meta);
+    defer manifest.deinit();
+
+    var dims_storage: std.ArrayList(u64) = .empty;
+    defer dims_storage.deinit(testing.allocator);
+    const base_entries = try manifestToRawEntries(testing.allocator, &manifest, &dims_storage);
+    defer testing.allocator.free(base_entries);
+
+    // 1. Integer overflow in tensor dimensions ([1<<62, 1<<62])
+    {
+        var ovf = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(ovf);
+        @memcpy(ovf, base_entries);
+        const huge_dims = [_]u64{ @as(u64, 1) << 62, @as(u64, 1) << 62 };
+        ovf[0].dims = &huge_dims;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = ovf });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.IntegerOverflow, model.validateBytes(testing.allocator, buf));
+    }
+
+    // 2. Integer overflow in header section size (payload_offset + payload_size overflows u64)
+    {
+        const valid = try model.serializeSyntheticFixture(testing.allocator, meta, 99);
+        defer testing.allocator.free(valid);
+        const mutated = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(mutated);
+        // Set payload_size to max aligned u64 -> payload_offset + payload_size overflows!
+        writeU64Le(mutated, 112, std.math.maxInt(u64) & ~@as(u64, 63));
+        try testing.expectError(error.IntegerOverflow, model.validateBytes(testing.allocator, mutated));
+    }
+
+    // 3. Integer overflow in tensor payload_rel_offset + byte_size
+    {
+        var ovf_off = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(ovf_off);
+        @memcpy(ovf_off, base_entries);
+        ovf_off[0].payload_rel_offset = std.math.maxInt(u64) - 63; // multiple of 64, + byte_size overflows u64
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{
+            .entries = ovf_off,
+            .payload_size_override = 65536,
+        });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.IntegerOverflow, model.validateBytes(testing.allocator, buf));
+    }
+
+    // 4. Unaligned tensor offset (rel_offset = 4, not multiple of 64)
+    {
+        var unaligned = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(unaligned);
+        @memcpy(unaligned, base_entries);
+        unaligned[0].payload_rel_offset = 4;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{
+            .entries = unaligned,
+            .payload_size_override = 65536,
+        });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.UnalignedTensorOffset, model.validateBytes(testing.allocator, buf));
+    }
+
+    // 5. Overlapping payload regions (entry[1] starts at same offset as entry[0])
+    {
+        var overlap = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(overlap);
+        @memcpy(overlap, base_entries);
+        overlap[1].payload_rel_offset = overlap[0].payload_rel_offset;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = overlap });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.OverlappingTensorData, model.validateBytes(testing.allocator, buf));
+    }
+
+    // 6. Out-of-bounds tensor payload
+    {
+        var oob = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(oob);
+        @memcpy(oob, base_entries);
+        oob[base_entries.len - 1].payload_rel_offset += 1024;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{
+            .entries = oob,
+            .payload_size_override = 64,
+        });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.TensorOutOfBounds, model.validateBytes(testing.allocator, buf));
+    }
+
+    // 7. Truncated file & trailing garbage & 1-bit payload/checksum corruption
+    {
+        const valid = try model.serializeSyntheticFixture(testing.allocator, meta, 55);
+        defer testing.allocator.free(valid);
+
+        // Truncated by 1 byte, half file, mid-header
+        try testing.expectError(error.TruncatedFile, model.validateBytes(testing.allocator, valid[0 .. valid.len - 1]));
+        try testing.expectError(error.TruncatedFile, model.validateBytes(testing.allocator, valid[0 .. valid.len / 2]));
+        try testing.expectError(error.TruncatedFile, model.validateBytes(testing.allocator, valid[0..32]));
+
+        // Trailing garbage
+        const oversized = try testing.allocator.alloc(u8, valid.len + 1);
+        defer testing.allocator.free(oversized);
+        @memcpy(oversized[0..valid.len], valid);
+        oversized[valid.len] = 0;
+        try testing.expectError(error.TrailingData, model.validateBytes(testing.allocator, oversized));
+
+        // 1-bit flip inside tensor payload -> ChecksumMismatch
+        const corrupt_payload = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(corrupt_payload);
+        const payload_offset = std.mem.readInt(u64, corrupt_payload[104..112], .little);
+        corrupt_payload[@intCast(payload_offset + 7)] ^= 0x01;
+        try testing.expectError(error.ChecksumMismatch, model.validateBytes(testing.allocator, corrupt_payload));
+
+        // 1-bit flip inside SHA-256 trailer -> ChecksumMismatch
+        const corrupt_trailer = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(corrupt_trailer);
+        corrupt_trailer[corrupt_trailer.len - 1] ^= 0x80;
+        try testing.expectError(error.ChecksumMismatch, model.validateBytes(testing.allocator, corrupt_trailer));
+    }
+}
+
+test "negative tests: invalid hierarchy metadata rejected explicitly" {
+    // Odd head_dim
+    try testing.expectError(error.InvalidHierarchyConfig, model.HierarchyMeta.initUniform(.{
+        .vocab_size = 32,
+        .enc_embed_dim = 8,
+        .hidden_dim = 16,
+        .d_ff = 32,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 7,
+        .n_layers = 1,
+        .chunk_sizes = &.{2},
+        .prefix_lens = &.{2},
+    }));
+
+    // n_heads not divisible by n_kv_heads
+    try testing.expectError(error.InvalidHierarchyConfig, model.HierarchyMeta.initUniform(.{
+        .vocab_size = 32,
+        .enc_embed_dim = 8,
+        .hidden_dim = 24,
+        .d_ff = 32,
+        .n_heads = 3,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 1,
+        .chunk_sizes = &.{3},
+        .prefix_lens = &.{2},
+    }));
+
+    // concat chunker dimension mismatch (C_1 * D_0_enc != D_1)
+    try testing.expectError(error.InvalidHierarchyConfig, model.HierarchyMeta.initUniform(.{
+        .vocab_size = 32,
+        .enc_embed_dim = 6,
+        .hidden_dim = 16,
+        .d_ff = 32,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 1,
+        .chunk_sizes = &.{2},
+        .prefix_lens = &.{2},
+    }));
+
+    // Non-floating-point weight dtype rejected
+    try testing.expectError(error.InvalidHierarchyConfig, model.HierarchyMeta.initUniform(.{
+        .vocab_size = 32,
+        .enc_embed_dim = 8,
+        .hidden_dim = 16,
+        .d_ff = 32,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 1,
+        .chunk_sizes = &.{2},
+        .prefix_lens = &.{2},
+        .dtype = .u32,
+    }));
+
+    // Non-positive rope_theta rejected
+    try testing.expectError(error.InvalidHierarchyConfig, model.HierarchyMeta.initUniform(.{
+        .vocab_size = 32,
+        .enc_embed_dim = 8,
+        .hidden_dim = 16,
+        .d_ff = 32,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 1,
+        .chunk_sizes = &.{2},
+        .prefix_lens = &.{2},
+        .rope_theta = 0.0,
+    }));
+}
+
+test "ByteTokenizer round-trip, empty input, special tokens, and out-of-range rejection" {
+    var tok = model.Tokenizer.byteTokenizer();
+    defer tok.deinit();
+
+    try testing.expectEqual(@as(u32, 259), tok.vocabSize());
+    try testing.expectEqual(@as(?u32, 256), tok.padId());
+    try testing.expectEqual(@as(?u32, 257), tok.bosId());
+    try testing.expectEqual(@as(?u32, 258), tok.eosId());
+
+    // Empty input
+    const empty_ids = try tok.encode(testing.allocator, "");
+    defer testing.allocator.free(empty_ids);
+    try testing.expectEqual(@as(usize, 0), empty_ids.len);
+    const empty_text = try tok.decode(testing.allocator, empty_ids);
+    defer testing.allocator.free(empty_text);
+    try testing.expectEqual(@as(usize, 0), empty_text.len);
+
+    // Empty input with BOS + EOS
+    const bos_eos = try tok.encodeWithOptions(testing.allocator, "", .{ .add_bos = true, .add_eos = true });
+    defer testing.allocator.free(bos_eos);
+    try testing.expectEqualSlices(u32, &.{ 257, 258 }, bos_eos);
+    const decoded_skip = try tok.decode(testing.allocator, bos_eos);
+    defer testing.allocator.free(decoded_skip);
+    try testing.expectEqual(@as(usize, 0), decoded_skip.len);
+    const decoded_raw = try tok.decodeWithOptions(testing.allocator, bos_eos, .{ .skip_special_tokens = false });
+    defer testing.allocator.free(decoded_raw);
+    try testing.expectEqualStrings("<bos><eos>", decoded_raw);
+
+    // Full 0x00..0xFF byte bijection round-trip
+    var all_bytes: [256]u8 = undefined;
+    for (&all_bytes, 0..) |*b, i| b.* = @intCast(i);
+    const ids_all = try tok.encodeWithOptions(testing.allocator, &all_bytes, .{ .add_bos = true, .add_eos = true });
+    defer testing.allocator.free(ids_all);
+    try testing.expectEqual(@as(usize, 258), ids_all.len);
+    const roundtrip_all = try tok.decode(testing.allocator, ids_all);
+    defer testing.allocator.free(roundtrip_all);
+    try testing.expectEqualSlices(u8, &all_bytes, roundtrip_all);
+
+    // UTF-8 round-trip
+    const utf8_sample = "Refract PHOTON: 階層モデル λ=0.3";
+    const utf8_ids = try tok.encode(testing.allocator, utf8_sample);
+    defer testing.allocator.free(utf8_ids);
+    const utf8_out = try tok.decode(testing.allocator, utf8_ids);
+    defer testing.allocator.free(utf8_out);
+    try testing.expectEqualStrings(utf8_sample, utf8_out);
+
+    // Out-of-range token IDs rejected cleanly
+    try testing.expectError(error.TokenIdOutOfRange, tok.decode(testing.allocator, &.{ 65, 259 }));
+    try testing.expectError(error.TokenIdOutOfRange, tok.decode(testing.allocator, &.{std.math.maxInt(u32)}));
+}
+
+test "TableTokenizer round-trip, longest-match, special tokens, and strict error handling" {
+    const vocab = [_][]const u8{
+        "<pad>", // 0
+        "<bos>", // 1
+        "<eos>", // 2
+        " ", // 3
+        "ph", // 4
+        "photon", // 5
+        "o", // 6
+        "n", // 7
+        "t", // 8
+        "refract", // 9
+    };
+
+    var tok = try model.Tokenizer.tableTokenizer(testing.allocator, &vocab, .{
+        .pad_id = 0,
+        .bos_id = 1,
+        .eos_id = 2,
+    });
+    defer tok.deinit();
+
+    try testing.expectEqual(@as(u32, 10), tok.vocabSize());
+    try testing.expectEqual(@as(?u32, 0), tok.padId());
+    try testing.expectEqual(@as(?u32, 1), tok.bosId());
+    try testing.expectEqual(@as(?u32, 2), tok.eosId());
+
+    // Empty input
+    const empty_ids = try tok.encode(testing.allocator, "");
+    defer testing.allocator.free(empty_ids);
+    try testing.expectEqual(@as(usize, 0), empty_ids.len);
+
+    // Greedy longest-match prefers "photon" (5) over "ph" (4) + "o" + "t" + "o" + "n"
+    const ids = try tok.encodeWithOptions(testing.allocator, "photon refract ph", .{ .add_bos = true, .add_eos = true });
+    defer testing.allocator.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 1, 5, 3, 9, 3, 4, 2 }, ids);
+
+    const decoded = try tok.decode(testing.allocator, ids);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqualStrings("photon refract ph", decoded);
+
+    const decoded_with_specials = try tok.decodeWithOptions(testing.allocator, ids, .{ .skip_special_tokens = false });
+    defer testing.allocator.free(decoded_with_specials);
+    try testing.expectEqualStrings("<bos>photon refract ph<eos>", decoded_with_specials);
+
+    // Unknown token rejected
+    try testing.expectError(error.UnknownToken, tok.encode(testing.allocator, "photon xyz"));
+
+    // Out-of-range IDs rejected
+    try testing.expectError(error.TokenIdOutOfRange, tok.decode(testing.allocator, &.{ 5, 10 }));
+    try testing.expectError(error.TokenIdOutOfRange, tok.decode(testing.allocator, &.{999}));
+
+    // Constructor validation checks
+    try testing.expectError(error.EmptyVocabulary, model.TableTokenizer.init(testing.allocator, &.{}, .{}));
+    try testing.expectError(error.EmptyTokenPiece, model.TableTokenizer.init(testing.allocator, &.{ "a", "" }, .{}));
+    try testing.expectError(error.DuplicateToken, model.TableTokenizer.init(testing.allocator, &.{ "a", "a" }, .{}));
+    try testing.expectError(error.InvalidSpecialTokenId, model.TableTokenizer.init(testing.allocator, &.{ "a", "b" }, .{ .bos_id = 2 }));
+    try testing.expectError(error.DuplicateSpecialTokenId, model.TableTokenizer.init(testing.allocator, &.{ "a", "b" }, .{ .bos_id = 0, .eos_id = 0 }));
+
+    // Missing special token on encode
+    var no_special_tok = try model.TableTokenizer.init(testing.allocator, &.{ "a", "b" }, .{});
+    defer no_special_tok.deinit();
+    try testing.expectError(error.MissingSpecialToken, no_special_tok.encodeWithOptions(testing.allocator, "a", .{ .add_bos = true }));
+}
+
+test "negative tests: unsupported flags, mismatched tensor byte_size, and refAllDecls" {
+    testing.refAllDecls(model);
+    testing.refAllDecls(model.schema);
+    testing.refAllDecls(model.validate);
+    testing.refAllDecls(model.checkpoint);
+    testing.refAllDecls(model.tokenizer);
+
+    const meta = model.HierarchyMeta.tinyL2ExactRec();
+    var manifest = try model.generateExpectedManifest(testing.allocator, &meta);
+    defer manifest.deinit();
+
+    var dims_storage: std.ArrayList(u64) = .empty;
+    defer dims_storage.deinit(testing.allocator);
+    const base_entries = try manifestToRawEntries(testing.allocator, &manifest, &dims_storage);
+    defer testing.allocator.free(base_entries);
+
+    // Unsupported reserved header flag bits
+    {
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{
+            .flags = 0x0000_0002,
+            .entries = base_entries,
+        });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.UnsupportedFlags, model.validateBytes(testing.allocator, buf));
+    }
+
+    // Tensor byte_size disagrees with shape * dtype
+    {
+        var bad_sz = try testing.allocator.alloc(RawEntrySpec, base_entries.len);
+        defer testing.allocator.free(bad_sz);
+        @memcpy(bad_sz, base_entries);
+        bad_sz[0].byte_size += 4;
+        const buf = try buildRawCheckpoint(testing.allocator, meta, .{ .entries = bad_sz });
+        defer testing.allocator.free(buf);
+        try testing.expectError(error.TensorByteSizeMismatch, model.validateBytes(testing.allocator, buf));
+    }
+}
