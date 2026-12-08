@@ -16,4 +16,5 @@ comptime {
     _ = @import("conversion_test.zig");
     _ = @import("metal_train_test.zig");
     _ = @import("vision_v1_test.zig");
+    _ = @import("vision_v2_test.zig");
 }

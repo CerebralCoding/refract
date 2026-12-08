@@ -6,6 +6,8 @@ pub const profiler = @import("profiler.zig");
 pub const photon_kernels = @import("photon_kernels.zig");
 pub const int8_kernels = @import("int8_kernels.zig");
 pub const train_kernels = @import("train_kernels.zig");
+pub const vision_kernels = @import("vision_kernels.zig");
+pub const vision_weights = @import("vision_weights.zig");
 pub const photon_weights = @import("photon_weights.zig");
 pub const photon_runtime = @import("photon_runtime.zig");
 
@@ -31,6 +33,13 @@ pub const ProfileSummary = profiler.ProfileSummary;
 pub const BufferSlice = photon_kernels.BufferSlice;
 pub const PhotonKernelLib = photon_kernels.PhotonKernelLib;
 pub const TrainKernelLib = train_kernels.TrainKernelLib;
+pub const VisionKernelLib = vision_kernels.VisionKernelLib;
+pub const VisionMetalError = vision_weights.VisionMetalError;
+pub const MetalVisionReleaseReport = vision_weights.MetalVisionReleaseReport;
+pub const MetalVisionWeights = vision_weights.MetalVisionWeights;
+pub const VisionEncodeStats = vision_weights.VisionEncodeStats;
+pub const encodeTileMetal = vision_weights.encodeTileMetal;
+pub const encodeTilesMetal = vision_weights.encodeTilesMetal;
 pub const TransformerLayerConfig = photon_kernels.TransformerLayerConfig;
 pub const TransformerLayerBuffers = photon_kernels.TransformerLayerBuffers;
 pub const TransformerScratchBuffers = photon_kernels.TransformerScratchBuffers;
@@ -59,3 +68,5 @@ pub const forwardTraceMetal = photon_runtime.forwardTraceMetal;
 pub const probe_metallib_bytes: []const u8 = @embedFile("probe_metallib");
 /// Precompiled Metal library bytes for `kernels/photon_ops.metal`, built by `build.zig`.
 pub const photon_ops_metallib_bytes: []const u8 = photon_kernels.photon_ops_metallib_bytes;
+/// Precompiled Metal library bytes for `kernels/vision_ops.metal`, built by `build.zig`.
+pub const vision_ops_metallib_bytes: []const u8 = vision_kernels.vision_ops_metallib_bytes;
