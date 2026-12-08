@@ -1,18 +1,58 @@
 const std = @import("std");
 
+fn addMacosSdkPaths(b: *std.Build, mod: *std.Build.Module, sdk_path: []const u8) void {
+    mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "System/Library/Frameworks" }) });
+    mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr/include" }) });
+    mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr/lib" }) });
+}
+
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const min_supported_macos: std.SemanticVersion = .{ .major = 26, .minor = 0, .patch = 0 };
+    const target = b.standardTargetOptions(.{
+        .default_target = .{
+            .os_version_min = .{ .semver = min_supported_macos },
+        },
+    });
     const optimize = b.standardOptimizeOption(.{});
 
     if (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64) {
         @panic("Refract targets macOS arm64 (Apple Silicon) exclusively.");
     }
 
+    const target_os_min = target.result.os.version_range.semver.min;
+    if (target_os_min.order(min_supported_macos) == .lt) {
+        @panic("Refract requires macOS 26.0+ (minimum deployment target >= 26.0).");
+    }
+
+    const macos_sdk_path = std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse
+        @panic("macOS SDK not found via `xcrun --sdk macosx --show-sdk-path`.");
+
+    const macos_min_ver = if (target_os_min.patch == 0)
+        b.fmt("{d}.{d}", .{ target_os_min.major, target_os_min.minor })
+    else
+        b.fmt("{d}.{d}.{d}", .{ target_os_min.major, target_os_min.minor, target_os_min.patch });
+
+    // MSL 4.0 emits AIR 2.8 targeting macOS 26.0+; MSL 4.1 emits AIR 2.9 requiring macOS 27.0+.
+    const default_metal_std = if (target_os_min.major >= 27) "metal4.1" else "metal4.0";
     const metal_std = b.option(
         []const u8,
         "metal-std",
-        "Metal Shading Language standard flag (default: metal4.1)",
-    ) orelse "metal4.1";
+        "Metal Shading Language standard flag (default: metal4.0 for macOS 26.x, metal4.1 for macOS 27.0+)",
+    ) orelse default_metal_std;
+
+    // `air-lld` drops AIR 2.9 (MSL 4.1) objects if linked with `-mmacosx-version-min=26.0`;
+    // ensure Metal compile/link min version is >= 27.0 when MSL 4.1 is explicitly selected.
+    const metal_os_min: std.SemanticVersion = if (std.mem.eql(u8, metal_std, "metal4.1") and
+        target_os_min.major < 27)
+        .{ .major = 27, .minor = 0, .patch = 0 }
+    else
+        target_os_min;
+    const metal_min_ver = if (metal_os_min.patch == 0)
+        b.fmt("{d}.{d}", .{ metal_os_min.major, metal_os_min.minor })
+    else
+        b.fmt("{d}.{d}.{d}", .{ metal_os_min.major, metal_os_min.minor, metal_os_min.patch });
+    const metal_min_flag = b.fmt("-mmacosx-version-min={s}", .{metal_min_ver});
+    const objc_min_flag = b.fmt("-mmacosx-version-min={s}", .{macos_min_ver});
 
     // Compile kernels/probe.metal -> probe.air -> probe.metallib via Xcode Metal toolchain.
     const compile_air = b.addSystemCommand(&.{
@@ -21,6 +61,7 @@ pub fn build(b: *std.Build) void {
         "Metal",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
         "-O2",
         "-c",
     });
@@ -33,6 +74,7 @@ pub fn build(b: *std.Build) void {
         "--toolchain",
         "Metal",
         "metal",
+        metal_min_flag,
     });
     link_metallib.addFileArg(probe_air);
     link_metallib.addArg("-o");
@@ -49,6 +91,7 @@ pub fn build(b: *std.Build) void {
         "Metal",
         "metal",
         b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
         "-O2",
         "-fno-fast-math",
         "-c",
@@ -62,6 +105,7 @@ pub fn build(b: *std.Build) void {
         "--toolchain",
         "Metal",
         "metal",
+        metal_min_flag,
     });
     link_photon_metallib.addFileArg(photon_ops_air);
     link_photon_metallib.addArg("-o");
@@ -72,6 +116,8 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
+    build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
+    build_options.addOption([]const u8, "metal_min_version", metal_min_ver);
     build_options.addOption([]const u8, "refract_version", "0.1.0-prototype");
     const build_options_mod = build_options.createModule();
 
@@ -81,10 +127,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    addMacosSdkPaths(b, bridge_mod, macos_sdk_path);
     bridge_mod.addIncludePath(b.path("src/metal"));
     bridge_mod.addCSourceFile(.{
         .file = b.path("src/metal/bridge.m"),
         .flags = &.{
+            objc_min_flag,
             "-fobjc-arc",
             "-fno-objc-exceptions",
             "-Wall",
@@ -109,6 +157,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    addMacosSdkPaths(b, refract_mod, macos_sdk_path);
     refract_mod.addIncludePath(b.path("src/metal"));
     refract_mod.linkLibrary(bridge_lib);
     refract_mod.linkFramework("Metal", .{});

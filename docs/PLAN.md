@@ -117,13 +117,16 @@ flowchart TD
 | `C2-EXP` | Conversion Research | `C1-PROTO`, `G1-MODELIO` | Isolated offline conversion experiments + raw logs | `C1-PROTO`, `G1-MODELIO` | Zero-training init vs calibrated/distilled vs continued-training runs; negative results recorded |
 | `C3-EVAL` | Conversion Research | `C2-EXP` | `research/CONVERSION_RESULTS.md` | `C2-EXP` | Quality, drift, and throughput comparison; explicit statement of what is and is not proven |
 
+### G6+ / Quantization & Scale-Up Roadmap (Owner Architectural Note)
+- **INT8 Weight Quantization for Apple Silicon M5+ NAX**: High-priority post-G7 optimization track introducing **`i8` per-channel / group-quantized weights** targeting Apple Silicon M5+ Neural Accelerators (**NAX**, `MTLGPUFamilyApple10`) via Metal 4 **`MetalPerformancePrimitives`**, alongside the `SmolLM2-135M` (`C2`–`C3`) conversion experiments and larger-model scale-up work.
+
 ## 3. Clean-Room & Provenance Enforcement Rules
 
-### Toolchain & Target Pin (Owner Decisions, Board #8 & #9; Verified by `G0-INFRA`)
-- **Zig target**: Pinned to **Zig `0.17.1`** (verified installed at `/opt/homebrew/Cellar/zig/0.17.1/bin/zig`, target `aarch64-macos.27.2.1...27.2.1-none`; enforced in `build.zig.zon`).
-- **Metal / MSL target**: Pinned to **MSL 4.1 (`-std=metal4.1`, `MTLLanguageVersion4_1`)** via `xcrun --toolchain Metal metal` (Xcode `27.2` / `MacOSX.sdk` `27.2` / Metal Toolchain `32023.922.4`; `-Dmetal-std=metal4.0` also verified). Live Apple M5 Max probe confirms `MTLGPUFamilyApple10`, `MTLGPUFamilyMetal3=true`, `MTLGPUFamilyMetal4=true`, `MTL4CommandQueue=true`, `MTL4Compiler=true`, `MTLTensor=true`, `MTLTensorAttachments=true`, `supports_bfloat16=true`, `gpu_timestamp_frequency_hz=24000000`.
-- **Metal API strategy (`G0` vs `G4+`)**: Keep `G0` and initial `G4` correctness parity on standard Metal 3+ command submission (`MTLCommandQueue`/`MTLComputeCommandEncoder`) with offline-compiled MSL 4.1 shaders for clean cross-generation Apple Silicon compatibility (`Apple7..Apple10`) and direct `GPUStartTime`/`GPUEndTime` timing; evaluate Metal 4 (`MTL4CommandQueue`/`MTL4CommandAllocator`/`MTLTensor`) selectively in `G4+`/`G6` once profiling justifies it (see [TENSOR_ABI.md](TENSOR_ABI.md)).
-- **Platform**: macOS arm64 / Apple Silicon only; host is macOS `27.2.1` (deployment target e.g. macOS 26+ vs host 27.2.1 subject to owner confirmation if broader compatibility is desired).
+### Toolchain & Target Pin (Owner Decisions, Board #8, #9 & MACOS26-PIN)
+- **Zig target**: Pinned to **Zig `0.17.1`** (verified installed at `/opt/homebrew/Cellar/zig/0.17.1/bin/zig`; enforced in `build.zig.zon`).
+- **Platform & deployment target**: Pinned to **macOS `26.0+` `arm64` / Apple Silicon** (`default_target` `os_version_min = 26.0.0`, Mach-O `LC_BUILD_VERSION minos 26.0`, ObjC/Metal `-mmacosx-version-min=26.0`; targets `< 26.0` or non-`aarch64-macos` rejected in `build.zig`; verified live on Apple M5 Max host running macOS `27.2.1`).
+- **Metal / MSL target**: Compiled via `xcrun --toolchain Metal metal` (Xcode `27.2` / `MacOSX.sdk` `27.2` / Metal Toolchain `32023.922.4`). Default is **MSL 4.0 (`-std=metal4.0`, AIR 2.8, `platform_version macos 26.0.0`)** on `macOS 26.x` targets so embedded `.metallib` archives genuinely load on `macOS 26.0+`; **MSL 4.1 (`-std=metal4.1`, AIR 2.9, `MTLLanguageVersion4_1`, requires `macOS 27.0+`)** is the automatic default when targeting `macOS 27.0+` (`-Dtarget=aarch64-macos.27.0`) and remains supported via `-Dmetal-std=metal4.1`. Live Apple M5 Max probe confirms `MTLGPUFamilyApple10`, `MTLGPUFamilyMetal3=true`, `MTLGPUFamilyMetal4=true`, `MTL4CommandQueue=true`, `MTL4Compiler=true`, `MTLTensor=true`, `MTLTensorAttachments=true`, `supports_bfloat16=true`, `gpu_timestamp_frequency_hz=24000000`.
+- **Metal API strategy (`G0` vs `G4+`)**: Keep `G0` and initial `G4` correctness parity on standard Metal 3+ command submission (`MTLCommandQueue`/`MTLComputeCommandEncoder`) with offline-compiled MSL 4.0/4.1 shaders for clean cross-generation Apple Silicon compatibility (`Apple7..Apple10`) and direct `GPUStartTime`/`GPUEndTime` timing; evaluate Metal 4 (`MTL4CommandQueue`/`MTL4CommandAllocator`/`MTLTensor`) selectively in `G4+`/`G6` once profiling justifies it (see [TENSOR_ABI.md](TENSOR_ABI.md)).
 
 ### Clean-Room & Provenance Rules
 

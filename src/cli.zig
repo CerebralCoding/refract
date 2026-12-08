@@ -245,10 +245,22 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
 }
 
 pub fn printVersion(out: *Io.Writer) !void {
-    try out.print(
-        "refract {s} (macOS arm64 / Apple Silicon, Zig 0.17.1, MSL {s})\n",
-        .{ build_options.refract_version, build_options.metal_std },
-    );
+    if (std.mem.eql(u8, build_options.macos_min_version, build_options.metal_min_version)) {
+        try out.print(
+            "refract {s} (macOS {s}+ arm64 / Apple Silicon, Zig 0.17.1, MSL {s})\n",
+            .{ build_options.refract_version, build_options.macos_min_version, build_options.metal_std },
+        );
+    } else {
+        try out.print(
+            "refract {s} (macOS {s}+ arm64 / Apple Silicon, Zig 0.17.1, MSL {s} [shaders macOS {s}+])\n",
+            .{
+                build_options.refract_version,
+                build_options.macos_min_version,
+                build_options.metal_std,
+                build_options.metal_min_version,
+            },
+        );
+    }
 }
 
 pub fn printUsage(out: *Io.Writer) !void {
@@ -412,7 +424,11 @@ pub fn runProbe(allocator: std.mem.Allocator, out: *Io.Writer) !void {
 
     try out.print("=== Refract Apple Silicon Metal Probe ===\n", .{});
     try out.print("build_version                  : {s}\n", .{build_options.refract_version});
-    try out.print("metal_shader_std               : {s}\n", .{build_options.metal_std});
+    try out.print("macos_deployment_target        : {s}+\n", .{build_options.macos_min_version});
+    try out.print("metal_shader_std               : {s} (macOS {s}+)\n", .{
+        build_options.metal_std,
+        build_options.metal_min_version,
+    });
     try out.print("metal_device_name              : {s}\n", .{info.name()});
     try out.print("metal_device_count             : {d}\n", .{info.device_count});
     try out.print("metal_registry_id              : 0x{x}\n", .{info.registry_id});

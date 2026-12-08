@@ -1,7 +1,7 @@
 # Refract Core Tensor ABI, Metal Ownership Contract & Toolchain Audit
 
 Status: Gate G0 baseline (`0.0.1-g0`, 2026-12-08)  
-Target: macOS `arm64` / Apple Silicon only (Zig + Metal)
+Target: macOS `26.0+` `arm64` / Apple Silicon only (Zig + Metal)
 
 ## 1. Verified Local Toolchain & Hardware Audit
 
@@ -10,8 +10,8 @@ Target: macOS `arm64` / Apple Silicon only (Zig + Metal)
 | Component | Verified Value |
 |---|---|
 | Pinned Zig version | `0.17.1` (`/opt/homebrew/Cellar/zig/0.17.1/bin/zig`) |
-| Zig native target | `aarch64-macos.27.2.1...27.2.1-none` |
-| macOS | `27.2.1` (Build `26B131`), page size `16384` bytes |
+| Pinned deployment target | `macOS 26.0+` (`aarch64-macos.26.0`, Mach-O `LC_BUILD_VERSION minos 26.0`, ObjC/Metal `-mmacosx-version-min=26.0`; `< 26.0` rejected in `build.zig`) |
+| Host macOS / Zig native | macOS `27.2.1` (Build `26B131`), page size `16384` bytes (`aarch64-macos.27.2.1`) |
 | Apple Silicon SoC | `Apple M5 Max` |
 | CPU topology | 18 physical cores (`6 Super` + `12 Performance`) |
 | GPU | `Apple M5 Max`, 40 GPU cores, `MTLGPUFamilyApple10` |
@@ -19,7 +19,7 @@ Target: macOS `arm64` / Apple Silicon only (Zig + Metal)
 | Xcode / SDK | `Xcode 27.2` (Build `27B52`), `MacOSX.sdk` (`27.2`) |
 | Metal Toolchain | `com.apple.dt.toolchain.Metal.32023.922.4` (Build `27B47`, installed) |
 | Metal compiler | `Apple metal version 32023.922 (metalfe-32023.922.4)` (`AIR-LLD 32023.922`) |
-| Latest detected Metal / MSL | Metal 4 (`MTLGPUFamilyMetal4 = 5002`), MSL 4.1 (`MTLLanguageVersion4_1`, `-std=metal4.1`; `-std=metal4.0` also verified) |
+| Metal / MSL target | Metal 4 (`MTLGPUFamilyMetal4 = 5002`); default `-std=metal4.0` (AIR 2.8, `-mmacosx-version-min=26.0`) for `macOS 26.0+` compatibility; `-Dmetal-std=metal4.1` (AIR 2.9, `MTLLanguageVersion4_1`, requires `macOS 27.0+`) also verified |
 | Git version | `2.56.1` |
 | Git hook `prepare-commit-msg` | `no-claude-attribution-message` |
 | Git hook `commit-msg` | `no-claude-attribution-message` |
@@ -27,7 +27,11 @@ Target: macOS `arm64` / Apple Silicon only (Zig + Metal)
 
 ### Metal Shader Compilation Note
 
-On Xcode 27.2, bare `xcrun metal` invokes the `XcodeDefault.xctoolchain` stub and fails with a missing-toolchain diagnostic even when `MetalToolchain` is installed. Invoking `xcrun --toolchain Metal metal` resolves the installed `Metal.xctoolchain` cryptex directly and supports both `.metal -> .air` (`-c`) and `.air -> .metallib` linking reproducibly inside `build.zig` with default `-Dmetal-std=metal4.1` (overridable via `-Dmetal-std=metal4.0`).
+On Xcode 27.2, bare `xcrun metal` invokes the `XcodeDefault.xctoolchain` stub and fails with a missing-toolchain diagnostic even when `MetalToolchain` is installed. Invoking `xcrun --toolchain Metal metal` resolves the installed `Metal.xctoolchain` cryptex directly and supports both `.metal -> .air` (`-c`) and `.air -> .metallib` linking reproducibly inside `build.zig`.
+
+Empirically verified AIR / deployment-target behavior on `metalfe-32023.922.4` / `AIR-LLD 32023.922`:
+- `-std=metal4.0 -mmacosx-version-min=26.0` compiles to `air64_v28-apple-macosx26.0.0` and links cleanly with `air-lld -arch air64_v28 -platform_version macos 26.0.0 27.2` (zero warnings, true `macOS 26.0+` `.metallib`). This is the default in `build.zig` when targeting `macOS 26.x`.
+- `-std=metal4.1` compiles to `air64_v29-apple-macosx27.0.0` (requiring `macOS 27.0+`); linking AIR 2.9 with `-mmacosx-version-min=26.0` causes `air-lld` to ignore the `.air` input (`file AIR version (2.9) is bigger than the one of the target being linked (2.8)`). Accordingly, `build.zig` defaults to `-std=metal4.1` when `-Dtarget` specifies `macOS 27.0+` and automatically passes `-mmacosx-version-min=27.0` to the Metal toolchain if `-Dmetal-std=metal4.1` is explicitly requested on a `macOS 26.x` target.
 
 ### Metal 4 Capability Assessment (G0 vs G4+)
 
@@ -37,7 +41,7 @@ Live device probing on this Apple M5 Max confirms full Metal 4 runtime availabil
 - `queryTimestampFrequency = 24,000,000 Hz`, `supports_bfloat16 = true`
 
 **G0 vs G4+ API strategy:**
-- **G0 infrastructure & initial G4 correctness parity:** Use standard Metal 3+ command submission (`MTLCommandQueue` / `MTLCommandBuffer` / `MTLComputeCommandEncoder`) with offline-compiled MSL 4.1 shaders (`-std=metal4.1`). This keeps the minimal ObjC bridge small, deterministic, and compatible across Apple Silicon generations (`Apple7..Apple10`), with built-in hazard tracking and direct `GPUStartTime`/`GPUEndTime` timestamps.
+- **G0 infrastructure & initial G4 correctness parity:** Use standard Metal 3+ command submission (`MTLCommandQueue` / `MTLCommandBuffer` / `MTLComputeCommandEncoder`) with offline-compiled MSL 4.0 shaders (`-std=metal4.0`, AIR 2.8, `macOS 26.0+`; `-Dmetal-std=metal4.1` / AIR 2.9 also verified on `macOS 27.0+`). This keeps the minimal ObjC bridge small, deterministic, and compatible across Apple Silicon generations (`Apple7..Apple10`), with built-in hazard tracking and direct `GPUStartTime`/`GPUEndTime` timestamps.
 - **G4+ / G6 performance phase:** Evaluate Metal 4 command allocators (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4ArgumentTable`, `MTL4CounterHeap`) and `MTLTensor` selectively once correctness baselines exist and profiling demonstrates command-encoding overhead or residency benefits (especially under concurrent multi-session hierarchical decoding).
 
 ---
@@ -88,7 +92,7 @@ Unsupported types, ranks, non-contiguous reshapes, misaligned buffers, out-of-ra
 ### 3.1 Minimal Objective-C/C ABI Bridge (`src/metal/bridge.h`, `src/metal/bridge.m`)
 
 - Links only native `Metal.framework`, `Foundation.framework`, and `libc`.
-- Compiled with `-fobjc-arc -fno-objc-exceptions -Wall -Wextra -Werror`.
+- Compiled with `-mmacosx-version-min=<target>` (default `26.0`), `-fobjc-arc -fno-objc-exceptions -Wall -Wextra -Werror`.
 - All Objective-C objects crossing the C ABI boundary use explicit `CFBridgingRetain` / `CFBridgingRelease` inside `@autoreleasepool` scopes.
 - Zig bindings (`src/metal/c_abi.zig`) declare the C ABI explicitly without `@cImport` macro leakage.
 

@@ -4,25 +4,29 @@ Hardware-native **Zig + Metal** implementation of the published **PHOTON** hiera
 
 > **Release Classification: Research Prototype (`v0.1.0-prototype`)**
 >
-> Refract delivers a verified, standalone Apple Silicon engine implementing the published ACL 2026 PHOTON hierarchy (`L >= 1`, uniform/nonuniform chunks), CPU FP32 reference oracle, `HierGen` and `RecGen` (with observable physical lower-encoder GPU weight and KV cache release), custom MSL 4.1 Metal compute kernels with CPU/GPU parity (`<= 1e-4`), a multi-session concurrent Metal scheduler, pure-Zig training + matched Vanilla Transformer baseline on tiny learned checkpoints, and the standalone `refract` CLI.
+> Refract delivers a verified, standalone Apple Silicon engine (`macOS 26.0+ arm64`) implementing the published ACL 2026 PHOTON hierarchy (`L >= 1`, uniform/nonuniform chunks), CPU FP32 reference oracle, `HierGen` and `RecGen` (with observable physical lower-encoder GPU weight and KV cache release), custom Metal 4 compute kernels with CPU/GPU parity (`<= 1e-4`), a multi-session concurrent Metal scheduler, pure-Zig training + matched Vanilla Transformer baseline on tiny learned checkpoints, and the standalone `refract` CLI.
 >
 > **Honest limitations:** No official Fujitsu affiliation, patent clearance, or compatibility with Fujitsu's unpublished conversion process or weights is claimed. No Pile-scale pretrained 600M–1.2B weights are bundled (only tiny pure-Zig learned checkpoints trained on an original ~10 KB corpus and explicitly tagged synthetic fixtures). Metal inference currently runs FP32 baseline kernels; quantized kernels (FP16/BF16/INT4) and Transformer-to-PHOTON conversion experiments (`C2`–`C3`) remain future work.
 
 ## Requirements
 
-- **Hardware / OS:** macOS on Apple Silicon (`aarch64-macos`; verified on Apple M5 Max, macOS `27.2.1`)
+- **Hardware / OS:** macOS `26.0+` on Apple Silicon (`aarch64-macos.26.0`, Mach-O `minos 26.0`; verified live on Apple M5 Max, macOS `27.2.1`)
 - **Compiler:** Zig `0.17.1`
-- **Metal Toolchain:** Xcode `27.2` with installed Metal Toolchain (`xcodebuild -showComponent MetalToolchain`), targeting MSL `4.1` (`-std=metal4.1`; `-std=metal4.0` also verified)
+- **Metal Toolchain:** Xcode `27.2` with installed Metal Toolchain (`xcodebuild -showComponent MetalToolchain`). Defaults to MSL `4.0` (`-std=metal4.0`, AIR 2.8, `-mmacosx-version-min=26.0`) on `macOS 26.x` targets for genuine `macOS 26.0+` compatibility; MSL `4.1` (`-std=metal4.1`, AIR 2.9, requires `macOS 27.0+`) is the automatic default when targeting `macOS 27.0+` (`-Dtarget=aarch64-macos.27.0`) and is also selectable via `-Dmetal-std=metal4.1`
 - **Runtime Dependencies:** Native macOS frameworks only (`Metal.framework`, `Foundation.framework`, `libobjc`, `libSystem`) — zero external inference runtimes or scripting dependencies
 
 ## Build, Test & Standalone CLI
 
 ```sh
-# Build release standalone binary (embeds compiled probe.metallib + photon_ops.metallib)
+# Build release standalone binary (targets macOS 26.0+ arm64 with embedded MSL 4.0 / AIR 2.8 metallibs)
 zig build -Doptimize=ReleaseFast
 
-# Optional: build shaders with MSL 4.0
+# Optional: build shaders with MSL 4.1 (AIR 2.9, requires macOS 27.0+ Metal runtime)
+zig build -Dmetal-std=metal4.1
+
+# Optional: explicit MSL 4.0 or macOS 27.0+ deployment target override
 zig build -Dmetal-std=metal4.0
+zig build -Dtarget=aarch64-macos.27.0
 
 # Run the complete 73-test verification matrix on Apple Silicon
 zig build test --summary all
@@ -83,7 +87,7 @@ All measurements were captured directly on **Apple M5 Max** (18-core CPU, 40-cor
 - `src/scheduler/` — `MemoryBudget` and `ConcurrentScheduler` (admission control, backpressure, cancellation, multi-queue execution)
 - `src/training/` — Pure-Zig FP32 reverse-mode autograd, matched Vanilla Transformer baseline, AdamW trainer, and `refract-train` CLI
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
-- `kernels/` — Independently authored MSL 4.1 compute kernels (`probe.metal`, `photon_ops.metal`)
+- `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`)
 - `tests/` — 11 verification suites covering all Mandate §12 acceptance criteria
 - `benchmarks/` — Pure-Zig serialized benchmark driver (`bench.zig`), raw JSON results, and analysis
 - `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), [PLAN.md](docs/PLAN.md), [STATUS.md](docs/STATUS.md)

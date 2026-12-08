@@ -1,7 +1,7 @@
 # Refract Project Status
 
 Last updated: 2026-12-08
-Current Gate: **Gate G7 — Packaging & Release (AUDITED PASS — Research Prototype `v0.1.0-prototype`, 73/73 tests pass, Ready for Final Commit & Push)**
+Current Gate: **Gate G7 — Packaging & Release (LANDED `4014b36` — Research Prototype `v0.1.0-prototype`, `macOS 26.0+` pinned, 73/73 tests pass)**
 Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 1. Gate G0 & Track C0 Task Table
@@ -38,7 +38,7 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 | `G4-PARITY` | `metal-runtime` | Landed (`88ec908`) | Done | **PASS** | `src/metal/photon_weights.zig`, `src/metal/photon_runtime.zig`, `src/metal/mod.zig`, `tests/metal_parity_test.zig` | Audited #51, landed & pushed #56 (`88ec908`, unified 60/60 pass on Apple M5 Max) |
 | `G5-TRAIN` | `train-research` | Landed (`ecb01d5`) | Done | **PASS** | `src/training/**`, `tests/training_test.zig`, `research/TRAINING.md`, `build.zig` (`train` step) | Audited #58, landed & pushed #61 (`ecb01d5`, unified 66/66 pass on Apple M5 Max) |
 | `G6-PERF` | `metal-runtime` | Landed (`ba3e887`) | Done | **PASS** | `src/scheduler/**`, `src/metal/**` (opt), `benchmarks/**`, `tests/scheduler_test.zig`, `build.zig` (`bench` step) | Audited #64, landed & pushed #67 (`ba3e887`, unified 70/70 pass on Apple M5 Max) |
-| `G7-PKG` | `infra-metal` | `main` (uncommitted, ready to land) | Done | **PASS** | `build.zig`, `build.zig.zon`, `src/cli.zig`, `src/main.zig`, `src/root.zig`, `tests/cli_e2e_test.zig`, `tests/all.zig`, `docs/PROVENANCE.md`, `README.md` | Audited #71: independently verified `zig fmt --check`, `zig build -Dmetal-std=metal4.0`, `zig build -Doptimize=ReleaseFast`, `otool -L` (native Apple frameworks only), uncached `zig build test -Dmetal-std=metal4.0 --summary all` (**73/73 pass** live on Apple M5 Max, 0 leaks), live standalone CLI `inspect`/`generate`/`parity` on learned `RFRT` v1 (`1.431e-6` max err, `0` lower dispatches, `driver=1376256->1196032`), honest `v0.1.0-prototype` docs, zero `LICENSE` file, full-repo clean-room `rg` = 0 matches |
+| `G7-PKG` | `infra-metal` | Landed (`4014b36`) | Done | **PASS** | `build.zig`, `build.zig.zon`, `src/cli.zig`, `src/main.zig`, `src/root.zig`, `tests/cli_e2e_test.zig`, `tests/all.zig`, `docs/PROVENANCE.md`, `README.md` | Audited #71 & landed `4014b36`: independently verified `zig fmt --check`, `zig build -Dmetal-std=metal4.0`, `zig build -Doptimize=ReleaseFast`, `otool -L` (native Apple frameworks only), uncached `zig build test -Dmetal-std=metal4.0 --summary all` (**73/73 pass** live on Apple M5 Max, 0 leaks), live standalone CLI `inspect`/`generate`/`parity` on learned `RFRT` v1 (`1.431e-6` max err, `0` lower dispatches, `driver=1376256->1196032`), honest `v0.1.0-prototype` docs, zero `LICENSE` file, full-repo clean-room `rg` = 0 matches |
 
 ## 5. Subsequent Phases Overview
 
@@ -50,7 +50,7 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 | G4 | Metal Kernels & End-to-End Parity | **Landed & Pushed (`88ec908`, 60/60 pass)** | G3 + `G4-KERNELS` landed |
 | G5 | Learned Model | **Landed & Pushed (`ecb01d5`, 66/66 pass)** | G3 landed (`63291a6`) |
 | G6 | Performance & Concurrency | **Landed & Pushed (`ba3e887`, 70/70 pass)** | G4 landed (`88ec908`) |
-| G7 | Packaging & Release (`v0.1.0-prototype`) | **Audited PASS (Ready for Final Commit & Push, 73/73 pass)** | G5 & G6 landed |
+| G7 | Packaging & Release (`v0.1.0-prototype`) | **Landed & Pushed (`4014b36`, `macOS 26.0+` pinned, 73/73 pass)** | G5 & G6 landed |
 | C1–C3 | Conversion Design, Experiments & Eval | **C1 Landed (`5179614`); C2–C3 Future Work** | `C1-PROTO` + `G1-MODELIO` landed |
 
 ## 6. Verification Evidence Log
@@ -100,8 +100,8 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 | # | Decision Item | Status | Recommendation / Options |
 |---|---|---|---|
-| 1 | **Zig & Metal/MSL toolchain pin** | **Resolved & Verified (Board #8 & #9)** | Zig `0.17.1` verified installed; latest SDK Metal/MSL verified as **Metal 4 / MSL 4.1 (`-std=metal4.1`)** on Xcode `27.2` (`-std=metal4.0` also verified). Keep Metal 3+ command submission + MSL 4.1 shaders for `G0`/`G4` parity; evaluate `MTL4CommandQueue`/`MTLTensor` in `G4+`/`G6`. |
+| 1 | **Zig & Metal/MSL toolchain pin** | **Resolved & Verified (Board #8, #9 & MACOS26-PIN)** | Zig `0.17.1` verified installed; Xcode `27.2` Metal Toolchain `32023.922.4` defaults to **MSL 4.0 (`-std=metal4.0`, AIR 2.8, `-mmacosx-version-min=26.0`)** on `macOS 26.x` targets so embedded `.metallib` files load on `macOS 26.0+`, and **MSL 4.1 (`-std=metal4.1`, AIR 2.9, `macOS 27.0+`)** on `macOS 27.0+` targets (or explicit `-Dmetal-std=metal4.1`). |
 | 2 | **Table 18 (1.2B) converter ambiguity** | **Resolved Mathematically (No Blocker)** | Candidate A (`in=1920, out=1920, R=2`, `7,376,640` params each, exact Table 18 total `1,229,531,520`) is uniquely forced by stack shapes and exact `numel()` sums (`9728/2432` proved to be draft LaTeX typos). Confirm only if owner wishes to deviate. |
-| 3 | **macOS deployment target** | **Optional Owner Confirmation** | Host is macOS `27.2.1` (Apple M5 Max, Xcode `27.2`). Confirm whether to keep default native host target (`macOS 27.2+`) or explicitly pin a lower deployment target (e.g., `macOS 26.0+` for Metal 4 / M1–M4 compatibility) in `build.zig`. |
+| 3 | **macOS deployment target** | **Resolved & Pinned (`macOS 26.0+`)** | Owner approved `macOS 26.0+` minimum deployment target. Pinned in `build.zig` (`os_version_min = 26.0.0`, Mach-O `LC_BUILD_VERSION minos 26.0`, ObjC/Metal `-mmacosx-version-min=26.0`, MSL 4.0 / AIR 2.8 default for `macOS 26.x`, MSL 4.1 / AIR 2.9 for `macOS 27.0+`); verified live on Apple M5 Max (macOS `27.2.1`). |
 | 4 | **Licensing / external material boundaries** | **Audited (No Blocker)** | Zero third-party code or weights imported; V3 (Noncommercial 1.2), V2 (All Rights Reserved), V4 (unlicensed weights), and Mote (`E1`, mixed MIT/Apache-2.0 with missing upstream `LICENSE-APACHE-2.0`) strictly kept out of Refract. |
 | 5 | **C0/G0 `PHOTON_SPEC.md` default choices (`chunker_type=rmsnorm_linear`, `start_latent_mode=learned`, normative `.hier_gen` eager schedule)** | **Info / Sign-Off** | All three are configurable in the schema (`pos_linear`/`linear`, `zeros`, optional `.hier_gen_meta`) and verified against P1; proceed to Gate G1 unless owner prefers different defaults. |
