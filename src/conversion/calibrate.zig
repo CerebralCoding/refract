@@ -2168,10 +2168,10 @@ pub fn photonForwardBackwardDistill(
 
         var dist_sum: f64 = 0.0;
         for (0..num_valid_units) |k| {
-            dist_sum += @as(f64, @floatCast(photon.loss.cosineDistance(
+            dist_sum += @as(f64, @floatCast(photon.loss.recUnitLoss(
                 pred_all[k * d ..][0..d],
                 tgt_all[k * d ..][0..d],
-                cfg_loss.loss_cfg.rec_eps,
+                cfg_loss.loss_cfg,
             )));
         }
         rec_loss += dist_sum / @as(f64, @floatFromInt(num_valid_units));
@@ -2250,10 +2250,10 @@ pub fn photonForwardBackwardDistill(
 
             const w_rec = loss_scale * cfg_loss.loss_cfg.alpha * inv_active / @as(f32, @floatFromInt(num_valid_units));
             for (0..num_valid_units) |k| {
-                training.autograd.cosineDistanceBackward(
+                training.autograd.recUnitLossBackward(
                     pred_all[k * d ..][0..d],
                     tgt_all[k * d ..][0..d],
-                    cfg_loss.loss_cfg.rec_eps,
+                    cfg_loss.loss_cfg,
                     w_rec,
                     d_dec_recs[lvl][k * d ..][0..d],
                     if (d_tgt_all) |dt| dt[k * d ..][0..d] else null,
@@ -2826,10 +2826,10 @@ pub fn photonForwardBackwardHiddenAlign(
 
         var dist_sum: f64 = 0.0;
         for (0..num_valid_units) |k| {
-            dist_sum += @as(f64, @floatCast(photon.loss.cosineDistance(
+            dist_sum += @as(f64, @floatCast(photon.loss.recUnitLoss(
                 pred_all[k * d ..][0..d],
                 tgt_all[k * d ..][0..d],
-                cfg_loss.loss_cfg.rec_eps,
+                cfg_loss.loss_cfg,
             )));
         }
         rec_loss += dist_sum / @as(f64, @floatFromInt(num_valid_units));
@@ -2855,10 +2855,10 @@ pub fn photonForwardBackwardHiddenAlign(
 
             const w_rec = loss_scale * cfg_loss.loss_cfg.alpha * inv_active / @as(f32, @floatFromInt(num_valid_units));
             for (0..num_valid_units) |k| {
-                training.autograd.cosineDistanceBackward(
+                training.autograd.recUnitLossBackward(
                     pred_all[k * d ..][0..d],
                     tgt_all[k * d ..][0..d],
-                    cfg_loss.loss_cfg.rec_eps,
+                    cfg_loss.loss_cfg,
                     w_rec,
                     d_dec_recs[lvl][k * d ..][0..d],
                     if (d_tgt_all) |dt| dt[k * d ..][0..d] else null,
@@ -3529,10 +3529,10 @@ fn evalSingleWindowSimd(
         const tgt_all: []const f32 = if (lvl == 0) enc_token_inputs else enc_states[lvl - 1];
         var dist_sum: f64 = 0.0;
         for (0..num_valid) |k| {
-            dist_sum += @as(f64, @floatCast(photon.loss.cosineDistance(
+            dist_sum += @as(f64, @floatCast(photon.loss.recUnitLoss(
                 pred_all[k * d ..][0..d],
                 tgt_all[k * d ..][0..d],
-                loss_cfg.rec_eps,
+                loss_cfg,
             )));
         }
         rec_loss += dist_sum / @as(f64, @floatFromInt(num_valid));

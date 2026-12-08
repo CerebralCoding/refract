@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const photon = @import("../photon/mod.zig");
+const generation = @import("../generation/mod.zig");
 const reference = @import("../reference/mod.zig");
 const training = @import("../training/mod.zig");
 const teacher = @import("teacher.zig");
@@ -2221,6 +2222,341 @@ pub const DistillTargetSource = union(enum) {
     },
 };
 
+pub const DistillStepOptions = struct {
+    /// When true (and `num_levels >= 2`), runs a stop-grad top-level probe to obtain `X_hat^(L-1)`
+    /// and feeds it into `chunker[L]` instead of `X^(L-1)` (1-step RecGen scheduled rollout, ADR-0003).
+    use_scheduled_rollout: bool = false,
+    /// When true and EMA lower encoder is initialized, compares `X_hat^(l-1)` against `X_ema^(l-1)`.
+    use_ema_target: bool = false,
+    /// Diagnostic ablation: zeroes `conv[1]` output (`U_k^(1)`) during eval (`do_backward == false`).
+    zero_coarse_prefix_lvl0: bool = false,
+};
+
+const EmaLowerLevelViews = struct {
+    chunker: MetalChunkerViews,
+    encoder: MetalStackViews,
+    chunker_proj_bf16: ?SharedU16View = null,
+    encoder_bf16: ?MetalStackBf16Views = null,
+};
+
+const EmaLowerEncoder = struct {
+    allocator: std.mem.Allocator,
+    weight_arena: SharedArena,
+    bf16_arena: SharedArena,
+    enc_embed: SharedView,
+    levels: []EmaLowerLevelViews,
+    has_bf16: bool,
+
+    fn initFromParams(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        profiler: ?*Profiler,
+        cfg: *const PhotonConfig,
+        params: *const MetalParamArena,
+        enable_bf16: bool,
+    ) Error!EmaLowerEncoder {
+        const lower_levels = if (cfg.num_levels > 1) cfg.num_levels - 1 else 0;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+        var f32_bytes: usize = 0;
+        SharedArena.sizeFloats(&f32_bytes, cfg.vocab_size * cfg.d_0_enc);
+        for (0..lower_levels) |lvl| {
+            const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            switch (cfg.chunkerTypeAt(lvl)) {
+                .concat => {},
+                .rmsnorm_linear => {
+                    SharedArena.sizeFloats(&f32_bytes, flat_in);
+                    SharedArena.sizeFloats(&f32_bytes, d * flat_in);
+                    SharedArena.sizeFloats(&f32_bytes, d);
+                },
+                .pos_linear => {
+                    SharedArena.sizeFloats(&f32_bytes, flat_in);
+                    SharedArena.sizeFloats(&f32_bytes, d * flat_in);
+                    SharedArena.sizeFloats(&f32_bytes, d);
+                },
+                .linear => {
+                    SharedArena.sizeFloats(&f32_bytes, d * flat_in);
+                    SharedArena.sizeFloats(&f32_bytes, d);
+                },
+            }
+            for (0..cfg.n_layers) |_| {
+                SharedArena.sizeFloats(&f32_bytes, d);
+                SharedArena.sizeFloats(&f32_bytes, q_dim * d);
+                SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
+                SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
+                SharedArena.sizeFloats(&f32_bytes, d * q_dim);
+                SharedArena.sizeFloats(&f32_bytes, d);
+                SharedArena.sizeFloats(&f32_bytes, cfg.d_ff * d);
+                SharedArena.sizeFloats(&f32_bytes, cfg.d_ff * d);
+                SharedArena.sizeFloats(&f32_bytes, d * cfg.d_ff);
+            }
+            SharedArena.sizeFloats(&f32_bytes, d);
+        }
+
+        var weight_arena = SharedArena.init(allocator);
+        errdefer weight_arena.deinit();
+        try weight_arena.ensureCapacity(device, f32_bytes + 4096);
+
+        var bf16_arena = SharedArena.init(allocator);
+        errdefer bf16_arena.deinit();
+        if (enable_bf16 and lower_levels > 0) {
+            var bf16_bytes: usize = 0;
+            for (0..lower_levels) |lvl| {
+                const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+                if (cfg.chunkerTypeAt(lvl) != .concat) {
+                    SharedArena.sizeU16s(&bf16_bytes, d * flat_in);
+                }
+                for (0..cfg.n_layers) |_| {
+                    SharedArena.sizeU16s(&bf16_bytes, q_dim * d);
+                    SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
+                    SharedArena.sizeU16s(&bf16_bytes, kv_dim * d);
+                    SharedArena.sizeU16s(&bf16_bytes, d * q_dim);
+                    SharedArena.sizeU16s(&bf16_bytes, cfg.d_ff * d);
+                    SharedArena.sizeU16s(&bf16_bytes, cfg.d_ff * d);
+                    SharedArena.sizeU16s(&bf16_bytes, d * cfg.d_ff);
+                }
+            }
+            try bf16_arena.ensureCapacity(device, bf16_bytes + 4096);
+        }
+
+        const enc_embed = weight_arena.allocFloats(cfg.vocab_size * cfg.d_0_enc);
+        @memcpy(enc_embed.data, params.w.enc_embed.data);
+
+        const levels = try allocator.alloc(EmaLowerLevelViews, lower_levels);
+        var init_lvls: usize = 0;
+        errdefer {
+            for (levels[0..init_lvls]) |*lv| {
+                allocator.free(lv.encoder.layers);
+                if (lv.encoder_bf16) |eb| allocator.free(eb.layers);
+            }
+            allocator.free(levels);
+        }
+
+        for (0..lower_levels) |lvl| {
+            const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            const src_l = &params.w.levels[lvl];
+            const chunker: MetalChunkerViews = switch (cfg.chunkerTypeAt(lvl)) {
+                .concat => .concat,
+                .rmsnorm_linear => blk: {
+                    const dst = MetalChunkerViews{ .rmsnorm_linear = .{
+                        .norm_weight = weight_arena.allocFloats(flat_in),
+                        .proj_weight = weight_arena.allocFloats(d * flat_in),
+                        .proj_bias = weight_arena.allocFloats(d),
+                    } };
+                    @memcpy(dst.rmsnorm_linear.norm_weight.data, src_l.chunker.rmsnorm_linear.norm_weight.data);
+                    @memcpy(dst.rmsnorm_linear.proj_weight.data, src_l.chunker.rmsnorm_linear.proj_weight.data);
+                    @memcpy(dst.rmsnorm_linear.proj_bias.data, src_l.chunker.rmsnorm_linear.proj_bias.data);
+                    break :blk dst;
+                },
+                .pos_linear => blk: {
+                    const dst = MetalChunkerViews{ .pos_linear = .{
+                        .pos_emb = weight_arena.allocFloats(flat_in),
+                        .proj_weight = weight_arena.allocFloats(d * flat_in),
+                        .proj_bias = weight_arena.allocFloats(d),
+                    } };
+                    @memcpy(dst.pos_linear.pos_emb.data, src_l.chunker.pos_linear.pos_emb.data);
+                    @memcpy(dst.pos_linear.proj_weight.data, src_l.chunker.pos_linear.proj_weight.data);
+                    @memcpy(dst.pos_linear.proj_bias.data, src_l.chunker.pos_linear.proj_bias.data);
+                    break :blk dst;
+                },
+                .linear => blk: {
+                    const dst = MetalChunkerViews{ .linear = .{
+                        .proj_weight = weight_arena.allocFloats(d * flat_in),
+                        .proj_bias = weight_arena.allocFloats(d),
+                    } };
+                    @memcpy(dst.linear.proj_weight.data, src_l.chunker.linear.proj_weight.data);
+                    @memcpy(dst.linear.proj_bias.data, src_l.chunker.linear.proj_bias.data);
+                    break :blk dst;
+                },
+            };
+
+            const enc_layers = try allocator.alloc(MetalLayerViews, cfg.n_layers);
+            errdefer allocator.free(enc_layers);
+            for (enc_layers, src_l.encoder.layers) |*dl, sl| {
+                dl.* = .{
+                    .attn_norm = weight_arena.allocFloats(d),
+                    .w_q = weight_arena.allocFloats(q_dim * d),
+                    .w_k = weight_arena.allocFloats(kv_dim * d),
+                    .w_v = weight_arena.allocFloats(kv_dim * d),
+                    .w_o = weight_arena.allocFloats(d * q_dim),
+                    .ffn_norm = weight_arena.allocFloats(d),
+                    .w_gate = weight_arena.allocFloats(cfg.d_ff * d),
+                    .w_up = weight_arena.allocFloats(cfg.d_ff * d),
+                    .w_down = weight_arena.allocFloats(d * cfg.d_ff),
+                };
+                @memcpy(dl.attn_norm.data, sl.attn_norm.data);
+                @memcpy(dl.w_q.data, sl.w_q.data);
+                @memcpy(dl.w_k.data, sl.w_k.data);
+                @memcpy(dl.w_v.data, sl.w_v.data);
+                @memcpy(dl.w_o.data, sl.w_o.data);
+                @memcpy(dl.ffn_norm.data, sl.ffn_norm.data);
+                @memcpy(dl.w_gate.data, sl.w_gate.data);
+                @memcpy(dl.w_up.data, sl.w_up.data);
+                @memcpy(dl.w_down.data, sl.w_down.data);
+            }
+            const enc_final = weight_arena.allocFloats(d);
+            @memcpy(enc_final.data, src_l.encoder.final_norm.data);
+
+            var c_bf16: ?SharedU16View = null;
+            var e_bf16: ?MetalStackBf16Views = null;
+            if (enable_bf16) {
+                if (cfg.chunkerTypeAt(lvl) != .concat) {
+                    c_bf16 = bf16_arena.allocU16s(d * flat_in);
+                }
+                const bl = try allocator.alloc(MetalLayerBf16Views, cfg.n_layers);
+                for (bl) |*b| {
+                    b.* = .{
+                        .w_q = bf16_arena.allocU16s(q_dim * d),
+                        .w_k = bf16_arena.allocU16s(kv_dim * d),
+                        .w_v = bf16_arena.allocU16s(kv_dim * d),
+                        .w_o = bf16_arena.allocU16s(d * q_dim),
+                        .w_gate = bf16_arena.allocU16s(cfg.d_ff * d),
+                        .w_up = bf16_arena.allocU16s(cfg.d_ff * d),
+                        .w_down = bf16_arena.allocU16s(d * cfg.d_ff),
+                    };
+                }
+                e_bf16 = .{ .layers = bl };
+            }
+
+            levels[lvl] = .{
+                .chunker = chunker,
+                .encoder = .{ .layers = enc_layers, .final_norm = enc_final },
+                .chunker_proj_bf16 = c_bf16,
+                .encoder_bf16 = e_bf16,
+            };
+            init_lvls += 1;
+        }
+
+        var self = EmaLowerEncoder{
+            .allocator = allocator,
+            .weight_arena = weight_arena,
+            .bf16_arena = bf16_arena,
+            .enc_embed = enc_embed,
+            .levels = levels,
+            .has_bf16 = enable_bf16 and lower_levels > 0,
+        };
+        if (self.has_bf16) {
+            try self.syncBf16(device, train_kernels, profiler);
+        }
+        return self;
+    }
+
+    fn deinit(self: *EmaLowerEncoder) void {
+        for (self.levels) |*lv| {
+            self.allocator.free(lv.encoder.layers);
+            if (lv.encoder_bf16) |eb| self.allocator.free(eb.layers);
+        }
+        self.allocator.free(self.levels);
+        self.bf16_arena.deinit();
+        self.weight_arena.deinit();
+    }
+
+    fn blendSlice(dst: []f32, src: []const f32, decay: f32) void {
+        const one_minus = 1.0 - decay;
+        const Vec = @Vector(8, f32);
+        const vd: Vec = @splat(decay);
+        const vom: Vec = @splat(one_minus);
+        var i: usize = 0;
+        const vec_end = dst.len - (dst.len % 8);
+        while (i < vec_end) : (i += 8) {
+            const a: Vec = dst[i..][0..8].*;
+            const b: Vec = src[i..][0..8].*;
+            dst[i..][0..8].* = a * vd + b * vom;
+        }
+        while (i < dst.len) : (i += 1) {
+            dst[i] = dst[i] * decay + src[i] * one_minus;
+        }
+    }
+
+    fn syncBf16(
+        self: *EmaLowerEncoder,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        profiler: ?*Profiler,
+    ) MetalError!void {
+        if (!self.has_bf16 or self.levels.len == 0) return;
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        for (self.levels) |*lv| {
+            if (lv.chunker_proj_bf16) |cb| {
+                const w_slice = switch (lv.chunker) {
+                    .concat => unreachable,
+                    .rmsnorm_linear => |c| c.proj_weight,
+                    .pos_linear => |c| c.proj_weight,
+                    .linear => |c| c.proj_weight,
+                };
+                try train_kernels.encodeCastF32ToBf16(&enc, w_slice.slice, cb.slice, w_slice.data.len);
+            }
+            if (lv.encoder_bf16) |eb| {
+                for (lv.encoder.layers, eb.layers) |lay, blay| {
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
+                    try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
+                }
+            }
+        }
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_ema_bf16_sync");
+    }
+
+    fn updateFromParams(
+        self: *EmaLowerEncoder,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        profiler: ?*Profiler,
+        params: *const MetalParamArena,
+        decay: f32,
+    ) MetalError!void {
+        blendSlice(self.enc_embed.data, params.w.enc_embed.data, decay);
+        for (self.levels, 0..) |*dl, lvl| {
+            const sl = &params.w.levels[lvl];
+            switch (dl.chunker) {
+                .concat => {},
+                .rmsnorm_linear => |dc| {
+                    const sc = sl.chunker.rmsnorm_linear;
+                    blendSlice(dc.norm_weight.data, sc.norm_weight.data, decay);
+                    blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
+                    blendSlice(dc.proj_bias.data, sc.proj_bias.data, decay);
+                },
+                .pos_linear => |dc| {
+                    const sc = sl.chunker.pos_linear;
+                    blendSlice(dc.pos_emb.data, sc.pos_emb.data, decay);
+                    blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
+                    blendSlice(dc.proj_bias.data, sc.proj_bias.data, decay);
+                },
+                .linear => |dc| {
+                    const sc = sl.chunker.linear;
+                    blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
+                    blendSlice(dc.proj_bias.data, sc.proj_bias.data, decay);
+                },
+            }
+            for (dl.encoder.layers, sl.encoder.layers) |dlay, slay| {
+                blendSlice(dlay.attn_norm.data, slay.attn_norm.data, decay);
+                blendSlice(dlay.w_q.data, slay.w_q.data, decay);
+                blendSlice(dlay.w_k.data, slay.w_k.data, decay);
+                blendSlice(dlay.w_v.data, slay.w_v.data, decay);
+                blendSlice(dlay.w_o.data, slay.w_o.data, decay);
+                blendSlice(dlay.ffn_norm.data, slay.ffn_norm.data, decay);
+                blendSlice(dlay.w_gate.data, slay.w_gate.data, decay);
+                blendSlice(dlay.w_up.data, slay.w_up.data, decay);
+                blendSlice(dlay.w_down.data, slay.w_down.data, decay);
+            }
+            blendSlice(dl.encoder.final_norm.data, sl.encoder.final_norm.data, decay);
+        }
+        if (self.has_bf16) {
+            try self.syncBf16(device, train_kernels, profiler);
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Metal GPU Distillation Engine (Masked Full-Stack 1-CB Student + GPU Loss)
 // ---------------------------------------------------------------------------
@@ -2236,6 +2572,8 @@ pub const MetalDistillEngine = struct {
     params: MetalParamArena,
     act_arena: SharedArena,
     scratch_arena: SharedArena,
+    probe_arena: SharedArena,
+    ema_lower: ?EmaLowerEncoder,
     layer_cache_pool: std.ArrayList(BatchedLayerCache),
 
     pub fn init(
@@ -2274,8 +2612,33 @@ pub const MetalDistillEngine = struct {
             .params = params,
             .act_arena = SharedArena.init(allocator),
             .scratch_arena = SharedArena.init(allocator),
+            .probe_arena = SharedArena.init(allocator),
+            .ema_lower = null,
             .layer_cache_pool = .empty,
         };
+    }
+
+    pub fn initEmaLowerEncoder(self: *MetalDistillEngine) Error!void {
+        if (self.config.num_levels < 2) return;
+        if (self.ema_lower) |*e| {
+            e.deinit();
+            self.ema_lower = null;
+        }
+        self.ema_lower = try EmaLowerEncoder.initFromParams(
+            self.allocator,
+            self.device,
+            self.train_kernels,
+            self.profiler,
+            &self.config,
+            &self.params,
+            self.precision == .bf16_nax and self.params.w_bf16 != null,
+        );
+    }
+
+    pub fn updateEmaLowerEncoder(self: *MetalDistillEngine, decay: f32) Error!void {
+        if (self.ema_lower) |*e| {
+            try e.updateFromParams(self.device, self.train_kernels, self.profiler, &self.params, decay);
+        }
     }
 
     pub fn uploadWeights(self: *MetalDistillEngine, weights: *const PhotonWeights) Error!void {
@@ -2286,10 +2649,190 @@ pub const MetalDistillEngine = struct {
     }
 
     pub fn deinit(self: *MetalDistillEngine) void {
+        if (self.ema_lower) |*e| e.deinit();
         self.layer_cache_pool.deinit(self.allocator);
+        self.probe_arena.deinit();
         self.scratch_arena.deinit();
         self.act_arena.deinit();
         self.params.deinit();
+    }
+
+    /// Runs a no-grad Transformer stack forward pass in ONE CommandBuffer using caller-supplied
+    /// scratch buffers (zero `act_arena` or `layer_cache_pool` allocations).
+    fn batchedStackForwardNoGradGpu(
+        self: *MetalDistillEngine,
+        cfg: StackConfig,
+        stack_w: *const MetalStackViews,
+        stack_bf16: ?*const MetalStackBf16Views,
+        input: SharedView,
+        num_seqs: usize,
+        seq_len: usize,
+        pos_offset: usize,
+        out: SharedView,
+        h_buf: SharedView,
+        normed: SharedView,
+        inv_rms: SharedView,
+        q_buf: SharedView,
+        k_buf: SharedView,
+        v_buf: SharedView,
+        ctx_buf: SharedView,
+        sub_out: SharedView,
+        gate: SharedView,
+        up: SharedView,
+        ffn_hidden: SharedView,
+        act_bf16: ?SharedU16View,
+    ) Error!void {
+        const total_rows = num_seqs * seq_len;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        @memcpy(h_buf.data[0 .. total_rows * d], input.data[0 .. total_rows * d]);
+
+        const use_bf16 = (self.precision == .bf16_nax and stack_bf16 != null and act_bf16 != null);
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+
+        for (0..cfg.n_layers) |li| {
+            const lw = &stack_w.layers[li];
+            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, lw.attn_norm.slice, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+            }
+            enc.memoryBarrier();
+            try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+            try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, num_seqs, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+            enc.memoryBarrier();
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, ctx_buf.slice, ab, total_rows * q_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+            }
+            enc.memoryBarrier();
+            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, lw.ffn_norm.slice, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_gate.slice, null, gate.slice, total_rows, cfg.d_ff, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_up.slice, null, up.slice, total_rows, cfg.d_ff, d);
+            }
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeSiluMul(&enc, gate.slice, up.slice, ffn_hidden.slice, total_rows * cfg.d_ff);
+            enc.memoryBarrier();
+            if (use_bf16) {
+                const lb = &stack_bf16.?.layers[li];
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, ffn_hidden.slice, ab, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+            }
+            enc.memoryBarrier();
+            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+            enc.memoryBarrier();
+        }
+        try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, stack_w.final_norm.slice, out.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_nograd_stack");
+    }
+
+    fn runChunkerNoGradGpu(
+        self: *MetalDistillEngine,
+        chunker: MetalChunkerViews,
+        chunker_proj_bf16: ?SharedU16View,
+        packed_in: SharedView,
+        aux_buf: SharedView,
+        inv_rms_buf: SharedView,
+        out: SharedView,
+        total_chunks: usize,
+        flat_in: usize,
+        d_model: usize,
+        norm_eps: f32,
+        act_bf16: ?SharedU16View,
+    ) Error!void {
+        const use_bf16 = (self.precision == .bf16_nax and chunker_proj_bf16 != null and act_bf16 != null);
+        switch (chunker) {
+            .concat => {
+                @memcpy(out.data[0 .. total_chunks * d_model], packed_in.data[0 .. total_chunks * flat_in]);
+            },
+            .rmsnorm_linear => |cw| {
+                var cmd = try self.device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                try self.train_kernels.encodeRmsNormFwdTrain(&enc, packed_in.slice, cw.norm_weight.slice, aux_buf.slice, inv_rms_buf.slice, total_chunks, flat_in, norm_eps);
+                enc.memoryBarrier();
+                if (use_bf16) {
+                    const ab = act_bf16.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, aux_buf.slice, ab, total_chunks * flat_in);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, chunker_proj_bf16.?.slice, cw.proj_bias.slice, out.slice, total_chunks, d_model, flat_in);
+                } else {
+                    try self.train_kernels.encodeMatmul(&enc, aux_buf.slice, cw.proj_weight.slice, cw.proj_bias.slice, out.slice, total_chunks, d_model, flat_in);
+                }
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_nograd_chunker");
+            },
+            .pos_linear => |cw| {
+                for (0..total_chunks) |g| {
+                    const base = g * flat_in;
+                    for (0..flat_in) |k| aux_buf.data[base + k] = packed_in.data[base + k] + cw.pos_emb.data[k];
+                }
+                var cmd = try self.device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                if (use_bf16) {
+                    const ab = act_bf16.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, aux_buf.slice, ab, total_chunks * flat_in);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, chunker_proj_bf16.?.slice, cw.proj_bias.slice, out.slice, total_chunks, d_model, flat_in);
+                } else {
+                    try self.train_kernels.encodeMatmul(&enc, aux_buf.slice, cw.proj_weight.slice, cw.proj_bias.slice, out.slice, total_chunks, d_model, flat_in);
+                }
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_nograd_chunker");
+            },
+            .linear => |cw| {
+                var cmd = try self.device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                if (use_bf16) {
+                    const ab = act_bf16.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, packed_in.slice, ab, total_chunks * flat_in);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, chunker_proj_bf16.?.slice, cw.proj_bias.slice, out.slice, total_chunks, d_model, flat_in);
+                } else {
+                    try self.train_kernels.encodeMatmul(&enc, packed_in.slice, cw.proj_weight.slice, cw.proj_bias.slice, out.slice, total_chunks, d_model, flat_in);
+                }
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_nograd_chunker");
+            },
+        }
     }
 
     fn allocLayerCaches(self: *MetalDistillEngine, n_layers: usize) std.mem.Allocator.Error![]BatchedLayerCache {
@@ -2928,6 +3471,27 @@ pub const MetalDistillEngine = struct {
         loss_scale: f32,
         do_backward: bool,
     ) Error!StepLossMetrics {
+        return self.forwardBackwardBatchDistillEx(
+            batch_tokens,
+            mask,
+            distill_src,
+            cfg_loss,
+            loss_scale,
+            do_backward,
+            .{},
+        );
+    }
+
+    pub fn forwardBackwardBatchDistillEx(
+        self: *MetalDistillEngine,
+        batch_tokens: []const []const u32,
+        mask: *const TrainableMask,
+        distill_src: DistillTargetSource,
+        cfg_loss: DistillLossConfig,
+        loss_scale: f32,
+        do_backward: bool,
+        step_opts: DistillStepOptions,
+    ) Error!StepLossMetrics {
         if (batch_tokens.len == 0) return error.EmptyBatch;
         const batch_size = batch_tokens.len;
         const seq_len = batch_tokens[0].len;
@@ -3057,19 +3621,418 @@ pub const MetalDistillEngine = struct {
             };
         }
 
+        const scheduled_active = step_opts.use_scheduled_rollout and num_levels >= 2 and q_counts[num_levels] > 0;
+        const ema_active = step_opts.use_ema_target and self.ema_lower != null and num_levels >= 2 and cfg_loss.loss_cfg.rec_loss_mode == .jepa_smooth_l1;
+
+        var scheduled_top_in: ?SharedView = null;
+        var ema_enc_states: [MAX_LEVELS]?SharedView = @splat(null);
+        var ema_token_inputs: ?SharedView = null;
+
+        // Optional probe_arena sizing for 1-step RecGen scheduled rollout &/or JEPA EMA lower encoder
+        var probe_h: SharedView = undefined;
+        var probe_normed: SharedView = undefined;
+        var probe_inv_rms: SharedView = undefined;
+        var probe_q: SharedView = undefined;
+        var probe_k: SharedView = undefined;
+        var probe_v: SharedView = undefined;
+        var probe_ctx: SharedView = undefined;
+        var probe_sub_out: SharedView = undefined;
+        var probe_gate: SharedView = undefined;
+        var probe_up: SharedView = undefined;
+        var probe_ffn: SharedView = undefined;
+        var probe_packed: SharedView = undefined;
+        var probe_aux: SharedView = undefined;
+        var probe_agg: SharedView = undefined;
+        var probe_act_bf16: ?SharedU16View = null;
+
+        if (scheduled_active or ema_active) {
+            const q_dim_p = cfg.n_heads * cfg.head_dim;
+            const kv_dim_p = cfg.n_kv_heads * cfg.head_dim;
+            var max_p_rows: usize = 1;
+            var max_p_flat: usize = 1;
+            if (scheduled_active) {
+                const c_top = cfg.chunk_sizes[top_lvl];
+                const r_top = cfg.prefix_lens[top_lvl];
+                const n_child_top = n_counts[top_lvl];
+                const full_top = n_child_top / c_top;
+                const tail_top = n_child_top - full_top * c_top;
+                max_p_rows = @max(max_p_rows, batch_size * q_counts[num_levels]);
+                if (full_top > 0) max_p_rows = @max(max_p_rows, batch_size * full_top * (r_top + c_top - 1));
+                if (tail_top > 0) max_p_rows = @max(max_p_rows, batch_size * (r_top + tail_top - 1));
+                max_p_flat = @max(max_p_flat, batch_size * q_counts[num_levels] * c_top * cfg.chunkerInputDim(top_lvl));
+            }
+            if (ema_active) {
+                for (0..num_levels - 1) |elvl| {
+                    max_p_rows = @max(max_p_rows, batch_size * q_counts[elvl + 1]);
+                    max_p_flat = @max(max_p_flat, batch_size * q_counts[elvl + 1] * cfg.chunk_sizes[elvl] * cfg.chunkerInputDim(elvl));
+                }
+            }
+
+            var p_bytes: usize = 0;
+            if (scheduled_active) {
+                SharedArena.sizeFloats(&p_bytes, batch_size * n_counts[top_lvl] * d_model); // scheduled_top_in (x_hat_probe)
+                SharedArena.sizeFloats(&p_bytes, batch_size * q_counts[num_levels] * d_model); // probe_enc_top
+                SharedArena.sizeFloats(&p_bytes, batch_size * n_counts[num_levels] * d_model); // probe_top_shifted
+                SharedArena.sizeFloats(&p_bytes, batch_size * n_counts[num_levels] * cfg.prefix_lens[top_lvl] * d_model); // probe_conv_top
+                SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_dec_in
+                SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_dec_out
+            }
+            if (ema_active) {
+                SharedArena.sizeFloats(&p_bytes, batch_size * seq_len * cfg.d_0_enc); // ema_token_inputs
+                for (0..num_levels - 1) |elvl| {
+                    SharedArena.sizeFloats(&p_bytes, batch_size * q_counts[elvl + 1] * d_model);
+                }
+            }
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_h
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_normed
+            SharedArena.sizeFloats(&p_bytes, @max(max_p_rows, batch_size * q_counts[1])); // probe_inv_rms
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * q_dim_p); // probe_q
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * kv_dim_p); // probe_k
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * kv_dim_p); // probe_v
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * q_dim_p); // probe_ctx
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_sub_out
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * cfg.d_ff); // probe_gate
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * cfg.d_ff); // probe_up
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * cfg.d_ff); // probe_ffn
+            SharedArena.sizeFloats(&p_bytes, max_p_flat); // probe_packed
+            SharedArena.sizeFloats(&p_bytes, max_p_flat); // probe_aux
+            SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_agg
+            if (use_bf16) {
+                const max_p_bf16 = @max(max_p_rows * @max(d_model, @max(q_dim_p, cfg.d_ff)), max_p_flat);
+                SharedArena.sizeU16s(&p_bytes, max_p_bf16);
+            }
+            try self.probe_arena.ensureCapacity(self.device, p_bytes + 4096);
+            self.probe_arena.reset();
+
+            if (scheduled_active) {
+                scheduled_top_in = self.probe_arena.allocFloats(batch_size * n_counts[top_lvl] * d_model);
+            }
+            if (ema_active) {
+                ema_token_inputs = self.probe_arena.allocFloats(batch_size * seq_len * cfg.d_0_enc);
+                for (0..num_levels - 1) |elvl| {
+                    ema_enc_states[elvl] = self.probe_arena.allocFloats(batch_size * q_counts[elvl + 1] * d_model);
+                }
+            }
+            probe_h = self.probe_arena.allocFloats(max_p_rows * d_model);
+            probe_normed = self.probe_arena.allocFloats(max_p_rows * d_model);
+            probe_inv_rms = self.probe_arena.allocFloats(@max(max_p_rows, batch_size * q_counts[1]));
+            probe_q = self.probe_arena.allocFloats(max_p_rows * q_dim_p);
+            probe_k = self.probe_arena.allocFloats(max_p_rows * kv_dim_p);
+            probe_v = self.probe_arena.allocFloats(max_p_rows * kv_dim_p);
+            probe_ctx = self.probe_arena.allocFloats(max_p_rows * q_dim_p);
+            probe_sub_out = self.probe_arena.allocFloats(max_p_rows * d_model);
+            probe_gate = self.probe_arena.allocFloats(max_p_rows * cfg.d_ff);
+            probe_up = self.probe_arena.allocFloats(max_p_rows * cfg.d_ff);
+            probe_ffn = self.probe_arena.allocFloats(max_p_rows * cfg.d_ff);
+            probe_packed = self.probe_arena.allocFloats(max_p_flat);
+            probe_aux = self.probe_arena.allocFloats(max_p_flat);
+            probe_agg = self.probe_arena.allocFloats(max_p_rows * d_model);
+            if (use_bf16) {
+                const max_p_bf16 = @max(max_p_rows * @max(d_model, @max(q_dim_p, cfg.d_ff)), max_p_flat);
+                probe_act_bf16 = self.probe_arena.allocU16s(max_p_bf16);
+            }
+
+            if (ema_active) {
+                const ema = &self.ema_lower.?;
+                const ema_tok = ema_token_inputs.?;
+                for (batch_tokens, 0..) |toks, b| {
+                    try photon.ops.embedLookup(
+                        toks,
+                        ema.enc_embed.data,
+                        vocab_size,
+                        cfg.d_0_enc,
+                        ema_tok.data[b * seq_len * cfg.d_0_enc ..][0 .. seq_len * cfg.d_0_enc],
+                    );
+                }
+                for (0..num_levels - 1) |elvl| {
+                    const el = elvl + 1;
+                    const q_el = q_counts[el];
+                    if (q_el == 0) continue;
+                    const c_el = cfg.chunk_sizes[elvl];
+                    const d_in_el = cfg.chunkerInputDim(elvl);
+                    const flat_el = c_el * d_in_el;
+                    const prev_q_el = q_counts[el - 1];
+                    const tot_c_el = batch_size * q_el;
+                    const prev_src: SharedView = if (elvl == 0) ema_tok else ema_enc_states[elvl - 1].?;
+                    if (prev_q_el == q_el * c_el) {
+                        @memcpy(probe_packed.data[0 .. tot_c_el * flat_el], prev_src.data[0 .. tot_c_el * flat_el]);
+                    } else {
+                        const prev_seq_f = prev_q_el * d_in_el;
+                        const used_seq_f = q_el * flat_el;
+                        for (0..batch_size) |b| {
+                            @memcpy(
+                                probe_packed.data[b * used_seq_f ..][0..used_seq_f],
+                                prev_src.data[b * prev_seq_f ..][0..used_seq_f],
+                            );
+                        }
+                    }
+                    try self.runChunkerNoGradGpu(
+                        ema.levels[elvl].chunker,
+                        ema.levels[elvl].chunker_proj_bf16,
+                        probe_packed,
+                        probe_aux,
+                        probe_inv_rms,
+                        probe_agg,
+                        tot_c_el,
+                        flat_el,
+                        d_model,
+                        cfg.norm_eps,
+                        probe_act_bf16,
+                    );
+                    try self.batchedStackForwardNoGradGpu(
+                        stack_cfg,
+                        &ema.levels[elvl].encoder,
+                        if (ema.levels[elvl].encoder_bf16) |*eb| eb else null,
+                        probe_agg,
+                        batch_size,
+                        q_el,
+                        0,
+                        ema_enc_states[elvl].?,
+                        probe_h,
+                        probe_normed,
+                        probe_inv_rms,
+                        probe_q,
+                        probe_k,
+                        probe_v,
+                        probe_ctx,
+                        probe_sub_out,
+                        probe_gate,
+                        probe_up,
+                        probe_ffn,
+                        probe_act_bf16,
+                    );
+                }
+            }
+        }
+
         // 2. Bottom-up encoding
         for (0..num_levels) |lvl| {
             const l = lvl + 1;
             const q_l = q_counts[l];
             if (q_l == 0) continue;
 
+            // Optional 1-step RecGen scheduled latent rollout probe right before top-level chunker[L] (ADR-0003)
+            if (scheduled_active and lvl == top_lvl) {
+                const c_top = cfg.chunk_sizes[top_lvl];
+                const r_top = cfg.prefix_lens[top_lvl];
+                const d_in_top = cfg.chunkerInputDim(top_lvl);
+                const flat_top = c_top * d_in_top;
+                const prev_q_top = q_counts[top_lvl];
+                const tot_c_top = batch_size * q_l;
+                const n_top_p = n_counts[num_levels];
+                const n_child_top = n_counts[top_lvl];
+
+                const probe_enc_top = self.probe_arena.allocFloats(batch_size * q_l * d_model);
+                const probe_top_shifted = self.probe_arena.allocFloats(batch_size * n_top_p * d_model);
+                const probe_conv_top = self.probe_arena.allocFloats(batch_size * n_top_p * r_top * d_model);
+                const max_dec_rows_p = blk_p: {
+                    const full_p = n_child_top / c_top;
+                    const tail_p = n_child_top - full_p * c_top;
+                    var mr: usize = 1;
+                    if (full_p > 0) mr = @max(mr, batch_size * full_p * (r_top + c_top - 1));
+                    if (tail_p > 0) mr = @max(mr, batch_size * (r_top + tail_p - 1));
+                    break :blk_p mr;
+                };
+                const probe_dec_in = self.probe_arena.allocFloats(max_dec_rows_p * d_model);
+                const probe_dec_out = self.probe_arena.allocFloats(max_dec_rows_p * d_model);
+
+                const clean_prev = level_caches[top_lvl - 1].enc_states;
+                if (prev_q_top == q_l * c_top) {
+                    @memcpy(probe_packed.data[0 .. tot_c_top * flat_top], clean_prev.data[0 .. tot_c_top * flat_top]);
+                } else {
+                    const prev_seq_f = prev_q_top * d_in_top;
+                    const used_seq_f = q_l * flat_top;
+                    for (0..batch_size) |b| {
+                        @memcpy(
+                            probe_packed.data[b * used_seq_f ..][0..used_seq_f],
+                            clean_prev.data[b * prev_seq_f ..][0..used_seq_f],
+                        );
+                    }
+                }
+                try self.runChunkerNoGradGpu(
+                    self.params.w.levels[top_lvl].chunker,
+                    if (use_bf16) self.params.w_bf16.?.levels[top_lvl].chunker_proj_weight else null,
+                    probe_packed,
+                    probe_aux,
+                    probe_inv_rms,
+                    probe_agg,
+                    tot_c_top,
+                    flat_top,
+                    d_model,
+                    cfg.norm_eps,
+                    probe_act_bf16,
+                );
+                try self.batchedStackForwardNoGradGpu(
+                    stack_cfg,
+                    &self.params.w.levels[top_lvl].encoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[top_lvl].encoder else null,
+                    probe_agg,
+                    batch_size,
+                    q_l,
+                    0,
+                    probe_enc_top,
+                    probe_h,
+                    probe_normed,
+                    probe_inv_rms,
+                    probe_q,
+                    probe_k,
+                    probe_v,
+                    probe_ctx,
+                    probe_sub_out,
+                    probe_gate,
+                    probe_up,
+                    probe_ffn,
+                    probe_act_bf16,
+                );
+                for (0..batch_size) |b| {
+                    const dst = probe_top_shifted.data[b * n_top_p * d_model ..][0 .. n_top_p * d_model];
+                    if (self.params.w.start_latent) |sl| {
+                        @memcpy(dst[0..d_model], sl.data);
+                    } else {
+                        @memset(dst[0..d_model], 0.0);
+                    }
+                    if (n_top_p > 1) {
+                        const src = probe_enc_top.data[b * q_l * d_model ..][0 .. (n_top_p - 1) * d_model];
+                        @memcpy(dst[d_model .. n_top_p * d_model], src);
+                    }
+                }
+                {
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ab = probe_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, probe_top_shifted.slice, ab, batch_size * n_top_p * d_model);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(
+                            &enc,
+                            ab,
+                            self.params.w_bf16.?.levels[top_lvl].converter_weight.slice,
+                            self.params.w.levels[top_lvl].converter.bias.slice,
+                            probe_conv_top.slice,
+                            batch_size * n_top_p,
+                            r_top * d_model,
+                            d_model,
+                        );
+                    } else {
+                        try self.train_kernels.encodeMatmul(
+                            &enc,
+                            probe_top_shifted.slice,
+                            self.params.w.levels[top_lvl].converter.weight.slice,
+                            self.params.w.levels[top_lvl].converter.bias.slice,
+                            probe_conv_top.slice,
+                            batch_size * n_top_p,
+                            r_top * d_model,
+                            d_model,
+                        );
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_sched_probe_conv");
+                }
+                const full_p = n_child_top / c_top;
+                const tail_p = n_child_top - full_p * c_top;
+                const x_hat_out = scheduled_top_in.?;
+                const start_off_p = (r_top - 1) * d_model;
+                if (full_p > 0) {
+                    const local_len = r_top + c_top - 1;
+                    const tot_ch = batch_size * full_p;
+                    for (0..batch_size) |b| {
+                        for (0..full_p) |g0| {
+                            const ci = b * full_p + g0;
+                            const dst = probe_dec_in.data[ci * local_len * d_model ..][0 .. local_len * d_model];
+                            const conv_idx = b * n_top_p + g0;
+                            @memcpy(dst[0 .. r_top * d_model], probe_conv_top.data[conv_idx * r_top * d_model ..][0 .. r_top * d_model]);
+                            if (c_top > 1) {
+                                const base = b * prev_q_top + g0 * c_top;
+                                @memcpy(dst[r_top * d_model .. local_len * d_model], clean_prev.data[base * d_model .. (base + c_top - 1) * d_model]);
+                            }
+                        }
+                    }
+                    try self.batchedStackForwardNoGradGpu(
+                        stack_cfg,
+                        &self.params.w.levels[top_lvl].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[top_lvl].decoder else null,
+                        probe_dec_in,
+                        tot_ch,
+                        local_len,
+                        0,
+                        probe_dec_out,
+                        probe_h,
+                        probe_normed,
+                        probe_inv_rms,
+                        probe_q,
+                        probe_k,
+                        probe_v,
+                        probe_ctx,
+                        probe_sub_out,
+                        probe_gate,
+                        probe_up,
+                        probe_ffn,
+                        probe_act_bf16,
+                    );
+                    for (0..batch_size) |b| {
+                        for (0..full_p) |g0| {
+                            const ci = b * full_p + g0;
+                            const src = probe_dec_out.data[ci * local_len * d_model + start_off_p ..][0 .. c_top * d_model];
+                            const dst_base = (b * n_child_top + g0 * c_top) * d_model;
+                            @memcpy(x_hat_out.data[dst_base..][0 .. c_top * d_model], src);
+                        }
+                    }
+                }
+                if (tail_p > 0) {
+                    const local_len = r_top + tail_p - 1;
+                    const g0 = full_p;
+                    for (0..batch_size) |b| {
+                        const dst = probe_dec_in.data[b * local_len * d_model ..][0 .. local_len * d_model];
+                        const conv_idx = b * n_top_p + g0;
+                        @memcpy(dst[0 .. r_top * d_model], probe_conv_top.data[conv_idx * r_top * d_model ..][0 .. r_top * d_model]);
+                        if (tail_p > 1) {
+                            const base = b * prev_q_top + g0 * c_top;
+                            @memcpy(dst[r_top * d_model .. local_len * d_model], clean_prev.data[base * d_model .. (base + tail_p - 1) * d_model]);
+                        }
+                    }
+                    try self.batchedStackForwardNoGradGpu(
+                        stack_cfg,
+                        &self.params.w.levels[top_lvl].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[top_lvl].decoder else null,
+                        probe_dec_in,
+                        batch_size,
+                        local_len,
+                        0,
+                        probe_dec_out,
+                        probe_h,
+                        probe_normed,
+                        probe_inv_rms,
+                        probe_q,
+                        probe_k,
+                        probe_v,
+                        probe_ctx,
+                        probe_sub_out,
+                        probe_gate,
+                        probe_up,
+                        probe_ffn,
+                        probe_act_bf16,
+                    );
+                    for (0..batch_size) |b| {
+                        const src = probe_dec_out.data[b * local_len * d_model + start_off_p ..][0 .. tail_p * d_model];
+                        const dst_base = (b * n_child_top + g0 * c_top) * d_model;
+                        @memcpy(x_hat_out.data[dst_base..][0 .. tail_p * d_model], src);
+                    }
+                }
+            }
+
             const c_l = cfg.chunk_sizes[lvl];
             const d_in = cfg.chunkerInputDim(lvl);
             const flat_in = c_l * d_in;
-            const prev_q = q_counts[l - 1];
+            const prev_q = if (scheduled_active and lvl == top_lvl) n_counts[top_lvl] else q_counts[l - 1];
             const total_chunks = batch_size * q_l;
 
-            const prev_enc: SharedView = if (lvl == 0) enc_token_inputs else level_caches[lvl - 1].enc_states;
+            const prev_enc: SharedView = if (lvl == 0)
+                enc_token_inputs
+            else if (scheduled_active and lvl == top_lvl)
+                scheduled_top_in.?
+            else
+                level_caches[lvl - 1].enc_states;
             const packed_in = self.act_arena.allocFloats(total_chunks * flat_in);
             const is_contiguous = (prev_q == q_l * c_l);
             if (is_contiguous) {
@@ -3236,6 +4199,10 @@ pub const MetalDistillEngine = struct {
                 }
                 enc.end();
                 _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_converter");
+            }
+
+            if (step_opts.zero_coarse_prefix_lvl0 and lvl == 0) {
+                @memset(level_caches[0].conv_prefixes.data, 0.0);
             }
 
             const hist_stream: SharedView = if (lvl == 0) dec_token_inputs else level_caches[lvl - 1].enc_states;
@@ -3539,7 +4506,12 @@ pub const MetalDistillEngine = struct {
             const pred_stride = n_counts[lvl] * d;
             const tgt_stride = (if (lvl == 0) seq_len else q_counts[lvl]) * d;
             const pred_all = level_caches[lvl].dec_reconstructions.data;
-            const tgt_all: []const f32 = if (lvl == 0) enc_token_inputs.data else level_caches[lvl - 1].enc_states.data;
+            const tgt_all: []const f32 = if (lvl == 0)
+                (if (ema_active and ema_token_inputs != null) ema_token_inputs.?.data else enc_token_inputs.data)
+            else if (ema_active and ema_enc_states[lvl - 1] != null)
+                ema_enc_states[lvl - 1].?.data
+            else
+                level_caches[lvl - 1].enc_states.data;
 
             var batch_dist_sum: f64 = 0.0;
             for (0..batch_size) |b| {
@@ -3547,10 +4519,10 @@ pub const MetalDistillEngine = struct {
                 const tgt_b = tgt_all[b * tgt_stride ..];
                 var dist_sum: f64 = 0.0;
                 for (0..num_valid_units) |k| {
-                    dist_sum += @as(f64, @floatCast(photon.loss.cosineDistance(
+                    dist_sum += @as(f64, @floatCast(photon.loss.recUnitLoss(
                         pred_b[k * d ..][0..d],
                         tgt_b[k * d ..][0..d],
-                        cfg_loss.loss_cfg.rec_eps,
+                        cfg_loss.loss_cfg,
                     )));
                 }
                 batch_dist_sum += dist_sum / @as(f64, @floatFromInt(num_valid_units));
@@ -3713,8 +4685,13 @@ pub const MetalDistillEngine = struct {
                 const pred_stride = n_counts[lvl] * d;
                 const tgt_stride = (if (lvl == 0) seq_len else q_counts[lvl]) * d;
                 const pred_all = level_caches[lvl].dec_reconstructions.data;
-                const tgt_all: []const f32 = if (lvl == 0) enc_token_inputs.data else level_caches[lvl - 1].enc_states.data;
-                const d_tgt_all: ?[]f32 = if (cfg_loss.loss_cfg.stop_grad_target)
+                const tgt_all: []const f32 = if (lvl == 0)
+                    (if (ema_active and ema_token_inputs != null) ema_token_inputs.?.data else enc_token_inputs.data)
+                else if (ema_active and ema_enc_states[lvl - 1] != null)
+                    ema_enc_states[lvl - 1].?.data
+                else
+                    level_caches[lvl - 1].enc_states.data;
+                const d_tgt_all: ?[]f32 = if (cfg_loss.loss_cfg.stop_grad_target or ema_active)
                     null
                 else if (lvl == 0)
                     d_enc_token_inputs.data
@@ -3728,10 +4705,10 @@ pub const MetalDistillEngine = struct {
                     const d_pred_b = d_dec_recs[lvl].data[b * pred_stride ..];
                     const d_tgt_b: ?[]f32 = if (d_tgt_all) |dt| dt[b * tgt_stride ..] else null;
                     for (0..num_valid_units) |k| {
-                        training.autograd.cosineDistanceBackward(
+                        training.autograd.recUnitLossBackward(
                             pred_b[k * d ..][0..d],
                             tgt_b[k * d ..][0..d],
-                            cfg_loss.loss_cfg.rec_eps,
+                            cfg_loss.loss_cfg,
                             w_rec,
                             d_pred_b[k * d ..][0..d],
                             if (d_tgt_b) |dt| dt[k * d ..][0..d] else null,
@@ -4193,16 +5170,19 @@ pub const MetalDistillEngine = struct {
                 },
             }
 
-            const is_contiguous = (prev_q == q_l * c_l);
-            if (is_contiguous) {
-                for (d_prev_enc.data[0 .. total_chunks * flat_in], d_chunk_in.data) |*dv_e, sv_e| dv_e.* += sv_e;
-            } else {
-                const prev_seq_floats = prev_q * d_in;
-                const used_seq_floats = q_l * flat_in;
-                for (0..batch_size) |b| {
-                    const dst = d_prev_enc.data[b * prev_seq_floats ..][0..used_seq_floats];
-                    const src = d_chunk_in.data[b * used_seq_floats ..][0..used_seq_floats];
-                    for (dst, src) |*dv_e, sv_e| dv_e.* += sv_e;
+            // Skip propagating into lower encoder states when `chunker[top_lvl]` consumed stop-grad `X_hat^(L-1)`.
+            if (!(scheduled_active and lvl == top_lvl)) {
+                const is_contiguous = (prev_q == q_l * c_l);
+                if (is_contiguous) {
+                    for (d_prev_enc.data[0 .. total_chunks * flat_in], d_chunk_in.data) |*dv_e, sv_e| dv_e.* += sv_e;
+                } else {
+                    const prev_seq_floats = prev_q * d_in;
+                    const used_seq_floats = q_l * flat_in;
+                    for (0..batch_size) |b| {
+                        const dst = d_prev_enc.data[b * prev_seq_floats ..][0..used_seq_floats];
+                        const src = d_chunk_in.data[b * used_seq_floats ..][0..used_seq_floats];
+                        for (dst, src) |*dv_e, sv_e| dv_e.* += sv_e;
+                    }
                 }
             }
         }
@@ -4246,6 +5226,17 @@ pub const MetalDistillEngine = struct {
         loss_cfg: LossConfig,
         eval_batch_size: usize,
     ) Error!training.EvalMetrics {
+        return self.evalWindowsMetalWithOptions(windows, loss_cfg, eval_batch_size, false);
+    }
+
+    /// Evaluates held-out token-only NLL, PPL, and `L_rec` with optional coarse-prefix ablation (`conv[1]` zeroed).
+    pub fn evalWindowsMetalWithOptions(
+        self: *MetalDistillEngine,
+        windows: []const []const u32,
+        loss_cfg: LossConfig,
+        eval_batch_size: usize,
+        zero_coarse_prefix_lvl0: bool,
+    ) Error!training.EvalMetrics {
         if (windows.len == 0) {
             return .{ .token_nll = 0.0, .perplexity = 1.0, .rec_loss = 0.0, .total_targets = 0 };
         }
@@ -4266,7 +5257,15 @@ pub const MetalDistillEngine = struct {
         while (idx < windows.len) {
             const end = @min(idx + bs, windows.len);
             const slice = windows[idx..end];
-            const res = try self.forwardBackwardBatchDistill(slice, &dummy_mask, .none, d_cfg, 0.0, false);
+            const res = try self.forwardBackwardBatchDistillEx(
+                slice,
+                &dummy_mask,
+                .none,
+                d_cfg,
+                0.0,
+                false,
+                .{ .zero_coarse_prefix_lvl0 = zero_coarse_prefix_lvl0 },
+            );
             const w_f: f64 = @floatFromInt(res.valid_targets);
             total_nll += res.token_nll * w_f;
             total_rec += res.rec_loss * @as(f64, @floatFromInt(slice.len));
@@ -4973,10 +5972,10 @@ pub const MetalDistillEngine = struct {
                 const tgt_b = tgt_all[b * tgt_stride ..];
                 var dist_sum: f64 = 0.0;
                 for (0..num_valid_units) |k| {
-                    dist_sum += @as(f64, @floatCast(photon.loss.cosineDistance(
+                    dist_sum += @as(f64, @floatCast(photon.loss.recUnitLoss(
                         pred_b[k * d ..][0..d],
                         tgt_b[k * d ..][0..d],
-                        cfg_loss.loss_cfg.rec_eps,
+                        cfg_loss.loss_cfg,
                     )));
                 }
                 batch_dist_sum += dist_sum / @as(f64, @floatFromInt(num_valid_units));
@@ -5028,10 +6027,10 @@ pub const MetalDistillEngine = struct {
                     const d_pred_b = d_dec_recs[lvl].data[b * pred_stride ..];
                     const d_tgt_b: ?[]f32 = if (d_tgt_all) |dt| dt[b * tgt_stride ..] else null;
                     for (0..num_valid_units) |k| {
-                        training.autograd.cosineDistanceBackward(
+                        training.autograd.recUnitLossBackward(
                             pred_b[k * d ..][0..d],
                             tgt_b[k * d ..][0..d],
-                            cfg_loss.loss_cfg.rec_eps,
+                            cfg_loss.loss_cfg,
                             w_rec,
                             d_pred_b[k * d ..][0..d],
                             if (d_tgt_b) |dt| dt[k * d ..][0..d] else null,
@@ -5965,6 +6964,8 @@ pub const MetalDistillConfig = struct {
     eval_batch_size: usize = 8,
     precision: TrainPrecision = .f32,
     kl_mode: KlMode = .full,
+    /// Probability `p in [0, 1]` of 1-step RecGen scheduled latent rollout (`X_hat^(L-1) -> chunker[L]`, ADR-0003).
+    rec_scheduled_p: f32 = 0.0,
 };
 
 /// Runs Metal GPU-accelerated masked distillation on `weights` in-place.
@@ -5993,6 +6994,12 @@ pub fn calibratePhotonMetal(
     defer engine.deinit();
     try engine.uploadWeights(weights);
     engine.params.zeroAllGrads();
+    const use_ema = cfg.distill.loss_cfg.rec_loss_mode == .jepa_smooth_l1 and
+        cfg.distill.loss_cfg.rec_ema_decay > 0.0 and
+        weights.config.num_levels >= 2;
+    if (use_ema) {
+        try engine.initEmaLowerEncoder();
+    }
 
     const adamw_cfg = training.AdamWConfig{
         .lr = cfg.adapter_lr,
@@ -6074,17 +7081,29 @@ pub fn calibratePhotonMetal(
             break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
         } else .none;
 
-        const res = try engine.forwardBackwardBatchDistill(
+        const use_sched = if (cfg.rec_scheduled_p > 0.0 and weights.config.num_levels >= 2) blk_s: {
+            const roll_u: f32 = @as(f32, @floatFromInt(rng.nextU64() >> 40)) / 16777216.0;
+            break :blk_s roll_u < cfg.rec_scheduled_p;
+        } else false;
+
+        const res = try engine.forwardBackwardBatchDistillEx(
             batch_windows,
             &mask,
             distill_src,
             cfg.distill,
             inv_batch,
             true,
+            .{
+                .use_scheduled_rollout = use_sched,
+                .use_ema_target = use_ema,
+            },
         );
         tokens_processed += @intCast(res.valid_targets);
 
         const opt_res = try opt.step(true);
+        if (use_ema) {
+            try engine.updateEmaLowerEncoder(cfg.distill.loss_cfg.rec_ema_decay);
+        }
 
         if (step_idx == 0) {
             initial_nll = res.token_nll;
@@ -6767,5 +7786,119 @@ pub fn ridgeInitAdaptersMetal(
         .conv2_metrics = conv2_metrics,
         .conv1_metrics = conv1_metrics,
         .elapsed_ns = elapsed_ns,
+    };
+}
+
+/// Fast Apple Silicon Metal rollout drift audit (`HierGen` vs `RecGen` over long horizons `192+` tokens)
+/// using exact FP32 `MetalSession`s and identical KL / bottleneck cosine formulas as CPU `measureRolloutDrift`.
+pub fn measureRolloutDriftMetal(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    weights: *const PhotonWeights,
+    prompt: []const u32,
+    ref_mode: generation.GenerationMode,
+    cmp_mode: generation.GenerationMode,
+    steps: usize,
+    sampling: generation.SamplingConfig,
+) !generation.DriftMetrics {
+    var gpu_w = try metal.MetalPhotonWeights.uploadFromPhotonWeights(allocator, device, weights, .{});
+    defer gpu_w.deinit();
+
+    const max_ctx = prompt.len + steps + 16;
+    var ref_sess = try metal.MetalSession.init(allocator, device, photon_kernels, &gpu_w, .{
+        .mode = ref_mode,
+        .max_context_tokens = max_ctx,
+        .sampling = sampling,
+    });
+    defer ref_sess.deinit();
+
+    var cmp_sess = try metal.MetalSession.init(allocator, device, photon_kernels, &gpu_w, .{
+        .mode = cmp_mode,
+        .max_context_tokens = max_ctx,
+        .sampling = sampling,
+    });
+    defer cmp_sess.deinit();
+
+    try ref_sess.prefill(prompt);
+    try cmp_sess.prefill(prompt);
+
+    if (steps == 0) {
+        return .{
+            .steps = 0,
+            .max_logit_abs_diff = 0.0,
+            .mean_logit_abs_diff = 0.0,
+            .mean_kl_divergence = 0.0,
+            .max_kl_divergence = 0.0,
+            .mean_rec_cosine_similarity = 1.0,
+            .min_rec_cosine_similarity = 1.0,
+            .mean_rec_cosine_distance = 0.0,
+            .token_agreement_rate = 1.0,
+            .matching_tokens = 0,
+            .first_token_divergence_step = null,
+        };
+    }
+
+    var max_abs_diff: f32 = 0.0;
+    var sum_abs_diff: f64 = 0.0;
+    var total_logit_elems: usize = 0;
+
+    var sum_kl: f64 = 0.0;
+    var max_kl: f64 = 0.0;
+
+    var sum_cos: f64 = 0.0;
+    var min_cos: f64 = std.math.inf(f64);
+
+    var matching: usize = 0;
+    var first_div: ?usize = null;
+
+    for (0..steps) |s| {
+        const ref_logits = try ref_sess.nextLogits();
+        const cmp_logits = try cmp_sess.nextLogits();
+
+        for (ref_logits, cmp_logits) |rl, cl| {
+            const d = @abs(rl - cl);
+            if (d > max_abs_diff) max_abs_diff = d;
+            sum_abs_diff += @as(f64, @floatCast(d));
+        }
+        total_logit_elems += ref_logits.len;
+
+        const kl = generation.recgen.computeLogitKl(ref_logits, cmp_logits);
+        sum_kl += kl;
+        if (kl > max_kl) max_kl = kl;
+
+        const ref_rec = try ref_sess.readActiveBottleneckReconstruction(allocator);
+        defer allocator.free(ref_rec);
+        const cmp_rec = try cmp_sess.readActiveBottleneckReconstruction(allocator);
+        defer allocator.free(cmp_rec);
+        const cos = generation.recgen.computeCosineSimilarity(ref_rec, cmp_rec);
+        sum_cos += cos;
+        if (cos < min_cos) min_cos = cos;
+
+        const ref_step = try ref_sess.stepToken();
+        const cmp_step = try cmp_sess.stepToken();
+
+        if (ref_step.token == cmp_step.token) {
+            matching += 1;
+        } else if (first_div == null) {
+            first_div = s;
+        }
+    }
+
+    const steps_f: f64 = @floatFromInt(steps);
+    const mean_cos = sum_cos / steps_f;
+
+    return .{
+        .steps = steps,
+        .max_logit_abs_diff = max_abs_diff,
+        .mean_logit_abs_diff = @floatCast(sum_abs_diff / @as(f64, @floatFromInt(total_logit_elems))),
+        .mean_kl_divergence = sum_kl / steps_f,
+        .max_kl_divergence = max_kl,
+        .mean_rec_cosine_similarity = mean_cos,
+        .min_rec_cosine_similarity = min_cos,
+        .mean_rec_cosine_distance = 1.0 - mean_cos,
+        .token_agreement_rate = @as(f64, @floatFromInt(matching)) / steps_f,
+        .matching_tokens = matching,
+        .first_token_divergence_step = first_div,
     };
 }

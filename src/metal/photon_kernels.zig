@@ -215,10 +215,25 @@ pub const TransformerScratchBuffers = struct {
     ffn_up: BufferSlice, // [seq_len, d_ff]
 };
 
+pub const KvPrecision = enum {
+    f32,
+    i8,
+
+    pub fn name(self: KvPrecision) []const u8 {
+        return switch (self) {
+            .f32 => "f32",
+            .i8 => "i8",
+        };
+    }
+};
+
 pub const KvCacheBuffers = struct {
-    k_cache: BufferSlice, // [max_seq, n_kv_heads, head_dim]
-    v_cache: BufferSlice, // [max_seq, n_kv_heads, head_dim]
+    k_cache: BufferSlice, // [max_seq, n_kv_heads, head_dim] (f32 or i8)
+    v_cache: BufferSlice, // [max_seq, n_kv_heads, head_dim] (f32 or i8)
     max_seq: usize,
+    k_scales: ?BufferSlice = null, // [max_seq, n_kv_heads] f32 when precision == .i8
+    v_scales: ?BufferSlice = null, // [max_seq, n_kv_heads] f32 when precision == .i8
+    precision: KvPrecision = .f32,
 };
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -246,6 +261,8 @@ pub const PhotonKernelLib = struct {
     chunk_concat_f32: Pipeline,
     converter_proj_f32: Pipeline,
     kv_cache_append_f32: Pipeline,
+    kv_cache_append_i8_f32: Pipeline,
+    causal_sdpa_kv_i8_f32: Pipeline,
     kv_ring_append_f32: Pipeline,
     rope_chunked_prefix_f32: Pipeline,
     causal_sdpa_chunked_prefix_f32: Pipeline,
@@ -295,6 +312,12 @@ pub const PhotonKernelLib = struct {
         var kv_cache_append_f32 = try library.createPipeline("kv_cache_append_f32");
         errdefer kv_cache_append_f32.deinit();
 
+        var kv_cache_append_i8_f32 = try library.createPipeline("kv_cache_append_i8_f32");
+        errdefer kv_cache_append_i8_f32.deinit();
+
+        var causal_sdpa_kv_i8_f32 = try library.createPipeline("causal_sdpa_kv_i8_f32");
+        errdefer causal_sdpa_kv_i8_f32.deinit();
+
         var kv_ring_append_f32 = try library.createPipeline("kv_ring_append_f32");
         errdefer kv_ring_append_f32.deinit();
 
@@ -321,6 +344,8 @@ pub const PhotonKernelLib = struct {
             .chunk_concat_f32 = chunk_concat_f32,
             .converter_proj_f32 = converter_proj_f32,
             .kv_cache_append_f32 = kv_cache_append_f32,
+            .kv_cache_append_i8_f32 = kv_cache_append_i8_f32,
+            .causal_sdpa_kv_i8_f32 = causal_sdpa_kv_i8_f32,
             .kv_ring_append_f32 = kv_ring_append_f32,
             .rope_chunked_prefix_f32 = rope_chunked_prefix_f32,
             .causal_sdpa_chunked_prefix_f32 = causal_sdpa_chunked_prefix_f32,
@@ -333,6 +358,8 @@ pub const PhotonKernelLib = struct {
         self.causal_sdpa_chunked_prefix_f32.deinit();
         self.rope_chunked_prefix_f32.deinit();
         self.kv_ring_append_f32.deinit();
+        self.causal_sdpa_kv_i8_f32.deinit();
+        self.kv_cache_append_i8_f32.deinit();
         self.kv_cache_append_f32.deinit();
         self.converter_proj_f32.deinit();
         self.chunk_concat_f32.deinit();
@@ -816,6 +843,105 @@ pub const PhotonKernelLib = struct {
         );
     }
 
+    /// Encodes GPU-side symmetric per-token-per-head INT8 KV cache append (ADR-0003).
+    pub fn encodeKvCacheAppendI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache_i8: BufferSlice,
+        v_cache_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        cache_offset: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        if (self.kv_cache_append_i8_f32.thread_execution_width != 32) {
+            return error.InvalidThreadgroupSize;
+        }
+        const end_pos = std.math.add(usize, cache_offset, seq_len) catch return error.InvalidTransferRange;
+        if (end_pos > max_seq) return error.InvalidTransferRange;
+
+        const params = KvCacheAppendParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .cache_offset = try checkedU32(cache_offset),
+            .max_seq = try checkedU32(max_seq),
+        };
+        try enc.dispatchThreadgroups(
+            &self.kv_cache_append_i8_f32,
+            .{ @intCast(n_kv_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                k_in.binding(0),
+                v_in.binding(1),
+                k_cache_i8.binding(2),
+                v_cache_i8.binding(3),
+                k_scales.binding(4),
+                v_scales.binding(5),
+            },
+            &.{BytesBinding.fromValue(KvCacheAppendParams, &params, 6)},
+        );
+    }
+
+    /// Encodes causal multi-head / GQA SDPA with fused on-the-fly INT8 KV dequantization (ADR-0003).
+    pub fn encodeCausalSdpaKvI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache_i8: BufferSlice,
+        v_cache_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (kv_len == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (self.causal_sdpa_kv_i8_f32.thread_execution_width != 32) {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .scale = scale,
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_kv_i8_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache_i8.binding(1),
+                v_cache_i8.binding(2),
+                k_scales.binding(3),
+                v_scales.binding(4),
+                out.binding(5),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaParams, &params, 6)},
+        );
+    }
+
     /// Encodes a complete pre-norm LLaMA Transformer layer (attention + KV cache append +
     /// causal SDPA + SwiGLU FFN + residual connections) into ONE active `ComputeEncoder`
     /// with zero intermediate CPU/GPU synchronization (16 compute dispatches).
@@ -856,36 +982,73 @@ pub const PhotonKernelLib = struct {
         try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
         enc.memoryBarrier();
 
-        // 7. GPU-side KV cache append
-        try self.encodeKvCacheAppend(
-            enc,
-            scratch.k,
-            scratch.v,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            seq_len,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cache_offset,
-            kv_cache.max_seq,
-        );
-        enc.memoryBarrier();
+        // 7-8. GPU-side KV cache append + causal multi-head / GQA SDPA
+        if (kv_cache.precision == .i8) {
+            const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
+            const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
+            try self.encodeKvCacheAppendI8(
+                enc,
+                scratch.k,
+                scratch.v,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                ks,
+                vs,
+                seq_len,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+                kv_cache.max_seq,
+            );
+            enc.memoryBarrier();
 
-        // 8. Causal multi-head / GQA SDPA (`q_pos_offset = cache_offset` so RoPE `pos_offset` may differ for chunk-k prefixes)
-        try self.encodeCausalSdpa(
-            enc,
-            scratch.q,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            scratch.attn_ctx,
-            seq_len,
-            kv_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cache_offset,
-        );
-        enc.memoryBarrier();
+            try self.encodeCausalSdpaKvI8(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                ks,
+                vs,
+                scratch.attn_ctx,
+                seq_len,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+            );
+            enc.memoryBarrier();
+        } else {
+            try self.encodeKvCacheAppend(
+                enc,
+                scratch.k,
+                scratch.v,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                seq_len,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+                kv_cache.max_seq,
+            );
+            enc.memoryBarrier();
+
+            // 8. Causal multi-head / GQA SDPA (`q_pos_offset = cache_offset` so RoPE `pos_offset` may differ for chunk-k prefixes)
+            try self.encodeCausalSdpa(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                scratch.attn_ctx,
+                seq_len,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+            );
+            enc.memoryBarrier();
+        }
 
         // 9. Output projection W_o
         try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);

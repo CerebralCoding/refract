@@ -20,4 +20,5 @@ comptime {
     _ = @import("vision_v3_test.zig");
     _ = @import("vision_v4_v5_test.zig");
     _ = @import("swa_test.zig");
+    _ = @import("rung2_test.zig");
 }

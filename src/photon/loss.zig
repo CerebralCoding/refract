@@ -9,6 +9,24 @@ const MAX_LEVELS = config_mod.MAX_LEVELS;
 const PhotonWeights = weights_mod.PhotonWeights;
 const ForwardOutput = forward_mod.ForwardOutput;
 
+pub const RecLossMode = enum(u8) {
+    cosine = 0,
+    jepa_smooth_l1 = 1,
+
+    pub fn parse(text: []const u8) ?RecLossMode {
+        if (std.mem.eql(u8, text, "cosine")) return .cosine;
+        if (std.mem.eql(u8, text, "jepa-smooth-l1")) return .jepa_smooth_l1;
+        return null;
+    }
+
+    pub fn name(self: RecLossMode) []const u8 {
+        return switch (self) {
+            .cosine => "cosine",
+            .jepa_smooth_l1 => "jepa-smooth-l1",
+        };
+    }
+};
+
 pub const LossConfig = struct {
     /// Weight `alpha >= 0` on recursive consistency loss `L_rec` (`total_loss = token_nll + alpha * rec_loss`).
     alpha: f32 = 0.0,
@@ -18,6 +36,17 @@ pub const LossConfig = struct {
     rec_loss_include_token_level: bool = false,
     /// Stop-gradient on encoder targets `X^(l-1)` in `L_rec` (explicitly tracked in loss result).
     stop_grad_target: bool = true,
+    /// Recursive consistency loss formulation (default `.cosine` = canonical ACL 2026 PHOTON;
+    /// `.jepa_smooth_l1` = norm-aware cosine + Smooth-L1 against EMA/stop-grad encoder state, ADR-0003).
+    rec_loss_mode: RecLossMode = .cosine,
+    /// Weight on cosine distance term in `.jepa_smooth_l1` mode.
+    rec_cos_weight: f32 = 1.0,
+    /// Weight on mean elementwise Smooth-L1 term in `.jepa_smooth_l1` mode.
+    rec_l1_weight: f32 = 1.0,
+    /// Transition threshold `beta > 0` for Smooth-L1 (`0.5 * e^2 / beta` if `|e| < beta`, `|e| - 0.5 * beta` otherwise).
+    rec_smooth_l1_beta: f32 = 1.0,
+    /// EMA decay for JEPA target lower encoder (`0.0` disables EMA and uses instant stop-grad encoder state).
+    rec_ema_decay: f32 = 0.996,
 };
 
 pub const LossResult = struct {
@@ -54,6 +83,32 @@ pub fn cosineDistance(pred: []const f32, target: []const f32, eps: f32) f32 {
     }
     const denom = @max(@sqrt(norm_p_sq) * @sqrt(norm_t_sq), eps);
     return 1.0 - (dot / denom);
+}
+
+/// Mean elementwise Smooth-L1 (Huber) distance between `pred` and `target` with threshold `beta > 0`.
+pub fn smoothL1Mean(pred: []const f32, target: []const f32, beta: f32) f32 {
+    std.debug.assert(pred.len == target.len and pred.len > 0 and beta > 0.0);
+    var sum: f32 = 0.0;
+    const half_beta = 0.5 * beta;
+    const inv_beta = 1.0 / beta;
+    for (0..pred.len) |d| {
+        const abs_e = @abs(pred[d] - target[d]);
+        if (abs_e < beta) {
+            sum += 0.5 * abs_e * abs_e * inv_beta;
+        } else {
+            sum += abs_e - half_beta;
+        }
+    }
+    return sum / @as(f32, @floatFromInt(pred.len));
+}
+
+/// Evaluates the configured per-unit `L_rec` distance (`cosine` or norm-aware `jepa_smooth_l1`, ADR-0003).
+pub fn recUnitLoss(pred: []const f32, target: []const f32, loss_cfg: LossConfig) f32 {
+    return switch (loss_cfg.rec_loss_mode) {
+        .cosine => cosineDistance(pred, target, loss_cfg.rec_eps),
+        .jepa_smooth_l1 => loss_cfg.rec_cos_weight * cosineDistance(pred, target, loss_cfg.rec_eps) +
+            loss_cfg.rec_l1_weight * smoothL1Mean(pred, target, loss_cfg.rec_smooth_l1_beta),
+    };
 }
 
 /// Computes `d(cosineDistance(pred, sg(target))) / d(pred)` into `grad_pred`
@@ -111,6 +166,12 @@ pub fn computeLossFromOutput(
         return error.InvalidLossWeight;
     }
     if (!std.math.isFinite(loss_cfg.rec_eps) or loss_cfg.rec_eps <= 0.0) {
+        return error.InvalidHyperparameter;
+    }
+    if (!std.math.isFinite(loss_cfg.rec_smooth_l1_beta) or loss_cfg.rec_smooth_l1_beta <= 0.0 or
+        !std.math.isFinite(loss_cfg.rec_cos_weight) or loss_cfg.rec_cos_weight < 0.0 or
+        !std.math.isFinite(loss_cfg.rec_l1_weight) or loss_cfg.rec_l1_weight < 0.0)
+    {
         return error.InvalidHyperparameter;
     }
     if (loss_cfg.rec_loss_include_token_level and cfg.d_0_enc != cfg.d0Dec()) {
@@ -184,7 +245,7 @@ pub fn computeLossFromOutput(
             for (0..num_valid_units) |k| {
                 const pred_k = pred_all[k * d .. (k + 1) * d];
                 const tgt_k = tgt_all[k * d .. (k + 1) * d];
-                dist_sum += cosineDistance(pred_k, tgt_k, loss_cfg.rec_eps);
+                dist_sum += recUnitLoss(pred_k, tgt_k, loss_cfg);
             }
             const lvl_mean = dist_sum / @as(f32, @floatFromInt(num_valid_units));
             per_level_rec[lvl] = lvl_mean;

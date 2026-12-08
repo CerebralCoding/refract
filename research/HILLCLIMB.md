@@ -1,0 +1,120 @@
+# Refract-v2 Hillclimbing Ledger (`HILLCLIMB.md`)
+
+**Living Benchmark Ledger:** Frozen Canonical ACL 2026 PHOTON (`W=0`) $\rightarrow$ Rung 1 (`dec[1]` Split-Region SWA `W=128`) $\rightarrow$ Rung 2 (`JEPA/EMA L_rec` + 1-Step `RecGen` Scheduled Rollout + `T=512` Long-Context Training + INT8 Global `KV`)  
+**Hardware:** Apple M5 Max (`Apple10`, `Metal 4`, `BF16-NAX`, Unified Memory, `macOS 26.0+` arm64, `minos 26.0`, MSL 4.0 & MSL 4.1)  
+**Architecture Contracts:** [`docs/PHOTON_SPEC.md`](../docs/PHOTON_SPEC.md) (Frozen Canonical), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](../docs/adr/ADR-0002-dec1-split-region-swa.md) (Rung 1), [`docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md`](../docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md) (Rung 2)  
+**Implementation:** Pure Zig `0.17.1` + native Apple Metal ONLY (zero Python, PyTorch, JS, or shell scripts; zero Mote/V1–V4 code; canonical `W=0, kv_quant=f32, rec_loss_mode=cosine, rec_scheduled_p=0` 100% untouched).
+
+> **EPISTEMIC & PROVENANCE STATEMENT**
+> - **Identical Teacher, Corpus, and Held-Out Splits:** Every rung is distilled from Apache-2.0 `HuggingFaceTB/SmolLM2-135M` (`134.5M` params, `30L`) on the cached `30,765,556`-token WikiText-2 + FineWeb-Edu corpus (`zig-out/hf-cache/distill-corpus-25m/`) and evaluated in **exact FP32** on the identical held-out WikiText-2 validation split (`zig-out/hf-cache/wikitext2/`, `22,464` tokens):
+>   - `val_ppl_64`: exact backward-compatible `32 × 64 = 2,016` next-token targets (Teacher: **`32.661` PPL**).
+>   - `val_ppl_512`: long-context `43 × 512 = 21,973` next-token targets — strictly **`> 4 × W`** (`W = 128`) (Teacher: **`15.710` PPL**).
+> - **No Binaries in Git:** All `.rfrt` checkpoints live exclusively in gitignored `zig-out/models/`.
+> - **Ruthless Honesty:** Every positive win AND every negative/nuanced finding (including Rung 1's hidden 160-token long-horizon `RecGen` collapse, Rung 2's step-137 short-prompt greedy tie-break fork, and greedy repetition loops) is reported verbatim from live Apple M5 Max runs.
+
+---
+
+## 1. Master Hillclimbing Progression (`SmolPHOTON-135M`, `L=2 unet`, `C=[4,4]`, `R=[2,2]`, `165.5M` Params)
+
+| Rung / Model | Checkpoint (`zig-out/models/`, SHA-256 prefix) | Cum. Distill Tokens (`seq_len`) | FP32 `val_ppl_64` (`2,016` tgt) | FP32 `val_ppl_512` (`21,973` tgt) | `val_ppl_512_no_coarse` (`conv[1]` ZEROED) | Coarse-Prefix Gain (`delta_nll` / `delta_ppl`) | `lrec_cos` / `lrec_jepa` (`T=512`) | `192`-tok `RecGen` Drift (`5`-tok prompt) | `192`-tok `RecGen` Drift (`160`-tok WikiText-2 prompt, `352` tok tot.) |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| **Teacher (`SmolLM2-135M`, 30L dense)** | HF cache (`134.5M` params) | Pretrained | **`32.661`** (`3.4862`) | **`15.710`** (`2.7543`) | N/A | N/A | N/A | N/A | N/A |
+| **Frozen Canonical (`W=0`)** | `smolphoton-135m-fast-l2.rfrt` (`1d646e3f`) | `24.48M` (`T=256`) | `256.004` (`5.5452`) | `165.908` (`5.1114`) | `7,220.107` (`8.8846`) | `+3.7732` / `+7,054.2` (`+4,252%`) | `0.2126` / `0.4117` | `KL=10.2113`, `agree=9.4%`, `first_div=3` | `KL=8.7541`, `agree=19.3%`, `first_div=4` |
+| **Rung 1 (`SWA W=128`)** | `smolphoton-135m-swa128-l2-22m.rfrt` (`4693b6ec`) | `22.44M` (`T=256`) | `81.060` (`4.3952`) | `50.354` (`3.9191`) | `110.292` (`4.7031`) | **`+0.7841`** / **`+59.94`** (`+119.04%`) | `0.0641` / `0.1155` | `KL=0.0005`, `agree=100.0%`, `cos_d=0.5611` | **`KL=5.4447`, `agree=15.1%`, `first_div=27`** (EXPOSED COLLAPSE!) |
+| **Rung 2 (`JEPA/EMA + p=0.30 + T=512 + INT8 KV`)** | `smolphoton-135m-rung2.rfrt` (`d3ffa55b`) | `34.70M` (`+12.26M` at `T=512`) | **`71.600`** (`4.2711`) | **`43.025`** (`3.7618`) | `91.417` (`4.5154`) | **`+0.7537`** / **`+48.39`** (`+112.47%`) | **`0.0457`** / **`0.0825`** | `KL=1.5134`, `agree=74.0%`, `cos_d=0.1024`, `first_div=137` | **`KL=0.0001`, `agree=100.0%`, `cos_d=0.0293`, `first_div=null`** |
+
+---
+
+## 2. Key Scientific Findings (Positive & Negative)
+
+### 2.1 Coarse-Prefix Audit (`T = 512 > 4 × W`): `enc[2] -> dec[2] -> conv[1]` Is NOT Freeloading!
+
+A critical scientific risk after Rung 1 was whether `dec[1]` SWA (`W = 128`) was doing all the work while `enc[2] -> dec[2] -> conv[1]` collapsed into a dead branch. Zeroing `conv[1]` output (`U_k^{(1)} = 0`) on the exact same `43 × 512 = 21,973`-target held-out WikiText-2 windows falsifies the freeloading hypothesis cleanly:
+- **Rung 1 (`W=128`):** Zeroing `conv[1]` degrades `val_ppl_512` from **`50.354` $\rightarrow$ `110.292`** (`+0.7841` nats, **`+119.04%` worse**).
+- **Rung 2 (`W=128`, `T=512`, JEPA/EMA + `p=0.30`):** Zeroing `conv[1]` degrades `val_ppl_512` from **`43.025` $\rightarrow$ `91.417`** (`+0.7537` nats, **`+112.47%` worse**).
+- Both local `dec[1]` SWA (`110.292 -> 91.417`) AND global `enc[2] -> dec[2] -> conv[1]` improved together under Rung 2, driving `val_ppl_512` down **`-14.6%`** (`50.354 -> 43.025`, `3.86×` better than Frozen Canonical `W=0` `165.908`) and `val_ppl_64` down **`-11.7%`** (`81.060 -> 71.600`, within `2.19×` of dense 30L `SmolLM2-135M`).
+
+### 2.2 Long-Horizon `RecGen` Drift Audit (`192` Tokens Past `W = 128`): Hidden Rung 1 Collapse Fixed on Real Text
+
+Testing `HierGen` vs `RecGen` strictly past `W = 128` uncovered an important blind spot in Rung 1's short-prompt evaluation:
+- **Hidden Rung 1 Failure Exposed:** Although Rung 1 achieved `KL = 0.0001 / 100% agree` on short 5-token greedy prompts (`64` steps), extending to a real **`160`-token WikiText-2 validation prompt + `192` generated tokens (`352` total tokens, wrapping the `W=128` ring buffer `2.75×`)** caused Rung 1 `RecGen` to diverge catastrophically at step `27` (**`mean_kl = 5.4447`, `max_kl = 14.1171`, `max_logit = 40.2233`, `agree = 15.1%`**). Even on the 5-token prompt over `192` tokens, Rung 1's latent bottleneck cosine distance silently ballooned to **`0.5611`**.
+- **Rung 2 Breakthrough on Real `160`-Token WikiText-2 Prompt:** Training at `T = 512` with norm-aware JEPA/EMA `L_rec` (`ema = 0.996`) + 1-step `RecGen` scheduled rollout (`p = 0.30`) cut `T=512` `lrec_cos` by **`-28.7%`** (`0.0641 -> 0.0457`), cut `lrec_jepa` by **`-28.6%`** (`0.1155 -> 0.0825`), and **completely eliminated `160 + 192 = 352`-token `RecGen` drift**: **`mean_kl = 0.0001` (`54,447×` reduction), `max_kl = 0.0005`, `max_logit = 0.2328`, `cos_dist = 0.0293` (`2.84×` lower), `agree = 100.0%` (`first_div = null`, 192/192 bit-identical greedy tokens!)**.
+- **Honest Negative / Nuanced Finding (5-Token Prompt at Step 137):** On the short 5-token prompt (`"The history of science is"`) over `192` tokens, Rung 2 slashed latent bottleneck drift **`5.48×` (`cos_dist: 0.5611 -> 0.1024`)** and stayed bit-identical through step `136` (past `W = 128`), but hit a single greedy argmax tie-break flip at **`step 137`** (`agree = 74.0%`, `mean_kl = 1.5134` across steps `137..191` because once greedy forks, subsequent `dec[1]` SWA windows attend to different token sequences). Note that on `64`-token rollouts (`HierGen vs RecGen` AND `HierGenMeta vs RecGen`), Rung 2 remains `KL = 0.0001`, `100.0%` token agreement.
+
+### 2.3 Rung 2 Training Curve (`+12.26M` Tokens at `T = 512`, `B = 16`, Full KL, BF16-NAX)
+
+Resumed from `smolphoton-135m-swa128-l2-22m.rfrt` (`81.060` PPL) for `1,500` steps (`12,264,000` targets; `lr = 0.0005`, `backbone_lr_scale = 0.35`, `--unfreeze-vocab`, `vocab_lr_scale = 0.15`, `--kl-mode full`, `--rec-loss-mode jepa-smooth-l1`, `--rec-ema-decay 0.996`, `--rec-scheduled-p 0.30`, `--alpha 0.25`, `seed = 2042`):
+
+| Step | Cumulative New Tokens | Train NLL / KL / `L_rec` (`jepa`) | Held-Out `val_ppl_64` | Sustained Speed | Elapsed |
+|---:|---:|---|---:|---:|---:|
+| `0` (Rung 1) | `0` | — | `81.060` (FP32) | — | `0.0 s` |
+| `300` | `2,452,800` | `4.3420` / `0.5026` / `0.0630` | `81.97` | `18,369 tok/s` | `133.5 s` |
+| `600` | `4,905,600` | `4.1291` / `0.5193` / `0.0594` | `76.33` | `18,373 tok/s` | `267.0 s` |
+| `900` | `7,358,400` | `4.0600` / `0.5128` / `0.0574` | `75.03` | `18,379 tok/s` | `400.4 s` |
+| `1200` | `9,811,200` | `4.2608` / `0.4886` / `0.0582` | `72.30` | `18,383 tok/s` | `533.7 s` |
+| `1500` (Final FP32) | **`12,264,000`** | `3.9646` / `0.5256` / `0.0661` | **`71.600`** (`4.2711`) | **`18,385 tok/s`** | **`667.1 s`** (`11m 07s`) |
+
+*(Note: Sustained BF16-NAX throughput at `T=512` with online dense teacher + exact full 49K KL + EMA lower encoder + 30% scheduled rollout reached **`18,385 tok/s`** — actually slightly faster than Rung 1's `15.4K–17.9K tok/s` at `T=256`, confirming negligible overhead from JEPA/EMA and 1-step scheduled rollout!)*
+
+---
+
+## 3. Standalone `./zig-out/bin/refract` Verification & Live INT8 Global `KV` A/B (Apple M5 Max)
+
+Exported Rung 2 checkpoint:
+- **Path:** `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-135m-rung2.rfrt` (`RFRT v2`, `661,963,488 B`, `165,485,952` params, `local_swa_window = 128`, `is_synthetic_fixture = false`, `validation_status: VALID`)
+- **SHA-256:** `d3ffa55b2fb6042c998d65d6b5f2727f807556668cf0873870a1196b402d9e7c`
+- **Standalone CLI FP32 CPU-vs-Metal Parity (`recgen --release-lower-encoders`, 16 tok):** **`PASS`** (`overall = 5.531e-5 <= 1.0e-4`, `prefill = 2.480e-5`, `decode = 5.531e-5`, `tokens match = true`, `counters_match = true`, `0` lower-encoder dispatches, `driver = 692.1 -> 542.6 MB`).
+
+### 3.1 `--kv-quant f32` vs `--kv-quant i8` Live A/B (`--mode recgen --release-lower-encoders`, `max_seq = 8,192`)
+
+| Prompt & Quant Mode | `--kv-quant` | Output Parity vs `f32` KV (`64` tok) | `enc_kv_alloc` (Top `KV^(2)` at `8,192`) | `enc_kv_logical` (Active) | Pre-Release `tracked_alloc` | Post-Release `driver_current` | TTFT / Prefill | Decode `tok/s` | Lower Enc Decode Disp. |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|
+| Short (`5` tok), `--quant i8` | `f32` | Reference | `5,505,024 B` (`1.00×`) | `43,008 B` | `302.0 MB` | `227.4 MB` | `13.39 ms` / `373.3 tok/s` | `887.2` | `0` |
+| Short (`5` tok), `--quant i8` | **`i8`** | **100% identical** | **`1,474,560 B` (`3.73×`↓)** | **`11,424 B` (`3.76×`↓)** | **`281.8 MB` (`-20.2 MB`)** | **`223.4 MB` (`-4.0 MB`)** | **`13.27 ms`** / `376.7 tok/s` | **`909.3`** | **`0`** |
+| Long (`2,101` tok), `--quant i8-nax16` | `f32` | Reference | `5,505,024 B` (`1.00×`) | `1,451,520 B` | `302.0 MB` | `227.4 MB` | `214.77 ms` / `9,782.7 tok/s` | `743.2` | `0` |
+| Long (`2,101` tok), `--quant i8-nax16` | **`i8`** | **100% identical** | **`1,474,560 B` (`3.73×`↓)** | **`385,560 B` (`3.76×`↓)** | **`281.8 MB` (`-20.2 MB`)** | **`223.4 MB` (`-4.0 MB`)** | **`213.88 ms`** / **`9,823.2 tok/s`** | **`741.0`** | **`0`** |
+
+*(In both `5`-token and `2,101`-token runs, `dec_kv_alloc` (`1,490,944 B`) and `swa_ring_alloc` (`1,392,640 B`, capped at `129` slots) remain exact FP32 and strictly `O(1)`. Pre-release lower `enc_kv[0]` also shrinks `3.76×` from `22.02 MB` to `5.85 MB`, cutting peak prefill session memory by `-20.2 MB`.)*
+
+---
+
+## 4. Explicit Sub-Feature KEEP / DROP Verdicts (Rung 2)
+
+| Sub-Feature | Measured Evidence | Verdict | Notes / Next-Rung Guidance |
+|---|---|---|---|
+| **`T = 512 (> 4 × W)` Long-Context Distillation** | Drives `val_ppl_512` `50.354 -> 43.025` (`-14.6%`) and `val_ppl_64` `81.060 -> 71.600` (`-11.7%`) while sustaining `18,385 tok/s` and keeping `+112.47%` coarse-prefix utilization. | **KEEP** | Make `T = 512` standard for all `W = 128` runs going forward. |
+| **Norm-Aware JEPA/EMA `L_rec` (`--rec-loss-mode jepa-smooth-l1`, `ema=0.996`)** | Cuts `lrec_cos` `-28.7%` (`0.0641 -> 0.0457`), cuts `lrec_jepa` `-28.6%` (`0.1155 -> 0.0825`), cuts short-prompt `192`-tok bottleneck `cos_dist` `5.48×` (`0.5611 -> 0.1024`), negligible step-time cost. | **KEEP** | Strictly opt-in (`--rec-loss-mode`), zero inference cost, canonical `cosine` untouched. |
+| **1-Step `RecGen` Scheduled Latent Rollout (`--rec-scheduled-p 0.30`)** | Jointly with JEPA/EMA + `T=512`, collapses `160+192=352`-tok WikiText-2 `RecGen` drift from `KL=5.4447 / 15.1% agree` to **`KL=0.0001 / 100.0% agree`** at zero inference cost. | **KEEP** | Honest caveat: Rung 2 tested JEPA/EMA + `p=0.30` + `T=512` jointly, and 5-tok prompt forked at step `137`; if Rung 3 tunes further, isolate `p=0.30` vs `p=0.50` / `alpha=0.5`. |
+| **Symmetric Per-Token-Per-Head INT8 Global `KV` (`--kv-quant i8`)** | Exact `3.73×` `enc_kv_alloc` / `3.76×` `enc_kv_logical` reduction (`-20.2 MB` peak / `-4.0 MB` post-release at `8,192` ctx), 100% character-identical 64-tok outputs on both `5`-tok & `2,101`-tok prompts, zero retraining, zero speed penalty (`909.3` & `741.0 tok/s`), `0` lower dispatches. | **KEEP** | Strictly opt-in (`--kv-quant i8`), canonical `f32` untouched, 100% dual-release compatible. |
+
+---
+
+## 5. Unedited Verbatim BPE Completions (`smolphoton-135m-rung2.rfrt`, 64 Greedy Tokens)
+
+### Prompt 1: `"The history of science is"`
+- **Rung 2 FP32 `HierGen` AND `RecGen` (character-for-character identical):**  
+  `"The history of science is a very important part of the history of the history of the history.\nThe history of the history of the history of the history of the history of the history of the history of the history of the world.\nThe history of the history of the history of the world is the first time the history of the history of"`
+- **Rung 2 Standalone CLI `--quant i8 --mode recgen --release-lower-encoders` (`--kv-quant f32` AND `--kv-quant i8` character-for-character identical):**  
+  `"The history of science is a very important part of the history of the history of the history.\nThe history of the history of the history of the history of the history of the world is the first time the history of the history of the world. The first time the period of the period is the period of the period, and the period is"`
+
+### Prompt 2: `"In the early twentieth century,"`
+- **Rung 2 FP32 `HierGen` AND `RecGen` (character-for-character identical):**  
+  `"In the early twentieth century, the United States had a large number of states in the United States. The United States had a large number of states in the United States, with a population of 10,000,000,000,000,000,000,000,"`
+- **Rung 2 Standalone CLI `--quant i8 --kv-quant i8 --mode recgen --release-lower-encoders`:**  
+  `"In the early twentieth century, the United States had a large number of states in the United States. The United States had a large number of states in the United States, and the states had a large number of states. The states had a large number of states, with a population of 100,000,000,"`
+
+### Prompt 3 (`2,101` Tokens Ending With `"...Today, modern science integrates"`):
+- **Rung 2 Standalone CLI `--quant i8-nax16 --mode recgen --release-lower-encoders` (`--kv-quant f32` AND `--kv-quant i8` character-for-character identical):**  
+  `"...Today, modern science integrates the computational and computational modeling of the quantum data, and advances in the computational modeling of the quantum data.\nThe first step in the development of the quantum computing is to develop a quantum-based quantum algorithm that uses a quantum-based algorithm to generate a quantum-based quantum algorithm. The first step is to develop a"`
+
+*(Honest Qualitative Observation: Rung 2 now tracks the semantic domain of the prompt cleanly — including `"the United States"` on Prompt 2 and `"computational modeling of the quantum data"` after 2,101 tokens of scientific history — though `temp = 0` greedy decoding still falls into repetition loops, just as the dense `SmolLM2-135M` teacher itself does.)*
+
+---
+
+## 6. Verification Summary
+
+- `zig fmt --check build.zig src tests benchmarks`: PASS
+- `zig build -Dmetal-std=metal4.0`: PASS (`minos 26.0`, native Apple frameworks only via `otool -l` & `otool -L`)
+- `zig build -Dmetal-std=metal4.1`: PASS
+- `zig build -Doptimize=ReleaseFast`: PASS
+- `zig build test --summary all` (live Apple M5 Max): **128/128 tests passed** (all 123 existing canonical/vision/SWA tests untouched & passing + 5 new Rung 2 tests in `tests/rung2_test.zig`, `live_buffer_count == 0`).

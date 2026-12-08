@@ -46,6 +46,7 @@ pub const GenerateOpts = struct {
     mode: generation.GenerationMode = .hier_gen,
     backend: Backend = .metal,
     quant: metal.photon_weights.WeightPrecision = .f32,
+    kv_quant: metal.KvPrecision = .f32,
     max_tokens: usize = 64,
     release_lower_encoders: bool = false,
     seed: u64 = 0,
@@ -141,6 +142,12 @@ fn parseQuant(text: []const u8) CliError!metal.photon_weights.WeightPrecision {
     return error.InvalidArgument;
 }
 
+fn parseKvQuant(text: []const u8) CliError!metal.KvPrecision {
+    if (std.mem.eql(u8, text, "f32")) return .f32;
+    if (std.mem.eql(u8, text, "i8")) return .i8;
+    return error.InvalidArgument;
+}
+
 fn nextValue(args: []const []const u8, idx: *usize) CliError![]const u8 {
     if (idx.* + 1 >= args.len) return error.MissingArgument;
     idx.* += 1;
@@ -203,6 +210,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.backend = try parseBackend(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--quant")) {
                 opts.quant = try parseQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--kv-quant")) {
+                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--max-tokens")) {
                 const raw = try nextValue(args, &i);
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -237,6 +246,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             return error.InvalidArgument;
         }
         if (opts.quant.isQuantizedI8() and opts.backend != .metal) {
+            return error.InvalidArgument;
+        }
+        if (opts.kv_quant == .i8 and opts.backend != .metal) {
             return error.InvalidArgument;
         }
         opts.model_path = model_path orelse return error.MissingArgument;
@@ -320,6 +332,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --backend <metal|cpu>                  Execution backend (default: metal)
         \\  --quant <f32|i8|i8-nax16>              Weight precision on Metal (default: f32)
+        \\  --kv-quant <f32|i8>                    Coarse encoder KV cache precision on Metal (default: f32)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
         \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
         \\  --seed <S>                             Deterministic sampler seed (default: 0)
@@ -816,7 +829,15 @@ pub fn generateFromReaderWithTokenizer(
             defer weights.deinit();
             const load_comp = weights.compressionStats();
 
-            var session = try metal.MetalSession.init(allocator, &device, &kernels, &weights, sess_cfg);
+            var session = try metal.MetalSession.initWithKvPrecision(
+                allocator,
+                &device,
+                &kernels,
+                null,
+                &weights,
+                sess_cfg,
+                opts.kv_quant,
+            );
             defer session.deinit();
 
             const t0 = metal.profiler.hostTimeNs();
@@ -877,6 +898,24 @@ pub fn generateFromReaderWithTokenizer(
                     load_comp.resident_tensor_bytes,
                     load_comp.quantized_matrix_count,
                 });
+                {
+                    var fp32_enc_kv_ref: u64 = 0;
+                    for (session.enc_kv) |*c| {
+                        if (c.isAllocated()) {
+                            fp32_enc_kv_ref += 2 * @as(u64, @intCast(c.n_layers)) * @as(u64, @intCast(c.capacity)) * @as(u64, @intCast(c.n_kv_heads)) * @as(u64, @intCast(c.head_dim)) * @sizeOf(f32);
+                        }
+                    }
+                    const kv_ratio: f64 = if (mem.enc_kv_allocated_bytes > 0)
+                        @as(f64, @floatFromInt(fp32_enc_kv_ref)) / @as(f64, @floatFromInt(mem.enc_kv_allocated_bytes))
+                    else
+                        1.0;
+                    try out.print("kv_quant                       : {s} (enc_kv_alloc={d}B vs fp32_ref={d}B, ratio={d:.2}x)\n", .{
+                        opts.kv_quant.name(),
+                        mem.enc_kv_allocated_bytes,
+                        fp32_enc_kv_ref,
+                        kv_ratio,
+                    });
+                }
                 if (opts.quant.isQuantizedI8()) {
                     try out.print("int8_dispatches                : matvec={d} matmul={d} nax_w8a32={d} nax_w8a16={d}\n", .{
                         session.gpu_stats.int8_matvec_dispatches,
@@ -967,6 +1006,13 @@ pub fn generateFromReaderWithTokenizer(
                 try out.print(
                     "error: --quant {s} is only supported with --backend metal (CPU reference backend supports --quant f32 only)\n",
                     .{opts.quant.name()},
+                );
+                return error.InvalidArgument;
+            }
+            if (opts.kv_quant == .i8) {
+                try out.print(
+                    "error: --kv-quant {s} is only supported with --backend metal (CPU reference backend supports --kv-quant f32 only)\n",
+                    .{opts.kv_quant.name()},
                 );
                 return error.InvalidArgument;
             }

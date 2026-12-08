@@ -68,6 +68,13 @@ const CliOptions = struct {
     lambda_kl: f32 = 0.5,
     distill_temp: f32 = 2.0,
     alpha: f32 = 0.25,
+    rec_loss_mode: photon.RecLossMode = .cosine,
+    rec_ema_decay: f32 = 0.996,
+    rec_scheduled_p: f32 = 0.0,
+    long_eval: bool = false,
+    long_eval_seq_len: usize = 512,
+    long_drift_tokens: usize = 192,
+    eval_only: bool = false,
     log_every: usize = 0,
     eval_every: usize = 0,
     gen_tokens: usize = 48,
@@ -228,6 +235,36 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.alpha = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--rec-loss-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.rec_loss_mode = photon.RecLossMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--rec-ema-decay")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.rec_ema_decay = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.rec_ema_decay) or opts.rec_ema_decay < 0.0 or opts.rec_ema_decay >= 1.0) {
+                return error.InvalidArguments;
+            }
+        } else if (std.mem.eql(u8, arg, "--rec-scheduled-p")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.rec_scheduled_p = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.rec_scheduled_p) or opts.rec_scheduled_p < 0.0 or opts.rec_scheduled_p > 1.0) {
+                return error.InvalidArguments;
+            }
+        } else if (std.mem.eql(u8, arg, "--long-eval")) {
+            opts.long_eval = true;
+        } else if (std.mem.eql(u8, arg, "--long-eval-seq-len")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.long_eval_seq_len = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--long-drift-tokens")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.long_drift_tokens = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--eval-only")) {
+            opts.eval_only = true;
         } else if (std.mem.eql(u8, arg, "--log-every")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -277,6 +314,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
     }
     if (opts.seq_len < 16 or opts.seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.eval_seq_len < 16 or opts.eval_seq_len % 16 != 0) return error.InvalidArguments;
+    if (opts.long_eval_seq_len < 16 or opts.long_eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.batch_size == 0) return error.InvalidArguments;
     if ((opts.resume_path != null or opts.stage0_steps > 0) and !opts.phase1_steps_explicit) {
         opts.phase1_steps = 0;
@@ -783,6 +821,13 @@ pub fn main(init: std.process.Init) !void {
             \\  --lambda-kl <F>                Teacher KL distillation weight (default: 0.5)
             \\  --temp <F>                     Distillation temperature (default: 2.0)
             \\  --alpha <F>                    Recursive consistency L_rec weight (default: 0.25)
+            \\  --rec-loss-mode <cosine|jepa-smooth-l1>  L_rec formulation (default: cosine)
+            \\  --rec-ema-decay <F>            EMA momentum for JEPA lower encoder target in [0, 1) (default: 0.996)
+            \\  --rec-scheduled-p <F>          1-step RecGen scheduled latent rollout probability in [0, 1] (default: 0.0)
+            \\  --long-eval                    Run T=512 (> 4xW) WikiText-2 eval, conv[1] zeroing ablation & 192-tok RecGen drift
+            \\  --long-eval-seq-len <T>        Long-context eval window length divisible by 16 (default: 512)
+            \\  --long-drift-tokens <K>        Rollout steps for long RecGen drift audit (default: 192)
+            \\  --eval-only                    Evaluate --resume checkpoint (including --long-eval) without training or exporting
             \\  --log-every <N>                Log interval in steps (0 = auto)
             \\  --eval-every <N>               Mid-training held-out validation PPL eval interval (0 = end only)
             \\  --bench-speedup                Measure exact 1-step CPU vs Metal FP32 vs BF16-NAX speedup before training
@@ -917,7 +962,7 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
@@ -928,6 +973,9 @@ pub fn main(init: std.process.Init) !void {
         opts.phase1_steps,
         opts.phase2_steps,
         opts.kl_mode.name(),
+        opts.rec_loss_mode.name(),
+        opts.rec_ema_decay,
+        opts.rec_scheduled_p,
         opts.unfreeze_vocab,
         opts.alpha,
         opts.lambda_ce,
@@ -989,7 +1037,10 @@ pub fn main(init: std.process.Init) !void {
 
     // 2. Load & Tokenize Train and Held-Out Validation Splits in Parallel
     const t_corp_start = nowNs();
-    const train_tokens = try calibrate.loadWikiTextSplitParallel(gpa, io, opts.corpus_dir, "train_", &tok, num_threads);
+    const train_tokens: []u32 = if (opts.eval_only and opts.resume_path != null)
+        try gpa.alloc(u32, 0)
+    else
+        try calibrate.loadWikiTextSplitParallel(gpa, io, opts.corpus_dir, "train_", &tok, num_threads);
     defer gpa.free(train_tokens);
     const val_tokens = try calibrate.loadWikiTextSplitParallel(gpa, io, val_corpus_dir, "val_", &tok, num_threads);
     defer gpa.free(val_tokens);
@@ -1117,6 +1168,32 @@ pub fn main(init: std.process.Init) !void {
     });
     try out.flush();
 
+    if (opts.eval_only) {
+        if (opts.long_eval and opts.backend == .metal) {
+            try runLongContextAudit(
+                gpa,
+                &metal_dev.?,
+                &train_kernels.?,
+                &photon_kernels.?,
+                &teacher_runner.?,
+                &arm_a_w,
+                val_tokens,
+                prompt_ids,
+                opts,
+                out,
+            );
+        }
+        if (metal_dev) |*d| {
+            try out.print("Metal device accounting before teardown: live_buffers={d} peak_allocated={d} B\n", .{
+                d.accounting.live_buffer_count,
+                d.accounting.peak_allocated_bytes,
+            });
+        }
+        try out.print("Total pipeline wall-clock: {d:.2}s\n", .{formatSec(nowNs() -| t_pipeline_start)});
+        try out.flush();
+        return;
+    }
+
     // Optional Closed-Form FP64 Cholesky Ridge Regression Adapter Init before Step 1 of SGD!
     if (opts.ridge_init and opts.resume_path == null and opts.backend == .metal) {
         const ridge_n = @min(train_windows.len, @max(opts.ridge_windows, 1));
@@ -1161,7 +1238,12 @@ pub fn main(init: std.process.Init) !void {
         .lambda_ce = opts.lambda_ce,
         .lambda_kl = opts.lambda_kl,
         .temperature = opts.distill_temp,
-        .loss_cfg = .{ .alpha = opts.alpha, .stop_grad_target = true },
+        .loss_cfg = .{
+            .alpha = opts.alpha,
+            .stop_grad_target = true,
+            .rec_loss_mode = opts.rec_loss_mode,
+            .rec_ema_decay = opts.rec_ema_decay,
+        },
     };
 
     // Optional GPU-vs-CPU 1-step speedup benchmark (CPU vs Metal FP32 vs Metal BF16-NAX)
@@ -1270,7 +1352,12 @@ pub fn main(init: std.process.Init) !void {
                     .aux_enc1_weight = opts.stage0_aux_weight,
                     .aux_enc2_weight = opts.stage0_aux_weight,
                     .aux_dec2_weight = opts.stage0_aux_weight,
-                    .loss_cfg = .{ .alpha = opts.alpha, .stop_grad_target = true },
+                    .loss_cfg = .{
+                        .alpha = opts.alpha,
+                        .stop_grad_target = true,
+                        .rec_loss_mode = opts.rec_loss_mode,
+                        .rec_ema_decay = opts.rec_ema_decay,
+                    },
                 },
                 .tap_spec = tap_spec,
                 .log_every = s0_log_every,
@@ -1460,6 +1547,7 @@ pub fn main(init: std.process.Init) !void {
                 .eval_batch_size = 8,
                 .precision = effective_precision,
                 .kl_mode = opts.kl_mode,
+                .rec_scheduled_p = opts.rec_scheduled_p,
             },
             out,
         ) else try calibrate.calibratePhoton(
@@ -1615,6 +1703,21 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.writeAll("\"\n\n");
 
+    if (opts.long_eval and opts.backend == .metal) {
+        try runLongContextAudit(
+            gpa,
+            &metal_dev.?,
+            &train_kernels.?,
+            &photon_kernels.?,
+            &teacher_runner.?,
+            &final_w,
+            val_tokens,
+            prompt_ids,
+            opts,
+            out,
+        );
+    }
+
     if (metal_dev) |*d| {
         try out.print("Metal device accounting before teardown: live_buffers={d} peak_allocated={d} B\n", .{
             d.accounting.live_buffer_count,
@@ -1622,5 +1725,142 @@ pub fn main(init: std.process.Init) !void {
         });
     }
     try out.print("Total pipeline wall-clock: {d:.2}s\n", .{formatSec(nowNs() -| t_pipeline_start)});
+    try out.flush();
+}
+
+/// Runs the T=512 (> 4xW) held-out WikiText-2 evaluation, conv[1] coarse-prefix zeroing ablation,
+/// and 192-token long-horizon RecGen drift audit on Apple Silicon Metal (exact FP32).
+fn runLongContextAudit(
+    allocator: std.mem.Allocator,
+    device: *metal.Device,
+    train_kernels: *const metal.TrainKernelLib,
+    photon_kernels: *const metal.PhotonKernelLib,
+    teacher_runner: *metal_distill.MetalTeacherRunner,
+    weights: *const photon.PhotonWeights,
+    val_tokens: []const u32,
+    prompt_ids: []const u32,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const t0 = nowNs();
+    const long_T = opts.long_eval_seq_len;
+    const long_windows = try calibrate.buildPackedWindows(allocator, val_tokens, long_T, long_T, 64);
+    defer allocator.free(long_windows);
+
+    try out.print("\n=== Long-Context (T={d} > 4xW) & Coarse-Prefix Ablation Audit (Exact FP32) ===\n", .{long_T});
+    if (long_windows.len == 0) {
+        try out.print("  skipped: val_tokens ({d}) < long_eval_seq_len ({d})\n", .{ val_tokens.len, long_T });
+        try out.flush();
+        return;
+    }
+
+    const teacher_long = try teacher_runner.evalTeacherTokenNllMetal(long_windows, 4);
+
+    var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(
+        allocator,
+        device,
+        train_kernels,
+        photon_kernels,
+        null,
+        weights.config,
+        .f32,
+    );
+    defer eval_eng.deinit();
+    try eval_eng.uploadWeights(weights);
+
+    const cos_cfg = photon.LossConfig{ .alpha = opts.alpha, .stop_grad_target = true, .rec_loss_mode = .cosine };
+    const jepa_cfg = photon.LossConfig{ .alpha = opts.alpha, .stop_grad_target = true, .rec_loss_mode = .jepa_smooth_l1 };
+
+    const long_on = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, false);
+    const long_jepa = try eval_eng.evalWindowsMetalWithOptions(long_windows, jepa_cfg, 4, false);
+    const long_no_coarse = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, true);
+
+    const delta_nll = long_no_coarse.token_nll - long_on.token_nll;
+    const delta_ppl = long_no_coarse.perplexity - long_on.perplexity;
+    const rel_pct = if (long_on.perplexity > 0.0) (delta_ppl / long_on.perplexity) * 100.0 else 0.0;
+
+    try out.print("  long_windows ({d} x {d} = {d} targets, W={d})\n", .{
+        long_windows.len,
+        long_T,
+        long_on.total_targets,
+        weights.config.local_swa_window,
+    });
+    try out.print("  teacher_val_nll_{d}         : {d:.4}  teacher_val_ppl_{d} = {d:.3}\n", .{
+        long_T,
+        teacher_long.token_nll,
+        long_T,
+        teacher_long.perplexity,
+    });
+    try out.print("  val_nll_{d} (conv[1] ON)    : {d:.4}  val_ppl_{d}         = {d:.3}  (lrec_cos={d:.4}, lrec_jepa={d:.4})\n", .{
+        long_T,
+        long_on.token_nll,
+        long_T,
+        long_on.perplexity,
+        long_on.rec_loss,
+        long_jepa.rec_loss,
+    });
+    try out.print("  val_nll_{d} (conv[1] ZEROED): {d:.4}  val_ppl_{d}_no_coarse = {d:.3}  (delta_nll={s}{d:.4}, delta_ppl={s}{d:.3} / {s}{d:.2}%)\n", .{
+        long_T,
+        long_no_coarse.token_nll,
+        long_T,
+        long_no_coarse.perplexity,
+        if (delta_nll >= 0.0) "+" else "",
+        delta_nll,
+        if (delta_ppl >= 0.0) "+" else "",
+        delta_ppl,
+        if (rel_pct >= 0.0) "+" else "",
+        rel_pct,
+    });
+
+    const supports_recgen = !(weights.config.num_levels == 1 and weights.config.d_0_enc != weights.config.d0Dec());
+    if (supports_recgen and opts.long_drift_tokens > 0) {
+        const d_short = try metal_distill.measureRolloutDriftMetal(
+            allocator,
+            device,
+            photon_kernels,
+            weights,
+            prompt_ids,
+            .hier_gen,
+            .rec_gen,
+            opts.long_drift_tokens,
+            .{ .mode = .greedy },
+        );
+        try out.print("  long_recgen_drift ({d} tok, prompt={d} tok)  : mean_kl={d:.4} max_kl={d:.4} max_logit={d:.4} cos_dist={d:.4} agree={d:.1}% first_div={any}\n", .{
+            opts.long_drift_tokens,
+            prompt_ids.len,
+            d_short.mean_kl_divergence,
+            d_short.max_kl_divergence,
+            d_short.max_logit_abs_diff,
+            d_short.mean_rec_cosine_distance,
+            d_short.token_agreement_rate * 100.0,
+            d_short.first_token_divergence_step,
+        });
+
+        const long_prompt_len = @min(@as(usize, 160), val_tokens.len);
+        if (long_prompt_len >= 32) {
+            const d_long = try metal_distill.measureRolloutDriftMetal(
+                allocator,
+                device,
+                photon_kernels,
+                weights,
+                val_tokens[0..long_prompt_len],
+                .hier_gen,
+                .rec_gen,
+                opts.long_drift_tokens,
+                .{ .mode = .greedy },
+            );
+            try out.print("  long_recgen_drift ({d} tok, val_prompt={d} tok): mean_kl={d:.4} max_kl={d:.4} max_logit={d:.4} cos_dist={d:.4} agree={d:.1}% first_div={any}\n", .{
+                opts.long_drift_tokens,
+                long_prompt_len,
+                d_long.mean_kl_divergence,
+                d_long.max_kl_divergence,
+                d_long.max_logit_abs_diff,
+                d_long.mean_rec_cosine_distance,
+                d_long.token_agreement_rate * 100.0,
+                d_long.first_token_divergence_step,
+            });
+        }
+    }
+    try out.print("  long_eval_elapsed_s          : {d:.2}s\n\n", .{formatSec(nowNs() -| t0)});
     try out.flush();
 }

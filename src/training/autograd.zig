@@ -378,6 +378,60 @@ pub fn cosineDistanceBackward(
     }
 }
 
+/// Exact FP32 Smooth-L1 mean backward for `L = (1 / D) * sum_d SmoothL1_beta(pred[d] - target[d])`.
+/// Accumulates `scale * dL/d(pred)` into `d_pred_accum`, and when `d_target_accum != null`,
+/// accumulates `scale * dL/d(target) = -scale * dL/d(pred)` into `d_target_accum`.
+pub fn smoothL1MeanBackward(
+    pred: []const f32,
+    target: []const f32,
+    beta: f32,
+    scale: f32,
+    d_pred_accum: []f32,
+    d_target_accum: ?[]f32,
+) void {
+    std.debug.assert(pred.len == target.len and pred.len == d_pred_accum.len and pred.len > 0 and beta > 0.0);
+    if (d_target_accum) |dt| std.debug.assert(dt.len == target.len);
+
+    const inv_dim: f32 = scale / @as(f32, @floatFromInt(pred.len));
+    const inv_beta: f32 = 1.0 / beta;
+    for (0..pred.len) |d| {
+        const diff = pred[d] - target[d];
+        const abs_e = @abs(diff);
+        const g: f32 = if (abs_e < beta)
+            diff * inv_beta * inv_dim
+        else if (diff > 0.0)
+            inv_dim
+        else
+            -inv_dim;
+        d_pred_accum[d] += g;
+        if (d_target_accum) |dt| {
+            dt[d] -= g;
+        }
+    }
+}
+
+/// Dispatches exact backward for configured `L_rec` mode (`cosine` or `jepa_smooth_l1`, ADR-0003).
+pub fn recUnitLossBackward(
+    pred: []const f32,
+    target: []const f32,
+    loss_cfg: LossConfig,
+    scale: f32,
+    d_pred_accum: []f32,
+    d_target_accum: ?[]f32,
+) void {
+    switch (loss_cfg.rec_loss_mode) {
+        .cosine => cosineDistanceBackward(pred, target, loss_cfg.rec_eps, scale, d_pred_accum, d_target_accum),
+        .jepa_smooth_l1 => {
+            if (loss_cfg.rec_cos_weight > 0.0) {
+                cosineDistanceBackward(pred, target, loss_cfg.rec_eps, scale * loss_cfg.rec_cos_weight, d_pred_accum, d_target_accum);
+            }
+            if (loss_cfg.rec_l1_weight > 0.0) {
+                smoothL1MeanBackward(pred, target, loss_cfg.rec_smooth_l1_beta, scale * loss_cfg.rec_l1_weight, d_pred_accum, d_target_accum);
+            }
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Transformer Stack Cached Forward & Exact Backward
 // ---------------------------------------------------------------------------

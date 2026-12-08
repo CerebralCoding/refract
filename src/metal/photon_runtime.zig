@@ -25,6 +25,7 @@ const MetalVisionReleaseReport = vision_weights.MetalVisionReleaseReport;
 const TransformerLayerConfig = photon_kernels.TransformerLayerConfig;
 const TransformerScratchBuffers = photon_kernels.TransformerScratchBuffers;
 const KvCacheBuffers = photon_kernels.KvCacheBuffers;
+pub const KvPrecision = photon_kernels.KvPrecision;
 const MetalPhotonWeights = photon_weights.MetalPhotonWeights;
 const WeightPrecision = photon_weights.WeightPrecision;
 const MetalLinearWeight = photon_weights.MetalLinearWeight;
@@ -153,14 +154,19 @@ const TransformerScratchLayout = struct {
 
 /// Private GPU KV cache for one PHOTON Transformer stack (`[n_layers, capacity, n_kv_heads, head_dim]`).
 /// Tracks active logical length `len <= capacity` and reports logical vs allocated GPU bytes separately.
+/// Supports exact FP32 (`.f32`, default) and symmetric per-token-per-head INT8 (`.i8`, ADR-0003).
 pub const MetalKvCache = struct {
     n_layers: usize,
     n_kv_heads: usize,
     head_dim: usize,
     capacity: usize,
     len: usize,
+    precision: KvPrecision = .f32,
     layer_bytes: u64,
     v_base_offset: u64,
+    scale_layer_bytes: u64 = 0,
+    k_scales_offset: u64 = 0,
+    v_scales_offset: u64 = 0,
     total_logical_capacity_bytes: u64,
     buf: ?Buffer,
 
@@ -171,12 +177,58 @@ pub const MetalKvCache = struct {
         head_dim: usize,
         capacity: usize,
     ) RuntimeError!MetalKvCache {
+        return initWithPrecision(device, n_layers, n_kv_heads, head_dim, capacity, .f32);
+    }
+
+    pub fn initWithPrecision(
+        device: *Device,
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        precision: KvPrecision,
+    ) RuntimeError!MetalKvCache {
         const kv_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.ShapeOverflow;
         const per_layer_elems = std.math.mul(usize, capacity, kv_dim) catch return error.ShapeOverflow;
-        const layer_bytes = try checkedFloatBytes(per_layer_elems);
+
+        if (precision == .f32) {
+            const layer_bytes = try checkedFloatBytes(per_layer_elems);
+            const k_total_bytes = std.math.mul(u64, @intCast(n_layers), layer_bytes) catch return error.ByteSizeOverflow;
+            const v_base_offset = alignUp(k_total_bytes, SLICE_ALIGN);
+            const total_logical = std.math.add(u64, v_base_offset, k_total_bytes) catch return error.ByteSizeOverflow;
+
+            var cache = MetalKvCache{
+                .n_layers = n_layers,
+                .n_kv_heads = n_kv_heads,
+                .head_dim = head_dim,
+                .capacity = capacity,
+                .len = 0,
+                .precision = .f32,
+                .layer_bytes = layer_bytes,
+                .v_base_offset = v_base_offset,
+                .scale_layer_bytes = 0,
+                .k_scales_offset = 0,
+                .v_scales_offset = 0,
+                .total_logical_capacity_bytes = total_logical,
+                .buf = null,
+            };
+            try cache.ensureAllocated(device);
+            return cache;
+        }
+
+        // Symmetric per-token-per-head INT8: `[n_layers, capacity, n_kv_heads, head_dim]` i8 + `[n_layers, capacity, n_kv_heads]` f32 scales
+        const raw_q_layer_bytes: u64 = @intCast(per_layer_elems);
+        const layer_bytes = if (capacity == 0) 0 else alignUp(raw_q_layer_bytes, SLICE_ALIGN);
         const k_total_bytes = std.math.mul(u64, @intCast(n_layers), layer_bytes) catch return error.ByteSizeOverflow;
         const v_base_offset = alignUp(k_total_bytes, SLICE_ALIGN);
-        const total_logical = std.math.add(u64, v_base_offset, k_total_bytes) catch return error.ByteSizeOverflow;
+        const k_scales_offset = alignUp(std.math.add(u64, v_base_offset, k_total_bytes) catch return error.ByteSizeOverflow, SLICE_ALIGN);
+
+        const scale_elems = std.math.mul(usize, capacity, n_kv_heads) catch return error.ShapeOverflow;
+        const raw_scale_bytes = try checkedFloatBytes(scale_elems);
+        const scale_layer_bytes = if (capacity == 0) 0 else alignUp(raw_scale_bytes, SLICE_ALIGN);
+        const scales_total = std.math.mul(u64, @intCast(n_layers), scale_layer_bytes) catch return error.ByteSizeOverflow;
+        const v_scales_offset = alignUp(std.math.add(u64, k_scales_offset, scales_total) catch return error.ByteSizeOverflow, SLICE_ALIGN);
+        const total_logical = std.math.add(u64, v_scales_offset, scales_total) catch return error.ByteSizeOverflow;
 
         var cache = MetalKvCache{
             .n_layers = n_layers,
@@ -184,8 +236,12 @@ pub const MetalKvCache = struct {
             .head_dim = head_dim,
             .capacity = capacity,
             .len = 0,
+            .precision = .i8,
             .layer_bytes = layer_bytes,
             .v_base_offset = v_base_offset,
+            .scale_layer_bytes = scale_layer_bytes,
+            .k_scales_offset = k_scales_offset,
+            .v_scales_offset = v_scales_offset,
             .total_logical_capacity_bytes = total_logical,
             .buf = null,
         };
@@ -219,14 +275,18 @@ pub const MetalKvCache = struct {
         return self.buf != null;
     }
 
-    /// Logical byte footprint of active KV entries per PHOTON_SPEC §3.6 & §6.4:
-    /// `2 * n_layers * len * n_kv_heads * head_dim * sizeof(f32)`.
+    /// Logical byte footprint of active KV entries:
+    /// - `.f32`: `2 * n_layers * len * n_kv_heads * head_dim * sizeof(f32)` (PHOTON_SPEC §3.6 & §6.4).
+    /// - `.i8`: `2 * n_layers * len * n_kv_heads * (head_dim * sizeof(i8) + sizeof(f32))` (ADR-0003).
     pub fn logicalBytes(self: *const MetalKvCache) u64 {
         const layers_u64: u64 = @intCast(self.n_layers);
         const len_u64: u64 = @intCast(self.len);
         const heads_u64: u64 = @intCast(self.n_kv_heads);
         const hd_u64: u64 = @intCast(self.head_dim);
-        return 2 * layers_u64 * len_u64 * heads_u64 * hd_u64 * @sizeOf(f32);
+        return switch (self.precision) {
+            .f32 => 2 * layers_u64 * len_u64 * heads_u64 * hd_u64 * @sizeOf(f32),
+            .i8 => 2 * layers_u64 * len_u64 * heads_u64 * (hd_u64 * @sizeOf(i8) + @sizeOf(f32)),
+        };
     }
 
     /// Metal `allocatedSize` bytes currently backed on GPU (`0` when released or `capacity == 0`).
@@ -243,10 +303,22 @@ pub const MetalKvCache = struct {
         std.debug.assert(layer_idx < self.n_layers);
         const b = if (self.buf) |*buf_ref| buf_ref else return error.KvCacheOverflow;
         const off = @as(u64, @intCast(layer_idx)) * self.layer_bytes;
+        if (self.precision == .i8) {
+            const s_off = @as(u64, @intCast(layer_idx)) * self.scale_layer_bytes;
+            return .{
+                .k_cache = BufferSlice.at(b, off),
+                .v_cache = BufferSlice.at(b, self.v_base_offset + off),
+                .max_seq = self.capacity,
+                .k_scales = BufferSlice.at(b, self.k_scales_offset + s_off),
+                .v_scales = BufferSlice.at(b, self.v_scales_offset + s_off),
+                .precision = .i8,
+            };
+        }
         return .{
             .k_cache = BufferSlice.at(b, off),
             .v_cache = BufferSlice.at(b, self.v_base_offset + off),
             .max_seq = self.capacity,
+            .precision = .f32,
         };
     }
 };
@@ -525,36 +597,73 @@ fn encodeTransformerLayerQuantized(
     try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
     enc.memoryBarrier();
 
-    // 7. GPU-side KV cache append
-    try kernels.encodeKvCacheAppend(
-        enc,
-        scratch.k,
-        scratch.v,
-        kv_cache.k_cache,
-        kv_cache.v_cache,
-        seq_len,
-        cfg.n_kv_heads,
-        cfg.head_dim,
-        cache_offset,
-        kv_cache.max_seq,
-    );
-    enc.memoryBarrier();
+    // 7-8. GPU-side KV cache append + Causal multi-head / GQA SDPA
+    if (kv_cache.precision == .i8) {
+        const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
+        const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
+        try kernels.encodeKvCacheAppendI8(
+            enc,
+            scratch.k,
+            scratch.v,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            ks,
+            vs,
+            seq_len,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+            kv_cache.max_seq,
+        );
+        enc.memoryBarrier();
 
-    // 8. Causal multi-head / GQA SDPA (`q_pos_offset = cache_offset` so RoPE `pos_offset` may differ for chunk-k prefixes)
-    try kernels.encodeCausalSdpa(
-        enc,
-        scratch.q,
-        kv_cache.k_cache,
-        kv_cache.v_cache,
-        scratch.attn_ctx,
-        seq_len,
-        kv_len,
-        cfg.n_heads,
-        cfg.n_kv_heads,
-        cfg.head_dim,
-        cache_offset,
-    );
-    enc.memoryBarrier();
+        try kernels.encodeCausalSdpaKvI8(
+            enc,
+            scratch.q,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            ks,
+            vs,
+            scratch.attn_ctx,
+            seq_len,
+            kv_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+        );
+        enc.memoryBarrier();
+    } else {
+        try kernels.encodeKvCacheAppend(
+            enc,
+            scratch.k,
+            scratch.v,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            seq_len,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+            kv_cache.max_seq,
+        );
+        enc.memoryBarrier();
+
+        // 8. Causal multi-head / GQA SDPA (`q_pos_offset = cache_offset` so RoPE `pos_offset` may differ for chunk-k prefixes)
+        try kernels.encodeCausalSdpa(
+            enc,
+            scratch.q,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            scratch.attn_ctx,
+            seq_len,
+            kv_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+        );
+        enc.memoryBarrier();
+    }
 
     // 9. Output projection W_o
     try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
@@ -1157,6 +1266,7 @@ pub const MetalSession = struct {
     owned_vision_kernels: ?VisionKernelLib,
     weights: *const MetalPhotonWeights,
     config: SessionConfig,
+    kv_precision: KvPrecision = .f32,
     sampler: generation.Sampler,
     counters: GenerationCounters,
     profiler: Profiler,
@@ -1222,7 +1332,7 @@ pub const MetalSession = struct {
         weights: *const MetalPhotonWeights,
         config: SessionConfig,
     ) RuntimeError!MetalSession {
-        return initWithInt8Kernels(allocator, device, kernels, null, weights, config);
+        return initWithKvPrecision(allocator, device, kernels, null, weights, config, .f32);
     }
 
     pub fn initWithInt8Kernels(
@@ -1232,6 +1342,18 @@ pub const MetalSession = struct {
         borrowed_int8_kernels: ?*const Int8KernelLib,
         weights: *const MetalPhotonWeights,
         config: SessionConfig,
+    ) RuntimeError!MetalSession {
+        return initWithKvPrecision(allocator, device, kernels, borrowed_int8_kernels, weights, config, .f32);
+    }
+
+    pub fn initWithKvPrecision(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        kernels: *const PhotonKernelLib,
+        borrowed_int8_kernels: ?*const Int8KernelLib,
+        weights: *const MetalPhotonWeights,
+        config: SessionConfig,
+        kv_precision: KvPrecision,
     ) RuntimeError!MetalSession {
         const cfg = &weights.config;
         try cfg.validate();
@@ -1270,7 +1392,7 @@ pub const MetalSession = struct {
         }
         for (0..num_levels) |lvl| {
             const cap = config.max_context_tokens / cum_strides[lvl + 1];
-            enc_kv[lvl] = try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, cap);
+            enc_kv[lvl] = try MetalKvCache.initWithPrecision(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, cap, kv_precision);
             enc_init += 1;
         }
 
@@ -1359,6 +1481,7 @@ pub const MetalSession = struct {
             .owned_vision_kernels = null,
             .weights = weights,
             .config = config,
+            .kv_precision = kv_precision,
             .sampler = sampler,
             .counters = .{},
             .profiler = Profiler.init(true),

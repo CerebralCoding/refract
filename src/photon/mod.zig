@@ -27,5 +27,6 @@ pub const LevelTrace = forward.LevelTrace;
 pub const ForwardTrace = forward.ForwardTrace;
 pub const ForwardOutput = forward.ForwardOutput;
 
+pub const RecLossMode = loss.RecLossMode;
 pub const LossConfig = loss.LossConfig;
 pub const LossResult = loss.LossResult;

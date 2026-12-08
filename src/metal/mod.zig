@@ -44,6 +44,7 @@ pub const TransformerLayerConfig = photon_kernels.TransformerLayerConfig;
 pub const TransformerLayerBuffers = photon_kernels.TransformerLayerBuffers;
 pub const TransformerScratchBuffers = photon_kernels.TransformerScratchBuffers;
 pub const KvCacheBuffers = photon_kernels.KvCacheBuffers;
+pub const KvPrecision = photon_kernels.KvPrecision;
 
 pub const UploadOptions = photon_weights.UploadOptions;
 pub const MetalWeightsReleaseReport = photon_weights.MetalWeightsReleaseReport;
