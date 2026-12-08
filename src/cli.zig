@@ -675,6 +675,12 @@ pub fn inspectReader(
     try out.print("start_latent_mode              : {s}\n", .{@tagName(meta.start_latent_mode)});
     try out.print("rope_theta                     : {d:.1}\n", .{meta.rope_theta});
     try out.print("norm_eps                       : {e:.2}\n", .{meta.norm_eps});
+    if (meta.local_swa_window > 0) {
+        try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
+            meta.local_swa_window,
+            @as(u64, meta.local_swa_window) + 1,
+        });
+    }
 
     for (0..meta.num_levels) |lvl| {
         const lm = meta.levels[lvl];
@@ -912,6 +918,14 @@ pub fn generateFromReaderWithTokenizer(
                     mem.dec_kv_logical_bytes,
                     mem.dec_kv_allocated_bytes,
                 });
+                if (weights.config.local_swa_window > 0) {
+                    try out.print("memory.swa_ring_bytes          : window={d} ring_slots={d} logical={d} alloc={d}\n", .{
+                        weights.config.local_swa_window,
+                        @as(u64, weights.config.local_swa_window) + 1,
+                        session.swaKvLogicalBytes(),
+                        session.swaKvAllocatedBytes(),
+                    });
+                }
                 try out.print("memory.weights_bytes           : logical={d} allocated={d} (lower_released={})\n", .{
                     mem.weights_logical_bytes,
                     mem.weights_allocated_bytes,

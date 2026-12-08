@@ -103,6 +103,7 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
         .norm_eps = cfg.norm_eps,
         .start_latent_mode = toModelStartLatentMode(cfg.start_latent_mode),
         .dtype = .f32,
+        .local_swa_window = cfg.local_swa_window,
     });
 }
 
@@ -165,6 +166,7 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             .level1_chunker_type = toPhotonChunkerType(l0.chunker_type),
             .chunker_type = higher_chunker_type,
             .start_latent_mode = toPhotonStartLatentMode(meta.start_latent_mode),
+            .local_swa_window = meta.local_swa_window,
         },
     );
 }

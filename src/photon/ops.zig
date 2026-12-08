@@ -289,6 +289,326 @@ pub fn transformerStackForward(
     rmsNormRows(h, final_norm, cfg.norm_eps, seq_len, d, out);
 }
 
+/// Optional per-layer KV capture buffers populated by `swaDecoderStackForward` during cached prefill.
+/// - `last_pref_k` / `last_pref_v`: `[n_layers, r_1, kv_dim]` capturing the final chunk's ephemeral prefix KV.
+/// - `swa_ring_k` / `swa_ring_v`: `[n_layers, W + 1, kv_dim]` capturing the tail `min(num_tokens, W + 1)` token KVs
+///   at ring slots `p % (W + 1)`.
+pub const SwaKvCapture = struct {
+    last_pref_k: ?[]f32 = null,
+    last_pref_v: ?[]f32 = null,
+    last_pref_stride: usize = 0,
+    swa_ring_k: ?[]f32 = null,
+    swa_ring_v: ?[]f32 = null,
+    swa_ring_stride: usize = 0,
+};
+
+/// Single-layer split-region SWA attention for `dec[1]` (ADR-0002):
+/// - Ephemeral prefix `U_k[0..r_1-1]` uses RoPE `k * c_1 + r` and self-attends strictly causally within `0..r`.
+/// - Token `t[p]` (`k = p / c_1`) uses RoPE `p + r_1` and attends causally to:
+///   1. `U_k[0..r_1-1]` (`r_1` slots)
+///   2. `t[max(0, p - W)..p]` (inclusive, `<= W + 1` slots)
+///   in exact chronological order `[prefix 0..r_1-1, tokens q_start..p]`.
+pub fn swaSplitRegionAttentionLayer(
+    allocator: std.mem.Allocator,
+    norm_pref: []const f32,
+    norm_tok: []const f32,
+    w_q: []const f32,
+    w_k: []const f32,
+    w_v: []const f32,
+    w_o: []const f32,
+    num_chunks: usize,
+    r_1: usize,
+    c_1: usize,
+    num_tokens: usize,
+    swa_window: usize,
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    out_pref: []f32,
+    out_tok: []f32,
+    capture: ?SwaKvCapture,
+    layer_idx: usize,
+) Error!void {
+    std.debug.assert(num_chunks >= 1 and r_1 >= 1 and c_1 >= 1 and swa_window >= 1);
+    const total_pref_rows = num_chunks * r_1;
+    std.debug.assert(norm_pref.len == total_pref_rows * d_model and out_pref.len == total_pref_rows * d_model);
+    std.debug.assert(norm_tok.len == num_tokens * d_model and out_tok.len == num_tokens * d_model);
+
+    const q_dim = n_heads * head_dim;
+    const kv_dim = n_kv_heads * head_dim;
+    const group_size = n_heads / n_kv_heads;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    const ring_cap = swa_window + 1;
+
+    const q_pref = try allocator.alloc(f32, total_pref_rows * q_dim);
+    defer allocator.free(q_pref);
+    const k_pref = try allocator.alloc(f32, total_pref_rows * kv_dim);
+    defer allocator.free(k_pref);
+    const v_pref = try allocator.alloc(f32, total_pref_rows * kv_dim);
+    defer allocator.free(v_pref);
+    const ctx_pref = try allocator.alloc(f32, total_pref_rows * q_dim);
+    defer allocator.free(ctx_pref);
+
+    linear(norm_pref, w_q, null, total_pref_rows, d_model, q_dim, q_pref);
+    linear(norm_pref, w_k, null, total_pref_rows, d_model, kv_dim, k_pref);
+    linear(norm_pref, w_v, null, total_pref_rows, d_model, kv_dim, v_pref);
+
+    for (0..num_chunks) |k| {
+        const q_off = k * r_1 * q_dim;
+        const kv_off = k * r_1 * kv_dim;
+        applyRopeInPlace(q_pref[q_off .. q_off + r_1 * q_dim], r_1, n_heads, head_dim, k * c_1, rope_theta);
+        applyRopeInPlace(k_pref[kv_off .. kv_off + r_1 * kv_dim], r_1, n_kv_heads, head_dim, k * c_1, rope_theta);
+    }
+
+    const q_tok = try allocator.alloc(f32, num_tokens * q_dim);
+    defer allocator.free(q_tok);
+    const k_tok = try allocator.alloc(f32, num_tokens * kv_dim);
+    defer allocator.free(k_tok);
+    const v_tok = try allocator.alloc(f32, num_tokens * kv_dim);
+    defer allocator.free(v_tok);
+    const ctx_tok = try allocator.alloc(f32, num_tokens * q_dim);
+    defer allocator.free(ctx_tok);
+
+    if (num_tokens > 0) {
+        linear(norm_tok, w_q, null, num_tokens, d_model, q_dim, q_tok);
+        linear(norm_tok, w_k, null, num_tokens, d_model, kv_dim, k_tok);
+        linear(norm_tok, w_v, null, num_tokens, d_model, kv_dim, v_tok);
+        applyRopeInPlace(q_tok, num_tokens, n_heads, head_dim, r_1, rope_theta);
+        applyRopeInPlace(k_tok, num_tokens, n_kv_heads, head_dim, r_1, rope_theta);
+    }
+
+    if (capture) |cap| {
+        if (cap.last_pref_k) |dst_k| {
+            const dst_v = cap.last_pref_v.?;
+            const src_off = (num_chunks - 1) * r_1 * kv_dim;
+            const dst_off = layer_idx * cap.last_pref_stride;
+            @memcpy(dst_k[dst_off .. dst_off + r_1 * kv_dim], k_pref[src_off .. src_off + r_1 * kv_dim]);
+            @memcpy(dst_v[dst_off .. dst_off + r_1 * kv_dim], v_pref[src_off .. src_off + r_1 * kv_dim]);
+        }
+        if (cap.swa_ring_k) |dst_rk| {
+            if (num_tokens > 0) {
+                const dst_rv = cap.swa_ring_v.?;
+                const dst_layer_off = layer_idx * cap.swa_ring_stride;
+                const tail_start: usize = if (num_tokens > ring_cap) num_tokens - ring_cap else 0;
+                for (tail_start..num_tokens) |p| {
+                    const slot = p % ring_cap;
+                    const src_off = p * kv_dim;
+                    const dst_off = dst_layer_off + slot * kv_dim;
+                    @memcpy(dst_rk[dst_off .. dst_off + kv_dim], k_tok[src_off .. src_off + kv_dim]);
+                    @memcpy(dst_rv[dst_off .. dst_off + kv_dim], v_tok[src_off .. src_off + kv_dim]);
+                }
+            }
+        }
+    }
+
+    const max_keys = r_1 + ring_cap;
+    const scores = try allocator.alloc(f32, max_keys);
+    defer allocator.free(scores);
+
+    // 1. Ephemeral prefix causal self-attention within each chunk k (0..r).
+    for (0..num_chunks) |k| {
+        const pref_q_base = k * r_1 * q_dim;
+        const pref_kv_base = k * r_1 * kv_dim;
+        for (0..r_1) |r| {
+            for (0..n_heads) |h| {
+                const kv_h = h / group_size;
+                const q_vec = q_pref[pref_q_base + (r * n_heads + h) * head_dim ..][0..head_dim];
+
+                var max_score: f32 = -std.math.inf(f32);
+                for (0..r + 1) |kr| {
+                    const k_vec = k_pref[pref_kv_base + (kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    var dot: f32 = 0.0;
+                    for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
+                    const s = dot * scale;
+                    scores[kr] = s;
+                    if (s > max_score) max_score = s;
+                }
+
+                var sum_exp: f32 = 0.0;
+                for (0..r + 1) |kr| {
+                    const e = @exp(scores[kr] - max_score);
+                    scores[kr] = e;
+                    sum_exp += e;
+                }
+                const inv_sum = 1.0 / sum_exp;
+
+                const out_head = ctx_pref[pref_q_base + (r * n_heads + h) * head_dim ..][0..head_dim];
+                @memset(out_head, 0.0);
+                for (0..r + 1) |kr| {
+                    const prob = scores[kr] * inv_sum;
+                    const v_vec = v_pref[pref_kv_base + (kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
+                }
+            }
+        }
+    }
+
+    // 2. Token split-region SWA attention: Region 1 = U_k[0..r_1-1], Region 2 = t[max(0, p-W)..p].
+    for (0..num_tokens) |p| {
+        const k = p / c_1;
+        const pref_kv_base = k * r_1 * kv_dim;
+        const q_start: usize = if (p > swa_window) p - swa_window else 0;
+        const tok_keys = p - q_start + 1;
+        const total_keys = r_1 + tok_keys;
+
+        for (0..n_heads) |h| {
+            const kv_h = h / group_size;
+            const q_vec = q_tok[(p * n_heads + h) * head_dim ..][0..head_dim];
+
+            var max_score: f32 = -std.math.inf(f32);
+            for (0..r_1) |kr| {
+                const k_vec = k_pref[pref_kv_base + (kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                var dot: f32 = 0.0;
+                for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
+                const s = dot * scale;
+                scores[kr] = s;
+                if (s > max_score) max_score = s;
+            }
+            for (0..tok_keys) |ti| {
+                const q_pos = q_start + ti;
+                const k_vec = k_tok[(q_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                var dot: f32 = 0.0;
+                for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
+                const s = dot * scale;
+                scores[r_1 + ti] = s;
+                if (s > max_score) max_score = s;
+            }
+
+            var sum_exp: f32 = 0.0;
+            for (0..total_keys) |idx| {
+                const e = @exp(scores[idx] - max_score);
+                scores[idx] = e;
+                sum_exp += e;
+            }
+            const inv_sum = 1.0 / sum_exp;
+
+            const out_head = ctx_tok[(p * n_heads + h) * head_dim ..][0..head_dim];
+            @memset(out_head, 0.0);
+            for (0..r_1) |kr| {
+                const prob = scores[kr] * inv_sum;
+                const v_vec = v_pref[pref_kv_base + (kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
+            }
+            for (0..tok_keys) |ti| {
+                const q_pos = q_start + ti;
+                const prob = scores[r_1 + ti] * inv_sum;
+                const v_vec = v_tok[(q_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
+            }
+        }
+    }
+
+    linear(ctx_pref, w_o, null, total_pref_rows, q_dim, d_model, out_pref);
+    if (num_tokens > 0) {
+        linear(ctx_tok, w_o, null, num_tokens, q_dim, d_model, out_tok);
+    }
+}
+
+/// Full `N`-layer `dec[1]` stack with split-region SWA (`W = cfg.local_swa_window > 0`, ADR-0002).
+/// Shared between uncached `forward()` and cached `prefill()` so summation order is 100% bit-identical.
+pub fn swaDecoderStackForward(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    stack: *const TransformerStackWeights,
+    prefixes: []const f32,
+    tokens: []const f32,
+    num_chunks: usize,
+    r_1: usize,
+    c_1: usize,
+    num_tokens: usize,
+    out_prefix0_last: ?[]f32,
+    out_tokens: []f32,
+    capture: ?SwaKvCapture,
+) Error!void {
+    const d = cfg.d_model;
+    const swa_window: usize = cfg.local_swa_window;
+    std.debug.assert(swa_window > 0 and num_chunks >= 1 and r_1 >= 1 and c_1 >= 1);
+    const total_pref_rows = num_chunks * r_1;
+    std.debug.assert(prefixes.len == total_pref_rows * d);
+    std.debug.assert(tokens.len == num_tokens * d and out_tokens.len == num_tokens * d);
+    if (out_prefix0_last) |p0| std.debug.assert(p0.len == d);
+
+    const h_pref = try allocator.alloc(f32, total_pref_rows * d);
+    defer allocator.free(h_pref);
+    const norm_pref = try allocator.alloc(f32, total_pref_rows * d);
+    defer allocator.free(norm_pref);
+    const sub_pref = try allocator.alloc(f32, total_pref_rows * d);
+    defer allocator.free(sub_pref);
+
+    const h_tok = try allocator.alloc(f32, num_tokens * d);
+    defer allocator.free(h_tok);
+    const norm_tok = try allocator.alloc(f32, num_tokens * d);
+    defer allocator.free(norm_tok);
+    const sub_tok = try allocator.alloc(f32, num_tokens * d);
+    defer allocator.free(sub_tok);
+
+    @memcpy(h_pref, prefixes);
+    if (num_tokens > 0) @memcpy(h_tok, tokens);
+
+    for (stack.layers, 0..) |*layer, layer_idx| {
+        const attn_norm = try layer.attn_norm.asSliceConst(f32);
+        const w_q = try layer.w_q.asSliceConst(f32);
+        const w_k = try layer.w_k.asSliceConst(f32);
+        const w_v = try layer.w_v.asSliceConst(f32);
+        const w_o = try layer.w_o.asSliceConst(f32);
+
+        rmsNormRows(h_pref, attn_norm, cfg.norm_eps, total_pref_rows, d, norm_pref);
+        if (num_tokens > 0) rmsNormRows(h_tok, attn_norm, cfg.norm_eps, num_tokens, d, norm_tok);
+
+        try swaSplitRegionAttentionLayer(
+            allocator,
+            norm_pref,
+            norm_tok,
+            w_q,
+            w_k,
+            w_v,
+            w_o,
+            num_chunks,
+            r_1,
+            c_1,
+            num_tokens,
+            swa_window,
+            d,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.rope_theta,
+            sub_pref,
+            sub_tok,
+            capture,
+            layer_idx,
+        );
+
+        for (0..total_pref_rows * d) |i| h_pref[i] += sub_pref[i];
+        for (0..num_tokens * d) |i| h_tok[i] += sub_tok[i];
+
+        const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
+        const w_gate = try layer.w_gate.asSliceConst(f32);
+        const w_up = try layer.w_up.asSliceConst(f32);
+        const w_down = try layer.w_down.asSliceConst(f32);
+
+        rmsNormRows(h_pref, ffn_norm, cfg.norm_eps, total_pref_rows, d, norm_pref);
+        try swigluFfn(allocator, norm_pref, w_gate, w_up, w_down, total_pref_rows, d, cfg.d_ff, sub_pref);
+        for (0..total_pref_rows * d) |i| h_pref[i] += sub_pref[i];
+
+        if (num_tokens > 0) {
+            rmsNormRows(h_tok, ffn_norm, cfg.norm_eps, num_tokens, d, norm_tok);
+            try swigluFfn(allocator, norm_tok, w_gate, w_up, w_down, num_tokens, d, cfg.d_ff, sub_tok);
+            for (0..num_tokens * d) |i| h_tok[i] += sub_tok[i];
+        }
+    }
+
+    const final_norm = try stack.final_norm.asSliceConst(f32);
+    if (out_prefix0_last) |p0| {
+        rmsNormVec(h_pref[(r_1 - 1) * d .. r_1 * d], final_norm, cfg.norm_eps, p0);
+    }
+    if (num_tokens > 0) {
+        rmsNormRows(h_tok, final_norm, cfg.norm_eps, num_tokens, d, out_tokens);
+    }
+}
+
 /// Context Chunker `C^(l)` (PHOTON_SPEC §3.3).
 /// Maps `num_chunks * chunk_size` level-`(l-1)` vectors of width `d_in` into `num_chunks` vectors of width `d_out`.
 pub fn chunkerForward(

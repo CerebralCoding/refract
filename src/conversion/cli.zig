@@ -41,6 +41,7 @@ const CliOptions = struct {
     out_name: ?[]const u8 = null,
     preset: conv_init.ConversionPreset = .auto,
     layer_map: conv_init.LayerMapMode = .sequential,
+    swa_window: u32 = 0,
     ridge_init: bool = false,
     ridge_windows: usize = 64,
     ridge_lambda: f64 = 0.01,
@@ -128,6 +129,10 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.layer_map = conv_init.LayerMapMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--swa-window")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.swa_window = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--ridge-init")) {
             opts.ridge_init = true;
         } else if (std.mem.eql(u8, arg, "--ridge-windows")) {
@@ -361,7 +366,8 @@ fn configsCompatible(a: photon.PhotonConfig, b: photon.PhotonConfig) bool {
         a.head_dim != b.head_dim or
         a.n_layers != b.n_layers or
         a.num_levels != b.num_levels or
-        a.start_latent_mode != b.start_latent_mode)
+        a.start_latent_mode != b.start_latent_mode or
+        a.local_swa_window != b.local_swa_window)
     {
         return false;
     }
@@ -745,6 +751,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT v1 checkpoint
             \\  --preset <auto|smol135m|smol135m-l1|smol360m>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet>  L=2 teacher layer map (default: sequential)
+            \\  --swa-window <W>               dec[1] split-region SWA window (0 = canonical PHOTON; default: 0)
             \\  --ridge-init                   Run closed-form FP64 Cholesky Ridge Regression adapter init before SGD
             \\  --ridge-windows <N>            Calibration windows for --ridge-init (default: 64)
             \\  --ridge-lambda <F>             Relative ridge regularization for --ridge-init (default: 0.01)
@@ -847,7 +854,9 @@ pub fn main(init: std.process.Init) !void {
     defer t_weights.deinit();
 
     const spec = try conv_init.resolveTargetSpecWithLayerMap(t_weights.config, opts.preset, opts.layer_map);
-    const target_cfg = spec.target_cfg;
+    var target_cfg = spec.target_cfg;
+    target_cfg.local_swa_window = opts.swa_window;
+    try target_cfg.validate();
     const max_seq_len_u32: u32 = @intCast(t_weights.config.max_position_embeddings);
 
     // Initialize Metal Device & Kernels when backend == .metal
@@ -908,11 +917,12 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
         spec.mapping.mode.name(),
+        opts.swa_window,
         opts.ridge_init,
         opts.stage0_steps,
         opts.phase1_steps,

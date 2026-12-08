@@ -70,8 +70,24 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
     session.open_tokens_len += 1;
     session.counters.tokens_ingested += 1;
 
-    // Case A: Intra-chunk token — zero encoder/chunker/converter invocations!
-    if (session.open_tokens_len < cfg.chunk_sizes[0]) {
+    // Split-region SWA (`W > 0`): every token (intra-chunk AND chunk boundary) steps `dec[0]` FIRST
+    // against active `U_k` + persistent `swa_kv` ring, producing `active_token_rec` & `last_logits` for `t[p + 1]`.
+    if (cfg.local_swa_window > 0) {
+        const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
+        const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
+
+        const tok_emb = try allocator.alloc(f32, d_0_dec);
+        defer allocator.free(tok_emb);
+        const dec_out = try allocator.alloc(f32, d_0_dec);
+        defer allocator.free(dec_out);
+
+        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
+        try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
+        @memcpy(session.active_token_rec, dec_out);
+        ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+        if (session.open_tokens_len < cfg.chunk_sizes[0]) return;
+    } else if (session.open_tokens_len < cfg.chunk_sizes[0]) {
+        // Case A: Intra-chunk token — zero encoder/chunker/converter invocations!
         const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
         const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
@@ -229,8 +245,23 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
     session.meta_pending_len += 1;
     session.counters.tokens_ingested += 1;
 
-    // Case A: Intra-chunk token.
-    if (session.open_tokens_len < cfg.chunk_sizes[0]) {
+    // Split-region SWA (`W > 0`): every token steps `dec[0]` FIRST against active `U_k` + `swa_kv` ring.
+    if (cfg.local_swa_window > 0) {
+        const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
+        const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
+
+        const tok_emb = try allocator.alloc(f32, d_0_dec);
+        defer allocator.free(tok_emb);
+        const dec_out = try allocator.alloc(f32, d_0_dec);
+        defer allocator.free(dec_out);
+
+        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
+        try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
+        @memcpy(session.active_token_rec, dec_out);
+        ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+        if (session.open_tokens_len < cfg.chunk_sizes[0]) return;
+    } else if (session.open_tokens_len < cfg.chunk_sizes[0]) {
+        // Case A: Intra-chunk token.
         const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
         const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 

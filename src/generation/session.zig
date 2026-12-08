@@ -654,8 +654,15 @@ pub const GenerationSession = struct {
     /// Persistent coarse encoder KV caches (`capacity = floor(max_context_tokens / C_{<=l})`).
     /// In `.rec_gen`, levels `0..L-2` are physically released post-prefill unless retained for multi-turn.
     enc_kv: []KvCache,
-    /// Strictly bounded chunk-local decoder KV caches (`capacity = R_l + C_l - 1 <= R_l + C_l`).
+    /// Strictly bounded chunk-local decoder KV caches (`capacity = R_l + C_l - 1 <= R_l + C_l`, or `R_1` at `lvl == 0` when SWA is enabled).
     dec_kv: []KvCache,
+    /// Optional bounded `O(1)` persistent token KV ring buffer for `dec[1]` split-region SWA (`W + 1` slots, ADR-0002).
+    /// Allocated strictly when `cfg.local_swa_window > 0`; `null` for canonical PHOTON (`W == 0`).
+    swa_kv: ?KvCache,
+    /// Total number of tokens written into `swa_kv` (monotonic global token index `p` for next token).
+    swa_tokens_written: usize,
+    /// Active chunk index `k = floor(p / C_1)` whose ephemeral prefix `U_k` currently resides in `dec_kv[0]`.
+    active_dec0_chunk_idx: usize,
 
     /// Level-0 trailing partial tokens waiting to form a level-1 chunk (capacity `C_1`).
     open_tokens: []u32,
@@ -768,10 +775,19 @@ pub const GenerationSession = struct {
             allocator.free(dec_kv);
         }
         for (0..num_levels) |lvl| {
-            const local_cap = cfg.prefix_lens[lvl] + cfg.chunk_sizes[lvl] - 1;
+            const local_cap = if (lvl == 0 and cfg.local_swa_window > 0)
+                cfg.prefix_lens[0]
+            else
+                cfg.prefix_lens[lvl] + cfg.chunk_sizes[lvl] - 1;
             dec_kv[lvl] = try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, local_cap);
             dec_init += 1;
         }
+
+        var swa_kv: ?KvCache = if (cfg.local_swa_window > 0)
+            try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, @as(usize, cfg.local_swa_window) + 1)
+        else
+            null;
+        errdefer if (swa_kv) |*skv| skv.deinit();
 
         const open_tokens = try allocator.alloc(u32, cfg.chunk_sizes[0]);
         errdefer allocator.free(open_tokens);
@@ -857,6 +873,9 @@ pub const GenerationSession = struct {
             .cum_strides = cum_strides,
             .enc_kv = enc_kv,
             .dec_kv = dec_kv,
+            .swa_kv = swa_kv,
+            .swa_tokens_written = 0,
+            .active_dec0_chunk_idx = 0,
             .open_tokens = open_tokens,
             .open_tokens_len = 0,
             .open_enc_states = open_enc_states,
@@ -884,6 +903,8 @@ pub const GenerationSession = struct {
 
         for (self.dec_kv) |*c| c.deinit();
         self.allocator.free(self.dec_kv);
+
+        if (self.swa_kv) |*skv| skv.deinit();
 
         self.allocator.free(self.open_tokens);
 
@@ -968,6 +989,12 @@ pub const GenerationSession = struct {
             try c.ensureAllocated();
             c.reset();
         }
+        if (self.swa_kv) |*skv| {
+            try skv.ensureAllocated();
+            skv.reset();
+        }
+        self.swa_tokens_written = 0;
+        self.active_dec0_chunk_idx = 0;
 
         @memset(self.open_tokens, 0);
         self.open_tokens_len = 0;
@@ -1010,6 +1037,9 @@ pub const GenerationSession = struct {
         self.is_prefilled = false;
         for (self.enc_kv) |*c| c.release();
         for (self.dec_kv) |*c| c.release();
+        if (self.swa_kv) |*skv| skv.release();
+        self.swa_tokens_written = 0;
+        self.active_dec0_chunk_idx = 0;
         self.open_tokens_len = 0;
         self.open_enc_counts = @splat(0);
         self.meta_pending_len = 0;
@@ -1086,9 +1116,18 @@ pub const GenerationSession = struct {
         return total;
     }
 
+    pub fn swaKvLogicalBytes(self: *const GenerationSession) u64 {
+        return if (self.swa_kv) |*skv| skv.logicalBytes() else 0;
+    }
+
+    pub fn swaKvAllocatedBytes(self: *const GenerationSession) u64 {
+        return if (self.swa_kv) |*skv| skv.allocatedBytes() else 0;
+    }
+
     pub fn totalDecoderKvLogicalBytes(self: *const GenerationSession) u64 {
         var total: u64 = 0;
         for (self.dec_kv) |*c| total += c.logicalBytes();
+        if (self.swa_kv) |*skv| total += skv.logicalBytes();
         return total;
     }
 
@@ -1100,6 +1139,7 @@ pub const GenerationSession = struct {
         var total: u64 = 0;
         for (self.enc_kv) |*c| total += c.allocatedBytes();
         for (self.dec_kv) |*c| total += c.allocatedBytes();
+        if (self.swa_kv) |*skv| total += skv.allocatedBytes();
         return total;
     }
 

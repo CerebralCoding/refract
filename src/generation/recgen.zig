@@ -124,7 +124,21 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
         @memcpy(session.open_bottleneck[b_off .. b_off + d_0_dec], session.active_token_rec);
         session.open_bottleneck_len += 1;
 
-        if (session.open_tokens_len < c_top) {
+        if (cfg.local_swa_window > 0) {
+            const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
+            const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
+
+            const tok_emb = try allocator.alloc(f32, d_0_dec);
+            defer allocator.free(tok_emb);
+            const dec_out = try allocator.alloc(f32, d_0_dec);
+            defer allocator.free(dec_out);
+
+            try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
+            try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
+            @memcpy(session.active_token_rec, dec_out);
+            ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            if (session.open_tokens_len < c_top) return;
+        } else if (session.open_tokens_len < c_top) {
             const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
             const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
@@ -184,8 +198,22 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
     }
 
     // General L >= 2 RecGen schedule (PHOTON_SPEC §5.3 Step 1).
-    // Case A: Intra-chunk token (`open_tokens_len < C_1`) — advances ONLY `dec[0]`.
-    if (session.open_tokens_len < cfg.chunk_sizes[0]) {
+    if (cfg.local_swa_window > 0) {
+        const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
+        const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
+
+        const tok_emb = try allocator.alloc(f32, d_0_dec);
+        defer allocator.free(tok_emb);
+        const dec_out = try allocator.alloc(f32, d_0_dec);
+        defer allocator.free(dec_out);
+
+        try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
+        try prefill_mod.stepSwaDec0Token(session, tok_emb, dec_out);
+        @memcpy(session.active_token_rec, dec_out);
+        ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+        if (session.open_tokens_len < cfg.chunk_sizes[0]) return;
+    } else if (session.open_tokens_len < cfg.chunk_sizes[0]) {
+        // Case A: Intra-chunk token (`open_tokens_len < C_1`) — advances ONLY `dec[0]`.
         const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
         const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 

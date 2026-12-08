@@ -100,6 +100,9 @@ pub const PhotonConfig = struct {
     tie_word_embeddings: bool = false,
     /// Optional inclusion of level-1 token embeddings in `L_rec` (only valid if `d_0_enc == d_0_dec`).
     rec_loss_include_token_level: bool = false,
+    /// Optional split-region sliding-window attention (SWA) window in `dec[1]` (ADR-0002).
+    /// `0` = exact canonical PHOTON; `W > 0` = causal local token ring of `W` past tokens + current token (`W + 1` slots).
+    local_swa_window: u32 = 0,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -122,6 +125,7 @@ pub const PhotonConfig = struct {
             start_latent_mode: StartLatentMode = .learned,
             tie_word_embeddings: bool = false,
             rec_loss_include_token_level: bool = false,
+            local_swa_window: u32 = 0,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -150,6 +154,7 @@ pub const PhotonConfig = struct {
             .start_latent_mode = base.start_latent_mode,
             .tie_word_embeddings = base.tie_word_embeddings,
             .rec_loss_include_token_level = base.rec_loss_include_token_level,
+            .local_swa_window = base.local_swa_window,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;

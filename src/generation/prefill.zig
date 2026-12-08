@@ -24,6 +24,7 @@ fn cachedCausalAttention(
     cache: *KvCache,
     layer_idx: usize,
     new_len: usize,
+    rope_pos_offset: usize,
     d_model: usize,
     n_heads: usize,
     n_kv_heads: usize,
@@ -58,8 +59,8 @@ fn cachedCausalAttention(
     ops.linear(x, w_k, null, new_len, d_model, kv_dim, k_new);
     ops.linear(x, w_v, null, new_len, d_model, kv_dim, v_new);
 
-    ops.applyRopeInPlace(q_buf, new_len, n_heads, head_dim, cache_len, rope_theta);
-    ops.applyRopeInPlace(k_new, new_len, n_kv_heads, head_dim, cache_len, rope_theta);
+    ops.applyRopeInPlace(q_buf, new_len, n_heads, head_dim, rope_pos_offset, rope_theta);
+    ops.applyRopeInPlace(k_new, new_len, n_kv_heads, head_dim, rope_pos_offset, rope_theta);
 
     const k_layer_mut = cache.layerKMut(layer_idx);
     const v_layer_mut = cache.layerVMut(layer_idx);
@@ -121,6 +122,21 @@ pub fn cachedTransformerStackForward(
     new_len: usize,
     out: []f32,
 ) Error!void {
+    return cachedTransformerStackForwardAtPos(allocator, cfg, stack, cache, input, new_len, cache.len, out);
+}
+
+/// Same as `cachedTransformerStackForward`, with explicit RoPE position offset `rope_pos_offset`
+/// (used by split-region SWA to load ephemeral chunk-`k` prefix `U_k[0..R_1-1]` at RoPE `k * C_1 + r`).
+pub fn cachedTransformerStackForwardAtPos(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    stack: *const TransformerStackWeights,
+    cache: *KvCache,
+    input: []const f32,
+    new_len: usize,
+    rope_pos_offset: usize,
+    out: []f32,
+) Error!void {
     const d = cfg.d_model;
     std.debug.assert(input.len == new_len * d and out.len == new_len * d);
     if (new_len == 0) return;
@@ -155,6 +171,7 @@ pub fn cachedTransformerStackForward(
             cache,
             layer_idx,
             new_len,
+            rope_pos_offset,
             d,
             cfg.n_heads,
             cfg.n_kv_heads,
@@ -182,6 +199,159 @@ pub fn cachedTransformerStackForward(
 
     const final_norm = try stack.final_norm.asSliceConst(f32);
     ops.rmsNormRows(h, final_norm, cfg.norm_eps, new_len, d, out);
+}
+
+/// Single-token split-region SWA step for `dec[1]` (`lvl == 0`, `cfg.local_swa_window > 0`, ADR-0002).
+/// - Uses RoPE position `p + R_1` (`p = session.swa_tokens_written`).
+/// - Writes `(K, V)` into persistent `swa_kv` ring buffer at slot `p % (W + 1)`.
+/// - Attends in exact chronological order over:
+///   1. Active ephemeral prefix `dec_kv[0][0..R_1-1]` (`U_k`)
+///   2. Persistent local token ring `swa_kv[max(0, p - W)..p]` (inclusive, `<= W + 1` slots).
+pub fn stepSwaDec0Token(
+    session: *GenerationSession,
+    tok_emb: []const f32,
+    out_vec: []f32,
+) Error!void {
+    const allocator = session.allocator;
+    const cfg = session.modelConfig();
+    const stack = session.weights_ref.decoder(0);
+    const d = cfg.d_model;
+    const r_1 = cfg.prefix_lens[0];
+    const swa_window: usize = cfg.local_swa_window;
+    std.debug.assert(swa_window > 0 and tok_emb.len == d and out_vec.len == d);
+
+    const pref_cache = &session.dec_kv[0];
+    std.debug.assert(pref_cache.len == r_1);
+    const swa_cache = &(session.swa_kv.?);
+    const ring_cap = swa_cache.capacity;
+    std.debug.assert(ring_cap == swa_window + 1);
+
+    const p = session.swa_tokens_written;
+    const write_slot = p % ring_cap;
+    const q_start: usize = if (p > swa_window) p - swa_window else 0;
+    const tok_keys = p - q_start + 1;
+    const total_keys = r_1 + tok_keys;
+
+    const n_heads = cfg.n_heads;
+    const n_kv_heads = cfg.n_kv_heads;
+    const head_dim = cfg.head_dim;
+    const q_dim = n_heads * head_dim;
+    const kv_dim = n_kv_heads * head_dim;
+    const group_size = n_heads / n_kv_heads;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    const h = try allocator.alloc(f32, d);
+    defer allocator.free(h);
+    const normed = try allocator.alloc(f32, d);
+    defer allocator.free(normed);
+    const sub_out = try allocator.alloc(f32, d);
+    defer allocator.free(sub_out);
+    const q_buf = try allocator.alloc(f32, q_dim);
+    defer allocator.free(q_buf);
+    const k_buf = try allocator.alloc(f32, kv_dim);
+    defer allocator.free(k_buf);
+    const v_buf = try allocator.alloc(f32, kv_dim);
+    defer allocator.free(v_buf);
+    const ctx_buf = try allocator.alloc(f32, q_dim);
+    defer allocator.free(ctx_buf);
+    const scores = try allocator.alloc(f32, total_keys);
+    defer allocator.free(scores);
+
+    @memcpy(h, tok_emb);
+
+    for (stack.layers, 0..) |*layer, layer_idx| {
+        const attn_norm = try layer.attn_norm.asSliceConst(f32);
+        const w_q = try layer.w_q.asSliceConst(f32);
+        const w_k = try layer.w_k.asSliceConst(f32);
+        const w_v = try layer.w_v.asSliceConst(f32);
+        const w_o = try layer.w_o.asSliceConst(f32);
+
+        ops.rmsNormVec(h, attn_norm, cfg.norm_eps, normed);
+        ops.linear(normed, w_q, null, 1, d, q_dim, q_buf);
+        ops.linear(normed, w_k, null, 1, d, kv_dim, k_buf);
+        ops.linear(normed, w_v, null, 1, d, kv_dim, v_buf);
+
+        ops.applyRopeInPlace(q_buf, 1, n_heads, head_dim, p + r_1, cfg.rope_theta);
+        ops.applyRopeInPlace(k_buf, 1, n_kv_heads, head_dim, p + r_1, cfg.rope_theta);
+
+        // Write token p's (K, V) into persistent O(1) ring slot `p % (W + 1)`.
+        const ring_k_mut = swa_cache.layerKMut(layer_idx);
+        const ring_v_mut = swa_cache.layerVMut(layer_idx);
+        @memcpy(ring_k_mut[write_slot * kv_dim .. (write_slot + 1) * kv_dim], k_buf);
+        @memcpy(ring_v_mut[write_slot * kv_dim .. (write_slot + 1) * kv_dim], v_buf);
+
+        const pref_k = pref_cache.layerKConst(layer_idx);
+        const pref_v = pref_cache.layerVConst(layer_idx);
+        const ring_k = swa_cache.layerKConst(layer_idx);
+        const ring_v = swa_cache.layerVConst(layer_idx);
+
+        for (0..n_heads) |hd_idx| {
+            const kv_h = hd_idx / group_size;
+            const q_vec = q_buf[hd_idx * head_dim ..][0..head_dim];
+
+            var max_score: f32 = -std.math.inf(f32);
+            // Region 1: Ephemeral coarse prefix U_k[0..R_1-1].
+            for (0..r_1) |kr| {
+                const k_vec = pref_k[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                var dot: f32 = 0.0;
+                for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
+                const s = dot * scale;
+                scores[kr] = s;
+                if (s > max_score) max_score = s;
+            }
+            // Region 2: Persistent token ring `q_start..p` in exact chronological order.
+            for (0..tok_keys) |ti| {
+                const slot = (q_start + ti) % ring_cap;
+                const k_vec = ring_k[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                var dot: f32 = 0.0;
+                for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
+                const s = dot * scale;
+                scores[r_1 + ti] = s;
+                if (s > max_score) max_score = s;
+            }
+
+            var sum_exp: f32 = 0.0;
+            for (0..total_keys) |idx| {
+                const e = @exp(scores[idx] - max_score);
+                scores[idx] = e;
+                sum_exp += e;
+            }
+            const inv_sum = 1.0 / sum_exp;
+
+            const out_head = ctx_buf[hd_idx * head_dim ..][0..head_dim];
+            @memset(out_head, 0.0);
+            for (0..r_1) |kr| {
+                const prob = scores[kr] * inv_sum;
+                const v_vec = pref_v[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
+            }
+            for (0..tok_keys) |ti| {
+                const slot = (q_start + ti) % ring_cap;
+                const prob = scores[r_1 + ti] * inv_sum;
+                const v_vec = ring_v[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
+            }
+        }
+
+        ops.linear(ctx_buf, w_o, null, 1, q_dim, d, sub_out);
+        for (0..d) |i| h[i] += sub_out[i];
+
+        const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
+        const w_gate = try layer.w_gate.asSliceConst(f32);
+        const w_up = try layer.w_up.asSliceConst(f32);
+        const w_down = try layer.w_down.asSliceConst(f32);
+
+        ops.rmsNormVec(h, ffn_norm, cfg.norm_eps, normed);
+        try ops.swigluFfn(allocator, normed, w_gate, w_up, w_down, 1, d, cfg.d_ff, sub_out);
+        for (0..d) |i| h[i] += sub_out[i];
+    }
+
+    session.swa_tokens_written = p + 1;
+    swa_cache.len = @min(session.swa_tokens_written, ring_cap);
+    session.counters.decoder_local_steps[0] += 1;
+
+    const final_norm = try stack.final_norm.asSliceConst(f32);
+    ops.rmsNormVec(h, final_norm, cfg.norm_eps, out_vec);
 }
 
 /// Resets bounded local decoder KV caches and runs converter + prefix prefill top-down
@@ -220,23 +390,46 @@ pub fn cascadeTopDownFrom(session: *GenerationSession, start_lvl: usize) Error!v
         const local_out = try allocator.alloc(f32, r_l * d_dec);
         defer allocator.free(local_out);
 
-        try cachedTransformerStackForward(
-            allocator,
-            cfg,
-            weights_ref.decoder(lvl),
-            &session.dec_kv[lvl],
-            session.active_conv_prefix[lvl],
-            r_l,
-            local_out,
-        );
-        session.counters.decoder_local_steps[lvl] += @intCast(r_l);
-
-        const last_vec = local_out[(r_l - 1) * d_dec .. r_l * d_dec];
-        if (lvl > 0) {
-            @memcpy(session.active_rec_state[lvl - 1], last_vec);
+        if (lvl == 0 and cfg.local_swa_window > 0) {
+            const chunk_idx = session.swa_tokens_written / cfg.chunk_sizes[0];
+            session.active_dec0_chunk_idx = chunk_idx;
+            try cachedTransformerStackForwardAtPos(
+                allocator,
+                cfg,
+                weights_ref.decoder(0),
+                &session.dec_kv[0],
+                session.active_conv_prefix[0],
+                r_l,
+                chunk_idx * cfg.chunk_sizes[0],
+                local_out,
+            );
+            session.counters.decoder_local_steps[0] += @intCast(r_l);
+            // Only at empty-prompt T=0 (`swa_tokens_written == 0`) does U_0[R_1 - 1] produce logits[0].
+            // After any token is ingested, token p's output already set `active_token_rec` and `last_logits`.
+            if (session.swa_tokens_written == 0) {
+                const last_vec = local_out[(r_l - 1) * d_dec .. r_l * d_dec];
+                @memcpy(session.active_token_rec, last_vec);
+                ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            }
         } else {
-            @memcpy(session.active_token_rec, last_vec);
-            ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            try cachedTransformerStackForward(
+                allocator,
+                cfg,
+                weights_ref.decoder(lvl),
+                &session.dec_kv[lvl],
+                session.active_conv_prefix[lvl],
+                r_l,
+                local_out,
+            );
+            session.counters.decoder_local_steps[lvl] += @intCast(r_l);
+
+            const last_vec = local_out[(r_l - 1) * d_dec .. r_l * d_dec];
+            if (lvl > 0) {
+                @memcpy(session.active_rec_state[lvl - 1], last_vec);
+            } else {
+                @memcpy(session.active_token_rec, last_vec);
+                ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            }
         }
     }
 }
@@ -448,66 +641,292 @@ pub fn prefillCore(
     const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
     const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
-    var lvl_rev: usize = num_levels;
-    while (lvl_rev > 0) {
-        lvl_rev -= 1;
-        const lvl = lvl_rev;
-        const r_l = cfg.prefix_lens[lvl];
-        const d_dec = cfg.decoderDimAt(lvl);
-        const open_len = r_counts[lvl];
-        const local_len = r_l + open_len;
+    if (cfg.local_swa_window > 0) {
+        if (active_prompt.len == 0) {
+            try cascadeTopDownFrom(session, top_lvl);
+        } else {
+            // 2a. Open-chunk top-down initialization for levels `L - 1 .. 1` (identical to canonical).
+            var lvl_rev: usize = num_levels;
+            while (lvl_rev > 1) {
+                lvl_rev -= 1;
+                const lvl = lvl_rev;
+                const r_l = cfg.prefix_lens[lvl];
+                const d_dec = cfg.decoderDimAt(lvl);
+                const open_len = r_counts[lvl];
+                const local_len = r_l + open_len;
 
-        try ops.converterForward(
-            weights_ref.converter(lvl),
-            session.active_rec_state[lvl],
-            1,
-            d_model,
-            r_l,
-            d_dec,
-            session.active_conv_prefix[lvl],
-        );
-        session.counters.converter_invocations[lvl] += 1;
-
-        const local_in = try allocator.alloc(f32, local_len * d_dec);
-        defer allocator.free(local_in);
-        const local_out = try allocator.alloc(f32, local_len * d_dec);
-        defer allocator.free(local_out);
-
-        @memcpy(local_in[0 .. r_l * d_dec], session.active_conv_prefix[lvl]);
-        if (open_len > 0) {
-            if (lvl == 0) {
-                try ops.embedLookup(
-                    session.open_tokens[0..open_len],
-                    dec_emb_table,
-                    cfg.vocab_size,
-                    d_0_dec,
-                    local_in[r_l * d_dec ..],
+                try ops.converterForward(
+                    weights_ref.converter(lvl),
+                    session.active_rec_state[lvl],
+                    1,
+                    d_model,
+                    r_l,
+                    d_dec,
+                    session.active_conv_prefix[lvl],
                 );
+                session.counters.converter_invocations[lvl] += 1;
+
+                const local_in = try allocator.alloc(f32, local_len * d_dec);
+                defer allocator.free(local_in);
+                const local_out = try allocator.alloc(f32, local_len * d_dec);
+                defer allocator.free(local_out);
+
+                @memcpy(local_in[0 .. r_l * d_dec], session.active_conv_prefix[lvl]);
+                if (open_len > 0) {
+                    @memcpy(
+                        local_in[r_l * d_dec ..],
+                        session.open_enc_states[lvl][0 .. open_len * d_dec],
+                    );
+                }
+
+                try cachedTransformerStackForward(
+                    allocator,
+                    cfg,
+                    weights_ref.decoder(lvl),
+                    &session.dec_kv[lvl],
+                    local_in,
+                    local_len,
+                    local_out,
+                );
+                session.counters.decoder_local_steps[lvl] += @intCast(local_len);
+
+                const last_vec = local_out[(local_len - 1) * d_dec .. local_len * d_dec];
+                @memcpy(session.active_rec_state[lvl - 1], last_vec);
+            }
+
+            // 2b. Compute all level-1 conditioning latents `cond_l1[0..n_pref_1]` covering prompt tokens `0..T_p-1`
+            // so `dec[1]` populates `swa_kv` across all prompt chunks with bit-exact parity to uncached `forward()`.
+            var n_pref: [MAX_LEVELS + 1]usize = @splat(0);
+            n_pref[0] = active_prompt.len;
+            for (1..num_levels + 1) |l| {
+                n_pref[l] = (active_prompt.len + session.cum_strides[l] - 1) / session.cum_strides[l];
+            }
+
+            const n_top_pref = n_pref[num_levels];
+            var cur_cond = try allocator.alloc(f32, n_top_pref * d_model);
+            errdefer allocator.free(cur_cond);
+            if (weights_ref.startLatent()) |sl| {
+                const sl_slice = try sl.asSliceConst(f32);
+                @memcpy(cur_cond[0..d_model], sl_slice);
             } else {
-                @memcpy(
-                    local_in[r_l * d_dec ..],
-                    session.open_enc_states[lvl][0 .. open_len * d_dec],
+                @memset(cur_cond[0..d_model], 0.0);
+            }
+            if (n_top_pref > 1) {
+                @memcpy(cur_cond[d_model .. n_top_pref * d_model], enc_outputs[top_lvl][0 .. (n_top_pref - 1) * d_model]);
+            }
+
+            var d_lvl_rev: usize = num_levels;
+            while (d_lvl_rev > 1) {
+                d_lvl_rev -= 1;
+                const lvl = d_lvl_rev;
+                const c_l = cfg.chunk_sizes[lvl];
+                const r_l = cfg.prefix_lens[lvl];
+                const n_curr = n_pref[lvl + 1];
+                const n_child = n_pref[lvl];
+
+                const u_all = try allocator.alloc(f32, n_curr * r_l * d_model);
+                defer allocator.free(u_all);
+                try ops.converterForward(
+                    weights_ref.converter(lvl),
+                    cur_cond,
+                    n_curr,
+                    d_model,
+                    r_l,
+                    d_model,
+                    u_all,
                 );
+
+                const next_cond = try allocator.alloc(f32, n_child * d_model);
+                errdefer allocator.free(next_cond);
+                const hist_stream = enc_outputs[lvl - 1];
+
+                for (0..n_curr) |g0| {
+                    const base = g0 * c_l;
+                    const m = @min(c_l, n_child - base);
+                    const local_len = r_l + m - 1;
+                    const local_in = try allocator.alloc(f32, local_len * d_model);
+                    defer allocator.free(local_in);
+                    const local_out = try allocator.alloc(f32, local_len * d_model);
+                    defer allocator.free(local_out);
+
+                    @memcpy(local_in[0 .. r_l * d_model], u_all[g0 * r_l * d_model .. (g0 + 1) * r_l * d_model]);
+                    if (m > 1) {
+                        @memcpy(local_in[r_l * d_model ..], hist_stream[base * d_model .. (base + m - 1) * d_model]);
+                    }
+                    try ops.transformerStackForward(
+                        allocator,
+                        cfg,
+                        weights_ref.decoder(lvl),
+                        local_in,
+                        local_len,
+                        0,
+                        local_out,
+                    );
+                    @memcpy(
+                        next_cond[base * d_model .. (base + m) * d_model],
+                        local_out[(r_l - 1) * d_model .. local_len * d_model],
+                    );
+                }
+
+                allocator.free(cur_cond);
+                cur_cond = next_cond;
+            }
+            defer allocator.free(cur_cond);
+
+            // 2c. Level-0 split-region SWA prefill over `U_0..U_{n_pref_1-1}` + all `T_p` prompt tokens.
+            const n_pref_1 = n_pref[1];
+            const r_1 = cfg.prefix_lens[0];
+            const c_1 = cfg.chunk_sizes[0];
+            const u_l1 = try allocator.alloc(f32, n_pref_1 * r_1 * d_0_dec);
+            defer allocator.free(u_l1);
+            try ops.converterForward(
+                weights_ref.converter(0),
+                cur_cond,
+                n_pref_1,
+                d_model,
+                r_1,
+                d_0_dec,
+                u_l1,
+            );
+            session.counters.converter_invocations[0] += @intCast(n_pref_1);
+
+            const e_dec_prompt = try allocator.alloc(f32, active_prompt.len * d_0_dec);
+            defer allocator.free(e_dec_prompt);
+            try ops.embedLookup(active_prompt, dec_emb_table, cfg.vocab_size, d_0_dec, e_dec_prompt);
+
+            const tok_out = try allocator.alloc(f32, active_prompt.len * d_0_dec);
+            defer allocator.free(tok_out);
+
+            const swa_cache = &(session.swa_kv.?);
+            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            const capture = ops.SwaKvCapture{
+                .last_pref_k = if (r_counts[0] > 0) session.dec_kv[0].k else null,
+                .last_pref_v = if (r_counts[0] > 0) session.dec_kv[0].v else null,
+                .last_pref_stride = session.dec_kv[0].capacity * kv_dim,
+                .swa_ring_k = swa_cache.k,
+                .swa_ring_v = swa_cache.v,
+                .swa_ring_stride = swa_cache.capacity * kv_dim,
+            };
+
+            try ops.swaDecoderStackForward(
+                allocator,
+                cfg,
+                weights_ref.decoder(0),
+                u_l1,
+                e_dec_prompt,
+                n_pref_1,
+                r_1,
+                c_1,
+                active_prompt.len,
+                null,
+                tok_out,
+                capture,
+            );
+            session.counters.decoder_local_steps[0] += @intCast(n_pref_1 * r_1 + active_prompt.len);
+
+            const last_tok_vec = tok_out[(active_prompt.len - 1) * d_0_dec .. active_prompt.len * d_0_dec];
+            @memcpy(session.active_token_rec, last_tok_vec);
+            ops.lmHeadForward(last_tok_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+
+            session.swa_tokens_written = active_prompt.len;
+            swa_cache.len = @min(active_prompt.len, swa_cache.capacity);
+            session.active_dec0_chunk_idx = q_counts[1];
+
+            if (r_counts[0] > 0) {
+                session.dec_kv[0].len = r_1;
+                const last_u = u_l1[(n_pref_1 - 1) * r_1 * d_0_dec .. n_pref_1 * r_1 * d_0_dec];
+                @memcpy(session.active_conv_prefix[0], last_u);
+            } else {
+                // Exact level-1 boundary (`T_p % C_1 == 0`): preload next chunk `U_{q_1}` into `dec_kv[0]`
+                // WITHOUT modifying `swa_kv`, `active_token_rec`, or `last_logits`.
+                try ops.converterForward(
+                    weights_ref.converter(0),
+                    session.active_rec_state[0],
+                    1,
+                    d_model,
+                    r_1,
+                    d_0_dec,
+                    session.active_conv_prefix[0],
+                );
+                session.counters.converter_invocations[0] += 1;
+
+                const pref_out = try allocator.alloc(f32, r_1 * d_0_dec);
+                defer allocator.free(pref_out);
+                try cachedTransformerStackForwardAtPos(
+                    allocator,
+                    cfg,
+                    weights_ref.decoder(0),
+                    &session.dec_kv[0],
+                    session.active_conv_prefix[0],
+                    r_1,
+                    q_counts[1] * c_1,
+                    pref_out,
+                );
+                session.counters.decoder_local_steps[0] += @intCast(r_1);
             }
         }
+    } else {
+        var lvl_rev: usize = num_levels;
+        while (lvl_rev > 0) {
+            lvl_rev -= 1;
+            const lvl = lvl_rev;
+            const r_l = cfg.prefix_lens[lvl];
+            const d_dec = cfg.decoderDimAt(lvl);
+            const open_len = r_counts[lvl];
+            const local_len = r_l + open_len;
 
-        try cachedTransformerStackForward(
-            allocator,
-            cfg,
-            weights_ref.decoder(lvl),
-            &session.dec_kv[lvl],
-            local_in,
-            local_len,
-            local_out,
-        );
-        session.counters.decoder_local_steps[lvl] += @intCast(local_len);
+            try ops.converterForward(
+                weights_ref.converter(lvl),
+                session.active_rec_state[lvl],
+                1,
+                d_model,
+                r_l,
+                d_dec,
+                session.active_conv_prefix[lvl],
+            );
+            session.counters.converter_invocations[lvl] += 1;
 
-        const last_vec = local_out[(local_len - 1) * d_dec .. local_len * d_dec];
-        if (lvl > 0) {
-            @memcpy(session.active_rec_state[lvl - 1], last_vec);
-        } else {
-            @memcpy(session.active_token_rec, last_vec);
-            ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            const local_in = try allocator.alloc(f32, local_len * d_dec);
+            defer allocator.free(local_in);
+            const local_out = try allocator.alloc(f32, local_len * d_dec);
+            defer allocator.free(local_out);
+
+            @memcpy(local_in[0 .. r_l * d_dec], session.active_conv_prefix[lvl]);
+            if (open_len > 0) {
+                if (lvl == 0) {
+                    try ops.embedLookup(
+                        session.open_tokens[0..open_len],
+                        dec_emb_table,
+                        cfg.vocab_size,
+                        d_0_dec,
+                        local_in[r_l * d_dec ..],
+                    );
+                } else {
+                    @memcpy(
+                        local_in[r_l * d_dec ..],
+                        session.open_enc_states[lvl][0 .. open_len * d_dec],
+                    );
+                }
+            }
+
+            try cachedTransformerStackForward(
+                allocator,
+                cfg,
+                weights_ref.decoder(lvl),
+                &session.dec_kv[lvl],
+                local_in,
+                local_len,
+                local_out,
+            );
+            session.counters.decoder_local_steps[lvl] += @intCast(local_len);
+
+            const last_vec = local_out[(local_len - 1) * d_dec .. local_len * d_dec];
+            if (lvl > 0) {
+                @memcpy(session.active_rec_state[lvl - 1], last_vec);
+            } else {
+                @memcpy(session.active_token_rec, last_vec);
+                ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            }
         }
     }
 

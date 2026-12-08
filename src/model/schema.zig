@@ -25,9 +25,10 @@ pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 
 pub const FLAG_IS_SYNTHETIC_FIXTURE: u32 = 1 << 0;
 pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 1;
+pub const FLAG_HAS_SWA_WINDOW: u32 = 1 << 2;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
-pub const KNOWN_FLAGS_MASK_V2: u32 = FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER;
+pub const KNOWN_FLAGS_MASK_V2: u32 = FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -447,6 +448,7 @@ pub const UniformOptions = struct {
     norm_eps: f32 = 1e-5,
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
+    local_swa_window: u32 = 0,
 };
 
 pub const HierarchyMeta = struct {
@@ -459,6 +461,7 @@ pub const HierarchyMeta = struct {
     norm_eps: f32 = 1e-5,
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
+    local_swa_window: u32 = 0,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
 
     pub fn zeroLevel() LevelMeta {
@@ -497,6 +500,7 @@ pub const HierarchyMeta = struct {
             .norm_eps = opts.norm_eps,
             .start_latent_mode = opts.start_latent_mode,
             .dtype = opts.dtype,
+            .local_swa_window = opts.local_swa_window,
             .levels = @splat(zeroLevel()),
         };
 
@@ -706,7 +710,8 @@ pub const HierarchyMeta = struct {
             @as(u32, @bitCast(self.rope_theta)) != @as(u32, @bitCast(other.rope_theta)) or
             @as(u32, @bitCast(self.norm_eps)) != @as(u32, @bitCast(other.norm_eps)) or
             self.start_latent_mode != other.start_latent_mode or
-            self.dtype != other.dtype)
+            self.dtype != other.dtype or
+            self.local_swa_window != other.local_swa_window)
         {
             return false;
         }

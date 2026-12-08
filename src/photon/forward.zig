@@ -310,37 +310,59 @@ pub fn forward(
 
             const x_hat_child = try level_traces[lvl].dec_reconstructions.asSliceMut(f32);
 
-            var max_win: usize = 0;
-            for (0..n_curr) |g0| {
-                const base = g0 * c_l;
-                const remaining = n_child - base;
-                const m = @min(c_l, remaining);
-                std.debug.assert(m >= 1 and m <= c_l);
+            if (lvl == 0 and cfg.local_swa_window > 0) {
+                const num_tokens = seq_len - 1;
+                const num_active_chunks: usize = if (num_tokens == 0) 1 else ((num_tokens - 1) / c_l) + 1;
+                std.debug.assert(num_active_chunks <= n_curr);
 
-                const local_win = r_l + m - 1;
-                std.debug.assert(local_win <= r_l + c_l - 1);
-                if (local_win > max_win) max_win = local_win;
-
-                const prefix_g = u_slice[g0 * r_l * d_dec .. (g0 + 1) * r_l * d_dec];
-                const hist_g = if (m > 1)
-                    hist_stream[base * d_dec .. (base + m - 1) * d_dec]
-                else
-                    &[_]f32{};
-                const out_g = x_hat_child[base * d_dec .. (base + m) * d_dec];
-
-                try decodeLocalChunk(
+                try ops.swaDecoderStackForward(
                     allocator,
                     cfg,
-                    &weights.levels[lvl].decoder,
-                    prefix_g,
-                    hist_g,
+                    &weights.levels[0].decoder,
+                    u_slice[0 .. num_active_chunks * r_l * d_dec],
+                    e_dec_slice[0 .. num_tokens * d_dec],
+                    num_active_chunks,
                     r_l,
-                    m,
-                    d_dec,
-                    out_g,
+                    c_l,
+                    num_tokens,
+                    x_hat_child[0..d_dec],
+                    x_hat_child[d_dec .. seq_len * d_dec],
+                    null,
                 );
+                level_traces[0].max_local_window_used = r_l + @min(num_tokens, @as(usize, cfg.local_swa_window) + 1);
+            } else {
+                var max_win: usize = 0;
+                for (0..n_curr) |g0| {
+                    const base = g0 * c_l;
+                    const remaining = n_child - base;
+                    const m = @min(c_l, remaining);
+                    std.debug.assert(m >= 1 and m <= c_l);
+
+                    const local_win = r_l + m - 1;
+                    std.debug.assert(local_win <= r_l + c_l - 1);
+                    if (local_win > max_win) max_win = local_win;
+
+                    const prefix_g = u_slice[g0 * r_l * d_dec .. (g0 + 1) * r_l * d_dec];
+                    const hist_g = if (m > 1)
+                        hist_stream[base * d_dec .. (base + m - 1) * d_dec]
+                    else
+                        &[_]f32{};
+                    const out_g = x_hat_child[base * d_dec .. (base + m) * d_dec];
+
+                    try decodeLocalChunk(
+                        allocator,
+                        cfg,
+                        &weights.levels[lvl].decoder,
+                        prefix_g,
+                        hist_g,
+                        r_l,
+                        m,
+                        d_dec,
+                        out_g,
+                    );
+                }
+                level_traces[lvl].max_local_window_used = max_win;
             }
-            level_traces[lvl].max_local_window_used = max_win;
         }
 
         // 5. LM output head projection: X_hat^(0) -> logits [T, V].

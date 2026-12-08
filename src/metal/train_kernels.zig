@@ -135,6 +135,36 @@ pub const TopKExtractParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const BatchedSwaRopeParams = extern struct {
+    num_seqs: u32,
+    num_chunks: u32,
+    prefix_len: u32,
+    chunk_size: u32,
+    num_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rope_theta: f32,
+    dir: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const BatchedSwaAttnParams = extern struct {
+    num_seqs: u32,
+    num_chunks: u32,
+    prefix_len: u32,
+    chunk_size: u32,
+    num_tokens: u32,
+    swa_window: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    save_probs: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
@@ -147,6 +177,8 @@ comptime {
     std.debug.assert(@sizeOf(AdamWStepParams) == 48);
     std.debug.assert(@sizeOf(HiddenLossParams) == 64);
     std.debug.assert(@sizeOf(TopKExtractParams) == 32);
+    std.debug.assert(@sizeOf(BatchedSwaRopeParams) == 48);
+    std.debug.assert(@sizeOf(BatchedSwaAttnParams) == 48);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -184,6 +216,10 @@ pub const TrainKernelLib = struct {
     zero_f32: Pipeline,
     hidden_mse_cosine_loss_f32: Pipeline,
     topk_extract_f32: Pipeline,
+    batched_swa_rope_f32: Pipeline,
+    batched_swa_prefix_attn_fwd_f32: Pipeline,
+    batched_swa_prefix_attn_bwd_dq_f32: Pipeline,
+    batched_swa_prefix_attn_bwd_dkv_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -258,6 +294,18 @@ pub const TrainKernelLib = struct {
         var topk_extract_f32 = try library.createPipeline("topk_extract_f32");
         errdefer topk_extract_f32.deinit();
 
+        var batched_swa_rope_f32 = try library.createPipeline("batched_swa_rope_f32");
+        errdefer batched_swa_rope_f32.deinit();
+
+        var batched_swa_prefix_attn_fwd_f32 = try library.createPipeline("batched_swa_prefix_attn_fwd_f32");
+        errdefer batched_swa_prefix_attn_fwd_f32.deinit();
+
+        var batched_swa_prefix_attn_bwd_dq_f32 = try library.createPipeline("batched_swa_prefix_attn_bwd_dq_f32");
+        errdefer batched_swa_prefix_attn_bwd_dq_f32.deinit();
+
+        var batched_swa_prefix_attn_bwd_dkv_f32 = try library.createPipeline("batched_swa_prefix_attn_bwd_dkv_f32");
+        errdefer batched_swa_prefix_attn_bwd_dkv_f32.deinit();
+
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
         errdefer if (cast_f32_to_bf16) |*p| p.deinit();
@@ -309,6 +357,10 @@ pub const TrainKernelLib = struct {
             .zero_f32 = zero_f32,
             .hidden_mse_cosine_loss_f32 = hidden_mse_cosine_loss_f32,
             .topk_extract_f32 = topk_extract_f32,
+            .batched_swa_rope_f32 = batched_swa_rope_f32,
+            .batched_swa_prefix_attn_fwd_f32 = batched_swa_prefix_attn_fwd_f32,
+            .batched_swa_prefix_attn_bwd_dq_f32 = batched_swa_prefix_attn_bwd_dq_f32,
+            .batched_swa_prefix_attn_bwd_dkv_f32 = batched_swa_prefix_attn_bwd_dkv_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -322,6 +374,10 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.batched_swa_prefix_attn_bwd_dkv_f32.deinit();
+        self.batched_swa_prefix_attn_bwd_dq_f32.deinit();
+        self.batched_swa_prefix_attn_fwd_f32.deinit();
+        self.batched_swa_rope_f32.deinit();
         self.topk_extract_f32.deinit();
         self.hidden_mse_cosine_loss_f32.deinit();
         self.zero_f32.deinit();
@@ -1279,6 +1335,174 @@ pub const TrainKernelLib = struct {
             .{ simd_w * 4, 1, 1 },
             &.{ dy_bf16.binding(0), x_bf16.binding(1), dw_f32.binding(2) },
             &.{BytesBinding.fromValue(TrainMatmulParams, &params, 3)},
+        );
+    }
+
+    /// Encodes split-region SWA batched RoPE (forward `forward_dir == true` or backward `false`)
+    /// over `[num_seqs, num_chunks * prefix_len + num_tokens, n_heads, head_dim]`.
+    pub fn encodeBatchedSwaRope(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        num_seqs: usize,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        num_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        forward_dir: bool,
+    ) MetalError!void {
+        const seq_rows = num_chunks * prefix_len + num_tokens;
+        const total_rows = num_seqs * seq_rows;
+        if (total_rows == 0) return;
+        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) return error.InvalidThreadgroupSize;
+
+        const params = BatchedSwaRopeParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_chunks = try checkedU32(num_chunks),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .num_tokens = try checkedU32(num_tokens),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_theta = rope_theta,
+            .dir = if (forward_dir) 1.0 else -1.0,
+        };
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.batched_swa_rope_f32,
+            .{ half_dim, @intCast(n_heads), @intCast(total_rows) },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(BatchedSwaRopeParams, &params, 1)},
+        );
+    }
+
+    /// Encodes split-region SWA attention forward (`batched_swa_prefix_attn_fwd_f32`).
+    pub fn encodeBatchedSwaPrefixAttnFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        q_rot: BufferSlice,
+        k_rot: BufferSlice,
+        v_buf: BufferSlice,
+        ctx_buf: BufferSlice,
+        attn_probs: ?BufferSlice,
+        num_seqs: usize,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        num_tokens: usize,
+        swa_window: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        const seq_rows = num_chunks * prefix_len + num_tokens;
+        if (num_seqs == 0 or seq_rows == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = BatchedSwaAttnParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_chunks = try checkedU32(num_chunks),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .num_tokens = try checkedU32(num_tokens),
+            .swa_window = try checkedU32(swa_window),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .save_probs = if (attn_probs != null) 1 else 0,
+            .scale = scale,
+        };
+        const probs_slice = attn_probs orelse ctx_buf;
+        try enc.dispatchThreadgroups(
+            &self.batched_swa_prefix_attn_fwd_f32,
+            .{ @intCast(seq_rows), @intCast(n_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{ q_rot.binding(0), k_rot.binding(1), v_buf.binding(2), ctx_buf.binding(3), probs_slice.binding(4) },
+            &.{BytesBinding.fromValue(BatchedSwaAttnParams, &params, 5)},
+        );
+    }
+
+    /// Encodes split-region SWA attention backward (`dq` + `dot_pd`, then deterministic zero-atomic `dk` + `dv`).
+    pub fn encodeBatchedSwaPrefixAttnBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        q_rot: BufferSlice,
+        k_rot: BufferSlice,
+        v_buf: BufferSlice,
+        attn_probs: BufferSlice,
+        ctx_buf: BufferSlice,
+        d_ctx: BufferSlice,
+        dot_pd_scratch: BufferSlice,
+        dq: BufferSlice,
+        dk: BufferSlice,
+        dv: BufferSlice,
+        num_seqs: usize,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        num_tokens: usize,
+        swa_window: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        const seq_rows = num_chunks * prefix_len + num_tokens;
+        if (num_seqs == 0 or seq_rows == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = BatchedSwaAttnParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_chunks = try checkedU32(num_chunks),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .num_tokens = try checkedU32(num_tokens),
+            .swa_window = try checkedU32(swa_window),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .save_probs = 1,
+            .scale = scale,
+        };
+        try enc.dispatchThreadgroups(
+            &self.batched_swa_prefix_attn_bwd_dq_f32,
+            .{ @intCast(seq_rows), @intCast(n_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{
+                k_rot.binding(0),
+                v_buf.binding(1),
+                attn_probs.binding(2),
+                ctx_buf.binding(3),
+                d_ctx.binding(4),
+                dq.binding(5),
+                dot_pd_scratch.binding(6),
+            },
+            &.{BytesBinding.fromValue(BatchedSwaAttnParams, &params, 7)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.batched_swa_prefix_attn_bwd_dkv_f32,
+            .{ @intCast(seq_rows), @intCast(n_kv_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{
+                q_rot.binding(0),
+                v_buf.binding(1),
+                attn_probs.binding(2),
+                d_ctx.binding(3),
+                dot_pd_scratch.binding(4),
+                dk.binding(5),
+                dv.binding(6),
+            },
+            &.{BytesBinding.fromValue(BatchedSwaAttnParams, &params, 7)},
         );
     }
 };

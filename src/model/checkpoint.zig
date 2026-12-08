@@ -72,7 +72,8 @@ pub const CheckpointWriter = struct {
     pub const Error = ModelIoError || core.CoreError || std.mem.Allocator.Error;
 
     pub fn init(allocator: std.mem.Allocator, meta: HierarchyMeta, provenance: Provenance) Error!CheckpointWriter {
-        return initInternal(allocator, meta, null, schema.FORMAT_VERSION_V1, provenance);
+        const version: u32 = if (meta.local_swa_window > 0) schema.FORMAT_VERSION_V2 else schema.FORMAT_VERSION_V1;
+        return initInternal(allocator, meta, null, version, provenance);
     }
 
     /// Initializes an RFRT v2 checkpoint writer (with optional 96-byte VisionHeader).
@@ -214,6 +215,7 @@ pub const CheckpointWriter = struct {
         writeU32Le(out, 4, self.format_version);
         var flags: u32 = if (self.provenance.is_synthetic_fixture) schema.FLAG_IS_SYNTHETIC_FIXTURE else 0;
         if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
+        if (self.meta.local_swa_window > 0) flags |= schema.FLAG_HAS_SWA_WINDOW;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -240,6 +242,7 @@ pub const CheckpointWriter = struct {
         writeU32Le(out, meta_off + 24, @bitCast(self.meta.norm_eps));
         out[meta_off + 28] = @backingInt(self.meta.start_latent_mode);
         out[meta_off + 29] = @backingInt(self.meta.dtype);
+        writeU32Le(out, meta_off + 32, self.meta.local_swa_window);
 
         for (0..self.meta.num_levels) |lvl| {
             const lm = self.meta.levels[lvl];
