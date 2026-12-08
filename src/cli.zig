@@ -760,14 +760,18 @@ pub fn generateFromReaderWithTokenizer(
     var extra_visual_ctx: usize = 0;
     if (cli_images.len > 0) {
         const vh = try reader.requireVision();
-        const c1: usize = meta.levels[0].chunk_size;
+        var inj_stride: usize = 1;
+        for (0..vh.injection_level) |lvl| {
+            inj_stride *= meta.levels[lvl].chunk_size;
+        }
         const vtok_per_img: usize = @intCast(try vh.numVisualTokens());
         for (cli_images) |img_path| {
             var rgba = try vision.decodeFile(img_path, vision.image_io.DEFAULT_MAX_DIM);
             defer rgba.deinit();
             var resized = try vision.resizeRgba8Bilinear(allocator, rgba.view(), vh.image_size, vh.image_size);
             defer resized.deinit();
-            const norm = try vision.normalizeToPlanarChw(allocator, resized.view(), vh.image_mean, vh.image_std);
+            var norm = try vision.normalizeToPlanarChw(allocator, resized.view(), vh.image_mean, vh.image_std);
+            errdefer norm.deinit();
             try decoded_tensors.append(allocator, norm);
         }
         for (decoded_tensors.items) |*t| {
@@ -776,7 +780,7 @@ pub fn generateFromReaderWithTokenizer(
         if (prompt_ids.len > 0) {
             try segments.append(allocator, .{ .text = prompt_ids });
         }
-        extra_visual_ctx = cli_images.len * vtok_per_img * c1;
+        extra_visual_ctx = cli_images.len * vtok_per_img * inj_stride;
     }
 
     const min_ctx = extra_visual_ctx + prompt_ids.len + opts.max_tokens + 16;
@@ -818,10 +822,12 @@ pub fn generateFromReaderWithTokenizer(
             const t_prefill = metal.profiler.hostTimeNs();
 
             var release_report: ?metal.MetalFullReleaseReport = null;
+            var dual_release_report: ?metal.MetalDualReleaseReport = null;
             var vision_release_bytes: u64 = 0;
             if (opts.release_lower_encoders) {
                 if (weights.hasVision()) {
                     const dual = session.releaseVisionAndLowerEncoders(&weights);
+                    dual_release_report = dual;
                     vision_release_bytes = dual.vision.allocated_bytes_released;
                     release_report = .{ .session = dual.session, .weights = dual.weights };
                 } else {
@@ -917,6 +923,18 @@ pub fn generateFromReaderWithTokenizer(
                     mem.device_live_buffers,
                     mem.driver_current_allocated_bytes,
                 });
+                if (dual_release_report) |dual| {
+                    try out.print("dual_release                   : vision_alloc_freed={d} lower_session_freed={d} lower_weights_freed={d} total_alloc_freed={d} tracked={d}->{d} driver={d}->{d}\n", .{
+                        dual.vision.allocated_bytes_released,
+                        dual.session.totalAllocatedBytesReleased(),
+                        dual.weights.allocated_bytes_released,
+                        dual.totalAllocatedBytesReleased(),
+                        dual.vision.tracked_allocated_before,
+                        dual.weights.tracked_allocated_after,
+                        dual.vision.driver_allocated_before,
+                        dual.weights.driver_allocated_after,
+                    });
+                }
                 if (release_report) |rep| {
                     try out.print("lower_encoder_release          : session_alloc_freed={d} weights_alloc_freed={d} total_alloc_freed={d} tracked={d}->{d} driver={d}->{d}\n", .{
                         rep.session.totalAllocatedBytesReleased(),

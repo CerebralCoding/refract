@@ -6,14 +6,14 @@ Hardware-native **Zig + Metal** implementation of the published **PHOTON** hiera
 >
 > Refract delivers a verified, standalone Apple Silicon engine (`macOS 26.0+ arm64`) implementing the published ACL 2026 PHOTON hierarchy (`L >= 1`, uniform/nonuniform chunks), CPU FP32 reference oracle, `HierGen` and `RecGen` (with observable physical lower-encoder GPU weight and KV cache release), custom Metal 4 compute kernels with CPU/GPU parity (`<= 1e-4`), a multi-session concurrent Metal scheduler, pure-Zig training + matched Vanilla Transformer baseline on tiny learned checkpoints, and the standalone `refract` CLI.
 >
-> **Honest limitations:** No official Fujitsu affiliation, patent clearance, or compatibility with Fujitsu's unpublished conversion process or weights is claimed. No Pile-scale pretrained 600M–1.2B weights are bundled (only tiny pure-Zig learned checkpoints trained on an original ~10 KB corpus and explicitly tagged synthetic fixtures). Metal inference currently runs FP32 baseline kernels; quantized kernels (FP16/BF16/INT4) and Transformer-to-PHOTON conversion experiments (`C2`–`C3`) remain future work.
+> **Honest limitations:** No official Fujitsu affiliation, patent clearance, or compatibility with Fujitsu's unpublished conversion process or weights is claimed. No pretrained weights are bundled in git; BF16-NAX distillation (`SmolPHOTON-135M`/`360M`) and Apache-2.0 `SmolVLM-256M`/`500M` `RFRT` v2 imports run locally into gitignored `zig-out/models/`. The current `SmolVLM-PHOTON-256M`/`500M` checkpoints are zero-shot multimodal grafts (pretrained SigLIP-Base-512 + `4×4` projector onto text-distilled PHOTON backbones) without VQA/captioning fine-tuning yet.
 
 ## Requirements
 
 - **Hardware / OS:** macOS `26.0+` on Apple Silicon (`aarch64-macos.26.0`, Mach-O `minos 26.0`; verified live on Apple M5 Max, macOS `27.2.1`)
 - **Compiler:** Zig `0.17.1`
 - **Metal Toolchain:** Xcode `27.2` with installed Metal Toolchain (`xcodebuild -showComponent MetalToolchain`). Defaults to MSL `4.0` (`-std=metal4.0`, AIR 2.8, `-mmacosx-version-min=26.0`) on `macOS 26.x` targets for genuine `macOS 26.0+` compatibility; MSL `4.1` (`-std=metal4.1`, AIR 2.9, requires `macOS 27.0+`) is the automatic default when targeting `macOS 27.0+` (`-Dtarget=aarch64-macos.27.0`) and is also selectable via `-Dmetal-std=metal4.1`
-- **Runtime Dependencies:** Native macOS frameworks only (`Metal.framework`, `Foundation.framework`, `libobjc`, `libSystem`) — zero external inference runtimes or scripting dependencies
+- **Runtime Dependencies:** Native macOS frameworks only (`Metal.framework`, `Foundation.framework`, `ImageIO.framework`, `CoreGraphics.framework`, `CoreFoundation.framework`, `libobjc`, `libSystem`) — zero external inference runtimes, image libraries, or scripting dependencies
 
 ## Build, Test & Standalone CLI
 
@@ -28,7 +28,7 @@ zig build -Dmetal-std=metal4.1
 zig build -Dmetal-std=metal4.0
 zig build -Dtarget=aarch64-macos.27.0
 
-# Run the complete 73-test verification matrix on Apple Silicon
+# Run the complete 112-test verification matrix on Apple Silicon
 zig build test --summary all
 
 # Hardware & Metal 4 / MSL 4.1 capability probe + GPU self-test
@@ -59,6 +59,18 @@ zig build train -Doptimize=ReleaseFast -- --out zig-out/train-out
   --prompt "The coastal observatory records " \
   --mode recgen --max-tokens 32 --release-lower-encoders
 
+# Import Apache-2.0 SmolVLM-256M & SmolVLM-500M SigLIP + 4x4 projector into RFRT v2 (outputs into zig-out/models/)
+zig build convert-vlm -Doptimize=ReleaseFast -- --preset both
+
+# Run multimodal Metal generation with dual post-prefill GPU release (vision + lower encoders)
+./zig-out/bin/refract generate \
+  --model zig-out/models/smolvlm-photon-500m.rfrt \
+  --image zig-out/models/test_pattern_red_stripes.png \
+  --tokenizer zig-out/hf-cache/SmolVLM-500M/tokenizer.json \
+  --prompt "Describe this image:" \
+  --mode recgen --backend metal --quant i8-nax16 --max-tokens 32 \
+  --release-lower-encoders --stats
+
 # Run reproducible serialized Apple Silicon Metal benchmarks (synthetic FP32 fixture)
 zig build bench -Doptimize=ReleaseFast -- --json benchmarks/results/m5_max_g6.json
 ```
@@ -67,7 +79,10 @@ zig build bench -Doptimize=ReleaseFast -- --json benchmarks/results/m5_max_g6.js
 
 All measurements were captured directly on **Apple M5 Max** (18-core CPU, 40-core `MTLGPUFamilyApple10` GPU, 128 GiB unified memory, macOS `27.2.1`, Zig `0.17.1`, MSL `4.1`):
 
-- **Verification Matrix (`zig build test --summary all`):** `73/73` tests pass across 11 suites — core Tensor ABI overflow/alignment (`5`), Metal probe & residency (`5`), FP32 PHOTON CPU oracle & 600M/900M/1.2B exact parameter counts (`9`), `RFRT` v1 checkpoint schema & anti-spoofing (`10`), `HierGen` CPU (`11`), custom MSL 4.1 compute kernels (`7`), `RecGen` CPU + lower-encoder release (`7`), end-to-end CPU-vs-Metal parity across 120 rollouts & 8*B long-horizon (`6`), pure-Zig autograd/training/overfit (`6`), concurrent multi-session scheduler (`4`), and learned-model-on-Metal E2E + CLI (`3`).
+- **Verification Matrix (`zig build test --summary all`):** `112/112` tests pass across 18 suites — core Tensor ABI, Metal probe, FP32 PHOTON CPU oracle, `RFRT` v1/v2 schema & anti-spoofing, `HierGen`/`RecGen`, custom MSL 4.0/4.1 compute + INT8/BF16 NAX + Flash-SDPA vision kernels, CPU-vs-Metal parity, pure-Zig training/conversion/distillation, concurrent multi-session & `MultimodalBudget` scheduling, Apple `ImageIO` bridge, multimodal hybrid prefill & dual post-prefill release, and standalone CLI E2E.
+- **Vision-Language (`V0`–`V5`, [research/VISION_RESULTS.md](research/VISION_RESULTS.md)):** Clean-room SigLIP ViT + native Apple `ImageIO`/`CoreGraphics` + `RFRT` v2 + Path C Level-1 hybrid prefill (`64×` patch-to-`KV^(2)` compression):
+  - Tiled `simdgroup_float8x8` Flash-SDPA (`kernels/vision_ops.metal`) reduces `512×512` SigLIP-Base-512 `i8-nax16` tile latency from `134.08 ms` -> **`14.91 ms`** (**`8.99×`** speedup; `12× SDPA = 8.07 ms`; `<= 1e-4` FP32 parity).
+  - Pure-Zig Apache-2.0 `SmolVLM-256M`/`500M` zero-shot grafts (`259.2M` / `526.7M` params, `V=49,152 -> 49,280`) run live on Apple M5 Max in `i8-nax16` at **`30.9 ms` / `38.0 ms` TTFT** and **`493–830` / `426–571` tok/s**, physically freeing both `vision_tower_group` and `lower_encoder_group` post-prefill (`-165.7 MiB` -> `216.0 MiB` resident on `256M`; `-258.8 MiB` -> `470.3 MiB` resident on `500M`, `0` vision & `0` lower-encoder decode dispatches).
 - **Tiny Learned Model & Consistency Study ([research/TRAINING.md](research/TRAINING.md)):** Pure-Zig FP32 training (900 steps, ~138K matched parameters, byte-level original prose corpus, strictly token-only PPL = `exp(token_nll)`):
   - `photon_L1_C2` (`137,688` params): val PPL `5.136` vs matched `vanilla_transformer` (`138,192` params) val PPL `6.025`.
   - `photon_L2_C2x2` (`138,024` params): `alpha=0.00` val PPL `5.728` (`RecGen` cosine distance `1.0110`); `alpha=0.25` (`stop_grad_target=true`) val PPL `6.059` (`RecGen` cosine distance `0.1482`, **6.8x lower**).

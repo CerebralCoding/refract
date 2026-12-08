@@ -8,6 +8,11 @@ pub const LevelMemoryEstimate = budget.LevelMemoryEstimate;
 pub const SessionMemoryEstimate = budget.SessionMemoryEstimate;
 pub const BudgetSnapshot = budget.BudgetSnapshot;
 pub const MemoryBudget = budget.MemoryBudget;
+pub const MultimodalWorkload = budget.MultimodalWorkload;
+pub const MultimodalWeightResidency = budget.MultimodalWeightResidency;
+pub const MultimodalSessionEstimate = budget.MultimodalSessionEstimate;
+pub const MultimodalCapacityEstimate = budget.MultimodalCapacityEstimate;
+pub const MultimodalBudget = budget.MultimodalBudget;
 
 pub const Error = scheduler.Error;
 pub const ExecutionMode = scheduler.ExecutionMode;

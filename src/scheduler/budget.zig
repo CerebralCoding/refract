@@ -3,6 +3,7 @@ const core = @import("../core/mod.zig");
 const photon = @import("../photon/mod.zig");
 const generation = @import("../generation/mod.zig");
 const metal = @import("../metal/mod.zig");
+const vision = @import("../vision/mod.zig");
 
 pub const MAX_LEVELS: usize = photon.MAX_LEVELS;
 /// Apple Silicon macOS Metal allocation page granularity (`16 KiB`).
@@ -309,6 +310,378 @@ pub const MemoryBudget = struct {
             .device_live_buffers = device.accounting.live_buffer_count,
             .driver_current_allocated_bytes = device.driverCurrentAllocatedBytes(),
             .recommended_max_working_set_bytes = device.info.recommended_max_working_set_size,
+        };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// V5 Multimodal Memory Budget (Image / 1..64-Frame Video & Dual-Release RecGen)
+// ---------------------------------------------------------------------------
+
+pub const MultimodalWorkload = struct {
+    num_frames: usize = 1,
+    text_tokens: usize = 4096,
+    kv_dtype: core.DType = .bf16,
+    weight_precision: metal.photon_weights.WeightPrecision = .i8_row_f16,
+    mode: generation.GenerationMode = .rec_gen,
+    release_vision_after_prefill: bool = true,
+    release_lower_encoders_after_prefill: bool = true,
+};
+
+pub const MultimodalWeightResidency = struct {
+    precision: metal.photon_weights.WeightPrecision,
+    vision_tower_bytes: u64,
+    lower_encoder_bytes: u64,
+    core_decode_bytes: u64,
+    peak_prefill_weights_bytes: u64,
+    steady_state_weights_bytes: u64,
+    dual_released_weight_bytes: u64,
+};
+
+pub const MultimodalSessionEstimate = struct {
+    num_frames: usize,
+    text_tokens: usize,
+    patches_per_frame: u64,
+    total_patches: u64,
+    visual_tokens_per_frame: u64,
+    total_visual_tokens: u64,
+    level_slots: [MAX_LEVELS]u64,
+    top_visual_slots: u64,
+    top_total_slots: u64,
+    patch_to_top_kv_compression_ratio: f64,
+    vit_peak_scratch_bytes_per_tile: u64,
+    kv_lower_logical_bytes: u64,
+    kv_top_logical_bytes: u64,
+    kv_dec_local_logical_bytes: u64,
+    peak_prefill_kv_logical_bytes: u64,
+    steady_state_kv_logical_bytes: u64,
+    peak_prefill_session_bytes: u64,
+    steady_state_session_bytes: u64,
+};
+
+pub const MultimodalCapacityEstimate = struct {
+    concurrency: usize,
+    budget_bytes: u64,
+    weights: MultimodalWeightResidency,
+    session: MultimodalSessionEstimate,
+    /// Peak unified-memory footprint assuming serialized/chunked ViT prefill across concurrent sessions
+    /// (`weights_peak + concurrency * steady_session + 1 * single_session_prefill_transient`).
+    peak_prefill_total_bytes: u64,
+    /// Steady-state decode footprint after dual post-prefill release (`weights_steady + concurrency * steady_session`).
+    steady_state_total_bytes: u64,
+    fits_budget: bool,
+    max_concurrent_sessions_in_budget: usize,
+};
+
+/// Exact multimodal unified-memory budget estimator for image and 1..64-frame video workloads
+/// (ADR-0001 §2.5 & VISION_PLAN.md §4), accounting for per-tile ViT peak scratch, `KV^(1..L)`,
+/// $O(1)$ local decoder caches, `64x` patch-to-KV compression, and dual post-prefill RecGen release.
+pub const MultimodalBudget = struct {
+    fn linearBytes(rows: u64, cols: u64, precision: metal.photon_weights.WeightPrecision) u64 {
+        return switch (precision) {
+            .f32 => rows * cols * @sizeOf(f32),
+            .i8_row, .i8_row_f16 => rows * cols * @sizeOf(i8) + rows * @sizeOf(f32),
+        };
+    }
+
+    fn stackBytes(cfg: *const photon.PhotonConfig, precision: metal.photon_weights.WeightPrecision) u64 {
+        const d: u64 = @intCast(cfg.d_model);
+        const ff: u64 = @intCast(cfg.d_ff);
+        const q_dim: u64 = @intCast(cfg.n_heads * cfg.head_dim);
+        const kv_dim: u64 = @intCast(cfg.n_kv_heads * cfg.head_dim);
+        const layers: u64 = @intCast(cfg.n_layers);
+
+        const per_layer: u64 = 2 * d * @sizeOf(f32) + // attn_norm + ffn_norm
+            linearBytes(q_dim, d, precision) + // w_q
+            linearBytes(kv_dim, d, precision) + // w_k
+            linearBytes(kv_dim, d, precision) + // w_v
+            linearBytes(d, q_dim, precision) + // w_o
+            linearBytes(ff, d, precision) + // w_gate
+            linearBytes(ff, d, precision) + // w_up
+            linearBytes(d, ff, precision); // w_down
+        return layers * per_layer + d * @sizeOf(f32); // + final_norm
+    }
+
+    fn chunkerBytes(cfg: *const photon.PhotonConfig, lvl: usize, precision: metal.photon_weights.WeightPrecision) u64 {
+        const d: u64 = @intCast(cfg.d_model);
+        const in_flat: u64 = @intCast(cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl));
+        return switch (cfg.chunkerTypeAt(lvl)) {
+            .concat => 0,
+            .rmsnorm_linear => in_flat * @sizeOf(f32) + linearBytes(d, in_flat, precision) + d * @sizeOf(f32),
+            .pos_linear => in_flat * @sizeOf(f32) + linearBytes(d, in_flat, precision) + d * @sizeOf(f32),
+            .linear => linearBytes(d, in_flat, precision) + d * @sizeOf(f32),
+        };
+    }
+
+    /// Computes exact 3-group weight residency (`vision_tower`, `lower_encoder`, `core_decode`)
+    /// and dual post-prefill release savings.
+    pub fn estimateWeights(
+        lm_cfg: *const photon.PhotonConfig,
+        vis_cfg: *const vision.VisionConfig,
+        workload: MultimodalWorkload,
+    ) (photon.PhotonError || vision.VisionConfigError)!MultimodalWeightResidency {
+        try lm_cfg.validate();
+        try vis_cfg.validate();
+
+        const prec = workload.weight_precision;
+        const d_v: u64 = vis_cfg.vision_hidden_dim;
+        const d_ff_v: u64 = vis_cfg.vision_mlp_dim;
+        const p: u64 = vis_cfg.patch_size;
+        const n_p: u64 = try vis_cfg.numPatches();
+        const proj_in: u64 = try vis_cfg.projectorInputDim();
+        const proj_out: u64 = vis_cfg.lm_hidden_dim;
+
+        // 1. vision_tower_group (matches MetalVisionWeights packing)
+        var vis_bytes: u64 = 0;
+        vis_bytes += (d_v * 3 * p * p + d_v + n_p * d_v) * @sizeOf(f32);
+        const vis_per_layer: u64 = (4 * d_v + 4 * d_v + d_ff_v + d_v) * @sizeOf(f32) + // LN1/2 + QKVO/FC biases
+            4 * linearBytes(d_v, d_v, prec) +
+            linearBytes(d_ff_v, d_v, prec) +
+            linearBytes(d_v, d_ff_v, prec);
+        vis_bytes += @as(u64, vis_cfg.vision_layers) * vis_per_layer;
+        vis_bytes += 2 * d_v * @sizeOf(f32); // post_ln
+        vis_bytes += switch (vis_cfg.projector_type) {
+            .linear_no_bias => linearBytes(proj_out, proj_in, prec),
+            .linear_bias => linearBytes(proj_out, proj_in, prec) + proj_out * @sizeOf(f32),
+            .mlp_gelu_2layer => blk: {
+                const hid: u64 = vis_cfg.projector_hidden_dim;
+                break :blk linearBytes(hid, proj_in, prec) + hid * @sizeOf(f32) +
+                    linearBytes(proj_out, hid, prec) + proj_out * @sizeOf(f32);
+            },
+        };
+        const vision_alloc = alignPage(vis_bytes);
+
+        // 2. lower_encoder_group + core_decode_group (matches MetalPhotonWeights packing)
+        const num_levels = lm_cfg.num_levels;
+        const top_lvl = num_levels - 1;
+        const vocab: u64 = @intCast(lm_cfg.vocab_size);
+        const d_0_enc: u64 = @intCast(lm_cfg.d_0_enc);
+        const d_0_dec: u64 = @intCast(lm_cfg.d0Dec());
+        const d_model: u64 = @intCast(lm_cfg.d_model);
+
+        var lower_bytes: u64 = 0;
+        var core_bytes: u64 = 0;
+
+        if (num_levels >= 2) {
+            lower_bytes += vocab * d_0_enc * @sizeOf(f32); // enc_embed
+            for (0..top_lvl) |lvl| {
+                lower_bytes += chunkerBytes(lm_cfg, lvl, prec);
+                lower_bytes += stackBytes(lm_cfg, prec);
+            }
+        } else {
+            core_bytes += vocab * d_0_enc * @sizeOf(f32);
+        }
+
+        // Top encoder + chunker[top_lvl]
+        core_bytes += chunkerBytes(lm_cfg, top_lvl, prec);
+        core_bytes += stackBytes(lm_cfg, prec);
+
+        // All converters + decoders + dec_embed + lm_head + start_latent
+        for (0..num_levels) |lvl| {
+            const conv_out: u64 = @intCast(lm_cfg.prefix_lens[lvl] * lm_cfg.decoderDimAt(lvl));
+            core_bytes += linearBytes(conv_out, d_model, prec) + conv_out * @sizeOf(f32);
+            core_bytes += stackBytes(lm_cfg, prec);
+        }
+        core_bytes += vocab * d_0_dec * @sizeOf(f32); // dec_embed (FP32)
+        core_bytes += linearBytes(vocab, d_0_dec, prec); // lm_head
+        if (lm_cfg.start_latent_mode == .learned) {
+            core_bytes += d_model * @sizeOf(f32);
+        }
+
+        const lower_alloc = alignPage(lower_bytes);
+        const core_alloc = alignPage(core_bytes);
+        const peak_w = vision_alloc + lower_alloc + core_alloc;
+
+        const rel_vis = workload.release_vision_after_prefill;
+        const rel_lower = (workload.mode == .rec_gen) and workload.release_lower_encoders_after_prefill;
+        const steady_w = core_alloc +
+            (if (rel_vis) @as(u64, 0) else vision_alloc) +
+            (if (rel_lower) @as(u64, 0) else lower_alloc);
+
+        return .{
+            .precision = prec,
+            .vision_tower_bytes = vision_alloc,
+            .lower_encoder_bytes = lower_alloc,
+            .core_decode_bytes = core_alloc,
+            .peak_prefill_weights_bytes = peak_w,
+            .steady_state_weights_bytes = steady_w,
+            .dual_released_weight_bytes = peak_w - steady_w,
+        };
+    }
+
+    /// Computes exact per-session multimodal memory requirements for `1..64+` image/video frames,
+    /// including per-tile ViT peak scratch, `KV^(1..L)`, $O(1)$ local decoder KV, and patch-to-KV compression.
+    pub fn estimateSession(
+        lm_cfg: *const photon.PhotonConfig,
+        vis_cfg: *const vision.VisionConfig,
+        workload: MultimodalWorkload,
+    ) (photon.PhotonError || vision.VisionConfigError || SchedulerError)!MultimodalSessionEstimate {
+        try lm_cfg.validate();
+        try vis_cfg.validate();
+        if (workload.num_frames == 0) return error.InvalidSchedulerConfig;
+
+        const num_levels = lm_cfg.num_levels;
+        const top_lvl = num_levels - 1;
+        const patches_per_frame = try vis_cfg.numPatches();
+        const total_patches = patches_per_frame * @as(u64, @intCast(workload.num_frames));
+        const vtok_per_frame = try vis_cfg.numVisualTokens();
+        const total_vtok = vtok_per_frame * @as(u64, @intCast(workload.num_frames));
+
+        const inj = try vis_cfg.injection_level.resolve(@intCast(num_levels));
+        var level_slots: [MAX_LEVELS]u64 = @splat(0);
+        var top_visual_slots: u64 = 0;
+
+        if (inj == 0) {
+            const c1: u64 = @intCast(lm_cfg.chunk_sizes[0]);
+            level_slots[0] = (total_vtok + @as(u64, @intCast(workload.text_tokens))) / c1;
+            for (1..num_levels) |lvl| {
+                level_slots[lvl] = level_slots[lvl - 1] / @as(u64, @intCast(lm_cfg.chunk_sizes[lvl]));
+            }
+            const total_stride: u64 = @intCast(try lm_cfg.cumStride(num_levels));
+            top_visual_slots = total_vtok / total_stride;
+        } else if (inj == 1) {
+            const c1: u64 = @intCast(lm_cfg.chunk_sizes[0]);
+            level_slots[0] = total_vtok + (@as(u64, @intCast(workload.text_tokens)) / c1);
+            var higher_stride: u64 = 1;
+            for (1..num_levels) |lvl| {
+                const c_l: u64 = @intCast(lm_cfg.chunk_sizes[lvl]);
+                level_slots[lvl] = level_slots[lvl - 1] / c_l;
+                higher_stride *= c_l;
+            }
+            top_visual_slots = total_vtok / higher_stride;
+        } else {
+            for (0..top_lvl) |lvl| {
+                const s: u64 = @intCast(try lm_cfg.cumStride(lvl + 1));
+                level_slots[lvl] = @as(u64, @intCast(workload.text_tokens)) / s;
+            }
+            const top_s: u64 = @intCast(try lm_cfg.cumStride(num_levels));
+            level_slots[top_lvl] = total_vtok + (@as(u64, @intCast(workload.text_tokens)) / top_s);
+            top_visual_slots = total_vtok;
+        }
+
+        const top_total_slots = level_slots[top_lvl];
+        const compression_ratio: f64 = if (top_visual_slots > 0)
+            @as(f64, @floatFromInt(total_patches)) / @as(f64, @floatFromInt(top_visual_slots))
+        else
+            0.0;
+
+        // Per-slot KV size: 2 (K+V) * n_layers * n_kv_heads * head_dim * kv_dtype_bytes
+        const dt_bytes: u64 = @intCast(workload.kv_dtype.byteSize());
+        const per_slot_kv: u64 = 2 * @as(u64, @intCast(lm_cfg.n_layers)) *
+            @as(u64, @intCast(lm_cfg.n_kv_heads * lm_cfg.head_dim)) * dt_bytes;
+
+        var kv_lower_logical: u64 = 0;
+        var kv_lower_alloc: u64 = 0;
+        var kv_dec_logical: u64 = 0;
+        var kv_dec_alloc: u64 = 0;
+
+        for (0..num_levels) |lvl| {
+            const enc_log = level_slots[lvl] * per_slot_kv;
+            const enc_k = enc_log / 2;
+            const enc_al = if (level_slots[lvl] == 0) 0 else alignPage(align16(enc_k) + enc_k);
+            if (lvl < top_lvl) {
+                kv_lower_logical += enc_log;
+                kv_lower_alloc += enc_al;
+            }
+
+            const dec_cap: u64 = @intCast(lm_cfg.prefix_lens[lvl] + lm_cfg.chunk_sizes[lvl] - 1);
+            const dec_log = dec_cap * per_slot_kv;
+            const dec_k = dec_log / 2;
+            kv_dec_logical += dec_log;
+            kv_dec_alloc += alignPage(align16(dec_k) + dec_k);
+        }
+
+        const kv_top_logical = top_total_slots * per_slot_kv;
+        const kv_top_k = kv_top_logical / 2;
+        const kv_top_alloc = if (top_total_slots == 0) 0 else alignPage(align16(kv_top_k) + kv_top_k);
+
+        // Per-tile ViT peak scratch (exact ScratchLayout + input RGB planar tile + projected output)
+        const vit_scratch_raw = metal.vision_weights.ScratchLayout.requiredBytesForTiles(
+            vis_cfg,
+            1,
+            vis_cfg.image_size,
+            vis_cfg.image_size,
+            workload.weight_precision,
+        ) catch return error.InvalidSchedulerConfig;
+        const tile_in_bytes: u64 = 3 * @as(u64, vis_cfg.image_size) * @as(u64, vis_cfg.image_size) * @sizeOf(f32);
+        const tile_out_bytes: u64 = vtok_per_frame * @as(u64, vis_cfg.lm_hidden_dim) * @sizeOf(f32);
+        const vit_peak_per_tile = alignPage(@intCast(vit_scratch_raw)) + alignPage(tile_in_bytes) + alignPage(tile_out_bytes);
+
+        // Reuse SessionMemoryEstimate for exact decode arena + state + logits overhead
+        const base_sess_est = try SessionMemoryEstimate.estimate(lm_cfg, .{
+            .mode = workload.mode,
+            .max_context_tokens = @max(workload.text_tokens, 16),
+            .retain_encoder_for_multiturn = !workload.release_lower_encoders_after_prefill,
+        }, workload.kv_dtype);
+        const arena_and_open_steady = base_sess_est.open_state_allocated_est_bytes +
+            base_sess_est.scratch_and_staging_allocated_est_bytes;
+        const arena_and_open_peak = base_sess_est.peak_prefill_open_state_allocated_est_bytes +
+            base_sess_est.scratch_and_staging_allocated_est_bytes;
+
+        const rel_lower = (workload.mode == .rec_gen) and workload.release_lower_encoders_after_prefill;
+        const peak_kv_logical = kv_lower_logical + kv_top_logical + kv_dec_logical;
+        const steady_kv_logical = (if (rel_lower) @as(u64, 0) else kv_lower_logical) + kv_top_logical + kv_dec_logical;
+
+        const peak_session = vit_peak_per_tile + kv_lower_alloc + kv_top_alloc + kv_dec_alloc + arena_and_open_peak;
+        const steady_session = (if (rel_lower) @as(u64, 0) else kv_lower_alloc) + kv_top_alloc + kv_dec_alloc + arena_and_open_steady;
+
+        return .{
+            .num_frames = workload.num_frames,
+            .text_tokens = workload.text_tokens,
+            .patches_per_frame = patches_per_frame,
+            .total_patches = total_patches,
+            .visual_tokens_per_frame = vtok_per_frame,
+            .total_visual_tokens = total_vtok,
+            .level_slots = level_slots,
+            .top_visual_slots = top_visual_slots,
+            .top_total_slots = top_total_slots,
+            .patch_to_top_kv_compression_ratio = compression_ratio,
+            .vit_peak_scratch_bytes_per_tile = vit_peak_per_tile,
+            .kv_lower_logical_bytes = kv_lower_logical,
+            .kv_top_logical_bytes = kv_top_logical,
+            .kv_dec_local_logical_bytes = kv_dec_logical,
+            .peak_prefill_kv_logical_bytes = peak_kv_logical,
+            .steady_state_kv_logical_bytes = steady_kv_logical,
+            .peak_prefill_session_bytes = peak_session,
+            .steady_state_session_bytes = steady_session,
+        };
+    }
+
+    /// Computes multi-session unified-memory capacity for `c` concurrent multimodal/video sessions
+    /// under `budget_bytes` (e.g., 80% of Apple M5 Max working set = `86.02 GiB`).
+    pub fn estimateMultiSession(
+        lm_cfg: *const photon.PhotonConfig,
+        vis_cfg: *const vision.VisionConfig,
+        workload: MultimodalWorkload,
+        concurrency: usize,
+        budget_bytes: u64,
+    ) (photon.PhotonError || vision.VisionConfigError || SchedulerError)!MultimodalCapacityEstimate {
+        if (concurrency == 0 or budget_bytes == 0) return error.InvalidSchedulerConfig;
+        const w = try estimateWeights(lm_cfg, vis_cfg, workload);
+        const s = try estimateSession(lm_cfg, vis_cfg, workload);
+
+        const c_u64: u64 = @intCast(concurrency);
+        const steady_total = w.steady_state_weights_bytes + c_u64 * s.steady_state_session_bytes;
+        const prefill_transient = s.peak_prefill_session_bytes -| s.steady_state_session_bytes;
+        const peak_total = w.peak_prefill_weights_bytes + c_u64 * s.steady_state_session_bytes + prefill_transient;
+
+        const fits = (peak_total <= budget_bytes) and (steady_total <= budget_bytes);
+        const max_c: usize = blk: {
+            const fixed_overhead = w.peak_prefill_weights_bytes + prefill_transient;
+            if (budget_bytes <= fixed_overhead or s.steady_state_session_bytes == 0) break :blk 0;
+            const headroom = budget_bytes - fixed_overhead;
+            break :blk @intCast(headroom / s.steady_state_session_bytes);
+        };
+
+        return .{
+            .concurrency = concurrency,
+            .budget_bytes = budget_bytes,
+            .weights = w,
+            .session = s,
+            .peak_prefill_total_bytes = peak_total,
+            .steady_state_total_bytes = steady_total,
+            .fits_budget = fits,
+            .max_concurrent_sessions_in_budget = max_c,
         };
     }
 };

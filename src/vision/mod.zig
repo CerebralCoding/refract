@@ -2,6 +2,7 @@ pub const config = @import("config.zig");
 pub const image_io = @import("image_io.zig");
 pub const vit_cpu = @import("vit_cpu.zig");
 pub const multimodal = @import("multimodal.zig");
+pub const smolvlm_import = @import("smolvlm_import.zig");
 
 pub const VisionArch = config.VisionArch;
 pub const ProjectorType = config.ProjectorType;

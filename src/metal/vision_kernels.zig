@@ -253,9 +253,11 @@ pub const VisionKernelLib = struct {
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
         const simd_w: u64 = @max(@as(u64, 1), self.vit_bidirectional_sdpa_f32.thread_execution_width);
+        const q_tile: u64 = if (head_dim <= 64) 32 else if (head_dim <= 256) 8 else 1;
+        const grid_y = divCeilU64(@intCast(n_tokens), q_tile);
         try enc.dispatchThreadgroups(
             &self.vit_bidirectional_sdpa_f32,
-            .{ @intCast(n_heads), @intCast(n_tokens), @intCast(num_tiles) },
+            .{ @intCast(n_heads), grid_y, @intCast(num_tiles) },
             .{ simd_w * 4, 1, 1 },
             &.{ q.binding(0), k.binding(1), v.binding(2), out.binding(3) },
             &.{BytesBinding.fromValue(VitBiSdpaParams, &params, 4)},

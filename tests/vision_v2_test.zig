@@ -297,12 +297,16 @@ test "metal vision kernels: per-op CPU-vs-Metal FP32 parity (patch_embed, layern
         try testing.expect(maxAbsDiff(cpu_buf, gpu_buf) <= 1e-5);
     }
 
-    // 4. vit_bidirectional_sdpa_f32 (multi-tile + head_dim=64 parity)
-    {
-        const num_tiles: usize = 2;
-        const n_tokens: usize = 16;
-        const n_heads: usize = 4;
-        const head_dim: usize = 64;
+    // 4. vit_bidirectional_sdpa_f32 (multi-tile + head_dim=64 fast path + head_dim=80 tiled path + odd n_tokens=37)
+    for ([_]struct { tiles: usize, n_tokens: usize, n_heads: usize, head_dim: usize }{
+        .{ .tiles = 2, .n_tokens = 16, .n_heads = 4, .head_dim = 64 },
+        .{ .tiles = 1, .n_tokens = 37, .n_heads = 3, .head_dim = 64 },
+        .{ .tiles = 2, .n_tokens = 35, .n_heads = 2, .head_dim = 80 },
+    }) |tc| {
+        const num_tiles: usize = tc.tiles;
+        const n_tokens: usize = tc.n_tokens;
+        const n_heads: usize = tc.n_heads;
+        const head_dim: usize = tc.head_dim;
         const d_v = n_heads * head_dim;
         const total = num_tiles * n_tokens * d_v;
 
@@ -653,19 +657,83 @@ test "optional SigLIP-Base-512 single-tile latency micro-bench (REFRACT_VISION_B
     var tile = try core.HostTensor.allocZeroed(testing.allocator, .f32, &.{ 3, 512, 512 });
     defer tile.deinit();
 
-    var mw = try metal.MetalVisionWeights.uploadFromHost(testing.allocator, &device, &host_w, .{
-        .storage_mode = .private,
-        .precision = .i8_row_f16,
-    });
-    defer mw.deinit();
+    // Per-component micro-breakdown (1x patch_embed, 12x bidirectional SDPA)
+    {
+        var b_img = try device.allocShared(3 * 512 * 512 * @sizeOf(f32));
+        defer b_img.deinit();
+        var b_pw = try device.allocShared(768 * 3 * 16 * 16 * @sizeOf(f32));
+        defer b_pw.deinit();
+        var b_pb = try device.allocShared(768 * @sizeOf(f32));
+        defer b_pb.deinit();
+        var b_pos = try device.allocShared(1024 * 768 * @sizeOf(f32));
+        defer b_pos.deinit();
+        var b_q = try device.allocPrivate(1024 * 768 * @sizeOf(f32));
+        defer b_q.deinit();
+        var b_k = try device.allocPrivate(1024 * 768 * @sizeOf(f32));
+        defer b_k.deinit();
+        var b_v = try device.allocPrivate(1024 * 768 * @sizeOf(f32));
+        defer b_v.deinit();
+        var b_o = try device.allocPrivate(1024 * 768 * @sizeOf(f32));
+        defer b_o.deinit();
 
-    var stats = metal.VisionEncodeStats{};
-    var out = try metal.encodeTileMetal(testing.allocator, &device, &vlib, &plib, &ilib, &mw, &tile, &stats);
-    defer out.deinit();
-    try testing.expectEqualSlices(usize, &.{ 64, 960 }, out.desc.shape.slice());
-    std.debug.print("\n[vision_v2_bench] SigLIP-Base-512 i8-nax16 single tile: gpu={d:.2}ms host={d:.2}ms dispatches={d}\n", .{
-        @as(f64, @floatFromInt(stats.gpu_time_ns)) / 1e6,
-        @as(f64, @floatFromInt(stats.host_time_ns)) / 1e6,
-        stats.dispatch_count,
-    });
+        var cmd_p = try device.beginCommandBuffer();
+        defer cmd_p.deinit();
+        {
+            var enc = try cmd_p.beginComputeEncoder();
+            defer enc.end();
+            try vlib.encodePatchEmbed2d(&enc, metal.BufferSlice.whole(&b_img), metal.BufferSlice.whole(&b_pw), metal.BufferSlice.whole(&b_pb), metal.BufferSlice.whole(&b_pos), metal.BufferSlice.whole(&b_o), 1, 512, 512, 16, 768, 32);
+        }
+        const sp = try cmd_p.commitAndWait(null, "bench_patch_embed");
+
+        var cmd_s = try device.beginCommandBuffer();
+        defer cmd_s.deinit();
+        {
+            var enc = try cmd_s.beginComputeEncoder();
+            defer enc.end();
+            for (0..12) |_| {
+                try vlib.encodeBidirectionalSdpa(&enc, metal.BufferSlice.whole(&b_q), metal.BufferSlice.whole(&b_k), metal.BufferSlice.whole(&b_v), metal.BufferSlice.whole(&b_o), 1, 1024, 12, 64);
+            }
+        }
+        const ss = try cmd_s.commitAndWait(null, "bench_12x_sdpa");
+        std.debug.print("\n[vision_v2_bench] breakdown: patch_embed={d:.2}ms, 12x_sdpa={d:.2}ms\n", .{
+            @as(f64, @floatFromInt(sp.gpu_duration_ns)) / 1e6,
+            @as(f64, @floatFromInt(ss.gpu_duration_ns)) / 1e6,
+        });
+    }
+
+    const precisions = [_]metal.photon_weights.WeightPrecision{ .f32, .i8_row, .i8_row_f16 };
+    for (precisions) |prec| {
+        var mw = try metal.MetalVisionWeights.uploadFromHost(testing.allocator, &device, &host_w, .{
+            .storage_mode = .private,
+            .precision = prec,
+        });
+        defer mw.deinit();
+
+        // Warmup
+        {
+            var warm = try metal.encodeTileMetal(testing.allocator, &device, &vlib, &plib, &ilib, &mw, &tile, null);
+            defer warm.deinit();
+        }
+
+        var sum_gpu_ns: u64 = 0;
+        var sum_host_ns: u64 = 0;
+        var last_dispatches: u64 = 0;
+        const iters: usize = 5;
+        for (0..iters) |_| {
+            var stats = metal.VisionEncodeStats{};
+            var out = try metal.encodeTileMetal(testing.allocator, &device, &vlib, &plib, &ilib, &mw, &tile, &stats);
+            defer out.deinit();
+            try testing.expectEqualSlices(usize, &.{ 64, 960 }, out.desc.shape.slice());
+            sum_gpu_ns += stats.gpu_time_ns;
+            sum_host_ns += stats.host_time_ns;
+            last_dispatches = stats.dispatch_count;
+        }
+        std.debug.print("\n[vision_v2_bench] SigLIP-Base-512 {s} single tile (avg {d} runs): gpu={d:.2}ms host={d:.2}ms dispatches={d}\n", .{
+            prec.name(),
+            iters,
+            @as(f64, @floatFromInt(sum_gpu_ns)) / (@as(f64, iters) * 1e6),
+            @as(f64, @floatFromInt(sum_host_ns)) / (@as(f64, iters) * 1e6),
+            last_dispatches,
+        });
+    }
 }
