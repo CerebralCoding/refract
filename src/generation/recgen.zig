@@ -177,9 +177,11 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
         session.counters.chunker_invocations[0] += 1;
         session.counters.chunker_decode_invocations[0] += 1;
 
-        try prefill_mod.cachedTransformerStackForward(
+        try prefill_mod.cachedEncoderStackForward(
             allocator,
             cfg,
+            weights_ref,
+            0,
             weights_ref.topEncoder(),
             &session.enc_kv[0],
             agg,
@@ -283,9 +285,11 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
     session.counters.chunker_invocations[top_lvl] += 1;
     session.counters.chunker_decode_invocations[top_lvl] += 1;
 
-    try prefill_mod.cachedTransformerStackForward(
+    try prefill_mod.cachedEncoderStackForward(
         allocator,
         cfg,
+        weights_ref,
+        top_lvl,
         weights_ref.topEncoder(),
         &session.enc_kv[top_lvl],
         agg,

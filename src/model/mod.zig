@@ -22,6 +22,7 @@ pub const UNUSED_VISION_TOKEN_ID = schema.UNUSED_VISION_TOKEN_ID;
 pub const FLAG_IS_SYNTHETIC_FIXTURE = schema.FLAG_IS_SYNTHETIC_FIXTURE;
 pub const FLAG_HAS_VISION_TOWER = schema.FLAG_HAS_VISION_TOWER;
 pub const FLAG_HAS_SWA_WINDOW = schema.FLAG_HAS_SWA_WINDOW;
+pub const FLAG_HAS_LOOPED_TOP_ENCODER = schema.FLAG_HAS_LOOPED_TOP_ENCODER;
 
 pub const ModelIoError = schema.ModelIoError;
 pub const ChunkerType = schema.ChunkerType;

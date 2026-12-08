@@ -1,9 +1,9 @@
 # Refract-v2 Hillclimbing Ledger (`HILLCLIMB.md`)
 
-**Living Benchmark Ledger:** Frozen Canonical ACL 2026 PHOTON (`W=0`) $\rightarrow$ Rung 1 (`dec[1]` Split-Region SWA `W=128`) $\rightarrow$ Rung 2 (`JEPA/EMA L_rec` + 1-Step `RecGen` Scheduled Rollout + `T=512` Long-Context Training + INT8 Global `KV`)  
+**Living Benchmark Ledger:** Frozen Canonical ACL 2026 PHOTON (`W=0`) $\rightarrow$ Rung 1 (`dec[1]` Split-Region SWA `W=128`) $\rightarrow$ Rung 2 (`JEPA/EMA L_rec` + 1-Step `RecGen` Scheduled Rollout + `T=512` Long-Context Training + INT8 Global `KV`) $\rightarrow$ Rung 3 (`enc[2]` Looped Coarse Encoder `R=3` w/ LPT Recursion-1 Shared KV — Matched-Token A/B vs `R=1`)  
 **Hardware:** Apple M5 Max (`Apple10`, `Metal 4`, `BF16-NAX`, Unified Memory, `macOS 26.0+` arm64, `minos 26.0`, MSL 4.0 & MSL 4.1)  
-**Architecture Contracts:** [`docs/PHOTON_SPEC.md`](../docs/PHOTON_SPEC.md) (Frozen Canonical), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](../docs/adr/ADR-0002-dec1-split-region-swa.md) (Rung 1), [`docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md`](../docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md) (Rung 2)  
-**Implementation:** Pure Zig `0.17.1` + native Apple Metal ONLY (zero Python, PyTorch, JS, or shell scripts; zero Mote/V1–V4 code; canonical `W=0, kv_quant=f32, rec_loss_mode=cosine, rec_scheduled_p=0` 100% untouched).
+**Architecture Contracts:** [`docs/PHOTON_SPEC.md`](../docs/PHOTON_SPEC.md) (Frozen Canonical), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](../docs/adr/ADR-0002-dec1-split-region-swa.md) (Rung 1), [`docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md`](../docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md) (Rung 2), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](../docs/adr/ADR-0004-looped-coarse-encoder-lpt.md) (Rung 3)  
+**Implementation:** Pure Zig `0.17.1` + native Apple Metal ONLY (zero Python, PyTorch, JS, or shell scripts; zero Mote/V1–V4 code; canonical `W=0, loops=1, kv_quant=f32, rec_loss_mode=cosine, rec_scheduled_p=0` 100% untouched).
 
 > **EPISTEMIC & PROVENANCE STATEMENT**
 > - **Identical Teacher, Corpus, and Held-Out Splits:** Every rung is distilled from Apache-2.0 `HuggingFaceTB/SmolLM2-135M` (`134.5M` params, `30L`) on the cached `30,765,556`-token WikiText-2 + FineWeb-Edu corpus (`zig-out/hf-cache/distill-corpus-25m/`) and evaluated in **exact FP32** on the identical held-out WikiText-2 validation split (`zig-out/hf-cache/wikitext2/`, `22,464` tokens):
@@ -21,7 +21,9 @@
 | **Teacher (`SmolLM2-135M`, 30L dense)** | HF cache (`134.5M` params) | Pretrained | **`32.661`** (`3.4862`) | **`15.710`** (`2.7543`) | N/A | N/A | N/A | N/A | N/A |
 | **Frozen Canonical (`W=0`)** | `smolphoton-135m-fast-l2.rfrt` (`1d646e3f`) | `24.48M` (`T=256`) | `256.004` (`5.5452`) | `165.908` (`5.1114`) | `7,220.107` (`8.8846`) | `+3.7732` / `+7,054.2` (`+4,252%`) | `0.2126` / `0.4117` | `KL=10.2113`, `agree=9.4%`, `first_div=3` | `KL=8.7541`, `agree=19.3%`, `first_div=4` |
 | **Rung 1 (`SWA W=128`)** | `smolphoton-135m-swa128-l2-22m.rfrt` (`4693b6ec`) | `22.44M` (`T=256`) | `81.060` (`4.3952`) | `50.354` (`3.9191`) | `110.292` (`4.7031`) | **`+0.7841`** / **`+59.94`** (`+119.04%`) | `0.0641` / `0.1155` | `KL=0.0005`, `agree=100.0%`, `cos_d=0.5611` | **`KL=5.4447`, `agree=15.1%`, `first_div=27`** (EXPOSED COLLAPSE!) |
-| **Rung 2 (`JEPA/EMA + p=0.30 + T=512 + INT8 KV`)** | `smolphoton-135m-rung2.rfrt` (`d3ffa55b`) | `34.70M` (`+12.26M` at `T=512`) | **`71.600`** (`4.2711`) | **`43.025`** (`3.7618`) | `91.417` (`4.5154`) | **`+0.7537`** / **`+48.39`** (`+112.47%`) | **`0.0457`** / **`0.0825`** | `KL=1.5134`, `agree=74.0%`, `cos_d=0.1024`, `first_div=137` | **`KL=0.0001`, `agree=100.0%`, `cos_d=0.0293`, `first_div=null`** |
+| **Rung 2 (`JEPA/EMA + p=0.30 + T=512 + INT8 KV`)** | `smolphoton-135m-rung2.rfrt` (`d3ffa55b`) | `34.70M` (`+12.26M` at `T=512`) | `71.600` (`4.2711`) | `43.025` (`3.7618`) | `91.417` (`4.5154`) | `+0.7537` / `+48.39` (`+112.47%`) | **`0.0457`** / **`0.0825`** | `KL=1.5134`, `agree=74.0%`, `cos_d=0.1024`, `first_div=137` | **`KL=0.0001`, `agree=100.0%`, `cos_d=0.0293`, `first_div=null`** |
+| **Rung 3 Control (`R=1`, Active Champion)** | `smolphoton-135m-rung3-ctrl-r1.rfrt` (`21dcb68d`) | `40.83M` (`+6.13M` at `T=512`) | **`69.225`** (`4.2374`) | **`41.325`** (`3.7215`) | `87.571` (`4.4724`) | **`+0.7510`** / **`+46.25`** (`+111.90%`) | `0.0547` / `0.0991` | `KL=4.3886`, `agree=30.7%`, `cos_d=0.1509`, `first_div=33` | `KL=3.4465`, `agree=46.9%`, `cos_d=0.0606`, `first_div=89` |
+| **Rung 3 Treatment (`R=3` Looped `enc[2]` + LPT Shared KV)** | `smolphoton-135m-rung3-loop-r3.rfrt` (`153224bc`) | `40.83M` (`+6.13M` at `T=512`) | `69.220` (`4.2373`) | `41.325` (`3.7215`) | `87.578` (`4.4725`) | `+0.7511` / `+46.25` (`+111.92%`) | `0.0550` / `0.0997` | `KL=4.3887`, `agree=30.7%`, `cos_d=0.1467`, `first_div=33` | `KL=6.1558`, `agree=13.5%`, `cos_d=0.0648`, `first_div=20` |
 
 ---
 
@@ -118,3 +120,63 @@ Exported Rung 2 checkpoint:
 - `zig build -Dmetal-std=metal4.1`: PASS
 - `zig build -Doptimize=ReleaseFast`: PASS
 - `zig build test --summary all` (live Apple M5 Max): **128/128 tests passed** (all 123 existing canonical/vision/SWA tests untouched & passing + 5 new Rung 2 tests in `tests/rung2_test.zig`, `live_buffer_count == 0`).
+
+---
+
+## 7. Rung 3: Looped Top Coarse Encoder `enc[2]` (`R = 3`) with LPT Recursion-1 Shared KV — Matched-Token A/B vs `R = 1`
+
+### 7.1 Strictly Controlled Experimental Design
+
+To prevent confusing `+6.13M` additional training tokens with an architectural gain, both arms were resumed from the exact same Rung 2 checkpoint (`smolphoton-135m-rung2.rfrt`, `val_ppl_64 = 71.600`, `val_ppl_512 = 43.025`) under **identical** corpus, seed (`3042`), token budget (`750` steps × `B=16` × `T=512` = `6,132,000` tokens), optimizer, LR schedule (`phase2_lr = 0.0004`, `backbone_lr_scale = 0.35`, `vocab_lr_scale = 0.15`, `--unfreeze-vocab`), and distillation losses (`--kl-mode full`, `--rec-loss-mode jepa-smooth-l1`, `--rec-ema-decay 0.996`, `--rec-scheduled-p 0.30`, `--alpha 0.25`):
+- **Control (`R = 1`):** `smolphoton-135m-rung3-ctrl-r1.rfrt` (`165,485,952` params, SHA-256 `21dcb68da6233b7d2dcd4b84336e6ae7ddc2dbb25160bdcedeebb59103148790`)
+- **Treatment (`R = 3` + LPT Shared KV):** `smolphoton-135m-rung3-loop-r3.rfrt` (`165,485,954` params = `+2` learned FP32 scalars `top_enc_loop.{in,out}_alpha`, `--loop-lr-scale 10.0`, SHA-256 `153224bcb6a0a23888b72ea2d2dc25f773d162b5e853e6f2f2200c9a3b77e721`)
+
+**Live Zero-Shock Retrofit Verification (Step 0 & Step 1):** Upgrading `smolphoton-135m-rung2.rfrt` from `R = 1 -> 3` with `in_alpha = 0.0` (`g_in = 0.5`) and `out_alpha = 0.0` (`g_out = 0.0`) produced **bit-identical** FP32 starting validation metrics (`val_nll = 4.2711`, `val_ppl_64 = 71.600`, `val_lrec = 0.0964`) and identical Step-1 training loss (`nll = 4.0125`, `kl = 0.4963`, `gnorm = 0.80`) on 165.5M parameters.
+
+### 7.2 Matched-Token Training Trajectory & Final Comparison (`+6.13M` Tokens)
+
+| Step | Cumulative New Tokens | Control `R = 1` `val_ppl_64` (`tok/s`) | Treatment `R = 3` `val_ppl_64` (`tok/s`) |
+|---:|---:|---:|---:|
+| `0` (Rung 2 Start, FP32) | `0` | `71.600` (`—`) | `71.600` (`—`, exact zero-shock!) |
+| `150` | `1,226,400` | `71.41` (`18,299`) | `71.39` (`17,892`) |
+| `300` | `2,452,800` | `70.80` (`18,323`) | `70.80` (`17,917`) |
+| `450` | `3,679,200` | `70.96` (`18,331`) | `71.00` (`17,920`) |
+| `600` | `4,905,600` | `69.35` (`18,337`) | `69.32` (`17,927`) |
+| `750` (Final FP32) | **`6,132,000`** | **`69.225`** (`18,342`, `334.3 s`) | `69.220` (`17,931`, `342.0 s`, `-2.2%`) |
+
+**Final Evaluation Comparison (Exact FP32, Identical Splits):**
+- **Learned Loop Gates (`R = 3`):** `in_alpha = +0.13723` (`g_in = 0.53425`), `out_alpha = -0.17238` (`g_out = -0.17069`). Exact BPTT gradients opened the gate cleanly (`|g_out| = 0.171`), yet the optimizer pushed `out_alpha` *slightly negative* rather than learning constructive multi-pass refinement over `750` steps on a pretrained `enc[2]` manifold already co-adapted for single-pass `R = 1`.
+- **Short & Long Perplexity:** `val_ppl_64`: `69.225` (`R=1`) vs `69.220` (`R=3`, `-0.005` noise); `val_ppl_512`: **`41.325`** (`R=1`) vs **`41.325`** (`R=3`, **`0.000` difference**). **100% of the Rung 2 -> Rung 3 perplexity improvement (`71.600 -> 69.225` and `43.025 -> 41.325`) came from the `+6.13M` extra tokens, NOT from looping `enc[2]`.**
+- **Coarse-Prefix Utility (`conv[1]` Zeroed at `T = 512`):** Identical (`+111.90%` / `+0.7510` nats on `R=1` vs `+111.92%` / `+0.7511` nats on `R=3`).
+- **`192`-Token Long-Horizon `RecGen` Drift:** Worse on `R = 3` on the `160`-token WikiText-2 validation prompt (`KL = 6.1558`, `agree = 13.5%`, `first_div = 20`) compared to `R = 1` (`KL = 3.4465`, `agree = 46.9%`, `first_div = 89`). *(Honest secondary observation for Rung 4: both `R=1` and `R=3` saw `T=512` `lrec_cos` creep from `0.0457 -> 0.0547` under `alpha = 0.25`, causing earlier long-horizon greedy forks than Rung 2; raising `alpha` or scheduled rollout probability `p` in Rung 4 is worth investigating.)*
+
+### 7.3 Standalone `./zig-out/bin/refract` Live Verification & Exact `1×` KV Invariance (Apple M5 Max)
+
+Both checkpoints pass `refract inspect` (`validation_status: VALID`, `RFRT v2`, `is_synthetic_fixture: false`) and FP32 CPU-vs-Metal `refract parity --mode recgen --release-lower-encoders --max-tokens 16`:
+- **`ctrl-r1` (`R = 1`):** `PASS` (`overall = 5.054e-5 <= 1.0e-4`, `tokens match = true`, `counters_match = true`, `0` lower dispatches, `driver = 692.1 -> 542.6 MB`, `3,455` dispatches, `41.26 ms`).
+- **`loop-r3` (`R = 3`):** `PASS` (`overall = 6.676e-5 <= 1.0e-4`, `tokens match = true`, `counters_match = true`, `0` lower dispatches, `driver = 692.1 -> 542.6 MB`, `3,629` dispatches, `42.88 ms`).
+
+**Live `--quant i8 --kv-quant i8 --mode recgen --release-lower-encoders --stats` Comparison (`max_seq = 8,192`, `64` greedy tokens):**
+
+| Prompt & Model | `enc_kv_alloc` (`8,192` ctx) | `enc_kv_logical` (Active) | Post-Release `tracked_alloc` / `driver_current` | TTFT / Prefill | Decode `tok/s` | Lower Enc Disp. |
+|---|---:|---:|---:|---|---:|---:|
+| `5`-tok prompt, **Control `R = 1`** | `1,474,560 B` (`1.00×`) | `11,424 B` (`1.00×`) | `222.7 MB` / `223.4 MB` | `13.20 ms` / `378.8 tok/s` | **`896.7`** | `0` |
+| `5`-tok prompt, **Treatment `R = 3`** | **`1,474,560 B` (`1.00×`)** | **`11,424 B` (`1.00×`)** | **`222.7 MB` / `223.4 MB`** | `13.39 ms` (`+1.4%`) / `373.4 tok/s` | `861.4` (`-3.9%`) | `0` |
+| `2,285`-tok prompt, **Control `R = 1`** | `1,474,560 B` (`1.00×`) | `416,976 B` (`1.00×`) | `222.7 MB` / `223.4 MB` | `241.86 ms` / `9,447.5 tok/s` | **`752.6`** | `0` |
+| `2,285`-tok prompt, **Treatment `R = 3`** | **`1,474,560 B` (`1.00×`)** | **`416,976 B` (`1.00×`)** | **`222.7 MB` / `223.4 MB`** | `247.26 ms` (`+2.2%`) / `9,241.3 tok/s` | `686.8` (`-8.7%`) | `0` |
+
+*(LPT Recursion-1 shared KV proves exact byte-for-byte `1.00×` KV memory invariance (`1,474,560 B` allocated, `416,976 B` active at `2,285` tokens, `0 B` extra GPU residency) while incurring `-3.9%` short-prompt / `-8.7%` long-prompt decode overhead from running `enc[2]` `3×` per 16-token coarse boundary.)*
+
+### 7.4 Explicit Rung 3 Verdict & Champion Promotion
+
+| Sub-Feature | Measured Evidence (Matched-Token A/B, `+6.13M` tok) | Verdict | Active Champion for Rung 4 |
+|---|---|---|---|
+| **Looped Top Coarse Encoder `enc[2]` (`R = 3`) + LPT Recursion-1 Shared KV (`--top-loops 3`)** | Exact `0.000` `val_ppl_512` gain (`41.325` vs `41.325`), `-0.005` `val_ppl_64` noise (`69.220` vs `69.225`), worse `160`-tok `RecGen` drift (`13.5%` vs `46.9%` agree), `-2.2%` train speed, `-3.9%` to `-8.7%` decode speed (despite exact `1.00×` KV memory & verified zero-shock retrofit / BPTT math). | **DROP from default (KEEP strictly opt-in via `--top-loops R`, default `1`)** | Promote **Control `R = 1`** (`zig-out/models/smolphoton-135m-rung3-ctrl-r1.rfrt`, `val_ppl_64 = 69.225`, `val_ppl_512 = 41.325`) as active Rung 4 starting checkpoint! |
+
+### 7.5 Rung 3 Verification Summary
+
+- `zig fmt --check build.zig src tests benchmarks`: PASS
+- `zig build -Dmetal-std=metal4.0`: PASS (`minos 26.0`, native Apple frameworks only via `otool -l` & `otool -L`)
+- `zig build -Dmetal-std=metal4.1`: PASS
+- `zig build -Doptimize=ReleaseFast`: PASS
+- `zig build test --summary all` (live Apple M5 Max): **133/133 tests passed** (all 128 existing canonical/vision/SWA/Rung-2 tests untouched & passing + 5 new Rung 3 tests in `tests/rung3_test.zig` covering zero-shock identity, non-zero causality & exact `1×` KV invariance, CPU/Metal/INT8/INT8-KV/lower-release parity, `RFRT` v2 `FLAG_HAS_LOOPED_TOP_ENCODER` anti-spoofing, and exact BPTT central finite-diff + CPU-vs-Metal gradient parity, `live_buffer_count == 0`).

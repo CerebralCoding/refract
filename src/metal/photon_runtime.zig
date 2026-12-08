@@ -807,6 +807,198 @@ fn encodeTransformerStackAtPos(
     kv_cache.len = new_len;
 }
 
+fn encodeTransformerLayerSharedKvQuantized(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: TransformerLayerConfig,
+    weights: MetalTransformerLayerWeights,
+    scratch: TransformerScratchBuffers,
+    kv_cache: KvCacheBuffers,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+    rope_pos_offset: usize,
+    cache_offset: usize,
+) RuntimeError!void {
+    const kernels = lin.kernels;
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const kv_len = cache_offset + seq_len;
+
+    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+    enc.memoryBarrier();
+
+    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, rope_pos_offset, cfg.rope_theta);
+    enc.memoryBarrier();
+
+    if (kv_cache.precision == .i8) {
+        const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
+        const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
+        try kernels.encodeCausalSdpaKvI8(
+            enc,
+            scratch.q,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            ks,
+            vs,
+            scratch.attn_ctx,
+            seq_len,
+            kv_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+        );
+    } else {
+        try kernels.encodeCausalSdpa(
+            enc,
+            scratch.q,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            scratch.attn_ctx,
+            seq_len,
+            kv_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+        );
+    }
+    enc.memoryBarrier();
+
+    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+    enc.memoryBarrier();
+
+    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+
+    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    const ik = lin.int8.?;
+    const use_nax_f16 = lin.precision == .i8_row_f16 and seq_len >= 8 and ik.hasNaxF16();
+    if (use_nax_f16) {
+        const x_f16 = lin.f16_scratch.?;
+        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_gate.i8_row.weights, weights.w_gate.i8_row.scales, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_up.i8_row.weights, weights.w_up.i8_row.scales, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 2;
+    } else {
+        try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+    }
+    enc.memoryBarrier();
+
+    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+    enc.memoryBarrier();
+
+    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+    enc.memoryBarrier();
+
+    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+}
+
+/// Encodes encoder stack at level `lvl`, running LPT Recursion-1 shared-KV looping on GPU
+/// when `lvl == cfg.num_levels - 1 and cfg.top_encoder_loops > 1` (ADR-0004).
+/// Requires `input` and `out` not to alias. Never appends extra KV entries beyond loop 0.
+fn encodeEncoderStack(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    weights: *const MetalPhotonWeights,
+    lvl: usize,
+    stack: MetalStackSlices,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    kv_cache: *MetalKvCache,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+) RuntimeError!void {
+    if (lvl != cfg.num_levels - 1 or cfg.top_encoder_loops <= 1 or seq_len == 0) {
+        return encodeTransformerStack(lin, enc, cfg, stack, scratch_layout, scratch_buf, kv_cache, input, out, seq_len);
+    }
+
+    std.debug.assert(input.buffer != out.buffer or input.offset != out.offset);
+    const old_len = kv_cache.len;
+
+    // Loop r = 0: full stack writing KV^(L) at [old_len .. old_len + seq_len) -> h_1 in `out`.
+    try encodeTransformerStack(lin, enc, cfg, stack, scratch_layout, scratch_buf, kv_cache, input, out, seq_len);
+
+    const in_alpha = weights.topEncLoopInAlpha().?;
+    const out_alpha = weights.topEncLoopOutAlpha().?;
+
+    const layer_cfg = TransformerLayerConfig{
+        .d_model = cfg.d_model,
+        .d_ff = cfg.d_ff,
+        .n_heads = cfg.n_heads,
+        .n_kv_heads = cfg.n_kv_heads,
+        .head_dim = cfg.head_dim,
+        .norm_eps = cfg.norm_eps,
+        .rope_theta = cfg.rope_theta,
+    };
+    const scratch = scratch_layout.layerScratch(scratch_buf);
+    const h_a = scratch_layout.hA(scratch_buf);
+    const h_b = scratch_layout.hB(scratch_buf);
+    const elems = seq_len * cfg.d_model;
+    const loops: usize = cfg.top_encoder_loops;
+
+    // Loops r = 1 .. R - 1: read-only shared-KV passes (`kv_cache.len` stays `old_len + seq_len`).
+    for (1..loops) |_| {
+        try lin.kernels.encodeLoopMixIn(enc, input, out, in_alpha, h_b, elems);
+        enc.memoryBarrier();
+
+        for (0..cfg.n_layers) |layer_idx| {
+            const layer_in = if (layer_idx == 0)
+                h_b
+            else if (layer_idx % 2 == 1)
+                h_a
+            else
+                h_b;
+            const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
+            const kv_bufs = try kv_cache.layerBuffers(layer_idx);
+            if (stack.precision == .f32) {
+                try lin.kernels.encodeTransformerLayerSharedKv(
+                    enc,
+                    layer_cfg,
+                    stack.layerBuffers(layer_idx),
+                    scratch,
+                    kv_bufs,
+                    layer_in,
+                    layer_out,
+                    seq_len,
+                    old_len,
+                    old_len,
+                );
+            } else {
+                try encodeTransformerLayerSharedKvQuantized(
+                    lin,
+                    enc,
+                    layer_cfg,
+                    stack.layerWeights(layer_idx),
+                    scratch,
+                    kv_bufs,
+                    layer_in,
+                    layer_out,
+                    seq_len,
+                    old_len,
+                    old_len,
+                );
+            }
+        }
+
+        const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+        try lin.kernels.encodeRmsNorm(enc, last_h, stack.finalNorm(), scratch.sub_out, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+        try lin.kernels.encodeLoopGateOut(enc, out, scratch.sub_out, out_alpha, out, elems);
+        enc.memoryBarrier();
+    }
+}
+
 fn encodeTransformerLayerSwaQuantized(
     lin: LinearContext,
     enc: *ComputeEncoder,
@@ -2458,10 +2650,12 @@ pub const MetalSession = struct {
                     };
 
                     const enc_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl]);
-                    try encodeTransformerStack(
+                    try encodeEncoderStack(
                         prefill_lin,
                         &enc,
                         cfg,
+                        self.weights,
+                        lvl,
                         try self.weights.encoder(lvl),
                         prefill_tf,
                         &prefill_arena,
@@ -2497,10 +2691,12 @@ pub const MetalSession = struct {
                 const m_top = plan.q_counts[num_levels];
                 if (m_top > 0) {
                     const top_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[top_lvl]);
-                    try encodeTransformerStack(
+                    try encodeEncoderStack(
                         prefill_lin,
                         &enc,
                         cfg,
+                        self.weights,
+                        top_lvl,
                         try self.weights.encoder(top_lvl),
                         prefill_tf,
                         &prefill_arena,
@@ -2964,10 +3160,12 @@ pub const MetalSession = struct {
                     self.counters.chunker_prefill_invocations[lvl] += @intCast(num_full);
 
                     const enc_out_slice = BufferSlice.at(arena_ref, prefill_enc_offs[lvl]);
-                    try encodeTransformerStack(
+                    try encodeEncoderStack(
                         prefill_lin,
                         &enc,
                         cfg,
+                        self.weights,
+                        lvl,
                         encoder_w,
                         prefill_tf,
                         arena_ref,
@@ -3510,10 +3708,12 @@ pub const MetalSession = struct {
                 .decode => self.counters.chunker_decode_invocations[0] += 1,
             }
 
-            try encodeTransformerStack(
+            try encodeEncoderStack(
                 lin,
                 enc,
                 cfg,
+                self.weights,
+                0,
                 encoder_0_w,
                 self.decode_layout.tf,
                 &self.decode_arena,
@@ -3580,10 +3780,12 @@ pub const MetalSession = struct {
                     .decode => self.counters.chunker_decode_invocations[lvl] += 1,
                 }
 
-                try encodeTransformerStack(
+                try encodeEncoderStack(
                     lin,
                     enc,
                     cfg,
+                    self.weights,
+                    lvl,
                     encoder_w,
                     self.decode_layout.tf,
                     &self.decode_arena,
@@ -3843,10 +4045,12 @@ pub const MetalSession = struct {
             self.counters.chunker_invocations[lvl] += @intCast(num_chunks);
             self.counters.chunker_decode_invocations[lvl] += @intCast(num_chunks);
 
-            try encodeTransformerStack(
+            try encodeEncoderStack(
                 lin,
                 enc,
                 cfg,
+                self.weights,
+                lvl,
                 encoder_w,
                 self.decode_layout.tf,
                 &self.decode_arena,
@@ -4016,10 +4220,12 @@ pub const MetalSession = struct {
             self.counters.chunker_invocations[0] += 1;
             self.counters.chunker_decode_invocations[0] += 1;
 
-            try encodeTransformerStack(
+            try encodeEncoderStack(
                 lin,
                 enc,
                 cfg,
+                self.weights,
+                0,
                 self.weights.topEncoder(),
                 self.decode_layout.tf,
                 &self.decode_arena,
@@ -4152,10 +4358,12 @@ pub const MetalSession = struct {
         self.counters.chunker_invocations[top_lvl] += 1;
         self.counters.chunker_decode_invocations[top_lvl] += 1;
 
-        try encodeTransformerStack(
+        try encodeEncoderStack(
             lin,
             enc,
             cfg,
+            self.weights,
+            top_lvl,
             self.weights.topEncoder(),
             self.decode_layout.tf,
             &self.decode_arena,
@@ -4787,10 +4995,12 @@ pub fn forwardTraceMetal(
             );
 
             shared_kv.reset();
-            try encodeTransformerStack(
+            try encodeEncoderStack(
                 trace_lin,
                 &enc,
                 cfg,
+                weights,
+                lvl,
                 try weights.encoder(lvl),
                 tf_layout,
                 &scratch_buf,

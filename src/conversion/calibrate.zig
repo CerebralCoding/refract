@@ -609,6 +609,7 @@ pub const TrainableMask = struct {
     dec_embed: bool = false,
     lm_head: bool = false,
     start_latent: bool = false,
+    top_enc_loop: bool = false,
     chunker: [MAX_LEVELS]bool = @splat(false),
     converter: [MAX_LEVELS]bool = @splat(false),
     enc_layer_mask: [MAX_LEVELS]u64 = @splat(0),
@@ -636,6 +637,7 @@ pub const TrainableMask = struct {
             .dec_embed = false,
             .lm_head = false,
             .start_latent = (cfg.start_latent_mode == .learned),
+            .top_enc_loop = (cfg.top_encoder_loops > 1),
         };
         for (0..cfg.num_levels) |lvl| {
             mask.chunker[lvl] = (cfg.chunkerTypeAt(lvl) != .concat);
@@ -694,6 +696,10 @@ pub const TrainableMask = struct {
         if (self.lm_head) sum += @intCast(weights.lm_head.desc.numel() catch unreachable);
         if (self.start_latent) {
             if (weights.start_latent) |*sl| sum += @intCast(sl.desc.numel() catch unreachable);
+        }
+        if (self.top_enc_loop) {
+            if (weights.top_enc_loop_in_alpha) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+            if (weights.top_enc_loop_out_alpha) |*t| sum += @intCast(t.desc.numel() catch unreachable);
         }
         for (weights.levels, 0..) |*lw, lvl| {
             if (self.chunker[lvl]) sum += lw.chunker.totalParams();
@@ -969,6 +975,8 @@ pub const MaskedGrads = struct {
     dec_embed: ?[]f32 = null,
     lm_head: ?[]f32 = null,
     start_latent: ?[]f32 = null,
+    top_enc_loop_in_alpha: ?[]f32 = null,
+    top_enc_loop_out_alpha: ?[]f32 = null,
     levels: []LevelGradBuf,
 
     pub fn allocZeroed(
@@ -1009,6 +1017,12 @@ pub const MaskedGrads = struct {
             mg.start_latent = try allocator.alloc(f32, cfg.d_model);
             @memset(mg.start_latent.?, 0.0);
         }
+        if (mask.top_enc_loop and cfg.top_encoder_loops > 1) {
+            mg.top_enc_loop_in_alpha = try allocator.alloc(f32, 1);
+            @memset(mg.top_enc_loop_in_alpha.?, 0.0);
+            mg.top_enc_loop_out_alpha = try allocator.alloc(f32, 1);
+            @memset(mg.top_enc_loop_out_alpha.?, 0.0);
+        }
 
         return mg;
     }
@@ -1018,6 +1032,8 @@ pub const MaskedGrads = struct {
         if (self.dec_embed) |s| self.allocator.free(s);
         if (self.lm_head) |s| self.allocator.free(s);
         if (self.start_latent) |s| self.allocator.free(s);
+        if (self.top_enc_loop_in_alpha) |s| self.allocator.free(s);
+        if (self.top_enc_loop_out_alpha) |s| self.allocator.free(s);
         for (self.levels) |*lg| lg.deinit();
         self.allocator.free(self.levels);
     }
@@ -1027,6 +1043,8 @@ pub const MaskedGrads = struct {
         if (self.dec_embed) |s| @memset(s, 0.0);
         if (self.lm_head) |s| @memset(s, 0.0);
         if (self.start_latent) |s| @memset(s, 0.0);
+        if (self.top_enc_loop_in_alpha) |s| @memset(s, 0.0);
+        if (self.top_enc_loop_out_alpha) |s| @memset(s, 0.0);
         for (self.levels) |*lg| lg.zero();
     }
 
@@ -1035,6 +1053,8 @@ pub const MaskedGrads = struct {
         if (self.dec_embed) |s| addSlice(s, other.dec_embed.?);
         if (self.lm_head) |s| addSlice(s, other.lm_head.?);
         if (self.start_latent) |s| addSlice(s, other.start_latent.?);
+        if (self.top_enc_loop_in_alpha) |s| addSlice(s, other.top_enc_loop_in_alpha.?);
+        if (self.top_enc_loop_out_alpha) |s| addSlice(s, other.top_enc_loop_out_alpha.?);
         for (self.levels, other.levels) |*dst, *src| dst.addFrom(src);
     }
 };
@@ -1056,6 +1076,7 @@ fn collectDiffParamGrads(
     grads: *MaskedGrads,
     backbone_lr_scale: f32,
     vocab_lr_scale: f32,
+    loop_lr_scale: f32,
 ) Error![]DiffParamGrad {
     var list: std.ArrayList(DiffParamGrad) = .empty;
     errdefer list.deinit(allocator);
@@ -1072,6 +1093,16 @@ fn collectDiffParamGrads(
     if (grads.start_latent) |g| {
         if (weights.start_latent) |*sl| {
             try list.append(allocator, .{ .param = try sl.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = 1.0 });
+        }
+    }
+    if (grads.top_enc_loop_in_alpha) |g| {
+        if (weights.top_enc_loop_in_alpha) |*t| {
+            try list.append(allocator, .{ .param = try t.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = loop_lr_scale });
+        }
+    }
+    if (grads.top_enc_loop_out_alpha) |g| {
+        if (weights.top_enc_loop_out_alpha) |*t| {
+            try list.append(allocator, .{ .param = try t.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = loop_lr_scale });
         }
     }
 
@@ -1271,6 +1302,19 @@ fn stackForwardCachedSimd(
     seq_len: usize,
     out: []f32,
 ) Error!training.autograd.StackActivationCache {
+    return stackForwardCachedSimdInternal(allocator, cfg, layers, final_norm_w, input, seq_len, null, out);
+}
+
+fn stackForwardCachedSimdInternal(
+    allocator: std.mem.Allocator,
+    cfg: training.StackConfig,
+    layers: []const TransformerLayerWeights,
+    final_norm_w: *const core.HostTensor,
+    input: []const f32,
+    seq_len: usize,
+    shared_kv_source: ?*const training.autograd.StackActivationCache,
+    out: []f32,
+) Error!training.autograd.StackActivationCache {
     const d = cfg.d_model;
     const q_dim = cfg.n_heads * cfg.head_dim;
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -1305,10 +1349,10 @@ fn stackForwardCachedSimd(
         errdefer allocator.free(attn_normed);
         const q_rot = try allocator.alloc(f32, seq_len * q_dim);
         errdefer allocator.free(q_rot);
-        const k_rot = try allocator.alloc(f32, seq_len * kv_dim);
-        errdefer allocator.free(k_rot);
-        const v_buf = try allocator.alloc(f32, seq_len * kv_dim);
-        errdefer allocator.free(v_buf);
+        const k_rot: []f32 = if (shared_kv_source == null) try allocator.alloc(f32, seq_len * kv_dim) else &.{};
+        errdefer if (k_rot.len > 0) allocator.free(k_rot);
+        const v_buf: []f32 = if (shared_kv_source == null) try allocator.alloc(f32, seq_len * kv_dim) else &.{};
+        errdefer if (v_buf.len > 0) allocator.free(v_buf);
         const attn_probs = try allocator.alloc(f32, cfg.n_heads * tri_len);
         errdefer allocator.free(attn_probs);
         const ctx_buf = try allocator.alloc(f32, seq_len * q_dim);
@@ -1328,11 +1372,17 @@ fn stackForwardCachedSimd(
 
         training.autograd.rmsNormRowsForward(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, attn_normed, attn_inv_rms);
         teacher.linearForwardSimd(attn_normed, try layer.w_q.asSliceConst(f32), null, seq_len, d, q_dim, q_rot);
-        teacher.linearForwardSimd(attn_normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_rot);
-        teacher.linearForwardSimd(attn_normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf);
-
         training.autograd.applyRopeForwardInPlace(q_rot, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
-        training.autograd.applyRopeForwardInPlace(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+
+        const k_src: []const f32 = if (shared_kv_source) |src| src.layers[li].k_rot else blk: {
+            teacher.linearForwardSimd(attn_normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_rot);
+            training.autograd.applyRopeForwardInPlace(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            break :blk k_rot;
+        };
+        const v_src: []const f32 = if (shared_kv_source) |src| src.layers[li].v_buf else blk: {
+            teacher.linearForwardSimd(attn_normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf);
+            break :blk v_buf;
+        };
 
         for (0..seq_len) |q_pos| {
             const row_off = q_pos * (q_pos + 1) / 2;
@@ -1342,7 +1392,7 @@ fn stackForwardCachedSimd(
 
                 var max_score: f32 = -std.math.inf(f32);
                 for (0..q_pos + 1) |k_pos| {
-                    const k_vec = k_rot[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                    const k_vec = k_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
                     var dot: f32 = 0.0;
                     for (0..cfg.head_dim) |j| dot += q_vec[j] * k_vec[j];
                     const s = dot * scale;
@@ -1364,7 +1414,7 @@ fn stackForwardCachedSimd(
                 for (0..q_pos + 1) |k_pos| {
                     const prob = scores[k_pos] * inv_sum;
                     probs_row[k_pos] = prob;
-                    const v_vec = v_buf[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                    const v_vec = v_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
                     for (0..cfg.head_dim) |j| out_head[j] += prob * v_vec[j];
                 }
             }
@@ -1429,6 +1479,40 @@ fn stackBackwardMaskedSimd(
     grad_layers: []?LayerGradBuf,
     grad_final_norm: ?[]f32,
     cache: *const training.autograd.StackActivationCache,
+    d_out: []const f32,
+    d_input_accum: []f32,
+) Error!void {
+    return stackBackwardMaskedSimdInternal(
+        allocator,
+        cfg,
+        layers,
+        final_norm_w,
+        grad_layers,
+        grad_final_norm,
+        cache,
+        null,
+        null,
+        null,
+        null,
+        null,
+        d_out,
+        d_input_accum,
+    );
+}
+
+fn stackBackwardMaskedSimdInternal(
+    allocator: std.mem.Allocator,
+    cfg: training.StackConfig,
+    layers: []const TransformerLayerWeights,
+    final_norm_w: *const core.HostTensor,
+    grad_layers: []?LayerGradBuf,
+    grad_final_norm: ?[]f32,
+    cache: *const training.autograd.StackActivationCache,
+    shared_kv_source: ?*const training.autograd.StackActivationCache,
+    dk_shared_accum_out: ?[]f32,
+    dv_shared_accum_out: ?[]f32,
+    extra_dk_in: ?[]const f32,
+    extra_dv_in: ?[]const f32,
     d_out: []const f32,
     d_input_accum: []f32,
 ) Error!void {
@@ -1560,6 +1644,9 @@ fn stackBackwardMaskedSimd(
         @memset(dk, 0.0);
         @memset(dv, 0.0);
 
+        const k_src: []const f32 = if (shared_kv_source) |src| src.layers[li].k_rot else lc.k_rot;
+        const v_src: []const f32 = if (shared_kv_source) |src| src.layers[li].v_buf else lc.v_buf;
+
         for (0..seq_len) |q_pos| {
             const row_off = q_pos * (q_pos + 1) / 2;
             for (0..cfg.n_heads) |head| {
@@ -1570,7 +1657,7 @@ fn stackBackwardMaskedSimd(
                 var dot_pd: f32 = 0.0;
                 for (0..q_pos + 1) |k_pos| {
                     const prob = probs_row[k_pos];
-                    const v_vec = lc.v_buf[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                    const v_vec = v_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
                     const dv_vec = dv[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
 
                     var dp: f32 = 0.0;
@@ -1586,7 +1673,7 @@ fn stackBackwardMaskedSimd(
                 const dq_vec = dq[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
                 for (0..q_pos + 1) |k_pos| {
                     const d_score = probs_row[k_pos] * (d_prob[k_pos] - dot_pd) * scale;
-                    const k_vec = lc.k_rot[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                    const k_vec = k_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
                     const dk_vec = dk[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
                     for (0..cfg.head_dim) |j| {
                         dq_vec[j] += d_score * k_vec[j];
@@ -1597,7 +1684,6 @@ fn stackBackwardMaskedSimd(
         }
 
         training.autograd.applyRopeBackwardInPlace(dq, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
-        training.autograd.applyRopeBackwardInPlace(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
 
         @memset(d_normed, 0.0);
         teacher.linearBackwardSimd(
@@ -1611,28 +1697,43 @@ fn stackBackwardMaskedSimd(
             if (maybe_gl) |gl| gl.w_q else null,
             null,
         );
-        teacher.linearBackwardSimd(
-            lc.attn_normed,
-            try layer.w_k.asSliceConst(f32),
-            dk,
-            seq_len,
-            d,
-            kv_dim,
-            d_normed,
-            if (maybe_gl) |gl| gl.w_k else null,
-            null,
-        );
-        teacher.linearBackwardSimd(
-            lc.attn_normed,
-            try layer.w_v.asSliceConst(f32),
-            dv,
-            seq_len,
-            d,
-            kv_dim,
-            d_normed,
-            if (maybe_gl) |gl| gl.w_v else null,
-            null,
-        );
+
+        const layer_kv_elems = seq_len * kv_dim;
+        if (shared_kv_source != null) {
+            // LPT shared-KV loop r >= 1: accumulate dK_r and dV_r for loop 0 (do NOT backprop into loop r's W_k/W_v/d_normed).
+            addSlice(dk_shared_accum_out.?[li * layer_kv_elems ..][0..layer_kv_elems], dk);
+            addSlice(dv_shared_accum_out.?[li * layer_kv_elems ..][0..layer_kv_elems], dv);
+        } else {
+            if (extra_dk_in) |edk| {
+                addSlice(dk, edk[li * layer_kv_elems ..][0..layer_kv_elems]);
+            }
+            if (extra_dv_in) |edv| {
+                addSlice(dv, edv[li * layer_kv_elems ..][0..layer_kv_elems]);
+            }
+            training.autograd.applyRopeBackwardInPlace(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            teacher.linearBackwardSimd(
+                lc.attn_normed,
+                try layer.w_k.asSliceConst(f32),
+                dk,
+                seq_len,
+                d,
+                kv_dim,
+                d_normed,
+                if (maybe_gl) |gl| gl.w_k else null,
+                null,
+            );
+            teacher.linearBackwardSimd(
+                lc.attn_normed,
+                try layer.w_v.asSliceConst(f32),
+                dv,
+                seq_len,
+                d,
+                kv_dim,
+                d_normed,
+                if (maybe_gl) |gl| gl.w_v else null,
+                null,
+            );
+        }
 
         rmsNormRowsBackwardOptionalWeight(
             lc.h_in,
@@ -1647,6 +1748,229 @@ fn stackBackwardMaskedSimd(
     }
 
     addSlice(d_input_accum, dh);
+}
+
+const LoopedEncFwdCache = struct {
+    allocator: std.mem.Allocator,
+    loop_caches: []training.autograd.StackActivationCache, // length R - 1 (loops r = 1 .. R - 1)
+    h_states: [][]f32, // length R - 1 (h_1 .. h_{R-1})
+    enc_outs: [][]f32, // length R - 1 (enc_out_1 .. enc_out_{R-1})
+    in_alpha: f32,
+    out_alpha: f32,
+
+    fn deinit(self: *LoopedEncFwdCache) void {
+        for (self.loop_caches) |*c| c.deinit();
+        self.allocator.free(self.loop_caches);
+        for (self.h_states) |s| self.allocator.free(s);
+        self.allocator.free(self.h_states);
+        for (self.enc_outs) |s| self.allocator.free(s);
+        self.allocator.free(self.enc_outs);
+    }
+};
+
+fn loopedTopEncoderForwardCachedSimd(
+    allocator: std.mem.Allocator,
+    cfg: training.StackConfig,
+    top_loops: u32,
+    layers: []const TransformerLayerWeights,
+    final_norm_w: *const core.HostTensor,
+    in_alpha: f32,
+    out_alpha: f32,
+    h0: []const f32,
+    seq_len: usize,
+    out: []f32,
+    loop0_cache_out: *?training.autograd.StackActivationCache,
+) Error!LoopedEncFwdCache {
+    const loops: usize = top_loops;
+    std.debug.assert(loops > 1);
+    const elems = seq_len * cfg.d_model;
+    const g_in = photon.ops.sigmoid(in_alpha);
+    const g_out = std.math.tanh(out_alpha);
+
+    const h_cur = try allocator.alloc(f32, elems);
+    defer allocator.free(h_cur);
+
+    loop0_cache_out.* = try stackForwardCachedSimd(allocator, cfg, layers, final_norm_w, h0, seq_len, h_cur);
+    const loop0_ptr = &(loop0_cache_out.*.?);
+
+    const extra_loops = loops - 1;
+    const loop_caches = try allocator.alloc(training.autograd.StackActivationCache, extra_loops);
+    var lc_init: usize = 0;
+    errdefer {
+        for (loop_caches[0..lc_init]) |*c| c.deinit();
+        allocator.free(loop_caches);
+    }
+    const h_states = try allocator.alloc([]f32, extra_loops);
+    var hs_init: usize = 0;
+    errdefer {
+        for (h_states[0..hs_init]) |s| allocator.free(s);
+        allocator.free(h_states);
+    }
+    const enc_outs = try allocator.alloc([]f32, extra_loops);
+    var eo_init: usize = 0;
+    errdefer {
+        for (enc_outs[0..eo_init]) |s| allocator.free(s);
+        allocator.free(enc_outs);
+    }
+
+    const x_in = try allocator.alloc(f32, elems);
+    defer allocator.free(x_in);
+    const one_minus_gin = 1.0 - g_in;
+
+    for (0..extra_loops) |idx| {
+        const h_r = try allocator.alloc(f32, elems);
+        @memcpy(h_r, h_cur);
+        h_states[idx] = h_r;
+        hs_init += 1;
+
+        for (0..elems) |i| {
+            x_in[i] = one_minus_gin * h0[i] + g_in * h_r[i];
+        }
+
+        const enc_r = try allocator.alloc(f32, elems);
+        enc_outs[idx] = enc_r;
+        eo_init += 1;
+
+        loop_caches[idx] = try stackForwardCachedSimdInternal(
+            allocator,
+            cfg,
+            layers,
+            final_norm_w,
+            x_in,
+            seq_len,
+            loop0_ptr,
+            enc_r,
+        );
+        lc_init += 1;
+
+        for (0..elems) |i| {
+            h_cur[i] = h_r[i] + g_out * (enc_r[i] - h_r[i]);
+        }
+    }
+
+    @memcpy(out, h_cur);
+    return .{
+        .allocator = allocator,
+        .loop_caches = loop_caches,
+        .h_states = h_states,
+        .enc_outs = enc_outs,
+        .in_alpha = in_alpha,
+        .out_alpha = out_alpha,
+    };
+}
+
+fn loopedTopEncoderBackwardMaskedSimd(
+    allocator: std.mem.Allocator,
+    cfg: training.StackConfig,
+    layers: []const TransformerLayerWeights,
+    final_norm_w: *const core.HostTensor,
+    grad_layers: []?LayerGradBuf,
+    grad_final_norm: ?[]f32,
+    grad_in_alpha: ?[]f32,
+    grad_out_alpha: ?[]f32,
+    h0: []const f32,
+    loop0_cache: *const training.autograd.StackActivationCache,
+    loop_cache: *const LoopedEncFwdCache,
+    d_out: []const f32,
+    d_input_accum: []f32,
+) Error!void {
+    const seq_len = loop0_cache.seq_len;
+    if (seq_len == 0) return;
+
+    const elems = seq_len * cfg.d_model;
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    const g_in = photon.ops.sigmoid(loop_cache.in_alpha);
+    const g_out = std.math.tanh(loop_cache.out_alpha);
+
+    const d_h = try allocator.alloc(f32, elems);
+    defer allocator.free(d_h);
+    @memcpy(d_h, d_out);
+
+    const d_enc_out_r = try allocator.alloc(f32, elems);
+    defer allocator.free(d_enc_out_r);
+    const d_x_in_r = try allocator.alloc(f32, elems);
+    defer allocator.free(d_x_in_r);
+    const d_h0_accum = try allocator.alloc(f32, elems);
+    defer allocator.free(d_h0_accum);
+    @memset(d_h0_accum, 0.0);
+
+    const dk_shared_accum = try allocator.alloc(f32, cfg.n_layers * seq_len * kv_dim);
+    defer allocator.free(dk_shared_accum);
+    @memset(dk_shared_accum, 0.0);
+    const dv_shared_accum = try allocator.alloc(f32, cfg.n_layers * seq_len * kv_dim);
+    defer allocator.free(dv_shared_accum);
+    @memset(dv_shared_accum, 0.0);
+
+    var d_g_in: f64 = 0.0;
+    var d_g_out: f64 = 0.0;
+    const one_minus_gin = 1.0 - g_in;
+    const one_minus_gout = 1.0 - g_out;
+
+    var idx_rev: usize = loop_cache.loop_caches.len;
+    while (idx_rev > 0) {
+        idx_rev -= 1;
+        const h_r = loop_cache.h_states[idx_rev];
+        const enc_out_r = loop_cache.enc_outs[idx_rev];
+
+        for (0..elems) |i| {
+            const dh_v = d_h[i];
+            d_g_out += @as(f64, @floatCast(enc_out_r[i] - h_r[i])) * @as(f64, @floatCast(dh_v));
+            d_enc_out_r[i] = g_out * dh_v;
+            d_h[i] = one_minus_gout * dh_v;
+        }
+
+        @memset(d_x_in_r, 0.0);
+        try stackBackwardMaskedSimdInternal(
+            allocator,
+            cfg,
+            layers,
+            final_norm_w,
+            grad_layers,
+            grad_final_norm,
+            &loop_cache.loop_caches[idx_rev],
+            loop0_cache,
+            dk_shared_accum,
+            dv_shared_accum,
+            null,
+            null,
+            d_enc_out_r,
+            d_x_in_r,
+        );
+
+        for (0..elems) |i| {
+            const dx_v = d_x_in_r[i];
+            d_g_in += @as(f64, @floatCast(h_r[i] - h0[i])) * @as(f64, @floatCast(dx_v));
+            d_h0_accum[i] += one_minus_gin * dx_v;
+            d_h[i] += g_in * dx_v;
+        }
+    }
+
+    try stackBackwardMaskedSimdInternal(
+        allocator,
+        cfg,
+        layers,
+        final_norm_w,
+        grad_layers,
+        grad_final_norm,
+        loop0_cache,
+        null,
+        null,
+        null,
+        dk_shared_accum,
+        dv_shared_accum,
+        d_h,
+        d_input_accum,
+    );
+    addSlice(d_input_accum, d_h0_accum);
+
+    if (grad_in_alpha) |gia| {
+        const g_in_f64: f64 = @floatCast(g_in);
+        gia[0] += @floatCast(d_g_in * g_in_f64 * (1.0 - g_in_f64));
+    }
+    if (grad_out_alpha) |goa| {
+        const g_out_f64: f64 = @floatCast(g_out);
+        goa[0] += @floatCast(d_g_out * (1.0 - g_out_f64 * g_out_f64));
+    }
 }
 
 const ChunkerFwdCache = struct {
@@ -1827,6 +2151,7 @@ const LevelFwdCache = struct {
     enc_states: []f32,
     chunker_cache: ChunkerFwdCache,
     enc_stack_cache: ?training.autograd.StackActivationCache,
+    enc_loop_cache: ?LoopedEncFwdCache = null,
     conv_prefixes: []f32,
     dec_reconstructions: []f32,
     dec_chunk_caches: []training.autograd.StackActivationCache,
@@ -1835,6 +2160,7 @@ const LevelFwdCache = struct {
         self.allocator.free(self.agg_summaries);
         self.allocator.free(self.enc_states);
         self.chunker_cache.deinit();
+        if (self.enc_loop_cache) |*lc| lc.deinit();
         if (self.enc_stack_cache) |*ec| ec.deinit();
         self.allocator.free(self.conv_prefixes);
         self.allocator.free(self.dec_reconstructions);
@@ -1959,15 +2285,33 @@ pub fn photonForwardBackwardDistill(
             cfg.norm_eps,
             level_caches[lvl].agg_summaries,
         );
-        level_caches[lvl].enc_stack_cache = try stackForwardCachedSimd(
-            allocator,
-            stack_cfg,
-            weights.levels[lvl].encoder.layers,
-            &weights.levels[lvl].encoder.final_norm,
-            level_caches[lvl].agg_summaries,
-            num_full,
-            level_caches[lvl].enc_states,
-        );
+        if (lvl == top_lvl and cfg.top_encoder_loops > 1) {
+            const in_alpha = (try weights.top_enc_loop_in_alpha.?.asSliceConst(f32))[0];
+            const out_alpha = (try weights.top_enc_loop_out_alpha.?.asSliceConst(f32))[0];
+            level_caches[lvl].enc_loop_cache = try loopedTopEncoderForwardCachedSimd(
+                allocator,
+                stack_cfg,
+                cfg.top_encoder_loops,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                in_alpha,
+                out_alpha,
+                level_caches[lvl].agg_summaries,
+                num_full,
+                level_caches[lvl].enc_states,
+                &level_caches[lvl].enc_stack_cache,
+            );
+        } else {
+            level_caches[lvl].enc_stack_cache = try stackForwardCachedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                level_caches[lvl].agg_summaries,
+                num_full,
+                level_caches[lvl].enc_states,
+            );
+        }
     }
 
     // Top-level causal shift
@@ -2357,17 +2701,35 @@ pub fn photonForwardBackwardDistill(
         defer allocator.free(d_agg);
         @memset(d_agg, 0.0);
 
-        try stackBackwardMaskedSimd(
-            allocator,
-            stack_cfg,
-            weights.levels[lvl].encoder.layers,
-            &weights.levels[lvl].encoder.final_norm,
-            grads.levels[lvl].enc_layers,
-            grads.levels[lvl].enc_final_norm,
-            &level_caches[lvl].enc_stack_cache.?,
-            d_enc_states[lvl],
-            d_agg,
-        );
+        if (lvl == top_lvl and cfg.top_encoder_loops > 1) {
+            try loopedTopEncoderBackwardMaskedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                grads.levels[lvl].enc_layers,
+                grads.levels[lvl].enc_final_norm,
+                grads.top_enc_loop_in_alpha,
+                grads.top_enc_loop_out_alpha,
+                level_caches[lvl].agg_summaries,
+                &level_caches[lvl].enc_stack_cache.?,
+                &level_caches[lvl].enc_loop_cache.?,
+                d_enc_states[lvl],
+                d_agg,
+            );
+        } else {
+            try stackBackwardMaskedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                grads.levels[lvl].enc_layers,
+                grads.levels[lvl].enc_final_norm,
+                &level_caches[lvl].enc_stack_cache.?,
+                d_enc_states[lvl],
+                d_agg,
+            );
+        }
 
         const prev_enc: []const f32 = if (lvl == 0) enc_token_inputs else level_caches[lvl - 1].enc_states;
         const d_prev_enc: []f32 = if (lvl == 0) d_enc_token_inputs else d_enc_states[lvl - 1];
@@ -2581,15 +2943,33 @@ pub fn photonForwardBackwardHiddenAlign(
             cfg.norm_eps,
             level_caches[lvl].agg_summaries,
         );
-        level_caches[lvl].enc_stack_cache = try stackForwardCachedSimd(
-            allocator,
-            stack_cfg,
-            weights.levels[lvl].encoder.layers,
-            &weights.levels[lvl].encoder.final_norm,
-            level_caches[lvl].agg_summaries,
-            num_full,
-            level_caches[lvl].enc_states,
-        );
+        if (lvl == top_lvl and cfg.top_encoder_loops > 1) {
+            const in_alpha = (try weights.top_enc_loop_in_alpha.?.asSliceConst(f32))[0];
+            const out_alpha = (try weights.top_enc_loop_out_alpha.?.asSliceConst(f32))[0];
+            level_caches[lvl].enc_loop_cache = try loopedTopEncoderForwardCachedSimd(
+                allocator,
+                stack_cfg,
+                cfg.top_encoder_loops,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                in_alpha,
+                out_alpha,
+                level_caches[lvl].agg_summaries,
+                num_full,
+                level_caches[lvl].enc_states,
+                &level_caches[lvl].enc_stack_cache,
+            );
+        } else {
+            level_caches[lvl].enc_stack_cache = try stackForwardCachedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                level_caches[lvl].agg_summaries,
+                num_full,
+                level_caches[lvl].enc_states,
+            );
+        }
     }
 
     // Top-level shift
@@ -2962,17 +3342,35 @@ pub fn photonForwardBackwardHiddenAlign(
         defer allocator.free(d_agg);
         @memset(d_agg, 0.0);
 
-        try stackBackwardMaskedSimd(
-            allocator,
-            stack_cfg,
-            weights.levels[lvl].encoder.layers,
-            &weights.levels[lvl].encoder.final_norm,
-            grads.levels[lvl].enc_layers,
-            grads.levels[lvl].enc_final_norm,
-            &level_caches[lvl].enc_stack_cache.?,
-            d_enc_states[lvl],
-            d_agg,
-        );
+        if (lvl == top_lvl and cfg.top_encoder_loops > 1) {
+            try loopedTopEncoderBackwardMaskedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                grads.levels[lvl].enc_layers,
+                grads.levels[lvl].enc_final_norm,
+                grads.top_enc_loop_in_alpha,
+                grads.top_enc_loop_out_alpha,
+                level_caches[lvl].agg_summaries,
+                &level_caches[lvl].enc_stack_cache.?,
+                &level_caches[lvl].enc_loop_cache.?,
+                d_enc_states[lvl],
+                d_agg,
+            );
+        } else {
+            try stackBackwardMaskedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].encoder.layers,
+                &weights.levels[lvl].encoder.final_norm,
+                grads.levels[lvl].enc_layers,
+                grads.levels[lvl].enc_final_norm,
+                &level_caches[lvl].enc_stack_cache.?,
+                d_enc_states[lvl],
+                d_agg,
+            );
+        }
 
         const prev_enc: []const f32 = if (lvl == 0) enc_token_inputs else level_caches[lvl - 1].enc_states;
         const d_prev_enc: []f32 = if (lvl == 0) d_enc_token_inputs else d_enc_states[lvl - 1];
@@ -3035,6 +3433,7 @@ pub const CalibrateConfig = struct {
     min_lr: f32 = 1e-4,
     backbone_lr_scale: f32 = 0.1,
     vocab_lr_scale: f32 = 0.15,
+    loop_lr_scale: f32 = 10.0,
     weight_decay: f32 = 0.01,
     grad_clip_norm: f32 = 1.0,
     warmup_steps: usize = 15,
@@ -3086,7 +3485,7 @@ pub fn calibratePhoton(
         wg_init += 1;
     }
 
-    const pairs = try collectDiffParamGrads(allocator, weights, &worker_grads[0], cfg.backbone_lr_scale, cfg.vocab_lr_scale);
+    const pairs = try collectDiffParamGrads(allocator, weights, &worker_grads[0], cfg.backbone_lr_scale, cfg.vocab_lr_scale, cfg.loop_lr_scale);
     defer allocator.free(pairs);
 
     const adamw_cfg = training.AdamWConfig{

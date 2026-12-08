@@ -267,6 +267,8 @@ pub const PhotonKernelLib = struct {
     rope_chunked_prefix_f32: Pipeline,
     causal_sdpa_chunked_prefix_f32: Pipeline,
     causal_sdpa_swa_f32: Pipeline,
+    loop_mix_in_f32: Pipeline,
+    loop_gate_out_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -330,6 +332,12 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_swa_f32 = try library.createPipeline("causal_sdpa_swa_f32");
         errdefer causal_sdpa_swa_f32.deinit();
 
+        var loop_mix_in_f32 = try library.createPipeline("loop_mix_in_f32");
+        errdefer loop_mix_in_f32.deinit();
+
+        var loop_gate_out_f32 = try library.createPipeline("loop_gate_out_f32");
+        errdefer loop_gate_out_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -350,10 +358,14 @@ pub const PhotonKernelLib = struct {
             .rope_chunked_prefix_f32 = rope_chunked_prefix_f32,
             .causal_sdpa_chunked_prefix_f32 = causal_sdpa_chunked_prefix_f32,
             .causal_sdpa_swa_f32 = causal_sdpa_swa_f32,
+            .loop_mix_in_f32 = loop_mix_in_f32,
+            .loop_gate_out_f32 = loop_gate_out_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.loop_gate_out_f32.deinit();
+        self.loop_mix_in_f32.deinit();
         self.causal_sdpa_swa_f32.deinit();
         self.causal_sdpa_chunked_prefix_f32.deinit();
         self.rope_chunked_prefix_f32.deinit();
@@ -1310,6 +1322,136 @@ pub const PhotonKernelLib = struct {
         enc.memoryBarrier();
 
         try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, cfg.d_model);
+        enc.memoryBarrier();
+    }
+
+    /// Encodes looped top-encoder input mixing: `out = (1 - sigmoid(in_alpha)) * h0 + sigmoid(in_alpha) * hr`.
+    pub fn encodeLoopMixIn(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        h0: BufferSlice,
+        hr: BufferSlice,
+        in_alpha: BufferSlice,
+        out: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = ElementwiseParams{ .count = try checkedU32(count) };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.loop_mix_in_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.loop_mix_in_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ h0.binding(0), hr.binding(1), in_alpha.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(ElementwiseParams, &params, 4)},
+        );
+    }
+
+    /// Encodes looped top-encoder residual gate update: `out = hr + tanh(out_alpha) * (enc_out - hr)`.
+    pub fn encodeLoopGateOut(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        hr: BufferSlice,
+        enc_out: BufferSlice,
+        out_alpha: BufferSlice,
+        out: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = ElementwiseParams{ .count = try checkedU32(count) };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.loop_gate_out_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.loop_gate_out_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ hr.binding(0), enc_out.binding(1), out_alpha.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(ElementwiseParams, &params, 4)},
+        );
+    }
+
+    /// Encodes a single FP32 Transformer layer for LPT Recursion-1 shared-KV loops `r >= 1` (ADR-0004).
+    /// Computes ONLY `Q` + RoPE and attends causally against already-written `kv_cache` (`.f32` or `.i8`)
+    /// without projecting `K`/`V` or appending to `kv_cache`.
+    pub fn encodeTransformerLayerSharedKv(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        cfg: TransformerLayerConfig,
+        weights: TransformerLayerBuffers,
+        scratch: TransformerScratchBuffers,
+        kv_cache: KvCacheBuffers,
+        input: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        rope_pos_offset: usize,
+        cache_offset: usize,
+    ) MetalError!void {
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_len = cache_offset + seq_len;
+
+        try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        enc.memoryBarrier();
+
+        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, rope_pos_offset, cfg.rope_theta);
+        enc.memoryBarrier();
+
+        if (kv_cache.precision == .i8) {
+            const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
+            const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
+            try self.encodeCausalSdpaKvI8(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                ks,
+                vs,
+                scratch.attn_ctx,
+                seq_len,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+            );
+        } else {
+            try self.encodeCausalSdpa(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                scratch.attn_ctx,
+                seq_len,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+            );
+        }
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+        enc.memoryBarrier();
+
+        try self.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+
+        try self.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        enc.memoryBarrier();
+
+        try self.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        enc.memoryBarrier();
+
+        try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
         enc.memoryBarrier();
     }
 };

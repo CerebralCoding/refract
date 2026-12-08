@@ -448,6 +448,8 @@ pub const PhotonWeights = struct {
     dec_embed: HostTensor, // [V, D_0_dec] (untied)
     lm_head: HostTensor, // [V, D_0_dec] (untied)
     start_latent: ?HostTensor, // [D_L] when start_latent_mode == .learned
+    top_enc_loop_in_alpha: ?HostTensor = null, // [1] when top_encoder_loops > 1 (init 0 -> sigmoid=0.5)
+    top_enc_loop_out_alpha: ?HostTensor = null, // [1] when top_encoder_loops > 1 (init 0 -> tanh=0.0)
     levels: []LevelWeights, // length L (0-based lvl = l - 1)
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: PhotonConfig) Error!PhotonWeights {
@@ -465,6 +467,18 @@ pub const PhotonWeights = struct {
             .zeros => null,
         };
         errdefer if (start_latent) |*sl| sl.deinit();
+
+        var top_enc_loop_in_alpha: ?HostTensor = if (cfg.top_encoder_loops > 1)
+            try HostTensor.allocZeroed(allocator, .f32, &.{1})
+        else
+            null;
+        errdefer if (top_enc_loop_in_alpha) |*t| t.deinit();
+
+        var top_enc_loop_out_alpha: ?HostTensor = if (cfg.top_encoder_loops > 1)
+            try HostTensor.allocZeroed(allocator, .f32, &.{1})
+        else
+            null;
+        errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
 
         const levels = try allocator.alloc(LevelWeights, cfg.num_levels);
         var initialized: usize = 0;
@@ -485,6 +499,8 @@ pub const PhotonWeights = struct {
             .dec_embed = dec_embed,
             .lm_head = lm_head,
             .start_latent = start_latent,
+            .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
+            .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
             .levels = levels,
         };
     }
@@ -502,6 +518,18 @@ pub const PhotonWeights = struct {
         else
             null;
         errdefer if (start_latent) |*sl| sl.deinit();
+
+        var top_enc_loop_in_alpha: ?HostTensor = if (self.top_enc_loop_in_alpha) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (top_enc_loop_in_alpha) |*t| t.deinit();
+
+        var top_enc_loop_out_alpha: ?HostTensor = if (self.top_enc_loop_out_alpha) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
 
         const levels = try allocator.alloc(LevelWeights, self.levels.len);
         var initialized: usize = 0;
@@ -522,6 +550,8 @@ pub const PhotonWeights = struct {
             .dec_embed = dec_embed,
             .lm_head = lm_head,
             .start_latent = start_latent,
+            .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
+            .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
             .levels = levels,
         };
     }
@@ -531,6 +561,8 @@ pub const PhotonWeights = struct {
         self.dec_embed.deinit();
         self.lm_head.deinit();
         if (self.start_latent) |*sl| sl.deinit();
+        if (self.top_enc_loop_in_alpha) |*t| t.deinit();
+        if (self.top_enc_loop_out_alpha) |*t| t.deinit();
         for (self.levels) |*lw| lw.deinit();
         self.allocator.free(self.levels);
     }
@@ -542,6 +574,12 @@ pub const PhotonWeights = struct {
         sum += @intCast(self.lm_head.desc.numel() catch unreachable);
         if (self.start_latent) |*sl| {
             sum += @intCast(sl.desc.numel() catch unreachable);
+        }
+        if (self.top_enc_loop_in_alpha) |*t| {
+            sum += @intCast(t.desc.numel() catch unreachable);
+        }
+        if (self.top_enc_loop_out_alpha) |*t| {
+            sum += @intCast(t.desc.numel() catch unreachable);
         }
         for (self.levels) |*lw| {
             sum += lw.totalParams();

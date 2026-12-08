@@ -103,6 +103,9 @@ pub const PhotonConfig = struct {
     /// Optional split-region sliding-window attention (SWA) window in `dec[1]` (ADR-0002).
     /// `0` = exact canonical PHOTON; `W > 0` = causal local token ring of `W` past tokens + current token (`W + 1` slots).
     local_swa_window: u32 = 0,
+    /// Number of recurrent passes through the top coarse encoder `enc[L]` with LPT Recursion-1 shared KV (ADR-0004).
+    /// `1` = exact canonical PHOTON / Rung 1-2 behavior (zero extra parameters); `R > 1` adds 2 loop gate scalars.
+    top_encoder_loops: u32 = 1,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -126,6 +129,7 @@ pub const PhotonConfig = struct {
             tie_word_embeddings: bool = false,
             rec_loss_include_token_level: bool = false,
             local_swa_window: u32 = 0,
+            top_encoder_loops: u32 = 1,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -155,6 +159,7 @@ pub const PhotonConfig = struct {
             .tie_word_embeddings = base.tie_word_embeddings,
             .rec_loss_include_token_level = base.rec_loss_include_token_level,
             .local_swa_window = base.local_swa_window,
+            .top_encoder_loops = base.top_encoder_loops,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
@@ -246,6 +251,9 @@ pub const PhotonConfig = struct {
             return error.InvalidHyperparameter;
         }
         if (!std.math.isFinite(self.norm_eps) or self.norm_eps <= 0.0) {
+            return error.InvalidHyperparameter;
+        }
+        if (self.top_encoder_loops == 0) {
             return error.InvalidHyperparameter;
         }
 

@@ -193,6 +193,8 @@ pub const RecGenWeights = struct {
     // Always-resident top-level encoder group (level L):
     top_chunker: photon.ChunkerWeights,
     top_encoder: photon.TransformerStackWeights,
+    top_enc_loop_in_alpha: ?core.HostTensor = null,
+    top_enc_loop_out_alpha: ?core.HostTensor = null,
 
     // Always-resident decoder & output head group:
     dec_embed: core.HostTensor,
@@ -259,6 +261,16 @@ pub const RecGenWeights = struct {
         errdefer top_chunker.deinit();
         var top_encoder = try src.levels[top_lvl].encoder.clone(allocator);
         errdefer top_encoder.deinit();
+        var top_enc_loop_in_alpha: ?core.HostTensor = if (src.top_enc_loop_in_alpha) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (top_enc_loop_in_alpha) |*t| t.deinit();
+        var top_enc_loop_out_alpha: ?core.HostTensor = if (src.top_enc_loop_out_alpha) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
 
         var dec_embed = try cloneHostTensor(allocator, &src.dec_embed);
         errdefer dec_embed.deinit();
@@ -309,6 +321,8 @@ pub const RecGenWeights = struct {
             .lower_encoders = lower_encoders,
             .top_chunker = top_chunker,
             .top_encoder = top_encoder,
+            .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
+            .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
             .dec_embed = dec_embed,
             .lm_head = lm_head,
             .start_latent = start_latent,
@@ -337,6 +351,8 @@ pub const RecGenWeights = struct {
         }
         self.top_chunker.deinit();
         self.top_encoder.deinit();
+        if (self.top_enc_loop_in_alpha) |*t| t.deinit();
+        if (self.top_enc_loop_out_alpha) |*t| t.deinit();
         self.dec_embed.deinit();
         self.lm_head.deinit();
         if (self.start_latent) |*sl| sl.deinit();
@@ -392,6 +408,8 @@ pub const RecGenWeights = struct {
         }
         total += chunkerWeightBytes(&self.top_chunker);
         total += stackWeightBytes(&self.top_encoder);
+        if (self.top_enc_loop_in_alpha) |*t| total += hostTensorBytes(t);
+        if (self.top_enc_loop_out_alpha) |*t| total += hostTensorBytes(t);
         total += hostTensorBytes(&self.dec_embed);
         total += hostTensorBytes(&self.lm_head);
         if (self.start_latent) |*sl| total += hostTensorBytes(sl);
@@ -445,6 +463,20 @@ pub const WeightsRef = union(enum) {
         return switch (self) {
             .full => |w| if (w.start_latent) |*sl| sl else null,
             .recgen => |rw| if (rw.start_latent) |*sl| sl else null,
+        };
+    }
+
+    pub fn topEncLoopInAlpha(self: WeightsRef) ?*const core.HostTensor {
+        return switch (self) {
+            .full => |w| if (w.top_enc_loop_in_alpha) |*t| t else null,
+            .recgen => |rw| if (rw.top_enc_loop_in_alpha) |*t| t else null,
+        };
+    }
+
+    pub fn topEncLoopOutAlpha(self: WeightsRef) ?*const core.HostTensor {
+        return switch (self) {
+            .full => |w| if (w.top_enc_loop_out_alpha) |*t| t else null,
+            .recgen => |rw| if (rw.top_enc_loop_out_alpha) |*t| t else null,
         };
     }
 

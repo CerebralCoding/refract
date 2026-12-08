@@ -26,9 +26,11 @@ pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 pub const FLAG_IS_SYNTHETIC_FIXTURE: u32 = 1 << 0;
 pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 1;
 pub const FLAG_HAS_SWA_WINDOW: u32 = 1 << 2;
+pub const FLAG_HAS_LOOPED_TOP_ENCODER: u32 = 1 << 3;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
-pub const KNOWN_FLAGS_MASK_V2: u32 = FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW;
+pub const KNOWN_FLAGS_MASK_V2: u32 =
+    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -449,6 +451,7 @@ pub const UniformOptions = struct {
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
     local_swa_window: u32 = 0,
+    top_encoder_loops: u32 = 1,
 };
 
 pub const HierarchyMeta = struct {
@@ -462,6 +465,7 @@ pub const HierarchyMeta = struct {
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
     local_swa_window: u32 = 0,
+    top_encoder_loops: u32 = 1,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
 
     pub fn zeroLevel() LevelMeta {
@@ -501,6 +505,7 @@ pub const HierarchyMeta = struct {
             .start_latent_mode = opts.start_latent_mode,
             .dtype = opts.dtype,
             .local_swa_window = opts.local_swa_window,
+            .top_encoder_loops = opts.top_encoder_loops,
             .levels = @splat(zeroLevel()),
         };
 
@@ -576,6 +581,9 @@ pub const HierarchyMeta = struct {
         if (!self.dtype.isFloatingPoint()) {
             return error.InvalidHierarchyConfig;
         }
+        if (self.top_encoder_loops == 0) {
+            return error.InvalidHierarchyConfig;
+        }
 
         const b = try self.metaContextSize();
         if (self.max_seq_len != 0 and @as(u64, self.max_seq_len) < b) {
@@ -615,9 +623,10 @@ pub const HierarchyMeta = struct {
 
     pub fn expectedTensorCount(self: *const HierarchyMeta) ModelIoError!usize {
         if (self.num_levels == 0 or self.num_levels > MAX_LEVELS) return error.InvalidHierarchyConfig;
-        // enc_embed, dec_embed, lm_head (+ optional start_latent)
+        // enc_embed, dec_embed, lm_head (+ optional start_latent + optional top_enc_loop.{in,out}_alpha)
         var count: usize = 3;
         if (self.start_latent_mode == .learned) count += 1;
+        if (self.top_encoder_loops > 1) count += 2;
 
         for (0..self.num_levels) |lvl| {
             const lm = self.levels[lvl];
@@ -655,6 +664,9 @@ pub const HierarchyMeta = struct {
 
         if (self.start_latent_mode == .learned) {
             total = try addChecked(total, self.levels[self.num_levels - 1].hidden_dim);
+        }
+        if (self.top_encoder_loops > 1) {
+            total = try addChecked(total, 2);
         }
 
         for (0..self.num_levels) |lvl| {
@@ -711,7 +723,8 @@ pub const HierarchyMeta = struct {
             @as(u32, @bitCast(self.norm_eps)) != @as(u32, @bitCast(other.norm_eps)) or
             self.start_latent_mode != other.start_latent_mode or
             self.dtype != other.dtype or
-            self.local_swa_window != other.local_swa_window)
+            self.local_swa_window != other.local_swa_window or
+            self.top_encoder_loops != other.top_encoder_loops)
         {
             return false;
         }
@@ -985,6 +998,13 @@ pub fn generateExpectedManifestWithVision(
     if (meta.start_latent_mode == .learned) {
         const top_dim: usize = meta.levels[meta.num_levels - 1].hidden_dim;
         out[idx] = try makeExpected(dt, &.{top_dim}, .decoder_and_head, "start_latent", .{});
+        idx += 1;
+    }
+
+    if (meta.top_encoder_loops > 1) {
+        out[idx] = try makeExpected(dt, &.{1}, .top_encoder, "top_enc_loop.in_alpha", .{});
+        idx += 1;
+        out[idx] = try makeExpected(dt, &.{1}, .top_encoder, "top_enc_loop.out_alpha", .{});
         idx += 1;
     }
 

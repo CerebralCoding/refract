@@ -201,6 +201,177 @@ pub fn cachedTransformerStackForwardAtPos(
     ops.rmsNormRows(h, final_norm, cfg.norm_eps, new_len, d, out);
 }
 
+/// Read-only shared-KV causal attention for LPT Recursion-1 loops `r = 1 .. R - 1` (ADR-0004).
+/// Assumes loop `0` already appended `[old_len .. old_len + new_len)` into `cache` (so `cache.len == old_len + new_len`).
+/// Computes ONLY `Q_r` + RoPE at `old_len` and attends causally (`0 .. old_len + q_idx`), NEVER mutating `cache`.
+fn cachedCausalAttentionSharedKv(
+    allocator: std.mem.Allocator,
+    x: []const f32,
+    w_q: []const f32,
+    w_o: []const f32,
+    cache: *const KvCache,
+    layer_idx: usize,
+    old_len: usize,
+    new_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    out: []f32,
+) Error!void {
+    std.debug.assert(x.len == new_len * d_model and out.len == new_len * d_model);
+    if (new_len == 0) return;
+
+    const total_len = old_len + new_len;
+    std.debug.assert(cache.len == total_len);
+
+    const q_dim = n_heads * head_dim;
+    const group_size = n_heads / n_kv_heads;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    const q_buf = try allocator.alloc(f32, new_len * q_dim);
+    defer allocator.free(q_buf);
+    const ctx_buf = try allocator.alloc(f32, new_len * q_dim);
+    defer allocator.free(ctx_buf);
+    const scores = try allocator.alloc(f32, total_len);
+    defer allocator.free(scores);
+
+    ops.linear(x, w_q, null, new_len, d_model, q_dim, q_buf);
+    ops.applyRopeInPlace(q_buf, new_len, n_heads, head_dim, old_len, rope_theta);
+
+    const k_layer = cache.layerKConst(layer_idx);
+    const v_layer = cache.layerVConst(layer_idx);
+
+    for (0..new_len) |q_idx| {
+        const abs_q = old_len + q_idx;
+        for (0..n_heads) |h| {
+            const kv_h = h / group_size;
+            const q_vec = q_buf[(q_idx * n_heads + h) * head_dim ..][0..head_dim];
+
+            var max_score: f32 = -std.math.inf(f32);
+            for (0..abs_q + 1) |k_pos| {
+                const k_vec = k_layer[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                var dot: f32 = 0.0;
+                for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
+                const s = dot * scale;
+                scores[k_pos] = s;
+                if (s > max_score) max_score = s;
+            }
+
+            var sum_exp: f32 = 0.0;
+            for (0..abs_q + 1) |k_pos| {
+                const e = @exp(scores[k_pos] - max_score);
+                scores[k_pos] = e;
+                sum_exp += e;
+            }
+            const inv_sum = 1.0 / sum_exp;
+
+            const out_head = ctx_buf[(q_idx * n_heads + h) * head_dim ..][0..head_dim];
+            @memset(out_head, 0.0);
+            for (0..abs_q + 1) |k_pos| {
+                const prob = scores[k_pos] * inv_sum;
+                const v_vec = v_layer[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
+            }
+        }
+    }
+
+    ops.linear(ctx_buf, w_o, null, new_len, q_dim, d_model, out);
+}
+
+/// Runs encoder level `lvl` against `cache`, automatically applying LPT Recursion-1 shared-KV
+/// looping when `lvl == cfg.num_levels - 1 and cfg.top_encoder_loops > 1` (ADR-0004).
+pub fn cachedEncoderStackForward(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    weights_ref: session_mod.WeightsRef,
+    lvl: usize,
+    stack: *const TransformerStackWeights,
+    cache: *KvCache,
+    input: []const f32,
+    new_len: usize,
+    out: []f32,
+) Error!void {
+    if (lvl != cfg.num_levels - 1 or cfg.top_encoder_loops <= 1 or new_len == 0) {
+        return cachedTransformerStackForward(allocator, cfg, stack, cache, input, new_len, out);
+    }
+
+    const old_len = cache.len;
+    const d = cfg.d_model;
+    const elems = new_len * d;
+    std.debug.assert(input.len == elems and out.len == elems);
+
+    const in_alpha = (try weights_ref.topEncLoopInAlpha().?.asSliceConst(f32))[0];
+    const out_alpha = (try weights_ref.topEncLoopOutAlpha().?.asSliceConst(f32))[0];
+    const g_in = ops.sigmoid(in_alpha);
+    const g_out = std.math.tanh(out_alpha);
+
+    const h_cur = try allocator.alloc(f32, elems);
+    defer allocator.free(h_cur);
+    const work = try allocator.alloc(f32, elems);
+    defer allocator.free(work);
+    const normed = try allocator.alloc(f32, elems);
+    defer allocator.free(normed);
+    const sub_out = try allocator.alloc(f32, elems);
+    defer allocator.free(sub_out);
+    const enc_out = try allocator.alloc(f32, elems);
+    defer allocator.free(enc_out);
+
+    // Loop r = 0: full stack writing KV^(L) at [old_len .. old_len + new_len) -> h_1 in `h_cur`.
+    try cachedTransformerStackForward(allocator, cfg, stack, cache, input, new_len, h_cur);
+
+    const final_norm = try stack.final_norm.asSliceConst(f32);
+    const loops: usize = cfg.top_encoder_loops;
+    for (1..loops) |_| {
+        const one_minus_gin = 1.0 - g_in;
+        for (0..elems) |i| {
+            work[i] = one_minus_gin * input[i] + g_in * h_cur[i];
+        }
+
+        for (stack.layers, 0..) |*layer, layer_idx| {
+            const attn_norm = try layer.attn_norm.asSliceConst(f32);
+            const w_q = try layer.w_q.asSliceConst(f32);
+            const w_o = try layer.w_o.asSliceConst(f32);
+
+            ops.rmsNormRows(work, attn_norm, cfg.norm_eps, new_len, d, normed);
+            try cachedCausalAttentionSharedKv(
+                allocator,
+                normed,
+                w_q,
+                w_o,
+                cache,
+                layer_idx,
+                old_len,
+                new_len,
+                d,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cfg.rope_theta,
+                sub_out,
+            );
+            for (0..elems) |i| work[i] += sub_out[i];
+
+            const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
+            const w_gate = try layer.w_gate.asSliceConst(f32);
+            const w_up = try layer.w_up.asSliceConst(f32);
+            const w_down = try layer.w_down.asSliceConst(f32);
+
+            ops.rmsNormRows(work, ffn_norm, cfg.norm_eps, new_len, d, normed);
+            try ops.swigluFfn(allocator, normed, w_gate, w_up, w_down, new_len, d, cfg.d_ff, sub_out);
+            for (0..elems) |i| work[i] += sub_out[i];
+        }
+
+        ops.rmsNormRows(work, final_norm, cfg.norm_eps, new_len, d, enc_out);
+        for (0..elems) |i| {
+            h_cur[i] = h_cur[i] + g_out * (enc_out[i] - h_cur[i]);
+        }
+    }
+
+    @memcpy(out, h_cur);
+}
+
 /// Single-token split-region SWA step for `dec[1]` (`lvl == 0`, `cfg.local_swa_window > 0`, ADR-0002).
 /// - Uses RoPE position `p + R_1` (`p = session.swa_tokens_written`).
 /// - Writes `(K, V)` into persistent `swa_kv` ring buffer at slot `p % (W + 1)`.
@@ -588,9 +759,11 @@ pub fn prefillCore(
         const enc_out = try allocator.alloc(f32, num_full * d_model);
         enc_outputs[lvl] = enc_out;
 
-        try cachedTransformerStackForward(
+        try cachedEncoderStackForward(
             allocator,
             cfg,
+            weights_ref,
+            lvl,
             encoder_w,
             &session.enc_kv[lvl],
             agg,

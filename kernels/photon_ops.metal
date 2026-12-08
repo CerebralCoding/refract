@@ -1580,3 +1580,44 @@ kernel void causal_sdpa_kv_i8_f32(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 19. Looped Top Coarse Encoder Input Mixing (ADR-0004, Closing the Loop)
+//     g_in = sigmoid(in_alpha_buf[0])
+//     out[i] = (1 - g_in) * h0[i] + g_in * hr[i]
+// ---------------------------------------------------------------------------
+
+kernel void loop_mix_in_f32(
+    device const float* h0 [[buffer(0)]],
+    device const float* hr [[buffer(1)]],
+    device const float* in_alpha_buf [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant ElementwiseParams& params [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < params.count) {
+        const float g_in = 1.0f / (1.0f + exp(-in_alpha_buf[0]));
+        out[gid] = (1.0f - g_in) * h0[gid] + g_in * hr[gid];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Looped Top Coarse Encoder Residual Gate Update (ADR-0004)
+//     g_out = tanh(out_alpha_buf[0])
+//     out[i] = hr[i] + g_out * (enc_out[i] - hr[i])  (safe when out == hr)
+// ---------------------------------------------------------------------------
+
+kernel void loop_gate_out_f32(
+    device const float* hr [[buffer(0)]],
+    device const float* enc_out [[buffer(1)]],
+    device const float* out_alpha_buf [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant ElementwiseParams& params [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < params.count) {
+        const float g_out = tanh(out_alpha_buf[0]);
+        const float h = hr[gid];
+        out[gid] = h + g_out * (enc_out[gid] - h);
+    }
+}

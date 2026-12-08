@@ -42,6 +42,9 @@ const CliOptions = struct {
     preset: conv_init.ConversionPreset = .auto,
     layer_map: conv_init.LayerMapMode = .sequential,
     swa_window: u32 = 0,
+    top_loops: u32 = 1,
+    top_loops_explicit: bool = false,
+    loop_lr_scale: f32 = 10.0,
     ridge_init: bool = false,
     ridge_windows: usize = 64,
     ridge_lambda: f64 = 0.01,
@@ -140,6 +143,19 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.swa_window = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--top-loops")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.top_loops = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.top_loops == 0) return error.InvalidArguments;
+            opts.top_loops_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--loop-lr-scale")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.loop_lr_scale = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.loop_lr_scale) or opts.loop_lr_scale < 0.0) {
+                return error.InvalidArguments;
+            }
         } else if (std.mem.eql(u8, arg, "--ridge-init")) {
             opts.ridge_init = true;
         } else if (std.mem.eql(u8, arg, "--ridge-windows")) {
@@ -393,31 +409,51 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
     return max_diff;
 }
 
-fn configsCompatible(a: photon.PhotonConfig, b: photon.PhotonConfig) bool {
-    if (a.vocab_size != b.vocab_size or
-        a.d_0_enc != b.d_0_enc or
-        a.d_model != b.d_model or
-        a.d0Dec() != b.d0Dec() or
-        a.d_ff != b.d_ff or
-        a.n_heads != b.n_heads or
-        a.n_kv_heads != b.n_kv_heads or
-        a.head_dim != b.head_dim or
-        a.n_layers != b.n_layers or
-        a.num_levels != b.num_levels or
-        a.start_latent_mode != b.start_latent_mode or
-        a.local_swa_window != b.local_swa_window)
+fn configsCompatible(loaded: photon.PhotonConfig, target: photon.PhotonConfig) bool {
+    if (loaded.vocab_size != target.vocab_size or
+        loaded.d_0_enc != target.d_0_enc or
+        loaded.d_model != target.d_model or
+        loaded.d0Dec() != target.d0Dec() or
+        loaded.d_ff != target.d_ff or
+        loaded.n_heads != target.n_heads or
+        loaded.n_kv_heads != target.n_kv_heads or
+        loaded.head_dim != target.head_dim or
+        loaded.n_layers != target.n_layers or
+        loaded.num_levels != target.num_levels or
+        loaded.start_latent_mode != target.start_latent_mode or
+        loaded.local_swa_window != target.local_swa_window)
     {
         return false;
     }
-    for (0..a.num_levels) |lvl| {
-        if (a.chunk_sizes[lvl] != b.chunk_sizes[lvl] or
-            a.prefix_lens[lvl] != b.prefix_lens[lvl] or
-            a.chunkerTypeAt(lvl) != b.chunkerTypeAt(lvl))
+    if (loaded.top_encoder_loops != target.top_encoder_loops and
+        !(loaded.top_encoder_loops == 1 and target.top_encoder_loops > 1))
+    {
+        return false;
+    }
+    for (0..loaded.num_levels) |lvl| {
+        if (loaded.chunk_sizes[lvl] != target.chunk_sizes[lvl] or
+            loaded.prefix_lens[lvl] != target.prefix_lens[lvl] or
+            loaded.chunkerTypeAt(lvl) != target.chunkerTypeAt(lvl))
         {
             return false;
         }
     }
     return true;
+}
+
+fn printLoopGates(out: *Io.Writer, weights: *const photon.PhotonWeights) !void {
+    if (weights.config.top_encoder_loops <= 1) return;
+    const in_a = (try weights.top_enc_loop_in_alpha.?.asSliceConst(f32))[0];
+    const out_a = (try weights.top_enc_loop_out_alpha.?.asSliceConst(f32))[0];
+    const g_in = photon.ops.sigmoid(in_a);
+    const g_out = std.math.tanh(out_a);
+    try out.print("top_enc_loop (R={d}): in_alpha={d:.5} (g_in={d:.5}) out_alpha={d:.5} (g_out={d:.5})\n", .{
+        weights.config.top_encoder_loops,
+        in_a,
+        g_in,
+        out_a,
+        g_out,
+    });
 }
 
 /// Benchmarks exact 1-step CPU vs Metal FP32 GPU vs Metal BF16-NAX GPU (CE, Full-KL, Top-64 KL, Stage-0 Hidden) throughput.
@@ -817,6 +853,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --phase2-lr <F>                Phase 2 peak adapter LR (default: 0.0006)
             \\  --backbone-lr-scale <F>        Differential LR multiplier for pretrained layers (default: 0.2)
             \\  --vocab-lr-scale <F>           Differential LR multiplier for unfrozen dec_embed/lm_head (default: 0.15)
+            \\  --top-loops <R>                Looped top coarse encoder count R >= 1 (default: 1; R > 1 enables LPT shared-KV)
+            \\  --loop-lr-scale <F>            Differential LR multiplier for top_enc_loop.{in,out}_alpha scalars (default: 10.0)
             \\  --lambda-ce <F>                Hard-label CE weight (default: 0.5)
             \\  --lambda-kl <F>                Teacher KL distillation weight (default: 0.5)
             \\  --temp <F>                     Distillation temperature (default: 2.0)
@@ -901,6 +939,7 @@ pub fn main(init: std.process.Init) !void {
     const spec = try conv_init.resolveTargetSpecWithLayerMap(t_weights.config, opts.preset, opts.layer_map);
     var target_cfg = spec.target_cfg;
     target_cfg.local_swa_window = opts.swa_window;
+    target_cfg.top_encoder_loops = opts.top_loops;
     try target_cfg.validate();
     const max_seq_len_u32: u32 = @intCast(t_weights.config.max_position_embeddings);
 
@@ -962,12 +1001,14 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} top_loops={d} loop_lr_scale={d:.1} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
         spec.mapping.mode.name(),
         opts.swa_window,
+        opts.top_loops,
+        opts.loop_lr_scale,
         opts.ridge_init,
         opts.stage0_steps,
         opts.phase1_steps,
@@ -1114,10 +1155,26 @@ pub fn main(init: std.process.Init) !void {
     if (opts.resume_path) |rp| {
         var loaded = try generation.loadWeightsFromFile(gpa, Io.Dir.cwd(), io, rp);
         errdefer loaded.deinit();
+        if (!opts.top_loops_explicit and loaded.weights.config.top_encoder_loops > 1) {
+            target_cfg.top_encoder_loops = loaded.weights.config.top_encoder_loops;
+            try target_cfg.validate();
+        }
         if (!configsCompatible(loaded.weights.config, target_cfg)) {
             return error.IncompatibleHierarchyConfig;
         }
         arm_a_w = loaded.weights;
+        if (arm_a_w.config.top_encoder_loops == 1 and target_cfg.top_encoder_loops > 1) {
+            arm_a_w.top_enc_loop_in_alpha = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{1});
+            errdefer if (arm_a_w.top_enc_loop_in_alpha) |*t| {
+                t.deinit();
+                arm_a_w.top_enc_loop_in_alpha = null;
+            };
+            arm_a_w.top_enc_loop_out_alpha = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{1});
+            arm_a_w.config.top_encoder_loops = target_cfg.top_encoder_loops;
+            try out.print("[4/5] Upgraded resumed checkpoint top_encoder_loops 1 -> {d} (zero-shock init: in_alpha=0.0, out_alpha=0.0)\n", .{
+                target_cfg.top_encoder_loops,
+            });
+        }
         var hex_buf: [64]u8 = undefined;
         const hex_chars = "0123456789abcdef";
         for (loaded.sha256, 0..) |b, bi| {
@@ -1166,6 +1223,7 @@ pub fn main(init: std.process.Init) !void {
         arm_a_eval.rec_loss,
         formatSec(nowNs() -| t_arma_start),
     });
+    try printLoopGates(out, &arm_a_w);
     try out.flush();
 
     if (opts.eval_only) {
@@ -1343,6 +1401,7 @@ pub fn main(init: std.process.Init) !void {
                 .adapter_lr = opts.stage0_lr,
                 .min_lr = opts.stage0_lr * 0.1,
                 .backbone_lr_scale = opts.backbone_lr_scale,
+                .loop_lr_scale = opts.loop_lr_scale,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.stage0_steps / 10, 1),
@@ -1444,6 +1503,7 @@ pub fn main(init: std.process.Init) !void {
             .min_lr = opts.adapter_lr * 0.1,
             .backbone_lr_scale = 0.0,
             .vocab_lr_scale = 0.0,
+            .loop_lr_scale = opts.loop_lr_scale,
             .weight_decay = 0.01,
             .grad_clip_norm = 1.0,
             .warmup_steps = @max(opts.phase1_steps / 10, 1),
@@ -1538,6 +1598,7 @@ pub fn main(init: std.process.Init) !void {
                 .min_lr = opts.phase2_lr * 0.05,
                 .backbone_lr_scale = opts.backbone_lr_scale,
                 .vocab_lr_scale = opts.vocab_lr_scale,
+                .loop_lr_scale = opts.loop_lr_scale,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.phase2_steps / 15, 1),
@@ -1566,6 +1627,7 @@ pub fn main(init: std.process.Init) !void {
                 .min_lr = opts.phase2_lr * 0.05,
                 .backbone_lr_scale = opts.backbone_lr_scale,
                 .vocab_lr_scale = opts.vocab_lr_scale,
+                .loop_lr_scale = opts.loop_lr_scale,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.phase2_steps / 15, 1),
@@ -1588,6 +1650,7 @@ pub fn main(init: std.process.Init) !void {
             formatSec(p2.elapsed_ns),
             p2_tps,
         });
+        try printLoopGates(out, &final_w);
         try out.flush();
     }
 
@@ -1656,6 +1719,7 @@ pub fn main(init: std.process.Init) !void {
         final_eval.perplexity,
         final_eval.rec_loss,
     });
+    try printLoopGates(out, &final_w);
     if (supports_recgen) {
         try out.print("drift (HierGen vs RecGen)     : mean_kl={d:.4} max_logit={d:.4} cos_dist={d:.4} agree={d:.1}%\n", .{
             final_drift.mean_kl_divergence,

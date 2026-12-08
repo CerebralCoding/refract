@@ -244,15 +244,31 @@ pub fn forward(
                 agg_slice,
             );
 
-            try ops.transformerStackForward(
-                allocator,
-                cfg,
-                &weights.levels[lvl].encoder,
-                agg_slice,
-                num_full,
-                0,
-                enc_slice,
-            );
+            if (lvl == num_levels - 1 and cfg.top_encoder_loops > 1) {
+                const in_alpha = (try weights.top_enc_loop_in_alpha.?.asSliceConst(f32))[0];
+                const out_alpha = (try weights.top_enc_loop_out_alpha.?.asSliceConst(f32))[0];
+                try ops.loopedEncoderStackForward(
+                    allocator,
+                    cfg,
+                    &weights.levels[lvl].encoder,
+                    agg_slice,
+                    num_full,
+                    0,
+                    in_alpha,
+                    out_alpha,
+                    enc_slice,
+                );
+            } else {
+                try ops.transformerStackForward(
+                    allocator,
+                    cfg,
+                    &weights.levels[lvl].encoder,
+                    agg_slice,
+                    num_full,
+                    0,
+                    enc_slice,
+                );
+            }
         }
 
         // 3. Single causal shift at top level (l = L).

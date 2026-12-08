@@ -24,6 +24,7 @@ pub const ParamBreakdown = struct {
     dec_embed: u64,
     lm_head: u64,
     start_latent: u64,
+    top_enc_loop: u64 = 0,
     num_levels: usize,
     levels: [MAX_LEVELS]LevelParamCounts,
     total: u64,
@@ -157,9 +158,12 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         levels_sum = try addChecked(levels_sum, try levels[lvl].subtotal());
     }
 
+    const top_enc_loop: u64 = if (cfg.top_encoder_loops > 1) 2 else 0;
+
     var table_total = try addChecked(enc_embed, dec_embed);
     table_total = try addChecked(table_total, lm_head);
     table_total = try addChecked(table_total, levels_sum);
+    table_total = try addChecked(table_total, top_enc_loop);
     const total = try addChecked(table_total, start_latent);
 
     return .{
@@ -167,6 +171,7 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         .dec_embed = dec_embed,
         .lm_head = lm_head,
         .start_latent = start_latent,
+        .top_enc_loop = top_enc_loop,
         .num_levels = cfg.num_levels,
         .levels = levels,
         .total = total,

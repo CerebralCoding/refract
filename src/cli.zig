@@ -694,6 +694,25 @@ pub fn inspectReader(
             @as(u64, meta.local_swa_window) + 1,
         });
     }
+    if (meta.top_encoder_loops > 1) {
+        if (meta.dtype == .f32) {
+            const in_bytes = try reader.tensorBytes("top_enc_loop.in_alpha");
+            const out_bytes = try reader.tensorBytes("top_enc_loop.out_alpha");
+            const in_alpha: f32 = @bitCast(std.mem.readInt(u32, in_bytes[0..4], .little));
+            const out_alpha: f32 = @bitCast(std.mem.readInt(u32, out_bytes[0..4], .little));
+            const g_in: f32 = 1.0 / (1.0 + @exp(-in_alpha));
+            const g_out: f32 = std.math.tanh(out_alpha);
+            try out.print("top_encoder_loops              : {d} (LPT shared-KV, in_alpha={d:.4} g_in={d:.4}, out_alpha={d:.4} g_out={d:.4})\n", .{
+                meta.top_encoder_loops,
+                in_alpha,
+                g_in,
+                out_alpha,
+                g_out,
+            });
+        } else {
+            try out.print("top_encoder_loops              : {d} (LPT shared-KV)\n", .{meta.top_encoder_loops});
+        }
+    }
 
     for (0..meta.num_levels) |lvl| {
         const lm = meta.levels[lvl];

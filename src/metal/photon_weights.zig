@@ -719,6 +719,8 @@ pub const MetalPhotonWeights = struct {
     dec_embed_offset: u64,
     lm_head_offset: MatrixOffset,
     start_latent_offset: u64,
+    top_enc_loop_in_alpha_offset: u64 = 0,
+    top_enc_loop_out_alpha_offset: u64 = 0,
 
     // Residency Group 3 (optional, releasable after multimodal prefill per ADR-0001 §2.5):
     // SigLIP ViT + multimodal projector (`WeightGroup.vision_tower = 3`, null for text-only models).
@@ -753,6 +755,8 @@ pub const MetalPhotonWeights = struct {
         dec_embed_offset: u64,
         lm_head_offset: MatrixOffset,
         start_latent_offset: u64,
+        top_enc_loop_in_alpha_offset: u64,
+        top_enc_loop_out_alpha_offset: u64,
 
         fn init(allocator: std.mem.Allocator, cfg: *const PhotonConfig, precision: WeightPrecision) WeightsError!LayoutPlan {
             const num_levels = cfg.num_levels;
@@ -805,6 +809,8 @@ pub const MetalPhotonWeights = struct {
             const lm_head_offset = try core_b.reserveLinear(cfg.vocab_size, cfg.d0Dec());
             // Always allocate a `[d_model]` FP32 slot for start_latent (zero-filled when `.zeros`).
             const start_latent_offset = try core_b.reserveF32(cfg.d_model);
+            const top_enc_loop_in_alpha_offset = if (cfg.top_encoder_loops > 1) try core_b.reserveF32(1) else 0;
+            const top_enc_loop_out_alpha_offset = if (cfg.top_encoder_loops > 1) try core_b.reserveF32(1) else 0;
 
             return .{
                 .lower_builder = lower,
@@ -819,6 +825,8 @@ pub const MetalPhotonWeights = struct {
                 .dec_embed_offset = dec_embed_offset,
                 .lm_head_offset = lm_head_offset,
                 .start_latent_offset = start_latent_offset,
+                .top_enc_loop_in_alpha_offset = top_enc_loop_in_alpha_offset,
+                .top_enc_loop_out_alpha_offset = top_enc_loop_out_alpha_offset,
             };
         }
 
@@ -883,6 +891,10 @@ pub const MetalPhotonWeights = struct {
             if (src.start_latent) |*sl| {
                 try writeHostTensorAt(core_bytes, plan.start_latent_offset, sl);
             }
+            if (cfg.top_encoder_loops > 1) {
+                try writeHostTensorAt(core_bytes, plan.top_enc_loop_in_alpha_offset, &src.top_enc_loop_in_alpha.?);
+                try writeHostTensorAt(core_bytes, plan.top_enc_loop_out_alpha_offset, &src.top_enc_loop_out_alpha.?);
+            }
 
             var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
             errdefer lower_buf.deinit();
@@ -917,6 +929,8 @@ pub const MetalPhotonWeights = struct {
             .dec_embed_offset = plan.dec_embed_offset,
             .lm_head_offset = plan.lm_head_offset,
             .start_latent_offset = plan.start_latent_offset,
+            .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
+            .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = core_tensor_bytes,
             .lower_encoder_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
@@ -1009,6 +1023,10 @@ pub const MetalPhotonWeights = struct {
             if (cfg.start_latent_mode == .learned) {
                 try writeReaderTensorAt(core_bytes, plan.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
             }
+            if (cfg.top_encoder_loops > 1) {
+                try writeReaderTensorAt(core_bytes, plan.top_enc_loop_in_alpha_offset, reader, "top_enc_loop.in_alpha", .{}, &.{1});
+                try writeReaderTensorAt(core_bytes, plan.top_enc_loop_out_alpha_offset, reader, "top_enc_loop.out_alpha", .{}, &.{1});
+            }
 
             var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
             errdefer lower_buf.deinit();
@@ -1045,6 +1063,8 @@ pub const MetalPhotonWeights = struct {
             .dec_embed_offset = plan.dec_embed_offset,
             .lm_head_offset = plan.lm_head_offset,
             .start_latent_offset = plan.start_latent_offset,
+            .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
+            .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
             .vision_tower_group = vision_group,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = expected_core_tensor_bytes,
@@ -1351,5 +1371,15 @@ pub const MetalPhotonWeights = struct {
 
     pub fn startLatent(self: *const MetalPhotonWeights) BufferSlice {
         return BufferSlice.at(&self.core_decode_buf, self.start_latent_offset);
+    }
+
+    pub fn topEncLoopInAlpha(self: *const MetalPhotonWeights) ?BufferSlice {
+        if (self.config.top_encoder_loops <= 1) return null;
+        return BufferSlice.at(&self.core_decode_buf, self.top_enc_loop_in_alpha_offset);
+    }
+
+    pub fn topEncLoopOutAlpha(self: *const MetalPhotonWeights) ?BufferSlice {
+        if (self.config.top_encoder_loops <= 1) return null;
+        return BufferSlice.at(&self.core_decode_buf, self.top_enc_loop_out_alpha_offset);
     }
 };
