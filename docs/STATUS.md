@@ -1,8 +1,8 @@
 # Refract Project Status
 
 Last updated: 2026-12-08
-Current Gate: **G1 — Mathematical Baseline & Model IO (AUDITED — Ready to Land on `main`)** (Gate G0 committed at `495c805`)
-Parallel Track: **C1 — Conversion Design (COMPLETE — Audited PASS)** (Track C0 complete at `495c805`)
+Current Gate: **G2 — HierGen CPU Reference & G4-KERNELS — Custom Metal Ops (In Progress)** (Gate G1 landed at `b8870c1`, 29/29 tests pass)
+Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 1. Gate G0 & Track C0 Task Table
 
@@ -15,28 +15,38 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Audited PASS)** (Track 
 | `C0-CONV` | `conv-research` | Done | **PASS** | [CONVERSION.md](../research/CONVERSION.md), [sources_conversion.md](../research/sources_conversion.md) | Audited #12: P4 vendor claims strictly tagged unverified, anti-bot gate on `global.fujitsu` honored (not bypassed), comprehensive negative search log (GH/HF/arXiv/patents), falsifiable Refract hypotheses H1–H6, Apache-2.0 tiny dense baseline (`SmolLM2-135M`) selected, zero V3/core-spec contamination |
 | `G0-INFRA` | `infra-metal` | Done | **PASS** | [build.zig](../build.zig), [build.zig.zon](../build.zig.zon), [README.md](../README.md), `src/core/**`, `src/metal/**`, [probe.metal](../kernels/probe.metal), `tests/**`, [TENSOR_ABI.md](TENSOR_ABI.md) | Audited #13: independently verified `zig build` (MSL 4.1), `zig build test -Dmetal-std=metal4.0 --summary all` (10/10 pass live on Apple M5 Max), `zig build run -- probe` (`PASS`, 0.0 error on vec_add/dot, exact driver residency tracking), verified git hooks & zero Mote imports |
 
-## 2. Gate G1 & Track C1 Task Table (Active)
+## 2. Gate G1 & Track C1 Task Table (Landed at `b8870c1`)
 
 | Task ID | Owner | Workspace | Status | Audit Status | Owned Deliverables | Evidence / Notes |
 |---|---|---|---|---|---|---|
-| `G1-ORACLE` | `cpu-oracle` | `share` (`2d916898`) | Done | **PASS** | `src/photon/**`, `src/reference/**`, `tests/oracle_test.zig` | Audited #25: independently ran `zig build` & `zig build test --summary all` (**19/19 pass** on Apple M5 Max), verified 600M/900M/1.2B + T1..T5 param counts, Convention P arbitrary-`T` forward, Appendix A.1 masks, FM-03 top-down wiring, §8.4 fixed-point (`<1e-6`), right-padding invariance & left-pad rejection, clean-room hygiene |
-| `G1-MODELIO` | `model-io` | `share` (`a8ad7894`) | Done | **PASS** | `docs/CHECKPOINT_SCHEMA.md`, `src/model/**`, `tests/model_io_test.zig` | Audited #26: independently ran `zig build` & `zig build test --summary all` (**20/20 pass** on Apple M5 Max), verified `RFRT` v1 binary layout, 64B alignment, constant-time SHA-256, GGUF/Transformer anti-spoofing & overflow/overlap rejection, `ByteTokenizer`/`TableTokenizer`, zero Mote/V1–V4 contamination |
-| `C1-PROTO` | `conv-research` | `inherit` | Done | **PASS** | [CONVERSION_DESIGN.md](../research/CONVERSION_DESIGN.md) | Audited #24: exact parameter (`165,485,952`) & BF16 KV math verified, 100% compatible with frozen `PHOTON_SPEC.md` & scalar-`n_layers` `RFRT` v1, all 5 arms + FLOP-matching + stop-grad/$\alpha$/RoPE ablations + permissive datasets + offline isolation verified |
+| `G1-ORACLE` | `cpu-oracle` | Landed (`1f7207f`) | Done | **PASS** | `src/photon/**`, `src/reference/**`, `tests/oracle_test.zig` | Audited #25 & landed #29 (`b8870c1`, unified 29/29 pass on Apple M5 Max) |
+| `G1-MODELIO` | `model-io` | Landed (`b8870c1`) | Done | **PASS** | `docs/CHECKPOINT_SCHEMA.md`, `src/model/**`, `tests/model_io_test.zig` | Audited #26 & landed #29 (`b8870c1`, unified 29/29 pass on Apple M5 Max) |
+| `C1-PROTO` | `conv-research` | Landed (`5179614`) | Done | **PASS** | [CONVERSION_DESIGN.md](../research/CONVERSION_DESIGN.md) | Audited #24 & landed #29 (`5179614`) |
 
-## 3. Subsequent Phases Overview
+## 3. Gate G2 & G4-KERNELS Task Table (Active — Wave 3)
+
+| Task ID | Owner | Workspace | Status | Audit Status | Owned Deliverables | Evidence / Notes |
+|---|---|---|---|---|---|---|
+| `G2-HIER` | `gen-cpu` | `share` (`8bb050e2`) | Done | **PASS** | `src/generation/**`, `tests/hiergen_test.zig` | Audited #33: independently ran `zig build` & `zig build test --summary all` (**40/40 pass** on Apple M5 Max, 6s, zero leaks), verified Convention-P parity (`<=1e-5`), exact `floor(T/C_{<=l})` encoder counts, bounded `dec_kv <= R_l+C_l-1`, EOS/reset/cancel/isolation, `.hier_gen_meta`, `RFRT` v1 bridge, clean-room hygiene |
+| `G4-KERNELS` | `metal-kernels` | `share` (from `b8870c1`) | In Progress | Pending | `kernels/photon_ops.metal`, `src/metal/photon_kernels.zig`, `build.zig`, `tests/kernels_test.zig` | Assigned in board #31 |
+
+## 4. Subsequent Phases Overview
 
 | Phase | Name | Status | Gate Dependency |
 |---|---|---|---|
-| G1 | Mathematical Baseline (CPU Oracle & Model IO) | **Audited PASS (Ready to Land)** | `G0-GATE` PASS (`495c805`) |
-| G2 | HierGen CPU Reference | Unblocked after G1 landing | G1 pass |
-| G3 | RecGen CPU Reference | Planned | G2 pass |
-| G4 | Metal Parity | Planned | G3 + `G4-KERNELS` pass |
+| G1 | Mathematical Baseline (CPU Oracle & Model IO) | **Landed (`b8870c1`, 29/29 pass)** | `G0-GATE` PASS (`495c805`) |
+| G2 | HierGen CPU Reference | **Audited PASS (Ready to Land)** | G1 landed (`b8870c1`) |
+| G3 | RecGen CPU Reference | Unblocked after G2 landing | G2 pass |
+| G4 | Metal Kernels & End-to-End Parity | **G4-KERNELS In Progress** | G0-INFRA + G1 landed (`b8870c1`); G4-PARITY after G3 |
 | G5 | Learned Model | Planned | G4 pass |
 | G6 | Performance & Concurrency | Planned | G5 pass |
 | G7 | Packaging & Release | Planned | G6 pass |
-| C1–C3 | Conversion Design, Experiments & Eval | **C1 In Progress (Parallel Track)** | `C0-CONV` + `G0-SPEC` PASS |
+| C1–C3 | Conversion Design, Experiments & Eval | **C1 Landed (`5179614`); C2 Ready** | `C1-PROTO` + `G1-MODELIO` landed |
 
-## 4. Verification Evidence Log
+## 5. Verification Evidence Log
+
+- **Gate G1 & Track C1 landed on `main` (`5179614`, `1f7207f`, `b8870c1`, 2026-12-08):** Unified `main` verified with `zig build` (exit 0), `zig build test --summary all` (**29/29 tests pass** live on Apple M5 Max, zero leaks), and `zig build run -- probe` (`PASS`).
+- **`G2-HIER` audit (PASS, 2026-12-08):** Independently audited commit `8bb050e2884b00f78fd479ac9f43f5e4559b684e` on `swarm-gen-cpu-6c346916` (`9 files, +2959 lines`, human author, zero AI attribution, untouched `src/metal/**`/`kernels/**`/`build.zig`). Verified `zig build` (exit 0, sandboxed) and `zig build test --summary all` (unsandboxed on Apple M5 Max: **40/40 tests passed**, `6s`, `MaxRSS: 96M`, zero leaks), verified Convention-P cached-vs-uncached parity (`<=1e-5` across `L=1..3` & nonuniform chunks), exact `floor(T/C_{<=l})` encoder invocation counts, bounded `dec_kv <= R_l+C_l-1`, `cancel()` KV release, `.hier_gen_meta`, `.rec_gen` explicit `UnsupportedMode`, `weights_io` RFRT v1 bridge, and zero Mote/V1–V4 references.
 
 - **Gate G0 commit (`495c805`, 2026-12-08):** Clean initial commit on `main` (39 files, 6,086 insertions, verified active attribution hooks, zero push).
 - **`C1-PROTO` audit (PASS, 2026-12-08):** Independently verified [CONVERSION_DESIGN.md](../research/CONVERSION_DESIGN.md) exact integer parameter totals (`SmolPHOTON-L2-U7`: `165,485,952`, `L2-U8`: `179,646,336`, `L1-U15`: `170,570,304`, `L2-CH`: `172,566,144`; RecGen resident `133,626,816`), BF16 KV math (`180.00 -> 13.18 -> 2.68 MiB` at $T=8192$), 5-arm FLOP-matched protocol, permissive dataset SHAs/licenses, strict offline-to-runtime isolation, and zero core-spec contamination.
@@ -57,12 +67,12 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Audited PASS)** (Track 
 - **`G0-SPEC` audit (PASS after revisions, 2026-12-08):** Independently verified digit-by-digit parameter counts for 600M (`646,399,104`), 900M (`907,162,368`), 1.2B (`1,229,531,520`), and all 5 tiny configs (`48,032` / `95,680` / `94,080` / `72,704` / `13,376`), Table 18 Candidate A (`7,376,640` each), Appendix A.1 masks, and Tables 2 & 4 benchmark cross-check. Cross-checked against sanitized `research/VERIFICATION.md` FM-01..FM-10, identified 4 defects + 2 edge-case guards (#15), verified all fixes in #16 across [PHOTON_SPEC.md](PHOTON_SPEC.md) and [PAPER_DISCREPANCIES.md](../research/PAPER_DISCREPANCIES.md).
 - **`G0-GATE` consolidation (2026-12-08):** Consolidated all 4 `research/sources_*.md` logs into authoritative [sources.lock.md](../research/sources.lock.md) and finalized [PLAN.md](PLAN.md) & [STATUS.md](STATUS.md).
 
-## 5. Active Blockers
+## 6. Active Blockers
 
 - **None blocking Gate G1 launch.**
 - *(Non-blocking external note)*: Direct HTTP retrieval of `global.fujitsu` P3/P4 pages is gated by Vercel Security Checkpoint / HTTP 429 (not bypassed); if verbatim press-release footnotes beyond Mandate §14 + search-indexed coverage are ever needed, the human owner may supply them directly.
 
-## 6. Owner-Decision Queue
+## 7. Owner-Decision Queue
 
 | # | Decision Item | Status | Recommendation / Options |
 |---|---|---|---|
