@@ -4,6 +4,8 @@ pub const buffer = @import("buffer.zig");
 pub const pipeline = @import("pipeline.zig");
 pub const profiler = @import("profiler.zig");
 pub const photon_kernels = @import("photon_kernels.zig");
+pub const photon_weights = @import("photon_weights.zig");
+pub const photon_runtime = @import("photon_runtime.zig");
 
 pub const Device = device.Device;
 pub const DeviceInfo = device.DeviceInfo;
@@ -29,6 +31,24 @@ pub const TransformerLayerConfig = photon_kernels.TransformerLayerConfig;
 pub const TransformerLayerBuffers = photon_kernels.TransformerLayerBuffers;
 pub const TransformerScratchBuffers = photon_kernels.TransformerScratchBuffers;
 pub const KvCacheBuffers = photon_kernels.KvCacheBuffers;
+
+pub const UploadOptions = photon_weights.UploadOptions;
+pub const MetalWeightsReleaseReport = photon_weights.MetalWeightsReleaseReport;
+pub const MetalChunkerSlices = photon_weights.MetalChunkerSlices;
+pub const MetalConverterSlices = photon_weights.MetalConverterSlices;
+pub const MetalStackSlices = photon_weights.MetalStackSlices;
+pub const MetalPhotonWeights = photon_weights.MetalPhotonWeights;
+
+pub const RuntimeError = photon_runtime.RuntimeError;
+pub const MetalKvCache = photon_runtime.MetalKvCache;
+pub const MetalGpuStats = photon_runtime.MetalGpuStats;
+pub const MetalMemoryReport = photon_runtime.MetalMemoryReport;
+pub const MetalSessionReleaseReport = photon_runtime.MetalSessionReleaseReport;
+pub const MetalFullReleaseReport = photon_runtime.MetalFullReleaseReport;
+pub const MetalSession = photon_runtime.MetalSession;
+pub const MetalLevelTrace = photon_runtime.MetalLevelTrace;
+pub const MetalForwardTrace = photon_runtime.MetalForwardTrace;
+pub const forwardTraceMetal = photon_runtime.forwardTraceMetal;
 
 /// Precompiled Metal library bytes for `kernels/probe.metal`, built by `build.zig`.
 pub const probe_metallib_bytes: []const u8 = @embedFile("probe_metallib");
