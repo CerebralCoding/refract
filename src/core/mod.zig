@@ -2,6 +2,7 @@ pub const errors = @import("errors.zig");
 pub const dtype = @import("dtype.zig");
 pub const shape = @import("shape.zig");
 pub const tensor = @import("tensor.zig");
+pub const quant = @import("quant.zig");
 
 pub const CoreError = errors.CoreError;
 pub const MetalError = errors.MetalError;

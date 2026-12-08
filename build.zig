@@ -114,6 +114,38 @@ pub fn build(b: *std.Build) void {
     const install_photon_metallib = b.addInstallFile(photon_ops_metallib, "share/refract/photon_ops.metallib");
     b.getInstallStep().dependOn(&install_photon_metallib.step);
 
+    // Compile kernels/photon_int8.metal -> photon_int8.air -> photon_int8.metallib via Xcode Metal toolchain.
+    // Compiles both Apple7..Apple10 baseline INT8 kernels and Apple10+ NAX (MetalPerformancePrimitives) kernels
+    // cleanly under both -std=metal4.0 (macOS 26.0+) and -std=metal4.1 (macOS 27.0+).
+    const compile_int8_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O2",
+        "-fno-fast-math",
+        "-c",
+    });
+    compile_int8_air.addFileArg(b.path("kernels/photon_int8.metal"));
+    compile_int8_air.addArg("-o");
+    const photon_int8_air = compile_int8_air.addOutputFileArg("photon_int8.air");
+
+    const link_int8_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        metal_min_flag,
+    });
+    link_int8_metallib.addFileArg(photon_int8_air);
+    link_int8_metallib.addArg("-o");
+    const photon_int8_metallib = link_int8_metallib.addOutputFileArg("photon_int8.metallib");
+
+    const install_int8_metallib = b.addInstallFile(photon_int8_metallib, "share/refract/photon_int8.metallib");
+    b.getInstallStep().dependOn(&install_int8_metallib.step);
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
@@ -168,6 +200,9 @@ pub fn build(b: *std.Build) void {
     });
     refract_mod.addAnonymousImport("photon_ops_metallib", .{
         .root_source_file = photon_ops_metallib,
+    });
+    refract_mod.addAnonymousImport("photon_int8_metallib", .{
+        .root_source_file = photon_int8_metallib,
     });
 
     // CLI executable (`refract`).

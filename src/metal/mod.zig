@@ -4,6 +4,7 @@ pub const buffer = @import("buffer.zig");
 pub const pipeline = @import("pipeline.zig");
 pub const profiler = @import("profiler.zig");
 pub const photon_kernels = @import("photon_kernels.zig");
+pub const int8_kernels = @import("int8_kernels.zig");
 pub const photon_weights = @import("photon_weights.zig");
 pub const photon_runtime = @import("photon_runtime.zig");
 

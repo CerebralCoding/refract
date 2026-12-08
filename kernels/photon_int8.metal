@@ -1,0 +1,626 @@
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define REFRACT_HAS_MPP_NAX 1
+#else
+#define REFRACT_HAS_MPP_NAX 0
+#endif
+
+using namespace metal;
+
+// ---------------------------------------------------------------------------
+// Parameter block (32-byte aligned ABI matching src/metal/int8_kernels.zig)
+// ---------------------------------------------------------------------------
+
+struct LinearI8Params {
+    uint m;
+    uint n;
+    uint k;
+    uint group_size;
+    uint num_groups;
+    uint has_bias;
+    uint _pad0;
+    uint _pad1;
+};
+
+// ---------------------------------------------------------------------------
+// 1. Baseline per-row INT8 matvec (Apple7..Apple10, M = 1 decode optimized)
+//    Y[m, n] = (sum_k X[m, k] * W_i8[n, k]) * scales[n] + optional bias[n]
+//    4 SIMD-groups (128 threads) per threadgroup; each SIMD-group computes
+//    2 output rows sharing X loads in registers with coalesced packed_char4
+//    weight reads (128B per SIMD-group per step).
+// ---------------------------------------------------------------------------
+
+kernel void matvec_i8_per_row_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m = tg_id.y;
+    if (n0 >= params.n || m >= params.m) {
+        return;
+    }
+
+    const bool has_n1 = (n1 < params.n);
+    device const float* x_row = x + (size_t)m * (size_t)params.k;
+    device const char* w_row0 = w + (size_t)n0 * (size_t)params.k;
+    device const char* w_row1 = has_n1 ? (w + (size_t)n1 * (size_t)params.k) : w_row0;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    const uint k_vec_limit = params.k & ~3u;
+    uint k = simd_lane * 4u;
+
+    // 2x unrolled vectorized loop: 256 elements per SIMD-group per iteration.
+    for (; k + 128u < k_vec_limit; k += 256u) {
+        const float4 xv0 = float4(*(device const packed_float4*)(x_row + k));
+        const char4 w0_a = char4(*(device const packed_char4*)(w_row0 + k));
+        acc0 += dot(xv0, float4(w0_a));
+        if (has_n1) {
+            const char4 w1_a = char4(*(device const packed_char4*)(w_row1 + k));
+            acc1 += dot(xv0, float4(w1_a));
+        }
+
+        const uint k2 = k + 128u;
+        const float4 xv1 = float4(*(device const packed_float4*)(x_row + k2));
+        const char4 w0_b = char4(*(device const packed_char4*)(w_row0 + k2));
+        acc0 += dot(xv1, float4(w0_b));
+        if (has_n1) {
+            const char4 w1_b = char4(*(device const packed_char4*)(w_row1 + k2));
+            acc1 += dot(xv1, float4(w1_b));
+        }
+    }
+
+    for (; k < k_vec_limit; k += 128u) {
+        const float4 xv = float4(*(device const packed_float4*)(x_row + k));
+        const char4 w0_v = char4(*(device const packed_char4*)(w_row0 + k));
+        acc0 += dot(xv, float4(w0_v));
+        if (has_n1) {
+            const char4 w1_v = char4(*(device const packed_char4*)(w_row1 + k));
+            acc1 += dot(xv, float4(w1_v));
+        }
+    }
+
+    // Scalar tail for non-multiple-of-4 K (lanes 0..2 cover remaining 1..3 elements).
+    const uint k_tail = k_vec_limit + simd_lane;
+    if (k_tail < params.k) {
+        const float xv = x_row[k_tail];
+        acc0 += xv * float(w_row0[k_tail]);
+        if (has_n1) {
+            acc1 += xv * float(w_row1[k_tail]);
+        }
+    }
+
+    float total0 = simd_sum(acc0) * scales[n0];
+    if (simd_lane == 0u) {
+        if (params.has_bias != 0u) {
+            total0 += bias[n0];
+        }
+        out[(size_t)m * (size_t)params.n + (size_t)n0] = total0;
+    }
+
+    if (has_n1) {
+        float total1 = simd_sum(acc1) * scales[n1];
+        if (simd_lane == 0u) {
+            if (params.has_bias != 0u) {
+                total1 += bias[n1];
+            }
+            out[(size_t)m * (size_t)params.n + (size_t)n1] = total1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Baseline group-wise INT8 matvec (Apple7..Apple10, M = 1 decode optimized)
+//    Y[m, n] = sum_g (scales[n, g] * sum_{k in g} X[m, k] * W_i8[n, k]) + bias[n]
+//    4 SIMD-groups (128 threads) per threadgroup; each SIMD-group computes
+//    2 output rows sharing X loads. When group_size is a multiple of 4 (32, 64, 128),
+//    all 32 lanes stay 100% active on coalesced packed_char4 loads.
+// ---------------------------------------------------------------------------
+
+kernel void matvec_i8_group_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m = tg_id.y;
+    if (n0 >= params.n || m >= params.m) {
+        return;
+    }
+
+    const bool has_n1 = (n1 < params.n);
+    device const float* x_row = x + (size_t)m * (size_t)params.k;
+    device const char* w_row0 = w + (size_t)n0 * (size_t)params.k;
+    device const char* w_row1 = has_n1 ? (w + (size_t)n1 * (size_t)params.k) : w_row0;
+    device const float* s_row0 = scales + (size_t)n0 * (size_t)params.num_groups;
+    device const float* s_row1 = has_n1 ? (scales + (size_t)n1 * (size_t)params.num_groups) : s_row0;
+
+    float total_acc0 = 0.0f;
+    float total_acc1 = 0.0f;
+
+    if ((params.group_size & 3u) == 0u) {
+        // Fast path: every aligned 4-element chunk lies inside a single quantization group.
+        const uint k_vec_limit = params.k & ~3u;
+        for (uint k = simd_lane * 4u; k < k_vec_limit; k += 128u) {
+            const uint g = k / params.group_size;
+            const float4 xv = float4(*(device const packed_float4*)(x_row + k));
+            const char4 w0_v = char4(*(device const packed_char4*)(w_row0 + k));
+            total_acc0 += dot(xv, float4(w0_v)) * s_row0[g];
+            if (has_n1) {
+                const char4 w1_v = char4(*(device const packed_char4*)(w_row1 + k));
+                total_acc1 += dot(xv, float4(w1_v)) * s_row1[g];
+            }
+        }
+        const uint k_tail = k_vec_limit + simd_lane;
+        if (k_tail < params.k) {
+            const uint g = k_tail / params.group_size;
+            const float xv = x_row[k_tail];
+            total_acc0 += xv * float(w_row0[k_tail]) * s_row0[g];
+            if (has_n1) {
+                total_acc1 += xv * float(w_row1[k_tail]) * s_row1[g];
+            }
+        }
+    } else {
+        // General path for arbitrary group sizes not divisible by 4.
+        for (uint g = 0u; g < params.num_groups; ++g) {
+            const uint k_start = g * params.group_size;
+            const uint k_end = min(k_start + params.group_size, params.k);
+            float g_acc0 = 0.0f;
+            float g_acc1 = 0.0f;
+            for (uint k = k_start + simd_lane; k < k_end; k += 32u) {
+                const float xv = x_row[k];
+                g_acc0 += xv * float(w_row0[k]);
+                if (has_n1) {
+                    g_acc1 += xv * float(w_row1[k]);
+                }
+            }
+            total_acc0 += g_acc0 * s_row0[g];
+            if (has_n1) {
+                total_acc1 += g_acc1 * s_row1[g];
+            }
+        }
+    }
+
+    float total0 = simd_sum(total_acc0);
+    if (simd_lane == 0u) {
+        if (params.has_bias != 0u) {
+            total0 += bias[n0];
+        }
+        out[(size_t)m * (size_t)params.n + (size_t)n0] = total0;
+    }
+
+    if (has_n1) {
+        float total1 = simd_sum(total_acc1);
+        if (simd_lane == 0u) {
+            if (params.has_bias != 0u) {
+                total1 += bias[n1];
+            }
+            out[(size_t)m * (size_t)params.n + (size_t)n1] = total1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Baseline tiled SIMD-group per-row INT8 GEMM (Apple7..Apple10, M > 1)
+//    32x32 output tile, K-tile 16, 4 SIMD-groups (128 threads), 2x2 simdgroup_float8x8.
+//    Scales applied once in epilogue; handles arbitrary non-divisible M, N, K.
+// ---------------------------------------------------------------------------
+
+kernel void matmul_i8_per_row_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tile_a[32 * 16];
+    threadgroup float tile_b[16 * 32];
+    threadgroup float tile_c[32 * 32];
+
+    const uint block_n = tg_id.x * 32u;
+    const uint block_m = tg_id.y * 32u;
+    if (block_n >= params.n || block_m >= params.m) {
+        return;
+    }
+
+    const uint sg_m = simd_id >> 1;
+    const uint sg_n = simd_id & 1u;
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint load_col = tid & 15u;
+    const uint load_row_base = tid >> 4;
+
+    for (uint k_base = 0u; k_base < params.k; k_base += 16u) {
+        const uint gk = k_base + load_col;
+        const bool k_in_bounds = (gk < params.k);
+
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint r = load_row_base + i * 8u;
+            const uint gm = block_m + r;
+            tile_a[r * 16u + load_col] =
+                (gm < params.m && k_in_bounds) ? x[(size_t)gm * (size_t)params.k + (size_t)gk] : 0.0f;
+        }
+
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint c = load_row_base + i * 8u;
+            const uint gn = block_n + c;
+            tile_b[load_col * 32u + c] =
+                (gn < params.n && k_in_bounds) ? float(w[(size_t)gn * (size_t)params.k + (size_t)gk]) : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 16u; kk += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, tile_a + (sg_m * 16u + 0u) * 16u + kk, 16);
+            simdgroup_load(a1, tile_a + (sg_m * 16u + 8u) * 16u + kk, 16);
+            simdgroup_load(b0, tile_b + kk * 32u + (sg_n * 16u + 0u), 32);
+            simdgroup_load(b1, tile_b + kk * 32u + (sg_n * 16u + 8u), 32);
+
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, tile_c + (sg_m * 16u + 0u) * 32u + (sg_n * 16u + 0u), 32);
+    simdgroup_store(acc01, tile_c + (sg_m * 16u + 0u) * 32u + (sg_n * 16u + 8u), 32);
+    simdgroup_store(acc10, tile_c + (sg_m * 16u + 8u) * 32u + (sg_n * 16u + 0u), 32);
+    simdgroup_store(acc11, tile_c + (sg_m * 16u + 8u) * 32u + (sg_n * 16u + 8u), 32);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint out_col = tid & 31u;
+    const uint out_row_base = tid >> 5;
+    const uint gn = block_n + out_col;
+    if (gn < params.n) {
+        const float s_val = scales[gn];
+        const float b_val = (params.has_bias != 0u) ? bias[gn] : 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint r = out_row_base + i * 4u;
+            const uint gm = block_m + r;
+            if (gm < params.m) {
+                out[(size_t)gm * (size_t)params.n + (size_t)gn] = tile_c[r * 32u + out_col] * s_val + b_val;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Baseline tiled SIMD-group group-wise INT8 GEMM (Apple7..Apple10, M > 1)
+//    Dequantizes W_i8[n, k] * scales[n, k / group_size] on load into threadgroup tile.
+// ---------------------------------------------------------------------------
+
+kernel void matmul_i8_group_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tile_a[32 * 16];
+    threadgroup float tile_b[16 * 32];
+    threadgroup float tile_c[32 * 32];
+
+    const uint block_n = tg_id.x * 32u;
+    const uint block_m = tg_id.y * 32u;
+    if (block_n >= params.n || block_m >= params.m) {
+        return;
+    }
+
+    const uint sg_m = simd_id >> 1;
+    const uint sg_n = simd_id & 1u;
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint load_col = tid & 15u;
+    const uint load_row_base = tid >> 4;
+
+    for (uint k_base = 0u; k_base < params.k; k_base += 16u) {
+        const uint gk = k_base + load_col;
+        const bool k_in_bounds = (gk < params.k);
+        const uint g_idx = k_in_bounds ? (gk / params.group_size) : 0u;
+
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint r = load_row_base + i * 8u;
+            const uint gm = block_m + r;
+            tile_a[r * 16u + load_col] =
+                (gm < params.m && k_in_bounds) ? x[(size_t)gm * (size_t)params.k + (size_t)gk] : 0.0f;
+        }
+
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint c = load_row_base + i * 8u;
+            const uint gn = block_n + c;
+            if (gn < params.n && k_in_bounds) {
+                const float w_q = float(w[(size_t)gn * (size_t)params.k + (size_t)gk]);
+                const float s = scales[(size_t)gn * (size_t)params.num_groups + (size_t)g_idx];
+                tile_b[load_col * 32u + c] = w_q * s;
+            } else {
+                tile_b[load_col * 32u + c] = 0.0f;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 16u; kk += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, tile_a + (sg_m * 16u + 0u) * 16u + kk, 16);
+            simdgroup_load(a1, tile_a + (sg_m * 16u + 8u) * 16u + kk, 16);
+            simdgroup_load(b0, tile_b + kk * 32u + (sg_n * 16u + 0u), 32);
+            simdgroup_load(b1, tile_b + kk * 32u + (sg_n * 16u + 8u), 32);
+
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, tile_c + (sg_m * 16u + 0u) * 32u + (sg_n * 16u + 0u), 32);
+    simdgroup_store(acc01, tile_c + (sg_m * 16u + 0u) * 32u + (sg_n * 16u + 8u), 32);
+    simdgroup_store(acc10, tile_c + (sg_m * 16u + 8u) * 32u + (sg_n * 16u + 0u), 32);
+    simdgroup_store(acc11, tile_c + (sg_m * 16u + 8u) * 32u + (sg_n * 16u + 8u), 32);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint out_col = tid & 31u;
+    const uint out_row_base = tid >> 5;
+    const uint gn = block_n + out_col;
+    if (gn < params.n) {
+        const float b_val = (params.has_bias != 0u) ? bias[gn] : 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint r = out_row_base + i * 4u;
+            const uint gm = block_m + r;
+            if (gm < params.m) {
+                out[(size_t)gm * (size_t)params.n + (size_t)gn] = tile_c[r * 32u + out_col] + b_val;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Apple M5+ NAX (MTLGPUFamilyApple10 + Metal 4 MetalPerformancePrimitives)
+//    Native hardware matrix-unit INT8 GEMM via `mpp::tensor_ops::matmul2d`:
+//      - Left operand:  `float` (`X[M, K]`, extent(0)=K, extent(1)=M)
+//      - Right operand: `int8_t` (`W[N, K]`, transpose_right=true, extent(0)=K, extent(1)=N)
+//      - Accumulator:   `float` cooperative tensor in registers (zero dequant scratch,
+//                       zero FP16 activation truncation!), fused in-register scale + bias.
+//    Tile: 64x64 output across 4 SIMD-groups (128 threads); static slice interior fast path.
+// ---------------------------------------------------------------------------
+
+#if REFRACT_HAS_MPP_NAX
+
+kernel void matmul_i8_nax_f32(
+    device const float* x [[buffer(0)]],
+    device const int8_t* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_N = 64;
+
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
+    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) {
+        return;
+    }
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_N,
+        static_cast<int>(dynamic_extent),
+        false, // transpose_left
+        true,  // transpose_right: W is row-major [N, K]
+        false, // relaxed_precision
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device float*>(x), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w), dextents<int32_t, 2>(K, N));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        out, dextents<int32_t, 2>(N, M));
+
+    if (block_m + TILE_M <= M && block_n + TILE_N <= N) {
+        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.slice<dynamic_extent, TILE_N>(0, block_n);
+        auto sC = tC.slice<TILE_N, TILE_M>(block_n, block_m);
+
+        auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        op.run(sA, sB, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint gn = static_cast<uint>(block_n + idx[0]);
+                float val = cT[i] * scales[gn];
+                if (params.has_bias != 0u) {
+                    val += bias[gn];
+                }
+                cT[i] = val;
+            }
+        }
+        cT.store(sC);
+    } else {
+        auto mA = tA.slice(0, block_m);
+        auto mB = tB.slice(0, block_n);
+        auto mC = tC.slice(block_n, block_m);
+
+        auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        op.run(mA, mB, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint gn = static_cast<uint>(block_n + idx[0]);
+                const uint gm = static_cast<uint>(block_m + idx[1]);
+                if (gn < params.n && gm < params.m) {
+                    float val = cT[i] * scales[gn];
+                    if (params.has_bias != 0u) {
+                        val += bias[gn];
+                    }
+                    cT[i] = val;
+                }
+            }
+        }
+        cT.store(mC);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Apple M5+ NAX W8A16 variant (`half` activations x `int8_t` weights -> `float`)
+//    Converts each [64, K] activation tile to `half` via threadgroup staging or direct
+//    pre-converted `half` input to benchmark M5 Max NAX W8A16 vs W8A32 throughput!
+// ---------------------------------------------------------------------------
+
+kernel void cast_f32_to_f16(
+    device const float* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < count) {
+        dst[gid] = half(src[gid]);
+    }
+}
+
+kernel void matmul_i8_nax_f16_f32(
+    device const half* x [[buffer(0)]],
+    device const int8_t* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_N = 64;
+
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
+    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) {
+        return;
+    }
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_N,
+        static_cast<int>(dynamic_extent),
+        false,
+        true,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(x), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w), dextents<int32_t, 2>(K, N));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        out, dextents<int32_t, 2>(N, M));
+
+    if (block_m + TILE_M <= M && block_n + TILE_N <= N) {
+        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.slice<dynamic_extent, TILE_N>(0, block_n);
+        auto sC = tC.slice<TILE_N, TILE_M>(block_n, block_m);
+
+        auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        op.run(sA, sB, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint gn = static_cast<uint>(block_n + idx[0]);
+                float val = cT[i] * scales[gn];
+                if (params.has_bias != 0u) {
+                    val += bias[gn];
+                }
+                cT[i] = val;
+            }
+        }
+        cT.store(sC);
+    } else {
+        auto mA = tA.slice(0, block_m);
+        auto mB = tB.slice(0, block_n);
+        auto mC = tC.slice(block_n, block_m);
+
+        auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        op.run(mA, mB, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint gn = static_cast<uint>(block_n + idx[0]);
+                const uint gm = static_cast<uint>(block_m + idx[1]);
+                if (gn < params.n && gm < params.m) {
+                    float val = cT[i] * scales[gn];
+                    if (params.has_bias != 0u) {
+                        val += bias[gn];
+                    }
+                    cT[i] = val;
+                }
+            }
+        }
+        cT.store(mC);
+    }
+}
+
+#endif // REFRACT_HAS_MPP_NAX

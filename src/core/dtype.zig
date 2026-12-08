@@ -33,6 +33,7 @@ pub const DType = enum(u8) {
     u32 = 3,
     i32 = 4,
     u8 = 5,
+    i8 = 6,
 
     pub const recommended_buffer_alignment: usize = 16;
 
@@ -44,6 +45,7 @@ pub const DType = enum(u8) {
             3 => .u32,
             4 => .i32,
             5 => .u8,
+            6 => .i8,
             else => error.UnsupportedDType,
         };
     }
@@ -55,6 +57,7 @@ pub const DType = enum(u8) {
         if (std.mem.eql(u8, text, "u32")) return .u32;
         if (std.mem.eql(u8, text, "i32")) return .i32;
         if (std.mem.eql(u8, text, "u8")) return .u8;
+        if (std.mem.eql(u8, text, "i8")) return .i8;
         return error.UnsupportedDType;
     }
 
@@ -66,6 +69,7 @@ pub const DType = enum(u8) {
             .u32 => "u32",
             .i32 => "i32",
             .u8 => "u8",
+            .i8 => "i8",
         };
     }
 
@@ -73,7 +77,7 @@ pub const DType = enum(u8) {
         return switch (self) {
             .f32, .u32, .i32 => 4,
             .f16, .bf16 => 2,
-            .u8 => 1,
+            .u8, .i8 => 1,
         };
     }
 
@@ -94,12 +98,12 @@ pub const DType = enum(u8) {
     pub fn isFloatingPoint(self: DType) bool {
         return switch (self) {
             .f32, .f16, .bf16 => true,
-            .u32, .i32, .u8 => false,
+            .u32, .i32, .u8, .i8 => false,
         };
     }
 
     pub fn isSignedInteger(self: DType) bool {
-        return self == .i32;
+        return self == .i32 or self == .i8;
     }
 
     pub fn isUnsignedInteger(self: DType) bool {
@@ -114,6 +118,7 @@ pub const DType = enum(u8) {
             .u32 => u32,
             .i32 => i32,
             .u8 => u8,
+            .i8 => i8,
         };
     }
 
@@ -125,6 +130,7 @@ pub const DType = enum(u8) {
             u32 => .u32,
             i32 => .i32,
             u8 => .u8,
+            i8 => .i8,
             else => error.UnsupportedDType,
         };
     }
