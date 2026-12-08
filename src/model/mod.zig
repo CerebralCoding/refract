@@ -2,6 +2,8 @@ pub const schema = @import("schema.zig");
 pub const validate = @import("validate.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const tokenizer = @import("tokenizer.zig");
+pub const bpe_tokenizer = @import("bpe_tokenizer.zig");
+pub const safetensors = @import("safetensors.zig");
 
 pub const MAGIC = schema.MAGIC;
 pub const GGUF_MAGIC = schema.GGUF_MAGIC;
@@ -47,4 +49,11 @@ pub const EncodeOptions = tokenizer.EncodeOptions;
 pub const DecodeOptions = tokenizer.DecodeOptions;
 pub const ByteTokenizer = tokenizer.ByteTokenizer;
 pub const TableTokenizer = tokenizer.TableTokenizer;
+pub const BpeTokenizer = bpe_tokenizer.BpeTokenizer;
+pub const BpeLoadError = bpe_tokenizer.BpeLoadError;
 pub const Tokenizer = tokenizer.Tokenizer;
+
+pub const SafetensorsError = safetensors.SafetensorsError;
+pub const SafetensorsDType = safetensors.DType;
+pub const SafetensorsTensorInfo = safetensors.TensorInfo;
+pub const SafetensorsFile = safetensors.SafetensorsFile;

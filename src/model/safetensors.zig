@@ -1,0 +1,376 @@
+const std = @import("std");
+const core = @import("../core/mod.zig");
+
+/// Maximum permitted JSON header length (100 MiB), matching Hugging Face safetensors bounds.
+pub const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+
+pub const SafetensorsError = error{
+    TruncatedHeader,
+    HeaderLengthOverflow,
+    HeaderTooLarge,
+    TruncatedFile,
+    InvalidJson,
+    InvalidHeader,
+    UnsupportedDType,
+    InvalidShape,
+    InvalidDataOffsets,
+    ShapeOverflow,
+    ByteSizeMismatch,
+    DataOutOfBounds,
+    OverlappingTensors,
+    DuplicateTensor,
+    TensorNotFound,
+    OutputLengthMismatch,
+    UnsupportedConversion,
+};
+
+pub const DType = enum {
+    f32,
+    bf16,
+    f16,
+    i8,
+    u8,
+    i32,
+    i64,
+
+    pub fn fromSafetensorsName(text: []const u8) SafetensorsError!DType {
+        if (std.mem.eql(u8, text, "F32")) return .f32;
+        if (std.mem.eql(u8, text, "BF16")) return .bf16;
+        if (std.mem.eql(u8, text, "F16")) return .f16;
+        if (std.mem.eql(u8, text, "I8")) return .i8;
+        if (std.mem.eql(u8, text, "U8")) return .u8;
+        if (std.mem.eql(u8, text, "I32")) return .i32;
+        if (std.mem.eql(u8, text, "I64")) return .i64;
+        return error.UnsupportedDType;
+    }
+
+    pub fn name(self: DType) []const u8 {
+        return switch (self) {
+            .f32 => "F32",
+            .bf16 => "BF16",
+            .f16 => "F16",
+            .i8 => "I8",
+            .u8 => "U8",
+            .i32 => "I32",
+            .i64 => "I64",
+        };
+    }
+
+    pub fn byteSize(self: DType) usize {
+        return switch (self) {
+            .i8, .u8 => 1,
+            .f16, .bf16 => 2,
+            .f32, .i32 => 4,
+            .i64 => 8,
+        };
+    }
+};
+
+pub const TensorInfo = struct {
+    name: []u8,
+    dtype: DType,
+    shape: []usize,
+    num_elements: usize,
+    data_start: usize,
+    data_end: usize,
+
+    pub fn byteLen(self: TensorInfo) usize {
+        return self.data_end - self.data_start;
+    }
+
+    pub fn numel(self: TensorInfo) usize {
+        return self.num_elements;
+    }
+};
+
+const ByteSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+fn spanLessThan(_: void, a: ByteSpan, b: ByteSpan) bool {
+    if (a.start != b.start) return a.start < b.start;
+    return a.end < b.end;
+}
+
+fn jsonIntToUsize(val: std.json.Value) ?usize {
+    return switch (val) {
+        .integer => |n| if (n < 0) null else std.math.cast(usize, n),
+        else => null,
+    };
+}
+
+/// Strict pure-Zig reader for Hugging Face `.safetensors` files.
+/// Validates header bounds, JSON structure, tensor dtypes/shapes, non-overlapping payload offsets,
+/// and exact byte-length equivalence on open.
+pub const SafetensorsFile = struct {
+    pub const Storage = union(enum) {
+        borrowed: []const u8,
+        owned: []u8,
+    };
+
+    pub const OpenError = SafetensorsError || std.mem.Allocator.Error;
+
+    allocator: std.mem.Allocator,
+    storage: Storage,
+    payload_offset: usize,
+    entries: []TensorInfo,
+    index_by_name: std.StringHashMap(usize),
+
+    fn initFromStorage(allocator: std.mem.Allocator, storage: Storage) OpenError!SafetensorsFile {
+        const bytes: []const u8 = switch (storage) {
+            .borrowed => |b| b,
+            .owned => |o| o,
+        };
+
+        if (bytes.len < 8) return error.TruncatedHeader;
+
+        const header_len_u64 = std.mem.readInt(u64, bytes[0..8], .little);
+        if (header_len_u64 == 0) return error.InvalidHeader;
+
+        const payload_offset_u64 = std.math.add(u64, 8, header_len_u64) catch return error.HeaderLengthOverflow;
+        const payload_offset = std.math.cast(usize, payload_offset_u64) orelse return error.HeaderLengthOverflow;
+        if (header_len_u64 > MAX_HEADER_BYTES) return error.HeaderTooLarge;
+        if (payload_offset > bytes.len) return error.TruncatedFile;
+
+        const header_bytes = bytes[8..payload_offset];
+        const payload_len = bytes.len - payload_offset;
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_bytes, .{
+            .duplicate_field_behavior = .@"error",
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.DuplicateField => return error.DuplicateTensor,
+            else => return error.InvalidJson,
+        };
+        defer parsed.deinit();
+
+        const root = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return error.InvalidHeader,
+        };
+
+        var tensor_list: std.ArrayList(TensorInfo) = .empty;
+        errdefer {
+            for (tensor_list.items) |entry| {
+                allocator.free(entry.name);
+                allocator.free(entry.shape);
+            }
+            tensor_list.deinit(allocator);
+        }
+
+        var spans: std.ArrayList(ByteSpan) = .empty;
+        defer spans.deinit(allocator);
+
+        var it = root.iterator();
+        while (it.next()) |kv| {
+            const key = kv.key_ptr.*;
+            const val = kv.value_ptr.*;
+
+            if (std.mem.eql(u8, key, "__metadata__")) {
+                switch (val) {
+                    .object, .null => continue,
+                    else => return error.InvalidHeader,
+                }
+            }
+
+            if (key.len == 0) return error.InvalidHeader;
+
+            const obj = switch (val) {
+                .object => |o| o,
+                else => return error.InvalidHeader,
+            };
+
+            const dtype_val = obj.get("dtype") orelse return error.InvalidHeader;
+            const dtype_str = switch (dtype_val) {
+                .string => |s| s,
+                else => return error.InvalidHeader,
+            };
+            const dtype = try DType.fromSafetensorsName(dtype_str);
+
+            const shape_val = obj.get("shape") orelse return error.InvalidHeader;
+            const shape_arr = switch (shape_val) {
+                .array => |a| a,
+                else => return error.InvalidShape,
+            };
+
+            const shape = try allocator.alloc(usize, shape_arr.items.len);
+            errdefer allocator.free(shape);
+
+            var numel: usize = 1;
+            for (shape_arr.items, 0..) |dim_val, i| {
+                const dim = jsonIntToUsize(dim_val) orelse return error.InvalidShape;
+                shape[i] = dim;
+                numel = std.math.mul(usize, numel, dim) catch return error.ShapeOverflow;
+            }
+            const expected_bytes = std.math.mul(usize, numel, dtype.byteSize()) catch return error.ShapeOverflow;
+
+            const offsets_val = obj.get("data_offsets") orelse return error.InvalidHeader;
+            const offsets_arr = switch (offsets_val) {
+                .array => |a| a,
+                else => return error.InvalidDataOffsets,
+            };
+            if (offsets_arr.items.len != 2) return error.InvalidDataOffsets;
+
+            const start = jsonIntToUsize(offsets_arr.items[0]) orelse return error.InvalidDataOffsets;
+            const end = jsonIntToUsize(offsets_arr.items[1]) orelse return error.InvalidDataOffsets;
+
+            if (start > end) return error.InvalidDataOffsets;
+            if (end > payload_len) return error.DataOutOfBounds;
+            if (end - start != expected_bytes) return error.ByteSizeMismatch;
+
+            const owned_name = try allocator.dupe(u8, key);
+            errdefer allocator.free(owned_name);
+
+            try tensor_list.append(allocator, .{
+                .name = owned_name,
+                .dtype = dtype,
+                .shape = shape,
+                .num_elements = numel,
+                .data_start = start,
+                .data_end = end,
+            });
+            try spans.append(allocator, .{ .start = start, .end = end });
+        }
+
+        // Enforce strict non-overlapping / monotonic spans across all tensors.
+        std.mem.sort(ByteSpan, spans.items, {}, spanLessThan);
+        for (1..spans.items.len) |i| {
+            if (spans.items[i - 1].end > spans.items[i].start) {
+                return error.OverlappingTensors;
+            }
+        }
+
+        const owned_entries = try tensor_list.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_entries) |entry| {
+                allocator.free(entry.name);
+                allocator.free(entry.shape);
+            }
+            allocator.free(owned_entries);
+        }
+
+        var index_by_name = std.StringHashMap(usize).init(allocator);
+        errdefer index_by_name.deinit();
+        try index_by_name.ensureTotalCapacity(@intCast(owned_entries.len));
+
+        for (owned_entries, 0..) |entry, i| {
+            const gop = try index_by_name.getOrPut(entry.name);
+            if (gop.found_existing) return error.DuplicateTensor;
+            gop.value_ptr.* = i;
+        }
+
+        return .{
+            .allocator = allocator,
+            .storage = storage,
+            .payload_offset = payload_offset,
+            .entries = owned_entries,
+            .index_by_name = index_by_name,
+        };
+    }
+
+    /// Zero-copy reader over a caller-owned byte buffer (`bytes` must outlive `SafetensorsFile`).
+    pub fn openBorrowed(allocator: std.mem.Allocator, bytes: []const u8) OpenError!SafetensorsFile {
+        return initFromStorage(allocator, .{ .borrowed = bytes });
+    }
+
+    /// Takes ownership of `bytes` on success; caller retains ownership on error.
+    pub fn openOwned(allocator: std.mem.Allocator, bytes: []u8) OpenError!SafetensorsFile {
+        return initFromStorage(allocator, .{ .owned = bytes });
+    }
+
+    /// Copies `bytes` into an owned buffer and strictly validates it.
+    pub fn openCopy(allocator: std.mem.Allocator, bytes: []const u8) OpenError!SafetensorsFile {
+        const copy = try allocator.dupe(u8, bytes);
+        errdefer allocator.free(copy);
+        return initFromStorage(allocator, .{ .owned = copy });
+    }
+
+    /// Loads a `.safetensors` file from disk into an owned buffer and strictly validates it.
+    pub fn openFile(
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+        io: std.Io,
+        sub_path: []const u8,
+    ) (OpenError || std.Io.Dir.ReadFileAllocError)!SafetensorsFile {
+        const bytes = try dir.readFileAlloc(io, sub_path, allocator, .unlimited);
+        errdefer allocator.free(bytes);
+        return initFromStorage(allocator, .{ .owned = bytes });
+    }
+
+    pub fn deinit(self: *SafetensorsFile) void {
+        self.index_by_name.deinit();
+        for (self.entries) |entry| {
+            self.allocator.free(entry.name);
+            self.allocator.free(entry.shape);
+        }
+        self.allocator.free(self.entries);
+        switch (self.storage) {
+            .borrowed => {},
+            .owned => |o| self.allocator.free(o),
+        }
+        self.entries = &.{};
+        self.storage = .{ .borrowed = &.{} };
+    }
+
+    pub fn rawBytes(self: *const SafetensorsFile) []const u8 {
+        return switch (self.storage) {
+            .borrowed => |b| b,
+            .owned => |o| o,
+        };
+    }
+
+    pub fn payloadBytes(self: *const SafetensorsFile) []const u8 {
+        return self.rawBytes()[self.payload_offset..];
+    }
+
+    pub fn tensorCount(self: *const SafetensorsFile) usize {
+        return self.entries.len;
+    }
+
+    pub fn tensors(self: *const SafetensorsFile) []const TensorInfo {
+        return self.entries;
+    }
+
+    pub fn findTensor(self: *const SafetensorsFile, name: []const u8) ?*const TensorInfo {
+        const idx = self.index_by_name.get(name) orelse return null;
+        return &self.entries[idx];
+    }
+
+    /// Returns a zero-copy byte slice directly into the file's payload section.
+    pub fn tensorBytes(self: *const SafetensorsFile, name: []const u8) SafetensorsError![]const u8 {
+        const info = self.findTensor(name) orelse return error.TensorNotFound;
+        const payload = self.payloadBytes();
+        return payload[info.data_start..info.data_end];
+    }
+
+    /// Decodes a floating-point tensor (`F32`, `BF16`, or `F16`) into caller-provided `out_f32`.
+    pub fn copyTensorAsF32(self: *const SafetensorsFile, name: []const u8, out_f32: []f32) SafetensorsError!void {
+        const info = self.findTensor(name) orelse return error.TensorNotFound;
+        if (out_f32.len != info.num_elements) return error.OutputLengthMismatch;
+
+        const raw = self.payloadBytes()[info.data_start..info.data_end];
+        switch (info.dtype) {
+            .f32 => {
+                for (0..info.num_elements) |i| {
+                    const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+                    out_f32[i] = @bitCast(bits);
+                }
+            },
+            .bf16 => {
+                for (0..info.num_elements) |i| {
+                    const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                    out_f32[i] = (core.Bf16{ .bits = bits }).toF32();
+                }
+            },
+            .f16 => {
+                for (0..info.num_elements) |i| {
+                    const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                    const h: f16 = @bitCast(bits);
+                    out_f32[i] = @floatCast(h);
+                }
+            },
+            .i8, .u8, .i32, .i64 => return error.UnsupportedConversion,
+        }
+    }
+};

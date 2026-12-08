@@ -13,6 +13,8 @@ pub const CliError = error{
     MissingArgument,
     InvalidArgument,
     PromptTokenOutOfVocab,
+    TokenizerRequired,
+    TokenizerVocabMismatch,
     ParityFailed,
 };
 
@@ -35,6 +37,7 @@ pub const InspectOpts = struct {
 pub const GenerateOpts = struct {
     model_path: []const u8,
     prompt: []const u8,
+    tokenizer_path: ?[]const u8 = null,
     mode: generation.GenerationMode = .hier_gen,
     backend: Backend = .metal,
     max_tokens: usize = 64,
@@ -68,6 +71,7 @@ pub const GenerateOpts = struct {
 pub const ParityOpts = struct {
     model_path: []const u8,
     prompt: []const u8,
+    tokenizer_path: ?[]const u8 = null,
     mode: generation.GenerationMode = .hier_gen,
     max_tokens: usize = 16,
     release_lower_encoders: bool = false,
@@ -167,6 +171,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 model_path = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--prompt")) {
                 prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+                const tok_path = try nextValue(args, &i);
+                if (tok_path.len == 0) return error.InvalidArgument;
+                opts.tokenizer_path = tok_path;
             } else if (std.mem.eql(u8, flag, "--mode")) {
                 opts.mode = try parseMode(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--backend")) {
@@ -221,6 +229,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 model_path = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--prompt")) {
                 prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+                const tok_path = try nextValue(args, &i);
+                if (tok_path.len == 0) return error.InvalidArgument;
+                opts.tokenizer_path = tok_path;
             } else if (std.mem.eql(u8, flag, "--mode")) {
                 opts.mode = try parseMode(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--max-tokens")) {
@@ -276,6 +288,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract parity --model <path.rfrt> --prompt <text> [options]
         \\
         \\Generate options:
+        \\  --tokenizer <path/to/tokenizer.json>   Hugging Face BPE tokenizer (required when vocab_size != 259)
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --backend <metal|cpu>                  Execution backend (default: metal)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
@@ -287,6 +300,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --stats                                Print counters, latency/throughput, and memory residency
         \\
         \\Parity options:
+        \\  --tokenizer <path/to/tokenizer.json>   Hugging Face BPE tokenizer (required when vocab_size != 259)
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
         \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
@@ -316,12 +330,60 @@ fn formatSha256Hex(digest: [model.SHA256_SIZE]u8) [model.SHA256_SIZE * 2]u8 {
     return out;
 }
 
-fn encodePromptTokens(
+pub fn resolveTokenizerInDir(
     allocator: std.mem.Allocator,
+    dir: Io.Dir,
+    io: Io,
+    tokenizer_path: ?[]const u8,
+    checkpoint_vocab_size: u32,
+    out: *Io.Writer,
+) !model.Tokenizer {
+    if (tokenizer_path) |path| {
+        var tok = try model.Tokenizer.bpeFromFile(allocator, dir, io, path);
+        errdefer tok.deinit();
+        if (tok.vocabSize() != checkpoint_vocab_size) {
+            try out.print(
+                "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
+                .{ tok.vocabSize(), path, checkpoint_vocab_size },
+            );
+            return error.TokenizerVocabMismatch;
+        }
+        return tok;
+    }
+    if (checkpoint_vocab_size == model.ByteTokenizer.VOCAB_SIZE) {
+        return model.Tokenizer.byteTokenizer();
+    }
+    try out.print(
+        "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+        .{ checkpoint_vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+    );
+    return error.TokenizerRequired;
+}
+
+pub fn resolveTokenizerForCheckpoint(
+    allocator: std.mem.Allocator,
+    io: Io,
+    tokenizer_path: ?[]const u8,
+    checkpoint_vocab_size: u32,
+    out: *Io.Writer,
+) !model.Tokenizer {
+    return resolveTokenizerInDir(allocator, Io.Dir.cwd(), io, tokenizer_path, checkpoint_vocab_size, out);
+}
+
+fn encodePromptWithTokenizer(
+    allocator: std.mem.Allocator,
+    tok: *const model.Tokenizer,
     prompt: []const u8,
-    vocab_size: usize,
+    vocab_size: u32,
+    out: *Io.Writer,
 ) ![]u32 {
-    const tok = model.ByteTokenizer{};
+    if (tok.vocabSize() != vocab_size) {
+        try out.print(
+            "error: tokenizer vocab_size={d} does not match checkpoint vocab_size={d}\n",
+            .{ tok.vocabSize(), vocab_size },
+        );
+        return error.TokenizerVocabMismatch;
+    }
     const ids = try tok.encode(allocator, prompt);
     errdefer allocator.free(ids);
     for (ids) |id| {
@@ -330,15 +392,14 @@ fn encodePromptTokens(
     return ids;
 }
 
-fn formatTokensSafe(allocator: std.mem.Allocator, ids: []const u32, vocab_size: usize) ![]u8 {
-    if (vocab_size <= model.ByteTokenizer.VOCAB_SIZE) {
-        const tok = model.ByteTokenizer{};
-        return tok.decodeWithOptions(allocator, ids, .{ .skip_special_tokens = true }) catch {
-            // Fall back to byte-clamped printable formatting if an ID is outside ByteTokenizer.
-            return formatRawTokenIds(allocator, ids);
-        };
-    }
-    return formatRawTokenIds(allocator, ids);
+fn decodeTokensWithTokenizer(
+    allocator: std.mem.Allocator,
+    tok: *const model.Tokenizer,
+    ids: []const u32,
+) ![]u8 {
+    return tok.decodeWithOptions(allocator, ids, .{ .skip_special_tokens = true }) catch {
+        return formatRawTokenIds(allocator, ids);
+    };
 }
 
 fn formatRawTokenIds(allocator: std.mem.Allocator, ids: []const u32) ![]u8 {
@@ -614,22 +675,20 @@ pub fn runInspect(allocator: std.mem.Allocator, io: Io, opts: InspectOpts, out: 
     try inspectReader(allocator, &reader, opts.model_path, out);
 }
 
-pub fn generateFromReader(
+pub fn generateFromReaderWithTokenizer(
     allocator: std.mem.Allocator,
     reader: *const model.CheckpointReader,
+    tok: *const model.Tokenizer,
     opts: GenerateOpts,
     out: *Io.Writer,
 ) !void {
     const meta = reader.meta();
     const prov = reader.provenance();
-    const prompt_ids = try encodePromptTokens(allocator, opts.prompt, meta.vocab_size);
+    const prompt_ids = try encodePromptWithTokenizer(allocator, tok, opts.prompt, meta.vocab_size, out);
     defer allocator.free(prompt_ids);
 
     const sampling = try opts.samplingConfig();
-    const eos_id: ?u32 = if (meta.vocab_size > model.ByteTokenizer.EOS_ID)
-        model.ByteTokenizer.EOS_ID
-    else
-        null;
+    const eos_id: ?u32 = tok.eosId();
 
     const min_ctx = prompt_ids.len + opts.max_tokens + 16;
     const max_ctx = @max(min_ctx, @as(usize, meta.max_seq_len));
@@ -674,7 +733,7 @@ pub fn generateFromReader(
             defer gen_res.deinit();
             const t_done = metal.profiler.hostTimeNs();
 
-            const decoded = try formatTokensSafe(allocator, gen_res.tokens, meta.vocab_size);
+            const decoded = try decodeTokensWithTokenizer(allocator, tok, gen_res.tokens);
             defer allocator.free(decoded);
             try out.print("{s}\n", .{decoded});
 
@@ -775,7 +834,7 @@ pub fn generateFromReader(
             defer gen_res.deinit();
             const t_done = metal.profiler.hostTimeNs();
 
-            const decoded = try formatTokensSafe(allocator, gen_res.tokens, meta.vocab_size);
+            const decoded = try decodeTokensWithTokenizer(allocator, tok, gen_res.tokens);
             defer allocator.free(decoded);
             try out.print("{s}\n", .{decoded});
 
@@ -822,27 +881,46 @@ pub fn generateFromReader(
     }
 }
 
+pub fn generateFromReader(
+    allocator: std.mem.Allocator,
+    reader: *const model.CheckpointReader,
+    opts: GenerateOpts,
+    out: *Io.Writer,
+) !void {
+    if (opts.tokenizer_path != null) return error.InvalidArgument;
+    const vocab_size = reader.meta().vocab_size;
+    if (vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        return error.TokenizerRequired;
+    }
+    const tok = model.Tokenizer.byteTokenizer();
+    try generateFromReaderWithTokenizer(allocator, reader, &tok, opts, out);
+}
+
 pub fn runGenerate(allocator: std.mem.Allocator, io: Io, opts: GenerateOpts, out: *Io.Writer) !void {
     var reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, opts.model_path);
     defer reader.deinit();
-    try generateFromReader(allocator, &reader, opts, out);
+    var tok = try resolveTokenizerForCheckpoint(allocator, io, opts.tokenizer_path, reader.meta().vocab_size, out);
+    defer tok.deinit();
+    try generateFromReaderWithTokenizer(allocator, &reader, &tok, opts, out);
 }
 
-pub fn parityFromReader(
+pub fn parityFromReaderWithTokenizer(
     allocator: std.mem.Allocator,
     reader: *const model.CheckpointReader,
+    tok: *const model.Tokenizer,
     opts: ParityOpts,
     out: *Io.Writer,
 ) !ParityReport {
     const meta = reader.meta();
     const prov = reader.provenance();
-    const prompt_ids = try encodePromptTokens(allocator, opts.prompt, meta.vocab_size);
+    const prompt_ids = try encodePromptWithTokenizer(allocator, tok, opts.prompt, meta.vocab_size, out);
     defer allocator.free(prompt_ids);
 
-    const eos_id: ?u32 = if (meta.vocab_size > model.ByteTokenizer.EOS_ID)
-        model.ByteTokenizer.EOS_ID
-    else
-        null;
+    const eos_id: ?u32 = tok.eosId();
     const min_ctx = prompt_ids.len + opts.max_tokens + 16;
     const max_ctx = @max(min_ctx, @as(usize, meta.max_seq_len));
 
@@ -1006,10 +1084,31 @@ pub fn parityFromReader(
     return report;
 }
 
+pub fn parityFromReader(
+    allocator: std.mem.Allocator,
+    reader: *const model.CheckpointReader,
+    opts: ParityOpts,
+    out: *Io.Writer,
+) !ParityReport {
+    if (opts.tokenizer_path != null) return error.InvalidArgument;
+    const vocab_size = reader.meta().vocab_size;
+    if (vocab_size != model.ByteTokenizer.VOCAB_SIZE) {
+        try out.print(
+            "error: checkpoint vocab_size={d} requires --tokenizer <path/to/tokenizer.json> (built-in ByteTokenizer only supports vocab_size={d})\n",
+            .{ vocab_size, model.ByteTokenizer.VOCAB_SIZE },
+        );
+        return error.TokenizerRequired;
+    }
+    const tok = model.Tokenizer.byteTokenizer();
+    return parityFromReaderWithTokenizer(allocator, reader, &tok, opts, out);
+}
+
 pub fn runParity(allocator: std.mem.Allocator, io: Io, opts: ParityOpts, out: *Io.Writer) !ParityReport {
     var reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, opts.model_path);
     defer reader.deinit();
-    return parityFromReader(allocator, &reader, opts, out);
+    var tok = try resolveTokenizerForCheckpoint(allocator, io, opts.tokenizer_path, reader.meta().vocab_size, out);
+    defer tok.deinit();
+    return parityFromReaderWithTokenizer(allocator, &reader, &tok, opts, out);
 }
 
 pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writer) !void {

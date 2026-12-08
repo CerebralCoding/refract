@@ -1,4 +1,8 @@
 const std = @import("std");
+const bpe_mod = @import("bpe_tokenizer.zig");
+
+pub const BpeTokenizer = bpe_mod.BpeTokenizer;
+pub const BpeLoadError = bpe_mod.BpeLoadError;
 
 pub const TokenizerError = error{
     EmptyVocabulary,
@@ -306,10 +310,11 @@ pub const TableTokenizer = struct {
     }
 };
 
-/// Unified tokenizer interface supporting deterministic ByteTokenizer and strict TableTokenizer.
+/// Unified tokenizer interface supporting deterministic ByteTokenizer, TableTokenizer, and BpeTokenizer.
 pub const Tokenizer = union(enum) {
     byte: ByteTokenizer,
     table: TableTokenizer,
+    bpe: BpeTokenizer,
 
     pub fn byteTokenizer() Tokenizer {
         return .{ .byte = .{} };
@@ -323,10 +328,31 @@ pub const Tokenizer = union(enum) {
         return .{ .table = try TableTokenizer.init(allocator, pieces, specials) };
     }
 
+    pub fn bpeTokenizer(tok: BpeTokenizer) Tokenizer {
+        return .{ .bpe = tok };
+    }
+
+    pub fn bpeFromJsonBytes(
+        allocator: std.mem.Allocator,
+        json_bytes: []const u8,
+    ) BpeTokenizer.LoadError!Tokenizer {
+        return .{ .bpe = try BpeTokenizer.initFromJsonBytes(allocator, json_bytes) };
+    }
+
+    pub fn bpeFromFile(
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+        io: std.Io,
+        sub_path: []const u8,
+    ) (BpeTokenizer.LoadError || std.Io.Dir.ReadFileAllocError)!Tokenizer {
+        return .{ .bpe = try BpeTokenizer.openFile(allocator, dir, io, sub_path) };
+    }
+
     pub fn deinit(self: *Tokenizer) void {
         switch (self.*) {
             .byte => {},
             .table => |*t| t.deinit(),
+            .bpe => |*b| b.deinit(),
         }
     }
 
@@ -334,6 +360,7 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .byte => |b| b.vocabSize(),
             .table => |*t| t.vocabSize(),
+            .bpe => |*b| b.vocabSize(),
         };
     }
 
@@ -341,6 +368,7 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .byte => |b| b.bosId(),
             .table => |*t| t.bosId(),
+            .bpe => |*b| b.bosId(),
         };
     }
 
@@ -348,6 +376,7 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .byte => |b| b.eosId(),
             .table => |*t| t.eosId(),
+            .bpe => |*b| b.eosId(),
         };
     }
 
@@ -355,6 +384,7 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .byte => |b| b.padId(),
             .table => |*t| t.padId(),
+            .bpe => |*b| b.padId(),
         };
     }
 
@@ -375,6 +405,7 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .byte => |b| b.encodeWithOptions(allocator, text, opts),
             .table => |*t| t.encodeWithOptions(allocator, text, opts),
+            .bpe => |*b| b.encodeWithOptions(allocator, text, opts),
         };
     }
 
@@ -395,6 +426,7 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .byte => |b| b.decodeWithOptions(allocator, ids, opts),
             .table => |*t| t.decodeWithOptions(allocator, ids, opts),
+            .bpe => |*b| b.decodeWithOptions(allocator, ids, opts),
         };
     }
 };

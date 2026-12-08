@@ -10,4 +10,5 @@ comptime {
     _ = @import("training_test.zig");
     _ = @import("scheduler_test.zig");
     _ = @import("cli_e2e_test.zig");
+    _ = @import("bpe_safetensors_test.zig");
 }
