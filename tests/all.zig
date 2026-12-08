@@ -13,4 +13,5 @@ comptime {
     _ = @import("bpe_safetensors_test.zig");
     _ = @import("int8_nax_test.zig");
     _ = @import("int8_runtime_test.zig");
+    _ = @import("conversion_test.zig");
 }

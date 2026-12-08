@@ -253,6 +253,24 @@ pub fn build(b: *std.Build) void {
     train_cmd.addPassthruArgs();
     train_step.dependOn(&train_cmd.step);
 
+    // `zig build convert -- <args>` (C2-SMOL135M Pure-Zig Dense-to-PHOTON conversion & distillation)
+    const convert_mod = b.createModule(.{
+        .root_source_file = b.path("src/conversion/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "refract", .module = refract_mod },
+        },
+    });
+    const convert_exe = b.addExecutable(.{
+        .name = "refract-convert",
+        .root_module = convert_mod,
+    });
+    const convert_step = b.step("convert", "Run pure-Zig SmolLM2-135M to SmolPHOTON-L2-U7 conversion and distillation");
+    const convert_cmd = b.addRunArtifact(convert_exe);
+    convert_cmd.addPassthruArgs();
+    convert_step.dependOn(&convert_cmd.step);
+
     // `zig build test`
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests/all.zig"),
