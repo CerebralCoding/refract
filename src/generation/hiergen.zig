@@ -2,6 +2,7 @@ const std = @import("std");
 const photon = @import("../photon/mod.zig");
 const session_mod = @import("session.zig");
 const prefill_mod = @import("prefill.zig");
+const recgen_mod = @import("recgen.zig");
 
 const ops = photon.ops;
 const GenerationSession = session_mod.GenerationSession;
@@ -52,81 +53,6 @@ pub const GenerateResult = struct {
     }
 };
 
-/// Resets bounded local decoder KV caches and runs converter + prefix prefill top-down
-/// from `start_lvl` down to level 0, finishing with `lm_head` -> `session.last_logits`.
-/// Requires `session.active_rec_state[start_lvl]` to already hold the conditioning latent.
-fn cascadeTopDownFrom(session: *GenerationSession, start_lvl: usize) Error!void {
-    const allocator = session.allocator;
-    const weights = session.weights;
-    const cfg = session.modelConfig();
-    const d_model = cfg.d_model;
-    const d_0_dec = cfg.d0Dec();
-    const lm_head_w = try weights.lm_head.asSliceConst(f32);
-
-    var lvl_rev: usize = start_lvl + 1;
-    while (lvl_rev > 0) {
-        lvl_rev -= 1;
-        const lvl = lvl_rev;
-        const r_l = cfg.prefix_lens[lvl];
-        const d_dec = cfg.decoderDimAt(lvl);
-
-        session.dec_kv[lvl].reset();
-        session.counters.dec_kv_resets[lvl] += 1;
-
-        try ops.converterForward(
-            &weights.levels[lvl].converter,
-            session.active_rec_state[lvl],
-            1,
-            d_model,
-            r_l,
-            d_dec,
-            session.active_conv_prefix[lvl],
-        );
-        session.counters.converter_invocations[lvl] += 1;
-
-        const local_out = try allocator.alloc(f32, r_l * d_dec);
-        defer allocator.free(local_out);
-
-        try prefill_mod.cachedTransformerStackForward(
-            allocator,
-            cfg,
-            &weights.levels[lvl].decoder,
-            &session.dec_kv[lvl],
-            session.active_conv_prefix[lvl],
-            r_l,
-            local_out,
-        );
-        session.counters.decoder_local_steps[lvl] += @intCast(r_l);
-
-        const last_vec = local_out[(r_l - 1) * d_dec .. r_l * d_dec];
-        if (lvl > 0) {
-            @memcpy(session.active_rec_state[lvl - 1], last_vec);
-        } else {
-            ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
-        }
-    }
-}
-
-/// Runs a single local decoder step at `lvl` using existing `dec_kv[lvl]`, writing the 1-vector output to `out_vec`.
-fn stepLocalDecoder(
-    session: *GenerationSession,
-    lvl: usize,
-    input_vec: []const f32,
-    out_vec: []f32,
-) Error!void {
-    const cfg = session.modelConfig();
-    try prefill_mod.cachedTransformerStackForward(
-        session.allocator,
-        cfg,
-        &session.weights.levels[lvl].decoder,
-        &session.dec_kv[lvl],
-        input_vec,
-        1,
-        out_vec,
-    );
-    session.counters.decoder_local_steps[lvl] += 1;
-}
-
 /// Normative Eager Teacher-Forced HierGen single-token ingestion (PHOTON_SPEC §5.2):
 /// - Intra-chunk (`open_tokens_len < C_1`): advances ONLY local decoder `dec[0]` (zero encoder invocations!).
 /// - Chunk boundary (`open_tokens_len == C_1`): cascades `chunker[l]` + `encoder[l]` bottom-up
@@ -134,7 +60,7 @@ fn stepLocalDecoder(
 ///   local decoder / resets child local caches top-down.
 fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) Error!void {
     const allocator = session.allocator;
-    const weights = session.weights;
+    const weights_ref = session.weights_ref;
     const cfg = session.modelConfig();
     const num_levels = cfg.num_levels;
     const d_model = cfg.d_model;
@@ -146,8 +72,8 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
 
     // Case A: Intra-chunk token — zero encoder/chunker/converter invocations!
     if (session.open_tokens_len < cfg.chunk_sizes[0]) {
-        const dec_emb_table = try weights.dec_embed.asSliceConst(f32);
-        const lm_head_w = try weights.lm_head.asSliceConst(f32);
+        const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
+        const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
         const tok_emb = try allocator.alloc(f32, d_0_dec);
         defer allocator.free(tok_emb);
@@ -155,7 +81,8 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
         defer allocator.free(dec_out);
 
         try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
-        try stepLocalDecoder(session, 0, tok_emb, dec_out);
+        try prefill_mod.stepLocalDecoder(session, 0, tok_emb, dec_out);
+        @memcpy(session.active_token_rec, dec_out);
         ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
         return;
     }
@@ -169,14 +96,16 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
     // Level 0 (1-based l = 1): embed `open_tokens[0..C_1]`, chunk, and advance `enc[0]`.
     {
         const c_0 = cfg.chunk_sizes[0];
-        const enc_emb_table = try weights.enc_embed.asSliceConst(f32);
+        const enc_emb_table = try (try weights_ref.encEmbed()).asSliceConst(f32);
+        const chunker_w = try weights_ref.chunker(0);
+        const encoder_w = try weights_ref.encoder(0);
         const x0_chunk = try allocator.alloc(f32, c_0 * cfg.d_0_enc);
         defer allocator.free(x0_chunk);
 
         try ops.embedLookup(session.open_tokens[0..c_0], enc_emb_table, cfg.vocab_size, cfg.d_0_enc, x0_chunk);
         try ops.chunkerForward(
             allocator,
-            &weights.levels[0].chunker,
+            chunker_w,
             x0_chunk,
             1,
             c_0,
@@ -186,11 +115,15 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
             agg,
         );
         session.counters.chunker_invocations[0] += 1;
+        switch (phase) {
+            .prefill => session.counters.chunker_prefill_invocations[0] += 1,
+            .decode => session.counters.chunker_decode_invocations[0] += 1,
+        }
 
         try prefill_mod.cachedTransformerStackForward(
             allocator,
             cfg,
-            &weights.levels[0].encoder,
+            encoder_w,
             &session.enc_kv[0],
             agg,
             1,
@@ -215,9 +148,11 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
         while (lvl < num_levels and session.open_enc_counts[lvl] == cfg.chunk_sizes[lvl]) : (lvl += 1) {
             max_lvl = lvl;
             const c_l = cfg.chunk_sizes[lvl];
+            const chunker_w = try weights_ref.chunker(lvl);
+            const encoder_w = try weights_ref.encoder(lvl);
             try ops.chunkerForward(
                 allocator,
-                &weights.levels[lvl].chunker,
+                chunker_w,
                 session.open_enc_states[lvl][0 .. c_l * d_model],
                 1,
                 c_l,
@@ -227,11 +162,15 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
                 agg,
             );
             session.counters.chunker_invocations[lvl] += 1;
+            switch (phase) {
+                .prefill => session.counters.chunker_prefill_invocations[lvl] += 1,
+                .decode => session.counters.chunker_decode_invocations[lvl] += 1,
+            }
 
             try prefill_mod.cachedTransformerStackForward(
                 allocator,
                 cfg,
-                &weights.levels[lvl].encoder,
+                encoder_w,
                 &session.enc_kv[lvl],
                 agg,
                 1,
@@ -257,16 +196,16 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
     if (max_lvl == num_levels - 1) {
         // Full meta-context rollover: condition top level on newly completed `X_new^(L)`.
         @memcpy(session.active_rec_state[num_levels - 1], enc_vec);
-        try cascadeTopDownFrom(session, num_levels - 1);
+        try prefill_mod.cascadeTopDownFrom(session, num_levels - 1);
     } else {
         // Advance parent local decoder `dec[max_lvl + 1]` by 1 teacher-forced step `X_new^(max_lvl + 1)`,
         // then recompute converters & reset bounded local caches for levels `max_lvl .. 0`.
         const adv_lvl = max_lvl + 1;
         const adv_out = try allocator.alloc(f32, d_model);
         defer allocator.free(adv_out);
-        try stepLocalDecoder(session, adv_lvl, enc_vec, adv_out);
+        try prefill_mod.stepLocalDecoder(session, adv_lvl, enc_vec, adv_out);
         @memcpy(session.active_rec_state[max_lvl], adv_out);
-        try cascadeTopDownFrom(session, max_lvl);
+        try prefill_mod.cascadeTopDownFrom(session, max_lvl);
     }
 }
 
@@ -278,7 +217,7 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
 ///   meta-context tokens across all levels `0 .. L - 1`, then refreshes top-down from `L - 1 .. 0`.
 fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
     const allocator = session.allocator;
-    const weights = session.weights;
+    const weights_ref = session.weights_ref;
     const cfg = session.modelConfig();
     const num_levels = cfg.num_levels;
     const d_model = cfg.d_model;
@@ -292,8 +231,8 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
 
     // Case A: Intra-chunk token.
     if (session.open_tokens_len < cfg.chunk_sizes[0]) {
-        const dec_emb_table = try weights.dec_embed.asSliceConst(f32);
-        const lm_head_w = try weights.lm_head.asSliceConst(f32);
+        const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
+        const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
         const tok_emb = try allocator.alloc(f32, d_0_dec);
         defer allocator.free(tok_emb);
@@ -301,7 +240,8 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
         defer allocator.free(dec_out);
 
         try ops.embedLookup(&.{tok}, dec_emb_table, cfg.vocab_size, d_0_dec, tok_emb);
-        try stepLocalDecoder(session, 0, tok_emb, dec_out);
+        try prefill_mod.stepLocalDecoder(session, 0, tok_emb, dec_out);
+        @memcpy(session.active_token_rec, dec_out);
         ops.lmHeadForward(dec_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
         return;
     }
@@ -324,14 +264,14 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
         const adv_out = try allocator.alloc(f32, d_model);
         defer allocator.free(adv_out);
         // Feed active decoder reconstruction `X_hat^(max_lvl + 1)` back into `dec[adv_lvl]`.
-        try stepLocalDecoder(session, adv_lvl, session.active_rec_state[max_lvl], adv_out);
+        try prefill_mod.stepLocalDecoder(session, adv_lvl, session.active_rec_state[max_lvl], adv_out);
         @memcpy(session.active_rec_state[max_lvl], adv_out);
-        try cascadeTopDownFrom(session, max_lvl);
+        try prefill_mod.cascadeTopDownFrom(session, max_lvl);
         return;
     }
 
     // Case B2: Meta-context boundary (`max_lvl == L - 1`): bottom-up re-encode buffered meta-context tokens.
-    const enc_emb_table = try weights.enc_embed.asSliceConst(f32);
+    const enc_emb_table = try (try weights_ref.encEmbed()).asSliceConst(f32);
     const pending_n = session.meta_pending_len;
     std.debug.assert(pending_n > 0 and pending_n % cfg.chunk_sizes[0] == 0);
 
@@ -343,6 +283,8 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
     for (0..num_levels) |lvl| {
         const c_l = cfg.chunk_sizes[lvl];
         const in_dim = cfg.chunkerInputDim(lvl);
+        const chunker_w = try weights_ref.chunker(lvl);
+        const encoder_w = try weights_ref.encoder(lvl);
 
         // Combine any prompt-prefilled partial encoder states at `lvl >= 1` with newly produced `prev_buf`.
         const open_cnt = if (lvl == 0) 0 else session.open_enc_counts[lvl];
@@ -366,7 +308,7 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
 
         try ops.chunkerForward(
             allocator,
-            &weights.levels[lvl].chunker,
+            chunker_w,
             combined_in,
             num_chunks,
             c_l,
@@ -376,6 +318,7 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
             agg,
         );
         session.counters.chunker_invocations[lvl] += @intCast(num_chunks);
+        session.counters.chunker_decode_invocations[lvl] += @intCast(num_chunks);
 
         const next_buf = try allocator.alloc(f32, num_chunks * d_model);
         errdefer allocator.free(next_buf);
@@ -383,7 +326,7 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
         try prefill_mod.cachedTransformerStackForward(
             allocator,
             cfg,
-            &weights.levels[lvl].encoder,
+            encoder_w,
             &session.enc_kv[lvl],
             agg,
             num_chunks,
@@ -401,11 +344,13 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
     std.debug.assert(prev_count == 1);
     session.meta_pending_len = 0;
     @memcpy(session.active_rec_state[num_levels - 1], prev_buf[0..d_model]);
-    try cascadeTopDownFrom(session, num_levels - 1);
+    try prefill_mod.cascadeTopDownFrom(session, num_levels - 1);
 }
 
 /// Incrementally appends `tokens` into an active session without sampling (PHOTON_SPEC §6.2).
-/// Matches single-shot `prefill(concat(prompt_A, prompt_B))` bit-for-bit in `.hier_gen` mode.
+/// - `.hier_gen`: matches single-shot `prefill(concat(prompt_A, prompt_B))` bit-for-bit.
+/// - `.rec_gen`: fails explicitly with `error.LowerEncodersReleased` if lower encoders were released,
+///   or performs an explicit counted fallback re-encode when `retain_encoder_for_multiturn == true`.
 pub fn appendTokens(session: *GenerationSession, tokens: []const u32) Error!void {
     if (session.cancelled) return error.Cancelled;
 
@@ -423,6 +368,11 @@ pub fn appendTokens(session: *GenerationSession, tokens: []const u32) Error!void
     if (!session.is_prefilled) {
         return prefill_mod.prefill(session, tokens);
     }
+
+    if (session.config.mode == .rec_gen) {
+        return recgen_mod.appendTokensRecGen(session, tokens);
+    }
+
     if (tokens.len == 0) return;
 
     if (session.config.mode == .hier_gen_meta and session.meta_pending_len > session.open_tokens_len) {
@@ -478,7 +428,7 @@ pub fn stepToken(session: *GenerationSession) Error!StepResult {
     switch (session.config.mode) {
         .hier_gen => try ingestTokenEager(session, tok, .decode),
         .hier_gen_meta => try ingestTokenMeta(session, tok),
-        .rec_gen => return error.UnsupportedMode,
+        .rec_gen => try recgen_mod.ingestTokenRecGen(session, tok),
     }
 
     return .{

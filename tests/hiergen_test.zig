@@ -467,17 +467,11 @@ test "G2-LIFECYCLE: EOS mid-chunk halts cleanly without rollover or state corrup
     try testing.expectEqualSlices(u32, probe_res.tokens, ignore_res.tokens);
 }
 
-test "G2-LIFECYCLE: reset, cancel, context limit enforcement, and .rec_gen rejection" {
+test "G2-LIFECYCLE: reset, cancel, and context limit enforcement" {
     const allocator = testing.allocator;
     const cfg = PhotonConfig.tinyL2ExactRec(); // C=[2,2], B=4
     var weights = try reference.initSyntheticWeights(allocator, cfg, 6001);
     defer weights.deinit();
-
-    // `.rec_gen` must explicitly return `error.UnsupportedMode` in Gate G2.
-    try testing.expectError(
-        error.UnsupportedMode,
-        GenerationSession.init(allocator, &weights, .{ .mode = .rec_gen, .max_context_tokens = 16 }),
-    );
 
     const prompt_a = try reference.generateTokens(allocator, cfg.vocab_size, 5, 6002);
     defer allocator.free(prompt_a);

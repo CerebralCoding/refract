@@ -7,6 +7,8 @@ pub const MAX_LEVELS: usize = photon.MAX_LEVELS;
 
 pub const GenerationError = error{
     UnsupportedMode,
+    RecGenUnsupportedForDimMismatch,
+    LowerEncodersReleased,
     ContextLengthExceeded,
     Cancelled,
     SessionNotPrefilled,
@@ -29,18 +31,20 @@ pub const GenerationMode = enum(u8) {
     /// Optional Formal Appendix B.2 Def. B.2 Meta-Context HierGen (diagnostic mode):
     /// decodes hat-fed within a meta-context and re-encodes bottom-up only at meta-context boundaries.
     hier_gen_meta = 1,
-    /// Reserved for Gate G3 RecGen (explicitly returns `error.UnsupportedMode` in Gate G2).
+    /// Recursive Generation (PHOTON_SPEC §5.3, Theorem B.6):
+    /// discards lower encoder KV caches `1..L-1` post-prefill and advances only top-level `KV^(L)`
+    /// from decoder-side bottleneck reconstructions `X_hat^(L-1)`.
     rec_gen = 2,
 };
 
-/// Explicit fallback classification (PHOTON_SPEC §5.5–§5.6; always `.none` in HierGen).
+/// Explicit fallback classification (PHOTON_SPEC §5.5–§5.6; always `.none` during normal decode).
 pub const FallbackReason = enum(u8) {
     none = 0,
     multiturn_append = 1,
     explicit_partial_align = 2,
 };
 
-/// Exact per-session instrumentation counters (PHOTON_SPEC §5.5 & Gate G2 contract).
+/// Exact per-session instrumentation counters (PHOTON_SPEC §5.5 & Gate G2/G3 contracts).
 pub const GenerationCounters = struct {
     /// Total bottom-up encoder chunk invocations per level (0-based `lvl = l - 1`).
     /// Invariant in eager `.hier_gen`: `encoder_invocations[lvl] == floor(tokens_ingested / C_{<=l})`.
@@ -48,10 +52,17 @@ pub const GenerationCounters = struct {
     /// Encoder chunk invocations executed during prefill / incremental prompt append.
     enc_prefill_invocations: [MAX_LEVELS]u64 = @splat(0),
     /// Encoder chunk invocations executed during autoregressive decode steps.
+    /// MUST be strictly 0 for `lvl < L - 1` during ordinary `.rec_gen` decode!
     enc_decode_invocations: [MAX_LEVELS]u64 = @splat(0),
 
-    /// Context chunker `C^(l)` chunk invocations per level.
+    /// Context chunker `C^(l)` chunk invocations per level (total = prefill + decode).
     chunker_invocations: [MAX_LEVELS]u64 = @splat(0),
+    /// Context chunker `C^(l)` invocations during prefill / incremental prompt append.
+    chunker_prefill_invocations: [MAX_LEVELS]u64 = @splat(0),
+    /// Context chunker `C^(l)` invocations during autoregressive decode steps.
+    /// MUST be strictly 0 for `lvl < L - 1` during ordinary `.rec_gen` decode!
+    chunker_decode_invocations: [MAX_LEVELS]u64 = @splat(0),
+
     /// Context converter `U^(l)` invocations per level.
     converter_invocations: [MAX_LEVELS]u64 = @splat(0),
     /// Local decoder `G^(l)` vector steps executed per level (`R_l` on prefix + 1 per local step).
@@ -70,9 +81,12 @@ pub const GenerationCounters = struct {
     /// Set to `true` when EOS is sampled and `!ignore_eos`.
     eos_hit: bool = false,
 
-    /// Reserved G3 RecGen trace fields (kept at zero in G2 HierGen).
+    /// RecGen top-level bottleneck advances `C^(L)(X_hat^(L-1)) -> F^(L)`.
     recgen_bottleneck_updates: u64 = 0,
     speculative_tokens_discarded_on_eos: u64 = 0,
+    /// Explicit counted fallback re-encode invocations (e.g., multi-turn external `appendTokens`
+    /// in RecGen when `retain_encoder_for_multiturn = true`). MUST stay 0 during normal decode.
+    fallback_reencode_count: u64 = 0,
     fallback_to_hiergen_count: u64 = 0,
     fallback_reason: FallbackReason = .none,
 
@@ -90,8 +104,407 @@ pub const SessionConfig = struct {
     eos_token_id: ?u32 = null,
     /// If `true`, EOS token is treated as an ordinary token and does not stop generation.
     ignore_eos: bool = false,
+    /// RecGen multi-turn policy (PHOTON_SPEC §5.6 & §6.2):
+    /// - `false` (default): automatically releases lower encoder KV caches `1..L-1` immediately
+    ///   after prefill; external `appendTokens` fails explicitly with `error.LowerEncodersReleased`.
+    /// - `true`: retains lower encoder KV caches so external `appendTokens` can perform an explicit
+    ///   counted fallback (or caller can invoke `releaseLowerEncoders()` manually later).
+    retain_encoder_for_multiturn: bool = false,
     /// Deterministic sampling configuration.
     sampling: sampler_mod.SamplingConfig = .{},
+};
+
+pub const SessionReleaseReport = struct {
+    kv_bytes_released: u64 = 0,
+    open_state_bytes_released: u64 = 0,
+
+    pub fn totalBytesReleased(self: SessionReleaseReport) u64 {
+        return self.kv_bytes_released + self.open_state_bytes_released;
+    }
+};
+
+pub const ReleaseReport = struct {
+    kv_bytes_released: u64 = 0,
+    open_state_bytes_released: u64 = 0,
+    weight_bytes_released: u64 = 0,
+
+    pub fn totalBytesReleased(self: ReleaseReport) u64 {
+        return self.kv_bytes_released + self.open_state_bytes_released + self.weight_bytes_released;
+    }
+};
+
+fn cloneHostTensor(allocator: std.mem.Allocator, src: *const core.HostTensor) Error!core.HostTensor {
+    var dst = try core.HostTensor.allocZeroed(allocator, src.desc.dtype, src.desc.shape.slice());
+    errdefer dst.deinit();
+    const src_bytes = src.rawBytesConst();
+    const dst_bytes = try dst.rawBytesMut();
+    @memcpy(dst_bytes, src_bytes);
+    return dst;
+}
+
+fn hostTensorBytes(t: *const core.HostTensor) u64 {
+    return @intCast(t.desc.logicalByteSize() catch unreachable);
+}
+
+fn chunkerWeightBytes(c: *const photon.ChunkerWeights) u64 {
+    return switch (c.*) {
+        .concat => 0,
+        .rmsnorm_linear => |*w| hostTensorBytes(&w.norm_weight) + hostTensorBytes(&w.proj_weight) + hostTensorBytes(&w.proj_bias),
+        .pos_linear => |*w| hostTensorBytes(&w.pos_emb) + hostTensorBytes(&w.proj_weight) + hostTensorBytes(&w.proj_bias),
+        .linear => |*w| hostTensorBytes(&w.proj_weight) + hostTensorBytes(&w.proj_bias),
+    };
+}
+
+fn stackWeightBytes(s: *const photon.TransformerStackWeights) u64 {
+    var total: u64 = hostTensorBytes(&s.final_norm);
+    for (s.layers) |*layer| {
+        total += hostTensorBytes(&layer.attn_norm);
+        total += hostTensorBytes(&layer.w_q);
+        total += hostTensorBytes(&layer.w_k);
+        total += hostTensorBytes(&layer.w_v);
+        total += hostTensorBytes(&layer.w_o);
+        total += hostTensorBytes(&layer.ffn_norm);
+        total += hostTensorBytes(&layer.w_gate);
+        total += hostTensorBytes(&layer.w_up);
+        total += hostTensorBytes(&layer.w_down);
+    }
+    return total;
+}
+
+fn converterWeightBytes(c: *const photon.ConverterWeights) u64 {
+    return hostTensorBytes(&c.weight) + hostTensorBytes(&c.bias);
+}
+
+/// Owned RecGen weight container implementing physical lower-encoder residency release (PHOTON_SPEC §6.5).
+/// Separates the releasable lower-encoder group (`enc_embed`, `chunker[0..L-2]`, `encoder[0..L-2]`)
+/// from the permanently resident top encoder (`chunker[L-1]`, `encoder[L-1]`) and decoder/head stacks.
+/// Calling `releaseLowerEncoderWeights()` physically frees every lower-encoder tensor buffer and sets
+/// their handles to `null`, making accidental runtime access structurally impossible.
+pub const RecGenWeights = struct {
+    allocator: std.mem.Allocator,
+    config: photon.PhotonConfig,
+    is_synthetic_fixture: bool,
+
+    // Releasable lower-encoder weight group (PHOTON_SPEC §6.5):
+    enc_embed: ?core.HostTensor,
+    lower_chunkers: ?[]photon.ChunkerWeights, // length L - 1 (null if L == 1 or released)
+    lower_encoders: ?[]photon.TransformerStackWeights, // length L - 1 (null if L == 1 or released)
+
+    // Always-resident top-level encoder group (level L):
+    top_chunker: photon.ChunkerWeights,
+    top_encoder: photon.TransformerStackWeights,
+
+    // Always-resident decoder & output head group:
+    dec_embed: core.HostTensor,
+    lm_head: core.HostTensor,
+    start_latent: ?core.HostTensor,
+    converters: []photon.ConverterWeights, // length L
+    decoders: []photon.TransformerStackWeights, // length L
+
+    lower_encoder_bytes_resident: u64,
+    lower_encoder_bytes_released: u64,
+    lower_encoders_released: bool,
+
+    pub fn fromPhotonWeightsClone(
+        allocator: std.mem.Allocator,
+        src: *const photon.PhotonWeights,
+    ) Error!RecGenWeights {
+        try src.config.validate();
+        const cfg = src.config;
+        const num_levels = cfg.num_levels;
+        const top_lvl = num_levels - 1;
+
+        var enc_embed = try cloneHostTensor(allocator, &src.enc_embed);
+        errdefer enc_embed.deinit();
+
+        var lower_chunkers: ?[]photon.ChunkerWeights = null;
+        var lower_encoders: ?[]photon.TransformerStackWeights = null;
+        if (num_levels > 1) {
+            const lc = try allocator.alloc(photon.ChunkerWeights, top_lvl);
+            var lc_init: usize = 0;
+            errdefer {
+                for (lc[0..lc_init]) |*c| c.deinit();
+                allocator.free(lc);
+            }
+            for (0..top_lvl) |lvl| {
+                lc[lvl] = try src.levels[lvl].chunker.clone(allocator);
+                lc_init += 1;
+            }
+            lower_chunkers = lc;
+
+            const le = try allocator.alloc(photon.TransformerStackWeights, top_lvl);
+            var le_init: usize = 0;
+            errdefer {
+                for (le[0..le_init]) |*e| e.deinit();
+                allocator.free(le);
+            }
+            for (0..top_lvl) |lvl| {
+                le[lvl] = try src.levels[lvl].encoder.clone(allocator);
+                le_init += 1;
+            }
+            lower_encoders = le;
+        }
+        errdefer {
+            if (lower_chunkers) |lc| {
+                for (lc) |*c| c.deinit();
+                allocator.free(lc);
+            }
+            if (lower_encoders) |le| {
+                for (le) |*e| e.deinit();
+                allocator.free(le);
+            }
+        }
+
+        var top_chunker = try src.levels[top_lvl].chunker.clone(allocator);
+        errdefer top_chunker.deinit();
+        var top_encoder = try src.levels[top_lvl].encoder.clone(allocator);
+        errdefer top_encoder.deinit();
+
+        var dec_embed = try cloneHostTensor(allocator, &src.dec_embed);
+        errdefer dec_embed.deinit();
+        var lm_head = try cloneHostTensor(allocator, &src.lm_head);
+        errdefer lm_head.deinit();
+        var start_latent: ?core.HostTensor = if (src.start_latent) |*sl|
+            try cloneHostTensor(allocator, sl)
+        else
+            null;
+        errdefer if (start_latent) |*sl| sl.deinit();
+
+        const converters = try allocator.alloc(photon.ConverterWeights, num_levels);
+        var conv_init: usize = 0;
+        errdefer {
+            for (converters[0..conv_init]) |*c| c.deinit();
+            allocator.free(converters);
+        }
+        for (0..num_levels) |lvl| {
+            converters[lvl] = try src.levels[lvl].converter.clone(allocator);
+            conv_init += 1;
+        }
+
+        const decoders = try allocator.alloc(photon.TransformerStackWeights, num_levels);
+        var dec_init: usize = 0;
+        errdefer {
+            for (decoders[0..dec_init]) |*d| d.deinit();
+            allocator.free(decoders);
+        }
+        for (0..num_levels) |lvl| {
+            decoders[lvl] = try src.levels[lvl].decoder.clone(allocator);
+            dec_init += 1;
+        }
+
+        var lower_bytes: u64 = hostTensorBytes(&enc_embed);
+        if (lower_chunkers) |lc| {
+            for (lc) |*c| lower_bytes += chunkerWeightBytes(c);
+        }
+        if (lower_encoders) |le| {
+            for (le) |*e| lower_bytes += stackWeightBytes(e);
+        }
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .is_synthetic_fixture = src.is_synthetic_fixture,
+            .enc_embed = enc_embed,
+            .lower_chunkers = lower_chunkers,
+            .lower_encoders = lower_encoders,
+            .top_chunker = top_chunker,
+            .top_encoder = top_encoder,
+            .dec_embed = dec_embed,
+            .lm_head = lm_head,
+            .start_latent = start_latent,
+            .converters = converters,
+            .decoders = decoders,
+            .lower_encoder_bytes_resident = lower_bytes,
+            .lower_encoder_bytes_released = 0,
+            .lower_encoders_released = false,
+        };
+    }
+
+    pub fn deinit(self: *RecGenWeights) void {
+        if (self.enc_embed) |*ee| {
+            ee.deinit();
+            self.enc_embed = null;
+        }
+        if (self.lower_chunkers) |lc| {
+            for (lc) |*c| c.deinit();
+            self.allocator.free(lc);
+            self.lower_chunkers = null;
+        }
+        if (self.lower_encoders) |le| {
+            for (le) |*e| e.deinit();
+            self.allocator.free(le);
+            self.lower_encoders = null;
+        }
+        self.top_chunker.deinit();
+        self.top_encoder.deinit();
+        self.dec_embed.deinit();
+        self.lm_head.deinit();
+        if (self.start_latent) |*sl| sl.deinit();
+        for (self.converters) |*c| c.deinit();
+        self.allocator.free(self.converters);
+        for (self.decoders) |*d| d.deinit();
+        self.allocator.free(self.decoders);
+    }
+
+    /// Physically frees `enc_embed`, `lower_chunkers[0..L-2]`, and `lower_encoders[0..L-2]`,
+    /// setting their pointers to `null` and returning the exact weight byte count freed.
+    /// Idempotent: subsequent calls return `0`.
+    pub fn releaseLowerEncoderWeights(self: *RecGenWeights) u64 {
+        var freed: u64 = 0;
+
+        if (self.enc_embed) |*ee| {
+            freed += hostTensorBytes(ee);
+            ee.deinit();
+            self.enc_embed = null;
+        }
+        if (self.lower_chunkers) |lc| {
+            for (lc) |*c| {
+                freed += chunkerWeightBytes(c);
+                c.deinit();
+            }
+            self.allocator.free(lc);
+            self.lower_chunkers = null;
+        }
+        if (self.lower_encoders) |le| {
+            for (le) |*e| {
+                freed += stackWeightBytes(e);
+                e.deinit();
+            }
+            self.allocator.free(le);
+            self.lower_encoders = null;
+        }
+
+        self.lower_encoder_bytes_resident = 0;
+        self.lower_encoder_bytes_released += freed;
+        self.lower_encoders_released = true;
+        return freed;
+    }
+
+    /// Exact total byte footprint of all currently live/resident tensor buffers.
+    pub fn totalResidentWeightBytes(self: *const RecGenWeights) u64 {
+        var total: u64 = 0;
+        if (self.enc_embed) |*ee| total += hostTensorBytes(ee);
+        if (self.lower_chunkers) |lc| {
+            for (lc) |*c| total += chunkerWeightBytes(c);
+        }
+        if (self.lower_encoders) |le| {
+            for (le) |*e| total += stackWeightBytes(e);
+        }
+        total += chunkerWeightBytes(&self.top_chunker);
+        total += stackWeightBytes(&self.top_encoder);
+        total += hostTensorBytes(&self.dec_embed);
+        total += hostTensorBytes(&self.lm_head);
+        if (self.start_latent) |*sl| total += hostTensorBytes(sl);
+        for (self.converters) |*c| total += converterWeightBytes(c);
+        for (self.decoders) |*d| total += stackWeightBytes(d);
+        return total;
+    }
+};
+
+/// Non-owning handle abstracting full immutable `PhotonWeights` and releasable `RecGenWeights`.
+pub const WeightsRef = union(enum) {
+    full: *const photon.PhotonWeights,
+    recgen: *RecGenWeights,
+
+    pub fn modelConfig(self: WeightsRef) *const photon.PhotonConfig {
+        return switch (self) {
+            .full => |w| &w.config,
+            .recgen => |rw| &rw.config,
+        };
+    }
+
+    pub fn lowerEncodersReleased(self: WeightsRef) bool {
+        return switch (self) {
+            .full => false,
+            .recgen => |rw| rw.lower_encoders_released,
+        };
+    }
+
+    pub fn encEmbed(self: WeightsRef) GenerationError!*const core.HostTensor {
+        return switch (self) {
+            .full => |w| &w.enc_embed,
+            .recgen => |rw| if (rw.enc_embed) |*ee| ee else error.LowerEncodersReleased,
+        };
+    }
+
+    pub fn decEmbed(self: WeightsRef) *const core.HostTensor {
+        return switch (self) {
+            .full => |w| &w.dec_embed,
+            .recgen => |rw| &rw.dec_embed,
+        };
+    }
+
+    pub fn lmHead(self: WeightsRef) *const core.HostTensor {
+        return switch (self) {
+            .full => |w| &w.lm_head,
+            .recgen => |rw| &rw.lm_head,
+        };
+    }
+
+    pub fn startLatent(self: WeightsRef) ?*const core.HostTensor {
+        return switch (self) {
+            .full => |w| if (w.start_latent) |*sl| sl else null,
+            .recgen => |rw| if (rw.start_latent) |*sl| sl else null,
+        };
+    }
+
+    pub fn chunker(self: WeightsRef, lvl: usize) GenerationError!*const photon.ChunkerWeights {
+        const top_lvl = self.modelConfig().num_levels - 1;
+        std.debug.assert(lvl <= top_lvl);
+        return switch (self) {
+            .full => |w| &w.levels[lvl].chunker,
+            .recgen => |rw| if (lvl == top_lvl)
+                &rw.top_chunker
+            else if (rw.lower_chunkers) |lc|
+                &lc[lvl]
+            else
+                error.LowerEncodersReleased,
+        };
+    }
+
+    pub fn encoder(self: WeightsRef, lvl: usize) GenerationError!*const photon.TransformerStackWeights {
+        const top_lvl = self.modelConfig().num_levels - 1;
+        std.debug.assert(lvl <= top_lvl);
+        return switch (self) {
+            .full => |w| &w.levels[lvl].encoder,
+            .recgen => |rw| if (lvl == top_lvl)
+                &rw.top_encoder
+            else if (rw.lower_encoders) |le|
+                &le[lvl]
+            else
+                error.LowerEncodersReleased,
+        };
+    }
+
+    pub fn topChunker(self: WeightsRef) *const photon.ChunkerWeights {
+        const top_lvl = self.modelConfig().num_levels - 1;
+        return switch (self) {
+            .full => |w| &w.levels[top_lvl].chunker,
+            .recgen => |rw| &rw.top_chunker,
+        };
+    }
+
+    pub fn topEncoder(self: WeightsRef) *const photon.TransformerStackWeights {
+        const top_lvl = self.modelConfig().num_levels - 1;
+        return switch (self) {
+            .full => |w| &w.levels[top_lvl].encoder,
+            .recgen => |rw| &rw.top_encoder,
+        };
+    }
+
+    pub fn converter(self: WeightsRef, lvl: usize) *const photon.ConverterWeights {
+        return switch (self) {
+            .full => |w| &w.levels[lvl].converter,
+            .recgen => |rw| &rw.converters[lvl],
+        };
+    }
+
+    pub fn decoder(self: WeightsRef, lvl: usize) *const photon.TransformerStackWeights {
+        return switch (self) {
+            .full => |w| &w.levels[lvl].decoder,
+            .recgen => |rw| &rw.decoders[lvl],
+        };
+    }
 };
 
 /// Contiguous FP32 KV cache for one Transformer stack (`[n_layers, capacity, n_kv_heads, head_dim]`).
@@ -190,7 +603,7 @@ pub const KvCache = struct {
         return 2 * layers_u64 * len_u64 * heads_u64 * hd_u64 * dt_bytes;
     }
 
-    /// Currently allocated backing storage bytes (drops to `0` when released via `cancel()`).
+    /// Currently allocated backing storage bytes (drops to `0` when released).
     pub fn allocatedBytes(self: *const KvCache) u64 {
         return @as(u64, @intCast(self.k.len + self.v.len)) * @sizeOf(f32);
     }
@@ -226,10 +639,11 @@ pub const KvCache = struct {
 
 /// Isolated per-request CPU generation session maintaining separate persistent encoder KV caches,
 /// strictly bounded local decoder KV caches (`<= R_l + C_l - 1`), open partial chunk buffers,
-/// active converter prefixes, active decoder reconstructions, and Convention-P `last_logits`.
+/// RecGen top-level bottleneck buffer (`open_bottleneck`), active converter prefixes,
+/// active decoder reconstructions, and Convention-P `last_logits`.
 pub const GenerationSession = struct {
     allocator: std.mem.Allocator,
-    weights: *const photon.PhotonWeights,
+    weights_ref: WeightsRef,
     config: SessionConfig,
     sampler: sampler_mod.Sampler,
     counters: GenerationCounters,
@@ -238,6 +652,7 @@ pub const GenerationSession = struct {
     cum_strides: [MAX_LEVELS + 1]usize,
 
     /// Persistent coarse encoder KV caches (`capacity = floor(max_context_tokens / C_{<=l})`).
+    /// In `.rec_gen`, levels `0..L-2` are physically released post-prefill unless retained for multi-turn.
     enc_kv: []KvCache,
     /// Strictly bounded chunk-local decoder KV caches (`capacity = R_l + C_l - 1 <= R_l + C_l`).
     dec_kv: []KvCache,
@@ -248,12 +663,20 @@ pub const GenerationSession = struct {
 
     /// Partial encoder states waiting to form a chunk at level `lvl + 1` (`lvl = 1..L-1`).
     /// Index 0 is empty (level 0 uses `open_tokens`); index `lvl >= 1` holds up to `C_{lvl+1}` vectors of width `D`.
+    /// Physically freed in `.rec_gen` upon `releaseLowerEncoders()`.
     open_enc_states: [][]f32,
     open_enc_counts: [MAX_LEVELS]usize,
 
-    /// Unencoded tokens inside the open meta-context (used by `.hier_gen_meta`; capacity `B = C_{<=L}`).
+    /// Unencoded tokens inside the open meta-context (allocated only in `.hier_gen_meta`; capacity `B = C_{<=L}`).
     meta_pending_tokens: []u32,
     meta_pending_len: usize,
+
+    /// RecGen top-level bottleneck accumulation buffer (capacity `C_L * bottleneck_dim`).
+    /// Holds `r_L` prompt-complete vectors post-prefill, then decoder reconstructions `X_hat^(L-1)`.
+    open_bottleneck: []f32,
+    open_bottleneck_len: usize,
+    /// Last output hidden state `X_hat^(0)` of `dec[0]` (width `D_0_dec`), used as level-0 bottleneck when `L == 1`.
+    active_token_rec: []f32,
 
     /// Active converter prefix `U^(l)` for the currently open chunk at each level (`[R_l * decoderDimAt(lvl)]`).
     active_conv_prefix: [][]f32,
@@ -265,6 +688,15 @@ pub const GenerationSession = struct {
     /// Convention-P next-token logits `[V]` predicting `t[tokens_ingested]` given `t[0..tokens_ingested - 1]`.
     last_logits: []f32,
 
+    /// Optional retained token history allocated ONLY when `mode == .rec_gen` and `retain_encoder_for_multiturn == true`
+    /// so explicit multi-turn external `appendTokens` can perform a clean counted fallback re-prefill.
+    retained_tokens: std.ArrayList(u32),
+
+    /// Residency tracking for RecGen lower-encoder release.
+    lower_encoders_released: bool,
+    lower_encoder_kv_bytes_released: u64,
+    lower_encoder_open_state_bytes_released: u64,
+
     /// True once `prefill` has completed (valid `last_logits` ready).
     is_prefilled: bool,
     /// True after `cancel()` has been invoked (until `reset()`).
@@ -275,11 +707,29 @@ pub const GenerationSession = struct {
         weights: *const photon.PhotonWeights,
         config: SessionConfig,
     ) Error!GenerationSession {
-        const cfg = &weights.config;
+        return initWithWeightsRef(allocator, .{ .full = weights }, config);
+    }
+
+    pub fn initWithRecGenWeights(
+        allocator: std.mem.Allocator,
+        rec_weights: *RecGenWeights,
+        config: SessionConfig,
+    ) Error!GenerationSession {
+        return initWithWeightsRef(allocator, .{ .recgen = rec_weights }, config);
+    }
+
+    fn initWithWeightsRef(
+        allocator: std.mem.Allocator,
+        weights_ref: WeightsRef,
+        config: SessionConfig,
+    ) Error!GenerationSession {
+        const cfg = weights_ref.modelConfig();
         try cfg.validate();
 
-        if (config.mode == .rec_gen) {
-            return error.UnsupportedMode;
+        // PHOTON_SPEC §5.1 Step 3 precondition for RecGen:
+        // Require L >= 2, or L == 1 with D_0_enc == D_0_dec.
+        if (config.mode == .rec_gen and cfg.num_levels == 1 and cfg.d_0_enc != cfg.d0Dec()) {
+            return error.RecGenUnsupportedForDimMismatch;
         }
         if (config.eos_token_id) |eos| {
             if (eos >= cfg.vocab_size) return error.InvalidSessionConfig;
@@ -288,7 +738,9 @@ pub const GenerationSession = struct {
         const sampler = try sampler_mod.Sampler.init(config.sampling);
 
         const num_levels = cfg.num_levels;
+        const top_lvl = num_levels - 1;
         const d_model = cfg.d_model;
+        const d_0_dec = cfg.d0Dec();
 
         var cum_strides: [MAX_LEVELS + 1]usize = @splat(0);
         cum_strides[0] = 1;
@@ -345,9 +797,25 @@ pub const GenerationSession = struct {
             open_enc_init += 1;
         }
 
-        const meta_pending_tokens = try allocator.alloc(u32, meta_size);
-        errdefer allocator.free(meta_pending_tokens);
-        @memset(meta_pending_tokens, 0);
+        const meta_pending_tokens: []u32 = if (config.mode == .hier_gen_meta) blk: {
+            const buf = try allocator.alloc(u32, meta_size);
+            @memset(buf, 0);
+            break :blk buf;
+        } else &.{};
+        errdefer if (meta_pending_tokens.len > 0) allocator.free(meta_pending_tokens);
+
+        const bottleneck_dim: usize = if (num_levels == 1) d_0_dec else d_model;
+        const open_bottleneck: []f32 = if (config.mode == .rec_gen) blk: {
+            const cap_elems = std.math.mul(usize, cfg.chunk_sizes[top_lvl], bottleneck_dim) catch return error.ShapeOverflow;
+            const buf = try allocator.alloc(f32, cap_elems);
+            @memset(buf, 0.0);
+            break :blk buf;
+        } else &.{};
+        errdefer if (open_bottleneck.len > 0) allocator.free(open_bottleneck);
+
+        const active_token_rec = try allocator.alloc(f32, d_0_dec);
+        errdefer allocator.free(active_token_rec);
+        @memset(active_token_rec, 0.0);
 
         const active_conv_prefix = try allocator.alloc([]f32, num_levels);
         var conv_init: usize = 0;
@@ -382,7 +850,7 @@ pub const GenerationSession = struct {
 
         return .{
             .allocator = allocator,
-            .weights = weights,
+            .weights_ref = weights_ref,
             .config = config,
             .sampler = sampler,
             .counters = .{},
@@ -395,9 +863,16 @@ pub const GenerationSession = struct {
             .open_enc_counts = @splat(0),
             .meta_pending_tokens = meta_pending_tokens,
             .meta_pending_len = 0,
+            .open_bottleneck = open_bottleneck,
+            .open_bottleneck_len = 0,
+            .active_token_rec = active_token_rec,
             .active_conv_prefix = active_conv_prefix,
             .active_rec_state = active_rec_state,
             .last_logits = last_logits,
+            .retained_tokens = .empty,
+            .lower_encoders_released = false,
+            .lower_encoder_kv_bytes_released = 0,
+            .lower_encoder_open_state_bytes_released = 0,
             .is_prefilled = false,
             .cancelled = false,
         };
@@ -417,7 +892,9 @@ pub const GenerationSession = struct {
         }
         self.allocator.free(self.open_enc_states);
 
-        self.allocator.free(self.meta_pending_tokens);
+        if (self.meta_pending_tokens.len > 0) self.allocator.free(self.meta_pending_tokens);
+        if (self.open_bottleneck.len > 0) self.allocator.free(self.open_bottleneck);
+        self.allocator.free(self.active_token_rec);
 
         for (self.active_conv_prefix) |buf| self.allocator.free(buf);
         self.allocator.free(self.active_conv_prefix);
@@ -426,12 +903,63 @@ pub const GenerationSession = struct {
         self.allocator.free(self.active_rec_state);
 
         self.allocator.free(self.last_logits);
+        self.retained_tokens.deinit(self.allocator);
+    }
+
+    /// Physically frees lower-level encoder KV caches `enc_kv[0..L-2]` and intermediate encoder
+    /// open-state buffers `open_enc_states[1..L-1]` for RecGen (PHOTON_SPEC §5.1 Step 3 & §6.4).
+    /// Preserves `enc_kv[L-1]`, `dec_kv[0..L-1]`, `open_bottleneck`, and `active_rec_state`.
+    /// Idempotent and isolated to this session (does not mutate shared weights).
+    pub fn releaseLowerEncoders(self: *GenerationSession) SessionReleaseReport {
+        const num_levels = self.modelConfig().num_levels;
+        var report = SessionReleaseReport{};
+
+        if (num_levels > 1) {
+            for (0..num_levels - 1) |lvl| {
+                report.kv_bytes_released += self.enc_kv[lvl].allocatedBytes();
+                self.enc_kv[lvl].release();
+            }
+            for (1..num_levels) |lvl| {
+                if (self.open_enc_states[lvl].len > 0) {
+                    report.open_state_bytes_released += @as(u64, @intCast(self.open_enc_states[lvl].len)) * @sizeOf(f32);
+                    self.allocator.free(self.open_enc_states[lvl]);
+                    self.open_enc_states[lvl] = &.{};
+                }
+                self.open_enc_counts[lvl] = 0;
+            }
+        }
+
+        self.retained_tokens.clearAndFree(self.allocator);
+        self.lower_encoders_released = true;
+        self.lower_encoder_kv_bytes_released += report.kv_bytes_released;
+        self.lower_encoder_open_state_bytes_released += report.open_state_bytes_released;
+        return report;
+    }
+
+    /// Releases both session-local lower encoder KV/open-state buffers AND (when backed by
+    /// `RecGenWeights`) physically frees the lower-encoder weight tensors (`enc_embed`,
+    /// `chunker[0..L-2]`, `encoder[0..L-2]`).
+    pub fn releaseLowerEncodersAndWeights(self: *GenerationSession) ReleaseReport {
+        const sess_rep = self.releaseLowerEncoders();
+        const weight_bytes: u64 = switch (self.weights_ref) {
+            .full => 0,
+            .recgen => |rw| rw.releaseLowerEncoderWeights(),
+        };
+        return .{
+            .kv_bytes_released = sess_rep.kv_bytes_released,
+            .open_state_bytes_released = sess_rep.open_state_bytes_released,
+            .weight_bytes_released = weight_bytes,
+        };
     }
 
     /// Resets all KV caches, open chunk buffers, active conditioning states, sampler RNG,
     /// and counters so post-reset execution is bit-identical to a freshly constructed session.
-    /// If the session was previously cancelled, re-allocates released KV buffers.
+    /// Re-allocates any KV / open-state buffers previously freed by `cancel()` or `releaseLowerEncoders()`.
     pub fn reset(self: *GenerationSession) Error!void {
+        const cfg = self.modelConfig();
+        const num_levels = cfg.num_levels;
+        const d_model = cfg.d_model;
+
         for (self.enc_kv) |*c| {
             try c.ensureAllocated();
             c.reset();
@@ -444,17 +972,30 @@ pub const GenerationSession = struct {
         @memset(self.open_tokens, 0);
         self.open_tokens_len = 0;
 
-        for (self.open_enc_states) |buf| {
-            if (buf.len > 0) @memset(buf, 0.0);
+        for (1..num_levels) |lvl| {
+            if (self.open_enc_states[lvl].len == 0) {
+                const cap_elems = std.math.mul(usize, cfg.chunk_sizes[lvl], d_model) catch return error.ShapeOverflow;
+                self.open_enc_states[lvl] = try self.allocator.alloc(f32, cap_elems);
+            }
+            @memset(self.open_enc_states[lvl], 0.0);
         }
         self.open_enc_counts = @splat(0);
 
-        @memset(self.meta_pending_tokens, 0);
+        if (self.meta_pending_tokens.len > 0) @memset(self.meta_pending_tokens, 0);
         self.meta_pending_len = 0;
+
+        if (self.open_bottleneck.len > 0) @memset(self.open_bottleneck, 0.0);
+        self.open_bottleneck_len = 0;
+        @memset(self.active_token_rec, 0.0);
 
         for (self.active_conv_prefix) |buf| @memset(buf, 0.0);
         for (self.active_rec_state) |buf| @memset(buf, 0.0);
         @memset(self.last_logits, 0.0);
+
+        self.retained_tokens.clearRetainingCapacity();
+        self.lower_encoders_released = false;
+        self.lower_encoder_kv_bytes_released = 0;
+        self.lower_encoder_open_state_bytes_released = 0;
 
         self.sampler.reset();
         self.counters.reset();
@@ -472,14 +1013,16 @@ pub const GenerationSession = struct {
         self.open_tokens_len = 0;
         self.open_enc_counts = @splat(0);
         self.meta_pending_len = 0;
+        self.open_bottleneck_len = 0;
+        self.retained_tokens.clearAndFree(self.allocator);
     }
 
     pub fn modelConfig(self: *const GenerationSession) *const photon.PhotonConfig {
-        return &self.weights.config;
+        return self.weights_ref.modelConfig();
     }
 
     pub fn cumStride(self: *const GenerationSession, level_1based: usize) usize {
-        std.debug.assert(level_1based <= self.weights.config.num_levels);
+        std.debug.assert(level_1based <= self.modelConfig().num_levels);
         return self.cum_strides[level_1based];
     }
 
@@ -488,19 +1031,36 @@ pub const GenerationSession = struct {
     }
 
     pub fn openEncStates(self: *const GenerationSession, lvl: usize) []const f32 {
-        std.debug.assert(lvl < self.weights.config.num_levels);
-        if (lvl == 0) return &.{};
-        return self.open_enc_states[lvl][0 .. self.open_enc_counts[lvl] * self.weights.config.d_model];
+        std.debug.assert(lvl < self.modelConfig().num_levels);
+        if (lvl == 0 or self.open_enc_states[lvl].len == 0) return &.{};
+        return self.open_enc_states[lvl][0 .. self.open_enc_counts[lvl] * self.modelConfig().d_model];
+    }
+
+    pub fn openBottleneck(self: *const GenerationSession) []const f32 {
+        if (self.open_bottleneck.len == 0) return &.{};
+        const cfg = self.modelConfig();
+        const width = if (cfg.num_levels == 1) cfg.d0Dec() else cfg.d_model;
+        return self.open_bottleneck[0 .. self.open_bottleneck_len * width];
     }
 
     pub fn activeConvPrefix(self: *const GenerationSession, lvl: usize) []const f32 {
-        std.debug.assert(lvl < self.weights.config.num_levels);
+        std.debug.assert(lvl < self.modelConfig().num_levels);
         return self.active_conv_prefix[lvl];
     }
 
     pub fn activeRecState(self: *const GenerationSession, lvl: usize) []const f32 {
-        std.debug.assert(lvl < self.weights.config.num_levels);
+        std.debug.assert(lvl < self.modelConfig().num_levels);
         return self.active_rec_state[lvl];
+    }
+
+    /// Returns the active top-bottleneck decoder reconstruction (`X_hat^(L-1)` for `L >= 2`,
+    /// or `X_hat^(0)` for `L == 1`).
+    pub fn activeBottleneckReconstruction(self: *const GenerationSession) []const f32 {
+        const num_levels = self.modelConfig().num_levels;
+        return if (num_levels == 1)
+            self.active_token_rec
+        else
+            self.active_rec_state[num_levels - 2];
     }
 
     /// Returns the Convention-P logits `[V]` predicting `t[tokens_ingested]`.
@@ -540,6 +1100,16 @@ pub const GenerationSession = struct {
         var total: u64 = 0;
         for (self.enc_kv) |*c| total += c.allocatedBytes();
         for (self.dec_kv) |*c| total += c.allocatedBytes();
+        return total;
+    }
+
+    pub fn lowerEncoderAllocatedKvBytes(self: *const GenerationSession) u64 {
+        const num_levels = self.modelConfig().num_levels;
+        if (num_levels <= 1) return 0;
+        var total: u64 = 0;
+        for (0..num_levels - 1) |lvl| {
+            total += self.enc_kv[lvl].allocatedBytes();
+        }
         return total;
     }
 };

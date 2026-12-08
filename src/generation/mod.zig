@@ -2,6 +2,7 @@ pub const sampler = @import("sampler.zig");
 pub const session = @import("session.zig");
 pub const prefill = @import("prefill.zig");
 pub const hiergen = @import("hiergen.zig");
+pub const recgen = @import("recgen.zig");
 pub const weights_io = @import("weights_io.zig");
 
 pub const SamplerError = sampler.SamplerError;
@@ -18,6 +19,10 @@ pub const GenerationMode = session.GenerationMode;
 pub const FallbackReason = session.FallbackReason;
 pub const GenerationCounters = session.GenerationCounters;
 pub const SessionConfig = session.SessionConfig;
+pub const SessionReleaseReport = session.SessionReleaseReport;
+pub const ReleaseReport = session.ReleaseReport;
+pub const RecGenWeights = session.RecGenWeights;
+pub const WeightsRef = session.WeightsRef;
 pub const KvCache = session.KvCache;
 pub const GenerationSession = session.GenerationSession;
 
@@ -31,6 +36,11 @@ pub const GenerateResult = hiergen.GenerateResult;
 pub const appendTokens = hiergen.appendTokens;
 pub const stepToken = hiergen.stepToken;
 pub const generate = hiergen.generate;
+
+pub const DriftMetrics = recgen.DriftMetrics;
+pub const computeLogitKl = recgen.computeLogitKl;
+pub const computeCosineSimilarity = recgen.computeCosineSimilarity;
+pub const measureRolloutDrift = recgen.measureRolloutDrift;
 
 pub const WeightsIoError = weights_io.WeightsIoError;
 pub const SaveOptions = weights_io.SaveOptions;
