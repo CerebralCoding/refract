@@ -4,4 +4,5 @@ comptime {
     _ = @import("oracle_test.zig");
     _ = @import("model_io_test.zig");
     _ = @import("hiergen_test.zig");
+    _ = @import("kernels_test.zig");
 }

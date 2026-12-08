@@ -1,0 +1,836 @@
+const std = @import("std");
+const core = @import("../core/mod.zig");
+const Device = @import("device.zig").Device;
+const Buffer = @import("buffer.zig").Buffer;
+const pipeline_mod = @import("pipeline.zig");
+const profiler_mod = @import("profiler.zig");
+
+const MetalError = core.MetalError;
+const Library = pipeline_mod.Library;
+const Pipeline = pipeline_mod.Pipeline;
+const CommandBuffer = pipeline_mod.CommandBuffer;
+const ComputeEncoder = pipeline_mod.ComputeEncoder;
+const BufferBinding = pipeline_mod.BufferBinding;
+const BytesBinding = pipeline_mod.BytesBinding;
+const Profiler = profiler_mod.Profiler;
+const TimingSample = profiler_mod.TimingSample;
+
+/// Precompiled Metal library bytes for `kernels/photon_ops.metal`, built by `build.zig`.
+pub const photon_ops_metallib_bytes: []const u8 = @embedFile("photon_ops_metallib");
+
+/// Non-owning view into a Metal `Buffer` at a byte offset.
+pub const BufferSlice = struct {
+    buffer: *const Buffer,
+    offset: u64 = 0,
+
+    pub fn whole(buf: *const Buffer) BufferSlice {
+        return .{ .buffer = buf, .offset = 0 };
+    }
+
+    pub fn at(buf: *const Buffer, byte_offset: u64) BufferSlice {
+        return .{ .buffer = buf, .offset = byte_offset };
+    }
+
+    pub fn binding(self: BufferSlice, index: u32) BufferBinding {
+        return .{
+            .buffer = self.buffer,
+            .offset = self.offset,
+            .index = index,
+        };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Extern parameter structs matching kernels/photon_ops.metal ABI exactly
+// ---------------------------------------------------------------------------
+
+pub const RmsNormParams = extern struct {
+    rows: u32,
+    dim: u32,
+    eps: f32,
+    _pad: u32 = 0,
+};
+
+pub const RopeParams = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    pos_offset: u32,
+    rope_theta: f32,
+    _pad: u32 = 0,
+};
+
+pub const ElementwiseParams = extern struct {
+    count: u32,
+    _pad: u32 = 0,
+};
+
+pub const RowBroadcastParams = extern struct {
+    rows: u32,
+    dim: u32,
+};
+
+pub const EmbedParams = extern struct {
+    seq_len: u32,
+    vocab_size: u32,
+    dim: u32,
+    _pad: u32 = 0,
+};
+
+pub const LinearParams = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    has_bias: u32,
+};
+
+pub const ConverterParams = extern struct {
+    num_chunks: u32,
+    d_in: u32,
+    prefix_len: u32,
+    d_out: u32,
+};
+
+pub const ChunkConcatParams = extern struct {
+    num_chunks: u32,
+    chunk_size: u32,
+    d_in: u32,
+    src_row_offset: u32,
+};
+
+pub const KvCacheAppendParams = extern struct {
+    seq_len: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    cache_offset: u32,
+    max_seq: u32,
+    _pad: u32 = 0,
+};
+
+pub const CausalSdpaParams = extern struct {
+    q_len: u32,
+    kv_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    q_pos_offset: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(RmsNormParams) == 16);
+    std.debug.assert(@sizeOf(RopeParams) == 24);
+    std.debug.assert(@sizeOf(ElementwiseParams) == 8);
+    std.debug.assert(@sizeOf(RowBroadcastParams) == 8);
+    std.debug.assert(@sizeOf(EmbedParams) == 16);
+    std.debug.assert(@sizeOf(LinearParams) == 16);
+    std.debug.assert(@sizeOf(ConverterParams) == 16);
+    std.debug.assert(@sizeOf(ChunkConcatParams) == 16);
+    std.debug.assert(@sizeOf(KvCacheAppendParams) == 24);
+    std.debug.assert(@sizeOf(CausalSdpaParams) == 32);
+}
+
+// ---------------------------------------------------------------------------
+// Batched Transformer layer descriptors
+// ---------------------------------------------------------------------------
+
+pub const TransformerLayerConfig = struct {
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    norm_eps: f32,
+    rope_theta: f32,
+};
+
+pub const TransformerLayerBuffers = struct {
+    attn_norm: BufferSlice, // [d_model]
+    w_q: BufferSlice, // [n_heads * head_dim, d_model]
+    w_k: BufferSlice, // [n_kv_heads * head_dim, d_model]
+    w_v: BufferSlice, // [n_kv_heads * head_dim, d_model]
+    w_o: BufferSlice, // [d_model, n_heads * head_dim]
+    ffn_norm: BufferSlice, // [d_model]
+    w_gate: BufferSlice, // [d_ff, d_model]
+    w_up: BufferSlice, // [d_ff, d_model]
+    w_down: BufferSlice, // [d_model, d_ff]
+};
+
+pub const TransformerScratchBuffers = struct {
+    normed: BufferSlice, // [seq_len, d_model]
+    q: BufferSlice, // [seq_len, n_heads * head_dim]
+    k: BufferSlice, // [seq_len, n_kv_heads * head_dim]
+    v: BufferSlice, // [seq_len, n_kv_heads * head_dim]
+    attn_ctx: BufferSlice, // [seq_len, n_heads * head_dim]
+    sub_out: BufferSlice, // [seq_len, d_model]
+    mid: BufferSlice, // [seq_len, d_model]
+    ffn_gate: BufferSlice, // [seq_len, d_ff]
+    ffn_up: BufferSlice, // [seq_len, d_ff]
+};
+
+pub const KvCacheBuffers = struct {
+    k_cache: BufferSlice, // [max_seq, n_kv_heads, head_dim]
+    v_cache: BufferSlice, // [max_seq, n_kv_heads, head_dim]
+    max_seq: usize,
+};
+
+fn checkedU32(val: usize) MetalError!u32 {
+    return std.math.cast(u32, val) orelse error.InvalidThreadgroupSize;
+}
+
+fn divCeilU64(num: u64, den: u64) u64 {
+    return (num + den - 1) / den;
+}
+
+/// Cached Metal compute pipeline library for all PHOTON FP32 primitives.
+/// Compiles and caches every `MTLComputePipelineState` once at `init`, enabling
+/// zero-overhead multi-op encoding into a single `CommandBuffer` / `ComputeEncoder`.
+pub const PhotonKernelLib = struct {
+    library: Library,
+    rmsnorm_f32: Pipeline,
+    rope_f32: Pipeline,
+    silu_mul_f32: Pipeline,
+    residual_add_f32: Pipeline,
+    add_row_broadcast_f32: Pipeline,
+    embed_lookup_f32: Pipeline,
+    matvec_f32: Pipeline,
+    matmul_f32: Pipeline,
+    causal_sdpa_f32: Pipeline,
+    chunk_concat_f32: Pipeline,
+    converter_proj_f32: Pipeline,
+    kv_cache_append_f32: Pipeline,
+
+    pub fn init(device: *Device) MetalError!PhotonKernelLib {
+        return initFromData(device, photon_ops_metallib_bytes);
+    }
+
+    pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!PhotonKernelLib {
+        var library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer library.deinit();
+
+        var rmsnorm_f32 = try library.createPipeline("rmsnorm_f32");
+        errdefer rmsnorm_f32.deinit();
+
+        var rope_f32 = try library.createPipeline("rope_f32");
+        errdefer rope_f32.deinit();
+
+        var silu_mul_f32 = try library.createPipeline("silu_mul_f32");
+        errdefer silu_mul_f32.deinit();
+
+        var residual_add_f32 = try library.createPipeline("residual_add_f32");
+        errdefer residual_add_f32.deinit();
+
+        var add_row_broadcast_f32 = try library.createPipeline("add_row_broadcast_f32");
+        errdefer add_row_broadcast_f32.deinit();
+
+        var embed_lookup_f32 = try library.createPipeline("embed_lookup_f32");
+        errdefer embed_lookup_f32.deinit();
+
+        var matvec_f32 = try library.createPipeline("matvec_f32");
+        errdefer matvec_f32.deinit();
+
+        var matmul_f32 = try library.createPipeline("matmul_f32");
+        errdefer matmul_f32.deinit();
+
+        var causal_sdpa_f32 = try library.createPipeline("causal_sdpa_f32");
+        errdefer causal_sdpa_f32.deinit();
+
+        var chunk_concat_f32 = try library.createPipeline("chunk_concat_f32");
+        errdefer chunk_concat_f32.deinit();
+
+        var converter_proj_f32 = try library.createPipeline("converter_proj_f32");
+        errdefer converter_proj_f32.deinit();
+
+        var kv_cache_append_f32 = try library.createPipeline("kv_cache_append_f32");
+        errdefer kv_cache_append_f32.deinit();
+
+        return .{
+            .library = library,
+            .rmsnorm_f32 = rmsnorm_f32,
+            .rope_f32 = rope_f32,
+            .silu_mul_f32 = silu_mul_f32,
+            .residual_add_f32 = residual_add_f32,
+            .add_row_broadcast_f32 = add_row_broadcast_f32,
+            .embed_lookup_f32 = embed_lookup_f32,
+            .matvec_f32 = matvec_f32,
+            .matmul_f32 = matmul_f32,
+            .causal_sdpa_f32 = causal_sdpa_f32,
+            .chunk_concat_f32 = chunk_concat_f32,
+            .converter_proj_f32 = converter_proj_f32,
+            .kv_cache_append_f32 = kv_cache_append_f32,
+        };
+    }
+
+    pub fn deinit(self: *PhotonKernelLib) void {
+        self.kv_cache_append_f32.deinit();
+        self.converter_proj_f32.deinit();
+        self.chunk_concat_f32.deinit();
+        self.causal_sdpa_f32.deinit();
+        self.matmul_f32.deinit();
+        self.matvec_f32.deinit();
+        self.embed_lookup_f32.deinit();
+        self.add_row_broadcast_f32.deinit();
+        self.residual_add_f32.deinit();
+        self.silu_mul_f32.deinit();
+        self.rope_f32.deinit();
+        self.rmsnorm_f32.deinit();
+        self.library.deinit();
+    }
+
+    /// Commits a batched `CommandBuffer`, waits for completion, and records timing in `profiler`.
+    pub fn submitAndProfile(
+        cmd: *CommandBuffer,
+        profiler: ?*Profiler,
+        label: []const u8,
+    ) MetalError!TimingSample {
+        return cmd.commitAndWait(profiler, label);
+    }
+
+    /// Encodes row-wise FP32 RMSNorm over `[rows, dim]`.
+    pub fn encodeRmsNorm(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        weight: BufferSlice,
+        out: BufferSlice,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        if (dim == 0) return error.InvalidThreadgroupSize;
+
+        const params = RmsNormParams{
+            .rows = try checkedU32(rows),
+            .dim = try checkedU32(dim),
+            .eps = eps,
+        };
+
+        const simd_w: u64 = @max(@as(u64, 1), self.rmsnorm_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.rmsnorm_f32.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+
+        try enc.dispatchThreadgroups(
+            &self.rmsnorm_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ x.binding(0), weight.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(RmsNormParams, &params, 3)},
+        );
+    }
+
+    /// Encodes in-place canonical half-split LLaMA RoPE on `[seq_len, n_heads, head_dim]`.
+    pub fn encodeRopeInPlace(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const params = RopeParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .rope_theta = rope_theta,
+        };
+
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+
+        try enc.dispatchThreads(
+            &self.rope_f32,
+            .{ half_dim, @intCast(n_heads), @intCast(seq_len) },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(RopeParams, &params, 1)},
+        );
+    }
+
+    /// Encodes elementwise SwiGLU gating: `out[i] = silu(gate[i]) * up[i]`.
+    pub fn encodeSiluMul(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        gate: BufferSlice,
+        up: BufferSlice,
+        out: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = ElementwiseParams{ .count = try checkedU32(count) };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.silu_mul_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.silu_mul_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ gate.binding(0), up.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(ElementwiseParams, &params, 3)},
+        );
+    }
+
+    /// Encodes elementwise residual addition: `out[i] = a[i] + b[i]`.
+    pub fn encodeResidualAdd(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        a: BufferSlice,
+        b: BufferSlice,
+        out: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = ElementwiseParams{ .count = try checkedU32(count) };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.residual_add_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.residual_add_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ a.binding(0), b.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(ElementwiseParams, &params, 3)},
+        );
+    }
+
+    /// Encodes row-broadcast addition: `out[r, d] = x[r, d] + row_vec[d]`.
+    pub fn encodeAddRowBroadcast(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        row_vec: BufferSlice,
+        out: BufferSlice,
+        rows: usize,
+        dim: usize,
+    ) MetalError!void {
+        if (rows == 0 or dim == 0) return;
+        const params = RowBroadcastParams{
+            .rows = try checkedU32(rows),
+            .dim = try checkedU32(dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.add_row_broadcast_f32,
+            .{ @intCast(dim), @intCast(rows), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ x.binding(0), row_vec.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(RowBroadcastParams, &params, 3)},
+        );
+    }
+
+    /// Encodes GPU token embedding lookup `[seq_len] -> [seq_len, dim]`.
+    pub fn encodeEmbedLookup(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        tokens: BufferSlice,
+        table: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        vocab_size: usize,
+        dim: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (vocab_size == 0 or dim == 0) return error.InvalidThreadgroupSize;
+
+        const params = EmbedParams{
+            .seq_len = try checkedU32(seq_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .dim = try checkedU32(dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.embed_lookup_f32,
+            .{ @intCast(dim), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ tokens.binding(0), table.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(EmbedParams, &params, 3)},
+        );
+    }
+
+    /// Encodes SIMD-group matvec: `Y[m, n] = X[m, k] @ W[n, k]^T + optional bias[n]`.
+    pub fn encodeMatvec(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+
+        const params = LinearParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .has_bias = if (bias != null) 1 else 0,
+        };
+        if (self.matmul_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+
+        const simd_w: u64 = self.matvec_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const simd_groups: u64 = 4;
+        const tg_x: u64 = simd_w * simd_groups;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), simd_groups);
+        // When no bias is supplied, bind `x` as an unread placeholder at slot 2 (`has_bias == 0`).
+        const bias_slice = bias orelse x;
+
+        try enc.dispatchThreadgroups(
+            &self.matvec_f32,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ x.binding(0), w.binding(1), bias_slice.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(LinearParams, &params, 4)},
+        );
+    }
+
+    /// Encodes tiled `simdgroup_float8x8` GEMM: `Y[m, n] = X[m, k] @ W[n, k]^T + optional bias[n]`.
+    pub fn encodeMatmul(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+
+        const params = LinearParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .has_bias = if (bias != null) 1 else 0,
+        };
+        if (self.matmul_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), 32);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 32);
+        const bias_slice = bias orelse x;
+
+        try enc.dispatchThreadgroups(
+            &self.matmul_f32,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), w.binding(1), bias_slice.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(LinearParams, &params, 4)},
+        );
+    }
+
+    /// Encodes linear projection `Y[m, n] = X[m, k] @ W[n, k]^T + optional bias[n]`,
+    /// automatically routing `m == 1` to `matvec_f32` and `m > 1` to `matmul_f32`.
+    pub fn encodeLinear(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 1) {
+            return self.encodeMatvec(enc, x, w, bias, out, m, n, k);
+        }
+        return self.encodeMatmul(enc, x, w, bias, out, m, n, k);
+    }
+
+    /// Encodes causal multi-head / GQA scaled dot-product attention (`scale = 1 / sqrt(head_dim)`).
+    pub fn encodeCausalSdpa(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (kv_len == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (self.causal_sdpa_f32.thread_execution_width != 32) {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .scale = scale,
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_cache.binding(1), v_cache.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(CausalSdpaParams, &params, 4)},
+        );
+    }
+
+    /// Encodes level-1 concat chunk aggregation (`[num_chunks, chunk_size, d_in] -> [num_chunks, chunk_size * d_in]`).
+    pub fn encodeChunkConcat(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        input: BufferSlice,
+        out: BufferSlice,
+        num_chunks: usize,
+        chunk_size: usize,
+        d_in: usize,
+        src_row_offset: usize,
+    ) MetalError!void {
+        if (num_chunks == 0) return;
+        if (chunk_size == 0 or d_in == 0) return error.InvalidThreadgroupSize;
+
+        const total = std.math.mul(usize, std.math.mul(usize, num_chunks, chunk_size) catch return error.InvalidThreadgroupSize, d_in) catch return error.InvalidThreadgroupSize;
+        const params = ChunkConcatParams{
+            .num_chunks = try checkedU32(num_chunks),
+            .chunk_size = try checkedU32(chunk_size),
+            .d_in = try checkedU32(d_in),
+            .src_row_offset = try checkedU32(src_row_offset),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(total)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.chunk_concat_f32,
+            .{ @intCast(total), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ input.binding(0), out.binding(1) },
+            &.{BytesBinding.fromValue(ChunkConcatParams, &params, 2)},
+        );
+    }
+
+    /// Encodes `rmsnorm_linear` Context Chunker (PHOTON_SPEC §3.3):
+    /// `RMSNorm(flatten(X), norm_weight, norm_eps)` followed by `Linear(proj_weight, proj_bias)`
+    /// inside the same active `ComputeEncoder`.
+    pub fn encodeChunkRmsNormProj(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        input: BufferSlice,
+        norm_weight: BufferSlice,
+        proj_weight: BufferSlice,
+        proj_bias: BufferSlice,
+        scratch_normed: BufferSlice,
+        out: BufferSlice,
+        num_chunks: usize,
+        chunk_size: usize,
+        d_in: usize,
+        d_out: usize,
+        norm_eps: f32,
+    ) MetalError!void {
+        if (num_chunks == 0) return;
+        const flat_in = std.math.mul(usize, chunk_size, d_in) catch return error.InvalidThreadgroupSize;
+        try self.encodeRmsNorm(enc, input, norm_weight, scratch_normed, num_chunks, flat_in, norm_eps);
+        try self.encodeLinear(enc, scratch_normed, proj_weight, proj_bias, out, num_chunks, d_out, flat_in);
+    }
+
+    /// Encodes Context Converter `U^(l)`: `[num_chunks, d_in] -> [num_chunks, prefix_len, d_out]` with bias.
+    pub fn encodeConverterProj(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        latents: BufferSlice,
+        weight: BufferSlice,
+        bias: BufferSlice,
+        out: BufferSlice,
+        num_chunks: usize,
+        d_in: usize,
+        prefix_len: usize,
+        d_out: usize,
+    ) MetalError!void {
+        if (num_chunks == 0) return;
+        if (d_in == 0 or prefix_len == 0 or d_out == 0) return error.InvalidThreadgroupSize;
+
+        const expanded = std.math.mul(usize, prefix_len, d_out) catch return error.InvalidThreadgroupSize;
+        if (num_chunks > 8) {
+            return self.encodeMatmul(enc, latents, weight, bias, out, num_chunks, expanded, d_in);
+        }
+        return self.encodeConverterProjDirect(enc, latents, weight, bias, out, num_chunks, d_in, prefix_len, d_out);
+    }
+
+    /// Encodes `converter_proj_f32` directly (used for small `num_chunks` and direct kernel verification).
+    pub fn encodeConverterProjDirect(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        latents: BufferSlice,
+        weight: BufferSlice,
+        bias: BufferSlice,
+        out: BufferSlice,
+        num_chunks: usize,
+        d_in: usize,
+        prefix_len: usize,
+        d_out: usize,
+    ) MetalError!void {
+        if (num_chunks == 0) return;
+        if (d_in == 0 or prefix_len == 0 or d_out == 0) return error.InvalidThreadgroupSize;
+
+        const expanded = std.math.mul(usize, prefix_len, d_out) catch return error.InvalidThreadgroupSize;
+        const params = ConverterParams{
+            .num_chunks = try checkedU32(num_chunks),
+            .d_in = try checkedU32(d_in),
+            .prefix_len = try checkedU32(prefix_len),
+            .d_out = try checkedU32(d_out),
+        };
+        const simd_w: u64 = self.converter_proj_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const simd_groups: u64 = 4;
+        const tg_x: u64 = simd_w * simd_groups;
+        const tg_grid_x: u64 = divCeilU64(@intCast(expanded), simd_groups);
+
+        try enc.dispatchThreadgroups(
+            &self.converter_proj_f32,
+            .{ tg_grid_x, @intCast(num_chunks), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ latents.binding(0), weight.binding(1), bias.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(ConverterParams, &params, 4)},
+        );
+    }
+
+    /// Encodes GPU-side KV cache append of K and V rows into `[max_seq, n_kv_heads, head_dim]`.
+    pub fn encodeKvCacheAppend(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        cache_offset: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        const end_pos = std.math.add(usize, cache_offset, seq_len) catch return error.InvalidTransferRange;
+        if (end_pos > max_seq) return error.InvalidTransferRange;
+
+        const kv_row_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.InvalidThreadgroupSize;
+        const params = KvCacheAppendParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .cache_offset = try checkedU32(cache_offset),
+            .max_seq = try checkedU32(max_seq),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_row_dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.kv_cache_append_f32,
+            .{ @intCast(kv_row_dim), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ k_in.binding(0), v_in.binding(1), k_cache.binding(2), v_cache.binding(3) },
+            &.{BytesBinding.fromValue(KvCacheAppendParams, &params, 4)},
+        );
+    }
+
+    /// Encodes a complete pre-norm LLaMA Transformer layer (attention + KV cache append +
+    /// causal SDPA + SwiGLU FFN + residual connections) into ONE active `ComputeEncoder`
+    /// with zero intermediate CPU/GPU synchronization (16 compute dispatches).
+    ///
+    /// - `pos_offset`: RoPE & causal query position offset (for local decoder chunks reset to `0`).
+    /// - `cache_offset`: write position inside `kv_cache`; total valid cache length becomes `cache_offset + seq_len`.
+    pub fn encodeTransformerLayer(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        cfg: TransformerLayerConfig,
+        weights: TransformerLayerBuffers,
+        scratch: TransformerScratchBuffers,
+        kv_cache: KvCacheBuffers,
+        input: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        pos_offset: usize,
+        cache_offset: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const kv_len = std.math.add(usize, cache_offset, seq_len) catch return error.InvalidTransferRange;
+        if (kv_len > kv_cache.max_seq) return error.InvalidTransferRange;
+
+        // 1. Attention RMSNorm
+        try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+
+        // 2-4. Q, K, V linear projections
+        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+
+        // 5-6. In-place RoPE on Q and K
+        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+        try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+
+        // 7. GPU-side KV cache append
+        try self.encodeKvCacheAppend(
+            enc,
+            scratch.k,
+            scratch.v,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            seq_len,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+            kv_cache.max_seq,
+        );
+
+        // 8. Causal multi-head / GQA SDPA
+        try self.encodeCausalSdpa(
+            enc,
+            scratch.q,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            scratch.attn_ctx,
+            seq_len,
+            kv_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            pos_offset,
+        );
+
+        // 9. Output projection W_o
+        try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+
+        // 10. Attention residual add: mid = input + sub_out
+        try self.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+
+        // 11. FFN RMSNorm
+        try self.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+
+        // 12-13. SwiGLU Gate and Up projections
+        try self.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+
+        // 14. SwiGLU gating: ffn_gate = silu(ffn_gate) * ffn_up
+        try self.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+
+        // 15. Down projection W_down
+        try self.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+
+        // 16. FFN residual add: out = mid + sub_out
+        try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+    }
+};

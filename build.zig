@@ -41,6 +41,35 @@ pub fn build(b: *std.Build) void {
     const install_metallib = b.addInstallFile(probe_metallib, "share/refract/probe.metallib");
     b.getInstallStep().dependOn(&install_metallib.step);
 
+    // Compile kernels/photon_ops.metal -> photon_ops.air -> photon_ops.metallib via Xcode Metal toolchain.
+    // Use -fno-fast-math so FP32 transcendental/reduction parity against the CPU oracle is strict.
+    const compile_photon_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        "-O2",
+        "-fno-fast-math",
+        "-c",
+    });
+    compile_photon_air.addFileArg(b.path("kernels/photon_ops.metal"));
+    compile_photon_air.addArg("-o");
+    const photon_ops_air = compile_photon_air.addOutputFileArg("photon_ops.air");
+
+    const link_photon_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+    });
+    link_photon_metallib.addFileArg(photon_ops_air);
+    link_photon_metallib.addArg("-o");
+    const photon_ops_metallib = link_photon_metallib.addOutputFileArg("photon_ops.metallib");
+
+    const install_photon_metallib = b.addInstallFile(photon_ops_metallib, "share/refract/photon_ops.metallib");
+    b.getInstallStep().dependOn(&install_photon_metallib.step);
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "refract_version", "0.0.1-g0");
@@ -87,6 +116,9 @@ pub fn build(b: *std.Build) void {
     refract_mod.addImport("build_options", build_options_mod);
     refract_mod.addAnonymousImport("probe_metallib", .{
         .root_source_file = probe_metallib,
+    });
+    refract_mod.addAnonymousImport("photon_ops_metallib", .{
+        .root_source_file = photon_ops_metallib,
     });
 
     // CLI executable (`refract`).
