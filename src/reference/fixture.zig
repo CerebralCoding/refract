@@ -135,6 +135,13 @@ pub fn initSyntheticWeights(
         try initStackRandom(&lvl_w.decoder, &cfg, &rng);
     }
 
+    if (w.mtp_head_projs) |projs| {
+        const mtp_scale: f32 = 0.5 / @sqrt(@as(f32, @floatFromInt(2 * cfg.d0Dec())));
+        for (projs) |*p| {
+            fillNormal(try p.asSliceMut(f32), &rng, mtp_scale);
+        }
+    }
+
     return w;
 }
 

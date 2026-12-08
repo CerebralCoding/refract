@@ -1,5 +1,6 @@
 const std = @import("std");
 const photon = @import("../photon/mod.zig");
+const sampler_mod = @import("sampler.zig");
 const session_mod = @import("session.zig");
 const prefill_mod = @import("prefill.zig");
 const recgen_mod = @import("recgen.zig");
@@ -62,8 +63,6 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
     const allocator = session.allocator;
     const weights_ref = session.weights_ref;
     const cfg = session.modelConfig();
-    const num_levels = cfg.num_levels;
-    const d_model = cfg.d_model;
     const d_0_dec = cfg.d0Dec();
 
     session.open_tokens[session.open_tokens_len] = tok;
@@ -104,6 +103,16 @@ fn ingestTokenEager(session: *GenerationSession, tok: u32, phase: IngestPhase) E
     }
 
     // Case B: Level-1 chunk boundary (`open_tokens_len == C_1`) -> bottom-up cascade for completed chunks only.
+    try rolloverChunkEager(session, phase);
+}
+
+fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!void {
+    const allocator = session.allocator;
+    const weights_ref = session.weights_ref;
+    const cfg = session.modelConfig();
+    const num_levels = cfg.num_levels;
+    const d_model = cfg.d_model;
+
     const agg = try allocator.alloc(f32, d_model);
     defer allocator.free(agg);
     const enc_vec = try allocator.alloc(f32, d_model);
@@ -239,8 +248,6 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
     const allocator = session.allocator;
     const weights_ref = session.weights_ref;
     const cfg = session.modelConfig();
-    const num_levels = cfg.num_levels;
-    const d_model = cfg.d_model;
     const d_0_dec = cfg.d0Dec();
 
     session.open_tokens[session.open_tokens_len] = tok;
@@ -282,6 +289,16 @@ fn ingestTokenMeta(session: *GenerationSession, tok: u32) Error!void {
     }
 
     // Level-1 chunk completed. Find highest level `max_lvl` whose boundary coincides with `tokens_ingested`.
+    try rolloverChunkMeta(session);
+}
+
+fn rolloverChunkMeta(session: *GenerationSession) Error!void {
+    const allocator = session.allocator;
+    const weights_ref = session.weights_ref;
+    const cfg = session.modelConfig();
+    const num_levels = cfg.num_levels;
+    const d_model = cfg.d_model;
+
     session.open_tokens_len = 0;
     const total_ingested: usize = @intCast(session.counters.tokens_ingested);
     var max_lvl: usize = 0;
@@ -475,6 +492,232 @@ pub fn stepToken(session: *GenerationSession) Error!StepResult {
     };
 }
 
+/// Runs a single lossless parallel MTP speculative draft + verify step on CPU (ADR-0005).
+/// Guarantees 100% bit-identical greedy token emission and pre-sample logits to 1-token `stepToken`.
+fn generateMtpLoop(
+    allocator: std.mem.Allocator,
+    session: *GenerationSession,
+    options: GenerateOptions,
+    emitted: *std.ArrayList(u32),
+    captured_logits: *std.ArrayList(f32),
+) Error!StopReason {
+    const cfg = session.modelConfig();
+    const d = cfg.d0Dec();
+    const vocab_size = cfg.vocab_size;
+    const c_1 = cfg.chunk_sizes[0];
+    const k_heads: usize = @intCast(cfg.mtp_num_heads);
+    const max_verify: usize = 1 + k_heads;
+
+    const dec_emb_table = try session.weights_ref.decEmbed().asSliceConst(f32);
+    const lm_head_w = try session.weights_ref.lmHead().asSliceConst(f32);
+    const final_norm_w = try session.weights_ref.decoder(0).final_norm.asSliceConst(f32);
+
+    const z_buf = try allocator.alloc(f32, 2 * d);
+    defer allocator.free(z_buf);
+    const delta_buf = try allocator.alloc(f32, d);
+    defer allocator.free(delta_buf);
+    const pre_norm_buf = try allocator.alloc(f32, d);
+    defer allocator.free(pre_norm_buf);
+    const draft_h = try allocator.alloc(f32, k_heads * d);
+    defer allocator.free(draft_h);
+    const draft_logits = try allocator.alloc(f32, k_heads * vocab_size);
+    defer allocator.free(draft_logits);
+    const h_base_saved = try allocator.alloc(f32, d);
+    defer allocator.free(h_base_saved);
+
+    const verify_tokens = try allocator.alloc(u32, max_verify);
+    defer allocator.free(verify_tokens);
+    const verify_embs = try allocator.alloc(f32, max_verify * d);
+    defer allocator.free(verify_embs);
+    const verify_h = try allocator.alloc(f32, max_verify * d);
+    defer allocator.free(verify_h);
+    const verify_logits = try allocator.alloc(f32, max_verify * vocab_size);
+    defer allocator.free(verify_logits);
+
+    while (emitted.items.len < options.max_new_tokens) {
+        if (session.cancelled) return .cancelled;
+        if (session.counters.eos_hit) return .eos;
+        const cur_ingested: usize = @intCast(session.counters.tokens_ingested);
+        if (cur_ingested >= session.config.max_context_tokens) return .context_limit;
+
+        const rem_new = options.max_new_tokens - emitted.items.len;
+        const rem_ctx = session.config.max_context_tokens - cur_ingested;
+        const max_extra_budget = @min(rem_new - 1, rem_ctx - 1);
+
+        const max_extra_chunk: usize = if (cfg.local_swa_window > 0) blk: {
+            const rem_chunk = c_1 - session.open_tokens_len;
+            break :blk if (rem_chunk > 1) rem_chunk - 1 else 0;
+        } else blk: {
+            // Canonical local decoder capacity is `R_1 + C_1 - 1`; never cross rollover boundary.
+            const free_slots = (c_1 - 1) - session.open_tokens_len;
+            break :blk if (free_slots >= 2) free_slots - 1 else 0;
+        };
+
+        const n_draft = @min(k_heads, @min(max_extra_budget, max_extra_chunk));
+        if (n_draft == 0) {
+            if (options.capture_pre_sample_logits) {
+                try captured_logits.appendSlice(allocator, session.last_logits);
+            }
+            const step = try stepToken(session);
+            try emitted.append(allocator, step.token);
+            session.counters.mtp_verify_steps += 1;
+            if (step.is_eos) return .eos;
+            continue;
+        }
+
+        // Sample base token `tok_curr` from `session.last_logits` (exact lowest-ID greedy).
+        if (options.capture_pre_sample_logits) {
+            try captured_logits.appendSlice(allocator, session.last_logits);
+        }
+        const tok_curr = try sampler_mod.sampleGreedy(session.last_logits);
+        session.counters.tokens_emitted += 1;
+        try emitted.append(allocator, tok_curr);
+
+        const is_curr_eos = (!session.config.ignore_eos) and
+            (if (session.config.eos_token_id) |eos| tok_curr == eos else false);
+        if (is_curr_eos) {
+            session.counters.eos_hit = true;
+            session.counters.mtp_verify_steps += 1;
+            return .eos;
+        }
+
+        // Stage A: 1-pass batched parallel draft (`M = n_draft`) conditioned on `(h_base, U_k^(1)[0])`.
+        @memcpy(h_base_saved, session.active_token_rec);
+        @memcpy(z_buf[0..d], h_base_saved);
+        @memcpy(z_buf[d .. 2 * d], session.active_conv_prefix[0][0..d]);
+
+        for (0..n_draft) |hi| {
+            const proj_w = try session.weights_ref.mtpHeadProj(hi).asSliceConst(f32);
+            ops.linear(z_buf, proj_w, null, 1, 2 * d, d, delta_buf);
+            for (0..d) |di| pre_norm_buf[di] = h_base_saved[di] + delta_buf[di];
+            ops.rmsNormVec(pre_norm_buf, final_norm_w, cfg.norm_eps, draft_h[hi * d .. (hi + 1) * d]);
+        }
+
+        ops.lmHeadForward(
+            draft_h[0 .. n_draft * d],
+            lm_head_w,
+            n_draft,
+            d,
+            vocab_size,
+            draft_logits[0 .. n_draft * vocab_size],
+        );
+
+        verify_tokens[0] = tok_curr;
+        for (0..n_draft) |hi| {
+            verify_tokens[1 + hi] = try sampler_mod.sampleGreedy(draft_logits[hi * vocab_size .. (hi + 1) * vocab_size]);
+        }
+
+        // Stage B: 1-pass batched verify (`M = 1 + n_draft`) through `dec[1]` + `lm_head`.
+        const m_verify = 1 + n_draft;
+        try ops.embedLookup(verify_tokens[0..m_verify], dec_emb_table, vocab_size, d, verify_embs[0 .. m_verify * d]);
+
+        const prev_swa_written = session.swa_tokens_written;
+        const prev_dec0_len = session.dec_kv[0].len;
+
+        if (cfg.local_swa_window > 0) {
+            try prefill_mod.stepSwaDec0TokensBatch(
+                session,
+                verify_embs[0 .. m_verify * d],
+                m_verify,
+                verify_h[0 .. m_verify * d],
+            );
+        } else {
+            try prefill_mod.cachedTransformerStackForward(
+                allocator,
+                cfg,
+                session.weights_ref.decoder(0),
+                &session.dec_kv[0],
+                verify_embs[0 .. m_verify * d],
+                m_verify,
+                verify_h[0 .. m_verify * d],
+            );
+        }
+
+        ops.lmHeadForward(
+            verify_h[0 .. m_verify * d],
+            lm_head_w,
+            m_verify,
+            d,
+            vocab_size,
+            verify_logits[0 .. m_verify * vocab_size],
+        );
+
+        // Stage C: Exact lossless acceptance & rollback.
+        // Always commit `tok_curr` (index 0), then accept longest matching prefix of non-EOS draft tokens.
+        session.counters.mtp_verify_steps += 1;
+        session.counters.mtp_draft_tokens += @intCast(n_draft);
+        for (0..n_draft) |hi| session.counters.mtp_head_drafts[hi] += 1;
+
+        var n_accepted: usize = 0;
+        for (0..n_draft) |j| {
+            const v_logits = verify_logits[j * vocab_size .. (j + 1) * vocab_size];
+            const v_tok = try sampler_mod.sampleGreedy(v_logits);
+            const is_v_eos = (!session.config.ignore_eos) and
+                (if (session.config.eos_token_id) |eos| v_tok == eos else false);
+            if (v_tok == verify_tokens[1 + j] and !is_v_eos) {
+                if (options.capture_pre_sample_logits) {
+                    try captured_logits.appendSlice(allocator, v_logits);
+                }
+                session.counters.tokens_emitted += 1;
+                try emitted.append(allocator, v_tok);
+                session.counters.mtp_head_accepted[j] += 1;
+                n_accepted += 1;
+            } else {
+                break;
+            }
+        }
+        session.counters.mtp_accepted_tokens += @intCast(n_accepted);
+
+        const n_ingested = 1 + n_accepted;
+        const last_idx = n_ingested - 1;
+
+        // Commit exact accepted tokens into session tracking buffers.
+        for (0..n_ingested) |i| {
+            const tok = verify_tokens[i];
+            if (session.config.mode == .rec_gen and session.config.retain_encoder_for_multiturn and !session.lower_encoders_released) {
+                try session.retained_tokens.append(allocator, tok);
+            }
+            if (session.config.mode == .rec_gen and cfg.num_levels == 1) {
+                const b_off = session.open_bottleneck_len * d;
+                const pre_rec = if (i == 0) h_base_saved else verify_h[(i - 1) * d .. i * d];
+                @memcpy(session.open_bottleneck[b_off .. b_off + d], pre_rec);
+                session.open_bottleneck_len += 1;
+            }
+            session.open_tokens[session.open_tokens_len] = tok;
+            session.open_tokens_len += 1;
+            if (session.config.mode == .hier_gen_meta) {
+                session.meta_pending_tokens[session.meta_pending_len] = tok;
+                session.meta_pending_len += 1;
+            }
+            session.counters.tokens_ingested += 1;
+        }
+
+        // Exact KV / SWA cursor commit & rollback of any rejected draft slots.
+        if (cfg.local_swa_window > 0) {
+            session.swa_tokens_written = prev_swa_written + n_ingested;
+            session.swa_kv.?.len = @min(session.swa_tokens_written, @as(usize, cfg.local_swa_window) + 1);
+        } else {
+            session.dec_kv[0].len = prev_dec0_len + n_ingested;
+        }
+        session.counters.decoder_local_steps[0] += @intCast(n_ingested);
+
+        // Commit exact post-step hidden state and next-token logits.
+        @memcpy(session.active_token_rec, verify_h[last_idx * d .. (last_idx + 1) * d]);
+        @memcpy(session.last_logits, verify_logits[last_idx * vocab_size .. (last_idx + 1) * vocab_size]);
+
+        // Advance chunk rollover at the exact accepted boundary (only reachable in W > 0 when chunk filled).
+        if (session.open_tokens_len == c_1) {
+            switch (session.config.mode) {
+                .hier_gen => try rolloverChunkEager(session, .decode),
+                .hier_gen_meta => try rolloverChunkMeta(session),
+                .rec_gen => try recgen_mod.rolloverChunkRecGen(session),
+            }
+        }
+    }
+
+    return .max_tokens;
+}
+
 /// Runs multi-step autoregressive generation up to `options.max_new_tokens`, stopping cleanly
 /// on EOS, context limit (`max_context_tokens`), or cancellation.
 pub fn generate(
@@ -485,7 +728,8 @@ pub fn generate(
     if (session.cancelled) return error.Cancelled;
     if (!session.is_prefilled) return error.SessionNotPrefilled;
 
-    const vocab_size = session.modelConfig().vocab_size;
+    const cfg = session.modelConfig();
+    const vocab_size = cfg.vocab_size;
 
     var emitted: std.ArrayList(u32) = .empty;
     errdefer emitted.deinit(allocator);
@@ -498,29 +742,37 @@ pub fn generate(
     }
 
     var stop_reason: StopReason = .max_tokens;
-    for (0..options.max_new_tokens) |_| {
-        if (session.cancelled) {
-            stop_reason = .cancelled;
-            break;
-        }
-        if (session.counters.eos_hit) {
-            stop_reason = .eos;
-            break;
-        }
-        if (session.counters.tokens_ingested >= session.config.max_context_tokens) {
-            stop_reason = .context_limit;
-            break;
-        }
+    const use_mtp = cfg.mtp_num_heads > 0 and
+        session.config.enable_mtp and
+        session.config.sampling.mode == .greedy;
 
-        if (options.capture_pre_sample_logits) {
-            try captured_logits.appendSlice(allocator, session.last_logits);
-        }
+    if (use_mtp) {
+        stop_reason = try generateMtpLoop(allocator, session, options, &emitted, &captured_logits);
+    } else {
+        for (0..options.max_new_tokens) |_| {
+            if (session.cancelled) {
+                stop_reason = .cancelled;
+                break;
+            }
+            if (session.counters.eos_hit) {
+                stop_reason = .eos;
+                break;
+            }
+            if (session.counters.tokens_ingested >= session.config.max_context_tokens) {
+                stop_reason = .context_limit;
+                break;
+            }
 
-        const step = try stepToken(session);
-        try emitted.append(allocator, step.token);
-        if (step.is_eos) {
-            stop_reason = .eos;
-            break;
+            if (options.capture_pre_sample_logits) {
+                try captured_logits.appendSlice(allocator, session.last_logits);
+            }
+
+            const step = try stepToken(session);
+            try emitted.append(allocator, step.token);
+            if (step.is_eos) {
+                stop_reason = .eos;
+                break;
+            }
         }
     }
 

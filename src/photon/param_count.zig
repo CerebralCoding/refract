@@ -25,6 +25,7 @@ pub const ParamBreakdown = struct {
     lm_head: u64,
     start_latent: u64,
     top_enc_loop: u64 = 0,
+    mtp_heads: u64 = 0,
     num_levels: usize,
     levels: [MAX_LEVELS]LevelParamCounts,
     total: u64,
@@ -159,11 +160,18 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
     }
 
     const top_enc_loop: u64 = if (cfg.top_encoder_loops > 1) 2 else 0;
+    const mtp_heads: u64 = if (cfg.mtp_num_heads > 0) blk: {
+        const d_dec: u64 = @intCast(cfg.d0Dec());
+        const proj_in = try mulChecked(2, d_dec);
+        const per_head = try mulChecked(d_dec, proj_in);
+        break :blk try mulChecked(@intCast(cfg.mtp_num_heads), per_head);
+    } else 0;
 
     var table_total = try addChecked(enc_embed, dec_embed);
     table_total = try addChecked(table_total, lm_head);
     table_total = try addChecked(table_total, levels_sum);
     table_total = try addChecked(table_total, top_enc_loop);
+    table_total = try addChecked(table_total, mtp_heads);
     const total = try addChecked(table_total, start_latent);
 
     return .{
@@ -172,6 +180,7 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         .lm_head = lm_head,
         .start_latent = start_latent,
         .top_enc_loop = top_enc_loop,
+        .mtp_heads = mtp_heads,
         .num_levels = cfg.num_levels,
         .levels = levels,
         .total = total,

@@ -555,6 +555,8 @@ pub const SwaKvCapture = struct {
     swa_ring_k: ?[]f32 = null,
     swa_ring_v: ?[]f32 = null,
     swa_ring_stride: usize = 0,
+    /// Optional explicit ring capacity (`0` defaults to `swa_window + 1`; set to `W + 1 + K` when MTP is active).
+    swa_ring_cap: usize = 0,
 };
 
 /// Single-layer split-region SWA attention for `dec[1]` (ADR-0002):
@@ -646,9 +648,10 @@ pub fn swaSplitRegionAttentionLayer(
             if (num_tokens > 0) {
                 const dst_rv = cap.swa_ring_v.?;
                 const dst_layer_off = layer_idx * cap.swa_ring_stride;
-                const tail_start: usize = if (num_tokens > ring_cap) num_tokens - ring_cap else 0;
+                const cap_ring = if (cap.swa_ring_cap > 0) cap.swa_ring_cap else ring_cap;
+                const tail_start: usize = if (num_tokens > cap_ring) num_tokens - cap_ring else 0;
                 for (tail_start..num_tokens) |p| {
-                    const slot = p % ring_cap;
+                    const slot = p % cap_ring;
                     const src_off = p * kv_dim;
                     const dst_off = dst_layer_off + slot * kv_dim;
                     @memcpy(dst_rk[dst_off .. dst_off + kv_dim], k_tok[src_off .. src_off + kv_dim]);

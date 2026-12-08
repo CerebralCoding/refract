@@ -49,6 +49,7 @@ pub const GenerateOpts = struct {
     kv_quant: metal.KvPrecision = .f32,
     max_tokens: usize = 64,
     release_lower_encoders: bool = false,
+    enable_mtp: bool = false,
     seed: u64 = 0,
     temperature: f32 = 0.0,
     top_k: ?usize = null,
@@ -86,6 +87,7 @@ pub const ParityOpts = struct {
     mode: generation.GenerationMode = .hier_gen,
     max_tokens: usize = 16,
     release_lower_encoders: bool = false,
+    enable_mtp: bool = false,
     max_abs_tolerance: f32 = 1e-4,
 };
 
@@ -217,6 +219,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--release-lower-encoders")) {
                 opts.release_lower_encoders = true;
+            } else if (std.mem.eql(u8, flag, "--mtp")) {
+                opts.enable_mtp = true;
+            } else if (std.mem.eql(u8, flag, "--no-mtp")) {
+                opts.enable_mtp = false;
             } else if (std.mem.eql(u8, flag, "--seed")) {
                 const raw = try nextValue(args, &i);
                 opts.seed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
@@ -279,6 +285,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--release-lower-encoders")) {
                 opts.release_lower_encoders = true;
+            } else if (std.mem.eql(u8, flag, "--mtp")) {
+                opts.enable_mtp = true;
+            } else if (std.mem.eql(u8, flag, "--no-mtp")) {
+                opts.enable_mtp = false;
             } else {
                 return error.InvalidArgument;
             }
@@ -335,6 +345,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --kv-quant <f32|i8>                    Coarse encoder KV cache precision on Metal (default: f32)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
         \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
+        \\  --mtp / --no-mtp                       Enable/disable lossless dec[1] MTP self-speculation (default: off; opt-in via --mtp)
         \\  --seed <S>                             Deterministic sampler seed (default: 0)
         \\  --temp <T>                             Sampling temperature; 0 = greedy (default: 0)
         \\  --top-k <K>                            Top-k cutoff (requires K >= 1)
@@ -346,6 +357,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
         \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
+        \\  --mtp / --no-mtp                       Enable/disable lossless dec[1] MTP self-speculation (default: off; opt-in via --mtp)
         \\
     , .{build_options.refract_version});
 }
@@ -484,6 +496,24 @@ fn printCounters(out: *Io.Writer, counters: *const generation.GenerationCounters
         counters.fallback_reencode_count,
         counters.fallback_to_hiergen_count,
     });
+    if (counters.mtp_verify_steps > 0) {
+        try out.print("counters.mtp                   : verify_steps={d} draft_tokens={d} accepted_tokens={d} accept_rate={d:.2}% tok_per_step={d:.3}\n", .{
+            counters.mtp_verify_steps,
+            counters.mtp_draft_tokens,
+            counters.mtp_accepted_tokens,
+            counters.mtpAcceptRate() * 100.0,
+            counters.mtpTokensPerStep(),
+        });
+        try out.print("counters.mtp_heads             :", .{});
+        for (0..photon.MAX_MTP_HEADS) |h| {
+            const drafts = counters.mtp_head_drafts[h];
+            if (drafts == 0) continue;
+            const acc = counters.mtp_head_accepted[h];
+            const pct: f64 = 100.0 * @as(f64, @floatFromInt(acc)) / @as(f64, @floatFromInt(drafts));
+            try out.print(" +{d}={d}/{d} ({d:.1}%)", .{ h + 1, acc, drafts, pct });
+        }
+        try out.print("\n", .{});
+    }
 }
 
 pub fn countersEqual(
@@ -499,9 +529,19 @@ pub fn countersEqual(
         a.speculative_tokens_discarded_on_eos != b.speculative_tokens_discarded_on_eos or
         a.fallback_reencode_count != b.fallback_reencode_count or
         a.fallback_to_hiergen_count != b.fallback_to_hiergen_count or
-        a.fallback_reason != b.fallback_reason)
+        a.fallback_reason != b.fallback_reason or
+        a.mtp_verify_steps != b.mtp_verify_steps or
+        a.mtp_draft_tokens != b.mtp_draft_tokens or
+        a.mtp_accepted_tokens != b.mtp_accepted_tokens)
     {
         return false;
+    }
+    for (0..photon.MAX_MTP_HEADS) |h| {
+        if (a.mtp_head_drafts[h] != b.mtp_head_drafts[h] or
+            a.mtp_head_accepted[h] != b.mtp_head_accepted[h])
+        {
+            return false;
+        }
     }
     for (0..num_levels) |lvl| {
         if (a.enc_prefill_invocations[lvl] != b.enc_prefill_invocations[lvl] or
@@ -691,7 +731,14 @@ pub fn inspectReader(
     if (meta.local_swa_window > 0) {
         try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
             meta.local_swa_window,
-            @as(u64, meta.local_swa_window) + 1,
+            @as(u64, meta.local_swa_window) + 1 + @as(u64, meta.mtp_num_heads),
+        });
+    }
+    if (meta.mtp_num_heads > 0) {
+        const mtp_params: u64 = @as(u64, meta.mtp_num_heads) * @as(u64, meta.dec_embed_dim) * 2 * @as(u64, meta.dec_embed_dim);
+        try out.print("mtp_num_heads                  : {d} (dec[1] parallel chunk-conditioned MTP, +{d} params)\n", .{
+            meta.mtp_num_heads,
+            mtp_params,
         });
     }
     if (meta.top_encoder_loops > 1) {
@@ -832,6 +879,7 @@ pub fn generateFromReaderWithTokenizer(
         // Retain during prefill when --release-lower-encoders is requested so we can measure
         // the exact combined session+weights release transition right after prefill.
         .retain_encoder_for_multiturn = opts.release_lower_encoders,
+        .enable_mtp = opts.enable_mtp,
         .sampling = sampling,
     };
 
@@ -979,7 +1027,7 @@ pub fn generateFromReaderWithTokenizer(
                 if (weights.config.local_swa_window > 0) {
                     try out.print("memory.swa_ring_bytes          : window={d} ring_slots={d} logical={d} alloc={d}\n", .{
                         weights.config.local_swa_window,
-                        @as(u64, weights.config.local_swa_window) + 1,
+                        @as(u64, weights.config.local_swa_window) + 1 + @as(u64, weights.config.mtp_num_heads),
                         session.swaKvLogicalBytes(),
                         session.swaKvAllocatedBytes(),
                     });
@@ -1168,6 +1216,7 @@ pub fn parityFromReaderWithTokenizer(
         .eos_token_id = eos_id,
         .ignore_eos = false,
         .retain_encoder_for_multiturn = opts.release_lower_encoders,
+        .enable_mtp = opts.enable_mtp,
         .sampling = .{ .mode = .greedy, .seed = 0 },
     };
 

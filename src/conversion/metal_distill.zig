@@ -7764,6 +7764,508 @@ pub const MetalDistillEngine = struct {
             @memcpy(out_rows[b * rows_per_seq * d_model ..][0 .. rows_per_seq * d_model], src);
         }
     }
+
+    pub const MtpBaseFeatures = struct {
+        h_base: SharedView, // [batch_size, seq_len, d_0_dec]
+        u_chunks: SharedView, // [batch_size, n_chunks_1, r_1, d_0_dec]
+        base_top_ids: SharedU32View, // [batch_size, seq_len, top_k]
+        base_top_probs: SharedView, // [batch_size, seq_len, top_k]
+        n_chunks_1: usize,
+        top_k: usize,
+    };
+
+    /// Runs the frozen base PHOTON forward pass (`no-grad`) and extracts exact
+    /// `dec[1]` hidden states `h_base [B, T, D]`, coarse chunk prefixes `U_k^(1) [B, n_1, R_1, D]`,
+    /// and normalized base-model Top-K probabilities (`T = 1.0`) for MTP head self-distillation.
+    pub fn forwardBaseForMtp(
+        self: *MetalDistillEngine,
+        batch_tokens: []const []const u32,
+        top_k: usize,
+    ) Error!MtpBaseFeatures {
+        const cfg = &self.config;
+        const batch_size = batch_tokens.len;
+        if (batch_size == 0) return error.EmptyBatch;
+        const seq_len = batch_tokens[0].len;
+        if (seq_len < 2) return error.InsufficientTokens;
+        for (batch_tokens) |toks| {
+            if (toks.len != seq_len) return error.MismatchedSequenceLength;
+        }
+
+        const num_levels = cfg.num_levels;
+        const top_lvl = num_levels - 1;
+        const d_model = cfg.d_model;
+        const d_0_dec = cfg.d0Dec();
+        const vocab_size = cfg.vocab_size;
+        const eff_top_k = @min(@max(top_k, 1), @min(@as(usize, 64), vocab_size));
+
+        var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
+        var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
+        q_counts[0] = seq_len;
+        n_counts[0] = seq_len;
+        for (0..num_levels) |lvl| {
+            const c = cfg.chunk_sizes[lvl];
+            q_counts[lvl + 1] = q_counts[lvl] / c;
+            n_counts[lvl + 1] = (n_counts[lvl] + c - 1) / c;
+        }
+
+        const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
+        const sizes = try computeRequiredArenaBytes(cfg, batch_size, seq_len, eff_top_k, use_bf16, true);
+        const extra_topk_bytes = batch_size * seq_len * eff_top_k * (@sizeOf(u32) + @sizeOf(f32)) + 4096;
+        try self.act_arena.ensureCapacity(self.device, sizes.act_bytes + extra_topk_bytes);
+        try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
+        self.act_arena.reset();
+        self.scratch_arena.reset();
+        self.layer_cache_pool.clearRetainingCapacity();
+        try self.layer_cache_pool.ensureTotalCapacity(self.allocator, (num_levels * 3 + @as(usize, cfg.top_encoder_loops)) * cfg.n_layers);
+
+        const enc_token_inputs = self.act_arena.allocFloats(batch_size * seq_len * cfg.d_0_enc);
+        const dec_token_inputs = self.act_arena.allocFloats(batch_size * seq_len * d_0_dec);
+        for (batch_tokens, 0..) |toks, b| {
+            try photon.ops.embedLookup(
+                toks,
+                self.params.w.enc_embed.data,
+                vocab_size,
+                cfg.d_0_enc,
+                enc_token_inputs.data[b * seq_len * cfg.d_0_enc ..][0 .. seq_len * cfg.d_0_enc],
+            );
+            try photon.ops.embedLookup(
+                toks,
+                self.params.w.dec_embed.data,
+                vocab_size,
+                d_0_dec,
+                dec_token_inputs.data[b * seq_len * d_0_dec ..][0 .. seq_len * d_0_dec],
+            );
+        }
+
+        var max_stack_rows: usize = batch_size * seq_len;
+        var max_fwd_chunk_flat: usize = 0;
+        for (0..num_levels) |lvl| {
+            const l = lvl + 1;
+            const c_l = cfg.chunk_sizes[lvl];
+            const r_l = cfg.prefix_lens[lvl];
+            const n_child = n_counts[l - 1];
+            const q_l = q_counts[l];
+            if (batch_size * q_l > max_stack_rows) max_stack_rows = batch_size * q_l;
+            const c_flat = batch_size * q_l * c_l * cfg.chunkerInputDim(lvl);
+            if (c_flat > max_fwd_chunk_flat) max_fwd_chunk_flat = c_flat;
+            const full_chunks = n_child / c_l;
+            if (lvl == 0 and cfg.local_swa_window > 0) {
+                const num_tokens = seq_len - 1;
+                const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+                const r = batch_size * (num_active_chunks * r_l + num_tokens);
+                if (r > max_stack_rows) max_stack_rows = r;
+            } else {
+                if (full_chunks > 0) {
+                    const r = batch_size * full_chunks * (r_l + c_l - 1);
+                    if (r > max_stack_rows) max_stack_rows = r;
+                }
+                const tail_m = n_child - full_chunks * c_l;
+                if (tail_m > 0) {
+                    const r = batch_size * (r_l + tail_m - 1);
+                    if (r > max_stack_rows) max_stack_rows = r;
+                }
+            }
+        }
+        const fwd_sub_out = self.scratch_arena.allocFloats(max_stack_rows * d_model);
+        const fwd_act_bf16: ?SharedU16View = if (use_bf16) blk: {
+            const q_dim_f = cfg.n_heads * cfg.head_dim;
+            const max_elems = @max(max_stack_rows * @max(d_model, @max(q_dim_f, cfg.d_ff)), max_fwd_chunk_flat);
+            break :blk self.scratch_arena.allocU16s(max_elems);
+        } else null;
+
+        const stack_cfg = StackConfig{
+            .d_model = d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .n_layers = cfg.n_layers,
+            .rope_theta = cfg.rope_theta,
+            .norm_eps = cfg.norm_eps,
+        };
+
+        var enc_states: [MAX_LEVELS]SharedView = undefined;
+        var conv_prefixes: [MAX_LEVELS]SharedView = undefined;
+        var dec_reconstructions: [MAX_LEVELS]SharedView = undefined;
+        for (0..num_levels) |lvl| {
+            const l = lvl + 1;
+            const r_l = cfg.prefix_lens[lvl];
+            const d_dec = cfg.decoderDimAt(lvl);
+            const q_l = q_counts[l];
+            const n_l = n_counts[l];
+            const n_child = n_counts[l - 1];
+            enc_states[lvl] = self.act_arena.allocFloats(batch_size * q_l * d_model);
+            conv_prefixes[lvl] = self.act_arena.allocFloats(batch_size * n_l * r_l * d_dec);
+            dec_reconstructions[lvl] = self.act_arena.allocFloats(batch_size * n_child * d_dec);
+        }
+
+        // 1. Bottom-up encoding
+        for (0..num_levels) |lvl| {
+            const l = lvl + 1;
+            const q_l = q_counts[l];
+            if (q_l == 0) continue;
+            const c_l = cfg.chunk_sizes[lvl];
+            const d_in = cfg.chunkerInputDim(lvl);
+            const flat_in = c_l * d_in;
+            const total_chunks = batch_size * q_l;
+
+            const agg = self.act_arena.allocFloats(total_chunks * d_model);
+            const prev_enc: SharedView = if (lvl == 0) enc_token_inputs else enc_states[lvl - 1];
+            const packed_in = self.act_arena.allocFloats(total_chunks * flat_in);
+            const prev_q = q_counts[l - 1];
+            if (prev_q == q_l * c_l) {
+                @memcpy(packed_in.data, prev_enc.data[0 .. total_chunks * flat_in]);
+            } else {
+                const prev_seq_floats = prev_q * d_in;
+                const used_seq_floats = q_l * flat_in;
+                for (0..batch_size) |b| {
+                    @memcpy(
+                        packed_in.data[b * used_seq_floats ..][0..used_seq_floats],
+                        prev_enc.data[b * prev_seq_floats ..][0..used_seq_floats],
+                    );
+                }
+            }
+
+            switch (self.params.w.levels[lvl].chunker) {
+                .concat => @memcpy(agg.data, packed_in.data),
+                .rmsnorm_linear => |cw| {
+                    const normed = self.act_arena.allocFloats(total_chunks * flat_in);
+                    const inv_rms = self.act_arena.allocFloats(total_chunks);
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    try self.train_kernels.encodeRmsNormFwdTrain(&enc, packed_in.slice, cw.norm_weight.slice, normed.slice, inv_rms.slice, total_chunks, flat_in, cfg.norm_eps);
+                    enc.memoryBarrier();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_chunks * flat_in);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, agg.slice, total_chunks, d_model, flat_in);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, normed.slice, cw.proj_weight.slice, cw.proj_bias.slice, agg.slice, total_chunks, d_model, flat_in);
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "mtp_base_chunker");
+                },
+                .pos_linear => |cw| {
+                    const shifted = self.act_arena.allocFloats(total_chunks * flat_in);
+                    for (0..total_chunks) |g| {
+                        const base = g * flat_in;
+                        for (0..flat_in) |k| shifted.data[base + k] = packed_in.data[base + k] + cw.pos_emb.data[k];
+                    }
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, shifted.slice, ab, total_chunks * flat_in);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, agg.slice, total_chunks, d_model, flat_in);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, shifted.slice, cw.proj_weight.slice, cw.proj_bias.slice, agg.slice, total_chunks, d_model, flat_in);
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "mtp_base_chunker");
+                },
+                .linear => |cw| {
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, packed_in.slice, ab, total_chunks * flat_in);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, agg.slice, total_chunks, d_model, flat_in);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, packed_in.slice, cw.proj_weight.slice, cw.proj_bias.slice, agg.slice, total_chunks, d_model, flat_in);
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "mtp_base_chunker");
+                },
+            }
+
+            if (lvl == top_lvl and cfg.top_encoder_loops > 1) {
+                var enc_sc: ?BatchedStackCache = null;
+                var elc = try self.batchedLoopedTopEncoderForwardGpu(
+                    stack_cfg,
+                    cfg.top_encoder_loops,
+                    &self.params.w.levels[lvl].encoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[lvl].encoder else null,
+                    agg,
+                    batch_size,
+                    q_l,
+                    enc_states[lvl],
+                    fwd_sub_out,
+                    fwd_act_bf16,
+                    false,
+                    &enc_sc,
+                );
+                elc.deinit();
+            } else {
+                _ = try self.batchedStackForwardGpu(
+                    stack_cfg,
+                    &self.params.w.levels[lvl].encoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[lvl].encoder else null,
+                    agg,
+                    batch_size,
+                    q_l,
+                    0,
+                    enc_states[lvl],
+                    fwd_sub_out,
+                    fwd_act_bf16,
+                    false,
+                );
+            }
+        }
+
+        // 2. Top-level causal shift
+        const n_top = n_counts[num_levels];
+        const q_top = q_counts[num_levels];
+        const top_shifted = self.act_arena.allocFloats(batch_size * n_top * d_model);
+        for (0..batch_size) |b| {
+            const dst = top_shifted.data[b * n_top * d_model ..][0 .. n_top * d_model];
+            if (self.params.w.start_latent) |sl| {
+                @memcpy(dst[0..d_model], sl.data);
+            } else {
+                @memset(dst[0..d_model], 0.0);
+            }
+            if (n_top > 1) {
+                const src = enc_states[top_lvl].data[b * q_top * d_model ..][0 .. (n_top - 1) * d_model];
+                @memcpy(dst[d_model .. n_top * d_model], src);
+            }
+        }
+
+        // 3. Top-down decoding
+        var lvl_rev: usize = num_levels;
+        while (lvl_rev > 0) {
+            lvl_rev -= 1;
+            const lvl = lvl_rev;
+            const l = lvl + 1;
+            const c_l = cfg.chunk_sizes[lvl];
+            const r_l = cfg.prefix_lens[lvl];
+            const d_dec = cfg.decoderDimAt(lvl);
+            const n_curr = n_counts[l];
+            const n_child = n_counts[l - 1];
+            const cond_latents: SharedView = if (lvl == top_lvl) top_shifted else dec_reconstructions[lvl + 1];
+
+            {
+                var cmd = try self.device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                if (use_bf16) {
+                    const ab = fwd_act_bf16.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, cond_latents.slice, ab, batch_size * n_curr * d_model);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulBf16Nax(
+                        &enc,
+                        ab,
+                        self.params.w_bf16.?.levels[lvl].converter_weight.slice,
+                        self.params.w.levels[lvl].converter.bias.slice,
+                        conv_prefixes[lvl].slice,
+                        batch_size * n_curr,
+                        r_l * d_dec,
+                        d_model,
+                    );
+                } else {
+                    try self.train_kernels.encodeMatmul(
+                        &enc,
+                        cond_latents.slice,
+                        self.params.w.levels[lvl].converter.weight.slice,
+                        self.params.w.levels[lvl].converter.bias.slice,
+                        conv_prefixes[lvl].slice,
+                        batch_size * n_curr,
+                        r_l * d_dec,
+                        d_model,
+                    );
+                }
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "mtp_base_converter");
+            }
+
+            const hist_stream: SharedView = if (lvl == 0) dec_token_inputs else enc_states[lvl - 1];
+            const hist_seq_len = if (lvl == 0) seq_len else q_counts[l - 1];
+            const full_chunks = n_child / c_l;
+            const tail_m = n_child - full_chunks * c_l;
+
+            if (lvl == 0 and cfg.local_swa_window > 0) {
+                const num_tokens = seq_len - 1;
+                const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+                const sw = SwaAttnShape{
+                    .num_chunks = num_active_chunks,
+                    .prefix_len = r_l,
+                    .chunk_size = c_l,
+                    .num_tokens = num_tokens,
+                    .swa_window = cfg.local_swa_window,
+                };
+                const pref_rows = num_active_chunks * r_l;
+                const seq_rows = sw.seqRows();
+                const dec_in = self.act_arena.allocFloats(batch_size * seq_rows * d_dec);
+                const dec_out = self.act_arena.allocFloats(batch_size * seq_rows * d_dec);
+                for (0..batch_size) |b| {
+                    const dst = dec_in.data[b * seq_rows * d_dec ..][0 .. seq_rows * d_dec];
+                    const conv_src = conv_prefixes[0].data[b * n_curr * r_l * d_dec ..][0 .. pref_rows * d_dec];
+                    @memcpy(dst[0 .. pref_rows * d_dec], conv_src);
+                    const tok_src = dec_token_inputs.data[b * seq_len * d_dec ..][0 .. num_tokens * d_dec];
+                    @memcpy(dst[pref_rows * d_dec .. seq_rows * d_dec], tok_src);
+                }
+                _ = try self.batchedStackForwardGpuWithSwa(
+                    stack_cfg,
+                    &self.params.w.levels[0].decoder,
+                    if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                    dec_in,
+                    batch_size,
+                    seq_rows,
+                    0,
+                    sw,
+                    dec_out,
+                    fwd_sub_out,
+                    fwd_act_bf16,
+                    false,
+                );
+                for (0..batch_size) |b| {
+                    const src = dec_out.data[b * seq_rows * d_dec ..][0 .. seq_rows * d_dec];
+                    const dst = dec_reconstructions[0].data[b * seq_len * d_dec ..][0 .. seq_len * d_dec];
+                    @memcpy(dst[0..d_dec], src[(r_l - 1) * d_dec .. r_l * d_dec]);
+                    @memcpy(dst[d_dec .. seq_len * d_dec], src[pref_rows * d_dec .. seq_rows * d_dec]);
+                }
+            } else {
+                const start_off = (r_l - 1) * d_dec;
+                if (full_chunks > 0) {
+                    const local_len = r_l + c_l - 1;
+                    const total_chunks = batch_size * full_chunks;
+                    const dec_in = self.act_arena.allocFloats(total_chunks * local_len * d_dec);
+                    const dec_out = self.act_arena.allocFloats(total_chunks * local_len * d_dec);
+                    for (0..batch_size) |b| {
+                        for (0..full_chunks) |g0| {
+                            const chunk_idx = b * full_chunks + g0;
+                            const dst = dec_in.data[chunk_idx * local_len * d_dec ..][0 .. local_len * d_dec];
+                            const conv_idx = b * n_curr + g0;
+                            @memcpy(dst[0 .. r_l * d_dec], conv_prefixes[lvl].data[conv_idx * r_l * d_dec ..][0 .. r_l * d_dec]);
+                            if (c_l > 1) {
+                                const base = b * hist_seq_len + g0 * c_l;
+                                @memcpy(dst[r_l * d_dec .. local_len * d_dec], hist_stream.data[base * d_dec .. (base + c_l - 1) * d_dec]);
+                            }
+                        }
+                    }
+                    _ = try self.batchedStackForwardGpu(
+                        stack_cfg,
+                        &self.params.w.levels[lvl].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[lvl].decoder else null,
+                        dec_in,
+                        total_chunks,
+                        local_len,
+                        0,
+                        dec_out,
+                        fwd_sub_out,
+                        fwd_act_bf16,
+                        false,
+                    );
+                    for (0..batch_size) |b| {
+                        for (0..full_chunks) |g0| {
+                            const chunk_idx = b * full_chunks + g0;
+                            const src = dec_out.data[chunk_idx * local_len * d_dec + start_off ..][0 .. c_l * d_dec];
+                            const dst_base = (b * n_child + g0 * c_l) * d_dec;
+                            @memcpy(dec_reconstructions[lvl].data[dst_base..][0 .. c_l * d_dec], src);
+                        }
+                    }
+                }
+                if (tail_m > 0) {
+                    const local_len = r_l + tail_m - 1;
+                    const dec_in = self.act_arena.allocFloats(batch_size * local_len * d_dec);
+                    const dec_out = self.act_arena.allocFloats(batch_size * local_len * d_dec);
+                    const g0 = full_chunks;
+                    for (0..batch_size) |b| {
+                        const dst = dec_in.data[b * local_len * d_dec ..][0 .. local_len * d_dec];
+                        const conv_idx = b * n_curr + g0;
+                        @memcpy(dst[0 .. r_l * d_dec], conv_prefixes[lvl].data[conv_idx * r_l * d_dec ..][0 .. r_l * d_dec]);
+                        if (tail_m > 1) {
+                            const base = b * hist_seq_len + g0 * c_l;
+                            @memcpy(dst[r_l * d_dec .. local_len * d_dec], hist_stream.data[base * d_dec .. (base + tail_m - 1) * d_dec]);
+                        }
+                    }
+                    _ = try self.batchedStackForwardGpu(
+                        stack_cfg,
+                        &self.params.w.levels[lvl].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[lvl].decoder else null,
+                        dec_in,
+                        batch_size,
+                        local_len,
+                        0,
+                        dec_out,
+                        fwd_sub_out,
+                        fwd_act_bf16,
+                        false,
+                    );
+                    for (0..batch_size) |b| {
+                        const src = dec_out.data[b * local_len * d_dec + start_off ..][0 .. tail_m * d_dec];
+                        const dst_base = (b * n_child + g0 * c_l) * d_dec;
+                        @memcpy(dec_reconstructions[lvl].data[dst_base..][0 .. tail_m * d_dec], src);
+                    }
+                }
+            }
+        }
+
+        // 4. Frozen base `lm_head` + exact `topk_extract_f32` (`T = 1.0`) in ONE CommandBuffer!
+        const logits = self.act_arena.allocFloats(batch_size * seq_len * vocab_size);
+        const top_ids = self.act_arena.allocU32s(batch_size * seq_len * eff_top_k);
+        const top_probs = self.act_arena.allocFloats(batch_size * seq_len * eff_top_k);
+        {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            if (use_bf16) {
+                const ab = fwd_act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dec_reconstructions[0].slice, ab, batch_size * seq_len * d_0_dec);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(
+                    &enc,
+                    ab,
+                    self.params.w_bf16.?.lm_head.slice,
+                    null,
+                    logits.slice,
+                    batch_size * seq_len,
+                    vocab_size,
+                    d_0_dec,
+                );
+            } else {
+                try self.train_kernels.encodeMatmul(
+                    &enc,
+                    dec_reconstructions[0].slice,
+                    self.params.w.lm_head.slice,
+                    null,
+                    logits.slice,
+                    batch_size * seq_len,
+                    vocab_size,
+                    d_0_dec,
+                );
+            }
+            enc.memoryBarrier();
+            try self.train_kernels.encodeTopKExtract(
+                &enc,
+                logits.slice,
+                top_ids.slice,
+                top_probs.slice,
+                batch_size,
+                seq_len,
+                vocab_size,
+                eff_top_k,
+                false,
+                true,
+                1.0,
+            );
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "mtp_base_lm_topk");
+        }
+
+        return .{
+            .h_base = dec_reconstructions[0],
+            .u_chunks = conv_prefixes[0],
+            .base_top_ids = top_ids,
+            .base_top_probs = top_probs,
+            .n_chunks_1 = n_counts[1],
+            .top_k = eff_top_k,
+        };
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -8728,5 +9230,843 @@ pub fn measureRolloutDriftMetal(
         .token_agreement_rate = @as(f64, @floatFromInt(matching)) / steps_f,
         .matching_tokens = matching,
         .first_token_divergence_step = first_div,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Frozen-Backbone Parallel MTP Head Trainer (`ADR-0005`)
+//   Trains ONLY `mtp.head.{0..K-1}.proj` (`[D, 2*D]`) against frozen base PHOTON
+//   hidden states `h_base`, coarse chunk prefix `U_k^(1)[0]`, frozen `dec[1].final_norm`,
+//   and frozen `lm_head` using CE + base-model Top-K self-distillation KL (`T = 1.0`).
+//   Guarantees `frozen_max_delta == 0.0` across 100% of base PHOTON parameters!
+// ---------------------------------------------------------------------------
+
+pub const MtpTrainConfig = struct {
+    steps: usize = 1200,
+    batch_size: usize = 16,
+    eval_batch_size: usize = 8,
+    seed: u64 = 42,
+    lr: f32 = 3e-3,
+    min_lr: f32 = 1e-4,
+    warmup_steps: usize = 50,
+    weight_decay: f32 = 0.01,
+    grad_clip: f32 = 1.0,
+    lambda_ce: f32 = 0.2,
+    lambda_kl: f32 = 0.8,
+    top_k: usize = 64,
+    log_every: usize = 100,
+    eval_every: usize = 300,
+    precision: TrainPrecision = .bf16_nax,
+};
+
+pub const MtpEvalMetrics = struct {
+    num_heads: usize = 0,
+    head_nll: [photon.MAX_MTP_HEADS]f64 = @splat(0.0),
+    head_kl: [photon.MAX_MTP_HEADS]f64 = @splat(0.0),
+    head_match_rate: [photon.MAX_MTP_HEADS]f64 = @splat(0.0),
+    head_rows: [photon.MAX_MTP_HEADS]u64 = @splat(0),
+    /// Exact greedy prefix expected tokens/step starting at chunk boundary `m = 0`:
+    /// `1 + P(h0) + P(h0 & h1) + ...`
+    chunk_start_expected_tau: f64 = 1.0,
+};
+
+pub const MtpTrainSummary = struct {
+    steps_run: usize,
+    tokens_processed: u64,
+    initial_eval: MtpEvalMetrics,
+    final_eval: MtpEvalMetrics,
+    elapsed_ns: u64,
+    effective_precision: TrainPrecision,
+};
+
+fn computeMtpLr(step: usize, cfg: MtpTrainConfig) f32 {
+    if (cfg.warmup_steps > 0 and step < cfg.warmup_steps) {
+        const frac: f32 = @as(f32, @floatFromInt(step + 1)) / @as(f32, @floatFromInt(cfg.warmup_steps));
+        return cfg.lr * frac;
+    }
+    if (cfg.steps <= cfg.warmup_steps) return cfg.lr;
+    const progress: f64 = @as(f64, @floatFromInt(step - cfg.warmup_steps)) / @as(f64, @floatFromInt(cfg.steps - cfg.warmup_steps));
+    const clamped = @min(@max(progress, 0.0), 1.0);
+    const cos_decay: f64 = 0.5 * (1.0 + @cos(std.math.pi * clamped));
+    return cfg.min_lr + (cfg.lr - cfg.min_lr) * @as(f32, @floatCast(cos_decay));
+}
+
+pub fn trainMtpHeadsMetal(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    train_kernels: *const TrainKernelLib,
+    photon_kernels: *const PhotonKernelLib,
+    profiler: ?*Profiler,
+    weights: *PhotonWeights,
+    train_windows: []const []const u32,
+    val_windows: []const []const u32,
+    train_cfg: MtpTrainConfig,
+    log_writer: ?*std.Io.Writer,
+) Error!MtpTrainSummary {
+    const cfg = &weights.config;
+    const num_heads: usize = cfg.mtp_num_heads;
+    if (num_heads == 0 or num_heads > photon.MAX_MTP_HEADS) return error.InvalidHyperparameter;
+    if (train_windows.len == 0 or val_windows.len == 0) return error.EmptyBatch;
+    const mtp_projs = weights.mtp_head_projs orelse return error.TensorNotFound;
+    if (mtp_projs.len != num_heads) return error.ShapeMismatch;
+
+    const d_0_dec = cfg.d0Dec();
+    const in_dim = 2 * d_0_dec;
+    const proj_elems = d_0_dec * in_dim;
+    const vocab_size = cfg.vocab_size;
+    const c_1 = cfg.chunk_sizes[0];
+    const r_1 = cfg.prefix_lens[0];
+    const eff_top_k = @min(@max(train_cfg.top_k, 1), @min(@as(usize, 64), vocab_size));
+
+    const t_start = nowNs();
+
+    // Base frozen PHOTON engine (ONLY ever runs `forwardBaseForMtp`, NEVER mutates base weights!)
+    var engine = try MetalDistillEngine.initWithPrecision(
+        allocator,
+        device,
+        train_kernels,
+        photon_kernels,
+        profiler,
+        cfg.*,
+        train_cfg.precision,
+    );
+    defer engine.deinit();
+    try engine.uploadWeights(weights);
+
+    const effective_precision = engine.precision;
+    const use_bf16 = (effective_precision == .bf16_nax and engine.params.w_bf16 != null);
+
+    // Allocate GPU buffers ONLY for the K lightweight MTP head projections + AdamW states
+    var mtp_w: [photon.MAX_MTP_HEADS]?Buffer = @splat(null);
+    var mtp_w_bf16: [photon.MAX_MTP_HEADS]?Buffer = @splat(null);
+    var mtp_g: [photon.MAX_MTP_HEADS]?Buffer = @splat(null);
+    var mtp_m: [photon.MAX_MTP_HEADS]?Buffer = @splat(null);
+    var mtp_v: [photon.MAX_MTP_HEADS]?Buffer = @splat(null);
+    defer {
+        for (0..num_heads) |h| {
+            if (mtp_v[h]) |*b| b.deinit();
+            if (mtp_m[h]) |*b| b.deinit();
+            if (mtp_g[h]) |*b| b.deinit();
+            if (mtp_w_bf16[h]) |*b| b.deinit();
+            if (mtp_w[h]) |*b| b.deinit();
+        }
+    }
+
+    for (0..num_heads) |h| {
+        const w_src = try mtp_projs[h].asSliceConst(f32);
+        mtp_w[h] = try device.allocBuffer(proj_elems * @sizeOf(f32), .shared);
+        @memcpy(try mtp_w[h].?.asSliceMut(f32), w_src);
+
+        mtp_g[h] = try device.allocBuffer(proj_elems * @sizeOf(f32), .shared);
+        @memset(try mtp_g[h].?.asSliceMut(f32), 0.0);
+        mtp_m[h] = try device.allocBuffer(proj_elems * @sizeOf(f32), .shared);
+        @memset(try mtp_m[h].?.asSliceMut(f32), 0.0);
+        mtp_v[h] = try device.allocBuffer(proj_elems * @sizeOf(f32), .shared);
+        @memset(try mtp_v[h].?.asSliceMut(f32), 0.0);
+
+        if (use_bf16) {
+            mtp_w_bf16[h] = try device.allocBuffer(proj_elems * @sizeOf(u16), .shared);
+        }
+    }
+
+    // Cast initial MTP weights to BF16 if BF16-NAX is active
+    if (use_bf16) {
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        for (0..num_heads) |h| {
+            try train_kernels.encodeCastF32ToBf16(
+                &enc,
+                BufferSlice.whole(&mtp_w[h].?),
+                BufferSlice.whole(&mtp_w_bf16[h].?),
+                proj_elems,
+            );
+        }
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "mtp_init_cast_bf16");
+    }
+
+    // Determine max rows across train & val batches (bounded strictly by `B * seq_len`)
+    const train_bs = @min(train_cfg.batch_size, train_windows.len);
+    const eval_bs = @min(train_cfg.eval_batch_size, val_windows.len);
+    const max_seq_len = @max(train_windows[0].len, val_windows[0].len);
+    const max_rows = @max(train_bs * train_windows[0].len, eval_bs * val_windows[0].len);
+    _ = max_seq_len;
+
+    // Reusable MTP scratch buffers (freed cleanly on exit -> live_buffer_count == 0)
+    var z_buf = try device.allocBuffer(max_rows * in_dim * @sizeOf(f32), .shared);
+    defer z_buf.deinit();
+    var h_buf = try device.allocBuffer(max_rows * d_0_dec * @sizeOf(f32), .shared);
+    defer h_buf.deinit();
+    var delta_h_buf = try device.allocBuffer(max_rows * d_0_dec * @sizeOf(f32), .shared);
+    defer delta_h_buf.deinit();
+    var h_draft_buf = try device.allocBuffer(max_rows * d_0_dec * @sizeOf(f32), .shared);
+    defer h_draft_buf.deinit();
+    var inv_rms_buf = try device.allocBuffer(max_rows * @sizeOf(f32), .shared);
+    defer inv_rms_buf.deinit();
+    var mtp_logits_buf = try device.allocBuffer(max_rows * vocab_size * @sizeOf(f32), .shared);
+    defer mtp_logits_buf.deinit();
+    var d_logits_buf = try device.allocBuffer(max_rows * vocab_size * @sizeOf(f32), .shared);
+    defer d_logits_buf.deinit();
+    var d_h_draft_buf = try device.allocBuffer(max_rows * d_0_dec * @sizeOf(f32), .shared);
+    defer d_h_draft_buf.deinit();
+    var d_pre_norm_buf = try device.allocBuffer(max_rows * d_0_dec * @sizeOf(f32), .shared);
+    defer d_pre_norm_buf.deinit();
+    var tgt_buf = try device.allocBuffer(max_rows * @sizeOf(u32), .shared);
+    defer tgt_buf.deinit();
+    var top_ids_buf = try device.allocBuffer(max_rows * eff_top_k * @sizeOf(u32), .shared);
+    defer top_ids_buf.deinit();
+    var top_probs_buf = try device.allocBuffer(max_rows * eff_top_k * @sizeOf(f32), .shared);
+    defer top_probs_buf.deinit();
+    var row_nll_buf = try device.allocBuffer(max_rows * @sizeOf(f32), .shared);
+    defer row_nll_buf.deinit();
+    var row_kl_buf = try device.allocBuffer(max_rows * @sizeOf(f32), .shared);
+    defer row_kl_buf.deinit();
+    var row_match_buf = try device.allocBuffer(max_rows * @sizeOf(u32), .shared);
+    defer row_match_buf.deinit();
+
+    var act_bf16_a: ?Buffer = if (use_bf16)
+        try device.allocBuffer(max_rows * @max(in_dim, vocab_size) * @sizeOf(u16), .shared)
+    else
+        null;
+    defer if (act_bf16_a) |*b| b.deinit();
+    var act_bf16_b: ?Buffer = if (use_bf16)
+        try device.allocBuffer(max_rows * in_dim * @sizeOf(u16), .shared)
+    else
+        null;
+    defer if (act_bf16_b) |*b| b.deinit();
+
+    const HeadStepStats = struct {
+        nll_sum: f64 = 0.0,
+        kl_sum: f64 = 0.0,
+        matches: u64 = 0,
+        rows: u64 = 0,
+    };
+
+    const runHeadOnBatch = struct {
+        fn exec(
+            dev: *Device,
+            tk: *const TrainKernelLib,
+            prof: ?*Profiler,
+            eng: *const MetalDistillEngine,
+            feats: MetalDistillEngine.MtpBaseFeatures,
+            batch_wins: []const []const u32,
+            head_idx: usize,
+            w_buf: *const Buffer,
+            w_bf16_opt: ?*const Buffer,
+            g_buf: *const Buffer,
+            z_b: *Buffer,
+            h_b: *Buffer,
+            dh_b: *Buffer,
+            hd_b: *Buffer,
+            irms_b: *Buffer,
+            ml_b: *Buffer,
+            dl_b: *Buffer,
+            dhd_b: *Buffer,
+            dpn_b: *Buffer,
+            t_b: *Buffer,
+            tid_b: *Buffer,
+            tpr_b: *Buffer,
+            rnll_b: *Buffer,
+            rkl_b: *Buffer,
+            rmat_b: *Buffer,
+            bf16_a: ?*Buffer,
+            bf16_b: ?*Buffer,
+            do_backward: bool,
+            lambda_ce: f32,
+            lambda_kl: f32,
+            chunk_start_mask_out: ?[]u8,
+            chunk_start_slots_out: ?[]usize,
+        ) Error!HeadStepStats {
+            const c1 = eng.config.chunk_sizes[0];
+            const r1 = eng.config.prefix_lens[0];
+            const d_dec = eng.config.d0Dec();
+            const v_sz = eng.config.vocab_size;
+            const delta = head_idx + 1;
+            const seq_len = batch_wins[0].len;
+            const topk = feats.top_k;
+
+            const z_s = try z_b.asSliceMut(f32);
+            const h_s = try h_b.asSliceMut(f32);
+            const tgt_s = try t_b.asSliceMut(u32);
+            const tid_s = try tid_b.asSliceMut(u32);
+            const tpr_s = try tpr_b.asSliceMut(f32);
+
+            var n_rows: usize = 0;
+            var cs_idx: usize = 0;
+            for (batch_wins, 0..) |toks, b| {
+                const h_seq = feats.h_base.data[b * seq_len * d_dec ..];
+                const u_seq = feats.u_chunks.data[b * feats.n_chunks_1 * r1 * d_dec ..];
+                const ids_seq = feats.base_top_ids.data[b * seq_len * topk ..];
+                const probs_seq = feats.base_top_probs.data[b * seq_len * topk ..];
+
+                var p: usize = 1;
+                while (p + delta < seq_len) : (p += 1) {
+                    const m = p % c1;
+                    if (m + delta >= c1) continue;
+                    const k_chunk = p / c1;
+                    const h_row = h_seq[p * d_dec ..][0..d_dec];
+                    const u_row = u_seq[k_chunk * r1 * d_dec ..][0..d_dec];
+
+                    @memcpy(z_s[n_rows * 2 * d_dec ..][0..d_dec], h_row);
+                    @memcpy(z_s[n_rows * 2 * d_dec + d_dec ..][0..d_dec], u_row);
+                    @memcpy(h_s[n_rows * d_dec ..][0..d_dec], h_row);
+                    tgt_s[n_rows] = toks[p + delta];
+                    @memcpy(tid_s[n_rows * topk ..][0..topk], ids_seq[(p + delta) * topk ..][0..topk]);
+                    @memcpy(tpr_s[n_rows * topk ..][0..topk], probs_seq[(p + delta) * topk ..][0..topk]);
+
+                    if (m == 0 and p + c1 <= seq_len) {
+                        if (chunk_start_slots_out) |slots| {
+                            if (cs_idx < slots.len) slots[cs_idx] = n_rows;
+                            cs_idx += 1;
+                        }
+                    }
+                    n_rows += 1;
+                }
+            }
+            if (n_rows == 0) return .{};
+
+            const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(n_rows));
+            const scale_ce: f32 = inv_n * lambda_ce;
+            const scale_kl: f32 = inv_n * lambda_kl;
+            const use_nax = (w_bf16_opt != null and bf16_a != null and bf16_b != null and eng.params.w_bf16 != null);
+
+            var cmd = try dev.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+
+            // 1. delta_h = Z @ W_proj^T
+            if (use_nax) {
+                const ba = BufferSlice.whole(bf16_a.?);
+                try tk.encodeCastF32ToBf16(&enc, BufferSlice.whole(z_b), ba, n_rows * 2 * d_dec);
+                enc.memoryBarrier();
+                try tk.encodeMatmulBf16Nax(&enc, ba, BufferSlice.whole(w_bf16_opt.?), null, BufferSlice.whole(dh_b), n_rows, d_dec, 2 * d_dec);
+            } else {
+                try tk.encodeMatmul(&enc, BufferSlice.whole(z_b), BufferSlice.whole(w_buf), null, BufferSlice.whole(dh_b), n_rows, d_dec, 2 * d_dec);
+            }
+            enc.memoryBarrier();
+
+            // 2. pre_norm = h_base + delta_h (in-place in h_b)
+            try tk.encodeResidualAddSave(&enc, BufferSlice.whole(h_b), BufferSlice.whole(dh_b), null, n_rows * d_dec);
+            enc.memoryBarrier();
+
+            // 3. h_draft = RMSNorm(pre_norm, frozen dec[0].final_norm)
+            try tk.encodeRmsNormFwdTrain(
+                &enc,
+                BufferSlice.whole(h_b),
+                eng.params.w.levels[0].decoder.final_norm.slice,
+                BufferSlice.whole(hd_b),
+                BufferSlice.whole(irms_b),
+                n_rows,
+                d_dec,
+                eng.config.norm_eps,
+            );
+            enc.memoryBarrier();
+
+            // 4. mtp_logits = h_draft @ frozen_lm_head^T
+            if (use_nax) {
+                const ba = BufferSlice.whole(bf16_a.?);
+                try tk.encodeCastF32ToBf16(&enc, BufferSlice.whole(hd_b), ba, n_rows * d_dec);
+                enc.memoryBarrier();
+                try tk.encodeMatmulBf16Nax(&enc, ba, eng.params.w_bf16.?.lm_head.slice, null, BufferSlice.whole(ml_b), n_rows, v_sz, d_dec);
+            } else {
+                try tk.encodeMatmul(&enc, BufferSlice.whole(hd_b), eng.params.w.lm_head.slice, null, BufferSlice.whole(ml_b), n_rows, v_sz, d_dec);
+            }
+            enc.memoryBarrier();
+
+            // 5. Dense-row CE + Base-Model Top-K KL + Greedy Match Count
+            try tk.encodeMtpCeTopkKl(
+                &enc,
+                BufferSlice.whole(ml_b),
+                BufferSlice.whole(t_b),
+                BufferSlice.whole(tid_b),
+                BufferSlice.whole(tpr_b),
+                BufferSlice.whole(dl_b),
+                BufferSlice.whole(rnll_b),
+                BufferSlice.whole(rkl_b),
+                BufferSlice.whole(rmat_b),
+                n_rows,
+                v_sz,
+                topk,
+                do_backward,
+                scale_ce,
+                scale_kl,
+            );
+
+            if (do_backward) {
+                enc.memoryBarrier();
+                // 6. d_h_draft = d_logits @ frozen_lm_head
+                if (use_nax) {
+                    const ba = BufferSlice.whole(bf16_a.?);
+                    try tk.encodeCastF32ToBf16(&enc, BufferSlice.whole(dl_b), ba, n_rows * v_sz);
+                    enc.memoryBarrier();
+                    try tk.encodeMatmulGradXBf16Nax(&enc, ba, eng.params.w_bf16.?.lm_head.slice, BufferSlice.whole(dhd_b), n_rows, v_sz, d_dec, false);
+                } else {
+                    try tk.encodeMatmulGradX(&enc, BufferSlice.whole(dl_b), eng.params.w.lm_head.slice, BufferSlice.whole(dhd_b), n_rows, v_sz, d_dec, false);
+                }
+                enc.memoryBarrier();
+
+                // 7. d_pre_norm = RMSNormBwdDx(pre_norm, frozen dec[0].final_norm, inv_rms, d_h_draft)
+                try tk.encodeRmsNormBwdOptionalWeight(
+                    &enc,
+                    BufferSlice.whole(h_b),
+                    eng.params.w.levels[0].decoder.final_norm.slice,
+                    BufferSlice.whole(irms_b),
+                    BufferSlice.whole(dhd_b),
+                    BufferSlice.whole(dpn_b),
+                    null,
+                    n_rows,
+                    d_dec,
+                    false,
+                    false,
+                );
+                enc.memoryBarrier();
+
+                // 8. dW_proj = d_pre_norm^T @ Z
+                if (use_nax) {
+                    const ba = BufferSlice.whole(bf16_a.?);
+                    const bb = BufferSlice.whole(bf16_b.?);
+                    try tk.encodeCastF32ToBf16(&enc, BufferSlice.whole(dpn_b), ba, n_rows * d_dec);
+                    try tk.encodeCastF32ToBf16(&enc, BufferSlice.whole(z_b), bb, n_rows * 2 * d_dec);
+                    enc.memoryBarrier();
+                    try tk.encodeMatmulGradWBf16Nax(&enc, ba, bb, BufferSlice.whole(g_buf), n_rows, d_dec, 2 * d_dec, false);
+                } else {
+                    try tk.encodeMatmulGradW(&enc, BufferSlice.whole(dpn_b), BufferSlice.whole(z_b), BufferSlice.whole(g_buf), n_rows, d_dec, 2 * d_dec, false);
+                }
+            }
+
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, prof, if (do_backward) "mtp_head_fwd_bwd" else "mtp_head_eval");
+
+            const rnll = try rnll_b.asSliceConst(f32);
+            const rkl = try rkl_b.asSliceConst(f32);
+            const rmat = try rmat_b.asSliceConst(u32);
+            var st = HeadStepStats{ .rows = n_rows };
+            for (0..n_rows) |r| {
+                st.nll_sum += @floatCast(rnll[r]);
+                st.kl_sum += @floatCast(rkl[r]);
+                st.matches += rmat[r];
+            }
+            if (chunk_start_mask_out) |mask| {
+                if (chunk_start_slots_out) |slots| {
+                    for (0..cs_idx) |ci| {
+                        if (rmat[slots[ci]] == 0) mask[ci] = 0;
+                    }
+                }
+            }
+            return st;
+        }
+    }.exec;
+
+    const evalMtpHeads = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            dev: *Device,
+            tk: *const TrainKernelLib,
+            prof: ?*Profiler,
+            eng: *MetalDistillEngine,
+            wins: []const []const u32,
+            bs: usize,
+            k_heads: usize,
+            topk: usize,
+            w_arr: *[photon.MAX_MTP_HEADS]?Buffer,
+            wb_arr: *[photon.MAX_MTP_HEADS]?Buffer,
+            g_arr: *[photon.MAX_MTP_HEADS]?Buffer,
+            z_b: *Buffer,
+            h_b: *Buffer,
+            dh_b: *Buffer,
+            hd_b: *Buffer,
+            irms_b: *Buffer,
+            ml_b: *Buffer,
+            dl_b: *Buffer,
+            dhd_b: *Buffer,
+            dpn_b: *Buffer,
+            t_b: *Buffer,
+            tid_b: *Buffer,
+            tpr_b: *Buffer,
+            rnll_b: *Buffer,
+            rkl_b: *Buffer,
+            rmat_b: *Buffer,
+            bf16_a: ?*Buffer,
+            bf16_b: ?*Buffer,
+        ) Error!MtpEvalMetrics {
+            var res = MtpEvalMetrics{ .num_heads = k_heads };
+            var nll_sums: [photon.MAX_MTP_HEADS]f64 = @splat(0.0);
+            var kl_sums: [photon.MAX_MTP_HEADS]f64 = @splat(0.0);
+            var match_sums: [photon.MAX_MTP_HEADS]u64 = @splat(0);
+            var total_cs_chunks: u64 = 0;
+            var cs_prefix_accepted: u64 = 0;
+
+            const c1 = eng.config.chunk_sizes[0];
+            const max_cs_per_batch = bs * ((wins[0].len + c1 - 1) / c1);
+            const cs_alive = try alloc.alloc(u8, max_cs_per_batch);
+            defer alloc.free(cs_alive);
+            const cs_slots = try alloc.alloc(usize, max_cs_per_batch);
+            defer alloc.free(cs_slots);
+
+            var off: usize = 0;
+            while (off < wins.len) {
+                const end = @min(off + bs, wins.len);
+                const slice = wins[off..end];
+                const feats = try eng.forwardBaseForMtp(slice, topk);
+
+                // Count full chunk-start positions `p = k*C_1` (`p >= C_1` and `p + C_1 <= seq_len`)
+                var n_cs: usize = 0;
+                for (slice) |toks| {
+                    var p: usize = c1;
+                    while (p + c1 <= toks.len) : (p += c1) {
+                        n_cs += 1;
+                    }
+                }
+                @memset(cs_alive[0..n_cs], 1);
+                total_cs_chunks += n_cs;
+
+                for (0..k_heads) |h| {
+                    const st = try runHeadOnBatch(
+                        dev,
+                        tk,
+                        prof,
+                        eng,
+                        feats,
+                        slice,
+                        h,
+                        &w_arr[h].?,
+                        if (wb_arr[h]) |*b| b else null,
+                        &g_arr[h].?,
+                        z_b,
+                        h_b,
+                        dh_b,
+                        hd_b,
+                        irms_b,
+                        ml_b,
+                        dl_b,
+                        dhd_b,
+                        dpn_b,
+                        t_b,
+                        tid_b,
+                        tpr_b,
+                        rnll_b,
+                        rkl_b,
+                        rmat_b,
+                        bf16_a,
+                        bf16_b,
+                        false,
+                        0.0,
+                        0.0,
+                        cs_alive[0..n_cs],
+                        cs_slots[0..n_cs],
+                    );
+                    nll_sums[h] += st.nll_sum;
+                    kl_sums[h] += st.kl_sum;
+                    match_sums[h] += st.matches;
+                    res.head_rows[h] += st.rows;
+                    if (h + 1 < c1) {
+                        for (0..n_cs) |ci| {
+                            if (cs_alive[ci] != 0) cs_prefix_accepted += 1;
+                        }
+                    }
+                }
+                off = end;
+            }
+
+            for (0..k_heads) |h| {
+                if (res.head_rows[h] > 0) {
+                    const denom: f64 = @floatFromInt(res.head_rows[h]);
+                    res.head_nll[h] = nll_sums[h] / denom;
+                    res.head_kl[h] = kl_sums[h] / denom;
+                    res.head_match_rate[h] = @as(f64, @floatFromInt(match_sums[h])) / denom;
+                }
+            }
+            if (total_cs_chunks > 0) {
+                res.chunk_start_expected_tau = 1.0 + @as(f64, @floatFromInt(cs_prefix_accepted)) / @as(f64, @floatFromInt(total_cs_chunks));
+            }
+            return res;
+        }
+    }.run;
+
+    const initial_eval = try evalMtpHeads(
+        allocator,
+        device,
+        train_kernels,
+        profiler,
+        &engine,
+        val_windows,
+        eval_bs,
+        num_heads,
+        eff_top_k,
+        &mtp_w,
+        &mtp_w_bf16,
+        &mtp_g,
+        &z_buf,
+        &h_buf,
+        &delta_h_buf,
+        &h_draft_buf,
+        &inv_rms_buf,
+        &mtp_logits_buf,
+        &d_logits_buf,
+        &d_h_draft_buf,
+        &d_pre_norm_buf,
+        &tgt_buf,
+        &top_ids_buf,
+        &top_probs_buf,
+        &row_nll_buf,
+        &row_kl_buf,
+        &row_match_buf,
+        if (act_bf16_a) |*b| b else null,
+        if (act_bf16_b) |*b| b else null,
+    );
+
+    if (log_writer) |lw| {
+        lw.print("  [MTP step    0] val_tau={d:.3} |", .{initial_eval.chunk_start_expected_tau}) catch {};
+        for (0..num_heads) |h| {
+            lw.print(" +{d}: match={d:.1}% kl={d:.3}", .{ h + 1, initial_eval.head_match_rate[h] * 100.0, initial_eval.head_kl[h] }) catch {};
+        }
+        lw.print("\n", .{}) catch {};
+        lw.flush() catch {};
+    }
+
+    var prng = std.Random.DefaultPrng.init(train_cfg.seed);
+    const rng = prng.random();
+    const batch_buf = try allocator.alloc([]const u32, train_bs);
+    defer allocator.free(batch_buf);
+
+    var tokens_processed: u64 = 0;
+    const beta1: f32 = 0.9;
+    const beta2: f32 = 0.999;
+    const adam_eps: f32 = 1e-8;
+    var b1_pow: f64 = 1.0;
+    var b2_pow: f64 = 1.0;
+    const log_every = if (train_cfg.log_every > 0) train_cfg.log_every else @max(train_cfg.steps / 10, 1);
+    const eval_every = if (train_cfg.eval_every > 0) train_cfg.eval_every else @max(train_cfg.steps / 4, 1);
+
+    for (0..train_cfg.steps) |step| {
+        for (0..train_bs) |bi| {
+            batch_buf[bi] = train_windows[rng.intRangeLessThan(usize, 0, train_windows.len)];
+            tokens_processed += batch_buf[bi].len - 1;
+        }
+
+        const feats = try engine.forwardBaseForMtp(batch_buf, eff_top_k);
+        var step_stats: [photon.MAX_MTP_HEADS]HeadStepStats = @splat(.{});
+
+        for (0..num_heads) |h| {
+            step_stats[h] = try runHeadOnBatch(
+                device,
+                train_kernels,
+                profiler,
+                &engine,
+                feats,
+                batch_buf,
+                h,
+                &mtp_w[h].?,
+                if (mtp_w_bf16[h]) |*b| b else null,
+                &mtp_g[h].?,
+                &z_buf,
+                &h_buf,
+                &delta_h_buf,
+                &h_draft_buf,
+                &inv_rms_buf,
+                &mtp_logits_buf,
+                &d_logits_buf,
+                &d_h_draft_buf,
+                &d_pre_norm_buf,
+                &tgt_buf,
+                &top_ids_buf,
+                &top_probs_buf,
+                &row_nll_buf,
+                &row_kl_buf,
+                &row_match_buf,
+                if (act_bf16_a) |*b| b else null,
+                if (act_bf16_b) |*b| b else null,
+                true,
+                train_cfg.lambda_ce,
+                train_cfg.lambda_kl,
+                null,
+                null,
+            );
+        }
+
+        // Global L2 gradient norm & clip across all K MTP heads
+        var grad_norm_sq: f64 = 0.0;
+        for (0..num_heads) |h| {
+            const g_s = try mtp_g[h].?.asSliceConst(f32);
+            for (g_s) |v| {
+                const vf: f64 = @floatCast(v);
+                grad_norm_sq += vf * vf;
+            }
+        }
+        const grad_norm: f32 = @floatCast(@sqrt(grad_norm_sq));
+        const clip_scale: f32 = if (train_cfg.grad_clip > 0.0 and grad_norm > train_cfg.grad_clip)
+            train_cfg.grad_clip / grad_norm
+        else
+            1.0;
+
+        b1_pow *= @as(f64, beta1);
+        b2_pow *= @as(f64, beta2);
+        const inv_bc1: f32 = @floatCast(1.0 / (1.0 - b1_pow));
+        const inv_bc2: f32 = @floatCast(1.0 / (1.0 - b2_pow));
+        const lr = computeMtpLr(step, train_cfg);
+
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            for (0..num_heads) |h| {
+                try train_kernels.encodeAdamWStep(
+                    &enc,
+                    BufferSlice.whole(&mtp_w[h].?),
+                    BufferSlice.whole(&mtp_g[h].?),
+                    BufferSlice.whole(&mtp_m[h].?),
+                    BufferSlice.whole(&mtp_v[h].?),
+                    proj_elems,
+                    lr,
+                    beta1,
+                    beta2,
+                    inv_bc1,
+                    inv_bc2,
+                    adam_eps,
+                    train_cfg.weight_decay,
+                    clip_scale,
+                    true,
+                );
+            }
+            if (use_bf16) {
+                enc.memoryBarrier();
+                for (0..num_heads) |h| {
+                    try train_kernels.encodeCastF32ToBf16(
+                        &enc,
+                        BufferSlice.whole(&mtp_w[h].?),
+                        BufferSlice.whole(&mtp_w_bf16[h].?),
+                        proj_elems,
+                    );
+                }
+            }
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "mtp_adamw_step");
+        }
+
+        const step1 = step + 1;
+        if (log_writer) |lw| {
+            if (step1 == 1 or step1 % log_every == 0 or step1 == train_cfg.steps) {
+                const elapsed_s = @as(f64, @floatFromInt(nowNs() -| t_start)) * 1e-9;
+                lw.print("  [MTP step {d:4}/{d}] lr={d:.5} gnorm={d:.3} ({d:.1}s) |", .{
+                    step1,
+                    train_cfg.steps,
+                    lr,
+                    grad_norm,
+                    elapsed_s,
+                }) catch {};
+                for (0..num_heads) |h| {
+                    const denom: f64 = if (step_stats[h].rows > 0) @floatFromInt(step_stats[h].rows) else 1.0;
+                    const kl = step_stats[h].kl_sum / denom;
+                    const mr = 100.0 * @as(f64, @floatFromInt(step_stats[h].matches)) / denom;
+                    lw.print(" +{d}:{d:.1}%({d:.2})", .{ h + 1, mr, kl }) catch {};
+                }
+                lw.print("\n", .{}) catch {};
+                lw.flush() catch {};
+            }
+            if (step1 < train_cfg.steps and step1 % eval_every == 0) {
+                const mid_eval = try evalMtpHeads(
+                    allocator,
+                    device,
+                    train_kernels,
+                    profiler,
+                    &engine,
+                    val_windows,
+                    eval_bs,
+                    num_heads,
+                    eff_top_k,
+                    &mtp_w,
+                    &mtp_w_bf16,
+                    &mtp_g,
+                    &z_buf,
+                    &h_buf,
+                    &delta_h_buf,
+                    &h_draft_buf,
+                    &inv_rms_buf,
+                    &mtp_logits_buf,
+                    &d_logits_buf,
+                    &d_h_draft_buf,
+                    &d_pre_norm_buf,
+                    &tgt_buf,
+                    &top_ids_buf,
+                    &top_probs_buf,
+                    &row_nll_buf,
+                    &row_kl_buf,
+                    &row_match_buf,
+                    if (act_bf16_a) |*b| b else null,
+                    if (act_bf16_b) |*b| b else null,
+                );
+                lw.print("  [MTP eval {d:4}/{d}] val_tau={d:.3} |", .{ step1, train_cfg.steps, mid_eval.chunk_start_expected_tau }) catch {};
+                for (0..num_heads) |h| {
+                    lw.print(" +{d}: match={d:.1}% kl={d:.3}", .{ h + 1, mid_eval.head_match_rate[h] * 100.0, mid_eval.head_kl[h] }) catch {};
+                }
+                lw.print("\n", .{}) catch {};
+                lw.flush() catch {};
+            }
+        }
+    }
+
+    // Download ONLY the K trained MTP head projections back into `weights.mtp_head_projs`
+    // (100% of base PHOTON tensors in `weights` are NEVER written -> guaranteed `0.0` delta!)
+    for (0..num_heads) |h| {
+        const w_dst = try mtp_projs[h].asSliceMut(f32);
+        @memcpy(w_dst, try mtp_w[h].?.asSliceConst(f32));
+    }
+
+    const final_eval = try evalMtpHeads(
+        allocator,
+        device,
+        train_kernels,
+        profiler,
+        &engine,
+        val_windows,
+        eval_bs,
+        num_heads,
+        eff_top_k,
+        &mtp_w,
+        &mtp_w_bf16,
+        &mtp_g,
+        &z_buf,
+        &h_buf,
+        &delta_h_buf,
+        &h_draft_buf,
+        &inv_rms_buf,
+        &mtp_logits_buf,
+        &d_logits_buf,
+        &d_h_draft_buf,
+        &d_pre_norm_buf,
+        &tgt_buf,
+        &top_ids_buf,
+        &top_probs_buf,
+        &row_nll_buf,
+        &row_kl_buf,
+        &row_match_buf,
+        if (act_bf16_a) |*b| b else null,
+        if (act_bf16_b) |*b| b else null,
+    );
+
+    if (log_writer) |lw| {
+        lw.print("  [MTP final    ] val_tau={d:.3} |", .{final_eval.chunk_start_expected_tau}) catch {};
+        for (0..num_heads) |h| {
+            lw.print(" +{d}: match={d:.1}% kl={d:.3} nll={d:.3}", .{
+                h + 1,
+                final_eval.head_match_rate[h] * 100.0,
+                final_eval.head_kl[h],
+                final_eval.head_nll[h],
+            }) catch {};
+        }
+        lw.print("\n", .{}) catch {};
+        lw.flush() catch {};
+    }
+
+    _ = c_1;
+    _ = r_1;
+    return .{
+        .steps_run = train_cfg.steps,
+        .tokens_processed = tokens_processed,
+        .initial_eval = initial_eval,
+        .final_eval = final_eval,
+        .elapsed_ns = nowNs() -| t_start,
+        .effective_precision = effective_precision,
     };
 }

@@ -45,6 +45,11 @@ const CliOptions = struct {
     top_loops: u32 = 1,
     top_loops_explicit: bool = false,
     loop_lr_scale: f32 = 10.0,
+    train_mtp_heads: u32 = 0,
+    mtp_steps: usize = 1200,
+    mtp_lr: f32 = 3e-3,
+    mtp_lambda_ce: f32 = 0.2,
+    mtp_lambda_kl: f32 = 0.8,
     ridge_init: bool = false,
     ridge_windows: usize = 64,
     ridge_lambda: f64 = 0.01,
@@ -156,6 +161,32 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (!std.math.isFinite(opts.loop_lr_scale) or opts.loop_lr_scale < 0.0) {
                 return error.InvalidArguments;
             }
+        } else if (std.mem.eql(u8, arg, "--train-mtp-heads")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.train_mtp_heads = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.train_mtp_heads == 0 or opts.train_mtp_heads > photon.MAX_MTP_HEADS) {
+                return error.InvalidArguments;
+            }
+        } else if (std.mem.eql(u8, arg, "--mtp-steps")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.mtp_steps = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--mtp-lr")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.mtp_lr = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.mtp_lr) or opts.mtp_lr <= 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--mtp-lambda-ce")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.mtp_lambda_ce = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.mtp_lambda_ce) or opts.mtp_lambda_ce < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--mtp-lambda-kl")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.mtp_lambda_kl = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.mtp_lambda_kl) or opts.mtp_lambda_kl < 0.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--ridge-init")) {
             opts.ridge_init = true;
         } else if (std.mem.eql(u8, arg, "--ridge-windows")) {
@@ -335,6 +366,9 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
     if ((opts.resume_path != null or opts.stage0_steps > 0) and !opts.phase1_steps_explicit) {
         opts.phase1_steps = 0;
     }
+    if (opts.train_mtp_heads > 0 and opts.resume_path == null) {
+        return error.InvalidArguments;
+    }
     return opts;
 }
 
@@ -404,6 +438,59 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_gate.asSliceConst(f32), try a_lay.w_gate.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_up.asSliceConst(f32), try a_lay.w_up.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_down.asSliceConst(f32), try a_lay.w_down.asSliceConst(f32)));
+        }
+    }
+    return max_diff;
+}
+
+/// Computes max absolute difference across 100% of base PHOTON weights (everything except `mtp.head.{i}.proj`).
+fn maxAllBaseWeightsDelta(before: *const photon.PhotonWeights, after: *const photon.PhotonWeights) !f32 {
+    var max_diff = try maxFrozenDelta(before, after);
+    const sliceDiff = struct {
+        fn run(a: []const f32, b: []const f32) f32 {
+            var m: f32 = 0.0;
+            for (a, b) |x, y| {
+                const d = @abs(x - y);
+                if (d > m) m = d;
+            }
+            return m;
+        }
+    }.run;
+
+    max_diff = @max(max_diff, sliceDiff(try before.enc_embed.asSliceConst(f32), try after.enc_embed.asSliceConst(f32)));
+    if (before.start_latent != null and after.start_latent != null) {
+        max_diff = @max(max_diff, sliceDiff(try before.start_latent.?.asSliceConst(f32), try after.start_latent.?.asSliceConst(f32)));
+    }
+    if (before.top_enc_loop_in_alpha != null and after.top_enc_loop_in_alpha != null) {
+        max_diff = @max(max_diff, sliceDiff(try before.top_enc_loop_in_alpha.?.asSliceConst(f32), try after.top_enc_loop_in_alpha.?.asSliceConst(f32)));
+    }
+    if (before.top_enc_loop_out_alpha != null and after.top_enc_loop_out_alpha != null) {
+        max_diff = @max(max_diff, sliceDiff(try before.top_enc_loop_out_alpha.?.asSliceConst(f32), try after.top_enc_loop_out_alpha.?.asSliceConst(f32)));
+    }
+    for (before.levels, after.levels) |*bl, *al| {
+        max_diff = @max(max_diff, sliceDiff(try bl.encoder.final_norm.asSliceConst(f32), try al.encoder.final_norm.asSliceConst(f32)));
+        max_diff = @max(max_diff, sliceDiff(try bl.decoder.final_norm.asSliceConst(f32), try al.decoder.final_norm.asSliceConst(f32)));
+        max_diff = @max(max_diff, sliceDiff(try bl.converter.weight.asSliceConst(f32), try al.converter.weight.asSliceConst(f32)));
+        max_diff = @max(max_diff, sliceDiff(try bl.converter.bias.asSliceConst(f32), try al.converter.bias.asSliceConst(f32)));
+        switch (bl.chunker) {
+            .concat => {},
+            .rmsnorm_linear => |bc| {
+                const ac = al.chunker.rmsnorm_linear;
+                max_diff = @max(max_diff, sliceDiff(try bc.norm_weight.asSliceConst(f32), try ac.norm_weight.asSliceConst(f32)));
+                max_diff = @max(max_diff, sliceDiff(try bc.proj_weight.asSliceConst(f32), try ac.proj_weight.asSliceConst(f32)));
+                max_diff = @max(max_diff, sliceDiff(try bc.proj_bias.asSliceConst(f32), try ac.proj_bias.asSliceConst(f32)));
+            },
+            .pos_linear => |bc| {
+                const ac = al.chunker.pos_linear;
+                max_diff = @max(max_diff, sliceDiff(try bc.pos_emb.asSliceConst(f32), try ac.pos_emb.asSliceConst(f32)));
+                max_diff = @max(max_diff, sliceDiff(try bc.proj_weight.asSliceConst(f32), try ac.proj_weight.asSliceConst(f32)));
+                max_diff = @max(max_diff, sliceDiff(try bc.proj_bias.asSliceConst(f32), try ac.proj_bias.asSliceConst(f32)));
+            },
+            .linear => |bc| {
+                const ac = al.chunker.linear;
+                max_diff = @max(max_diff, sliceDiff(try bc.proj_weight.asSliceConst(f32), try ac.proj_weight.asSliceConst(f32)));
+                max_diff = @max(max_diff, sliceDiff(try bc.proj_bias.asSliceConst(f32), try ac.proj_bias.asSliceConst(f32)));
+            },
         }
     }
     return max_diff;
@@ -855,6 +942,11 @@ pub fn main(init: std.process.Init) !void {
             \\  --vocab-lr-scale <F>           Differential LR multiplier for unfrozen dec_embed/lm_head (default: 0.15)
             \\  --top-loops <R>                Looped top coarse encoder count R >= 1 (default: 1; R > 1 enables LPT shared-KV)
             \\  --loop-lr-scale <F>            Differential LR multiplier for top_enc_loop.{in,out}_alpha scalars (default: 10.0)
+            \\  --train-mtp-heads <K>          Frozen-backbone MTP head training mode (requires --resume; K in 1..16, e.g. 3)
+            \\  --mtp-steps <N>                Optimizer steps for --train-mtp-heads (default: 1200)
+            \\  --mtp-lr <F>                   Peak AdamW LR for --train-mtp-heads (default: 0.003)
+            \\  --mtp-lambda-ce <F>            Hard-label CE weight for --train-mtp-heads (default: 0.2)
+            \\  --mtp-lambda-kl <F>            Base-model self-distillation Top-64 KL weight for --train-mtp-heads (default: 0.8)
             \\  --lambda-ce <F>                Hard-label CE weight (default: 0.5)
             \\  --lambda-kl <F>                Teacher KL distillation weight (default: 0.5)
             \\  --temp <F>                     Distillation temperature (default: 2.0)
@@ -925,6 +1017,12 @@ pub fn main(init: std.process.Init) !void {
     const num_threads = if (opts.threads > 0) opts.threads else teacher.defaultThreadCount(16);
     const val_corpus_dir = opts.val_corpus_dir orelse opts.corpus_dir;
     const t_pipeline_start = nowNs();
+
+    // Fast path: Frozen-Backbone MTP Head Trainer (`--train-mtp-heads <K> --resume <ckpt.rfrt>`)
+    if (opts.train_mtp_heads > 0) {
+        try runTrainMtpHeads(gpa, io, opts, val_corpus_dir, num_threads, t_pipeline_start, out);
+        return;
+    }
 
     // 1. Load BPE Tokenizer & Dense LlamaForCausalLM Teacher
     const t_load_start = nowNs();
@@ -1926,5 +2024,238 @@ fn runLongContextAudit(
         }
     }
     try out.print("  long_eval_elapsed_s          : {d:.2}s\n\n", .{formatSec(nowNs() -| t0)});
+    try out.flush();
+}
+
+/// Frozen-Backbone Parallel MTP Head Training pipeline (`--train-mtp-heads <K> --resume <ckpt.rfrt>`):
+/// - Loads resumed RFRT checkpoint without needing HF teacher weights.
+/// - Freezes 100% of base PHOTON weights (`frozen_max_delta == 0.0`).
+/// - Trains ONLY `mtp.head.{0..K-1}.proj` (`[D, 2*D]`) on Apple Silicon Metal GPU.
+/// - Verifies exact `0.000` base `val_ppl` change and exports validated `RFRT` v2 checkpoint.
+fn runTrainMtpHeads(
+    gpa: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    val_corpus_dir: []const u8,
+    num_threads: usize,
+    t_pipeline_start: u64,
+    out: *Io.Writer,
+) !void {
+    if (opts.backend != .metal) {
+        try out.writeAll("error: --train-mtp-heads requires --backend metal\n");
+        try out.flush();
+        return error.InvalidArguments;
+    }
+    const resume_path = opts.resume_path orelse return error.InvalidArguments;
+
+    var hf_dir = try Io.Dir.cwd().openDir(io, opts.hf_dir, .{});
+    defer hf_dir.close(io);
+    var tok = try model.BpeTokenizer.openFile(gpa, hf_dir, io, "tokenizer.json");
+    defer tok.deinit();
+
+    var loaded = try generation.loadWeightsFromFile(gpa, Io.Dir.cwd(), io, resume_path);
+    defer loaded.deinit();
+
+    const k_heads = opts.train_mtp_heads;
+    const d_0_dec = loaded.weights.config.d0Dec();
+
+    var base_snapshot = try loaded.weights.clone(gpa);
+    defer base_snapshot.deinit();
+
+    if (loaded.weights.config.mtp_num_heads == 0) {
+        const projs = try gpa.alloc(refract.core.HostTensor, k_heads);
+        var init_cnt: usize = 0;
+        errdefer {
+            for (projs[0..init_cnt]) |*p| p.deinit();
+            gpa.free(projs);
+        }
+        for (0..k_heads) |h| {
+            projs[h] = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{ d_0_dec, 2 * d_0_dec });
+            init_cnt += 1;
+        }
+        loaded.weights.mtp_head_projs = projs;
+        loaded.weights.config.mtp_num_heads = k_heads;
+        try loaded.weights.config.validate();
+    } else if (loaded.weights.config.mtp_num_heads != k_heads) {
+        try out.print("error: resumed checkpoint already has mtp_num_heads={d}, cannot change to {d}\n", .{
+            loaded.weights.config.mtp_num_heads,
+            k_heads,
+        });
+        try out.flush();
+        return error.InvalidArguments;
+    }
+
+    var metal_dev = try metal.Device.initDefault();
+    defer metal_dev.deinit();
+    var train_kernels = try metal.TrainKernelLib.init(&metal_dev);
+    defer train_kernels.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&metal_dev);
+    defer photon_kernels.deinit();
+
+    const effective_precision = metal_distill.TrainPrecision.resolve(opts.train_precision, &train_kernels);
+    const mtp_params: u64 = @as(u64, k_heads) * @as(u64, d_0_dec) * 2 * @as(u64, d_0_dec);
+
+    try out.print("=== Refract Frozen-Backbone MTP Head Trainer (K={d}, +{d} params, precision={s}) ===\n", .{
+        k_heads,
+        mtp_params,
+        effective_precision.name(),
+    });
+    try out.print("gpu={s} resume={s}\ncorpus_dir={s}\nval_corpus_dir={s}\n", .{
+        metal_dev.info.name(),
+        resume_path,
+        opts.corpus_dir,
+        val_corpus_dir,
+    });
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} mtp_steps={d} mtp_lr={d:.5} lambda_ce={d:.2} lambda_kl={d:.2} seed={d}\n", .{
+        opts.seq_len,
+        opts.eval_seq_len,
+        opts.batch_size,
+        opts.mtp_steps,
+        opts.mtp_lr,
+        opts.mtp_lambda_ce,
+        opts.mtp_lambda_kl,
+        opts.seed,
+    });
+    try out.flush();
+
+    const t_corp = nowNs();
+    const train_tokens = try calibrate.loadWikiTextSplitParallel(gpa, io, opts.corpus_dir, "train_", &tok, num_threads);
+    defer gpa.free(train_tokens);
+    const val_tokens = try calibrate.loadWikiTextSplitParallel(gpa, io, val_corpus_dir, "val_", &tok, num_threads);
+    defer gpa.free(val_tokens);
+
+    const train_windows = try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, opts.train_windows_cap);
+    defer gpa.free(train_windows);
+    const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
+    defer gpa.free(val_windows);
+    const long_windows = if (opts.long_eval)
+        try calibrate.buildPackedWindows(gpa, val_tokens, opts.long_eval_seq_len, opts.long_eval_seq_len, 64)
+    else
+        try gpa.alloc([]const u32, 0);
+    defer gpa.free(long_windows);
+
+    try out.print("[1/4] Tokenized corpus: train={d} ({d}x{d}), val={d} ({d}x{d}) in {d:.2}s\n", .{
+        train_tokens.len,
+        train_windows.len,
+        opts.seq_len,
+        val_tokens.len,
+        val_windows.len,
+        opts.eval_seq_len,
+        formatSec(nowNs() -| t_corp),
+    });
+    try out.flush();
+
+    // Base FP32 PPL BEFORE MTP training
+    const base_eval_64 = blk: {
+        var eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev, &train_kernels, &photon_kernels, null, loaded.weights.config, .f32);
+        defer eng.deinit();
+        try eng.uploadWeights(&loaded.weights);
+        break :blk try eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
+    };
+    const base_eval_long: ?@TypeOf(base_eval_64) = if (long_windows.len > 0) blk: {
+        var eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev, &train_kernels, &photon_kernels, null, loaded.weights.config, .f32);
+        defer eng.deinit();
+        try eng.uploadWeights(&loaded.weights);
+        break :blk try eng.evalWindowsMetal(long_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 4);
+    } else null;
+
+    try out.print("[2/4] Base FP32 before MTP: val_ppl_{d}={d:.3}", .{ opts.eval_seq_len, base_eval_64.perplexity });
+    if (base_eval_long) |bl| {
+        try out.print(" val_ppl_{d}={d:.3}", .{ opts.long_eval_seq_len, bl.perplexity });
+    }
+    try out.writeAll("\n");
+    try out.flush();
+
+    // Train ONLY the K lightweight MTP head projections
+    const eval_wins_for_mtp = if (long_windows.len > 0) long_windows[0..@min(long_windows.len, 16)] else val_windows;
+    const mtp_sum = try metal_distill.trainMtpHeadsMetal(
+        gpa,
+        &metal_dev,
+        &train_kernels,
+        &photon_kernels,
+        null,
+        &loaded.weights,
+        train_windows,
+        eval_wins_for_mtp,
+        .{
+            .steps = opts.mtp_steps,
+            .batch_size = opts.batch_size,
+            .eval_batch_size = if (long_windows.len > 0) 4 else 8,
+            .seed = opts.seed,
+            .lr = opts.mtp_lr,
+            .min_lr = @min(opts.mtp_lr * 0.05, 1e-4),
+            .warmup_steps = @min(@max(opts.mtp_steps / 20, 1), 100),
+            .lambda_ce = opts.mtp_lambda_ce,
+            .lambda_kl = opts.mtp_lambda_kl,
+            .log_every = if (opts.log_every > 0) opts.log_every else @max(opts.mtp_steps / 10, 1),
+            .eval_every = if (opts.eval_every > 0) opts.eval_every else @max(opts.mtp_steps / 3, 1),
+            .precision = opts.train_precision,
+        },
+        out,
+    );
+
+    const frozen_delta = try maxAllBaseWeightsDelta(&base_snapshot, &loaded.weights);
+    try out.print("[3/4] MTP Training Done ({d:.2}s, {d} tokens): frozen_max_delta={e:.2} (MUST BE 0.0!)\n", .{
+        formatSec(mtp_sum.elapsed_ns),
+        mtp_sum.tokens_processed,
+        frozen_delta,
+    });
+    if (frozen_delta != 0.0) {
+        try out.writeAll("FATAL: base weights mutated during frozen-backbone MTP training!\n");
+        try out.flush();
+        return error.FrozenWeightsMutated;
+    }
+
+    // Re-verify Base FP32 PPL AFTER MTP training (must be 0.000 unchanged!)
+    const after_eval_64 = blk: {
+        var eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev, &train_kernels, &photon_kernels, null, loaded.weights.config, .f32);
+        defer eng.deinit();
+        try eng.uploadWeights(&loaded.weights);
+        break :blk try eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
+    };
+    const after_eval_long: ?@TypeOf(after_eval_64) = if (long_windows.len > 0) blk: {
+        var eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev, &train_kernels, &photon_kernels, null, loaded.weights.config, .f32);
+        defer eng.deinit();
+        try eng.uploadWeights(&loaded.weights);
+        break :blk try eng.evalWindowsMetal(long_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 4);
+    } else null;
+
+    try out.print("      Base FP32 after MTP : val_ppl_{d}={d:.3} (delta={d:.6})", .{
+        opts.eval_seq_len,
+        after_eval_64.perplexity,
+        @abs(after_eval_64.perplexity - base_eval_64.perplexity),
+    });
+    if (after_eval_long) |al| {
+        try out.print(" val_ppl_{d}={d:.3} (delta={d:.6})", .{
+            opts.long_eval_seq_len,
+            al.perplexity,
+            @abs(al.perplexity - base_eval_long.?.perplexity),
+        });
+    }
+    try out.writeAll("\n");
+
+    const out_fname = opts.out_name orelse "smolphoton-135m-rung4-mtp.rfrt";
+    const exported = try conv_init.exportConvertedCheckpointFile(
+        gpa,
+        io,
+        &loaded.weights,
+        opts.out_dir,
+        out_fname,
+        opts.seed + 401,
+        loaded.max_seq_len,
+    );
+    try out.print("[4/4] Exported RFRT v2 MTP Checkpoint: {s}/{s}\n", .{ opts.out_dir, out_fname });
+    try out.print("      bytes={d} params={d} mtp_num_heads={d} is_synthetic_fixture={} sha256={s}\n", .{
+        exported.byte_size,
+        exported.total_params,
+        loaded.weights.config.mtp_num_heads,
+        exported.is_synthetic_fixture,
+        exported.formatHex(),
+    });
+    try out.print("      Metal device accounting: live_buffers={d} peak_allocated={d} B\n", .{
+        metal_dev.accounting.live_buffer_count,
+        metal_dev.accounting.peak_allocated_bytes,
+    });
+    try out.print("Total pipeline wall-clock: {d:.2}s\n", .{formatSec(nowNs() -| t_pipeline_start)});
     try out.flush();
 }

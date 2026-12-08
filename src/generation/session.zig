@@ -90,6 +90,23 @@ pub const GenerationCounters = struct {
     fallback_to_hiergen_count: u64 = 0,
     fallback_reason: FallbackReason = .none,
 
+    /// MTP parallel self-speculation telemetry inside `dec[1]` (ADR-0005).
+    mtp_verify_steps: u64 = 0,
+    mtp_draft_tokens: u64 = 0,
+    mtp_accepted_tokens: u64 = 0,
+    mtp_head_drafts: [photon.MAX_MTP_HEADS]u64 = @splat(0),
+    mtp_head_accepted: [photon.MAX_MTP_HEADS]u64 = @splat(0),
+
+    pub fn mtpAcceptRate(self: *const GenerationCounters) f64 {
+        if (self.mtp_draft_tokens == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.mtp_accepted_tokens)) / @as(f64, @floatFromInt(self.mtp_draft_tokens));
+    }
+
+    pub fn mtpTokensPerStep(self: *const GenerationCounters) f64 {
+        if (self.mtp_verify_steps == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.tokens_emitted)) / @as(f64, @floatFromInt(self.mtp_verify_steps));
+    }
+
     pub fn reset(self: *GenerationCounters) void {
         self.* = .{};
     }
@@ -110,6 +127,9 @@ pub const SessionConfig = struct {
     /// - `true`: retains lower encoder KV caches so external `appendTokens` can perform an explicit
     ///   counted fallback (or caller can invoke `releaseLowerEncoders()` manually later).
     retain_encoder_for_multiturn: bool = false,
+    /// Enable lossless parallel MTP self-speculation inside `dec[1]` when `cfg.mtp_num_heads > 0`
+    /// and `sampling.mode == .greedy` (ADR-0005). Set `false` (`--no-mtp`) for 1-token baseline comparison.
+    enable_mtp: bool = true,
     /// Deterministic sampling configuration.
     sampling: sampler_mod.SamplingConfig = .{},
 };
@@ -200,6 +220,7 @@ pub const RecGenWeights = struct {
     dec_embed: core.HostTensor,
     lm_head: core.HostTensor,
     start_latent: ?core.HostTensor,
+    mtp_head_projs: ?[]core.HostTensor = null,
     converters: []photon.ConverterWeights, // length L
     decoders: []photon.TransformerStackWeights, // length L
 
@@ -282,6 +303,24 @@ pub const RecGenWeights = struct {
             null;
         errdefer if (start_latent) |*sl| sl.deinit();
 
+        const mtp_head_projs: ?[]core.HostTensor = if (src.mtp_head_projs) |src_projs| blk: {
+            const projs = try allocator.alloc(core.HostTensor, src_projs.len);
+            var mtp_init: usize = 0;
+            errdefer {
+                for (projs[0..mtp_init]) |*p| p.deinit();
+                allocator.free(projs);
+            }
+            for (src_projs, 0..) |*src_p, i| {
+                projs[i] = try cloneHostTensor(allocator, src_p);
+                mtp_init += 1;
+            }
+            break :blk projs;
+        } else null;
+        errdefer if (mtp_head_projs) |projs| {
+            for (projs) |*p| p.deinit();
+            allocator.free(projs);
+        };
+
         const converters = try allocator.alloc(photon.ConverterWeights, num_levels);
         var conv_init: usize = 0;
         errdefer {
@@ -326,6 +365,7 @@ pub const RecGenWeights = struct {
             .dec_embed = dec_embed,
             .lm_head = lm_head,
             .start_latent = start_latent,
+            .mtp_head_projs = mtp_head_projs,
             .converters = converters,
             .decoders = decoders,
             .lower_encoder_bytes_resident = lower_bytes,
@@ -356,6 +396,10 @@ pub const RecGenWeights = struct {
         self.dec_embed.deinit();
         self.lm_head.deinit();
         if (self.start_latent) |*sl| sl.deinit();
+        if (self.mtp_head_projs) |projs| {
+            for (projs) |*p| p.deinit();
+            self.allocator.free(projs);
+        }
         for (self.converters) |*c| c.deinit();
         self.allocator.free(self.converters);
         for (self.decoders) |*d| d.deinit();
@@ -413,6 +457,9 @@ pub const RecGenWeights = struct {
         total += hostTensorBytes(&self.dec_embed);
         total += hostTensorBytes(&self.lm_head);
         if (self.start_latent) |*sl| total += hostTensorBytes(sl);
+        if (self.mtp_head_projs) |projs| {
+            for (projs) |*p| total += hostTensorBytes(p);
+        }
         for (self.converters) |*c| total += converterWeightBytes(c);
         for (self.decoders) |*d| total += stackWeightBytes(d);
         return total;
@@ -535,6 +582,13 @@ pub const WeightsRef = union(enum) {
         return switch (self) {
             .full => |w| &w.levels[lvl].decoder,
             .recgen => |rw| &rw.decoders[lvl],
+        };
+    }
+
+    pub fn mtpHeadProj(self: WeightsRef, head_idx: usize) *const core.HostTensor {
+        return switch (self) {
+            .full => |w| &w.mtp_head_projs.?[head_idx],
+            .recgen => |rw| &rw.mtp_head_projs.?[head_idx],
         };
     }
 };
@@ -815,8 +869,9 @@ pub const GenerationSession = struct {
             dec_init += 1;
         }
 
+        const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1 + @as(usize, cfg.mtp_num_heads);
         var swa_kv: ?KvCache = if (cfg.local_swa_window > 0)
-            try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, @as(usize, cfg.local_swa_window) + 1)
+            try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, swa_ring_cap)
         else
             null;
         errdefer if (swa_kv) |*skv| skv.deinit();
@@ -1023,7 +1078,9 @@ pub const GenerationSession = struct {
         }
         if (self.swa_kv) |*skv| {
             try skv.ensureAllocated();
-            skv.reset();
+            if (skv.k.len > 0) @memset(skv.k, 0.0);
+            if (skv.v.len > 0) @memset(skv.v, 0.0);
+            skv.len = 0;
         }
         self.swa_tokens_written = 0;
         self.active_dec0_chunk_idx = 0;

@@ -721,6 +721,7 @@ pub const MetalPhotonWeights = struct {
     start_latent_offset: u64,
     top_enc_loop_in_alpha_offset: u64 = 0,
     top_enc_loop_out_alpha_offset: u64 = 0,
+    mtp_head_proj_offsets: []MatrixOffset = &.{},
 
     // Residency Group 3 (optional, releasable after multimodal prefill per ADR-0001 §2.5):
     // SigLIP ViT + multimodal projector (`WeightGroup.vision_tower = 3`, null for text-only models).
@@ -757,6 +758,7 @@ pub const MetalPhotonWeights = struct {
         start_latent_offset: u64,
         top_enc_loop_in_alpha_offset: u64,
         top_enc_loop_out_alpha_offset: u64,
+        mtp_head_proj_offsets: []MatrixOffset,
 
         fn init(allocator: std.mem.Allocator, cfg: *const PhotonConfig, precision: WeightPrecision) WeightsError!LayoutPlan {
             const num_levels = cfg.num_levels;
@@ -811,6 +813,17 @@ pub const MetalPhotonWeights = struct {
             const start_latent_offset = try core_b.reserveF32(cfg.d_model);
             const top_enc_loop_in_alpha_offset = if (cfg.top_encoder_loops > 1) try core_b.reserveF32(1) else 0;
             const top_enc_loop_out_alpha_offset = if (cfg.top_encoder_loops > 1) try core_b.reserveF32(1) else 0;
+            const mtp_head_proj_offsets: []MatrixOffset = if (cfg.mtp_num_heads > 0) blk: {
+                const k: usize = @intCast(cfg.mtp_num_heads);
+                const offs = try allocator.alloc(MatrixOffset, k);
+                errdefer allocator.free(offs);
+                const d_dec = cfg.d0Dec();
+                for (offs) |*o| {
+                    o.* = try core_b.reserveLinear(d_dec, 2 * d_dec);
+                }
+                break :blk offs;
+            } else &.{};
+            errdefer if (mtp_head_proj_offsets.len > 0) allocator.free(mtp_head_proj_offsets);
 
             return .{
                 .lower_builder = lower,
@@ -827,6 +840,7 @@ pub const MetalPhotonWeights = struct {
                 .start_latent_offset = start_latent_offset,
                 .top_enc_loop_in_alpha_offset = top_enc_loop_in_alpha_offset,
                 .top_enc_loop_out_alpha_offset = top_enc_loop_out_alpha_offset,
+                .mtp_head_proj_offsets = mtp_head_proj_offsets,
             };
         }
 
@@ -838,6 +852,7 @@ pub const MetalPhotonWeights = struct {
             allocator.free(self.converter_offsets);
             for (self.decoder_offsets) |*s| s.deinit(allocator);
             allocator.free(self.decoder_offsets);
+            if (self.mtp_head_proj_offsets.len > 0) allocator.free(self.mtp_head_proj_offsets);
         }
     };
 
@@ -895,6 +910,13 @@ pub const MetalPhotonWeights = struct {
                 try writeHostTensorAt(core_bytes, plan.top_enc_loop_in_alpha_offset, &src.top_enc_loop_in_alpha.?);
                 try writeHostTensorAt(core_bytes, plan.top_enc_loop_out_alpha_offset, &src.top_enc_loop_out_alpha.?);
             }
+            if (cfg.mtp_num_heads > 0) {
+                const projs = src.mtp_head_projs orelse return error.MissingTensor;
+                const d_dec = cfg.d0Dec();
+                for (plan.mtp_head_proj_offsets, 0..) |mo, head_i| {
+                    try writeHostLinearAt(allocator, core_bytes, mo, precision, &projs[head_i], d_dec, 2 * d_dec);
+                }
+            }
 
             var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
             errdefer lower_buf.deinit();
@@ -931,6 +953,7 @@ pub const MetalPhotonWeights = struct {
             .start_latent_offset = plan.start_latent_offset,
             .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
             .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
+            .mtp_head_proj_offsets = plan.mtp_head_proj_offsets,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = core_tensor_bytes,
             .lower_encoder_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
@@ -1027,6 +1050,11 @@ pub const MetalPhotonWeights = struct {
                 try writeReaderTensorAt(core_bytes, plan.top_enc_loop_in_alpha_offset, reader, "top_enc_loop.in_alpha", .{}, &.{1});
                 try writeReaderTensorAt(core_bytes, plan.top_enc_loop_out_alpha_offset, reader, "top_enc_loop.out_alpha", .{}, &.{1});
             }
+            if (cfg.mtp_num_heads > 0) {
+                for (plan.mtp_head_proj_offsets, 0..) |mo, head_i| {
+                    try writeReaderLinearAt(allocator, core_bytes, mo, precision, reader, "mtp.head.{d}.proj", .{head_i}, d_0_dec, 2 * d_0_dec);
+                }
+            }
 
             var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
             errdefer lower_buf.deinit();
@@ -1065,6 +1093,7 @@ pub const MetalPhotonWeights = struct {
             .start_latent_offset = plan.start_latent_offset,
             .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
             .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
+            .mtp_head_proj_offsets = plan.mtp_head_proj_offsets,
             .vision_tower_group = vision_group,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = expected_core_tensor_bytes,
@@ -1127,6 +1156,7 @@ pub const MetalPhotonWeights = struct {
         self.allocator.free(self.converter_offsets);
         for (self.decoder_offsets) |*s| s.deinit(self.allocator);
         self.allocator.free(self.decoder_offsets);
+        if (self.mtp_head_proj_offsets.len > 0) self.allocator.free(self.mtp_head_proj_offsets);
     }
 
     /// Physically releases the Metal buffer backing `lower_encoder_group` (`enc_embed`,
@@ -1381,5 +1411,10 @@ pub const MetalPhotonWeights = struct {
     pub fn topEncLoopOutAlpha(self: *const MetalPhotonWeights) ?BufferSlice {
         if (self.config.top_encoder_loops <= 1) return null;
         return BufferSlice.at(&self.core_decode_buf, self.top_enc_loop_out_alpha_offset);
+    }
+
+    pub fn mtpHeadProj(self: *const MetalPhotonWeights, head_idx: usize) MetalLinearWeight {
+        std.debug.assert(head_idx < self.mtp_head_proj_offsets.len);
+        return self.mtp_head_proj_offsets[head_idx].linearWeight(&self.core_decode_buf, self.precision);
     }
 };

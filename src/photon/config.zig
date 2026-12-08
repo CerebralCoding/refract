@@ -3,6 +3,8 @@ const core = @import("../core/mod.zig");
 
 /// Maximum supported PHOTON hierarchy depth `L`.
 pub const MAX_LEVELS: usize = 8;
+/// Maximum supported parallel MTP speculation heads `K` inside `dec[1]` (ADR-0005).
+pub const MAX_MTP_HEADS: u32 = 16;
 
 pub const PhotonError = error{
     InvalidHierarchyDepth,
@@ -106,6 +108,9 @@ pub const PhotonConfig = struct {
     /// Number of recurrent passes through the top coarse encoder `enc[L]` with LPT Recursion-1 shared KV (ADR-0004).
     /// `1` = exact canonical PHOTON / Rung 1-2 behavior (zero extra parameters); `R > 1` adds 2 loop gate scalars.
     top_encoder_loops: u32 = 1,
+    /// Number of parallel chunk-conditioned MTP speculation heads in `dec[1]` (ADR-0005).
+    /// `0` = disabled (zero extra parameters); `K > 0` adds `K` `[D, 2*D]` projections in `core_decode_group`.
+    mtp_num_heads: u32 = 0,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -130,6 +135,7 @@ pub const PhotonConfig = struct {
             rec_loss_include_token_level: bool = false,
             local_swa_window: u32 = 0,
             top_encoder_loops: u32 = 1,
+            mtp_num_heads: u32 = 0,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -160,6 +166,7 @@ pub const PhotonConfig = struct {
             .rec_loss_include_token_level = base.rec_loss_include_token_level,
             .local_swa_window = base.local_swa_window,
             .top_encoder_loops = base.top_encoder_loops,
+            .mtp_num_heads = base.mtp_num_heads,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
@@ -254,6 +261,9 @@ pub const PhotonConfig = struct {
             return error.InvalidHyperparameter;
         }
         if (self.top_encoder_loops == 0) {
+            return error.InvalidHyperparameter;
+        }
+        if (self.mtp_num_heads > MAX_MTP_HEADS) {
             return error.InvalidHyperparameter;
         }
 

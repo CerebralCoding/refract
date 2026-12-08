@@ -395,7 +395,7 @@ pub fn stepSwaDec0Token(
     std.debug.assert(pref_cache.len == r_1);
     const swa_cache = &(session.swa_kv.?);
     const ring_cap = swa_cache.capacity;
-    std.debug.assert(ring_cap == swa_window + 1);
+    std.debug.assert(ring_cap >= swa_window + 1);
 
     const p = session.swa_tokens_written;
     const write_slot = p % ring_cap;
@@ -518,11 +518,164 @@ pub fn stepSwaDec0Token(
     }
 
     session.swa_tokens_written = p + 1;
-    swa_cache.len = @min(session.swa_tokens_written, ring_cap);
+    swa_cache.len = @min(session.swa_tokens_written, swa_window + 1);
     session.counters.decoder_local_steps[0] += 1;
 
     const final_norm = try stack.final_norm.asSliceConst(f32);
     ops.rmsNormVec(h, final_norm, cfg.norm_eps, out_vec);
+}
+
+/// Batched split-region SWA verification step for `dec[1]` (`M = 1 .. 1 + K`, ADR-0005).
+/// Runs `M` consecutive candidate tokens `[tok_0 .. tok_{M-1}]` at global positions `p_start .. p_start + M - 1`
+/// (RoPE `p + R_1`) in one pass against ephemeral `U_k` + persistent `swa_kv` ring (`ring_cap = W + 1 + K`),
+/// producing bit-identical outputs to calling `stepSwaDec0Token` sequentially `M` times.
+/// Does NOT advance `session.swa_tokens_written` or `swa_cache.len` — caller commits the accepted prefix `n_ingested`!
+pub fn stepSwaDec0TokensBatch(
+    session: *GenerationSession,
+    tok_embs: []const f32,
+    m: usize,
+    out_vecs: []f32,
+) Error!void {
+    const allocator = session.allocator;
+    const cfg = session.modelConfig();
+    const stack = session.weights_ref.decoder(0);
+    const d = cfg.d_model;
+    const r_1 = cfg.prefix_lens[0];
+    const swa_window: usize = cfg.local_swa_window;
+    std.debug.assert(swa_window > 0 and m >= 1 and tok_embs.len == m * d and out_vecs.len == m * d);
+
+    const pref_cache = &session.dec_kv[0];
+    std.debug.assert(pref_cache.len == r_1);
+    const swa_cache = &(session.swa_kv.?);
+    const ring_cap = swa_cache.capacity;
+    // Strict ring isolation guarantee (ADR-0005): writing `m` tokens must never overwrite live `[p_start - W .. p_start - 1]`.
+    std.debug.assert(ring_cap >= swa_window + m);
+
+    const p_start = session.swa_tokens_written;
+    const n_heads = cfg.n_heads;
+    const n_kv_heads = cfg.n_kv_heads;
+    const head_dim = cfg.head_dim;
+    const q_dim = n_heads * head_dim;
+    const kv_dim = n_kv_heads * head_dim;
+    const group_size = n_heads / n_kv_heads;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    const h = try allocator.alloc(f32, m * d);
+    defer allocator.free(h);
+    const normed = try allocator.alloc(f32, m * d);
+    defer allocator.free(normed);
+    const sub_out = try allocator.alloc(f32, m * d);
+    defer allocator.free(sub_out);
+    const q_buf = try allocator.alloc(f32, m * q_dim);
+    defer allocator.free(q_buf);
+    const k_buf = try allocator.alloc(f32, m * kv_dim);
+    defer allocator.free(k_buf);
+    const v_buf = try allocator.alloc(f32, m * kv_dim);
+    defer allocator.free(v_buf);
+    const ctx_buf = try allocator.alloc(f32, m * q_dim);
+    defer allocator.free(ctx_buf);
+    const scores = try allocator.alloc(f32, r_1 + swa_window + 1);
+    defer allocator.free(scores);
+
+    @memcpy(h, tok_embs);
+
+    for (stack.layers, 0..) |*layer, layer_idx| {
+        const attn_norm = try layer.attn_norm.asSliceConst(f32);
+        const w_q = try layer.w_q.asSliceConst(f32);
+        const w_k = try layer.w_k.asSliceConst(f32);
+        const w_v = try layer.w_v.asSliceConst(f32);
+        const w_o = try layer.w_o.asSliceConst(f32);
+
+        ops.rmsNormRows(h, attn_norm, cfg.norm_eps, m, d, normed);
+        ops.linear(normed, w_q, null, m, d, q_dim, q_buf);
+        ops.linear(normed, w_k, null, m, d, kv_dim, k_buf);
+        ops.linear(normed, w_v, null, m, d, kv_dim, v_buf);
+
+        ops.applyRopeInPlace(q_buf, m, n_heads, head_dim, p_start + r_1, cfg.rope_theta);
+        ops.applyRopeInPlace(k_buf, m, n_kv_heads, head_dim, p_start + r_1, cfg.rope_theta);
+
+        // Write speculative tokens' (K, V) into slots `(p_start + qi) % ring_cap`.
+        const ring_k_mut = swa_cache.layerKMut(layer_idx);
+        const ring_v_mut = swa_cache.layerVMut(layer_idx);
+        for (0..m) |qi| {
+            const write_slot = (p_start + qi) % ring_cap;
+            @memcpy(ring_k_mut[write_slot * kv_dim .. (write_slot + 1) * kv_dim], k_buf[qi * kv_dim .. (qi + 1) * kv_dim]);
+            @memcpy(ring_v_mut[write_slot * kv_dim .. (write_slot + 1) * kv_dim], v_buf[qi * kv_dim .. (qi + 1) * kv_dim]);
+        }
+
+        const pref_k = pref_cache.layerKConst(layer_idx);
+        const pref_v = pref_cache.layerVConst(layer_idx);
+        const ring_k = swa_cache.layerKConst(layer_idx);
+        const ring_v = swa_cache.layerVConst(layer_idx);
+
+        for (0..m) |qi| {
+            const p = p_start + qi;
+            const q_start: usize = if (p > swa_window) p - swa_window else 0;
+            const tok_keys = p - q_start + 1;
+            const total_keys = r_1 + tok_keys;
+
+            for (0..n_heads) |hd_idx| {
+                const kv_h = hd_idx / group_size;
+                const q_vec = q_buf[(qi * n_heads + hd_idx) * head_dim ..][0..head_dim];
+
+                var max_score: f32 = -std.math.inf(f32);
+                for (0..r_1) |kr| {
+                    const k_vec = pref_k[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    var dot: f32 = 0.0;
+                    for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
+                    const s = dot * scale;
+                    scores[kr] = s;
+                    if (s > max_score) max_score = s;
+                }
+                for (0..tok_keys) |ti| {
+                    const slot = (q_start + ti) % ring_cap;
+                    const k_vec = ring_k[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    var dot: f32 = 0.0;
+                    for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
+                    const s = dot * scale;
+                    scores[r_1 + ti] = s;
+                    if (s > max_score) max_score = s;
+                }
+
+                var sum_exp: f32 = 0.0;
+                for (0..total_keys) |idx| {
+                    const e = @exp(scores[idx] - max_score);
+                    scores[idx] = e;
+                    sum_exp += e;
+                }
+                const inv_sum = 1.0 / sum_exp;
+
+                const out_head = ctx_buf[(qi * n_heads + hd_idx) * head_dim ..][0..head_dim];
+                @memset(out_head, 0.0);
+                for (0..r_1) |kr| {
+                    const prob = scores[kr] * inv_sum;
+                    const v_vec = pref_v[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
+                }
+                for (0..tok_keys) |ti| {
+                    const slot = (q_start + ti) % ring_cap;
+                    const prob = scores[r_1 + ti] * inv_sum;
+                    const v_vec = ring_v[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
+                }
+            }
+        }
+
+        ops.linear(ctx_buf, w_o, null, m, q_dim, d, sub_out);
+        for (0..m * d) |i| h[i] += sub_out[i];
+
+        const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
+        const w_gate = try layer.w_gate.asSliceConst(f32);
+        const w_up = try layer.w_up.asSliceConst(f32);
+        const w_down = try layer.w_down.asSliceConst(f32);
+
+        ops.rmsNormRows(h, ffn_norm, cfg.norm_eps, m, d, normed);
+        try ops.swigluFfn(allocator, normed, w_gate, w_up, w_down, m, d, cfg.d_ff, sub_out);
+        for (0..m * d) |i| h[i] += sub_out[i];
+    }
+
+    const final_norm = try stack.final_norm.asSliceConst(f32);
+    ops.rmsNormRows(h, final_norm, cfg.norm_eps, m, d, out_vecs);
 }
 
 /// Resets bounded local decoder KV caches and runs converter + prefix prefill top-down
@@ -979,6 +1132,7 @@ pub fn prefillCore(
                 .swa_ring_k = swa_cache.k,
                 .swa_ring_v = swa_cache.v,
                 .swa_ring_stride = swa_cache.capacity * kv_dim,
+                .swa_ring_cap = swa_cache.capacity,
             };
 
             try ops.swaDecoderStackForward(
@@ -1002,7 +1156,7 @@ pub fn prefillCore(
             ops.lmHeadForward(last_tok_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
 
             session.swa_tokens_written = active_prompt.len;
-            swa_cache.len = @min(active_prompt.len, swa_cache.capacity);
+            swa_cache.len = @min(active_prompt.len, @as(usize, cfg.local_swa_window) + 1);
             session.active_dec0_chunk_idx = q_counts[1];
 
             if (r_counts[0] > 0) {

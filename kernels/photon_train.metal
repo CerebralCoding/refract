@@ -158,6 +158,17 @@ struct BatchedSwaAttnParams {
     uint _pad;
 };
 
+struct MtpCeTopkKlParams {
+    uint num_rows;
+    uint vocab_size;
+    uint top_k;
+    uint do_backward;
+    float scale_ce;
+    float scale_kl;
+    uint _pad0;
+    uint _pad1;
+};
+
 // ---------------------------------------------------------------------------
 // 1. Forward Tiled SIMD-group GEMM:
 //    Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]
@@ -2922,5 +2933,144 @@ kernel void batched_swa_prefix_attn_bwd_dkv_f32(
                 dv_vec[d] = dv_reg[r];
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Dense-Row MTP Cross-Entropy + Base-Model Top-K Self-Distillation KL
+//     Operates on dense rows [0 .. num_rows - 1] (no p == 0 skip or p - 1 shift):
+//     - Computes exact CE on `target_tokens[row]`
+//     - Computes exact Top-K KL against `base_top_ids/probs[row, 0..top_k-1]` (T = 1.0)
+//     - Records `row_match_out[row] = 1` iff `argmax(mtp_logits[row]) == base_top_ids[row, 0]`
+//     - Writes exact analytical `d_logits[row, 0..vocab_size-1]` when `do_backward != 0`
+// ---------------------------------------------------------------------------
+
+kernel void mtp_ce_topk_kl_f32(
+    device const float* mtp_logits [[buffer(0)]],
+    device const uint* target_tokens [[buffer(1)]],
+    device const uint* base_top_ids [[buffer(2)]],
+    device const float* base_top_probs [[buffer(3)]],
+    device float* d_logits [[buffer(4)]],
+    device float* row_nll_out [[buffer(5)]],
+    device float* row_kl_out [[buffer(6)]],
+    device uint* row_match_out [[buffer(7)]],
+    constant MtpCeTopkKlParams& params [[buffer(8)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    if (tg_id >= params.num_rows) {
+        return;
+    }
+
+    const size_t row_off = (size_t)tg_id * (size_t)params.vocab_size;
+    device const float* l_row = mtp_logits + row_off;
+
+    threadgroup float sg_val[32];
+    threadgroup uint sg_id[32];
+
+    // Pass 1: row max + exact lowest-ID argmax
+    float local_max = -INFINITY;
+    uint local_id = 0xFFFFFFFFu;
+    for (uint v = tid; v < params.vocab_size; v += tg_size) {
+        const float lv = l_row[v];
+        if (lv > local_max || (lv == local_max && v < local_id)) {
+            local_max = lv;
+            local_id = v;
+        }
+    }
+    const float sg_m = simd_max(local_max);
+    const uint sg_cand = (local_max == sg_m) ? local_id : 0xFFFFFFFFu;
+    const uint sg_best = simd_min(sg_cand);
+    if (simd_lane == 0u) {
+        sg_val[simd_id] = sg_m;
+        sg_id[simd_id] = sg_best;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float lv = (simd_lane < simd_groups) ? sg_val[simd_lane] : -INFINITY;
+        const float gm = simd_max(lv);
+        const uint lid = (simd_lane < simd_groups && lv == gm) ? sg_id[simd_lane] : 0xFFFFFFFFu;
+        const uint gbest = simd_min(lid);
+        if (simd_lane == 0u) {
+            sg_val[0] = gm;
+            sg_id[0] = gbest;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float row_max = sg_val[0];
+    const uint pred_id = sg_id[0];
+
+    // Pass 2: Kahan-summed exp(logit - row_max)
+    float local_sum = 0.0f;
+    float comp = 0.0f;
+    for (uint v = tid; v < params.vocab_size; v += tg_size) {
+        const float e = exp(l_row[v] - row_max);
+        const float y = e - comp;
+        const float t = local_sum + y;
+        comp = (t - local_sum) - y;
+        local_sum = t;
+    }
+    const float sg_s = simd_sum(local_sum);
+    if (simd_lane == 0u) {
+        sg_val[simd_id] = sg_s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float ls = (simd_lane < simd_groups) ? sg_val[simd_lane] : 0.0f;
+        const float tot = simd_sum(ls);
+        if (simd_lane == 0u) {
+            sg_val[0] = tot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float sum_exp = sg_val[0];
+    const float inv_sum = 1.0f / sum_exp;
+    const float log_sum = log(sum_exp);
+    const bool use_kl = (params.top_k > 0u) && (params.scale_kl > 0.0f);
+    const float total_scale = params.scale_ce + (use_kl ? params.scale_kl : 0.0f);
+
+    if (params.do_backward != 0u) {
+        device float* d_row = d_logits + row_off;
+        for (uint v = tid; v < params.vocab_size; v += tg_size) {
+            d_row[v] = total_scale * exp(l_row[v] - row_max) * inv_sum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tid == 0u) {
+        const uint tgt = target_tokens[tg_id];
+        const float log_p_tgt = (l_row[tgt] - row_max) - log_sum;
+        row_nll_out[tg_id] = -log_p_tgt;
+        if (params.do_backward != 0u && params.scale_ce > 0.0f) {
+            d_logits[row_off + (size_t)tgt] -= params.scale_ce;
+        }
+
+        const size_t k_off = (size_t)tg_id * (size_t)params.top_k;
+        const uint base_argmax = (params.top_k > 0u) ? base_top_ids[k_off] : tgt;
+        row_match_out[tg_id] = (pred_id == base_argmax) ? 1u : 0u;
+
+        float kl = 0.0f;
+        if (params.top_k > 0u) {
+            for (uint j = 0u; j < params.top_k; ++j) {
+                const uint id = base_top_ids[k_off + (size_t)j];
+                const float bp = base_top_probs[k_off + (size_t)j];
+                if (bp > 0.0f) {
+                    const float log_p_s = (l_row[id] - row_max) - log_sum;
+                    kl += bp * (log(bp) - log_p_s);
+                    if (params.do_backward != 0u && use_kl) {
+                        d_logits[row_off + (size_t)id] -= params.scale_kl * bp;
+                    }
+                }
+            }
+        }
+        row_kl_out[tg_id] = kl;
     }
 }

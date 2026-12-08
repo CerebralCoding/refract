@@ -180,3 +180,53 @@ Both checkpoints pass `refract inspect` (`validation_status: VALID`, `RFRT v2`, 
 - `zig build -Dmetal-std=metal4.1`: PASS
 - `zig build -Doptimize=ReleaseFast`: PASS
 - `zig build test --summary all` (live Apple M5 Max): **133/133 tests passed** (all 128 existing canonical/vision/SWA/Rung-2 tests untouched & passing + 5 new Rung 3 tests in `tests/rung3_test.zig` covering zero-shock identity, non-zero causality & exact `1×` KV invariance, CPU/Metal/INT8/INT8-KV/lower-release parity, `RFRT` v2 `FLAG_HAS_LOOPED_TOP_ENCODER` anti-spoofing, and exact BPTT central finite-diff + CPU-vs-Metal gradient parity, `live_buffer_count == 0`).
+
+---
+
+## 8. Rung 4 — Lossless 4-Token Parallel MTP Self-Speculation inside `dec[1]` (`ADR-0005`)
+
+### 8.1 Design & Implementation
+
+- **Contract:** [docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md](../docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md)
+- **Config-gated (`mtp_num_heads: u32 = 0`):** `0` = disabled (zero extra parameters, 100% canonical PHOTON and Rung 1–3 untouched). When `K = 3` (for `C_1 = 4`), adds `3` FP32 matrices `mtp.head.{0..2}.proj` of shape `[576, 1152]` (`+1,990,656` params, `+7.96 MB` FP32 / **`+1.905 MiB` INT8**, `RFRT` v2 `FLAG_HAS_MTP_HEADS = 1 << 4`, `u16 mtp_num_heads` at `meta_bytes[30..32]`, stored in `core_decode_group`). Reuses the existing `dec[1].final_norm` and `lm_head` (zero duplicate 49K-vocab tables).
+- **1-CB Fused Draft + Verify on Apple Silicon Metal:**
+  - Stage A (`M = n_draft <= 3`): `z = concat(h_base, U_k^(1)[0])` -> parallel `delta_i = proj_i @ z` -> `h_draft_i = RMSNorm(h_base + delta_i)` -> single batched `lm_head` (`M = n_draft`) + GPU `argmax_rows_f32` (exact lowest-ID tie-breaking).
+  - Stage B (`M = 1 + n_draft <= 4`): feeds `[tok_curr, d_1, ..., d_{n_draft}]` through `dec[1]` + `lm_head` + `argmax_rows_f32` in the **same Metal CommandBuffer** using coalesced small-M kernels (`matvec_small_m_f32` and `matvec_i8_per_row_small_m_f32`, reading each weight row once with `0.0` bit-exact parity vs `M = 1`).
+  - Stage C: exact greedy prefix acceptance + exact `swa_kv` ring cursor (`W + 1 + K` slots) & `dec_kv` rollback (rejected draft KV slots never contaminate accepted state). Pending `W > 0` chunk rollovers fold into the next step's CB so every decode step (including `n_draft == 0` chunk boundaries) is strictly **1 CommandBuffer**.
+- **Frozen-Backbone MTP Trainer (`--train-mtp-heads 3`):** Resumed from Rung 3 champion `smolphoton-135m-rung3-ctrl-r1.rfrt` (`val_ppl_64 = 69.225`, `val_ppl_512 = 41.325`), froze 100% of base PHOTON parameters, and trained ONLY `mtp.head.{0..2}.proj` for `1,500` steps (`B = 16, T = 512`, `12.26M` tokens from gitignored `distill-corpus-25m`, `240.8s` on Apple M5 Max BF16-NAX, `lr = 3e-3 -> 1e-4`, `0.2 CE + 0.8 Top-64 base-model KL` at `T = 1.0`).
+
+### 8.2 Frozen-Backbone Training & Quality Verification
+
+- Exported gitignored `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-135m-rung4-mtp.rfrt` (`669,926,304 B`, `167,476,608` params, `mtp_num_heads = 3`, `is_synthetic_fixture = false`, `sha256 = 899ae27f854fde00e6b9bfd9e4e01277774711ebb1aeb119674bcd8821514458`).
+- **`frozen_max_delta = 0.00e0`** across 100% of base PHOTON tensors.
+- Base FP32 WikiText-2 validation PPL: **`val_ppl_64 = 69.225` (`delta = 0.000000`)**, **`val_ppl_512 = 41.325` (`delta = 0.000000`)**.
+- Held-out WikiText-2 (`T = 512`) MTP head progression (`step 0 -> step 1500`):
+  - Head `+1`: match `3.9% -> 26.7%`, KL `13.880 -> 2.428`
+  - Head `+2`: match `2.2% -> 16.9%`, KL `15.142 -> 3.042`
+  - Head `+3`: match `2.6% -> 13.3%`, KL `15.277 -> 3.312`
+  - Chunk-start expected `tau`: `1.046 -> 1.343` tokens/step.
+- Standalone `refract parity --mtp --mode recgen --release-lower-encoders --max-tokens 16`: **PASS** (`overall = 5.198e-5 <= 1e-4`, `tokens match = true`, `counters_match = true`, `lower_encoder_decode_dispatches = 0`, `metal_alloc_freed = 149,480,448 B`).
+
+### 8.3 Live Apple M5 Max Speedup Benchmark (`--no-mtp` vs `--mtp`)
+
+All runs serialized standalone via `./zig-out/bin/refract generate` on `smolphoton-135m-rung4-mtp.rfrt` (`--mode recgen --release-lower-encoders --kv-quant i8 --max-tokens 128 --stats`). Every single `--mtp` run produced **128/128 bit-identical greedy tokens** to `--no-mtp`, `0` lower-encoder decode dispatches, and live INT8 post-release weight delta **`+1,997,568 B` (`+1.91 MiB`)** (`driver_current = 226.8 MB` vs Rung 3 `223.4 MB`, `+3.27 MiB` total including `+3` SWA ring slots & MTP scratch):
+
+| Prompt | Quant | `--no-mtp` `decode_tok/s` | `--mtp` `decode_tok/s` | Net Speedup | `tau` (tok/step) | Per-Head Accept (`+1` / `+2` / `+3`) | `decode_cbs` | Bit-Identical |
+|---|---|---|---|---|---|---|---|---|
+| Short (`5` tok) | `f32` | `733.3` | **`843.5`** | **`+15.0%`** (`1.15×`) | `1.407` | `36.2%` / `16.7%` / `12.9%` | `128 -> 92` | 128/128 |
+| Short (`5` tok) | `i8` | `1116.7` | **`1166.5`** | **`+4.5%`** (`1.04×`) | `1.391` | `37.7%` / `18.0%` / `3.2%` | `128 -> 93` | 128/128 |
+| Short (`5` tok) | `i8-nax16` | `1063.9` | **`1159.3`** | **`+9.0%`** (`1.09×`) | `1.391` | `37.7%` / `18.0%` / `3.2%` | `128 -> 93` | 128/128 |
+| Prose (`38` tok) | `i8` | **`1052.6`** | `1049.4` | `-0.3%` (`1.00×`) | `1.231` | `24.7%` / `9.3%` / `0.0%` | `128 -> 105` | 128/128 |
+| Long WT2 (`2,648` tok) | `f32` | **`716.1`** | `685.4` | `-4.3%` (`0.96×`) | `1.153` | `19.8%` / `1.6%` / `0.0%` | `128 -> 112` | 128/128 |
+| Long WT2 (`2,648` tok) | `i8` | **`949.5`** | `929.6` | `-2.1%` (`0.98×`) | `1.174` | `22.8%` / `1.6%` / `0.0%` | `128 -> 110` | 128/128 |
+| Long WT2 (`2,648` tok) | `i8-nax16` | **`938.2`** | `929.2` | `-1.0%` (`0.99×`) | `1.174` | `22.8%` / `1.6%` / `0.0%` | `128 -> 110` | 128/128 |
+
+### 8.4 Root-Cause Diagnosis & Honest Verdict
+
+- **Why parallel single-projection MTP wins at `tau >= 1.39` (`+4.5%` to `+15.0%`) but loses at `tau = 1.15–1.23` (`-0.3%` to `-4.3%`):**
+  1. **`lm_head` bandwidth dominance at 135M scale:** For SmolLM2's `49,152`-token vocabulary, `lm_head` in INT8 is `28.5 MB` — nearly **49%** of total per-token decode bandwidth (`dec[1]` 7 layers ≈ `30 MB`). Running `lm_head` twice per step (Stage A draft + Stage B verify) reads `~89 MB/step` vs `58.5 MB/tok`, setting a bandwidth break-even around `tau ≈ 1.30` (`f32`) / `1.35` (`i8`). (At `1B–7B` scale where `dec[1]` dominates `lm_head` by `8–10×`, `tau = 1.34` would already yield `+25–30%` wall-clock speedup.)
+  2. **Missing token-embedding conditioning (`tok_curr`, `d_1`):** Purely parallel heads conditioned only on `(h_base, U_k^(1)[0])` must predict `t_{p+1}, t_{p+2}, t_{p+3}` without seeing `embed(tok_curr)` (which is already known at draft time!) or `embed(d_1)`, capping long-context prose acceptance at `19.8–22.8%` (`+1`) and `1.6%` (`+2`).
+- **Honest Verdict: DROP FROM DEFAULT (KEEP OPT-IN via `--mtp`).**
+  - Because `--mtp` does not beat standard 1-token `dec[1]` across all workloads on live Apple M5 Max (`+4.5%` to `+15.0%` on short prompts, but `-1.0%` to `-4.3%` on 2,648-token WikiText-2 prose), CLI default `enable_mtp` is set to `false` (opt-in via explicit `--mtp`).
+  - All Rung 4 infrastructure (`RFRT` v2 `FLAG_HAS_MTP_HEADS`, coalesced small-M FP32/INT8 kernels, 100% lossless CPU/Metal 1-CB speculation + SWA rollback, frozen-backbone MTP trainer, and `tests/rung4_test.zig`) is retained cleanly with zero regression on canonical PHOTON and Rung 1–3 (`138/138` tests pass).
+  - Active quality & speed champion remains `smolphoton-135m-rung3-ctrl-r1.rfrt` (`val_ppl_64 = 69.225`, `val_ppl_512 = 41.325`), with `smolphoton-135m-rung4-mtp.rfrt` available for opt-in `--mtp` workloads (`0.000` PPL delta).

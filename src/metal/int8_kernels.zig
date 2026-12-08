@@ -143,6 +143,7 @@ pub const Int8KernelLib = struct {
 
     library: Library,
     matvec_i8_per_row_f32: Pipeline,
+    matvec_i8_per_row_small_m_f32: Pipeline,
     matvec_i8_group_f32: Pipeline,
     matmul_i8_per_row_f32: Pipeline,
     matmul_i8_group_f32: Pipeline,
@@ -161,6 +162,9 @@ pub const Int8KernelLib = struct {
 
         var matvec_i8_per_row_f32 = try library.createPipeline("matvec_i8_per_row_f32");
         errdefer matvec_i8_per_row_f32.deinit();
+
+        var matvec_i8_per_row_small_m_f32 = try library.createPipeline("matvec_i8_per_row_small_m_f32");
+        errdefer matvec_i8_per_row_small_m_f32.deinit();
 
         var matvec_i8_group_f32 = try library.createPipeline("matvec_i8_group_f32");
         errdefer matvec_i8_group_f32.deinit();
@@ -199,6 +203,7 @@ pub const Int8KernelLib = struct {
         return .{
             .library = library,
             .matvec_i8_per_row_f32 = matvec_i8_per_row_f32,
+            .matvec_i8_per_row_small_m_f32 = matvec_i8_per_row_small_m_f32,
             .matvec_i8_group_f32 = matvec_i8_group_f32,
             .matmul_i8_per_row_f32 = matmul_i8_per_row_f32,
             .matmul_i8_group_f32 = matmul_i8_group_f32,
@@ -216,6 +221,7 @@ pub const Int8KernelLib = struct {
         self.matmul_i8_group_f32.deinit();
         self.matmul_i8_per_row_f32.deinit();
         self.matvec_i8_group_f32.deinit();
+        self.matvec_i8_per_row_small_m_f32.deinit();
         self.matvec_i8_per_row_f32.deinit();
         self.library.deinit();
     }
@@ -275,6 +281,48 @@ pub const Int8KernelLib = struct {
         try enc.dispatchThreadgroups(
             &self.matvec_i8_per_row_f32,
             .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x.binding(0), w_i8.binding(1), scales.binding(2), bias_slice.binding(3), out.binding(4) },
+            &.{BytesBinding.fromValue(LinearI8Params, &params, 5)},
+        );
+    }
+
+    /// Encodes bandwidth-optimal small-M (`2 <= m <= 4`) per-row INT8 matvec (ADR-0005).
+    /// Reads each `W_i8` row once across all `m` rows in exact `matvec_i8_per_row_f32` K-order.
+    pub fn encodeMatvecPerRowSmallM(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w_i8: BufferSlice,
+        scales: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or m > 4) return error.InvalidThreadgroupSize;
+        const simd_w: u64 = self.matvec_i8_per_row_small_m_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearI8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .group_size = try checkedU32(k),
+            .num_groups = 1,
+            .has_bias = if (bias != null) 1 else 0,
+        };
+
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+        const bias_slice = bias orelse x;
+
+        try enc.dispatchThreadgroups(
+            &self.matvec_i8_per_row_small_m_f32,
+            .{ tg_grid_x, 1, 1 },
             .{ simd_w * simd_groups, 1, 1 },
             &.{ x.binding(0), w_i8.binding(1), scales.binding(2), bias_slice.binding(3), out.binding(4) },
             &.{BytesBinding.fromValue(LinearI8Params, &params, 5)},
@@ -533,6 +581,9 @@ pub const Int8KernelLib = struct {
         if (m == 0 or n == 0) return;
         if (m == 1) {
             return self.encodeMatvecPerRow(enc, x, w_i8, scales, bias, out, m, n, k);
+        }
+        if (m <= 4) {
+            return self.encodeMatvecPerRowSmallM(enc, x, w_i8, scales, bias, out, m, n, k);
         }
         if (m >= nax_min_m and self.hasNax()) {
             return self.encodeMatmulNaxPerRow(enc, x, w_i8, scales, bias, out, m, n, k);

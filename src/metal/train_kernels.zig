@@ -165,6 +165,17 @@ pub const BatchedSwaAttnParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const MtpCeTopkKlParams = extern struct {
+    num_rows: u32,
+    vocab_size: u32,
+    top_k: u32,
+    do_backward: u32,
+    scale_ce: f32,
+    scale_kl: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
@@ -179,6 +190,7 @@ comptime {
     std.debug.assert(@sizeOf(TopKExtractParams) == 32);
     std.debug.assert(@sizeOf(BatchedSwaRopeParams) == 48);
     std.debug.assert(@sizeOf(BatchedSwaAttnParams) == 48);
+    std.debug.assert(@sizeOf(MtpCeTopkKlParams) == 32);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -220,6 +232,7 @@ pub const TrainKernelLib = struct {
     batched_swa_prefix_attn_fwd_f32: Pipeline,
     batched_swa_prefix_attn_bwd_dq_f32: Pipeline,
     batched_swa_prefix_attn_bwd_dkv_f32: Pipeline,
+    mtp_ce_topk_kl_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -306,6 +319,9 @@ pub const TrainKernelLib = struct {
         var batched_swa_prefix_attn_bwd_dkv_f32 = try library.createPipeline("batched_swa_prefix_attn_bwd_dkv_f32");
         errdefer batched_swa_prefix_attn_bwd_dkv_f32.deinit();
 
+        var mtp_ce_topk_kl_f32 = try library.createPipeline("mtp_ce_topk_kl_f32");
+        errdefer mtp_ce_topk_kl_f32.deinit();
+
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
         errdefer if (cast_f32_to_bf16) |*p| p.deinit();
@@ -361,6 +377,7 @@ pub const TrainKernelLib = struct {
             .batched_swa_prefix_attn_fwd_f32 = batched_swa_prefix_attn_fwd_f32,
             .batched_swa_prefix_attn_bwd_dq_f32 = batched_swa_prefix_attn_bwd_dq_f32,
             .batched_swa_prefix_attn_bwd_dkv_f32 = batched_swa_prefix_attn_bwd_dkv_f32,
+            .mtp_ce_topk_kl_f32 = mtp_ce_topk_kl_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -374,6 +391,7 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.mtp_ce_topk_kl_f32.deinit();
         self.batched_swa_prefix_attn_bwd_dkv_f32.deinit();
         self.batched_swa_prefix_attn_bwd_dq_f32.deinit();
         self.batched_swa_prefix_attn_fwd_f32.deinit();
@@ -1503,6 +1521,62 @@ pub const TrainKernelLib = struct {
                 dv.binding(6),
             },
             &.{BytesBinding.fromValue(BatchedSwaAttnParams, &params, 7)},
+        );
+    }
+
+    /// Encodes dense-row MTP cross-entropy + base-model Top-K self-distillation KL + greedy match count.
+    pub fn encodeMtpCeTopkKl(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        mtp_logits: BufferSlice,
+        target_tokens: BufferSlice,
+        base_top_ids: ?BufferSlice,
+        base_top_probs: ?BufferSlice,
+        d_logits: BufferSlice,
+        row_nll_out: BufferSlice,
+        row_kl_out: BufferSlice,
+        row_match_out: BufferSlice,
+        num_rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+        do_backward: bool,
+        scale_ce: f32,
+        scale_kl: f32,
+    ) MetalError!void {
+        if (num_rows == 0 or vocab_size == 0) return;
+
+        const params = MtpCeTopkKlParams{
+            .num_rows = try checkedU32(num_rows),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .do_backward = if (do_backward) 1 else 0,
+            .scale_ce = scale_ce,
+            .scale_kl = scale_kl,
+        };
+
+        const simd_w: u64 = @max(@as(u64, 1), self.mtp_ce_topk_kl_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.mtp_ce_topk_kl_f32.max_total_threads_per_threadgroup);
+        const aligned_v = divCeilU64(@intCast(vocab_size), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_v));
+
+        const ids_slice = base_top_ids orelse target_tokens;
+        const probs_slice = base_top_probs orelse mtp_logits;
+
+        try enc.dispatchThreadgroups(
+            &self.mtp_ce_topk_kl_f32,
+            .{ @intCast(num_rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                mtp_logits.binding(0),
+                target_tokens.binding(1),
+                ids_slice.binding(2),
+                probs_slice.binding(3),
+                d_logits.binding(4),
+                row_nll_out.binding(5),
+                row_kl_out.binding(6),
+                row_match_out.binding(7),
+            },
+            &.{BytesBinding.fromValue(MtpCeTopkKlParams, &params, 8)},
         );
     }
 };

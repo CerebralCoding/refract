@@ -20,6 +20,7 @@ pub const SPEC_VERSION_FIELD_LEN: usize = 16;
 pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
 
 pub const MAX_LEVELS: usize = 8;
+pub const MAX_MTP_HEADS: u32 = 16;
 pub const MAX_TENSOR_NAME_LEN: usize = 128;
 pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 
@@ -27,10 +28,11 @@ pub const FLAG_IS_SYNTHETIC_FIXTURE: u32 = 1 << 0;
 pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 1;
 pub const FLAG_HAS_SWA_WINDOW: u32 = 1 << 2;
 pub const FLAG_HAS_LOOPED_TOP_ENCODER: u32 = 1 << 3;
+pub const FLAG_HAS_MTP_HEADS: u32 = 1 << 4;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V2: u32 =
-    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER;
+    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER | FLAG_HAS_MTP_HEADS;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -452,6 +454,7 @@ pub const UniformOptions = struct {
     dtype: core.DType = .f32,
     local_swa_window: u32 = 0,
     top_encoder_loops: u32 = 1,
+    mtp_num_heads: u32 = 0,
 };
 
 pub const HierarchyMeta = struct {
@@ -466,6 +469,7 @@ pub const HierarchyMeta = struct {
     dtype: core.DType = .f32,
     local_swa_window: u32 = 0,
     top_encoder_loops: u32 = 1,
+    mtp_num_heads: u32 = 0,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
 
     pub fn zeroLevel() LevelMeta {
@@ -506,6 +510,7 @@ pub const HierarchyMeta = struct {
             .dtype = opts.dtype,
             .local_swa_window = opts.local_swa_window,
             .top_encoder_loops = opts.top_encoder_loops,
+            .mtp_num_heads = opts.mtp_num_heads,
             .levels = @splat(zeroLevel()),
         };
 
@@ -584,6 +589,9 @@ pub const HierarchyMeta = struct {
         if (self.top_encoder_loops == 0) {
             return error.InvalidHierarchyConfig;
         }
+        if (self.mtp_num_heads > MAX_MTP_HEADS) {
+            return error.InvalidHierarchyConfig;
+        }
 
         const b = try self.metaContextSize();
         if (self.max_seq_len != 0 and @as(u64, self.max_seq_len) < b) {
@@ -627,6 +635,9 @@ pub const HierarchyMeta = struct {
         var count: usize = 3;
         if (self.start_latent_mode == .learned) count += 1;
         if (self.top_encoder_loops > 1) count += 2;
+        if (self.mtp_num_heads > 0) {
+            count = std.math.add(usize, count, self.mtp_num_heads) catch return error.IntegerOverflow;
+        }
 
         for (0..self.num_levels) |lvl| {
             const lm = self.levels[lvl];
@@ -667,6 +678,11 @@ pub const HierarchyMeta = struct {
         }
         if (self.top_encoder_loops > 1) {
             total = try addChecked(total, 2);
+        }
+        if (self.mtp_num_heads > 0) {
+            const mtp_in = try mulChecked(2, self.dec_embed_dim);
+            const per_head = try mulChecked(self.dec_embed_dim, mtp_in);
+            total = try addChecked(total, try mulChecked(self.mtp_num_heads, per_head));
         }
 
         for (0..self.num_levels) |lvl| {
@@ -724,7 +740,8 @@ pub const HierarchyMeta = struct {
             self.start_latent_mode != other.start_latent_mode or
             self.dtype != other.dtype or
             self.local_swa_window != other.local_swa_window or
-            self.top_encoder_loops != other.top_encoder_loops)
+            self.top_encoder_loops != other.top_encoder_loops or
+            self.mtp_num_heads != other.mtp_num_heads)
         {
             return false;
         }
@@ -1006,6 +1023,15 @@ pub fn generateExpectedManifestWithVision(
         idx += 1;
         out[idx] = try makeExpected(dt, &.{1}, .top_encoder, "top_enc_loop.out_alpha", .{});
         idx += 1;
+    }
+
+    if (meta.mtp_num_heads > 0) {
+        const dec_d: usize = meta.dec_embed_dim;
+        const mtp_in: usize = std.math.mul(usize, 2, dec_d) catch return error.IntegerOverflow;
+        for (0..meta.mtp_num_heads) |head_i| {
+            out[idx] = try makeExpected(dt, &.{ dec_d, mtp_in }, .decoder_and_head, "mtp.head.{d}.proj", .{head_i});
+            idx += 1;
+        }
     }
 
     for (0..meta.num_levels) |lvl| {

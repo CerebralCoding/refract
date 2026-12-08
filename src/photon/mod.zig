@@ -6,6 +6,7 @@ pub const forward = @import("forward.zig");
 pub const loss = @import("loss.zig");
 
 pub const MAX_LEVELS = config.MAX_LEVELS;
+pub const MAX_MTP_HEADS = config.MAX_MTP_HEADS;
 pub const PhotonError = config.PhotonError;
 pub const Error = config.Error;
 pub const ChunkerType = config.ChunkerType;

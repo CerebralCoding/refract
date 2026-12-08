@@ -105,6 +105,7 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
         .dtype = .f32,
         .local_swa_window = cfg.local_swa_window,
         .top_encoder_loops = cfg.top_encoder_loops,
+        .mtp_num_heads = cfg.mtp_num_heads,
     });
 }
 
@@ -169,6 +170,7 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             .start_latent_mode = toPhotonStartLatentMode(meta.start_latent_mode),
             .local_swa_window = meta.local_swa_window,
             .top_encoder_loops = meta.top_encoder_loops,
+            .mtp_num_heads = meta.mtp_num_heads,
         },
     );
 }
@@ -223,6 +225,13 @@ pub fn populateWriter(writer: *model.CheckpointWriter, weights: *const photon.Ph
         const out_a = &(weights.top_enc_loop_out_alpha orelse return error.MissingTensor);
         try stageNamedTensor(writer, "top_enc_loop.in_alpha", .{}, in_a);
         try stageNamedTensor(writer, "top_enc_loop.out_alpha", .{}, out_a);
+    }
+    if (weights.config.mtp_num_heads > 0) {
+        const projs = weights.mtp_head_projs orelse return error.MissingTensor;
+        if (projs.len != weights.config.mtp_num_heads) return error.MissingTensor;
+        for (projs, 0..) |*proj, head_i| {
+            try stageNamedTensor(writer, "mtp.head.{d}.proj", .{head_i}, proj);
+        }
     }
 
     for (weights.levels, 0..) |*lvl_w, lvl| {
@@ -352,6 +361,11 @@ pub fn loadWeightsFromReader(
     }
     if (weights.top_enc_loop_out_alpha) |*out_a| {
         try copyNamedTensor(reader, "top_enc_loop.out_alpha", .{}, out_a);
+    }
+    if (weights.mtp_head_projs) |projs| {
+        for (projs, 0..) |*proj, head_i| {
+            try copyNamedTensor(reader, "mtp.head.{d}.proj", .{head_i}, proj);
+        }
     }
 
     for (weights.levels, 0..) |*lvl_w, lvl| {

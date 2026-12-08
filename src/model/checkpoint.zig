@@ -72,7 +72,7 @@ pub const CheckpointWriter = struct {
     pub const Error = ModelIoError || core.CoreError || std.mem.Allocator.Error;
 
     pub fn init(allocator: std.mem.Allocator, meta: HierarchyMeta, provenance: Provenance) Error!CheckpointWriter {
-        const version: u32 = if (meta.local_swa_window > 0 or meta.top_encoder_loops > 1)
+        const version: u32 = if (meta.local_swa_window > 0 or meta.top_encoder_loops > 1 or meta.mtp_num_heads > 0)
             schema.FORMAT_VERSION_V2
         else
             schema.FORMAT_VERSION_V1;
@@ -220,6 +220,7 @@ pub const CheckpointWriter = struct {
         if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
         if (self.meta.local_swa_window > 0) flags |= schema.FLAG_HAS_SWA_WINDOW;
         if (self.meta.top_encoder_loops > 1) flags |= schema.FLAG_HAS_LOOPED_TOP_ENCODER;
+        if (self.meta.mtp_num_heads > 0) flags |= schema.FLAG_HAS_MTP_HEADS;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -246,6 +247,7 @@ pub const CheckpointWriter = struct {
         writeU32Le(out, meta_off + 24, @bitCast(self.meta.norm_eps));
         out[meta_off + 28] = @backingInt(self.meta.start_latent_mode);
         out[meta_off + 29] = @backingInt(self.meta.dtype);
+        writeU16Le(out, meta_off + 30, @intCast(self.meta.mtp_num_heads));
         writeU32Le(out, meta_off + 32, self.meta.local_swa_window);
         writeU32Le(out, meta_off + 36, if (self.meta.top_encoder_loops > 1) self.meta.top_encoder_loops else 0);
 

@@ -124,6 +124,184 @@ kernel void matvec_i8_per_row_f32(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Bandwidth-optimal small-M per-row INT8 matvec (2 <= M <= 4, ADR-0005)
+//     Reads W_i8 rows (n0, n1) ONCE via coalesced packed_char4 across all M rows
+//     in the exact same 2x unrolled K-order as `matvec_i8_per_row_f32` -> 0.0 ULP
+//     bit-identical to M=1 decode while amortizing weight bandwidth across M!
+// ---------------------------------------------------------------------------
+
+kernel void matvec_i8_per_row_small_m_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m_cnt = params.m;
+    if (n0 >= params.n || m_cnt == 0u) {
+        return;
+    }
+
+    const bool has_n1 = (n1 < params.n);
+    const size_t k_stride = (size_t)params.k;
+    device const float* x0 = x;
+    device const float* x1 = (m_cnt > 1u) ? (x + k_stride) : x0;
+    device const float* x2 = (m_cnt > 2u) ? (x + 2u * k_stride) : x0;
+    device const float* x3 = (m_cnt > 3u) ? (x + 3u * k_stride) : x0;
+
+    device const char* w_row0 = w + (size_t)n0 * k_stride;
+    device const char* w_row1 = has_n1 ? (w + (size_t)n1 * k_stride) : w_row0;
+
+    float acc0_0 = 0.0f, acc0_1 = 0.0f, acc0_2 = 0.0f, acc0_3 = 0.0f;
+    float acc1_0 = 0.0f, acc1_1 = 0.0f, acc1_2 = 0.0f, acc1_3 = 0.0f;
+
+    const uint k_vec_limit = params.k & ~3u;
+    uint k = simd_lane * 4u;
+
+    for (; k + 128u < k_vec_limit; k += 256u) {
+        const float4 w0_a = float4(char4(*(device const packed_char4*)(w_row0 + k)));
+        const float4 w1_a = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k))) : float4(0.0f);
+
+        const float4 xv0_a = float4(*(device const packed_float4*)(x0 + k));
+        acc0_0 += dot(xv0_a, w0_a);
+        if (has_n1) acc1_0 += dot(xv0_a, w1_a);
+
+        if (m_cnt > 1u) {
+            const float4 xv1_a = float4(*(device const packed_float4*)(x1 + k));
+            acc0_1 += dot(xv1_a, w0_a);
+            if (has_n1) acc1_1 += dot(xv1_a, w1_a);
+        }
+        if (m_cnt > 2u) {
+            const float4 xv2_a = float4(*(device const packed_float4*)(x2 + k));
+            acc0_2 += dot(xv2_a, w0_a);
+            if (has_n1) acc1_2 += dot(xv2_a, w1_a);
+        }
+        if (m_cnt > 3u) {
+            const float4 xv3_a = float4(*(device const packed_float4*)(x3 + k));
+            acc0_3 += dot(xv3_a, w0_a);
+            if (has_n1) acc1_3 += dot(xv3_a, w1_a);
+        }
+
+        const uint k2 = k + 128u;
+        const float4 w0_b = float4(char4(*(device const packed_char4*)(w_row0 + k2)));
+        const float4 w1_b = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k2))) : float4(0.0f);
+
+        const float4 xv0_b = float4(*(device const packed_float4*)(x0 + k2));
+        acc0_0 += dot(xv0_b, w0_b);
+        if (has_n1) acc1_0 += dot(xv0_b, w1_b);
+
+        if (m_cnt > 1u) {
+            const float4 xv1_b = float4(*(device const packed_float4*)(x1 + k2));
+            acc0_1 += dot(xv1_b, w0_b);
+            if (has_n1) acc1_1 += dot(xv1_b, w1_b);
+        }
+        if (m_cnt > 2u) {
+            const float4 xv2_b = float4(*(device const packed_float4*)(x2 + k2));
+            acc0_2 += dot(xv2_b, w0_b);
+            if (has_n1) acc1_2 += dot(xv2_b, w1_b);
+        }
+        if (m_cnt > 3u) {
+            const float4 xv3_b = float4(*(device const packed_float4*)(x3 + k2));
+            acc0_3 += dot(xv3_b, w0_b);
+            if (has_n1) acc1_3 += dot(xv3_b, w1_b);
+        }
+    }
+
+    for (; k < k_vec_limit; k += 128u) {
+        const float4 w0_v = float4(char4(*(device const packed_char4*)(w_row0 + k)));
+        const float4 w1_v = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k))) : float4(0.0f);
+
+        const float4 xv0 = float4(*(device const packed_float4*)(x0 + k));
+        acc0_0 += dot(xv0, w0_v);
+        if (has_n1) acc1_0 += dot(xv0, w1_v);
+
+        if (m_cnt > 1u) {
+            const float4 xv1 = float4(*(device const packed_float4*)(x1 + k));
+            acc0_1 += dot(xv1, w0_v);
+            if (has_n1) acc1_1 += dot(xv1, w1_v);
+        }
+        if (m_cnt > 2u) {
+            const float4 xv2 = float4(*(device const packed_float4*)(x2 + k));
+            acc0_2 += dot(xv2, w0_v);
+            if (has_n1) acc1_2 += dot(xv2, w1_v);
+        }
+        if (m_cnt > 3u) {
+            const float4 xv3 = float4(*(device const packed_float4*)(x3 + k));
+            acc0_3 += dot(xv3, w0_v);
+            if (has_n1) acc1_3 += dot(xv3, w1_v);
+        }
+    }
+
+    const uint k_tail = k_vec_limit + simd_lane;
+    if (k_tail < params.k) {
+        const float w0_t = float(w_row0[k_tail]);
+        const float w1_t = has_n1 ? float(w_row1[k_tail]) : 0.0f;
+
+        acc0_0 += x0[k_tail] * w0_t;
+        if (has_n1) acc1_0 += x0[k_tail] * w1_t;
+        if (m_cnt > 1u) {
+            acc0_1 += x1[k_tail] * w0_t;
+            if (has_n1) acc1_1 += x1[k_tail] * w1_t;
+        }
+        if (m_cnt > 2u) {
+            acc0_2 += x2[k_tail] * w0_t;
+            if (has_n1) acc1_2 += x2[k_tail] * w1_t;
+        }
+        if (m_cnt > 3u) {
+            acc0_3 += x3[k_tail] * w0_t;
+            if (has_n1) acc1_3 += x3[k_tail] * w1_t;
+        }
+    }
+
+    const size_t n_stride = (size_t)params.n;
+    const float s0 = scales[n0];
+    const float b0 = (params.has_bias != 0u) ? bias[n0] : 0.0f;
+
+    {
+        float t0 = simd_sum(acc0_0) * s0;
+        if (simd_lane == 0u) out[(size_t)n0] = t0 + b0;
+        if (m_cnt > 1u) {
+            float t1 = simd_sum(acc0_1) * s0;
+            if (simd_lane == 0u) out[n_stride + (size_t)n0] = t1 + b0;
+        }
+        if (m_cnt > 2u) {
+            float t2 = simd_sum(acc0_2) * s0;
+            if (simd_lane == 0u) out[2u * n_stride + (size_t)n0] = t2 + b0;
+        }
+        if (m_cnt > 3u) {
+            float t3 = simd_sum(acc0_3) * s0;
+            if (simd_lane == 0u) out[3u * n_stride + (size_t)n0] = t3 + b0;
+        }
+    }
+
+    if (has_n1) {
+        const float s1 = scales[n1];
+        const float b1 = (params.has_bias != 0u) ? bias[n1] : 0.0f;
+        float t0 = simd_sum(acc1_0) * s1;
+        if (simd_lane == 0u) out[(size_t)n1] = t0 + b1;
+        if (m_cnt > 1u) {
+            float t1 = simd_sum(acc1_1) * s1;
+            if (simd_lane == 0u) out[n_stride + (size_t)n1] = t1 + b1;
+        }
+        if (m_cnt > 2u) {
+            float t2 = simd_sum(acc1_2) * s1;
+            if (simd_lane == 0u) out[2u * n_stride + (size_t)n1] = t2 + b1;
+        }
+        if (m_cnt > 3u) {
+            float t3 = simd_sum(acc1_3) * s1;
+            if (simd_lane == 0u) out[3u * n_stride + (size_t)n1] = t3 + b1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Baseline group-wise INT8 matvec (Apple7..Apple10, M = 1 decode optimized)
 //    Y[m, n] = sum_g (scales[n, g] * sum_{k in g} X[m, k] * W_i8[n, k]) + bias[n]
 //    4 SIMD-groups (128 threads) per threadgroup; each SIMD-group computes

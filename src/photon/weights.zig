@@ -450,6 +450,8 @@ pub const PhotonWeights = struct {
     start_latent: ?HostTensor, // [D_L] when start_latent_mode == .learned
     top_enc_loop_in_alpha: ?HostTensor = null, // [1] when top_encoder_loops > 1 (init 0 -> sigmoid=0.5)
     top_enc_loop_out_alpha: ?HostTensor = null, // [1] when top_encoder_loops > 1 (init 0 -> tanh=0.0)
+    /// Optional parallel MTP projection matrices `[D_0_dec, 2 * D_0_dec]` for `i in 0..mtp_num_heads` (ADR-0005).
+    mtp_head_projs: ?[]HostTensor = null,
     levels: []LevelWeights, // length L (0-based lvl = l - 1)
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: PhotonConfig) Error!PhotonWeights {
@@ -480,6 +482,26 @@ pub const PhotonWeights = struct {
             null;
         errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
 
+        const mtp_head_projs: ?[]HostTensor = if (cfg.mtp_num_heads > 0) blk: {
+            const k: usize = @intCast(cfg.mtp_num_heads);
+            const projs = try allocator.alloc(HostTensor, k);
+            var mtp_init: usize = 0;
+            errdefer {
+                for (projs[0..mtp_init]) |*p| p.deinit();
+                allocator.free(projs);
+            }
+            const d_dec = cfg.d0Dec();
+            for (projs) |*p| {
+                p.* = try HostTensor.allocZeroed(allocator, .f32, &.{ d_dec, 2 * d_dec });
+                mtp_init += 1;
+            }
+            break :blk projs;
+        } else null;
+        errdefer if (mtp_head_projs) |projs| {
+            for (projs) |*p| p.deinit();
+            allocator.free(projs);
+        };
+
         const levels = try allocator.alloc(LevelWeights, cfg.num_levels);
         var initialized: usize = 0;
         errdefer {
@@ -501,6 +523,7 @@ pub const PhotonWeights = struct {
             .start_latent = start_latent,
             .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
             .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
+            .mtp_head_projs = mtp_head_projs,
             .levels = levels,
         };
     }
@@ -531,6 +554,24 @@ pub const PhotonWeights = struct {
             null;
         errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
 
+        const mtp_head_projs: ?[]HostTensor = if (self.mtp_head_projs) |src_projs| blk: {
+            const projs = try allocator.alloc(HostTensor, src_projs.len);
+            var mtp_init: usize = 0;
+            errdefer {
+                for (projs[0..mtp_init]) |*p| p.deinit();
+                allocator.free(projs);
+            }
+            for (src_projs, 0..) |*src_p, i| {
+                projs[i] = try cloneHostTensor(allocator, src_p);
+                mtp_init += 1;
+            }
+            break :blk projs;
+        } else null;
+        errdefer if (mtp_head_projs) |projs| {
+            for (projs) |*p| p.deinit();
+            allocator.free(projs);
+        };
+
         const levels = try allocator.alloc(LevelWeights, self.levels.len);
         var initialized: usize = 0;
         errdefer {
@@ -552,6 +593,7 @@ pub const PhotonWeights = struct {
             .start_latent = start_latent,
             .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
             .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
+            .mtp_head_projs = mtp_head_projs,
             .levels = levels,
         };
     }
@@ -563,6 +605,10 @@ pub const PhotonWeights = struct {
         if (self.start_latent) |*sl| sl.deinit();
         if (self.top_enc_loop_in_alpha) |*t| t.deinit();
         if (self.top_enc_loop_out_alpha) |*t| t.deinit();
+        if (self.mtp_head_projs) |projs| {
+            for (projs) |*p| p.deinit();
+            self.allocator.free(projs);
+        }
         for (self.levels) |*lw| lw.deinit();
         self.allocator.free(self.levels);
     }
@@ -580,6 +626,11 @@ pub const PhotonWeights = struct {
         }
         if (self.top_enc_loop_out_alpha) |*t| {
             sum += @intCast(t.desc.numel() catch unreachable);
+        }
+        if (self.mtp_head_projs) |projs| {
+            for (projs) |*p| {
+                sum += @intCast(p.desc.numel() catch unreachable);
+            }
         }
         for (self.levels) |*lw| {
             sum += lw.totalParams();

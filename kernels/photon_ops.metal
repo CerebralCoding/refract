@@ -121,6 +121,13 @@ struct CausalSdpaSwaParams {
     uint _pad1;
 };
 
+struct ArgmaxRowsParams {
+    uint rows;
+    uint vocab;
+    uint out_offset;
+    uint _pad;
+};
+
 // ---------------------------------------------------------------------------
 // 1. RMSNorm: row-wise FP32 RMSNorm with SIMD-group + threadgroup reduction
 // ---------------------------------------------------------------------------
@@ -336,6 +343,93 @@ kernel void matvec_f32(
             total += bias[n];
         }
         out[(size_t)m * (size_t)params.n + (size_t)n] = total;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7b. Bandwidth-optimal small-M FP32 matvec (2 <= M <= 4, MTP speculation, ADR-0005)
+//     Reads each W[n, k] element ONCE across all M rows in the exact same 4-way
+//     unrolled K-order as `matvec_f32` -> 0.0 ULP bit-identical to M=1 matvec.
+// ---------------------------------------------------------------------------
+
+kernel void matvec_small_m_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant LinearParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n = tg_id.x * simd_groups + simd_id;
+    if (n >= params.n || params.m == 0u) {
+        return;
+    }
+
+    const uint m_cnt = params.m;
+    const size_t k_stride = (size_t)params.k;
+    device const float* x0 = x;
+    device const float* x1 = (m_cnt > 1u) ? (x + k_stride) : x0;
+    device const float* x2 = (m_cnt > 2u) ? (x + 2u * k_stride) : x0;
+    device const float* x3 = (m_cnt > 3u) ? (x + 3u * k_stride) : x0;
+    device const float* w_row = w + (size_t)n * k_stride;
+
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+    float a2_0 = 0.0f, a2_1 = 0.0f, a2_2 = 0.0f, a2_3 = 0.0f;
+    float a3_0 = 0.0f, a3_1 = 0.0f, a3_2 = 0.0f, a3_3 = 0.0f;
+
+    uint k = simd_lane;
+    const uint k_unroll = (params.k >= 128u) ? (params.k - 96u) : 0u;
+    for (; k < k_unroll; k += 128u) {
+        const float w0 = w_row[k];
+        const float w1 = w_row[k + 32u];
+        const float w2 = w_row[k + 64u];
+        const float w3 = w_row[k + 96u];
+
+        a0_0 += x0[k] * w0; a0_1 += x0[k + 32u] * w1; a0_2 += x0[k + 64u] * w2; a0_3 += x0[k + 96u] * w3;
+        if (m_cnt > 1u) {
+            a1_0 += x1[k] * w0; a1_1 += x1[k + 32u] * w1; a1_2 += x1[k + 64u] * w2; a1_3 += x1[k + 96u] * w3;
+        }
+        if (m_cnt > 2u) {
+            a2_0 += x2[k] * w0; a2_1 += x2[k + 32u] * w1; a2_2 += x2[k + 64u] * w2; a2_3 += x2[k + 96u] * w3;
+        }
+        if (m_cnt > 3u) {
+            a3_0 += x3[k] * w0; a3_1 += x3[k + 32u] * w1; a3_2 += x3[k + 64u] * w2; a3_3 += x3[k + 96u] * w3;
+        }
+    }
+
+    float acc0 = (a0_0 + a0_1) + (a0_2 + a0_3);
+    float acc1 = (a1_0 + a1_1) + (a1_2 + a1_3);
+    float acc2 = (a2_0 + a2_1) + (a2_2 + a2_3);
+    float acc3 = (a3_0 + a3_1) + (a3_2 + a3_3);
+
+    for (; k < params.k; k += 32u) {
+        const float wv = w_row[k];
+        acc0 += x0[k] * wv;
+        if (m_cnt > 1u) acc1 += x1[k] * wv;
+        if (m_cnt > 2u) acc2 += x2[k] * wv;
+        if (m_cnt > 3u) acc3 += x3[k] * wv;
+    }
+
+    const float b_val = (params.has_bias != 0u) ? bias[n] : 0.0f;
+    const size_t n_stride = (size_t)params.n;
+
+    float t0 = simd_sum(acc0);
+    if (simd_lane == 0u) out[(size_t)n] = t0 + b_val;
+    if (m_cnt > 1u) {
+        float t1 = simd_sum(acc1);
+        if (simd_lane == 0u) out[n_stride + (size_t)n] = t1 + b_val;
+    }
+    if (m_cnt > 2u) {
+        float t2 = simd_sum(acc2);
+        if (simd_lane == 0u) out[2u * n_stride + (size_t)n] = t2 + b_val;
+    }
+    if (m_cnt > 3u) {
+        float t3 = simd_sum(acc3);
+        if (simd_lane == 0u) out[3u * n_stride + (size_t)n] = t3 + b_val;
     }
 }
 
@@ -1619,5 +1713,95 @@ kernel void loop_gate_out_f32(
         const float g_out = tanh(out_alpha_buf[0]);
         const float h = hr[gid];
         out[gid] = h + g_out * (enc_out[gid] - h);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 21. MTP Prefix-Conditioned Concat: out[0..D-1] = a[0..D-1], out[D..2D-1] = b[0..D-1]
+// ---------------------------------------------------------------------------
+
+kernel void mtp_concat_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant ElementwiseParams& params [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint d = params.count;
+    if (gid < d) {
+        out[gid] = a[gid];
+    } else if (gid < 2u * d) {
+        out[gid] = b[gid - d];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 22. Exact Lowest-ID Row Argmax (ADR-0005 GPU-side greedy draft & verify)
+//     Grid: (rows, 1, 1); TG: (256, 1, 1) = 8 SIMD-groups per row.
+//     Writes 0xFFFF_FFFF if any element in the row is non-finite (exact parity
+//     with CPU `sampler.sampleGreedy` NonFiniteLogits error).
+// ---------------------------------------------------------------------------
+
+kernel void argmax_rows_f32(
+    device const float* logits [[buffer(0)]],
+    device uint* out_tokens [[buffer(1)]],
+    constant ArgmaxRowsParams& params [[buffer(2)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    if (tg_id >= params.rows || params.vocab == 0u) {
+        return;
+    }
+
+    threadgroup float tg_val[32];
+    threadgroup uint tg_idx[32];
+    threadgroup uint tg_nf[32];
+
+    device const float* row = logits + (size_t)tg_id * (size_t)params.vocab;
+
+    float best_val = -INFINITY;
+    uint best_idx = 0xFFFFFFFFu;
+    uint has_nf = 0u;
+
+    for (uint i = tid; i < params.vocab; i += tg_size) {
+        const float v = row[i];
+        if (!isfinite(v)) {
+            has_nf = 1u;
+        } else if (best_idx == 0xFFFFFFFFu || v > best_val || (v == best_val && i < best_idx)) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+
+    const uint sg_nf = simd_max(has_nf);
+    const float sg_max_val = simd_max(best_val);
+    const uint cand_idx = (best_idx != 0xFFFFFFFFu && best_val == sg_max_val) ? best_idx : 0xFFFFFFFFu;
+    const uint sg_best_idx = simd_min(cand_idx);
+
+    if (simd_lane == 0u) {
+        tg_val[simd_id] = (sg_best_idx != 0xFFFFFFFFu) ? sg_max_val : -INFINITY;
+        tg_idx[simd_id] = sg_best_idx;
+        tg_nf[simd_id] = sg_nf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const bool active = (simd_lane < simd_groups);
+        const float lv = active ? tg_val[simd_lane] : -INFINITY;
+        const uint li = active ? tg_idx[simd_lane] : 0xFFFFFFFFu;
+        const uint lnf = active ? tg_nf[simd_lane] : 0u;
+
+        const uint any_nf = simd_max(lnf);
+        const float g_max_val = simd_max(lv);
+        const uint g_cand_idx = (li != 0xFFFFFFFFu && lv == g_max_val) ? li : 0xFFFFFFFFu;
+        const uint g_best_idx = simd_min(g_cand_idx);
+
+        if (simd_lane == 0u) {
+            out_tokens[params.out_offset + tg_id] = (any_nf != 0u) ? 0xFFFFFFFFu : g_best_idx;
+        }
     }
 }

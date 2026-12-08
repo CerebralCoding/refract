@@ -239,6 +239,7 @@ fn parseHierarchyMeta(
     has_vision: bool,
     has_swa_flag: bool,
     has_loop_flag: bool,
+    has_mtp_flag: bool,
 ) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
@@ -253,9 +254,14 @@ fn parseHierarchyMeta(
     const norm_eps: f32 = @bitCast(readU32Le(meta_bytes, 24));
     const start_latent_mode = try schema.StartLatentMode.fromTag(meta_bytes[28]);
     const dtype = core.DType.fromTag(meta_bytes[29]) catch return error.InvalidMetadata;
-    if (!checkAllZero(meta_bytes[30..32])) return error.InvalidMetadata;
+    const raw_mtp_heads: u32 = readU16Le(meta_bytes, 30);
     const local_swa_window = readU32Le(meta_bytes, 32);
     const raw_top_loops = readU32Le(meta_bytes, 36);
+    if (has_mtp_flag) {
+        if (raw_mtp_heads == 0) return error.UnsupportedFlags;
+    } else {
+        if (raw_mtp_heads != 0) return error.InvalidMetadata;
+    }
     if (has_swa_flag) {
         if (local_swa_window == 0) return error.UnsupportedFlags;
     } else {
@@ -267,6 +273,7 @@ fn parseHierarchyMeta(
         if (raw_top_loops != 0) return error.InvalidMetadata;
     }
     const top_encoder_loops: u32 = if (has_loop_flag) raw_top_loops else 1;
+    const mtp_num_heads: u32 = if (has_mtp_flag) raw_mtp_heads else 0;
 
     if (num_levels == 0 or num_levels > schema.MAX_LEVELS) {
         return error.InvalidHierarchyConfig;
@@ -290,6 +297,7 @@ fn parseHierarchyMeta(
         .dtype = dtype,
         .local_swa_window = local_swa_window,
         .top_encoder_loops = top_encoder_loops,
+        .mtp_num_heads = mtp_num_heads,
         .levels = @splat(HierarchyMeta.zeroLevel()),
     };
 
@@ -351,10 +359,11 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     const has_vision = (header.flags & schema.FLAG_HAS_VISION_TOWER) != 0;
     const has_swa_flag = (header.flags & schema.FLAG_HAS_SWA_WINDOW) != 0;
     const has_loop_flag = (header.flags & schema.FLAG_HAS_LOOPED_TOP_ENCODER) != 0;
+    const has_mtp_flag = (header.flags & schema.FLAG_HAS_MTP_HEADS) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_loop_flag);
+    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_loop_flag, has_mtp_flag);
     const meta = parsed_meta.meta;
     const vision = parsed_meta.vision;
 

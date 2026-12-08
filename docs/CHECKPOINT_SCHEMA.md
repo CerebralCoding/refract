@@ -1,7 +1,7 @@
 # Refract Versioned Checkpoint Schema (`RFRT` v1 / v2)
 
 - **Status**: Normative Model I/O Contract (`src/model/**`, `RFRT` v1 text-only + backwards-compatible `RFRT` v2 multimodal vision extension)
-- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md) (§3), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md) (§5), & [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](adr/ADR-0004-looped-coarse-encoder-lpt.md) (§4)
+- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md) (§3), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md) (§5), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](adr/ADR-0004-looped-coarse-encoder-lpt.md) (§4), & [`docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md`](adr/ADR-0005-dec1-chunk-mtp-speculation.md) (§4)
 - **Core Tensor ABI**: [`docs/TENSOR_ABI.md`](TENSOR_ABI.md) (§2)
 - **Clean-Room & Anti-Spoofing Policy**: [`docs/MANDATE.md`](MANDATE.md) (§2, §7, §8, §12)
 
@@ -42,8 +42,8 @@
 | Offset | Size | Type | Field | Normative Constraint (v1 / v2) |
 |---:|---:|---|---|---|
 | `0` | 4 | `[4]u8` | `magic` | Exact ASCII `"RFRT"`. `"GGUF"` fails explicitly with `UnsupportedFormatGguf`; any other value fails with `InvalidMagic`. |
-| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, and/or looped top coarse encoder `enc[L]`). Any other value fails with `UnsupportedFormatVersion`. |
-| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): `FLAG_HAS_LOOPED_TOP_ENCODER` (v2 only; MUST be set iff `top_encoder_loops > 1`). Bits `4..31` reserved and MUST be `0` (`UnsupportedFlags`). |
+| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, looped top coarse encoder `enc[L]`, and/or `dec[1]` parallel MTP heads). Any other value fails with `UnsupportedFormatVersion`. |
+| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): `FLAG_HAS_LOOPED_TOP_ENCODER` (v2 only; MUST be set iff `top_encoder_loops > 1`). Bit `4` (`0x0000_0010`): `FLAG_HAS_MTP_HEADS` (v2 only; MUST be set iff `mtp_num_heads > 0`). Bits `5..31` reserved and MUST be `0` (`UnsupportedFlags`). |
 | `12` | 4 | `u32` | `header_size` | MUST equal `128` (`InvalidHeader`). |
 | `16` | 32 | `[32]u8` | `arch_tag` | Exact ASCII `"photon-hierarchical"` followed by `0x00` padding to 32 bytes. Any other tag (e.g. `"llama"`, `"transformer"`, `"qwen3"`) fails with `UnsupportedArchitecture`. |
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
@@ -74,7 +74,7 @@ Total file length MUST satisfy `file_size == payload_offset + payload_size + 32`
 | `24` | 4 | `f32` | `norm_eps` | Finite and `> 0.0` (IEEE-754 little-endian bits; default `1e-5`) |
 | `28` | 1 | `u8` | `start_latent_mode` | `0 = learned` (default), `1 = zeros` (Tables 16–18 parity) |
 | `29` | 1 | `u8` | `dtype` | `core.DType` tag; MUST be floating-point: `0 = f32`, `1 = f16`, `2 = bf16` |
-| `30` | 2 | `[2]u8` | `reserved_lo` | MUST be all `0x00` |
+| `30` | 2 | `u16` | `mtp_num_heads` | Optional parallel chunk-conditioned MTP speculation head count $K$ in `dec[1]` (ADR-0005, `0 <= K <= 16`). `0` = disabled; `> 0` requires `format_version == 2` and `FLAG_HAS_MTP_HEADS` set (mismatch rejected). |
 | `32` | 4 | `u32` | `local_swa_window` | Optional `dec[1]` split-region SWA window $W$ (ADR-0002). `0` = canonical PHOTON; `> 0` requires `format_version == 2` and `FLAG_HAS_SWA_WINDOW` set (mismatch rejected). |
 | `36` | 4 | `u32` | `top_encoder_loops` | Optional looped top coarse encoder `enc[L]` pass count $R$ (ADR-0004). `0` on disk when `FLAG_HAS_LOOPED_TOP_ENCODER == 0` (decoded as `1`, canonical single-pass); `>= 2` requires `format_version == 2` and `FLAG_HAS_LOOPED_TOP_ENCODER` set (mismatch rejected). |
 
@@ -163,6 +163,7 @@ Define for each level $l \in \{1, \dots, L\}$:
 | `start_latent` | `[D_L]` | Present **iff** `start_latent_mode == learned` | `decoder_and_head` |
 | `top_enc_loop.in_alpha` | `[1]` | Present **iff** `top_encoder_loops > 1` | `top_encoder` |
 | `top_enc_loop.out_alpha` | `[1]` | Present **iff** `top_encoder_loops > 1` | `top_encoder` |
+| `mtp.head.{i}.proj` | `[D_0_dec, 2 * D_0_dec]` | Present for `i = 0 .. mtp_num_heads - 1` **iff** `mtp_num_heads > 0` | `decoder_and_head` |
 
 ### 3.2 Per-Level Tensors (Repeated for $l = 1 \dots L$)
 

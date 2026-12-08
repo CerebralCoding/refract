@@ -160,6 +160,13 @@ pub const CausalSdpaSwaParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const ArgmaxRowsParams = extern struct {
+    rows: u32,
+    vocab: u32,
+    out_offset: u32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(RmsNormParams) == 16);
     std.debug.assert(@sizeOf(RopeParams) == 24);
@@ -175,6 +182,7 @@ comptime {
     std.debug.assert(@sizeOf(RopeChunkedPrefixParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaChunkedPrefixParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaSwaParams) == 48);
+    std.debug.assert(@sizeOf(ArgmaxRowsParams) == 16);
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +264,7 @@ pub const PhotonKernelLib = struct {
     add_row_broadcast_f32: Pipeline,
     embed_lookup_f32: Pipeline,
     matvec_f32: Pipeline,
+    matvec_small_m_f32: Pipeline,
     matmul_f32: Pipeline,
     causal_sdpa_f32: Pipeline,
     chunk_concat_f32: Pipeline,
@@ -269,6 +278,8 @@ pub const PhotonKernelLib = struct {
     causal_sdpa_swa_f32: Pipeline,
     loop_mix_in_f32: Pipeline,
     loop_gate_out_f32: Pipeline,
+    mtp_concat_f32: Pipeline,
+    argmax_rows_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -298,6 +309,9 @@ pub const PhotonKernelLib = struct {
 
         var matvec_f32 = try library.createPipeline("matvec_f32");
         errdefer matvec_f32.deinit();
+
+        var matvec_small_m_f32 = try library.createPipeline("matvec_small_m_f32");
+        errdefer matvec_small_m_f32.deinit();
 
         var matmul_f32 = try library.createPipeline("matmul_f32");
         errdefer matmul_f32.deinit();
@@ -338,6 +352,12 @@ pub const PhotonKernelLib = struct {
         var loop_gate_out_f32 = try library.createPipeline("loop_gate_out_f32");
         errdefer loop_gate_out_f32.deinit();
 
+        var mtp_concat_f32 = try library.createPipeline("mtp_concat_f32");
+        errdefer mtp_concat_f32.deinit();
+
+        var argmax_rows_f32 = try library.createPipeline("argmax_rows_f32");
+        errdefer argmax_rows_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -347,6 +367,7 @@ pub const PhotonKernelLib = struct {
             .add_row_broadcast_f32 = add_row_broadcast_f32,
             .embed_lookup_f32 = embed_lookup_f32,
             .matvec_f32 = matvec_f32,
+            .matvec_small_m_f32 = matvec_small_m_f32,
             .matmul_f32 = matmul_f32,
             .causal_sdpa_f32 = causal_sdpa_f32,
             .chunk_concat_f32 = chunk_concat_f32,
@@ -360,10 +381,14 @@ pub const PhotonKernelLib = struct {
             .causal_sdpa_swa_f32 = causal_sdpa_swa_f32,
             .loop_mix_in_f32 = loop_mix_in_f32,
             .loop_gate_out_f32 = loop_gate_out_f32,
+            .mtp_concat_f32 = mtp_concat_f32,
+            .argmax_rows_f32 = argmax_rows_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.argmax_rows_f32.deinit();
+        self.mtp_concat_f32.deinit();
         self.loop_gate_out_f32.deinit();
         self.loop_mix_in_f32.deinit();
         self.causal_sdpa_swa_f32.deinit();
@@ -377,6 +402,7 @@ pub const PhotonKernelLib = struct {
         self.chunk_concat_f32.deinit();
         self.causal_sdpa_f32.deinit();
         self.matmul_f32.deinit();
+        self.matvec_small_m_f32.deinit();
         self.matvec_f32.deinit();
         self.embed_lookup_f32.deinit();
         self.add_row_broadcast_f32.deinit();
@@ -639,8 +665,45 @@ pub const PhotonKernelLib = struct {
         );
     }
 
+    /// Encodes bandwidth-optimal small-M (`2 <= m <= 4`) FP32 matvec (ADR-0005).
+    /// Reads each `W` row once across all `m` rows in exact `matvec_f32` K-order.
+    pub fn encodeMatvecSmallM(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or m > 4) return error.InvalidThreadgroupSize;
+
+        const params = LinearParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .has_bias = if (bias != null) 1 else 0,
+        };
+        const simd_w: u64 = self.matvec_small_m_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const simd_groups: u64 = 4;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), simd_groups);
+        const bias_slice = bias orelse x;
+
+        try enc.dispatchThreadgroups(
+            &self.matvec_small_m_f32,
+            .{ tg_grid_x, 1, 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x.binding(0), w.binding(1), bias_slice.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(LinearParams, &params, 4)},
+        );
+    }
+
     /// Encodes linear projection `Y[m, n] = X[m, k] @ W[n, k]^T + optional bias[n]`,
-    /// automatically routing `m == 1` to `matvec_f32` and `m > 1` to `matmul_f32`.
+    /// routing `m == 1` -> `matvec_f32`, `2 <= m <= 4` -> `matvec_small_m_f32`, `m > 4` -> `matmul_f32`.
     pub fn encodeLinear(
         self: *const PhotonKernelLib,
         enc: *ComputeEncoder,
@@ -654,6 +717,9 @@ pub const PhotonKernelLib = struct {
     ) MetalError!void {
         if (m == 1) {
             return self.encodeMatvec(enc, x, w, bias, out, m, n, k);
+        }
+        if (m <= 4) {
+            return self.encodeMatvecSmallM(enc, x, w, bias, out, m, n, k);
         }
         return self.encodeMatmul(enc, x, w, bias, out, m, n, k);
     }
@@ -1263,23 +1329,56 @@ pub const PhotonKernelLib = struct {
         swa_window: usize,
         tok_pos: usize,
     ) MetalError!void {
+        return self.encodeTransformerLayerSwaBatch(
+            enc,
+            cfg,
+            weights,
+            scratch,
+            pref_kv,
+            ring_kv,
+            input,
+            out,
+            1,
+            prefix_len,
+            chunk_size,
+            swa_window,
+            tok_pos,
+        );
+    }
+
+    pub fn encodeTransformerLayerSwaBatch(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        cfg: TransformerLayerConfig,
+        weights: TransformerLayerBuffers,
+        scratch: TransformerScratchBuffers,
+        pref_kv: KvCacheBuffers,
+        ring_kv: KvCacheBuffers,
+        input: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        swa_window: usize,
+        tok_pos: usize,
+    ) MetalError!void {
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        const ring_cap = swa_window + 1;
+        const ring_cap = ring_kv.max_seq;
 
-        try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
+        try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
 
-        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, 1, q_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, 1, kv_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, 1, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
         enc.memoryBarrier();
 
-        try self.encodeRopeInPlace(enc, scratch.q, 1, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-        try self.encodeRopeInPlace(enc, scratch.k, 1, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
+        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
+        try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
         enc.memoryBarrier();
 
-        try self.encodeKvRingAppend(enc, scratch.k, scratch.v, ring_kv.k_cache, ring_kv.v_cache, 1, cfg.n_kv_heads, cfg.head_dim, tok_pos, ring_cap);
+        try self.encodeKvRingAppend(enc, scratch.k, scratch.v, ring_kv.k_cache, ring_kv.v_cache, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos, ring_cap);
         enc.memoryBarrier();
 
         try self.encodeCausalSdpaSwa(
@@ -1290,7 +1389,7 @@ pub const PhotonKernelLib = struct {
             ring_kv.k_cache,
             ring_kv.v_cache,
             scratch.attn_ctx,
-            1,
+            seq_len,
             prefix_len,
             chunk_size,
             swa_window,
@@ -1302,27 +1401,80 @@ pub const PhotonKernelLib = struct {
         );
         enc.memoryBarrier();
 
-        try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, 1, cfg.d_model, q_dim);
+        try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
         enc.memoryBarrier();
 
-        try self.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, cfg.d_model);
+        try self.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
         enc.memoryBarrier();
 
-        try self.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
+        try self.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
 
-        try self.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, 1, cfg.d_ff, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, 1, cfg.d_ff, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
         enc.memoryBarrier();
 
-        try self.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, cfg.d_ff);
+        try self.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
         enc.memoryBarrier();
 
-        try self.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, 1, cfg.d_model, cfg.d_ff);
+        try self.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
         enc.memoryBarrier();
 
-        try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, cfg.d_model);
+        try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
         enc.memoryBarrier();
+    }
+
+    /// Encodes `out[0..dim] = a[0..dim]`, `out[dim..2*dim] = b[0..dim]` for MTP input concat (ADR-0005).
+    pub fn encodeMtpConcat(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        a: BufferSlice,
+        b: BufferSlice,
+        out: BufferSlice,
+        dim: usize,
+    ) MetalError!void {
+        if (dim == 0) return;
+        const params = ElementwiseParams{ .count = try checkedU32(dim) };
+        const total = 2 * dim;
+        const tg_x: u64 = @min(@as(u64, @intCast(total)), @min(@as(u64, 256), self.mtp_concat_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.mtp_concat_f32,
+            .{ @intCast(total), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ a.binding(0), b.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(ElementwiseParams, &params, 3)},
+        );
+    }
+
+    /// Encodes exact lowest-ID greedy argmax across `rows` rows of `[rows, vocab]` logits,
+    /// writing token IDs to `out_tokens[out_offset .. out_offset + rows]` (`0xFFFF_FFFF` if non-finite).
+    pub fn encodeArgmaxRows(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        out_tokens: BufferSlice,
+        rows: usize,
+        vocab: usize,
+        out_offset: usize,
+    ) MetalError!void {
+        if (rows == 0) return;
+        if (vocab == 0) return error.InvalidThreadgroupSize;
+        const params = ArgmaxRowsParams{
+            .rows = try checkedU32(rows),
+            .vocab = try checkedU32(vocab),
+            .out_offset = try checkedU32(out_offset),
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.argmax_rows_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.argmax_rows_f32.max_total_threads_per_threadgroup);
+        const aligned = divCeilU64(@intCast(vocab), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned));
+        try enc.dispatchThreadgroups(
+            &self.argmax_rows_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ logits.binding(0), out_tokens.binding(1) },
+            &.{BytesBinding.fromValue(ArgmaxRowsParams, &params, 2)},
+        );
     }
 
     /// Encodes looped top-encoder input mixing: `out = (1 - sigmoid(in_alpha)) * h0 + sigmoid(in_alpha) * hr`.
