@@ -394,15 +394,15 @@ test "negative tests: anti-spoofing (GGUF, bad magic, plain Transformer arch, un
         try testing.expectError(error.InvalidMagic, model.validateBytes(testing.allocator, bad_magic));
     }
 
-    // 3. Unsupported version (v0 and v2)
+    // 3. Unsupported version (v0 and v3; v1 and v2 are supported)
     {
-        const v2 = try testing.allocator.dupe(u8, valid);
-        defer testing.allocator.free(v2);
-        writeU32Le(v2, 4, 2);
-        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v2));
+        const v3 = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(v3);
+        writeU32Le(v3, 4, 3);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v3));
 
-        writeU32Le(v2, 4, 0);
-        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v2));
+        writeU32Le(v3, 4, 0);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v3));
     }
 
     // 4. Plain Transformer architecture tag spoofing (even with valid SHA-256!)

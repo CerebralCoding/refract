@@ -4,10 +4,13 @@ const core = @import("../core/mod.zig");
 pub const MAGIC: [4]u8 = "RFRT".*;
 pub const GGUF_MAGIC: [4]u8 = "GGUF".*;
 pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION_V1: u32 = 1;
+pub const FORMAT_VERSION_V2: u32 = 2;
 
 pub const FIXED_HEADER_SIZE: usize = 128;
 pub const META_BASE_SIZE: usize = 40;
 pub const LEVEL_META_SIZE: usize = 40;
+pub const VISION_HEADER_SIZE: usize = 96;
 pub const PAYLOAD_ALIGNMENT: usize = 64;
 pub const SHA256_SIZE: usize = 32;
 
@@ -18,9 +21,13 @@ pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
 
 pub const MAX_LEVELS: usize = 8;
 pub const MAX_TENSOR_NAME_LEN: usize = 128;
+pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 
 pub const FLAG_IS_SYNTHETIC_FIXTURE: u32 = 1 << 0;
+pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 1;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
+pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
+pub const KNOWN_FLAGS_MASK_V2: u32 = FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -32,6 +39,8 @@ pub const ModelIoError = error{
     InvalidMetadata,
     InvalidMetadataSize,
     InvalidHierarchyConfig,
+    InvalidVisionConfig,
+    ModelDoesNotSupportVision,
     InvalidAlignment,
     IntegerOverflow,
     TruncatedFile,
@@ -85,11 +94,271 @@ pub const StartLatentMode = enum(u8) {
     }
 };
 
-/// Logical residency group for Gate G4/G6 RecGen encoder release (PHOTON_SPEC.md §6.5).
+/// Logical residency group for Gate G4/G6 RecGen encoder release (PHOTON_SPEC.md §6.5)
+/// and ADR-0001 dual post-prefill vision + lower-encoder release.
 pub const WeightGroup = enum(u8) {
     lower_encoder = 0,
     top_encoder = 1,
     decoder_and_head = 2,
+    vision_tower = 3,
+};
+
+pub const VisionArch = enum(u32) {
+    siglip_vit = 1,
+    qwen25_vit = 2,
+
+    pub fn fromTag(tag: u32) ModelIoError!VisionArch {
+        return switch (tag) {
+            1 => .siglip_vit,
+            2 => .qwen25_vit,
+            else => error.InvalidVisionConfig,
+        };
+    }
+};
+
+pub const ProjectorType = enum(u8) {
+    linear_no_bias = 0,
+    linear_bias = 1,
+    mlp_gelu_2layer = 2,
+
+    pub fn fromTag(tag: u8) ModelIoError!ProjectorType {
+        return switch (tag) {
+            0 => .linear_no_bias,
+            1 => .linear_bias,
+            2 => .mlp_gelu_2layer,
+            else => error.InvalidVisionConfig,
+        };
+    }
+};
+
+pub const VisionPosMode = enum(u8) {
+    learned_2d = 0,
+    rope_2d = 1,
+
+    pub fn fromTag(tag: u8) ModelIoError!VisionPosMode {
+        return switch (tag) {
+            0 => .learned_2d,
+            1 => .rope_2d,
+            else => error.InvalidVisionConfig,
+        };
+    }
+};
+
+/// 96-byte optional Section B2 vision metadata header for RFRT v2 (ADR-0001 §3.2).
+pub const VisionHeader = struct {
+    vision_arch: VisionArch = .siglip_vit,
+    image_size: u32,
+    patch_size: u32,
+    spatial_merge_size: u32,
+    vision_hidden_dim: u32,
+    vision_layers: u32,
+    vision_heads: u32,
+    vision_mlp_dim: u32,
+    image_token_id: u32,
+    vision_norm_eps: f32 = 1e-6,
+    projector_type: ProjectorType = .linear_no_bias,
+    injection_level: u8 = 1,
+    vision_pos_mode: VisionPosMode = .learned_2d,
+    num_channels: u8 = 3,
+    projector_hidden_dim: u32 = 0,
+    image_mean: [3]f32 = .{ 0.5, 0.5, 0.5 },
+    image_std: [3]f32 = .{ 0.5, 0.5, 0.5 },
+    vision_start_token_id: u32 = UNUSED_VISION_TOKEN_ID,
+    vision_end_token_id: u32 = UNUSED_VISION_TOKEN_ID,
+
+    pub fn gridSize(self: *const VisionHeader) ModelIoError!u32 {
+        if (self.patch_size == 0 or self.image_size == 0 or self.image_size % self.patch_size != 0) {
+            return error.InvalidVisionConfig;
+        }
+        return self.image_size / self.patch_size;
+    }
+
+    pub fn numPatches(self: *const VisionHeader) ModelIoError!u64 {
+        const g: u64 = try self.gridSize();
+        return mulChecked(g, g);
+    }
+
+    pub fn mergedGridSize(self: *const VisionHeader) ModelIoError!u32 {
+        if (self.spatial_merge_size == 0) return error.InvalidVisionConfig;
+        const g = try self.gridSize();
+        if (g % self.spatial_merge_size != 0) return error.InvalidVisionConfig;
+        return g / self.spatial_merge_size;
+    }
+
+    pub fn numVisualTokens(self: *const VisionHeader) ModelIoError!u64 {
+        const mg: u64 = try self.mergedGridSize();
+        return mulChecked(mg, mg);
+    }
+
+    pub fn headDim(self: *const VisionHeader) ModelIoError!u32 {
+        if (self.vision_heads == 0 or self.vision_hidden_dim == 0 or self.vision_hidden_dim % self.vision_heads != 0) {
+            return error.InvalidVisionConfig;
+        }
+        return self.vision_hidden_dim / self.vision_heads;
+    }
+
+    pub fn projectorInputDim(self: *const VisionHeader) ModelIoError!u64 {
+        if (self.spatial_merge_size == 0 or self.vision_hidden_dim == 0) return error.InvalidVisionConfig;
+        const merge_sq = try mulChecked(self.spatial_merge_size, self.spatial_merge_size);
+        return mulChecked(self.vision_hidden_dim, merge_sq);
+    }
+
+    /// Expected LM injection width for `injection_level`: `D_0_enc` if 0, else `D_{injection_level}`.
+    pub fn targetInjectionDim(self: *const VisionHeader, meta: *const HierarchyMeta) ModelIoError!u32 {
+        if (self.injection_level > meta.num_levels) return error.InvalidVisionConfig;
+        if (self.injection_level == 0) return meta.enc_embed_dim;
+        return meta.levels[self.injection_level - 1].hidden_dim;
+    }
+
+    pub fn validateForMeta(self: *const VisionHeader, meta: *const HierarchyMeta) ModelIoError!void {
+        if (self.vision_arch != .siglip_vit) return error.InvalidVisionConfig;
+        if (self.vision_pos_mode != .learned_2d) return error.InvalidVisionConfig;
+        if (self.num_channels != 3) return error.InvalidVisionConfig;
+        if (self.patch_size == 0 or self.spatial_merge_size == 0) return error.InvalidVisionConfig;
+
+        const merge_stride = try mulChecked(self.patch_size, self.spatial_merge_size);
+        if (self.image_size < merge_stride or (@as(u64, self.image_size) % merge_stride) != 0) {
+            return error.InvalidVisionConfig;
+        }
+        _ = try self.numPatches();
+        _ = try self.numVisualTokens();
+
+        if (self.vision_hidden_dim < 2 or self.vision_heads == 0) return error.InvalidVisionConfig;
+        if (self.vision_hidden_dim % self.vision_heads != 0) return error.InvalidVisionConfig;
+        const hd = try self.headDim();
+        if (hd < 2 or hd % 2 != 0) return error.InvalidVisionConfig;
+
+        if (self.vision_layers == 0 or self.vision_mlp_dim == 0) return error.InvalidVisionConfig;
+        if (self.image_token_id >= meta.vocab_size) return error.InvalidVisionConfig;
+        if (self.vision_start_token_id != UNUSED_VISION_TOKEN_ID and self.vision_start_token_id >= meta.vocab_size) {
+            return error.InvalidVisionConfig;
+        }
+        if (self.vision_end_token_id != UNUSED_VISION_TOKEN_ID and self.vision_end_token_id >= meta.vocab_size) {
+            return error.InvalidVisionConfig;
+        }
+
+        if (!std.math.isFinite(self.vision_norm_eps) or self.vision_norm_eps <= 0.0) {
+            return error.InvalidVisionConfig;
+        }
+        for (self.image_mean) |m| {
+            if (!std.math.isFinite(m)) return error.InvalidVisionConfig;
+        }
+        for (self.image_std) |s| {
+            if (!std.math.isFinite(s) or s <= 0.0) return error.InvalidVisionConfig;
+        }
+
+        if (self.injection_level > meta.num_levels) return error.InvalidVisionConfig;
+        switch (self.projector_type) {
+            .linear_no_bias, .linear_bias => {
+                if (self.projector_hidden_dim != 0) return error.InvalidVisionConfig;
+            },
+            .mlp_gelu_2layer => {
+                if (self.projector_hidden_dim == 0) return error.InvalidVisionConfig;
+            },
+        }
+
+        const proj_in = try self.projectorInputDim();
+        _ = std.math.cast(usize, proj_in) orelse return error.IntegerOverflow;
+        _ = try self.targetInjectionDim(meta);
+
+        const vision_params = try self.totalParameters(meta);
+        _ = try mulChecked(vision_params, meta.dtype.byteSize());
+        _ = try self.expectedTensorCount();
+    }
+
+    pub fn expectedTensorCount(self: *const VisionHeader) ModelIoError!usize {
+        // patch_embed.{weight,bias} + post_ln.{weight,bias}
+        var count: usize = 4;
+        if (self.vision_pos_mode == .learned_2d) count += 1;
+        const layer_tensors = std.math.mul(usize, self.vision_layers, 16) catch return error.IntegerOverflow;
+        count = std.math.add(usize, count, layer_tensors) catch return error.IntegerOverflow;
+        const proj_tensors: usize = switch (self.projector_type) {
+            .linear_no_bias => 1,
+            .linear_bias => 2,
+            .mlp_gelu_2layer => 4,
+        };
+        return std.math.add(usize, count, proj_tensors) catch return error.IntegerOverflow;
+    }
+
+    /// Exact ViT encoder parameter count (excluding multimodal projector).
+    pub fn visionTowerParameters(self: *const VisionHeader) ModelIoError!u64 {
+        const d_v: u64 = self.vision_hidden_dim;
+        const d_ff: u64 = self.vision_mlp_dim;
+        const p: u64 = self.patch_size;
+        const c: u64 = self.num_channels;
+        const n_p = try self.numPatches();
+
+        // patch_embed: [D_v, C, P, P] + [D_v]
+        const patch_w = try mulChecked(d_v, try mulChecked(c, try mulChecked(p, p)));
+        var total = try addChecked(patch_w, d_v);
+
+        // pos_embed: [N_p, D_v]
+        if (self.vision_pos_mode == .learned_2d) {
+            total = try addChecked(total, try mulChecked(n_p, d_v));
+        }
+
+        // Per layer: 2 LNs (2*2*D_v) + QKVO (4*(D_v^2 + D_v)) + MLP (fc1: d_ff*D_v + d_ff, fc2: D_v*d_ff + D_v)
+        const lns = try mulChecked(4, d_v);
+        const qkvo_each = try addChecked(try mulChecked(d_v, d_v), d_v);
+        const qkvo = try mulChecked(4, qkvo_each);
+        const fc1 = try addChecked(try mulChecked(d_ff, d_v), d_ff);
+        const fc2 = try addChecked(try mulChecked(d_v, d_ff), d_v);
+        const per_layer = try addChecked(try addChecked(lns, qkvo), try addChecked(fc1, fc2));
+        total = try addChecked(total, try mulChecked(self.vision_layers, per_layer));
+
+        // post_ln: [D_v] weight + [D_v] bias
+        total = try addChecked(total, try mulChecked(2, d_v));
+        return total;
+    }
+
+    /// Exact multimodal projector parameter count for target LM dimension `proj_out_dim`.
+    pub fn projectorParameters(self: *const VisionHeader, proj_out_dim: u64) ModelIoError!u64 {
+        const proj_in = try self.projectorInputDim();
+        return switch (self.projector_type) {
+            .linear_no_bias => mulChecked(proj_out_dim, proj_in),
+            .linear_bias => addChecked(try mulChecked(proj_out_dim, proj_in), proj_out_dim),
+            .mlp_gelu_2layer => blk: {
+                const hid: u64 = self.projector_hidden_dim;
+                const fc1 = try addChecked(try mulChecked(hid, proj_in), hid);
+                const fc2 = try addChecked(try mulChecked(proj_out_dim, hid), proj_out_dim);
+                break :blk addChecked(fc1, fc2);
+            },
+        };
+    }
+
+    /// Combined vision tower + multimodal projector parameter count.
+    pub fn totalParameters(self: *const VisionHeader, meta: *const HierarchyMeta) ModelIoError!u64 {
+        const proj_out: u64 = try self.targetInjectionDim(meta);
+        return addChecked(try self.visionTowerParameters(), try self.projectorParameters(proj_out));
+    }
+
+    pub fn eql(self: VisionHeader, other: VisionHeader) bool {
+        if (self.vision_arch != other.vision_arch or
+            self.image_size != other.image_size or
+            self.patch_size != other.patch_size or
+            self.spatial_merge_size != other.spatial_merge_size or
+            self.vision_hidden_dim != other.vision_hidden_dim or
+            self.vision_layers != other.vision_layers or
+            self.vision_heads != other.vision_heads or
+            self.vision_mlp_dim != other.vision_mlp_dim or
+            self.image_token_id != other.image_token_id or
+            @as(u32, @bitCast(self.vision_norm_eps)) != @as(u32, @bitCast(other.vision_norm_eps)) or
+            self.projector_type != other.projector_type or
+            self.injection_level != other.injection_level or
+            self.vision_pos_mode != other.vision_pos_mode or
+            self.num_channels != other.num_channels or
+            self.projector_hidden_dim != other.projector_hidden_dim or
+            self.vision_start_token_id != other.vision_start_token_id or
+            self.vision_end_token_id != other.vision_end_token_id)
+        {
+            return false;
+        }
+        for (0..3) |c| {
+            if (@as(u32, @bitCast(self.image_mean[c])) != @as(u32, @bitCast(other.image_mean[c]))) return false;
+            if (@as(u32, @bitCast(self.image_std[c])) != @as(u32, @bitCast(other.image_std[c]))) return false;
+        }
+        return true;
+    }
 };
 
 pub const Provenance = struct {
@@ -674,8 +943,23 @@ pub fn generateExpectedManifest(
     allocator: std.mem.Allocator,
     meta: *const HierarchyMeta,
 ) (ModelIoError || core.CoreError || std.mem.Allocator.Error)!ExpectedManifest {
+    return generateExpectedManifestWithVision(allocator, meta, null);
+}
+
+/// Generates the exact canonical ordered manifest of LM + optional RFRT v2 vision tensors
+/// matching PHOTON_SPEC.md §3/§8, CHECKPOINT_SCHEMA.md §3, and ADR-0001 §3.3.
+pub fn generateExpectedManifestWithVision(
+    allocator: std.mem.Allocator,
+    meta: *const HierarchyMeta,
+    vision: ?*const VisionHeader,
+) (ModelIoError || core.CoreError || std.mem.Allocator.Error)!ExpectedManifest {
     try meta.validate();
-    const expected_count = try meta.expectedTensorCount();
+    const lm_count = try meta.expectedTensorCount();
+    const vision_count: usize = if (vision) |vh| blk: {
+        try vh.validateForMeta(meta);
+        break :blk try vh.expectedTensorCount();
+    } else 0;
+    const expected_count = std.math.add(usize, lm_count, vision_count) catch return error.IntegerOverflow;
     const out = try allocator.alloc(ExpectedTensor, expected_count);
     errdefer allocator.free(out);
 
@@ -797,6 +1081,90 @@ pub fn generateExpectedManifest(
         idx += 1;
     }
 
+    if (vision) |vh| {
+        const d_v: usize = vh.vision_hidden_dim;
+        const d_ff_v: usize = vh.vision_mlp_dim;
+        const patch: usize = vh.patch_size;
+        const ch: usize = vh.num_channels;
+        const n_p: usize = std.math.cast(usize, try vh.numPatches()) orelse return error.IntegerOverflow;
+        const proj_in: usize = std.math.cast(usize, try vh.projectorInputDim()) orelse return error.IntegerOverflow;
+        const proj_out: usize = try vh.targetInjectionDim(meta);
+
+        out[idx] = try makeExpected(dt, &.{ d_v, ch, patch, patch }, .vision_tower, "vision.patch_embed.weight", .{});
+        idx += 1;
+        out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.patch_embed.bias", .{});
+        idx += 1;
+
+        if (vh.vision_pos_mode == .learned_2d) {
+            out[idx] = try makeExpected(dt, &.{ n_p, d_v }, .vision_tower, "vision.pos_embed.weight", .{});
+            idx += 1;
+        }
+
+        for (0..vh.vision_layers) |layer_i| {
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.ln1.weight", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.ln1.bias", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{ d_v, d_v }, .vision_tower, "vision.layers.{d}.attn.w_q", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.attn.b_q", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{ d_v, d_v }, .vision_tower, "vision.layers.{d}.attn.w_k", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.attn.b_k", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{ d_v, d_v }, .vision_tower, "vision.layers.{d}.attn.w_v", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.attn.b_v", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{ d_v, d_v }, .vision_tower, "vision.layers.{d}.attn.w_o", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.attn.b_o", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.ln2.weight", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.ln2.bias", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{ d_ff_v, d_v }, .vision_tower, "vision.layers.{d}.mlp.fc1.weight", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_ff_v}, .vision_tower, "vision.layers.{d}.mlp.fc1.bias", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{ d_v, d_ff_v }, .vision_tower, "vision.layers.{d}.mlp.fc2.weight", .{layer_i});
+            idx += 1;
+            out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.layers.{d}.mlp.fc2.bias", .{layer_i});
+            idx += 1;
+        }
+
+        out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.post_ln.weight", .{});
+        idx += 1;
+        out[idx] = try makeExpected(dt, &.{d_v}, .vision_tower, "vision.post_ln.bias", .{});
+        idx += 1;
+
+        switch (vh.projector_type) {
+            .linear_no_bias => {
+                out[idx] = try makeExpected(dt, &.{ proj_out, proj_in }, .vision_tower, "vision.projector.weight", .{});
+                idx += 1;
+            },
+            .linear_bias => {
+                out[idx] = try makeExpected(dt, &.{ proj_out, proj_in }, .vision_tower, "vision.projector.weight", .{});
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{proj_out}, .vision_tower, "vision.projector.bias", .{});
+                idx += 1;
+            },
+            .mlp_gelu_2layer => {
+                const proj_hid: usize = vh.projector_hidden_dim;
+                out[idx] = try makeExpected(dt, &.{ proj_hid, proj_in }, .vision_tower, "vision.projector.fc1.weight", .{});
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{proj_hid}, .vision_tower, "vision.projector.fc1.bias", .{});
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{ proj_out, proj_hid }, .vision_tower, "vision.projector.fc2.weight", .{});
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{proj_out}, .vision_tower, "vision.projector.fc2.bias", .{});
+                idx += 1;
+            },
+        }
+    }
+
     std.debug.assert(idx == expected_count);
 
     const manifest = ExpectedManifest{
@@ -805,7 +1173,10 @@ pub fn generateExpectedManifest(
     };
 
     const sum_params = try manifest.totalParameters();
-    const formula_params = try meta.totalParameters();
+    var formula_params = try meta.totalParameters();
+    if (vision) |vh| {
+        formula_params = try addChecked(formula_params, try vh.totalParameters(meta));
+    }
     if (sum_params != formula_params) {
         return error.ParameterCountMismatch;
     }

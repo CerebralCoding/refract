@@ -27,6 +27,7 @@ pub const ValidatedCheckpoint = struct {
     allocator: std.mem.Allocator,
     header: FixedHeader,
     meta: HierarchyMeta,
+    vision: ?schema.VisionHeader = null,
     entries: []TensorEntry,
     payload_offset: usize,
     payload_size: usize,
@@ -97,7 +98,7 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     if (bytes.len < 8) return error.TruncatedFile;
 
     const format_version = readU32Le(bytes, 4);
-    if (format_version != schema.FORMAT_VERSION) {
+    if (format_version != schema.FORMAT_VERSION_V1 and format_version != schema.FORMAT_VERSION_V2) {
         return error.UnsupportedFormatVersion;
     }
     if (bytes.len < schema.FIXED_HEADER_SIZE + schema.SHA256_SIZE) {
@@ -105,7 +106,12 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     }
 
     const flags = readU32Le(bytes, 8);
-    if ((flags & ~schema.KNOWN_FLAGS_MASK) != 0) {
+    const allowed_flags: u32 = switch (format_version) {
+        schema.FORMAT_VERSION_V1 => schema.KNOWN_FLAGS_MASK_V1,
+        schema.FORMAT_VERSION_V2 => schema.KNOWN_FLAGS_MASK_V2,
+        else => unreachable,
+    };
+    if ((flags & ~allowed_flags) != 0) {
         return error.UnsupportedFlags;
     }
 
@@ -182,7 +188,53 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     };
 }
 
-fn parseHierarchyMeta(meta_bytes: []const u8) ModelIoError!HierarchyMeta {
+fn parseVisionHeader(v_bytes: []const u8, meta: *const HierarchyMeta) ModelIoError!schema.VisionHeader {
+    if (v_bytes.len != schema.VISION_HEADER_SIZE) {
+        return error.InvalidMetadataSize;
+    }
+    if (!checkAllZero(v_bytes[80..96])) {
+        return error.NonZeroPadding;
+    }
+
+    const vh = schema.VisionHeader{
+        .vision_arch = try schema.VisionArch.fromTag(readU32Le(v_bytes, 0)),
+        .image_size = readU32Le(v_bytes, 4),
+        .patch_size = readU32Le(v_bytes, 8),
+        .spatial_merge_size = readU32Le(v_bytes, 12),
+        .vision_hidden_dim = readU32Le(v_bytes, 16),
+        .vision_layers = readU32Le(v_bytes, 20),
+        .vision_heads = readU32Le(v_bytes, 24),
+        .vision_mlp_dim = readU32Le(v_bytes, 28),
+        .image_token_id = readU32Le(v_bytes, 32),
+        .vision_norm_eps = @bitCast(readU32Le(v_bytes, 36)),
+        .projector_type = try schema.ProjectorType.fromTag(v_bytes[40]),
+        .injection_level = v_bytes[41],
+        .vision_pos_mode = try schema.VisionPosMode.fromTag(v_bytes[42]),
+        .num_channels = v_bytes[43],
+        .projector_hidden_dim = readU32Le(v_bytes, 44),
+        .image_mean = .{
+            @bitCast(readU32Le(v_bytes, 48)),
+            @bitCast(readU32Le(v_bytes, 52)),
+            @bitCast(readU32Le(v_bytes, 56)),
+        },
+        .image_std = .{
+            @bitCast(readU32Le(v_bytes, 60)),
+            @bitCast(readU32Le(v_bytes, 64)),
+            @bitCast(readU32Le(v_bytes, 68)),
+        },
+        .vision_start_token_id = readU32Le(v_bytes, 72),
+        .vision_end_token_id = readU32Le(v_bytes, 76),
+    };
+    try vh.validateForMeta(meta);
+    return vh;
+}
+
+const ParsedMeta = struct {
+    meta: HierarchyMeta,
+    vision: ?schema.VisionHeader,
+};
+
+fn parseHierarchyMeta(meta_bytes: []const u8, has_vision: bool) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
     }
@@ -202,7 +254,8 @@ fn parseHierarchyMeta(meta_bytes: []const u8) ModelIoError!HierarchyMeta {
         return error.InvalidHierarchyConfig;
     }
 
-    const expected_meta_size = schema.META_BASE_SIZE + @as(usize, num_levels) * schema.LEVEL_META_SIZE;
+    const lm_meta_size = schema.META_BASE_SIZE + @as(usize, num_levels) * schema.LEVEL_META_SIZE;
+    const expected_meta_size = lm_meta_size + (if (has_vision) schema.VISION_HEADER_SIZE else 0);
     if (meta_bytes.len != expected_meta_size) {
         return error.InvalidMetadataSize;
     }
@@ -241,7 +294,15 @@ fn parseHierarchyMeta(meta_bytes: []const u8) ModelIoError!HierarchyMeta {
     }
 
     try meta.validate();
-    return meta;
+    const vision: ?schema.VisionHeader = if (has_vision)
+        try parseVisionHeader(meta_bytes[lm_meta_size..expected_meta_size], &meta)
+    else
+        null;
+
+    return .{
+        .meta = meta,
+        .vision = vision,
+    };
 }
 
 const PayloadRange = struct {
@@ -263,14 +324,17 @@ fn validateTensorName(name: []const u8) ModelIoError!void {
     }
 }
 
-/// Strictly validates a complete RFRT v1 checkpoint buffer.
+/// Strictly validates a complete RFRT v1 or RFRT v2 checkpoint buffer.
 /// All TensorEntry.name slices borrow directly from `bytes`.
 pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateError!ValidatedCheckpoint {
     const header = try parseFixedHeader(bytes);
+    const has_vision = (header.flags & schema.FLAG_HAS_VISION_TOWER) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const meta = try parseHierarchyMeta(bytes[meta_start..meta_end]);
+    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision);
+    const meta = parsed_meta.meta;
+    const vision = parsed_meta.vision;
 
     const table_start: usize = @intCast(header.table_offset);
     const table_end: usize = @intCast(header.table_offset + header.table_size);
@@ -385,8 +449,12 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
         }
     }
 
-    // Cross-check exact equivalence with canonical PHOTON manifest.
-    var manifest = try schema.generateExpectedManifest(allocator, &meta);
+    // Cross-check exact equivalence with canonical PHOTON (+ optional vision) manifest.
+    var manifest = try schema.generateExpectedManifestWithVision(
+        allocator,
+        &meta,
+        if (vision) |*vh| vh else null,
+    );
     defer manifest.deinit();
 
     var expected_map = std.StringHashMap(usize).init(allocator);
@@ -402,6 +470,9 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
 
     var actual_total_params: u64 = 0;
     for (entries) |*entry| {
+        if (!has_vision and std.mem.startsWith(u8, entry.name, "vision.")) {
+            return error.UnexpectedTensor;
+        }
         const exp_idx = expected_map.get(entry.name) orelse return error.UnexpectedTensor;
         const exp = &manifest.tensors[exp_idx];
         if (entry.dtype != exp.dtype) return error.TensorDTypeMismatch;
@@ -417,12 +488,16 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
         if (!is_present) return error.MissingTensor;
     }
 
-    const expected_total_params = try meta.totalParameters();
+    var expected_total_params = try meta.totalParameters();
+    if (vision) |*vh| {
+        const vision_params = try vh.totalParameters(&meta);
+        expected_total_params = std.math.add(u64, expected_total_params, vision_params) catch return error.IntegerOverflow;
+    }
     if (actual_total_params != expected_total_params) {
         return error.ParameterCountMismatch;
     }
 
-    // Whole-file SHA-256 verification (Header + Metadata + Table + Padding + Payload).
+    // Whole-file SHA-256 verification (Header + Metadata + VisionHeader + Table + Padding + Payload).
     const trailer_offset: usize = @intCast(header.payload_offset + header.payload_size);
     const computed_digest = computeTrailerSha256(bytes[0..trailer_offset]);
     const stored_digest = bytes[trailer_offset .. trailer_offset + schema.SHA256_SIZE];
@@ -434,6 +509,7 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
         .allocator = allocator,
         .header = header,
         .meta = meta,
+        .vision = vision,
         .entries = entries,
         .payload_offset = @intCast(header.payload_offset),
         .payload_size = @intCast(header.payload_size),

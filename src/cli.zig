@@ -634,6 +634,7 @@ pub fn inspectReader(
                 core_decode_bytes += b;
                 core_decode_tensors += 1;
             },
+            .vision_tower => {},
         }
     }
 

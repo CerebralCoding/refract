@@ -62,6 +62,8 @@ fn writeU64Le(buf: []u8, offset: usize, value: u64) void {
 pub const CheckpointWriter = struct {
     allocator: std.mem.Allocator,
     meta: HierarchyMeta,
+    vision: ?schema.VisionHeader = null,
+    format_version: u32 = schema.FORMAT_VERSION_V1,
     provenance: Provenance,
     manifest: ExpectedManifest,
     expected_index: std.StringHashMap(usize),
@@ -70,10 +72,34 @@ pub const CheckpointWriter = struct {
     pub const Error = ModelIoError || core.CoreError || std.mem.Allocator.Error;
 
     pub fn init(allocator: std.mem.Allocator, meta: HierarchyMeta, provenance: Provenance) Error!CheckpointWriter {
+        return initInternal(allocator, meta, null, schema.FORMAT_VERSION_V1, provenance);
+    }
+
+    /// Initializes an RFRT v2 checkpoint writer (with optional 96-byte VisionHeader).
+    pub fn initV2(
+        allocator: std.mem.Allocator,
+        meta: HierarchyMeta,
+        vision: ?schema.VisionHeader,
+        provenance: Provenance,
+    ) Error!CheckpointWriter {
+        return initInternal(allocator, meta, vision, schema.FORMAT_VERSION_V2, provenance);
+    }
+
+    fn initInternal(
+        allocator: std.mem.Allocator,
+        meta: HierarchyMeta,
+        vision: ?schema.VisionHeader,
+        format_version: u32,
+        provenance: Provenance,
+    ) Error!CheckpointWriter {
         try meta.validate();
         _ = try Provenance.init(provenance.is_synthetic_fixture, provenance.seed, provenance.specVersion());
 
-        var manifest = try schema.generateExpectedManifest(allocator, &meta);
+        var manifest = try schema.generateExpectedManifestWithVision(
+            allocator,
+            &meta,
+            if (vision) |*vh| vh else null,
+        );
         errdefer manifest.deinit();
 
         var expected_index = std.StringHashMap(usize).init(allocator);
@@ -90,6 +116,8 @@ pub const CheckpointWriter = struct {
         return .{
             .allocator = allocator,
             .meta = meta,
+            .vision = vision,
+            .format_version = format_version,
             .provenance = provenance,
             .manifest = manifest,
             .expected_index = expected_index,
@@ -115,7 +143,9 @@ pub const CheckpointWriter = struct {
         const expected_bytes = try exp.byteSize();
         if (data.bytes.len != expected_bytes) return error.TensorByteSizeMismatch;
 
-        self.staged[idx] = data;
+        var staged_td = data;
+        staged_td.name = exp.name();
+        self.staged[idx] = staged_td;
     }
 
     pub fn addTypedSlice(
@@ -165,8 +195,10 @@ pub const CheckpointWriter = struct {
             payload_size = try schema.alignUpU64(end_raw, schema.PAYLOAD_ALIGNMENT);
         }
 
+        const has_vision = self.vision != null;
         const meta_offset: u64 = schema.FIXED_HEADER_SIZE;
-        const meta_size: u64 = schema.META_BASE_SIZE + @as(u64, self.meta.num_levels) * schema.LEVEL_META_SIZE;
+        const lm_meta_size: u64 = schema.META_BASE_SIZE + @as(u64, self.meta.num_levels) * schema.LEVEL_META_SIZE;
+        const meta_size: u64 = lm_meta_size + (if (has_vision) @as(u64, schema.VISION_HEADER_SIZE) else 0);
         const table_offset = std.math.add(u64, meta_offset, meta_size) catch return error.IntegerOverflow;
         const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
         const payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
@@ -179,8 +211,9 @@ pub const CheckpointWriter = struct {
 
         // Section A: Fixed File Header (128 bytes)
         @memcpy(out[0..4], &schema.MAGIC);
-        writeU32Le(out, 4, schema.FORMAT_VERSION);
-        const flags: u32 = if (self.provenance.is_synthetic_fixture) schema.FLAG_IS_SYNTHETIC_FIXTURE else 0;
+        writeU32Le(out, 4, self.format_version);
+        var flags: u32 = if (self.provenance.is_synthetic_fixture) schema.FLAG_IS_SYNTHETIC_FIXTURE else 0;
+        if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -221,6 +254,35 @@ pub const CheckpointWriter = struct {
             writeU32Le(out, loff + 28, lm.enc_layers);
             writeU32Le(out, loff + 32, lm.dec_layers);
             out[loff + 36] = @backingInt(lm.chunker_type);
+        }
+
+        // Section B2: Optional VisionHeader (96 bytes, RFRT v2 with FLAG_HAS_VISION_TOWER)
+        if (self.vision) |vh| {
+            const voff: usize = meta_off + @as(usize, @intCast(lm_meta_size));
+            writeU32Le(out, voff + 0, @backingInt(vh.vision_arch));
+            writeU32Le(out, voff + 4, vh.image_size);
+            writeU32Le(out, voff + 8, vh.patch_size);
+            writeU32Le(out, voff + 12, vh.spatial_merge_size);
+            writeU32Le(out, voff + 16, vh.vision_hidden_dim);
+            writeU32Le(out, voff + 20, vh.vision_layers);
+            writeU32Le(out, voff + 24, vh.vision_heads);
+            writeU32Le(out, voff + 28, vh.vision_mlp_dim);
+            writeU32Le(out, voff + 32, vh.image_token_id);
+            writeU32Le(out, voff + 36, @bitCast(vh.vision_norm_eps));
+            out[voff + 40] = @backingInt(vh.projector_type);
+            out[voff + 41] = vh.injection_level;
+            out[voff + 42] = @backingInt(vh.vision_pos_mode);
+            out[voff + 43] = vh.num_channels;
+            writeU32Le(out, voff + 44, vh.projector_hidden_dim);
+            writeU32Le(out, voff + 48, @bitCast(vh.image_mean[0]));
+            writeU32Le(out, voff + 52, @bitCast(vh.image_mean[1]));
+            writeU32Le(out, voff + 56, @bitCast(vh.image_mean[2]));
+            writeU32Le(out, voff + 60, @bitCast(vh.image_std[0]));
+            writeU32Le(out, voff + 64, @bitCast(vh.image_std[1]));
+            writeU32Le(out, voff + 68, @bitCast(vh.image_std[2]));
+            writeU32Le(out, voff + 72, vh.vision_start_token_id);
+            writeU32Le(out, voff + 76, vh.vision_end_token_id);
+            // voff + 80..96 already zero-initialized
         }
 
         // Section C: Tensor Directory Table + Section D: 64-byte aligned Payload
@@ -287,7 +349,16 @@ fn writeDeterministicElement(dst: []u8, dt: core.DType, val: f32) void {
 }
 
 fn isNormTensorName(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, "norm.weight");
+    return std.mem.endsWith(u8, name, "norm.weight") or
+        std.mem.endsWith(u8, name, ".ln1.weight") or
+        std.mem.endsWith(u8, name, ".ln2.weight") or
+        std.mem.eql(u8, name, "vision.post_ln.weight");
+}
+
+fn isZeroInitBiasTensorName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".ln1.bias") or
+        std.mem.endsWith(u8, name, ".ln2.bias") or
+        std.mem.eql(u8, name, "vision.post_ln.bias");
 }
 
 /// Deterministically generates a synthetic fixture checkpoint with `is_synthetic_fixture = true`
@@ -297,8 +368,31 @@ pub fn serializeSyntheticFixture(
     meta: HierarchyMeta,
     seed: u64,
 ) CheckpointWriter.Error![]align(schema.PAYLOAD_ALIGNMENT) u8 {
+    return serializeSyntheticFixtureInternal(allocator, meta, null, schema.FORMAT_VERSION_V1, seed);
+}
+
+/// Deterministically generates a synthetic RFRT v2 multimodal fixture checkpoint with `VisionHeader`.
+pub fn serializeSyntheticFixtureWithVision(
+    allocator: std.mem.Allocator,
+    meta: HierarchyMeta,
+    vision: ?schema.VisionHeader,
+    seed: u64,
+) CheckpointWriter.Error![]align(schema.PAYLOAD_ALIGNMENT) u8 {
+    return serializeSyntheticFixtureInternal(allocator, meta, vision, schema.FORMAT_VERSION_V2, seed);
+}
+
+fn serializeSyntheticFixtureInternal(
+    allocator: std.mem.Allocator,
+    meta: HierarchyMeta,
+    vision: ?schema.VisionHeader,
+    format_version: u32,
+    seed: u64,
+) CheckpointWriter.Error![]align(schema.PAYLOAD_ALIGNMENT) u8 {
     try meta.validate();
-    var writer = try CheckpointWriter.init(allocator, meta, Provenance.syntheticFixture(seed));
+    var writer = if (format_version == schema.FORMAT_VERSION_V2)
+        try CheckpointWriter.initV2(allocator, meta, vision, Provenance.syntheticFixture(seed))
+    else
+        try CheckpointWriter.init(allocator, meta, Provenance.syntheticFixture(seed));
     defer writer.deinit();
 
     var total_raw_bytes: usize = 0;
@@ -322,9 +416,12 @@ pub fn serializeSyntheticFixture(
         offset += byte_len;
 
         const is_norm = isNormTensorName(exp.name());
+        const is_zero_bias = isZeroInitBiasTensorName(exp.name());
         for (0..count) |e| {
             const val: f32 = if (is_norm)
                 1.0
+            else if (is_zero_bias)
+                0.0
             else
                 (rng.float(f32) * 2.0 - 1.0) * 0.02;
             writeDeterministicElement(slice[e * elem_size .. (e + 1) * elem_size], meta.dtype, val);
@@ -427,6 +524,24 @@ pub const CheckpointReader = struct {
 
     pub fn meta(self: *const CheckpointReader) *const HierarchyMeta {
         return &self.validated.meta;
+    }
+
+    pub fn formatVersion(self: *const CheckpointReader) u32 {
+        return self.validated.header.format_version;
+    }
+
+    pub fn hasVision(self: *const CheckpointReader) bool {
+        return self.validated.vision != null;
+    }
+
+    pub fn visionHeader(self: *const CheckpointReader) ?*const schema.VisionHeader {
+        if (self.validated.vision) |*vh| return vh;
+        return null;
+    }
+
+    /// Runtime capability guard (ADR-0001 §3.4 Guard #6): fails explicitly on text-only checkpoints.
+    pub fn requireVision(self: *const CheckpointReader) ModelIoError!*const schema.VisionHeader {
+        return self.visionHeader() orelse error.ModelDoesNotSupportVision;
     }
 
     pub fn provenance(self: *const CheckpointReader) Provenance {

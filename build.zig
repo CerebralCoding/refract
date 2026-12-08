@@ -213,6 +213,36 @@ pub fn build(b: *std.Build) void {
         .root_module = bridge_mod,
     });
 
+    // Static library for native Apple ImageIO / CoreGraphics image decoding (zero third-party image libs).
+    const image_io_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addMacosSdkPaths(b, image_io_mod, macos_sdk_path);
+    image_io_mod.addIncludePath(b.path("src/vision"));
+    image_io_mod.addCSourceFile(.{
+        .file = b.path("src/vision/image_io.m"),
+        .flags = &.{
+            objc_min_flag,
+            "-fobjc-arc",
+            "-fno-objc-exceptions",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        },
+        .language = .objective_c,
+    });
+    image_io_mod.linkFramework("ImageIO", .{});
+    image_io_mod.linkFramework("CoreGraphics", .{});
+    image_io_mod.linkFramework("CoreFoundation", .{});
+
+    const image_io_lib = b.addLibrary(.{
+        .name = "refract_image_io",
+        .linkage = .static,
+        .root_module = image_io_mod,
+    });
+
     // Core + Metal Zig library module.
     const refract_mod = b.addModule("refract", .{
         .root_source_file = b.path("src/root.zig"),
@@ -222,9 +252,14 @@ pub fn build(b: *std.Build) void {
     });
     addMacosSdkPaths(b, refract_mod, macos_sdk_path);
     refract_mod.addIncludePath(b.path("src/metal"));
+    refract_mod.addIncludePath(b.path("src/vision"));
     refract_mod.linkLibrary(bridge_lib);
+    refract_mod.linkLibrary(image_io_lib);
     refract_mod.linkFramework("Metal", .{});
     refract_mod.linkFramework("Foundation", .{});
+    refract_mod.linkFramework("ImageIO", .{});
+    refract_mod.linkFramework("CoreGraphics", .{});
+    refract_mod.linkFramework("CoreFoundation", .{});
     refract_mod.addImport("build_options", build_options_mod);
     refract_mod.addAnonymousImport("probe_metallib", .{
         .root_source_file = probe_metallib,
