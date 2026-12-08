@@ -9,4 +9,5 @@ comptime {
     _ = @import("metal_parity_test.zig");
     _ = @import("training_test.zig");
     _ = @import("scheduler_test.zig");
+    _ = @import("cli_e2e_test.zig");
 }

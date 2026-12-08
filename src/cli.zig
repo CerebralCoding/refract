@@ -1,0 +1,1010 @@
+const std = @import("std");
+const Io = std.Io;
+const core = @import("core/mod.zig");
+const metal = @import("metal/mod.zig");
+const probe = @import("metal/probe.zig");
+const model = @import("model/mod.zig");
+const photon = @import("photon/mod.zig");
+const generation = @import("generation/mod.zig");
+const build_options = @import("build_options");
+
+pub const CliError = error{
+    UnknownCommand,
+    MissingArgument,
+    InvalidArgument,
+    PromptTokenOutOfVocab,
+    ParityFailed,
+};
+
+pub const Backend = enum {
+    metal,
+    cpu,
+
+    pub fn name(self: Backend) []const u8 {
+        return switch (self) {
+            .metal => "metal",
+            .cpu => "cpu",
+        };
+    }
+};
+
+pub const InspectOpts = struct {
+    model_path: []const u8,
+};
+
+pub const GenerateOpts = struct {
+    model_path: []const u8,
+    prompt: []const u8,
+    mode: generation.GenerationMode = .hier_gen,
+    backend: Backend = .metal,
+    max_tokens: usize = 64,
+    release_lower_encoders: bool = false,
+    seed: u64 = 0,
+    temperature: f32 = 0.0,
+    top_k: ?usize = null,
+    top_p: ?f32 = null,
+    stats: bool = false,
+
+    pub fn samplingConfig(self: GenerateOpts) generation.SamplerError!generation.SamplingConfig {
+        const use_stochastic = self.temperature > 0.0 or self.top_k != null or self.top_p != null;
+        if (!use_stochastic) {
+            return .{
+                .mode = .greedy,
+                .seed = self.seed,
+            };
+        }
+        const cfg = generation.SamplingConfig{
+            .mode = .stochastic,
+            .seed = self.seed,
+            .temperature = if (self.temperature > 0.0) self.temperature else 1.0,
+            .top_k = self.top_k,
+            .top_p = self.top_p orelse 1.0,
+        };
+        try cfg.validate();
+        return cfg;
+    }
+};
+
+pub const ParityOpts = struct {
+    model_path: []const u8,
+    prompt: []const u8,
+    mode: generation.GenerationMode = .hier_gen,
+    max_tokens: usize = 16,
+    release_lower_encoders: bool = false,
+    max_abs_tolerance: f32 = 1e-4,
+};
+
+pub const Command = union(enum) {
+    help,
+    version,
+    probe,
+    inspect: InspectOpts,
+    generate: GenerateOpts,
+    parity: ParityOpts,
+};
+
+pub const ParityReport = struct {
+    prefill_max_abs_err: f32,
+    decode_max_abs_err: f32,
+    overall_max_abs_err: f32,
+    tokens_generated: usize,
+    tokens_match: bool,
+    stop_reason_match: bool,
+    counters_match: bool,
+    lower_encoder_decode_dispatches: u64,
+    lower_encoder_bytes_released_metal: u64,
+    lower_encoder_bytes_released_cpu: u64,
+    driver_allocated_before_release: u64,
+    driver_allocated_after_release: u64,
+    passed: bool,
+};
+
+fn parseMode(text: []const u8) CliError!generation.GenerationMode {
+    if (std.mem.eql(u8, text, "hiergen")) return .hier_gen;
+    if (std.mem.eql(u8, text, "hiergen-meta")) return .hier_gen_meta;
+    if (std.mem.eql(u8, text, "recgen")) return .rec_gen;
+    return error.InvalidArgument;
+}
+
+fn modeName(mode: generation.GenerationMode) []const u8 {
+    return switch (mode) {
+        .hier_gen => "hiergen",
+        .hier_gen_meta => "hiergen-meta",
+        .rec_gen => "recgen",
+    };
+}
+
+fn parseBackend(text: []const u8) CliError!Backend {
+    if (std.mem.eql(u8, text, "metal")) return .metal;
+    if (std.mem.eql(u8, text, "cpu")) return .cpu;
+    return error.InvalidArgument;
+}
+
+fn nextValue(args: []const []const u8, idx: *usize) CliError![]const u8 {
+    if (idx.* + 1 >= args.len) return error.MissingArgument;
+    idx.* += 1;
+    return args[idx.*];
+}
+
+/// Parses CLI arguments (`argv[1..]`) into a validated `Command`.
+pub fn parseArgs(args: []const []const u8) CliError!Command {
+    if (args.len == 0) return .help;
+    const sub = args[0];
+
+    if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h") or std.mem.eql(u8, sub, "help")) {
+        return .help;
+    }
+    if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-V") or std.mem.eql(u8, sub, "version")) {
+        return .version;
+    }
+    if (std.mem.eql(u8, sub, "probe")) {
+        if (args.len > 1) return error.InvalidArgument;
+        return .probe;
+    }
+    if (std.mem.eql(u8, sub, "inspect")) {
+        var model_path: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--model")) {
+                model_path = try nextValue(args, &i);
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        return .{ .inspect = .{
+            .model_path = model_path orelse return error.MissingArgument,
+        } };
+    }
+    if (std.mem.eql(u8, sub, "generate")) {
+        var model_path: ?[]const u8 = null;
+        var prompt: ?[]const u8 = null;
+        var opts = GenerateOpts{ .model_path = "", .prompt = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--model")) {
+                model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--prompt")) {
+                prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--mode")) {
+                opts.mode = try parseMode(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--backend")) {
+                opts.backend = try parseBackend(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--max-tokens")) {
+                const raw = try nextValue(args, &i);
+                opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--release-lower-encoders")) {
+                opts.release_lower_encoders = true;
+            } else if (std.mem.eql(u8, flag, "--seed")) {
+                const raw = try nextValue(args, &i);
+                opts.seed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--temp")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val < 0.0) return error.InvalidArgument;
+                opts.temperature = val;
+            } else if (std.mem.eql(u8, flag, "--top-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.top_k = val;
+            } else if (std.mem.eql(u8, flag, "--top-p")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val <= 0.0 or val > 1.0) return error.InvalidArgument;
+                opts.top_p = val;
+            } else if (std.mem.eql(u8, flag, "--stats")) {
+                opts.stats = true;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+
+        if (opts.release_lower_encoders and opts.mode != .rec_gen) {
+            return error.InvalidArgument;
+        }
+        opts.model_path = model_path orelse return error.MissingArgument;
+        opts.prompt = prompt orelse return error.MissingArgument;
+        _ = opts.samplingConfig() catch return error.InvalidArgument;
+        return .{ .generate = opts };
+    }
+    if (std.mem.eql(u8, sub, "parity")) {
+        var model_path: ?[]const u8 = null;
+        var prompt: ?[]const u8 = null;
+        var opts = ParityOpts{ .model_path = "", .prompt = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--model")) {
+                model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--prompt")) {
+                prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--mode")) {
+                opts.mode = try parseMode(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--max-tokens")) {
+                const raw = try nextValue(args, &i);
+                opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--release-lower-encoders")) {
+                opts.release_lower_encoders = true;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+
+        if (opts.release_lower_encoders and opts.mode != .rec_gen) {
+            return error.InvalidArgument;
+        }
+        opts.model_path = model_path orelse return error.MissingArgument;
+        opts.prompt = prompt orelse return error.MissingArgument;
+        return .{ .parity = opts };
+    }
+
+    return error.UnknownCommand;
+}
+
+pub fn printVersion(out: *Io.Writer) !void {
+    try out.print(
+        "refract {s} (macOS arm64 / Apple Silicon, Zig 0.17.1, MSL {s})\n",
+        .{ build_options.refract_version, build_options.metal_std },
+    );
+}
+
+pub fn printUsage(out: *Io.Writer) !void {
+    try out.print(
+        \\Refract ({s}) — Apple Silicon–Native PHOTON Hierarchical Inference Engine (Research Prototype)
+        \\
+        \\Usage:
+        \\  refract --version
+        \\  refract --help
+        \\  refract probe
+        \\  refract inspect --model <path.rfrt>
+        \\  refract generate --model <path.rfrt> --prompt <text> [options]
+        \\  refract parity --model <path.rfrt> --prompt <text> [options]
+        \\
+        \\Generate options:
+        \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
+        \\  --backend <metal|cpu>                  Execution backend (default: metal)
+        \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
+        \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
+        \\  --seed <S>                             Deterministic sampler seed (default: 0)
+        \\  --temp <T>                             Sampling temperature; 0 = greedy (default: 0)
+        \\  --top-k <K>                            Top-k cutoff (requires K >= 1)
+        \\  --top-p <P>                            Nucleus threshold in (0, 1]
+        \\  --stats                                Print counters, latency/throughput, and memory residency
+        \\
+        \\Parity options:
+        \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
+        \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
+        \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
+        \\
+    , .{build_options.refract_version});
+}
+
+fn formatGiB(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
+}
+
+fn formatUs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1000.0;
+}
+
+fn formatMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+fn formatSha256Hex(digest: [model.SHA256_SIZE]u8) [model.SHA256_SIZE * 2]u8 {
+    const hex = "0123456789abcdef";
+    var out: [model.SHA256_SIZE * 2]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0x0f];
+    }
+    return out;
+}
+
+fn encodePromptTokens(
+    allocator: std.mem.Allocator,
+    prompt: []const u8,
+    vocab_size: usize,
+) ![]u32 {
+    const tok = model.ByteTokenizer{};
+    const ids = try tok.encode(allocator, prompt);
+    errdefer allocator.free(ids);
+    for (ids) |id| {
+        if (id >= vocab_size) return error.PromptTokenOutOfVocab;
+    }
+    return ids;
+}
+
+fn formatTokensSafe(allocator: std.mem.Allocator, ids: []const u32, vocab_size: usize) ![]u8 {
+    if (vocab_size <= model.ByteTokenizer.VOCAB_SIZE) {
+        const tok = model.ByteTokenizer{};
+        return tok.decodeWithOptions(allocator, ids, .{ .skip_special_tokens = true }) catch {
+            // Fall back to byte-clamped printable formatting if an ID is outside ByteTokenizer.
+            return formatRawTokenIds(allocator, ids);
+        };
+    }
+    return formatRawTokenIds(allocator, ids);
+}
+
+fn formatRawTokenIds(allocator: std.mem.Allocator, ids: []const u32) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    for (ids, 0..) |id, i| {
+        if (i > 0) try list.append(allocator, ' ');
+        var num_buf: [24]u8 = undefined;
+        const text = std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable;
+        try list.appendSlice(allocator, text);
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn printCounters(out: *Io.Writer, counters: *const generation.GenerationCounters, num_levels: usize) !void {
+    try out.print("counters.tokens                : prefilled={d} emitted={d} ingested={d} eos_hit={}\n", .{
+        counters.tokens_prefilled,
+        counters.tokens_emitted,
+        counters.tokens_ingested,
+        counters.eos_hit,
+    });
+    for (0..num_levels) |lvl| {
+        try out.print(
+            "counters.level[{d}]             : enc_prefill={d} enc_decode={d} chunker_prefill={d} chunker_decode={d} conv={d} dec_steps={d} cache_upd={d} dec_resets={d}\n",
+            .{
+                lvl + 1,
+                counters.enc_prefill_invocations[lvl],
+                counters.enc_decode_invocations[lvl],
+                counters.chunker_prefill_invocations[lvl],
+                counters.chunker_decode_invocations[lvl],
+                counters.converter_invocations[lvl],
+                counters.decoder_local_steps[lvl],
+                counters.cache_updates[lvl],
+                counters.dec_kv_resets[lvl],
+            },
+        );
+    }
+    try out.print("counters.recgen                : bottleneck_updates={d} fallback_reencode={d} fallback_hiergen={d}\n", .{
+        counters.recgen_bottleneck_updates,
+        counters.fallback_reencode_count,
+        counters.fallback_to_hiergen_count,
+    });
+}
+
+pub fn countersEqual(
+    a: *const generation.GenerationCounters,
+    b: *const generation.GenerationCounters,
+    num_levels: usize,
+) bool {
+    if (a.tokens_ingested != b.tokens_ingested or
+        a.tokens_prefilled != b.tokens_prefilled or
+        a.tokens_emitted != b.tokens_emitted or
+        a.eos_hit != b.eos_hit or
+        a.recgen_bottleneck_updates != b.recgen_bottleneck_updates or
+        a.speculative_tokens_discarded_on_eos != b.speculative_tokens_discarded_on_eos or
+        a.fallback_reencode_count != b.fallback_reencode_count or
+        a.fallback_to_hiergen_count != b.fallback_to_hiergen_count or
+        a.fallback_reason != b.fallback_reason)
+    {
+        return false;
+    }
+    for (0..num_levels) |lvl| {
+        if (a.enc_prefill_invocations[lvl] != b.enc_prefill_invocations[lvl] or
+            a.enc_decode_invocations[lvl] != b.enc_decode_invocations[lvl] or
+            a.chunker_prefill_invocations[lvl] != b.chunker_prefill_invocations[lvl] or
+            a.chunker_decode_invocations[lvl] != b.chunker_decode_invocations[lvl] or
+            a.converter_invocations[lvl] != b.converter_invocations[lvl] or
+            a.decoder_local_steps[lvl] != b.decoder_local_steps[lvl] or
+            a.cache_updates[lvl] != b.cache_updates[lvl] or
+            a.dec_kv_resets[lvl] != b.dec_kv_resets[lvl])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn runProbe(allocator: std.mem.Allocator, out: *Io.Writer) !void {
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    const info = &device.info;
+
+    try out.print("=== Refract Apple Silicon Metal Probe ===\n", .{});
+    try out.print("build_version                  : {s}\n", .{build_options.refract_version});
+    try out.print("metal_shader_std               : {s}\n", .{build_options.metal_std});
+    try out.print("metal_device_name              : {s}\n", .{info.name()});
+    try out.print("metal_device_count             : {d}\n", .{info.device_count});
+    try out.print("metal_registry_id              : 0x{x}\n", .{info.registry_id});
+    try out.print("has_unified_memory             : {}\n", .{info.has_unified_memory});
+    try out.print("recommended_max_working_set    : {d} bytes ({d:.2} GiB)\n", .{
+        info.recommended_max_working_set_size,
+        formatGiB(info.recommended_max_working_set_size),
+    });
+    try out.print("max_buffer_length              : {d} bytes ({d:.2} GiB)\n", .{
+        info.max_buffer_length,
+        formatGiB(info.max_buffer_length),
+    });
+    try out.print("max_threadgroup_memory         : {d} bytes\n", .{info.max_threadgroup_memory_length});
+    try out.print("max_threads_per_threadgroup    : ({d}, {d}, {d})\n", .{
+        info.max_threads_per_threadgroup[0],
+        info.max_threads_per_threadgroup[1],
+        info.max_threads_per_threadgroup[2],
+    });
+    try out.print("highest_apple_gpu_family       : Apple{d}\n", .{info.highest_apple_family});
+    try out.print("gpu_families                   : Apple7={} Apple8={} Apple9={} Apple10={} Apple11={}\n", .{
+        info.supports_apple7,
+        info.supports_apple8,
+        info.supports_apple9,
+        info.supports_apple10,
+        info.supports_apple11,
+    });
+    try out.print("metal_api_families             : Metal3={} Metal4={}\n", .{
+        info.supports_metal3,
+        info.supports_metal4,
+    });
+    try out.print("metal4_runtime_probes          : MTL4CommandQueue={} MTL4Compiler={} MTLTensor={} MTLTensorAttachments={}\n", .{
+        info.supports_mtl4_command_queue,
+        info.supports_mtl4_compiler,
+        info.supports_mtl4_tensor,
+        info.supports_mtl4_tensor_attachments,
+    });
+    try out.print("gpu_timestamp_frequency_hz     : {d}\n", .{info.timestamp_frequency_hz});
+    try out.print("supports_bfloat16              : {}\n", .{info.supports_bfloat16});
+    try out.print("embedded_probe_metallib_bytes  : {d}\n", .{metal.probe_metallib_bytes.len});
+    try out.print("embedded_photon_metallib_bytes : {d}\n", .{metal.photon_ops_metallib_bytes.len});
+
+    var profiler = metal.Profiler.init(true);
+    const res = try probe.runFullSelfTest(allocator, &device, &profiler);
+
+    try out.print("\n=== Metal Compute & Memory Self-Test (Synthetic Fixture) ===\n", .{});
+    try out.print("pipeline_limits                : max_tg={d} simd_width={d}\n", .{
+        res.vec_add_pipeline_max_tg,
+        res.vec_add_pipeline_simd_width,
+    });
+    try out.print("vec_add_f32 (N={d})         : max_abs_err={e:.3} host_submit={d:.1}us gpu={d:.1}us (valid={})\n", .{
+        res.vec_add_count,
+        res.vec_add_max_abs_err,
+        formatUs(res.vec_add_timing.host_submit_to_complete_ns),
+        formatUs(res.vec_add_timing.gpu_duration_ns),
+        res.vec_add_timing.gpu_timestamps_valid,
+    });
+    try out.print("dot_2stage_f32 (N={d})      : cpu_f64={d:.6} gpu_f32={d:.6} abs_err={e:.3} rel_err={e:.3} dispatches={d} host_submit={d:.1}us gpu={d:.1}us (valid={})\n", .{
+        res.dot_count,
+        res.dot_cpu_f64,
+        res.dot_gpu_f32,
+        res.dot_abs_err,
+        res.dot_rel_err,
+        res.dot_timing.dispatch_count,
+        formatUs(res.dot_timing.host_submit_to_complete_ns),
+        formatUs(res.dot_timing.gpu_duration_ns),
+        res.dot_timing.gpu_timestamps_valid,
+    });
+    try out.print("private_blit ({d} bytes)   : verified={} host_submit={d:.1}us gpu={d:.1}us (valid={})\n", .{
+        res.private_blit_bytes,
+        res.private_blit_verified,
+        formatUs(res.private_blit_timing.host_submit_to_complete_ns),
+        formatUs(res.private_blit_timing.gpu_duration_ns),
+        res.private_blit_timing.gpu_timestamps_valid,
+    });
+    try out.print("tracked_buffer_accounting      : live_buffers={d} live_allocated={d} peak_allocated={d}\n", .{
+        device.accounting.live_buffer_count,
+        device.accounting.totalAllocatedBytes(),
+        res.peak_allocated_bytes,
+    });
+    try out.print("driver_current_allocated_bytes : before={d} peak={d} after={d}\n", .{
+        res.driver_allocated_before,
+        res.driver_allocated_peak,
+        res.driver_allocated_after,
+    });
+
+    const summary = profiler.summary();
+    try out.print("profiler_summary               : samples={d} total_dispatches={d} total_host_submit={d:.1}us total_gpu={d:.1}us\n", .{
+        summary.sample_count,
+        summary.total_dispatches,
+        formatUs(summary.total_host_submit_to_complete_ns),
+        formatUs(summary.total_gpu_duration_ns),
+    });
+
+    const vec_ok = res.vec_add_max_abs_err == 0.0;
+    const dot_ok = res.dot_rel_err <= 1e-5;
+    const accounting_ok = device.accounting.live_buffer_count == 0 and device.accounting.totalAllocatedBytes() == 0;
+    const passed = vec_ok and dot_ok and res.private_blit_verified and accounting_ok;
+
+    try out.print("self_test_status               : {s}\n", .{if (passed) "PASS" else "FAIL"});
+    if (!passed) return error.ParityFailed;
+}
+
+pub fn inspectReader(
+    allocator: std.mem.Allocator,
+    reader: *const model.CheckpointReader,
+    source_label: []const u8,
+    out: *Io.Writer,
+) !void {
+    const meta = reader.meta();
+    const prov = reader.provenance();
+    const sha_hex = formatSha256Hex(reader.sha256());
+
+    var manifest = try model.generateExpectedManifest(allocator, meta);
+    defer manifest.deinit();
+
+    var lower_encoder_bytes: u64 = 0;
+    var core_decode_bytes: u64 = 0;
+    var lower_encoder_tensors: usize = 0;
+    var core_decode_tensors: usize = 0;
+    for (manifest.tensors) |*exp| {
+        const b: u64 = @intCast(try exp.byteSize());
+        switch (exp.group) {
+            .lower_encoder => {
+                lower_encoder_bytes += b;
+                lower_encoder_tensors += 1;
+            },
+            .top_encoder, .decoder_and_head => {
+                core_decode_bytes += b;
+                core_decode_tensors += 1;
+            },
+        }
+    }
+
+    try out.print("=== Refract RFRT v1 Checkpoint Inspection ===\n", .{});
+    try out.print("source                         : {s}\n", .{source_label});
+    try out.print("file_bytes                     : {d}\n", .{reader.rawBytes().len});
+    try out.print("format                         : RFRT v{d} ({s})\n", .{ model.FORMAT_VERSION, model.ARCH_TAG });
+    try out.print("spec_version                   : {s}\n", .{prov.specVersion()});
+    try out.print("is_synthetic_fixture           : {}\n", .{prov.is_synthetic_fixture});
+    try out.print("provenance_seed                : {d}\n", .{prov.seed});
+    try out.print("sha256                         : {s}\n", .{&sha_hex});
+    try out.print("dtype                          : {s}\n", .{meta.dtype.name()});
+    try out.print("num_levels                     : {d}\n", .{meta.num_levels});
+    try out.print("vocab_size                     : {d}\n", .{meta.vocab_size});
+    try out.print("enc_embed_dim                  : {d}\n", .{meta.enc_embed_dim});
+    try out.print("dec_embed_dim                  : {d}\n", .{meta.dec_embed_dim});
+    try out.print("max_seq_len                    : {d}\n", .{meta.max_seq_len});
+    try out.print("start_latent_mode              : {s}\n", .{@tagName(meta.start_latent_mode)});
+    try out.print("rope_theta                     : {d:.1}\n", .{meta.rope_theta});
+    try out.print("norm_eps                       : {e:.2}\n", .{meta.norm_eps});
+
+    for (0..meta.num_levels) |lvl| {
+        const lm = meta.levels[lvl];
+        try out.print(
+            "level[{d}]                       : C={d} R={d} D={d} d_ff={d} heads={d}/{d} head_dim={d} enc_layers={d} dec_layers={d} chunker={s}\n",
+            .{
+                lvl + 1,
+                lm.chunk_size,
+                lm.prefix_len,
+                lm.hidden_dim,
+                lm.d_ff,
+                lm.n_heads,
+                lm.n_kv_heads,
+                lm.head_dim,
+                lm.enc_layers,
+                lm.dec_layers,
+                @tagName(lm.chunker_type),
+            },
+        );
+    }
+
+    try out.print("tensor_count                   : {d}\n", .{reader.tensorCount()});
+    try out.print("total_parameters               : {d}\n", .{reader.totalParameters()});
+    try out.print("lower_encoder_group_bytes      : {d} ({d} tensors)\n", .{ lower_encoder_bytes, lower_encoder_tensors });
+    try out.print("core_decode_group_bytes        : {d} ({d} tensors)\n", .{ core_decode_bytes, core_decode_tensors });
+    try out.print("total_tensor_bytes             : {d}\n", .{lower_encoder_bytes + core_decode_bytes});
+    try out.print("validation_status              : VALID\n", .{});
+}
+
+pub fn runInspect(allocator: std.mem.Allocator, io: Io, opts: InspectOpts, out: *Io.Writer) !void {
+    var reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, opts.model_path);
+    defer reader.deinit();
+    try inspectReader(allocator, &reader, opts.model_path, out);
+}
+
+pub fn generateFromReader(
+    allocator: std.mem.Allocator,
+    reader: *const model.CheckpointReader,
+    opts: GenerateOpts,
+    out: *Io.Writer,
+) !void {
+    const meta = reader.meta();
+    const prov = reader.provenance();
+    const prompt_ids = try encodePromptTokens(allocator, opts.prompt, meta.vocab_size);
+    defer allocator.free(prompt_ids);
+
+    const sampling = try opts.samplingConfig();
+    const eos_id: ?u32 = if (meta.vocab_size > model.ByteTokenizer.EOS_ID)
+        model.ByteTokenizer.EOS_ID
+    else
+        null;
+
+    const min_ctx = prompt_ids.len + opts.max_tokens + 16;
+    const max_ctx = @max(min_ctx, @as(usize, meta.max_seq_len));
+
+    const sess_cfg = generation.SessionConfig{
+        .mode = opts.mode,
+        .max_context_tokens = max_ctx,
+        .eos_token_id = eos_id,
+        .ignore_eos = false,
+        // Retain during prefill when --release-lower-encoders is requested so we can measure
+        // the exact combined session+weights release transition right after prefill.
+        .retain_encoder_for_multiturn = opts.release_lower_encoders,
+        .sampling = sampling,
+    };
+
+    switch (opts.backend) {
+        .metal => {
+            var device = try metal.Device.initDefault();
+            defer device.deinit();
+            var kernels = try metal.PhotonKernelLib.init(&device);
+            defer kernels.deinit();
+
+            var weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, reader, .{});
+            defer weights.deinit();
+
+            var session = try metal.MetalSession.init(allocator, &device, &kernels, &weights, sess_cfg);
+            defer session.deinit();
+
+            const t0 = metal.profiler.hostTimeNs();
+            try session.prefill(prompt_ids);
+            const t_prefill = metal.profiler.hostTimeNs();
+
+            var release_report: ?metal.MetalFullReleaseReport = null;
+            if (opts.release_lower_encoders) {
+                release_report = session.releaseLowerEncodersAndWeights(&weights);
+            }
+
+            var gen_res = try session.generate(allocator, .{
+                .max_new_tokens = opts.max_tokens,
+                .capture_pre_sample_logits = false,
+            });
+            defer gen_res.deinit();
+            const t_done = metal.profiler.hostTimeNs();
+
+            const decoded = try formatTokensSafe(allocator, gen_res.tokens, meta.vocab_size);
+            defer allocator.free(decoded);
+            try out.print("{s}\n", .{decoded});
+
+            if (opts.stats) {
+                const prefill_ns = t_prefill -| t0;
+                const decode_ns = t_done -| t_prefill;
+                const total_ns = t_done -| t0;
+                const prefill_tok_s: f64 = if (prefill_ns > 0)
+                    @as(f64, @floatFromInt(prompt_ids.len)) * 1e9 / @as(f64, @floatFromInt(prefill_ns))
+                else
+                    0.0;
+                const decode_tok_s: f64 = if (decode_ns > 0)
+                    @as(f64, @floatFromInt(gen_res.tokens.len)) * 1e9 / @as(f64, @floatFromInt(decode_ns))
+                else
+                    0.0;
+                const mem = session.memoryReport();
+
+                try out.print("\n=== Refract Generation Stats ===\n", .{});
+                try out.print("backend                        : metal ({s})\n", .{device.info.name()});
+                try out.print("mode                           : {s}\n", .{modeName(opts.mode)});
+                try out.print("is_synthetic_fixture           : {}\n", .{prov.is_synthetic_fixture});
+                try out.print("prompt_tokens                  : {d}\n", .{prompt_ids.len});
+                try out.print("generated_tokens               : {d} (stop={s})\n", .{ gen_res.tokens.len, @tagName(gen_res.stop_reason) });
+                try out.print("ttft_ms                        : {d:.3}\n", .{formatMs(prefill_ns)});
+                try out.print("prefill_tok_per_s              : {d:.1}\n", .{prefill_tok_s});
+                try out.print("decode_tok_per_s               : {d:.1}\n", .{decode_tok_s});
+                try out.print("total_ms                       : {d:.3}\n", .{formatMs(total_ns)});
+                try out.print("metal_gpu_ms                   : {d:.3} (host_submit={d:.3}ms, prefill_cbs={d}, decode_cbs={d}, dispatches={d})\n", .{
+                    formatMs(session.gpu_stats.total_gpu_ns),
+                    formatMs(session.gpu_stats.total_host_submit_to_complete_ns),
+                    session.gpu_stats.prefill_command_buffers,
+                    session.gpu_stats.decode_command_buffers,
+                    session.gpu_stats.total_dispatches,
+                });
+                try out.print("lower_encoder_decode_dispatches: {d}\n", .{session.gpu_stats.lower_encoder_decode_dispatches});
+                try printCounters(out, &session.counters, weights.config.num_levels);
+                try out.print("memory.kv_bytes                : enc_logical={d} enc_alloc={d} (lower={d} top={d}) dec_logical={d} dec_alloc={d}\n", .{
+                    mem.enc_kv_logical_bytes,
+                    mem.enc_kv_allocated_bytes,
+                    mem.lower_enc_kv_allocated_bytes,
+                    mem.top_enc_kv_allocated_bytes,
+                    mem.dec_kv_logical_bytes,
+                    mem.dec_kv_allocated_bytes,
+                });
+                try out.print("memory.weights_bytes           : logical={d} allocated={d} (lower_released={})\n", .{
+                    mem.weights_logical_bytes,
+                    mem.weights_allocated_bytes,
+                    weights.lowerEncodersReleased(),
+                });
+                try out.print("memory.device_bytes            : tracked_logical={d} tracked_alloc={d} live_buffers={d} driver_current={d}\n", .{
+                    mem.device_tracked_logical_bytes,
+                    mem.device_tracked_allocated_bytes,
+                    mem.device_live_buffers,
+                    mem.driver_current_allocated_bytes,
+                });
+                if (release_report) |rep| {
+                    try out.print("lower_encoder_release          : session_alloc_freed={d} weights_alloc_freed={d} total_alloc_freed={d} tracked={d}->{d} driver={d}->{d}\n", .{
+                        rep.session.totalAllocatedBytesReleased(),
+                        rep.weights.allocated_bytes_released,
+                        rep.totalAllocatedBytesReleased(),
+                        rep.session.tracked_allocated_before,
+                        rep.weights.tracked_allocated_after,
+                        rep.session.driver_allocated_before,
+                        rep.weights.driver_allocated_after,
+                    });
+                }
+            }
+        },
+        .cpu => {
+            var loaded = try generation.loadWeightsFromReader(allocator, reader);
+            defer loaded.deinit();
+
+            var rec_weights_opt: ?generation.RecGenWeights = if (opts.release_lower_encoders)
+                try generation.RecGenWeights.fromPhotonWeightsClone(allocator, &loaded.weights)
+            else
+                null;
+            defer if (rec_weights_opt) |*rw| rw.deinit();
+
+            var session = if (rec_weights_opt) |*rw|
+                try generation.GenerationSession.initWithRecGenWeights(allocator, rw, sess_cfg)
+            else
+                try generation.GenerationSession.init(allocator, &loaded.weights, sess_cfg);
+            defer session.deinit();
+
+            const t0 = metal.profiler.hostTimeNs();
+            try generation.runPrefill(&session, prompt_ids);
+            const t_prefill = metal.profiler.hostTimeNs();
+
+            var cpu_release: ?generation.ReleaseReport = null;
+            if (opts.release_lower_encoders) {
+                cpu_release = session.releaseLowerEncodersAndWeights();
+            }
+
+            var gen_res = try generation.generate(allocator, &session, .{
+                .max_new_tokens = opts.max_tokens,
+                .capture_pre_sample_logits = false,
+            });
+            defer gen_res.deinit();
+            const t_done = metal.profiler.hostTimeNs();
+
+            const decoded = try formatTokensSafe(allocator, gen_res.tokens, meta.vocab_size);
+            defer allocator.free(decoded);
+            try out.print("{s}\n", .{decoded});
+
+            if (opts.stats) {
+                const prefill_ns = t_prefill -| t0;
+                const decode_ns = t_done -| t_prefill;
+                const total_ns = t_done -| t0;
+                const prefill_tok_s: f64 = if (prefill_ns > 0)
+                    @as(f64, @floatFromInt(prompt_ids.len)) * 1e9 / @as(f64, @floatFromInt(prefill_ns))
+                else
+                    0.0;
+                const decode_tok_s: f64 = if (decode_ns > 0)
+                    @as(f64, @floatFromInt(gen_res.tokens.len)) * 1e9 / @as(f64, @floatFromInt(decode_ns))
+                else
+                    0.0;
+
+                try out.print("\n=== Refract Generation Stats ===\n", .{});
+                try out.print("backend                        : cpu (FP32 reference)\n", .{});
+                try out.print("mode                           : {s}\n", .{modeName(opts.mode)});
+                try out.print("is_synthetic_fixture           : {}\n", .{prov.is_synthetic_fixture});
+                try out.print("prompt_tokens                  : {d}\n", .{prompt_ids.len});
+                try out.print("generated_tokens               : {d} (stop={s})\n", .{ gen_res.tokens.len, @tagName(gen_res.stop_reason) });
+                try out.print("ttft_ms                        : {d:.3}\n", .{formatMs(prefill_ns)});
+                try out.print("prefill_tok_per_s              : {d:.1}\n", .{prefill_tok_s});
+                try out.print("decode_tok_per_s               : {d:.1}\n", .{decode_tok_s});
+                try out.print("total_ms                       : {d:.3}\n", .{formatMs(total_ns)});
+                try printCounters(out, &session.counters, loaded.weights.config.num_levels);
+                try out.print("memory.kv_bytes                : enc_logical={d} dec_logical={d} total_alloc={d} lower_enc_alloc={d}\n", .{
+                    session.totalEncoderKvLogicalBytes(),
+                    session.totalDecoderKvLogicalBytes(),
+                    session.totalAllocatedKvBytes(),
+                    session.lowerEncoderAllocatedKvBytes(),
+                });
+                if (cpu_release) |rep| {
+                    try out.print("lower_encoder_release          : kv_freed={d} open_state_freed={d} weights_freed={d} total_freed={d}\n", .{
+                        rep.kv_bytes_released,
+                        rep.open_state_bytes_released,
+                        rep.weight_bytes_released,
+                        rep.totalBytesReleased(),
+                    });
+                }
+            }
+        },
+    }
+}
+
+pub fn runGenerate(allocator: std.mem.Allocator, io: Io, opts: GenerateOpts, out: *Io.Writer) !void {
+    var reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, opts.model_path);
+    defer reader.deinit();
+    try generateFromReader(allocator, &reader, opts, out);
+}
+
+pub fn parityFromReader(
+    allocator: std.mem.Allocator,
+    reader: *const model.CheckpointReader,
+    opts: ParityOpts,
+    out: *Io.Writer,
+) !ParityReport {
+    const meta = reader.meta();
+    const prov = reader.provenance();
+    const prompt_ids = try encodePromptTokens(allocator, opts.prompt, meta.vocab_size);
+    defer allocator.free(prompt_ids);
+
+    const eos_id: ?u32 = if (meta.vocab_size > model.ByteTokenizer.EOS_ID)
+        model.ByteTokenizer.EOS_ID
+    else
+        null;
+    const min_ctx = prompt_ids.len + opts.max_tokens + 16;
+    const max_ctx = @max(min_ctx, @as(usize, meta.max_seq_len));
+
+    const sess_cfg = generation.SessionConfig{
+        .mode = opts.mode,
+        .max_context_tokens = max_ctx,
+        .eos_token_id = eos_id,
+        .ignore_eos = false,
+        .retain_encoder_for_multiturn = opts.release_lower_encoders,
+        .sampling = .{ .mode = .greedy, .seed = 0 },
+    };
+
+    // CPU reference side
+    var loaded = try generation.loadWeightsFromReader(allocator, reader);
+    defer loaded.deinit();
+    var cpu_rec_opt: ?generation.RecGenWeights = if (opts.release_lower_encoders)
+        try generation.RecGenWeights.fromPhotonWeightsClone(allocator, &loaded.weights)
+    else
+        null;
+    defer if (cpu_rec_opt) |*rw| rw.deinit();
+
+    var cpu_sess = if (cpu_rec_opt) |*rw|
+        try generation.GenerationSession.initWithRecGenWeights(allocator, rw, sess_cfg)
+    else
+        try generation.GenerationSession.init(allocator, &loaded.weights, sess_cfg);
+    defer cpu_sess.deinit();
+
+    try generation.runPrefill(&cpu_sess, prompt_ids);
+    const cpu_prefill_logits = try allocator.dupe(f32, try cpu_sess.nextLogits());
+    defer allocator.free(cpu_prefill_logits);
+
+    var cpu_released_bytes: u64 = 0;
+    if (opts.release_lower_encoders) {
+        const rep = cpu_sess.releaseLowerEncodersAndWeights();
+        cpu_released_bytes = rep.totalBytesReleased();
+    }
+
+    var cpu_res = try generation.generate(allocator, &cpu_sess, .{
+        .max_new_tokens = opts.max_tokens,
+        .capture_pre_sample_logits = true,
+    });
+    defer cpu_res.deinit();
+
+    // Apple Silicon Metal side
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    var metal_weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, reader, .{});
+    defer metal_weights.deinit();
+
+    var metal_sess = try metal.MetalSession.init(allocator, &device, &kernels, &metal_weights, sess_cfg);
+    defer metal_sess.deinit();
+
+    try metal_sess.prefill(prompt_ids);
+    const metal_prefill_logits = try metal_sess.nextLogits();
+
+    var prefill_max_err: f32 = 0.0;
+    for (cpu_prefill_logits, metal_prefill_logits) |cv, mv| {
+        const diff = @abs(cv - mv);
+        if (diff > prefill_max_err) prefill_max_err = diff;
+    }
+
+    var metal_released_bytes: u64 = 0;
+    var driver_before: u64 = device.driverCurrentAllocatedBytes();
+    var driver_after: u64 = driver_before;
+    if (opts.release_lower_encoders) {
+        const rep = metal_sess.releaseLowerEncodersAndWeights(&metal_weights);
+        metal_released_bytes = rep.totalAllocatedBytesReleased();
+        driver_before = rep.session.driver_allocated_before;
+        driver_after = rep.weights.driver_allocated_after;
+    }
+
+    var metal_res = try metal_sess.generate(allocator, .{
+        .max_new_tokens = opts.max_tokens,
+        .capture_pre_sample_logits = true,
+    });
+    defer metal_res.deinit();
+
+    const tokens_match = std.mem.eql(u32, cpu_res.tokens, metal_res.tokens);
+    const stop_match = cpu_res.stop_reason == metal_res.stop_reason;
+    const counters_match = countersEqual(&cpu_sess.counters, &metal_sess.counters, loaded.weights.config.num_levels);
+
+    var decode_max_err: f32 = 0.0;
+    if (cpu_res.pre_sample_logits) |cl| {
+        if (metal_res.pre_sample_logits) |ml| {
+            const cmp_len = @min(cl.len, ml.len);
+            for (cl[0..cmp_len], ml[0..cmp_len]) |cv, mv| {
+                const diff = @abs(cv - mv);
+                if (diff > decode_max_err) decode_max_err = diff;
+            }
+        }
+    }
+
+    const overall_max_err = @max(prefill_max_err, decode_max_err);
+    const lower_dispatches = metal_sess.gpu_stats.lower_encoder_decode_dispatches;
+    const recgen_lower_ok = if (opts.mode == .rec_gen) lower_dispatches == 0 else true;
+    const release_ok = if (opts.release_lower_encoders and loaded.weights.config.num_levels >= 2)
+        metal_released_bytes > 0 and cpu_released_bytes > 0 and metal_weights.lowerEncodersReleased()
+    else
+        true;
+
+    const passed = overall_max_err <= opts.max_abs_tolerance and
+        tokens_match and
+        stop_match and
+        counters_match and
+        recgen_lower_ok and
+        release_ok;
+
+    try out.print("=== Refract CPU vs Apple Silicon Metal Parity ===\n", .{});
+    try out.print("metal_device                   : {s}\n", .{device.info.name()});
+    try out.print("mode                           : {s}\n", .{modeName(opts.mode)});
+    try out.print("is_synthetic_fixture           : {}\n", .{prov.is_synthetic_fixture});
+    try out.print("prompt_tokens                  : {d}\n", .{prompt_ids.len});
+    try out.print("generated_tokens               : cpu={d} metal={d} (match={}, stop_match={})\n", .{
+        cpu_res.tokens.len,
+        metal_res.tokens.len,
+        tokens_match,
+        stop_match,
+    });
+    try out.print("max_abs_logit_err              : overall={e:.3} (prefill={e:.3} decode={e:.3}, tol={e:.1})\n", .{
+        overall_max_err,
+        prefill_max_err,
+        decode_max_err,
+        opts.max_abs_tolerance,
+    });
+    try out.print("counters_match                 : {}\n", .{counters_match});
+    try out.print("lower_encoder_decode_dispatches: {d}\n", .{lower_dispatches});
+    if (opts.release_lower_encoders) {
+        try out.print("lower_encoder_release          : cpu_freed={d} metal_alloc_freed={d} driver={d}->{d}\n", .{
+            cpu_released_bytes,
+            metal_released_bytes,
+            driver_before,
+            driver_after,
+        });
+    }
+    try out.print("metal_gpu_ms                   : {d:.3} (host_submit={d:.3}ms, dispatches={d})\n", .{
+        formatMs(metal_sess.gpu_stats.total_gpu_ns),
+        formatMs(metal_sess.gpu_stats.total_host_submit_to_complete_ns),
+        metal_sess.gpu_stats.total_dispatches,
+    });
+    try out.print("parity_status                  : {s}\n", .{if (passed) "PASS" else "FAIL"});
+
+    const report = ParityReport{
+        .prefill_max_abs_err = prefill_max_err,
+        .decode_max_abs_err = decode_max_err,
+        .overall_max_abs_err = overall_max_err,
+        .tokens_generated = metal_res.tokens.len,
+        .tokens_match = tokens_match,
+        .stop_reason_match = stop_match,
+        .counters_match = counters_match,
+        .lower_encoder_decode_dispatches = lower_dispatches,
+        .lower_encoder_bytes_released_metal = metal_released_bytes,
+        .lower_encoder_bytes_released_cpu = cpu_released_bytes,
+        .driver_allocated_before_release = driver_before,
+        .driver_allocated_after_release = driver_after,
+        .passed = passed,
+    };
+    if (!passed) return error.ParityFailed;
+    return report;
+}
+
+pub fn runParity(allocator: std.mem.Allocator, io: Io, opts: ParityOpts, out: *Io.Writer) !ParityReport {
+    var reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, opts.model_path);
+    defer reader.deinit();
+    return parityFromReader(allocator, &reader, opts, out);
+}
+
+pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writer) !void {
+    switch (cmd) {
+        .help => try printUsage(out),
+        .version => try printVersion(out),
+        .probe => try runProbe(allocator, out),
+        .inspect => |opts| try runInspect(allocator, io, opts, out),
+        .generate => |opts| try runGenerate(allocator, io, opts, out),
+        .parity => |opts| {
+            _ = try runParity(allocator, io, opts, out);
+        },
+    }
+}

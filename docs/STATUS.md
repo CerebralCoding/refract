@@ -1,7 +1,7 @@
 # Refract Project Status
 
 Last updated: 2026-12-08
-Current Gate: **Wave 5 — `G6-PERF` AUDITED PASS (Ready to Land)** (G5 landed & pushed at `ecb01d5`, 66/66 tests pass)
+Current Gate: **Gate G7 — Packaging & Release (AUDITED PASS — Research Prototype `v0.1.0-prototype`, 73/73 tests pass, Ready for Final Commit & Push)**
 Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 1. Gate G0 & Track C0 Task Table
@@ -37,7 +37,8 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 |---|---|---|---|---|---|---|
 | `G4-PARITY` | `metal-runtime` | Landed (`88ec908`) | Done | **PASS** | `src/metal/photon_weights.zig`, `src/metal/photon_runtime.zig`, `src/metal/mod.zig`, `tests/metal_parity_test.zig` | Audited #51, landed & pushed #56 (`88ec908`, unified 60/60 pass on Apple M5 Max) |
 | `G5-TRAIN` | `train-research` | Landed (`ecb01d5`) | Done | **PASS** | `src/training/**`, `tests/training_test.zig`, `research/TRAINING.md`, `build.zig` (`train` step) | Audited #58, landed & pushed #61 (`ecb01d5`, unified 66/66 pass on Apple M5 Max) |
-| `G6-PERF` | `metal-runtime` | `share` (`1aee5ebe`) | Done | **PASS** | `src/scheduler/**`, `src/metal/**` (opt), `benchmarks/**`, `tests/scheduler_test.zig`, `build.zig` (`bench` step) | Audited #64: independently ran `zig fmt --check`, `zig build` (MSL 4.1 & 4.0), `zig build test --summary all` (**64/64 pass** live on Apple M5 Max, 22s, MaxRSS 210M, 0 leaks), and reproduced `zig build bench -Doptimize=ReleaseFast` (13s live: exact byte counts & `-31,801,344 B` driver drop, `4,594.0 tok/s` agg / `549.7` per-req at `c=8 rec_gen`); verified barrier race-freedom, frozen `<=1e-4` G4 & `0.0` scheduler parity, clean-room hygiene |
+| `G6-PERF` | `metal-runtime` | Landed (`ba3e887`) | Done | **PASS** | `src/scheduler/**`, `src/metal/**` (opt), `benchmarks/**`, `tests/scheduler_test.zig`, `build.zig` (`bench` step) | Audited #64, landed & pushed #67 (`ba3e887`, unified 70/70 pass on Apple M5 Max) |
+| `G7-PKG` | `infra-metal` | `main` (uncommitted, ready to land) | Done | **PASS** | `build.zig`, `build.zig.zon`, `src/cli.zig`, `src/main.zig`, `src/root.zig`, `tests/cli_e2e_test.zig`, `tests/all.zig`, `docs/PROVENANCE.md`, `README.md` | Audited #71: independently verified `zig fmt --check`, `zig build -Dmetal-std=metal4.0`, `zig build -Doptimize=ReleaseFast`, `otool -L` (native Apple frameworks only), uncached `zig build test -Dmetal-std=metal4.0 --summary all` (**73/73 pass** live on Apple M5 Max, 0 leaks), live standalone CLI `inspect`/`generate`/`parity` on learned `RFRT` v1 (`1.431e-6` max err, `0` lower dispatches, `driver=1376256->1196032`), honest `v0.1.0-prototype` docs, zero `LICENSE` file, full-repo clean-room `rg` = 0 matches |
 
 ## 5. Subsequent Phases Overview
 
@@ -48,11 +49,14 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 | G3 | RecGen CPU Reference | **Landed & Pushed (`63291a6`, 54/54 pass)** | G2 landed (`a10a78b`) |
 | G4 | Metal Kernels & End-to-End Parity | **Landed & Pushed (`88ec908`, 60/60 pass)** | G3 + `G4-KERNELS` landed |
 | G5 | Learned Model | **Landed & Pushed (`ecb01d5`, 66/66 pass)** | G3 landed (`63291a6`) |
-| G6 | Performance & Concurrency | **Audited PASS (Ready to Land)** | G4 landed (`88ec908`) |
-| G7 | Packaging & Release | Planned | G5 & G6 pass |
-| C1–C3 | Conversion Design, Experiments & Eval | **C1 Landed (`5179614`); C2 Ready** | `C1-PROTO` + `G1-MODELIO` landed |
+| G6 | Performance & Concurrency | **Landed & Pushed (`ba3e887`, 70/70 pass)** | G4 landed (`88ec908`) |
+| G7 | Packaging & Release (`v0.1.0-prototype`) | **Audited PASS (Ready for Final Commit & Push, 73/73 pass)** | G5 & G6 landed |
+| C1–C3 | Conversion Design, Experiments & Eval | **C1 Landed (`5179614`); C2–C3 Future Work** | `C1-PROTO` + `G1-MODELIO` landed |
 
 ## 6. Verification Evidence Log
+
+- **`G7-PKG` audit (PASS, 2026-12-08):** Independently audited all 9 changed/added files on `main` (base `ba3e887`: `README.md`, `build.zig`, `build.zig.zon`, `src/cli.zig`, `src/main.zig`, `src/root.zig`, `tests/cli_e2e_test.zig`, `tests/all.zig`, `docs/PROVENANCE.md`; zero `LICENSE` file created; active `no-claude-attribution-message` & `no-claude-attribution-transaction` hooks verified). Verified `zig fmt --check build.zig src tests benchmarks` (exit 0), `zig build -Dmetal-std=metal4.0` (exit 0), `zig build -Doptimize=ReleaseFast` (exit 0), `otool -L zig-out/bin/refract` (links ONLY `Foundation`, `Metal`, `libSystem`, `CoreFoundation`, `libobjc`), and uncached live Apple M5 Max `zig build test -Dmetal-std=metal4.0 --summary all` (**73/73 tests passed**, `1m`, `MaxRSS: 669M`, zero leaks). Independently trained a fresh 20-step learned `RFRT` v1 checkpoint (`is_synthetic_fixture=false`) and verified standalone `./zig-out/bin/refract` `--version`, `inspect` (`validation_status: VALID`, exact SHA-256 `0cdb167d...`), `generate --mode recgen --backend metal --release-lower-encoders --stats` (`0` lower-encoder dispatches, `tracked=670860->490252`, `driver=1376256->1196032`), and `parity --mode recgen --release-lower-encoders` (`overall=1.431e-6 <= 1e-4`, `tokens match=true`, `counters_match=true`, `parity_status: PASS`), then cleaned temporary artifacts. Verified honest `v0.1.0-prototype` Research Prototype scope in `README.md` & `docs/PROVENANCE.md` and full-repository clean-room scan (`rg` = 0 matches across `src/`, `kernels/`, `tests/`, `benchmarks/`, `build.zig`, `build.zig.zon`).
+- **Gate G6 landed & pushed (`a8bc350`, `ba3e887`, 2026-12-08):** Unified `main` verified with `zig fmt --check`, `zig build` (MSL 4.1 & 4.0), and `zig build test --summary all` (**70/70 tests pass** live on Apple M5 Max, `1m`, `MaxRSS: 637M`); pushed `main` to SSH `origin` (`git@github.com:CerebralCoding/refract.git`).
 
 - **`G6-PERF` audit (PASS, 2026-12-08):** Independently audited commit `1aee5ebe22532aa17ceb511addd3a6f7604b6e4d` on `swarm-metal-runtime-61a5fa31` (parent `70d5da1c`, `18 files, +4217 / -560`, human author, zero AI attribution, strict owned-file scope, active `no-claude-attribution-message` hook). Verified `zig fmt --check build.zig src tests benchmarks` (exit 0), `zig build` (MSL 4.1, exit 0), `zig build -Dmetal-std=metal4.0` (exit 0), `zig build test --summary all` (live Apple M5 Max: **64/64 tests passed**, `22s`, `MaxRSS: 210M`, `live_buffer_count == 0`), and independently reproduced `zig build bench -Doptimize=ReleaseFast` (live Apple M5 Max, `13s`, exit 0), confirming exact memory-scaling invariants (`dec_kv_alloc = 98,304 B` constant `128->32,768`; `5.0x` RecGen logical encoder KV reduction at `32,768`; `-31,805,440 B` tracked / `-31,801,344 B` live `[MTLDevice currentAllocatedSize]` release delta with `0` lower dispatches) and real multi-queue speedups (`c=8 rec_gen`: `1,754.8 -> 4,594.0 tok/s` agg / `549.7` per-req, `2.62x`). Audited `MTLDispatchTypeConcurrent` buffer barriers across `photon_kernels.zig` and `photon_runtime.zig` (race-free), `MemoryBudget` & `ConcurrentScheduler` admission/backpressure/mid-flight cancellation (`0.0` bit-identical parity across `c=1..8` & all 3 execution modes), frozen `<=1e-4` G4 parity, honest synthetic-fixture tagging in `benchmarks/BENCHMARKS.md` + `benchmarks/results/m5_max_g6.json`, and clean-room hygiene (`rg` 0 matches).
 - **Gate G5 landed & pushed (`560b014`, `ecb01d5`, 2026-12-08):** Unified `main` verified with `zig build` (MSL 4.1), `zig build -Dmetal-std=metal4.0`, and `zig build test --summary all` (**66/66 tests pass** live on Apple M5 Max, `1m`, `MaxRSS: 633M`); pushed `main` to SSH `origin` (`git@github.com:CerebralCoding/refract.git`).
@@ -89,7 +93,7 @@ Parallel Track: **C1 — Conversion Design (COMPLETE — Landed at `5179614`)**
 
 ## 7. Active Blockers
 
-- **None blocking Wave 4 (`G4-PARITY` & `G5-TRAIN`).**
+- **None — All Gates G0 through G7 audited PASS (`v0.1.0-prototype`, 73/73 tests pass).**
 - *(Non-blocking external note)*: Direct HTTP retrieval of `global.fujitsu` P3/P4 pages is gated by Vercel Security Checkpoint / HTTP 429 (not bypassed); if verbatim press-release footnotes beyond Mandate §14 + search-indexed coverage are ever needed, the human owner may supply them directly.
 
 ## 8. Owner-Decision Queue

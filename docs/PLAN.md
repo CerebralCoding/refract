@@ -1,6 +1,6 @@
 # Refract Execution Plan & Task DAG
 
-Status: Gate G0 Complete — Ready for Gate G1 & Track C1 Launch
+Status: Gate G7 Complete — Research Prototype (`v0.1.0-prototype`, 73/73 tests pass on Apple M5 Max)
 Mandate: [MANDATE.md](MANDATE.md)
 Last updated: 2026-12-08
 

@@ -1,6 +1,6 @@
 .{
     .name = .refract,
-    .version = "0.0.1",
+    .version = "0.1.0",
     .fingerprint = 0x394b4639886b9c41,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
@@ -10,6 +10,7 @@
         "src",
         "kernels",
         "tests",
+        "benchmarks",
         "README.md",
     },
 }
