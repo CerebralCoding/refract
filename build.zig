@@ -151,6 +151,24 @@ pub fn build(b: *std.Build) void {
     probe_cmd.addArg("probe");
     probe_step.dependOn(&probe_cmd.step);
 
+    // `zig build train -- <args>` (Gate G5 pure-Zig training & consistency benchmark)
+    const train_mod = b.createModule(.{
+        .root_source_file = b.path("src/training/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "refract", .module = refract_mod },
+        },
+    });
+    const train_exe = b.addExecutable(.{
+        .name = "refract-train",
+        .root_module = train_mod,
+    });
+    const train_step = b.step("train", "Run pure-Zig Gate G5 PHOTON training and matched baseline benchmark");
+    const train_cmd = b.addRunArtifact(train_exe);
+    train_cmd.addPassthruArgs();
+    train_step.dependOn(&train_cmd.step);
+
     // `zig build test`
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests/all.zig"),

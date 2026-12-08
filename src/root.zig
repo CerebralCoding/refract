@@ -5,4 +5,5 @@ pub const probe = @import("metal/probe.zig");
 pub const photon = @import("photon/mod.zig");
 pub const generation = @import("generation/mod.zig");
 pub const reference = @import("reference/mod.zig");
+pub const training = @import("training/mod.zig");
 pub const build_options = @import("build_options");

@@ -7,4 +7,5 @@ comptime {
     _ = @import("kernels_test.zig");
     _ = @import("recgen_test.zig");
     _ = @import("metal_parity_test.zig");
+    _ = @import("training_test.zig");
 }
