@@ -6,7 +6,10 @@ const probe = @import("metal/probe.zig");
 const model = @import("model/mod.zig");
 const photon = @import("photon/mod.zig");
 const generation = @import("generation/mod.zig");
+const vision = @import("vision/mod.zig");
 const build_options = @import("build_options");
+
+pub const MAX_CLI_IMAGES: usize = 16;
 
 pub const CliError = error{
     UnknownCommand,
@@ -38,6 +41,8 @@ pub const GenerateOpts = struct {
     model_path: []const u8,
     prompt: []const u8,
     tokenizer_path: ?[]const u8 = null,
+    image_paths: [MAX_CLI_IMAGES][]const u8 = @splat(&.{}),
+    image_count: usize = 0,
     mode: generation.GenerationMode = .hier_gen,
     backend: Backend = .metal,
     quant: metal.photon_weights.WeightPrecision = .f32,
@@ -48,6 +53,10 @@ pub const GenerateOpts = struct {
     top_k: ?usize = null,
     top_p: ?f32 = null,
     stats: bool = false,
+
+    pub fn images(self: *const GenerateOpts) []const []const u8 {
+        return self.image_paths[0..self.image_count];
+    }
 
     pub fn samplingConfig(self: GenerateOpts) generation.SamplerError!generation.SamplingConfig {
         const use_stochastic = self.temperature > 0.0 or self.top_k != null or self.top_p != null;
@@ -183,6 +192,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const tok_path = try nextValue(args, &i);
                 if (tok_path.len == 0) return error.InvalidArgument;
                 opts.tokenizer_path = tok_path;
+            } else if (std.mem.eql(u8, flag, "--image")) {
+                const img_path = try nextValue(args, &i);
+                if (img_path.len == 0 or opts.image_count >= MAX_CLI_IMAGES) return error.InvalidArgument;
+                opts.image_paths[opts.image_count] = img_path;
+                opts.image_count += 1;
             } else if (std.mem.eql(u8, flag, "--mode")) {
                 opts.mode = try parseMode(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--backend")) {
@@ -302,6 +316,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\
         \\Generate options:
         \\  --tokenizer <path/to/tokenizer.json>   Hugging Face BPE tokenizer (required when vocab_size != 259)
+        \\  --image <path>                         Input image (repeatable; PNG/JPEG/HEIC/WebP via Apple ImageIO)
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --backend <metal|cpu>                  Execution backend (default: metal)
         \\  --quant <f32|i8|i8-nax16>              Weight precision on Metal (default: f32)
@@ -616,13 +631,15 @@ pub fn inspectReader(
     const prov = reader.provenance();
     const sha_hex = formatSha256Hex(reader.sha256());
 
-    var manifest = try model.generateExpectedManifest(allocator, meta);
+    var manifest = try model.generateExpectedManifestWithVision(allocator, meta, reader.visionHeader());
     defer manifest.deinit();
 
     var lower_encoder_bytes: u64 = 0;
     var core_decode_bytes: u64 = 0;
+    var vision_tower_bytes: u64 = 0;
     var lower_encoder_tensors: usize = 0;
     var core_decode_tensors: usize = 0;
+    var vision_tower_tensors: usize = 0;
     for (manifest.tensors) |*exp| {
         const b: u64 = @intCast(try exp.byteSize());
         switch (exp.group) {
@@ -634,14 +651,17 @@ pub fn inspectReader(
                 core_decode_bytes += b;
                 core_decode_tensors += 1;
             },
-            .vision_tower => {},
+            .vision_tower => {
+                vision_tower_bytes += b;
+                vision_tower_tensors += 1;
+            },
         }
     }
 
-    try out.print("=== Refract RFRT v1 Checkpoint Inspection ===\n", .{});
+    try out.print("=== Refract RFRT v{d} Checkpoint Inspection ===\n", .{reader.formatVersion()});
     try out.print("source                         : {s}\n", .{source_label});
     try out.print("file_bytes                     : {d}\n", .{reader.rawBytes().len});
-    try out.print("format                         : RFRT v{d} ({s})\n", .{ model.FORMAT_VERSION, model.ARCH_TAG });
+    try out.print("format                         : RFRT v{d} ({s})\n", .{ reader.formatVersion(), model.ARCH_TAG });
     try out.print("spec_version                   : {s}\n", .{prov.specVersion()});
     try out.print("is_synthetic_fixture           : {}\n", .{prov.is_synthetic_fixture});
     try out.print("provenance_seed                : {d}\n", .{prov.seed});
@@ -676,11 +696,34 @@ pub fn inspectReader(
         );
     }
 
+    if (reader.visionHeader()) |vh| {
+        try out.print(
+            "vision_tower                   : arch={s} img={d} patch={d} merge={d}x{d} layers={d} dim={d} heads={d} mlp={d} proj={s} inj_level={d} img_tok={d}\n",
+            .{
+                @tagName(vh.vision_arch),
+                vh.image_size,
+                vh.patch_size,
+                vh.spatial_merge_size,
+                vh.spatial_merge_size,
+                vh.vision_layers,
+                vh.vision_hidden_dim,
+                vh.vision_heads,
+                vh.vision_mlp_dim,
+                @tagName(vh.projector_type),
+                vh.injection_level,
+                vh.image_token_id,
+            },
+        );
+    }
+
     try out.print("tensor_count                   : {d}\n", .{reader.tensorCount()});
     try out.print("total_parameters               : {d}\n", .{reader.totalParameters()});
+    if (vision_tower_tensors > 0) {
+        try out.print("vision_tower_group_bytes       : {d} ({d} tensors)\n", .{ vision_tower_bytes, vision_tower_tensors });
+    }
     try out.print("lower_encoder_group_bytes      : {d} ({d} tensors)\n", .{ lower_encoder_bytes, lower_encoder_tensors });
     try out.print("core_decode_group_bytes        : {d} ({d} tensors)\n", .{ core_decode_bytes, core_decode_tensors });
-    try out.print("total_tensor_bytes             : {d}\n", .{lower_encoder_bytes + core_decode_bytes});
+    try out.print("total_tensor_bytes             : {d}\n", .{vision_tower_bytes + lower_encoder_bytes + core_decode_bytes});
     try out.print("validation_status              : VALID\n", .{});
 }
 
@@ -705,7 +748,38 @@ pub fn generateFromReaderWithTokenizer(
     const sampling = try opts.samplingConfig();
     const eos_id: ?u32 = tok.eosId();
 
-    const min_ctx = prompt_ids.len + opts.max_tokens + 16;
+    const cli_images = opts.images();
+    var decoded_tensors: std.ArrayList(core.HostTensor) = .empty;
+    defer {
+        for (decoded_tensors.items) |*t| t.deinit();
+        decoded_tensors.deinit(allocator);
+    }
+    var segments: std.ArrayList(vision.PromptSegment) = .empty;
+    defer segments.deinit(allocator);
+
+    var extra_visual_ctx: usize = 0;
+    if (cli_images.len > 0) {
+        const vh = try reader.requireVision();
+        const c1: usize = meta.levels[0].chunk_size;
+        const vtok_per_img: usize = @intCast(try vh.numVisualTokens());
+        for (cli_images) |img_path| {
+            var rgba = try vision.decodeFile(img_path, vision.image_io.DEFAULT_MAX_DIM);
+            defer rgba.deinit();
+            var resized = try vision.resizeRgba8Bilinear(allocator, rgba.view(), vh.image_size, vh.image_size);
+            defer resized.deinit();
+            const norm = try vision.normalizeToPlanarChw(allocator, resized.view(), vh.image_mean, vh.image_std);
+            try decoded_tensors.append(allocator, norm);
+        }
+        for (decoded_tensors.items) |*t| {
+            try segments.append(allocator, .{ .image = .{ .tiles_nchw = t } });
+        }
+        if (prompt_ids.len > 0) {
+            try segments.append(allocator, .{ .text = prompt_ids });
+        }
+        extra_visual_ctx = cli_images.len * vtok_per_img * c1;
+    }
+
+    const min_ctx = extra_visual_ctx + prompt_ids.len + opts.max_tokens + 16;
     const max_ctx = @max(min_ctx, @as(usize, meta.max_seq_len));
 
     const sess_cfg = generation.SessionConfig{
@@ -736,12 +810,23 @@ pub fn generateFromReaderWithTokenizer(
             defer session.deinit();
 
             const t0 = metal.profiler.hostTimeNs();
-            try session.prefill(prompt_ids);
+            if (cli_images.len > 0) {
+                _ = try session.prefillMultimodal(segments.items, .{});
+            } else {
+                try session.prefill(prompt_ids);
+            }
             const t_prefill = metal.profiler.hostTimeNs();
 
             var release_report: ?metal.MetalFullReleaseReport = null;
+            var vision_release_bytes: u64 = 0;
             if (opts.release_lower_encoders) {
-                release_report = session.releaseLowerEncodersAndWeights(&weights);
+                if (weights.hasVision()) {
+                    const dual = session.releaseVisionAndLowerEncoders(&weights);
+                    vision_release_bytes = dual.vision.allocated_bytes_released;
+                    release_report = .{ .session = dual.session, .weights = dual.weights };
+                } else {
+                    release_report = session.releaseLowerEncodersAndWeights(&weights);
+                }
             }
 
             var gen_res = try session.generate(allocator, .{
@@ -803,6 +888,15 @@ pub fn generateFromReaderWithTokenizer(
                     session.gpu_stats.total_dispatches,
                 });
                 try out.print("lower_encoder_decode_dispatches: {d}\n", .{session.gpu_stats.lower_encoder_decode_dispatches});
+                if (cli_images.len > 0 or weights.hasVision()) {
+                    try out.print("vision_dispatches              : prefill={d} decode={d}\n", .{
+                        session.gpu_stats.vision_prefill_dispatches,
+                        session.gpu_stats.vision_decode_dispatches,
+                    });
+                }
+                if (opts.release_lower_encoders and (cli_images.len > 0 or weights.hasVision())) {
+                    try out.print("vision_release_bytes           : {d}\n", .{vision_release_bytes});
+                }
                 try printCounters(out, &session.counters, weights.config.num_levels);
                 try out.print("memory.kv_bytes                : enc_logical={d} enc_alloc={d} (lower={d} top={d}) dec_logical={d} dec_alloc={d}\n", .{
                     mem.enc_kv_logical_bytes,
@@ -860,7 +954,13 @@ pub fn generateFromReaderWithTokenizer(
             defer session.deinit();
 
             const t0 = metal.profiler.hostTimeNs();
-            try generation.runPrefill(&session, prompt_ids);
+            if (cli_images.len > 0) {
+                var vis_w = try vision.VisionWeights.loadFromCheckpointReader(allocator, reader);
+                defer vis_w.deinit();
+                _ = try vision.prefillMultimodalCpu(&session, &vis_w, segments.items, .{});
+            } else {
+                try generation.runPrefill(&session, prompt_ids);
+            }
             const t_prefill = metal.profiler.hostTimeNs();
 
             var cpu_release: ?generation.ReleaseReport = null;

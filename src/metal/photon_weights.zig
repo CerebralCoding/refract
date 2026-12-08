@@ -3,10 +3,12 @@ const core = @import("../core/mod.zig");
 const model = @import("../model/mod.zig");
 const photon = @import("../photon/mod.zig");
 const generation = @import("../generation/mod.zig");
+const vision = @import("../vision/mod.zig");
 const Device = @import("device.zig").Device;
 const Buffer = @import("buffer.zig").Buffer;
 const StorageMode = @import("buffer.zig").StorageMode;
 const photon_kernels = @import("photon_kernels.zig");
+const vision_weights = @import("vision_weights.zig");
 
 const BufferSlice = photon_kernels.BufferSlice;
 const TransformerLayerBuffers = photon_kernels.TransformerLayerBuffers;
@@ -15,6 +17,12 @@ const PhotonWeights = photon.PhotonWeights;
 
 pub const WeightsError = error{
     LowerEncodersReleased,
+    VisionTowerReleased,
+    ModelDoesNotSupportVision,
+    InvalidVisionConfig,
+    InvalidInputShape,
+    InvalidDType,
+    UnsupportedCheckpointDType,
 } || core.MetalError ||
     core.CoreError ||
     photon.Error ||
@@ -712,6 +720,12 @@ pub const MetalPhotonWeights = struct {
     lm_head_offset: MatrixOffset,
     start_latent_offset: u64,
 
+    // Residency Group 3 (optional, releasable after multimodal prefill per ADR-0001 §2.5):
+    // SigLIP ViT + multimodal projector (`WeightGroup.vision_tower = 3`, null for text-only models).
+    vision_tower_group: ?vision_weights.MetalVisionWeights = null,
+    vision_bytes_released: u64 = 0,
+    vision_tensor_bytes_released: u64 = 0,
+
     // Exact byte & compression accounting
     lower_encoder_tensor_bytes: u64,
     core_decode_tensor_bytes: u64,
@@ -955,8 +969,9 @@ pub const MetalPhotonWeights = struct {
         const start_latent_omit = if (cfg.start_latent_mode == .zeros) try checkedBytes(d_model) else 0;
         const expected_core_tensor_bytes = plan.core_builder.tensor_bytes - start_latent_omit;
         const expected_core_fp32_bytes = plan.core_builder.fp32_reference_bytes - start_latent_omit;
-        const expected_total_params = (plan.lower_builder.fp32_reference_bytes + expected_core_fp32_bytes) / @sizeOf(f32);
-        if (expected_total_params != reader.totalParameters()) {
+        const expected_lm_params = (plan.lower_builder.fp32_reference_bytes + expected_core_fp32_bytes) / @sizeOf(f32);
+        const meta_lm_params = try meta.totalParameters();
+        if (expected_lm_params != meta_lm_params) {
             return error.ParameterCountMismatch;
         }
 
@@ -1002,6 +1017,12 @@ pub const MetalPhotonWeights = struct {
             break :blk .{ .lower = lower_buf, .core = core_buf };
         };
 
+        var vision_group: ?vision_weights.MetalVisionWeights = if (reader.hasVision())
+            try vision_weights.MetalVisionWeights.uploadFromCheckpointReader(allocator, device, reader, options)
+        else
+            null;
+        errdefer if (vision_group) |*vg| vg.deinit();
+
         const tracked_after = device.accounting.totalAllocatedBytes();
         const driver_after = device.driverCurrentAllocatedBytes();
 
@@ -1024,6 +1045,7 @@ pub const MetalPhotonWeights = struct {
             .dec_embed_offset = plan.dec_embed_offset,
             .lm_head_offset = plan.lm_head_offset,
             .start_latent_offset = plan.start_latent_offset,
+            .vision_tower_group = vision_group,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = expected_core_tensor_bytes,
             .lower_encoder_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
@@ -1067,6 +1089,10 @@ pub const MetalPhotonWeights = struct {
     }
 
     pub fn deinit(self: *MetalPhotonWeights) void {
+        if (self.vision_tower_group) |*vg| {
+            vg.deinit();
+            self.vision_tower_group = null;
+        }
         if (self.lower_encoder_buf) |*buf| {
             buf.deinit();
             self.lower_encoder_buf = null;
@@ -1119,6 +1145,60 @@ pub const MetalPhotonWeights = struct {
         return report;
     }
 
+    /// Attaches a host `vision.VisionWeights` tower as the 3rd Metal residency group (`vision_tower_group`).
+    pub fn attachVisionWeights(
+        self: *MetalPhotonWeights,
+        host_vision: *const vision.VisionWeights,
+        options: UploadOptions,
+    ) WeightsError!void {
+        const uploaded = try vision_weights.MetalVisionWeights.uploadFromHost(self.allocator, self.device, host_vision, options);
+        if (self.vision_tower_group) |*existing| existing.deinit();
+        self.vision_tower_group = uploaded;
+    }
+
+    pub fn hasVision(self: *const MetalPhotonWeights) bool {
+        return self.vision_tower_group != null;
+    }
+
+    pub fn visionTowerReleased(self: *const MetalPhotonWeights) bool {
+        if (self.vision_tower_group) |*vg| return vg.isReleased();
+        return false;
+    }
+
+    pub fn visionAllocatedBytes(self: *const MetalPhotonWeights) u64 {
+        if (self.vision_tower_group) |*vg| return vg.residentAllocatedBytes();
+        return 0;
+    }
+
+    pub fn visionLogicalBytes(self: *const MetalPhotonWeights) u64 {
+        if (self.vision_tower_group) |*vg| return vg.residentLogicalBytes();
+        return 0;
+    }
+
+    pub fn visionTensorBytes(self: *const MetalPhotonWeights) u64 {
+        if (self.vision_tower_group) |*vg| return if (vg.isReleased()) 0 else vg.tensor_bytes;
+        return 0;
+    }
+
+    /// Physically releases the Metal `vision_tower_group` weight buffer (ADR-0001 §2.5).
+    /// Idempotent: subsequent calls report `0` newly released bytes.
+    pub fn releaseVisionTower(self: *MetalPhotonWeights) vision_weights.MetalVisionReleaseReport {
+        if (self.vision_tower_group) |*vg| {
+            const rep = vg.release();
+            self.vision_bytes_released += rep.allocated_bytes_released;
+            self.vision_tensor_bytes_released += rep.tensor_bytes_released;
+            return rep;
+        }
+        const tracked = self.device.accounting.totalAllocatedBytes();
+        const driver = self.device.driverCurrentAllocatedBytes();
+        return .{
+            .tracked_allocated_before = tracked,
+            .tracked_allocated_after = tracked,
+            .driver_allocated_before = driver,
+            .driver_allocated_after = driver,
+        };
+    }
+
     pub fn lowerEncodersReleased(self: *const MetalPhotonWeights) bool {
         return self.lower_encoders_released or self.lower_encoder_buf == null;
     }
@@ -1135,23 +1215,24 @@ pub const MetalPhotonWeights = struct {
 
     /// Total tracked Metal `allocatedSize` bytes currently held by this weight container.
     pub fn allocatedBytes(self: *const MetalPhotonWeights) u64 {
-        return self.lowerEncoderAllocatedBytes() + self.coreDecodeAllocatedBytes();
+        return self.visionAllocatedBytes() + self.lowerEncoderAllocatedBytes() + self.coreDecodeAllocatedBytes();
     }
 
     /// Total Metal `length` (logical buffer size) bytes currently held by this weight container.
     pub fn logicalBytes(self: *const MetalPhotonWeights) u64 {
         const lower_len: u64 = if (self.lower_encoder_buf) |*b| b.logical_bytes else 0;
-        return lower_len + self.core_decode_buf.logical_bytes;
+        return self.visionLogicalBytes() + lower_len + self.core_decode_buf.logical_bytes;
     }
 
     /// Exact logical tensor bytes currently resident across live groups.
     pub fn tensorBytes(self: *const MetalPhotonWeights) u64 {
-        return self.lower_encoder_tensor_bytes + self.core_decode_tensor_bytes;
+        return self.visionTensorBytes() + self.lower_encoder_tensor_bytes + self.core_decode_tensor_bytes;
     }
 
     /// Equivalent FP32 reference tensor bytes currently resident across live groups.
     pub fn fp32ReferenceBytes(self: *const MetalPhotonWeights) u64 {
-        return self.lower_encoder_fp32_reference_bytes + self.core_decode_fp32_reference_bytes;
+        const vis_fp32: u64 = if (self.vision_tower_group) |*vg| (if (vg.isReleased()) 0 else vg.fp32_reference_bytes) else 0;
+        return vis_fp32 + self.lower_encoder_fp32_reference_bytes + self.core_decode_fp32_reference_bytes;
     }
 
     /// Overall resident weight compression ratio (`fp32ReferenceBytes / tensorBytes`).

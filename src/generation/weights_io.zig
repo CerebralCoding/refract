@@ -364,7 +364,8 @@ pub fn loadWeightsFromReader(
         try loadStack(reader, l1, "decoder", &lvl_w.decoder);
     }
 
-    if (weights.totalParams() != reader.totalParameters()) {
+    const expected_lm_params = try meta.totalParameters();
+    if (weights.totalParams() != expected_lm_params) {
         return error.ParameterCountMismatch;
     }
 

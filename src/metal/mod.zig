@@ -58,6 +58,7 @@ pub const MetalGpuStats = photon_runtime.MetalGpuStats;
 pub const MetalMemoryReport = photon_runtime.MetalMemoryReport;
 pub const MetalSessionReleaseReport = photon_runtime.MetalSessionReleaseReport;
 pub const MetalFullReleaseReport = photon_runtime.MetalFullReleaseReport;
+pub const MetalDualReleaseReport = photon_runtime.MetalDualReleaseReport;
 pub const MetalSession = photon_runtime.MetalSession;
 pub const PreparedDecodeStep = photon_runtime.MetalSession.PreparedDecodeStep;
 pub const MetalLevelTrace = photon_runtime.MetalLevelTrace;

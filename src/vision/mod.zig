@@ -1,6 +1,7 @@
 pub const config = @import("config.zig");
 pub const image_io = @import("image_io.zig");
 pub const vit_cpu = @import("vit_cpu.zig");
+pub const multimodal = @import("multimodal.zig");
 
 pub const VisionArch = config.VisionArch;
 pub const ProjectorType = config.ProjectorType;
@@ -40,3 +41,12 @@ pub const projectVisualTokens = vit_cpu.projectVisualTokens;
 pub const encodeTileWithTrace = vit_cpu.encodeTileWithTrace;
 pub const encodeTile = vit_cpu.encodeTile;
 pub const encodeTiles = vit_cpu.encodeTiles;
+
+pub const MultimodalError = multimodal.MultimodalError;
+pub const ImageTiles = multimodal.ImageTiles;
+pub const PromptSegment = multimodal.PromptSegment;
+pub const MultimodalPrefillOptions = multimodal.MultimodalPrefillOptions;
+pub const MultimodalPrefillReport = multimodal.MultimodalPrefillReport;
+pub const MultimodalPlan = multimodal.MultimodalPlan;
+pub const planMultimodalSegments = multimodal.planMultimodalSegments;
+pub const prefillMultimodalCpu = multimodal.prefillMultimodalCpu;
