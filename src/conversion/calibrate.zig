@@ -2411,6 +2411,617 @@ pub fn photonForwardBackwardDistill(
     };
 }
 
+pub const HiddenAlignLossConfig = struct {
+    w_mse: f32 = 1.0,
+    w_cos: f32 = 1.0,
+    aux_enc1_weight: f32 = 0.05,
+    aux_enc2_weight: f32 = 0.05,
+    aux_dec2_weight: f32 = 0.05,
+    aux_w_mse: f32 = 0.5,
+    aux_w_cos: f32 = 1.0,
+    eps: f32 = 1e-8,
+    loss_cfg: LossConfig = .{ .alpha = 0.25, .stop_grad_target = true },
+};
+
+pub const HiddenAlignMetrics = struct {
+    final_mse: f64,
+    final_cos_dist: f64,
+    aux_loss: f64,
+    rec_loss: f64,
+    total_loss: f64,
+    valid_targets: usize,
+};
+
+fn hiddenMseCosineRowCpu(
+    s_row: []const f32,
+    t_row: []const f32,
+    w_mse: f32,
+    w_cos: f32,
+    grad_scale: f32,
+    eps: f32,
+    d_s_accum: ?[]f32,
+) struct { mse: f64, cos_dist: f64 } {
+    const dim = s_row.len;
+    var sum_sq_diff: f64 = 0.0;
+    var dot: f64 = 0.0;
+    var ns_sq: f64 = 0.0;
+    var nt_sq: f64 = 0.0;
+    for (0..dim) |d| {
+        const sv: f64 = @floatCast(s_row[d]);
+        const tv: f64 = @floatCast(t_row[d]);
+        const diff = sv - tv;
+        sum_sq_diff += diff * diff;
+        dot += sv * tv;
+        ns_sq += sv * sv;
+        nt_sq += tv * tv;
+    }
+    const inv_dim: f64 = 1.0 / @as(f64, @floatFromInt(dim));
+    const mse = sum_sq_diff * inv_dim;
+    const prod = @sqrt(ns_sq) * @sqrt(nt_sq);
+    const eps_f64: f64 = @floatCast(eps);
+    const cos_dist = 1.0 - (dot / @max(prod, eps_f64));
+
+    if (d_s_accum) |ds| {
+        const mse_coeff: f32 = @floatCast(@as(f64, @floatCast(grad_scale * w_mse)) * 2.0 * inv_dim);
+        for (0..dim) |d| {
+            ds[d] += mse_coeff * (s_row[d] - t_row[d]);
+        }
+        if (w_cos != 0.0) {
+            training.autograd.cosineDistanceBackward(
+                s_row,
+                t_row,
+                eps,
+                grad_scale * w_cos,
+                ds,
+                null,
+            );
+        }
+    }
+    return .{ .mse = mse, .cos_dist = cos_dist };
+}
+
+/// CPU reference for Stage-0 direct teacher hidden-state alignment + chunk-boundary taps + `alpha * L_rec`.
+/// Skips `lm_head` forward/backward completely (used for strict CPU-vs-Metal Stage-0 gradient parity!).
+pub fn photonForwardBackwardHiddenAlign(
+    allocator: std.mem.Allocator,
+    weights: *const PhotonWeights,
+    grads: *MaskedGrads,
+    tokens: []const u32,
+    teacher_h_final: []const f32, // [seq_len, D]
+    teacher_h_e1: ?[]const f32, // optional [seq_len, D]
+    teacher_h_e2: ?[]const f32, // optional [seq_len, D]
+    teacher_h_d2: ?[]const f32, // optional [seq_len, D]
+    cfg_loss: HiddenAlignLossConfig,
+    loss_scale: f32,
+) Error!HiddenAlignMetrics {
+    const cfg = &weights.config;
+    const seq_len = tokens.len;
+    if (seq_len < 2) return error.InsufficientTokens;
+
+    const num_levels = cfg.num_levels;
+    const top_lvl = num_levels - 1;
+    const d_model = cfg.d_model;
+    const d_0_dec = cfg.d0Dec();
+    const vocab_size = cfg.vocab_size;
+    const stack_cfg = training.StackConfig.fromPhoton(cfg);
+
+    var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
+    var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
+    q_counts[0] = seq_len;
+    n_counts[0] = seq_len;
+    for (1..num_levels + 1) |l| {
+        const stride = try cfg.cumStride(l);
+        q_counts[l] = seq_len / stride;
+        n_counts[l] = (seq_len + stride - 1) / stride;
+    }
+
+    const enc_token_inputs = try allocator.alloc(f32, seq_len * cfg.d_0_enc);
+    defer allocator.free(enc_token_inputs);
+    const dec_token_inputs = try allocator.alloc(f32, seq_len * d_0_dec);
+    defer allocator.free(dec_token_inputs);
+
+    try photon.ops.embedLookup(tokens, try weights.enc_embed.asSliceConst(f32), vocab_size, cfg.d_0_enc, enc_token_inputs);
+    try photon.ops.embedLookup(tokens, try weights.dec_embed.asSliceConst(f32), vocab_size, d_0_dec, dec_token_inputs);
+
+    const level_caches = try allocator.alloc(LevelFwdCache, num_levels);
+    var initialized_levels: usize = 0;
+    defer {
+        for (level_caches[0..initialized_levels]) |*lc| lc.deinit();
+        allocator.free(level_caches);
+    }
+
+    for (0..num_levels) |lvl| {
+        const l = lvl + 1;
+        const r_l = cfg.prefix_lens[lvl];
+        const d_dec = cfg.decoderDimAt(lvl);
+        const q_l = q_counts[l];
+        const n_l = n_counts[l];
+        const n_child = n_counts[l - 1];
+
+        const agg = try allocator.alloc(f32, q_l * d_model);
+        errdefer allocator.free(agg);
+        const enc_s = try allocator.alloc(f32, q_l * d_model);
+        errdefer allocator.free(enc_s);
+        const conv_p = try allocator.alloc(f32, n_l * r_l * d_dec);
+        errdefer allocator.free(conv_p);
+        const dec_r = try allocator.alloc(f32, n_child * d_dec);
+        errdefer allocator.free(dec_r);
+
+        level_caches[lvl] = .{
+            .allocator = allocator,
+            .agg_summaries = agg,
+            .enc_states = enc_s,
+            .chunker_cache = .{ .allocator = allocator, .num_chunks = 0, .flat_in = 0 },
+            .enc_stack_cache = null,
+            .conv_prefixes = conv_p,
+            .dec_reconstructions = dec_r,
+            .dec_chunk_caches = &.{},
+        };
+        initialized_levels += 1;
+    }
+
+    // Bottom-up encoding
+    for (0..num_levels) |lvl| {
+        const l = lvl + 1;
+        const num_full = q_counts[l];
+        if (num_full == 0) continue;
+
+        const c_l = cfg.chunk_sizes[lvl];
+        const d_in = cfg.chunkerInputDim(lvl);
+        const prev_enc: []const f32 = if (lvl == 0) enc_token_inputs else level_caches[lvl - 1].enc_states;
+
+        level_caches[lvl].chunker_cache = try chunkerFwdSimd(
+            allocator,
+            &weights.levels[lvl].chunker,
+            prev_enc,
+            num_full,
+            c_l,
+            d_in,
+            d_model,
+            cfg.norm_eps,
+            level_caches[lvl].agg_summaries,
+        );
+        level_caches[lvl].enc_stack_cache = try stackForwardCachedSimd(
+            allocator,
+            stack_cfg,
+            weights.levels[lvl].encoder.layers,
+            &weights.levels[lvl].encoder.final_norm,
+            level_caches[lvl].agg_summaries,
+            num_full,
+            level_caches[lvl].enc_states,
+        );
+    }
+
+    // Top-level shift
+    const n_top = n_counts[num_levels];
+    const top_shifted_latents = try allocator.alloc(f32, n_top * d_model);
+    defer allocator.free(top_shifted_latents);
+    if (weights.start_latent) |*sl| {
+        @memcpy(top_shifted_latents[0..d_model], try sl.asSliceConst(f32));
+    } else {
+        @memset(top_shifted_latents[0..d_model], 0.0);
+    }
+    if (n_top > 1) {
+        @memcpy(top_shifted_latents[d_model .. n_top * d_model], level_caches[top_lvl].enc_states[0 .. (n_top - 1) * d_model]);
+    }
+
+    // Top-down decoding
+    var lvl_rev: usize = num_levels;
+    while (lvl_rev > 0) {
+        lvl_rev -= 1;
+        const lvl = lvl_rev;
+        const l = lvl + 1;
+        const c_l = cfg.chunk_sizes[lvl];
+        const r_l = cfg.prefix_lens[lvl];
+        const d_dec = cfg.decoderDimAt(lvl);
+        const n_curr = n_counts[l];
+        const n_child = n_counts[l - 1];
+
+        const cond_latents: []const f32 = if (lvl == top_lvl)
+            top_shifted_latents
+        else
+            level_caches[lvl + 1].dec_reconstructions;
+
+        teacher.linearForwardSimd(
+            cond_latents,
+            try weights.levels[lvl].converter.weight.asSliceConst(f32),
+            try weights.levels[lvl].converter.bias.asSliceConst(f32),
+            n_curr,
+            d_model,
+            r_l * d_dec,
+            level_caches[lvl].conv_prefixes,
+        );
+
+        const hist_stream: []const f32 = if (lvl == 0) dec_token_inputs else level_caches[lvl - 1].enc_states;
+        const chunk_caches = try allocator.alloc(training.autograd.StackActivationCache, n_curr);
+        var cc_init: usize = 0;
+        errdefer {
+            for (chunk_caches[0..cc_init]) |*cc| cc.deinit();
+            allocator.free(chunk_caches);
+        }
+
+        const max_local_len = r_l + c_l - 1;
+        const local_in = try allocator.alloc(f32, max_local_len * d_dec);
+        defer allocator.free(local_in);
+        const local_out = try allocator.alloc(f32, max_local_len * d_dec);
+        defer allocator.free(local_out);
+
+        for (0..n_curr) |g0| {
+            const base = g0 * c_l;
+            const m = @min(c_l, n_child - base);
+            const local_len = r_l + m - 1;
+
+            const prefix_g = level_caches[lvl].conv_prefixes[g0 * r_l * d_dec ..][0 .. r_l * d_dec];
+            @memcpy(local_in[0 .. r_l * d_dec], prefix_g);
+            if (m > 1) {
+                @memcpy(local_in[r_l * d_dec .. local_len * d_dec], hist_stream[base * d_dec .. (base + m - 1) * d_dec]);
+            }
+
+            chunk_caches[g0] = try stackForwardCachedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].decoder.layers,
+                &weights.levels[lvl].decoder.final_norm,
+                local_in[0 .. local_len * d_dec],
+                local_len,
+                local_out[0 .. local_len * d_dec],
+            );
+            cc_init += 1;
+
+            const start_off = (r_l - 1) * d_dec;
+            @memcpy(
+                level_caches[lvl].dec_reconstructions[base * d_dec .. (base + m) * d_dec],
+                local_out[start_off .. start_off + m * d_dec],
+            );
+        }
+        level_caches[lvl].dec_chunk_caches = chunk_caches;
+    }
+
+    // Allocate backward accumulators
+    const d_enc_token_inputs = try allocator.alloc(f32, seq_len * cfg.d_0_enc);
+    defer allocator.free(d_enc_token_inputs);
+    @memset(d_enc_token_inputs, 0.0);
+
+    const d_dec_token_inputs = try allocator.alloc(f32, seq_len * d_0_dec);
+    defer allocator.free(d_dec_token_inputs);
+    @memset(d_dec_token_inputs, 0.0);
+
+    const d_top_shifted_latents = try allocator.alloc(f32, n_top * d_model);
+    defer allocator.free(d_top_shifted_latents);
+    @memset(d_top_shifted_latents, 0.0);
+
+    const d_dec_recs = try allocator.alloc([]f32, num_levels);
+    var ddr_init: usize = 0;
+    defer {
+        for (d_dec_recs[0..ddr_init]) |s| allocator.free(s);
+        allocator.free(d_dec_recs);
+    }
+    const d_enc_states = try allocator.alloc([]f32, num_levels);
+    var des_init: usize = 0;
+    defer {
+        for (d_enc_states[0..des_init]) |s| allocator.free(s);
+        allocator.free(d_enc_states);
+    }
+    for (0..num_levels) |lvl| {
+        const l = lvl + 1;
+        const d_dec = cfg.decoderDimAt(lvl);
+        const s_dec = try allocator.alloc(f32, n_counts[l - 1] * d_dec);
+        @memset(s_dec, 0.0);
+        d_dec_recs[lvl] = s_dec;
+        ddr_init += 1;
+
+        const s_enc = try allocator.alloc(f32, q_counts[l] * d_model);
+        @memset(s_enc, 0.0);
+        d_enc_states[lvl] = s_enc;
+        des_init += 1;
+    }
+
+    // 1. Primary hidden-state alignment loss on dec[1] (Convention P: p in 1..T-1 vs teacher p-1)
+    const num_targets = seq_len - 1;
+    const primary_scale: f32 = loss_scale / @as(f32, @floatFromInt(num_targets));
+    var mse_sum: f64 = 0.0;
+    var cos_sum: f64 = 0.0;
+    for (1..seq_len) |p| {
+        const r = hiddenMseCosineRowCpu(
+            level_caches[0].dec_reconstructions[p * d_0_dec ..][0..d_0_dec],
+            teacher_h_final[(p - 1) * d_0_dec ..][0..d_0_dec],
+            cfg_loss.w_mse,
+            cfg_loss.w_cos,
+            primary_scale,
+            cfg_loss.eps,
+            d_dec_recs[0][p * d_0_dec ..][0..d_0_dec],
+        );
+        mse_sum += r.mse;
+        cos_sum += r.cos_dist;
+    }
+    const final_mse = mse_sum / @as(f64, @floatFromInt(num_targets));
+    const final_cos_dist = cos_sum / @as(f64, @floatFromInt(num_targets));
+
+    // 2. Optional intermediate stack chunk-boundary alignment losses
+    var aux_loss: f64 = 0.0;
+    if (teacher_h_e1) |h_e1| {
+        const q1 = q_counts[1];
+        if (cfg_loss.aux_enc1_weight > 0.0 and q1 > 0) {
+            const c1 = cfg.chunk_sizes[0];
+            const sc = loss_scale * cfg_loss.aux_enc1_weight / @as(f32, @floatFromInt(q1));
+            var acc: f64 = 0.0;
+            for (0..q1) |g| {
+                const t_pos = (g + 1) * c1 - 1;
+                const r = hiddenMseCosineRowCpu(
+                    level_caches[0].enc_states[g * d_model ..][0..d_model],
+                    h_e1[t_pos * d_model ..][0..d_model],
+                    cfg_loss.aux_w_mse,
+                    cfg_loss.aux_w_cos,
+                    sc,
+                    cfg_loss.eps,
+                    d_enc_states[0][g * d_model ..][0..d_model],
+                );
+                acc += @as(f64, @floatCast(cfg_loss.aux_w_mse)) * r.mse + @as(f64, @floatCast(cfg_loss.aux_w_cos)) * r.cos_dist;
+            }
+            aux_loss += @as(f64, @floatCast(cfg_loss.aux_enc1_weight)) * (acc / @as(f64, @floatFromInt(q1)));
+        }
+    }
+    if (num_levels >= 2) {
+        if (teacher_h_e2) |h_e2| {
+            const q2 = q_counts[2];
+            if (cfg_loss.aux_enc2_weight > 0.0 and q2 > 0) {
+                const stride2 = cfg.chunk_sizes[0] * cfg.chunk_sizes[1];
+                const sc = loss_scale * cfg_loss.aux_enc2_weight / @as(f32, @floatFromInt(q2));
+                var acc: f64 = 0.0;
+                for (0..q2) |g| {
+                    const t_pos = (g + 1) * stride2 - 1;
+                    const r = hiddenMseCosineRowCpu(
+                        level_caches[1].enc_states[g * d_model ..][0..d_model],
+                        h_e2[t_pos * d_model ..][0..d_model],
+                        cfg_loss.aux_w_mse,
+                        cfg_loss.aux_w_cos,
+                        sc,
+                        cfg_loss.eps,
+                        d_enc_states[1][g * d_model ..][0..d_model],
+                    );
+                    acc += @as(f64, @floatCast(cfg_loss.aux_w_mse)) * r.mse + @as(f64, @floatCast(cfg_loss.aux_w_cos)) * r.cos_dist;
+                }
+                aux_loss += @as(f64, @floatCast(cfg_loss.aux_enc2_weight)) * (acc / @as(f64, @floatFromInt(q2)));
+            }
+        }
+        if (teacher_h_d2) |h_d2| {
+            const n1 = n_counts[1];
+            if (cfg_loss.aux_dec2_weight > 0.0 and n1 > 1) {
+                const c1 = cfg.chunk_sizes[0];
+                const sc = loss_scale * cfg_loss.aux_dec2_weight / @as(f32, @floatFromInt(n1 - 1));
+                var acc: f64 = 0.0;
+                for (1..n1) |g| {
+                    const t_pos = g * c1 - 1;
+                    const r = hiddenMseCosineRowCpu(
+                        level_caches[1].dec_reconstructions[g * d_model ..][0..d_model],
+                        h_d2[t_pos * d_model ..][0..d_model],
+                        cfg_loss.aux_w_mse,
+                        cfg_loss.aux_w_cos,
+                        sc,
+                        cfg_loss.eps,
+                        d_dec_recs[1][g * d_model ..][0..d_model],
+                    );
+                    acc += @as(f64, @floatCast(cfg_loss.aux_w_mse)) * r.mse + @as(f64, @floatCast(cfg_loss.aux_w_cos)) * r.cos_dist;
+                }
+                aux_loss += @as(f64, @floatCast(cfg_loss.aux_dec2_weight)) * (acc / @as(f64, @floatFromInt(n1 - 1)));
+            }
+        }
+    }
+
+    // 3. Recursive consistency loss `L_rec` forward + backward
+    var per_level_chunks: [MAX_LEVELS]usize = @splat(0);
+    var rec_loss: f64 = 0.0;
+    const start_lvl: usize = if (cfg_loss.loss_cfg.rec_loss_include_token_level) 0 else 1;
+    var active_levels: usize = 0;
+
+    for (start_lvl..num_levels) |lvl| {
+        const unit_stride = try cfg.cumStride(lvl);
+        const num_valid_units = seq_len / unit_stride;
+        per_level_chunks[lvl] = num_valid_units;
+        if (num_valid_units == 0) continue;
+
+        const d = cfg.decoderDimAt(lvl);
+        const pred_all = level_caches[lvl].dec_reconstructions;
+        const tgt_all: []const f32 = if (lvl == 0) enc_token_inputs else level_caches[lvl - 1].enc_states;
+
+        var dist_sum: f64 = 0.0;
+        for (0..num_valid_units) |k| {
+            dist_sum += @as(f64, @floatCast(photon.loss.cosineDistance(
+                pred_all[k * d ..][0..d],
+                tgt_all[k * d ..][0..d],
+                cfg_loss.loss_cfg.rec_eps,
+            )));
+        }
+        rec_loss += dist_sum / @as(f64, @floatFromInt(num_valid_units));
+        active_levels += 1;
+    }
+    if (active_levels > 0) rec_loss /= @as(f64, @floatFromInt(active_levels));
+
+    if (cfg_loss.loss_cfg.alpha > 0.0 and active_levels > 0) {
+        const inv_active: f32 = 1.0 / @as(f32, @floatFromInt(active_levels));
+        for (start_lvl..num_levels) |lvl| {
+            const num_valid_units = per_level_chunks[lvl];
+            if (num_valid_units == 0) continue;
+
+            const d = cfg.decoderDimAt(lvl);
+            const pred_all = level_caches[lvl].dec_reconstructions;
+            const tgt_all: []const f32 = if (lvl == 0) enc_token_inputs else level_caches[lvl - 1].enc_states;
+            const d_tgt_all: ?[]f32 = if (cfg_loss.loss_cfg.stop_grad_target)
+                null
+            else if (lvl == 0)
+                d_enc_token_inputs
+            else
+                d_enc_states[lvl - 1];
+
+            const w_rec = loss_scale * cfg_loss.loss_cfg.alpha * inv_active / @as(f32, @floatFromInt(num_valid_units));
+            for (0..num_valid_units) |k| {
+                training.autograd.cosineDistanceBackward(
+                    pred_all[k * d ..][0..d],
+                    tgt_all[k * d ..][0..d],
+                    cfg_loss.loss_cfg.rec_eps,
+                    w_rec,
+                    d_dec_recs[lvl][k * d ..][0..d],
+                    if (d_tgt_all) |dt| dt[k * d ..][0..d] else null,
+                );
+            }
+        }
+    }
+
+    // 4. Top-down decoder backward (`lvl = 0 .. L - 1`)
+    for (0..num_levels) |lvl| {
+        const l = lvl + 1;
+        const c_l = cfg.chunk_sizes[lvl];
+        const r_l = cfg.prefix_lens[lvl];
+        const d_dec = cfg.decoderDimAt(lvl);
+        const n_curr = n_counts[l];
+        const n_child = n_counts[l - 1];
+
+        const d_u = try allocator.alloc(f32, n_curr * r_l * d_dec);
+        defer allocator.free(d_u);
+        @memset(d_u, 0.0);
+
+        const max_local_len = r_l + c_l - 1;
+        const d_local_out = try allocator.alloc(f32, max_local_len * d_dec);
+        defer allocator.free(d_local_out);
+        const d_local_in = try allocator.alloc(f32, max_local_len * d_dec);
+        defer allocator.free(d_local_in);
+
+        const d_hist_stream: []f32 = if (lvl == 0) d_dec_token_inputs else d_enc_states[lvl - 1];
+
+        for (0..n_curr) |g0| {
+            const base = g0 * c_l;
+            const m = @min(c_l, n_child - base);
+            const local_len = r_l + m - 1;
+
+            const d_lo = d_local_out[0 .. local_len * d_dec];
+            const d_li = d_local_in[0 .. local_len * d_dec];
+            @memset(d_lo, 0.0);
+            @memset(d_li, 0.0);
+
+            const start_off = (r_l - 1) * d_dec;
+            @memcpy(d_lo[start_off .. start_off + m * d_dec], d_dec_recs[lvl][base * d_dec .. (base + m) * d_dec]);
+
+            try stackBackwardMaskedSimd(
+                allocator,
+                stack_cfg,
+                weights.levels[lvl].decoder.layers,
+                &weights.levels[lvl].decoder.final_norm,
+                grads.levels[lvl].dec_layers,
+                grads.levels[lvl].dec_final_norm,
+                &level_caches[lvl].dec_chunk_caches[g0],
+                d_lo,
+                d_li,
+            );
+
+            @memcpy(d_u[g0 * r_l * d_dec ..][0 .. r_l * d_dec], d_li[0 .. r_l * d_dec]);
+            if (m > 1) {
+                addSlice(d_hist_stream[base * d_dec .. (base + m - 1) * d_dec], d_li[r_l * d_dec .. local_len * d_dec]);
+            }
+        }
+
+        const cond_latents: []const f32 = if (lvl == top_lvl)
+            top_shifted_latents
+        else
+            level_caches[lvl + 1].dec_reconstructions;
+        const d_cond_accum: []f32 = if (lvl == top_lvl)
+            d_top_shifted_latents
+        else
+            d_dec_recs[lvl + 1];
+
+        teacher.linearBackwardSimd(
+            cond_latents,
+            try weights.levels[lvl].converter.weight.asSliceConst(f32),
+            d_u,
+            n_curr,
+            d_model,
+            r_l * d_dec,
+            d_cond_accum,
+            grads.levels[lvl].conv_w,
+            grads.levels[lvl].conv_b,
+        );
+    }
+
+    // 5. Top-level shift backward
+    if (grads.start_latent) |g_sl| {
+        addSlice(g_sl, d_top_shifted_latents[0..d_model]);
+    }
+    if (n_top > 1) {
+        addSlice(d_enc_states[top_lvl][0 .. (n_top - 1) * d_model], d_top_shifted_latents[d_model .. n_top * d_model]);
+    }
+
+    // 6. Bottom-up encoder backward (`lvl = L - 1 .. 0`)
+    var enc_lvl_rev: usize = num_levels;
+    while (enc_lvl_rev > 0) {
+        enc_lvl_rev -= 1;
+        const lvl = enc_lvl_rev;
+        const l = lvl + 1;
+        const num_full = q_counts[l];
+        if (num_full == 0) continue;
+
+        const d_agg = try allocator.alloc(f32, num_full * d_model);
+        defer allocator.free(d_agg);
+        @memset(d_agg, 0.0);
+
+        try stackBackwardMaskedSimd(
+            allocator,
+            stack_cfg,
+            weights.levels[lvl].encoder.layers,
+            &weights.levels[lvl].encoder.final_norm,
+            grads.levels[lvl].enc_layers,
+            grads.levels[lvl].enc_final_norm,
+            &level_caches[lvl].enc_stack_cache.?,
+            d_enc_states[lvl],
+            d_agg,
+        );
+
+        const prev_enc: []const f32 = if (lvl == 0) enc_token_inputs else level_caches[lvl - 1].enc_states;
+        const d_prev_enc: []f32 = if (lvl == 0) d_enc_token_inputs else d_enc_states[lvl - 1];
+
+        try chunkerBwdMaskedSimd(
+            allocator,
+            &weights.levels[lvl].chunker,
+            &grads.levels[lvl],
+            &level_caches[lvl].chunker_cache,
+            prev_enc,
+            d_agg,
+            d_model,
+            d_prev_enc,
+        );
+    }
+
+    // 7. Embedding lookup backward
+    if (grads.enc_embed) |g_enc| {
+        for (tokens, 0..) |tok, p| {
+            addSlice(
+                g_enc[@as(usize, tok) * cfg.d_0_enc ..][0..cfg.d_0_enc],
+                d_enc_token_inputs[p * cfg.d_0_enc ..][0..cfg.d_0_enc],
+            );
+        }
+    }
+    if (grads.dec_embed) |g_dec| {
+        for (tokens, 0..) |tok, p| {
+            addSlice(
+                g_dec[@as(usize, tok) * d_0_dec ..][0..d_0_dec],
+                d_dec_token_inputs[p * d_0_dec ..][0..d_0_dec],
+            );
+        }
+    }
+
+    const total_loss = @as(f64, @floatCast(cfg_loss.w_mse)) * final_mse +
+        @as(f64, @floatCast(cfg_loss.w_cos)) * final_cos_dist +
+        aux_loss +
+        @as(f64, @floatCast(cfg_loss.loss_cfg.alpha)) * rec_loss;
+
+    return .{
+        .final_mse = final_mse,
+        .final_cos_dist = final_cos_dist,
+        .aux_loss = aux_loss,
+        .rec_loss = rec_loss,
+        .total_loss = total_loss,
+        .valid_targets = num_targets,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Fast Multi-Threaded PHOTON Calibration / Distillation Loop
 // ---------------------------------------------------------------------------

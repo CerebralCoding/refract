@@ -98,6 +98,36 @@ struct AdamWStepParams {
     uint _pad1;
 };
 
+struct HiddenLossParams {
+    uint num_seqs;
+    uint s_seq_len;
+    uint t_seq_len;
+    uint valid_len;
+    uint start_pos;
+    uint t_stride;
+    int t_offset;
+    uint dim;
+    float w_mse;
+    float w_cos;
+    float grad_scale;
+    float eps;
+    uint do_backward;
+    uint accumulate;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct TopKExtractParams {
+    uint num_seqs;
+    uint seq_len;
+    uint vocab_size;
+    uint top_k;
+    uint skip_last_pos;
+    uint output_probs;
+    float inv_tau;
+    uint _pad;
+};
+
 // ---------------------------------------------------------------------------
 // 1. Forward Tiled SIMD-group GEMM:
 //    Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]
@@ -671,11 +701,52 @@ kernel void residual_add_save_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 11. Batched Causal GQA Attention Forward (Training & Teacher)
-//     Grid: tg_grid = (seq_len, n_heads, num_seqs), tg = (32, 1, 1) (1 SIMD group).
-//     Supports arbitrary head_dim (register fast-path for head_dim <= 256) and
-//     arbitrary seq_len (threadgroup scores fast-path for seq_len <= 512).
+// 11. Batched Causal GQA Attention Forward (FlashAttention-2 + Fallback)
+//     - Fast Path (head_dim <= 64): B_r=32, B_c=32 simdgroup_float8x8 FlashAttention-2
+//       Grid: tg_grid = (ceil(seq_len / 32), n_heads, num_seqs), tg = (128, 1, 1) (4 SIMD-groups).
+//       Skips strictly-causal future K/V blocks (k_block > q_max), supports GQA & optional save_probs.
+//     - Fallback (head_dim > 64): exact 1-query/SIMD-group causal GQA attention
+//       Grid: tg_grid = (seq_len, n_heads, num_seqs), tg = (32, 1, 1) (1 SIMD-group).
 // ---------------------------------------------------------------------------
+
+inline void load_causal_tile_32x64_f32(
+    device const float* src_base,
+    size_t tok_stride,
+    uint base_tok,
+    uint seq_len,
+    uint head_dim,
+    uint tid,
+    threadgroup float* dst_tg,
+    uint tg_stride
+) {
+    const uint load_row_base = tid >> 4;
+    const uint load_col4 = (tid & 15u) << 2;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint r = load_row_base + i * 8u;
+        const uint tok = base_tok + r;
+        threadgroup float* dst_row = dst_tg + r * tg_stride + load_col4;
+        if (tok < seq_len) {
+            device const float* src_row = src_base + (size_t)tok * tok_stride;
+            if (load_col4 + 3u < head_dim) {
+                const float4 v4 = float4(*(device const packed_float4*)(src_row + load_col4));
+                dst_row[0] = v4.x;
+                dst_row[1] = v4.y;
+                dst_row[2] = v4.z;
+                dst_row[3] = v4.w;
+            } else {
+                for (uint e = 0u; e < 4u; ++e) {
+                    const uint d = load_col4 + e;
+                    dst_row[e] = (d < head_dim) ? src_row[d] : 0.0f;
+                }
+            }
+        } else {
+            dst_row[0] = 0.0f;
+            dst_row[1] = 0.0f;
+            dst_row[2] = 0.0f;
+            dst_row[3] = 0.0f;
+        }
+    }
+}
 
 kernel void batched_causal_attn_fwd_f32(
     device const float* q_rot [[buffer(0)]],
@@ -685,12 +756,16 @@ kernel void batched_causal_attn_fwd_f32(
     device float* attn_probs [[buffer(4)]],
     constant BatchedAttnParams& params [[buffer(5)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint q_pos = tg_id.x;
+    // Shared 21.75 KiB threadgroup scratch pool (+4 padded strides to avoid 32-bank conflicts).
+    threadgroup float tg_mem[5568];
+
     const uint head = tg_id.y;
     const uint s_idx = tg_id.z;
-    if (q_pos >= params.seq_len || head >= params.n_heads || s_idx >= params.num_seqs) {
+    if (head >= params.n_heads || s_idx >= params.num_seqs) {
         return;
     }
 
@@ -701,15 +776,203 @@ kernel void batched_causal_attn_fwd_f32(
     const uint group_size = n_heads / n_kv_heads;
     const uint kv_h = head / group_size;
 
-    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_heads * (size_t)head_dim;
-    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_len * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t q_tok_stride = (size_t)n_heads * (size_t)head_dim;
+    const size_t kv_tok_stride = (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_len * q_tok_stride;
+    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_len * kv_tok_stride;
+    const size_t tri_len = (size_t)seq_len * (size_t)(seq_len + 1u) / 2u;
+    const size_t head_prob_base = ((size_t)s_idx * (size_t)n_heads + (size_t)head) * tri_len;
+
+    // -----------------------------------------------------------------------
+    // Fast Path: head_dim <= 64 — B_r=32, B_c=32 simdgroup_float8x8 Causal FlashAttention-2
+    // -----------------------------------------------------------------------
+    if (head_dim <= 64u) {
+        const uint q_block = tg_id.x * 32u;
+        if (q_block >= seq_len) {
+            return;
+        }
+
+        constexpr uint KV_STRIDE = 68u;
+        constexpr uint S_STRIDE = 36u;
+        constexpr float LOG2E = 1.4426950408889634f;
+        const float scale_log2e = params.scale * LOG2E;
+
+        threadgroup float* tg_kv = tg_mem;             // [32, 68] = 2176 floats
+        threadgroup float* tg_o = tg_mem + 2176;       // [32, 68] = 2176 floats
+        threadgroup float* tg_s = tg_mem + 4352;       // [32, 36] = 1152 floats
+        threadgroup float* tg_row_max = tg_mem + 5504; // [32] (base-2 log scale)
+        threadgroup float* tg_row_sum = tg_mem + 5536; // [32]
+
+        device const float* q_head = q_rot + q_seq_base + (size_t)head * (size_t)head_dim;
+        device const float* k_head = k_rot + kv_seq_base + (size_t)kv_h * (size_t)head_dim;
+        device const float* v_head = v_buf + kv_seq_base + (size_t)kv_h * (size_t)head_dim;
+        device float* out_head = ctx_buf + q_seq_base + (size_t)head * (size_t)head_dim;
+
+        // 1. Load Q[q_block..q_block+32, 0..head_dim] into tg_kv, then into SIMD registers.
+        load_causal_tile_32x64_f32(q_head, q_tok_stride, q_block, seq_len, head_dim, tid, tg_kv, KV_STRIDE);
+        if (tid < 32u) {
+            tg_row_max[tid] = -FLT_MAX;
+            tg_row_sum[tid] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint num_d8 = (head_dim + 7u) >> 3;
+        simdgroup_float8x8 q_mat[8];
+        for (uint c = 0u; c < num_d8; ++c) {
+            simdgroup_load(q_mat[c], tg_kv + (simd_id * 8u) * KV_STRIDE + c * 8u, KV_STRIDE);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. Causal FlashAttention-2 loop: skip strictly future K/V blocks (k_block > q_max).
+        const uint q_max = min(q_block + 31u, seq_len - 1u);
+        for (uint k_block = 0u; k_block <= q_max; k_block += 32u) {
+            // 2a. Cooperative coalesced float4 load of K tile [32, 64].
+            load_causal_tile_32x64_f32(k_head, kv_tok_stride, k_block, seq_len, head_dim, tid, tg_kv, KV_STRIDE);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 2b. S_sg[8, 32] = Q_sg[8, 64] @ K_tile[32, 64]^T via simdgroup_float8x8.
+            simdgroup_float8x8 s_acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s_acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s_acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s_acc3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            for (uint c = 0u; c < num_d8; ++c) {
+                simdgroup_float8x8 k_mat;
+                simdgroup_load(k_mat, tg_kv + 0u * KV_STRIDE + c * 8u, KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc0, q_mat[c], k_mat, s_acc0);
+                simdgroup_load(k_mat, tg_kv + 8u * KV_STRIDE + c * 8u, KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc1, q_mat[c], k_mat, s_acc1);
+                simdgroup_load(k_mat, tg_kv + 16u * KV_STRIDE + c * 8u, KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc2, q_mat[c], k_mat, s_acc2);
+                simdgroup_load(k_mat, tg_kv + 24u * KV_STRIDE + c * 8u, KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc3, q_mat[c], k_mat, s_acc3);
+            }
+
+            threadgroup float* s_sg_dst = tg_s + (simd_id * 8u) * S_STRIDE;
+            simdgroup_store(s_acc0, s_sg_dst + 0u, S_STRIDE);
+            simdgroup_store(s_acc1, s_sg_dst + 8u, S_STRIDE);
+            simdgroup_store(s_acc2, s_sg_dst + 16u, S_STRIDE);
+            simdgroup_store(s_acc3, s_sg_dst + 24u, S_STRIDE);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 2c. 32-lane hardware causal online softmax on tg_s -> P + lazy tg_o rescale.
+            const uint col = lane;
+            const uint k_pos = k_block + col;
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint r = simd_id * 8u + i;
+                const uint q_pos = q_block + r;
+                const bool causal_valid = (q_pos < seq_len) && (k_pos <= q_pos);
+                const float s_val = causal_valid ? (tg_s[r * S_STRIDE + col] * scale_log2e) : -FLT_MAX;
+
+                if (params.save_probs != 0u && q_block > 0u && causal_valid) {
+                    const size_t row_tri_off = (size_t)q_pos * (size_t)(q_pos + 1u) / 2u;
+                    attn_probs[head_prob_base + row_tri_off + (size_t)k_pos] = s_val;
+                }
+
+                const float tile_max = simd_max(s_val);
+                const float old_max = tg_row_max[r];
+                const float new_max = (k_block == 0u) ? tile_max : max(old_max, tile_max);
+                const float p_val = causal_valid ? exp2(s_val - new_max) : 0.0f;
+                const float tile_sum = simd_sum(p_val);
+
+                tg_s[r * S_STRIDE + col] = p_val;
+                float rescale = 1.0f;
+                if (k_block == 0u) {
+                    rescale = 0.0f;
+                } else if (new_max > old_max) {
+                    rescale = exp2(old_max - new_max);
+                    if (col < head_dim) {
+                        tg_o[r * KV_STRIDE + col] *= rescale;
+                    }
+                    if (col + 32u < head_dim) {
+                        tg_o[r * KV_STRIDE + col + 32u] *= rescale;
+                    }
+                }
+                if (col == 0u) {
+                    tg_row_max[r] = new_max;
+                    tg_row_sum[r] = tg_row_sum[r] * rescale + tile_sum;
+                }
+            }
+
+            // 2d. Cooperative coalesced float4 load of V tile [32, 64] into tg_kv.
+            load_causal_tile_32x64_f32(v_head, kv_tok_stride, k_block, seq_len, head_dim, tid, tg_kv, KV_STRIDE);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 2e. O_sg[8, 64] += P_sg[8, 32] @ V_tile[32, 64] via simdgroup_float8x8.
+            simdgroup_float8x8 p0, p1, p2, p3;
+            simdgroup_load(p0, s_sg_dst + 0u, S_STRIDE);
+            simdgroup_load(p1, s_sg_dst + 8u, S_STRIDE);
+            simdgroup_load(p2, s_sg_dst + 16u, S_STRIDE);
+            simdgroup_load(p3, s_sg_dst + 24u, S_STRIDE);
+
+            threadgroup float* o_sg_ptr = tg_o + (simd_id * 8u) * KV_STRIDE;
+            for (uint c = 0u; c < num_d8; ++c) {
+                simdgroup_float8x8 o_acc;
+                if (k_block == 0u) {
+                    o_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                } else {
+                    simdgroup_load(o_acc, o_sg_ptr + c * 8u, KV_STRIDE);
+                }
+                simdgroup_float8x8 v_mat;
+                simdgroup_load(v_mat, tg_kv + 0u * KV_STRIDE + c * 8u, KV_STRIDE);
+                simdgroup_multiply_accumulate(o_acc, p0, v_mat, o_acc);
+                simdgroup_load(v_mat, tg_kv + 8u * KV_STRIDE + c * 8u, KV_STRIDE);
+                simdgroup_multiply_accumulate(o_acc, p1, v_mat, o_acc);
+                simdgroup_load(v_mat, tg_kv + 16u * KV_STRIDE + c * 8u, KV_STRIDE);
+                simdgroup_multiply_accumulate(o_acc, p2, v_mat, o_acc);
+                simdgroup_load(v_mat, tg_kv + 24u * KV_STRIDE + c * 8u, KV_STRIDE);
+                simdgroup_multiply_accumulate(o_acc, p3, v_mat, o_acc);
+                simdgroup_store(o_acc, o_sg_ptr + c * 8u, KV_STRIDE);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 3. Final row normalization, coalesced writeback, and optional attn_probs materialization.
+        const uint col = lane;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint r = simd_id * 8u + i;
+            const uint q_pos = q_block + r;
+            if (q_pos < seq_len) {
+                const float inv_sum = (tg_row_sum[r] > 0.0f) ? (1.0f / tg_row_sum[r]) : 0.0f;
+                device float* dst_row = out_head + (size_t)q_pos * q_tok_stride;
+                if (col < head_dim) {
+                    dst_row[col] = tg_o[r * KV_STRIDE + col] * inv_sum;
+                }
+                if (col + 32u < head_dim) {
+                    dst_row[col + 32u] = tg_o[r * KV_STRIDE + col + 32u] * inv_sum;
+                }
+                if (params.save_probs != 0u) {
+                    const size_t prob_base = head_prob_base + (size_t)q_pos * (size_t)(q_pos + 1u) / 2u;
+                    if (q_block == 0u) {
+                        if (col <= q_pos) {
+                            attn_probs[prob_base + (size_t)col] = tg_s[r * S_STRIDE + col] * inv_sum;
+                        }
+                    } else {
+                        const float final_max = tg_row_max[r];
+                        for (uint kp = col; kp <= q_pos; kp += 32u) {
+                            attn_probs[prob_base + (size_t)kp] = exp2(attn_probs[prob_base + (size_t)kp] - final_max) * inv_sum;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // -----------------------------------------------------------------------
+    // Fallback Path: head_dim > 64 (1 SIMD group per (q_pos, head, seq))
+    // -----------------------------------------------------------------------
+    const uint q_pos = tg_id.x;
+    if (q_pos >= seq_len) {
+        return;
+    }
+
     const size_t q_row_off = q_seq_base + ((size_t)q_pos * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
     device const float* q_vec = q_rot + q_row_off;
     device float* out_vec = ctx_buf + q_row_off;
 
-    const size_t tri_len = (size_t)seq_len * (size_t)(seq_len + 1u) / 2u;
     const size_t row_tri_off = (size_t)q_pos * (size_t)(q_pos + 1u) / 2u;
-    const size_t prob_base = ((size_t)s_idx * (size_t)n_heads + (size_t)head) * tri_len + row_tri_off;
+    const size_t prob_base = head_prob_base + row_tri_off;
 
     float q_reg[8];
     float out_reg[8];
@@ -720,7 +983,7 @@ kernel void batched_causal_attn_fwd_f32(
         out_reg[r] = 0.0f;
     }
 
-    threadgroup float scores_tg[512];
+    threadgroup float* scores_tg = tg_mem;
     const bool use_tg_scores = (seq_len <= 512u);
 
     if (use_tg_scores) {
@@ -1550,6 +1813,297 @@ kernel void zero_f32(
 ) {
     if (gid < params.count) {
         dst[gid] = 0.0f;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17b. Stage-0 Direct Hidden-State Alignment Loss & Exact Analytical dH_s:
+//      L(s, t) = w_mse * MSE(s, t) + w_cos * (1 - cos(s, t))
+//      Supports Convention P (start_pos=1, t_stride=1, t_offset=-1) and
+//      chunk-boundary stack taps (enc1/enc2/dec2). Skips lm_head completely.
+//      Grid: tg_grid = (num_seqs * s_seq_len, 1, 1), tg = (min(256, aligned(dim)), 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void hidden_mse_cosine_loss_f32(
+    device const float* h_s [[buffer(0)]],
+    device const float* h_t [[buffer(1)]],
+    device float* d_h_s [[buffer(2)]],
+    device float* row_mse_out [[buffer(3)]],
+    device float* row_cos_out [[buffer(4)]],
+    constant HiddenLossParams& params [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint total_rows = params.num_seqs * params.s_seq_len;
+    if (tg_id >= total_rows) {
+        return;
+    }
+
+    const uint b = tg_id / params.s_seq_len;
+    const uint p = tg_id % params.s_seq_len;
+    const size_t s_row_off = (size_t)tg_id * (size_t)params.dim;
+    const int t_pos_signed = static_cast<int>(p * params.t_stride) + params.t_offset;
+
+    const bool supervised =
+        (p >= params.start_pos) &&
+        (p < params.valid_len) &&
+        (t_pos_signed >= 0) &&
+        (static_cast<uint>(t_pos_signed) < params.t_seq_len);
+
+    if (!supervised) {
+        if (params.do_backward != 0u && params.accumulate == 0u) {
+            device float* d_row = d_h_s + s_row_off;
+            for (uint d = tid; d < params.dim; d += tg_size) {
+                d_row[d] = 0.0f;
+            }
+        }
+        if (tid == 0u) {
+            row_mse_out[tg_id] = 0.0f;
+            row_cos_out[tg_id] = 0.0f;
+        }
+        return;
+    }
+
+    threadgroup float sg_sq_diff[32];
+    threadgroup float sg_dot[32];
+    threadgroup float sg_ns[32];
+    threadgroup float sg_nt[32];
+
+    const size_t t_row_off = ((size_t)b * (size_t)params.t_seq_len + (size_t)static_cast<uint>(t_pos_signed)) * (size_t)params.dim;
+    device const float* s_row = h_s + s_row_off;
+    device const float* t_row = h_t + t_row_off;
+
+    float local_sq_diff = 0.0f;
+    float local_dot = 0.0f;
+    float local_ns = 0.0f;
+    float local_nt = 0.0f;
+
+    for (uint d = tid; d < params.dim; d += tg_size) {
+        const float sv = s_row[d];
+        const float tv = t_row[d];
+        const float diff = sv - tv;
+        local_sq_diff += diff * diff;
+        local_dot += sv * tv;
+        local_ns += sv * sv;
+        local_nt += tv * tv;
+    }
+
+    const float s_sd = simd_sum(local_sq_diff);
+    const float s_dt = simd_sum(local_dot);
+    const float s_ns = simd_sum(local_ns);
+    const float s_nt = simd_sum(local_nt);
+    if (simd_lane == 0u) {
+        sg_sq_diff[simd_id] = s_sd;
+        sg_dot[simd_id] = s_dt;
+        sg_ns[simd_id] = s_ns;
+        sg_nt[simd_id] = s_nt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const bool in_sg = (simd_lane < simd_groups);
+        const float tot_sd = simd_sum(in_sg ? sg_sq_diff[simd_lane] : 0.0f);
+        const float tot_dt = simd_sum(in_sg ? sg_dot[simd_lane] : 0.0f);
+        const float tot_ns = simd_sum(in_sg ? sg_ns[simd_lane] : 0.0f);
+        const float tot_nt = simd_sum(in_sg ? sg_nt[simd_lane] : 0.0f);
+        if (simd_lane == 0u) {
+            sg_sq_diff[0] = tot_sd;
+            sg_dot[0] = tot_dt;
+            sg_ns[0] = tot_ns;
+            sg_nt[0] = tot_nt;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float tot_sd = sg_sq_diff[0];
+    const float dot = sg_dot[0];
+    const float norm_s_sq = sg_ns[0];
+    const float norm_t_sq = sg_nt[0];
+    const float prod = sqrt(norm_s_sq) * sqrt(norm_t_sq);
+    const float inv_dim = 1.0f / float(params.dim);
+
+    if (tid == 0u) {
+        row_mse_out[tg_id] = tot_sd * inv_dim;
+        const float denom = max(prod, params.eps);
+        row_cos_out[tg_id] = 1.0f - (dot / denom);
+    }
+
+    if (params.do_backward != 0u) {
+        device float* d_row = d_h_s + s_row_off;
+        const float mse_coeff = params.grad_scale * params.w_mse * (2.0f * inv_dim);
+        const bool small_norm = (prod <= params.eps || norm_s_sq == 0.0f || norm_t_sq == 0.0f);
+        const float cos_coeff = small_norm ? (-params.grad_scale * params.w_cos / params.eps) : (-params.grad_scale * params.w_cos / prod);
+        const float dot_over_ns = small_norm ? 0.0f : (dot / norm_s_sq);
+        const bool accum = (params.accumulate != 0u);
+
+        for (uint d = tid; d < params.dim; d += tg_size) {
+            const float sv = s_row[d];
+            const float tv = t_row[d];
+            float g = mse_coeff * (sv - tv);
+            if (params.w_cos != 0.0f) {
+                g += small_norm ? (cos_coeff * tv) : (cos_coeff * (tv - dot_over_ns * sv));
+            }
+            d_row[d] = accum ? (d_row[d] + g) : g;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17c. Exact GPU Top-K Extraction (K <= 64) with Zero CPU Readback
+//      Buffered 128-element parallel bitonic merge over V=49,152 in 1 DRAM pass.
+//      Grid: tg_grid = (out_rows, 1, 1), tg = (256, 1, 1).
+//      When skip_last_pos=1, packs teacher rows pos=0..seq_len-2 into [B*(T-1), K]
+//      and optionally normalizes top-K softmax probs at 1/tau for cross_entropy_topk_kl_f32.
+// ---------------------------------------------------------------------------
+
+inline void bitonic_sort_128_desc(
+    threadgroup float* vals,
+    threadgroup uint* ids,
+    uint tid
+) {
+    for (uint k_sz = 2u; k_sz <= 128u; k_sz <<= 1u) {
+        for (uint j = k_sz >> 1u; j > 0u; j >>= 1u) {
+            if (tid < 128u) {
+                const uint ixj = tid ^ j;
+                if (ixj > tid) {
+                    const float va = vals[tid];
+                    const float vb = vals[ixj];
+                    const uint ia = ids[tid];
+                    const uint ib = ids[ixj];
+                    const bool a_better = (va > vb) || (va == vb && ia < ib);
+                    const bool want_desc = ((tid & k_sz) == 0u);
+                    if (want_desc ? (!a_better) : a_better) {
+                        vals[tid] = vb;
+                        vals[ixj] = va;
+                        ids[tid] = ib;
+                        ids[ixj] = ia;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void topk_extract_f32(
+    device const float* logits [[buffer(0)]],
+    device uint* out_ids [[buffer(1)]],
+    device float* out_vals [[buffer(2)]],
+    constant TopKExtractParams& params [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint rows_per_seq = (params.skip_last_pos != 0u) ? (params.seq_len - 1u) : params.seq_len;
+    const uint total_out_rows = params.num_seqs * rows_per_seq;
+    if (tg_id >= total_out_rows) {
+        return;
+    }
+
+    const uint b = tg_id / rows_per_seq;
+    const uint pos = tg_id % rows_per_seq;
+    const size_t src_row_off = ((size_t)b * (size_t)params.seq_len + (size_t)pos) * (size_t)params.vocab_size;
+    device const float* row = logits + src_row_off;
+
+    const uint top_k = min(params.top_k, min(64u, params.vocab_size));
+
+    threadgroup float merge_val[128];
+    threadgroup uint merge_id[128];
+    threadgroup float cand_val[320];
+    threadgroup uint cand_id[320];
+    threadgroup atomic_uint cand_count;
+    threadgroup float sg_sum_buf[4];
+
+    if (tid < 128u) {
+        merge_val[tid] = -INFINITY;
+        merge_id[tid] = 0u;
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+    }
+    float thresh = -INFINITY;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint base = 0u; base < params.vocab_size; base += 256u) {
+        const uint v = base + tid;
+        if (v < params.vocab_size) {
+            const float val = row[v];
+            if (val > thresh || (thresh == -INFINITY)) {
+                const uint slot = atomic_fetch_add_explicit(&cand_count, 1u, memory_order_relaxed);
+                cand_val[slot] = val;
+                cand_id[slot] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint cnt = atomic_load_explicit(&cand_count, memory_order_relaxed);
+        if (cnt >= 64u) {
+            for (uint off = 0u; off < cnt; off += 64u) {
+                if (tid < 64u) {
+                    const uint idx = off + tid;
+                    if (idx < cnt) {
+                        merge_val[64u + tid] = cand_val[idx];
+                        merge_id[64u + tid] = cand_id[idx];
+                    } else {
+                        merge_val[64u + tid] = -INFINITY;
+                        merge_id[64u + tid] = 0u;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                bitonic_sort_128_desc(merge_val, merge_id, tid);
+            }
+            if (tid == 0u) {
+                atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+            }
+            thresh = merge_val[top_k - 1u];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Flush any remaining candidates (< 64)
+    const uint rem = atomic_load_explicit(&cand_count, memory_order_relaxed);
+    if (rem > 0u) {
+        if (tid < 64u) {
+            if (tid < rem) {
+                merge_val[64u + tid] = cand_val[tid];
+                merge_id[64u + tid] = cand_id[tid];
+            } else {
+                merge_val[64u + tid] = -INFINITY;
+                merge_id[64u + tid] = 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bitonic_sort_128_desc(merge_val, merge_id, tid);
+    }
+
+    const size_t dst_off = (size_t)tg_id * (size_t)top_k;
+    if (params.output_probs != 0u) {
+        const float max_v = merge_val[0];
+        float e = 0.0f;
+        if (tid < top_k) {
+            e = exp((merge_val[tid] - max_v) * params.inv_tau);
+        }
+        const float sg_s = simd_sum(e);
+        if (simd_lane == 0u && simd_id < 2u) {
+            sg_sum_buf[simd_id] = sg_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total_sum = sg_sum_buf[0] + ((top_k > 32u) ? sg_sum_buf[1] : 0.0f);
+        const float inv_sum = (total_sum > 0.0f) ? (1.0f / total_sum) : 0.0f;
+        if (tid < top_k) {
+            out_ids[dst_off + (size_t)tid] = merge_id[tid];
+            out_vals[dst_off + (size_t)tid] = e * inv_sum;
+        }
+    } else {
+        if (tid < top_k) {
+            out_ids[dst_off + (size_t)tid] = merge_id[tid];
+            out_vals[dst_off + (size_t)tid] = merge_val[tid];
+        }
     }
 }
 

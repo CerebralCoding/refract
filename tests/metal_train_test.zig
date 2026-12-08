@@ -9,6 +9,8 @@ const training = refract.training;
 const autograd = training.autograd;
 const metal_trainer = training.metal_trainer;
 
+const Device = metal.Device;
+const Profiler = metal.Profiler;
 const BufferSlice = metal.BufferSlice;
 const TrainKernelLib = metal.TrainKernelLib;
 const PhotonKernelLib = metal.PhotonKernelLib;
@@ -558,6 +560,407 @@ test "metal train kernels: BF16 NAX cast, matmul, grad_x, and grad_w CPU-vs-Meta
         try dw_buf.readSlice(f32, gpu_dw);
         try testing.expect(maxAbsDiff(cpu_dx, gpu_dx) <= 1e-3);
         try testing.expect(maxAbsDiff(cpu_dw, gpu_dw) <= 1e-3);
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+fn cpuCausalAttnFwd(
+    allocator: std.mem.Allocator,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    out: []f32,
+    probs_out: ?[]f32,
+    num_seqs: usize,
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) !void {
+    const group_size = n_heads / n_kv_heads;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    const tri_len = seq_len * (seq_len + 1) / 2;
+    const scores = try allocator.alloc(f32, seq_len);
+    defer allocator.free(scores);
+
+    for (0..num_seqs) |s| {
+        const q_sbase = s * seq_len * n_heads * head_dim;
+        const kv_sbase = s * seq_len * n_kv_heads * head_dim;
+        for (0..n_heads) |h| {
+            const kv_h = h / group_size;
+            const head_pbase = (s * n_heads + h) * tri_len;
+            for (0..seq_len) |qp| {
+                const q_off = q_sbase + (qp * n_heads + h) * head_dim;
+                var max_s: f32 = -std.math.inf(f32);
+                for (0..qp + 1) |kp| {
+                    const k_off = kv_sbase + (kp * n_kv_heads + kv_h) * head_dim;
+                    var dot: f64 = 0.0;
+                    for (0..head_dim) |d| dot += @as(f64, @floatCast(q[q_off + d])) * @as(f64, @floatCast(k[k_off + d]));
+                    const sc: f32 = @floatCast(dot * @as(f64, @floatCast(scale)));
+                    scores[kp] = sc;
+                    if (sc > max_s) max_s = sc;
+                }
+                var sum_e: f64 = 0.0;
+                for (0..qp + 1) |kp| {
+                    const e = @exp(@as(f64, @floatCast(scores[kp] - max_s)));
+                    scores[kp] = @floatCast(e);
+                    sum_e += e;
+                }
+                const inv_s: f32 = @floatCast(1.0 / sum_e);
+                const row_tri = qp * (qp + 1) / 2;
+                for (0..head_dim) |d| out[q_off + d] = 0.0;
+                for (0..qp + 1) |kp| {
+                    const p = scores[kp] * inv_s;
+                    if (probs_out) |po| po[head_pbase + row_tri + kp] = p;
+                    const v_off = kv_sbase + (kp * n_kv_heads + kv_h) * head_dim;
+                    for (0..head_dim) |d| out[q_off + d] += p * v[v_off + d];
+                }
+            }
+        }
+    }
+}
+
+test "metal train kernels: causal Flash-SDPA parity vs CPU (GQA, non-pow2 T, head_dim<=64 & >64 fallback)" {
+    const allocator = testing.allocator;
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var kernels = try TrainKernelLib.init(&device);
+    defer kernels.deinit();
+    var profiler = Profiler.init(false);
+
+    const Case = struct {
+        b: usize,
+        t: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        save_probs: bool,
+    };
+    const cases = [_]Case{
+        .{ .b = 2, .t = 5, .nh = 6, .nkv = 2, .hd = 16, .save_probs = true },
+        .{ .b = 2, .t = 13, .nh = 9, .nkv = 3, .hd = 64, .save_probs = false },
+        .{ .b = 2, .t = 37, .nh = 9, .nkv = 3, .hd = 64, .save_probs = true },
+        .{ .b = 1, .t = 65, .nh = 6, .nkv = 2, .hd = 48, .save_probs = true },
+        .{ .b = 2, .t = 65, .nh = 9, .nkv = 3, .hd = 64, .save_probs = false },
+        .{ .b = 1, .t = 19, .nh = 4, .nkv = 2, .hd = 80, .save_probs = true }, // >64 fallback
+    };
+
+    for (cases, 0..) |cs, ci| {
+        const q_len = cs.b * cs.t * cs.nh * cs.hd;
+        const kv_len = cs.b * cs.t * cs.nkv * cs.hd;
+        const tri_len = cs.t * (cs.t + 1) / 2;
+        const p_len = cs.b * cs.nh * tri_len;
+
+        const q = try allocator.alloc(f32, q_len);
+        defer allocator.free(q);
+        const k = try allocator.alloc(f32, kv_len);
+        defer allocator.free(k);
+        const v = try allocator.alloc(f32, kv_len);
+        defer allocator.free(v);
+        const cpu_out = try allocator.alloc(f32, q_len);
+        defer allocator.free(cpu_out);
+        const gpu_out = try allocator.alloc(f32, q_len);
+        defer allocator.free(gpu_out);
+        const cpu_probs = try allocator.alloc(f32, p_len);
+        defer allocator.free(cpu_probs);
+        const gpu_probs = try allocator.alloc(f32, p_len);
+        defer allocator.free(gpu_probs);
+
+        fillDeterministic(q, 0x3100 + ci, 0.5);
+        fillDeterministic(k, 0x3200 + ci, 0.5);
+        fillDeterministic(v, 0x3300 + ci, 0.5);
+
+        try cpuCausalAttnFwd(allocator, q, k, v, cpu_out, if (cs.save_probs) cpu_probs else null, cs.b, cs.t, cs.nh, cs.nkv, cs.hd);
+
+        var q_buf = try allocAndUpload(&device, q);
+        defer q_buf.deinit();
+        var k_buf = try allocAndUpload(&device, k);
+        defer k_buf.deinit();
+        var v_buf = try allocAndUpload(&device, v);
+        defer v_buf.deinit();
+        var out_buf = try device.allocShared(q_len * @sizeOf(f32));
+        defer out_buf.deinit();
+        var probs_buf = try device.allocShared(p_len * @sizeOf(f32));
+        defer probs_buf.deinit();
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        try kernels.encodeBatchedCausalAttnFwd(
+            &enc,
+            BufferSlice.whole(&q_buf),
+            BufferSlice.whole(&k_buf),
+            BufferSlice.whole(&v_buf),
+            BufferSlice.whole(&out_buf),
+            if (cs.save_probs) BufferSlice.whole(&probs_buf) else null,
+            cs.b,
+            cs.t,
+            cs.nh,
+            cs.nkv,
+            cs.hd,
+        );
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, &profiler, "flash_causal_sdpa");
+
+        try out_buf.readSlice(f32, gpu_out);
+        try testing.expect(maxAbsDiff(cpu_out, gpu_out) <= 1e-4);
+
+        if (cs.save_probs) {
+            try probs_buf.readSlice(f32, gpu_probs);
+            try testing.expect(maxAbsDiff(cpu_probs, gpu_probs) <= 1e-4);
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "metal train kernels: hidden_mse_cosine_loss_f32 finite-difference gradient parity (<= 1e-3)" {
+    const allocator = testing.allocator;
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var kernels = try TrainKernelLib.init(&device);
+    defer kernels.deinit();
+    var profiler = Profiler.init(false);
+
+    const num_seqs: usize = 2;
+    const seq_len: usize = 6;
+    const dim: usize = 24;
+    const total = num_seqs * seq_len * dim;
+    const w_mse: f32 = 1.25;
+    const w_cos: f32 = 0.75;
+    const grad_scale: f32 = 1.0 / @as(f32, @floatFromInt(num_seqs * (seq_len - 1)));
+
+    const h_s = try allocator.alloc(f32, total);
+    defer allocator.free(h_s);
+    const h_t = try allocator.alloc(f32, total);
+    defer allocator.free(h_t);
+    const gpu_dh = try allocator.alloc(f32, total);
+    defer allocator.free(gpu_dh);
+    const row_mse = try allocator.alloc(f32, num_seqs * seq_len);
+    defer allocator.free(row_mse);
+    const row_cos = try allocator.alloc(f32, num_seqs * seq_len);
+    defer allocator.free(row_cos);
+
+    fillDeterministic(h_s, 0x4100, 0.7);
+    fillDeterministic(h_t, 0x4200, 0.7);
+
+    {
+        var hs_buf = try allocAndUpload(&device, h_s);
+        defer hs_buf.deinit();
+        var ht_buf = try allocAndUpload(&device, h_t);
+        defer ht_buf.deinit();
+        var dh_buf = try device.allocShared(total * @sizeOf(f32));
+        defer dh_buf.deinit();
+        var mse_buf = try device.allocShared(num_seqs * seq_len * @sizeOf(f32));
+        defer mse_buf.deinit();
+        var cos_buf = try device.allocShared(num_seqs * seq_len * @sizeOf(f32));
+        defer cos_buf.deinit();
+
+        // Convention P alignment: start_pos=1, t_stride=1, t_offset=-1
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            try kernels.encodeHiddenMseCosineLoss(
+                &enc,
+                BufferSlice.whole(&hs_buf),
+                BufferSlice.whole(&ht_buf),
+                BufferSlice.whole(&dh_buf),
+                BufferSlice.whole(&mse_buf),
+                BufferSlice.whole(&cos_buf),
+                num_seqs,
+                seq_len,
+                seq_len,
+                seq_len,
+                1,
+                1,
+                -1,
+                dim,
+                w_mse,
+                w_cos,
+                grad_scale,
+                1e-8,
+                true,
+                false,
+            );
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, &profiler, "hidden_loss_bwd");
+        }
+
+        try dh_buf.readSlice(f32, gpu_dh);
+        try mse_buf.readSlice(f32, row_mse);
+        try cos_buf.readSlice(f32, row_cos);
+    }
+
+    // Position p == 0 must have exact 0.0 loss and 0.0 gradient!
+    for (0..num_seqs) |b| {
+        const r0 = b * seq_len;
+        try testing.expectEqual(@as(f32, 0.0), row_mse[r0]);
+        try testing.expectEqual(@as(f32, 0.0), row_cos[r0]);
+        for (0..dim) |d| {
+            try testing.expectEqual(@as(f32, 0.0), gpu_dh[r0 * dim + d]);
+        }
+    }
+
+    // Central finite-difference check on every element
+    const evalScalarLoss = struct {
+        fn run(s_all: []const f32, t_all: []const f32, b_n: usize, t_n: usize, d_n: usize, wm: f32, wc: f32, gscale: f32) f64 {
+            var acc: f64 = 0.0;
+            for (0..b_n) |b| {
+                for (1..t_n) |p| {
+                    const s_row = s_all[(b * t_n + p) * d_n ..][0..d_n];
+                    const t_row = t_all[(b * t_n + (p - 1)) * d_n ..][0..d_n];
+                    var sd: f64 = 0.0;
+                    var dot: f64 = 0.0;
+                    var ns: f64 = 0.0;
+                    var nt: f64 = 0.0;
+                    for (0..d_n) |d| {
+                        const sv: f64 = @floatCast(s_row[d]);
+                        const tv: f64 = @floatCast(t_row[d]);
+                        sd += (sv - tv) * (sv - tv);
+                        dot += sv * tv;
+                        ns += sv * sv;
+                        nt += tv * tv;
+                    }
+                    const mse = sd / @as(f64, @floatFromInt(d_n));
+                    const cos_d = 1.0 - dot / @max(@sqrt(ns) * @sqrt(nt), 1e-8);
+                    acc += @as(f64, @floatCast(gscale)) * (@as(f64, @floatCast(wm)) * mse + @as(f64, @floatCast(wc)) * cos_d);
+                }
+            }
+            return acc;
+        }
+    }.run;
+
+    const eps_fd: f32 = 1e-3;
+    var max_fd_err: f64 = 0.0;
+    for (0..total) |idx| {
+        const orig = h_s[idx];
+        h_s[idx] = orig + eps_fd;
+        const l_plus = evalScalarLoss(h_s, h_t, num_seqs, seq_len, dim, w_mse, w_cos, grad_scale);
+        h_s[idx] = orig - eps_fd;
+        const l_minus = evalScalarLoss(h_s, h_t, num_seqs, seq_len, dim, w_mse, w_cos, grad_scale);
+        h_s[idx] = orig;
+        const fd_g = (l_plus - l_minus) / (2.0 * @as(f64, @floatCast(eps_fd)));
+        const err = @abs(fd_g - @as(f64, @floatCast(gpu_dh[idx])));
+        if (err > max_fd_err) max_fd_err = err;
+    }
+    try testing.expect(max_fd_err <= 1e-3);
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "metal train kernels: topk_extract_f32 exact top-K IDs, raw values & softmax probs (V up to 49,152)" {
+    const allocator = testing.allocator;
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var kernels = try TrainKernelLib.init(&device);
+    defer kernels.deinit();
+    var profiler = Profiler.init(false);
+
+    const Item = struct {
+        val: f32,
+        id: u32,
+        fn lessDesc(_: void, a: @This(), b: @This()) bool {
+            if (a.val != b.val) return a.val > b.val;
+            return a.id < b.id;
+        }
+    };
+
+    const Case = struct { b: usize, t: usize, v: usize, k: usize, skip_last: bool, probs: bool };
+    const cases = [_]Case{
+        .{ .b = 2, .t = 4, .v = 48, .k = 16, .skip_last = false, .probs = false },
+        .{ .b = 2, .t = 5, .v = 513, .k = 64, .skip_last = true, .probs = true },
+        .{ .b = 1, .t = 4, .v = 49152, .k = 64, .skip_last = true, .probs = true },
+        .{ .b = 1, .t = 2, .v = 49152, .k = 64, .skip_last = false, .probs = false },
+    };
+
+    for (cases, 0..) |cs, ci| {
+        const logits = try allocator.alloc(f32, cs.b * cs.t * cs.v);
+        defer allocator.free(logits);
+        fillDeterministic(logits, 0x5100 + ci, 8.0);
+        // Inject sharp peaks in different stride buckets (including thread-0 multiples of 256!)
+        for (0..cs.b * cs.t) |r| {
+            const row = logits[r * cs.v ..][0..cs.v];
+            var p: usize = 0;
+            while (p < 12 and p * 256 < cs.v) : (p += 1) {
+                row[p * 256] = 20.0 + @as(f32, @floatFromInt(p)) * 0.37;
+            }
+        }
+
+        const rows_per_seq = if (cs.skip_last) cs.t - 1 else cs.t;
+        const out_rows = cs.b * rows_per_seq;
+        const gpu_ids = try allocator.alloc(u32, out_rows * cs.k);
+        defer allocator.free(gpu_ids);
+        const gpu_vals = try allocator.alloc(f32, out_rows * cs.k);
+        defer allocator.free(gpu_vals);
+
+        var l_buf = try allocAndUpload(&device, logits);
+        defer l_buf.deinit();
+        var ids_buf = try device.allocShared(out_rows * cs.k * @sizeOf(u32));
+        defer ids_buf.deinit();
+        var vals_buf = try device.allocShared(out_rows * cs.k * @sizeOf(f32));
+        defer vals_buf.deinit();
+
+        const tau: f32 = 2.0;
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        try kernels.encodeTopKExtract(
+            &enc,
+            BufferSlice.whole(&l_buf),
+            BufferSlice.whole(&ids_buf),
+            BufferSlice.whole(&vals_buf),
+            cs.b,
+            cs.t,
+            cs.v,
+            cs.k,
+            cs.skip_last,
+            cs.probs,
+            1.0 / tau,
+        );
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, &profiler, "topk_extract_test");
+
+        try ids_buf.readSlice(u32, gpu_ids);
+        try vals_buf.readSlice(f32, gpu_vals);
+
+        const items = try allocator.alloc(Item, cs.v);
+        defer allocator.free(items);
+
+        for (0..out_rows) |orow| {
+            const b = orow / rows_per_seq;
+            const pos = orow % rows_per_seq;
+            const src_row = logits[(b * cs.t + pos) * cs.v ..][0..cs.v];
+            for (0..cs.v) |vi| items[vi] = .{ .val = src_row[vi], .id = @intCast(vi) };
+            std.mem.sort(Item, items, {}, Item.lessDesc);
+
+            const max_v = items[0].val;
+            var sum_e: f64 = 0.0;
+            if (cs.probs) {
+                for (0..cs.k) |ki| sum_e += @exp(@as(f64, @floatCast((items[ki].val - max_v) / tau)));
+            }
+
+            var prob_sum: f64 = 0.0;
+            for (0..cs.k) |ki| {
+                const got_id = gpu_ids[orow * cs.k + ki];
+                const got_v = gpu_vals[orow * cs.k + ki];
+                try testing.expectEqual(items[ki].id, got_id);
+                if (cs.probs) {
+                    const exp_p: f32 = @floatCast(@exp(@as(f64, @floatCast((items[ki].val - max_v) / tau))) / sum_e);
+                    try testing.expect(@abs(exp_p - got_v) <= 1e-5);
+                    prob_sum += @floatCast(got_v);
+                } else {
+                    try testing.expectEqual(items[ki].val, got_v);
+                }
+            }
+            if (cs.probs) {
+                try testing.expect(@abs(prob_sum - 1.0) <= 1e-4);
+            }
+        }
     }
 
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);

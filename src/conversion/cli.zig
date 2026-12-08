@@ -40,6 +40,14 @@ const CliOptions = struct {
     out_dir: []const u8 = "/Users/sebastian/Developer/refract/zig-out/models",
     out_name: ?[]const u8 = null,
     preset: conv_init.ConversionPreset = .auto,
+    layer_map: conv_init.LayerMapMode = .sequential,
+    ridge_init: bool = false,
+    ridge_windows: usize = 64,
+    ridge_lambda: f64 = 0.01,
+    stage0_steps: usize = 0,
+    stage0_lr: f32 = 1.5e-3,
+    stage0_aux_weight: f32 = 0.05,
+    kl_mode: metal_distill.KlMode = .topk64,
     seq_len: usize = 128,
     eval_seq_len: usize = 64,
     batch_size: usize = 16,
@@ -116,6 +124,36 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.preset = conv_init.ConversionPreset.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--layer-map")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.layer_map = conv_init.LayerMapMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--ridge-init")) {
+            opts.ridge_init = true;
+        } else if (std.mem.eql(u8, arg, "--ridge-windows")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.ridge_windows = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--ridge-lambda")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.ridge_lambda = try std.fmt.parseFloat(f64, args[i]);
+        } else if (std.mem.eql(u8, arg, "--stage0-steps")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.stage0_steps = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--stage0-lr")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.stage0_lr = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--stage0-aux-weight")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.stage0_aux_weight = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--kl-mode")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.kl_mode = metal_distill.KlMode.parse(args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--seq-len")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -141,7 +179,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.phase1_steps = try std.fmt.parseInt(usize, args[i], 10);
             opts.phase1_steps_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--phase2-steps") or std.mem.eql(u8, arg, "--arm-c-steps")) {
+        } else if (std.mem.eql(u8, arg, "--phase2-steps") or std.mem.eql(u8, arg, "--arm-c-steps") or std.mem.eql(u8, arg, "--stage1-steps")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase2_steps = try std.fmt.parseInt(usize, args[i], 10);
@@ -157,7 +195,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.adapter_lr = try std.fmt.parseFloat(f32, args[i]);
-        } else if (std.mem.eql(u8, arg, "--phase2-lr") or std.mem.eql(u8, arg, "--arm-c-lr")) {
+        } else if (std.mem.eql(u8, arg, "--phase2-lr") or std.mem.eql(u8, arg, "--arm-c-lr") or std.mem.eql(u8, arg, "--stage1-lr")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase2_lr = try std.fmt.parseFloat(f32, args[i]);
@@ -235,7 +273,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
     if (opts.seq_len < 16 or opts.seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.eval_seq_len < 16 or opts.eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.batch_size == 0) return error.InvalidArguments;
-    if (opts.resume_path != null and !opts.phase1_steps_explicit) {
+    if ((opts.resume_path != null or opts.stage0_steps > 0) and !opts.phase1_steps_explicit) {
         opts.phase1_steps = 0;
     }
     return opts;
@@ -338,7 +376,7 @@ fn configsCompatible(a: photon.PhotonConfig, b: photon.PhotonConfig) bool {
     return true;
 }
 
-/// Benchmarks exact 1-step CPU vs Metal FP32 GPU vs Metal BF16-NAX GPU forward+backward throughput on the loaded student & teacher.
+/// Benchmarks exact 1-step CPU vs Metal FP32 GPU vs Metal BF16-NAX GPU (CE, Full-KL, Top-64 KL, Stage-0 Hidden) throughput.
 fn runGpuVsCpuSpeedupBench(
     allocator: std.mem.Allocator,
     device: *metal.Device,
@@ -347,6 +385,7 @@ fn runGpuVsCpuSpeedupBench(
     t_weights: *const teacher.TeacherWeights,
     weights: *const photon.PhotonWeights,
     mask: *const calibrate.TrainableMask,
+    mapping: conv_init.LayerMapping,
     batch_windows: []const []const u32,
     distill_cfg: calibrate.DistillLossConfig,
     num_threads: usize,
@@ -415,9 +454,15 @@ fn runGpuVsCpuSpeedupBench(
     var has_nax_bench = false;
     var nax_ce_ms: f64 = 0.0;
     var nax_full_ms: f64 = 0.0;
+    var nax_topk_ms: f64 = 0.0;
+    var nax_s0_ms: f64 = 0.0;
     var nax_ce_nll: f64 = 0.0;
     var nax_full_nll: f64 = 0.0;
     var nax_full_kl: f64 = 0.0;
+    var nax_topk_nll: f64 = 0.0;
+    var nax_topk_kl: f64 = 0.0;
+    var nax_s0_mse: f64 = 0.0;
+    var nax_s0_cos: f64 = 0.0;
     if (train_kernels.hasBf16Nax()) {
         has_nax_bench = true;
         var t_bf16 = try metal_distill.MetalTeacherRunner.initWithPrecision(allocator, device, train_kernels, photon_kernels, null, t_weights, .bf16_nax);
@@ -427,10 +472,24 @@ fn runGpuVsCpuSpeedupBench(
         try eng_bf16.uploadWeights(weights);
         eng_bf16.params.zeroAllGrads();
 
+        const tap_spec = metal_distill.TeacherTapSpec{
+            .tap_e1 = mapping.enc1LastTeacherLayer(),
+            .tap_e2 = if (weights.config.num_levels >= 2) mapping.enc2LastTeacherLayer() else null,
+            .tap_d2 = if (weights.config.num_levels >= 2) mapping.dec2LastTeacherLayer() else null,
+            .norm_intermediate_taps = true,
+        };
+        const s0_loss_cfg = calibrate.HiddenAlignLossConfig{
+            .loss_cfg = distill_cfg.loss_cfg,
+        };
+
         // Warmup
         _ = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .none, distill_cfg, inv_b, true);
         const tw_warm = try t_bf16.forwardBatchLogits(batch_windows);
         _ = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_logits = tw_warm.slice }, distill_cfg, inv_b, true);
+        const tk_warm = try t_bf16.forwardBatchTopK(batch_windows, calibrate.DISTILL_TOP_K, distill_cfg.temperature);
+        _ = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_topk = .{ .ids = tk_warm.ids.slice, .probs = tk_warm.probs.slice, .top_k = tk_warm.top_k } }, distill_cfg, inv_b, true);
+        const th_warm = try t_bf16.forwardBatchHiddenStates(batch_windows, tap_spec);
+        _ = try eng_bf16.forwardBackwardBatchHiddenAlign(batch_windows, mask, th_warm, s0_loss_cfg, inv_b, true);
 
         const n_reps: usize = 3;
         var ce_ns_total: u64 = 0;
@@ -454,6 +513,30 @@ fn runGpuVsCpuSpeedupBench(
             nax_full_kl = r.kl_loss;
         }
         nax_full_ms = (@as(f64, @floatFromInt(full_ns_total)) / @as(f64, @floatFromInt(n_reps))) * 1e-6;
+
+        var topk_ns_total: u64 = 0;
+        for (0..n_reps) |_| {
+            eng_bf16.params.zeroAllGrads();
+            const t0 = nowNs();
+            const tk = try t_bf16.forwardBatchTopK(batch_windows, calibrate.DISTILL_TOP_K, distill_cfg.temperature);
+            const r = try eng_bf16.forwardBackwardBatchDistill(batch_windows, mask, .{ .online_teacher_topk = .{ .ids = tk.ids.slice, .probs = tk.probs.slice, .top_k = tk.top_k } }, distill_cfg, inv_b, true);
+            topk_ns_total += nowNs() -| t0;
+            nax_topk_nll = r.token_nll;
+            nax_topk_kl = r.kl_loss;
+        }
+        nax_topk_ms = (@as(f64, @floatFromInt(topk_ns_total)) / @as(f64, @floatFromInt(n_reps))) * 1e-6;
+
+        var s0_ns_total: u64 = 0;
+        for (0..n_reps) |_| {
+            eng_bf16.params.zeroAllGrads();
+            const t0 = nowNs();
+            const th = try t_bf16.forwardBatchHiddenStates(batch_windows, tap_spec);
+            const r = try eng_bf16.forwardBackwardBatchHiddenAlign(batch_windows, mask, th, s0_loss_cfg, inv_b, true);
+            s0_ns_total += nowNs() -| t0;
+            nax_s0_mse = r.final_mse;
+            nax_s0_cos = r.final_cos_dist;
+        }
+        nax_s0_ms = (@as(f64, @floatFromInt(s0_ns_total)) / @as(f64, @floatFromInt(n_reps))) * 1e-6;
     }
 
     // 3. Pure-CPU 1-step (multi-threaded across `batch_size` windows, identical to CPU `calibratePhoton`)
@@ -612,6 +695,24 @@ fn runGpuVsCpuSpeedupBench(
             fp32_full_ms / @max(nax_full_ms, 1e-6),
             cpu_ms / @max(nax_full_ms, 1e-6),
         });
+        const nax_topk_tps = @as(f64, @floatFromInt(targets_per_step)) / (nax_topk_ms * 1e-3);
+        const nax_s0_tps = @as(f64, @floatFromInt(targets_per_step)) / (nax_s0_ms * 1e-3);
+        try out.print("  Metal BF16-NAX (online teacher + Top64-KL)   : {d:9.2} ms/step | {d:9.1} tok/s | nll={d:.5} kl={d:.4} | vs_full={d:5.2}x | vs_cpu={d:6.2}x\n", .{
+            nax_topk_ms,
+            nax_topk_tps,
+            nax_topk_nll,
+            nax_topk_kl,
+            nax_full_ms / @max(nax_topk_ms, 1e-6),
+            cpu_ms / @max(nax_topk_ms, 1e-6),
+        });
+        try out.print("  Metal BF16-NAX (Stage-0 Hidden, NO lm_head)  : {d:9.2} ms/step | {d:9.1} tok/s | mse={d:.4} cos={d:.4} | vs_full={d:5.2}x | vs_cpu={d:6.2}x\n", .{
+            nax_s0_ms,
+            nax_s0_tps,
+            nax_s0_mse,
+            nax_s0_cos,
+            nax_full_ms / @max(nax_s0_ms, 1e-6),
+            cpu_ms / @max(nax_s0_ms, 1e-6),
+        });
     }
     try out.writeAll("\n");
     try out.flush();
@@ -642,7 +743,17 @@ pub fn main(init: std.process.Init) !void {
             \\  --backend <metal|cpu>          Execution backend (default: metal)
             \\  --train-precision <bf16-nax|f32>  Metal training precision (default: bf16-nax, auto-fallback to f32)
             \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT v1 checkpoint
-            \\  --preset <auto|smol135m|smol360m>  Target PHOTON preset (default: auto)
+            \\  --preset <auto|smol135m|smol135m-l1|smol360m>  Target PHOTON preset (default: auto)
+            \\  --layer-map <sequential|unet>  L=2 teacher layer map (default: sequential)
+            \\  --ridge-init                   Run closed-form FP64 Cholesky Ridge Regression adapter init before SGD
+            \\  --ridge-windows <N>            Calibration windows for --ridge-init (default: 64)
+            \\  --ridge-lambda <F>             Relative ridge regularization for --ridge-init (default: 0.01)
+            \\  --stage0-steps <N>             Stage-0 direct teacher hidden-state alignment steps (NO lm_head; default: 0)
+            \\  --stage0-lr <F>                Stage-0 peak adapter LR (default: 0.0015)
+            \\  --stage0-aux-weight <F>        Stage-0 intermediate stack tap alignment weight (default: 0.05)
+            \\  --stage1-steps <M>             Stage-1 end-to-end CE + KL steps (alias for --phase2-steps)
+            \\  --stage1-lr <F>                Stage-1 peak adapter LR (alias for --phase2-lr)
+            \\  --kl-mode <topk64|full>        Online GPU KL mode (default: topk64)
             \\  --hf-dir <dir>                 HF teacher directory (config.json, tokenizer.json, model.safetensors)
             \\  --corpus-dir <dir>             Training corpus directory (train_*.json)
             \\  --val-corpus-dir <dir>         Held-out validation directory (val_*.json; default: --corpus-dir)
@@ -735,7 +846,7 @@ pub fn main(init: std.process.Init) !void {
     var t_weights = try teacher.TeacherWeights.loadFromDir(gpa, io, opts.hf_dir);
     defer t_weights.deinit();
 
-    const spec = try conv_init.resolveTargetSpec(t_weights.config, opts.preset);
+    const spec = try conv_init.resolveTargetSpecWithLayerMap(t_weights.config, opts.preset, opts.layer_map);
     const target_cfg = spec.target_cfg;
     const max_seq_len_u32: u32 = @intCast(t_weights.config.max_position_embeddings);
 
@@ -797,36 +908,61 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} phase1_steps={d} phase2_steps={d} phase2_full={} unfreeze_vocab={} vocab_lr_scale={d:.2} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
+        spec.mapping.mode.name(),
+        opts.ridge_init,
+        opts.stage0_steps,
         opts.phase1_steps,
         opts.phase2_steps,
-        opts.phase2_full,
+        opts.kl_mode.name(),
         opts.unfreeze_vocab,
-        opts.vocab_lr_scale,
         opts.alpha,
         opts.lambda_ce,
         opts.lambda_kl,
         opts.distill_temp,
         opts.seed,
     });
-    try out.print("partition: L=2 C=[4,4] R=[2,2] D_0_enc={d} D={d} d_ff={d} n_layers={d}/stack enc1={d}..{d} enc2={d}..{d} dec2={d}..{d} dec1={d}..{d} dropped={d}\n\n", .{
-        target_cfg.d_0_enc,
-        target_cfg.d_model,
-        target_cfg.d_ff,
-        target_cfg.n_layers,
-        spec.mapping.enc1_start,
-        spec.mapping.enc1_start + spec.mapping.layers_per_stack - 1,
-        spec.mapping.enc2_start,
-        spec.mapping.enc2_start + spec.mapping.layers_per_stack - 1,
-        spec.mapping.dec2_start,
-        spec.mapping.dec2_start + spec.mapping.layers_per_stack - 1,
-        spec.mapping.dec1_start,
-        spec.mapping.dec1_start + spec.mapping.layers_per_stack - 1,
-        spec.dropped_layers,
-    });
+    if (target_cfg.num_levels == 1) {
+        try out.print("partition: L=1 C=[{d}] R=[{d}] D_0_enc={d} D={d} d_ff={d} n_layers={d}/stack enc1={d}..{d} dec1={d}..{d} dropped={d}\n\n", .{
+            target_cfg.chunk_sizes[0],
+            target_cfg.prefix_lens[0],
+            target_cfg.d_0_enc,
+            target_cfg.d_model,
+            target_cfg.d_ff,
+            target_cfg.n_layers,
+            spec.mapping.enc1_layers[0],
+            spec.mapping.enc1LastTeacherLayer(),
+            spec.mapping.dec1_layers[0],
+            spec.mapping.dec1_layers[spec.mapping.layers_per_stack - 1],
+            spec.dropped_layers,
+        });
+    } else {
+        try out.print("partition: L=2 C=[{d},{d}] R=[{d},{d}] map={s} D_0_enc={d} D={d} d_ff={d} n_layers={d}/stack enc1={d}..{d} enc2={d}..{d} dec2={d}..{d} dec1=[", .{
+            target_cfg.chunk_sizes[0],
+            target_cfg.chunk_sizes[1],
+            target_cfg.prefix_lens[0],
+            target_cfg.prefix_lens[1],
+            spec.mapping.mode.name(),
+            target_cfg.d_0_enc,
+            target_cfg.d_model,
+            target_cfg.d_ff,
+            target_cfg.n_layers,
+            spec.mapping.enc1_layers[0],
+            spec.mapping.enc1LastTeacherLayer(),
+            spec.mapping.enc2_layers[0],
+            spec.mapping.enc2LastTeacherLayer(),
+            spec.mapping.dec2_layers[0],
+            spec.mapping.dec2LastTeacherLayer(),
+        });
+        for (spec.mapping.dec1Slice(), 0..) |li, idx| {
+            if (idx > 0) try out.writeByte(',');
+            try out.print("{d}", .{li});
+        }
+        try out.print("] dropped={d}\n\n", .{spec.dropped_layers});
+    }
     try out.print("[1/5] Loaded {s} teacher ({d} params, {d} layers, D={d}, d_ff={d}, GQA={d}/{d}, V={d}) + BPE tokenizer ({d} vocab) in {d:.2}s\n", .{
         spec.teacher_label,
         t_weights.totalParams(),
@@ -948,12 +1084,13 @@ pub fn main(init: std.process.Init) !void {
             .use_svd_enc_embed = true,
             .start_latent_mean = start_latent_mean,
             .num_threads = num_threads,
+            .layer_map_mode = opts.layer_map,
         });
     }
     defer arm_a_w.deinit();
 
     // Always evaluate starting checkpoint in exact FP32 for strict apples-to-apples WikiText-2 PPL comparison!
-    const arm_a_eval = if (opts.backend == .metal) blk: {
+    var arm_a_eval = if (opts.backend == .metal) blk: {
         var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg, .f32);
         defer eval_eng.deinit();
         try eval_eng.uploadWeights(&arm_a_w);
@@ -969,6 +1106,40 @@ pub fn main(init: std.process.Init) !void {
         formatSec(nowNs() -| t_arma_start),
     });
     try out.flush();
+
+    // Optional Closed-Form FP64 Cholesky Ridge Regression Adapter Init before Step 1 of SGD!
+    if (opts.ridge_init and opts.resume_path == null and opts.backend == .metal) {
+        const ridge_n = @min(train_windows.len, @max(opts.ridge_windows, 1));
+        _ = try metal_distill.ridgeInitAdaptersMetal(
+            gpa,
+            &metal_dev.?,
+            &train_kernels.?,
+            &photon_kernels.?,
+            &teacher_runner.?,
+            &arm_a_w,
+            spec.mapping,
+            train_windows[0..ridge_n],
+            opts.ridge_lambda,
+            effective_precision,
+            out,
+        );
+        const ridge_eval = blk: {
+            var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg, .f32);
+            defer eval_eng.deinit();
+            try eval_eng.uploadWeights(&arm_a_w);
+            break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
+        };
+        try out.print("[4b/5] Post-Ridge-Init {s} (FP32 held-out eval): val_nll={d:.4} val_ppl={d:.3} (was {d:.3}, {d:.2}x lower!) val_lrec={d:.4}\n", .{
+            spec.target_label,
+            ridge_eval.token_nll,
+            ridge_eval.perplexity,
+            arm_a_eval.perplexity,
+            arm_a_eval.perplexity / @max(ridge_eval.perplexity, 1e-6),
+            ridge_eval.rec_loss,
+        });
+        try out.flush();
+        arm_a_eval = ridge_eval;
+    }
 
     const phase1_mask = calibrate.TrainableMask.armBAdaptersOnly(&target_cfg);
     const phase2_mask = if (opts.phase2_full)
@@ -994,6 +1165,7 @@ pub fn main(init: std.process.Init) !void {
             &t_weights,
             &arm_a_w,
             &phase2_mask,
+            spec.mapping,
             train_windows[0..b_count],
             distill_loss_cfg,
             num_threads,
@@ -1033,8 +1205,100 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
     }
 
+    // 5.0 Optional Stage-0 Direct Teacher Hidden-State Alignment (NO lm_head / NO 49K softmax!)
+    var stage0_w = try arm_a_w.clone(gpa);
+    defer stage0_w.deinit();
+
+    var stage0_tokens: u64 = 0;
+    if (opts.stage0_steps > 0 and opts.backend == .metal) {
+        const s0_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, false);
+        const s0_log_every = if (opts.log_every > 0) opts.log_every else @max(opts.stage0_steps / 8, 1);
+        const s0_eval_every = if (opts.eval_every > 0) opts.eval_every else @max(opts.stage0_steps / 4, 1);
+        const tap_spec = metal_distill.TeacherTapSpec{
+            .tap_e1 = spec.mapping.enc1LastTeacherLayer(),
+            .tap_e2 = if (target_cfg.num_levels >= 2) spec.mapping.enc2LastTeacherLayer() else null,
+            .tap_d2 = if (target_cfg.num_levels >= 2) spec.mapping.dec2LastTeacherLayer() else null,
+            .norm_intermediate_taps = true,
+        };
+
+        try out.print("\n[5.0/5] Stage 0 (Direct Teacher Hidden-State Alignment [{s}, NO lm_head]: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, lr={d:.5}, aux={d:.3})...\n", .{
+            effective_precision.name(),
+            s0_mask.countTrainableParams(&stage0_w),
+            stage0_w.totalParams(),
+            opts.stage0_steps,
+            opts.batch_size,
+            opts.seq_len,
+            opts.stage0_lr,
+            opts.stage0_aux_weight,
+        });
+        try out.flush();
+
+        const s0_sum = try metal_distill.calibrateStage0HiddenMetal(
+            gpa,
+            &metal_dev.?,
+            &train_kernels.?,
+            &photon_kernels.?,
+            null,
+            &stage0_w,
+            s0_mask,
+            train_windows,
+            &teacher_runner.?,
+            val_windows,
+            .{
+                .steps = opts.stage0_steps,
+                .batch_size = opts.batch_size,
+                .seed = opts.seed + 50,
+                .adapter_lr = opts.stage0_lr,
+                .min_lr = opts.stage0_lr * 0.1,
+                .backbone_lr_scale = opts.backbone_lr_scale,
+                .weight_decay = 0.01,
+                .grad_clip_norm = 1.0,
+                .warmup_steps = @max(opts.stage0_steps / 10, 1),
+                .loss = .{
+                    .w_mse = 1.0,
+                    .w_cos = 1.0,
+                    .aux_enc1_weight = opts.stage0_aux_weight,
+                    .aux_enc2_weight = opts.stage0_aux_weight,
+                    .aux_dec2_weight = opts.stage0_aux_weight,
+                    .loss_cfg = .{ .alpha = opts.alpha, .stop_grad_target = true },
+                },
+                .tap_spec = tap_spec,
+                .log_every = s0_log_every,
+                .eval_every = s0_eval_every,
+                .eval_batch_size = 8,
+                .precision = effective_precision,
+            },
+            out,
+        );
+        stage0_tokens = s0_sum.tokens_processed;
+
+        const s0_fp32_eval = blk: {
+            var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg, .f32);
+            defer eval_eng.deinit();
+            try eval_eng.uploadWeights(&stage0_w);
+            break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
+        };
+        const s0_tps = if (s0_sum.elapsed_ns > 0)
+            @as(f64, @floatFromInt(s0_sum.tokens_processed)) / formatSec(s0_sum.elapsed_ns)
+        else
+            0.0;
+        try out.print("  Stage 0 Done: tokens={d} mse={d:.4}->{d:.4} cos_d={d:.4}->{d:.4} | FP32 VAL_NLL={d:.4} VAL_PPL={d:.3} VAL_LREC={d:.4} ({d:.2}s, {d:.0} tok/s)\n", .{
+            s0_sum.tokens_processed,
+            s0_sum.initial_mse,
+            s0_sum.final_mse,
+            s0_sum.initial_cos_dist,
+            s0_sum.final_cos_dist,
+            s0_fp32_eval.token_nll,
+            s0_fp32_eval.perplexity,
+            s0_fp32_eval.rec_loss,
+            formatSec(s0_sum.elapsed_ns),
+            s0_tps,
+        });
+        try out.flush();
+    }
+
     // 5a. Phase 1: Frozen-Backbone Adapter Warmup
-    var phase1_w = try arm_a_w.clone(gpa);
+    var phase1_w = try stage0_w.clone(gpa);
     defer phase1_w.deinit();
 
     const p1_log_every = if (opts.log_every > 0) opts.log_every else @max(opts.phase1_steps / 8, 1);
@@ -1091,6 +1355,7 @@ pub fn main(init: std.process.Init) !void {
             .eval_every = p1_eval_every,
             .eval_batch_size = 8,
             .precision = effective_precision,
+            .kl_mode = opts.kl_mode,
         },
         out,
     ) else try calibrate.calibratePhoton(
@@ -1142,8 +1407,9 @@ pub fn main(init: std.process.Init) !void {
         const p2_log_every = if (opts.log_every > 0) opts.log_every else @max(opts.phase2_steps / 16, 1);
         const p2_eval_every = if (opts.eval_every > 0) opts.eval_every else @max(opts.phase2_steps / 6, 1);
 
-        try out.print("\n[5b/5] Phase 2 (Unfrozen Distillation [{s}]: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, adapter_lr={d:.5}, backbone_lr={d:.5}, vocab_lr={d:.5})...\n", .{
+        try out.print("\n[5b/5] Stage 1 / Phase 2 (Unfrozen Distillation [{s}, kl={s}]: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, adapter_lr={d:.5}, backbone_lr={d:.5}, vocab_lr={d:.5})...\n", .{
             effective_precision.name(),
+            opts.kl_mode.name(),
             phase2_mask.countTrainableParams(&final_w),
             final_w.totalParams(),
             opts.phase2_steps,
@@ -1183,6 +1449,7 @@ pub fn main(init: std.process.Init) !void {
                 .eval_every = p2_eval_every,
                 .eval_batch_size = 8,
                 .precision = effective_precision,
+                .kl_mode = opts.kl_mode,
             },
             out,
         ) else try calibrate.calibratePhoton(
@@ -1240,16 +1507,30 @@ pub fn main(init: std.process.Init) !void {
     );
 
     // Rollout drift & verbatim BPE completions on final distilled model
-    const final_drift = try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens);
-    const final_meta_drift = try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen_meta, .rec_gen, opts.drift_tokens);
+    const supports_recgen = !(target_cfg.num_levels == 1 and target_cfg.d_0_enc != target_cfg.d0Dec());
+    const final_drift = if (supports_recgen)
+        try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens)
+    else
+        try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen, .hier_gen_meta, opts.drift_tokens);
+    const final_meta_drift: ?generation.DriftMetrics = if (supports_recgen)
+        try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen_meta, .rec_gen, opts.drift_tokens)
+    else
+        null;
+
     const final_hier_p1 = try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .hier_gen, opts.prompt, opts.gen_tokens);
     defer gpa.free(final_hier_p1);
-    const final_rec_p1 = try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .rec_gen, opts.prompt, opts.gen_tokens);
-    defer gpa.free(final_rec_p1);
+    const final_rec_p1: ?[]u8 = if (supports_recgen)
+        try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .rec_gen, opts.prompt, opts.gen_tokens)
+    else
+        null;
+    defer if (final_rec_p1) |s| gpa.free(s);
     const final_hier_p2 = try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .hier_gen, prompt2, opts.gen_tokens);
     defer gpa.free(final_hier_p2);
-    const final_rec_p2 = try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .rec_gen, prompt2, opts.gen_tokens);
-    defer gpa.free(final_rec_p2);
+    const final_rec_p2: ?[]u8 = if (supports_recgen)
+        try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .rec_gen, prompt2, opts.gen_tokens)
+    else
+        null;
+    defer if (final_rec_p2) |s| gpa.free(s);
 
     // Always evaluate final checkpoint in exact FP32 for apples-to-apples WikiText-2 PPL reporting!
     const final_eval = if (opts.backend == .metal) blk: {
@@ -1258,7 +1539,7 @@ pub fn main(init: std.process.Init) !void {
         try eval_eng.uploadWeights(&final_w);
         break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
     } else if (phase2_summary) |p2| p2.val_eval else phase1_summary.val_eval;
-    const total_toks = phase1_summary.tokens_processed + (if (phase2_summary) |p2| p2.tokens_processed else 0);
+    const total_toks = stage0_tokens + phase1_summary.tokens_processed + (if (phase2_summary) |p2| p2.tokens_processed else 0);
 
     try out.print("\n=== Exported Final Checkpoint ===\n", .{});
     try out.print("file={s}/{s}\nbytes={d} params={d} is_synthetic_fixture={} sha256={s}\n", .{
@@ -1269,24 +1550,36 @@ pub fn main(init: std.process.Init) !void {
         final_export.is_synthetic_fixture,
         final_export.formatHex(),
     });
-    try out.print("total_distill_tokens={d} final_val_nll={d:.4} final_val_ppl={d:.3} final_val_lrec={d:.4}\n", .{
+    try out.print("total_distill_tokens={d} (stage0={d}, stage1={d}) final_val_nll={d:.4} final_val_ppl={d:.3} final_val_lrec={d:.4}\n", .{
         total_toks,
+        stage0_tokens,
+        phase1_summary.tokens_processed + (if (phase2_summary) |p2| p2.tokens_processed else 0),
         final_eval.token_nll,
         final_eval.perplexity,
         final_eval.rec_loss,
     });
-    try out.print("drift (HierGen vs RecGen)     : mean_kl={d:.4} max_logit={d:.4} cos_dist={d:.4} agree={d:.1}%\n", .{
-        final_drift.mean_kl_divergence,
-        final_drift.max_logit_abs_diff,
-        final_drift.mean_rec_cosine_distance,
-        final_drift.token_agreement_rate * 100.0,
-    });
-    try out.print("drift (HierGenMeta vs RecGen) : mean_kl={d:.4} max_logit={d:.4} cos_dist={d:.4} agree={d:.1}%\n", .{
-        final_meta_drift.mean_kl_divergence,
-        final_meta_drift.max_logit_abs_diff,
-        final_meta_drift.mean_rec_cosine_distance,
-        final_meta_drift.token_agreement_rate * 100.0,
-    });
+    if (supports_recgen) {
+        try out.print("drift (HierGen vs RecGen)     : mean_kl={d:.4} max_logit={d:.4} cos_dist={d:.4} agree={d:.1}%\n", .{
+            final_drift.mean_kl_divergence,
+            final_drift.max_logit_abs_diff,
+            final_drift.mean_rec_cosine_distance,
+            final_drift.token_agreement_rate * 100.0,
+        });
+        if (final_meta_drift) |md| {
+            try out.print("drift (HierGenMeta vs RecGen) : mean_kl={d:.4} max_logit={d:.4} cos_dist={d:.4} agree={d:.1}%\n", .{
+                md.mean_kl_divergence,
+                md.max_logit_abs_diff,
+                md.mean_rec_cosine_distance,
+                md.token_agreement_rate * 100.0,
+            });
+        }
+    } else {
+        try out.print("drift (HierGen vs HierGenMeta): mean_kl={d:.4} max_logit={d:.4} agree={d:.1}% (RecGen N/A for L=1 D_0_enc!=D)\n", .{
+            final_drift.mean_kl_divergence,
+            final_drift.max_logit_abs_diff,
+            final_drift.token_agreement_rate * 100.0,
+        });
+    }
     try out.writeAll("\n=== Verbatim BPE Completions ===\n");
     try out.writeAll("  Teacher [p1]       : \"");
     try printEscaped(out, opts.prompt);
@@ -1294,18 +1587,22 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("\"\n  Student HierGen[p1]: \"");
     try printEscaped(out, opts.prompt);
     try printEscaped(out, final_hier_p1);
-    try out.writeAll("\"\n  Student RecGen [p1]: \"");
-    try printEscaped(out, opts.prompt);
-    try printEscaped(out, final_rec_p1);
+    if (final_rec_p1) |rp1| {
+        try out.writeAll("\"\n  Student RecGen [p1]: \"");
+        try printEscaped(out, opts.prompt);
+        try printEscaped(out, rp1);
+    }
     try out.writeAll("\"\n  Teacher [p2]       : \"");
     try printEscaped(out, prompt2);
     try printEscaped(out, arm0_p2_text);
     try out.writeAll("\"\n  Student HierGen[p2]: \"");
     try printEscaped(out, prompt2);
     try printEscaped(out, final_hier_p2);
-    try out.writeAll("\"\n  Student RecGen [p2]: \"");
-    try printEscaped(out, prompt2);
-    try printEscaped(out, final_rec_p2);
+    if (final_rec_p2) |rp2| {
+        try out.writeAll("\"\n  Student RecGen [p2]: \"");
+        try printEscaped(out, prompt2);
+        try printEscaped(out, rp2);
+    }
     try out.writeAll("\"\n\n");
 
     if (metal_dev) |*d| {

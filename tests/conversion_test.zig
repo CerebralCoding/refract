@@ -1230,3 +1230,417 @@ test "conversion metal: BF16-NAX mixed-precision L=2 PHOTON distillation parity 
 
     try std.testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+test "conversion: U-Net layer mapping & smol135m-l1 exact param/layer-map accounting" {
+    const allocator = std.testing.allocator;
+
+    // 1. SmolLM2-135M (30L) L=2 U-Net layer mapping
+    const t135 = teacher.TeacherConfig.smolLm2_135M();
+    const spec_unet = try conv_init.resolveTargetSpecWithLayerMap(t135, .smol135m, .unet);
+    try std.testing.expectEqual(conv_init.LayerMapMode.unet, spec_unet.mapping.mode);
+    try std.testing.expectEqual(@as(usize, 2), spec_unet.dropped_layers);
+    try std.testing.expectEqual(@as(u64, conv_init.SMOLPHOTON_L2_U7_EXACT_PARAMS), (try photon.param_count.compute(&spec_unet.target_cfg)).total);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 26, 27, 28, 29 }, spec_unet.mapping.dec1Slice());
+    try std.testing.expectEqualSlices(usize, &.{ 3, 4, 5, 6, 7, 8, 9 }, spec_unet.mapping.enc1Slice());
+    try std.testing.expectEqualSlices(usize, &.{ 10, 11, 12, 13, 14, 15, 16 }, spec_unet.mapping.enc2Slice());
+    try std.testing.expectEqualSlices(usize, &.{ 17, 18, 19, 20, 21, 22, 23 }, spec_unet.mapping.dec2Slice());
+
+    // 2. SmolLM2-360M (32L) L=2 U-Net zero-drop layer mapping
+    const t360 = teacher.TeacherConfig.smolLm2_360M();
+    const spec_360_unet = try conv_init.resolveTargetSpecWithLayerMap(t360, .smol360m, .unet);
+    try std.testing.expectEqual(@as(usize, 0), spec_360_unet.dropped_layers);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 28, 29, 30, 31 }, spec_360_unet.mapping.dec1Slice());
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5, 6, 7, 8, 9, 10, 11 }, spec_360_unet.mapping.enc1Slice());
+    try std.testing.expectEqualSlices(usize, &.{ 12, 13, 14, 15, 16, 17, 18, 19 }, spec_360_unet.mapping.enc2Slice());
+    try std.testing.expectEqualSlices(usize, &.{ 20, 21, 22, 23, 24, 25, 26, 27 }, spec_360_unet.mapping.dec2Slice());
+
+    // 3. smol135m-l1 (L=1, C=[4], R=[2], 15L/15L, zero dropped layers) exact param accounting
+    const spec_l1 = try conv_init.resolveTargetSpecWithLayerMap(t135, .smol135m_l1, .sequential);
+    try std.testing.expectEqual(@as(usize, 1), spec_l1.target_cfg.num_levels);
+    try std.testing.expectEqual(@as(usize, 4), spec_l1.target_cfg.chunk_sizes[0]);
+    try std.testing.expectEqual(@as(usize, 2), spec_l1.target_cfg.prefix_lens[0]);
+    try std.testing.expectEqual(@as(usize, 144), spec_l1.target_cfg.d_0_enc);
+    try std.testing.expectEqual(@as(usize, 576), spec_l1.target_cfg.d_model);
+    try std.testing.expectEqual(@as(usize, 15), spec_l1.target_cfg.n_layers);
+    try std.testing.expectEqual(@as(usize, 0), spec_l1.dropped_layers);
+    try std.testing.expectEqual(@as(usize, 14), spec_l1.top_enc_teacher_layer);
+    try std.testing.expectEqual(@as(u64, conv_init.SMOLPHOTON_L1_U15_EXACT_PARAMS), (try photon.param_count.compute(&spec_l1.target_cfg)).total);
+    for (0..15) |i| {
+        try std.testing.expectEqual(i, spec_l1.mapping.enc1_layers[i]);
+        try std.testing.expectEqual(15 + i, spec_l1.mapping.dec1_layers[i]);
+    }
+
+    // 4. Verify actual tensor copy under `unet` and `L=1` on tiny teacher
+    var tw = try makeTinyTeacher(allocator, 4040);
+    defer tw.deinit();
+
+    const cfg_l2 = try conv_init.buildL2TargetConfig(tw.config, 2, 4, 4, 2, 2);
+    var w_unet = try conv_init.initPhotonFromTeacher(allocator, &tw, cfg_l2, .{
+        .seed = 42,
+        .layer_map_mode = .unet,
+        .num_threads = 2,
+    });
+    defer w_unet.deinit();
+    // For N=10, n=2: dec[1]={0, 9}, enc[1]={1, 2}, enc[2]={3, 4}, dec[2]={5, 6} (drops 7, 8)
+    try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+        try tw.layers[0].w_q.asSliceConst(f32),
+        try w_unet.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+    ));
+    try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+        try tw.layers[9].w_q.asSliceConst(f32),
+        try w_unet.levels[0].decoder.layers[1].w_q.asSliceConst(f32),
+    ));
+    try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+        try tw.layers[1].w_q.asSliceConst(f32),
+        try w_unet.levels[0].encoder.layers[0].w_q.asSliceConst(f32),
+    ));
+    try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+        try tw.layers[5].w_q.asSliceConst(f32),
+        try w_unet.levels[1].decoder.layers[0].w_q.asSliceConst(f32),
+    ));
+
+    const cfg_l1 = try conv_init.buildL1TargetConfig(tw.config, 4, 4, 2);
+    var w_l1 = try conv_init.initPhotonFromTeacher(allocator, &tw, cfg_l1, .{
+        .seed = 42,
+        .num_threads = 2,
+    });
+    defer w_l1.deinit();
+    try std.testing.expectEqual((try photon.param_count.compute(&cfg_l1)).total, w_l1.totalParams());
+    try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+        try tw.layers[0].w_q.asSliceConst(f32),
+        try w_l1.levels[0].encoder.layers[0].w_q.asSliceConst(f32),
+    ));
+    try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+        try tw.layers[6].w_q.asSliceConst(f32),
+        try w_l1.levels[0].decoder.layers[0].w_q.asSliceConst(f32),
+    ));
+}
+
+test "conversion: FP64 Cholesky Ridge Init synthetic linear recovery & end-to-end Metal adapter init" {
+    const allocator = std.testing.allocator;
+
+    // 1. Exact synthetic linear system Y = X @ W_true^T + b_true
+    const n_samp: usize = 96;
+    const in_d: usize = 16;
+    const out_d: usize = 12;
+
+    var rng = reference.DeterministicRng.init(5050);
+    const x = try allocator.alloc(f32, n_samp * in_d);
+    defer allocator.free(x);
+    const w_true = try allocator.alloc(f32, out_d * in_d);
+    defer allocator.free(w_true);
+    const b_true = try allocator.alloc(f32, out_d);
+    defer allocator.free(b_true);
+    const y = try allocator.alloc(f32, n_samp * out_d);
+    defer allocator.free(y);
+
+    for (x) |*v| v.* = rng.nextNormal(1.0);
+    for (w_true) |*v| v.* = rng.nextNormal(0.5);
+    for (b_true) |*v| v.* = rng.nextNormal(0.3);
+    teacher.linearForwardSimd(x, w_true, b_true, n_samp, in_d, out_d, y);
+
+    const w_hat = try allocator.alloc(f32, out_d * in_d);
+    defer allocator.free(w_hat);
+    const b_hat = try allocator.alloc(f32, out_d);
+    defer allocator.free(b_hat);
+
+    const metrics = try conv_init.solveRidgeRegression(allocator, x, y, n_samp, in_d, out_d, 1e-6, w_hat, b_hat);
+    try std.testing.expect(metrics.mse_before_centered > 1.0);
+    try std.testing.expect(metrics.mse_after < 1e-6);
+    try std.testing.expect(maxSliceDiff(w_true, w_hat) < 1e-3);
+    try std.testing.expect(maxSliceDiff(b_true, b_hat) < 1e-3);
+
+    // 2. End-to-end Metal Ridge Init on tiny L=2 and L=1 models (zero buffer leaks!)
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var train_kernels = try metal.TrainKernelLib.init(&device);
+    defer train_kernels.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    {
+        var tw = try makeTinyTeacher(allocator, 5051);
+        defer tw.deinit();
+        var t_runner = try metal_distill.MetalTeacherRunner.init(allocator, &device, &train_kernels, &photon_kernels, null, &tw);
+        defer t_runner.deinit();
+
+        const seq0 = [_]u32{ 1, 7, 13, 2, 19, 31, 4, 8, 25, 11, 3, 17, 29, 6, 14, 9, 2, 15, 23, 5, 10, 18, 27, 4, 12, 20, 28, 3, 11, 21, 30, 8 };
+        const seq1 = [_]u32{ 5, 18, 2, 27, 10, 3, 22, 15, 8, 33, 12, 1, 40, 7, 16, 20, 6, 13, 24, 9, 17, 26, 35, 11, 19, 29, 38, 14, 21, 31, 41, 2 };
+        const cal_wins = [_][]const u32{ &seq0, &seq1 };
+
+        const cfg_l2 = try conv_init.buildL2TargetConfig(tw.config, 2, 4, 4, 2, 2);
+        const map_l2 = try conv_init.computeLayerMappingWithMode(tw.config.n_layers, 2, 2, .sequential);
+        var w_l2 = try conv_init.initPhotonFromTeacher(allocator, &tw, cfg_l2, .{ .seed = 77, .num_threads = 2 });
+        defer w_l2.deinit();
+
+        const rep_l2 = try metal_distill.ridgeInitAdaptersMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &t_runner,
+            &w_l2,
+            map_l2,
+            &cal_wins,
+            0.05,
+            .f32,
+            null,
+        );
+        try std.testing.expect(rep_l2.chunker2_metrics != null);
+        try std.testing.expect(rep_l2.conv2_metrics != null);
+        try std.testing.expect(rep_l2.chunker2_metrics.?.mse_after < rep_l2.chunker2_metrics.?.mse_before_centered);
+        try std.testing.expect(rep_l2.conv2_metrics.?.mse_after < rep_l2.conv2_metrics.?.mse_before_centered);
+        try std.testing.expect(rep_l2.conv1_metrics.mse_after < rep_l2.conv1_metrics.mse_before_centered);
+
+        const cfg_l1 = try conv_init.buildL1TargetConfig(tw.config, 4, 4, 2);
+        const map_l1 = try conv_init.computeLayerMappingWithMode(tw.config.n_layers, 4, 1, .sequential);
+        var w_l1 = try conv_init.initPhotonFromTeacher(allocator, &tw, cfg_l1, .{ .seed = 78, .num_threads = 2 });
+        defer w_l1.deinit();
+
+        const rep_l1 = try metal_distill.ridgeInitAdaptersMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &t_runner,
+            &w_l1,
+            map_l1,
+            &cal_wins,
+            0.05,
+            .f32,
+            null,
+        );
+        try std.testing.expect(rep_l1.chunker2_metrics == null);
+        try std.testing.expect(rep_l1.conv2_metrics == null);
+        try std.testing.expect(rep_l1.conv1_metrics.mse_after < rep_l1.conv1_metrics.mse_before_centered);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "conversion metal: Stage-0 hidden-state alignment CPU-vs-Metal gradient parity (<= 1e-4) & online Top-K KL parity" {
+    const allocator = std.testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var train_kernels = try metal.TrainKernelLib.init(&device);
+    defer train_kernels.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    {
+        var tw = try makeTinyTeacher(allocator, 6060);
+        defer tw.deinit();
+
+        const seq0 = [_]u32{ 1, 7, 13, 2, 19, 31, 4, 8, 25, 11, 3, 17, 29, 6, 14, 9 };
+        const seq1 = [_]u32{ 5, 18, 2, 27, 10, 3, 22, 15, 8, 33, 12, 1, 40, 7, 16, 20 };
+        const batch = [_][]const u32{ &seq0, &seq1 };
+
+        var t_runner = try metal_distill.MetalTeacherRunner.init(allocator, &device, &train_kernels, &photon_kernels, null, &tw);
+        defer t_runner.deinit();
+
+        // 1. Stage-0 CPU-vs-Metal gradient parity on L=2 (with all 4 hidden taps + L_rec, skipping lm_head!)
+        const cfg_l2 = try conv_init.buildL2TargetConfig(tw.config, 2, 4, 4, 2, 2);
+        const map_l2 = try conv_init.computeLayerMappingWithMode(tw.config.n_layers, 2, 2, .sequential);
+        var student_l2 = try conv_init.initPhotonFromTeacher(allocator, &tw, cfg_l2, .{ .seed = 81, .num_threads = 2 });
+        defer student_l2.deinit();
+
+        const single_batch = [_][]const u32{&seq0};
+        const tap_spec = metal_distill.TeacherTapSpec{
+            .tap_e1 = map_l2.enc1LastTeacherLayer(),
+            .tap_e2 = map_l2.enc2LastTeacherLayer(),
+            .tap_d2 = map_l2.dec2LastTeacherLayer(),
+            .norm_intermediate_taps = true,
+        };
+        const t_h = try t_runner.forwardBatchHiddenStates(&single_batch, tap_spec);
+
+        const s0_mask = calibrate.TrainableMask.phase2FullBackbone(&cfg_l2, false);
+        const s0_loss_cfg = calibrate.HiddenAlignLossConfig{
+            .w_mse = 1.0,
+            .w_cos = 1.0,
+            .aux_enc1_weight = 0.05,
+            .aux_enc2_weight = 0.05,
+            .aux_dec2_weight = 0.05,
+            .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true },
+        };
+
+        var cpu_grads = try calibrate.MaskedGrads.allocZeroed(allocator, &cfg_l2, &s0_mask);
+        defer cpu_grads.deinit();
+        var gpu_grads = try photon.PhotonWeights.allocZeroed(allocator, cfg_l2);
+        defer gpu_grads.deinit();
+
+        const cpu_res = try calibrate.photonForwardBackwardHiddenAlign(
+            allocator,
+            &student_l2,
+            &cpu_grads,
+            &seq0,
+            t_h.h_final.data,
+            t_h.h_e1.?.data,
+            t_h.h_e2.?.data,
+            t_h.h_d2.?.data,
+            s0_loss_cfg,
+            1.0,
+        );
+        const gpu_res = try metal_distill.photonForwardBackwardHiddenAlignMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_l2,
+            &s0_mask,
+            &gpu_grads,
+            &seq0,
+            t_h.h_final.data,
+            t_h.h_e1.?.data,
+            t_h.h_e2.?.data,
+            t_h.h_d2.?.data,
+            s0_loss_cfg,
+            1.0,
+        );
+
+        try std.testing.expect(@abs(cpu_res.final_mse - gpu_res.final_mse) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.final_cos_dist - gpu_res.final_cos_dist) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.aux_loss - gpu_res.aux_loss) <= 1e-4);
+        try std.testing.expect(@abs(cpu_res.rec_loss - gpu_res.rec_loss) <= 1e-4);
+        try std.testing.expectEqual(@as(f32, 0.0), maxAbsVal(try gpu_grads.lm_head.asSliceConst(f32)));
+        try checkMaskedGradParity(&s0_mask, &cpu_grads, &gpu_grads, 1e-4);
+
+        // 2. Stage-0 CPU-vs-Metal gradient parity on L=1
+        const cfg_l1 = try conv_init.buildL1TargetConfig(tw.config, 4, 4, 2);
+        const map_l1 = try conv_init.computeLayerMappingWithMode(tw.config.n_layers, 4, 1, .sequential);
+        var student_l1 = try conv_init.initPhotonFromTeacher(allocator, &tw, cfg_l1, .{ .seed = 82, .num_threads = 2 });
+        defer student_l1.deinit();
+
+        const tap_l1 = metal_distill.TeacherTapSpec{
+            .tap_e1 = map_l1.enc1LastTeacherLayer(),
+            .tap_e2 = null,
+            .tap_d2 = null,
+            .norm_intermediate_taps = true,
+        };
+        const t_h1 = try t_runner.forwardBatchHiddenStates(&single_batch, tap_l1);
+        const s0_mask_l1 = calibrate.TrainableMask.phase2FullBackbone(&cfg_l1, false);
+        var cpu_g1 = try calibrate.MaskedGrads.allocZeroed(allocator, &cfg_l1, &s0_mask_l1);
+        defer cpu_g1.deinit();
+        var gpu_g1 = try photon.PhotonWeights.allocZeroed(allocator, cfg_l1);
+        defer gpu_g1.deinit();
+
+        const cpu_r1 = try calibrate.photonForwardBackwardHiddenAlign(
+            allocator,
+            &student_l1,
+            &cpu_g1,
+            &seq0,
+            t_h1.h_final.data,
+            t_h1.h_e1.?.data,
+            null,
+            null,
+            s0_loss_cfg,
+            1.0,
+        );
+        const gpu_r1 = try metal_distill.photonForwardBackwardHiddenAlignMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            &student_l1,
+            &s0_mask_l1,
+            &gpu_g1,
+            &seq0,
+            t_h1.h_final.data,
+            t_h1.h_e1.?.data,
+            null,
+            null,
+            s0_loss_cfg,
+            1.0,
+        );
+        try std.testing.expect(@abs(cpu_r1.final_mse - gpu_r1.final_mse) <= 1e-4);
+        try std.testing.expect(@abs(cpu_r1.final_cos_dist - gpu_r1.final_cos_dist) <= 1e-4);
+        try checkMaskedGradParity(&s0_mask_l1, &cpu_g1, &gpu_g1, 1e-4);
+
+        // 3. End-to-end Stage-0 hidden alignment loop reduces hidden MSE & cosine distance while keeping lm_head untouched
+        var s0_w = try student_l2.clone(allocator);
+        defer s0_w.deinit();
+        const s0_sum = try metal_distill.calibrateStage0HiddenMetal(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            &s0_w,
+            s0_mask,
+            &batch,
+            &t_runner,
+            &batch,
+            .{
+                .steps = 8,
+                .batch_size = 2,
+                .seed = 601,
+                .adapter_lr = 5e-3,
+                .min_lr = 1e-3,
+                .backbone_lr_scale = 0.25,
+                .warmup_steps = 1,
+                .loss = s0_loss_cfg,
+                .tap_spec = tap_spec,
+                .log_every = 0,
+                .eval_every = 0,
+                .precision = .f32,
+            },
+            null,
+        );
+        try std.testing.expect(s0_sum.final_mse < s0_sum.initial_mse);
+        try std.testing.expect(s0_sum.final_cos_dist < s0_sum.initial_cos_dist);
+        try std.testing.expectEqual(@as(f32, 0.0), maxSliceDiff(
+            try student_l2.lm_head.asSliceConst(f32),
+            try s0_w.lm_head.asSliceConst(f32),
+        ));
+
+        // 4. Online GPU Top-K KL (`forwardBatchTopK` -> `cross_entropy_topk_kl_f32`) parity vs CPU `precomputeTeacherDistillCache`
+        const k_test: usize = 16;
+        var cpu_cache = try calibrate.precomputeTeacherDistillCache(allocator, &tw, &single_batch, 2.0, k_test, 2);
+        defer cpu_cache.deinit();
+
+        const distill_cfg = calibrate.DistillLossConfig{
+            .lambda_ce = 0.5,
+            .lambda_kl = 0.5,
+            .temperature = 2.0,
+            .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true },
+        };
+        const p2_mask = calibrate.TrainableMask.phase2FullBackbone(&cfg_l2, true);
+        var cpu_tk_grads = try calibrate.MaskedGrads.allocZeroed(allocator, &cfg_l2, &p2_mask);
+        defer cpu_tk_grads.deinit();
+        const cpu_tk_res = try calibrate.photonForwardBackwardDistill(
+            allocator,
+            &student_l2,
+            &cpu_tk_grads,
+            &seq0,
+            cpu_cache.windowIds(0),
+            cpu_cache.windowProbs(0),
+            k_test,
+            distill_cfg,
+            1.0,
+        );
+
+        var eng = try metal_distill.MetalDistillEngine.initWithPrecision(allocator, &device, &train_kernels, &photon_kernels, null, cfg_l2, .f32);
+        defer eng.deinit();
+        try eng.uploadWeights(&student_l2);
+        eng.params.zeroAllGrads();
+        const tk_gpu = try t_runner.forwardBatchTopK(&single_batch, k_test, 2.0);
+        const gpu_tk_res = try eng.forwardBackwardBatchDistill(
+            &single_batch,
+            &p2_mask,
+            .{ .online_teacher_topk = .{ .ids = tk_gpu.ids.slice, .probs = tk_gpu.probs.slice, .top_k = tk_gpu.top_k } },
+            distill_cfg,
+            1.0,
+            true,
+        );
+        var gpu_tk_grads = try photon.PhotonWeights.allocZeroed(allocator, cfg_l2);
+        defer gpu_tk_grads.deinit();
+        try eng.params.downloadAllGrads(&gpu_tk_grads);
+
+        try std.testing.expect(@abs(cpu_tk_res.token_nll - gpu_tk_res.token_nll) <= 1e-4);
+        try std.testing.expect(@abs(cpu_tk_res.kl_loss - gpu_tk_res.kl_loss) <= 1e-4);
+        try std.testing.expect(@abs(cpu_tk_res.rec_loss - gpu_tk_res.rec_loss) <= 1e-4);
+        try checkMaskedGradParity(&p2_mask, &cpu_tk_grads, &gpu_tk_grads, 1e-4);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}

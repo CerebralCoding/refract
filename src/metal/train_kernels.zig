@@ -105,6 +105,36 @@ pub const AdamWStepParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const HiddenLossParams = extern struct {
+    num_seqs: u32,
+    s_seq_len: u32,
+    t_seq_len: u32,
+    valid_len: u32,
+    start_pos: u32,
+    t_stride: u32,
+    t_offset: i32,
+    dim: u32,
+    w_mse: f32,
+    w_cos: f32,
+    grad_scale: f32,
+    eps: f32,
+    do_backward: u32,
+    accumulate: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const TopKExtractParams = extern struct {
+    num_seqs: u32,
+    seq_len: u32,
+    vocab_size: u32,
+    top_k: u32,
+    skip_last_pos: u32,
+    output_probs: u32,
+    inv_tau: f32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
@@ -115,6 +145,8 @@ comptime {
     std.debug.assert(@sizeOf(CrossEntropyKlParams) == 48);
     std.debug.assert(@sizeOf(GradNormParams) == 8);
     std.debug.assert(@sizeOf(AdamWStepParams) == 48);
+    std.debug.assert(@sizeOf(HiddenLossParams) == 64);
+    std.debug.assert(@sizeOf(TopKExtractParams) == 32);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -150,6 +182,8 @@ pub const TrainKernelLib = struct {
     grad_norm_sq_f32: Pipeline,
     adamw_step_f32: Pipeline,
     zero_f32: Pipeline,
+    hidden_mse_cosine_loss_f32: Pipeline,
+    topk_extract_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -218,6 +252,12 @@ pub const TrainKernelLib = struct {
         var zero_f32 = try library.createPipeline("zero_f32");
         errdefer zero_f32.deinit();
 
+        var hidden_mse_cosine_loss_f32 = try library.createPipeline("hidden_mse_cosine_loss_f32");
+        errdefer hidden_mse_cosine_loss_f32.deinit();
+
+        var topk_extract_f32 = try library.createPipeline("topk_extract_f32");
+        errdefer topk_extract_f32.deinit();
+
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
         errdefer if (cast_f32_to_bf16) |*p| p.deinit();
@@ -267,6 +307,8 @@ pub const TrainKernelLib = struct {
             .grad_norm_sq_f32 = grad_norm_sq_f32,
             .adamw_step_f32 = adamw_step_f32,
             .zero_f32 = zero_f32,
+            .hidden_mse_cosine_loss_f32 = hidden_mse_cosine_loss_f32,
+            .topk_extract_f32 = topk_extract_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -280,6 +322,8 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.topk_extract_f32.deinit();
+        self.hidden_mse_cosine_loss_f32.deinit();
         self.zero_f32.deinit();
         self.adamw_step_f32.deinit();
         self.grad_norm_sq_f32.deinit();
@@ -658,7 +702,9 @@ pub const TrainKernelLib = struct {
         );
     }
 
-    /// Encodes GPU batched causal GQA attention forward (1 SIMD group per `(q_pos, head, seq)`).
+    /// Encodes GPU batched causal GQA attention forward:
+    /// - `head_dim <= 64`: `B_r=32, B_c=32` `simdgroup_float8x8` Causal FlashAttention-2 (4 SIMD-groups).
+    /// - `head_dim > 64`: exact 1-SIMD-group fallback per `(q_pos, head, seq)`.
     pub fn encodeBatchedCausalAttnFwd(
         self: *const TrainKernelLib,
         enc: *ComputeEncoder,
@@ -688,13 +734,24 @@ pub const TrainKernelLib = struct {
         };
         const probs_slice = attn_probs orelse ctx_buf;
 
-        try enc.dispatchThreadgroups(
-            &self.batched_causal_attn_fwd_f32,
-            .{ @intCast(seq_len), @intCast(n_heads), @intCast(num_seqs) },
-            .{ 32, 1, 1 },
-            &.{ q_rot.binding(0), k_rot.binding(1), v_buf.binding(2), ctx_buf.binding(3), probs_slice.binding(4) },
-            &.{BytesBinding.fromValue(BatchedAttnParams, &params, 5)},
-        );
+        if (head_dim <= 64) {
+            const grid_x = divCeilU64(@intCast(seq_len), 32);
+            try enc.dispatchThreadgroups(
+                &self.batched_causal_attn_fwd_f32,
+                .{ grid_x, @intCast(n_heads), @intCast(num_seqs) },
+                .{ 128, 1, 1 },
+                &.{ q_rot.binding(0), k_rot.binding(1), v_buf.binding(2), ctx_buf.binding(3), probs_slice.binding(4) },
+                &.{BytesBinding.fromValue(BatchedAttnParams, &params, 5)},
+            );
+        } else {
+            try enc.dispatchThreadgroups(
+                &self.batched_causal_attn_fwd_f32,
+                .{ @intCast(seq_len), @intCast(n_heads), @intCast(num_seqs) },
+                .{ 32, 1, 1 },
+                &.{ q_rot.binding(0), k_rot.binding(1), v_buf.binding(2), ctx_buf.binding(3), probs_slice.binding(4) },
+                &.{BytesBinding.fromValue(BatchedAttnParams, &params, 5)},
+            );
+        }
     }
 
     /// Encodes GPU batched causal GQA attention backward (two race-free dispatches: `dQ + dot_pd`, barrier, `dK + dV`).
@@ -973,6 +1030,115 @@ pub const TrainKernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{dst.binding(0)},
             &.{BytesBinding.fromValue(GradNormParams, &params, 1)},
+        );
+    }
+
+    /// Encodes Stage-0 direct hidden-state alignment loss (`w_mse * MSE + w_cos * (1 - cos)`)
+    /// and exact analytical `d_h_s` directly on GPU (respects Convention P & chunk-boundary taps).
+    pub fn encodeHiddenMseCosineLoss(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        h_s: BufferSlice,
+        h_t: BufferSlice,
+        d_h_s: BufferSlice,
+        row_mse_out: BufferSlice,
+        row_cos_out: BufferSlice,
+        num_seqs: usize,
+        s_seq_len: usize,
+        t_seq_len: usize,
+        valid_len: usize,
+        start_pos: usize,
+        t_stride: usize,
+        t_offset: i32,
+        dim: usize,
+        w_mse: f32,
+        w_cos: f32,
+        grad_scale: f32,
+        eps: f32,
+        do_backward: bool,
+        accumulate: bool,
+    ) MetalError!void {
+        const total_rows = std.math.mul(usize, num_seqs, s_seq_len) catch return error.InvalidThreadgroupSize;
+        if (total_rows == 0 or dim == 0) return;
+
+        const params = HiddenLossParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .s_seq_len = try checkedU32(s_seq_len),
+            .t_seq_len = try checkedU32(t_seq_len),
+            .valid_len = try checkedU32(valid_len),
+            .start_pos = try checkedU32(start_pos),
+            .t_stride = try checkedU32(t_stride),
+            .t_offset = t_offset,
+            .dim = try checkedU32(dim),
+            .w_mse = w_mse,
+            .w_cos = w_cos,
+            .grad_scale = grad_scale,
+            .eps = eps,
+            .do_backward = if (do_backward) 1 else 0,
+            .accumulate = if (accumulate) 1 else 0,
+        };
+
+        const simd_w: u64 = @max(@as(u64, 1), self.hidden_mse_cosine_loss_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.hidden_mse_cosine_loss_f32.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+
+        try enc.dispatchThreadgroups(
+            &self.hidden_mse_cosine_loss_f32,
+            .{ @intCast(total_rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                h_s.binding(0),
+                h_t.binding(1),
+                d_h_s.binding(2),
+                row_mse_out.binding(3),
+                row_cos_out.binding(4),
+            },
+            &.{BytesBinding.fromValue(HiddenLossParams, &params, 5)},
+        );
+    }
+
+    /// Encodes exact GPU Top-K extraction (`1 <= top_k <= 64`) over `[num_seqs, seq_len, vocab_size]`.
+    /// When `skip_last_pos == true`, packs teacher rows `0..seq_len-2` into `[num_seqs * (seq_len - 1), top_k]`.
+    /// When `output_probs == true`, normalizes top-K softmax probabilities at `inv_tau = 1/tau`.
+    pub fn encodeTopKExtract(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        vocab_size: usize,
+        top_k: usize,
+        skip_last_pos: bool,
+        output_probs: bool,
+        inv_tau: f32,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0 or vocab_size == 0) return;
+        if (top_k == 0 or top_k > 64) return error.InvalidThreadgroupSize;
+        if (skip_last_pos and seq_len < 2) return error.InvalidThreadgroupSize;
+        if (self.topk_extract_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+
+        const rows_per_seq = if (skip_last_pos) seq_len - 1 else seq_len;
+        const total_out_rows = std.math.mul(usize, num_seqs, rows_per_seq) catch return error.InvalidThreadgroupSize;
+
+        const params = TopKExtractParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .skip_last_pos = if (skip_last_pos) 1 else 0,
+            .output_probs = if (output_probs) 1 else 0,
+            .inv_tau = inv_tau,
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.topk_extract_f32,
+            .{ @intCast(total_out_rows), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ logits.binding(0), out_ids.binding(1), out_vals.binding(2) },
+            &.{BytesBinding.fromValue(TopKExtractParams, &params, 3)},
         );
     }
 
