@@ -528,11 +528,18 @@ bool refract_metal_cmd_encode_blit_copy(
         if (blit == nil) {
             return false;
         }
-        [blit copyFromBuffer:s
-                sourceOffset:(NSUInteger)src_offset
-                    toBuffer:d
-           destinationOffset:(NSUInteger)dst_offset
-                        size:(NSUInteger)size];
+        const uint64_t max_chunk = 256ULL * 1024ULL * 1024ULL;
+        uint64_t copied = 0;
+        while (copied < size) {
+            uint64_t rem = size - copied;
+            uint64_t chunk = rem > max_chunk ? max_chunk : rem;
+            [blit copyFromBuffer:s
+                    sourceOffset:(NSUInteger)(src_offset + copied)
+                        toBuffer:d
+               destinationOffset:(NSUInteger)(dst_offset + copied)
+                            size:(NSUInteger)chunk];
+            copied += chunk;
+        }
         [blit endEncoding];
         return true;
     }

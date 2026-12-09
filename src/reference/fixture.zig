@@ -70,24 +70,9 @@ fn initStackRandom(stack: *TransformerStackWeights, cfg: *const PhotonConfig, rn
         fillNormal(try layer.w_v.asSliceMut(f32), rng, scale_d);
         fillNormal(try layer.w_o.asSliceMut(f32), rng, scale_q);
         fillUniform(try layer.ffn_norm.asSliceMut(f32), rng, 0.85, 1.15);
-        if (layer.moe) |*moe| {
-            const scale_exp: f32 = 0.5 / @sqrt(@as(f32, @floatFromInt(cfg.moe_intermediate_size)));
-            fillNormal(try moe.router.asSliceMut(f32), rng, scale_d);
-            for (moe.experts) |*exp_w| {
-                fillNormal(try exp_w.w_gate.asSliceMut(f32), rng, scale_d);
-                fillNormal(try exp_w.w_up.asSliceMut(f32), rng, scale_d);
-                fillNormal(try exp_w.w_down.asSliceMut(f32), rng, scale_exp);
-            }
-            for (moe.shared_experts) |*sh_w| {
-                fillNormal(try sh_w.w_gate.asSliceMut(f32), rng, scale_d);
-                fillNormal(try sh_w.w_up.asSliceMut(f32), rng, scale_d);
-                fillNormal(try sh_w.w_down.asSliceMut(f32), rng, scale_exp);
-            }
-        } else {
-            fillNormal(try layer.w_gate.asSliceMut(f32), rng, scale_d);
-            fillNormal(try layer.w_up.asSliceMut(f32), rng, scale_d);
-            fillNormal(try layer.w_down.asSliceMut(f32), rng, scale_ff);
-        }
+        fillNormal(try layer.w_gate.asSliceMut(f32), rng, scale_d);
+        fillNormal(try layer.w_up.asSliceMut(f32), rng, scale_d);
+        fillNormal(try layer.w_down.asSliceMut(f32), rng, scale_ff);
     }
     fillUniform(try stack.final_norm.asSliceMut(f32), rng, 0.85, 1.15);
 }

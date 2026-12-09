@@ -50,16 +50,6 @@ const CliOptions = struct {
     indexer_loss_weight: f32 = 0.5,
     indexer_prose_loss_weight: f32 = 0.25,
     indexer_lr_scale: f32 = 5.0,
-    upcycle_moe: bool = false,
-    moe_experts: u32 = 8,
-    moe_top_k: u32 = 2,
-    moe_shared: u32 = 1,
-    moe_intermediate: u32 = 512,
-    moe_norm_topk_prob: bool = true,
-    moe_alpha_lb: f32 = 0.01,
-    moe_lr_scale: f32 = 1.0,
-    moe_router_cons_weight: f32 = 0.0,
-    moe_router_cons_l1: f32 = 0.5,
     needle_eval: bool = false,
     needle_eval_trials: usize = 64,
     needle_mix_ratio: f32 = 0.0,
@@ -194,50 +184,6 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.indexer_lr_scale = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.indexer_lr_scale) or opts.indexer_lr_scale < 0.0) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--upcycle-moe")) {
-            opts.upcycle_moe = true;
-        } else if (std.mem.eql(u8, arg, "--moe-experts")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_experts = try std.fmt.parseInt(u32, args[i], 10);
-            if (opts.moe_experts == 0 or opts.moe_experts > photon.MAX_MOE_EXPERTS) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--moe-top-k")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_top_k = try std.fmt.parseInt(u32, args[i], 10);
-            if (opts.moe_top_k == 0 or opts.moe_top_k > photon.MAX_MOE_TOP_K) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--moe-shared")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_shared = try std.fmt.parseInt(u32, args[i], 10);
-            if (opts.moe_shared > photon.MAX_MOE_SHARED_EXPERTS) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--moe-intermediate")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_intermediate = try std.fmt.parseInt(u32, args[i], 10);
-            if (opts.moe_intermediate == 0) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--moe-no-norm-topk")) {
-            opts.moe_norm_topk_prob = false;
-        } else if (std.mem.eql(u8, arg, "--moe-alpha-lb")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_alpha_lb = try std.fmt.parseFloat(f32, args[i]);
-            if (!std.math.isFinite(opts.moe_alpha_lb) or opts.moe_alpha_lb < 0.0) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--moe-lr-scale")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_lr_scale = try std.fmt.parseFloat(f32, args[i]);
-            if (!std.math.isFinite(opts.moe_lr_scale) or opts.moe_lr_scale < 0.0) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--moe-router-cons-weight")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_router_cons_weight = try std.fmt.parseFloat(f32, args[i]);
-            if (!std.math.isFinite(opts.moe_router_cons_weight) or opts.moe_router_cons_weight < 0.0) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--moe-router-cons-l1")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            opts.moe_router_cons_l1 = try std.fmt.parseFloat(f32, args[i]);
-            if (!std.math.isFinite(opts.moe_router_cons_l1) or opts.moe_router_cons_l1 < 0.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--needle-eval")) {
             opts.needle_eval = true;
         } else if (std.mem.eql(u8, arg, "--needle-eval-trials")) {
@@ -484,25 +430,9 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_v.asSliceConst(f32), try a_lay.w_v.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_o.asSliceConst(f32), try a_lay.w_o.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.ffn_norm.asSliceConst(f32), try a_lay.ffn_norm.asSliceConst(f32)));
-            if (b_lay.moe != null and a_lay.moe != null) {
-                const bm = &(b_lay.moe.?);
-                const am = &(a_lay.moe.?);
-                max_diff = @max(max_diff, sliceDiff(try bm.router.asSliceConst(f32), try am.router.asSliceConst(f32)));
-                for (bm.experts, am.experts) |*be, *ae| {
-                    max_diff = @max(max_diff, sliceDiff(try be.w_gate.asSliceConst(f32), try ae.w_gate.asSliceConst(f32)));
-                    max_diff = @max(max_diff, sliceDiff(try be.w_up.asSliceConst(f32), try ae.w_up.asSliceConst(f32)));
-                    max_diff = @max(max_diff, sliceDiff(try be.w_down.asSliceConst(f32), try ae.w_down.asSliceConst(f32)));
-                }
-                for (bm.shared_experts, am.shared_experts) |*bs, *as_| {
-                    max_diff = @max(max_diff, sliceDiff(try bs.w_gate.asSliceConst(f32), try as_.w_gate.asSliceConst(f32)));
-                    max_diff = @max(max_diff, sliceDiff(try bs.w_up.asSliceConst(f32), try as_.w_up.asSliceConst(f32)));
-                    max_diff = @max(max_diff, sliceDiff(try bs.w_down.asSliceConst(f32), try as_.w_down.asSliceConst(f32)));
-                }
-            } else {
-                max_diff = @max(max_diff, sliceDiff(try b_lay.w_gate.asSliceConst(f32), try a_lay.w_gate.asSliceConst(f32)));
-                max_diff = @max(max_diff, sliceDiff(try b_lay.w_up.asSliceConst(f32), try a_lay.w_up.asSliceConst(f32)));
-                max_diff = @max(max_diff, sliceDiff(try b_lay.w_down.asSliceConst(f32), try a_lay.w_down.asSliceConst(f32)));
-            }
+            max_diff = @max(max_diff, sliceDiff(try b_lay.w_gate.asSliceConst(f32), try a_lay.w_gate.asSliceConst(f32)));
+            max_diff = @max(max_diff, sliceDiff(try b_lay.w_up.asSliceConst(f32), try a_lay.w_up.asSliceConst(f32)));
+            max_diff = @max(max_diff, sliceDiff(try b_lay.w_down.asSliceConst(f32), try a_lay.w_down.asSliceConst(f32)));
         }
         for (bl.decoder.layers, al.decoder.layers) |*b_lay, *a_lay| {
             max_diff = @max(max_diff, sliceDiff(try b_lay.attn_norm.asSliceConst(f32), try a_lay.attn_norm.asSliceConst(f32)));
@@ -538,14 +468,6 @@ fn configsCompatible(loaded: photon.PhotonConfig, target: photon.PhotonConfig) b
     if ((loaded.lightning_indexer_dim != target.lightning_indexer_dim or loaded.lightning_indexer_heads != target.lightning_indexer_heads) and
         !(loaded.lightning_indexer_dim == 0 and target.lightning_indexer_dim > 0))
     {
-        return false;
-    }
-    const moe_same = loaded.moe_num_experts == target.moe_num_experts and
-        loaded.moe_top_k == target.moe_top_k and
-        loaded.moe_num_shared_experts == target.moe_num_shared_experts and
-        loaded.moe_intermediate_size == target.moe_intermediate_size and
-        loaded.moe_norm_topk_prob == target.moe_norm_topk_prob;
-    if (!moe_same and !(loaded.moe_num_experts == 0 and target.moe_num_experts > 0)) {
         return false;
     }
     for (0..loaded.num_levels) |lvl| {
@@ -912,7 +834,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_fw.interface;
 
     const opts = parseArgs(args) catch {
-        try out.writeAll("Usage: refract-convert [--backend <metal|cpu>] [--preset <auto|smol135m|smol360m>] [--hf-dir <dir>] [--corpus-dir <dir>] [--val-corpus-dir <dir>] [--out-dir <dir>] [--out-name <file>] [--seq-len <T>] [--batch-size <B>] [--phase1-steps <N>] [--phase2-steps <N>]\n");
+        try out.writeAll("Usage: refract-convert [--backend <metal|cpu>] [--preset <auto|smol135m|smol360m|smol1.7b>] [--hf-dir <dir>] [--corpus-dir <dir>] [--val-corpus-dir <dir>] [--out-dir <dir>] [--out-name <file>] [--seq-len <T>] [--batch-size <B>] [--phase1-steps <N>] [--phase2-steps <N>]\n");
         try out.flush();
         std.process.exit(2);
     } orelse {
@@ -926,7 +848,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --backend <metal|cpu>          Execution backend (default: metal)
             \\  --train-precision <bf16-nax|f32>  Metal training precision (default: bf16-nax, auto-fallback to f32)
             \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT v1 checkpoint
-            \\  --preset <auto|smol135m|smol135m-l1|smol360m>  Target PHOTON preset (default: auto)
+            \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet>  L=2 teacher layer map (default: sequential)
             \\  --swa-window <W>               dec[1] split-region SWA window (0 = canonical PHOTON; default: 0)
             \\  --sparse-recall-k <K>          Lightning-Indexer-routed sparse fine-block recall top-K (0 = off, 1..64; requires SWA + --indexer-dim > 0)
@@ -954,7 +876,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --eval-windows <N>             Held-out validation windows (default: 32)
             \\  --phase1-steps <N>             Phase 1 frozen-backbone adapter warmup steps (default: 200; 0 if --resume)
             \\  --phase2-steps <N>             Phase 2 unfrozen distillation steps (0 to skip; default: 800)
-            \\  --phase2-full / --phase2-selective  Unfreeze all 28/32 layers vs 10 interface layers (default: full)
+            \\  --phase2-full / --phase2-selective  Unfreeze all 24/28/32 layers vs 10 interface layers (default: full)
             \\  --unfreeze-vocab               Also unfreeze dec_embed & lm_head in Phase 2 (default: frozen)
             \\  --adapter-lr <F>               Phase 1 peak adapter LR (default: 0.003)
             \\  --phase2-lr <F>                Phase 2 peak adapter LR (default: 0.0006)
@@ -1332,51 +1254,10 @@ pub fn main(init: std.process.Init) !void {
             target_cfg.sparse_recall_top_k = loaded.weights.config.sparse_recall_top_k;
         }
         try target_cfg.validate();
-        if (opts.upcycle_moe) {
-            target_cfg.moe_num_experts = opts.moe_experts;
-            target_cfg.moe_top_k = opts.moe_top_k;
-            target_cfg.moe_num_shared_experts = opts.moe_shared;
-            target_cfg.moe_intermediate_size = opts.moe_intermediate;
-            target_cfg.moe_norm_topk_prob = opts.moe_norm_topk_prob;
-            try target_cfg.validate();
-        } else if (loaded.weights.config.hasCoarseMoE()) {
-            target_cfg.moe_num_experts = loaded.weights.config.moe_num_experts;
-            target_cfg.moe_top_k = loaded.weights.config.moe_top_k;
-            target_cfg.moe_num_shared_experts = loaded.weights.config.moe_num_shared_experts;
-            target_cfg.moe_intermediate_size = loaded.weights.config.moe_intermediate_size;
-            target_cfg.moe_norm_topk_prob = loaded.weights.config.moe_norm_topk_prob;
-            try target_cfg.validate();
-        }
         if (!configsCompatible(loaded.weights.config, target_cfg)) {
             return error.IncompatibleHierarchyConfig;
         }
         arm_a_w = loaded.weights;
-        if (!arm_a_w.config.hasCoarseMoE() and target_cfg.hasCoarseMoE()) {
-            const upcycled = try conv_init.upcycleDenseToCoarseMoE(gpa, &arm_a_w, .{
-                .num_experts = target_cfg.moe_num_experts,
-                .top_k = target_cfg.moe_top_k,
-                .num_shared_experts = target_cfg.moe_num_shared_experts,
-                .moe_intermediate_size = target_cfg.moe_intermediate_size,
-                .norm_topk_prob = target_cfg.moe_norm_topk_prob,
-                .seed = opts.seed,
-            });
-            const old_params = arm_a_w.totalParams();
-            arm_a_w.deinit();
-            arm_a_w = upcycled;
-            const pc = try photon.param_count.compute(&arm_a_w.config);
-            try out.print("[4/5] Sparse-Upcycled enc[{d}] FFN -> Coarse MoE (E={d}, K={d}, shared={d}, D_exp={d}, norm_topk={}): total_params {d} -> {d}, active_per_coarse={d}, amortized_per_tok={d:.1}\n", .{
-                arm_a_w.config.num_levels,
-                target_cfg.moe_num_experts,
-                target_cfg.moe_top_k,
-                target_cfg.moe_num_shared_experts,
-                target_cfg.moe_intermediate_size,
-                target_cfg.moe_norm_topk_prob,
-                old_params,
-                pc.total,
-                pc.active_per_coarse_step,
-                pc.amortized_active_per_token,
-            });
-        }
         if (arm_a_w.config.sparse_recall_top_k != target_cfg.sparse_recall_top_k) {
             const old_k = arm_a_w.config.sparse_recall_top_k;
             arm_a_w.config.sparse_recall_top_k = target_cfg.sparse_recall_top_k;
@@ -1554,9 +1435,6 @@ pub fn main(init: std.process.Init) !void {
             .rec_loss_mode = opts.rec_loss_mode,
             .rec_ema_decay = opts.rec_ema_decay,
         },
-        .moe_alpha_lb = opts.moe_alpha_lb,
-        .moe_router_cons_weight = opts.moe_router_cons_weight,
-        .moe_router_cons_l1_weight = opts.moe_router_cons_l1,
     };
 
     // Optional GPU-vs-CPU 1-step speedup benchmark (CPU vs Metal FP32 vs Metal BF16-NAX)
@@ -1611,9 +1489,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // 5.0 Optional Stage-0 Direct Teacher Hidden-State Alignment (NO lm_head / NO 49K softmax!)
-    var stage0_w = try arm_a_w.clone(gpa);
-    defer stage0_w.deinit();
-
+    // Train `arm_a_w` in-place to avoid holding 3-4 redundant 7.5 GB host copies on 1.7B+ models.
     var stage0_tokens: u64 = 0;
     if (opts.stage0_steps > 0 and opts.backend == .metal) {
         const s0_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, false);
@@ -1628,8 +1504,8 @@ pub fn main(init: std.process.Init) !void {
 
         try out.print("\n[5.0/5] Stage 0 (Direct Teacher Hidden-State Alignment [{s}, NO lm_head]: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, lr={d:.5}, aux={d:.3})...\n", .{
             effective_precision.name(),
-            s0_mask.countTrainableParams(&stage0_w),
-            stage0_w.totalParams(),
+            s0_mask.countTrainableParams(&arm_a_w),
+            arm_a_w.totalParams(),
             opts.stage0_steps,
             opts.batch_size,
             opts.seq_len,
@@ -1644,7 +1520,7 @@ pub fn main(init: std.process.Init) !void {
             &train_kernels.?,
             &photon_kernels.?,
             null,
-            &stage0_w,
+            &arm_a_w,
             s0_mask,
             train_windows,
             &teacher_runner.?,
@@ -1685,14 +1561,14 @@ pub fn main(init: std.process.Init) !void {
         const s0_fp32_eval = blk: {
             var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg, .f32);
             defer eval_eng.deinit();
-            try eval_eng.uploadWeights(&stage0_w);
+            try eval_eng.uploadWeights(&arm_a_w);
             break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
         };
         const s0_tps = if (s0_sum.elapsed_ns > 0)
             @as(f64, @floatFromInt(s0_sum.tokens_processed)) / formatSec(s0_sum.elapsed_ns)
         else
             0.0;
-        try out.print("  Stage 0 Done: tokens={d} mse={d:.4}->{d:.4} cos_d={d:.4}->{d:.4} | FP32 VAL_NLL={d:.4} VAL_PPL={d:.3} VAL_LREC={d:.4} ({d:.2}s, {d:.0} tok/s)\n", .{
+        try out.print("  Stage 0 Done: tokens={d} mse={d:.4}->{d:.4} cos_d={d:.4}->{d:.4} | FP32 VAL_NLL={d:.4} VAL_PPL={d:.3} VAL_LREC={d:.4} ({d:.2}s, {d:.0} tok/s, peak_metal={d} B)\n", .{
             s0_sum.tokens_processed,
             s0_sum.initial_mse,
             s0_sum.final_mse,
@@ -1703,20 +1579,21 @@ pub fn main(init: std.process.Init) !void {
             s0_fp32_eval.rec_loss,
             formatSec(s0_sum.elapsed_ns),
             s0_tps,
+            metal_dev.?.accounting.peak_allocated_bytes,
         });
         try out.flush();
     }
 
     // 5a. Phase 1: Frozen-Backbone Adapter Warmup
-    var phase1_w = try stage0_w.clone(gpa);
-    defer phase1_w.deinit();
+    var phase1_ref_opt: ?photon.PhotonWeights = if (opts.phase1_steps > 0) try arm_a_w.clone(gpa) else null;
+    defer if (phase1_ref_opt) |*r| r.deinit();
 
     const p1_log_every = if (opts.log_every > 0) opts.log_every else @max(opts.phase1_steps / 8, 1);
     const p1_eval_every = if (opts.eval_every > 0) opts.eval_every else @max(opts.phase1_steps / 2, 1);
 
     try out.print("\n[5a/5] Phase 1 (Frozen-Backbone Adapter Warmup: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, lr={d:.5})...\n", .{
-        phase1_mask.countTrainableParams(&phase1_w),
-        phase1_w.totalParams(),
+        phase1_mask.countTrainableParams(&arm_a_w),
+        arm_a_w.totalParams(),
         opts.phase1_steps,
         opts.batch_size,
         opts.seq_len,
@@ -1726,8 +1603,8 @@ pub fn main(init: std.process.Init) !void {
 
     const phase1_summary = if (opts.phase1_steps == 0) calibrate.CalibrateSummary{
         .steps_run = 0,
-        .trainable_params = phase1_mask.countTrainableParams(&phase1_w),
-        .total_params = phase1_w.totalParams(),
+        .trainable_params = phase1_mask.countTrainableParams(&arm_a_w),
+        .total_params = arm_a_w.totalParams(),
         .tokens_processed = 0,
         .elapsed_ns = 0,
         .initial_step_nll = arm_a_eval.token_nll,
@@ -1743,7 +1620,7 @@ pub fn main(init: std.process.Init) !void {
         &train_kernels.?,
         &photon_kernels.?,
         null,
-        &phase1_w,
+        &arm_a_w,
         phase1_mask,
         train_windows,
         if (opts.lambda_kl > 0.0) &teacher_runner.? else null,
@@ -1774,7 +1651,7 @@ pub fn main(init: std.process.Init) !void {
         out,
     ) else try calibrate.calibratePhoton(
         gpa,
-        &phase1_w,
+        &arm_a_w,
         phase1_mask,
         train_windows,
         if (cpu_distill_cache) |*dc| dc else null,
@@ -1796,7 +1673,11 @@ pub fn main(init: std.process.Init) !void {
         out,
     );
 
-    const frozen_delta = try maxFrozenDelta(&arm_a_w, &phase1_w);
+    const frozen_delta: f32 = if (phase1_ref_opt) |*ref| try maxFrozenDelta(ref, &arm_a_w) else 0.0;
+    if (phase1_ref_opt) |*ref| {
+        ref.deinit();
+        phase1_ref_opt = null;
+    }
     const p1_tps = if (phase1_summary.elapsed_ns > 0)
         @as(f64, @floatFromInt(phase1_summary.tokens_processed)) / formatSec(phase1_summary.elapsed_ns)
     else
@@ -1812,9 +1693,8 @@ pub fn main(init: std.process.Init) !void {
     });
     try out.flush();
 
-    // 5b. Phase 2: Unfrozen Continued Pretraining + Online Teacher Distillation
-    var final_w = try phase1_w.clone(gpa);
-    defer final_w.deinit();
+    // 5b. Phase 2: Unfrozen Continued Pretraining + Online Teacher Distillation (in-place on `arm_a_w`)
+    const final_w = &arm_a_w;
 
     var phase2_summary: ?calibrate.CalibrateSummary = null;
     if (opts.phase2_steps > 0) {
@@ -1824,7 +1704,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("\n[5b/5] Stage 1 / Phase 2 (Unfrozen Distillation [{s}, kl={s}]: trainable={d} / {d}, steps={d}, batch={d}, seq_len={d}, adapter_lr={d:.5}, backbone_lr={d:.5}, vocab_lr={d:.5})...\n", .{
             effective_precision.name(),
             opts.kl_mode.name(),
-            phase2_mask.countTrainableParams(&final_w),
+            phase2_mask.countTrainableParams(final_w),
             final_w.totalParams(),
             opts.phase2_steps,
             opts.batch_size,
@@ -1841,7 +1721,7 @@ pub fn main(init: std.process.Init) !void {
             &train_kernels.?,
             &photon_kernels.?,
             null,
-            &final_w,
+            final_w,
             phase2_mask,
             train_windows,
             if (opts.lambda_kl > 0.0) &teacher_runner.? else null,
@@ -1856,7 +1736,6 @@ pub fn main(init: std.process.Init) !void {
                 .backbone_lr_scale = opts.backbone_lr_scale,
                 .vocab_lr_scale = opts.vocab_lr_scale,
                 .indexer_lr_scale = opts.indexer_lr_scale,
-                .moe_lr_scale = opts.moe_lr_scale,
                 .indexer_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_loss_weight else 0.0,
                 .indexer_prose_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_prose_loss_weight else 0.0,
                 .needle_targets = train_needle_targets_owned,
@@ -1874,7 +1753,7 @@ pub fn main(init: std.process.Init) !void {
             out,
         ) else try calibrate.calibratePhoton(
             gpa,
-            &final_w,
+            final_w,
             phase2_mask,
             train_windows,
             if (cpu_distill_cache) |*dc| dc else null,
@@ -1913,41 +1792,69 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
     }
 
-    // Export final validated RFRT v1 checkpoint (`is_synthetic_fixture = false`)
+    // Export final validated RFRT checkpoint (`is_synthetic_fixture = false`)
     var fname_buf: [160]u8 = undefined;
     const out_fname = opts.out_name orelse (std.fmt.bufPrint(&fname_buf, "{s}-gpu-distilled.rfrt", .{spec.file_prefix}) catch unreachable);
     const final_export = try conv_init.exportConvertedCheckpointFile(
         gpa,
         io,
-        &final_w,
+        final_w,
         opts.out_dir,
         out_fname,
         opts.seed + 201,
         max_seq_len_u32,
     );
 
-    // Rollout drift & verbatim BPE completions on final distilled model
+    // Rollout drift & verbatim BPE completions on final distilled model (Metal GPU when available!)
     const supports_recgen = !(target_cfg.num_levels == 1 and target_cfg.d_0_enc != target_cfg.d0Dec());
-    const final_drift = if (supports_recgen)
-        try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens)
+    const final_drift = if (opts.backend == .metal)
+        try metal_distill.measureRolloutDriftMetal(
+            gpa,
+            &metal_dev.?,
+            &photon_kernels.?,
+            final_w,
+            prompt_ids,
+            .hier_gen,
+            if (supports_recgen) .rec_gen else .hier_gen_meta,
+            opts.drift_tokens,
+            .{ .mode = .greedy },
+        )
+    else if (supports_recgen)
+        try calibrate.evalBpeRolloutDrift(gpa, final_w, &tok, opts.prompt, .hier_gen, .rec_gen, opts.drift_tokens)
     else
-        try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen, .hier_gen_meta, opts.drift_tokens);
-    const final_meta_drift: ?generation.DriftMetrics = if (supports_recgen)
-        try calibrate.evalBpeRolloutDrift(gpa, &final_w, &tok, opts.prompt, .hier_gen_meta, .rec_gen, opts.drift_tokens)
+        try calibrate.evalBpeRolloutDrift(gpa, final_w, &tok, opts.prompt, .hier_gen, .hier_gen_meta, opts.drift_tokens);
+    const final_meta_drift: ?generation.DriftMetrics = if (supports_recgen) (if (opts.backend == .metal)
+        try metal_distill.measureRolloutDriftMetal(
+            gpa,
+            &metal_dev.?,
+            &photon_kernels.?,
+            final_w,
+            prompt_ids,
+            .hier_gen_meta,
+            .rec_gen,
+            opts.drift_tokens,
+            .{ .mode = .greedy },
+        )
+    else
+        try calibrate.evalBpeRolloutDrift(gpa, final_w, &tok, opts.prompt, .hier_gen_meta, .rec_gen, opts.drift_tokens)) else null;
+
+    const final_hier_p1: ?[]u8 = if (opts.gen_tokens > 0)
+        try calibrate.generatePhotonBpeText(gpa, final_w, &tok, .hier_gen, opts.prompt, opts.gen_tokens)
     else
         null;
-
-    const final_hier_p1 = try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .hier_gen, opts.prompt, opts.gen_tokens);
-    defer gpa.free(final_hier_p1);
-    const final_rec_p1: ?[]u8 = if (supports_recgen)
-        try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .rec_gen, opts.prompt, opts.gen_tokens)
+    defer if (final_hier_p1) |s| gpa.free(s);
+    const final_rec_p1: ?[]u8 = if (opts.gen_tokens > 0 and supports_recgen)
+        try calibrate.generatePhotonBpeText(gpa, final_w, &tok, .rec_gen, opts.prompt, opts.gen_tokens)
     else
         null;
     defer if (final_rec_p1) |s| gpa.free(s);
-    const final_hier_p2 = try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .hier_gen, prompt2, opts.gen_tokens);
-    defer gpa.free(final_hier_p2);
-    const final_rec_p2: ?[]u8 = if (supports_recgen)
-        try calibrate.generatePhotonBpeText(gpa, &final_w, &tok, .rec_gen, prompt2, opts.gen_tokens)
+    const final_hier_p2: ?[]u8 = if (opts.gen_tokens > 0)
+        try calibrate.generatePhotonBpeText(gpa, final_w, &tok, .hier_gen, prompt2, opts.gen_tokens)
+    else
+        null;
+    defer if (final_hier_p2) |s| gpa.free(s);
+    const final_rec_p2: ?[]u8 = if (opts.gen_tokens > 0 and supports_recgen)
+        try calibrate.generatePhotonBpeText(gpa, final_w, &tok, .rec_gen, prompt2, opts.gen_tokens)
     else
         null;
     defer if (final_rec_p2) |s| gpa.free(s);
@@ -1956,7 +1863,7 @@ pub fn main(init: std.process.Init) !void {
     const final_eval = if (opts.backend == .metal) blk: {
         var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(gpa, &metal_dev.?, &train_kernels.?, &photon_kernels.?, null, target_cfg, .f32);
         defer eval_eng.deinit();
-        try eval_eng.uploadWeights(&final_w);
+        try eval_eng.uploadWeights(final_w);
         break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 8);
     } else if (phase2_summary) |p2| p2.val_eval else phase1_summary.val_eval;
     const total_toks = stage0_tokens + phase1_summary.tokens_processed + (if (phase2_summary) |p2| p2.tokens_processed else 0);
@@ -2004,9 +1911,11 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("  Teacher [p1]       : \"");
     try printEscaped(out, opts.prompt);
     try printEscaped(out, arm0_gen_text);
-    try out.writeAll("\"\n  Student HierGen[p1]: \"");
-    try printEscaped(out, opts.prompt);
-    try printEscaped(out, final_hier_p1);
+    if (final_hier_p1) |hp1| {
+        try out.writeAll("\"\n  Student HierGen[p1]: \"");
+        try printEscaped(out, opts.prompt);
+        try printEscaped(out, hp1);
+    }
     if (final_rec_p1) |rp1| {
         try out.writeAll("\"\n  Student RecGen [p1]: \"");
         try printEscaped(out, opts.prompt);
@@ -2015,9 +1924,11 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("\"\n  Teacher [p2]       : \"");
     try printEscaped(out, prompt2);
     try printEscaped(out, arm0_p2_text);
-    try out.writeAll("\"\n  Student HierGen[p2]: \"");
-    try printEscaped(out, prompt2);
-    try printEscaped(out, final_hier_p2);
+    if (final_hier_p2) |hp2| {
+        try out.writeAll("\"\n  Student HierGen[p2]: \"");
+        try printEscaped(out, prompt2);
+        try printEscaped(out, hp2);
+    }
     if (final_rec_p2) |rp2| {
         try out.writeAll("\"\n  Student RecGen [p2]: \"");
         try printEscaped(out, prompt2);
@@ -2032,7 +1943,7 @@ pub fn main(init: std.process.Init) !void {
             &train_kernels.?,
             &photon_kernels.?,
             &teacher_runner.?,
-            &final_w,
+            final_w,
             val_tokens,
             prompt_ids,
             opts,
@@ -2045,7 +1956,7 @@ pub fn main(init: std.process.Init) !void {
             &metal_dev.?,
             &train_kernels.?,
             &photon_kernels.?,
-            &final_w,
+            final_w,
             &unified_tok,
             val_tokens,
             opts,
@@ -2107,10 +2018,6 @@ fn runLongContextAudit(
     const jepa_cfg = photon.LossConfig{ .alpha = opts.alpha, .stop_grad_target = true, .rec_loss_mode = .jepa_smooth_l1 };
 
     const long_on = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, false);
-    const long_moe_lb = eval_eng.last_moe_lb_loss;
-    const long_moe_ent = eval_eng.last_moe_entropy;
-    const long_moe_rc = eval_eng.last_moe_router_cons_loss;
-    const long_moe_agree = eval_eng.last_moe_router_agree;
     const long_k0: ?refract.training.EvalMetrics = if (weights.config.sparse_recall_top_k > 0)
         try eval_eng.evalWindowsMetalWithRecall(long_windows, cos_cfg, 4, false, 0)
     else
@@ -2148,18 +2055,6 @@ fn runLongContextAudit(
             k0.token_nll,
             long_T,
             k0.perplexity,
-        });
-    }
-    if (weights.config.hasCoarseMoE()) {
-        const max_ent = @log(@as(f64, @floatFromInt(weights.config.moe_num_experts)));
-        try out.print("  enc[{d}] MoE routing stats   : moe_lb={d:.4}  entropy={d:.4}/{d:.4} ({d:.1}% of uniform)  router_cons={d:.4}  top_k_agree={d:.2}%\n", .{
-            weights.config.num_levels,
-            long_moe_lb,
-            long_moe_ent,
-            max_ent,
-            if (max_ent > 0.0) (long_moe_ent / max_ent) * 100.0 else 0.0,
-            long_moe_rc,
-            long_moe_agree * 100.0,
         });
     }
     try out.print("  val_nll_{d} (conv[1] ZEROED): {d:.4}  val_ppl_{d}_no_coarse = {d:.3}  (delta_nll={s}{d:.4}, delta_ppl={s}{d:.3} / {s}{d:.2}%)\n", .{

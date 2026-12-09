@@ -248,7 +248,6 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         session.counters.enc_decode_invocations[0] += 1;
         session.counters.cache_updates[0] += 1;
         session.counters.recgen_bottleneck_updates += 1;
-        session.counters.recordCoarseMoE(cfg, true);
 
         session.open_bottleneck_len = 0;
         @memcpy(session.active_rec_state[0], x_new_top);
@@ -329,7 +328,6 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
     session.counters.enc_decode_invocations[top_lvl] += 1;
     session.counters.cache_updates[top_lvl] += 1;
     session.counters.recgen_bottleneck_updates += 1;
-    session.counters.recordCoarseMoE(cfg, true);
 
     session.open_bottleneck_len = 0;
     @memcpy(session.active_rec_state[top_lvl], x_new_top);

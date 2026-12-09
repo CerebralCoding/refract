@@ -15,139 +15,6 @@ fn cloneHostTensor(allocator: std.mem.Allocator, src: *const HostTensor) Error!H
     return dst;
 }
 
-pub const MoeExpertWeights = struct {
-    w_gate: HostTensor, // [D_exp, D]
-    w_up: HostTensor, // [D_exp, D]
-    w_down: HostTensor, // [D, D_exp]
-
-    pub fn allocZeroed(allocator: std.mem.Allocator, d_model: usize, d_exp: usize) Error!MoeExpertWeights {
-        var w_gate = try HostTensor.allocZeroed(allocator, .f32, &.{ d_exp, d_model });
-        errdefer w_gate.deinit();
-        var w_up = try HostTensor.allocZeroed(allocator, .f32, &.{ d_exp, d_model });
-        errdefer w_up.deinit();
-        var w_down = try HostTensor.allocZeroed(allocator, .f32, &.{ d_model, d_exp });
-        errdefer w_down.deinit();
-        return .{ .w_gate = w_gate, .w_up = w_up, .w_down = w_down };
-    }
-
-    pub fn clone(self: *const MoeExpertWeights, allocator: std.mem.Allocator) Error!MoeExpertWeights {
-        var w_gate = try cloneHostTensor(allocator, &self.w_gate);
-        errdefer w_gate.deinit();
-        var w_up = try cloneHostTensor(allocator, &self.w_up);
-        errdefer w_up.deinit();
-        var w_down = try cloneHostTensor(allocator, &self.w_down);
-        errdefer w_down.deinit();
-        return .{ .w_gate = w_gate, .w_up = w_up, .w_down = w_down };
-    }
-
-    pub fn deinit(self: *MoeExpertWeights) void {
-        self.w_gate.deinit();
-        self.w_up.deinit();
-        self.w_down.deinit();
-    }
-
-    pub fn totalParams(self: *const MoeExpertWeights) u64 {
-        return @as(u64, @intCast(self.w_gate.desc.numel() catch unreachable)) +
-            @as(u64, @intCast(self.w_up.desc.numel() catch unreachable)) +
-            @as(u64, @intCast(self.w_down.desc.numel() catch unreachable));
-    }
-};
-
-pub const MoeLayerWeights = struct {
-    allocator: std.mem.Allocator,
-    router: HostTensor, // [E, D]
-    experts: []MoeExpertWeights, // length E
-    shared_experts: []MoeExpertWeights, // length S
-
-    pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!MoeLayerWeights {
-        const d = cfg.d_model;
-        const n_exp: usize = @intCast(cfg.moe_num_experts);
-        const n_shared: usize = @intCast(cfg.moe_num_shared_experts);
-        const d_exp: usize = @intCast(cfg.moe_intermediate_size);
-
-        var router = try HostTensor.allocZeroed(allocator, .f32, &.{ n_exp, d });
-        errdefer router.deinit();
-
-        const experts = try allocator.alloc(MoeExpertWeights, n_exp);
-        var exp_init: usize = 0;
-        errdefer {
-            for (experts[0..exp_init]) |*e| e.deinit();
-            allocator.free(experts);
-        }
-        for (experts) |*e| {
-            e.* = try MoeExpertWeights.allocZeroed(allocator, d, d_exp);
-            exp_init += 1;
-        }
-
-        const shared_experts = try allocator.alloc(MoeExpertWeights, n_shared);
-        var sh_init: usize = 0;
-        errdefer {
-            for (shared_experts[0..sh_init]) |*s| s.deinit();
-            allocator.free(shared_experts);
-        }
-        for (shared_experts) |*s| {
-            s.* = try MoeExpertWeights.allocZeroed(allocator, d, d_exp);
-            sh_init += 1;
-        }
-
-        return .{
-            .allocator = allocator,
-            .router = router,
-            .experts = experts,
-            .shared_experts = shared_experts,
-        };
-    }
-
-    pub fn clone(self: *const MoeLayerWeights, allocator: std.mem.Allocator) Error!MoeLayerWeights {
-        var router = try cloneHostTensor(allocator, &self.router);
-        errdefer router.deinit();
-
-        const experts = try allocator.alloc(MoeExpertWeights, self.experts.len);
-        var exp_init: usize = 0;
-        errdefer {
-            for (experts[0..exp_init]) |*e| e.deinit();
-            allocator.free(experts);
-        }
-        for (self.experts, 0..) |*src_e, i| {
-            experts[i] = try src_e.clone(allocator);
-            exp_init += 1;
-        }
-
-        const shared_experts = try allocator.alloc(MoeExpertWeights, self.shared_experts.len);
-        var sh_init: usize = 0;
-        errdefer {
-            for (shared_experts[0..sh_init]) |*s| s.deinit();
-            allocator.free(shared_experts);
-        }
-        for (self.shared_experts, 0..) |*src_s, i| {
-            shared_experts[i] = try src_s.clone(allocator);
-            sh_init += 1;
-        }
-
-        return .{
-            .allocator = allocator,
-            .router = router,
-            .experts = experts,
-            .shared_experts = shared_experts,
-        };
-    }
-
-    pub fn deinit(self: *MoeLayerWeights) void {
-        self.router.deinit();
-        for (self.experts) |*e| e.deinit();
-        self.allocator.free(self.experts);
-        for (self.shared_experts) |*s| s.deinit();
-        self.allocator.free(self.shared_experts);
-    }
-
-    pub fn totalParams(self: *const MoeLayerWeights) u64 {
-        var sum: u64 = @intCast(self.router.desc.numel() catch unreachable);
-        for (self.experts) |*e| sum += e.totalParams();
-        for (self.shared_experts) |*s| sum += s.totalParams();
-        return sum;
-    }
-};
-
 pub const TransformerLayerWeights = struct {
     attn_norm: HostTensor, // [D]
     w_q: HostTensor, // [n_heads * head_dim, D]
@@ -155,16 +22,11 @@ pub const TransformerLayerWeights = struct {
     w_v: HostTensor, // [n_kv_heads * head_dim, D]
     w_o: HostTensor, // [D, n_heads * head_dim]
     ffn_norm: HostTensor, // [D]
-    w_gate: HostTensor, // [d_ff, D] (or [0, 0] when moe != null)
-    w_up: HostTensor, // [d_ff, D] (or [0, 0] when moe != null)
-    w_down: HostTensor, // [D, d_ff] (or [0, 0] when moe != null)
-    moe: ?MoeLayerWeights = null,
+    w_gate: HostTensor, // [d_ff, D]
+    w_up: HostTensor, // [d_ff, D]
+    w_down: HostTensor, // [D, d_ff]
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!TransformerLayerWeights {
-        return allocZeroedWithMoE(allocator, cfg, false);
-    }
-
-    pub fn allocZeroedWithMoE(allocator: std.mem.Allocator, cfg: *const PhotonConfig, use_moe: bool) Error!TransformerLayerWeights {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -182,16 +44,12 @@ pub const TransformerLayerWeights = struct {
         errdefer w_o.deinit();
         var ffn_norm = try HostTensor.allocZeroed(allocator, .f32, &.{d});
         errdefer ffn_norm.deinit();
-
-        const is_moe = use_moe and cfg.moe_num_experts > 0;
-        var w_gate = try HostTensor.allocZeroed(allocator, .f32, if (is_moe) &.{ 0, 0 } else &.{ ff, d });
+        var w_gate = try HostTensor.allocZeroed(allocator, .f32, &.{ ff, d });
         errdefer w_gate.deinit();
-        var w_up = try HostTensor.allocZeroed(allocator, .f32, if (is_moe) &.{ 0, 0 } else &.{ ff, d });
+        var w_up = try HostTensor.allocZeroed(allocator, .f32, &.{ ff, d });
         errdefer w_up.deinit();
-        var w_down = try HostTensor.allocZeroed(allocator, .f32, if (is_moe) &.{ 0, 0 } else &.{ d, ff });
+        var w_down = try HostTensor.allocZeroed(allocator, .f32, &.{ d, ff });
         errdefer w_down.deinit();
-        var moe: ?MoeLayerWeights = if (is_moe) try MoeLayerWeights.allocZeroed(allocator, cfg) else null;
-        errdefer if (moe) |*m| m.deinit();
 
         return .{
             .attn_norm = attn_norm,
@@ -203,7 +61,6 @@ pub const TransformerLayerWeights = struct {
             .w_gate = w_gate,
             .w_up = w_up,
             .w_down = w_down,
-            .moe = moe,
         };
     }
 
@@ -226,8 +83,6 @@ pub const TransformerLayerWeights = struct {
         errdefer w_up.deinit();
         var w_down = try cloneHostTensor(allocator, &self.w_down);
         errdefer w_down.deinit();
-        var moe: ?MoeLayerWeights = if (self.moe) |*m| try m.clone(allocator) else null;
-        errdefer if (moe) |*m| m.deinit();
 
         return .{
             .attn_norm = attn_norm,
@@ -239,7 +94,6 @@ pub const TransformerLayerWeights = struct {
             .w_gate = w_gate,
             .w_up = w_up,
             .w_down = w_down,
-            .moe = moe,
         };
     }
 
@@ -253,10 +107,6 @@ pub const TransformerLayerWeights = struct {
         self.w_gate.deinit();
         self.w_up.deinit();
         self.w_down.deinit();
-        if (self.moe) |*m| {
-            m.deinit();
-            self.moe = null;
-        }
     }
 
     pub fn totalParams(self: *const TransformerLayerWeights) u64 {
@@ -275,9 +125,6 @@ pub const TransformerLayerWeights = struct {
         for (tensors) |t| {
             sum += @intCast(t.desc.numel() catch unreachable);
         }
-        if (self.moe) |*m| {
-            sum += m.totalParams();
-        }
         return sum;
     }
 };
@@ -288,10 +135,6 @@ pub const TransformerStackWeights = struct {
     final_norm: HostTensor, // [D]
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!TransformerStackWeights {
-        return allocZeroedWithMoE(allocator, cfg, false);
-    }
-
-    pub fn allocZeroedWithMoE(allocator: std.mem.Allocator, cfg: *const PhotonConfig, use_moe: bool) Error!TransformerStackWeights {
         const layers = try allocator.alloc(TransformerLayerWeights, cfg.n_layers);
         var initialized: usize = 0;
         errdefer {
@@ -300,7 +143,7 @@ pub const TransformerStackWeights = struct {
         }
 
         for (layers) |*layer| {
-            layer.* = try TransformerLayerWeights.allocZeroedWithMoE(allocator, cfg, use_moe);
+            layer.* = try TransformerLayerWeights.allocZeroed(allocator, cfg);
             initialized += 1;
         }
 
@@ -546,8 +389,7 @@ pub const LevelWeights = struct {
     ) Error!LevelWeights {
         var chunker = try ChunkerWeights.allocZeroed(allocator, cfg, lvl);
         errdefer chunker.deinit();
-        const is_top_moe = (lvl + 1 == cfg.num_levels and cfg.moe_num_experts > 0);
-        var encoder = try TransformerStackWeights.allocZeroedWithMoE(allocator, cfg, is_top_moe);
+        var encoder = try TransformerStackWeights.allocZeroed(allocator, cfg);
         errdefer encoder.deinit();
         var converter = try ConverterWeights.allocZeroed(allocator, cfg, lvl);
         errdefer converter.deinit();

@@ -1865,10 +1865,6 @@ pub const StepLossMetrics = struct {
     indexer_prose_loss: f64 = 0.0,
     indexer_needle_hit: f64 = 0.0,
     indexer_needle_count: usize = 0,
-    moe_lb_loss: f64 = 0.0,
-    moe_entropy: f64 = 0.0,
-    moe_router_cons_loss: f64 = 0.0,
-    moe_router_agree: f64 = 0.0,
 };
 
 pub const DistillLossConfig = struct {
@@ -1876,11 +1872,6 @@ pub const DistillLossConfig = struct {
     lambda_kl: f32 = 0.5,
     temperature: f32 = 2.0,
     loss_cfg: LossConfig = .{ .alpha = 0.25, .stop_grad_target = true },
-    moe_alpha_lb: f32 = 0.01,
-    moe_router_cons_weight: f32 = 0.0,
-    moe_router_cons_l1_weight: f32 = 0.5,
-    moe_router_cons_beta: f32 = 0.5,
-    moe_router_cons_stop_grad_enc: bool = true,
 };
 
 /// Single-sequence SIMD masked PHOTON forward + backward with combined CE + top-K KL distillation + `alpha * L_rec`.

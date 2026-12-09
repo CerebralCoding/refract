@@ -13,11 +13,12 @@ pub fn rmsNormVec(x: []const f32, weight: []const f32, eps: f32, out: []f32) voi
     const d = x.len;
     std.debug.assert(weight.len == d and out.len == d and d > 0);
 
-    var sum_sq: f32 = 0.0;
+    var sum_sq: f64 = 0.0;
     for (x) |v| {
-        sum_sq += v * v;
+        const vd: f64 = @floatCast(v);
+        sum_sq += vd * vd;
     }
-    const mean_sq = sum_sq / @as(f32, @floatFromInt(d));
+    const mean_sq: f32 = @floatCast(sum_sq / @as(f64, @floatFromInt(d)));
     const inv_rms: f32 = 1.0 / @sqrt(mean_sq + eps);
 
     for (0..d) |i| {
@@ -93,11 +94,11 @@ pub fn linear(
         const out_row = out[r * out_dim .. (r + 1) * out_dim];
         for (0..out_dim) |o| {
             const w_row = weight[o * in_dim .. (o + 1) * in_dim];
-            var acc: f32 = if (bias) |b| b[o] else 0.0;
+            var acc: f64 = if (bias) |b| @floatCast(b[o]) else 0.0;
             for (0..in_dim) |k| {
-                acc += x_row[k] * w_row[k];
+                acc += @as(f64, @floatCast(x_row[k])) * @as(f64, @floatCast(w_row[k]));
             }
-            out_row[o] = acc;
+            out_row[o] = @floatCast(acc);
         }
     }
 }
@@ -134,141 +135,7 @@ pub fn swigluFfn(
     linear(gate, w_down, null, rows, d_ff, d_model, out);
 }
 
-/// Deterministic FP32 top-k routing for Asymmetric Coarse MoE (ADR-0008):
-/// `router_logits = x_norm @ W_router^T`, `probs = softmax(router_logits)`, deterministic `top_k`
-/// selection (tie-break by lowest expert index), optional renormalization `w_i = p_i / sum_j p_j`.
-pub fn moeRouteRow(
-    x_row: []const f32,
-    w_router: []const f32,
-    num_experts: usize,
-    top_k: usize,
-    norm_topk_prob: bool,
-    out_ids: []u32,
-    out_weights: []f32,
-) void {
-    const d = x_row.len;
-    std.debug.assert(w_router.len == num_experts * d);
-    std.debug.assert(num_experts >= 1 and num_experts <= config_mod.MAX_MOE_EXPERTS);
-    std.debug.assert(top_k >= 1 and top_k <= num_experts and top_k <= config_mod.MAX_MOE_TOP_K);
-    std.debug.assert(out_ids.len >= top_k and out_weights.len >= top_k);
-
-    var probs: [config_mod.MAX_MOE_EXPERTS]f32 = undefined;
-    var max_logit: f32 = -std.math.inf(f32);
-    for (0..num_experts) |e| {
-        const w_row = w_router[e * d .. (e + 1) * d];
-        var dot: f32 = 0.0;
-        for (0..d) |k| dot += x_row[k] * w_row[k];
-        probs[e] = dot;
-        if (dot > max_logit) max_logit = dot;
-    }
-
-    var sum_exp: f32 = 0.0;
-    for (0..num_experts) |e| {
-        const ex = @exp(probs[e] - max_logit);
-        probs[e] = ex;
-        sum_exp += ex;
-    }
-    const inv_sum = 1.0 / sum_exp;
-    for (0..num_experts) |e| {
-        probs[e] *= inv_sum;
-    }
-
-    var used: [config_mod.MAX_MOE_EXPERTS]bool = @splat(false);
-    var weight_sum: f32 = 0.0;
-    for (0..top_k) |ki| {
-        var best_e: usize = 0;
-        var best_p: f32 = -std.math.inf(f32);
-        var found = false;
-        for (0..num_experts) |e| {
-            if (used[e]) continue;
-            const p = probs[e];
-            if (!found or p > best_p) {
-                best_e = e;
-                best_p = p;
-                found = true;
-            }
-        }
-        used[best_e] = true;
-        out_ids[ki] = @intCast(best_e);
-        out_weights[ki] = best_p;
-        weight_sum += best_p;
-    }
-
-    if (norm_topk_prob and weight_sum > 0.0) {
-        const inv_w = 1.0 / weight_sum;
-        for (0..top_k) |ki| {
-            out_weights[ki] *= inv_w;
-        }
-    }
-}
-
-/// Deterministic FP32 Asymmetric Coarse MoE FFN (ADR-0008):
-/// `y_moe = sum_{i in top_k} w_i * SwiGLU_i(u) + sum_{s in shared} SwiGLU_shared_s(u)`.
-pub fn moeFfn(
-    allocator: std.mem.Allocator,
-    u: []const f32,
-    moe: *const weights_mod.MoeLayerWeights,
-    rows: usize,
-    d_model: usize,
-    d_exp: usize,
-    top_k: usize,
-    norm_topk_prob: bool,
-    out: []f32,
-) Error!void {
-    std.debug.assert(u.len == rows * d_model and out.len == rows * d_model);
-    @memset(out, 0.0);
-    if (rows == 0) return;
-
-    const w_router = try moe.router.asSliceConst(f32);
-    const num_experts = moe.experts.len;
-    const exp_out = try allocator.alloc(f32, d_model);
-    defer allocator.free(exp_out);
-    const gate = try allocator.alloc(f32, d_exp);
-    defer allocator.free(gate);
-    const up = try allocator.alloc(f32, d_exp);
-    defer allocator.free(up);
-
-    var topk_ids: [config_mod.MAX_MOE_TOP_K]u32 = undefined;
-    var topk_weights: [config_mod.MAX_MOE_TOP_K]f32 = undefined;
-
-    for (0..rows) |r| {
-        const x_row = u[r * d_model .. (r + 1) * d_model];
-        const y_row = out[r * d_model .. (r + 1) * d_model];
-
-        moeRouteRow(x_row, w_router, num_experts, top_k, norm_topk_prob, &topk_ids, &topk_weights);
-
-        for (0..top_k) |ki| {
-            const e: usize = topk_ids[ki];
-            const w_i = topk_weights[ki];
-            const exp_w = &moe.experts[e];
-            linear(x_row, try exp_w.w_gate.asSliceConst(f32), null, 1, d_model, d_exp, gate);
-            linear(x_row, try exp_w.w_up.asSliceConst(f32), null, 1, d_model, d_exp, up);
-            for (0..d_exp) |h| {
-                const g = gate[h];
-                gate[h] = (g / (1.0 + @exp(-g))) * up[h];
-            }
-            linear(gate, try exp_w.w_down.asSliceConst(f32), null, 1, d_exp, d_model, exp_out);
-            for (0..d_model) |di| {
-                y_row[di] += w_i * exp_out[di];
-            }
-        }
-
-        for (moe.shared_experts) |*sh_w| {
-            linear(x_row, try sh_w.w_gate.asSliceConst(f32), null, 1, d_model, d_exp, gate);
-            linear(x_row, try sh_w.w_up.asSliceConst(f32), null, 1, d_model, d_exp, up);
-            for (0..d_exp) |h| {
-                const g = gate[h];
-                gate[h] = (g / (1.0 + @exp(-g))) * up[h];
-            }
-            linear(gate, try sh_w.w_down.asSliceConst(f32), null, 1, d_exp, d_model, exp_out);
-            for (0..d_model) |di| {
-                y_row[di] += exp_out[di];
-            }
-        }
-    }
-}
-
-/// Dispatches dense SwiGLU FFN or `enc[L]` Asymmetric Coarse MoE FFN for a Transformer layer.
+/// Dispatches dense SwiGLU FFN for a Transformer layer.
 pub fn layerFfnForward(
     allocator: std.mem.Allocator,
     cfg: *const PhotonConfig,
@@ -277,19 +144,6 @@ pub fn layerFfnForward(
     rows: usize,
     out: []f32,
 ) Error!void {
-    if (layer.moe) |*moe| {
-        return moeFfn(
-            allocator,
-            normed,
-            moe,
-            rows,
-            cfg.d_model,
-            cfg.moe_intermediate_size,
-            cfg.moe_top_k,
-            cfg.moe_norm_topk_prob,
-            out,
-        );
-    }
     const w_gate = try layer.w_gate.asSliceConst(f32);
     const w_up = try layer.w_up.asSliceConst(f32);
     const w_down = try layer.w_down.asSliceConst(f32);

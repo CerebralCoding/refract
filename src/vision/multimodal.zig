@@ -675,9 +675,6 @@ pub fn prefillMultimodalCpu(
             session.counters.encoder_invocations[lvl] += @intCast(num_full);
             session.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
             session.counters.cache_updates[lvl] += @intCast(num_full);
-            if (lvl == top_lvl) {
-                session.counters.recordCoarseMoE(cfg, false);
-            }
         }
 
         // Save trailing open states
@@ -828,7 +825,6 @@ pub fn prefillMultimodalCpu(
         session.counters.encoder_invocations[top_lvl] += @intCast(m_top);
         session.counters.enc_prefill_invocations[top_lvl] += @intCast(m_top);
         session.counters.cache_updates[top_lvl] += @intCast(m_top);
-        session.counters.recordCoarseMoE(cfg, false);
 
         // Encode any partial trailing text (< B) through lower levels to populate open states
         const tail_toks = plan.tail_open_tokens;

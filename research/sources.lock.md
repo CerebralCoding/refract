@@ -80,6 +80,7 @@
 | `HuggingFaceTB/SmolLM2-135M-Instruct` | `12fd25f77366fa6b3b4b768ec3050bf629380bac` | `apache-2.0` | `134,515,008` | Primary instruct pair |
 | `HuggingFaceTB/SmolLM2-360M` | `f8027fd0eaeea54caa13c31d31b9fdc459c38b49` | `apache-2.0` | `361,821,120` | Secondary 32-layer scale check |
 | `HuggingFaceTB/SmolLM2-360M-Instruct` | `a10cc1512eabd3dde888204e902eca88bddb4951` | `apache-2.0` | `361,821,120` | Secondary instruct pair |
+| `HuggingFaceTB/SmolLM2-1.7B` | `effd688a12921b4cc83e3312b6feb579f70f9c71` | `apache-2.0` | `1,711,376,384` | Rung 10 24-layer `1.7B` (`D=2048, 32:32` MHA) scale-up (local cache SHA-256: `model.safetensors` `1193528982f4ac0c0b707ce36fd7dc03a0ef6f3e1a432deb886dce2e90c300c0`, `config.json` `33397f6a...`) |
 | `Qwen/Qwen2.5-0.5B` | `060db6499f32faf8b98477b0a26969ef7d8b9987` | `apache-2.0` | `494,032,768` | Evaluated alternative |
 | `Qwen/Qwen3-0.6B` / `-Base` | `c1899de289a04d12100db370d81485cdf75e47ca` / `da87bfb608c14b7cf20ba1ce41287e8de496c0cd` | `apache-2.0` | `751,632,384` | Secondary Qwen3 architecture check |
 | `EleutherAI/pythia-160m` | `50f5173d932e8e61f858120bcb800b97af589f46` | `apache-2.0` | `212,654,688` | Control (untied emb, partial RoPE) |

@@ -9,6 +9,58 @@ pub const Provenance = schema.Provenance;
 pub const TensorEntry = schema.TensorEntry;
 pub const ExpectedManifest = schema.ExpectedManifest;
 
+const IO_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+pub const ReadFileChunkedError = std.Io.File.OpenError ||
+    std.Io.File.LengthError ||
+    std.Io.File.ReadPositionalError ||
+    std.mem.Allocator.Error;
+
+pub const WriteFileChunkedError = std.Io.File.OpenError ||
+    std.Io.File.WritePositionalError;
+
+/// Reads an entire file of arbitrary size (> 2 GiB safe on macOS/Darwin) in 64 MiB positional chunks.
+pub fn readFileAllocChunked(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    io: std.Io,
+    sub_path: []const u8,
+    comptime alignment: std.mem.Alignment,
+) ReadFileChunkedError![]align(alignment.toByteUnits()) u8 {
+    var file = try dir.openFile(io, sub_path, .{});
+    defer file.close(io);
+    const total_u64 = try file.length(io);
+    const total: usize = std.math.cast(usize, total_u64) orelse return error.OutOfMemory;
+    const buf = try allocator.alignedAlloc(u8, alignment, total);
+    errdefer allocator.free(buf);
+    var off: usize = 0;
+    while (off < total) {
+        const want = @min(IO_CHUNK_BYTES, total - off);
+        const got = try file.readPositional(io, &.{buf[off .. off + want]}, @intCast(off));
+        if (got == 0) break;
+        off += got;
+    }
+    return buf;
+}
+
+/// Writes an entire buffer of arbitrary size (> 2 GiB safe on macOS/Darwin) in 64 MiB positional chunks.
+pub fn writeFileChunked(
+    dir: std.Io.Dir,
+    io: std.Io,
+    sub_path: []const u8,
+    bytes: []const u8,
+) WriteFileChunkedError!void {
+    var file = try dir.createFile(io, sub_path, .{ .truncate = true });
+    defer file.close(io);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const want = @min(IO_CHUNK_BYTES, bytes.len - off);
+        const written = try file.writePositional(io, &.{bytes[off .. off + want]}, @intCast(off));
+        if (written == 0) return error.InputOutput;
+        off += written;
+    }
+}
+
 pub const TensorData = struct {
     name: []const u8,
     dtype: core.DType,
@@ -72,7 +124,7 @@ pub const CheckpointWriter = struct {
     pub const Error = ModelIoError || core.CoreError || std.mem.Allocator.Error;
 
     pub fn init(allocator: std.mem.Allocator, meta: HierarchyMeta, provenance: Provenance) Error!CheckpointWriter {
-        const version: u32 = if (meta.local_swa_window > 0 or meta.sparse_recall_top_k > 0 or meta.lightning_indexer_dim > 0 or meta.moe_num_experts > 0)
+        const version: u32 = if (meta.local_swa_window > 0 or meta.sparse_recall_top_k > 0 or meta.lightning_indexer_dim > 0)
             schema.FORMAT_VERSION_V2
         else
             schema.FORMAT_VERSION_V1;
@@ -201,12 +253,10 @@ pub const CheckpointWriter = struct {
 
         const has_vision = self.vision != null;
         const has_indexer = self.meta.lightning_indexer_dim > 0;
-        const has_coarse_moe = self.meta.moe_num_experts > 0;
         const meta_offset: u64 = schema.FIXED_HEADER_SIZE;
         const lm_meta_size: u64 = schema.META_BASE_SIZE + @as(u64, self.meta.num_levels) * schema.LEVEL_META_SIZE;
         const vision_end_rel: u64 = lm_meta_size + (if (has_vision) @as(u64, schema.VISION_HEADER_SIZE) else 0);
-        const indexer_end_rel: u64 = vision_end_rel + (if (has_indexer) @as(u64, schema.INDEXER_HEADER_SIZE) else 0);
-        const meta_size: u64 = indexer_end_rel + (if (has_coarse_moe) @as(u64, schema.COARSE_MOE_HEADER_SIZE) else 0);
+        const meta_size: u64 = vision_end_rel + (if (has_indexer) @as(u64, schema.INDEXER_HEADER_SIZE) else 0);
         const table_offset = std.math.add(u64, meta_offset, meta_size) catch return error.IntegerOverflow;
         const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
         const payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
@@ -225,7 +275,6 @@ pub const CheckpointWriter = struct {
         if (self.meta.local_swa_window > 0) flags |= schema.FLAG_HAS_SWA_WINDOW;
         if (self.meta.sparse_recall_top_k > 0) flags |= schema.FLAG_HAS_SPARSE_RECALL;
         if (has_indexer) flags |= schema.FLAG_HAS_LIGHTNING_INDEXER;
-        if (has_coarse_moe) flags |= schema.FLAG_HAS_COARSE_MOE;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -311,17 +360,6 @@ pub const CheckpointWriter = struct {
             // ioff + 4..8 already zero-initialized
         }
 
-        // Section B4: Optional CoarseMoEHeader (24 bytes, RFRT v2 with FLAG_HAS_COARSE_MOE)
-        if (has_coarse_moe) {
-            const moff: usize = meta_off + @as(usize, @intCast(indexer_end_rel));
-            writeU32Le(out, moff + 0, self.meta.moe_num_experts);
-            writeU32Le(out, moff + 4, self.meta.moe_top_k);
-            writeU32Le(out, moff + 8, self.meta.moe_num_shared_experts);
-            writeU32Le(out, moff + 12, self.meta.moe_intermediate_size);
-            out[moff + 16] = if (self.meta.moe_norm_topk_prob) 1 else 0;
-            // moff + 17..24 already zero-initialized
-        }
-
         // Section C: Tensor Directory Table + Section D: 64-byte aligned Payload
         var cursor: usize = @intCast(table_offset);
         const payload_base: usize = @intCast(payload_offset);
@@ -363,10 +401,10 @@ pub const CheckpointWriter = struct {
         dir: std.Io.Dir,
         io: std.Io,
         sub_path: []const u8,
-    ) (Error || std.Io.Dir.WriteFileError)!void {
+    ) (Error || WriteFileChunkedError)!void {
         const bytes = try self.writeToOwnedBytes(allocator);
         defer allocator.free(bytes);
-        try dir.writeFile(io, .{ .sub_path = sub_path, .data = bytes });
+        try writeFileChunked(dir, io, sub_path, bytes);
     }
 };
 
@@ -543,8 +581,8 @@ pub const CheckpointReader = struct {
         dir: std.Io.Dir,
         io: std.Io,
         sub_path: []const u8,
-    ) (OpenError || std.Io.Dir.ReadFileAllocError)!CheckpointReader {
-        const bytes = try dir.readFileAllocOptions(io, sub_path, allocator, .unlimited, .@"64", null);
+    ) (OpenError || ReadFileChunkedError)!CheckpointReader {
+        const bytes = try readFileAllocChunked(allocator, dir, io, sub_path, .@"64");
         errdefer allocator.free(bytes);
         return initFromStorage(allocator, .{ .owned_aligned = bytes });
     }

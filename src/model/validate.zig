@@ -250,7 +250,6 @@ fn parseHierarchyMeta(
     has_swa_flag: bool,
     has_sparse_recall_flag: bool,
     has_lightning_indexer_flag: bool,
-    has_coarse_moe_flag: bool,
 ) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
@@ -281,8 +280,7 @@ fn parseHierarchyMeta(
 
     const lm_meta_size = schema.META_BASE_SIZE + @as(usize, num_levels) * schema.LEVEL_META_SIZE;
     const vision_end = lm_meta_size + (if (has_vision) schema.VISION_HEADER_SIZE else 0);
-    const indexer_end = vision_end + (if (has_lightning_indexer_flag) schema.INDEXER_HEADER_SIZE else 0);
-    const expected_meta_size = indexer_end + (if (has_coarse_moe_flag) schema.COARSE_MOE_HEADER_SIZE else 0);
+    const expected_meta_size = vision_end + (if (has_lightning_indexer_flag) schema.INDEXER_HEADER_SIZE else 0);
     if (meta_bytes.len != expected_meta_size) {
         return error.InvalidMetadataSize;
     }
@@ -333,32 +331,13 @@ fn parseHierarchyMeta(
     }
 
     if (has_lightning_indexer_flag) {
-        const idx_bytes = meta_bytes[vision_end..indexer_end];
+        const idx_bytes = meta_bytes[vision_end..expected_meta_size];
         if (!checkAllZero(idx_bytes[4..8])) return error.NonZeroPadding;
         const raw_idx_dim: u32 = readU16Le(idx_bytes, 0);
         const raw_idx_heads: u32 = readU16Le(idx_bytes, 2);
         if (raw_idx_dim == 0 or raw_idx_heads == 0) return error.UnsupportedFlags;
         meta.lightning_indexer_dim = raw_idx_dim;
         meta.lightning_indexer_heads = raw_idx_heads;
-    }
-
-    if (has_coarse_moe_flag) {
-        const moe_bytes = meta_bytes[indexer_end..expected_meta_size];
-        if (!checkAllZero(moe_bytes[17..24])) return error.NonZeroPadding;
-        const moe_hdr = schema.CoarseMoEHeader{
-            .moe_num_experts = readU32Le(moe_bytes, 0),
-            .moe_top_k = readU32Le(moe_bytes, 4),
-            .moe_num_shared_experts = readU32Le(moe_bytes, 8),
-            .moe_intermediate_size = readU32Le(moe_bytes, 12),
-            .moe_norm_topk_prob = moe_bytes[16],
-        };
-        if (moe_hdr.moe_num_experts == 0) return error.UnsupportedFlags;
-        try moe_hdr.validate();
-        meta.moe_num_experts = moe_hdr.moe_num_experts;
-        meta.moe_top_k = moe_hdr.moe_top_k;
-        meta.moe_num_shared_experts = moe_hdr.moe_num_shared_experts;
-        meta.moe_intermediate_size = moe_hdr.moe_intermediate_size;
-        meta.moe_norm_topk_prob = (moe_hdr.moe_norm_topk_prob != 0);
     }
 
     try meta.validate();
@@ -400,11 +379,10 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     const has_swa_flag = (header.flags & schema.FLAG_HAS_SWA_WINDOW) != 0;
     const has_sparse_recall_flag = (header.flags & schema.FLAG_HAS_SPARSE_RECALL) != 0;
     const has_lightning_indexer_flag = (header.flags & schema.FLAG_HAS_LIGHTNING_INDEXER) != 0;
-    const has_coarse_moe_flag = (header.flags & schema.FLAG_HAS_COARSE_MOE) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_sparse_recall_flag, has_lightning_indexer_flag, has_coarse_moe_flag);
+    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_sparse_recall_flag, has_lightning_indexer_flag);
     const meta = parsed_meta.meta;
     const vision = parsed_meta.vision;
 

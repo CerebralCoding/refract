@@ -156,30 +156,6 @@ pub const MatrixOffset = struct {
     }
 };
 
-pub const MetalMoeLayerWeights = struct {
-    router: BufferSlice, // [E, D] exact FP32
-    routed_w_gate: MetalLinearWeight, // stacked [E * D_exp, D]
-    routed_w_up: MetalLinearWeight, // stacked [E * D_exp, D]
-    routed_w_down: MetalLinearWeight, // stacked [E * D, D_exp]
-    buffer: *const Buffer,
-    precision: WeightPrecision,
-    shared_w_gate: []const MatrixOffset,
-    shared_w_up: []const MatrixOffset,
-    shared_w_down: []const MatrixOffset,
-
-    pub fn sharedGate(self: MetalMoeLayerWeights, idx: usize) MetalLinearWeight {
-        return self.shared_w_gate[idx].linearWeight(self.buffer, self.precision);
-    }
-
-    pub fn sharedUp(self: MetalMoeLayerWeights, idx: usize) MetalLinearWeight {
-        return self.shared_w_up[idx].linearWeight(self.buffer, self.precision);
-    }
-
-    pub fn sharedDown(self: MetalMoeLayerWeights, idx: usize) MetalLinearWeight {
-        return self.shared_w_down[idx].linearWeight(self.buffer, self.precision);
-    }
-};
-
 pub const MetalTransformerLayerWeights = struct {
     attn_norm: BufferSlice,
     w_q: MetalLinearWeight,
@@ -190,7 +166,6 @@ pub const MetalTransformerLayerWeights = struct {
     w_gate: MetalLinearWeight,
     w_up: MetalLinearWeight,
     w_down: MetalLinearWeight,
-    moe: ?MetalMoeLayerWeights = null,
 };
 
 pub const MetalChunkerSlices = union(enum) {
@@ -240,17 +215,6 @@ pub const MetalStackSlices = struct {
 
     pub fn layerWeights(self: MetalStackSlices, layer_idx: usize) MetalTransformerLayerWeights {
         const off = self.layers[layer_idx];
-        const moe: ?MetalMoeLayerWeights = if (off.moe) |mo| .{
-            .router = BufferSlice.at(self.buffer, mo.router),
-            .routed_w_gate = mo.routed_w_gate.linearWeight(self.buffer, self.precision),
-            .routed_w_up = mo.routed_w_up.linearWeight(self.buffer, self.precision),
-            .routed_w_down = mo.routed_w_down.linearWeight(self.buffer, self.precision),
-            .buffer = self.buffer,
-            .precision = self.precision,
-            .shared_w_gate = mo.shared_w_gate,
-            .shared_w_up = mo.shared_w_up,
-            .shared_w_down = mo.shared_w_down,
-        } else null;
         return .{
             .attn_norm = BufferSlice.at(self.buffer, off.attn_norm),
             .w_q = off.w_q.linearWeight(self.buffer, self.precision),
@@ -261,28 +225,11 @@ pub const MetalStackSlices = struct {
             .w_gate = off.w_gate.linearWeight(self.buffer, self.precision),
             .w_up = off.w_up.linearWeight(self.buffer, self.precision),
             .w_down = off.w_down.linearWeight(self.buffer, self.precision),
-            .moe = moe,
         };
     }
 
     pub fn finalNorm(self: MetalStackSlices) BufferSlice {
         return BufferSlice.at(self.buffer, self.final_norm_offset);
-    }
-};
-
-pub const MoeLayerOffsets = struct {
-    router: u64,
-    routed_w_gate: MatrixOffset,
-    routed_w_up: MatrixOffset,
-    routed_w_down: MatrixOffset,
-    shared_w_gate: []MatrixOffset,
-    shared_w_up: []MatrixOffset,
-    shared_w_down: []MatrixOffset,
-
-    fn deinit(self: *MoeLayerOffsets, allocator: std.mem.Allocator) void {
-        if (self.shared_w_gate.len > 0) allocator.free(self.shared_w_gate);
-        if (self.shared_w_up.len > 0) allocator.free(self.shared_w_up);
-        if (self.shared_w_down.len > 0) allocator.free(self.shared_w_down);
     }
 };
 
@@ -296,7 +243,6 @@ pub const LayerOffsets = struct {
     w_gate: MatrixOffset,
     w_up: MatrixOffset,
     w_down: MatrixOffset,
-    moe: ?MoeLayerOffsets = null,
 };
 
 const StackOffsets = struct {
@@ -304,9 +250,6 @@ const StackOffsets = struct {
     final_norm: u64,
 
     fn deinit(self: *StackOffsets, allocator: std.mem.Allocator) void {
-        for (self.layers) |*l| {
-            if (l.moe) |*m| m.deinit(allocator);
-        }
         allocator.free(self.layers);
     }
 };
@@ -415,91 +358,26 @@ const GroupBuilder = struct {
     }
 
     fn reserveStack(self: *GroupBuilder, allocator: std.mem.Allocator, cfg: *const PhotonConfig) WeightsError!StackOffsets {
-        return self.reserveStackWithMoE(allocator, cfg, false);
-    }
-
-    fn reserveStackWithMoE(self: *GroupBuilder, allocator: std.mem.Allocator, cfg: *const PhotonConfig, use_moe: bool) WeightsError!StackOffsets {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const ff = cfg.d_ff;
-        const is_moe = use_moe and cfg.moe_num_experts > 0;
 
         const layers = try allocator.alloc(LayerOffsets, cfg.n_layers);
-        var layers_init: usize = 0;
-        errdefer {
-            for (layers[0..layers_init]) |*l| {
-                if (l.moe) |*m| m.deinit(allocator);
-            }
-            allocator.free(layers);
-        }
+        errdefer allocator.free(layers);
 
         for (layers) |*layer| {
-            const attn_norm = try self.reserveF32(d);
-            const w_q = try self.reserveLinear(q_dim, d);
-            const w_k = try self.reserveLinear(kv_dim, d);
-            const w_v = try self.reserveLinear(kv_dim, d);
-            const w_o = try self.reserveLinear(d, q_dim);
-            const ffn_norm = try self.reserveF32(d);
-            if (is_moe) {
-                const n_exp: usize = @intCast(cfg.moe_num_experts);
-                const n_shared: usize = @intCast(cfg.moe_num_shared_experts);
-                const d_exp: usize = @intCast(cfg.moe_intermediate_size);
-
-                // Router stays exact FP32 (tiny `[E, D]` matrix, zero routing quantization drift).
-                const router = try self.reserveF32(n_exp * d);
-                const routed_w_gate = try self.reserveLinear(n_exp * d_exp, d);
-                const routed_w_up = try self.reserveLinear(n_exp * d_exp, d);
-                const routed_w_down = try self.reserveLinear(n_exp * d, d_exp);
-
-                const shared_w_gate: []MatrixOffset = if (n_shared > 0) try allocator.alloc(MatrixOffset, n_shared) else &.{};
-                errdefer if (shared_w_gate.len > 0) allocator.free(shared_w_gate);
-                const shared_w_up: []MatrixOffset = if (n_shared > 0) try allocator.alloc(MatrixOffset, n_shared) else &.{};
-                errdefer if (shared_w_up.len > 0) allocator.free(shared_w_up);
-                const shared_w_down: []MatrixOffset = if (n_shared > 0) try allocator.alloc(MatrixOffset, n_shared) else &.{};
-                errdefer if (shared_w_down.len > 0) allocator.free(shared_w_down);
-
-                for (0..n_shared) |s| {
-                    shared_w_gate[s] = try self.reserveLinear(d_exp, d);
-                    shared_w_up[s] = try self.reserveLinear(d_exp, d);
-                    shared_w_down[s] = try self.reserveLinear(d, d_exp);
-                }
-
-                layer.* = .{
-                    .attn_norm = attn_norm,
-                    .w_q = w_q,
-                    .w_k = w_k,
-                    .w_v = w_v,
-                    .w_o = w_o,
-                    .ffn_norm = ffn_norm,
-                    .w_gate = .{ .data = 0, .scales = 0 },
-                    .w_up = .{ .data = 0, .scales = 0 },
-                    .w_down = .{ .data = 0, .scales = 0 },
-                    .moe = .{
-                        .router = router,
-                        .routed_w_gate = routed_w_gate,
-                        .routed_w_up = routed_w_up,
-                        .routed_w_down = routed_w_down,
-                        .shared_w_gate = shared_w_gate,
-                        .shared_w_up = shared_w_up,
-                        .shared_w_down = shared_w_down,
-                    },
-                };
-            } else {
-                layer.* = .{
-                    .attn_norm = attn_norm,
-                    .w_q = w_q,
-                    .w_k = w_k,
-                    .w_v = w_v,
-                    .w_o = w_o,
-                    .ffn_norm = ffn_norm,
-                    .w_gate = try self.reserveLinear(ff, d),
-                    .w_up = try self.reserveLinear(ff, d),
-                    .w_down = try self.reserveLinear(d, ff),
-                    .moe = null,
-                };
-            }
-            layers_init += 1;
+            layer.* = .{
+                .attn_norm = try self.reserveF32(d),
+                .w_q = try self.reserveLinear(q_dim, d),
+                .w_k = try self.reserveLinear(kv_dim, d),
+                .w_v = try self.reserveLinear(kv_dim, d),
+                .w_o = try self.reserveLinear(d, q_dim),
+                .ffn_norm = try self.reserveF32(d),
+                .w_gate = try self.reserveLinear(ff, d),
+                .w_up = try self.reserveLinear(ff, d),
+                .w_down = try self.reserveLinear(d, ff),
+            };
         }
         const final_norm = try self.reserveF32(d);
         return .{
@@ -620,40 +498,9 @@ fn writeStackFromPhoton(
         try writeHostLinearAt(allocator, dst_bytes, lo.w_v, precision, &layer.w_v, kv_dim, d);
         try writeHostLinearAt(allocator, dst_bytes, lo.w_o, precision, &layer.w_o, d, q_dim);
         try writeHostTensorAt(dst_bytes, lo.ffn_norm, &layer.ffn_norm);
-        if (lo.moe) |mo| {
-            const src_moe = &(layer.moe orelse return error.MissingTensor);
-            const d_exp: usize = @intCast(cfg.moe_intermediate_size);
-            try writeHostTensorAt(dst_bytes, mo.router, &src_moe.router);
-            const elem_bytes: u64 = if (precision.isQuantizedI8()) @sizeOf(i8) else @sizeOf(f32);
-            const gu_data_stride: u64 = @as(u64, @intCast(d_exp * d)) * elem_bytes;
-            const gu_scale_stride: u64 = @as(u64, @intCast(d_exp)) * @sizeOf(f32);
-            const dn_data_stride: u64 = @as(u64, @intCast(d * d_exp)) * elem_bytes;
-            const dn_scale_stride: u64 = @as(u64, @intCast(d)) * @sizeOf(f32);
-            for (src_moe.experts, 0..) |*exp_w, e| {
-                const e_u64: u64 = @intCast(e);
-                try writeHostLinearAt(allocator, dst_bytes, .{
-                    .data = mo.routed_w_gate.data + e_u64 * gu_data_stride,
-                    .scales = if (precision.isQuantizedI8()) mo.routed_w_gate.scales + e_u64 * gu_scale_stride else 0,
-                }, precision, &exp_w.w_gate, d_exp, d);
-                try writeHostLinearAt(allocator, dst_bytes, .{
-                    .data = mo.routed_w_up.data + e_u64 * gu_data_stride,
-                    .scales = if (precision.isQuantizedI8()) mo.routed_w_up.scales + e_u64 * gu_scale_stride else 0,
-                }, precision, &exp_w.w_up, d_exp, d);
-                try writeHostLinearAt(allocator, dst_bytes, .{
-                    .data = mo.routed_w_down.data + e_u64 * dn_data_stride,
-                    .scales = if (precision.isQuantizedI8()) mo.routed_w_down.scales + e_u64 * dn_scale_stride else 0,
-                }, precision, &exp_w.w_down, d, d_exp);
-            }
-            for (src_moe.shared_experts, 0..) |*sh_w, s| {
-                try writeHostLinearAt(allocator, dst_bytes, mo.shared_w_gate[s], precision, &sh_w.w_gate, d_exp, d);
-                try writeHostLinearAt(allocator, dst_bytes, mo.shared_w_up[s], precision, &sh_w.w_up, d_exp, d);
-                try writeHostLinearAt(allocator, dst_bytes, mo.shared_w_down[s], precision, &sh_w.w_down, d, d_exp);
-            }
-        } else {
-            try writeHostLinearAt(allocator, dst_bytes, lo.w_gate, precision, &layer.w_gate, ff, d);
-            try writeHostLinearAt(allocator, dst_bytes, lo.w_up, precision, &layer.w_up, ff, d);
-            try writeHostLinearAt(allocator, dst_bytes, lo.w_down, precision, &layer.w_down, d, ff);
-        }
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_gate, precision, &layer.w_gate, ff, d);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_up, precision, &layer.w_up, ff, d);
+        try writeHostLinearAt(allocator, dst_bytes, lo.w_down, precision, &layer.w_down, d, ff);
     }
     try writeHostTensorAt(dst_bytes, offsets.final_norm, &stack.final_norm);
 }
@@ -775,41 +622,9 @@ fn writeStackFromReader(
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_v, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_o, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
         try writeReaderTensorAt(dst_bytes, lo.ffn_norm, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &.{d});
-        if (lo.moe) |mo| {
-            const n_exp: usize = @intCast(cfg.moe_num_experts);
-            const n_shared: usize = @intCast(cfg.moe_num_shared_experts);
-            const d_exp: usize = @intCast(cfg.moe_intermediate_size);
-            try writeReaderTensorAt(dst_bytes, mo.router, reader, "level.{d}." ++ role ++ ".layers.{d}.moe.router.weight", .{ l1, i }, &.{ n_exp, d });
-            const elem_bytes: u64 = if (precision.isQuantizedI8()) @sizeOf(i8) else @sizeOf(f32);
-            const gu_data_stride: u64 = @as(u64, @intCast(d_exp * d)) * elem_bytes;
-            const gu_scale_stride: u64 = @as(u64, @intCast(d_exp)) * @sizeOf(f32);
-            const dn_data_stride: u64 = @as(u64, @intCast(d * d_exp)) * elem_bytes;
-            const dn_scale_stride: u64 = @as(u64, @intCast(d)) * @sizeOf(f32);
-            for (0..n_exp) |e| {
-                const e_u64: u64 = @intCast(e);
-                try writeReaderLinearAt(allocator, dst_bytes, .{
-                    .data = mo.routed_w_gate.data + e_u64 * gu_data_stride,
-                    .scales = if (precision.isQuantizedI8()) mo.routed_w_gate.scales + e_u64 * gu_scale_stride else 0,
-                }, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_gate", .{ l1, i, e }, d_exp, d);
-                try writeReaderLinearAt(allocator, dst_bytes, .{
-                    .data = mo.routed_w_up.data + e_u64 * gu_data_stride,
-                    .scales = if (precision.isQuantizedI8()) mo.routed_w_up.scales + e_u64 * gu_scale_stride else 0,
-                }, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_up", .{ l1, i, e }, d_exp, d);
-                try writeReaderLinearAt(allocator, dst_bytes, .{
-                    .data = mo.routed_w_down.data + e_u64 * dn_data_stride,
-                    .scales = if (precision.isQuantizedI8()) mo.routed_w_down.scales + e_u64 * dn_scale_stride else 0,
-                }, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_down", .{ l1, i, e }, d, d_exp);
-            }
-            for (0..n_shared) |s| {
-                try writeReaderLinearAt(allocator, dst_bytes, mo.shared_w_gate[s], precision, reader, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_gate", .{ l1, i, s }, d_exp, d);
-                try writeReaderLinearAt(allocator, dst_bytes, mo.shared_w_up[s], precision, reader, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_up", .{ l1, i, s }, d_exp, d);
-                try writeReaderLinearAt(allocator, dst_bytes, mo.shared_w_down[s], precision, reader, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_down", .{ l1, i, s }, d, d_exp);
-            }
-        } else {
-            try writeReaderLinearAt(allocator, dst_bytes, lo.w_gate, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
-            try writeReaderLinearAt(allocator, dst_bytes, lo.w_up, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
-            try writeReaderLinearAt(allocator, dst_bytes, lo.w_down, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, d, ff);
-        }
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_gate, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_up, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
+        try writeReaderLinearAt(allocator, dst_bytes, lo.w_down, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, d, ff);
     }
     try writeReaderTensorAt(dst_bytes, offsets.final_norm, reader, "level.{d}." ++ role ++ ".final_norm.weight", .{l1}, &.{d});
 }
@@ -971,9 +786,9 @@ pub const MetalPhotonWeights = struct {
                 le_init += 1;
             }
 
-            // Core decode group: top chunker/encoder (including enc[L] MoE if enabled), all converters/decoders, dec_embed, lm_head, start_latent
+            // Core decode group: top chunker/encoder, all converters/decoders, dec_embed, lm_head, start_latent
             const top_chunker_offset = try core_b.reserveChunker(cfg, top_lvl);
-            var top_encoder_offset = try core_b.reserveStackWithMoE(allocator, cfg, cfg.moe_num_experts > 0);
+            var top_encoder_offset = try core_b.reserveStack(allocator, cfg);
             errdefer top_encoder_offset.deinit(allocator);
 
             const converters = try allocator.alloc(ConverterOffsets, num_levels);
@@ -1307,225 +1122,6 @@ pub const MetalPhotonWeights = struct {
         var reader = try model.CheckpointReader.openBorrowed(allocator, bytes);
         defer reader.deinit();
         return uploadFromCheckpointReader(allocator, device, &reader, options);
-    }
-
-    /// Streams deterministic synthetic benchmark weights (`is_synthetic_fixture = true`) directly
-    /// into Metal residency groups without materializing a full FP32 host weight copy.
-    /// Intended strictly for on-device hardware throughput & memory benchmarks (e.g. multi-billion MoE).
-    pub fn uploadSyntheticBenchWeights(
-        allocator: std.mem.Allocator,
-        device: *Device,
-        cfg: PhotonConfig,
-        seed: u64,
-        options: UploadOptions,
-    ) WeightsError!MetalPhotonWeights {
-        try cfg.validate();
-        const num_levels = cfg.num_levels;
-        const top_lvl = num_levels - 1;
-        const d = cfg.d_model;
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        const ff = cfg.d_ff;
-        const precision = options.precision;
-
-        var plan = try LayoutPlan.init(allocator, &cfg, precision);
-        errdefer plan.deinit(allocator);
-
-        const Helper = struct {
-            fn nextU64(state: *u64) u64 {
-                state.* +%= 0x9e3779b97f4a7c15;
-                var z = state.*;
-                z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
-                z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
-                return z ^ (z >> 31);
-            }
-            fn fillF32(dst_bytes: []u8, offset: u64, count: usize, scale: f32, state: *u64) void {
-                const off: usize = @intCast(offset);
-                const slice: []f32 = @alignCast(std.mem.bytesAsSlice(f32, dst_bytes[off .. off + count * @sizeOf(f32)]));
-                for (slice) |*v| {
-                    const bits: u32 = @truncate(nextU64(state) >> 40);
-                    const u: f32 = (@as(f32, @floatFromInt(bits)) / 16777215.0) * 2.0 - 1.0;
-                    v.* = u * scale;
-                }
-            }
-            fn fillOnes(dst_bytes: []u8, offset: u64, count: usize) void {
-                const off: usize = @intCast(offset);
-                const slice: []f32 = @alignCast(std.mem.bytesAsSlice(f32, dst_bytes[off .. off + count * @sizeOf(f32)]));
-                @memset(slice, 1.0);
-            }
-            fn fillLinear(dst_bytes: []u8, mo: MatrixOffset, prec: WeightPrecision, rows: usize, cols: usize, scale: f32, state: *u64) void {
-                const total = rows * cols;
-                if (!prec.isQuantizedI8()) {
-                    fillF32(dst_bytes, mo.data, total, scale, state);
-                    return;
-                }
-                const d_off: usize = @intCast(mo.data);
-                const q_dst = dst_bytes[d_off .. d_off + total];
-                // Fill 8 bytes at a time from SplitMix64 (fast for multi-billion matrices; keeps weights in [-96, 95]).
-                var i: usize = 0;
-                while (i + 8 <= total) : (i += 8) {
-                    var r = nextU64(state);
-                    inline for (0..8) |b| {
-                        const raw: u8 = @truncate(r);
-                        const signed_val: i8 = @as(i8, @intCast(@as(i16, @intCast(raw % 191)) - 95));
-                        q_dst[i + b] = @bitCast(signed_val);
-                        r >>= 8;
-                    }
-                }
-                while (i < total) : (i += 1) {
-                    const raw: u8 = @truncate(nextU64(state));
-                    const signed_val: i8 = @as(i8, @intCast(@as(i16, @intCast(raw % 191)) - 95));
-                    q_dst[i] = @bitCast(signed_val);
-                }
-                const s_off: usize = @intCast(mo.scales);
-                const s_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, dst_bytes[s_off .. s_off + rows * @sizeOf(f32)]));
-                const row_scale = scale / 127.0;
-                @memset(s_dst, row_scale);
-            }
-            fn fillStack(dst_bytes: []u8, stack: *const StackOffsets, c: *const PhotonConfig, prec: WeightPrecision, state: *u64) void {
-                const sd: f32 = 0.5 / @sqrt(@as(f32, @floatFromInt(c.d_model)));
-                const sff: f32 = 0.5 / @sqrt(@as(f32, @floatFromInt(c.d_ff)));
-                const qd = c.n_heads * c.head_dim;
-                const kvd = c.n_kv_heads * c.head_dim;
-                for (stack.layers) |lo| {
-                    fillOnes(dst_bytes, lo.attn_norm, c.d_model);
-                    fillLinear(dst_bytes, lo.w_q, prec, qd, c.d_model, sd, state);
-                    fillLinear(dst_bytes, lo.w_k, prec, kvd, c.d_model, sd, state);
-                    fillLinear(dst_bytes, lo.w_v, prec, kvd, c.d_model, sd, state);
-                    fillLinear(dst_bytes, lo.w_o, prec, c.d_model, qd, sd, state);
-                    fillOnes(dst_bytes, lo.ffn_norm, c.d_model);
-                    if (lo.moe) |mo| {
-                        const n_exp: usize = @intCast(c.moe_num_experts);
-                        const d_exp: usize = @intCast(c.moe_intermediate_size);
-                        const sexp: f32 = 0.5 / @sqrt(@as(f32, @floatFromInt(d_exp)));
-                        fillF32(dst_bytes, mo.router, n_exp * c.d_model, sd, state);
-                        fillLinear(dst_bytes, mo.routed_w_gate, prec, n_exp * d_exp, c.d_model, sd, state);
-                        fillLinear(dst_bytes, mo.routed_w_up, prec, n_exp * d_exp, c.d_model, sd, state);
-                        fillLinear(dst_bytes, mo.routed_w_down, prec, n_exp * c.d_model, d_exp, sexp, state);
-                        for (0..mo.shared_w_gate.len) |s| {
-                            fillLinear(dst_bytes, mo.shared_w_gate[s], prec, d_exp, c.d_model, sd, state);
-                            fillLinear(dst_bytes, mo.shared_w_up[s], prec, d_exp, c.d_model, sd, state);
-                            fillLinear(dst_bytes, mo.shared_w_down[s], prec, c.d_model, d_exp, sexp, state);
-                        }
-                    } else {
-                        fillLinear(dst_bytes, lo.w_gate, prec, c.d_ff, c.d_model, sd, state);
-                        fillLinear(dst_bytes, lo.w_up, prec, c.d_ff, c.d_model, sd, state);
-                        fillLinear(dst_bytes, lo.w_down, prec, c.d_model, c.d_ff, sff, state);
-                    }
-                }
-                fillOnes(dst_bytes, stack.final_norm, c.d_model);
-            }
-            fn fillChunker(dst_bytes: []u8, co: ChunkerOffsets, c: *const PhotonConfig, lvl: usize, prec: WeightPrecision, state: *u64) void {
-                const flat_in = c.chunk_sizes[lvl] * c.chunkerInputDim(lvl);
-                const sc: f32 = 0.5 / @sqrt(@as(f32, @floatFromInt(flat_in)));
-                switch (co) {
-                    .concat => {},
-                    .rmsnorm_linear => |o| {
-                        fillOnes(dst_bytes, o.norm_weight, flat_in);
-                        fillLinear(dst_bytes, o.proj_weight, prec, c.d_model, flat_in, sc, state);
-                        fillF32(dst_bytes, o.proj_bias, c.d_model, 0.02, state);
-                    },
-                    .pos_linear => |o| {
-                        fillF32(dst_bytes, o.pos_emb, flat_in, 0.02, state);
-                        fillLinear(dst_bytes, o.proj_weight, prec, c.d_model, flat_in, sc, state);
-                        fillF32(dst_bytes, o.proj_bias, c.d_model, 0.02, state);
-                    },
-                    .linear => |o| {
-                        fillLinear(dst_bytes, o.proj_weight, prec, c.d_model, flat_in, sc, state);
-                        fillF32(dst_bytes, o.proj_bias, c.d_model, 0.02, state);
-                    },
-                }
-            }
-        };
-
-        var rng_state: u64 = seed;
-        _ = q_dim;
-        _ = kv_dim;
-        _ = ff;
-
-        const tracked_before = device.accounting.totalAllocatedBytes();
-        const driver_before = device.driverCurrentAllocatedBytes();
-
-        const finalized = blk: {
-            var lower_staging = try device.allocShared(plan.lower_builder.totalLogicalBytes());
-            defer lower_staging.deinit();
-            const lower_bytes = try lower_staging.asBytesMut();
-            @memset(lower_bytes, 0);
-
-            Helper.fillF32(lower_bytes, plan.enc_embed_offset, cfg.vocab_size * cfg.d_0_enc, 0.05, &rng_state);
-            for (0..top_lvl) |lvl| {
-                Helper.fillChunker(lower_bytes, plan.lower_chunker_offsets[lvl], &cfg, lvl, precision, &rng_state);
-                Helper.fillStack(lower_bytes, &plan.lower_encoder_offsets[lvl], &cfg, precision, &rng_state);
-            }
-
-            var core_staging = try device.allocShared(plan.core_builder.totalLogicalBytes());
-            defer core_staging.deinit();
-            const core_bytes = try core_staging.asBytesMut();
-            @memset(core_bytes, 0);
-
-            Helper.fillChunker(core_bytes, plan.top_chunker_offset, &cfg, top_lvl, precision, &rng_state);
-            Helper.fillStack(core_bytes, &plan.top_encoder_offset, &cfg, precision, &rng_state);
-            for (0..num_levels) |lvl| {
-                const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
-                Helper.fillLinear(core_bytes, plan.converter_offsets[lvl].weight, precision, expanded, d, 0.5 / @sqrt(@as(f32, @floatFromInt(d))), &rng_state);
-                Helper.fillF32(core_bytes, plan.converter_offsets[lvl].bias, expanded, 0.02, &rng_state);
-                Helper.fillStack(core_bytes, &plan.decoder_offsets[lvl], &cfg, precision, &rng_state);
-            }
-            Helper.fillF32(core_bytes, plan.dec_embed_offset, cfg.vocab_size * cfg.d0Dec(), 0.05, &rng_state);
-            Helper.fillLinear(core_bytes, plan.lm_head_offset, precision, cfg.vocab_size, cfg.d0Dec(), 0.05, &rng_state);
-            if (cfg.start_latent_mode == .learned) {
-                Helper.fillF32(core_bytes, plan.start_latent_offset, d, 0.02, &rng_state);
-            }
-
-            var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
-            errdefer lower_buf.deinit();
-            var core_buf = try finalizeGroupBuffer(device, &core_staging, options.storage_mode);
-            errdefer core_buf.deinit();
-            break :blk .{ .lower = lower_buf, .core = core_buf };
-        };
-
-        const tracked_after = device.accounting.totalAllocatedBytes();
-        const driver_after = device.driverCurrentAllocatedBytes();
-
-        const start_latent_omit = if (cfg.start_latent_mode == .zeros) try checkedBytes(d) else 0;
-        const core_tensor_bytes = plan.core_builder.tensor_bytes - start_latent_omit;
-        const core_fp32_bytes = plan.core_builder.fp32_reference_bytes - start_latent_omit;
-
-        return .{
-            .allocator = allocator,
-            .device = device,
-            .config = cfg,
-            .storage_mode = options.storage_mode,
-            .precision = precision,
-            .is_synthetic_fixture = true,
-            .lower_encoder_buf = finalized.lower,
-            .enc_embed_offset = plan.enc_embed_offset,
-            .lower_chunker_offsets = plan.lower_chunker_offsets,
-            .lower_encoder_offsets = plan.lower_encoder_offsets,
-            .core_decode_buf = finalized.core,
-            .top_chunker_offset = plan.top_chunker_offset,
-            .top_encoder_offset = plan.top_encoder_offset,
-            .converter_offsets = plan.converter_offsets,
-            .decoder_offsets = plan.decoder_offsets,
-            .dec_embed_offset = plan.dec_embed_offset,
-            .lm_head_offset = plan.lm_head_offset,
-            .start_latent_offset = plan.start_latent_offset,
-            .indexer_w_q_offset = plan.indexer_w_q_offset,
-            .indexer_w_k_offset = plan.indexer_w_k_offset,
-            .indexer_w_head_offset = plan.indexer_w_head_offset,
-            .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
-            .core_decode_tensor_bytes = core_tensor_bytes,
-            .lower_encoder_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
-            .core_decode_fp32_reference_bytes = core_fp32_bytes,
-            .linear_fp32_bytes = plan.lower_builder.linear_fp32_bytes + plan.core_builder.linear_fp32_bytes,
-            .linear_quantized_bytes = plan.lower_builder.linear_quantized_bytes + plan.core_builder.linear_quantized_bytes,
-            .quantized_matrix_count = plan.lower_builder.quantized_matrix_count + plan.core_builder.quantized_matrix_count,
-            .tracked_allocated_bytes_delta = tracked_after -| tracked_before,
-            .driver_allocated_bytes_delta = driver_after -| driver_before,
-            .lower_encoder_bytes_released = 0,
-            .lower_encoder_tensor_bytes_released = 0,
-            .lower_encoders_released = false,
-        };
     }
 
     pub fn deinit(self: *MetalPhotonWeights) void {

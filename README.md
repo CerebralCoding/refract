@@ -1,109 +1,105 @@
 # Refract
 
-Hardware-native **Zig + Metal** implementation of the published **PHOTON** hierarchical autoregressive language-model architecture for **Apple Silicon** (`macOS arm64`).
+Hardware-native **Zig + Metal 4** implementation of the published **ACL 2026 PHOTON** hierarchical autoregressive language-model architecture — plus the proven **Refract-v2** extensions (`Vision V0–V5`, `W=128` Split-Region SWA, JEPA/EMA + `INT8 KV^(2)`, Lightning-Indexer Sparse Recall with built-in `H=16` Causal Warm-Up Halo, and Apple M5 NAX `i8-nax16` / `bf16-nax`) — for **Apple Silicon** (`macOS 26.0+ arm64`).
 
 > **Release Classification: Research Prototype (`v0.1.0-prototype`)**
 >
-> Refract delivers a verified, standalone Apple Silicon engine (`macOS 26.0+ arm64`) implementing the published ACL 2026 PHOTON hierarchy (`L >= 1`, uniform/nonuniform chunks), CPU FP32 reference oracle, `HierGen` and `RecGen` (with observable physical lower-encoder GPU weight and KV cache release), custom Metal 4 compute kernels with CPU/GPU parity (`<= 1e-4`), a multi-session concurrent Metal scheduler, pure-Zig training + matched Vanilla Transformer baseline on tiny learned checkpoints, and the standalone `refract` CLI.
->
-> **Honest limitations:** No official Fujitsu affiliation, patent clearance, or compatibility with Fujitsu's unpublished conversion process or weights is claimed. No pretrained weights are bundled in git; BF16-NAX distillation (`SmolPHOTON-135M`/`360M`) and Apache-2.0 `SmolVLM-256M`/`500M` `RFRT` v2 imports run locally into gitignored `zig-out/models/`. The current `SmolVLM-PHOTON-256M`/`500M` checkpoints are zero-shot multimodal grafts (pretrained SigLIP-Base-512 + `4×4` projector onto text-distilled PHOTON backbones) without VQA/captioning fine-tuning yet.
+> Refract delivers a clean, standalone Apple Silicon engine (`macOS 26.0+ arm64`) built directly on top of the frozen canonical ACL 2026 PHOTON base (`W=0, kv_quant=f32, sparse_k=0, idx=0`):
+> - **Frozen Canonical PHOTON Core (`G0`–`G7`):** Arbitrary-depth `L >= 1` hierarchy, CPU FP32 reference oracle, `HierGen` / `HierGen-Meta` / `RecGen` with physical lower-encoder GPU weight & KV cache release (`0` lower-encoder decode dispatches), custom MSL 4.0/4.1 kernels with `<= 1e-4` CPU/GPU parity, multi-session concurrent Metal scheduler, pure-Zig training, and standalone `refract` CLI.
+> - **Proven Refract-v2 Winners Only:** Every opt-in extension in the active runtime is a verified empirical win (`Vision V0–V5` SigLIP + tiled Flash-SDPA + dual GPU release, `W=128` Split-Region SWA, JEPA/EMA Smooth-L1 `L_rec` + scheduled `RecGen` + `INT8 KV^(2)`, trainable Lightning-Indexer sparse fine-block recall + built-in `H=16` causal warm-up halo, and M5 NAX `i8-nax16` / `bf16-nax`). Non-winning experimental rungs (looped `enc[L]`, parallel MTP heads, unguided sparse recall, and Coarse-MoE) have been pruned cleanly with retired `RFRT` v2 flag bits (`1<<3`, `1<<4`, unguided `1<<5`, `1<<7`) returning `error.RetiredFeatureFlag`.
+> - **Honest limitations:** No official Fujitsu affiliation, patent clearance, or compatibility with Fujitsu's unpublished conversion process or weights is claimed. No pretrained weights are bundled in git; BF16-NAX distillation (`SmolPHOTON-135M`/`360M`/`1.7B`) and Apache-2.0 `SmolVLM-256M`/`500M` `RFRT` v2 imports run locally into gitignored `zig-out/models/`. At `6.95M`–`59.22M` tokens on a single M5 Max, distilled `SmolPHOTON` models narrow the gap dramatically versus canonical `W=0` PHOTON while still trailing their 2T–11T-token dense `SmolLM2` teachers on WikiText-2 PPL (`full_exact` verbatim 6-char copy remains `0%` despite `100%` routing hit and up to `45.59%` token exact match). `SmolVLM-PHOTON-256M`/`500M` v2 are zero-shot multimodal grafts without VQA/captioning fine-tuning yet.
 
 ## Requirements
 
-- **Hardware / OS:** macOS `26.0+` on Apple Silicon (`aarch64-macos.26.0`, Mach-O `minos 26.0`; verified live on Apple M5 Max, macOS `27.2.1`)
+- **Hardware / OS:** macOS `26.0+` on Apple Silicon (`aarch64-macos.26.0`, Mach-O `minos 26.0`; verified live on Apple M5 Max, 128 GiB UMA, macOS `27.2.1`)
 - **Compiler:** Zig `0.17.1`
-- **Metal Toolchain:** Xcode `27.2` with installed Metal Toolchain (`xcodebuild -showComponent MetalToolchain`). Defaults to MSL `4.0` (`-std=metal4.0`, AIR 2.8, `-mmacosx-version-min=26.0`) on `macOS 26.x` targets for genuine `macOS 26.0+` compatibility; MSL `4.1` (`-std=metal4.1`, AIR 2.9, requires `macOS 27.0+`) is the automatic default when targeting `macOS 27.0+` (`-Dtarget=aarch64-macos.27.0`) and is also selectable via `-Dmetal-std=metal4.1`
-- **Runtime Dependencies:** Native macOS frameworks only (`Metal.framework`, `Foundation.framework`, `ImageIO.framework`, `CoreGraphics.framework`, `CoreFoundation.framework`, `libobjc`, `libSystem`) — zero external inference runtimes, image libraries, or scripting dependencies
+- **Metal Toolchain:** Xcode `27.2` Metal Toolchain (`-std=metal4.0` / AIR 2.8 default for `macOS 26.0+`; `-std=metal4.1` / AIR 2.9 automatic on `-Dtarget=aarch64-macos.27.0` or explicit `-Dmetal-std=metal4.1`)
+- **Runtime Dependencies:** Native Apple frameworks only (`Metal`, `Foundation`, `ImageIO`, `CoreGraphics`, `CoreFoundation`, `libobjc`, `libSystem`) — zero Python, JavaScript, MLX, PyTorch, or llama.cpp dependencies
+
+## Verified Apple M5 Max Scaling Matrix (`135M -> 360M -> 1.7B` & `SmolVLM-256M/500M` v2)
+
+All quality metrics are exact FP32 on identical held-out WikiText-2 (`2,016` targets at `T=64`; `21,973` targets at `T=512 > 4×W`) and `64`-trial distant verbatim Needle (`dist 303..406 >> W=128`) splits; all CLI speeds are serialized live on **Apple M5 Max** (`--quant i8-nax16 --kv-quant i8 --mode recgen --release-lower-encoders`, `0` lower-encoder decode dispatches, `8,192` max context):
+
+| Model (`zig-out/models/`, `is_synthetic_fixture=false`) | Total Params (`RecGen` Res.) | Distill Tokens | `val_ppl_64` (Teacher) | `val_ppl_512` `K=4` / `K=0` (Teacher) | `64`-Trial Needle `K=4` (`hit` / `ppl` / `tok_ex`) | `192`-tok `RecGen` Drift (`5`-tok / `160`-tok) | CLI Parity (`K=0` / `K=4`) | Live M5 Max `i8-nax16` Decode (`short` / `2K+` `K=0` / `2K+` `K=4`) | Post-Release Live GPU `driver` |
+|---|---:|---:|---:|---:|---|---|---|---|---:|
+| **`SmolPHOTON-135M`** (Rung 8 dense, `28L` U-Net) | `165.6M` (`133.8M`) | `59.22M` | `62.971` (`34.1`) | `38.052` / `38.348` (`14.7`) | `98.4%` / `23.59` / `32.52%` | **`100.0%`** / **`100.0%`** | `5.3e-5` / `8.0e-5` | **`1,156`** / `907` / `816` tok/s | `224–227 MB` |
+| **`SmolPHOTON-360M` v2** (Rung 7, `32L` zero-drop) | `428.4M` (`338.0M`) | `12.26M` | `66.411` (`26.4`) | `39.776` / `40.278` (`11.7`) | **`100.0%`** / `34.27` / `25.23%` | **`100.0%`** / **`100.0%`** | `5.3e-5` / `6.0e-5` | **`830`** / `711` / `594` tok/s | `488–494 MB` |
+| **`SmolPHOTON-1.7B` v2** (Rung 10, `24L` zero-drop) | **`1,871.3M`** (`1,443.5M`) | **`6.95M`** | **`60.976`** (`19.5`) | **`37.466`** / `43.836` (`8.4`) | **`100.0%`** / **`9.50`** (`12.7×`↓) / **`45.59%`** | **`100.0%`** (`KL=0.0000`) / **`100.0%`** (`KL=0.0000`) | **`5.4e-5`** / **`5.5e-5`** | **`493`** / **`448`** / **`377`** tok/s (`2,395` prefill) | **`1,778–1,805 MB`** (`-558 MB` rel.) |
+| **`SmolVLM-PHOTON-256M` v2** (SigLIP-512 + `135M` v2) | `259.3M` (`133.8M`) | Zero-shot graft | — | — | — | — | `<=1e-4` | `23.3 ms` SigLIP, **`976`** (`K=0`) / **`808`** (`K=4`) tok/s | `224–227 MB` (`-158 MB` dual) |
+| **`SmolVLM-PHOTON-500M` v2** (SigLIP-512 + `360M` v2) | `526.9M` (`338.0M`) | Zero-shot graft | — | — | — | — | `<=1e-4` | `23.3 ms` SigLIP, **`701`** (`K=0`) / **`593`** (`K=4`) tok/s | `489–494 MB` (`-241 MB` dual) |
+
+- **Verification Matrix (`zig build test --summary all`):** `146/146` tests pass across 26 suites (`live_buffer_count == 0`) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, and all proven Refract-v2 extensions (`W=128` SWA, JEPA/EMA + `INT8 KV^(2)`, Lightning-Indexer Sparse Recall + built-in `H=16` halo, `1.7B` `32:32` MHA 6L/stack geometry, and retired-flag rejection).
+- **Synthetic FP32 Concurrency & Scaling Benchmarks ([benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)):** On the explicit `16.5M` synthetic fixture (`is_synthetic_fixture=true`), multi-queue concurrent Metal scheduling (`c=8`) scales `RecGen` `1,793 -> 4,472 tok/s` (`2.49×`, `0.0` bit-identical parity), and `32,768`-token `RecGen` holds `5.0×` lower encoder KV than `HierGen` with `0 B` lower-encoder KV.
 
 ## Build, Test & Standalone CLI
 
 ```sh
-# Build release standalone binary (targets macOS 26.0+ arm64 with embedded MSL 4.0 / AIR 2.8 metallibs)
+# Build standalone release binary (macOS 26.0+ arm64, embedded MSL 4.0 / AIR 2.8 metallibs)
 zig build -Doptimize=ReleaseFast
 
-# Optional: build shaders with MSL 4.1 (AIR 2.9, requires macOS 27.0+ Metal runtime)
+# Optional: build shaders with MSL 4.1 (AIR 2.9, macOS 27.0+) or explicit MSL 4.0
+zig build -Dmetal-std=metal4.0
 zig build -Dmetal-std=metal4.1
 
-# Optional: explicit MSL 4.0 or macOS 27.0+ deployment target override
-zig build -Dmetal-std=metal4.0
-zig build -Dtarget=aarch64-macos.27.0
-
-# Run the complete 147-test verification matrix on Apple Silicon
+# Run full 146-test live Apple Silicon verification matrix
 zig build test --summary all
 
-# Hardware & Metal 4 / MSL 4.1 capability probe + GPU self-test
-zig build probe
+# Hardware & Metal 4 capability probe + GPU self-test
 ./zig-out/bin/refract probe
 ./zig-out/bin/refract --version
 ```
 
-### Standalone `refract` CLI Subcommands
+### Standalone `refract` CLI Examples
 
 ```sh
-# Train tiny learned RFRT v1 checkpoints (pure Zig, outputs into zig-out/train-out/)
-zig build train -Doptimize=ReleaseFast -- --out zig-out/train-out
+# Inspect & SHA-256 validate any RFRT v1/v2 checkpoint (>2 GiB safe)
+./zig-out/bin/refract inspect --model zig-out/models/smolphoton-1.7b-v2.rfrt
 
-# Strictly validate & inspect an RFRT v1 checkpoint (SHA-256, hierarchy, residency groups)
-./zig-out/bin/refract inspect --model zig-out/train-out/photon_l2_alpha025.rfrt
-
-# Run hardware-native Apple Silicon Metal generation (HierGen or RecGen with lower-encoder release)
-./zig-out/bin/refract generate \
-  --model zig-out/train-out/photon_l2_alpha025.rfrt \
-  --prompt "The coastal observatory records " \
-  --mode recgen --backend metal --max-tokens 64 \
-  --release-lower-encoders --stats
-
-# Verify CPU reference vs Apple Silicon Metal parity on any RFRT v1 checkpoint
+# Verify CPU FP32 reference vs Metal GPU parity (RecGen + lower-encoder release + Lightning Indexer)
 ./zig-out/bin/refract parity \
-  --model zig-out/train-out/photon_l2_alpha025.rfrt \
-  --prompt "The coastal observatory records " \
-  --mode recgen --max-tokens 32 --release-lower-encoders
+  --model zig-out/models/smolphoton-1.7b-v2.rfrt \
+  --tokenizer zig-out/hf-cache/SmolLM2-1.7B/tokenizer.json \
+  --prompt "The history of science is" \
+  --mode recgen --max-tokens 16 --release-lower-encoders --sparse-recall-k 0
 
-# Import Apache-2.0 SmolVLM-256M & SmolVLM-500M SigLIP + 4x4 projector into RFRT v2 (outputs into zig-out/models/)
-zig build convert-vlm -Doptimize=ReleaseFast -- --preset both
-
-# Run multimodal Metal generation with dual post-prefill GPU release (vision + lower encoders)
+# Run M5 NAX INT8 generation with INT8 global KV, Lightning Indexer recall (built-in H=16 halo), and lower-encoder release
 ./zig-out/bin/refract generate \
-  --model zig-out/models/smolvlm-photon-500m.rfrt \
+  --model zig-out/models/smolphoton-1.7b-v2.rfrt \
+  --tokenizer zig-out/hf-cache/SmolLM2-1.7B/tokenizer.json \
+  --prompt "The history of science is" \
+  --mode recgen --backend metal --quant i8-nax16 --kv-quant i8 \
+  --sparse-recall-k 4 --max-tokens 64 --release-lower-encoders --stats
+
+# Run multimodal Metal generation with dual post-prefill GPU release (vision tower + lower encoders)
+./zig-out/bin/refract generate \
+  --model zig-out/models/smolvlm-photon-500m-v2.rfrt \
   --image zig-out/models/test_pattern_red_stripes.png \
   --tokenizer zig-out/hf-cache/SmolVLM-500M/tokenizer.json \
   --prompt "Describe this image:" \
-  --mode recgen --backend metal --quant i8-nax16 --max-tokens 32 \
-  --release-lower-encoders --stats
+  --mode recgen --backend metal --quant i8-nax16 --kv-quant i8 \
+  --sparse-recall-k 4 --max-tokens 32 --release-lower-encoders --stats
 
-# Run reproducible serialized Apple Silicon Metal benchmarks (synthetic FP32 fixture)
+# Pure-Zig training (tiny learned RFRT v1), BF16-NAX dense->PHOTON conversion, VLM import, and benchmarks
+zig build train -Doptimize=ReleaseFast -- --out zig-out/train-out
+zig build convert -Doptimize=ReleaseFast -- --help
+zig build convert-vlm -Doptimize=ReleaseFast -- --preset 500m-v2
 zig build bench -Doptimize=ReleaseFast -- --json benchmarks/results/m5_max_g6.json
 ```
 
-## Verified Apple M5 Max Highlights
-
-All measurements were captured directly on **Apple M5 Max** (18-core CPU, 40-core `MTLGPUFamilyApple10` GPU, 128 GiB unified memory, macOS `27.2.1`, Zig `0.17.1`, MSL `4.1`):
-
-- **Verification Matrix (`zig build test --summary all`):** `147/147` tests pass across 25 suites — core Tensor ABI, Metal probe, FP32 PHOTON CPU oracle, `RFRT` v1/v2 schema & anti-spoofing (including explicit rejection of retired experimental flag bits), `HierGen`/`RecGen`, custom MSL 4.0/4.1 compute + INT8/BF16 NAX + Flash-SDPA vision + Coarse-MoE kernels, CPU-vs-Metal parity, pure-Zig training/conversion/distillation, concurrent multi-session & `MultimodalBudget` scheduling, Apple `ImageIO` bridge, multimodal hybrid prefill & dual post-prefill release, opt-in Refract-v2 extensions (`W=128` SWA, JEPA/EMA + INT8 global KV, Lightning-Indexer sparse fine-block recall, asymmetric Coarse MoE in `enc[L]`), and standalone CLI E2E.
-- **Vision-Language (`V0`–`V5`, [research/VISION_RESULTS.md](research/VISION_RESULTS.md)):** Clean-room SigLIP ViT + native Apple `ImageIO`/`CoreGraphics` + `RFRT` v2 + Path C Level-1 hybrid prefill (`64×` patch-to-`KV^(2)` compression):
-  - Tiled `simdgroup_float8x8` Flash-SDPA (`kernels/vision_ops.metal`) reduces `512×512` SigLIP-Base-512 `i8-nax16` tile latency from `134.08 ms` -> **`14.91 ms`** (**`8.99×`** speedup; `12× SDPA = 8.07 ms`; `<= 1e-4` FP32 parity).
-  - Pure-Zig Apache-2.0 `SmolVLM-256M`/`500M` zero-shot grafts (`259.2M` / `526.7M` params, `V=49,152 -> 49,280`) run live on Apple M5 Max in `i8-nax16` at **`30.9 ms` / `38.0 ms` TTFT** and **`493–830` / `426–571` tok/s**, physically freeing both `vision_tower_group` and `lower_encoder_group` post-prefill (`-165.7 MiB` -> `216.0 MiB` resident on `256M`; `-258.8 MiB` -> `470.3 MiB` resident on `500M`, `0` vision & `0` lower-encoder decode dispatches).
-- **Tiny Learned Model & Consistency Study ([research/TRAINING.md](research/TRAINING.md)):** Pure-Zig FP32 training (900 steps, ~138K matched parameters, byte-level original prose corpus, strictly token-only PPL = `exp(token_nll)`):
-  - `photon_L1_C2` (`137,688` params): val PPL `5.136` vs matched `vanilla_transformer` (`138,192` params) val PPL `6.025`.
-  - `photon_L2_C2x2` (`138,024` params): `alpha=0.00` val PPL `5.728` (`RecGen` cosine distance `1.0110`); `alpha=0.25` (`stop_grad_target=true`) val PPL `6.059` (`RecGen` cosine distance `0.1482`, **6.8x lower**).
-  - Mandate §10 overfit check: `NLL 5.5270 -> 0.00254` (PPL `1.0025`), `36/36` exact byte reproduction.
-- **Synthetic FP32 Runtime & Concurrency Benchmarks ([benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)):** Explicitly synthetic 16.5M-parameter `L=2, C=[4,4], R=[2,2]` FP32 fixture (`is_synthetic_fixture = true`, not comparable to H200 BF16 600M paper workloads):
-  - Multi-queue concurrent Metal scheduling (`c = 8`, prompt `128`, out `128`): `HierGen` `1,356.9 -> 3,861.2 tok/s` aggregate (`466.5 tok/s` per request, **2.85x**); `RecGen` `1,793.0 -> 4,471.6 tok/s` aggregate (`539.2 tok/s` per request, **2.49x** vs serial `RecGen`), with `0.0` bit-identical scheduler parity.
-  - Long-context memory scaling (`128 -> 32,768` tokens): local `dec_kv` stays constant at `98,304 B`; at `32,768`, `RecGen` holds `16.06 MiB` logical encoder KV vs `HierGen` `80.31 MiB` (**5.0x** lower) with `0 B` lower-encoder KV.
-  - Observable lower-encoder GPU release (`ctx = 8,192`): tracked Metal allocated drops `-31,805,440 B` (`-30.33 MiB`) and live `[MTLDevice currentAllocatedSize]` drops `-31,801,344 B` (`-30.33 MiB`) with `0` post-prefill lower-encoder GPU dispatches.
-
 ## Repository Layout
 
-- `src/core/` — Core Tensor ABI (`dtype`, `shape`, `tensor`, `errors`)
-- `src/metal/` — Minimal Objective-C/C Metal ABI bridge (`bridge.h`, `bridge.m`), device/buffer/pipeline/profiler wrappers, `PhotonKernelLib`, `MetalPhotonWeights`, and `MetalSession`
-- `src/photon/` — Normative FP32 PHOTON config, exact parameter accounting, ops, weights, arbitrary-`T`/`L` forward pass, and token/consistency loss
-- `src/model/` — Versioned `RFRT` v1 checkpoint schema, strict validator, zero-copy reader/writer, and `ByteTokenizer`/`TableTokenizer`
+- `src/core/` — Core Tensor ABI (`dtype`, `shape`, `tensor`, `quant`, `errors`)
+- `src/metal/` — Minimal Objective-C/C Metal ABI bridge (`bridge.h`, `bridge.m` with chunked >4 GiB blits), device/buffer/pipeline/profiler wrappers, `PhotonKernelLib`, `Int8KernelLib`, `TrainKernelLib`, `VisionKernelLib`, `MetalPhotonWeights`, and `MetalSession`
+- `src/photon/` — Normative FP32 PHOTON config, exact parameter accounting, `f64`-accumulated ops, weights, arbitrary-`T`/`L` forward pass, and token/consistency loss
+- `src/model/` — Versioned `RFRT` v1/v2 checkpoint schema (chunked >2 GiB I/O), strict validator, zero-copy reader/writer, `SafetensorsFile`, and `ByteTokenizer`/`BpeTokenizer`
 - `src/generation/` — CPU reference `HierGen`, `HierGen-Meta`, `RecGen`, deterministic sampler, drift diagnostics, and `RFRT` weight bridge
-- `src/scheduler/` — `MemoryBudget` and `ConcurrentScheduler` (admission control, backpressure, cancellation, multi-queue execution)
-- `src/training/` — Pure-Zig FP32 reverse-mode autograd, matched Vanilla Transformer baseline, AdamW trainer, and `refract-train` CLI
+- `src/vision/` — SigLIP ViT CPU oracle, Apple `ImageIO`/`CoreGraphics` bridge, multimodal hybrid prefill, and Apache-2.0 `SmolVLM` importer
+- `src/scheduler/` — `MemoryBudget`, `MultimodalBudget`, and `ConcurrentScheduler`
+- `src/training/` — Pure-Zig FP32 reverse-mode autograd, matched Vanilla Transformer baseline, Metal GPU trainer, and `refract-train` CLI
+- `src/conversion/` — Dense `LlamaForCausalLM` -> PHOTON initialization (`smol135m`, `smol360m`, `smol1.7b`), BF16-NAX Metal distillation (Stage-0 hidden alignment, full/top-K KL, JEPA/EMA, Lightning Indexer), and `refract-convert` CLI
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
-- `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`, `photon_moe.metal`)
-- `tests/` — 25 verification suites (`147` tests) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, and winning Refract-v2 opt-in extensions (`SWA`, `JEPA/INT8-KV`, `Lightning Indexer`, `Coarse MoE`)
+- `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`)
+- `tests/` — 26 verification suites (`146` tests) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, and proven Refract-v2 extensions
 - `benchmarks/` — Pure-Zig serialized benchmark driver (`bench.zig`), raw JSON results, and analysis
-- `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), [PLAN.md](docs/PLAN.md), [STATUS.md](docs/STATUS.md)
-- `research/` — [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md), [TRAINING.md](research/TRAINING.md), [CONVERSION_DESIGN.md](research/CONVERSION_DESIGN.md)
+- `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), [STATUS.md](docs/STATUS.md), and ADRs (`docs/adr/`)
+- `research/` — [HILLCLIMB.md](research/HILLCLIMB.md), [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md), [TRAINING.md](research/TRAINING.md), [VISION_RESULTS.md](research/VISION_RESULTS.md)

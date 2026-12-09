@@ -168,9 +168,6 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
             .prefill => session.counters.enc_prefill_invocations[0] += 1,
             .decode => session.counters.enc_decode_invocations[0] += 1,
         }
-        if (num_levels == 1) {
-            session.counters.recordCoarseMoE(cfg, phase == .decode);
-        }
         session.counters.cache_updates[0] += 1;
         session.open_tokens_len = 0;
     }
@@ -223,9 +220,6 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
             switch (phase) {
                 .prefill => session.counters.enc_prefill_invocations[lvl] += 1,
                 .decode => session.counters.enc_decode_invocations[lvl] += 1,
-            }
-            if (lvl == num_levels - 1) {
-                session.counters.recordCoarseMoE(cfg, phase == .decode);
             }
             session.counters.cache_updates[lvl] += 1;
             session.open_enc_counts[lvl] = 0;
@@ -413,9 +407,6 @@ fn rolloverChunkMeta(session: *GenerationSession) Error!void {
         session.counters.encoder_invocations[lvl] += @intCast(num_chunks);
         session.counters.enc_decode_invocations[lvl] += @intCast(num_chunks);
         session.counters.cache_updates[lvl] += @intCast(num_chunks);
-        if (lvl == num_levels - 1) {
-            session.counters.recordCoarseMoE(cfg, true);
-        }
 
         allocator.free(prev_buf);
         prev_buf = next_buf;

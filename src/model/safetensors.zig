@@ -1,5 +1,6 @@
 const std = @import("std");
 const core = @import("../core/mod.zig");
+const checkpoint = @import("checkpoint.zig");
 
 /// Maximum permitted JSON header length (100 MiB), matching Hugging Face safetensors bounds.
 pub const MAX_HEADER_BYTES: u64 = 100 * 1024 * 1024;
@@ -292,8 +293,8 @@ pub const SafetensorsFile = struct {
         dir: std.Io.Dir,
         io: std.Io,
         sub_path: []const u8,
-    ) (OpenError || std.Io.Dir.ReadFileAllocError)!SafetensorsFile {
-        const bytes = try dir.readFileAlloc(io, sub_path, allocator, .unlimited);
+    ) (OpenError || checkpoint.ReadFileChunkedError)!SafetensorsFile {
+        const bytes = try checkpoint.readFileAllocChunked(allocator, dir, io, sub_path, .@"1");
         errdefer allocator.free(bytes);
         return initFromStorage(allocator, .{ .owned = bytes });
     }

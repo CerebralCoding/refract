@@ -1,6 +1,6 @@
 # ADR-0008: Asymmetric Coarse Mixture-of-Experts (MoE) in Top-Level `enc[L]` Only
 
-- **Status:** Accepted
+- **Status:** Pruned from active runtime (strict RecGen gate failed on 5-tok cold start in Rung 9; preserved in git history c7fa770 / cd147f5 & research/HILLCLIMB.md §§13, 15)
 - **Date:** 2026-12-09
 - **Scope:** `PhotonConfig`, `RFRT` v2 binary schema (`FLAG_HAS_COARSE_MOE` + Section B4 `CoarseMoEHeader`), `param_count`, CPU Oracle (`forward`), CPU/Metal cached generation (`HierGen`, `HierGenMeta`, `RecGen`), custom MSL 4.0/4.1 kernels (`kernels/photon_moe.metal`, `kernels/photon_train.metal`), Sparse Upcycling & Metal distillation (`src/conversion/**`), `refract` & `refract-convert` & `refract-bench` CLIs.
 - **Frozen Baseline Guarantee:** Canonical ACL 2026 PHOTON (`W = 0, loops = 1, mtp = 0, kv_quant = f32, sparse_recall_top_k = 0, lightning_indexer_dim = 0, moe_num_experts = 0`) and Rungs 1–7 (`moe_num_experts = 0`) remain 100% byte-identical and untouched.

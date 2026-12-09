@@ -6,7 +6,6 @@ const photon = refract.photon;
 const reference = refract.reference;
 const generation = refract.generation;
 const metal = refract.metal;
-const conversion = refract.conversion;
 
 fn maxAbsDiff(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
@@ -35,28 +34,6 @@ fn makeTinyHaloRecallConfig() photon.PhotonConfig {
         .sparse_recall_top_k = 2,
         .lightning_indexer_dim = 8,
         .lightning_indexer_heads = 2,
-    };
-}
-
-fn makeTinyMoERouterConsConfig() photon.PhotonConfig {
-    return .{
-        .num_levels = 2,
-        .chunk_sizes = .{ 2, 2, 0, 0, 0, 0, 0, 0 },
-        .prefix_lens = .{ 2, 2, 0, 0, 0, 0, 0, 0 },
-        .vocab_size = 32,
-        .d_0_enc = 8,
-        .d_model = 16,
-        .d_ff = 32,
-        .n_layers = 2,
-        .n_heads = 2,
-        .n_kv_heads = 1,
-        .head_dim = 8,
-        .local_swa_window = 8,
-        .moe_num_experts = 4,
-        .moe_top_k = 2,
-        .moe_num_shared_experts = 1,
-        .moe_intermediate_size = 16,
-        .moe_norm_topk_prob = true,
     };
 }
 
@@ -204,160 +181,5 @@ test "rung9: Exp 9A causal warm-up halo strict causality & CPU-vs-Metal parity (
             }
         }
     }
-    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
-}
-
-fn evalRouterConsLoss(
-    engine: *conversion.metal_distill.MetalDistillEngine,
-    weights: *const photon.PhotonWeights,
-    batch: []const []const u32,
-    mask: *const conversion.calibrate.TrainableMask,
-    cfg_loss: conversion.calibrate.DistillLossConfig,
-) !f64 {
-    try engine.uploadWeights(weights);
-    const res = try engine.forwardBackwardBatchDistill(batch, mask, .none, cfg_loss, 0.0, false);
-    return res.token_nll +
-        @as(f64, cfg_loss.loss_cfg.alpha) * res.rec_loss +
-        @as(f64, cfg_loss.moe_alpha_lb) * res.moe_lb_loss +
-        @as(f64, cfg_loss.moe_router_cons_weight) * res.moe_router_cons_loss;
-}
-
-fn checkRouterConsFiniteDiff(
-    engine: *conversion.metal_distill.MetalDistillEngine,
-    weights: *photon.PhotonWeights,
-    analytic_tensor: *const core.HostTensor,
-    param_tensor: *core.HostTensor,
-    batch: []const []const u32,
-    mask: *const conversion.calibrate.TrainableMask,
-    cfg_loss: conversion.calibrate.DistillLossConfig,
-    indices: []const usize,
-    label: []const u8,
-) !void {
-    const eps: f32 = 1e-3;
-    const p_slice = try param_tensor.asSliceMut(f32);
-    const g_slice = try analytic_tensor.asSliceConst(f32);
-    for (indices) |idx| {
-        const orig = p_slice[idx];
-        p_slice[idx] = orig + eps;
-        const l_plus = try evalRouterConsLoss(engine, weights, batch, mask, cfg_loss);
-        p_slice[idx] = orig - eps;
-        const l_minus = try evalRouterConsLoss(engine, weights, batch, mask, cfg_loss);
-        p_slice[idx] = orig;
-
-        const fd: f64 = (l_plus - l_minus) / (2.0 * @as(f64, eps));
-        const ag: f64 = @floatCast(g_slice[idx]);
-        const abs_err = @abs(ag - fd);
-        const tol = @max(1.5e-3, 2e-2 * @max(@abs(fd), @abs(ag)));
-        if (abs_err > tol) {
-            std.debug.print("RouterCons FD mismatch ({s}) idx={d}: analytic={d:.6} fd={d:.6} abs_err={d:.6}\n", .{
-                label, idx, ag, fd, abs_err,
-            });
-            return error.TestExpectedApproxEqAbs;
-        }
-    }
-}
-
-test "rung9: Exp 9B Coarse-MoE L_router_cons analytic backward vs central finite-difference (router, enc[L], chunker[L], dec[L], conv[L])" {
-    const allocator = testing.allocator;
-    var device = try metal.Device.initDefault();
-    defer device.deinit();
-    {
-        var photon_kernels = try metal.PhotonKernelLib.init(&device);
-        defer photon_kernels.deinit();
-        var train_kernels = try metal.TrainKernelLib.init(&device);
-        defer train_kernels.deinit();
-
-        const cfg = makeTinyMoERouterConsConfig();
-        var w = try reference.initSyntheticWeights(allocator, cfg, 930);
-        defer w.deinit();
-        // Keep top-k router well away from tie boundaries under +/- 1e-3 perturbation.
-        for (w.levels[1].encoder.layers) |*lay| {
-            for (try lay.moe.?.router.asSliceMut(f32), 0..) |*v, idx| {
-                v.* = v.* * 2.5 + @as(f32, @floatFromInt(idx % 4)) * 0.2;
-            }
-        }
-
-        var grads = try photon.PhotonWeights.allocZeroed(allocator, cfg);
-        defer grads.deinit();
-
-        const seq0 = [_]u32{ 1, 5, 11, 2, 7, 19, 3, 23, 8, 14, 29, 4, 17, 6, 21, 9 };
-        const seq1 = [_]u32{ 4, 12, 3, 27, 9, 15, 6, 20, 11, 2, 18, 25, 7, 13, 30, 5 };
-        const batch = [_][]const u32{ &seq0, &seq1 };
-
-        const mask = conversion.calibrate.TrainableMask.phase2FullBackbone(&cfg, true);
-
-        var engine = try conversion.metal_distill.MetalDistillEngine.initWithPrecision(
-            allocator,
-            &device,
-            &train_kernels,
-            &photon_kernels,
-            null,
-            cfg,
-            .f32,
-        );
-        defer engine.deinit();
-
-        // Part A: Full-graph FD check with stop_grad_enc = false (verifies BOTH d_r_rec and d_r_enc
-        //         into W_router, enc[2] layers, chunker[2], dec[2], and conv[2]!).
-        const cfg_full = conversion.calibrate.DistillLossConfig{
-            .lambda_ce = 1.0,
-            .lambda_kl = 0.0,
-            .temperature = 1.0,
-            .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true },
-            .moe_alpha_lb = 0.02,
-            .moe_router_cons_weight = 2.0,
-            .moe_router_cons_l1_weight = 0.5,
-            .moe_router_cons_beta = 0.5,
-            .moe_router_cons_stop_grad_enc = false,
-        };
-        try engine.uploadWeights(&w);
-        engine.params.zeroAllGrads();
-        const res_full = try engine.forwardBackwardBatchDistill(&batch, &mask, .none, cfg_full, 0.5, true);
-        try testing.expect(res_full.moe_router_cons_loss > 0.0);
-        try testing.expect(res_full.moe_router_agree >= 0.0 and res_full.moe_router_agree <= 1.0);
-        try engine.params.downloadAllGrads(&grads);
-
-        // Router weights (layer 0 & layer 1)
-        for (0..cfg.n_layers) |li| {
-            try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].encoder.layers[li].moe.?.router, &w.levels[1].encoder.layers[li].moe.?.router, &batch, &mask, cfg_full, &.{ 0, 7, 21, 45 }, "enc2.router");
-        }
-        // enc[2] attention & norm (receives d_r_rec & d_r_enc backprop!)
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].encoder.layers[0].w_q, &w.levels[1].encoder.layers[0].w_q, &batch, &mask, cfg_full, &.{ 0, 19, 63 }, "enc2.w_q");
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].encoder.layers[0].ffn_norm, &w.levels[1].encoder.layers[0].ffn_norm, &batch, &mask, cfg_full, &.{ 0, 5, 11 }, "enc2.ffn_norm");
-        // chunker[2] (receives d_rec_agg through X_rec!)
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].chunker.rmsnorm_linear.proj_weight, &w.levels[1].chunker.rmsnorm_linear.proj_weight, &batch, &mask, cfg_full, &.{ 0, 13, 47 }, "chunker2.proj");
-        // dec[2] & conv[2] (lower reconstruction path generating X_rec!)
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].decoder.layers[0].w_q, &w.levels[1].decoder.layers[0].w_q, &batch, &mask, cfg_full, &.{ 0, 17, 55 }, "dec2.w_q");
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].decoder.layers[1].w_down, &w.levels[1].decoder.layers[1].w_down, &batch, &mask, cfg_full, &.{ 0, 29, 71 }, "dec2.w_down");
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].converter.weight, &w.levels[1].converter.weight, &batch, &mask, cfg_full, &.{ 0, 23, 61 }, "conv2.weight");
-
-        // Part B: Asymmetric stop_grad_enc = true (default training mode!):
-        //         r_enc is independent of dec[2] & conv[2], so full FD on dec[2] & conv[2]
-        //         must STILL match analytic backward exactly!
-        const cfg_sg = conversion.calibrate.DistillLossConfig{
-            .lambda_ce = 1.0,
-            .lambda_kl = 0.0,
-            .temperature = 1.0,
-            .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true },
-            .moe_alpha_lb = 0.02,
-            .moe_router_cons_weight = 2.0,
-            .moe_router_cons_l1_weight = 0.5,
-            .moe_router_cons_beta = 0.5,
-            .moe_router_cons_stop_grad_enc = true,
-        };
-        try engine.uploadWeights(&w);
-        engine.params.zeroAllGrads();
-        _ = try engine.forwardBackwardBatchDistill(&batch, &mask, .none, cfg_sg, 0.5, true);
-        try engine.params.downloadAllGrads(&grads);
-
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].decoder.layers[0].w_q, &w.levels[1].decoder.layers[0].w_q, &batch, &mask, cfg_sg, &.{ 0, 17, 55 }, "sg.dec2.w_q");
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].decoder.layers[1].w_down, &w.levels[1].decoder.layers[1].w_down, &batch, &mask, cfg_sg, &.{ 0, 29, 71 }, "sg.dec2.w_down");
-        try checkRouterConsFiniteDiff(&engine, &w, &grads.levels[1].converter.weight, &w.levels[1].converter.weight, &batch, &mask, cfg_sg, &.{ 0, 23, 61 }, "sg.conv2.weight");
-        // Verify W_router still receives non-zero gradient under stop_grad_enc = true (via r_rec path!)
-        var router_grad_norm: f64 = 0.0;
-        for (try grads.levels[1].encoder.layers[0].moe.?.router.asSliceConst(f32)) |v| router_grad_norm += @as(f64, @floatCast(v)) * @as(f64, @floatCast(v));
-        try testing.expect(router_grad_norm > 1e-8);
-    }
-
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }

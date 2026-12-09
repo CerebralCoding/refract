@@ -619,3 +619,91 @@ Resuming and sparse-upcycling from `smolphoton-135m-rung6-indexer-k4.rfrt` (`E=8
 - `zig build -Dmetal-std=metal4.1`: PASS
 - `zig build -Doptimize=ReleaseFast`: PASS
 - `zig build test --summary all` (uncached live Apple M5 Max): **149/149 tests passed** (all `147` existing canonical/vision/SWA/Rung 2–8/prune tests untouched & passing + `2` new Rung 9 tests in `tests/rung9_test.zig`: Exp 9A `H=16` strict causality + CPU-vs-Metal `HierGen`/`RecGen` parity `<= 1e-4` & Exp 9B `L_router_cons` central finite-difference vs Metal analytic backward gradient parity `<= 1.5e-3` across router/`enc[L]`/`chunker[L]`/`dec[L]`/`conv[L]`, `live_buffer_count == 0`).
+
+---
+
+## 16. Rung 10 — Clean Package Finalization (Prune Coarse-MoE) & Scale-Up to `SmolPHOTON-1.7B` v2 (`1.871B` Params)
+
+### 16.1 Part A: Clean Pruning of Coarse-MoE (`FLAG_RETIRED_COARSE_MOE = 1 << 7`)
+
+Following the honest Rung 9B strict-gate miss on the `5`-tok cold-start prompt (`89.1% < 95%`), Coarse-MoE was cleanly pruned from the active runtime, training engine, and benchmarks so Refract ships **ONLY** the frozen canonical ACL 2026 PHOTON core plus undisputed proven Refract-v2 winners:
+- **Removed:** `kernels/photon_moe.metal` (and its `build.zig` step), all `moe_*` config/weight/op/kernel/upcycling/`L_router_cons` code across `src/{model,photon,reference,generation,vision,metal,conversion,cli}`, `--upcycle-moe` / `--moe-*` flags, `tests/rung8_test.zig`, `--moe-scale` in `benchmarks/bench.zig`, and Exp 9B in `tests/rung9_test.zig` (keeping Exp 9A's built-in `H=16` causal warm-up halo test intact).
+- **Schema Retirement & Verification:** Flag bit `1 << 7` is permanently reserved as `FLAG_RETIRED_COARSE_MOE` in `src/model/{schema,validate,mod}.zig`, returning `error.RetiredFeatureFlag`. Verified live via `./zig-out/bin/refract inspect`:
+  - Legacy `smolphoton-135m-rung8-moe-e8k2.rfrt` and `smolphoton-135m-rung9-moe-cons.rfrt` both fail cleanly with `RetiredFeatureFlag`.
+  - All 7 surviving active checkpoints (`smolphoton-135m-{nax-distilled,rung2,rung6-indexer-k4,rung8-ctrl-dense}.rfrt`, `smolphoton-360m-v2.rfrt`, `smolvlm-photon-{256m,500m}-v2.rfrt`) validate `VALID` with zero regressions.
+
+### 16.2 Part B: `1.7B` Infrastructure Fixes & Zero-Drop 24L `SmolPHOTON-1.7B` v2 Architecture
+
+Downloaded Apache-2.0 `HuggingFaceTB/SmolLM2-1.7B` (pinned HF commit `effd688a12921b4cc83e3312b6feb579f70f9c71`, `1,711,376,384` params, `3,422,777,952 B` BF16 `model.safetensors`, `24L`, `D=2048`, `d_ff=8192`, `32:32` MHA, `head_dim=64`, `V=49,152`, `rope_theta=130000`, `tie_word_embeddings=true`; recorded in `research/sources.lock.md` §5) into gitignored `zig-out/hf-cache/SmolLM2-1.7B`:
+- **Three Real `>2 GiB / >4 GiB` Hardware & Numerical Fixes Discovered at `1.7B` Scale:**
+  1. **macOS `>2 GiB` File I/O (`src/model/{checkpoint,safetensors,mod}.zig`):** macOS `read(2)`/`write(2)` rejects single transfers `>= INT_MAX` (`2 GiB`) with `EINVAL`. Added `readFileAllocChunked` / `writeFileChunked` (64 MiB positional chunks) so `3.42 GB` `model.safetensors` and `7.49 GB` `.rfrt` checkpoints read/write cleanly.
+  2. **Metal `>4 GiB` Private Buffer Blit (`src/metal/bridge.m`):** `core_decode_group` in FP32 is `5.77 GB > 4 GiB`, exceeding Apple Silicon's single-blit transfer limit. Chunked `refract_metal_cmd_encode_blit_copy` into 256 MiB spans within one `MTLBlitCommandEncoder`.
+  3. **`K=8192` CPU Oracle Accumulation (`src/photon/ops.zig`):** Accumulated CPU oracle dot products (`linear`) and `rmsNormVec` sum-of-squares in exact `f64` before casting to `f32`, eliminating `O(sqrt(8192)*eps)` sequential FP32 rounding drift vs Metal SIMD-32×4 pairwise reduction and slashing `1.7B` decode parity error `2.14×` (`1.488e-4 -> 5.436e-5 <= 1.0e-4`) without loosening any tolerance.
+- **Zero-Drop 24L U-Net Partition (`1,871,310,852` params = `1,870,786,560` base + `524,292` FP32 Lightning Indexer = `+0.028%`):** `enc[1] = 3..8`, `enc[2] = 9..14`, `dec[2] = 15..20`, `dec[1] = [0,1,2,21,22,23]` (**`0` dropped teacher layers**, `6` layers/stack, `D_0_enc = 512`, `RFRT` v2 `7,485,260,640 B`). Releasing the `427.85M`-param lower encoder (`1,711.38 MB` FP32 / `504.07 MB` INT8) leaves **`1,443.47M`** resident decode parameters — `267.91M` fewer than the `1,711.38M` dense teacher.
+
+### 16.3 BF16-NAX Smoke Benchmark & Full Distillation Trajectory (`6.95M` Cumulative Tokens on M5 Max)
+
+- **10-Step BF16-NAX Smoke A/B (`T=512`, M5 Max 128 GiB UMA):**
+  - `B=16, T=512`: Stage 0 `1,819 tok/s` (`peak_metal = 80.73 GB`), Stage 1 `1,097 tok/s` (`1,410 tok/s` steady-state, `peak_metal = 91.10 GB`).
+  - **`B=8, T=512` (Selected Sweet Spot):** Stage 0 `1,770 tok/s` (`peak_metal = 61.41 GB`), Stage 1 **`1,553 tok/s`** (`+41.6%` faster than `B=16`, `peak_metal = 68.66 GB`, `-22.4 GB` UMA headroom).
+- **Full M5 Max BF16-NAX Distillation (`6,949,600` cumulative tokens, `B=8, T=512`, `90%` `distill-corpus-25m` + `10%` disjoint verbatim copy windows, `--kl-mode full`, JEPA/EMA Smooth-L1 `ema=0.996`, `rec-scheduled-p 0.30`, Lightning Indexer `128/4` + built-in `H=16` halo, `--unfreeze-vocab`):**
+  - **Stage 0 (Direct Teacher Hidden-State Alignment, NO `lm_head`, `200` steps = `817,600` tok, `lr=0.0010`, `aux=0.05`):** **`1,815 tok/s`** (`450.40s`, `peak_metal = 61.41 GB`), `mse 5.0244 -> 0.8537`, `cos_d 0.9601 -> 0.1352`, FP32 `val_ppl_64` **`11,772,717 -> 721.541`** (`val_lrec = 0.0245`).
+  - **Stage 1 Pass 1 (`750` steps = `3,066,000` tok, `adapter_lr=0.0005`, `backbone_lr_scale=0.30`, `vocab_lr_scale=0.15`, `seed=10042`):** **`1,762 tok/s`** (`1,740.39s`, `peak_metal = 68.66 GB`), `val_ppl_64` `721.54 -> 135.39 (step 150) -> 110.53 (300) -> 91.98 (450) -> 82.63 (600) ->` **`80.889`**, `val_ppl_512 = 46.956` (`K=4`) / `54.429` (`K=0`), `needle_ppl = 21.061` (`30.09%` tok exact, `100%` hit).
+  - **Stage 1 Pass 2 (`+750` steps = `+3,066,000` tok -> `6,949,600` total, `adapter_lr=0.0003`, `seed=10142`):** **`2,057 tok/s`** (`1,490.35s`, `peak_metal = 68.66 GB`), `val_ppl_64` `80.89 -> 71.42 (step 150) -> 70.81 (300) -> 64.97 (450) -> 61.07 (600) ->` **`60.976` (final FP32)**.
+- **Exported Checkpoint:** `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-1.7b-v2.rfrt` (`RFRT v2`, `7,485,260,640 B`, `1,871,310,852` params, `234` tensors, `is_synthetic_fixture = false`, `validation_status: VALID`, SHA-256 `a86d4cf2e354076f5af4cef8dd27b2e7a4fbd16a541ae789695d6273228976c1`).
+
+### 16.4 Quality, Retrieval & Drift Scaling Comparison (`135M -> 360M -> 1.7B`, Exact FP32)
+
+| Model / Arm (Exact FP32, Identical Held-Out Splits) | Params (`RecGen` Res.) | Distill Tokens | `val_ppl_64` (`2,016` tgt) | `val_ppl_512` (`21,973` tgt) | `val_ppl_512_no_coarse` (`conv[1]` ZEROED) | Coarse Gain (`delta_nll` / `%`) | `lrec_cos` / `lrec_jepa` | `192`-tok `RecGen` Drift (`5`-tok / `160`-tok WT2) | `64`-Trial Needle (`dist 303..406 >> W`) |
+|---|---:|---:|---:|---:|---:|---|---:|---|---|
+| **Teacher `SmolLM2-1.7B` (24L dense)** | `1,711.4M` | Pretrained | **`19.513`** (`2.9711`) | **`8.416`** (`2.1302`) | N/A | N/A | N/A | N/A | N/A |
+| **`SmolPHOTON-135M` Rung 8 Dense (`K=4`)** | `165.6M` (`133.8M`) | `59.22M` | `62.971` (`4.1427`) | `38.052` (`3.6389`) | `59.241` (`4.0816`) | `+0.4427` / `+55.68%` | `0.0308` / — | `100.0%` (`KL=0.0001`) / `100.0%` (`KL=0.0002`) | `hit=98.4%`, `ppl=23.59`, `tok=32.52%`, `full=0%` |
+| **`SmolPHOTON-360M` v2 (`K=4`)** | `428.4M` (`338.0M`) | `12.26M` | `66.411` (`4.1959`) | `39.776` (`3.6833`) | `47.610` (`3.8630`) | `+0.1798` / `+19.70%` | `0.0022` / `0.0040` | `100.0%` (`KL=0.0000`) / `100.0%` (`KL=0.0000`) | `hit=100%`, `ppl=34.27`, `tok=25.23%`, `full=0%` |
+| **`SmolPHOTON-1.7B` v2 (`K=4`, Active)** | **`1,871.3M`** (`1,443.5M`) | **`6.95M`** | **`60.976`** (`4.1105`) | **`37.466`** (`3.6234`) | `41.823` (`3.7334`) | `+0.1100` / `+11.63%` | **`0.0043`** / **`0.0081`** | **`100.0%` (`KL=0.0000`) / `100.0%` (`KL=0.0000`)** | **`hit=100%` (`64/64`), `nll=2.251` (`9.50` PPL), `tok=45.59%`, `full=0%`** |
+| **`SmolPHOTON-1.7B` v2 (`K=0`, Same Weights)** | `1,871.3M` (`1,443.5M`) | `6.95M` | `60.976` (`4.1105`) | `43.836` (`3.7805`) | `52.007` (`3.9514`) | `+0.1709` / `+18.64%` | `0.0043` / `0.0081` | — | `hit=0%`, `nll=4.790` (`120.25` PPL), `tok=4.26%`, `full=0%` |
+
+- **Key `1.7B` Scaling Findings:**
+  - **All-Time Refract Records in `6.95M` Tokens (`8.5×` fewer tokens than `135M`, `1.76×` fewer than `360M`):** `val_ppl_64 = 60.976`, `val_ppl_512 = 37.466`, **`needle_ppl = 9.498`** (first single-digit needle PPL!), and **`tok_exact = 45.59%`** (`+20.36 pp` over `360M`).
+  - **Lightning Indexer + Built-In `H=16` Halo Scales Superlinearly with Model Capacity:** Same-weights `K=4` vs `K=0` yields **`-6.370` PPL (`-14.5%`)** on held-out WikiText-2 `val_ppl_512` (`43.836 -> 37.466`, `12.7×` larger gain than `360M`'s `-0.502` and `30×` larger than `135M`'s `-0.212`), **`12.66×` lower needle PPL** (`120.25 -> 9.50`, `-2.5385` nats), and **`10.70×` higher token exact match** (`4.26% -> 45.59%`) with `100.00%` (`64/64`) distant routing hit rate.
+  - **Perfect Zero-Drift `192`-Tok `RecGen` on BOTH Prompts:** `100.0%` exact token agreement (`mean_kl = 0.0000`, `max_kl = 0.0000`, `first_div = null`, `cos_dist = 0.0002 / 0.0001`) on both the `5`-tok cold-start prompt and the `160`-tok WikiText-2 validation prompt.
+  - **Honest Remaining Gaps:** At `6.95M` tokens on a single workstation, `SmolPHOTON-1.7B` v2 still sits `3.12×` (`val_ppl_64`) / `4.45×` (`val_ppl_512`) above the 11T-token dense `SmolLM2-1.7B` teacher (`19.513` / `8.416`), and `full_exact_acc` remains `0.00%` despite `45.59%` token exact match (because 6-char random passcodes require all ~5–6 subword tokens exact simultaneously).
+
+### 16.5 Standalone `./zig-out/bin/refract` Live Apple M5 Max Verification (`SmolPHOTON-1.7B` v2)
+
+- **`refract inspect`:** `RFRT v2`, `7,485,260,640 B`, `234` tensors (`56` lower-encoder `1,711.38 MB`, `178` core-decode `5,773.86 MB`), `1,871,310,852` params, `local_swa_window=128`, `sparse_recall_top_k=4`, `lightning_indexer=128/4 (+524,292 params)`, `validation_status: VALID`.
+- **FP32 CPU-vs-Metal `refract parity --mode recgen --release-lower-encoders --max-tokens 16`:**
+  - **`K=0` (`5`-tok prompt):** **`PASS`** (`overall = 5.436e-5 <= 1.0e-4`, `16/16` tokens match, `counters_match = true`, **`0` lower dispatches**, `metal_alloc_freed = 1,912,750,080 B`, `driver = 7,752.2 -> 5,839.4 MB`).
+  - **`K=4` (`172`-tok prompt activating Lightning Indexer + built-in `H=16` halo live):** **`PASS`** (`overall = 5.531e-5 <= 1.0e-4`, `16/16` tokens match, `counters_match = true`, **`0` lower dispatches**, `metal_alloc_freed = 1,912,750,080 B`, `driver = 7,776.9 -> 5,864.2 MB`).
+
+**Serialized `--quant i8-nax16 --kv-quant i8 --mode recgen --release-lower-encoders --max-tokens 64 --stats` (`max_seq = 8,192`):**
+
+| Prompt (`SmolPHOTON-1.7B` v2) | `--sparse-recall-k` | `recall_mat.` | `global_kv` (`enc_kv_alloc`) | `dec_kv_alloc` | `swa_ring_alloc` | `recall_kv_alloc` | `indexer_kv_alloc` | Steady-State Live GPU `driver` (`tracked` release) | TTFT / Prefill `tok/s` | Decode `tok/s` | NAX `w8a16` | Lower Enc Disp. |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `5`-tok (`"The history of science is"`) | `0` | `0` | `13,369,344 B` (`3.76×`↓) | `13,369,344 B` | `12,681,216 B` | `0 B` | `0 B` | **`1,778.2 MB`** (`2,335.8 -> 1,778.2`, `-557.6 MB`) | `15.22 ms` / `328.5` | **`493.0`** | `0` | **`0`** |
+| `5`-tok (`"The history of science is"`) | `4` | `0` | `13,369,344 B` (`3.76×`↓) | `19,660,800 B` | `12,681,216 B` | `6,291,456 B` | `262,144 B` | **`1,804.9 MB`** (`2,362.5 -> 1,804.9`, `-557.6 MB`) | `17.70 ms` / `282.5` | **`481.4`** | `0` | **`0`** |
+| `2,067`-tok science history | `0` | `0` | `13,369,344 B` (`3.76×`↓) | `13,369,344 B` | `12,681,216 B` | `0 B` | `0 B` | **`1,778.2 MB`** (`2,335.0 -> 1,777.5`, `-557.6 MB`) | `863.21 ms` / **`2,394.6`** | **`448.1`** | `171` | **`0`** |
+| `2,067`-tok science history | **`4`** | **`5`** | `13,369,344 B` (`3.76×`↓) | `19,660,800 B` | `12,681,216 B` | `6,291,456 B` | `262,144 B` | **`1,804.9 MB`** (`2,361.8 -> 1,804.2`, `-557.6 MB`) | `952.54 ms` / **`2,170.0`** | **`377.2`** | **`541`** | **`0`** |
+
+- **Real Generated Text Samples (`SmolPHOTON-1.7B` v2, `i8-nax16` + `kv-i8` `RecGen`):**
+  - `5`-tok greedy (`K=0`/`K=4`): `"The history of science is a history of the history of science. It is a history of science and is a history of science..."`
+  - `5`-tok sampled (`--temp 0.6 --top-k 40 --top-p 0.9 --seed 42`, `K=4`): `"The history of science is still a part of the world's history.\nThe world is not only a world of science and culture, but it is a great deal of science, which is a part of the world..."`
+  - `2,067`-tok greedy (`K=4`): `"...Today researchers continue to study the physical and physical properties of the planet's surface, and to understand the physical and physical properties of the planet's surface.\nThe first of the earliest discoveries of the Earth's surface... was the first to be discovered in the early 19th century"`
+
+### 16.6 Final Clean Package Summary (Rungs 1–10)
+
+| Component | Status | Evidence |
+|---|---|---|
+| Canonical ACL 2026 PHOTON (`W=0, kv=f32, K=0, idx=0`) | **FROZEN & GREEN** | Byte-identical across all 10 rungs; 100% pass |
+| Vision `V0–V5` (SigLIP + Tiled Flash-SDPA + Dual Release) | **KEPT (PROVEN WIN)** | `8.99×` Flash-SDPA speedup; `SmolVLM-256M/500M` v2 `976 / 701 tok/s` |
+| Rung 1: `W=128` Split-Region SWA (`dec[1]`) | **KEPT (PROVEN WIN)** | `4.72×` lower PPL vs `W=0`; `O(1)` `129`-slot ring |
+| Rung 2: JEPA/EMA Smooth-L1 + Scheduled `RecGen` + `INT8 KV^(2)` | **KEPT (PROVEN WIN)** | `100.0%` `192`-tok `RecGen` drift (`KL=0.0000`); `3.76×` global KV compression |
+| Rung 6 + 9A: Lightning-Indexer Sparse Recall + Built-In `H=16` Halo | **KEPT (PROVEN WIN)** | `100%` distant needle hit; at `1.7B`: `-6.37` WT2 PPL, `12.66×`↓ needle PPL (`9.50`), `45.59%` tok exact |
+| Rung 3 (Looped `enc[L]`), Rung 4 (MTP), Rung 5 (Unguided Recall), Rung 8/9B (Coarse-MoE) | **PRUNED & RETIRED** | Flag bits `1<<3`, `1<<4`, unguided `1<<5`, `1<<7` return `error.RetiredFeatureFlag` |
+
+### 16.7 Rung 10 Verification Summary
+
+- `zig fmt --check build.zig src tests benchmarks`: PASS
+- `zig build -Dmetal-std=metal4.0`: PASS (`otool -l`: `minos 26.0`; `otool -L`: native Apple frameworks only)
+- `zig build -Dmetal-std=metal4.1`: PASS
+- `zig build -Doptimize=ReleaseFast`: PASS
+- `zig build test --summary all` (uncached live Apple M5 Max): **146/146 tests passed** across 26 suites (`live_buffer_count == 0`, including `tests/rung10_test.zig`: explicit `RetiredFeatureFlag` rejection for `1<<7`, `1<<3`, `1<<4`, and unguided `1<<5`, plus `SmolLM2-1.7B` preset & `32:32` MHA 6L/stack `W=128` + Lightning Indexer + built-in `H=16` halo CPU-vs-Metal `RecGen` parity + `i8-nax16` + `kv-i8` + lower release).

@@ -42,14 +42,14 @@
 | Offset | Size | Type | Field | Normative Constraint (v1 / v2) |
 |---:|---:|---|---|---|
 | `0` | 4 | `[4]u8` | `magic` | Exact ASCII `"RFRT"`. `"GGUF"` fails explicitly with `UnsupportedFormatGguf`; any other value fails with `InvalidMagic`. |
-| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, Lightning-Indexer-routed sparse fine-block recall, and/or asymmetric coarse MoE in `enc[L]`). Any other value fails with `UnsupportedFormatVersion`. |
-| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): **RETIRED** (`FLAG_RETIRED_LOOPED_TOP_ENCODER`, previously Rung 3 looped `enc[L]`, ADR-0004 — explicitly rejected with `RetiredFeatureFlag`). Bit `4` (`0x0000_0010`): **RETIRED** (`FLAG_RETIRED_MTP_HEADS`, previously Rung 4 parallel MTP heads, ADR-0005 — explicitly rejected with `RetiredFeatureFlag`). Bit `5` (`0x0000_0020`): `FLAG_HAS_SPARSE_RECALL` (v2 only; MUST be set iff `sparse_recall_top_k > 0`; **requires** `FLAG_HAS_LIGHTNING_INDEXER` — unguided bit `5` without bit `6` is explicitly rejected with `RetiredFeatureFlag`). Bit `6` (`0x0000_0040`): `FLAG_HAS_LIGHTNING_INDEXER` (v2 only; MUST be set iff `lightning_indexer_dim > 0`). Bit `7` (`0x0000_0080`): `FLAG_HAS_COARSE_MOE` (v2 only; MUST be set iff `moe_num_experts > 0`). Bits `8..31` reserved and MUST be `0` (`UnsupportedFlags`). |
+| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, and/or Lightning-Indexer-routed sparse fine-block recall). Any other value fails with `UnsupportedFormatVersion`. |
+| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): **RETIRED** (`FLAG_RETIRED_LOOPED_TOP_ENCODER`, previously Rung 3 looped `enc[L]`, ADR-0004 — explicitly rejected with `RetiredFeatureFlag`). Bit `4` (`0x0000_0010`): **RETIRED** (`FLAG_RETIRED_MTP_HEADS`, previously Rung 4 parallel MTP heads, ADR-0005 — explicitly rejected with `RetiredFeatureFlag`). Bit `5` (`0x0000_0020`): `FLAG_HAS_SPARSE_RECALL` (v2 only; MUST be set iff `sparse_recall_top_k > 0`; **requires** `FLAG_HAS_LIGHTNING_INDEXER` — unguided bit `5` without bit `6` is explicitly rejected with `RetiredFeatureFlag`). Bit `6` (`0x0000_0040`): `FLAG_HAS_LIGHTNING_INDEXER` (v2 only; MUST be set iff `lightning_indexer_dim > 0`). Bit `7` (`0x0000_0080`): **RETIRED** (`FLAG_RETIRED_COARSE_MOE`, previously Rung 8/9 asymmetric coarse MoE in `enc[L]`, ADR-0008 — explicitly rejected with `RetiredFeatureFlag`). Bits `8..31` reserved and MUST be `0` (`UnsupportedFlags`). |
 | `12` | 4 | `u32` | `header_size` | MUST equal `128` (`InvalidHeader`). |
 | `16` | 32 | `[32]u8` | `arch_tag` | Exact ASCII `"photon-hierarchical"` followed by `0x00` padding to 32 bytes. Any other tag (e.g. `"llama"`, `"transformer"`, `"qwen3"`) fails with `UnsupportedArchitecture`. |
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
 | `64` | 8 | `u64` | `provenance_seed` | Deterministic fixture/run RNG seed (`0` if unseeded). |
 | `72` | 8 | `u64` | `meta_offset` | MUST equal `128`. |
-| `80` | 8 | `u64` | `meta_size` | MUST equal `40 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0) + (8 if FLAG_HAS_LIGHTNING_INDEXER else 0) + (24 if FLAG_HAS_COARSE_MOE else 0)`. |
+| `80` | 8 | `u64` | `meta_size` | MUST equal `40 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0) + (8 if FLAG_HAS_LIGHTNING_INDEXER else 0)`. |
 | `88` | 8 | `u64` | `table_offset` | MUST equal `meta_offset + meta_size`. |
 | `96` | 8 | `u64` | `table_size` | Exact byte length of Section C. |
 | `104` | 8 | `u64` | `payload_offset` | MUST equal `alignUp(table_offset + table_size, 64)` and `payload_offset % 64 == 0`. |
@@ -132,19 +132,6 @@ Present immediately after the `L` per-level metadata records (and Section B2 `Vi
 | `2` | 2 | `u16` | `lightning_indexer_heads` ($H_{\text{idx}}$) | `1 <= H_idx <= 64`; divides `lightning_indexer_dim` |
 | `4` | 4 | `[4]u8` | `reserved` | MUST be all `0x00` (`NonZeroPadding`) |
 
-#### Section B4 — Optional `CoarseMoEHeader` (24 bytes, RFRT v2 with `FLAG_HAS_COARSE_MOE`)
-
-Present immediately after Section B (and optional Sections B2 `VisionHeader` and B3 `IndexerHeader` if present) iff `format_version == 2` and `(flags & FLAG_HAS_COARSE_MOE) != 0` (ADR-0008 §3):
-
-| Offset | Size | Type | Field | Constraint |
-|---:|---:|---|---|---|
-| `0` | 4 | `u32` | `moe_num_experts` ($E$) | `1 <= E <= 256` (`0` with flag set -> `UnsupportedFlags`) |
-| `4` | 4 | `u32` | `moe_top_k` ($K_e$) | `1 <= K_e <= E` and `K_e <= 64` |
-| `8` | 4 | `u32` | `moe_num_shared_experts` ($S$) | `0 <= S <= 16` |
-| `12` | 4 | `u32` | `moe_intermediate_size` ($D_{\text{exp}}$) | `>= 1` |
-| `16` | 1 | `u8` | `moe_norm_topk_prob` | `0 = false`, `1 = true` (`> 1` -> `InvalidMetadata`) |
-| `17` | 7 | `[7]u8` | `reserved` | MUST be all `0x00` (`NonZeroPadding`) |
-
 ### 2.3 Section C — Tensor Directory Table
 
 Contains `tensor_count` contiguous variable-length entries spanning exactly `table_size` bytes:
@@ -217,21 +204,9 @@ For each encoder layer `i = 0 .. enc_layers - 1`:
 | `level.{l}.encoder.layers.{i}.attn.w_v` | `[kv_dim, D_l]` |
 | `level.{l}.encoder.layers.{i}.attn.w_o` | `[D_l, q_dim]` |
 | `level.{l}.encoder.layers.{i}.ffn_norm.weight` | `[D_l]` |
-| `level.{l}.encoder.layers.{i}.ffn.w_gate` | `[d_ff, D_l]` *(dense; omitted for $l = L$ when `FLAG_HAS_COARSE_MOE` is set)* |
-| `level.{l}.encoder.layers.{i}.ffn.w_up` | `[d_ff, D_l]` *(dense; omitted for $l = L$ when `FLAG_HAS_COARSE_MOE` is set)* |
-| `level.{l}.encoder.layers.{i}.ffn.w_down` | `[D_l, d_ff]` *(dense; omitted for $l = L$ when `FLAG_HAS_COARSE_MOE` is set)* |
-
-When `FLAG_HAS_COARSE_MOE` is set (`moe_num_experts > 0`), for top-level encoder $l = L$ ONLY (`WeightGroup.top_encoder` / `core_decode_group`, NEVER `lower_encoder`), each layer `i = 0 .. enc_layers - 1` replaces `ffn.w_{gate,up,down}` with:
-
-| Canonical Name | Shape |
-|---|---|
-| `level.{L}.encoder.layers.{i}.moe.router.weight` | `[E, D_L]` |
-| `level.{L}.encoder.layers.{i}.moe.experts.{e}.w_gate` | `[D_exp, D_L]` (`e = 0 .. E - 1`) |
-| `level.{L}.encoder.layers.{i}.moe.experts.{e}.w_up` | `[D_exp, D_L]` (`e = 0 .. E - 1`) |
-| `level.{L}.encoder.layers.{i}.moe.experts.{e}.w_down` | `[D_L, D_exp]` (`e = 0 .. E - 1`) |
-| `level.{L}.encoder.layers.{i}.moe.shared.{s}.w_gate` | `[D_exp, D_L]` (`s = 0 .. S - 1`) |
-| `level.{L}.encoder.layers.{i}.moe.shared.{s}.w_up` | `[D_exp, D_L]` (`s = 0 .. S - 1`) |
-| `level.{L}.encoder.layers.{i}.moe.shared.{s}.w_down` | `[D_L, D_exp]` (`s = 0 .. S - 1`) |
+| `level.{l}.encoder.layers.{i}.ffn.w_gate` | `[d_ff, D_l]` |
+| `level.{l}.encoder.layers.{i}.ffn.w_up` | `[d_ff, D_l]` |
+| `level.{l}.encoder.layers.{i}.ffn.w_down` | `[D_l, d_ff]` |
 
 Followed by the per-stack final RMSNorm:
 
@@ -302,11 +277,11 @@ Let $N_p = (\text{image\_size} / \text{patch\_size})^2$, $D_{\text{proj\_in}} = 
    - `format_version` not in `{1, 2}` $\to$ `error.UnsupportedFormatVersion`.
    - `format_version == 1` with `FLAG_HAS_VISION_TOWER != 0` $\to$ `error.UnsupportedFlags`.
 2. **Header, Architecture & Provenance Validation**:
-   - Rejects truncated headers (`TruncatedFile`), wrong `header_size` (`InvalidHeader`), retired flag bits (`1 << 3`, `1 << 4`, or `1 << 5` without `1 << 6` $\to$ `RetiredFeatureFlag`), reserved flag bits (`UnsupportedFlags`), `payload_alignment != 64` (`InvalidAlignment`), non-PHOTON `arch_tag` (`UnsupportedArchitecture`), invalid `spec_version` (`InvalidMetadata`).
+   - Rejects truncated headers (`TruncatedFile`), wrong `header_size` (`InvalidHeader`), retired flag bits (`1 << 3`, `1 << 4`, `1 << 5` without `1 << 6`, or `1 << 7` $\to$ `RetiredFeatureFlag`), reserved flag bits (`UnsupportedFlags`), `payload_alignment != 64` (`InvalidAlignment`), non-PHOTON `arch_tag` (`UnsupportedArchitecture`), invalid `spec_version` (`InvalidMetadata`).
    - Rejects section offset/size integer overflow (`IntegerOverflow`), non-contiguous sections (`InvalidHeader`), unaligned `payload_offset` / `payload_size` (`InvalidAlignment`), truncated or oversized files (`TruncatedFile` / `TrailingData`), and non-zero header-to-payload gap bytes (`NonZeroPadding`).
 3. **Hierarchy & Vision Metadata Invariants**:
    - Validates `L`, `V`, `D_0_enc`, `D_0_dec`, `max_seq_len`, `rope_theta`, `norm_eps`, `start_latent_mode`, floating-point `dtype`, and every `LevelMeta` (`C_l`, `R_l`, `D_l`, `d_ff`, `n_heads`, `n_kv_heads`, `head_dim % 2 == 0`, `n_heads % n_kv_heads == 0`, `concat` dimension identity `D_l == C_l * prev_enc_dim`, checked cumulative strides and total parameter count).
-   - Validates `meta_size == 40 + 40 * L + (96 if FLAG_HAS_VISION_TOWER else 0)` (`InvalidMetadataSize`); when vision is enabled, validates zeroed `VisionHeader.reserved` (`NonZeroPadding`) and all `VisionHeader` dimensions, divisibility, finite normalization parameters, token IDs, and `injection_level <= L` (`InvalidVisionConfig`).
+   - Validates `meta_size == 40 + 40 * L + (96 if FLAG_HAS_VISION_TOWER else 0) + (8 if FLAG_HAS_LIGHTNING_INDEXER else 0)` (`InvalidMetadataSize`); when vision is enabled, validates zeroed `VisionHeader.reserved` (`NonZeroPadding`) and all `VisionHeader` dimensions, divisibility, finite normalization parameters, token IDs, and `injection_level <= L` (`InvalidVisionConfig`).
 4. **Tensor Table & Payload Geometry**:
    - Rejects truncated/overlong tables (`TruncatedTable` / `InvalidTableSize`), invalid names/dtypes/ranks, dimension or byte-size overflow (`IntegerOverflow`), `byte_size != shape.byteSize(dtype)` (`TensorByteSizeMismatch`), `payload_rel_offset % 64 != 0` (`UnalignedTensorOffset`), out-of-bounds payloads (`TensorOutOfBounds`), duplicate tensor names (`DuplicateTensor`), and overlapping payload byte ranges (`OverlappingTensorData`).
 5. **Exact Canonical Manifest Equivalence**:

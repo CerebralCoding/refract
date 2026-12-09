@@ -814,9 +814,6 @@ pub fn prefillCore(
         session.counters.encoder_invocations[lvl] += @intCast(num_full);
         session.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
         session.counters.cache_updates[lvl] += @intCast(num_full);
-        if (lvl == num_levels - 1) {
-            session.counters.recordCoarseMoE(cfg, false);
-        }
     }
 
     // Save open trailing partial buffers at every level.

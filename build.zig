@@ -208,37 +208,6 @@ pub fn build(b: *std.Build) void {
     const install_vision_metallib = b.addInstallFile(vision_ops_metallib, "share/refract/vision_ops.metallib");
     b.getInstallStep().dependOn(&install_vision_metallib.step);
 
-    // Compile kernels/photon_moe.metal -> photon_moe.air -> photon_moe.metallib via Xcode Metal toolchain.
-    // Use -fno-fast-math so FP32 routing/reduction parity against the CPU oracle is strict under MSL 4.0 & 4.1.
-    const compile_moe_air = b.addSystemCommand(&.{
-        "xcrun",
-        "--toolchain",
-        "Metal",
-        "metal",
-        b.fmt("-std={s}", .{metal_std}),
-        metal_min_flag,
-        "-O2",
-        "-fno-fast-math",
-        "-c",
-    });
-    compile_moe_air.addFileArg(b.path("kernels/photon_moe.metal"));
-    compile_moe_air.addArg("-o");
-    const photon_moe_air = compile_moe_air.addOutputFileArg("photon_moe.air");
-
-    const link_moe_metallib = b.addSystemCommand(&.{
-        "xcrun",
-        "--toolchain",
-        "Metal",
-        "metal",
-        metal_min_flag,
-    });
-    link_moe_metallib.addFileArg(photon_moe_air);
-    link_moe_metallib.addArg("-o");
-    const photon_moe_metallib = link_moe_metallib.addOutputFileArg("photon_moe.metallib");
-
-    const install_moe_metallib = b.addInstallFile(photon_moe_metallib, "share/refract/photon_moe.metallib");
-    b.getInstallStep().dependOn(&install_moe_metallib.step);
-
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
@@ -337,9 +306,6 @@ pub fn build(b: *std.Build) void {
     });
     refract_mod.addAnonymousImport("vision_ops_metallib", .{
         .root_source_file = vision_ops_metallib,
-    });
-    refract_mod.addAnonymousImport("photon_moe_metallib", .{
-        .root_source_file = photon_moe_metallib,
     });
 
     // CLI executable (`refract`).

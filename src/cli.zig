@@ -347,7 +347,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --kv-quant <f32|i8>                    Coarse encoder KV cache precision on Metal (default: f32)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
         \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
-        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; requires SWA + Lightning Indexer)
+        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; built-in H=16 halo; requires SWA + Indexer)
         \\  --seed <S>                             Deterministic sampler seed (default: 0)
         \\  --temp <T>                             Sampling temperature; 0 = greedy (default: 0)
         \\  --top-k <K>                            Top-k cutoff (requires K >= 1)
@@ -359,7 +359,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
         \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
-        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; requires SWA + Lightning Indexer)
+        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; built-in H=16 halo; requires SWA + Indexer)
         \\
     , .{build_options.refract_version});
 }
@@ -503,16 +503,6 @@ fn printCounters(out: *Io.Writer, counters: *const generation.GenerationCounters
             counters.recall_materializations,
         });
     }
-    if (counters.moe_router_dispatches > 0) {
-        try out.print("counters.coarse_moe            : moe_router_dispatches={d} (prefill={d} decode={d}) moe_expert_dispatches={d} (prefill={d} decode={d})\n", .{
-            counters.moe_router_dispatches,
-            counters.moe_router_prefill_dispatches,
-            counters.moe_router_decode_dispatches,
-            counters.moe_expert_dispatches,
-            counters.moe_expert_prefill_dispatches,
-            counters.moe_expert_decode_dispatches,
-        });
-    }
 }
 
 pub fn countersEqual(
@@ -529,13 +519,7 @@ pub fn countersEqual(
         a.fallback_reencode_count != b.fallback_reencode_count or
         a.fallback_to_hiergen_count != b.fallback_to_hiergen_count or
         a.fallback_reason != b.fallback_reason or
-        a.recall_materializations != b.recall_materializations or
-        a.moe_router_dispatches != b.moe_router_dispatches or
-        a.moe_router_prefill_dispatches != b.moe_router_prefill_dispatches or
-        a.moe_router_decode_dispatches != b.moe_router_decode_dispatches or
-        a.moe_expert_dispatches != b.moe_expert_dispatches or
-        a.moe_expert_prefill_dispatches != b.moe_expert_prefill_dispatches or
-        a.moe_expert_decode_dispatches != b.moe_expert_decode_dispatches)
+        a.recall_materializations != b.recall_materializations)
     {
         return false;
     }
@@ -748,18 +732,6 @@ pub fn inspectReader(
             idx_params,
         });
     }
-    if (meta.moe_num_experts > 0) {
-        const meta_stride = try meta.metaContextSize();
-        try out.print("coarse_moe                     : enc[{d}] ONLY E={d} top_k={d} shared={d} d_exp={d} norm_topk={} (amortized 1/{d}x in RecGen, core_decode_group)\n", .{
-            meta.num_levels,
-            meta.moe_num_experts,
-            meta.moe_top_k,
-            meta.moe_num_shared_experts,
-            meta.moe_intermediate_size,
-            meta.moe_norm_topk_prob,
-            meta_stride,
-        });
-    }
 
     for (0..meta.num_levels) |lvl| {
         const lm = meta.levels[lvl];
@@ -803,12 +775,6 @@ pub fn inspectReader(
 
     try out.print("tensor_count                   : {d}\n", .{reader.tensorCount()});
     try out.print("total_parameters               : {d}\n", .{reader.totalParameters()});
-    if (meta.moe_num_experts > 0) {
-        const active_coarse = try meta.activeParametersPerCoarseStep();
-        const amortized_tok = try meta.amortizedActiveParametersPerToken();
-        try out.print("active_params_per_coarse_step  : {d}\n", .{active_coarse});
-        try out.print("amortized_active_per_token     : {d:.0}\n", .{amortized_tok});
-    }
     if (vision_tower_tensors > 0) {
         try out.print("vision_tower_group_bytes       : {d} ({d} tensors)\n", .{ vision_tower_bytes, vision_tower_tensors });
     }

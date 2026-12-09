@@ -843,10 +843,7 @@ pub fn graftAndExportRfrtV2File(
     );
     defer res.deinit();
 
-    try cwd.writeFile(io, .{
-        .sub_path = out_rfrt_path,
-        .data = res.bytes,
-    });
+    try model.writeFileChunked(cwd, io, out_rfrt_path, res.bytes);
 
     return res.report;
 }

@@ -107,11 +107,6 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
         .sparse_recall_top_k = cfg.sparse_recall_top_k,
         .lightning_indexer_dim = cfg.lightning_indexer_dim,
         .lightning_indexer_heads = cfg.lightning_indexer_heads,
-        .moe_num_experts = cfg.moe_num_experts,
-        .moe_top_k = cfg.moe_top_k,
-        .moe_num_shared_experts = cfg.moe_num_shared_experts,
-        .moe_intermediate_size = cfg.moe_intermediate_size,
-        .moe_norm_topk_prob = cfg.moe_norm_topk_prob,
     });
 }
 
@@ -178,11 +173,6 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             .sparse_recall_top_k = meta.sparse_recall_top_k,
             .lightning_indexer_dim = meta.lightning_indexer_dim,
             .lightning_indexer_heads = meta.lightning_indexer_heads,
-            .moe_num_experts = meta.moe_num_experts,
-            .moe_top_k = meta.moe_top_k,
-            .moe_num_shared_experts = meta.moe_num_shared_experts,
-            .moe_intermediate_size = meta.moe_intermediate_size,
-            .moe_norm_topk_prob = meta.moe_norm_topk_prob,
         },
     );
 }
@@ -214,23 +204,9 @@ fn stageStack(
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, &layer.w_v);
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, &layer.w_o);
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &layer.ffn_norm);
-        if (layer.moe) |*moe| {
-            try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.moe.router.weight", .{ l1, i }, &moe.router);
-            for (moe.experts, 0..) |*exp_w, e| {
-                try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_gate", .{ l1, i, e }, &exp_w.w_gate);
-                try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_up", .{ l1, i, e }, &exp_w.w_up);
-                try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_down", .{ l1, i, e }, &exp_w.w_down);
-            }
-            for (moe.shared_experts, 0..) |*sh_w, s| {
-                try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_gate", .{ l1, i, s }, &sh_w.w_gate);
-                try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_up", .{ l1, i, s }, &sh_w.w_up);
-                try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_down", .{ l1, i, s }, &sh_w.w_down);
-            }
-        } else {
-            try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate);
-            try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up);
-            try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, &layer.w_down);
-        }
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, &layer.w_down);
     }
     try stageNamedTensor(writer, "level.{d}." ++ role ++ ".final_norm.weight", .{l1}, &stack.final_norm);
 }
@@ -311,10 +287,10 @@ pub fn saveWeightsToFile(
     io: std.Io,
     sub_path: []const u8,
     options: SaveOptions,
-) (Error || std.Io.Dir.WriteFileError)!void {
+) (Error || model.WriteFileChunkedError)!void {
     const bytes = try saveWeightsToBytes(allocator, weights, options);
     defer allocator.free(bytes);
-    try dir.writeFile(io, .{ .sub_path = sub_path, .data = bytes });
+    try model.writeFileChunked(dir, io, sub_path, bytes);
 }
 
 fn copyNamedTensor(
@@ -349,23 +325,9 @@ fn loadStack(
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, &layer.w_v);
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, &layer.w_o);
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &layer.ffn_norm);
-        if (layer.moe) |*moe| {
-            try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.moe.router.weight", .{ l1, i }, &moe.router);
-            for (moe.experts, 0..) |*exp_w, e| {
-                try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_gate", .{ l1, i, e }, &exp_w.w_gate);
-                try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_up", .{ l1, i, e }, &exp_w.w_up);
-                try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.moe.experts.{d}.w_down", .{ l1, i, e }, &exp_w.w_down);
-            }
-            for (moe.shared_experts, 0..) |*sh_w, s| {
-                try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_gate", .{ l1, i, s }, &sh_w.w_gate);
-                try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_up", .{ l1, i, s }, &sh_w.w_up);
-                try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.moe.shared.{d}.w_down", .{ l1, i, s }, &sh_w.w_down);
-            }
-        } else {
-            try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate);
-            try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up);
-            try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, &layer.w_down);
-        }
+        try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate);
+        try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up);
+        try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, &layer.w_down);
     }
     try copyNamedTensor(reader, "level.{d}." ++ role ++ ".final_norm.weight", .{l1}, &stack.final_norm);
 }
@@ -453,7 +415,7 @@ pub fn loadWeightsFromFile(
     dir: std.Io.Dir,
     io: std.Io,
     sub_path: []const u8,
-) (Error || std.Io.Dir.ReadFileAllocError)!LoadedWeights {
+) (Error || model.ReadFileChunkedError)!LoadedWeights {
     var reader = try model.CheckpointReader.openFile(allocator, dir, io, sub_path);
     defer reader.deinit();
     return loadWeightsFromReader(allocator, &reader);

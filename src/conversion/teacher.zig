@@ -83,6 +83,25 @@ pub const TeacherConfig = struct {
         };
     }
 
+    /// Canonical `HuggingFaceTB/SmolLM2-1.7B` configuration (`effd688a12921b4cc83e3312b6feb579f70f9c71`).
+    pub fn smolLm2_1_7B() TeacherConfig {
+        return .{
+            .vocab_size = 49152,
+            .d_model = 2048,
+            .d_ff = 8192,
+            .n_heads = 32,
+            .n_kv_heads = 32,
+            .head_dim = 64,
+            .n_layers = 24,
+            .rope_theta = 130000.0,
+            .norm_eps = 1e-5,
+            .max_position_embeddings = 8192,
+            .tie_word_embeddings = true,
+            .bos_token_id = 0,
+            .eos_token_id = 0,
+        };
+    }
+
     pub fn matchesGeometry(self: *const TeacherConfig, other: TeacherConfig) bool {
         return self.vocab_size == other.vocab_size and
             self.d_model == other.d_model and
@@ -99,6 +118,10 @@ pub const TeacherConfig = struct {
 
     pub fn isSmolLm2_360M(self: *const TeacherConfig) bool {
         return self.matchesGeometry(smolLm2_360M());
+    }
+
+    pub fn isSmolLm2_1_7B(self: *const TeacherConfig) bool {
+        return self.matchesGeometry(smolLm2_1_7B());
     }
 
     pub fn validate(self: *const TeacherConfig) TeacherError!void {
@@ -716,7 +739,7 @@ pub const TeacherWeights = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         dir_path: []const u8,
-    ) (Error || std.Io.Dir.OpenError || std.Io.Dir.ReadFileAllocError)!TeacherWeights {
+    ) (Error || std.Io.Dir.OpenError || std.Io.Dir.ReadFileAllocError || model.ReadFileChunkedError)!TeacherWeights {
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
         defer dir.close(io);
 
