@@ -146,8 +146,11 @@ pub const MetalQuantizedMatrixI8 = struct {
 /// Metal 4 `MetalPerformancePrimitives` `mpp::tensor_ops::matmul2d`) pipelines when
 /// live `DeviceInfo` reports both `supports_apple10` and `supports_metal4`.
 pub const Int8KernelLib = struct {
-    /// Minimum batch/sequence width `M` for auto-routing per-row INT8 linear ops to M5+ NAX.
+    /// Minimum batch/sequence width `M` for auto-routing per-row INT8 linear ops to M5+ NAX (W8A32 64x64).
     pub const nax_min_m: usize = 8;
+    /// Minimum batch/sequence width `M` for auto-routing W8A16 NAX (`16x64` / `32x64` / `64x64`),
+    /// tuned empirically on Apple M5 Max (`M = 2..3` -> `small_m`, `M >= 4` -> NAX W8A16).
+    pub const nax_f16_min_m: usize = 4;
 
     library: Library,
     matvec_i8_per_row_f32: Pipeline,
@@ -160,6 +163,8 @@ pub const Int8KernelLib = struct {
     matmul_i8_group_f32: Pipeline,
     matmul_i8_nax_f32: ?Pipeline,
     matmul_i8_nax_f16_f32: ?Pipeline,
+    matmul_i8_nax_f16_m16_f32: ?Pipeline,
+    matmul_i8_nax_f16_m32_f32: ?Pipeline,
     cast_f32_to_f16: ?Pipeline,
     device_supports_nax: bool,
 
@@ -202,6 +207,12 @@ pub const Int8KernelLib = struct {
         var matmul_i8_nax_f16_f32: ?Pipeline = null;
         errdefer if (matmul_i8_nax_f16_f32) |*p| p.deinit();
 
+        var matmul_i8_nax_f16_m16_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_nax_f16_m16_f32) |*p| p.deinit();
+
+        var matmul_i8_nax_f16_m32_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_nax_f16_m32_f32) |*p| p.deinit();
+
         var cast_f32_to_f16: ?Pipeline = null;
         errdefer if (cast_f32_to_f16) |*p| p.deinit();
 
@@ -211,6 +222,14 @@ pub const Int8KernelLib = struct {
                 else => return err,
             };
             matmul_i8_nax_f16_f32 = library.createPipeline("matmul_i8_nax_f16_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_i8_nax_f16_m16_f32 = library.createPipeline("matmul_i8_nax_f16_m16_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_i8_nax_f16_m32_f32 = library.createPipeline("matmul_i8_nax_f16_m32_f32") catch |err| switch (err) {
                 error.FunctionNotFound => null,
                 else => return err,
             };
@@ -232,6 +251,8 @@ pub const Int8KernelLib = struct {
             .matmul_i8_group_f32 = matmul_i8_group_f32,
             .matmul_i8_nax_f32 = matmul_i8_nax_f32,
             .matmul_i8_nax_f16_f32 = matmul_i8_nax_f16_f32,
+            .matmul_i8_nax_f16_m16_f32 = matmul_i8_nax_f16_m16_f32,
+            .matmul_i8_nax_f16_m32_f32 = matmul_i8_nax_f16_m32_f32,
             .cast_f32_to_f16 = cast_f32_to_f16,
             .device_supports_nax = hw_nax,
         };
@@ -239,6 +260,8 @@ pub const Int8KernelLib = struct {
 
     pub fn deinit(self: *Int8KernelLib) void {
         if (self.cast_f32_to_f16) |*p| p.deinit();
+        if (self.matmul_i8_nax_f16_m32_f32) |*p| p.deinit();
+        if (self.matmul_i8_nax_f16_m16_f32) |*p| p.deinit();
         if (self.matmul_i8_nax_f16_f32) |*p| p.deinit();
         if (self.matmul_i8_nax_f32) |*p| p.deinit();
         self.matmul_i8_group_f32.deinit();
@@ -693,7 +716,8 @@ pub const Int8KernelLib = struct {
     }
 
     /// Encodes Apple M5+ NAX W8A16 per-row INT8 GEMM (`half` x `int8_t` -> `float` via
-    /// `mpp::tensor_ops::matmul2d` with 64x64 tile and 4 SIMD-groups).
+    /// `mpp::tensor_ops::matmul2d`), auto-selecting `16x64` (`m <= 16`), `32x64` (`m <= 32`),
+    /// or `64x64` (`m > 32`) output tiles for peak M5 Max NAX occupancy at batched decode sizes.
     pub fn encodeMatmulNaxPerRowF16(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -709,7 +733,52 @@ pub const Int8KernelLib = struct {
         if (m == 0 or n == 0) return;
         if (k == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
+
+        if (m <= 16) {
+            if (self.matmul_i8_nax_f16_m16_f32) |*p| {
+                return encodeMatmulNaxPerRowF16WithTile(p, 16, enc, x_f16, w_i8, scales, bias, out, m, n, k);
+            }
+        } else if (m <= 32) {
+            if (self.matmul_i8_nax_f16_m32_f32) |*p| {
+                return encodeMatmulNaxPerRowF16WithTile(p, 32, enc, x_f16, w_i8, scales, bias, out, m, n, k);
+            }
+        }
         const pipe = &(self.matmul_i8_nax_f16_f32 orelse return error.Metal4Unavailable);
+        return encodeMatmulNaxPerRowF16WithTile(pipe, 64, enc, x_f16, w_i8, scales, bias, out, m, n, k);
+    }
+
+    pub fn encodeMatmulNaxPerRowF16Tile64(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_i8: BufferSlice,
+        scales: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_nax_f16_f32 orelse return error.Metal4Unavailable);
+        return encodeMatmulNaxPerRowF16WithTile(pipe, 64, enc, x_f16, w_i8, scales, bias, out, m, n, k);
+    }
+
+    fn encodeMatmulNaxPerRowF16WithTile(
+        pipe: *const Pipeline,
+        tile_m: u64,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_i8: BufferSlice,
+        scales: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w == 0) return error.InvalidThreadgroupSize;
 
@@ -723,7 +792,7 @@ pub const Int8KernelLib = struct {
         };
 
         const tg_grid_x: u64 = divCeilU64(@intCast(n), 64);
-        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), tile_m);
         const bias_slice = bias orelse x_f16;
 
         try enc.dispatchThreadgroups(

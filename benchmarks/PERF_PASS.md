@@ -150,3 +150,72 @@ We implemented and benchmarked **two** pure-Zig + custom Metal 4 group-32 INT4 f
 | **`1.7B`** | Affine `q4_g32` | `748.4` (`1.32×`) | `691.0` | `9,301` (`-48%`) | `45.69` (**`+18.7%`**) | — | **FAIL (Speed `<1.35×` & PPL)** |
 
 **Honest Decision:** Both naive round-to-nearest `q4_g32` schemes failed the quality gate (`+18.7%` to `+80.9%` `val_ppl_512` degradation across all three scales, plus `1.9×` slower `8K` prefill from F16 dequantization overhead vs native `i8-nax16`). Following the keep-only-clear-wins rule, **all `i4` code, kernels, and CLI flags were cleanly removed** (zero dead code). Lossless **`i8-nax16`** remains the sole quantized weight path (`-0.1%` to `+1.0%` vs FP32 `val_ppl_512`). Proper 4-bit deployment for Refract will require activation-aware / GPTQ-AWQ calibration or QAT during BF16-NAX distillation rather than naive RTN.
+
+---
+
+# Apple M5 Max Concurrent Multi-Session Batched NAX Pass (`PERF-SPRINT-2`)
+
+**Baseline Commit:** `3039d06` (`PERF-SPRINT-1`)
+**Authoritative Raw JSON:** [benchmarks/results/m5_max_perf_pass2.json](results/m5_max_perf_pass2.json)
+**Command:** `zig build bench -Doptimize=ReleaseFast -- --perf-batch --tag perf_pass2 --json benchmarks/results/m5_max_perf_pass2.json`
+
+All measurements below are serialized, warm, live Apple M5 Max runs (`RecGen` + `i8-nax16` + `kv-i8` + physical lower-encoder release, `0` lower-encoder decode dispatches, `live_buffer_count == 0`, `gen = 64`, `max_seq = 8,192`) using `ExecutionMode.batched_nax` (`MetalBatchedRecGenExecutor`). Aggregate throughput and per-request throughput / ITL latency are reported strictly separately (Mandate §§2, 13).
+
+## 6. Architecture & Isolated M5 Max NAX `M = 1..32` Kernel Tuning
+
+To eliminate `c×` redundant weight streaming across `c` concurrent `RecGen` sessions, `ExecutionMode.batched_nax` stacks `[c, D]` activations across all active sessions inside **ONE shared Metal `CommandBuffer`**:
+- **Batched `dec[1]` + `lm_head` (`M = c`):** Reads every `dec[1]` and `lm_head` weight matrix **ONCE** across all `c` sessions (`c == 1`: fused `matvec_i8_*`; `2 <= c <= 3`: `matvec_i8_per_row_small_m_f32`; `c >= 4`: Apple M5 Max NAX `mpp::tensor_ops::matmul2d` `W8A16`), with per-session concurrent `RoPE + SWA ring` and `SWA + Recall SDPA` against strictly private per-session caches and batched 2-stage GPU `argmax_f32`.
+- **Batched Synchronized & Staggered Chunk Rollovers:** Batches `dec[2]` (`M = k_adv`), `chunker[2] + enc[2]` (`M = k_meta`), `conv[1..2]` (`M = k_casc`), and `dec[1..2]` prefix prefill (`M = k_casc * R_l`) across whatever subset `k <= c` hits `C_1 = 4` or `C_1 * C_2 = 16` on a given tick.
+- **M5 Max Small-M NAX Tile Specialization (`16×64` for `M <= 16`, `32×64` for `17 <= M <= 32`, `64×64` for `M >= 33`):** Eliminates `64`-row NAX tile padding waste at decode batch sizes, cutting `M = 4..32` GPU latency by **`1.48×–1.71×`** over `64×64` tiles:
+
+| Shape | `M` | Kernel | Mean GPU (`us`) | Weight BW (`GB/s`) | Compute (`TFLOP/s`) | vs `64×64` NAX |
+|---|---:|---|---:|---:|---:|---:|
+| `1.7B FFN (8192×2048)` | `1` | `matvec1` | `20.34` | `826.3` (SLC) | `1.65` | — |
+| `1.7B FFN (8192×2048)` | `2` | `small_m` | `22.38` | `751.1` (SLC) | `3.00` | — |
+| `1.7B FFN (8192×2048)` | `4` | `nax_16x64` (`small_m: 35.91`) | **`26.00`** | **`646.6`** | **`5.16`** | **`1.71×`** (`44.40 us`) |
+| `1.7B FFN (8192×2048)` | `8` | `nax_16x64` | **`26.69`** | **`629.9`** | **`10.06`** | **`1.66×`** (`44.42 us`) |
+| `1.7B FFN (8192×2048)` | `16` | `nax_16x64` | **`27.79`** | **`604.9`** | **`19.32`** | **`1.61×`** (`44.75 us`) |
+| `1.7B FFN (8192×2048)` | `32` | `nax_32x64` | **`30.37`** | **`553.4`** | **`35.35`** | **`1.48×`** (`44.95 us`) |
+| `1.7B LMHead (49152×2048)` | `1` | `matvec1` | `167.87` | `600.8` | `1.20` | — |
+| `1.7B LMHead (49152×2048)` | `8` | `nax_16x64` | **`191.29`** | **`527.3`** | **`8.42`** | **`1.24×`** (`237.42 us`) |
+| `1.7B LMHead (49152×2048)` | `16` | `nax_16x64` | **`197.17`** | **`511.5`** | **`16.34`** | **`1.22×`** (`240.84 us`) |
+| `1.7B LMHead (49152×2048)` | `32` | `nax_32x64` | **`219.80`** | **`458.9`** | **`29.31`** | **`1.15×`** (`252.77 us`) |
+
+## 7. `SmolPHOTON-1.7B` vs Fair Batched NAX + Split-K Vanilla `SmolLM2-1.7B` (`ctx = 7,936`, `kv-i8`, `gen = 64`)
+
+Per the fairness rule, a matching `VanillaMetalBatch` runner (`benchmarks/vanilla_metal.zig`) shares the exact same `M = c` NAX `W8A16` (`16×64`/`32×64`/`64×64`), `small_m`, fused `residual_add_rmsnorm[_to_f16]`, fused `silu_mul_f32_to_f16`, fused `rope_qk_kv_append_i8`, Split-K FlashDecoding, and batched GPU `argmax_f32` kernels.
+- **Fair Batched Vanilla FP32 Parity Gates (`c = 4` mixed prompt lengths, `16` decode steps, `0` leaks):** `SmolLM2-135M` **`0.000e0`** (`64/64` exact), `SmolLM2-1.7B` **`0.000e0`** (`64/64` exact).
+
+| Concurrency | Fair Batched NAX + Split-K Vanilla `SmolLM2-1.7B` (Agg / Per-Req, ITL p50/p95, KV, Driver) | **`SmolPHOTON-1.7B` `K=4` (`batched_nax`, `f=1`, Agg / Per-Req, ITL p50/p95, KV, Driver)** | **`SmolPHOTON-1.7B` `K=0` (`batched_nax`, `f=1`, Agg / Per-Req, ITL p50/p95, KV, Driver)** | `f=4` Fused CB Peak (`K=4` / `K=0` vs Vanilla `f=4`) | Speedup (`K=4` vs Fair Vanilla) |
+|---:|---|---|---|---|---:|
+| **`c = 1`** | `104.6` / `104.6 tok/s`, `9.55`/`9.58 ms`, `816 MB`, `2.77 GiB` | **`481.7`** / `481.7 tok/s`, `1.44`/`5.22 ms`, `31.5 MB`, `1.68 GiB` | **`491.9`** / `491.9 tok/s`, `1.41`/`3.43 ms`, `25.5 MB`, `2.66 GiB` | — | **`4.61×`** |
+| **`c = 2`** | `134.5` / `67.2 tok/s`, `14.81`/`14.84 ms`, `1,632 MB`, `3.57 GiB` | **`830.2`** / `415.1 tok/s`, `1.58`/`5.95 ms`, `63.0 MB`, `1.73 GiB` | **`904.6`** / `452.3 tok/s`, `1.53`/`5.86 ms`, `51.0 MB`, `2.69 GiB` | — | **`6.17×`** |
+| **`c = 4`** | `150.1` / `37.5 tok/s`, `26.45`/`26.54 ms`, `3,264 MB`, `5.16 GiB` | **`1,434.8`** / `358.7 tok/s`, `1.96`/`6.88 ms`, `126.0 MB`, `1.84 GiB` | **`1,472.1`** / `368.0 tok/s`, `1.93`/`6.74 ms`, `102.0 MB`, `2.75 GiB` | — | **`9.56×`** |
+| **`c = 8`** | `168.1` / `21.0 tok/s`, `47.13`/`47.44 ms`, `6,528 MB`, `8.36 GiB` | **`2,647.3`** / `330.9 tok/s`, `2.15`/`7.36 ms`, `252.0 MB`, `2.05 GiB` | **`2,773.4`** / `346.7 tok/s`, `2.04`/`7.10 ms`, `204.0 MB`, `2.85 GiB` | **`2,798.5`** / **`2,921.9`** vs `169.1` | **`15.75×`** (`16.55×` `f=4`) |
+| **`c = 16`** | `178.6` / `11.2 tok/s`, `88.64`/`88.93 ms`, **`13,056 MB`**, **`14.74 GiB`** | **`4,385.6`** / `274.1 tok/s`, `2.53`/`9.39 ms`, **`504.0 MB`**, **`2.46 GiB`** | **`4,722.4`** / `295.1 tok/s`, `2.34`/`8.92 ms`, `408.0 MB`, `3.07 GiB` | **`4,602.7`** / **`4,958.7`** vs `178.7` | **`24.56×`** (`25.76×` `f=4`) |
+| **`c = 32`** | *(KV-BW saturated ~179 tok/s, ~26.1 GB KV)* | **`6,260.1`** / `195.6 tok/s`, `3.49`/`13.32 ms`, **`1,008.0 MB`**, **`3.30 GiB`** | **`7,035.9`** / `219.9 tok/s`, `3.10`/`12.33 ms`, `816.0 MB`, `3.51 GiB` | **`6,419.2`** / **`7,282.4`** | — (`3.30 GiB` total) |
+
+- **Before-vs-After Scheduler Anchor (`1.7B`, `K=4`, `ctx=7,936`, `c = 8`):**
+  - Old `batched_command_buffer` (`M = 1` per session): `531.3 tok/s` (`66.4`/req, `925.08 ms` GPU)
+  - New `batched_nax` (`M = 8` weight-sharing, **staggered** mod-4 prompt lengths): **`1,612.8 tok/s`** (`201.6`/req, **`3.04×`** faster!)
+  - New `batched_nax` (`M = 8` weight-sharing, synchronized): **`2,647.3 tok/s`** (`330.9`/req, **`4.98×`** faster; **`2,798.5 tok/s`** with `f=4`!)
+- **Physical Explanation of the `24.6×` Gap at `c = 16`:** Weight-sharing removes the `~1.7 GB` weight bottleneck on BOTH engines, exposing the **unshared per-session KV cache** on Vanilla (`16 × 816 MB = 13.06 GB` streamed on every token, collapsing Vanilla to `178.6 tok/s` aggregate / `11.2 tok/s` per request and `14.74 GiB` live GPU). PHOTON's `O(1)` SWA + `K=4` sparse recall keeps total KV at **`504 MB`** (`25.9×` smaller) and live GPU at **`2.46 GiB`** (`6.0×` smaller), letting Apple M5 Max NAX sustain **`4,385.6 tok/s`** (`274.1 tok/s`/user, `2.53 ms` p50 ITL)!
+
+## 8. Full `SmolPHOTON-{135M, 360M, 1.7B}` Concurrency Scaling (`c = 1..32`, `ctx = 2,048` & `7,936`, `i8-nax16` + `kv-i8`)
+
+| Model | Mode | Context | `c = 1` (`f=1`) | `c = 2` (`f=1`) | `c = 4` (`f=1`) | `c = 8` (`f=1`) | `c = 16` (`f=1`) | `c = 32` (`f=1`) | `c = 32` (`f=4` CB) | `c = 32` Per-Req (`f=1`), ITL p50/p95 | `c = 32` KV / Live GPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| **`135M`** | `K=0` | `2,048` | `1,390.8` | `2,390.0` | `3,879.7` | `7,352.8` | `13,047.4` | **`19,645.9`** | — | `613.9 tok/s`, `1.19`/`3.86 ms` | `90.5 MB` / `0.43 GiB` |
+| **`135M`** | `K=0` | `7,936` | `1,327.9` | `2,294.2` | `3,708.5` | `7,057.5` | `12,626.0` | **`19,156.1`** | **`21,309.1`** | `598.6 tok/s`, `1.18`/`4.45 ms` | `90.5 MB` / `0.49 GiB` |
+| **`135M`** | `K=4` | `2,048` | `1,308.6` | `2,152.1` | `3,678.6` | `6,606.9` | `10,957.2` | **`15,093.6`** | — | `471.7 tok/s`, `1.28`/`4.76 ms` | `111.5 MB` / `0.59 GiB` |
+| **`135M`** | `K=4` | `7,936` | `1,223.5` | `1,989.9` | `3,451.5` | `6,168.6` | `10,276.5` | **`14,195.9`** | **`15,292.4`** | `443.6 tok/s`, `1.25`/`5.10 ms` | `111.5 MB` / `0.48–0.60 GiB` |
+| **`360M`** | `K=0` | `2,048` | `893.0` | `1,561.9` | `2,681.6` | `5,140.0` | `9,039.7` | **`13,198.9`** | — | `412.5 tok/s`, `1.71`/`6.04 ms` | `171.0 MB` / `0.89 GiB` |
+| **`360M`** | `K=0` | `7,936` | `871.3` | `1,517.0` | `2,587.4` | `5,013.2` | `8,832.5` | **`12,738.0`** | **`13,606.1`** | `398.1 tok/s`, `1.70`/`7.34 ms` | `171.0 MB` / `0.98 GiB` |
+| **`360M`** | `K=4` | `2,048` | `854.1` | `1,448.5` | `2,456.9` | `4,492.7` | `7,430.0` | **`10,293.2`** | — | `321.7 tok/s`, `1.81`/`6.66 ms` | `211.0 MB` / `1.12 GiB` |
+| **`360M`** | `K=4` | `7,936` | `838.1` | `1,440.2` | `2,408.7` | `4,449.2` | `7,111.4` | **`9,599.1`** | **`10,127.5`** | `300.0 tok/s`, `1.81`/`8.05 ms` | `211.0 MB` / `1.13 GiB` |
+| **`1.7B`** | `K=0` | `2,048` | `497.7` | `921.4` | `1,508.3` | `2,789.8` | `4,839.8` | **`7,280.3`** | — | `227.5 tok/s`, `3.09`/`10.41 ms` | `816.0 MB` / `3.25 GiB` |
+| **`1.7B`** | `K=0` | `7,936` | `491.9` | `904.6` | `1,472.1` | `2,773.4` | `4,722.4` | **`7,035.9`** | **`7,282.4`** | `219.9 tok/s`, `3.10`/`12.33 ms` | `816.0 MB` / `3.51 GiB` |
+| **`1.7B`** | `K=4` | `2,048` | `486.4` | `898.8` | `1,466.2` | `2,700.6` | `4,481.9` | **`6,467.1`** | — | `202.1 tok/s`, `3.49`/`11.33 ms` | `1,008.0 MB` / `3.30 GiB` |
+| **`1.7B`** | `K=4` | `7,936` | `481.7` | `830.2` | `1,434.8` | `2,647.3` | `4,385.6` | **`6,260.1`** | **`6,419.2`** | `195.6 tok/s`, `3.49`/`13.32 ms` | `1,008.0 MB` / `3.30 GiB` |
+
+*(Step D finding: `fused_greedy_steps = 4` (`C_1 = 4` steps/CB, `64 -> 16` CBs) adds `+11.2%` at `135M K=0 c=32` (`19,156 -> 21,309 tok/s`), `+6.8%` at `360M K=0 c=32` (`12,738 -> 13,606 tok/s`), and `+2.5%–5.0%` at `1.7B` (`4,386 -> 4,603` at `c=16`, `6,260 -> 6,419` at `c=32`), while remaining opt-in via `SchedulerConfig.fused_greedy_steps` so default `stepTick()` preserves exact single-token ITL & mid-flight cancellation.)*

@@ -430,6 +430,7 @@ pub fn main(init: std.process.Init) !void {
     var run_longctx = false;
     var run_longctx_eval = false;
     var run_perf_pass = false;
+    var run_perf_batch = false;
     var perf_tag: []const u8 = "run";
     var perf_skip_vlm = false;
     var perf_skip_kernels = false;
@@ -470,6 +471,8 @@ pub fn main(init: std.process.Init) !void {
             run_longctx_eval = true;
         } else if (std.mem.eql(u8, arg, "--perf-pass")) {
             run_perf_pass = true;
+        } else if (std.mem.eql(u8, arg, "--perf-batch")) {
+            run_perf_batch = true;
         } else if (std.mem.eql(u8, arg, "--tag")) {
             perf_tag = args_it.next() orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--skip-vlm")) {
@@ -529,6 +532,17 @@ pub fn main(init: std.process.Init) !void {
             .precision = perf_precision,
             .skip_vlm = perf_skip_vlm,
             .skip_kernels = perf_skip_kernels,
+        });
+    }
+
+    if (run_perf_batch) {
+        return perf_pass.runBatch(allocator, io, .{
+            .json_out_path = json_out_path,
+            .scale_filter = vs_scale,
+            .tag = perf_tag,
+            .precision = perf_precision,
+            .skip_kernels = perf_skip_kernels,
+            .skip_vanilla = eval_skip_vanilla,
         });
     }
 

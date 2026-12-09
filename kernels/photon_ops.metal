@@ -3762,22 +3762,26 @@ kernel void argmax_stage1_f32(
     device float* block_vals [[buffer(1)]],
     device uint* block_idxs [[buffer(2)]],
     constant ArgmaxParams& params [[buffer(3)]],
-    uint tg_id [[threadgroup_position_in_grid]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
-    if (tg_id >= params.num_blocks) {
+    const uint blk = tg_id.x;
+    const uint row = tg_id.y;
+    if (blk >= params.num_blocks) {
         return;
     }
+
+    device const float* row_logits = logits + (size_t)row * (size_t)params.count;
 
     float best_v = -INFINITY;
     uint best_i = ARGMAX_EMPTY_IDX;
     uint non_finite = 0u;
 
     const uint stride = params.num_blocks * 256u;
-    for (uint idx = tg_id * 256u + tid; idx < params.count; idx += stride) {
-        const float v = logits[idx];
+    for (uint idx = blk * 256u + tid; idx < params.count; idx += stride) {
+        const float v = row_logits[idx];
         if (!isfinite(v)) {
             non_finite = 1u;
         } else if (best_i == ARGMAX_EMPTY_IDX || v > best_v || (v == best_v && idx < best_i)) {
@@ -3829,8 +3833,9 @@ kernel void argmax_stage1_f32(
         }
 
         if (simd_lane == 0u) {
-            block_vals[tg_id] = bv;
-            block_idxs[tg_id] = (bnf != 0u) ? ARGMAX_NON_FINITE_IDX : bi;
+            const size_t out_off = (size_t)row * (size_t)params.num_blocks + (size_t)blk;
+            block_vals[out_off] = bv;
+            block_idxs[out_off] = (bnf != 0u) ? ARGMAX_NON_FINITE_IDX : bi;
         }
     }
 }
@@ -3840,20 +3845,24 @@ kernel void argmax_stage2_f32(
     device const uint* block_idxs [[buffer(1)]],
     device uint* out_tok [[buffer(2)]],
     constant ArgmaxParams& params [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
+    const uint row = tg_id.y;
+    const size_t row_blk_base = (size_t)row * (size_t)params.num_blocks;
+
     float best_v = -INFINITY;
     uint best_i = ARGMAX_EMPTY_IDX;
     uint non_finite = 0u;
 
     if (tid < params.num_blocks) {
-        const uint bi = block_idxs[tid];
+        const uint bi = block_idxs[row_blk_base + tid];
         if (bi == ARGMAX_NON_FINITE_IDX) {
             non_finite = 1u;
         } else if (bi != ARGMAX_EMPTY_IDX) {
-            best_v = block_vals[tid];
+            best_v = block_vals[row_blk_base + tid];
             best_i = bi;
         }
     }
@@ -3894,7 +3903,7 @@ kernel void argmax_stage2_f32(
                 bi = oi;
             }
         }
-        out_tok[0] = (bnf != 0u || bi == ARGMAX_EMPTY_IDX) ? ARGMAX_EMPTY_IDX : bi;
+        out_tok[row] = (bnf != 0u || bi == ARGMAX_EMPTY_IDX) ? ARGMAX_EMPTY_IDX : bi;
     }
 }
 

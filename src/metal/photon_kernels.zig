@@ -2310,6 +2310,23 @@ pub const PhotonKernelLib = struct {
         out_tok: BufferSlice,
         count: usize,
     ) MetalError!void {
+        return self.encodeArgmaxBatched(enc, logits, block_vals, block_idxs, out_tok, 1, count);
+    }
+
+    /// Encodes batched 2-stage GPU greedy argmax (`logits[rows, count] -> out_tok[rows]`) in 2
+    /// total dispatches with exact lowest-ID tie-breaking and non-finite detection (`0xFFFFFFFF`).
+    /// `block_vals` and `block_idxs` must hold at least `rows * ARGMAX_MAX_BLOCKS` elements.
+    pub fn encodeArgmaxBatched(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        block_vals: BufferSlice,
+        block_idxs: BufferSlice,
+        out_tok: BufferSlice,
+        rows: usize,
+        count: usize,
+    ) MetalError!void {
+        if (rows == 0) return;
         if (count == 0) return error.InvalidThreadgroupSize;
         const num_blocks: usize = @min(ARGMAX_MAX_BLOCKS, @max(@as(usize, 1), (count + 255) / 256));
         const params = ArgmaxParams{
@@ -2319,7 +2336,7 @@ pub const PhotonKernelLib = struct {
 
         try enc.dispatchThreadgroups(
             &self.argmax_stage1_f32,
-            .{ @intCast(num_blocks), 1, 1 },
+            .{ @intCast(num_blocks), @intCast(rows), 1 },
             .{ 256, 1, 1 },
             &.{ logits.binding(0), block_vals.binding(1), block_idxs.binding(2) },
             &.{BytesBinding.fromValue(ArgmaxParams, &params, 3)},
@@ -2327,7 +2344,7 @@ pub const PhotonKernelLib = struct {
         enc.memoryBarrier();
         try enc.dispatchThreadgroups(
             &self.argmax_stage2_f32,
-            .{ 1, 1, 1 },
+            .{ 1, @intCast(rows), 1 },
             .{ 64, 1, 1 },
             &.{ block_vals.binding(0), block_idxs.binding(1), out_tok.binding(2) },
             &.{BytesBinding.fromValue(ArgmaxParams, &params, 3)},

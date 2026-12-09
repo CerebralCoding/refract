@@ -480,7 +480,7 @@ const LinearContext = struct {
 
     fn useNaxF16(self: LinearContext, m: usize) bool {
         if (self.precision != .i8_row_f16) return false;
-        if (m < Int8KernelLib.nax_min_m) return false;
+        if (m < Int8KernelLib.nax_f16_min_m) return false;
         if (self.f16_scratch == null) return false;
         const ik = self.int8 orelse return false;
         return ik.hasNaxF16();
@@ -507,15 +507,15 @@ const LinearContext = struct {
                 if (m == 1) {
                     try ik.encodeMatvecPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, 1, n, k);
                     if (self.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
-                } else if (m <= 4) {
-                    try ik.encodeMatvecPerRowSmallM(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
-                    if (self.gpu_stats) |gs| gs.int8_matmul_dispatches += 1;
                 } else if (self.useNaxF16(m)) {
                     const x_f16 = self.f16_scratch.?;
                     try ik.encodeCastF32ToF16(enc, x, x_f16, m * k);
                     enc.memoryBarrier();
                     try ik.encodeMatmulNaxPerRowF16(enc, x_f16, w_i8.weights, w_i8.scales, bias, out, m, n, k);
                     if (self.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 1;
+                } else if (m <= 4) {
+                    try ik.encodeMatvecPerRowSmallM(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    if (self.gpu_stats) |gs| gs.int8_matmul_dispatches += 1;
                 } else if (m >= Int8KernelLib.nax_min_m and ik.hasNax()) {
                     try ik.encodeMatmulNaxPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
                     if (self.gpu_stats) |gs| gs.int8_nax_f32_dispatches += 1;
@@ -7562,3 +7562,1214 @@ pub fn forwardTraceMetalWithOptions(
         .timing = timing,
     };
 }
+
+// ---------------------------------------------------------------------------
+// True Weight-Sharing Batched M = c RecGen Decode Executor (PERF-SPRINT-2)
+// ---------------------------------------------------------------------------
+
+const BatchedRecGenArenaLayout = struct {
+    tf: TransformerScratchLayout,
+    tok_emb: u64,
+    token_rec: u64,
+    roll_in: u64,
+    roll_out: u64,
+    roll_bottleneck: u64,
+    roll_chunk_normed: u64,
+    roll_agg: u64,
+    f16_scratch: u64,
+    has_f16_scratch: bool,
+    argmax_vals: u64,
+    argmax_idxs: u64,
+    max_batch: usize,
+    max_rows: usize,
+    total_bytes: usize,
+
+    fn plan(
+        cfg: *const PhotonConfig,
+        max_batch: usize,
+        precision: WeightPrecision,
+    ) RuntimeError!BatchedRecGenArenaLayout {
+        const mb = @max(max_batch, 1);
+        var max_r: usize = 1;
+        var max_flat_top: usize = 1;
+        for (0..cfg.num_levels) |lvl| {
+            if (cfg.prefix_lens[lvl] > max_r) max_r = cfg.prefix_lens[lvl];
+            const flat = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            if (flat > max_flat_top) max_flat_top = flat;
+        }
+        const max_rows = std.math.mul(usize, mb, max_r) catch return error.ShapeOverflow;
+        const d_0_dec = cfg.d0Dec();
+
+        var planner = ArenaPlanner{};
+        const tf = try TransformerScratchLayout.reserve(&planner, cfg, max_rows);
+        const tok_emb = try planner.reserveFloats(mb * d_0_dec);
+        const token_rec = try planner.reserveFloats(mb * d_0_dec);
+        const roll_in = try planner.reserveFloats(max_rows * cfg.d_model);
+        const roll_out = try planner.reserveFloats(max_rows * cfg.d_model);
+        const roll_bottleneck = try planner.reserveFloats(mb * max_flat_top);
+        const roll_chunk_normed = try planner.reserveFloats(mb * max_flat_top);
+        const roll_agg = try planner.reserveFloats(mb * cfg.d_model);
+
+        const need_f16 = (precision == .i8_row_f16);
+        const f16_scratch = if (need_f16) blk: {
+            const q_dim = cfg.n_heads * cfg.head_dim;
+            const max_layer_in = @max(cfg.d_model, @max(q_dim, cfg.d_ff));
+            const max_f16_elems = @max(max_rows * max_layer_in, mb * max_flat_top);
+            break :blk try planner.reserveHalfs(max_f16_elems);
+        } else 0;
+
+        const argmax_vals = try planner.reserveFloats(mb * photon_kernels.ARGMAX_MAX_BLOCKS);
+        const argmax_idxs = try planner.reserveFloats(mb * photon_kernels.ARGMAX_MAX_BLOCKS);
+
+        return .{
+            .tf = tf,
+            .tok_emb = tok_emb,
+            .token_rec = token_rec,
+            .roll_in = roll_in,
+            .roll_out = roll_out,
+            .roll_bottleneck = roll_bottleneck,
+            .roll_chunk_normed = roll_chunk_normed,
+            .roll_agg = roll_agg,
+            .f16_scratch = f16_scratch,
+            .has_f16_scratch = need_f16,
+            .argmax_vals = argmax_vals,
+            .argmax_idxs = argmax_idxs,
+            .max_batch = mb,
+            .max_rows = max_rows,
+            .total_bytes = planner.totalBytes(),
+        };
+    }
+};
+
+/// True Weight-Sharing Batched `M = c` `RecGen` Decode Executor for Apple M5 Max NAX.
+///
+/// Shares read-only `MetalPhotonWeights` across `c` concurrent `MetalSession`s by stacking
+/// `[c, D]` activations for every linear projection in `dec[1]`, `lm_head`, and synchronized or
+/// staggered chunk rollovers (`dec[2]`, `chunker[2]`, `enc[2]`, `conv[1..2]`, `dec[1..2]` prefix),
+/// while executing attention strictly against each session's isolated private KV/SWA/recall caches.
+pub const MetalBatchedRecGenExecutor = struct {
+    pub const MAX_FUSED_STEPS: usize = 4;
+
+    allocator: std.mem.Allocator,
+    device: *Device,
+    kernels: *const PhotonKernelLib,
+    int8_kernels: ?*const Int8KernelLib,
+    weights: *const MetalPhotonWeights,
+    max_batch: usize,
+    layout: BatchedRecGenArenaLayout,
+    arena: Buffer,
+    tok_ring_buf: Buffer,
+    logits_buf: Buffer,
+    gpu_stats: MetalGpuStats = .{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        kernels: *const PhotonKernelLib,
+        borrowed_int8: ?*const Int8KernelLib,
+        weights: *const MetalPhotonWeights,
+        max_batch: usize,
+    ) RuntimeError!MetalBatchedRecGenExecutor {
+        const mb = @max(max_batch, 1);
+        const cfg = &weights.config;
+        const layout = try BatchedRecGenArenaLayout.plan(cfg, mb, weights.precision);
+
+        var arena = try device.allocPrivate(layout.total_bytes);
+        errdefer arena.deinit();
+
+        const tok_ring_elems = (MAX_FUSED_STEPS + 1) * mb;
+        var tok_ring_buf = try device.allocShared(tok_ring_elems * @sizeOf(u32));
+        errdefer tok_ring_buf.deinit();
+        @memset(try tok_ring_buf.asSliceMut(u32), 0);
+
+        const logits_elems = std.math.mul(usize, mb, cfg.vocab_size) catch return error.ShapeOverflow;
+        const logits_bytes = try checkedFloatBytes(logits_elems);
+        var logits_buf = try device.allocShared(@intCast(logits_bytes));
+        errdefer logits_buf.deinit();
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .kernels = kernels,
+            .int8_kernels = borrowed_int8,
+            .weights = weights,
+            .max_batch = mb,
+            .layout = layout,
+            .arena = arena,
+            .tok_ring_buf = tok_ring_buf,
+            .logits_buf = logits_buf,
+        };
+    }
+
+    pub fn deinit(self: *MetalBatchedRecGenExecutor) void {
+        self.logits_buf.deinit();
+        self.tok_ring_buf.deinit();
+        self.arena.deinit();
+    }
+
+    fn linearContext(self: *MetalBatchedRecGenExecutor) LinearContext {
+        return .{
+            .kernels = self.kernels,
+            .int8 = self.int8_kernels,
+            .precision = self.weights.precision,
+            .f16_scratch = if (self.layout.has_f16_scratch)
+                BufferSlice.at(&self.arena, self.layout.f16_scratch)
+            else
+                null,
+            .gpu_stats = &self.gpu_stats,
+        };
+    }
+
+    fn encodeBatchedSwaDec0(
+        self: *MetalBatchedRecGenExecutor,
+        enc: *ComputeEncoder,
+        sessions: []const *MetalSession,
+        tok_embs: BufferSlice,
+        out_token_rec: BufferSlice,
+        out_f16_direct: bool,
+    ) RuntimeError!void {
+        const c = sessions.len;
+        std.debug.assert(c >= 2 and c <= self.max_batch);
+        const cfg = &self.weights.config;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const swa_window: usize = cfg.local_swa_window;
+        const r_1 = cfg.prefix_lens[0];
+        const c_1 = cfg.chunk_sizes[0];
+        const stack = self.weights.decoder(0);
+        const lin = self.linearContext();
+        const use_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(c);
+
+        const scratch = self.layout.tf.layerScratch(&self.arena);
+        const h_a = self.layout.tf.hA(&self.arena);
+        const h_b = self.layout.tf.hB(&self.arena);
+
+        // Materialize recall KV for any dirty sessions before layer 0 (disjoint per-session arenas).
+        var any_recall_dirty = false;
+        for (sessions) |sess| {
+            if (sess.recall_kv_dirty) {
+                try sess.encodeEnsureRecallKvMaterialized(enc);
+                any_recall_dirty = true;
+            }
+        }
+        if (any_recall_dirty) {
+            enc.memoryBarrier();
+        }
+
+        for (0..cfg.n_layers) |layer_idx| {
+            const lw = stack.layerWeights(layer_idx);
+            const layer_in = if (layer_idx == 0) tok_embs else if (layer_idx % 2 == 1) h_a else h_b;
+            const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
+
+            // 1. Batched Attention Norm + Q, K, V projections (weights read ONCE across c sessions!)
+            if (use_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                if (layer_idx == 0) {
+                    try self.kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, c, d, cfg.norm_eps);
+                    enc.memoryBarrier();
+                }
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, scratch.q, c, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, scratch.k, c, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, scratch.v, c, kv_dim, d);
+                self.gpu_stats.int8_nax_f16_dispatches += 3;
+            } else {
+                if (layer_idx == 0) {
+                    try self.kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, scratch.normed, c, d, cfg.norm_eps);
+                    enc.memoryBarrier();
+                }
+                try lin.encodeLinear(enc, scratch.normed, lw.w_q, null, scratch.q, c, q_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_k, null, scratch.k, c, kv_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_v, null, scratch.v, c, kv_dim, d);
+            }
+            enc.memoryBarrier();
+
+            // 2. Concurrent per-session RoPE + SWA ring append (disjoint per-session caches -> 1 barrier!)
+            for (sessions, 0..) |sess, b| {
+                const p = sess.swa_tokens_written;
+                const ring_bufs = try sess.swa_kv.layerBuffers(layer_idx);
+                const q_b = BufferSlice.at(&self.arena, self.layout.tf.q + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
+                const k_b = BufferSlice.at(&self.arena, self.layout.tf.k + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
+                const v_b = BufferSlice.at(&self.arena, self.layout.tf.v + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
+                try self.kernels.encodeRopeQkSwaRingAppend(
+                    enc,
+                    q_b,
+                    k_b,
+                    v_b,
+                    ring_bufs.k_cache,
+                    ring_bufs.v_cache,
+                    1,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    p + r_1,
+                    p,
+                    ring_bufs.max_seq,
+                    cfg.rope_theta,
+                );
+            }
+            enc.memoryBarrier();
+
+            // 3. Concurrent per-session SWA (+ optional Recall) SDPA (strictly isolated -> 1 barrier!)
+            for (sessions, 0..) |sess, b| {
+                const p = sess.swa_tokens_written;
+                const pref_bufs = try sess.dec_kv[0].layerBuffers(layer_idx);
+                const ring_bufs = try sess.swa_kv.layerBuffers(layer_idx);
+                const recall_len: usize = if (sess.recall_kv) |*rkv| rkv.len else 0;
+                const q_b = BufferSlice.at(&self.arena, self.layout.tf.q + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
+                const attn_b = BufferSlice.at(&self.arena, self.layout.tf.attn_ctx + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
+                if (recall_len > 0) {
+                    const rkv_bufs = try sess.recall_kv.?.layerBuffers(layer_idx);
+                    try self.kernels.encodeCausalSdpaSwaRecall(
+                        enc,
+                        q_b,
+                        pref_bufs.k_cache,
+                        pref_bufs.v_cache,
+                        rkv_bufs.k_cache,
+                        rkv_bufs.v_cache,
+                        ring_bufs.k_cache,
+                        ring_bufs.v_cache,
+                        attn_b,
+                        1,
+                        r_1,
+                        recall_len,
+                        c_1,
+                        swa_window,
+                        p,
+                        ring_bufs.max_seq,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                } else {
+                    try self.kernels.encodeCausalSdpaSwa(
+                        enc,
+                        q_b,
+                        pref_bufs.k_cache,
+                        pref_bufs.v_cache,
+                        ring_bufs.k_cache,
+                        ring_bufs.v_cache,
+                        attn_b,
+                        1,
+                        r_1,
+                        c_1,
+                        swa_window,
+                        p,
+                        ring_bufs.max_seq,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                }
+            }
+            enc.memoryBarrier();
+
+            // 4. Batched W_o + Fused Residual+RMSNorm + Batched SwiGLU + Batched W_down + Fused Next/Final Norm
+            if (use_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                try ik.encodeCastF32ToF16(enc, scratch.attn_ctx, x_f16, c * q_dim);
+                enc.memoryBarrier();
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_o.i8_row.weights, lw.w_o.i8_row.scales, null, scratch.sub_out, c, d, q_dim);
+                self.gpu_stats.int8_nax_f16_dispatches += 1;
+                enc.memoryBarrier();
+
+                try self.kernels.encodeResidualAddRmsNormToF16(enc, layer_in, scratch.sub_out, lw.ffn_norm, scratch.mid, x_f16, c, d, cfg.norm_eps);
+                enc.memoryBarrier();
+
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_gate.i8_row.weights, lw.w_gate.i8_row.scales, null, scratch.ffn_gate, c, cfg.d_ff, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_up.i8_row.weights, lw.w_up.i8_row.scales, null, scratch.ffn_up, c, cfg.d_ff, d);
+                self.gpu_stats.int8_nax_f16_dispatches += 2;
+                enc.memoryBarrier();
+
+                try self.kernels.encodeSiluMulToF16(enc, scratch.ffn_gate, scratch.ffn_up, x_f16, c * cfg.d_ff);
+                enc.memoryBarrier();
+
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_down.i8_row.weights, lw.w_down.i8_row.scales, null, scratch.sub_out, c, d, cfg.d_ff);
+                self.gpu_stats.int8_nax_f16_dispatches += 1;
+                enc.memoryBarrier();
+
+                if (layer_idx + 1 < cfg.n_layers) {
+                    const next_lw = stack.layerWeights(layer_idx + 1);
+                    try self.kernels.encodeResidualAddRmsNormToF16(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, x_f16, c, d, cfg.norm_eps);
+                } else if (out_f16_direct) {
+                    try self.kernels.encodeResidualAddRmsNormToF16(enc, scratch.mid, scratch.sub_out, stack.finalNorm(), layer_out, x_f16, c, d, cfg.norm_eps);
+                } else {
+                    try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, stack.finalNorm(), layer_out, out_token_rec, c, d, cfg.norm_eps);
+                }
+                enc.memoryBarrier();
+            } else {
+                try lin.encodeLinear(enc, scratch.attn_ctx, lw.w_o, null, scratch.sub_out, c, d, q_dim);
+                enc.memoryBarrier();
+
+                try self.kernels.encodeResidualAddRmsNorm(enc, layer_in, scratch.sub_out, lw.ffn_norm, scratch.mid, scratch.normed, c, d, cfg.norm_eps);
+                enc.memoryBarrier();
+
+                try lin.encodeLinear(enc, scratch.normed, lw.w_gate, null, scratch.ffn_gate, c, cfg.d_ff, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_up, null, scratch.ffn_up, c, cfg.d_ff, d);
+                enc.memoryBarrier();
+
+                try self.kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, c * cfg.d_ff);
+                enc.memoryBarrier();
+
+                try lin.encodeLinear(enc, scratch.ffn_gate, lw.w_down, null, scratch.sub_out, c, d, cfg.d_ff);
+                enc.memoryBarrier();
+
+                if (layer_idx + 1 < cfg.n_layers) {
+                    const next_lw = stack.layerWeights(layer_idx + 1);
+                    try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, scratch.normed, c, d, cfg.norm_eps);
+                } else {
+                    try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, stack.finalNorm(), layer_out, out_token_rec, c, d, cfg.norm_eps);
+                }
+                enc.memoryBarrier();
+            }
+        }
+
+        for (sessions) |sess| {
+            sess.swa_tokens_written += 1;
+            sess.swa_kv.len = @min(sess.swa_tokens_written, swa_window + 1);
+            sess.counters.decoder_local_steps[0] += 1;
+        }
+    }
+
+    const BatchedStackKvKind = enum {
+        enc_top,
+        dec_lvl,
+    };
+
+    /// Weight-sharing batched Transformer stack across `k >= 2` sessions (`M = k * per_sess_rows`),
+    /// sharing all linear projections (`Q, K, V, W_o, W_gate, W_up, W_down`) while keeping each
+    /// session's KV cache (`enc_kv[top_lvl]` or `dec_kv[lvl]`) strictly isolated.
+    fn encodeBatchedTransformerStack(
+        self: *MetalBatchedRecGenExecutor,
+        enc: *ComputeEncoder,
+        stack: MetalStackSlices,
+        sessions: []const *MetalSession,
+        input: BufferSlice,
+        out: BufferSlice,
+        per_sess_rows: usize,
+        kv_kind: BatchedStackKvKind,
+        lvl: usize,
+        skip_final_layer_tail: bool,
+    ) RuntimeError!void {
+        const k_sess = sessions.len;
+        const total_rows = k_sess * per_sess_rows;
+        std.debug.assert(k_sess >= 2 and total_rows <= self.layout.max_rows);
+
+        for (sessions) |sess| {
+            const kv = if (kv_kind == .enc_top) &sess.enc_kv[lvl] else &sess.dec_kv[lvl];
+            const new_len = std.math.add(usize, kv.len, per_sess_rows) catch return error.KvCacheOverflow;
+            if (new_len > kv.capacity) return error.KvCacheOverflow;
+        }
+
+        const cfg = &self.weights.config;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const lin = self.linearContext();
+        const use_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_rows);
+
+        const scratch = self.layout.tf.layerScratch(&self.arena);
+        const h_a = self.layout.tf.hA(&self.arena);
+        const h_b = self.layout.tf.hB(&self.arena);
+
+        for (0..cfg.n_layers) |layer_idx| {
+            const lw = stack.layerWeights(layer_idx);
+            const layer_in = if (layer_idx == 0) input else if (layer_idx % 2 == 1) h_a else h_b;
+            const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
+
+            if (use_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                if (layer_idx == 0) {
+                    try self.kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, total_rows, d, cfg.norm_eps);
+                    enc.memoryBarrier();
+                }
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, scratch.q, total_rows, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, scratch.k, total_rows, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, scratch.v, total_rows, kv_dim, d);
+                self.gpu_stats.int8_nax_f16_dispatches += 3;
+            } else {
+                if (layer_idx == 0) {
+                    try self.kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, scratch.normed, total_rows, d, cfg.norm_eps);
+                    enc.memoryBarrier();
+                }
+                try lin.encodeLinear(enc, scratch.normed, lw.w_q, null, scratch.q, total_rows, q_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_k, null, scratch.k, total_rows, kv_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_v, null, scratch.v, total_rows, kv_dim, d);
+            }
+            enc.memoryBarrier();
+
+            // Per-session RoPE + KV cache append (all k_sess launched concurrently -> 1 barrier!)
+            for (sessions, 0..) |sess, j| {
+                const kv = if (kv_kind == .enc_top) &sess.enc_kv[lvl] else &sess.dec_kv[lvl];
+                const cache_offset = kv.len;
+                const rope_pos_offset: usize = if (kv_kind == .dec_lvl and lvl == 0)
+                    (sess.swa_tokens_written / cfg.chunk_sizes[0]) * cfg.chunk_sizes[0]
+                else
+                    cache_offset;
+                const kv_bufs = try kv.layerBuffers(layer_idx);
+                const q_j = BufferSlice.at(&self.arena, self.layout.tf.q + @as(u64, @intCast(j * per_sess_rows * q_dim)) * @sizeOf(f32));
+                const k_j = BufferSlice.at(&self.arena, self.layout.tf.k + @as(u64, @intCast(j * per_sess_rows * kv_dim)) * @sizeOf(f32));
+                const v_j = BufferSlice.at(&self.arena, self.layout.tf.v + @as(u64, @intCast(j * per_sess_rows * kv_dim)) * @sizeOf(f32));
+
+                if (kv_bufs.precision == .i8) {
+                    try self.kernels.encodeRopeQkKvAppendI8(
+                        enc,
+                        q_j,
+                        k_j,
+                        v_j,
+                        kv_bufs.k_cache,
+                        kv_bufs.v_cache,
+                        kv_bufs.k_scales.?,
+                        kv_bufs.v_scales.?,
+                        per_sess_rows,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        rope_pos_offset,
+                        cache_offset,
+                        kv_bufs.max_seq,
+                        cfg.rope_theta,
+                    );
+                } else {
+                    try self.kernels.encodeRopeQkKvAppend(
+                        enc,
+                        q_j,
+                        k_j,
+                        v_j,
+                        kv_bufs.k_cache,
+                        kv_bufs.v_cache,
+                        per_sess_rows,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        rope_pos_offset,
+                        cache_offset,
+                        kv_bufs.max_seq,
+                        cfg.rope_theta,
+                    );
+                }
+            }
+            enc.memoryBarrier();
+
+            // For dec[0] prefix prefill during decode (swa_tokens_written > 0), only dec_kv[0]
+            // is read by subsequent SWA tokens; the last layer's hidden output is unused.
+            if (skip_final_layer_tail and layer_idx + 1 == cfg.n_layers) {
+                break;
+            }
+
+            // Per-session Causal SDPA (all k_sess launched concurrently -> 1 barrier!)
+            for (sessions, 0..) |sess, j| {
+                const kv = if (kv_kind == .enc_top) &sess.enc_kv[lvl] else &sess.dec_kv[lvl];
+                const cache_offset = kv.len;
+                const kv_len = cache_offset + per_sess_rows;
+                const kv_bufs = try kv.layerBuffers(layer_idx);
+                const q_j = BufferSlice.at(&self.arena, self.layout.tf.q + @as(u64, @intCast(j * per_sess_rows * q_dim)) * @sizeOf(f32));
+                const attn_j = BufferSlice.at(&self.arena, self.layout.tf.attn_ctx + @as(u64, @intCast(j * per_sess_rows * q_dim)) * @sizeOf(f32));
+                const sess_scratch = sess.decode_layout.tf.layerScratch(&sess.decode_arena);
+
+                const splitk_splits: usize = if (per_sess_rows == 1)
+                    if (sess_scratch.splitk) |sk|
+                        PhotonKernelLib.splitKNumSplits(@min(kv_len, cache_offset + 1), cfg.n_heads, sk.max_splits)
+                    else
+                        1
+                else
+                    1;
+
+                if (kv_bufs.precision == .i8) {
+                    if (splitk_splits > 1) {
+                        try self.kernels.encodeCausalSdpaSplitKKvI8(
+                            enc,
+                            q_j,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            kv_bufs.k_scales.?,
+                            kv_bufs.v_scales.?,
+                            sess_scratch.splitk.?,
+                            attn_j,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            cache_offset,
+                            splitk_splits,
+                        );
+                        self.gpu_stats.splitk_sdpa_dispatches += 1;
+                    } else {
+                        try self.kernels.encodeCausalSdpaKvI8(
+                            enc,
+                            q_j,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            kv_bufs.k_scales.?,
+                            kv_bufs.v_scales.?,
+                            attn_j,
+                            per_sess_rows,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            cache_offset,
+                        );
+                    }
+                } else {
+                    if (splitk_splits > 1) {
+                        try self.kernels.encodeCausalSdpaSplitK(
+                            enc,
+                            q_j,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            sess_scratch.splitk.?,
+                            attn_j,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            cache_offset,
+                            splitk_splits,
+                        );
+                        self.gpu_stats.splitk_sdpa_dispatches += 1;
+                    } else {
+                        try self.kernels.encodeCausalSdpa(
+                            enc,
+                            q_j,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            attn_j,
+                            per_sess_rows,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            cache_offset,
+                        );
+                    }
+                }
+            }
+            enc.memoryBarrier();
+
+            // Batched W_o + Fused Residual+RMSNorm + Batched SwiGLU + Batched W_down + Fused Next/Final Norm
+            if (use_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                try ik.encodeCastF32ToF16(enc, scratch.attn_ctx, x_f16, total_rows * q_dim);
+                enc.memoryBarrier();
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_o.i8_row.weights, lw.w_o.i8_row.scales, null, scratch.sub_out, total_rows, d, q_dim);
+                self.gpu_stats.int8_nax_f16_dispatches += 1;
+                enc.memoryBarrier();
+
+                try self.kernels.encodeResidualAddRmsNormToF16(enc, layer_in, scratch.sub_out, lw.ffn_norm, scratch.mid, x_f16, total_rows, d, cfg.norm_eps);
+                enc.memoryBarrier();
+
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_gate.i8_row.weights, lw.w_gate.i8_row.scales, null, scratch.ffn_gate, total_rows, cfg.d_ff, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_up.i8_row.weights, lw.w_up.i8_row.scales, null, scratch.ffn_up, total_rows, cfg.d_ff, d);
+                self.gpu_stats.int8_nax_f16_dispatches += 2;
+                enc.memoryBarrier();
+
+                try self.kernels.encodeSiluMulToF16(enc, scratch.ffn_gate, scratch.ffn_up, x_f16, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_down.i8_row.weights, lw.w_down.i8_row.scales, null, scratch.sub_out, total_rows, d, cfg.d_ff);
+                self.gpu_stats.int8_nax_f16_dispatches += 1;
+                enc.memoryBarrier();
+
+                if (layer_idx + 1 < cfg.n_layers) {
+                    const next_lw = stack.layerWeights(layer_idx + 1);
+                    try self.kernels.encodeResidualAddRmsNormToF16(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, x_f16, total_rows, d, cfg.norm_eps);
+                } else {
+                    try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, stack.finalNorm(), layer_out, out, total_rows, d, cfg.norm_eps);
+                }
+                enc.memoryBarrier();
+            } else {
+                try lin.encodeLinear(enc, scratch.attn_ctx, lw.w_o, null, scratch.sub_out, total_rows, d, q_dim);
+                enc.memoryBarrier();
+
+                try self.kernels.encodeResidualAddRmsNorm(enc, layer_in, scratch.sub_out, lw.ffn_norm, scratch.mid, scratch.normed, total_rows, d, cfg.norm_eps);
+                enc.memoryBarrier();
+
+                try lin.encodeLinear(enc, scratch.normed, lw.w_gate, null, scratch.ffn_gate, total_rows, cfg.d_ff, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_up, null, scratch.ffn_up, total_rows, cfg.d_ff, d);
+                enc.memoryBarrier();
+
+                try self.kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, total_rows * cfg.d_ff);
+                enc.memoryBarrier();
+
+                try lin.encodeLinear(enc, scratch.ffn_gate, lw.w_down, null, scratch.sub_out, total_rows, d, cfg.d_ff);
+                enc.memoryBarrier();
+
+                if (layer_idx + 1 < cfg.n_layers) {
+                    const next_lw = stack.layerWeights(layer_idx + 1);
+                    try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, scratch.normed, total_rows, d, cfg.norm_eps);
+                } else {
+                    try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, stack.finalNorm(), layer_out, out, total_rows, d, cfg.norm_eps);
+                }
+                enc.memoryBarrier();
+            }
+        }
+
+        for (sessions) |sess| {
+            const kv = if (kv_kind == .enc_top) &sess.enc_kv[lvl] else &sess.dec_kv[lvl];
+            kv.len += per_sess_rows;
+        }
+    }
+
+    /// Handles synchronized AND staggered `RecGen` chunk rollovers across `sessions[0..c]`,
+    /// batching every stage (`dec[2]`, `chunker[2]`, `enc[2]`, `conv[1..2]`, `dec[1..2]` prefix)
+    /// across whatever subset `k <= c` of sessions hit a boundary on this tick.
+    fn encodeBatchedRollovers(
+        self: *MetalBatchedRecGenExecutor,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        sessions: []const *MetalSession,
+    ) RuntimeError!void {
+        const cfg = &self.weights.config;
+        const num_levels = cfg.num_levels;
+        const top_lvl = num_levels - 1;
+        const d_model = cfg.d_model;
+        const d_0_dec = cfg.d0Dec();
+        const c_0 = cfg.chunk_sizes[0];
+        const lin = self.linearContext();
+
+        var roll_sessions: std.ArrayList(*MetalSession) = .empty;
+        defer roll_sessions.deinit(self.allocator);
+        var roll_max_lvls: std.ArrayList(usize) = .empty;
+        defer roll_max_lvls.deinit(self.allocator);
+
+        for (sessions) |sess| {
+            if (sess.open_tokens_len == c_0) {
+                try roll_sessions.append(self.allocator, sess);
+            }
+        }
+        if (roll_sessions.items.len == 0) return;
+
+        // If only 1 session rolls over on this tick, delegate directly to its fused M=1 rollover!
+        if (roll_sessions.items.len == 1) {
+            _ = try roll_sessions.items[0].encodeRolloverChunkRecGen(cmd, enc);
+            return;
+        }
+
+        // L == 1 special case: all rolling sessions advance topChunker -> topEncoder -> conv[0] -> dec[0] prefix.
+        if (num_levels == 1) {
+            const k_meta = roll_sessions.items.len;
+            const c_top = cfg.chunk_sizes[0];
+            const flat_elems = c_top * d_0_dec;
+            const r_0 = cfg.prefix_lens[0];
+
+            for (roll_sessions.items) |sess| {
+                std.debug.assert(sess.open_bottleneck_len == c_top);
+                sess.open_tokens_len = 0;
+            }
+
+            const d_before = cmd.dispatch_count;
+            // Gather open_bottleneck [k_meta, c_top * d_0_dec]
+            for (roll_sessions.items, 0..) |sess, j| {
+                const dst = BufferSlice.at(&self.arena, self.layout.roll_bottleneck + @as(u64, @intCast(j * flat_elems)) * @sizeOf(f32));
+                try self.kernels.encodeChunkConcat(enc, BufferSlice.whole(&sess.open_bottleneck.?), dst, 1, c_top, d_0_dec, 0);
+            }
+            enc.memoryBarrier();
+
+            const agg_slice = BufferSlice.at(&self.arena, self.layout.roll_agg);
+            const chunk_norm = BufferSlice.at(&self.arena, self.layout.roll_chunk_normed);
+            try encodeChunker(lin, enc, self.weights.topChunker(), BufferSlice.at(&self.arena, self.layout.roll_bottleneck), chunk_norm, agg_slice, k_meta, c_top, d_0_dec, d_model, cfg.norm_eps);
+
+            const enc_out = BufferSlice.at(&self.arena, self.layout.roll_out);
+            try self.encodeBatchedTransformerStack(enc, self.weights.topEncoder(), roll_sessions.items, agg_slice, enc_out, 1, .enc_top, 0, false);
+
+            // Scatter activeRecSlice(0)
+            for (roll_sessions.items, 0..) |sess, j| {
+                const src = BufferSlice.at(&self.arena, self.layout.roll_out + @as(u64, @intCast(j * d_model)) * @sizeOf(f32));
+                try self.kernels.encodeChunkConcat(enc, src, sess.activeRecSlice(0), 1, 1, d_model, 0);
+            }
+            enc.memoryBarrier();
+
+            for (roll_sessions.items) |sess| {
+                if (sess.effective_sparse_recall_k > 0) {
+                    try sess.encodeLightningIndexerTopStep(enc, sess.activeRecSlice(0));
+                }
+                sess.counters.chunker_invocations[0] += 1;
+                sess.counters.chunker_decode_invocations[0] += 1;
+                sess.counters.encoder_invocations[0] += 1;
+                sess.counters.enc_decode_invocations[0] += 1;
+                sess.counters.cache_updates[0] += 1;
+                sess.counters.recgen_bottleneck_updates += 1;
+                sess.open_bottleneck_len = 0;
+            }
+            const top_disp = cmd.dispatch_count - d_before;
+            roll_sessions.items[0].gpu_stats.top_encoder_decode_dispatches += top_disp;
+
+            // Batched conv[0] + dec[0] prefix (R_0 rows per session)
+            for (roll_sessions.items) |sess| {
+                if (sess.dec_kv[0].len > 0) sess.counters.dec_kv_resets[0] += 1;
+                sess.dec_kv[0].reset();
+                sess.counters.converter_invocations[0] += 1;
+            }
+            const conv_out = BufferSlice.at(&self.arena, self.layout.roll_in);
+            try lin.encodeConverter(enc, enc_out, self.weights.converter(0), conv_out, k_meta, d_model, r_0, d_0_dec);
+            enc.memoryBarrier();
+            for (roll_sessions.items, 0..) |sess, j| {
+                const src = BufferSlice.at(&self.arena, self.layout.roll_in + @as(u64, @intCast(j * r_0 * d_0_dec)) * @sizeOf(f32));
+                try self.kernels.encodeChunkConcat(enc, src, sess.activeConvSlice(0), 1, r_0, d_0_dec, 0);
+            }
+            enc.memoryBarrier();
+
+            var all_swa_nonzero = true;
+            for (roll_sessions.items) |sess| {
+                if (sess.swa_tokens_written == 0) all_swa_nonzero = false;
+            }
+            try self.encodeBatchedTransformerStack(enc, self.weights.decoder(0), roll_sessions.items, conv_out, BufferSlice.at(&self.arena, self.layout.roll_out), r_0, .dec_lvl, 0, all_swa_nonzero);
+            for (roll_sessions.items) |sess| {
+                sess.active_dec0_chunk_idx = sess.swa_tokens_written / cfg.chunk_sizes[0];
+                sess.counters.decoder_local_steps[0] += @intCast(r_0);
+            }
+            return;
+        }
+
+        // General L >= 2 RecGen rollover (handles BOTH synchronized and staggered rollovers!):
+        try roll_max_lvls.ensureTotalCapacity(self.allocator, roll_sessions.items.len);
+        var any_bottleneck_copy = false;
+        for (roll_sessions.items) |sess| {
+            sess.open_tokens_len = 0;
+            const total_ingested: usize = @intCast(sess.counters.tokens_ingested);
+            var max_lvl: usize = 0;
+            for (1..num_levels) |lvl| {
+                if (total_ingested % sess.cum_strides[lvl + 1] == 0) {
+                    max_lvl = lvl;
+                } else {
+                    break;
+                }
+            }
+            roll_max_lvls.appendAssumeCapacity(max_lvl);
+            if (max_lvl >= top_lvl - 1) {
+                const b_off = @as(u64, @intCast(sess.open_bottleneck_len * d_model)) * @sizeOf(f32);
+                try self.kernels.encodeChunkConcat(enc, sess.activeRecSlice(top_lvl - 1), BufferSlice.at(&sess.open_bottleneck.?, b_off), 1, 1, d_model, 0);
+                sess.open_bottleneck_len += 1;
+                any_bottleneck_copy = true;
+            }
+        }
+        if (any_bottleneck_copy) {
+            enc.memoryBarrier();
+        }
+
+        // Group 1: Non-top rollovers (`max_lvl < top_lvl`) — batch `dec[max_lvl + 1]` single-vector step!
+        var subset: std.ArrayList(*MetalSession) = .empty;
+        defer subset.deinit(self.allocator);
+        try subset.ensureTotalCapacity(self.allocator, roll_sessions.items.len);
+
+        for (0..top_lvl) |m_lvl| {
+            subset.clearRetainingCapacity();
+            for (roll_sessions.items, roll_max_lvls.items) |sess, ml| {
+                if (ml == m_lvl) subset.appendAssumeCapacity(sess);
+            }
+            if (subset.items.len == 0) continue;
+
+            const adv_lvl = m_lvl + 1;
+            if (subset.items.len == 1) {
+                const sess = subset.items[0];
+                const adv_out = BufferSlice.at(&sess.decode_arena, sess.decode_layout.step_vec);
+                try sess.encodeStepLocalDecoder(enc, adv_lvl, sess.activeRecSlice(m_lvl), adv_out);
+                try encodeCopyFloats(self.kernels, enc, adv_out, sess.activeRecSlice(m_lvl), 1, d_model);
+            } else {
+                for (subset.items, 0..) |sess, j| {
+                    const dst = BufferSlice.at(&self.arena, self.layout.roll_in + @as(u64, @intCast(j * d_model)) * @sizeOf(f32));
+                    try self.kernels.encodeChunkConcat(enc, sess.activeRecSlice(m_lvl), dst, 1, 1, d_model, 0);
+                }
+                enc.memoryBarrier();
+
+                const roll_in = BufferSlice.at(&self.arena, self.layout.roll_in);
+                const roll_out = BufferSlice.at(&self.arena, self.layout.roll_out);
+                try self.encodeBatchedTransformerStack(enc, self.weights.decoder(adv_lvl), subset.items, roll_in, roll_out, 1, .dec_lvl, adv_lvl, false);
+
+                for (subset.items, 0..) |sess, j| {
+                    const src = BufferSlice.at(&self.arena, self.layout.roll_out + @as(u64, @intCast(j * d_model)) * @sizeOf(f32));
+                    try self.kernels.encodeChunkConcat(enc, src, sess.activeRecSlice(m_lvl), 1, 1, d_model, 0);
+                    sess.counters.decoder_local_steps[adv_lvl] += 1;
+                }
+                enc.memoryBarrier();
+            }
+        }
+
+        // Group 2: Top-level meta-boundaries (`max_lvl == top_lvl`) — batch `topChunker` + `topEncoder`!
+        subset.clearRetainingCapacity();
+        for (roll_sessions.items, roll_max_lvls.items) |sess, ml| {
+            if (ml == top_lvl) subset.appendAssumeCapacity(sess);
+        }
+        if (subset.items.len > 0) {
+            const c_top = cfg.chunk_sizes[top_lvl];
+            const d_before = cmd.dispatch_count;
+            if (subset.items.len == 1) {
+                const sess = subset.items[0];
+                std.debug.assert(sess.open_bottleneck_len == c_top);
+                const sess_lin = sess.decodeLinearContext();
+                const agg_slice = BufferSlice.at(&sess.decode_arena, sess.decode_layout.agg);
+                const chunk_norm_slice = BufferSlice.at(&sess.decode_arena, sess.decode_layout.chunk_normed);
+                try encodeChunker(sess_lin, enc, self.weights.topChunker(), BufferSlice.whole(&sess.open_bottleneck.?), chunk_norm_slice, agg_slice, 1, c_top, d_model, d_model, cfg.norm_eps);
+                try encodeEncoderStack(sess_lin, enc, cfg, self.weights, top_lvl, self.weights.topEncoder(), sess.decode_layout.tf, &sess.decode_arena, &sess.enc_kv[top_lvl], agg_slice, sess.activeRecSlice(top_lvl), 1);
+                if (sess.effective_sparse_recall_k > 0) {
+                    try sess.encodeLightningIndexerTopStep(enc, sess.activeRecSlice(top_lvl));
+                }
+                sess.counters.chunker_invocations[top_lvl] += 1;
+                sess.counters.chunker_decode_invocations[top_lvl] += 1;
+                sess.counters.encoder_invocations[top_lvl] += 1;
+                sess.counters.enc_decode_invocations[top_lvl] += 1;
+                sess.counters.cache_updates[top_lvl] += 1;
+                sess.counters.recgen_bottleneck_updates += 1;
+                sess.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
+                sess.open_bottleneck_len = 0;
+            } else {
+                const k_meta = subset.items.len;
+                const flat_elems = c_top * d_model;
+                for (subset.items, 0..) |sess, j| {
+                    std.debug.assert(sess.open_bottleneck_len == c_top);
+                    const dst = BufferSlice.at(&self.arena, self.layout.roll_bottleneck + @as(u64, @intCast(j * flat_elems)) * @sizeOf(f32));
+                    try self.kernels.encodeChunkConcat(enc, BufferSlice.whole(&sess.open_bottleneck.?), dst, 1, c_top, d_model, 0);
+                }
+                enc.memoryBarrier();
+
+                const agg_slice = BufferSlice.at(&self.arena, self.layout.roll_agg);
+                const chunk_norm = BufferSlice.at(&self.arena, self.layout.roll_chunk_normed);
+                try encodeChunker(lin, enc, self.weights.topChunker(), BufferSlice.at(&self.arena, self.layout.roll_bottleneck), chunk_norm, agg_slice, k_meta, c_top, d_model, d_model, cfg.norm_eps);
+
+                const enc_out = BufferSlice.at(&self.arena, self.layout.roll_out);
+                try self.encodeBatchedTransformerStack(enc, self.weights.topEncoder(), subset.items, agg_slice, enc_out, 1, .enc_top, top_lvl, false);
+
+                for (subset.items, 0..) |sess, j| {
+                    const src = BufferSlice.at(&self.arena, self.layout.roll_out + @as(u64, @intCast(j * d_model)) * @sizeOf(f32));
+                    try self.kernels.encodeChunkConcat(enc, src, sess.activeRecSlice(top_lvl), 1, 1, d_model, 0);
+                }
+                enc.memoryBarrier();
+
+                for (subset.items) |sess| {
+                    if (sess.effective_sparse_recall_k > 0) {
+                        try sess.encodeLightningIndexerTopStep(enc, sess.activeRecSlice(top_lvl));
+                    }
+                    sess.counters.chunker_invocations[top_lvl] += 1;
+                    sess.counters.chunker_decode_invocations[top_lvl] += 1;
+                    sess.counters.encoder_invocations[top_lvl] += 1;
+                    sess.counters.enc_decode_invocations[top_lvl] += 1;
+                    sess.counters.cache_updates[top_lvl] += 1;
+                    sess.counters.recgen_bottleneck_updates += 1;
+                    sess.open_bottleneck_len = 0;
+                }
+                subset.items[0].gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
+            }
+        }
+
+        // Group 3: Unified top-down cascade (`lvl = top_lvl` down to `0`) — batch `conv[lvl]` + `dec[lvl]` prefix (`M = k_casc * R_l`)!
+        var lvl_rev: usize = num_levels;
+        while (lvl_rev > 0) {
+            lvl_rev -= 1;
+            const lvl = lvl_rev;
+            subset.clearRetainingCapacity();
+            for (roll_sessions.items, roll_max_lvls.items) |sess, ml| {
+                if (ml >= lvl) subset.appendAssumeCapacity(sess);
+            }
+            if (subset.items.len == 0) continue;
+
+            const r_l = cfg.prefix_lens[lvl];
+            const d_dec = cfg.decoderDimAt(lvl);
+
+            if (subset.items.len == 1) {
+                const sess = subset.items[0];
+                if (sess.dec_kv[lvl].len > 0) sess.counters.dec_kv_resets[lvl] += 1;
+                sess.dec_kv[lvl].reset();
+                const sess_lin = sess.decodeLinearContext();
+                const conv_out = sess.activeConvSlice(lvl);
+                try sess_lin.encodeConverter(enc, sess.activeRecSlice(lvl), self.weights.converter(lvl), conv_out, 1, d_model, r_l, d_dec);
+                enc.memoryBarrier();
+                sess.counters.converter_invocations[lvl] += 1;
+
+                const local_out_slice = BufferSlice.at(&sess.decode_arena, sess.decode_layout.local_out);
+                if (lvl == 0) {
+                    const chunk_idx = sess.swa_tokens_written / cfg.chunk_sizes[0];
+                    sess.active_dec0_chunk_idx = chunk_idx;
+                    try encodeTransformerStackAtPos(sess_lin, enc, cfg, self.weights.decoder(0), sess.decode_layout.tf, &sess.decode_arena, &sess.dec_kv[0], conv_out, local_out_slice, r_l, chunk_idx * cfg.chunk_sizes[0]);
+                    sess.counters.decoder_local_steps[0] += @intCast(r_l);
+                } else {
+                    try encodeTransformerStack(sess_lin, enc, cfg, self.weights.decoder(lvl), sess.decode_layout.tf, &sess.decode_arena, &sess.dec_kv[lvl], conv_out, local_out_slice, r_l);
+                    sess.counters.decoder_local_steps[lvl] += @intCast(r_l);
+                    const last_vec_off = sess.decode_layout.local_out + @as(u64, @intCast((r_l - 1) * d_dec)) * @sizeOf(f32);
+                    try encodeCopyFloats(self.kernels, enc, BufferSlice.at(&sess.decode_arena, last_vec_off), sess.activeRecSlice(lvl - 1), 1, d_dec);
+                }
+            } else {
+                const k_casc = subset.items.len;
+                for (subset.items, 0..) |sess, j| {
+                    if (sess.dec_kv[lvl].len > 0) sess.counters.dec_kv_resets[lvl] += 1;
+                    sess.dec_kv[lvl].reset();
+                    sess.counters.converter_invocations[lvl] += 1;
+                    const dst = BufferSlice.at(&self.arena, self.layout.roll_in + @as(u64, @intCast(j * d_model)) * @sizeOf(f32));
+                    try self.kernels.encodeChunkConcat(enc, sess.activeRecSlice(lvl), dst, 1, 1, d_model, 0);
+                }
+                enc.memoryBarrier();
+
+                const conv_in = BufferSlice.at(&self.arena, self.layout.roll_in);
+                const conv_out = BufferSlice.at(&self.arena, self.layout.roll_out);
+                try lin.encodeConverter(enc, conv_in, self.weights.converter(lvl), conv_out, k_casc, d_model, r_l, d_dec);
+                enc.memoryBarrier();
+
+                for (subset.items, 0..) |sess, j| {
+                    const src = BufferSlice.at(&self.arena, self.layout.roll_out + @as(u64, @intCast(j * r_l * d_dec)) * @sizeOf(f32));
+                    try self.kernels.encodeChunkConcat(enc, src, sess.activeConvSlice(lvl), 1, r_l, d_dec, 0);
+                }
+                enc.memoryBarrier();
+
+                var all_swa_nonzero = (lvl == 0);
+                if (lvl == 0) {
+                    for (subset.items) |sess| {
+                        if (sess.swa_tokens_written == 0) all_swa_nonzero = false;
+                    }
+                }
+                const dec_out = BufferSlice.at(&self.arena, self.layout.roll_in);
+                try self.encodeBatchedTransformerStack(enc, self.weights.decoder(lvl), subset.items, conv_out, dec_out, r_l, .dec_lvl, lvl, all_swa_nonzero);
+
+                if (lvl == 0) {
+                    for (subset.items) |sess| {
+                        sess.active_dec0_chunk_idx = sess.swa_tokens_written / cfg.chunk_sizes[0];
+                        sess.counters.decoder_local_steps[0] += @intCast(r_l);
+                    }
+                } else {
+                    for (subset.items, 0..) |sess, j| {
+                        const last_off = self.layout.roll_in + @as(u64, @intCast((j * r_l + (r_l - 1)) * d_dec)) * @sizeOf(f32);
+                        try self.kernels.encodeChunkConcat(enc, BufferSlice.at(&self.arena, last_off), sess.activeRecSlice(lvl - 1), 1, 1, d_dec, 0);
+                        sess.counters.decoder_local_steps[lvl] += @intCast(r_l);
+                    }
+                    enc.memoryBarrier();
+                }
+            }
+        }
+    }
+
+    /// Encodes one weight-sharing batched `M = c` `RecGen` decode step (`c >= 2`) into `cmd`/`enc`
+    /// reading `tok_in_slot` and writing batched GPU `argmax` tokens to `tok_out_slot` (when `run_argmax`).
+    fn encodeSingleBatchedStepCore(
+        self: *MetalBatchedRecGenExecutor,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        sessions: []const *MetalSession,
+        tok_in_slot: usize,
+        tok_out_slot: usize,
+        run_argmax: bool,
+    ) RuntimeError!void {
+        const c = sessions.len;
+        const cfg = &self.weights.config;
+        const d_0_dec = cfg.d0Dec();
+        const lin = self.linearContext();
+        const lm_head_nax_f16 = (self.weights.precision == .i8_row_f16) and lin.useNaxF16(c);
+        const direct_f16_head = lm_head_nax_f16 and (cfg.num_levels >= 2);
+
+        // L == 1: copy each session's previous `active_token_rec` into its `open_bottleneck` before overwriting.
+        if (cfg.num_levels == 1) {
+            for (sessions) |sess| {
+                const b_off = @as(u64, @intCast(sess.open_bottleneck_len * d_0_dec)) * @sizeOf(f32);
+                try self.kernels.encodeChunkConcat(enc, sess.activeTokenRecSlice(), BufferSlice.at(&sess.open_bottleneck.?, b_off), 1, 1, d_0_dec, 0);
+                sess.open_bottleneck_len += 1;
+            }
+            enc.memoryBarrier();
+        }
+
+        // Step A: Batched dec_embed [c, d_0_dec] + Batched dec[1] layers (M = c weight-sharing!)
+        const tok_in_slice = BufferSlice.at(&self.tok_ring_buf, @as(u64, @intCast(tok_in_slot * c)) * @sizeOf(u32));
+        const tok_emb = BufferSlice.at(&self.arena, self.layout.tok_emb);
+        const token_rec = BufferSlice.at(&self.arena, self.layout.token_rec);
+        try self.kernels.encodeEmbedLookup(enc, tok_in_slice, self.weights.decEmbed(), tok_emb, c, cfg.vocab_size, d_0_dec);
+        enc.memoryBarrier();
+
+        try self.encodeBatchedSwaDec0(enc, sessions, tok_emb, token_rec, direct_f16_head);
+
+        if (cfg.num_levels == 1) {
+            for (sessions, 0..) |sess, b| {
+                const src = BufferSlice.at(&self.arena, self.layout.token_rec + @as(u64, @intCast(b * d_0_dec)) * @sizeOf(f32));
+                try self.kernels.encodeChunkConcat(enc, src, sess.activeTokenRecSlice(), 1, 1, d_0_dec, 0);
+            }
+            enc.memoryBarrier();
+        }
+
+        // Step B: ONE weight-sharing batched lm_head [c, V] + Batched GPU argmax [c]
+        if (direct_f16_head) {
+            const ik = lin.int8.?;
+            const x_f16 = lin.f16_scratch.?;
+            const w_lm = self.weights.lmHeadWeight().i8_row;
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, w_lm.weights, w_lm.scales, null, BufferSlice.whole(&self.logits_buf), c, cfg.vocab_size, d_0_dec);
+            self.gpu_stats.int8_nax_f16_dispatches += 1;
+        } else {
+            try lin.encodeLinear(enc, token_rec, self.weights.lmHeadWeight(), null, BufferSlice.whole(&self.logits_buf), c, cfg.vocab_size, d_0_dec);
+        }
+        enc.memoryBarrier();
+
+        if (run_argmax) {
+            const tok_out_slice = BufferSlice.at(&self.tok_ring_buf, @as(u64, @intCast(tok_out_slot * c)) * @sizeOf(u32));
+            try self.kernels.encodeArgmaxBatched(
+                enc,
+                BufferSlice.whole(&self.logits_buf),
+                BufferSlice.at(&self.arena, self.layout.argmax_vals),
+                BufferSlice.at(&self.arena, self.layout.argmax_idxs),
+                tok_out_slice,
+                c,
+                cfg.vocab_size,
+            );
+            enc.memoryBarrier();
+        }
+
+        // Step C: Synchronized AND Staggered Chunk Rollovers (`C_1 = 4` / `C_1 * C_2 = 16`)
+        try self.encodeBatchedRollovers(cmd, enc, sessions);
+    }
+
+    /// Encodes one weight-sharing batched `M = c` `RecGen` decode tick (`c >= 2`) into `cmd`/`enc`.
+    /// Caller must call `finishStepPostSubmit` after the CommandBuffer finishes executing.
+    pub fn encodeStep(
+        self: *MetalBatchedRecGenExecutor,
+        cmd: *CommandBuffer,
+        enc: *ComputeEncoder,
+        sessions: []const *MetalSession,
+        tokens: []const u32,
+        run_argmax: bool,
+    ) RuntimeError!u32 {
+        const c = sessions.len;
+        std.debug.assert(c >= 2 and c <= self.max_batch and tokens.len == c);
+
+        const tok_ring = try self.tok_ring_buf.asSliceMut(u32);
+        for (sessions, tokens, 0..) |sess, tok, b| {
+            sess.last_used_recall_blocks = sess.pending_recall_blocks;
+            sess.last_used_recall_count = sess.pending_recall_count;
+            if (sess.config.retain_encoder_for_multiturn and !sess.lower_encoders_released) {
+                try sess.retained_tokens.append(sess.allocator, tok);
+            }
+            if (sess.effective_sparse_recall_k > 0) {
+                try sess.history_tokens.append(sess.allocator, tok);
+            }
+            sess.open_tokens[sess.open_tokens_len] = tok;
+            sess.open_tokens_len += 1;
+            sess.counters.tokens_ingested += 1;
+            tok_ring[b] = tok;
+        }
+
+        const before = cmd.dispatch_count;
+        try self.encodeSingleBatchedStepCore(cmd, enc, sessions, 0, 1, run_argmax);
+        return cmd.dispatch_count - before;
+    }
+
+    /// Finalizes a single batched tick after its CommandBuffer completes: updates GPU argmax tokens,
+    /// copies FP32 logits into `sess.last_logits` for sessions requiring logits, and runs Lightning
+    /// Indexer top-K selection for any sessions that crossed a meta-boundary.
+    pub fn finishStepPostSubmit(
+        self: *MetalBatchedRecGenExecutor,
+        sessions: []const *MetalSession,
+        copy_logits: []const bool,
+        ran_argmax: bool,
+    ) RuntimeError!void {
+        const c = sessions.len;
+        const v = self.weights.config.vocab_size;
+        const tok_ring = try self.tok_ring_buf.asSliceConst(u32);
+        const all_logits = try self.logits_buf.asSliceConst(f32);
+
+        for (sessions, 0..) |sess, b| {
+            if (ran_argmax and sess.config.sampling.mode == .greedy) {
+                (try sess.greedy_tok_buf.asSliceMut(u32))[0] = tok_ring[c + b];
+                sess.has_gpu_argmax_tok = true;
+            } else {
+                sess.has_gpu_argmax_tok = false;
+            }
+            if (copy_logits[b]) {
+                @memcpy(sess.last_logits, all_logits[b * v .. (b + 1) * v]);
+            }
+            try sess.finishDecodeStepPostSubmit();
+        }
+    }
+
+    /// Multi-step fused CommandBuffer batched greedy `RecGen` decode (`1..MAX_FUSED_STEPS` steps
+    /// encoded into ONE Metal CommandBuffer across all `c >= 2` sessions!).
+    /// Requires all sessions to be `.rec_gen`, `.greedy`, `!capture_pre_sample_logits`, and EOS-disabled.
+    /// Snaps cleanly at any meta-boundary where a session produces pending Lightning Indexer scores.
+    /// Returns the actual number of fused steps executed (`1 <= steps <= planned_steps`) and writes
+    /// emitted tokens for step `s`, session `b` into `emitted_out[s * c + b]`.
+    pub fn executeFusedGreedyBurst(
+        self: *MetalBatchedRecGenExecutor,
+        profiler: ?*Profiler,
+        sessions: []const *MetalSession,
+        planned_steps: usize,
+        emitted_out: []u32,
+    ) RuntimeError!struct { steps: usize, sample: TimingSample } {
+        const c = sessions.len;
+        const max_steps = @min(planned_steps, MAX_FUSED_STEPS);
+        std.debug.assert(c >= 2 and c <= self.max_batch and max_steps >= 1 and emitted_out.len >= max_steps * c);
+
+        const cfg = &self.weights.config;
+        const c_0 = cfg.chunk_sizes[0];
+        const tok_ring = try self.tok_ring_buf.asSliceMut(u32);
+
+        var open_pos_start = try self.allocator.alloc(usize, c);
+        defer self.allocator.free(open_pos_start);
+
+        // Seed slot 0 with each session's current next greedy token.
+        for (sessions, 0..) |sess, b| {
+            open_pos_start[b] = sess.open_tokens_len;
+            const t_0: u32 = if (sess.has_gpu_argmax_tok) blk: {
+                const g = (try sess.greedy_tok_buf.asSliceConst(u32))[0];
+                if (g == photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
+                break :blk g;
+            } else try generation.Sampler.sample(&sess.sampler, self.allocator, sess.last_logits);
+            tok_ring[b] = t_0;
+        }
+
+        var actual_steps: usize = 0;
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+
+            for (0..max_steps) |s| {
+                for (sessions) |sess| {
+                    sess.last_used_recall_blocks = sess.pending_recall_blocks;
+                    sess.last_used_recall_count = sess.pending_recall_count;
+                    sess.counters.tokens_emitted += 1;
+                    sess.counters.tokens_ingested += 1;
+                    sess.open_tokens_len += 1;
+                }
+                try self.encodeSingleBatchedStepCore(&cmd, &enc, sessions, s, s + 1, true);
+                actual_steps = s + 1;
+
+                var any_pending_scores = false;
+                for (sessions) |sess| {
+                    if (sess.recall_scores_pending_meta_g > 0) {
+                        any_pending_scores = true;
+                        break;
+                    }
+                }
+                if (any_pending_scores) break;
+            }
+            enc.end();
+        }
+
+        const sample = try PhotonKernelLib.submitAndProfile(&cmd, profiler, "scheduler_batched_nax_fused");
+        const toks_done = try self.tok_ring_buf.asSliceConst(u32);
+
+        // Validate finite argmax outputs and sync per-session host rings & next GPU token.
+        for (0..actual_steps) |s| {
+            for (sessions, 0..) |sess, b| {
+                const tok = toks_done[s * c + b];
+                if (tok == photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
+                emitted_out[s * c + b] = tok;
+                sess.open_tokens[open_pos_start[b]] = tok;
+                open_pos_start[b] += 1;
+                if (open_pos_start[b] == c_0) open_pos_start[b] = 0;
+                if (sess.effective_sparse_recall_k > 0) {
+                    try sess.history_tokens.append(sess.allocator, tok);
+                }
+                if (sess.config.retain_encoder_for_multiturn and !sess.lower_encoders_released) {
+                    try sess.retained_tokens.append(sess.allocator, tok);
+                }
+            }
+        }
+        for (sessions, 0..) |sess, b| {
+            const next_tok = toks_done[actual_steps * c + b];
+            if (next_tok == photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
+            (try sess.greedy_tok_buf.asSliceMut(u32))[0] = next_tok;
+            sess.has_gpu_argmax_tok = true;
+            try sess.finishDecodeStepPostSubmit();
+        }
+
+        return .{ .steps = actual_steps, .sample = sample };
+    }
+};

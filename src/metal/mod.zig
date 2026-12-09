@@ -64,6 +64,7 @@ pub const MetalSessionReleaseReport = photon_runtime.MetalSessionReleaseReport;
 pub const MetalFullReleaseReport = photon_runtime.MetalFullReleaseReport;
 pub const MetalDualReleaseReport = photon_runtime.MetalDualReleaseReport;
 pub const MetalSession = photon_runtime.MetalSession;
+pub const MetalBatchedRecGenExecutor = photon_runtime.MetalBatchedRecGenExecutor;
 pub const PreparedDecodeStep = photon_runtime.MetalSession.PreparedDecodeStep;
 pub const MetalLevelTrace = photon_runtime.MetalLevelTrace;
 pub const MetalForwardTrace = photon_runtime.MetalForwardTrace;

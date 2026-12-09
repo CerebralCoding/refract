@@ -26,6 +26,12 @@ pub const ExecutionMode = enum(u8) {
     /// enabling true simultaneous hardware execution across Apple Silicon GPU cores while
     /// sharing read-only weights in L2/SLC cache.
     concurrent_queues = 2,
+    /// PERF-SPRINT-2 True Weight-Sharing Batched `M = c` NAX Decode:
+    /// stacks `[c, D]` activations across `c` concurrent `.rec_gen` sessions so every linear
+    /// projection (`dec[1]`, `lm_head`, and synchronized/staggered rollovers) reads shared
+    /// `MetalPhotonWeights` ONCE via Apple M5 Max NAX `W8A16` / `small_m` kernels while keeping
+    /// per-session SWA/recall/KV caches strictly isolated inside ONE CommandBuffer.
+    batched_nax = 3,
 };
 
 pub const SchedulerConfig = struct {
@@ -33,12 +39,20 @@ pub const SchedulerConfig = struct {
     max_concurrency: usize = 8,
     /// Optional explicit session memory budget in bytes (`null` -> 80% of `recommendedMaxWorkingSetSize`).
     max_budget_bytes: ?u64 = null,
-    /// Batched multi-session command buffer (default) vs serial per-session submission.
+    /// Batched multi-session command buffer (default) vs serial/concurrent/batched_nax submission.
     execution_mode: ExecutionMode = .batched_command_buffer,
     /// When `true` (default), requests that exceed current headroom or `max_concurrency` wait in
     /// a FIFO backpressure queue until active sessions complete or are cancelled.
     /// Single requests larger than `max_budget_bytes` ALWAYS fail immediately with `error.MemoryBudgetExceeded`.
     queue_on_backpressure: bool = true,
+    /// KV cache precision for encoder KV caches (`.f32` default or `.i8` symmetric INT8).
+    kv_precision: metal.KvPrecision = .f32,
+    /// Optional borrowed `Int8KernelLib` shared across all sessions (eliminates per-session compilation).
+    borrowed_int8_kernels: ?*const metal.int8_kernels.Int8KernelLib = null,
+    /// Number of consecutive greedy `.rec_gen` batched ticks to fuse into ONE CommandBuffer inside
+    /// `runAll()` when `execution_mode == .batched_nax` (`1` = 1 CB/tick with exact single-step ITL;
+    /// up to `4` = `C_1` fused burst when all active requests are greedy, EOS-disabled, non-capturing).
+    fused_greedy_steps: usize = 1,
 };
 
 pub const RequestSpec = struct {
@@ -183,11 +197,14 @@ pub const ConcurrentScheduler = struct {
     allocator: std.mem.Allocator,
     device: *metal.Device,
     kernels: *const metal.PhotonKernelLib,
+    borrowed_int8_kernels: ?*const metal.int8_kernels.Int8KernelLib = null,
+    owned_int8_kernels: ?metal.int8_kernels.Int8KernelLib = null,
     weights: *const metal.MetalPhotonWeights,
     config: SchedulerConfig,
     budget: MemoryBudget,
     profiler: metal.Profiler,
     queue_pool: []metal.CommandQueue,
+    batched_executor: ?metal.MetalBatchedRecGenExecutor = null,
 
     requests: std.ArrayList(*RequestEntry) = .empty,
     next_request_id: u64 = 1,
@@ -237,15 +254,37 @@ pub const ConcurrentScheduler = struct {
             allocator.free(queue_pool);
         };
 
+        var owned_int8: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8() and config.borrowed_int8_kernels == null)
+            try metal.int8_kernels.Int8KernelLib.init(device)
+        else
+            null;
+        errdefer if (owned_int8) |*ik| ik.deinit();
+
+        var batched_executor: ?metal.MetalBatchedRecGenExecutor = if (config.execution_mode == .batched_nax)
+            try metal.MetalBatchedRecGenExecutor.init(
+                allocator,
+                device,
+                kernels,
+                config.borrowed_int8_kernels,
+                weights,
+                config.max_concurrency,
+            )
+        else
+            null;
+        errdefer if (batched_executor) |*ex| ex.deinit();
+
         var sched = ConcurrentScheduler{
             .allocator = allocator,
             .device = device,
             .kernels = kernels,
+            .borrowed_int8_kernels = config.borrowed_int8_kernels,
+            .owned_int8_kernels = owned_int8,
             .weights = weights,
             .config = config,
             .budget = budget,
             .profiler = metal.Profiler.init(true),
             .queue_pool = queue_pool,
+            .batched_executor = batched_executor,
         };
         sched.sampleMemoryPeaks();
         return sched;
@@ -258,10 +297,23 @@ pub const ConcurrentScheduler = struct {
             self.allocator.destroy(req);
         }
         self.requests.deinit(self.allocator);
+        if (self.batched_executor) |*ex| ex.deinit();
+        if (self.owned_int8_kernels) |*ik| ik.deinit();
         if (self.queue_pool.len > 0) {
             for (self.queue_pool) |*q| q.deinit();
             self.allocator.free(self.queue_pool);
         }
+    }
+
+    fn int8Lib(self: *const ConcurrentScheduler) ?*const metal.int8_kernels.Int8KernelLib {
+        if (self.borrowed_int8_kernels) |b| return b;
+        if (self.owned_int8_kernels) |*ik| return ik;
+        return null;
+    }
+
+    /// Returns live batched executor GPU stats (NAX W8A16 dispatch counts, etc.) when in `.batched_nax` mode.
+    pub fn batchedGpuStats(self: *const ConcurrentScheduler) metal.MetalGpuStats {
+        return if (self.batched_executor) |*ex| ex.gpu_stats else .{};
     }
 
     fn sampleMemoryPeaks(self: *ConcurrentScheduler) void {
@@ -315,12 +367,14 @@ pub const ConcurrentScheduler = struct {
         try self.budget.reserve(req.estimate.admission_peak_bytes);
         errdefer self.budget.release(req.estimate.admission_peak_bytes);
 
-        req.session = try metal.MetalSession.init(
+        req.session = try metal.MetalSession.initWithKvPrecision(
             self.allocator,
             self.device,
             self.kernels,
+            self.int8Lib(),
             self.weights,
             req.session_config,
+            self.config.kv_precision,
         );
         req.reserved_bytes = req.estimate.admission_peak_bytes;
         req.status = .prefilling;
@@ -362,7 +416,8 @@ pub const ConcurrentScheduler = struct {
         }
         _ = try generation.Sampler.init(spec.session_config.sampling);
 
-        const est = try SessionMemoryEstimate.estimate(cfg, spec.session_config, .f32);
+        const est_dtype: core.DType = if (self.config.kv_precision == .i8) .i8 else .f32;
+        const est = try SessionMemoryEstimate.estimate(cfg, spec.session_config, est_dtype);
         if (!self.budget.canEverFit(est.admission_peak_bytes)) {
             self.budget.rejected_total += 1;
             return error.MemoryBudgetExceeded;
@@ -429,26 +484,51 @@ pub const ConcurrentScheduler = struct {
         try self.admitQueued();
     }
 
-    fn completeRequest(self: *ConcurrentScheduler, req: *RequestEntry, reason: generation.StopReason, now: u64) void {
-        req.status = .completed;
-        req.stop_reason = reason;
-        req.finished_ns = now;
-        self.last_activity_ns = now;
-        req.releaseActiveSession(&self.budget);
+    /// Resets an active decoding request in-place with a new prompt and token limit without
+    /// contaminating any sibling active sessions. The request re-enters `.prefilling` on the
+    /// next `prefillAdmitted()` / `stepTick()`.
+    pub fn resetRequest(
+        self: *ConcurrentScheduler,
+        request_id: u64,
+        new_prompt: []const u32,
+        new_max_new_tokens: usize,
+    ) Error!void {
+        const req = try self.findRequest(request_id);
+        const cfg = &self.weights.config;
+        if (new_prompt.len > req.session_config.max_context_tokens) {
+            return error.ContextLengthExceeded;
+        }
+        for (new_prompt) |tok| {
+            if (tok >= cfg.vocab_size) return error.TokenIdOutOfRange;
+        }
+        const prompt_copy = try self.allocator.dupe(u32, new_prompt);
+        errdefer self.allocator.free(prompt_copy);
+
+        if (req.session) |*s| {
+            try s.reset();
+        } else {
+            return error.SessionNotPrefilled;
+        }
+
+        self.allocator.free(req.prompt);
+        req.prompt = prompt_copy;
+        req.max_new_tokens = new_max_new_tokens;
+        req.emitted_tokens.clearRetainingCapacity();
+        req.captured_logits.clearRetainingCapacity();
+        req.itl_samples_ns.clearRetainingCapacity();
+        req.stop_reason = null;
+        req.status = .prefilling;
+        req.first_token_ns = 0;
+        req.last_token_ns = 0;
+        req.finished_ns = 0;
     }
 
-    /// Advances all admitted requests by one fair scheduling tick:
-    /// 1. Admits any queued requests that fit within `max_concurrency` and `MemoryBudget`.
-    /// 2. Runs GPU prefill for admitted `.prefilling` requests (shrinking `.rec_gen` budget
-    ///    immediately upon lower-encoder KV release so additional queued requests can admit).
-    /// 3. Advances all `.decoding` requests by 1 token (using ONE shared Metal `CommandBuffer`
-    ///    in `.batched_command_buffer` mode or individual command buffers in `.serial_per_session`).
-    /// Returns the number of requests still queued or active.
-    pub fn stepTick(self: *ConcurrentScheduler) Error!usize {
+    /// Prefills all admitted `.prefilling` requests and admits any newly unblocked queued work
+    /// (without advancing decode ticks). Returns the number of requests prefilled.
+    pub fn prefillAdmitted(self: *ConcurrentScheduler) Error!usize {
         try self.admitQueued();
 
-        // Phase 1: Prefill any newly admitted `.prefilling` requests.
-        var any_prefilled = false;
+        var prefilled_count: usize = 0;
         for (self.requests.items) |req| {
             if (req.status != .prefilling) continue;
             const sess = &req.session.?;
@@ -463,7 +543,7 @@ pub const ConcurrentScheduler = struct {
             req.prefill_end_ns = metal.profiler.hostTimeNs();
             self.total_prefill_wall_ns += req.prefill_end_ns -| req.prefill_start_ns;
             self.last_activity_ns = req.prefill_end_ns;
-            any_prefilled = true;
+            prefilled_count += 1;
 
             self.command_buffers_submitted += sess.gpu_stats.prefill_command_buffers - prev_cmds;
             self.total_dispatches += sess.gpu_stats.total_dispatches - prev_disp;
@@ -487,9 +567,40 @@ pub const ConcurrentScheduler = struct {
             }
         }
 
-        if (any_prefilled) {
+        if (prefilled_count > 0) {
             try self.admitQueued();
         }
+        return prefilled_count;
+    }
+
+    /// Returns total GPU-allocated KV bytes currently live across all active sessions.
+    pub fn totalActiveKvAllocatedBytes(self: *const ConcurrentScheduler) u64 {
+        var total: u64 = 0;
+        for (self.requests.items) |req| {
+            if (req.session) |*s| {
+                total += s.totalAllocatedKvBytes();
+            }
+        }
+        return total;
+    }
+
+    fn completeRequest(self: *ConcurrentScheduler, req: *RequestEntry, reason: generation.StopReason, now: u64) void {
+        req.status = .completed;
+        req.stop_reason = reason;
+        req.finished_ns = now;
+        self.last_activity_ns = now;
+        req.releaseActiveSession(&self.budget);
+    }
+
+    /// Advances all admitted requests by one fair scheduling tick:
+    /// 1. Admits any queued requests that fit within `max_concurrency` and `MemoryBudget`.
+    /// 2. Runs GPU prefill for admitted `.prefilling` requests (shrinking `.rec_gen` budget
+    ///    immediately upon lower-encoder KV release so additional queued requests can admit).
+    /// 3. Advances all `.decoding` requests by 1 token (using ONE shared Metal `CommandBuffer`
+    ///    in `.batched_command_buffer` mode or individual command buffers in `.serial_per_session`).
+    /// Returns the number of requests still queued or active.
+    pub fn stepTick(self: *ConcurrentScheduler) Error!usize {
+        _ = try self.prefillAdmitted();
 
         // Phase 2: Collect active `.decoding` requests for this tick.
         var active_reqs: std.ArrayList(*RequestEntry) = .empty;
@@ -747,6 +858,156 @@ pub const ConcurrentScheduler = struct {
                 self.total_host_encode_ns += sum_encode_ns;
                 self.total_host_submit_to_complete_ns += max_submit_ns;
             },
+            .batched_nax => {
+                const PreparedItem = struct {
+                    req: *RequestEntry,
+                    step: metal.PreparedDecodeStep,
+                    dispatches: u32 = 0,
+                    is_batched_recgen: bool = false,
+                };
+                var prepared: std.ArrayList(PreparedItem) = .empty;
+                defer prepared.deinit(self.allocator);
+                try prepared.ensureTotalCapacity(self.allocator, active_reqs.items.len);
+
+                var recgen_sessions: std.ArrayList(*metal.MetalSession) = .empty;
+                defer recgen_sessions.deinit(self.allocator);
+                var recgen_tokens: std.ArrayList(u32) = .empty;
+                defer recgen_tokens.deinit(self.allocator);
+                var recgen_copy_logits: std.ArrayList(bool) = .empty;
+                defer recgen_copy_logits.deinit(self.allocator);
+                var recgen_item_idxs: std.ArrayList(usize) = .empty;
+                defer recgen_item_idxs.deinit(self.allocator);
+
+                var gpu_batch_count: usize = 0;
+                var any_greedy_recgen = false;
+
+                // 1. Sample next token & check EOS for every active request (zero GPU work on EOS).
+                for (active_reqs.items) |req| {
+                    const sess = &req.session.?;
+                    if (req.emitted_tokens.items.len >= req.max_new_tokens) {
+                        self.completeRequest(req, .max_tokens, metal.profiler.hostTimeNs());
+                        continue;
+                    }
+                    if (sess.counters.tokens_ingested >= sess.config.max_context_tokens) {
+                        self.completeRequest(req, .context_limit, metal.profiler.hostTimeNs());
+                        continue;
+                    }
+                    if (req.capture_pre_sample_logits) {
+                        try req.captured_logits.appendSlice(self.allocator, sess.last_logits);
+                    }
+
+                    const prep = try sess.beginDecodeStep();
+                    const item_idx = prepared.items.len;
+                    const eligible_recgen = prep.needs_gpu and (sess.config.mode == .rec_gen);
+                    try prepared.append(self.allocator, .{
+                        .req = req,
+                        .step = prep,
+                        .is_batched_recgen = eligible_recgen,
+                    });
+                    if (prep.needs_gpu) gpu_batch_count += 1;
+                    if (eligible_recgen) {
+                        try recgen_sessions.append(self.allocator, sess);
+                        try recgen_tokens.append(self.allocator, prep.result.token);
+                        const need_logits = req.capture_pre_sample_logits or (sess.sampler.config.mode != .greedy);
+                        try recgen_copy_logits.append(self.allocator, need_logits);
+                        try recgen_item_idxs.append(self.allocator, item_idx);
+                        if (sess.config.sampling.mode == .greedy) any_greedy_recgen = true;
+                    }
+                }
+
+                // 2. Execute ONE shared CommandBuffer:
+                //    - `recgen_sessions.len >= 2`: True Weight-Sharing Batched `M = c` NAX decode!
+                //    - `recgen_sessions.len == 1` or non-RecGen sessions: fused single-session path.
+                var shared_sample: ?metal.TimingSample = null;
+                const use_weight_sharing = (recgen_sessions.items.len >= 2);
+                if (gpu_batch_count > 0) {
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    {
+                        var enc = try cmd.beginComputeEncoderConcurrent();
+                        errdefer enc.end();
+
+                        if (use_weight_sharing) {
+                            const ex = &self.batched_executor.?;
+                            ex.int8_kernels = self.int8Lib();
+                            const disp = try ex.encodeStep(
+                                &cmd,
+                                &enc,
+                                recgen_sessions.items,
+                                recgen_tokens.items,
+                                any_greedy_recgen,
+                            );
+                            const per_disp: u32 = @intCast(@max(disp / @as(u32, @intCast(recgen_sessions.items.len)), 1));
+                            for (recgen_item_idxs.items) |idx| {
+                                prepared.items[idx].dispatches = per_disp;
+                            }
+                        } else if (recgen_sessions.items.len == 1) {
+                            const idx = recgen_item_idxs.items[0];
+                            prepared.items[idx].is_batched_recgen = false;
+                            const sess = &prepared.items[idx].req.session.?;
+                            const enc_res = try sess.encodePreparedDecodeStep(&cmd, &enc, prepared.items[idx].step);
+                            prepared.items[idx].dispatches = enc_res.dispatches;
+                        }
+
+                        for (prepared.items) |*item| {
+                            if (!item.step.needs_gpu or item.is_batched_recgen) continue;
+                            if (recgen_sessions.items.len == 1 and item.req == prepared.items[recgen_item_idxs.items[0]].req) continue;
+                            const sess = &item.req.session.?;
+                            const enc_res = try sess.encodePreparedDecodeStep(&cmd, &enc, item.step);
+                            item.dispatches = enc_res.dispatches;
+                        }
+                        enc.end();
+                    }
+
+                    const sample = try metal.PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "scheduler_batched_nax_tick");
+                    shared_sample = sample;
+                    self.command_buffers_submitted += 1;
+                    self.total_dispatches += sample.dispatch_count;
+                    self.total_gpu_ns += sample.gpu_duration_ns;
+                    self.total_host_encode_ns += sample.host_encode_ns;
+                    self.total_host_submit_to_complete_ns += sample.host_submit_to_complete_ns;
+
+                    if (use_weight_sharing) {
+                        const ex = &self.batched_executor.?;
+                        try ex.finishStepPostSubmit(
+                            recgen_sessions.items,
+                            recgen_copy_logits.items,
+                            any_greedy_recgen,
+                        );
+                    }
+                }
+
+                // 3. Finalize emitted tokens, per-request ITL latency, and release completed sessions.
+                const now = metal.profiler.hostTimeNs();
+                self.last_activity_ns = now;
+                for (prepared.items) |item| {
+                    const req = item.req;
+                    const sess = &req.session.?;
+                    if (item.step.needs_gpu) {
+                        if (shared_sample) |s| {
+                            // Note: for weight-sharing sessions, `finishStepPostSubmit` already ran
+                            // `finishDecodeStepPostSubmit()`; `recordBatchedDecodeTiming` is idempotent.
+                            sess.recordBatchedDecodeTiming(item.dispatches, s, gpu_batch_count);
+                        }
+                    }
+
+                    try req.emitted_tokens.append(self.allocator, item.step.result.token);
+                    if (req.emitted_tokens.items.len == 1) {
+                        req.first_token_ns = now;
+                    } else {
+                        try req.itl_samples_ns.append(self.allocator, now -| req.last_token_ns);
+                    }
+                    req.last_token_ns = now;
+
+                    if (item.step.result.is_eos) {
+                        self.completeRequest(req, .eos, now);
+                    } else if (req.emitted_tokens.items.len >= req.max_new_tokens) {
+                        self.completeRequest(req, .max_tokens, now);
+                    } else if (sess.counters.tokens_ingested >= sess.config.max_context_tokens) {
+                        self.completeRequest(req, .context_limit, now);
+                    }
+                }
+            },
         }
 
         const decode_tick_end = metal.profiler.hostTimeNs();
@@ -758,9 +1019,93 @@ pub const ConcurrentScheduler = struct {
         return self.remainingWorkCount();
     }
 
+    fn tryFusedBatchedGreedyBurst(self: *ConcurrentScheduler) Error!bool {
+        if (self.config.execution_mode != .batched_nax or self.config.fused_greedy_steps <= 1) return false;
+        if (self.queuedCount() > 0) return false;
+
+        var active_reqs: std.ArrayList(*RequestEntry) = .empty;
+        defer active_reqs.deinit(self.allocator);
+        var sessions: std.ArrayList(*metal.MetalSession) = .empty;
+        defer sessions.deinit(self.allocator);
+
+        var min_rem: usize = std.math.maxInt(usize);
+        for (self.requests.items) |req| {
+            if (req.status == .prefilling) return false;
+            if (req.status != .decoding) continue;
+            const sess = &req.session.?;
+            if (sess.config.mode != .rec_gen) return false;
+            if (sess.config.sampling.mode != .greedy or sess.sampler.config.mode != .greedy) return false;
+            if (req.capture_pre_sample_logits) return false;
+            const can_hit_eos = (!sess.config.ignore_eos) and (sess.config.eos_token_id != null);
+            if (can_hit_eos) return false;
+
+            const rem_out = req.max_new_tokens -| req.emitted_tokens.items.len;
+            const rem_ctx = sess.config.max_context_tokens -| @as(usize, @intCast(sess.counters.tokens_ingested));
+            const rem = @min(rem_out, rem_ctx);
+            if (rem < 2) return false;
+            if (rem < min_rem) min_rem = rem;
+
+            try active_reqs.append(self.allocator, req);
+            try sessions.append(self.allocator, sess);
+        }
+
+        const c = active_reqs.items.len;
+        if (c < 2) return false;
+
+        const planned = @min(self.config.fused_greedy_steps, @min(min_rem, metal.MetalBatchedRecGenExecutor.MAX_FUSED_STEPS));
+        if (planned < 2) return false;
+
+        const emitted_flat = try self.allocator.alloc(u32, planned * c);
+        defer self.allocator.free(emitted_flat);
+
+        const ex = &self.batched_executor.?;
+        ex.int8_kernels = self.int8Lib();
+
+        const burst_start = metal.profiler.hostTimeNs();
+        const burst = try ex.executeFusedGreedyBurst(&self.profiler, sessions.items, planned, emitted_flat);
+        const burst_end = metal.profiler.hostTimeNs();
+
+        self.command_buffers_submitted += 1;
+        self.total_dispatches += burst.sample.dispatch_count;
+        self.total_gpu_ns += burst.sample.gpu_duration_ns;
+        self.total_host_encode_ns += burst.sample.host_encode_ns;
+        self.total_host_submit_to_complete_ns += burst.sample.host_submit_to_complete_ns;
+        self.total_decode_wall_ns += burst_end -| burst_start;
+        self.last_activity_ns = burst_end;
+
+        const per_step_ns: u64 = (burst_end -| burst_start) / @as(u64, @intCast(@max(burst.steps, 1)));
+        const per_sess_disp: u32 = @intCast(@max(burst.sample.dispatch_count / @as(u32, @intCast(c)), 1));
+
+        for (active_reqs.items, 0..) |req, b| {
+            const sess = &req.session.?;
+            sess.recordBatchedDecodeTiming(per_sess_disp, burst.sample, c);
+            for (0..burst.steps) |s| {
+                const tok = emitted_flat[s * c + b];
+                try req.emitted_tokens.append(self.allocator, tok);
+                const approx_ts = burst_start + per_step_ns * @as(u64, @intCast(s + 1));
+                if (req.emitted_tokens.items.len == 1) {
+                    req.first_token_ns = approx_ts;
+                } else {
+                    try req.itl_samples_ns.append(self.allocator, approx_ts -| req.last_token_ns);
+                }
+                req.last_token_ns = approx_ts;
+            }
+            if (req.emitted_tokens.items.len >= req.max_new_tokens) {
+                self.completeRequest(req, .max_tokens, burst_end);
+            } else if (sess.counters.tokens_ingested >= sess.config.max_context_tokens) {
+                self.completeRequest(req, .context_limit, burst_end);
+            }
+        }
+        self.sampleMemoryPeaks();
+        return true;
+    }
+
     /// Runs fair interleaved scheduling ticks until all submitted requests complete or are cancelled.
     pub fn runAll(self: *ConcurrentScheduler) Error!SchedulerMetrics {
-        while ((try self.stepTick()) > 0) {}
+        while (self.remainingWorkCount() > 0) {
+            if (try self.tryFusedBatchedGreedyBurst()) continue;
+            _ = try self.stepTick();
+        }
         return self.metrics();
     }
 

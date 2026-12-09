@@ -901,11 +901,11 @@ kernel void matmul_i8_nax_f32(
         out, dextents<int32_t, 2>(N, M));
 
     if (block_m + TILE_M <= M && block_n + TILE_N <= N) {
-        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
-        auto sB = tB.slice<dynamic_extent, TILE_N>(0, block_n);
-        auto sC = tC.slice<TILE_N, TILE_M>(block_n, block_m);
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.template slice<dynamic_extent, TILE_N>(0, block_n);
+        auto sC = tC.template slice<TILE_N, TILE_M>(block_n, block_m);
 
-        auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        auto cT = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
         op.run(sA, sB, cT);
 
         #pragma clang loop unroll(full)
@@ -926,7 +926,7 @@ kernel void matmul_i8_nax_f32(
         auto mB = tB.slice(0, block_n);
         auto mC = tC.slice(block_n, block_m);
 
-        auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
         op.run(mA, mB, cT);
 
         #pragma clang loop unroll(full)
@@ -965,18 +965,16 @@ kernel void cast_f32_to_f16(
     }
 }
 
-kernel void matmul_i8_nax_f16_f32(
-    device const half* x [[buffer(0)]],
-    device const int8_t* w [[buffer(1)]],
-    device const float* scales [[buffer(2)]],
-    device const float* bias [[buffer(3)]],
-    device float* out [[buffer(4)]],
-    constant LinearI8Params& params [[buffer(5)]],
-    uint2 tg_id [[threadgroup_position_in_grid]]
+template <int TILE_M, int TILE_N>
+static inline void matmul_i8_nax_f16_impl(
+    device const half* x,
+    device const int8_t* w,
+    device const float* scales,
+    device const float* bias,
+    device float* out,
+    constant LinearI8Params& params,
+    uint2 tg_id
 ) {
-    constexpr int TILE_M = 64;
-    constexpr int TILE_N = 64;
-
     const int block_n = static_cast<int>(tg_id.x) * TILE_N;
     const int block_m = static_cast<int>(tg_id.y) * TILE_M;
     const int M = static_cast<int>(params.m);
@@ -1005,11 +1003,11 @@ kernel void matmul_i8_nax_f16_f32(
         out, dextents<int32_t, 2>(N, M));
 
     if (block_m + TILE_M <= M && block_n + TILE_N <= N) {
-        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
-        auto sB = tB.slice<dynamic_extent, TILE_N>(0, block_n);
-        auto sC = tC.slice<TILE_N, TILE_M>(block_n, block_m);
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.template slice<dynamic_extent, TILE_N>(0, block_n);
+        auto sC = tC.template slice<TILE_N, TILE_M>(block_n, block_m);
 
-        auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        auto cT = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
         op.run(sA, sB, cT);
 
         #pragma clang loop unroll(full)
@@ -1030,7 +1028,7 @@ kernel void matmul_i8_nax_f16_f32(
         auto mB = tB.slice(0, block_n);
         auto mC = tC.slice(block_n, block_m);
 
-        auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
         op.run(mA, mB, cT);
 
         #pragma clang loop unroll(full)
@@ -1050,6 +1048,42 @@ kernel void matmul_i8_nax_f16_f32(
         }
         cT.store(mC);
     }
+}
+
+kernel void matmul_i8_nax_f16_f32(
+    device const half* x [[buffer(0)]],
+    device const int8_t* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    matmul_i8_nax_f16_impl<64, 64>(x, w, scales, bias, out, params, tg_id);
+}
+
+kernel void matmul_i8_nax_f16_m16_f32(
+    device const half* x [[buffer(0)]],
+    device const int8_t* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    matmul_i8_nax_f16_impl<16, 64>(x, w, scales, bias, out, params, tg_id);
+}
+
+kernel void matmul_i8_nax_f16_m32_f32(
+    device const half* x [[buffer(0)]],
+    device const int8_t* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant LinearI8Params& params [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    matmul_i8_nax_f16_impl<32, 64>(x, w, scales, bias, out, params, tg_id);
 }
 
 #endif // REFRACT_HAS_MPP_NAX

@@ -31,7 +31,8 @@ All quality metrics are exact FP32 on identical held-out WikiText-2 (`2,016` tar
 
 - **Apples-to-Apples vs Vanilla `SmolLM2` on Apple M5 Max ([benchmarks/VS_VANILLA.md](benchmarks/VS_VANILLA.md) & [benchmarks/LONG_CONTEXT.md](benchmarks/LONG_CONTEXT.md)):** Using a benchmark-only flat `LlamaForCausalLM` Metal runner (`benchmarks/vanilla_metal.zig`, sharing identical `i8-nax16`, `kv-i8`, **Two-Pass Split-K FlashDecoding**, and **`simdgroup_float8x8` FlashAttention-2 prefill** kernels; verified `2.67e-5–5.22e-5 <= 1e-4` FP32 CPU-vs-Metal parity, `16/16` tokens, `0` leaks), Split-K lifts Vanilla `8K` decode `5.39×–16.40×` (`16.5/16.2/19.4 -> 270.6/159.4/104.6 tok/s`). Against that fair Split-K baseline, Refract (`SmolPHOTON`) delivers **`2.91×–4.24×`** faster `8K` decode and **`12.82×–19.13×`** faster `64K` (`65,472`) decode (staying flat at `921 / 689 / 440 tok/s` `K=0` and `783 / 571 / 380 tok/s` `K=4` vs Vanilla `61.1 / 38.6 / 23.0 tok/s`), **`55×–60×`** faster `64K` prefill (`7.08 s` vs `412.1 s` at `1.7B`), **`50×–61×`** smaller `64K` KV (`114.8 MiB` vs `6.38 GiB` at `1.7B`, `4.79×` lower live GPU `driver` memory), and at `c=8` concurrent `8,192`-ctx `1.7B` sessions **`4.76×`** (`K=0`, `665.5` vs `139.7 tok/s`) / **`3.98×`** (`K=4`, `556.5 tok/s`) aggregate throughput in **`1.84–2.04 GiB`** vs **`8.35 GiB`** GPU memory.
 - **Tier 2 Real `1K–8K` NIAH, Multi-Needle & Long-Doc PPL ([benchmarks/LONG_CONTEXT.md](benchmarks/LONG_CONTEXT.md)):** On deterministic held-out WikiText-2 `1K/2K/4K/8K × 5-depth` NIAH (`80` trials/model, strictly disjoint eval tags `dist >= 160 >> W=128`) and `2K/4K` 2-Fact Multi-Needle (`16` trials/length), `T=2,048` answer-weighted continuation (`--needle-answer-weight 25.0 --kl-mode full`) lifts `SmolPHOTON-135M` and `SmolPHOTON-360M` (`K=4`, `0` lower disp.) to **`45.0%` / `65.0%` `2K` NIAH `full_exact`** (vs Vanilla `135M/360M/1.7B` `10% / 25% / 20%`), **`25.0%` / `40.0%` `4K` NIAH** (vs Vanilla `5% / 30% / 25%`), **`5.0%` / `15.0%` `8K` NIAH** (vs Vanilla `5% / 20% / 20%`), and **`75.0%` / `75.0%` `2K` 2-Fact Multi-Needle `both_full`** (`100%` simultaneous `both_hit`, vs Vanilla `0% / 0% / 18.8%`; `K=0` ablation `0.0%` across every cell).
-- **Verification Matrix (`zig build test --summary all`):** `159/159` live Apple M5 Max tests pass across 28 suites (`live_buffer_count == 0`).
+- **Apple M5 Max Batched `M = c` NAX Concurrency Pass ([benchmarks/PERF_PASS.md](benchmarks/PERF_PASS.md)):** True weight-sharing batched `M = c` `RecGen` decode (`ExecutionMode.batched_nax`, specialized `16×64` / `32×64` M5 Max NAX `W8A16` tiles reaching **`35.4 TFLOP/s`** at `M = 32`, batched synchronized & staggered chunk rollovers, batched 2-stage GPU `argmax_f32`, optional `C_1 = 4` fused greedy CB, `0` lower dispatches, `0` leaks) scales `ctx = 7,936` (`8K`) concurrent decode to **`19,156` / `14,196 tok/s`** (`21,309` / `15,292` `f=4`) on `135M`, **`12,738` / `9,599 tok/s`** (`13,606` / `10,128` `f=4`) on `360M`, and **`7,036` / `6,260 tok/s`** (`7,282` / `6,419` `f=4`, `196–220 tok/s`/req, `3.10–3.49 ms` p50 ITL, `3.30–3.51 GiB` live GPU) on **`1.7B`** at **`c = 32`**. Against a fair batched NAX + Split-K Vanilla `SmolLM2-1.7B` runner (`benchmarks/vanilla_metal.zig`, `0.000e0` FP32 parity) at `c = 16`, `ctx = 7,936`, `SmolPHOTON-1.7B K=4` delivers **`4,386 tok/s`** (`4,603` `f=4`, `274 tok/s`/req, `2.53 ms` ITL, `504 MB` KV, `2.46 GiB` live GPU) vs Vanilla **`178.6 tok/s`** (`11.2 tok/s`/req, `88.6 ms` ITL, `13.06 GB` KV, `14.74 GiB` live GPU) — **`24.6×` (`25.8×` fused) faster** in **`6.0×` less GPU memory** (`25.9×` smaller KV)!
+- **Verification Matrix (`zig build test --summary all`):** `165/165` live Apple M5 Max tests pass across 29 suites (`live_buffer_count == 0`).
 - **Synthetic FP32 Concurrency & Scaling Benchmarks ([benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)):** On the explicit `16.5M` synthetic fixture (`is_synthetic_fixture=true`), multi-queue concurrent Metal scheduling (`c=8`) scales `RecGen` `1,793 -> 4,472 tok/s` (`2.49×`, `0.0` bit-identical parity), and `32,768`-token `RecGen` holds `5.0×` lower encoder KV than `HierGen` with `0 B` lower-encoder KV.
 
 ## Build, Test & Standalone CLI
@@ -44,7 +45,7 @@ zig build -Doptimize=ReleaseFast
 zig build -Dmetal-std=metal4.0
 zig build -Dmetal-std=metal4.1
 
-# Run full 159-test live Apple Silicon verification matrix
+# Run full 165-test live Apple Silicon verification matrix
 zig build test --summary all
 
 # Hardware & Metal 4 capability probe + GPU self-test
@@ -91,6 +92,7 @@ zig build bench -Doptimize=ReleaseFast -- --vs-vanilla --json benchmarks/results
 zig build bench -Doptimize=ReleaseFast -- --longctx --json benchmarks/results/m5_max_longctx_splitk.json
 zig build bench -Doptimize=ReleaseFast -- --longctx-eval --json benchmarks/results/m5_max_longctx_niah.json
 zig build bench -Doptimize=ReleaseFast -- --perf-pass --json benchmarks/results/m5_max_perf_pass1.json
+zig build bench -Doptimize=ReleaseFast -- --perf-batch --json benchmarks/results/m5_max_perf_pass2.json
 ```
 
 ## Repository Layout
@@ -106,7 +108,7 @@ zig build bench -Doptimize=ReleaseFast -- --perf-pass --json benchmarks/results/
 - `src/conversion/` — Dense `LlamaForCausalLM` -> PHOTON initialization (`smol135m`, `smol360m`, `smol1.7b`), BF16-NAX Metal distillation (Stage-0 hidden alignment, full/top-K KL, JEPA/EMA, Lightning Indexer), and `refract-convert` CLI
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
 - `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`)
-- `tests/` — 28 verification suites (`159` tests) covering the unified Refract architecture, Vision `V0`–`V5`, Split-K FlashDecoding, `64K` long-context scaling, Tier 2 NIAH/answer-weight parity, and `PERF-SPRINT-1` fused kernels / GPU argmax / multi-step CB / recall-slot dedup parity
+- `tests/` — 29 verification suites (`165` tests) covering the unified Refract architecture, Vision `V0`–`V5`, Split-K FlashDecoding, `64K` long-context scaling, Tier 2 NIAH/answer-weight parity, `PERF-SPRINT-1` single-stream fusions, and `PERF-SPRINT-2` batched `M = c` NAX parity & session isolation
 - `benchmarks/` — Pure-Zig serialized benchmark driver (`bench.zig`), flat Vanilla `SmolLM2` comparison baseline (`vanilla_metal.zig`), raw JSON results, and analysis
 - `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), [STATUS.md](docs/STATUS.md), and ADRs (`docs/adr/`)
 - `research/` — [HILLCLIMB.md](research/HILLCLIMB.md), [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md), [TRAINING.md](research/TRAINING.md), [VISION_RESULTS.md](research/VISION_RESULTS.md)

@@ -593,7 +593,7 @@ const LinearCtx = struct {
 
     fn useNaxF16(self: LinearCtx, m: usize) bool {
         if (self.precision != .i8_row_f16) return false;
-        if (m < Int8KernelLib.nax_min_m) return false;
+        if (m < Int8KernelLib.nax_f16_min_m) return false;
         if (self.f16_scratch == null) return false;
         const ik = self.int8 orelse return false;
         return ik.hasNaxF16();
@@ -620,15 +620,15 @@ const LinearCtx = struct {
                 if (m == 1) {
                     try ik.encodeMatvecPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, 1, n, k);
                     self.stats.int8_matvec_dispatches += 1;
-                } else if (m <= 4) {
-                    try ik.encodeMatvecPerRowSmallM(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
-                    self.stats.int8_matmul_dispatches += 1;
                 } else if (self.useNaxF16(m)) {
                     const x_f16 = self.f16_scratch.?;
                     try ik.encodeCastF32ToF16(enc, x, x_f16, m * k);
                     enc.memoryBarrier();
                     try ik.encodeMatmulNaxPerRowF16(enc, x_f16, w_i8.weights, w_i8.scales, bias, out, m, n, k);
                     self.stats.int8_nax_f16_dispatches += 1;
+                } else if (m <= 4) {
+                    try ik.encodeMatvecPerRowSmallM(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    self.stats.int8_matmul_dispatches += 1;
                 } else if (m >= Int8KernelLib.nax_min_m and ik.hasNax()) {
                     try ik.encodeMatmulNaxPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
                     self.stats.int8_nax_f32_dispatches += 1;
@@ -1616,5 +1616,660 @@ pub fn verifyCpuVsMetalParity(
         .splitk_sdpa_dispatches = splitk_dispatches,
         .live_buffers_after_teardown = leaked,
         .passed = passed,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Fair Batched M = c NAX + Split-K Vanilla Baseline (Benchmark-Only)
+// ---------------------------------------------------------------------------
+
+const VanillaBatchScratchLayout = struct {
+    h_in: u64,
+    h_a: u64,
+    h_b: u64,
+    normed: u64,
+    q: u64,
+    k: u64,
+    v: u64,
+    attn_ctx: u64,
+    sub_out: u64,
+    mid: u64,
+    ffn_gate: u64,
+    ffn_up: u64,
+    f16_scratch: u64,
+    has_f16: bool,
+    argmax_vals: u64,
+    argmax_idxs: u64,
+    total_bytes: usize,
+
+    fn plan(cfg: *const TeacherConfig, max_batch: usize, need_f16: bool) !VanillaBatchScratchLayout {
+        const mb = @max(max_batch, 1);
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const ff = cfg.d_ff;
+
+        var planner = ArenaPlanner{};
+        const h_in = try planner.reserveFloats(mb * d);
+        const h_a = try planner.reserveFloats(mb * d);
+        const h_b = try planner.reserveFloats(mb * d);
+        const normed = try planner.reserveFloats(mb * d);
+        const q = try planner.reserveFloats(mb * q_dim);
+        const k = try planner.reserveFloats(mb * kv_dim);
+        const v = try planner.reserveFloats(mb * kv_dim);
+        const attn_ctx = try planner.reserveFloats(mb * q_dim);
+        const sub_out = try planner.reserveFloats(mb * d);
+        const mid = try planner.reserveFloats(mb * d);
+        const ffn_gate = try planner.reserveFloats(mb * ff);
+        const ffn_up = try planner.reserveFloats(mb * ff);
+        const f16_scratch = if (need_f16)
+            try planner.reserveHalfs(mb * @max(d, @max(q_dim, ff)))
+        else
+            0;
+        const argmax_vals = try planner.reserveFloats(mb * metal.photon_kernels.ARGMAX_MAX_BLOCKS);
+        const argmax_idxs = try planner.reserveFloats(mb * metal.photon_kernels.ARGMAX_MAX_BLOCKS);
+
+        return .{
+            .h_in = h_in,
+            .h_a = h_a,
+            .h_b = h_b,
+            .normed = normed,
+            .q = q,
+            .k = k,
+            .v = v,
+            .attn_ctx = attn_ctx,
+            .sub_out = sub_out,
+            .mid = mid,
+            .ffn_gate = ffn_gate,
+            .ffn_up = ffn_up,
+            .f16_scratch = f16_scratch,
+            .has_f16 = need_f16,
+            .argmax_vals = argmax_vals,
+            .argmax_idxs = argmax_idxs,
+            .total_bytes = planner.totalBytes(),
+        };
+    }
+};
+
+/// Fair batched `M = c` NAX + Split-K FlashDecoding runner for flat Vanilla `LlamaForCausalLM`
+/// (benchmark-only). Uses the exact same `M = c` W8A16 NAX (`16x64`/`32x64`/`64x64`), `small_m`,
+/// fused `residual_add_rmsnorm[_to_f16]`, fused `silu_mul_f32_to_f16`, fused `rope_qk_kv_append[_i8]`,
+/// Split-K FlashDecoding (`kv_len >= 512`), and batched GPU `argmax_f32` as `MetalBatchedRecGenExecutor`.
+pub const VanillaMetalBatch = struct {
+    pub const MAX_FUSED_STEPS: usize = 4;
+
+    device: *Device,
+    kernels: *const PhotonKernelLib,
+    int8: ?*const Int8KernelLib,
+    weights: *const VanillaMetalWeights,
+    max_batch: usize,
+    layout: VanillaBatchScratchLayout,
+    arena: Buffer,
+    tok_ring_buf: Buffer,
+    logits_buf: Buffer,
+    gpu_stats: VanillaGpuStats = .{},
+
+    pub fn init(
+        device: *Device,
+        kernels: *const PhotonKernelLib,
+        int8: ?*const Int8KernelLib,
+        weights: *const VanillaMetalWeights,
+        max_batch: usize,
+    ) !VanillaMetalBatch {
+        const mb = @max(max_batch, 1);
+        const cfg = &weights.config;
+        const need_f16 = (weights.precision == .i8_row_f16);
+        const layout = try VanillaBatchScratchLayout.plan(cfg, mb, need_f16);
+
+        var arena = try device.allocPrivate(layout.total_bytes);
+        errdefer arena.deinit();
+
+        var tok_ring_buf = try device.allocShared((MAX_FUSED_STEPS + 1) * mb * @sizeOf(u32));
+        errdefer tok_ring_buf.deinit();
+        @memset(try tok_ring_buf.asSliceMut(u32), 0);
+
+        const logits_elems = std.math.mul(usize, mb, cfg.vocab_size) catch return error.ShapeOverflow;
+        var logits_buf = try device.allocShared(logits_elems * @sizeOf(f32));
+        errdefer logits_buf.deinit();
+
+        return .{
+            .device = device,
+            .kernels = kernels,
+            .int8 = int8,
+            .weights = weights,
+            .max_batch = mb,
+            .layout = layout,
+            .arena = arena,
+            .tok_ring_buf = tok_ring_buf,
+            .logits_buf = logits_buf,
+        };
+    }
+
+    pub fn deinit(self: *VanillaMetalBatch) void {
+        self.logits_buf.deinit();
+        self.tok_ring_buf.deinit();
+        self.arena.deinit();
+    }
+
+    fn encodeBatchedStepCore(
+        self: *VanillaMetalBatch,
+        enc: *ComputeEncoder,
+        sessions: []const *VanillaMetalSession,
+        tok_in_slot: usize,
+        tok_out_slot: usize,
+        run_argmax: bool,
+    ) !void {
+        const c = sessions.len;
+        std.debug.assert(c >= 2 and c <= self.max_batch);
+        const cfg = &self.weights.config;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+        for (sessions) |sess| {
+            if (sess.kv_cache.len >= sess.max_seq) return error.KvCacheOverflow;
+        }
+
+        const lin = LinearCtx{
+            .kernels = self.kernels,
+            .int8 = self.int8,
+            .precision = self.weights.precision,
+            .f16_scratch = if (self.layout.has_f16) BufferSlice.at(&self.arena, self.layout.f16_scratch) else null,
+            .stats = &self.gpu_stats,
+        };
+        const use_nax_f16 = lin.useNaxF16(c);
+
+        const h_in = BufferSlice.at(&self.arena, self.layout.h_in);
+        const h_a = BufferSlice.at(&self.arena, self.layout.h_a);
+        const h_b = BufferSlice.at(&self.arena, self.layout.h_b);
+        const normed = BufferSlice.at(&self.arena, self.layout.normed);
+        const q_all = BufferSlice.at(&self.arena, self.layout.q);
+        const k_all = BufferSlice.at(&self.arena, self.layout.k);
+        const v_all = BufferSlice.at(&self.arena, self.layout.v);
+        const attn_all = BufferSlice.at(&self.arena, self.layout.attn_ctx);
+        const sub_out = BufferSlice.at(&self.arena, self.layout.sub_out);
+        const mid = BufferSlice.at(&self.arena, self.layout.mid);
+        const ffn_gate = BufferSlice.at(&self.arena, self.layout.ffn_gate);
+        const ffn_up = BufferSlice.at(&self.arena, self.layout.ffn_up);
+
+        const tok_in_slice = BufferSlice.at(&self.tok_ring_buf, @as(u64, @intCast(tok_in_slot * c)) * @sizeOf(u32));
+        try self.kernels.encodeEmbedLookup(enc, tok_in_slice, self.weights.embedTokens(), h_in, c, cfg.vocab_size, d);
+        enc.memoryBarrier();
+
+        for (0..cfg.n_layers) |li| {
+            const lw = self.weights.layerWeights(li);
+            const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
+            const layer_out = if (li % 2 == 0) h_a else h_b;
+
+            // 1. Batched Attn Norm + Q, K, V (weight-sharing M = c)
+            if (use_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                if (li == 0) {
+                    try self.kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, c, d, cfg.norm_eps);
+                    enc.memoryBarrier();
+                }
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, q_all, c, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, k_all, c, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, v_all, c, kv_dim, d);
+                self.gpu_stats.int8_nax_f16_dispatches += 3;
+            } else {
+                if (li == 0) {
+                    try self.kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, normed, c, d, cfg.norm_eps);
+                    enc.memoryBarrier();
+                }
+                try lin.encodeLinear(enc, normed, lw.w_q, null, q_all, c, q_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_k, null, k_all, c, kv_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_v, null, v_all, c, kv_dim, d);
+            }
+            enc.memoryBarrier();
+
+            // 2. Concurrent per-session RoPE + KV cache append
+            for (sessions, 0..) |sess, b| {
+                const pos = sess.kv_cache.len;
+                const kv_bufs = try sess.kv_cache.layerBuffers(li);
+                const q_b = BufferSlice.at(&self.arena, self.layout.q + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
+                const k_b = BufferSlice.at(&self.arena, self.layout.k + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
+                const v_b = BufferSlice.at(&self.arena, self.layout.v + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
+
+                if (kv_bufs.precision == .i8) {
+                    try self.kernels.encodeRopeQkKvAppendI8(
+                        enc,
+                        q_b,
+                        k_b,
+                        v_b,
+                        kv_bufs.k_cache,
+                        kv_bufs.v_cache,
+                        kv_bufs.k_scales.?,
+                        kv_bufs.v_scales.?,
+                        1,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        pos,
+                        pos,
+                        kv_bufs.max_seq,
+                        cfg.rope_theta,
+                    );
+                } else {
+                    try self.kernels.encodeRopeQkKvAppend(
+                        enc,
+                        q_b,
+                        k_b,
+                        v_b,
+                        kv_bufs.k_cache,
+                        kv_bufs.v_cache,
+                        1,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        pos,
+                        pos,
+                        kv_bufs.max_seq,
+                        cfg.rope_theta,
+                    );
+                }
+            }
+            enc.memoryBarrier();
+
+            // 3. Concurrent per-session Split-K FlashDecoding / Causal SDPA
+            for (sessions, 0..) |sess, b| {
+                const pos = sess.kv_cache.len;
+                const kv_len = pos + 1;
+                const kv_bufs = try sess.kv_cache.layerBuffers(li);
+                const q_b = BufferSlice.at(&self.arena, self.layout.q + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
+                const attn_b = BufferSlice.at(&self.arena, self.layout.attn_ctx + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
+                const sess_scratch = sess.decode_layout.layerScratch(&sess.decode_arena);
+
+                const splitk_splits: usize = if (sess_scratch.splitk) |sk|
+                    PhotonKernelLib.splitKNumSplits(kv_len, cfg.n_heads, sk.max_splits)
+                else
+                    1;
+
+                if (kv_bufs.precision == .i8) {
+                    if (splitk_splits > 1) {
+                        try self.kernels.encodeCausalSdpaSplitKKvI8(
+                            enc,
+                            q_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            kv_bufs.k_scales.?,
+                            kv_bufs.v_scales.?,
+                            sess_scratch.splitk.?,
+                            attn_b,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                            splitk_splits,
+                        );
+                        self.gpu_stats.splitk_sdpa_dispatches += 1;
+                    } else {
+                        try self.kernels.encodeCausalSdpaKvI8(
+                            enc,
+                            q_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            kv_bufs.k_scales.?,
+                            kv_bufs.v_scales.?,
+                            attn_b,
+                            1,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                        );
+                    }
+                } else {
+                    if (splitk_splits > 1) {
+                        try self.kernels.encodeCausalSdpaSplitK(
+                            enc,
+                            q_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            sess_scratch.splitk.?,
+                            attn_b,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                            splitk_splits,
+                        );
+                        self.gpu_stats.splitk_sdpa_dispatches += 1;
+                    } else {
+                        try self.kernels.encodeCausalSdpa(
+                            enc,
+                            q_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            attn_b,
+                            1,
+                            kv_len,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                        );
+                    }
+                }
+            }
+            enc.memoryBarrier();
+
+            // 4. Batched W_o + Fused Residual+RMSNorm + Batched SwiGLU + Batched W_down + Next/Final Norm
+            if (use_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                try ik.encodeCastF32ToF16(enc, attn_all, x_f16, c * q_dim);
+                enc.memoryBarrier();
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_o.i8_row.weights, lw.w_o.i8_row.scales, null, sub_out, c, d, q_dim);
+                self.gpu_stats.int8_nax_f16_dispatches += 1;
+                enc.memoryBarrier();
+
+                try self.kernels.encodeResidualAddRmsNormToF16(enc, layer_in, sub_out, lw.ffn_norm, mid, x_f16, c, d, cfg.norm_eps);
+                enc.memoryBarrier();
+
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_gate.i8_row.weights, lw.w_gate.i8_row.scales, null, ffn_gate, c, cfg.d_ff, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_up.i8_row.weights, lw.w_up.i8_row.scales, null, ffn_up, c, cfg.d_ff, d);
+                self.gpu_stats.int8_nax_f16_dispatches += 2;
+                enc.memoryBarrier();
+
+                try self.kernels.encodeSiluMulToF16(enc, ffn_gate, ffn_up, x_f16, c * cfg.d_ff);
+                enc.memoryBarrier();
+
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_down.i8_row.weights, lw.w_down.i8_row.scales, null, sub_out, c, d, cfg.d_ff);
+                self.gpu_stats.int8_nax_f16_dispatches += 1;
+                enc.memoryBarrier();
+
+                if (li + 1 < cfg.n_layers) {
+                    const next_lw = self.weights.layerWeights(li + 1);
+                    try self.kernels.encodeResidualAddRmsNormToF16(enc, mid, sub_out, next_lw.attn_norm, layer_out, x_f16, c, d, cfg.norm_eps);
+                } else {
+                    try self.kernels.encodeResidualAddRmsNormToF16(enc, mid, sub_out, self.weights.finalNorm(), layer_out, x_f16, c, d, cfg.norm_eps);
+                }
+                enc.memoryBarrier();
+            } else {
+                try lin.encodeLinear(enc, attn_all, lw.w_o, null, sub_out, c, d, q_dim);
+                enc.memoryBarrier();
+
+                try self.kernels.encodeResidualAddRmsNorm(enc, layer_in, sub_out, lw.ffn_norm, mid, normed, c, d, cfg.norm_eps);
+                enc.memoryBarrier();
+
+                try lin.encodeLinear(enc, normed, lw.w_gate, null, ffn_gate, c, cfg.d_ff, d);
+                try lin.encodeLinear(enc, normed, lw.w_up, null, ffn_up, c, cfg.d_ff, d);
+                enc.memoryBarrier();
+
+                try self.kernels.encodeSiluMul(enc, ffn_gate, ffn_up, ffn_gate, c * cfg.d_ff);
+                enc.memoryBarrier();
+
+                try lin.encodeLinear(enc, ffn_gate, lw.w_down, null, sub_out, c, d, cfg.d_ff);
+                enc.memoryBarrier();
+
+                if (li + 1 < cfg.n_layers) {
+                    const next_lw = self.weights.layerWeights(li + 1);
+                    try self.kernels.encodeResidualAddRmsNorm(enc, mid, sub_out, next_lw.attn_norm, layer_out, normed, c, d, cfg.norm_eps);
+                } else {
+                    try self.kernels.encodeResidualAddRmsNorm(enc, mid, sub_out, self.weights.finalNorm(), layer_out, normed, c, d, cfg.norm_eps);
+                }
+                enc.memoryBarrier();
+            }
+        }
+
+        // 5. ONE weight-sharing batched lm_head [c, V] + Batched GPU argmax [c]
+        if (use_nax_f16) {
+            const ik = lin.int8.?;
+            const x_f16 = lin.f16_scratch.?;
+            const w_lm = self.weights.lmHead().i8_row;
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, w_lm.weights, w_lm.scales, null, BufferSlice.whole(&self.logits_buf), c, cfg.vocab_size, d);
+            self.gpu_stats.int8_nax_f16_dispatches += 1;
+        } else {
+            try lin.encodeLinear(enc, normed, self.weights.lmHead(), null, BufferSlice.whole(&self.logits_buf), c, cfg.vocab_size, d);
+        }
+        enc.memoryBarrier();
+
+        if (run_argmax) {
+            const tok_out_slice = BufferSlice.at(&self.tok_ring_buf, @as(u64, @intCast(tok_out_slot * c)) * @sizeOf(u32));
+            try self.kernels.encodeArgmaxBatched(
+                enc,
+                BufferSlice.whole(&self.logits_buf),
+                BufferSlice.at(&self.arena, self.layout.argmax_vals),
+                BufferSlice.at(&self.arena, self.layout.argmax_idxs),
+                tok_out_slice,
+                c,
+                cfg.vocab_size,
+            );
+            enc.memoryBarrier();
+        }
+
+        for (sessions) |sess| {
+            sess.kv_cache.len += 1;
+        }
+    }
+
+    /// Executes one weight-sharing batched `M = c` Vanilla decode tick across `sessions[0..c]`.
+    /// When `sync_logits` is true, copies each session's `[V]` logits into `sess.logits_readback`.
+    /// Writes the next GPU argmax tokens into `next_tokens_out[0..c]` when provided.
+    pub fn stepSessions(
+        self: *VanillaMetalBatch,
+        sessions: []const *VanillaMetalSession,
+        tokens: []const u32,
+        sync_logits: bool,
+        next_tokens_out: ?[]u32,
+    ) !void {
+        const c = sessions.len;
+        std.debug.assert(c >= 1 and c <= self.max_batch and tokens.len == c);
+
+        if (c == 1) {
+            try sessions[0].ingestSingleToken(tokens[0]);
+            if (next_tokens_out) |out| {
+                out[0] = try generation.sampleGreedy(try sessions[0].lastLogits());
+            }
+            return;
+        }
+
+        const tok_ring = try self.tok_ring_buf.asSliceMut(u32);
+        @memcpy(tok_ring[0..c], tokens);
+        const run_argmax = (next_tokens_out != null);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            try self.encodeBatchedStepCore(&enc, sessions, 0, 1, run_argmax);
+            enc.end();
+        }
+
+        const sample = try cmd.commitAndWait(null, "vanilla_batch_decode");
+        self.gpu_stats.decode_command_buffers += 1;
+        self.gpu_stats.total_dispatches += sample.dispatch_count;
+        self.gpu_stats.decode_gpu_ns += sample.gpu_duration_ns;
+        self.gpu_stats.total_host_submit_ns += sample.host_submit_to_complete_ns;
+
+        if (sync_logits) {
+            const v = self.weights.config.vocab_size;
+            const all_logits = try self.logits_buf.asSliceConst(f32);
+            for (sessions, 0..) |sess, b| {
+                const dst = try sess.logits_readback.asSliceMut(f32);
+                @memcpy(dst[0..v], all_logits[b * v .. (b + 1) * v]);
+            }
+        }
+        if (next_tokens_out) |out| {
+            const toks_done = try self.tok_ring_buf.asSliceConst(u32);
+            for (0..c) |b| {
+                if (toks_done[c + b] == metal.photon_kernels.ARGMAX_NON_FINITE_SENTINEL) {
+                    return error.NonFiniteLogits;
+                }
+                out[b] = toks_done[c + b];
+            }
+        }
+    }
+
+    /// Executes `steps` (`1..MAX_FUSED_STEPS`) consecutive greedy batched `M = c` Vanilla decode
+    /// steps inside ONE Metal CommandBuffer (apples-to-apples with `MetalBatchedRecGenExecutor.executeFusedGreedyBurst`).
+    pub fn stepFusedGreedyBurst(
+        self: *VanillaMetalBatch,
+        sessions: []const *VanillaMetalSession,
+        initial_tokens: []const u32,
+        steps: usize,
+        emitted_out: []u32,
+        next_tokens_out: []u32,
+    ) !void {
+        const c = sessions.len;
+        const n_steps = @min(steps, MAX_FUSED_STEPS);
+        std.debug.assert(c >= 2 and c <= self.max_batch and n_steps >= 1);
+
+        const tok_ring = try self.tok_ring_buf.asSliceMut(u32);
+        @memcpy(tok_ring[0..c], initial_tokens);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            for (0..n_steps) |s| {
+                try self.encodeBatchedStepCore(&enc, sessions, s, s + 1, true);
+            }
+            enc.end();
+        }
+
+        const sample = try cmd.commitAndWait(null, "vanilla_batch_fused_decode");
+        self.gpu_stats.decode_command_buffers += 1;
+        self.gpu_stats.total_dispatches += sample.dispatch_count;
+        self.gpu_stats.decode_gpu_ns += sample.gpu_duration_ns;
+        self.gpu_stats.total_host_submit_ns += sample.host_submit_to_complete_ns;
+
+        const toks_done = try self.tok_ring_buf.asSliceConst(u32);
+        for (0..n_steps) |s| {
+            for (0..c) |b| {
+                const tok = toks_done[s * c + b];
+                if (tok == metal.photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
+                emitted_out[s * c + b] = tok;
+            }
+        }
+        for (0..c) |b| {
+            const nt = toks_done[n_steps * c + b];
+            if (nt == metal.photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
+            next_tokens_out[b] = nt;
+        }
+    }
+};
+
+pub const BatchedVanillaParityResult = struct {
+    concurrency: usize,
+    decode_steps: usize,
+    max_abs_diff: f64,
+    tokens_matched: usize,
+    total_tokens: usize,
+    live_buffers_after_teardown: usize,
+    passed: bool,
+};
+
+/// Verifies exact FP32 parity (`<= max_tol`, `100%` greedy token match, `live_buffer_count == 0`)
+/// between `VanillaMetalBatch` (`c = 4` mixed prompt lengths) and solo `VanillaMetalSession`.
+pub fn verifyBatchedVsSoloParity(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    kernels: *const PhotonKernelLib,
+    int8: ?*const Int8KernelLib,
+    weights: *const VanillaMetalWeights,
+    prompts: []const []const u32,
+    decode_steps: usize,
+    kv_precision: KvPrecision,
+    max_tol: f64,
+) !BatchedVanillaParityResult {
+    const c = prompts.len;
+    std.debug.assert(c >= 2);
+    const live_before = device.accounting.live_buffer_count;
+
+    var max_p: usize = 0;
+    for (prompts) |p| max_p = @max(max_p, p.len);
+    const cap = max_p + decode_steps + 8;
+
+    const solo_tokens = try allocator.alloc([]u32, c);
+    defer {
+        for (solo_tokens) |s| allocator.free(s);
+        allocator.free(solo_tokens);
+    }
+    const solo_logits = try allocator.alloc([]f32, c);
+    defer {
+        for (solo_logits) |l| allocator.free(l);
+        allocator.free(solo_logits);
+    }
+
+    const v = weights.config.vocab_size;
+
+    // 1. Run each prompt solo.
+    for (prompts, 0..) |p, b| {
+        var solo = try VanillaMetalSession.init(allocator, device, kernels, int8, weights, cap, kv_precision, .{ .mode = .greedy });
+        defer solo.deinit();
+        try solo.prefill(p);
+
+        solo_tokens[b] = try allocator.alloc(u32, decode_steps);
+        solo_logits[b] = try allocator.alloc(f32, decode_steps * v);
+        for (0..decode_steps) |s| {
+            const lg = try solo.lastLogits();
+            @memcpy(solo_logits[b][s * v .. (s + 1) * v], lg);
+            solo_tokens[b][s] = try solo.stepToken();
+        }
+    }
+
+    // 2. Run all `c` prompts batched via `VanillaMetalBatch`.
+    var max_diff: f64 = 0.0;
+    var matched: usize = 0;
+    {
+        const sess_arr = try allocator.alloc(VanillaMetalSession, c);
+        var sess_init: usize = 0;
+        defer {
+            for (sess_arr[0..sess_init]) |*s| s.deinit();
+            allocator.free(sess_arr);
+        }
+        const sess_ptrs = try allocator.alloc(*VanillaMetalSession, c);
+        defer allocator.free(sess_ptrs);
+
+        for (prompts, 0..) |p, b| {
+            sess_arr[b] = try VanillaMetalSession.init(allocator, device, kernels, int8, weights, cap, kv_precision, .{ .mode = .greedy });
+            sess_init += 1;
+            sess_ptrs[b] = &sess_arr[b];
+            try sess_arr[b].prefill(p);
+        }
+
+        var batch = try VanillaMetalBatch.init(device, kernels, int8, weights, c);
+        defer batch.deinit();
+
+        const cur_toks = try allocator.alloc(u32, c);
+        defer allocator.free(cur_toks);
+        const next_toks = try allocator.alloc(u32, c);
+        defer allocator.free(next_toks);
+
+        for (0..decode_steps) |s| {
+            for (0..c) |b| {
+                const lg = try sess_arr[b].lastLogits();
+                const d = maxAbsDiffF32(solo_logits[b][s * v .. (s + 1) * v], lg);
+                if (d > max_diff) max_diff = d;
+                cur_toks[b] = try generation.sampleGreedy(lg);
+                if (cur_toks[b] == solo_tokens[b][s]) matched += 1;
+            }
+            try batch.stepSessions(sess_ptrs, cur_toks, true, next_toks);
+            // Verify GPU batched argmax agrees 100% with CPU sampleGreedy on synced logits!
+            for (0..c) |b| {
+                const cpu_next = try generation.sampleGreedy(try sess_arr[b].lastLogits());
+                if (next_toks[b] != cpu_next) return error.ArgmaxMismatch;
+            }
+        }
+    }
+
+    const leaked = device.accounting.live_buffer_count -| live_before;
+    const total = c * decode_steps;
+    return .{
+        .concurrency = c,
+        .decode_steps = decode_steps,
+        .max_abs_diff = max_diff,
+        .tokens_matched = matched,
+        .total_tokens = total,
+        .live_buffers_after_teardown = leaked,
+        .passed = (max_diff <= max_tol) and (matched == total) and (leaked == 0),
     };
 }
