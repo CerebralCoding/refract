@@ -303,36 +303,62 @@ pub fn ensureRecallKvMaterialized(session: *GenerationSession) Error!void {
     const d_0_dec = cfg.d0Dec();
     const n_recall = n_sel * meta_size;
 
-    const tok_ids = try allocator.alloc(u32, n_recall);
-    defer allocator.free(tok_ids);
-    const rope_starts = try allocator.alloc(usize, n_sel);
-    defer allocator.free(rope_starts);
-
-    for (0..n_sel) |bi| {
-        const m: usize = session.pending_recall_blocks[bi];
-        const base = m * meta_size;
-        @memcpy(tok_ids[bi * meta_size .. (bi + 1) * meta_size], session.history_tokens.items[base .. base + meta_size]);
-        rope_starts[bi] = base + r_1;
-    }
-
     const dec_emb_table = try session.weights_ref.decEmbed().asSliceConst(f32);
-    const embs = try allocator.alloc(f32, n_recall * d_0_dec);
-    defer allocator.free(embs);
-    try ops.embedLookup(tok_ids, dec_emb_table, cfg.vocab_size, d_0_dec, embs);
-
     const rkv = &(session.recall_kv.?);
-    try ops.materializeRecallBlocksKv(
-        allocator,
-        cfg,
-        session.weights_ref.decoder(0),
-        embs,
-        rope_starts,
-        n_sel,
-        meta_size,
-        rkv.k,
-        rkv.v,
-        rkv.layerStride(),
-    );
+    const has_blk0 = (session.pending_recall_blocks[0] == 0);
+    if (has_blk0) {
+        const embs0 = try allocator.alloc(f32, meta_size * d_0_dec);
+        defer allocator.free(embs0);
+        try ops.embedLookup(session.history_tokens.items[0..meta_size], dec_emb_table, cfg.vocab_size, d_0_dec, embs0);
+        const rope0 = [_]usize{r_1};
+        try ops.materializeRecallBlocksKvTail(
+            allocator,
+            cfg,
+            session.weights_ref.decoder(0),
+            embs0,
+            &rope0,
+            1,
+            meta_size,
+            meta_size,
+            0,
+            rkv.k,
+            rkv.v,
+            rkv.layerStride(),
+        );
+    }
+    const halo_start: usize = if (has_blk0) 1 else 0;
+    const n_halo = n_sel - halo_start;
+    if (n_halo > 0) {
+        const span_len = 2 * meta_size;
+        const tok_ids = try allocator.alloc(u32, n_halo * span_len);
+        defer allocator.free(tok_ids);
+        const rope_starts = try allocator.alloc(usize, n_halo);
+        defer allocator.free(rope_starts);
+        for (0..n_halo) |hi| {
+            const m: usize = session.pending_recall_blocks[halo_start + hi];
+            std.debug.assert(m > 0);
+            const src_start = (m - 1) * meta_size;
+            @memcpy(tok_ids[hi * span_len .. (hi + 1) * span_len], session.history_tokens.items[src_start .. src_start + span_len]);
+            rope_starts[hi] = src_start + r_1;
+        }
+        const embs_h = try allocator.alloc(f32, n_halo * span_len * d_0_dec);
+        defer allocator.free(embs_h);
+        try ops.embedLookup(tok_ids, dec_emb_table, cfg.vocab_size, d_0_dec, embs_h);
+        try ops.materializeRecallBlocksKvTail(
+            allocator,
+            cfg,
+            session.weights_ref.decoder(0),
+            embs_h,
+            rope_starts,
+            n_halo,
+            span_len,
+            meta_size,
+            halo_start * meta_size,
+            rkv.k,
+            rkv.v,
+            rkv.layerStride(),
+        );
+    }
     rkv.len = n_recall;
     session.counters.recall_materializations += 1;
 }
@@ -1049,18 +1075,14 @@ pub fn prefillCore(
                     const layer_stride = max_elig * meta_size * kv_dim;
                     prefill_recall_k = try allocator.alloc(f32, cfg.n_layers * layer_stride);
                     prefill_recall_v = try allocator.alloc(f32, cfg.n_layers * layer_stride);
-                    const rope_starts = try allocator.alloc(usize, max_elig);
-                    defer allocator.free(rope_starts);
-                    for (0..max_elig) |m| rope_starts[m] = m * meta_size + r_1;
-
-                    try ops.materializeRecallBlocksKv(
+                    try ops.materializeContiguousRecallBlocksWithHalo(
                         allocator,
                         cfg,
                         weights_ref.decoder(0),
                         e_dec_prompt[0 .. max_elig * meta_size * d_0_dec],
-                        rope_starts,
                         max_elig,
                         meta_size,
+                        r_1,
                         prefill_recall_k,
                         prefill_recall_v,
                         layer_stride,

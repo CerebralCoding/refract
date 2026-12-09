@@ -2678,6 +2678,7 @@ const RecallRopeShape = struct {
     num_seqs: usize,
     num_blocks: usize,
     block_len: usize,
+    block_stride: usize,
     rope_base: usize,
 };
 
@@ -2686,9 +2687,19 @@ const SwaRecallMeta = struct {
     num_metas: usize,
     max_k: usize,
     max_elig_blocks: usize,
-    recall_cache: *const BatchedStackCache,
+    recall_k: []const SharedView,
+    recall_v: []const SharedView,
     meta_sel_counts: SharedU32View,
     meta_sel_blocks: SharedU32View,
+};
+
+const RecallMaterializeState = struct {
+    meta_stride: usize,
+    max_elig_blocks: usize,
+    compact_k: []SharedView,
+    compact_v: []SharedView,
+    blk0_cache: BatchedStackCache,
+    halo_cache: ?BatchedStackCache = null,
 };
 
 const BatchedStackCache = struct {
@@ -3186,8 +3197,14 @@ pub const MetalDistillEngine = struct {
     probe_arena: SharedArena,
     moe_scratch_arena: SharedArena,
     active_moe_alpha_lb: f32 = 0.0,
+    active_extra_moe_d_logits: ?[]const SharedView = null,
+    probe_capture_moe_logits: ?[]const SharedView = null,
+    probe_capture_moe_probs: ?[]const SharedView = null,
+    probe_capture_moe_topk: ?[]const SharedU32View = null,
     last_moe_lb_loss: f64 = 0.0,
     last_moe_entropy: f64 = 0.0,
+    last_moe_router_cons_loss: f64 = 0.0,
+    last_moe_router_agree: f64 = 0.0,
     ema_lower: ?EmaLowerEncoder,
     layer_cache_pool: std.ArrayList(BatchedLayerCache),
     last_logits_view: ?SharedView = null,
@@ -3405,13 +3422,16 @@ pub const MetalDistillEngine = struct {
                 const n_exp: usize = @intCast(self.config.moe_num_experts);
                 const top_k: usize = @intCast(self.config.moe_top_k);
                 const d_exp: usize = @intCast(self.config.moe_intermediate_size);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, moe_w.router.slice, null, moe_logits.slice, total_rows, n_exp, d);
+                const cur_logits = if (self.probe_capture_moe_logits) |cl| cl[li] else moe_logits;
+                const cur_probs = if (self.probe_capture_moe_probs) |cp| cp[li] else moe_probs;
+                const cur_topk = if (self.probe_capture_moe_topk) |ct| ct[li] else moe_topk_ids;
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, moe_w.router.slice, null, cur_logits.slice, total_rows, n_exp, d);
                 enc.memoryBarrier();
                 try self.train_kernels.encodeMoeTrainRouterSoftmaxTopK(
                     &enc,
-                    moe_logits.slice,
-                    moe_probs.slice,
-                    moe_topk_ids.slice,
+                    cur_logits.slice,
+                    cur_probs.slice,
+                    cur_topk.slice,
                     moe_topk_weights.slice,
                     moe_topk_prob_sum.slice,
                     total_rows,
@@ -3423,7 +3443,7 @@ pub const MetalDistillEngine = struct {
                 try self.train_kernels.encodeMoeTrainRoutedGateUp(
                     &enc,
                     normed.slice,
-                    moe_topk_ids.slice,
+                    cur_topk.slice,
                     moe_w.routed_w_gate.slice,
                     moe_w.routed_w_up.slice,
                     moe_gate.slice,
@@ -3439,7 +3459,7 @@ pub const MetalDistillEngine = struct {
                 try self.train_kernels.encodeMoeTrainRoutedDown(
                     &enc,
                     moe_hidden.slice,
-                    moe_topk_ids.slice,
+                    cur_topk.slice,
                     moe_topk_weights.slice,
                     moe_w.routed_w_down.slice,
                     moe_expert_out.slice,
@@ -3746,8 +3766,8 @@ pub const MetalDistillEngine = struct {
                         lc.q_rot.slice,
                         lc.k_rot.slice,
                         lc.v_buf.slice,
-                        rm.recall_cache.layers[li].k_rot.slice,
-                        rm.recall_cache.layers[li].v_buf.slice,
+                        rm.recall_k[li].slice,
+                        rm.recall_v[li].slice,
                         rm.meta_sel_counts.slice,
                         rm.meta_sel_blocks.slice,
                         lc.ctx_buf.slice,
@@ -3787,8 +3807,8 @@ pub const MetalDistillEngine = struct {
                 }
             } else {
                 if (recall_rope_shape) |rr| {
-                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
-                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
+                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
                 } else {
                     try self.train_kernels.encodeBatchedRope(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
                     try self.train_kernels.encodeBatchedRope(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
@@ -4163,6 +4183,10 @@ pub const MetalDistillEngine = struct {
                     lb_grad_scale,
                 );
                 enc.memoryBarrier();
+                if (self.active_extra_moe_d_logits) |ext_dl| {
+                    try self.train_kernels.encodeResidualAddSave(&enc, moe_d_logits.slice, ext_dl[li].slice, null, total_rows * n_exp);
+                    enc.memoryBarrier();
+                }
 
                 // 2. Router dX (overwrites d_normed) + dW_router + routed W_down dX & dW
                 try self.train_kernels.encodeMatmulGradX(&enc, moe_d_logits.slice, moe_w.router.slice, d_normed.slice, total_rows, n_exp, d, false);
@@ -4390,8 +4414,8 @@ pub const MetalDistillEngine = struct {
                         lc.q_rot.slice,
                         lc.k_rot.slice,
                         lc.v_buf.slice,
-                        rm.recall_cache.layers[li].k_rot.slice,
-                        rm.recall_cache.layers[li].v_buf.slice,
+                        rm.recall_k[li].slice,
+                        rm.recall_v[li].slice,
                         rm.meta_sel_counts.slice,
                         rm.meta_sel_blocks.slice,
                         lc.attn_probs.slice,
@@ -4472,8 +4496,8 @@ pub const MetalDistillEngine = struct {
                     enc.memoryBarrier();
                 }
                 if (cache.recall_rope_shape) |rr| {
-                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dq.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
-                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dk.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
+                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dq.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
+                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dk.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
                 } else {
                     try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
                     try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
@@ -4674,16 +4698,35 @@ pub const MetalDistillEngine = struct {
                     const kv_dim_r = cfg.n_kv_heads * cfg.head_dim;
                     SharedArena.sizeU32s(&act, batch_size * num_metas);
                     SharedArena.sizeU32s(&act, batch_size * num_metas * @as(usize, effective_recall_k));
-                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_embs
-                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_out
-                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_d_out
-                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_d_in
-                    sizeStackCache(&act, stack_cfg, batch_size * max_elig, meta_stride);
-                    for (0..cfg.n_layers) |_| {
-                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r);
-                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r);
+                    const blk0_rows = batch_size * meta_stride;
+                    const halo_blocks = if (max_elig > 1) max_elig - 1 else 0;
+                    const halo_rows = batch_size * halo_blocks * 2 * meta_stride;
+                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                    sizeStackCache(&act, stack_cfg, batch_size, meta_stride);
+                    if (halo_blocks > 0) {
+                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                        sizeStackCache(&act, stack_cfg, batch_size * halo_blocks, 2 * meta_stride);
                     }
-                    if (recall_rows > max_stack_rows) max_stack_rows = recall_rows;
+                    for (0..cfg.n_layers) |_| {
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact K
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact V
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_k
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_v
+                        SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_k
+                        SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_v
+                        if (halo_blocks > 0) {
+                            SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_k
+                            SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_v
+                        }
+                    }
+                    if (blk0_rows > max_stack_rows) max_stack_rows = blk0_rows;
+                    if (halo_rows > max_stack_rows) max_stack_rows = halo_rows;
                 }
             } else {
                 const full_chunks = n_child / c_l;
@@ -4705,6 +4748,36 @@ pub const MetalDistillEngine = struct {
                     if (rows > max_stack_rows) max_stack_rows = rows;
                 }
             }
+        }
+
+        if (cfg.hasCoarseMoE() and num_levels >= 2 and q_counts[num_levels] > 0) {
+            const top_l = num_levels - 1;
+            const q_top_s = q_counts[num_levels];
+            const total_top_s = batch_size * q_top_s;
+            const flat_top_s = cfg.chunk_sizes[top_l] * cfg.chunkerInputDim(top_l);
+            const n_exp_s: usize = @intCast(cfg.moe_num_experts);
+            SharedArena.sizeFloats(&act, total_top_s * flat_top_s); // rec_packed_in
+            switch (cfg.chunkerTypeAt(top_l)) {
+                .concat => {},
+                .rmsnorm_linear => {
+                    SharedArena.sizeFloats(&act, total_top_s * flat_top_s);
+                    SharedArena.sizeFloats(&act, total_top_s);
+                },
+                .pos_linear => {
+                    SharedArena.sizeFloats(&act, total_top_s * flat_top_s);
+                },
+                .linear => {},
+            }
+            SharedArena.sizeFloats(&act, total_top_s * d_model); // rec_agg
+            SharedArena.sizeFloats(&act, total_top_s * d_model); // rec_enc_out
+            SharedArena.sizeFloats(&act, total_top_s * d_model); // rec_d_out
+            sizeStackCacheWithSwaAndMoE(&act, stack_cfg, batch_size, q_top_s, null, cfg);
+            for (0..cfg.n_layers) |_| {
+                SharedArena.sizeFloats(&act, total_top_s * n_exp_s); // d_r_rec
+                SharedArena.sizeFloats(&act, total_top_s * n_exp_s); // d_r_enc
+            }
+            SharedArena.sizeFloats(&act, total_top_s); // row_loss
+            if (total_top_s > max_stack_rows) max_stack_rows = total_top_s;
         }
 
         var scr: usize = 0;
@@ -4876,7 +4949,7 @@ pub const MetalDistillEngine = struct {
                 const r = batch_size * (num_active_chunks * r_l + num_tokens);
                 if (r > max_stack_rows) max_stack_rows = r;
                 if (use_sparse_recall) {
-                    const rr = batch_size * recall_max_elig * meta_stride_top;
+                    const rr = @max(batch_size * meta_stride_top, batch_size * (if (recall_max_elig > 1) recall_max_elig - 1 else 0) * 2 * meta_stride_top);
                     if (rr > max_stack_rows) max_stack_rows = rr;
                 }
             } else {
@@ -4931,6 +5004,12 @@ pub const MetalDistillEngine = struct {
         const ema_active = step_opts.use_ema_target and self.ema_lower != null and num_levels >= 2 and cfg_loss.loss_cfg.rec_loss_mode == .jepa_smooth_l1;
 
         var scheduled_top_in: ?SharedView = null;
+        var probe_enc_moe_logits: ?[]SharedView = null;
+        defer if (probe_enc_moe_logits) |s| self.allocator.free(s);
+        var probe_enc_moe_probs: ?[]SharedView = null;
+        defer if (probe_enc_moe_probs) |s| self.allocator.free(s);
+        var probe_enc_moe_topk: ?[]SharedU32View = null;
+        defer if (probe_enc_moe_topk) |s| self.allocator.free(s);
         var ema_enc_states: [MAX_LEVELS]?SharedView = @splat(null);
         var ema_token_inputs: ?SharedView = null;
 
@@ -4982,6 +5061,16 @@ pub const MetalDistillEngine = struct {
                 SharedArena.sizeFloats(&p_bytes, batch_size * n_counts[num_levels] * cfg.prefix_lens[top_lvl] * d_model); // probe_conv_top
                 SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_dec_in
                 SharedArena.sizeFloats(&p_bytes, max_p_rows * d_model); // probe_dec_out
+                if (cfg.hasCoarseMoE()) {
+                    const tot_top_p = batch_size * q_counts[num_levels];
+                    const n_exp_p: usize = @intCast(cfg.moe_num_experts);
+                    const top_k_p: usize = @intCast(cfg.moe_top_k);
+                    for (0..cfg.n_layers) |_| {
+                        SharedArena.sizeFloats(&p_bytes, tot_top_p * n_exp_p);
+                        SharedArena.sizeFloats(&p_bytes, tot_top_p * n_exp_p);
+                        SharedArena.sizeU32s(&p_bytes, tot_top_p * top_k_p);
+                    }
+                }
             }
             if (ema_active) {
                 SharedArena.sizeFloats(&p_bytes, batch_size * seq_len * cfg.d_0_enc); // ema_token_inputs
@@ -5012,6 +5101,19 @@ pub const MetalDistillEngine = struct {
 
             if (scheduled_active) {
                 scheduled_top_in = self.probe_arena.allocFloats(batch_size * n_counts[top_lvl] * d_model);
+                if (cfg.hasCoarseMoE()) {
+                    const tot_top_p = batch_size * q_counts[num_levels];
+                    const n_exp_p: usize = @intCast(cfg.moe_num_experts);
+                    const top_k_p: usize = @intCast(cfg.moe_top_k);
+                    probe_enc_moe_logits = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    probe_enc_moe_probs = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    probe_enc_moe_topk = try self.allocator.alloc(SharedU32View, cfg.n_layers);
+                    for (0..cfg.n_layers) |li| {
+                        probe_enc_moe_logits.?[li] = self.probe_arena.allocFloats(tot_top_p * n_exp_p);
+                        probe_enc_moe_probs.?[li] = self.probe_arena.allocFloats(tot_top_p * n_exp_p);
+                        probe_enc_moe_topk.?[li] = self.probe_arena.allocU32s(tot_top_p * top_k_p);
+                    }
+                }
             }
             if (ema_active) {
                 ema_token_inputs = self.probe_arena.allocFloats(batch_size * seq_len * cfg.d_0_enc);
@@ -5168,6 +5270,14 @@ pub const MetalDistillEngine = struct {
                     cfg.norm_eps,
                     probe_act_bf16,
                 );
+                self.probe_capture_moe_logits = probe_enc_moe_logits;
+                self.probe_capture_moe_probs = probe_enc_moe_probs;
+                self.probe_capture_moe_topk = probe_enc_moe_topk;
+                defer {
+                    self.probe_capture_moe_logits = null;
+                    self.probe_capture_moe_probs = null;
+                    self.probe_capture_moe_topk = null;
+                }
                 try self.batchedStackForwardNoGradGpu(
                     stack_cfg,
                     &self.params.w.levels[top_lvl].encoder,
@@ -5676,7 +5786,11 @@ pub const MetalDistillEngine = struct {
             }
         }
 
-        var recall_mat_cache: ?BatchedStackCache = null;
+        var recall_mat_state: ?RecallMaterializeState = null;
+        defer if (recall_mat_state) |rms| {
+            self.allocator.free(rms.compact_k);
+            self.allocator.free(rms.compact_v);
+        };
         var recall_meta_opt: ?SwaRecallMeta = null;
 
         // 4. Top-down tree-aligned recursive decoding
@@ -5794,43 +5908,112 @@ pub const MetalDistillEngine = struct {
                         }
                     }
 
-                    const recall_seq_rows = recall_max_elig * meta_stride_top;
-                    const recall_embs = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
-                    const recall_out = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
+                    const kv_dim_r = cfg.n_kv_heads * cfg.head_dim;
+                    const compact_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    errdefer self.allocator.free(compact_k);
+                    const compact_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    errdefer self.allocator.free(compact_v);
+
+                    const blk0_embs = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
+                    const blk0_out = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
                     for (0..batch_size) |b| {
                         @memcpy(
-                            recall_embs.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec],
-                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec],
+                            blk0_embs.data[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
+                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
                         );
                     }
-
-                    recall_mat_cache = try self.batchedStackForwardGpuInternal(
+                    const blk0_cache = try self.batchedStackForwardGpuInternal(
                         stack_cfg,
                         &self.params.w.levels[0].decoder,
                         if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                        recall_embs,
-                        batch_size * recall_max_elig,
+                        blk0_embs,
+                        batch_size,
                         meta_stride_top,
-                        0,
+                        r_l,
                         null,
                         null,
-                        RecallRopeShape{
-                            .num_seqs = batch_size,
-                            .num_blocks = recall_max_elig,
-                            .block_len = meta_stride_top,
-                            .rope_base = r_l,
-                        },
-                        recall_out,
+                        null,
+                        blk0_out,
                         fwd_sub_out,
                         fwd_act_bf16,
                         do_backward,
                     );
+
+                    const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
+                    const span_len = 2 * meta_stride_top;
+                    var halo_cache_opt: ?BatchedStackCache = null;
+                    if (halo_blocks > 0) {
+                        const halo_embs = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                        const halo_out = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                        for (0..batch_size) |b| {
+                            for (0..halo_blocks) |bi| {
+                                const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
+                                @memcpy(
+                                    halo_embs.data[dst_off .. dst_off + span_len * d_dec],
+                                    dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
+                                );
+                            }
+                        }
+                        halo_cache_opt = try self.batchedStackForwardGpuInternal(
+                            stack_cfg,
+                            &self.params.w.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            halo_embs,
+                            batch_size * halo_blocks,
+                            span_len,
+                            0,
+                            null,
+                            null,
+                            RecallRopeShape{
+                                .num_seqs = batch_size,
+                                .num_blocks = halo_blocks,
+                                .block_len = span_len,
+                                .block_stride = meta_stride_top,
+                                .rope_base = r_l,
+                            },
+                            halo_out,
+                            fwd_sub_out,
+                            fwd_act_bf16,
+                            do_backward,
+                        );
+                    }
+
+                    const recall_rows = batch_size * recall_max_elig * meta_stride_top;
+                    const blk_elems = meta_stride_top * kv_dim_r;
+                    for (0..cfg.n_layers) |li| {
+                        compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        for (0..batch_size) |b| {
+                            const dst0 = (b * recall_max_elig) * blk_elems;
+                            @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
+                            @memcpy(compact_v[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].v_buf.data[b * blk_elems ..][0..blk_elems]);
+                            if (halo_cache_opt) |hc| {
+                                for (0..halo_blocks) |bi| {
+                                    const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
+                                    const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                    @memcpy(compact_k[li].data[dst_m..][0..blk_elems], hc.layers[li].k_rot.data[src_m..][0..blk_elems]);
+                                    @memcpy(compact_v[li].data[dst_m..][0..blk_elems], hc.layers[li].v_buf.data[src_m..][0..blk_elems]);
+                                }
+                            }
+                        }
+                    }
+
+                    recall_mat_state = .{
+                        .meta_stride = meta_stride_top,
+                        .max_elig_blocks = recall_max_elig,
+                        .compact_k = compact_k,
+                        .compact_v = compact_v,
+                        .blk0_cache = blk0_cache,
+                        .halo_cache = halo_cache_opt,
+                    };
                     recall_meta_opt = .{
                         .meta_stride = meta_stride_top,
                         .num_metas = recall_num_metas,
                         .max_k = k_blk,
                         .max_elig_blocks = recall_max_elig,
-                        .recall_cache = &recall_mat_cache.?,
+                        .recall_k = recall_mat_state.?.compact_k,
+                        .recall_v = recall_mat_state.?.compact_v,
                         .meta_sel_counts = sel_counts,
                         .meta_sel_blocks = sel_blocks,
                     };
@@ -6165,6 +6348,214 @@ pub const MetalDistillEngine = struct {
         self.last_moe_lb_loss = moe_lb_loss_mean;
         self.last_moe_entropy = moe_entropy_mean;
 
+        // 6b. Rung 9B: Coarse-MoE Router-Consistency Loss (X_enc vs X_rec) & Top-K Agreement
+        const run_router_cons = cfg.hasCoarseMoE() and num_levels >= 2 and q_top > 0 and (cfg_loss.moe_router_cons_weight > 0.0 or !do_backward);
+        var moe_router_cons_loss_mean: f64 = 0.0;
+        var moe_router_agree_mean: f64 = 0.0;
+        var rc_chunker_cache: ?BatchedChunkerCache = null;
+        var rc_enc_cache: ?BatchedStackCache = null;
+        var rc_d_r_rec: ?[]SharedView = null;
+        defer if (rc_d_r_rec) |s| self.allocator.free(s);
+        var rc_d_r_enc: ?[]SharedView = null;
+        defer if (rc_d_r_enc) |s| self.allocator.free(s);
+        const rc_write_enc_grad = do_backward and cfg_loss.moe_router_cons_weight > 0.0 and !cfg_loss.moe_router_cons_stop_grad_enc and !scheduled_active;
+
+        if (run_router_cons) {
+            const c_top = cfg.chunk_sizes[top_lvl];
+            const d_in_top = cfg.chunkerInputDim(top_lvl);
+            const flat_top = c_top * d_in_top;
+            const total_top_rc = batch_size * q_top;
+            const n_child_top = n_counts[top_lvl];
+            const n_exp_rc: usize = @intCast(cfg.moe_num_experts);
+            const top_k_rc: usize = @intCast(cfg.moe_top_k);
+
+            const rec_packed_in = self.act_arena.allocFloats(total_top_rc * flat_top);
+            const rec_src = level_caches[top_lvl].dec_reconstructions;
+            if (n_child_top == q_top * c_top) {
+                @memcpy(rec_packed_in.data, rec_src.data[0 .. total_top_rc * flat_top]);
+            } else {
+                const src_seq_f = n_child_top * d_in_top;
+                const used_seq_f = q_top * flat_top;
+                for (0..batch_size) |b| {
+                    @memcpy(
+                        rec_packed_in.data[b * used_seq_f ..][0..used_seq_f],
+                        rec_src.data[b * src_seq_f ..][0..used_seq_f],
+                    );
+                }
+            }
+
+            const rec_agg = self.act_arena.allocFloats(total_top_rc * d_model);
+            const rec_enc_out = self.act_arena.allocFloats(total_top_rc * d_model);
+            var c_cache_rc = BatchedChunkerCache{
+                .num_chunks = total_top_rc,
+                .flat_in = flat_top,
+                .packed_in = rec_packed_in,
+            };
+            switch (self.params.w.levels[top_lvl].chunker) {
+                .concat => {
+                    @memcpy(rec_agg.data, rec_packed_in.data);
+                },
+                .rmsnorm_linear => |cw| {
+                    const normed = self.act_arena.allocFloats(total_top_rc * flat_top);
+                    const inv_rms = self.act_arena.allocFloats(total_top_rc);
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    try self.train_kernels.encodeRmsNormFwdTrain(&enc, rec_packed_in.slice, cw.norm_weight.slice, normed.slice, inv_rms.slice, total_top_rc, flat_top, cfg.norm_eps);
+                    enc.memoryBarrier();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_top_rc * flat_top);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[top_lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, rec_agg.slice, total_top_rc, d_model, flat_top);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, normed.slice, cw.proj_weight.slice, cw.proj_bias.slice, rec_agg.slice, total_top_rc, d_model, flat_top);
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_rc_chunker");
+                    c_cache_rc.aux = normed;
+                    c_cache_rc.inv_rms = inv_rms;
+                },
+                .pos_linear => |cw| {
+                    const shifted = self.act_arena.allocFloats(total_top_rc * flat_top);
+                    for (0..total_top_rc) |g| {
+                        const base = g * flat_top;
+                        for (0..flat_top) |k| shifted.data[base + k] = rec_packed_in.data[base + k] + cw.pos_emb.data[k];
+                    }
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, shifted.slice, ab, total_top_rc * flat_top);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[top_lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, rec_agg.slice, total_top_rc, d_model, flat_top);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, shifted.slice, cw.proj_weight.slice, cw.proj_bias.slice, rec_agg.slice, total_top_rc, d_model, flat_top);
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_rc_chunker");
+                    c_cache_rc.aux = shifted;
+                },
+                .linear => |cw| {
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ab = fwd_act_bf16.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, rec_packed_in.slice, ab, total_top_rc * flat_top);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.params.w_bf16.?.levels[top_lvl].chunker_proj_weight.?.slice, cw.proj_bias.slice, rec_agg.slice, total_top_rc, d_model, flat_top);
+                    } else {
+                        try self.train_kernels.encodeMatmul(&enc, rec_packed_in.slice, cw.proj_weight.slice, cw.proj_bias.slice, rec_agg.slice, total_top_rc, d_model, flat_top);
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_rc_chunker");
+                },
+            }
+            rc_chunker_cache = c_cache_rc;
+            rc_enc_cache = try self.batchedStackForwardGpu(
+                stack_cfg,
+                &self.params.w.levels[top_lvl].encoder,
+                if (use_bf16) &self.params.w_bf16.?.levels[top_lvl].encoder else null,
+                rec_agg,
+                batch_size,
+                q_top,
+                0,
+                rec_enc_out,
+                fwd_sub_out,
+                fwd_act_bf16,
+                do_backward and cfg_loss.moe_router_cons_weight > 0.0,
+            );
+
+            rc_d_r_rec = try self.allocator.alloc(SharedView, cfg.n_layers);
+            rc_d_r_enc = try self.allocator.alloc(SharedView, cfg.n_layers);
+            for (0..cfg.n_layers) |li| {
+                rc_d_r_rec.?[li] = self.act_arena.allocFloats(total_top_rc * n_exp_rc);
+                rc_d_r_enc.?[li] = self.act_arena.allocFloats(total_top_rc * n_exp_rc);
+            }
+            const rc_row_loss = self.act_arena.allocFloats(total_top_rc);
+            const rc_grad_scale: f32 = if (do_backward and cfg_loss.moe_router_cons_weight > 0.0)
+                loss_scale * cfg_loss.moe_router_cons_weight / (@as(f32, @floatFromInt(cfg.n_layers)) * @as(f32, @floatFromInt(q_top)))
+            else
+                0.0;
+
+            var rc_loss_sum: f64 = 0.0;
+            var rc_agree_hits: usize = 0;
+            var rc_total_rows: usize = 0;
+            const esc_top = &level_caches[top_lvl].enc_stack_cache.?;
+            const rsc_top = &rc_enc_cache.?;
+
+            for (0..cfg.n_layers) |li| {
+                const enc_logits = if (scheduled_active and probe_enc_moe_logits != null)
+                    probe_enc_moe_logits.?[li]
+                else
+                    esc_top.layers[li].moe.?.logits;
+                const enc_probs = if (scheduled_active and probe_enc_moe_probs != null)
+                    probe_enc_moe_probs.?[li]
+                else
+                    esc_top.layers[li].moe.?.probs;
+                const enc_topk = if (scheduled_active and probe_enc_moe_topk != null)
+                    probe_enc_moe_topk.?[li]
+                else
+                    esc_top.layers[li].moe.?.topk_ids;
+                const rec_mc = &(rsc_top.layers[li].moe.?);
+
+                {
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    try self.train_kernels.encodeMoeRouterConsLossGrad(
+                        &enc,
+                        enc_logits.slice,
+                        enc_probs.slice,
+                        rec_mc.logits.slice,
+                        rec_mc.probs.slice,
+                        rc_d_r_rec.?[li].slice,
+                        rc_d_r_enc.?[li].slice,
+                        rc_row_loss.slice,
+                        total_top_rc,
+                        n_exp_rc,
+                        rc_grad_scale,
+                        cfg_loss.moe_router_cons_l1_weight,
+                        cfg_loss.moe_router_cons_beta,
+                        rc_write_enc_grad,
+                    );
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_moe_router_cons");
+                }
+
+                for (rc_row_loss.data) |lv| rc_loss_sum += @as(f64, @floatCast(lv));
+                const e_ids = enc_topk.data;
+                const r_ids = rec_mc.topk_ids.data;
+                for (0..total_top_rc) |row_i| {
+                    var match_all = true;
+                    for (0..top_k_rc) |ki| {
+                        const eid = e_ids[row_i * top_k_rc + ki];
+                        var found = false;
+                        for (0..top_k_rc) |kj| {
+                            if (r_ids[row_i * top_k_rc + kj] == eid) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            match_all = false;
+                            break;
+                        }
+                    }
+                    if (match_all) rc_agree_hits += 1;
+                }
+                rc_total_rows += total_top_rc;
+            }
+            if (rc_total_rows > 0) {
+                moe_router_cons_loss_mean = rc_loss_sum / @as(f64, @floatFromInt(rc_total_rows));
+                moe_router_agree_mean = @as(f64, @floatFromInt(rc_agree_hits)) / @as(f64, @floatFromInt(rc_total_rows));
+            }
+        }
+        self.last_moe_router_cons_loss = moe_router_cons_loss_mean;
+        self.last_moe_router_agree = moe_router_agree_mean;
+
         if (!do_backward) {
             return .{
                 .token_nll = mean_nll,
@@ -6177,6 +6568,8 @@ pub const MetalDistillEngine = struct {
                 .indexer_needle_count = idx_needle_count,
                 .moe_lb_loss = moe_lb_loss_mean,
                 .moe_entropy = moe_entropy_mean,
+                .moe_router_cons_loss = moe_router_cons_loss_mean,
+                .moe_router_agree = moe_router_agree_mean,
             };
         }
 
@@ -6358,6 +6751,191 @@ pub const MetalDistillEngine = struct {
             }
         }
 
+        // B2b. Rung 9B: Router-Consistency Backward (d_r_rec -> enc[L] & router -> chunker[L] -> d_dec_recs[top_lvl])
+        if (run_router_cons and cfg_loss.moe_router_cons_weight > 0.0) {
+            const c_top = cfg.chunk_sizes[top_lvl];
+            const d_in_top = cfg.chunkerInputDim(top_lvl);
+            const flat_top = c_top * d_in_top;
+            const total_top_rc = batch_size * q_top;
+            const n_child_top = n_counts[top_lvl];
+
+            const rc_d_out = self.act_arena.allocFloats(total_top_rc * d_model);
+            @memset(rc_d_out.data, 0.0);
+            const rc_d_agg = SharedView{
+                .slice = d_local_out.slice,
+                .data = d_local_out.data[0 .. total_top_rc * d_model],
+            };
+            @memset(rc_d_agg.data, 0.0);
+
+            const saved_alpha_lb = self.active_moe_alpha_lb;
+            self.active_moe_alpha_lb = 0.0;
+            self.active_extra_moe_d_logits = rc_d_r_rec.?;
+            defer {
+                self.active_moe_alpha_lb = saved_alpha_lb;
+                self.active_extra_moe_d_logits = null;
+            }
+            try self.batchedStackBackwardGpu(
+                stack_cfg,
+                &self.params.w.levels[top_lvl].encoder,
+                &self.params.g.levels[top_lvl].encoder,
+                if (use_bf16) &self.params.w_bf16.?.levels[top_lvl].encoder else null,
+                mask.enc_layer_mask[top_lvl],
+                false,
+                &rc_enc_cache.?,
+                rc_d_out,
+                rc_d_agg,
+                dh,
+                d_ffn_hidden,
+                d_gate,
+                d_up,
+                d_normed,
+                d_ctx,
+                dot_pd_scratch,
+                dq,
+                dk,
+                dv,
+                bf16_a,
+                bf16_b,
+                bf16_c,
+                bf16_x,
+            );
+            self.active_moe_alpha_lb = saved_alpha_lb;
+            self.active_extra_moe_d_logits = null;
+
+            const c_cache_rc = &rc_chunker_cache.?;
+            const d_rc_chunk_in = SharedView{
+                .slice = d_chunk_in_buf.slice,
+                .data = d_chunk_in_buf.data[0 .. total_top_rc * flat_top],
+            };
+            @memset(d_rc_chunk_in.data, 0.0);
+            const chunk_train_rc = mask.chunker[top_lvl];
+            switch (self.params.w.levels[top_lvl].chunker) {
+                .concat => {
+                    @memcpy(d_rc_chunk_in.data, rc_d_agg.data);
+                },
+                .rmsnorm_linear => |cw| {
+                    const cg = self.params.g.levels[top_lvl].chunker.rmsnorm_linear;
+                    const d_c_normed = SharedView{
+                        .slice = d_u_buf.slice,
+                        .data = d_u_buf.data[0 .. total_top_rc * flat_top],
+                    };
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ba = bf16_a.?.slice;
+                        const bx = bf16_x.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, rc_d_agg.slice, ba, total_top_rc * d_model);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeCastF32ToBf16(&enc, c_cache_rc.aux.?.slice, bx, total_top_rc * flat_top);
+                        }
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, self.params.w_bf16.?.levels[top_lvl].chunker_proj_weight.?.slice, d_c_normed.slice, total_top_rc, d_model, flat_top, false);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, cg.proj_weight.slice, total_top_rc, d_model, flat_top, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, rc_d_agg.slice, cg.proj_bias.slice, total_top_rc, d_model, true);
+                        }
+                    } else {
+                        try self.train_kernels.encodeMatmulGradX(&enc, rc_d_agg.slice, cw.proj_weight.slice, d_c_normed.slice, total_top_rc, d_model, flat_top, false);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeMatmulGradW(&enc, rc_d_agg.slice, c_cache_rc.aux.?.slice, cg.proj_weight.slice, total_top_rc, d_model, flat_top, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, rc_d_agg.slice, cg.proj_bias.slice, total_top_rc, d_model, true);
+                        }
+                    }
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeRmsNormBwdOptionalWeight(
+                        &enc,
+                        c_cache_rc.packed_in.?.slice,
+                        cw.norm_weight.slice,
+                        c_cache_rc.inv_rms.?.slice,
+                        d_c_normed.slice,
+                        d_rc_chunk_in.slice,
+                        if (chunk_train_rc) cg.norm_weight.slice else null,
+                        total_top_rc,
+                        flat_top,
+                        false,
+                        true,
+                    );
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_rc_chunker");
+                },
+                .pos_linear => |cw| {
+                    const cg = self.params.g.levels[top_lvl].chunker.pos_linear;
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ba = bf16_a.?.slice;
+                        const bx = bf16_x.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, rc_d_agg.slice, ba, total_top_rc * d_model);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeCastF32ToBf16(&enc, c_cache_rc.aux.?.slice, bx, total_top_rc * flat_top);
+                        }
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, self.params.w_bf16.?.levels[top_lvl].chunker_proj_weight.?.slice, d_rc_chunk_in.slice, total_top_rc, d_model, flat_top, false);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, cg.proj_weight.slice, total_top_rc, d_model, flat_top, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, rc_d_agg.slice, cg.proj_bias.slice, total_top_rc, d_model, true);
+                        }
+                    } else {
+                        try self.train_kernels.encodeMatmulGradX(&enc, rc_d_agg.slice, cw.proj_weight.slice, d_rc_chunk_in.slice, total_top_rc, d_model, flat_top, false);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeMatmulGradW(&enc, rc_d_agg.slice, c_cache_rc.aux.?.slice, cg.proj_weight.slice, total_top_rc, d_model, flat_top, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, rc_d_agg.slice, cg.proj_bias.slice, total_top_rc, d_model, true);
+                        }
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_rc_chunker");
+                    if (chunk_train_rc) {
+                        for (0..total_top_rc) |g| {
+                            const base = g * flat_top;
+                            for (0..flat_top) |k| cg.pos_emb.data[k] += d_rc_chunk_in.data[base + k];
+                        }
+                    }
+                },
+                .linear => |cw| {
+                    const cg = self.params.g.levels[top_lvl].chunker.linear;
+                    var cmd = try self.device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    if (use_bf16) {
+                        const ba = bf16_a.?.slice;
+                        const bx = bf16_x.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, rc_d_agg.slice, ba, total_top_rc * d_model);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeCastF32ToBf16(&enc, c_cache_rc.packed_in.?.slice, bx, total_top_rc * flat_top);
+                        }
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, ba, self.params.w_bf16.?.levels[top_lvl].chunker_proj_weight.?.slice, d_rc_chunk_in.slice, total_top_rc, d_model, flat_top, false);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeMatmulGradWBf16Nax(&enc, ba, bx, cg.proj_weight.slice, total_top_rc, d_model, flat_top, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, rc_d_agg.slice, cg.proj_bias.slice, total_top_rc, d_model, true);
+                        }
+                    } else {
+                        try self.train_kernels.encodeMatmulGradX(&enc, rc_d_agg.slice, cw.proj_weight.slice, d_rc_chunk_in.slice, total_top_rc, d_model, flat_top, false);
+                        if (chunk_train_rc) {
+                            try self.train_kernels.encodeMatmulGradW(&enc, rc_d_agg.slice, c_cache_rc.packed_in.?.slice, cg.proj_weight.slice, total_top_rc, d_model, flat_top, true);
+                            try self.train_kernels.encodeBiasGrad(&enc, rc_d_agg.slice, cg.proj_bias.slice, total_top_rc, d_model, true);
+                        }
+                    }
+                    enc.end();
+                    _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_rc_chunker");
+                },
+            }
+
+            if (n_child_top == q_top * c_top) {
+                for (d_dec_recs[top_lvl].data[0 .. total_top_rc * flat_top], d_rc_chunk_in.data) |*dv_e, sv_e| dv_e.* += sv_e;
+            } else {
+                const dst_seq_f = n_child_top * d_in_top;
+                const used_seq_f = q_top * flat_top;
+                for (0..batch_size) |b| {
+                    const dst = d_dec_recs[top_lvl].data[b * dst_seq_f ..][0..used_seq_f];
+                    const src = d_rc_chunk_in.data[b * used_seq_f ..][0..used_seq_f];
+                    for (dst, src) |*dv_e, sv_e| dv_e.* += sv_e;
+                }
+            }
+        }
+
         // B3. Top-down decoder backward (`lvl = 0 .. L - 1`)
         for (0..num_levels) |lvl| {
             const l = lvl + 1;
@@ -6439,11 +7017,26 @@ pub const MetalDistillEngine = struct {
                     );
 
                     // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack into dec[1] weights & dec_embed!
-                    const recall_d_out = self.act_arena.allocFloats(recall_rows * d_dec);
-                    const recall_d_in = self.act_arena.allocFloats(recall_rows * d_dec);
-                    @memset(recall_d_out.data, 0.0);
-                    @memset(recall_d_in.data, 0.0);
-
+                    const rms = &(recall_mat_state.?);
+                    const blk_elems = rm.meta_stride * kv_dim_r;
+                    const blk0_rows = batch_size * rm.meta_stride;
+                    const d_blk0_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_blk0_k);
+                    const d_blk0_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_blk0_v);
+                    for (0..cfg.n_layers) |li| {
+                        d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
+                        d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
+                        for (0..batch_size) |b| {
+                            const src0 = (b * rm.max_elig_blocks) * blk_elems;
+                            @memcpy(d_blk0_k[li].data[b * blk_elems ..][0..blk_elems], d_recall_k[li].data[src0..][0..blk_elems]);
+                            @memcpy(d_blk0_v[li].data[b * blk_elems ..][0..blk_elems], d_recall_v[li].data[src0..][0..blk_elems]);
+                        }
+                    }
+                    const blk0_d_out = self.act_arena.allocFloats(blk0_rows * d_dec);
+                    const blk0_d_in = self.act_arena.allocFloats(blk0_rows * d_dec);
+                    @memset(blk0_d_out.data, 0.0);
+                    @memset(blk0_d_in.data, 0.0);
                     try self.batchedStackBackwardGpuInternal(
                         stack_cfg,
                         &self.params.w.levels[0].decoder,
@@ -6451,14 +7044,14 @@ pub const MetalDistillEngine = struct {
                         if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
                         mask.dec_layer_mask[0],
                         false,
-                        rm.recall_cache,
-                        d_recall_k,
-                        d_recall_v,
+                        &rms.blk0_cache,
+                        d_blk0_k,
+                        d_blk0_v,
                         null,
                         null,
                         null,
-                        recall_d_out,
-                        recall_d_in,
+                        blk0_d_out,
+                        blk0_d_in,
                         dh,
                         d_ffn_hidden,
                         d_gate,
@@ -6474,12 +7067,76 @@ pub const MetalDistillEngine = struct {
                         bf16_c,
                         bf16_x,
                     );
-
-                    const recall_seq_rows = rm.max_elig_blocks * rm.meta_stride;
                     for (0..batch_size) |b| {
-                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec];
-                        const src_rec = recall_d_in.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec];
+                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. rm.meta_stride * d_dec];
+                        const src_rec = blk0_d_in.data[b * rm.meta_stride * d_dec ..][0 .. rm.meta_stride * d_dec];
                         for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                    }
+                    if (rms.halo_cache) |*hc| {
+                        const halo_blocks = rm.max_elig_blocks - 1;
+                        const span_len = 2 * rm.meta_stride;
+                        const halo_rows = batch_size * halo_blocks * span_len;
+                        const d_halo_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                        defer self.allocator.free(d_halo_k);
+                        const d_halo_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                        defer self.allocator.free(d_halo_v);
+                        for (0..cfg.n_layers) |li| {
+                            d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                            d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                            @memset(d_halo_k[li].data, 0.0);
+                            @memset(d_halo_v[li].data, 0.0);
+                            for (0..batch_size) |b| {
+                                for (0..halo_blocks) |bi| {
+                                    const src_m = (b * rm.max_elig_blocks + (bi + 1)) * blk_elems;
+                                    const dst_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                    @memcpy(d_halo_k[li].data[dst_m..][0..blk_elems], d_recall_k[li].data[src_m..][0..blk_elems]);
+                                    @memcpy(d_halo_v[li].data[dst_m..][0..blk_elems], d_recall_v[li].data[src_m..][0..blk_elems]);
+                                }
+                            }
+                        }
+                        const halo_d_out = self.act_arena.allocFloats(halo_rows * d_dec);
+                        const halo_d_in = self.act_arena.allocFloats(halo_rows * d_dec);
+                        @memset(halo_d_out.data, 0.0);
+                        @memset(halo_d_in.data, 0.0);
+                        try self.batchedStackBackwardGpuInternal(
+                            stack_cfg,
+                            &self.params.w.levels[0].decoder,
+                            &self.params.g.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            mask.dec_layer_mask[0],
+                            false,
+                            hc,
+                            d_halo_k,
+                            d_halo_v,
+                            null,
+                            null,
+                            null,
+                            halo_d_out,
+                            halo_d_in,
+                            dh,
+                            d_ffn_hidden,
+                            d_gate,
+                            d_up,
+                            d_normed,
+                            d_ctx,
+                            dot_pd_scratch,
+                            dq,
+                            dk,
+                            dv,
+                            bf16_a,
+                            bf16_b,
+                            bf16_c,
+                            bf16_x,
+                        );
+                        for (0..batch_size) |b| {
+                            for (0..halo_blocks) |bi| {
+                                const src_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                const dst_off = (b * seq_len + bi * rm.meta_stride) * d_dec;
+                                const dst_tok = d_dec_token_inputs.data[dst_off .. dst_off + span_len * d_dec];
+                                const src_rec = halo_d_in.data[src_off .. src_off + span_len * d_dec];
+                                for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                            }
+                        }
                     }
                 } else {
                     try self.batchedStackBackwardGpu(
@@ -6781,6 +7438,10 @@ pub const MetalDistillEngine = struct {
             };
             @memset(d_agg.data, 0.0);
 
+            if (lvl == top_lvl and rc_write_enc_grad) {
+                self.active_extra_moe_d_logits = rc_d_r_enc.?;
+            }
+            defer self.active_extra_moe_d_logits = null;
             try self.batchedStackBackwardGpu(
                 stack_cfg,
                 &self.params.w.levels[lvl].encoder,
@@ -6806,6 +7467,7 @@ pub const MetalDistillEngine = struct {
                 bf16_c,
                 bf16_x,
             );
+            self.active_extra_moe_d_logits = null;
 
             const d_prev_enc: SharedView = if (lvl == 0) d_enc_token_inputs else d_enc_states[lvl - 1];
             const c_cache = &level_caches[lvl].chunker_cache;
@@ -6982,6 +7644,8 @@ pub const MetalDistillEngine = struct {
             .indexer_needle_count = idx_needle_count,
             .moe_lb_loss = moe_lb_loss_mean,
             .moe_entropy = moe_entropy_mean,
+            .moe_router_cons_loss = moe_router_cons_loss_mean,
+            .moe_router_agree = moe_router_agree_mean,
         };
     }
 
@@ -7030,6 +7694,8 @@ pub const MetalDistillEngine = struct {
         var total_rec: f64 = 0.0;
         var total_moe_lb: f64 = 0.0;
         var total_moe_ent: f64 = 0.0;
+        var total_moe_rc: f64 = 0.0;
+        var total_moe_agree: f64 = 0.0;
         var total_targets: usize = 0;
 
         var idx: usize = 0;
@@ -7054,11 +7720,15 @@ pub const MetalDistillEngine = struct {
             total_rec += res.rec_loss * b_f;
             total_moe_lb += res.moe_lb_loss * b_f;
             total_moe_ent += res.moe_entropy * b_f;
+            total_moe_rc += res.moe_router_cons_loss * b_f;
+            total_moe_agree += res.moe_router_agree * b_f;
             total_targets += res.valid_targets;
             idx = end;
         }
         self.last_moe_lb_loss = total_moe_lb / @as(f64, @floatFromInt(windows.len));
         self.last_moe_entropy = total_moe_ent / @as(f64, @floatFromInt(windows.len));
+        self.last_moe_router_cons_loss = total_moe_rc / @as(f64, @floatFromInt(windows.len));
+        self.last_moe_router_agree = total_moe_agree / @as(f64, @floatFromInt(windows.len));
 
         if (total_targets == 0) {
             return .{ .token_nll = 0.0, .perplexity = 1.0, .rec_loss = 0.0, .total_targets = 0 };
@@ -7172,7 +7842,7 @@ pub const MetalDistillEngine = struct {
                 const r = batch_size * (num_active_chunks * r_l + num_tokens);
                 if (r > max_stack_rows) max_stack_rows = r;
                 if (use_sparse_recall) {
-                    const rr = batch_size * recall_max_elig * meta_stride_top;
+                    const rr = @max(batch_size * meta_stride_top, batch_size * (if (recall_max_elig > 1) recall_max_elig - 1 else 0) * 2 * meta_stride_top);
                     if (rr > max_stack_rows) max_stack_rows = rr;
                 }
             } else {
@@ -7375,7 +8045,11 @@ pub const MetalDistillEngine = struct {
             idx_k_view = ik;
         }
 
-        var recall_mat_cache: ?BatchedStackCache = null;
+        var recall_mat_state: ?RecallMaterializeState = null;
+        defer if (recall_mat_state) |rms| {
+            self.allocator.free(rms.compact_k);
+            self.allocator.free(rms.compact_v);
+        };
         var recall_meta_opt: ?SwaRecallMeta = null;
 
         // 4. Top-down tree-aligned recursive decoding
@@ -7489,43 +8163,112 @@ pub const MetalDistillEngine = struct {
                         }
                     }
 
-                    const recall_seq_rows = recall_max_elig * meta_stride_top;
-                    const recall_embs = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
-                    const recall_out = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
+                    const kv_dim_r = cfg.n_kv_heads * cfg.head_dim;
+                    const compact_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    errdefer self.allocator.free(compact_k);
+                    const compact_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    errdefer self.allocator.free(compact_v);
+
+                    const blk0_embs = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
+                    const blk0_out = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
                     for (0..batch_size) |b| {
                         @memcpy(
-                            recall_embs.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec],
-                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec],
+                            blk0_embs.data[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
+                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
                         );
                     }
-
-                    recall_mat_cache = try self.batchedStackForwardGpuInternal(
+                    const blk0_cache = try self.batchedStackForwardGpuInternal(
                         stack_cfg,
                         &self.params.w.levels[0].decoder,
                         if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                        recall_embs,
-                        batch_size * recall_max_elig,
+                        blk0_embs,
+                        batch_size,
                         meta_stride_top,
-                        0,
+                        r_l,
                         null,
                         null,
-                        RecallRopeShape{
-                            .num_seqs = batch_size,
-                            .num_blocks = recall_max_elig,
-                            .block_len = meta_stride_top,
-                            .rope_base = r_l,
-                        },
-                        recall_out,
+                        null,
+                        blk0_out,
                         fwd_sub_out,
                         fwd_act_bf16,
                         do_backward,
                     );
+
+                    const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
+                    const span_len = 2 * meta_stride_top;
+                    var halo_cache_opt: ?BatchedStackCache = null;
+                    if (halo_blocks > 0) {
+                        const halo_embs = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                        const halo_out = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                        for (0..batch_size) |b| {
+                            for (0..halo_blocks) |bi| {
+                                const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
+                                @memcpy(
+                                    halo_embs.data[dst_off .. dst_off + span_len * d_dec],
+                                    dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
+                                );
+                            }
+                        }
+                        halo_cache_opt = try self.batchedStackForwardGpuInternal(
+                            stack_cfg,
+                            &self.params.w.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            halo_embs,
+                            batch_size * halo_blocks,
+                            span_len,
+                            0,
+                            null,
+                            null,
+                            RecallRopeShape{
+                                .num_seqs = batch_size,
+                                .num_blocks = halo_blocks,
+                                .block_len = span_len,
+                                .block_stride = meta_stride_top,
+                                .rope_base = r_l,
+                            },
+                            halo_out,
+                            fwd_sub_out,
+                            fwd_act_bf16,
+                            do_backward,
+                        );
+                    }
+
+                    const recall_rows = batch_size * recall_max_elig * meta_stride_top;
+                    const blk_elems = meta_stride_top * kv_dim_r;
+                    for (0..cfg.n_layers) |li| {
+                        compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        for (0..batch_size) |b| {
+                            const dst0 = (b * recall_max_elig) * blk_elems;
+                            @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
+                            @memcpy(compact_v[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].v_buf.data[b * blk_elems ..][0..blk_elems]);
+                            if (halo_cache_opt) |hc| {
+                                for (0..halo_blocks) |bi| {
+                                    const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
+                                    const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                    @memcpy(compact_k[li].data[dst_m..][0..blk_elems], hc.layers[li].k_rot.data[src_m..][0..blk_elems]);
+                                    @memcpy(compact_v[li].data[dst_m..][0..blk_elems], hc.layers[li].v_buf.data[src_m..][0..blk_elems]);
+                                }
+                            }
+                        }
+                    }
+
+                    recall_mat_state = .{
+                        .meta_stride = meta_stride_top,
+                        .max_elig_blocks = recall_max_elig,
+                        .compact_k = compact_k,
+                        .compact_v = compact_v,
+                        .blk0_cache = blk0_cache,
+                        .halo_cache = halo_cache_opt,
+                    };
                     recall_meta_opt = .{
                         .meta_stride = meta_stride_top,
                         .num_metas = recall_num_metas,
                         .max_k = k_blk,
                         .max_elig_blocks = recall_max_elig,
-                        .recall_cache = &recall_mat_cache.?,
+                        .recall_k = recall_mat_state.?.compact_k,
+                        .recall_v = recall_mat_state.?.compact_v,
                         .meta_sel_counts = sel_counts,
                         .meta_sel_blocks = sel_blocks,
                     };
@@ -8074,11 +8817,26 @@ pub const MetalDistillEngine = struct {
                     );
 
                     // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack into dec[1] weights & dec_embed!
-                    const recall_d_out = self.act_arena.allocFloats(recall_rows * d_dec);
-                    const recall_d_in = self.act_arena.allocFloats(recall_rows * d_dec);
-                    @memset(recall_d_out.data, 0.0);
-                    @memset(recall_d_in.data, 0.0);
-
+                    const rms = &(recall_mat_state.?);
+                    const blk_elems = rm.meta_stride * kv_dim_r;
+                    const blk0_rows = batch_size * rm.meta_stride;
+                    const d_blk0_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_blk0_k);
+                    const d_blk0_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_blk0_v);
+                    for (0..cfg.n_layers) |li| {
+                        d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
+                        d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
+                        for (0..batch_size) |b| {
+                            const src0 = (b * rm.max_elig_blocks) * blk_elems;
+                            @memcpy(d_blk0_k[li].data[b * blk_elems ..][0..blk_elems], d_recall_k[li].data[src0..][0..blk_elems]);
+                            @memcpy(d_blk0_v[li].data[b * blk_elems ..][0..blk_elems], d_recall_v[li].data[src0..][0..blk_elems]);
+                        }
+                    }
+                    const blk0_d_out = self.act_arena.allocFloats(blk0_rows * d_dec);
+                    const blk0_d_in = self.act_arena.allocFloats(blk0_rows * d_dec);
+                    @memset(blk0_d_out.data, 0.0);
+                    @memset(blk0_d_in.data, 0.0);
                     try self.batchedStackBackwardGpuInternal(
                         stack_cfg,
                         &self.params.w.levels[0].decoder,
@@ -8086,14 +8844,14 @@ pub const MetalDistillEngine = struct {
                         if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
                         mask.dec_layer_mask[0],
                         false,
-                        rm.recall_cache,
-                        d_recall_k,
-                        d_recall_v,
+                        &rms.blk0_cache,
+                        d_blk0_k,
+                        d_blk0_v,
                         null,
                         null,
                         null,
-                        recall_d_out,
-                        recall_d_in,
+                        blk0_d_out,
+                        blk0_d_in,
                         dh,
                         d_ffn_hidden,
                         d_gate,
@@ -8109,12 +8867,76 @@ pub const MetalDistillEngine = struct {
                         bf16_c,
                         bf16_x,
                     );
-
-                    const recall_seq_rows = rm.max_elig_blocks * rm.meta_stride;
                     for (0..batch_size) |b| {
-                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec];
-                        const src_rec = recall_d_in.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec];
+                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. rm.meta_stride * d_dec];
+                        const src_rec = blk0_d_in.data[b * rm.meta_stride * d_dec ..][0 .. rm.meta_stride * d_dec];
                         for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                    }
+                    if (rms.halo_cache) |*hc| {
+                        const halo_blocks = rm.max_elig_blocks - 1;
+                        const span_len = 2 * rm.meta_stride;
+                        const halo_rows = batch_size * halo_blocks * span_len;
+                        const d_halo_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                        defer self.allocator.free(d_halo_k);
+                        const d_halo_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                        defer self.allocator.free(d_halo_v);
+                        for (0..cfg.n_layers) |li| {
+                            d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                            d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                            @memset(d_halo_k[li].data, 0.0);
+                            @memset(d_halo_v[li].data, 0.0);
+                            for (0..batch_size) |b| {
+                                for (0..halo_blocks) |bi| {
+                                    const src_m = (b * rm.max_elig_blocks + (bi + 1)) * blk_elems;
+                                    const dst_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                    @memcpy(d_halo_k[li].data[dst_m..][0..blk_elems], d_recall_k[li].data[src_m..][0..blk_elems]);
+                                    @memcpy(d_halo_v[li].data[dst_m..][0..blk_elems], d_recall_v[li].data[src_m..][0..blk_elems]);
+                                }
+                            }
+                        }
+                        const halo_d_out = self.act_arena.allocFloats(halo_rows * d_dec);
+                        const halo_d_in = self.act_arena.allocFloats(halo_rows * d_dec);
+                        @memset(halo_d_out.data, 0.0);
+                        @memset(halo_d_in.data, 0.0);
+                        try self.batchedStackBackwardGpuInternal(
+                            stack_cfg,
+                            &self.params.w.levels[0].decoder,
+                            &self.params.g.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            mask.dec_layer_mask[0],
+                            false,
+                            hc,
+                            d_halo_k,
+                            d_halo_v,
+                            null,
+                            null,
+                            null,
+                            halo_d_out,
+                            halo_d_in,
+                            dh,
+                            d_ffn_hidden,
+                            d_gate,
+                            d_up,
+                            d_normed,
+                            d_ctx,
+                            dot_pd_scratch,
+                            dq,
+                            dk,
+                            dv,
+                            bf16_a,
+                            bf16_b,
+                            bf16_c,
+                            bf16_x,
+                        );
+                        for (0..batch_size) |b| {
+                            for (0..halo_blocks) |bi| {
+                                const src_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                const dst_off = (b * seq_len + bi * rm.meta_stride) * d_dec;
+                                const dst_tok = d_dec_token_inputs.data[dst_off .. dst_off + span_len * d_dec];
+                                const src_rec = halo_d_in.data[src_off .. src_off + span_len * d_dec];
+                                for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                            }
+                        }
                     }
                 } else {
                     try self.batchedStackBackwardGpu(
@@ -9166,7 +9988,7 @@ pub fn calibratePhotonMetal(
                     const mid_val = try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size);
                     if (weights.config.hasCoarseMoE()) {
                         const max_ent = @log(@as(f64, @floatFromInt(weights.config.moe_num_experts)));
-                        lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} moe_lb={d:.3} moe_ent={d:.3}/{d:.3} | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                        lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} moe_lb={d:.3} ent={d:.2}/{d:.2} r_cons={d:.4} r_agr={d:.1}% | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
                             step_idx + 1,
                             cfg.steps,
                             tokens_processed,
@@ -9176,6 +9998,8 @@ pub fn calibratePhotonMetal(
                             res.moe_lb_loss,
                             res.moe_entropy,
                             max_ent,
+                            res.moe_router_cons_loss,
+                            res.moe_router_agree * 100.0,
                             mid_val.token_nll,
                             mid_val.perplexity,
                             mid_val.rec_loss,
@@ -9224,7 +10048,7 @@ pub fn calibratePhotonMetal(
                 } else {
                     if (weights.config.hasCoarseMoE()) {
                         const max_ent = @log(@as(f64, @floatFromInt(weights.config.moe_num_experts)));
-                        lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} moe_lb={d:.3} moe_ent={d:.3}/{d:.3} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                        lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} moe_lb={d:.3} ent={d:.2}/{d:.2} r_cons={d:.4} r_agr={d:.1}% | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
                             step_idx + 1,
                             cfg.steps,
                             tokens_processed,
@@ -9235,6 +10059,8 @@ pub fn calibratePhotonMetal(
                             res.moe_lb_loss,
                             res.moe_entropy,
                             max_ent,
+                            res.moe_router_cons_loss,
+                            res.moe_router_agree * 100.0,
                             opt_res.lr,
                             opt_res.grad_norm,
                             elapsed_s,

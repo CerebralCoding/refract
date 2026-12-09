@@ -109,6 +109,17 @@ pub const KvCacheAppendParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const KvCacheAppendTailParams = extern struct {
+    num_blocks: u32,
+    span_len: u32,
+    keep_tail: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    cache_offset: u32,
+    max_seq: u32,
+    _pad: u32 = 0,
+};
+
 pub const CausalSdpaParams = extern struct {
     q_len: u32,
     kv_len: u32,
@@ -340,6 +351,7 @@ pub const PhotonKernelLib = struct {
     chunk_concat_f32: Pipeline,
     converter_proj_f32: Pipeline,
     kv_cache_append_f32: Pipeline,
+    kv_cache_append_strided_tail_f32: Pipeline,
     kv_cache_append_i8_f32: Pipeline,
     causal_sdpa_kv_i8_f32: Pipeline,
     kv_ring_append_f32: Pipeline,
@@ -407,6 +419,8 @@ pub const PhotonKernelLib = struct {
 
         var kv_cache_append_f32 = try library.createPipeline("kv_cache_append_f32");
         errdefer kv_cache_append_f32.deinit();
+        var kv_cache_append_strided_tail_f32 = try library.createPipeline("kv_cache_append_strided_tail_f32");
+        errdefer kv_cache_append_strided_tail_f32.deinit();
 
         var kv_cache_append_i8_f32 = try library.createPipeline("kv_cache_append_i8_f32");
         errdefer kv_cache_append_i8_f32.deinit();
@@ -483,6 +497,7 @@ pub const PhotonKernelLib = struct {
             .chunk_concat_f32 = chunk_concat_f32,
             .converter_proj_f32 = converter_proj_f32,
             .kv_cache_append_f32 = kv_cache_append_f32,
+            .kv_cache_append_strided_tail_f32 = kv_cache_append_strided_tail_f32,
             .kv_cache_append_i8_f32 = kv_cache_append_i8_f32,
             .causal_sdpa_kv_i8_f32 = causal_sdpa_kv_i8_f32,
             .kv_ring_append_f32 = kv_ring_append_f32,
@@ -527,6 +542,7 @@ pub const PhotonKernelLib = struct {
         self.kv_ring_append_f32.deinit();
         self.causal_sdpa_kv_i8_f32.deinit();
         self.kv_cache_append_i8_f32.deinit();
+        self.kv_cache_append_strided_tail_f32.deinit();
         self.kv_cache_append_f32.deinit();
         self.converter_proj_f32.deinit();
         self.chunk_concat_f32.deinit();
@@ -1048,6 +1064,48 @@ pub const PhotonKernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{ k_in.binding(0), v_in.binding(1), k_cache.binding(2), v_cache.binding(3) },
             &.{BytesBinding.fromValue(KvCacheAppendParams, &params, 4)},
+        );
+    }
+
+    /// Writes ONLY the trailing `keep_tail` rows of each `span_len`-row recall block into `k_cache`/`v_cache`.
+    pub fn encodeKvCacheAppendStridedTail(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        num_blocks: usize,
+        span_len: usize,
+        keep_tail: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        cache_offset: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (num_blocks == 0 or keep_tail == 0) return;
+        if (keep_tail > span_len or n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        const total_out = std.math.mul(usize, num_blocks, keep_tail) catch return error.InvalidTransferRange;
+        const end_pos = std.math.add(usize, cache_offset, total_out) catch return error.InvalidTransferRange;
+        if (end_pos > max_seq) return error.InvalidTransferRange;
+
+        const kv_row_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.InvalidThreadgroupSize;
+        const params = KvCacheAppendTailParams{
+            .num_blocks = try checkedU32(num_blocks),
+            .span_len = try checkedU32(span_len),
+            .keep_tail = try checkedU32(keep_tail),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .cache_offset = try checkedU32(cache_offset),
+            .max_seq = try checkedU32(max_seq),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_row_dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.kv_cache_append_strided_tail_f32,
+            .{ @intCast(kv_row_dim), @intCast(total_out), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ k_in.binding(0), v_in.binding(1), k_cache.binding(2), v_cache.binding(3) },
+            &.{BytesBinding.fromValue(KvCacheAppendTailParams, &params, 4)},
         );
     }
 

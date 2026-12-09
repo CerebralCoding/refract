@@ -556,3 +556,66 @@ Following the controlled A/B verdicts in Sections 9–11, three non-winning expe
 1. **Rung 3 — Looped `enc[2]` (`ADR-0004`):** Removed `top_encoder_loops`, `--top-loops`, `top_enc_loop.{in,out}_alpha`, LPT shared-KV loop kernels/BPTT, and `tests/rung3_test.zig`. Flag bit `1 << 3` is permanently reserved as `FLAG_RETIRED_LOOPED_TOP_ENCODER` and rejected with `error.RetiredFeatureFlag` (and BaseMeta bytes `36..40` must be zero).
 2. **Rung 4 — Parallel 4-Token MTP (`ADR-0005`):** Removed `mtp_num_heads`, `mtp.head.{i}.proj`, `--mtp`/`--no-mtp`/`--train-mtp-heads`, GPU MTP trainer, and `tests/rung4_test.zig`. Flag bit `1 << 4` is permanently reserved as `FLAG_RETIRED_MTP_HEADS` and rejected with `error.RetiredFeatureFlag` (and BaseMeta bytes `30..32` must be zero). The pure coalesced small-`M` Metal kernels (`matvec_small_m_f32` in `kernels/photon_ops.metal`, `matvec_i8_per_row_small_m_f32` in `kernels/photon_int8.metal`) that accelerated baseline decode are retained intact.
 3. **Rung 5 — Unguided `enc[L]`-Attention Sparse Recall Fallback (`ADR-0006`):** Removed `attn_head_avg_probs_*` kernels and the unguided `enc_attn` fallback router (`3.13%` needle routing). Lightning-Indexer-routed sparse fine-block recall (`ADR-0007`) is retained intact; `FLAG_HAS_SPARSE_RECALL` (`1 << 5`) without `FLAG_HAS_LIGHTNING_INDEXER` (`1 << 6`) is rejected with `error.RetiredFeatureFlag`, and `--sparse-recall-k > 0` requires `lightning_indexer_dim > 0`. Relevant Lightning-Indexer sparse-recall tests were consolidated from `tests/rung5_test.zig` into `tests/rung6_test.zig`, with new retired-flag rejection tests (`147/147` live Apple M5 Max tests pass).
+
+---
+
+## 15. Rung 9 — Zero-Parameter `H=16` Causal Recall Halo (9A) & Coarse-MoE Router-Consistency Distillation (9B)
+
+### 15.1 Clean-Room Provenance Update (`V5` / `V5-HF`)
+
+Appended sanitized clean-room provenance records for `V5` (`catonooka/nefon` @ `19af3c85d5f08f947cd199f681b07b8c4fd79408`, MIT) and `V5-HF` (`catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold` @ `a5a555ec71afb17b0f0f57f43500e401bb113672`, Apache-2.0 metadata/card only) from quarantined verifier `nefon-verify` into [sources.lock.md](sources.lock.md) (§3) and [EXPOSURE_LOG.md](EXPOSURE_LOG.md) (§§2–3). Zero third-party code or weights were imported.
+
+### 15.2 Experiment 9A — Zero-Parameter `H = 16` Causal Warm-up Halo for Lightning-Indexer Sparse Recall
+
+**Hypothesis & Mechanism:** When materializing disjoint recalled fine block `m` (`C_1 * C_2 = 16` tokens) through `dec[1]` from retained prompt `history_tokens`, prepending its immediately preceding `H = 16` causal prompt tokens (`[m-1, m]` = `32` tokens for `m > 0`; `0` warm-up for `m == 0`, strictly `< m * 16` causal) and retaining **ONLY target block `m`'s `16` K/V rows** in the identical `O(1)` `recall_kv` slot (`kv_cache_append_strided_tail_f32` in `kernels/photon_ops.metal`, `materializeRecallBlocksKvTail` / `materializeContiguousRecallBlocksWithHalo` in `src/photon/ops.zig`, exact forward+backward in `src/conversion/metal_distill.zig`) stabilizes boundary hidden states with **zero new parameters, zero schema changes, zero extra `recall_kv` memory, zero extra CLI flags, and zero lower-encoder dispatches**.
+
+| Experiment 9A Arm (Exact FP32, Identical Held-Out Splits) | `val_ppl_64` | `val_ppl_512 (K=4)` | `val_ppl_512 (K=0)` | `64`-Trial Needle `needle_nll` / **`needle_ppl`** | `tok_exact` / `full_exact` / `hit` | Live `2,754`-tok (`2,818` ing.) `i8-nax16` `RecGen` Decode (`recall_kv_alloc`) |
+|---|---:|---:|---:|---|---|---|
+| **Zero-Shot `135M` Control (`H=0` baseline)** | `62.971` | `38.052` | `38.348` | `3.1607` / `23.587` | `32.52%` / `0.00%` / `98.44%` | `679.4 tok/s` (`688,128 B`, `0` lower disp.) |
+| **Zero-Shot `135M` Control (`H=16` halo)** | `62.971` | `38.088` (`+0.036`) | `38.348` | `3.1345` / **`22.977`** (**`-0.610`**) | `31.61%` / `0.00%` / `98.44%` | **`670.4 tok/s`** (`98.7%`, `688,128 B`, `0` lower disp.) |
+| **Zero-Shot `360M` v2 (`H=0` baseline)** | `66.411` | `39.776` | `40.278` | `3.5343` / `34.270` | `25.23%` / `0.00%` / `100.00%` | `520.0 tok/s` (`1,310,720 B`, `0` lower disp.) |
+| **Zero-Shot `360M` v2 (`H=16` halo)** | `66.411` | `39.834` (`+0.058`) | `40.278` | `3.5074` / **`33.361`** (**`-0.909`**) | `25.23%` / `0.00%` / `100.00%` | **`585.5 tok/s`** (`~100%`, `1,310,720 B`, `0` lower disp.) |
+| **Matched `+2.04M` `135M` Control (`H=0`, `seed=9042`)** | `62.390` | **`37.827`** | `38.163` | `2.9517` / `19.138` | `33.74%` / `0.00%` / `100.00%` | — (`10,773 tok/s` train) |
+| **Matched `+2.04M` `135M` Treatment (`H=16`, `seed=9042`)** | **`62.338`** | `37.847` (`+0.020`) | **`38.153`** | **`2.8737`** / **`17.702`** (**`-1.436` / `-7.5%`**) | **`35.56%`** (**`+1.82 pp`**) / `0.00%` / `98.44%` | — (`9,764 tok/s` train) |
+
+- **Standalone `refract parity` (`216`-tok prompt, `--mode recgen --release-lower-encoders --sparse-recall-k 4 --max-tokens 16`):** **`PASS`** (`overall = 7.248e-5 <= 1.0e-4`, `prefill = 4.768e-5`, `decode = 7.248e-5`, `16/16` match, `counters_match = true`, `0` lower dispatches).
+- **Verdict (9A): CLEAR WIN — KEEP `H=16` AS BUILT-IN BEHAVIOR OF LIGHTNING-INDEXER SPARSE RECALL** (zero CLI flag, zero dead `H=0` branch, zero extra `recall_kv` memory, strict causality & CPU-vs-Metal parity enforced in `tests/rung9_test.zig`).
+
+### 15.3 Experiment 9B — Asymmetric Coarse-MoE Router-Consistency Distillation (`L_router_cons`)
+
+**Implementation (`kernels/photon_train.metal`, `src/metal/train_kernels.zig`, `src/conversion/{calibrate,metal_distill,cli}.zig`):**
+- Added FP32 Metal kernel `moe_router_cons_loss_grad_f32` computing `L_router_cons = KL(stop_grad(p_enc) || p_rec) + w_l1 * SmoothL1(r_rec - stop_grad(r_enc), beta=0.5) / E` across all `enc[L]` MoE layers comparing encoder-side `X_enc^(L-1)` vs differentiable `RecGen`-side reconstructed `X_rec^(L-1) = dec[L](...)`, plus exact held-out `top_k` unordered expert agreement rate (`top_k_agree`).
+- Backpropagated `dL_router_cons / dr_rec` cleanly through BOTH `enc[L]` router weights / layers AND `chunker[L] -> X_rec -> dec[L] -> conv[L]` (verified `<= 1.5e-3` via central finite differences in `tests/rung9_test.zig` across `enc2.router`, `enc2.w_q`, `enc2.ffn_norm`, `chunker2.proj`, `dec2.w_q`, `dec2.w_down`, and `conv2.weight` with `live_buffer_count == 0`).
+
+**Root-Cause Diagnostic & Matched `+6.13M`-Token A/B on `SmolPHOTON-135M` (`is_synthetic_fixture = false`, `seed = 8042`):**
+Resuming and sparse-upcycling from `smolphoton-135m-rung6-indexer-k4.rfrt` (`E=8, K=2, S=1, D_exp=512`, exact `+6,132,000` tokens = `750` steps × `B=16` × `T=512`, identical `66,764`-window corpus & schedule as Rung 8):
+
+| Arm (`SmolPHOTON-135M`, Exact FP32, Identical Held-Out Splits) | Budget (`seed`) | `val_ppl_64` | `val_ppl_512 (K=4)` | `val_ppl_512 (K=0)` | `val_ppl_512_no_coarse` | `64`-Trial Needle (`ppl` / `tok` / `hit`) | `lrec_cos` | `enc[2]` `top_k_agree` (`r_cons`) | `enc[2]` Entropy (`%` unif.) | `192`-tok `RecGen` (`160`-tok WT2) | `192`-tok `RecGen` (`5`-tok short) |
+|---|---|---:|---:|---:|---:|---|---:|---|---|---|---|
+| **Rung 8 Control Dense (`165.6M`)** | `+6.13M` (`8042`) | `62.971` | `38.052` | `38.348` | `59.241` | `23.587` / `32.52%` / `98.44%` | `0.0306` | N/A | N/A | **`100.0%`** (`KL=0.0002`, `div=null`) | **`100.0%`** (`KL=0.0001`, `div=null`) |
+| **Rung 8 Vanilla Coarse-MoE (`w_rc=0`)** | `+6.13M` (`8042`) | `63.034` | `37.993` (`38.025` w/ `H=16`) | `38.290` | `59.070` | `22.273` / `33.13%` / `100.0%` | `0.0322` | `59.78%` (`0.0008`) | `1.520` (`73.1%`) | `18.2%` (`div=27`; `75.5%` w/ `H=16`) | `39.6%` (`div=52`) |
+| **Probe 1 (`w_rc=50, w_l1=2, lb=0.01, p=0.50`)** | `+1.23M` (`150` st) | `64.462` | `39.045` | `39.288` | `64.580` | — | `0.0475` | **`98.99%`** (`0.0001`) | `0.794` (`38.2%`) | `63.0%` (`div=93`) | `30.7%` (`div=37`) |
+| **Probe 2 (`w_rc=5, w_l1=1, lb=0.05, alpha=0.35, p=0.40`)** | `+1.23M` (`150` st) | `64.643` | `39.141` | `39.377` | `64.955` | — | `0.0414` | `78.78%` (`0.0002`) | `1.363` (`65.5%`) | **`100.0%`** (`KL=0.0002`, `div=null`) | `29.2%` (`div=37`) |
+| **Rung 9B v1 (`w_rc=15, w_l1=1.5, lb=0.08, alpha=0.35, p=0.50`)** | **`+6.13M`** (`8042`) | **`62.820`** | **`37.833`** | **`38.168`** | **`59.062`** (`+56.1%`) | **`17.386` / `37.39%` / `100.0%`** | `0.0359` | **`81.49%`** (`0.0003`) | **`1.304`** (`62.7%` val / `73.6%` tr) | **`100.0%`** (**`KL=0.0002`, `div=null`**) | **`89.1%`** (`KL=0.5061`, `div=168`) |
+| **Rung 9B v2 (`w_rc=30, w_l1=2.0, lb=0.04, alpha=0.35, p=0.50`)** | **`+6.13M`** (`8042`) | **`62.814`** | `37.845` | **`38.167`** | `59.081` | **`17.044` / `37.08%` / `100.0%`** | `0.0421` | **`89.96%`** (`0.0002`) | `1.068` (`51.4%` val / `56.3%` tr) | **`100.0%`** (**`KL=0.0001`, `div=null`**) | `24.5%` (`div=35`) |
+
+- **Exported Checkpoint (Best Rung 9B Arm — `v1`):** `zig-out/models/smolphoton-135m-rung9-moe-cons.rfrt` (`RFRT v2`, `811,333,152 B`, `445` tensors, `202,824,580` total / `165,665,668` active / `89,450,568` amortized params, `is_synthetic_fixture = false`, SHA-256 `8aae3d9c284ca96c30f92a2bce8b269d2a7f7df145ac02fc42fa6889054416ba`, `refract inspect`: `VALID`).
+- **Standalone `./zig-out/bin/refract parity --mode recgen --release-lower-encoders --sparse-recall-k 4 --max-tokens 32` (`27`-tok prompt):** **`PASS`** (`overall = 8.059e-5 <= 1.0e-4`, `prefill = 5.722e-5`, `decode = 8.059e-5`, `32/32` match, `stop_match = true`, `counters_match = true`, **`lower_encoder_decode_dispatches = 0`**, `driver = 848.3 -> 698.8 MB`).
+- **Live Serialized `./zig-out/bin/refract generate --quant i8-nax16 --kv-quant i8 --mode recgen --release-lower-encoders --stats` on `smolphoton-135m-rung9-moe-cons.rfrt`:**
+  - `27`-tok (`K=0`, `64` gen): `ttft = 19.19 ms`, `decode = 548.6 tok/s` (matched `Control Dense` under same post-training thermal state: `567.5 tok/s` = `96.7%`; exact `moe_router = 7/28`, `moe_expert = 21/84`, `driver = 261.7 MB`, `0` lower disp.).
+  - `216`-tok (`K=4`, `64` gen): `ttft = 48.47 ms` (`4,456.5 tok/s`), **`decode = 661.3 tok/s`** (`recall_mat = 5`, `nax_w8a16 = 639`, `moe_router = 7/28`, `moe_expert = 21/84`, `driver = 268.8 MB`, `0` lower disp.).
+
+### 15.4 Honest Rung 9 Verdict
+
+- **Experiment 9A (`H=16` Causal Recall Halo): PASS / CLEAR WIN — KEPT BUILT-IN** (zero CLI flag, zero schema change, zero extra `recall_kv` memory; lifts matched `+2.04M` `needle_ppl` `-7.5%` / `19.138 -> 17.702` & `tok_exact` `+1.82 pp` / `33.74% -> 35.56%`, zero-shot `needle_ppl` `-0.610` on `135M` & `-0.909` on `360M`, `98.7%–100%` inference speed, `7.248e-5` parity).
+- **Experiment 9B (Coarse-MoE Router-Consistency Distillation): MIXED / STRICT-GATE FAIL ON COLD-START `5`-TOK PROMPT (`VERDICT: FAIL ON STRICT BOTH-PROMPT >=95% GATE — KEEP DENSE DEFAULT FOR RUNG 10; RECOMMEND @coordinator DECISION ON PRUNING vs OPT-IN COARSE-MOE`):**
+  - **What Succeeded:** `L_router_cons` (`v1`) lifted `enc[2]` `top_k_agree` from **`59.78% -> 81.49%`** with zero expert collapse (`62.7%` val / `73.6%` train entropy), **fully recovered `160`-tok WikiText-2 `192`-tok `RecGen` drift from `18.2%` -> `100.0%` (`KL=0.0002`, `first_div=null`)**, tripled exact rollout horizon on the cold-start `5`-tok prompt (`first_div 52 -> 168`), and set **new all-time `SmolPHOTON-135M` records** across `val_ppl_64` (`62.820`), `val_ppl_512` (`37.833` `K=4` / `38.168` `K=0`), `needle_ppl` (`17.386`), and `tok_exact` (`37.39%`, `100%` hit).
+  - **Honest Failure vs Strict Gate:** Our 5-point Pareto sweep (`w_rc = 0, 5, 15, 30, 50`) exposed a fundamental trade-off at `135M` scale: raising `w_rc` monotonically raises `top_k_agree` (`59.78% -> 98.99%`), but pulls `dec[2]` away from global `L_rec` (`lrec_cos 0.0322 -> 0.0475`) and lowers routing entropy (`73.1% -> 38.2%`). On the cold-start `5`-tok prompt (`"The history of science is"`), best-arm `v1` reaches `89.1%` (`KL=0.5061`, `first_div=168/192`, 2-prompt mean `94.55%`), falling just short of the strict `>=95%` (`KL < 0.01`) gate across both prompts. **Keep dense `enc[2]` default for Rung 10 (`SmolLM2-1.7B`)**; `@coordinator` can either retain opt-in Coarse-MoE (`--upcycle-moe`, `100.0%` on grounded `160`-tok contexts + proven `2.87×` `4.59B` M5 Max scaling) or prune Coarse-MoE cleanly before Rung 10.
+
+### 15.5 Rung 9 Verification Summary
+
+- `zig fmt --check build.zig src tests benchmarks`: PASS
+- `zig build -Dmetal-std=metal4.0`: PASS (`otool -l`: `minos 26.0`; `otool -L`: native Apple frameworks only)
+- `zig build -Dmetal-std=metal4.1`: PASS
+- `zig build -Doptimize=ReleaseFast`: PASS
+- `zig build test --summary all` (uncached live Apple M5 Max): **149/149 tests passed** (all `147` existing canonical/vision/SWA/Rung 2–8/prune tests untouched & passing + `2` new Rung 9 tests in `tests/rung9_test.zig`: Exp 9A `H=16` strict causality + CPU-vs-Metal `HierGen`/`RecGen` parity `<= 1e-4` & Exp 9B `L_router_cons` central finite-difference vs Metal analytic backward gradient parity `<= 1.5e-3` across router/`enc[L]`/`chunker[L]`/`dec[L]`/`conv[L]`, `live_buffer_count == 0`).

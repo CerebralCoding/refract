@@ -1104,7 +1104,7 @@ fn encodeEncoderStack(
 /// Materializes `num_blocks` independent `block_len`-token fine blocks through `dec[1]` using
 /// block-local causal self-attention and exact original global RoPE positions `block_rope_starts[bi] + b`
 /// into `recall_kv` (`[n_layers, num_blocks * block_len, n_kv_heads, head_dim]`, ADR-0006).
-fn encodeMaterializeRecallBlocks(
+fn encodeMaterializeRecallBlocksTail(
     lin: LinearContext,
     enc: *ComputeEncoder,
     cfg: *const PhotonConfig,
@@ -1114,15 +1114,18 @@ fn encodeMaterializeRecallBlocks(
     tok_embs: BufferSlice,
     block_rope_starts: BufferSlice,
     num_blocks: usize,
-    block_len: usize,
+    span_len: usize,
+    keep_tail: usize,
+    dst_tok_offset: usize,
     recall_kv: *MetalKvCache,
 ) RuntimeError!void {
-    const total_rows = num_blocks * block_len;
-    if (total_rows == 0) {
-        recall_kv.len = 0;
+    const total_rows = num_blocks * span_len;
+    const out_rows = num_blocks * keep_tail;
+    if (total_rows == 0 or out_rows == 0) {
+        if (dst_tok_offset == 0) recall_kv.len = 0;
         return;
     }
-    if (total_rows > recall_kv.capacity) return error.KvCacheOverflow;
+    if (dst_tok_offset + out_rows > recall_kv.capacity) return error.KvCacheOverflow;
 
     const kernels = lin.kernels;
     const d = cfg.d_model;
@@ -1159,7 +1162,7 @@ fn encodeMaterializeRecallBlocks(
                 scratch.q,
                 block_rope_starts,
                 num_blocks,
-                block_len,
+                span_len,
                 cfg.n_heads,
                 cfg.head_dim,
                 cfg.rope_theta,
@@ -1170,7 +1173,7 @@ fn encodeMaterializeRecallBlocks(
             scratch.k,
             block_rope_starts,
             num_blocks,
-            block_len,
+            span_len,
             cfg.n_kv_heads,
             cfg.head_dim,
             cfg.rope_theta,
@@ -1178,18 +1181,35 @@ fn encodeMaterializeRecallBlocks(
         enc.memoryBarrier();
 
         const rkv_bufs = try recall_kv.layerBuffers(layer_idx);
-        try kernels.encodeKvCacheAppend(
-            enc,
-            scratch.k,
-            scratch.v,
-            rkv_bufs.k_cache,
-            rkv_bufs.v_cache,
-            total_rows,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            0,
-            rkv_bufs.max_seq,
-        );
+        if (keep_tail == span_len) {
+            try kernels.encodeKvCacheAppend(
+                enc,
+                scratch.k,
+                scratch.v,
+                rkv_bufs.k_cache,
+                rkv_bufs.v_cache,
+                total_rows,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                dst_tok_offset,
+                rkv_bufs.max_seq,
+            );
+        } else {
+            try kernels.encodeKvCacheAppendStridedTail(
+                enc,
+                scratch.k,
+                scratch.v,
+                rkv_bufs.k_cache,
+                rkv_bufs.v_cache,
+                num_blocks,
+                span_len,
+                keep_tail,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                dst_tok_offset,
+                rkv_bufs.max_seq,
+            );
+        }
         enc.memoryBarrier();
 
         if (is_last) continue;
@@ -1201,7 +1221,7 @@ fn encodeMaterializeRecallBlocks(
             scratch.v,
             scratch.attn_ctx,
             num_blocks,
-            block_len,
+            span_len,
             cfg.n_heads,
             cfg.n_kv_heads,
             cfg.head_dim,
@@ -1226,7 +1246,75 @@ fn encodeMaterializeRecallBlocks(
         enc.memoryBarrier();
     }
 
-    recall_kv.len = total_rows;
+    recall_kv.len = dst_tok_offset + out_rows;
+}
+
+fn encodeMaterializeContiguousRecallBlocksWithHalo(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    stack: MetalStackSlices,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    e_dec_slice: BufferSlice,
+    halo_embs_slice: BufferSlice,
+    block_rope_starts: BufferSlice,
+    max_elig: usize,
+    meta_size: usize,
+    recall_kv: *MetalKvCache,
+) RuntimeError!void {
+    if (max_elig == 0) {
+        recall_kv.len = 0;
+        return;
+    }
+    try encodeMaterializeRecallBlocksTail(
+        lin,
+        enc,
+        cfg,
+        stack,
+        scratch_layout,
+        scratch_buf,
+        e_dec_slice,
+        block_rope_starts,
+        1,
+        meta_size,
+        meta_size,
+        0,
+        recall_kv,
+    );
+    if (max_elig <= 1) return;
+
+    const d_0_dec = cfg.d0Dec();
+    const halo_blocks = max_elig - 1;
+    const span_len = 2 * meta_size;
+    const block_bytes: u64 = @as(u64, @intCast(meta_size * d_0_dec)) * @sizeOf(f32);
+    const span_bytes: u64 = block_bytes * 2;
+    for (0..halo_blocks) |bi| {
+        try encodeCopyFloats(
+            lin.kernels,
+            enc,
+            BufferSlice.at(e_dec_slice.buffer, e_dec_slice.offset + @as(u64, @intCast(bi)) * block_bytes),
+            BufferSlice.at(halo_embs_slice.buffer, halo_embs_slice.offset + @as(u64, @intCast(bi)) * span_bytes),
+            span_len,
+            d_0_dec,
+        );
+    }
+    enc.memoryBarrier();
+    try encodeMaterializeRecallBlocksTail(
+        lin,
+        enc,
+        cfg,
+        stack,
+        scratch_layout,
+        scratch_buf,
+        halo_embs_slice,
+        block_rope_starts,
+        halo_blocks,
+        span_len,
+        meta_size,
+        meta_size,
+        recall_kv,
+    );
 }
 
 fn encodeTransformerLayerSwaRecallQuantized(
@@ -1797,7 +1885,7 @@ const DecodeArenaLayout = struct {
             @max(meta_size / cfg.chunk_sizes[0], 1)
         else
             1;
-        const recall_max_rows: usize = @as(usize, effective_sparse_recall_k) * meta_size;
+        const recall_max_rows: usize = @as(usize, effective_sparse_recall_k) * 2 * meta_size;
         const max_decode_seq = @max(@max(max_local_win, max_meta_chunks), recall_max_rows);
         const max_tok_chunk = if (mode == .hier_gen_meta) meta_size else cfg.chunk_sizes[0];
         const max_meta_vecs = if (mode == .hier_gen_meta) @max(meta_size, 1) else 1;
@@ -2069,7 +2157,7 @@ pub const MetalSession = struct {
         errdefer if (recall_scores_readback) |*b| b.deinit();
 
         var recall_tok_buf: ?Buffer = if (recall_cap > 0)
-            try device.allocShared(recall_cap * @sizeOf(u32))
+            try device.allocShared(recall_cap * 2 * @sizeOf(u32))
         else
             null;
         errdefer if (recall_tok_buf) |*b| b.deinit();
@@ -2662,38 +2750,86 @@ pub const MetalSession = struct {
 
         const tok_dst = try self.recall_tok_buf.?.asSliceMut(u32);
         const rope_dst = try self.recall_rope_buf.?.asSliceMut(u32);
-        for (0..n_sel) |bi| {
-            const m: usize = self.pending_recall_blocks[bi];
-            const src_start = m * meta_size;
-            @memcpy(tok_dst[bi * meta_size .. (bi + 1) * meta_size], self.history_tokens.items[src_start .. src_start + meta_size]);
-            rope_dst[bi] = @intCast(src_start + r_1);
+        const has_blk0 = (self.pending_recall_blocks[0] == 0);
+        var tok_cursor: usize = 0;
+
+        if (has_blk0) {
+            @memcpy(tok_dst[0..meta_size], self.history_tokens.items[0..meta_size]);
+            rope_dst[0] = @intCast(r_1);
+            const emb0 = BufferSlice.at(&self.decode_arena, self.decode_layout.recall_emb);
+            try self.kernels.encodeEmbedLookup(
+                enc,
+                BufferSlice.whole(&self.recall_tok_buf.?),
+                self.weights.decEmbed(),
+                emb0,
+                meta_size,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            enc.memoryBarrier();
+            try encodeMaterializeRecallBlocksTail(
+                self.decodeLinearContext(),
+                enc,
+                cfg,
+                self.weights.decoder(0),
+                self.decode_layout.tf,
+                &self.decode_arena,
+                emb0,
+                BufferSlice.whole(&self.recall_rope_buf.?),
+                1,
+                meta_size,
+                meta_size,
+                0,
+                rkv,
+            );
+            tok_cursor = meta_size;
         }
 
-        const recall_emb_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.recall_emb);
-        try self.kernels.encodeEmbedLookup(
-            enc,
-            BufferSlice.whole(&self.recall_tok_buf.?),
-            self.weights.decEmbed(),
-            recall_emb_slice,
-            total_rows,
-            cfg.vocab_size,
-            d_0_dec,
-        );
-        enc.memoryBarrier();
-
-        try encodeMaterializeRecallBlocks(
-            self.decodeLinearContext(),
-            enc,
-            cfg,
-            self.weights.decoder(0),
-            self.decode_layout.tf,
-            &self.decode_arena,
-            recall_emb_slice,
-            BufferSlice.whole(&self.recall_rope_buf.?),
-            n_sel,
-            meta_size,
-            rkv,
-        );
+        const halo_start: usize = if (has_blk0) 1 else 0;
+        const n_halo = n_sel - halo_start;
+        if (n_halo > 0) {
+            const span_len = 2 * meta_size;
+            for (0..n_halo) |hi| {
+                const m: usize = self.pending_recall_blocks[halo_start + hi];
+                std.debug.assert(m > 0);
+                const src_start = (m - 1) * meta_size;
+                @memcpy(
+                    tok_dst[tok_cursor + hi * span_len .. tok_cursor + (hi + 1) * span_len],
+                    self.history_tokens.items[src_start .. src_start + span_len],
+                );
+                rope_dst[halo_start + hi] = @intCast(src_start + r_1);
+            }
+            const emb_h = BufferSlice.at(
+                &self.decode_arena,
+                self.decode_layout.recall_emb + @as(u64, @intCast(tok_cursor * d_0_dec)) * @sizeOf(f32),
+            );
+            try self.kernels.encodeEmbedLookup(
+                enc,
+                BufferSlice.at(&self.recall_tok_buf.?, @as(u64, @intCast(tok_cursor)) * @sizeOf(u32)),
+                self.weights.decEmbed(),
+                emb_h,
+                n_halo * span_len,
+                cfg.vocab_size,
+                d_0_dec,
+            );
+            enc.memoryBarrier();
+            try encodeMaterializeRecallBlocksTail(
+                self.decodeLinearContext(),
+                enc,
+                cfg,
+                self.weights.decoder(0),
+                self.decode_layout.tf,
+                &self.decode_arena,
+                emb_h,
+                BufferSlice.at(&self.recall_rope_buf.?, @as(u64, @intCast(halo_start)) * @sizeOf(u32)),
+                n_halo,
+                span_len,
+                meta_size,
+                halo_start * meta_size,
+                rkv,
+            );
+        }
+        rkv.len = total_rows;
         self.counters.recall_materializations += 1;
     }
 
@@ -3101,9 +3237,14 @@ pub const MetalSession = struct {
                 swa_tmp_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, max_local_hi);
             }
         }
+        var prefill_halo_emb_off: u64 = 0;
         if (use_recall_prefill) {
-            const recall_mat_rows = prefill_max_elig * meta_size;
+            const halo_blocks = if (prefill_max_elig > 1) prefill_max_elig - 1 else 0;
+            const recall_mat_rows = @max(meta_size, halo_blocks * 2 * meta_size);
             if (recall_mat_rows > max_tf_seq) max_tf_seq = recall_mat_rows;
+            if (halo_blocks > 0) {
+                prefill_halo_emb_off = try planner.reserveFloats(halo_blocks * 2 * meta_size * d_0_dec);
+            }
         }
         if (capture_top_scores and use_indexer_recall and plan.q_counts[num_levels] > 0) {
             prefill_idx_q_off = try planner.reserveFloats(plan.q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)));
@@ -3881,7 +4022,7 @@ pub const MetalSession = struct {
                 var prefill_recall_ctx: ?MetalPrefillRecallCtx = null;
                 if (use_recall_prefill) {
                     const prkv = &(prefill_recall_kv.?);
-                    try encodeMaterializeRecallBlocks(
+                    try encodeMaterializeContiguousRecallBlocksWithHalo(
                         prefill_lin,
                         &enc,
                         cfg,
@@ -3889,6 +4030,7 @@ pub const MetalSession = struct {
                         prefill_tf,
                         &prefill_arena,
                         e_dec_slice,
+                        BufferSlice.at(&prefill_arena, prefill_halo_emb_off),
                         BufferSlice.whole(&prefill_rope_buf.?),
                         prefill_max_elig,
                         meta_size,
@@ -4263,6 +4405,7 @@ pub const MetalSession = struct {
         var prefill_arena: ?Buffer = null;
         defer if (prefill_arena) |*b| b.deinit();
 
+        var prefill_halo_emb_off: u64 = 0;
         var prefill_tf: TransformerScratchLayout = undefined;
         var prefill_x0_off: u64 = 0;
         var prefill_agg_off: u64 = 0;
@@ -4353,8 +4496,12 @@ pub const MetalSession = struct {
             }
 
             if (use_recall_prefill) {
-                const recall_mat_rows = prefill_max_elig * meta_size;
+                const halo_blocks = if (prefill_max_elig > 1) prefill_max_elig - 1 else 0;
+                const recall_mat_rows = @max(meta_size, halo_blocks * 2 * meta_size);
                 if (recall_mat_rows > max_tf_seq) max_tf_seq = recall_mat_rows;
+                if (halo_blocks > 0) {
+                    prefill_halo_emb_off = try planner.reserveFloats(halo_blocks * 2 * meta_size * d_0_dec);
+                }
                 if (use_indexer_recall and q_counts[num_levels] > 0) {
                     prefill_idx_q_off = try planner.reserveFloats(q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)));
                 }
@@ -4800,7 +4947,7 @@ pub const MetalSession = struct {
                 var prefill_recall_ctx: ?MetalPrefillRecallCtx = null;
                 if (use_recall_prefill) {
                     const prkv = &(prefill_recall_kv.?);
-                    try encodeMaterializeRecallBlocks(
+                    try encodeMaterializeContiguousRecallBlocksWithHalo(
                         prefill_lin,
                         &enc,
                         cfg,
@@ -4808,6 +4955,7 @@ pub const MetalSession = struct {
                         prefill_tf,
                         arena_ref,
                         e_dec_slice,
+                        BufferSlice.at(arena_ref, prefill_halo_emb_off),
                         BufferSlice.whole(&prefill_rope_buf.?),
                         prefill_max_elig,
                         meta_size,
@@ -6539,7 +6687,9 @@ pub fn forwardTraceMetalWithOptions(
         0;
     const use_trace_recall = trace_max_elig > 0;
     const use_trace_indexer = use_trace_recall and cfg.lightning_indexer_dim > 0;
-    const max_stack_seq = @max(@max(q_counts[1], max_local_win), if (use_trace_recall) trace_max_elig * meta_stride else 0);
+    const trace_halo_blocks: usize = if (trace_max_elig > 1) trace_max_elig - 1 else 0;
+    const trace_recall_rows: usize = if (use_trace_recall) @max(meta_stride, trace_halo_blocks * 2 * meta_stride) else 0;
+    const max_stack_seq = @max(@max(q_counts[1], max_local_win), trace_recall_rows);
 
     var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8())
         try Int8KernelLib.init(device)
@@ -6562,6 +6712,10 @@ pub fn forwardTraceMetalWithOptions(
         0;
     const trace_idx_k_off: u64 = if (use_trace_indexer)
         try scratch_planner.reserveFloats(q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)))
+    else
+        0;
+    const trace_halo_emb_off: u64 = if (use_trace_recall and trace_halo_blocks > 0)
+        try scratch_planner.reserveFloats(trace_halo_blocks * 2 * meta_stride * d_0_dec)
     else
         0;
     const need_f16 = weights.precision == .i8_row_f16;
@@ -6728,7 +6882,7 @@ pub fn forwardTraceMetalWithOptions(
         enc = try cmd.beginComputeEncoder();
         enc_active = true;
 
-        try encodeMaterializeRecallBlocks(
+        try encodeMaterializeContiguousRecallBlocksWithHalo(
             trace_lin,
             &enc,
             cfg,
@@ -6736,6 +6890,7 @@ pub fn forwardTraceMetalWithOptions(
             tf_layout,
             &scratch_buf,
             edec_slice,
+            BufferSlice.at(&scratch_buf, trace_halo_emb_off),
             BufferSlice.whole(&trace_rope_buf.?),
             trace_max_elig,
             meta_stride,

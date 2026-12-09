@@ -169,11 +169,15 @@ pub const BatchedRecallRopeParams = extern struct {
     num_seqs: u32,
     num_blocks: u32,
     block_len: u32,
+    block_stride: u32,
     rope_base: u32,
     n_heads: u32,
     head_dim: u32,
     rope_theta: f32,
     dir: f32,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+    pad2: u32 = 0,
 };
 
 pub const BatchedSwaRecallAttnParams = extern struct {
@@ -217,6 +221,17 @@ pub const MoeTrainParams = extern struct {
     _pad0: u32 = 0,
 };
 
+pub const MoeRouterConsParams = extern struct {
+    m: u32,
+    num_experts: u32,
+    grad_scale: f32,
+    w_l1: f32,
+    beta: f32,
+    write_enc_grad: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
@@ -231,10 +246,11 @@ comptime {
     std.debug.assert(@sizeOf(TopKExtractParams) == 32);
     std.debug.assert(@sizeOf(BatchedSwaRopeParams) == 48);
     std.debug.assert(@sizeOf(BatchedSwaAttnParams) == 48);
-    std.debug.assert(@sizeOf(BatchedRecallRopeParams) == 32);
+    std.debug.assert(@sizeOf(BatchedRecallRopeParams) == 48);
     std.debug.assert(@sizeOf(BatchedSwaRecallAttnParams) == 64);
     std.debug.assert(@sizeOf(TeacherBlockAttnParams) == 32);
     std.debug.assert(@sizeOf(MoeTrainParams) == 32);
+    std.debug.assert(@sizeOf(MoeRouterConsParams) == 32);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -291,6 +307,7 @@ pub const TrainKernelLib = struct {
     moe_train_routed_gate_up_dx_f32: Pipeline,
     moe_train_routed_down_dw_f32: Pipeline,
     moe_train_routed_gate_up_dw_f32: Pipeline,
+    moe_router_cons_loss_grad_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -412,6 +429,8 @@ pub const TrainKernelLib = struct {
         errdefer moe_train_routed_down_dw_f32.deinit();
         var moe_train_routed_gate_up_dw_f32 = try library.createPipeline("moe_train_routed_gate_up_dw_f32");
         errdefer moe_train_routed_gate_up_dw_f32.deinit();
+        var moe_router_cons_loss_grad_f32 = try library.createPipeline("moe_router_cons_loss_grad_f32");
+        errdefer moe_router_cons_loss_grad_f32.deinit();
 
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
@@ -483,6 +502,7 @@ pub const TrainKernelLib = struct {
             .moe_train_routed_gate_up_dx_f32 = moe_train_routed_gate_up_dx_f32,
             .moe_train_routed_down_dw_f32 = moe_train_routed_down_dw_f32,
             .moe_train_routed_gate_up_dw_f32 = moe_train_routed_gate_up_dw_f32,
+            .moe_router_cons_loss_grad_f32 = moe_router_cons_loss_grad_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -496,6 +516,7 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.moe_router_cons_loss_grad_f32.deinit();
         self.moe_train_routed_gate_up_dw_f32.deinit();
         self.moe_train_routed_down_dw_f32.deinit();
         self.moe_train_routed_gate_up_dx_f32.deinit();
@@ -1651,6 +1672,7 @@ pub const TrainKernelLib = struct {
         num_seqs: usize,
         num_blocks: usize,
         block_len: usize,
+        block_stride: usize,
         rope_base: usize,
         n_heads: usize,
         head_dim: usize,
@@ -1664,6 +1686,7 @@ pub const TrainKernelLib = struct {
             .num_seqs = try checkedU32(num_seqs),
             .num_blocks = try checkedU32(num_blocks),
             .block_len = try checkedU32(block_len),
+            .block_stride = try checkedU32(block_stride),
             .rope_base = try checkedU32(rope_base),
             .n_heads = try checkedU32(n_heads),
             .head_dim = try checkedU32(head_dim),
@@ -2291,6 +2314,50 @@ pub const TrainKernelLib = struct {
                 g_w_up.binding(6),
             },
             &.{BytesBinding.fromValue(MoeTrainParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeMoeRouterConsLossGrad(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        r_enc: BufferSlice,
+        p_enc: BufferSlice,
+        r_rec: BufferSlice,
+        p_rec: BufferSlice,
+        d_r_rec: BufferSlice,
+        d_r_enc: BufferSlice,
+        row_loss: BufferSlice,
+        m: usize,
+        num_experts: usize,
+        grad_scale: f32,
+        w_l1: f32,
+        beta: f32,
+        write_enc_grad: bool,
+    ) MetalError!void {
+        if (m == 0 or num_experts == 0) return;
+        const params = MoeRouterConsParams{
+            .m = try checkedU32(m),
+            .num_experts = try checkedU32(num_experts),
+            .grad_scale = grad_scale,
+            .w_l1 = w_l1,
+            .beta = beta,
+            .write_enc_grad = if (write_enc_grad) 1 else 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(m)), @as(u64, 64));
+        try enc.dispatchThreads(
+            &self.moe_router_cons_loss_grad_f32,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                r_enc.binding(0),
+                p_enc.binding(1),
+                r_rec.binding(2),
+                p_rec.binding(3),
+                d_r_rec.binding(4),
+                d_r_enc.binding(5),
+                row_loss.binding(6),
+            },
+            &.{BytesBinding.fromValue(MoeRouterConsParams, &params, 7)},
         );
     }
 };

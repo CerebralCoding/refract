@@ -1116,18 +1116,14 @@ pub fn prefillMultimodalCpu(
                     const layer_stride = max_elig * meta_size * kv_dim;
                     prefill_recall_k = try allocator.alloc(f32, cfg.n_layers * layer_stride);
                     prefill_recall_v = try allocator.alloc(f32, cfg.n_layers * layer_stride);
-                    const rope_starts = try allocator.alloc(usize, max_elig);
-                    defer allocator.free(rope_starts);
-                    for (0..max_elig) |m| rope_starts[m] = m * meta_size + r_1;
-
-                    try photon.ops.materializeRecallBlocksKv(
+                    try photon.ops.materializeContiguousRecallBlocksWithHalo(
                         allocator,
                         cfg,
                         weights_ref.decoder(0),
                         e_dec_prompt[0 .. max_elig * meta_size * d_0_dec],
-                        rope_starts,
                         max_elig,
                         meta_size,
+                        r_1,
                         prefill_recall_k,
                         prefill_recall_v,
                         layer_stride,

@@ -631,17 +631,53 @@ pub fn materializeRecallBlocksKv(
     out_v: []f32,
     out_layer_stride: usize,
 ) Error!void {
-    if (n_blocks == 0) return;
+    return materializeRecallBlocksKvTail(
+        allocator,
+        cfg,
+        dec0_stack,
+        block_embs,
+        block_rope_starts,
+        n_blocks,
+        block_len,
+        block_len,
+        0,
+        out_k,
+        out_v,
+        out_layer_stride,
+    );
+}
+
+/// On-demand independent per-block causal materialization in `dec[1]` with optional causal warm-up halo:
+/// Runs `n_blocks` spans of length `span_len` through `dec[1]` layers `0 .. n_layers - 1` with exact
+/// original global RoPE positions `span_rope_starts[bi] + 0 .. span_len - 1`, writing ONLY the trailing
+/// `keep_tail` tokens' K/V of each span into `out_k` / `out_v` starting at token offset `out_tok_offset`.
+pub fn materializeRecallBlocksKvTail(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    dec0_stack: *const TransformerStackWeights,
+    span_embs: []const f32,
+    span_rope_starts: []const usize,
+    n_blocks: usize,
+    span_len: usize,
+    keep_tail: usize,
+    out_tok_offset: usize,
+    out_k: []f32,
+    out_v: []f32,
+    out_layer_stride: usize,
+) Error!void {
+    if (n_blocks == 0 or keep_tail == 0) return;
+    std.debug.assert(keep_tail <= span_len);
     const d = cfg.d_model;
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
     const q_dim = cfg.n_heads * cfg.head_dim;
     const group_size = cfg.n_heads / cfg.n_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
-    const total_rows = n_blocks * block_len;
+    const total_rows = n_blocks * span_len;
+    const tail_start = span_len - keep_tail;
 
-    std.debug.assert(block_embs.len == total_rows * d);
-    std.debug.assert(block_rope_starts.len == n_blocks);
-    std.debug.assert(out_layer_stride >= total_rows * kv_dim);
+    std.debug.assert(span_embs.len == total_rows * d);
+    std.debug.assert(span_rope_starts.len == n_blocks);
+    std.debug.assert(out_layer_stride >= (out_tok_offset + n_blocks * keep_tail) * kv_dim);
 
     const h = try allocator.alloc(f32, total_rows * d);
     defer allocator.free(h);
@@ -659,10 +695,10 @@ pub fn materializeRecallBlocksKv(
     defer if (need_mid) allocator.free(ctx_buf);
     const sub_out: []f32 = if (need_mid) try allocator.alloc(f32, total_rows * d) else &.{};
     defer if (need_mid) allocator.free(sub_out);
-    const scores: []f32 = if (need_mid) try allocator.alloc(f32, block_len) else &.{};
+    const scores: []f32 = if (need_mid) try allocator.alloc(f32, span_len) else &.{};
     defer if (need_mid) allocator.free(scores);
 
-    @memcpy(h, block_embs);
+    @memcpy(h, span_embs);
 
     for (dec0_stack.layers, 0..) |*layer, li| {
         const attn_norm = try layer.attn_norm.asSliceConst(f32);
@@ -675,13 +711,17 @@ pub fn materializeRecallBlocksKv(
         linear(normed, w_v, null, total_rows, d, kv_dim, v_buf);
 
         for (0..n_blocks) |bi| {
-            const kv_off = bi * block_len * kv_dim;
-            applyRopeInPlace(k_buf[kv_off .. kv_off + block_len * kv_dim], block_len, cfg.n_kv_heads, cfg.head_dim, block_rope_starts[bi], cfg.rope_theta);
+            const kv_off = bi * span_len * kv_dim;
+            applyRopeInPlace(k_buf[kv_off .. kv_off + span_len * kv_dim], span_len, cfg.n_kv_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
         }
 
-        const dst_off = li * out_layer_stride;
-        @memcpy(out_k[dst_off .. dst_off + total_rows * kv_dim], k_buf);
-        @memcpy(out_v[dst_off .. dst_off + total_rows * kv_dim], v_buf);
+        const dst_layer_off = li * out_layer_stride;
+        for (0..n_blocks) |bi| {
+            const src_off = (bi * span_len + tail_start) * kv_dim;
+            const dst_off = dst_layer_off + (out_tok_offset + bi * keep_tail) * kv_dim;
+            @memcpy(out_k[dst_off .. dst_off + keep_tail * kv_dim], k_buf[src_off .. src_off + keep_tail * kv_dim]);
+            @memcpy(out_v[dst_off .. dst_off + keep_tail * kv_dim], v_buf[src_off .. src_off + keep_tail * kv_dim]);
+        }
 
         if (is_last) break;
 
@@ -689,15 +729,15 @@ pub fn materializeRecallBlocksKv(
         const w_o = try layer.w_o.asSliceConst(f32);
         linear(normed, w_q, null, total_rows, d, q_dim, q_buf);
         for (0..n_blocks) |bi| {
-            const q_off = bi * block_len * q_dim;
-            applyRopeInPlace(q_buf[q_off .. q_off + block_len * q_dim], block_len, cfg.n_heads, cfg.head_dim, block_rope_starts[bi], cfg.rope_theta);
+            const q_off = bi * span_len * q_dim;
+            applyRopeInPlace(q_buf[q_off .. q_off + span_len * q_dim], span_len, cfg.n_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
         }
 
-        // Independent per-block causal self-attention within each `block_len`-token block.
+        // Independent per-block causal self-attention within each `span_len`-token span.
         for (0..n_blocks) |bi| {
-            const q_blk_base = bi * block_len * q_dim;
-            const kv_blk_base = bi * block_len * kv_dim;
-            for (0..block_len) |qp| {
+            const q_blk_base = bi * span_len * q_dim;
+            const kv_blk_base = bi * span_len * kv_dim;
+            for (0..span_len) |qp| {
                 for (0..cfg.n_heads) |hd| {
                     const kv_h = hd / group_size;
                     const q_vec = q_buf[q_blk_base + (qp * cfg.n_heads + hd) * cfg.head_dim ..][0..cfg.head_dim];
@@ -743,6 +783,67 @@ pub fn materializeRecallBlocksKv(
         try swigluFfn(allocator, normed, w_gate, w_up, w_down, total_rows, d, cfg.d_ff, sub_out);
         for (0..total_rows * d) |i| h[i] += sub_out[i];
     }
+}
+
+/// Materializes contiguous eligible recall blocks `0 .. max_elig - 1` using a strictly causal
+/// `H = block_len` warm-up halo (`[m-1, m]` for `m > 0`, `0` warm-up for `m == 0`), keeping ONLY
+/// target block `m`'s `block_len` K/V entries in `out_k` / `out_v`.
+pub fn materializeContiguousRecallBlocksWithHalo(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    dec0_stack: *const TransformerStackWeights,
+    all_embs: []const f32,
+    max_elig: usize,
+    block_len: usize,
+    rope_base: usize,
+    out_k: []f32,
+    out_v: []f32,
+    out_layer_stride: usize,
+) Error!void {
+    if (max_elig == 0) return;
+    const d = cfg.d_model;
+    const rope0 = [_]usize{rope_base};
+    try materializeRecallBlocksKvTail(
+        allocator,
+        cfg,
+        dec0_stack,
+        all_embs[0 .. block_len * d],
+        &rope0,
+        1,
+        block_len,
+        block_len,
+        0,
+        out_k,
+        out_v,
+        out_layer_stride,
+    );
+    if (max_elig <= 1) return;
+
+    const halo_blocks = max_elig - 1;
+    const span_len = 2 * block_len;
+    const halo_embs = try allocator.alloc(f32, halo_blocks * span_len * d);
+    defer allocator.free(halo_embs);
+    const halo_ropes = try allocator.alloc(usize, halo_blocks);
+    defer allocator.free(halo_ropes);
+    for (0..halo_blocks) |bi| {
+        const src_off = bi * block_len * d;
+        @memcpy(halo_embs[bi * span_len * d ..][0 .. span_len * d], all_embs[src_off .. src_off + span_len * d]);
+        halo_ropes[bi] = bi * block_len + rope_base;
+    }
+    try materializeRecallBlocksKvTail(
+        allocator,
+        cfg,
+        dec0_stack,
+        halo_embs,
+        halo_ropes,
+        halo_blocks,
+        span_len,
+        block_len,
+        block_len,
+        out_k,
+        out_v,
+        out_layer_stride,
+    );
 }
 
 /// Single-layer split-region SWA attention for `dec[1]` (ADR-0002):

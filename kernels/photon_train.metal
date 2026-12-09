@@ -162,11 +162,15 @@ struct BatchedRecallRopeParams {
     uint num_seqs;
     uint num_blocks;
     uint block_len;
+    uint block_stride;
     uint rope_base;
     uint n_heads;
     uint head_dim;
     float rope_theta;
     float dir;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
 struct BatchedSwaRecallAttnParams {
@@ -208,6 +212,17 @@ struct MoeTrainParams {
     uint norm_topk_prob;
     float lb_grad_scale;
     uint _pad0;
+};
+
+struct MoeRouterConsParams {
+    uint m;
+    uint num_experts;
+    float grad_scale;
+    float w_l1;
+    float beta;
+    uint write_enc_grad;
+    uint _pad0;
+    uint _pad1;
 };
 
 // ---------------------------------------------------------------------------
@@ -3002,7 +3017,7 @@ kernel void batched_recall_block_rope_f32(
     const uint row_in_seq = flat_row % blk_rows;
     const uint m = row_in_seq / params.block_len;
     const uint b = row_in_seq % params.block_len;
-    const float pos = float(m * params.block_len + b + params.rope_base);
+    const float pos = float(m * params.block_stride + b + params.rope_base);
 
     const float exponent = float(2u * pair_idx) / float(params.head_dim);
     const float inv_freq = 1.0f / pow(params.rope_theta, exponent);
@@ -4204,5 +4219,87 @@ kernel void moe_train_routed_gate_up_dw_f32(
     const size_t w_idx = ((size_t)e * d_exp + (size_t)h) * d + (size_t)k;
     g_w_gate[w_idx] += acc_g;
     g_w_up[w_idx] += acc_u;
+}
+
+// ---------------------------------------------------------------------------
+// Rung 9B: Coarse-MoE Router-Consistency Loss & Analytic Gradient (FP32)
+//   L_row = KL(p_enc || p_rec) + w_l1 * (1/E) * sum_e SmoothL1(r_rec[e] - r_enc[e], beta)
+//   Exact dL/dr_rec[e] = grad_scale * ((p_rec[e] - p_enc[e]) + w_l1 * dSmoothL1 / E)
+//   Optional dL/dr_enc[e] (when write_enc_grad != 0) for full-graph gradient checks.
+// ---------------------------------------------------------------------------
+
+kernel void moe_router_cons_loss_grad_f32(
+    device const float* r_enc [[buffer(0)]],
+    device const float* p_enc [[buffer(1)]],
+    device const float* r_rec [[buffer(2)]],
+    device const float* p_rec [[buffer(3)]],
+    device float* d_r_rec [[buffer(4)]],
+    device float* d_r_enc [[buffer(5)]],
+    device float* row_loss [[buffer(6)]],
+    constant MoeRouterConsParams& params [[buffer(7)]],
+    uint row [[thread_position_in_grid]]
+) {
+    if (row >= params.m) return;
+    const uint E = params.num_experts;
+    const size_t base = (size_t)row * (size_t)E;
+    device const float* re = r_enc + base;
+    device const float* pe = p_enc + base;
+    device const float* rr = r_rec + base;
+    device const float* pr = p_rec + base;
+    device float* dr = d_r_rec + base;
+    device float* de = d_r_enc + base;
+
+    float max_e = -INFINITY;
+    float max_r = -INFINITY;
+    for (uint e = 0u; e < E; ++e) {
+        if (re[e] > max_e) max_e = re[e];
+        if (rr[e] > max_r) max_r = rr[e];
+    }
+    float sum_e = 0.0f;
+    float sum_r = 0.0f;
+    for (uint e = 0u; e < E; ++e) {
+        sum_e += exp(re[e] - max_e);
+        sum_r += exp(rr[e] - max_r);
+    }
+    const float lse_e = max_e + log(sum_e);
+    const float lse_r = max_r + log(sum_r);
+
+    const float inv_e = 1.0f / float(E);
+    const float beta = params.beta;
+    float kl = 0.0f;
+    float l1_sum = 0.0f;
+    for (uint e = 0u; e < E; ++e) {
+        const float log_pe = re[e] - lse_e;
+        const float log_pr = rr[e] - lse_r;
+        kl += pe[e] * (log_pe - log_pr);
+
+        const float diff = rr[e] - re[e];
+        const float ad = fabs(diff);
+        float l1_v = 0.0f;
+        float g_l1 = 0.0f;
+        if (ad < beta) {
+            l1_v = 0.5f * diff * diff / beta;
+            g_l1 = (diff / beta) * inv_e;
+        } else {
+            l1_v = ad - 0.5f * beta;
+            g_l1 = ((diff >= 0.0f) ? 1.0f : -1.0f) * inv_e;
+        }
+        l1_sum += l1_v;
+        dr[e] = params.grad_scale * ((pr[e] - pe[e]) + params.w_l1 * g_l1);
+    }
+    row_loss[row] = kl + params.w_l1 * (l1_sum * inv_e);
+
+    if (params.write_enc_grad != 0u) {
+        for (uint e = 0u; e < E; ++e) {
+            const float log_pe = re[e] - lse_e;
+            const float log_pr = rr[e] - lse_r;
+            const float diff = rr[e] - re[e];
+            const float ad = fabs(diff);
+            const float g_l1 = (ad < beta)
+                ? ((diff / beta) * inv_e)
+                : (((diff >= 0.0f) ? 1.0f : -1.0f) * inv_e);
+            de[e] = params.grad_scale * (pe[e] * (log_pe - log_pr - kl) - params.w_l1 * g_l1);
+        }
+    }
 }
 

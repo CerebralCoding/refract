@@ -68,6 +68,17 @@ struct KvCacheAppendParams {
     uint _pad;
 };
 
+struct KvCacheAppendTailParams {
+    uint num_blocks;
+    uint span_len;
+    uint keep_tail;
+    uint n_kv_heads;
+    uint head_dim;
+    uint cache_offset;
+    uint max_seq;
+    uint _pad;
+};
+
 struct CausalSdpaParams {
     uint q_len;
     uint kv_len;
@@ -653,6 +664,36 @@ kernel void kv_cache_append_f32(
         return;
     }
     const size_t src_idx = (size_t)s * kv_row_dim + col;
+    const size_t dst_idx = (size_t)dst_pos * kv_row_dim + col;
+    k_cache[dst_idx] = k_in[src_idx];
+    v_cache[dst_idx] = v_in[src_idx];
+}
+
+// Writes ONLY the trailing `keep_tail` rows of each `span_len`-row recall block into
+// `k_cache`/`v_cache[cache_offset .. cache_offset + num_blocks * keep_tail)` (zero-parameter causal halo).
+kernel void kv_cache_append_strided_tail_f32(
+    device const float* k_in [[buffer(0)]],
+    device const float* v_in [[buffer(1)]],
+    device float* k_cache [[buffer(2)]],
+    device float* v_cache [[buffer(3)]],
+    constant KvCacheAppendTailParams& params [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const size_t kv_row_dim = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t col = (size_t)gid.x;
+    const uint out_s = gid.y;
+    const uint total_out = params.num_blocks * params.keep_tail;
+    if (col >= kv_row_dim || out_s >= total_out) {
+        return;
+    }
+    const uint dst_pos = params.cache_offset + out_s;
+    if (dst_pos >= params.max_seq) {
+        return;
+    }
+    const uint bi = out_s / params.keep_tail;
+    const uint ti = out_s % params.keep_tail;
+    const uint src_s = bi * params.span_len + (params.span_len - params.keep_tail) + ti;
+    const size_t src_idx = (size_t)src_s * kv_row_dim + col;
     const size_t dst_idx = (size_t)dst_pos * kv_row_dim + col;
     k_cache[dst_idx] = k_in[src_idx];
     v_cache[dst_idx] = v_in[src_idx];

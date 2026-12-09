@@ -38,9 +38,9 @@
 
 ---
 
-## 3. Unofficial PHOTON Implementations (V1–V4 — Quarantined to `photon-verify` ONLY)
+## 3. Unofficial PHOTON Implementations (V1–V5 — Quarantined to Verifiers ONLY)
 
-> **STRICT ISOLATION:** Only `photon-verify` accessed metadata/permitted docs below. No other agent accessed V1–V4 source trees. Zero code, comments, identifiers, or weights from V1–V4 exist in Refract.
+> **STRICT ISOLATION:** Only `photon-verify` (V1–V4) and `nefon-verify` (V5 / V5-HF) accessed metadata/permitted docs below. No other agent accessed V1–V5 source trees. Zero code, comments, identifiers, or weights from V1–V5 exist in Refract.
 
 | Source ID | Repository / Hub | Canonical URL | Access Date | Pinned SHA / Revision | Verified License | Inspection Scope & Enforcement |
 |---|---|---|---|---|---|---|
@@ -48,6 +48,8 @@
 | **V2** | `Chiytako/photon-experiment` | `https://github.com/Chiytako/photon-experiment` | 2026-12-08 | `971d080ac8f8fd6ec1ce27a79db28644a7e3e889` (`main`, `2026-07-10T04:04:40Z`) | **None / Unspecified** (`license: null`, no `LICENSE` file → **All Rights Reserved**) | **HARD STOP before source code.** Metadata, tree listing, `README.md`, commit messages ONLY; **zero source code inspected**. |
 | **V3** | `kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver` | `https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver` | 2026-12-08 | `efd1df053737df94b5e3160e5e486eada078c938` (`main`, pushed `2026-12-08T07:43:10Z`) | **PHOTON Rebuilt Noncommercial No-Fee License 1.2** (`NOASSERTION`; prohibits commercial/commercially-oriented use; sticky noncommercial derivative restriction; no patent grant) | **HARD STOP at `LICENSE` & `README.md`.** Zero source code, converter, or runtime files inspected; **strictly prohibited** in Refract. |
 | **V4** | `Kiyo1130/Inkling2-mini-unlock-PHOTON` | `https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON` | 2026-12-08 | `c305031e8c39d60571055dec1a78128ebb2d6533` (`2026-12-07T06:44:51Z`) | **None / Unspecified** on HF card (couples third-party GGUF base model + V3 noncommercial runtime; ~35.29 GB) | **Metadata / card / `SHA256SUMS` ONLY** (upstream recorded `.photon` digest `c22cad7d2218b2842ac0fda60468b59d281d0527fe50f9e3ffcd63bec9eef2f3`, unverified). **Zero weights downloaded.** |
+| **V5** | `catonooka/nefon` | `https://github.com/catonooka/nefon` | 2026-12-09 | `19af3c85d5f08f947cd199f681b07b8c4fd79408` (`main`, `2026-12-07T17:39:03Z`) | **MIT** (`LICENSE` SHA-256 `27324cd12aa2f28cca8455d57ec532a855c7a7d7709aeff7fa4183ed1c5fc92b`; no `NOTICE` file; credits MIT vendored HTTP/JSON headers, PCRE2, ExLlamaV3) | `nefon-verify` inspected metadata, tree, `LICENSE`, root & subproject `README.md`, and high-level adapter/engine contracts in isolated scratch only. C++20/CUDA single-GPU EXL3 Qwen4 serving engine with prefill-only `8×` sidecar adapter (not native hierarchical `RecGen`). **No code reuse.** |
+| **V5-HF** | `catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold` | `https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold` | 2026-12-09 | `a5a555ec71afb17b0f0f57f43500e401bb113672` (`2026-12-07T17:13:02Z`) | **Apache-2.0** (declared on HF card; card SHA-256 `7b47b23e12885412049a9e1822f26e3b47b59ff3cc5234c352938b3d827c5863`) | **Metadata / card ONLY** (pre-distilled Qwen4 sidecar adapters). **Zero weights downloaded.** |
 
 ---
 

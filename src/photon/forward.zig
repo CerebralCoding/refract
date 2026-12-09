@@ -383,18 +383,14 @@ pub fn forward(
                         const layer_stride = max_elig * meta_size * kv_dim;
                         recall_k_buf = try allocator.alloc(f32, cfg.n_layers * layer_stride);
                         recall_v_buf = try allocator.alloc(f32, cfg.n_layers * layer_stride);
-                        const rope_starts = try allocator.alloc(usize, max_elig);
-                        defer allocator.free(rope_starts);
-                        for (0..max_elig) |m| rope_starts[m] = m * meta_size + r_l;
-
-                        try ops.materializeRecallBlocksKv(
+                        try ops.materializeContiguousRecallBlocksWithHalo(
                             allocator,
                             cfg,
                             &weights.levels[0].decoder,
                             e_dec_slice[0 .. max_elig * meta_size * d_dec],
-                            rope_starts,
                             max_elig,
                             meta_size,
+                            r_l,
                             recall_k_buf,
                             recall_v_buf,
                             layer_stride,

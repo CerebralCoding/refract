@@ -58,6 +58,8 @@ const CliOptions = struct {
     moe_norm_topk_prob: bool = true,
     moe_alpha_lb: f32 = 0.01,
     moe_lr_scale: f32 = 1.0,
+    moe_router_cons_weight: f32 = 0.0,
+    moe_router_cons_l1: f32 = 0.5,
     needle_eval: bool = false,
     needle_eval_trials: usize = 64,
     needle_mix_ratio: f32 = 0.0,
@@ -226,6 +228,16 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.moe_lr_scale = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.moe_lr_scale) or opts.moe_lr_scale < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--moe-router-cons-weight")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_router_cons_weight = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.moe_router_cons_weight) or opts.moe_router_cons_weight < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--moe-router-cons-l1")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_router_cons_l1 = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.moe_router_cons_l1) or opts.moe_router_cons_l1 < 0.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--needle-eval")) {
             opts.needle_eval = true;
         } else if (std.mem.eql(u8, arg, "--needle-eval-trials")) {
@@ -1543,6 +1555,8 @@ pub fn main(init: std.process.Init) !void {
             .rec_ema_decay = opts.rec_ema_decay,
         },
         .moe_alpha_lb = opts.moe_alpha_lb,
+        .moe_router_cons_weight = opts.moe_router_cons_weight,
+        .moe_router_cons_l1_weight = opts.moe_router_cons_l1,
     };
 
     // Optional GPU-vs-CPU 1-step speedup benchmark (CPU vs Metal FP32 vs Metal BF16-NAX)
@@ -2095,6 +2109,8 @@ fn runLongContextAudit(
     const long_on = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, false);
     const long_moe_lb = eval_eng.last_moe_lb_loss;
     const long_moe_ent = eval_eng.last_moe_entropy;
+    const long_moe_rc = eval_eng.last_moe_router_cons_loss;
+    const long_moe_agree = eval_eng.last_moe_router_agree;
     const long_k0: ?refract.training.EvalMetrics = if (weights.config.sparse_recall_top_k > 0)
         try eval_eng.evalWindowsMetalWithRecall(long_windows, cos_cfg, 4, false, 0)
     else
@@ -2136,12 +2152,14 @@ fn runLongContextAudit(
     }
     if (weights.config.hasCoarseMoE()) {
         const max_ent = @log(@as(f64, @floatFromInt(weights.config.moe_num_experts)));
-        try out.print("  enc[{d}] MoE routing stats   : moe_lb={d:.4}  entropy={d:.4}/{d:.4} ({d:.1}% of uniform)\n", .{
+        try out.print("  enc[{d}] MoE routing stats   : moe_lb={d:.4}  entropy={d:.4}/{d:.4} ({d:.1}% of uniform)  router_cons={d:.4}  top_k_agree={d:.2}%\n", .{
             weights.config.num_levels,
             long_moe_lb,
             long_moe_ent,
             max_ent,
             if (max_ent > 0.0) (long_moe_ent / max_ent) * 100.0 else 0.0,
+            long_moe_rc,
+            long_moe_agree * 100.0,
         });
     }
     try out.print("  val_nll_{d} (conv[1] ZEROED): {d:.4}  val_ppl_{d}_no_coarse = {d:.3}  (delta_nll={s}{d:.4}, delta_ppl={s}{d:.3} / {s}{d:.2}%)\n", .{
