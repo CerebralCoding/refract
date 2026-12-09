@@ -107,6 +107,8 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
         .top_encoder_loops = cfg.top_encoder_loops,
         .mtp_num_heads = cfg.mtp_num_heads,
         .sparse_recall_top_k = cfg.sparse_recall_top_k,
+        .lightning_indexer_dim = cfg.lightning_indexer_dim,
+        .lightning_indexer_heads = cfg.lightning_indexer_heads,
     });
 }
 
@@ -173,6 +175,8 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             .top_encoder_loops = meta.top_encoder_loops,
             .mtp_num_heads = meta.mtp_num_heads,
             .sparse_recall_top_k = meta.sparse_recall_top_k,
+            .lightning_indexer_dim = meta.lightning_indexer_dim,
+            .lightning_indexer_heads = meta.lightning_indexer_heads,
         },
     );
 }
@@ -234,6 +238,14 @@ pub fn populateWriter(writer: *model.CheckpointWriter, weights: *const photon.Ph
         for (projs, 0..) |*proj, head_i| {
             try stageNamedTensor(writer, "mtp.head.{d}.proj", .{head_i}, proj);
         }
+    }
+    if (weights.config.lightning_indexer_dim > 0) {
+        const w_q = &(weights.indexer_w_q orelse return error.MissingTensor);
+        const w_k = &(weights.indexer_w_k orelse return error.MissingTensor);
+        const w_head = &(weights.indexer_w_head orelse return error.MissingTensor);
+        try stageNamedTensor(writer, "indexer.w_q", .{}, w_q);
+        try stageNamedTensor(writer, "indexer.w_k", .{}, w_k);
+        try stageNamedTensor(writer, "indexer.w_head", .{}, w_head);
     }
 
     for (weights.levels, 0..) |*lvl_w, lvl| {
@@ -368,6 +380,15 @@ pub fn loadWeightsFromReader(
         for (projs, 0..) |*proj, head_i| {
             try copyNamedTensor(reader, "mtp.head.{d}.proj", .{head_i}, proj);
         }
+    }
+    if (weights.indexer_w_q) |*w_q| {
+        try copyNamedTensor(reader, "indexer.w_q", .{}, w_q);
+    }
+    if (weights.indexer_w_k) |*w_k| {
+        try copyNamedTensor(reader, "indexer.w_k", .{}, w_k);
+    }
+    if (weights.indexer_w_head) |*w_head| {
+        try copyNamedTensor(reader, "indexer.w_head", .{}, w_head);
     }
 
     for (weights.levels, 0..) |*lvl_w, lvl| {

@@ -452,6 +452,10 @@ pub const PhotonWeights = struct {
     top_enc_loop_out_alpha: ?HostTensor = null, // [1] when top_encoder_loops > 1 (init 0 -> tanh=0.0)
     /// Optional parallel MTP projection matrices `[D_0_dec, 2 * D_0_dec]` for `i in 0..mtp_num_heads` (ADR-0005).
     mtp_head_projs: ?[]HostTensor = null,
+    /// Optional trainable Lightning Indexer weights (ADR-0007): present iff `lightning_indexer_dim > 0`.
+    indexer_w_q: ?HostTensor = null, // [D_idx, D_L]
+    indexer_w_k: ?HostTensor = null, // [D_idx, D_L]
+    indexer_w_head: ?HostTensor = null, // [H_idx]
     levels: []LevelWeights, // length L (0-based lvl = l - 1)
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: PhotonConfig) Error!PhotonWeights {
@@ -502,6 +506,26 @@ pub const PhotonWeights = struct {
             allocator.free(projs);
         };
 
+        var indexer_w_q: ?HostTensor = if (cfg.lightning_indexer_dim > 0)
+            try HostTensor.allocZeroed(allocator, .f32, &.{ @as(usize, cfg.lightning_indexer_dim), cfg.d_model })
+        else
+            null;
+        errdefer if (indexer_w_q) |*t| t.deinit();
+
+        var indexer_w_k: ?HostTensor = if (cfg.lightning_indexer_dim > 0)
+            try HostTensor.allocZeroed(allocator, .f32, &.{ @as(usize, cfg.lightning_indexer_dim), cfg.d_model })
+        else
+            null;
+        errdefer if (indexer_w_k) |*t| t.deinit();
+
+        var indexer_w_head: ?HostTensor = if (cfg.lightning_indexer_dim > 0) blk: {
+            var h_t = try HostTensor.allocZeroed(allocator, .f32, &.{@as(usize, cfg.lightning_indexer_heads)});
+            const init_val: f32 = 1.0 / @as(f32, @floatFromInt(cfg.lightning_indexer_heads));
+            @memset(h_t.asSliceMut(f32) catch unreachable, init_val);
+            break :blk h_t;
+        } else null;
+        errdefer if (indexer_w_head) |*t| t.deinit();
+
         const levels = try allocator.alloc(LevelWeights, cfg.num_levels);
         var initialized: usize = 0;
         errdefer {
@@ -524,6 +548,9 @@ pub const PhotonWeights = struct {
             .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
             .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
             .mtp_head_projs = mtp_head_projs,
+            .indexer_w_q = indexer_w_q,
+            .indexer_w_k = indexer_w_k,
+            .indexer_w_head = indexer_w_head,
             .levels = levels,
         };
     }
@@ -572,6 +599,24 @@ pub const PhotonWeights = struct {
             allocator.free(projs);
         };
 
+        var indexer_w_q: ?HostTensor = if (self.indexer_w_q) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (indexer_w_q) |*t| t.deinit();
+
+        var indexer_w_k: ?HostTensor = if (self.indexer_w_k) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (indexer_w_k) |*t| t.deinit();
+
+        var indexer_w_head: ?HostTensor = if (self.indexer_w_head) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (indexer_w_head) |*t| t.deinit();
+
         const levels = try allocator.alloc(LevelWeights, self.levels.len);
         var initialized: usize = 0;
         errdefer {
@@ -594,6 +639,9 @@ pub const PhotonWeights = struct {
             .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
             .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
             .mtp_head_projs = mtp_head_projs,
+            .indexer_w_q = indexer_w_q,
+            .indexer_w_k = indexer_w_k,
+            .indexer_w_head = indexer_w_head,
             .levels = levels,
         };
     }
@@ -609,6 +657,9 @@ pub const PhotonWeights = struct {
             for (projs) |*p| p.deinit();
             self.allocator.free(projs);
         }
+        if (self.indexer_w_q) |*t| t.deinit();
+        if (self.indexer_w_k) |*t| t.deinit();
+        if (self.indexer_w_head) |*t| t.deinit();
         for (self.levels) |*lw| lw.deinit();
         self.allocator.free(self.levels);
     }
@@ -631,6 +682,15 @@ pub const PhotonWeights = struct {
             for (projs) |*p| {
                 sum += @intCast(p.desc.numel() catch unreachable);
             }
+        }
+        if (self.indexer_w_q) |*t| {
+            sum += @intCast(t.desc.numel() catch unreachable);
+        }
+        if (self.indexer_w_k) |*t| {
+            sum += @intCast(t.desc.numel() catch unreachable);
+        }
+        if (self.indexer_w_head) |*t| {
+            sum += @intCast(t.desc.numel() catch unreachable);
         }
         for (self.levels) |*lw| {
             sum += lw.totalParams();

@@ -142,6 +142,14 @@ pub fn initSyntheticWeights(
         }
     }
 
+    if (cfg.lightning_indexer_dim > 0) {
+        const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.d_model)));
+        fillNormal(try w.indexer_w_q.?.asSliceMut(f32), &rng, idx_scale);
+        fillNormal(try w.indexer_w_k.?.asSliceMut(f32), &rng, idx_scale);
+        const h_val: f32 = 1.0 / @as(f32, @floatFromInt(cfg.lightning_indexer_heads));
+        @memset(try w.indexer_w_head.?.asSliceMut(f32), h_val);
+    }
+
     return w;
 }
 

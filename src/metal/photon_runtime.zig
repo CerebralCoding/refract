@@ -1784,6 +1784,8 @@ const DecodeArenaLayout = struct {
     has_mtp: bool = false,
     recall_emb: u64 = 0,
     has_recall: bool = false,
+    indexer_q: u64 = 0,
+    has_indexer: bool = false,
     total_bytes: usize,
 
     fn plan(
@@ -1854,6 +1856,8 @@ const DecodeArenaLayout = struct {
         const mtp_verify_h = if (has_mtp) try planner.reserveFloats((1 + mtp_k) * d_0_dec) else 0;
         const has_recall = recall_max_rows > 0;
         const recall_emb = if (has_recall) try planner.reserveFloats(recall_max_rows * d_0_dec) else 0;
+        const has_indexer = effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0;
+        const indexer_q = if (has_indexer) try planner.reserveFloats(@intCast(cfg.lightning_indexer_dim)) else 0;
 
         return .{
             .tf = tf,
@@ -1877,6 +1881,8 @@ const DecodeArenaLayout = struct {
             .has_mtp = has_mtp,
             .recall_emb = recall_emb,
             .has_recall = has_recall,
+            .indexer_q = indexer_q,
+            .has_indexer = has_indexer,
             .total_bytes = planner.totalBytes(),
         };
     }
@@ -1928,6 +1934,9 @@ pub const MetalSession = struct {
     recall_scores_readback: ?Buffer = null,
     recall_tok_buf: ?Buffer = null,
     recall_rope_buf: ?Buffer = null,
+    // Optional O(T/B) private GPU Lightning Indexer key cache (ADR-0007)
+    indexer_k_buf: ?Buffer = null,
+    indexer_k_len: usize = 0,
 
     // Host open-token bookkeeping
     open_tokens: []u32,
@@ -2102,6 +2111,12 @@ pub const MetalSession = struct {
             null;
         errdefer if (recall_rope_buf) |*b| b.deinit();
 
+        var indexer_k_buf: ?Buffer = if (effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0 and enc_kv[top_lvl].capacity > 0)
+            try device.allocPrivate(enc_kv[top_lvl].capacity * @as(usize, @intCast(cfg.lightning_indexer_dim)) * @sizeOf(f32))
+        else
+            null;
+        errdefer if (indexer_k_buf) |*b| b.deinit();
+
         const open_tokens = try allocator.alloc(u32, cfg.chunk_sizes[0]);
         errdefer allocator.free(open_tokens);
         @memset(open_tokens, 0);
@@ -2203,6 +2218,8 @@ pub const MetalSession = struct {
             .recall_scores_readback = recall_scores_readback,
             .recall_tok_buf = recall_tok_buf,
             .recall_rope_buf = recall_rope_buf,
+            .indexer_k_buf = indexer_k_buf,
+            .indexer_k_len = 0,
             .open_tokens = open_tokens,
             .open_tokens_len = 0,
             .open_enc_states = open_enc_states,
@@ -2244,6 +2261,7 @@ pub const MetalSession = struct {
         if (self.recall_scores_readback) |*b| b.deinit();
         if (self.recall_tok_buf) |*b| b.deinit();
         if (self.recall_rope_buf) |*b| b.deinit();
+        if (self.indexer_k_buf) |*b| b.deinit();
         self.history_tokens.deinit(self.allocator);
 
         self.allocator.free(self.open_tokens);
@@ -2427,6 +2445,12 @@ pub const MetalSession = struct {
             try rkv.ensureAllocated(self.device);
             rkv.reset();
         }
+        if (self.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0 and self.enc_kv[num_levels - 1].capacity > 0 and self.indexer_k_buf == null) {
+            self.indexer_k_buf = try self.device.allocPrivate(
+                self.enc_kv[num_levels - 1].capacity * @as(usize, @intCast(cfg.lightning_indexer_dim)) * @sizeOf(f32),
+            );
+        }
+        self.indexer_k_len = 0;
         self.history_tokens.clearRetainingCapacity();
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
@@ -2471,6 +2495,11 @@ pub const MetalSession = struct {
         for (self.dec_kv) |*c| c.release();
         if (self.swa_kv) |*skv| skv.release();
         if (self.recall_kv) |*rkv| rkv.release();
+        if (self.indexer_k_buf) |*b| {
+            b.deinit();
+            self.indexer_k_buf = null;
+        }
+        self.indexer_k_len = 0;
         self.history_tokens.clearAndFree(self.allocator);
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
@@ -2483,6 +2512,50 @@ pub const MetalSession = struct {
         self.meta_pending_len = 0;
         self.open_bottleneck_len = 0;
         self.retained_tokens.clearAndFree(self.allocator);
+    }
+
+    /// Projects a newly committed top-level encoder state `X_{g-1}^(L)` into the Lightning
+    /// Indexer key cache `indexer_k_buf[pos]` and query scratch `indexer_q`, then computes
+    /// causal ReLU-dot routing scores into `recall_scores_readback` (ADR-0007).
+    fn encodeLightningIndexerTopStep(
+        self: *MetalSession,
+        enc: *ComputeEncoder,
+        top_state: BufferSlice,
+    ) RuntimeError!void {
+        const cfg = &self.weights.config;
+        if (self.effective_sparse_recall_k == 0 or cfg.lightning_indexer_dim == 0) return;
+        const k_buf = &(self.indexer_k_buf orelse return);
+        const scores_buf = &(self.recall_scores_readback orelse return);
+        const top_lvl = cfg.num_levels - 1;
+        const pos = self.indexer_k_len;
+        if (pos >= self.enc_kv[top_lvl].capacity) return error.ContextLengthExceeded;
+
+        const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+        const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+        const d_h_idx: usize = d_idx / h_idx;
+        const k_dst = BufferSlice.at(k_buf, @as(u64, @intCast(pos * d_idx)) * @sizeOf(f32));
+        const q_dst = BufferSlice.at(&self.decode_arena, self.decode_layout.indexer_q);
+
+        try self.kernels.encodeLinear(enc, top_state, self.weights.indexerWK().?, null, k_dst, 1, d_idx, cfg.d_model);
+        try self.kernels.encodeLinear(enc, top_state, self.weights.indexerWQ().?, null, q_dst, 1, d_idx, cfg.d_model);
+        enc.memoryBarrier();
+
+        self.indexer_k_len = pos + 1;
+        try self.kernels.encodeLightningIndexerScores(
+            enc,
+            q_dst,
+            BufferSlice.whole(k_buf),
+            self.weights.indexerWHead().?,
+            BufferSlice.whole(scores_buf),
+            1,
+            self.indexer_k_len,
+            pos,
+            h_idx,
+            d_h_idx,
+            self.indexer_k_len,
+        );
+        enc.memoryBarrier();
+        self.recall_scores_pending_meta_g = self.indexer_k_len;
     }
 
     /// Encodes top-down converter + bounded local decoder prefix prefill from `start_lvl` down to `0`
@@ -3647,6 +3720,7 @@ pub const MetalSession = struct {
         var prefill_chunk_normed_off: u64 = 0;
         var prefill_f16_off: u64 = 0;
         var prefill_has_f16 = false;
+        var prefill_idx_q_off: u64 = 0;
         var prefill_enc_offs: [MAX_LEVELS]u64 = @splat(0);
 
         const use_swa_prefill = cfg.local_swa_window > 0 and active_prompt.len > 0;
@@ -3658,6 +3732,7 @@ pub const MetalSession = struct {
         else
             0;
         const use_recall_prefill = prefill_max_elig > 0;
+        const use_indexer_recall = self.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0;
 
         if (self.effective_sparse_recall_k > 0) {
             self.history_tokens.clearRetainingCapacity();
@@ -3731,6 +3806,9 @@ pub const MetalSession = struct {
             if (use_recall_prefill) {
                 const recall_mat_rows = prefill_max_elig * meta_size;
                 if (recall_mat_rows > max_tf_seq) max_tf_seq = recall_mat_rows;
+                if (use_indexer_recall and q_counts[num_levels] > 0) {
+                    prefill_idx_q_off = try planner.reserveFloats(q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)));
+                }
             }
             prefill_tf = try TransformerScratchLayout.reserve(&planner, cfg, max_tf_seq);
 
@@ -3855,7 +3933,7 @@ pub const MetalSession = struct {
                 self.counters.chunker_prefill_invocations[lvl] += @intCast(num_full);
 
                 const enc_out_slice = BufferSlice.at(arena_ref, prefill_enc_offs[lvl]);
-                const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and prefill_scores_buf != null)
+                const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and prefill_scores_buf != null and !use_indexer_recall)
                     BufferSlice.whole(&prefill_scores_buf.?)
                 else
                     null;
@@ -3874,6 +3952,51 @@ pub const MetalSession = struct {
                     num_full,
                     top_scores_slice,
                 );
+                if (lvl == top_lvl and use_indexer_recall and self.indexer_k_buf != null) {
+                    const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+                    const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+                    const d_h_idx: usize = d_idx / h_idx;
+                    const idx_k_slice = BufferSlice.whole(&self.indexer_k_buf.?);
+                    try self.kernels.encodeLinear(
+                        &enc,
+                        enc_out_slice,
+                        self.weights.indexerWK().?,
+                        null,
+                        idx_k_slice,
+                        num_full,
+                        d_idx,
+                        d_model,
+                    );
+                    self.indexer_k_len = num_full;
+                    if (use_recall_prefill and prefill_scores_buf != null) {
+                        const idx_q_slice = BufferSlice.at(arena_ref, prefill_idx_q_off);
+                        try self.kernels.encodeLinear(
+                            &enc,
+                            enc_out_slice,
+                            self.weights.indexerWQ().?,
+                            null,
+                            idx_q_slice,
+                            num_full,
+                            d_idx,
+                            d_model,
+                        );
+                        enc.memoryBarrier();
+                        try self.kernels.encodeLightningIndexerScores(
+                            &enc,
+                            idx_q_slice,
+                            idx_k_slice,
+                            self.weights.indexerWHead().?,
+                            BufferSlice.whole(&prefill_scores_buf.?),
+                            num_full,
+                            num_full,
+                            0,
+                            h_idx,
+                            d_h_idx,
+                            num_full,
+                        );
+                    }
+                    enc.memoryBarrier();
+                }
                 self.counters.encoder_invocations[lvl] += @intCast(num_full);
                 self.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
                 self.counters.cache_updates[lvl] += @intCast(num_full);
@@ -4539,7 +4662,7 @@ pub const MetalSession = struct {
                 .decode => self.counters.chunker_decode_invocations[0] += 1,
             }
 
-            const top_scores_l0: ?BufferSlice = if (top_lvl == 0 and self.recall_scores_readback != null)
+            const top_scores_l0: ?BufferSlice = if (top_lvl == 0 and self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
                 BufferSlice.whole(&self.recall_scores_readback.?)
             else
                 null;
@@ -4560,6 +4683,8 @@ pub const MetalSession = struct {
             );
             if (top_scores_l0 != null) {
                 self.recall_scores_pending_meta_g = self.enc_kv[0].len;
+            } else if (top_lvl == 0 and cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+                try self.encodeLightningIndexerTopStep(enc, enc_vec_slice);
             }
             self.counters.encoder_invocations[0] += 1;
             switch (phase) {
@@ -4619,7 +4744,7 @@ pub const MetalSession = struct {
                     .decode => self.counters.chunker_decode_invocations[lvl] += 1,
                 }
 
-                const top_scores_lvl: ?BufferSlice = if (lvl == top_lvl and self.recall_scores_readback != null)
+                const top_scores_lvl: ?BufferSlice = if (lvl == top_lvl and self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
                     BufferSlice.whole(&self.recall_scores_readback.?)
                 else
                     null;
@@ -4640,6 +4765,8 @@ pub const MetalSession = struct {
                 );
                 if (top_scores_lvl != null) {
                     self.recall_scores_pending_meta_g = self.enc_kv[lvl].len;
+                } else if (lvl == top_lvl and cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+                    try self.encodeLightningIndexerTopStep(enc, enc_vec_slice);
                 }
                 self.counters.encoder_invocations[lvl] += 1;
                 switch (phase) {
@@ -4909,7 +5036,7 @@ pub const MetalSession = struct {
             self.counters.chunker_invocations[lvl] += @intCast(num_chunks);
             self.counters.chunker_decode_invocations[lvl] += @intCast(num_chunks);
 
-            const top_scores_meta: ?BufferSlice = if (lvl == top_lvl and self.recall_scores_readback != null)
+            const top_scores_meta: ?BufferSlice = if (lvl == top_lvl and self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
                 BufferSlice.whole(&self.recall_scores_readback.?)
             else
                 null;
@@ -4930,6 +5057,8 @@ pub const MetalSession = struct {
             );
             if (top_scores_meta != null) {
                 self.recall_scores_pending_meta_g = self.enc_kv[lvl].len;
+            } else if (lvl == top_lvl and cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+                try self.encodeLightningIndexerTopStep(enc, next_dst);
             }
             self.counters.encoder_invocations[lvl] += @intCast(num_chunks);
             self.counters.enc_decode_invocations[lvl] += @intCast(num_chunks);
@@ -5169,7 +5298,7 @@ pub const MetalSession = struct {
             self.counters.chunker_invocations[0] += 1;
             self.counters.chunker_decode_invocations[0] += 1;
 
-            const top_scores_rec_l1: ?BufferSlice = if (self.recall_scores_readback != null)
+            const top_scores_rec_l1: ?BufferSlice = if (self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
                 BufferSlice.whole(&self.recall_scores_readback.?)
             else
                 null;
@@ -5190,6 +5319,8 @@ pub const MetalSession = struct {
             );
             if (top_scores_rec_l1 != null) {
                 self.recall_scores_pending_meta_g = self.enc_kv[0].len;
+            } else if (cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+                try self.encodeLightningIndexerTopStep(enc, self.activeRecSlice(0));
             }
             self.counters.encoder_invocations[0] += 1;
             self.counters.enc_decode_invocations[0] += 1;
@@ -5259,7 +5390,7 @@ pub const MetalSession = struct {
         self.counters.chunker_invocations[top_lvl] += 1;
         self.counters.chunker_decode_invocations[top_lvl] += 1;
 
-        const top_scores_rec: ?BufferSlice = if (self.recall_scores_readback != null)
+        const top_scores_rec: ?BufferSlice = if (self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
             BufferSlice.whole(&self.recall_scores_readback.?)
         else
             null;
@@ -5280,6 +5411,8 @@ pub const MetalSession = struct {
         );
         if (top_scores_rec != null) {
             self.recall_scores_pending_meta_g = self.enc_kv[top_lvl].len;
+        } else if (cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+            try self.encodeLightningIndexerTopStep(enc, self.activeRecSlice(top_lvl));
         }
         self.counters.encoder_invocations[top_lvl] += 1;
         self.counters.enc_decode_invocations[top_lvl] += 1;
@@ -6010,6 +6143,18 @@ pub const MetalSession = struct {
         return self.effective_sparse_recall_k;
     }
 
+    pub fn indexerRoutingMode(self: *const MetalSession) []const u8 {
+        return if (self.weights.config.lightning_indexer_dim > 0) "lightning" else "enc_attn";
+    }
+
+    pub fn indexerKvLogicalBytes(self: *const MetalSession) u64 {
+        return if (self.indexer_k_buf) |*b| b.logical_bytes else 0;
+    }
+
+    pub fn indexerKvAllocatedBytes(self: *const MetalSession) u64 {
+        return if (self.indexer_k_buf) |*b| b.allocated_bytes else 0;
+    }
+
     pub fn recallKvLogicalBytes(self: *const MetalSession) u64 {
         return if (self.recall_kv) |*rkv| rkv.logicalBytes() else 0;
     }
@@ -6321,6 +6466,7 @@ pub fn forwardTraceMetalWithOptions(
     else
         0;
     const use_trace_recall = trace_max_elig > 0;
+    const use_trace_indexer = use_trace_recall and cfg.lightning_indexer_dim > 0;
     const max_stack_seq = @max(@max(q_counts[1], max_local_win), if (use_trace_recall) trace_max_elig * meta_stride else 0);
 
     var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8())
@@ -6338,6 +6484,14 @@ pub fn forwardTraceMetalWithOptions(
         try SwaBatchedScratchLayout.reserve(&scratch_planner, cfg, n_counts[1] * cfg.prefix_lens[0], seq_len - 1)
     else
         null;
+    const trace_idx_q_off: u64 = if (use_trace_indexer)
+        try scratch_planner.reserveFloats(q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)))
+    else
+        0;
+    const trace_idx_k_off: u64 = if (use_trace_indexer)
+        try scratch_planner.reserveFloats(q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)))
+    else
+        0;
     const need_f16 = weights.precision == .i8_row_f16;
     const f16_scratch_off = if (need_f16) blk: {
         const q_dim = cfg.n_heads * cfg.head_dim;
@@ -6422,7 +6576,7 @@ pub fn forwardTraceMetalWithOptions(
         );
 
         shared_kv.reset();
-        const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and trace_scores_buf != null)
+        const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and trace_scores_buf != null and !use_trace_indexer)
             BufferSlice.whole(&trace_scores_buf.?)
         else
             null;
@@ -6441,6 +6595,30 @@ pub fn forwardTraceMetalWithOptions(
             num_full,
             top_scores_slice,
         );
+        if (lvl == top_lvl and use_trace_indexer and trace_scores_buf != null) {
+            const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+            const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+            const d_h_idx: usize = d_idx / h_idx;
+            const idx_q_slice = BufferSlice.at(&scratch_buf, trace_idx_q_off);
+            const idx_k_slice = BufferSlice.at(&scratch_buf, trace_idx_k_off);
+            try kernels.encodeLinear(&enc, enc_slice, weights.indexerWQ().?, null, idx_q_slice, num_full, d_idx, d_model);
+            try kernels.encodeLinear(&enc, enc_slice, weights.indexerWK().?, null, idx_k_slice, num_full, d_idx, d_model);
+            enc.memoryBarrier();
+            try kernels.encodeLightningIndexerScores(
+                &enc,
+                idx_q_slice,
+                idx_k_slice,
+                weights.indexerWHead().?,
+                BufferSlice.whole(&trace_scores_buf.?),
+                num_full,
+                num_full,
+                0,
+                h_idx,
+                d_h_idx,
+                num_full,
+            );
+            enc.memoryBarrier();
+        }
     }
 
     var trace_recall_ctx: ?MetalPrefillRecallCtx = null;

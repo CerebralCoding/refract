@@ -44,6 +44,12 @@ const CliOptions = struct {
     swa_window: u32 = 0,
     sparse_recall_k: u32 = 0,
     sparse_recall_k_explicit: bool = false,
+    indexer_dim: u32 = 0,
+    indexer_heads: u32 = 0,
+    indexer_explicit: bool = false,
+    indexer_loss_weight: f32 = 0.5,
+    indexer_prose_loss_weight: f32 = 0.25,
+    indexer_lr_scale: f32 = 5.0,
     needle_eval: bool = false,
     needle_eval_trials: usize = 64,
     needle_mix_ratio: f32 = 0.0,
@@ -198,6 +204,33 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.sparse_recall_k = try std.fmt.parseInt(u32, args[i], 10);
             if (opts.sparse_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidArguments;
             opts.sparse_recall_k_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--indexer-dim")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.indexer_dim = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.indexer_dim > photon.MAX_LIGHTNING_INDEXER_DIM) return error.InvalidArguments;
+            opts.indexer_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--indexer-heads")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.indexer_heads = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.indexer_heads > photon.MAX_LIGHTNING_INDEXER_HEADS) return error.InvalidArguments;
+            opts.indexer_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--indexer-loss-weight")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.indexer_loss_weight = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.indexer_loss_weight) or opts.indexer_loss_weight < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--indexer-prose-loss-weight")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.indexer_prose_loss_weight = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.indexer_prose_loss_weight) or opts.indexer_prose_loss_weight < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--indexer-lr-scale")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.indexer_lr_scale = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.indexer_lr_scale) or opts.indexer_lr_scale < 0.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--needle-eval")) {
             opts.needle_eval = true;
         } else if (std.mem.eql(u8, arg, "--needle-eval-trials")) {
@@ -490,6 +523,15 @@ fn maxAllBaseWeightsDelta(before: *const photon.PhotonWeights, after: *const pho
     if (before.top_enc_loop_out_alpha != null and after.top_enc_loop_out_alpha != null) {
         max_diff = @max(max_diff, sliceDiff(try before.top_enc_loop_out_alpha.?.asSliceConst(f32), try after.top_enc_loop_out_alpha.?.asSliceConst(f32)));
     }
+    if (before.indexer_w_q != null and after.indexer_w_q != null) {
+        max_diff = @max(max_diff, sliceDiff(try before.indexer_w_q.?.asSliceConst(f32), try after.indexer_w_q.?.asSliceConst(f32)));
+    }
+    if (before.indexer_w_k != null and after.indexer_w_k != null) {
+        max_diff = @max(max_diff, sliceDiff(try before.indexer_w_k.?.asSliceConst(f32), try after.indexer_w_k.?.asSliceConst(f32)));
+    }
+    if (before.indexer_w_head != null and after.indexer_w_head != null) {
+        max_diff = @max(max_diff, sliceDiff(try before.indexer_w_head.?.asSliceConst(f32), try after.indexer_w_head.?.asSliceConst(f32)));
+    }
     for (before.levels, after.levels) |*bl, *al| {
         max_diff = @max(max_diff, sliceDiff(try bl.encoder.final_norm.asSliceConst(f32), try al.encoder.final_norm.asSliceConst(f32)));
         max_diff = @max(max_diff, sliceDiff(try bl.decoder.final_norm.asSliceConst(f32), try al.decoder.final_norm.asSliceConst(f32)));
@@ -537,6 +579,11 @@ fn configsCompatible(loaded: photon.PhotonConfig, target: photon.PhotonConfig) b
     }
     if (loaded.top_encoder_loops != target.top_encoder_loops and
         !(loaded.top_encoder_loops == 1 and target.top_encoder_loops > 1))
+    {
+        return false;
+    }
+    if ((loaded.lightning_indexer_dim != target.lightning_indexer_dim or loaded.lightning_indexer_heads != target.lightning_indexer_heads) and
+        !(loaded.lightning_indexer_dim == 0 and target.lightning_indexer_dim > 0))
     {
         return false;
     }
@@ -969,6 +1016,11 @@ pub fn main(init: std.process.Init) !void {
             \\  --vocab-lr-scale <F>           Differential LR multiplier for unfrozen dec_embed/lm_head (default: 0.15)
             \\  --top-loops <R>                Looped top coarse encoder count R >= 1 (default: 1; R > 1 enables LPT shared-KV)
             \\  --loop-lr-scale <F>            Differential LR multiplier for top_enc_loop.{in,out}_alpha scalars (default: 10.0)
+            \\  --indexer-dim <D>              Lightning Indexer projection dim D_idx (0=off, e.g. 128; ADR-0007)
+            \\  --indexer-heads <H>            Lightning Indexer head count H_idx (divides D_idx, e.g. 4)
+            \\  --indexer-loss-weight <F>      Lightning Indexer exact needle CE supervision weight (default: 0.5)
+            \\  --indexer-prose-loss-weight <F> Lightning Indexer dense teacher block-attention KL weight (default: 0.25)
+            \\  --indexer-lr-scale <F>         Differential LR multiplier for indexer.{w_q,w_k,w_head} (default: 5.0)
             \\  --train-mtp-heads <K>          Frozen-backbone MTP head training mode (requires --resume; K in 1..16, e.g. 3)
             \\  --mtp-steps <N>                Optimizer steps for --train-mtp-heads (default: 1200)
             \\  --mtp-lr <F>                   Peak AdamW LR for --train-mtp-heads (default: 0.003)
@@ -1066,6 +1118,8 @@ pub fn main(init: std.process.Init) !void {
     target_cfg.local_swa_window = opts.swa_window;
     target_cfg.top_encoder_loops = opts.top_loops;
     target_cfg.sparse_recall_top_k = opts.sparse_recall_k;
+    target_cfg.lightning_indexer_dim = opts.indexer_dim;
+    target_cfg.lightning_indexer_heads = opts.indexer_heads;
     try target_cfg.validate();
     const max_seq_len_u32: u32 = @intCast(t_weights.config.max_position_embeddings);
 
@@ -1127,13 +1181,18 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} sparse_recall_k={d} needle_mix={d:.2} top_loops={d} loop_lr_scale={d:.1} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} sparse_recall_k={d} indexer={d}/{d}(w_n={d:.2},w_p={d:.2},lr={d:.1}x) needle_mix={d:.2} top_loops={d} loop_lr_scale={d:.1} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
         spec.mapping.mode.name(),
         opts.swa_window,
         opts.sparse_recall_k,
+        opts.indexer_dim,
+        opts.indexer_heads,
+        opts.indexer_loss_weight,
+        opts.indexer_prose_loss_weight,
+        opts.indexer_lr_scale,
         opts.needle_mix_ratio,
         opts.top_loops,
         opts.loop_lr_scale,
@@ -1229,6 +1288,8 @@ pub fn main(init: std.process.Init) !void {
     defer if (needle_train_set) |*ns| ns.deinit();
     var mixed_train_windows: ?[][]const u32 = null;
     defer if (mixed_train_windows) |mw| gpa.free(mw);
+    var train_needle_targets_owned: ?[]?metal_distill.NeedleSupervisionTarget = null;
+    defer if (train_needle_targets_owned) |nt| gpa.free(nt);
 
     const train_windows: []const []const u32 = if (!opts.eval_only and opts.needle_mix_ratio > 0.0 and base_train_windows.len > 0) blk_mix: {
         const ratio_f64: f64 = @floatCast(opts.needle_mix_ratio);
@@ -1245,10 +1306,20 @@ pub fn main(init: std.process.Init) !void {
         );
         const combined = try gpa.alloc([]const u32, base_train_windows.len + n_needle);
         @memcpy(combined[0..base_train_windows.len], base_train_windows);
+        const targets = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, base_train_windows.len + n_needle);
+        @memset(targets[0..base_train_windows.len], null);
+        const meta_stride_train = try target_cfg.cumStride(target_cfg.num_levels);
         for (needle_train_set.?.trials, 0..) |tr, ni| {
             combined[base_train_windows.len + ni] = tr.tokens;
+            targets[base_train_windows.len + ni] = .{
+                .answer_meta_start = tr.answer_start / meta_stride_train,
+                .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
+                .needle_block_start = tr.needle_code_start / meta_stride_train,
+                .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
+            };
         }
         mixed_train_windows = combined;
+        train_needle_targets_owned = targets;
         break :blk_mix combined;
     } else base_train_windows;
     const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
@@ -1327,6 +1398,11 @@ pub fn main(init: std.process.Init) !void {
             target_cfg.sparse_recall_top_k = loaded.weights.config.sparse_recall_top_k;
             try target_cfg.validate();
         }
+        if (!opts.indexer_explicit and loaded.weights.config.lightning_indexer_dim > 0) {
+            target_cfg.lightning_indexer_dim = loaded.weights.config.lightning_indexer_dim;
+            target_cfg.lightning_indexer_heads = loaded.weights.config.lightning_indexer_heads;
+            try target_cfg.validate();
+        }
         if (!configsCompatible(loaded.weights.config, target_cfg)) {
             return error.IncompatibleHierarchyConfig;
         }
@@ -1337,6 +1413,36 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[4/5] Updated resumed checkpoint sparse_recall_top_k {d} -> {d} (+0 weight params)\n", .{
                 old_k,
                 target_cfg.sparse_recall_top_k,
+            });
+        }
+        if (arm_a_w.config.lightning_indexer_dim == 0 and target_cfg.lightning_indexer_dim > 0) {
+            const d_idx: usize = @intCast(target_cfg.lightning_indexer_dim);
+            const h_idx: usize = @intCast(target_cfg.lightning_indexer_heads);
+            const d_top = arm_a_w.config.d_model;
+            var wq = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{ d_idx, d_top });
+            errdefer wq.deinit();
+            var wk = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{ d_idx, d_top });
+            errdefer wk.deinit();
+            var wh = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{h_idx});
+            errdefer wh.deinit();
+
+            var idx_rng = refract.reference.DeterministicRng.init(opts.seed ^ 0x4944585F_52554E47);
+            const std_idx: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d_top)));
+            for (try wq.asSliceMut(f32)) |*v| v.* = idx_rng.nextNormal(std_idx);
+            for (try wk.asSliceMut(f32)) |*v| v.* = idx_rng.nextNormal(std_idx);
+            const inv_h: f32 = 1.0 / @as(f32, @floatFromInt(h_idx));
+            @memset(try wh.asSliceMut(f32), inv_h);
+
+            arm_a_w.indexer_w_q = wq;
+            arm_a_w.indexer_w_k = wk;
+            arm_a_w.indexer_w_head = wh;
+            arm_a_w.config.lightning_indexer_dim = target_cfg.lightning_indexer_dim;
+            arm_a_w.config.lightning_indexer_heads = target_cfg.lightning_indexer_heads;
+            const added_params: u64 = 2 * @as(u64, d_idx) * @as(u64, d_top) + @as(u64, h_idx);
+            try out.print("[4/5] Upgraded resumed checkpoint lightning_indexer 0 -> dim={d} heads={d} (+{d} FP32 params)\n", .{
+                d_idx,
+                h_idx,
+                added_params,
             });
         }
         if (arm_a_w.config.top_encoder_loops == 1 and target_cfg.top_encoder_loops > 1) {
@@ -1693,6 +1799,10 @@ pub fn main(init: std.process.Init) !void {
             .backbone_lr_scale = 0.0,
             .vocab_lr_scale = 0.0,
             .loop_lr_scale = opts.loop_lr_scale,
+            .indexer_lr_scale = opts.indexer_lr_scale,
+            .indexer_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_loss_weight else 0.0,
+            .indexer_prose_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_prose_loss_weight else 0.0,
+            .needle_targets = train_needle_targets_owned,
             .weight_decay = 0.01,
             .grad_clip_norm = 1.0,
             .warmup_steps = @max(opts.phase1_steps / 10, 1),
@@ -1788,6 +1898,10 @@ pub fn main(init: std.process.Init) !void {
                 .backbone_lr_scale = opts.backbone_lr_scale,
                 .vocab_lr_scale = opts.vocab_lr_scale,
                 .loop_lr_scale = opts.loop_lr_scale,
+                .indexer_lr_scale = opts.indexer_lr_scale,
+                .indexer_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_loss_weight else 0.0,
+                .indexer_prose_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_prose_loss_weight else 0.0,
+                .needle_targets = train_needle_targets_owned,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.phase2_steps / 15, 1),
@@ -2171,11 +2285,13 @@ fn runNeedleAudit(
 
     const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else weights.config.sparse_recall_top_k;
     const m = try metal_distill.evalNeedleTrialsMetal(&eval_eng, trial_set.trials, 4, eff_k);
+    const router_mode: []const u8 = if (weights.config.lightning_indexer_dim > 0) "lightning" else "enc_attn";
 
-    try out.print("\n=== Exact Verbatim Needle-in-a-Haystack / Copy Probe (T={d}, W={d}, sparse_k={d}, Exact FP32) ===\n", .{
+    try out.print("\n=== Exact Verbatim Needle-in-a-Haystack / Copy Probe (T={d}, W={d}, sparse_k={d}, router={s}, Exact FP32) ===\n", .{
         seq_len,
         weights.config.local_swa_window,
         eff_k,
+        router_mode,
     });
     try out.print("  trials={d} answer_tokens={d} distance_tokens=[{d}..{d}] (mean={d:.1} >> W={d})\n", .{
         m.num_trials,

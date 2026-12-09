@@ -722,6 +722,9 @@ pub const MetalPhotonWeights = struct {
     top_enc_loop_in_alpha_offset: u64 = 0,
     top_enc_loop_out_alpha_offset: u64 = 0,
     mtp_head_proj_offsets: []MatrixOffset = &.{},
+    indexer_w_q_offset: u64 = 0,
+    indexer_w_k_offset: u64 = 0,
+    indexer_w_head_offset: u64 = 0,
 
     // Residency Group 3 (optional, releasable after multimodal prefill per ADR-0001 §2.5):
     // SigLIP ViT + multimodal projector (`WeightGroup.vision_tower = 3`, null for text-only models).
@@ -759,6 +762,9 @@ pub const MetalPhotonWeights = struct {
         top_enc_loop_in_alpha_offset: u64,
         top_enc_loop_out_alpha_offset: u64,
         mtp_head_proj_offsets: []MatrixOffset,
+        indexer_w_q_offset: u64,
+        indexer_w_k_offset: u64,
+        indexer_w_head_offset: u64,
 
         fn init(allocator: std.mem.Allocator, cfg: *const PhotonConfig, precision: WeightPrecision) WeightsError!LayoutPlan {
             const num_levels = cfg.num_levels;
@@ -824,6 +830,12 @@ pub const MetalPhotonWeights = struct {
                 break :blk offs;
             } else &.{};
             errdefer if (mtp_head_proj_offsets.len > 0) allocator.free(mtp_head_proj_offsets);
+            // Lightning Indexer weights stay exact FP32 in core_decode_group (< 0.1% params, zero quant noise).
+            const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+            const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+            const indexer_w_q_offset = if (d_idx > 0) try core_b.reserveF32(d_idx * cfg.d_model) else 0;
+            const indexer_w_k_offset = if (d_idx > 0) try core_b.reserveF32(d_idx * cfg.d_model) else 0;
+            const indexer_w_head_offset = if (d_idx > 0) try core_b.reserveF32(h_idx) else 0;
 
             return .{
                 .lower_builder = lower,
@@ -841,6 +853,9 @@ pub const MetalPhotonWeights = struct {
                 .top_enc_loop_in_alpha_offset = top_enc_loop_in_alpha_offset,
                 .top_enc_loop_out_alpha_offset = top_enc_loop_out_alpha_offset,
                 .mtp_head_proj_offsets = mtp_head_proj_offsets,
+                .indexer_w_q_offset = indexer_w_q_offset,
+                .indexer_w_k_offset = indexer_w_k_offset,
+                .indexer_w_head_offset = indexer_w_head_offset,
             };
         }
 
@@ -917,6 +932,14 @@ pub const MetalPhotonWeights = struct {
                     try writeHostLinearAt(allocator, core_bytes, mo, precision, &projs[head_i], d_dec, 2 * d_dec);
                 }
             }
+            if (cfg.lightning_indexer_dim > 0) {
+                const wq = src.indexer_w_q orelse return error.MissingTensor;
+                const wk = src.indexer_w_k orelse return error.MissingTensor;
+                const wh = src.indexer_w_head orelse return error.MissingTensor;
+                try writeHostTensorAt(core_bytes, plan.indexer_w_q_offset, &wq);
+                try writeHostTensorAt(core_bytes, plan.indexer_w_k_offset, &wk);
+                try writeHostTensorAt(core_bytes, plan.indexer_w_head_offset, &wh);
+            }
 
             var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
             errdefer lower_buf.deinit();
@@ -954,6 +977,9 @@ pub const MetalPhotonWeights = struct {
             .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
             .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
             .mtp_head_proj_offsets = plan.mtp_head_proj_offsets,
+            .indexer_w_q_offset = plan.indexer_w_q_offset,
+            .indexer_w_k_offset = plan.indexer_w_k_offset,
+            .indexer_w_head_offset = plan.indexer_w_head_offset,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = core_tensor_bytes,
             .lower_encoder_fp32_reference_bytes = plan.lower_builder.fp32_reference_bytes,
@@ -1055,6 +1081,13 @@ pub const MetalPhotonWeights = struct {
                     try writeReaderLinearAt(allocator, core_bytes, mo, precision, reader, "mtp.head.{d}.proj", .{head_i}, d_0_dec, 2 * d_0_dec);
                 }
             }
+            if (cfg.lightning_indexer_dim > 0) {
+                const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+                const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+                try writeReaderTensorAt(core_bytes, plan.indexer_w_q_offset, reader, "indexer.w_q", .{}, &.{ d_idx, d_model });
+                try writeReaderTensorAt(core_bytes, plan.indexer_w_k_offset, reader, "indexer.w_k", .{}, &.{ d_idx, d_model });
+                try writeReaderTensorAt(core_bytes, plan.indexer_w_head_offset, reader, "indexer.w_head", .{}, &.{h_idx});
+            }
 
             var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
             errdefer lower_buf.deinit();
@@ -1094,6 +1127,9 @@ pub const MetalPhotonWeights = struct {
             .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
             .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
             .mtp_head_proj_offsets = plan.mtp_head_proj_offsets,
+            .indexer_w_q_offset = plan.indexer_w_q_offset,
+            .indexer_w_k_offset = plan.indexer_w_k_offset,
+            .indexer_w_head_offset = plan.indexer_w_head_offset,
             .vision_tower_group = vision_group,
             .lower_encoder_tensor_bytes = plan.lower_builder.tensor_bytes,
             .core_decode_tensor_bytes = expected_core_tensor_bytes,
@@ -1416,5 +1452,20 @@ pub const MetalPhotonWeights = struct {
     pub fn mtpHeadProj(self: *const MetalPhotonWeights, head_idx: usize) MetalLinearWeight {
         std.debug.assert(head_idx < self.mtp_head_proj_offsets.len);
         return self.mtp_head_proj_offsets[head_idx].linearWeight(&self.core_decode_buf, self.precision);
+    }
+
+    pub fn indexerWQ(self: *const MetalPhotonWeights) ?BufferSlice {
+        if (self.config.lightning_indexer_dim == 0) return null;
+        return BufferSlice.at(&self.core_decode_buf, self.indexer_w_q_offset);
+    }
+
+    pub fn indexerWK(self: *const MetalPhotonWeights) ?BufferSlice {
+        if (self.config.lightning_indexer_dim == 0) return null;
+        return BufferSlice.at(&self.core_decode_buf, self.indexer_w_k_offset);
+    }
+
+    pub fn indexerWHead(self: *const MetalPhotonWeights) ?BufferSlice {
+        if (self.config.lightning_indexer_dim == 0) return null;
+        return BufferSlice.at(&self.core_decode_buf, self.indexer_w_head_offset);
     }
 };

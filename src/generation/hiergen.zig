@@ -148,7 +148,8 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
             .decode => session.counters.chunker_decode_invocations[0] += 1,
         }
 
-        const want_top_probs = (num_levels == 1 and session.effective_sparse_recall_k > 0);
+        const use_indexer = (num_levels == 1 and session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0);
+        const want_top_probs = (num_levels == 1 and session.effective_sparse_recall_k > 0 and !use_indexer);
         const top_scores: []f32 = if (want_top_probs)
             try allocator.alloc(f32, session.enc_kv[0].len + 1)
         else
@@ -167,7 +168,9 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
             enc_vec,
             if (want_top_probs) top_scores else null,
         );
-        if (want_top_probs) {
+        if (use_indexer) {
+            try prefill_mod.updatePendingRecallBlocksFromIndexer(session, enc_vec, 1);
+        } else if (want_top_probs) {
             prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[0].len);
         }
         session.counters.encoder_invocations[0] += 1;
@@ -208,7 +211,8 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
                 .decode => session.counters.chunker_decode_invocations[lvl] += 1,
             }
 
-            const want_top_probs = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0);
+            const use_indexer = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0);
+            const want_top_probs = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0 and !use_indexer);
             const top_scores: []f32 = if (want_top_probs)
                 try allocator.alloc(f32, session.enc_kv[lvl].len + 1)
             else
@@ -227,7 +231,9 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
                 enc_vec,
                 if (want_top_probs) top_scores else null,
             );
-            if (want_top_probs) {
+            if (use_indexer) {
+                try prefill_mod.updatePendingRecallBlocksFromIndexer(session, enc_vec, 1);
+            } else if (want_top_probs) {
                 prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[lvl].len);
             }
             session.counters.encoder_invocations[lvl] += 1;
@@ -403,7 +409,8 @@ fn rolloverChunkMeta(session: *GenerationSession) Error!void {
         const next_buf = try allocator.alloc(f32, num_chunks * d_model);
         errdefer allocator.free(next_buf);
 
-        const want_top_probs = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0);
+        const use_indexer = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0);
+        const want_top_probs = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0 and !use_indexer);
         const top_scores: []f32 = if (want_top_probs)
             try allocator.alloc(f32, num_chunks * (session.enc_kv[lvl].len + num_chunks))
         else
@@ -422,7 +429,9 @@ fn rolloverChunkMeta(session: *GenerationSession) Error!void {
             next_buf,
             if (want_top_probs) top_scores else null,
         );
-        if (want_top_probs) {
+        if (use_indexer) {
+            try prefill_mod.updatePendingRecallBlocksFromIndexer(session, next_buf, num_chunks);
+        } else if (want_top_probs) {
             const total_len = session.enc_kv[lvl].len;
             const last_row = top_scores[(num_chunks - 1) * total_len .. num_chunks * total_len];
             prefill_mod.updatePendingRecallBlocks(session, last_row, total_len);

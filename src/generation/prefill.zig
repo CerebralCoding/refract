@@ -441,6 +441,62 @@ pub fn updatePendingRecallBlocks(session: *GenerationSession, scores: []const f3
     session.recall_kv_dirty = (n_sel > 0);
 }
 
+/// Appends newly completed `enc[L]` state(s) `x_top [new_len, D]` into `session.indexer_k`,
+/// computes Lightning Indexer scores for the upcoming meta-context `next_meta_idx = old_len + new_len`,
+/// and updates `session.pending_recall_blocks` (ADR-0007).
+pub fn updatePendingRecallBlocksFromIndexer(
+    session: *GenerationSession,
+    x_top: []const f32,
+    new_len: usize,
+) Error!void {
+    const k_blk = session.effective_sparse_recall_k;
+    const cfg = session.modelConfig();
+    if (k_blk == 0 or cfg.lightning_indexer_dim == 0 or new_len == 0) return;
+
+    const d = cfg.d_model;
+    const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+    const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+    const dh_idx = d_idx / h_idx;
+    const old_len = session.indexer_k_len;
+    const next_meta_idx = old_len + new_len;
+    if (next_meta_idx * d_idx > session.indexer_k.len) return error.KvCacheOverflow;
+
+    const w_q = try session.weights_ref.indexerWQ().?.asSliceConst(f32);
+    const w_k = try session.weights_ref.indexerWK().?.asSliceConst(f32);
+    const w_head = try session.weights_ref.indexerWHead().?.asSliceConst(f32);
+
+    // Append keys `k_m = W_k @ X_m^(L)` for every newly completed meta-context.
+    ops.linear(
+        x_top,
+        w_k,
+        null,
+        new_len,
+        d,
+        d_idx,
+        session.indexer_k[old_len * d_idx .. next_meta_idx * d_idx],
+    );
+    session.indexer_k_len = next_meta_idx;
+
+    const meta_size = session.cum_strides[cfg.num_levels];
+    const elig = ops.eligibleRecallBlockCount(next_meta_idx, meta_size, cfg.local_swa_window);
+    if (elig == 0) {
+        session.pending_recall_count = 0;
+        if (session.recall_kv) |*rkv| rkv.len = 0;
+        session.recall_kv_dirty = false;
+        return;
+    }
+
+    const q_vec = try session.allocator.alloc(f32, d_idx);
+    defer session.allocator.free(q_vec);
+    const scores = try session.allocator.alloc(f32, elig);
+    defer session.allocator.free(scores);
+
+    const last_x = x_top[(new_len - 1) * d .. new_len * d];
+    ops.linear(last_x, w_q, null, 1, d, d_idx, q_vec);
+    ops.lightningIndexerScoresRow(q_vec, session.indexer_k, w_head, elig, h_idx, dh_idx, scores);
+    updatePendingRecallBlocks(session, scores, next_meta_idx);
+}
+
 /// Lazily materializes `session.pending_recall_blocks[0..pending_recall_count]` into `session.recall_kv`
 /// via one batched per-block causal `dec[1]` pass over raw `history_tokens` (ADR-0006).
 pub fn ensureRecallKvMaterialized(session: *GenerationSession) Error!void {
@@ -1011,6 +1067,7 @@ pub fn prefillCore(
     }
     var top_enc_avg_probs: []f32 = &.{};
     defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
+    const use_lightning_indexer = session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0;
     if (session.effective_sparse_recall_k > 0) {
         try session.history_tokens.appendSlice(allocator, active_prompt);
         if (q_counts[num_levels] > 0) {
@@ -1068,7 +1125,7 @@ pub fn prefillCore(
         const enc_out = try allocator.alloc(f32, num_full * d_model);
         enc_outputs[lvl] = enc_out;
 
-        const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0) top_enc_avg_probs else null;
+        const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0 and !use_lightning_indexer) top_enc_avg_probs else null;
         try cachedEncoderStackForwardWithLastAvgProbs(
             allocator,
             cfg,
@@ -1081,6 +1138,34 @@ pub fn prefillCore(
             enc_out,
             want_top_probs,
         );
+        if (lvl == num_levels - 1 and use_lightning_indexer and num_full > 0) {
+            const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+            const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+            const dh_idx = d_idx / h_idx;
+            const w_q = try weights_ref.indexerWQ().?.asSliceConst(f32);
+            const w_k = try weights_ref.indexerWK().?.asSliceConst(f32);
+            const w_head = try weights_ref.indexerWHead().?.asSliceConst(f32);
+            // ALWAYS cache prompt block keys into `indexer_k` even if `max_elig == 0` during prefill!
+            ops.linear(enc_out, w_k, null, num_full, d_model, d_idx, session.indexer_k[0 .. num_full * d_idx]);
+            session.indexer_k_len = num_full;
+            if (top_enc_avg_probs.len > 0) {
+                const q_all = try allocator.alloc(f32, num_full * d_idx);
+                defer allocator.free(q_all);
+                ops.linear(enc_out, w_q, null, num_full, d_model, d_idx, q_all);
+                @memset(top_enc_avg_probs, 0.0);
+                for (0..num_full) |q_idx| {
+                    ops.lightningIndexerScoresRow(
+                        q_all[q_idx * d_idx .. (q_idx + 1) * d_idx],
+                        session.indexer_k,
+                        w_head,
+                        q_idx + 1,
+                        h_idx,
+                        dh_idx,
+                        top_enc_avg_probs[q_idx * num_full .. (q_idx + 1) * num_full],
+                    );
+                }
+            }
+        }
         session.counters.encoder_invocations[lvl] += @intCast(num_full);
         session.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
         session.counters.cache_updates[lvl] += @intCast(num_full);

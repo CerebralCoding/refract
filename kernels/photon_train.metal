@@ -199,6 +199,17 @@ struct BatchedSwaRecallAttnParams {
     uint _pad;
 };
 
+struct TeacherBlockAttnParams {
+    uint num_seqs;
+    uint seq_len;
+    uint n_heads;
+    uint meta_stride;
+    uint num_metas;
+    uint accumulate;
+    float weight;
+    uint _pad;
+};
+
 // ---------------------------------------------------------------------------
 // 1. Forward Tiled SIMD-group GEMM:
 //    Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]
@@ -3811,5 +3822,64 @@ kernel void batched_swa_recall_attn_bwd_drecall_kv_f32(
                 dv_vec[d] = dv_reg[r];
             }
         }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Teacher Block-Aggregated Attention Reduction (ADR-0007 Lightning Indexer KL)
+//   Reduces dense teacher causal `attn_probs [B, H, T*(T+1)/2]` into block-level
+//   attention distribution `out_block_attn [B, num_metas, num_metas]` for strictly
+//   past blocks `m_blk < g_meta`:
+//   P_teacher(g_meta -> m_blk) (+)= weight * mean_{q in g_meta} sum_{h, k in m_blk} attn_probs[h, q, k]
+// ---------------------------------------------------------------------------
+
+kernel void teacher_block_attn_reduce_f32(
+    device const float* attn_probs [[buffer(0)]],
+    device float* out_block_attn [[buffer(1)]],
+    constant TeacherBlockAttnParams& params [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint m_blk = gid.x;
+    const uint g_meta = gid.y;
+    const uint s_idx = gid.z;
+    if (m_blk >= params.num_metas || g_meta >= params.num_metas || s_idx >= params.num_seqs) {
+        return;
+    }
+    const size_t out_idx = ((size_t)s_idx * (size_t)params.num_metas + (size_t)g_meta) * (size_t)params.num_metas + (size_t)m_blk;
+    if (m_blk >= g_meta) {
+        if (params.accumulate == 0u) {
+            out_block_attn[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const uint q_start = g_meta * params.meta_stride;
+    const uint q_end = min(params.seq_len, q_start + params.meta_stride);
+    const uint k_start = m_blk * params.meta_stride;
+    const uint k_end = min(params.seq_len, k_start + params.meta_stride);
+    if (q_start >= q_end || k_start >= k_end) {
+        if (params.accumulate == 0u) {
+            out_block_attn[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const size_t tri_per_head = (size_t)params.seq_len * (size_t)(params.seq_len + 1u) / 2u;
+    float sum = 0.0f;
+    for (uint h = 0u; h < params.n_heads; ++h) {
+        const size_t head_base = ((size_t)s_idx * (size_t)params.n_heads + (size_t)h) * tri_per_head;
+        for (uint q = q_start; q < q_end; ++q) {
+            const size_t row_off = head_base + (size_t)q * (size_t)(q + 1u) / 2u;
+            for (uint k = k_start; k < k_end; ++k) {
+                sum += attn_probs[row_off + (size_t)k];
+            }
+        }
+    }
+    const float val = (sum / float(q_end - q_start)) * params.weight;
+    if (params.accumulate != 0u) {
+        out_block_attn[out_idx] += val;
+    } else {
+        out_block_attn[out_idx] = val;
     }
 }

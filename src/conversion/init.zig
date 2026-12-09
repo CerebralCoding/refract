@@ -890,6 +890,16 @@ pub fn initPhotonFromTeacher(
         }
     }
 
+    // 6. Optional Lightning Indexer projections (Normal(0, 1/sqrt(D)); w_head already 1/H_idx)
+    if (w.indexer_w_q) |*wq| {
+        const std_idx: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+        for (try wq.asSliceMut(f32)) |*v| v.* = rng.nextNormal(std_idx);
+    }
+    if (w.indexer_w_k) |*wk| {
+        const std_idx: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+        for (try wk.asSliceMut(f32)) |*v| v.* = rng.nextNormal(std_idx);
+    }
+
     return w;
 }
 

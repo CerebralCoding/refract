@@ -206,6 +206,17 @@ pub const CausalSdpaSwaRecallPrefillParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const LightningIndexerParams = extern struct {
+    q_len: u32,
+    k_len: u32,
+    q_pos_offset: u32,
+    n_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    out_stride: u32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(RmsNormParams) == 16);
     std.debug.assert(@sizeOf(RopeParams) == 24);
@@ -225,6 +236,7 @@ comptime {
     std.debug.assert(@sizeOf(RopeBlocksIndexedParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallParams) == 48);
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallPrefillParams) == 48);
+    std.debug.assert(@sizeOf(LightningIndexerParams) == 32);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +339,7 @@ pub const PhotonKernelLib = struct {
     rope_blocks_indexed_f32: Pipeline,
     causal_sdpa_swa_recall_f32: Pipeline,
     causal_sdpa_swa_recall_prefill_f32: Pipeline,
+    lightning_indexer_scores_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -420,6 +433,9 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_swa_recall_prefill_f32 = try library.createPipeline("causal_sdpa_swa_recall_prefill_f32");
         errdefer causal_sdpa_swa_recall_prefill_f32.deinit();
 
+        var lightning_indexer_scores_f32 = try library.createPipeline("lightning_indexer_scores_f32");
+        errdefer lightning_indexer_scores_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -450,10 +466,12 @@ pub const PhotonKernelLib = struct {
             .rope_blocks_indexed_f32 = rope_blocks_indexed_f32,
             .causal_sdpa_swa_recall_f32 = causal_sdpa_swa_recall_f32,
             .causal_sdpa_swa_recall_prefill_f32 = causal_sdpa_swa_recall_prefill_f32,
+            .lightning_indexer_scores_f32 = lightning_indexer_scores_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.lightning_indexer_scores_f32.deinit();
         self.causal_sdpa_swa_recall_prefill_f32.deinit();
         self.causal_sdpa_swa_recall_f32.deinit();
         self.rope_blocks_indexed_f32.deinit();
@@ -2029,5 +2047,50 @@ pub const PhotonKernelLib = struct {
 
         try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
         enc.memoryBarrier();
+    }
+
+    /// Encodes causal Lightning Indexer ReLU-dot routing scores (`lightning_indexer_scores_f32`, ADR-0007).
+    pub fn encodeLightningIndexerScores(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k: BufferSlice,
+        w_head: BufferSlice,
+        out_scores: BufferSlice,
+        q_len: usize,
+        k_len: usize,
+        q_pos_offset: usize,
+        n_heads: usize,
+        head_dim: usize,
+        out_stride: usize,
+    ) MetalError!void {
+        if (q_len == 0 or k_len == 0) return;
+        if (n_heads == 0 or head_dim == 0 or out_stride < k_len) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = LightningIndexerParams{
+            .q_len = try checkedU32(q_len),
+            .k_len = try checkedU32(k_len),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = scale,
+            .out_stride = try checkedU32(out_stride),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(k_len)), 16);
+        const tg_y: u64 = @min(@as(u64, @intCast(q_len)), 16);
+        try enc.dispatchThreads(
+            &self.lightning_indexer_scores_f32,
+            .{ @intCast(k_len), @intCast(q_len), 1 },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                q.binding(0),
+                k.binding(1),
+                w_head.binding(2),
+                out_scores.binding(3),
+            },
+            &.{BytesBinding.fromValue(LightningIndexerParams, &params, 4)},
+        );
     }
 };

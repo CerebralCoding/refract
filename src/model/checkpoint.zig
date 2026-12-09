@@ -72,7 +72,7 @@ pub const CheckpointWriter = struct {
     pub const Error = ModelIoError || core.CoreError || std.mem.Allocator.Error;
 
     pub fn init(allocator: std.mem.Allocator, meta: HierarchyMeta, provenance: Provenance) Error!CheckpointWriter {
-        const version: u32 = if (meta.local_swa_window > 0 or meta.top_encoder_loops > 1 or meta.mtp_num_heads > 0 or meta.sparse_recall_top_k > 0)
+        const version: u32 = if (meta.local_swa_window > 0 or meta.top_encoder_loops > 1 or meta.mtp_num_heads > 0 or meta.sparse_recall_top_k > 0 or meta.lightning_indexer_dim > 0)
             schema.FORMAT_VERSION_V2
         else
             schema.FORMAT_VERSION_V1;
@@ -200,9 +200,11 @@ pub const CheckpointWriter = struct {
         }
 
         const has_vision = self.vision != null;
+        const has_indexer = self.meta.lightning_indexer_dim > 0;
         const meta_offset: u64 = schema.FIXED_HEADER_SIZE;
         const lm_meta_size: u64 = schema.META_BASE_SIZE + @as(u64, self.meta.num_levels) * schema.LEVEL_META_SIZE;
-        const meta_size: u64 = lm_meta_size + (if (has_vision) @as(u64, schema.VISION_HEADER_SIZE) else 0);
+        const vision_end_rel: u64 = lm_meta_size + (if (has_vision) @as(u64, schema.VISION_HEADER_SIZE) else 0);
+        const meta_size: u64 = vision_end_rel + (if (has_indexer) @as(u64, schema.INDEXER_HEADER_SIZE) else 0);
         const table_offset = std.math.add(u64, meta_offset, meta_size) catch return error.IntegerOverflow;
         const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
         const payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
@@ -222,6 +224,7 @@ pub const CheckpointWriter = struct {
         if (self.meta.top_encoder_loops > 1) flags |= schema.FLAG_HAS_LOOPED_TOP_ENCODER;
         if (self.meta.mtp_num_heads > 0) flags |= schema.FLAG_HAS_MTP_HEADS;
         if (self.meta.sparse_recall_top_k > 0) flags |= schema.FLAG_HAS_SPARSE_RECALL;
+        if (has_indexer) flags |= schema.FLAG_HAS_LIGHTNING_INDEXER;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -297,6 +300,14 @@ pub const CheckpointWriter = struct {
             writeU32Le(out, voff + 72, vh.vision_start_token_id);
             writeU32Le(out, voff + 76, vh.vision_end_token_id);
             // voff + 80..96 already zero-initialized
+        }
+
+        // Section B3: Optional IndexerHeader (8 bytes, RFRT v2 with FLAG_HAS_LIGHTNING_INDEXER)
+        if (has_indexer) {
+            const ioff: usize = meta_off + @as(usize, @intCast(vision_end_rel));
+            writeU16Le(out, ioff + 0, @intCast(self.meta.lightning_indexer_dim));
+            writeU16Le(out, ioff + 2, @intCast(self.meta.lightning_indexer_heads));
+            // ioff + 4..8 already zero-initialized
         }
 
         // Section C: Tensor Directory Table + Section D: 64-byte aligned Payload
@@ -433,11 +444,18 @@ fn serializeSyntheticFixtureInternal(
 
         const is_norm = isNormTensorName(exp.name());
         const is_zero_bias = isZeroInitBiasTensorName(exp.name());
+        const is_indexer_head = std.mem.eql(u8, exp.name(), "indexer.w_head");
+        const idx_head_val: f32 = if (is_indexer_head and meta.lightning_indexer_heads > 0)
+            1.0 / @as(f32, @floatFromInt(meta.lightning_indexer_heads))
+        else
+            0.0;
         for (0..count) |e| {
             const val: f32 = if (is_norm)
                 1.0
             else if (is_zero_bias)
                 0.0
+            else if (is_indexer_head)
+                idx_head_val
             else
                 (rng.float(f32) * 2.0 - 1.0) * 0.02;
             writeDeterministicElement(slice[e * elem_size .. (e + 1) * elem_size], meta.dtype, val);

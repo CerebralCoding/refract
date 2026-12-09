@@ -610,6 +610,7 @@ pub const TrainableMask = struct {
     lm_head: bool = false,
     start_latent: bool = false,
     top_enc_loop: bool = false,
+    lightning_indexer: bool = false,
     chunker: [MAX_LEVELS]bool = @splat(false),
     converter: [MAX_LEVELS]bool = @splat(false),
     enc_layer_mask: [MAX_LEVELS]u64 = @splat(0),
@@ -638,6 +639,7 @@ pub const TrainableMask = struct {
             .lm_head = false,
             .start_latent = (cfg.start_latent_mode == .learned),
             .top_enc_loop = (cfg.top_encoder_loops > 1),
+            .lightning_indexer = (cfg.lightning_indexer_dim > 0),
         };
         for (0..cfg.num_levels) |lvl| {
             mask.chunker[lvl] = (cfg.chunkerTypeAt(lvl) != .concat);
@@ -700,6 +702,11 @@ pub const TrainableMask = struct {
         if (self.top_enc_loop) {
             if (weights.top_enc_loop_in_alpha) |*t| sum += @intCast(t.desc.numel() catch unreachable);
             if (weights.top_enc_loop_out_alpha) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+        }
+        if (self.lightning_indexer) {
+            if (weights.indexer_w_q) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+            if (weights.indexer_w_k) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+            if (weights.indexer_w_head) |*t| sum += @intCast(t.desc.numel() catch unreachable);
         }
         for (weights.levels, 0..) |*lw, lvl| {
             if (self.chunker[lvl]) sum += lw.chunker.totalParams();
@@ -2174,6 +2181,10 @@ pub const StepLossMetrics = struct {
     kl_loss: f64,
     rec_loss: f64,
     valid_targets: usize,
+    indexer_needle_loss: f64 = 0.0,
+    indexer_prose_loss: f64 = 0.0,
+    indexer_needle_hit: f64 = 0.0,
+    indexer_needle_count: usize = 0,
 };
 
 pub const DistillLossConfig = struct {

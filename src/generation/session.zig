@@ -227,6 +227,9 @@ pub const RecGenWeights = struct {
     lm_head: core.HostTensor,
     start_latent: ?core.HostTensor,
     mtp_head_projs: ?[]core.HostTensor = null,
+    indexer_w_q: ?core.HostTensor = null,
+    indexer_w_k: ?core.HostTensor = null,
+    indexer_w_head: ?core.HostTensor = null,
     converters: []photon.ConverterWeights, // length L
     decoders: []photon.TransformerStackWeights, // length L
 
@@ -327,6 +330,22 @@ pub const RecGenWeights = struct {
             allocator.free(projs);
         };
 
+        var indexer_w_q: ?core.HostTensor = if (src.indexer_w_q) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (indexer_w_q) |*t| t.deinit();
+        var indexer_w_k: ?core.HostTensor = if (src.indexer_w_k) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (indexer_w_k) |*t| t.deinit();
+        var indexer_w_head: ?core.HostTensor = if (src.indexer_w_head) |*t|
+            try cloneHostTensor(allocator, t)
+        else
+            null;
+        errdefer if (indexer_w_head) |*t| t.deinit();
+
         const converters = try allocator.alloc(photon.ConverterWeights, num_levels);
         var conv_init: usize = 0;
         errdefer {
@@ -372,6 +391,9 @@ pub const RecGenWeights = struct {
             .lm_head = lm_head,
             .start_latent = start_latent,
             .mtp_head_projs = mtp_head_projs,
+            .indexer_w_q = indexer_w_q,
+            .indexer_w_k = indexer_w_k,
+            .indexer_w_head = indexer_w_head,
             .converters = converters,
             .decoders = decoders,
             .lower_encoder_bytes_resident = lower_bytes,
@@ -406,6 +428,9 @@ pub const RecGenWeights = struct {
             for (projs) |*p| p.deinit();
             self.allocator.free(projs);
         }
+        if (self.indexer_w_q) |*t| t.deinit();
+        if (self.indexer_w_k) |*t| t.deinit();
+        if (self.indexer_w_head) |*t| t.deinit();
         for (self.converters) |*c| c.deinit();
         self.allocator.free(self.converters);
         for (self.decoders) |*d| d.deinit();
@@ -466,6 +491,9 @@ pub const RecGenWeights = struct {
         if (self.mtp_head_projs) |projs| {
             for (projs) |*p| total += hostTensorBytes(p);
         }
+        if (self.indexer_w_q) |*t| total += hostTensorBytes(t);
+        if (self.indexer_w_k) |*t| total += hostTensorBytes(t);
+        if (self.indexer_w_head) |*t| total += hostTensorBytes(t);
         for (self.converters) |*c| total += converterWeightBytes(c);
         for (self.decoders) |*d| total += stackWeightBytes(d);
         return total;
@@ -595,6 +623,27 @@ pub const WeightsRef = union(enum) {
         return switch (self) {
             .full => |w| &w.mtp_head_projs.?[head_idx],
             .recgen => |rw| &rw.mtp_head_projs.?[head_idx],
+        };
+    }
+
+    pub fn indexerWQ(self: WeightsRef) ?*const core.HostTensor {
+        return switch (self) {
+            .full => |w| if (w.indexer_w_q) |*t| t else null,
+            .recgen => |rw| if (rw.indexer_w_q) |*t| t else null,
+        };
+    }
+
+    pub fn indexerWK(self: WeightsRef) ?*const core.HostTensor {
+        return switch (self) {
+            .full => |w| if (w.indexer_w_k) |*t| t else null,
+            .recgen => |rw| if (rw.indexer_w_k) |*t| t else null,
+        };
+    }
+
+    pub fn indexerWHead(self: WeightsRef) ?*const core.HostTensor {
+        return switch (self) {
+            .full => |w| if (w.indexer_w_head) |*t| t else null,
+            .recgen => |rw| if (rw.indexer_w_head) |*t| t else null,
         };
     }
 };
@@ -766,6 +815,10 @@ pub const GenerationSession = struct {
     pending_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32,
     pending_recall_count: usize,
     recall_kv_dirty: bool,
+    /// Cached Lightning Indexer keys `[max_top_seq, D_idx]` (`O(T / B)`, ADR-0007).
+    /// Allocated strictly when `effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0`.
+    indexer_k: []f32,
+    indexer_k_len: usize,
 
     /// Level-0 trailing partial tokens waiting to form a level-1 chunk (capacity `C_1`).
     open_tokens: []u32,
@@ -903,6 +956,17 @@ pub const GenerationSession = struct {
             null;
         errdefer if (recall_kv) |*rkv| rkv.deinit();
 
+        const indexer_k_elems: usize = if (effective_recall_k > 0 and cfg.lightning_indexer_dim > 0)
+            enc_kv[top_lvl].capacity * @as(usize, cfg.lightning_indexer_dim)
+        else
+            0;
+        const indexer_k: []f32 = if (indexer_k_elems > 0) blk: {
+            const buf = try allocator.alloc(f32, indexer_k_elems);
+            @memset(buf, 0.0);
+            break :blk buf;
+        } else &.{};
+        errdefer if (indexer_k.len > 0) allocator.free(indexer_k);
+
         const open_tokens = try allocator.alloc(u32, cfg.chunk_sizes[0]);
         errdefer allocator.free(open_tokens);
         @memset(open_tokens, 0);
@@ -996,6 +1060,8 @@ pub const GenerationSession = struct {
             .pending_recall_blocks = @splat(0),
             .pending_recall_count = 0,
             .recall_kv_dirty = false,
+            .indexer_k = indexer_k,
+            .indexer_k_len = 0,
             .open_tokens = open_tokens,
             .open_tokens_len = 0,
             .open_enc_states = open_enc_states,
@@ -1026,6 +1092,7 @@ pub const GenerationSession = struct {
 
         if (self.swa_kv) |*skv| skv.deinit();
         if (self.recall_kv) |*rkv| rkv.deinit();
+        if (self.indexer_k.len > 0) self.allocator.free(self.indexer_k);
         self.history_tokens.deinit(self.allocator);
 
         self.allocator.free(self.open_tokens);
@@ -1125,6 +1192,15 @@ pub const GenerationSession = struct {
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
         self.recall_kv_dirty = false;
+        if (self.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0) {
+            const top_lvl = num_levels - 1;
+            const need_elems = self.enc_kv[top_lvl].capacity * @as(usize, cfg.lightning_indexer_dim);
+            if (self.indexer_k.len == 0 and need_elems > 0) {
+                self.indexer_k = try self.allocator.alloc(f32, need_elems);
+            }
+            if (self.indexer_k.len > 0) @memset(self.indexer_k, 0.0);
+        }
+        self.indexer_k_len = 0;
         self.swa_tokens_written = 0;
         self.active_dec0_chunk_idx = 0;
 
@@ -1171,6 +1247,11 @@ pub const GenerationSession = struct {
         for (self.dec_kv) |*c| c.release();
         if (self.swa_kv) |*skv| skv.release();
         if (self.recall_kv) |*rkv| rkv.release();
+        if (self.indexer_k.len > 0) {
+            self.allocator.free(self.indexer_k);
+            self.indexer_k = &.{};
+        }
+        self.indexer_k_len = 0;
         self.history_tokens.clearAndFree(self.allocator);
         self.pending_recall_count = 0;
         self.recall_kv_dirty = false;
@@ -1274,6 +1355,19 @@ pub const GenerationSession = struct {
 
     pub fn historyTokensBytes(self: *const GenerationSession) u64 {
         return @as(u64, @intCast(self.history_tokens.items.len)) * @sizeOf(u32);
+    }
+
+    pub fn indexerRoutingMode(self: *const GenerationSession) []const u8 {
+        return if (self.modelConfig().lightning_indexer_dim > 0) "lightning" else "enc_attn";
+    }
+
+    pub fn indexerKvAllocatedBytes(self: *const GenerationSession) u64 {
+        return @as(u64, @intCast(self.indexer_k.len)) * @sizeOf(f32);
+    }
+
+    pub fn indexerKvLogicalBytes(self: *const GenerationSession) u64 {
+        const d_idx: u64 = self.modelConfig().lightning_indexer_dim;
+        return @as(u64, @intCast(self.indexer_k_len)) * d_idx * @sizeOf(f32);
     }
 
     pub fn totalDecoderKvLogicalBytes(self: *const GenerationSession) u64 {

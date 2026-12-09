@@ -206,6 +206,17 @@ pub const BatchedSwaRecallAttnParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const TeacherBlockAttnParams = extern struct {
+    num_seqs: u32,
+    seq_len: u32,
+    n_heads: u32,
+    meta_stride: u32,
+    num_metas: u32,
+    accumulate: u32,
+    weight: f32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
@@ -223,6 +234,7 @@ comptime {
     std.debug.assert(@sizeOf(MtpCeTopkKlParams) == 32);
     std.debug.assert(@sizeOf(BatchedRecallRopeParams) == 32);
     std.debug.assert(@sizeOf(BatchedSwaRecallAttnParams) == 64);
+    std.debug.assert(@sizeOf(TeacherBlockAttnParams) == 32);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -270,6 +282,7 @@ pub const TrainKernelLib = struct {
     batched_swa_recall_attn_bwd_dq_f32: Pipeline,
     batched_swa_recall_attn_bwd_dkv_f32: Pipeline,
     batched_swa_recall_attn_bwd_drecall_kv_f32: Pipeline,
+    teacher_block_attn_reduce_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -374,6 +387,9 @@ pub const TrainKernelLib = struct {
         var batched_swa_recall_attn_bwd_drecall_kv_f32 = try library.createPipeline("batched_swa_recall_attn_bwd_drecall_kv_f32");
         errdefer batched_swa_recall_attn_bwd_drecall_kv_f32.deinit();
 
+        var teacher_block_attn_reduce_f32 = try library.createPipeline("teacher_block_attn_reduce_f32");
+        errdefer teacher_block_attn_reduce_f32.deinit();
+
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
         errdefer if (cast_f32_to_bf16) |*p| p.deinit();
@@ -435,6 +451,7 @@ pub const TrainKernelLib = struct {
             .batched_swa_recall_attn_bwd_dq_f32 = batched_swa_recall_attn_bwd_dq_f32,
             .batched_swa_recall_attn_bwd_dkv_f32 = batched_swa_recall_attn_bwd_dkv_f32,
             .batched_swa_recall_attn_bwd_drecall_kv_f32 = batched_swa_recall_attn_bwd_drecall_kv_f32,
+            .teacher_block_attn_reduce_f32 = teacher_block_attn_reduce_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -448,6 +465,7 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.teacher_block_attn_reduce_f32.deinit();
         self.batched_swa_recall_attn_bwd_drecall_kv_f32.deinit();
         self.batched_swa_recall_attn_bwd_dkv_f32.deinit();
         self.batched_swa_recall_attn_bwd_dq_f32.deinit();
@@ -1865,5 +1883,44 @@ pub const TrainKernelLib = struct {
                 &.{BytesBinding.fromValue(BatchedSwaRecallAttnParams, &params, 9)},
             );
         }
+    }
+
+    /// Reduces dense teacher causal attention probabilities `[B, H, T*(T+1)/2]` into block-level
+    /// attention weights `[B, num_metas, num_metas]` for Lightning Indexer KL supervision (ADR-0007).
+    pub fn encodeTeacherBlockAttnReduce(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        attn_probs: BufferSlice,
+        out_block_attn: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        n_heads: usize,
+        meta_stride: usize,
+        num_metas: usize,
+        accumulate: bool,
+        weight: f32,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0 or num_metas == 0 or meta_stride == 0 or n_heads == 0) return;
+        const params = TeacherBlockAttnParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .meta_stride = try checkedU32(meta_stride),
+            .num_metas = try checkedU32(num_metas),
+            .accumulate = if (accumulate) 1 else 0,
+            .weight = weight,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(num_metas)), 16);
+        const tg_y: u64 = @min(@as(u64, @intCast(num_metas)), 16);
+        try enc.dispatchThreads(
+            &self.teacher_block_attn_reduce_f32,
+            .{ @intCast(num_metas), @intCast(num_metas), @intCast(num_seqs) },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                attn_probs.binding(0),
+                out_block_attn.binding(1),
+            },
+            &.{BytesBinding.fromValue(TeacherBlockAttnParams, &params, 2)},
+        );
     }
 };

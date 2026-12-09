@@ -7,6 +7,10 @@ pub const MAX_LEVELS: usize = 8;
 pub const MAX_MTP_HEADS: u32 = 16;
 /// Maximum supported `enc[L]`-indexed sparse fine-block recall top-K blocks in `dec[1]` (ADR-0006).
 pub const MAX_SPARSE_RECALL_K: u32 = 64;
+/// Maximum supported trainable Lightning Indexer projection dimension `D_idx` (ADR-0007).
+pub const MAX_LIGHTNING_INDEXER_DIM: u32 = 1024;
+/// Maximum supported trainable Lightning Indexer head count `H_idx` (ADR-0007).
+pub const MAX_LIGHTNING_INDEXER_HEADS: u32 = 64;
 
 pub const PhotonError = error{
     InvalidHierarchyDepth,
@@ -116,6 +120,11 @@ pub const PhotonConfig = struct {
     /// Optional `enc[L]`-indexed sparse fine-block recall top-`K` meta-contexts in `dec[1]` (ADR-0006).
     /// `0` = disabled (zero extra parameters & zero overhead); `K > 0` requires `local_swa_window > 0`.
     sparse_recall_top_k: u32 = 0,
+    /// Optional trainable DeepSeek-V3.2-style Lightning Indexer projection dimension `D_idx` (ADR-0007).
+    /// `0` = disabled (falls back to Rung 5 `enc[L]` attention routing); `> 0` requires `local_swa_window > 0`.
+    lightning_indexer_dim: u32 = 0,
+    /// Number of Lightning Indexer heads `H_idx` (`0` when `D_idx == 0`; `1..=64` dividing `D_idx` when `D_idx > 0`).
+    lightning_indexer_heads: u32 = 0,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -142,6 +151,8 @@ pub const PhotonConfig = struct {
             top_encoder_loops: u32 = 1,
             mtp_num_heads: u32 = 0,
             sparse_recall_top_k: u32 = 0,
+            lightning_indexer_dim: u32 = 0,
+            lightning_indexer_heads: u32 = 0,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -174,6 +185,8 @@ pub const PhotonConfig = struct {
             .top_encoder_loops = base.top_encoder_loops,
             .mtp_num_heads = base.mtp_num_heads,
             .sparse_recall_top_k = base.sparse_recall_top_k,
+            .lightning_indexer_dim = base.lightning_indexer_dim,
+            .lightning_indexer_heads = base.lightning_indexer_heads,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
@@ -278,6 +291,18 @@ pub const PhotonConfig = struct {
         }
         if (self.sparse_recall_top_k > 0 and self.local_swa_window == 0) {
             return error.InvalidHyperparameter;
+        }
+        if (self.lightning_indexer_dim == 0) {
+            if (self.lightning_indexer_heads != 0) return error.InvalidHyperparameter;
+        } else {
+            if (self.local_swa_window == 0) return error.InvalidHyperparameter;
+            if (self.lightning_indexer_dim > MAX_LIGHTNING_INDEXER_DIM) return error.InvalidHyperparameter;
+            if (self.lightning_indexer_heads == 0 or self.lightning_indexer_heads > MAX_LIGHTNING_INDEXER_HEADS) {
+                return error.InvalidHyperparameter;
+            }
+            if (self.lightning_indexer_dim % self.lightning_indexer_heads != 0) {
+                return error.InvalidHyperparameter;
+            }
         }
 
         if (self.tie_word_embeddings) {

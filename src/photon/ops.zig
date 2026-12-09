@@ -203,6 +203,76 @@ pub fn selectTopKRecallBlocks(
     return k;
 }
 
+/// Computes single-query DeepSeek-V3.2-style Lightning Indexer scores (ADR-0007):
+/// `out_scores[m] = sum_{h=0..H_idx-1} w_head[h] * ReLU(dot(q[h], keys[m, h]) / sqrt(d_h_idx))`
+/// for `0 <= m < num_keys`.
+pub fn lightningIndexerScoresRow(
+    q_vec: []const f32,
+    keys: []const f32,
+    w_head: []const f32,
+    num_keys: usize,
+    n_heads: usize,
+    head_dim: usize,
+    out_scores: []f32,
+) void {
+    const d_idx = n_heads * head_dim;
+    std.debug.assert(q_vec.len == d_idx and w_head.len == n_heads);
+    std.debug.assert(keys.len >= num_keys * d_idx and out_scores.len >= num_keys);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    for (0..num_keys) |m| {
+        const k_row = keys[m * d_idx .. (m + 1) * d_idx];
+        var total: f32 = 0.0;
+        for (0..n_heads) |h| {
+            const q_h = q_vec[h * head_dim .. (h + 1) * head_dim];
+            const k_h = k_row[h * head_dim .. (h + 1) * head_dim];
+            var dot: f32 = 0.0;
+            for (0..head_dim) |di| dot += q_h[di] * k_h[di];
+            const scaled = dot * scale;
+            if (scaled > 0.0) {
+                total += w_head[h] * scaled;
+            }
+        }
+        out_scores[m] = total;
+    }
+}
+
+/// Computes all causal Lightning Indexer scores `[num_queries, num_keys]` from top encoder states `x_top [num_queries, D]`
+/// (where `q_idx = g - 1` scores historical blocks `0 <= m <= q_idx`, zeroing future `m > q_idx`, ADR-0007).
+pub fn lightningIndexerScoresFromStates(
+    allocator: std.mem.Allocator,
+    x_top: []const f32,
+    w_q: []const f32,
+    w_k: []const f32,
+    w_head: []const f32,
+    num_blocks: usize,
+    d_model: usize,
+    n_heads: usize,
+    head_dim: usize,
+    out_scores: []f32,
+) Error!void {
+    const d_idx = n_heads * head_dim;
+    std.debug.assert(x_top.len == num_blocks * d_model);
+    std.debug.assert(w_q.len == d_idx * d_model and w_k.len == d_idx * d_model and w_head.len == n_heads);
+    std.debug.assert(out_scores.len == num_blocks * num_blocks);
+    @memset(out_scores, 0.0);
+    if (num_blocks == 0) return;
+
+    const q_all = try allocator.alloc(f32, num_blocks * d_idx);
+    defer allocator.free(q_all);
+    const k_all = try allocator.alloc(f32, num_blocks * d_idx);
+    defer allocator.free(k_all);
+
+    linear(x_top, w_q, null, num_blocks, d_model, d_idx, q_all);
+    linear(x_top, w_k, null, num_blocks, d_model, d_idx, k_all);
+
+    for (0..num_blocks) |q_idx| {
+        const q_row = q_all[q_idx * d_idx .. (q_idx + 1) * d_idx];
+        const dst_row = out_scores[q_idx * num_blocks .. (q_idx + 1) * num_blocks];
+        lightningIndexerScoresRow(q_row, k_all, w_head, q_idx + 1, n_heads, head_dim, dst_row);
+    }
+}
+
 /// Deterministic FP32 causal multi-head / GQA scaled dot-product attention with RoPE
 /// and output projection `W_o`.
 /// Causal mask strictly restricts query position `q` to key positions `k <= q`

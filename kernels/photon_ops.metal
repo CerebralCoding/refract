@@ -167,6 +167,17 @@ struct CausalSdpaSwaRecallPrefillParams {
     uint _pad1;
 };
 
+struct LightningIndexerParams {
+    uint q_len;
+    uint k_len;
+    uint q_pos_offset;
+    uint n_heads;
+    uint head_dim;
+    float scale;
+    uint out_stride;
+    uint _pad;
+};
+
 // ---------------------------------------------------------------------------
 // 1. RMSNorm: row-wise FP32 RMSNorm with SIMD-group + threadgroup reduction
 // ---------------------------------------------------------------------------
@@ -2841,4 +2852,49 @@ kernel void causal_sdpa_swa_recall_prefill_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// 26. Lightning Indexer Causal ReLU-Dot Scoring (ADR-0007, DeepSeek-V3.2 DSA)
+//     Grid: (k_len, q_len, 1). Computes strictly causal routing scores:
+//     I[q_idx, k_idx] = sum_{h=0}^{H_idx-1} w_head[h] * ReLU(dot(q_h, k_h) * scale)
+//     for k_idx <= q_pos_offset + q_idx, and 0.0f otherwise.
+// ---------------------------------------------------------------------------
+
+kernel void lightning_indexer_scores_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* w_head [[buffer(2)]],
+    device float* out_scores [[buffer(3)]],
+    constant LightningIndexerParams& params [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint k_idx = gid.x;
+    const uint q_idx = gid.y;
+    if (k_idx >= params.k_len || q_idx >= params.q_len) {
+        return;
+    }
+    const size_t out_idx = (size_t)q_idx * (size_t)params.out_stride + (size_t)k_idx;
+    const uint q_global = params.q_pos_offset + q_idx;
+    if (k_idx > q_global) {
+        out_scores[out_idx] = 0.0f;
+        return;
+    }
+    const uint d_idx = params.n_heads * params.head_dim;
+    device const float* q_row = q + (size_t)q_idx * (size_t)d_idx;
+    device const float* k_row = k + (size_t)k_idx * (size_t)d_idx;
+    float score = 0.0f;
+    for (uint h = 0u; h < params.n_heads; ++h) {
+        const uint base = h * params.head_dim;
+        float dot = 0.0f;
+        for (uint d = 0u; d < params.head_dim; ++d) {
+            dot += q_row[base + d] * k_row[base + d];
+        }
+        const float scaled = dot * params.scale;
+        if (scaled > 0.0f) {
+            score += w_head[h] * scaled;
+        }
+    }
+    out_scores[out_idx] = score;
 }

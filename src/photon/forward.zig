@@ -217,6 +217,7 @@ pub fn forward(
 
     var top_enc_avg_probs: []f32 = &.{};
     defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
+    const use_lightning_indexer = effective_recall_k > 0 and cfg.lightning_indexer_dim > 0;
 
     if (seq_len > 0) {
         if (effective_recall_k > 0 and q_counts[num_levels] > 0) {
@@ -257,7 +258,7 @@ pub fn forward(
                 agg_slice,
             );
 
-            const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0) top_enc_avg_probs else null;
+            const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0 and !use_lightning_indexer) top_enc_avg_probs else null;
             if (lvl == num_levels - 1 and cfg.top_encoder_loops > 1) {
                 const in_alpha = (try weights.top_enc_loop_in_alpha.?.asSliceConst(f32))[0];
                 const out_alpha = (try weights.top_enc_loop_out_alpha.?.asSliceConst(f32))[0];
@@ -283,6 +284,22 @@ pub fn forward(
                     0,
                     enc_slice,
                     want_top_probs,
+                );
+            }
+            if (lvl == num_levels - 1 and use_lightning_indexer and top_enc_avg_probs.len > 0) {
+                const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+                const dh_idx: usize = @as(usize, cfg.lightning_indexer_dim) / h_idx;
+                try ops.lightningIndexerScoresFromStates(
+                    allocator,
+                    enc_slice,
+                    try weights.indexer_w_q.?.asSliceConst(f32),
+                    try weights.indexer_w_k.?.asSliceConst(f32),
+                    try weights.indexer_w_head.?.asSliceConst(f32),
+                    num_full,
+                    d_model,
+                    h_idx,
+                    dh_idx,
+                    top_enc_avg_probs,
                 );
             }
         }

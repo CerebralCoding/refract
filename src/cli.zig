@@ -757,9 +757,24 @@ pub fn inspectReader(
     if (meta.sparse_recall_top_k > 0) {
         var meta_stride: u64 = 1;
         for (0..meta.num_levels) |lvl| meta_stride *= meta.levels[lvl].chunk_size;
-        try out.print("sparse_recall_top_k            : {d} (enc[L]-indexed 3-branch recall, <= {d} raw tokens, +0 params)\n", .{
+        const router_label: []const u8 = if (meta.lightning_indexer_dim > 0)
+            "lightning-indexer 3-branch recall"
+        else
+            "enc[L]-indexed 3-branch recall";
+        try out.print("sparse_recall_top_k            : {d} ({s}, <= {d} raw tokens)\n", .{
             meta.sparse_recall_top_k,
+            router_label,
             @as(u64, meta.sparse_recall_top_k) * meta_stride,
+        });
+    }
+    if (meta.lightning_indexer_dim > 0) {
+        const d_top: u64 = meta.levels[meta.num_levels - 1].hidden_dim;
+        const idx_params: u64 = 2 * @as(u64, meta.lightning_indexer_dim) * d_top + @as(u64, meta.lightning_indexer_heads);
+        try out.print("lightning_indexer              : dim={d} heads={d} head_dim={d} (+{d} params, FP32 in core_decode_group)\n", .{
+            meta.lightning_indexer_dim,
+            meta.lightning_indexer_heads,
+            meta.lightning_indexer_dim / meta.lightning_indexer_heads,
+            idx_params,
         });
     }
     if (meta.mtp_num_heads > 0) {
@@ -1062,11 +1077,13 @@ pub fn generateFromReaderWithTokenizer(
                     });
                 }
                 if (session.effectiveSparseRecallK() > 0) {
-                    try out.print("sparse_recall                  : sparse_recall_k={d} recall_materializations={d} recall_kv_alloc={d} recall_kv_logical={d} history_tokens_bytes={d}\n", .{
+                    try out.print("sparse_recall                  : sparse_recall_k={d} indexer_routing_mode={s} recall_materializations={d} recall_kv_alloc={d} recall_kv_logical={d} indexer_kv_alloc={d} history_tokens_bytes={d}\n", .{
                         session.effectiveSparseRecallK(),
+                        session.indexerRoutingMode(),
                         session.counters.recall_materializations,
                         session.recallKvAllocatedBytes(),
                         session.recallKvLogicalBytes(),
+                        session.indexerKvAllocatedBytes(),
                         session.historyTokensBytes(),
                     });
                 }
@@ -1193,11 +1210,13 @@ pub fn generateFromReaderWithTokenizer(
                     session.lowerEncoderAllocatedKvBytes(),
                 });
                 if (session.effectiveSparseRecallK() > 0) {
-                    try out.print("sparse_recall                  : sparse_recall_k={d} recall_materializations={d} recall_kv_alloc={d} recall_kv_logical={d} history_tokens_bytes={d}\n", .{
+                    try out.print("sparse_recall                  : sparse_recall_k={d} indexer_routing_mode={s} recall_materializations={d} recall_kv_alloc={d} recall_kv_logical={d} indexer_kv_alloc={d} history_tokens_bytes={d}\n", .{
                         session.effectiveSparseRecallK(),
+                        session.indexerRoutingMode(),
                         session.counters.recall_materializations,
                         session.recallKvAllocatedBytes(),
                         session.recallKvLogicalBytes(),
+                        session.indexerKvAllocatedBytes(),
                         session.historyTokensBytes(),
                     });
                 }

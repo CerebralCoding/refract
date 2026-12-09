@@ -230,7 +230,8 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         session.counters.chunker_invocations[0] += 1;
         session.counters.chunker_decode_invocations[0] += 1;
 
-        const want_top_probs = (session.effective_sparse_recall_k > 0);
+        const use_indexer = (session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0);
+        const want_top_probs = (session.effective_sparse_recall_k > 0 and !use_indexer);
         const top_scores: []f32 = if (want_top_probs)
             try allocator.alloc(f32, session.enc_kv[0].len + 1)
         else
@@ -249,7 +250,9 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
             x_new_top,
             if (want_top_probs) top_scores else null,
         );
-        if (want_top_probs) {
+        if (use_indexer) {
+            try prefill_mod.updatePendingRecallBlocksFromIndexer(session, x_new_top, 1);
+        } else if (want_top_probs) {
             prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[0].len);
         }
         session.counters.encoder_invocations[0] += 1;
@@ -317,7 +320,8 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
     session.counters.chunker_invocations[top_lvl] += 1;
     session.counters.chunker_decode_invocations[top_lvl] += 1;
 
-    const want_top_probs = (session.effective_sparse_recall_k > 0);
+    const use_indexer = (session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0);
+    const want_top_probs = (session.effective_sparse_recall_k > 0 and !use_indexer);
     const top_scores: []f32 = if (want_top_probs)
         try allocator.alloc(f32, session.enc_kv[top_lvl].len + 1)
     else
@@ -336,7 +340,9 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         x_new_top,
         if (want_top_probs) top_scores else null,
     );
-    if (want_top_probs) {
+    if (use_indexer) {
+        try prefill_mod.updatePendingRecallBlocksFromIndexer(session, x_new_top, 1);
+    } else if (want_top_probs) {
         prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[top_lvl].len);
     }
     session.counters.encoder_invocations[top_lvl] += 1;

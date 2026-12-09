@@ -1,7 +1,7 @@
 # Refract Versioned Checkpoint Schema (`RFRT` v1 / v2)
 
 - **Status**: Normative Model I/O Contract (`src/model/**`, `RFRT` v1 text-only + backwards-compatible `RFRT` v2 multimodal vision extension)
-- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md) (§3), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md) (§5), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](adr/ADR-0004-looped-coarse-encoder-lpt.md) (§4), [`docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md`](adr/ADR-0005-dec1-chunk-mtp-speculation.md) (§4), & [`docs/adr/ADR-0006-sparse-fine-block-recall.md`](adr/ADR-0006-sparse-fine-block-recall.md) (§4)
+- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md) (§3), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md) (§5), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](adr/ADR-0004-looped-coarse-encoder-lpt.md) (§4), [`docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md`](adr/ADR-0005-dec1-chunk-mtp-speculation.md) (§4), [`docs/adr/ADR-0006-sparse-fine-block-recall.md`](adr/ADR-0006-sparse-fine-block-recall.md) (§4), & [`docs/adr/ADR-0007-lightning-indexer.md`](adr/ADR-0007-lightning-indexer.md) (§3)
 - **Core Tensor ABI**: [`docs/TENSOR_ABI.md`](TENSOR_ABI.md) (§2)
 - **Clean-Room & Anti-Spoofing Policy**: [`docs/MANDATE.md`](MANDATE.md) (§2, §7, §8, §12)
 
@@ -42,14 +42,14 @@
 | Offset | Size | Type | Field | Normative Constraint (v1 / v2) |
 |---:|---:|---|---|---|
 | `0` | 4 | `[4]u8` | `magic` | Exact ASCII `"RFRT"`. `"GGUF"` fails explicitly with `UnsupportedFormatGguf`; any other value fails with `InvalidMagic`. |
-| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, looped top coarse encoder `enc[L]`, `dec[1]` parallel MTP heads, and/or `enc[L]`-indexed sparse fine-block recall). Any other value fails with `UnsupportedFormatVersion`. |
-| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): `FLAG_HAS_LOOPED_TOP_ENCODER` (v2 only; MUST be set iff `top_encoder_loops > 1`). Bit `4` (`0x0000_0010`): `FLAG_HAS_MTP_HEADS` (v2 only; MUST be set iff `mtp_num_heads > 0`). Bit `5` (`0x0000_0020`): `FLAG_HAS_SPARSE_RECALL` (v2 only; MUST be set iff `sparse_recall_top_k > 0`). Bits `6..31` reserved and MUST be `0` (`UnsupportedFlags`). |
+| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, looped top coarse encoder `enc[L]`, `dec[1]` parallel MTP heads, `enc[L]`-indexed sparse fine-block recall, and/or trainable Lightning Indexer). Any other value fails with `UnsupportedFormatVersion`. |
+| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): `FLAG_HAS_LOOPED_TOP_ENCODER` (v2 only; MUST be set iff `top_encoder_loops > 1`). Bit `4` (`0x0000_0010`): `FLAG_HAS_MTP_HEADS` (v2 only; MUST be set iff `mtp_num_heads > 0`). Bit `5` (`0x0000_0020`): `FLAG_HAS_SPARSE_RECALL` (v2 only; MUST be set iff `sparse_recall_top_k > 0`). Bit `6` (`0x0000_0040`): `FLAG_HAS_LIGHTNING_INDEXER` (v2 only; MUST be set iff `lightning_indexer_dim > 0`). Bits `7..31` reserved and MUST be `0` (`UnsupportedFlags`). |
 | `12` | 4 | `u32` | `header_size` | MUST equal `128` (`InvalidHeader`). |
 | `16` | 32 | `[32]u8` | `arch_tag` | Exact ASCII `"photon-hierarchical"` followed by `0x00` padding to 32 bytes. Any other tag (e.g. `"llama"`, `"transformer"`, `"qwen3"`) fails with `UnsupportedArchitecture`. |
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
 | `64` | 8 | `u64` | `provenance_seed` | Deterministic fixture/run RNG seed (`0` if unseeded). |
 | `72` | 8 | `u64` | `meta_offset` | MUST equal `128`. |
-| `80` | 8 | `u64` | `meta_size` | MUST equal `40 + 40 * num_levels` when `FLAG_HAS_VISION_TOWER == 0`, or `40 + 40 * num_levels + 96` when `FLAG_HAS_VISION_TOWER != 0`. |
+| `80` | 8 | `u64` | `meta_size` | MUST equal `40 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0) + (8 if FLAG_HAS_LIGHTNING_INDEXER else 0)`. |
 | `88` | 8 | `u64` | `table_offset` | MUST equal `meta_offset + meta_size`. |
 | `96` | 8 | `u64` | `table_size` | Exact byte length of Section C. |
 | `104` | 8 | `u64` | `payload_offset` | MUST equal `alignUp(table_offset + table_size, 64)` and `payload_offset % 64 == 0`. |
@@ -122,6 +122,16 @@ Present immediately after the `L` per-level metadata records iff `format_version
 | `76` | 4 | `u32` | `vision_end_token_id` | `0xFFFF_FFFF` if unused, else `< vocab_size` |
 | `80` | 16 | `[16]u8` | `reserved` | MUST be all `0x00` (`NonZeroPadding`) |
 
+#### Section B3 — Optional `IndexerHeader` (8 bytes, RFRT v2 with `FLAG_HAS_LIGHTNING_INDEXER`)
+
+Present immediately after the `L` per-level metadata records (and Section B2 `VisionHeader` if present) iff `format_version == 2` and `(flags & FLAG_HAS_LIGHTNING_INDEXER) != 0` (ADR-0007 §3):
+
+| Offset | Size | Type | Field | Constraint |
+|---:|---:|---|---|---|
+| `0` | 2 | `u16` | `lightning_indexer_dim` ($D_{\text{idx}}$) | `1 <= D_idx <= 1024`; requires `local_swa_window > 0` and `D_idx % H_idx == 0` |
+| `2` | 2 | `u16` | `lightning_indexer_heads` ($H_{\text{idx}}$) | `1 <= H_idx <= 64`; divides `lightning_indexer_dim` |
+| `4` | 4 | `[4]u8` | `reserved` | MUST be all `0x00` (`NonZeroPadding`) |
+
 ### 2.3 Section C — Tensor Directory Table
 
 Contains `tensor_count` contiguous variable-length entries spanning exactly `table_size` bytes:
@@ -165,6 +175,9 @@ Define for each level $l \in \{1, \dots, L\}$:
 | `top_enc_loop.in_alpha` | `[1]` | Present **iff** `top_encoder_loops > 1` | `top_encoder` |
 | `top_enc_loop.out_alpha` | `[1]` | Present **iff** `top_encoder_loops > 1` | `top_encoder` |
 | `mtp.head.{i}.proj` | `[D_0_dec, 2 * D_0_dec]` | Present for `i = 0 .. mtp_num_heads - 1` **iff** `mtp_num_heads > 0` | `decoder_and_head` |
+| `indexer.w_q` | `[D_idx, D_L]` | Present **iff** `lightning_indexer_dim > 0` | `decoder_and_head` |
+| `indexer.w_k` | `[D_idx, D_L]` | Present **iff** `lightning_indexer_dim > 0` | `decoder_and_head` |
+| `indexer.w_head` | `[H_idx]` | Present **iff** `lightning_indexer_dim > 0` | `decoder_and_head` |
 
 ### 3.2 Per-Level Tensors (Repeated for $l = 1 \dots L$)
 
