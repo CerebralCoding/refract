@@ -76,7 +76,58 @@ pub const MultimodalPrefillReport = struct {
     align_pad_tokens: usize = 0,
     level1_stream_len: usize = 0,
     vision_dispatches: u64 = 0,
+    vision_encode_gpu_ns: u64 = 0,
 };
+
+/// Materializes the deterministic virtual level-0 token sequence (`length == plan.q_counts[0]`)
+/// corresponding to a multimodal `plan`, filling visual slots with `vis_cfg.image_token_id`
+/// (or `opts.pad_token_id` when unused/out-of-vocab) so SWA (`W > 0`) and sparse recall
+/// `history_tokens` are 100% consistent across CPU and Metal.
+pub fn buildVirtualLevel0Tokens(
+    allocator: std.mem.Allocator,
+    lm_cfg: *const PhotonConfig,
+    vis_cfg: *const VisionConfig,
+    plan: *const MultimodalPlan,
+    opts: MultimodalPrefillOptions,
+) MultimodalError![]u32 {
+    const total_len = plan.q_counts[0];
+    const out = try allocator.alloc(u32, total_len);
+    errdefer allocator.free(out);
+    if (total_len == 0) return out;
+
+    const inj = plan.injection_level_resolved;
+    const inj_stride: usize = if (inj == 0)
+        1
+    else if (inj == 1)
+        lm_cfg.chunk_sizes[0]
+    else
+        try lm_cfg.cumStride(inj);
+    const vis_placeholder_id: u32 = if (vis_cfg.image_token_id < lm_cfg.vocab_size)
+        vis_cfg.image_token_id
+    else
+        opts.pad_token_id;
+
+    var pos: usize = 0;
+    for (plan.items.items) |item| {
+        switch (item) {
+            .text_tokens => |toks| {
+                @memcpy(out[pos .. pos + toks.len], toks);
+                pos += toks.len;
+            },
+            .image => |im| {
+                const span = im.visual_tokens * inj_stride;
+                @memset(out[pos .. pos + span], vis_placeholder_id);
+                pos += span;
+            },
+        }
+    }
+    if (plan.tail_open_tokens.len > 0) {
+        @memcpy(out[pos .. pos + plan.tail_open_tokens.len], plan.tail_open_tokens);
+        pos += plan.tail_open_tokens.len;
+    }
+    std.debug.assert(pos == total_len);
+    return out;
+}
 
 /// Planned item inside the unified injection stream (`A^(1)` for Path C, `X^(0)` for Path A, `A^(L)` for Path B).
 pub const PlannedItem = union(enum) {
@@ -445,6 +496,24 @@ pub fn prefillMultimodalCpu(
 
     try session.reset();
 
+    const need_virtual_tokens = (cfg.local_swa_window > 0) or (session.effective_sparse_recall_k > 0);
+    const virtual_toks: []u32 = if (need_virtual_tokens)
+        try buildVirtualLevel0Tokens(allocator, cfg, &vw.config, &plan, opts)
+    else
+        &.{};
+    defer if (virtual_toks.len > 0) allocator.free(virtual_toks);
+
+    if (session.effective_sparse_recall_k > 0 and virtual_toks.len > 0) {
+        try session.history_tokens.appendSlice(allocator, virtual_toks);
+    }
+
+    const use_top_recall_scores = session.effective_sparse_recall_k > 0 and plan.q_counts[num_levels] > 0;
+    const top_enc_avg_probs: []f32 = if (use_top_recall_scores)
+        try allocator.alloc(f32, plan.q_counts[num_levels] * plan.q_counts[num_levels])
+    else
+        &.{};
+    defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
+
     var enc_outputs: [MAX_LEVELS][]f32 = @splat(&.{});
     defer {
         for (enc_outputs[0..num_levels]) |buf| {
@@ -564,15 +633,50 @@ pub fn prefillMultimodalCpu(
             const enc_out = try allocator.alloc(f32, num_full * d_model);
             enc_outputs[lvl] = enc_out;
 
-            try generation.prefill.cachedTransformerStackForward(
+            const want_enc_probs: ?[]f32 = if (lvl == top_lvl and top_enc_avg_probs.len > 0 and cfg.lightning_indexer_dim == 0)
+                top_enc_avg_probs
+            else
+                null;
+            try generation.prefill.cachedEncoderStackForwardWithLastAvgProbs(
                 allocator,
                 cfg,
+                weights_ref,
+                lvl,
                 try weights_ref.encoder(lvl),
                 &session.enc_kv[lvl],
                 enc_in,
                 num_full,
                 enc_out,
+                want_enc_probs,
             );
+            if (lvl == top_lvl and cfg.lightning_indexer_dim > 0 and session.effective_sparse_recall_k > 0) {
+                const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+                const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+                const dh_idx = d_idx / h_idx;
+                const w_q = try weights_ref.indexerWQ().?.asSliceConst(f32);
+                const w_k = try weights_ref.indexerWK().?.asSliceConst(f32);
+                const w_head = try weights_ref.indexerWHead().?.asSliceConst(f32);
+                if (num_full * d_idx > session.indexer_k.len) return error.KvCacheOverflow;
+                photon.ops.linear(enc_out, w_k, null, num_full, d_model, d_idx, session.indexer_k[0 .. num_full * d_idx]);
+                session.indexer_k_len = num_full;
+                if (top_enc_avg_probs.len > 0) {
+                    const q_all = try allocator.alloc(f32, num_full * d_idx);
+                    defer allocator.free(q_all);
+                    photon.ops.linear(enc_out, w_q, null, num_full, d_model, d_idx, q_all);
+                    @memset(top_enc_avg_probs, 0.0);
+                    for (0..num_full) |q_idx| {
+                        photon.ops.lightningIndexerScoresRow(
+                            q_all[q_idx * d_idx .. (q_idx + 1) * d_idx],
+                            session.indexer_k,
+                            w_head,
+                            q_idx + 1,
+                            h_idx,
+                            dh_idx,
+                            top_enc_avg_probs[q_idx * num_full .. (q_idx + 1) * num_full],
+                        );
+                    }
+                }
+            }
             session.counters.encoder_invocations[lvl] += @intCast(num_full);
             session.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
             session.counters.cache_updates[lvl] += @intCast(num_full);
@@ -684,15 +788,50 @@ pub fn prefillMultimodalCpu(
 
         const top_out = try allocator.alloc(f32, m_top * d_model);
         enc_outputs[top_lvl] = top_out;
-        try generation.prefill.cachedTransformerStackForward(
+        const want_enc_probs_b: ?[]f32 = if (top_enc_avg_probs.len > 0 and cfg.lightning_indexer_dim == 0)
+            top_enc_avg_probs
+        else
+            null;
+        try generation.prefill.cachedEncoderStackForwardWithLastAvgProbs(
             allocator,
             cfg,
+            weights_ref,
+            top_lvl,
             try weights_ref.encoder(top_lvl),
             &session.enc_kv[top_lvl],
             a_top,
             m_top,
             top_out,
+            want_enc_probs_b,
         );
+        if (cfg.lightning_indexer_dim > 0 and session.effective_sparse_recall_k > 0 and m_top > 0) {
+            const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+            const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+            const dh_idx = d_idx / h_idx;
+            const w_q = try weights_ref.indexerWQ().?.asSliceConst(f32);
+            const w_k = try weights_ref.indexerWK().?.asSliceConst(f32);
+            const w_head = try weights_ref.indexerWHead().?.asSliceConst(f32);
+            if (m_top * d_idx > session.indexer_k.len) return error.KvCacheOverflow;
+            photon.ops.linear(top_out, w_k, null, m_top, d_model, d_idx, session.indexer_k[0 .. m_top * d_idx]);
+            session.indexer_k_len = m_top;
+            if (top_enc_avg_probs.len > 0) {
+                const q_all = try allocator.alloc(f32, m_top * d_idx);
+                defer allocator.free(q_all);
+                photon.ops.linear(top_out, w_q, null, m_top, d_model, d_idx, q_all);
+                @memset(top_enc_avg_probs, 0.0);
+                for (0..m_top) |q_idx| {
+                    photon.ops.lightningIndexerScoresRow(
+                        q_all[q_idx * d_idx .. (q_idx + 1) * d_idx],
+                        session.indexer_k,
+                        w_head,
+                        q_idx + 1,
+                        h_idx,
+                        dh_idx,
+                        top_enc_avg_probs[q_idx * m_top .. (q_idx + 1) * m_top],
+                    );
+                }
+            }
+        }
         session.counters.encoder_invocations[top_lvl] += @intCast(m_top);
         session.counters.enc_prefill_invocations[top_lvl] += @intCast(m_top);
         session.counters.cache_updates[top_lvl] += @intCast(m_top);
@@ -769,66 +908,480 @@ pub fn prefillMultimodalCpu(
     const dec_emb_table = try weights_ref.decEmbed().asSliceConst(f32);
     const lm_head_w = try weights_ref.lmHead().asSliceConst(f32);
 
-    var lvl_rev: usize = num_levels;
-    while (lvl_rev > 0) {
-        lvl_rev -= 1;
-        const lvl = lvl_rev;
-        const r_l = cfg.prefix_lens[lvl];
-        const d_dec = cfg.decoderDimAt(lvl);
-        const open_len = plan.r_counts[lvl];
-        const local_len = r_l + open_len;
+    if (cfg.local_swa_window > 0) {
+        const total_pos = plan.q_counts[0];
+        if (total_pos == 0) {
+            try generation.prefill.cascadeTopDownFrom(session, top_lvl);
+        } else if (inj == 0 or inj == 1) {
+            // 2a. Open-chunk top-down initialization for levels `L - 1 .. 1`.
+            var lvl_rev: usize = num_levels;
+            while (lvl_rev > 1) {
+                lvl_rev -= 1;
+                const lvl = lvl_rev;
+                const r_l = cfg.prefix_lens[lvl];
+                const d_dec = cfg.decoderDimAt(lvl);
+                const open_len = plan.r_counts[lvl];
+                const local_len = r_l + open_len;
 
-        try photon.ops.converterForward(
-            weights_ref.converter(lvl),
-            session.active_rec_state[lvl],
-            1,
-            d_model,
-            r_l,
-            d_dec,
-            session.active_conv_prefix[lvl],
-        );
-        session.counters.converter_invocations[lvl] += 1;
-
-        const local_in = try allocator.alloc(f32, local_len * d_dec);
-        defer allocator.free(local_in);
-        const local_out = try allocator.alloc(f32, local_len * d_dec);
-        defer allocator.free(local_out);
-
-        @memcpy(local_in[0 .. r_l * d_dec], session.active_conv_prefix[lvl]);
-        if (open_len > 0) {
-            if (lvl == 0) {
-                try photon.ops.embedLookup(
-                    session.open_tokens[0..open_len],
-                    dec_emb_table,
-                    cfg.vocab_size,
-                    d_0_dec,
-                    local_in[r_l * d_dec ..],
+                try photon.ops.converterForward(
+                    weights_ref.converter(lvl),
+                    session.active_rec_state[lvl],
+                    1,
+                    d_model,
+                    r_l,
+                    d_dec,
+                    session.active_conv_prefix[lvl],
                 );
+                session.counters.converter_invocations[lvl] += 1;
+
+                const local_in = try allocator.alloc(f32, local_len * d_dec);
+                defer allocator.free(local_in);
+                const local_out = try allocator.alloc(f32, local_len * d_dec);
+                defer allocator.free(local_out);
+
+                @memcpy(local_in[0 .. r_l * d_dec], session.active_conv_prefix[lvl]);
+                if (open_len > 0) {
+                    @memcpy(
+                        local_in[r_l * d_dec ..],
+                        session.open_enc_states[lvl][0 .. open_len * d_dec],
+                    );
+                }
+
+                try generation.prefill.cachedTransformerStackForward(
+                    allocator,
+                    cfg,
+                    weights_ref.decoder(lvl),
+                    &session.dec_kv[lvl],
+                    local_in,
+                    local_len,
+                    local_out,
+                );
+                session.counters.decoder_local_steps[lvl] += @intCast(local_len);
+
+                const last_vec = local_out[(local_len - 1) * d_dec .. local_len * d_dec];
+                @memcpy(session.active_rec_state[lvl - 1], last_vec);
+            }
+
+            // 2b. Compute all level-1 conditioning latents `cond_l1[0..n_pref[1]]` covering `0..total_pos-1`.
+            var n_pref: [MAX_LEVELS + 1]usize = @splat(0);
+            n_pref[0] = total_pos;
+            for (1..num_levels + 1) |l| {
+                n_pref[l] = (total_pos + session.cum_strides[l] - 1) / session.cum_strides[l];
+            }
+
+            const n_top_pref = n_pref[num_levels];
+            var cur_cond = try allocator.alloc(f32, n_top_pref * d_model);
+            errdefer allocator.free(cur_cond);
+            if (weights_ref.startLatent()) |sl| {
+                const sl_slice = try sl.asSliceConst(f32);
+                @memcpy(cur_cond[0..d_model], sl_slice);
             } else {
-                @memcpy(
-                    local_in[r_l * d_dec ..],
-                    session.open_enc_states[lvl][0 .. open_len * d_dec],
+                @memset(cur_cond[0..d_model], 0.0);
+            }
+            if (n_top_pref > 1) {
+                @memcpy(cur_cond[d_model .. n_top_pref * d_model], enc_outputs[top_lvl][0 .. (n_top_pref - 1) * d_model]);
+            }
+
+            var d_lvl_rev: usize = num_levels;
+            while (d_lvl_rev > 1) {
+                d_lvl_rev -= 1;
+                const lvl = d_lvl_rev;
+                const c_l = cfg.chunk_sizes[lvl];
+                const r_l = cfg.prefix_lens[lvl];
+                const n_curr = n_pref[lvl + 1];
+                const n_child = n_pref[lvl];
+
+                const u_all = try allocator.alloc(f32, n_curr * r_l * d_model);
+                defer allocator.free(u_all);
+                try photon.ops.converterForward(
+                    weights_ref.converter(lvl),
+                    cur_cond,
+                    n_curr,
+                    d_model,
+                    r_l,
+                    d_model,
+                    u_all,
+                );
+
+                const next_cond = try allocator.alloc(f32, n_child * d_model);
+                errdefer allocator.free(next_cond);
+                const hist_stream = enc_outputs[lvl - 1];
+
+                for (0..n_curr) |g0| {
+                    const base = g0 * c_l;
+                    const m = @min(c_l, n_child - base);
+                    const local_len = r_l + m - 1;
+                    const local_in = try allocator.alloc(f32, local_len * d_model);
+                    defer allocator.free(local_in);
+                    const local_out = try allocator.alloc(f32, local_len * d_model);
+                    defer allocator.free(local_out);
+
+                    @memcpy(local_in[0 .. r_l * d_model], u_all[g0 * r_l * d_model .. (g0 + 1) * r_l * d_model]);
+                    if (m > 1) {
+                        @memcpy(local_in[r_l * d_model ..], hist_stream[base * d_model .. (base + m - 1) * d_model]);
+                    }
+                    try photon.ops.transformerStackForward(
+                        allocator,
+                        cfg,
+                        weights_ref.decoder(lvl),
+                        local_in,
+                        local_len,
+                        0,
+                        local_out,
+                    );
+                    @memcpy(
+                        next_cond[base * d_model .. (base + m) * d_model],
+                        local_out[(r_l - 1) * d_model .. local_len * d_model],
+                    );
+                }
+
+                allocator.free(cur_cond);
+                cur_cond = next_cond;
+            }
+            defer allocator.free(cur_cond);
+
+            // 2c. Level-0 split-region SWA (+ optional Lightning Indexer / sparse recall) prefill.
+            const n_pref_1 = n_pref[1];
+            const r_1 = cfg.prefix_lens[0];
+            const u_l1 = try allocator.alloc(f32, n_pref_1 * r_1 * d_0_dec);
+            defer allocator.free(u_l1);
+            try photon.ops.converterForward(
+                weights_ref.converter(0),
+                cur_cond,
+                n_pref_1,
+                d_model,
+                r_1,
+                d_0_dec,
+                u_l1,
+            );
+            session.counters.converter_invocations[0] += @intCast(n_pref_1);
+
+            const e_dec_prompt = try allocator.alloc(f32, total_pos * d_0_dec);
+            defer allocator.free(e_dec_prompt);
+            try photon.ops.embedLookup(virtual_toks, dec_emb_table, cfg.vocab_size, d_0_dec, e_dec_prompt);
+
+            const tok_out = try allocator.alloc(f32, total_pos * d_0_dec);
+            defer allocator.free(tok_out);
+
+            const swa_cache = &(session.swa_kv.?);
+            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            const capture = photon.ops.SwaKvCapture{
+                .last_pref_k = if (plan.r_counts[0] > 0) session.dec_kv[0].k else null,
+                .last_pref_v = if (plan.r_counts[0] > 0) session.dec_kv[0].v else null,
+                .last_pref_stride = session.dec_kv[0].capacity * kv_dim,
+                .swa_ring_k = swa_cache.k,
+                .swa_ring_v = swa_cache.v,
+                .swa_ring_stride = swa_cache.capacity * kv_dim,
+                .swa_ring_cap = swa_cache.capacity,
+            };
+
+            var prefill_recall_k: []f32 = &.{};
+            defer if (prefill_recall_k.len > 0) allocator.free(prefill_recall_k);
+            var prefill_recall_v: []f32 = &.{};
+            defer if (prefill_recall_v.len > 0) allocator.free(prefill_recall_v);
+            var meta_sel_counts: []u32 = &.{};
+            defer if (meta_sel_counts.len > 0) allocator.free(meta_sel_counts);
+            var meta_sel_blocks: []u32 = &.{};
+            defer if (meta_sel_blocks.len > 0) allocator.free(meta_sel_blocks);
+            var recall_ctx: ?photon.ops.SwaRecallContext = null;
+
+            if (session.effective_sparse_recall_k > 0 and top_enc_avg_probs.len > 0) {
+                const k_blk: usize = @intCast(session.effective_sparse_recall_k);
+                const meta_size = session.cum_strides[num_levels];
+                const q_top = plan.q_counts[num_levels];
+                const num_metas = ((total_pos - 1) / meta_size) + 1;
+                const g_next = total_pos / meta_size;
+                const max_g = @max(num_metas - 1, g_next);
+                const max_elig = photon.ops.eligibleRecallBlockCount(max_g, meta_size, cfg.local_swa_window);
+
+                if (max_elig > 0) {
+                    meta_sel_counts = try allocator.alloc(u32, num_metas);
+                    @memset(meta_sel_counts, 0);
+                    meta_sel_blocks = try allocator.alloc(u32, num_metas * k_blk);
+                    @memset(meta_sel_blocks, 0);
+
+                    for (1..num_metas) |g| {
+                        const elig = photon.ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
+                        if (elig == 0) continue;
+                        const score_row = top_enc_avg_probs[(g - 1) * q_top .. g * q_top];
+                        const dst = meta_sel_blocks[g * k_blk .. (g + 1) * k_blk];
+                        meta_sel_counts[g] = @intCast(photon.ops.selectTopKRecallBlocks(score_row, elig, k_blk, dst));
+                    }
+
+                    const next_elig = photon.ops.eligibleRecallBlockCount(g_next, meta_size, cfg.local_swa_window);
+                    const next_n_sel = if (g_next >= 1 and next_elig > 0)
+                        photon.ops.selectTopKRecallBlocks(
+                            top_enc_avg_probs[(g_next - 1) * q_top .. g_next * q_top],
+                            next_elig,
+                            k_blk,
+                            &session.pending_recall_blocks,
+                        )
+                    else
+                        0;
+                    session.pending_recall_count = next_n_sel;
+
+                    const layer_stride = max_elig * meta_size * kv_dim;
+                    prefill_recall_k = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                    prefill_recall_v = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                    const rope_starts = try allocator.alloc(usize, max_elig);
+                    defer allocator.free(rope_starts);
+                    for (0..max_elig) |m| rope_starts[m] = m * meta_size + r_1;
+
+                    try photon.ops.materializeRecallBlocksKv(
+                        allocator,
+                        cfg,
+                        weights_ref.decoder(0),
+                        e_dec_prompt[0 .. max_elig * meta_size * d_0_dec],
+                        rope_starts,
+                        max_elig,
+                        meta_size,
+                        prefill_recall_k,
+                        prefill_recall_v,
+                        layer_stride,
+                    );
+                    recall_ctx = .{
+                        .recall_k = prefill_recall_k,
+                        .recall_v = prefill_recall_v,
+                        .layer_stride = layer_stride,
+                        .block_len = meta_size,
+                        .max_k_blocks = k_blk,
+                        .meta_sel_counts = meta_sel_counts,
+                        .meta_sel_blocks = meta_sel_blocks,
+                    };
+
+                    const rkv = &(session.recall_kv.?);
+                    const blk_elems = meta_size * kv_dim;
+                    for (0..cfg.n_layers) |li| {
+                        const src_layer_k = prefill_recall_k[li * layer_stride ..];
+                        const src_layer_v = prefill_recall_v[li * layer_stride ..];
+                        const dst_layer_k = rkv.layerKMut(li);
+                        const dst_layer_v = rkv.layerVMut(li);
+                        for (0..next_n_sel) |bi| {
+                            const m: usize = session.pending_recall_blocks[bi];
+                            @memcpy(dst_layer_k[bi * blk_elems .. (bi + 1) * blk_elems], src_layer_k[m * blk_elems .. (m + 1) * blk_elems]);
+                            @memcpy(dst_layer_v[bi * blk_elems .. (bi + 1) * blk_elems], src_layer_v[m * blk_elems .. (m + 1) * blk_elems]);
+                        }
+                    }
+                    rkv.len = next_n_sel * meta_size;
+                    session.recall_kv_dirty = false;
+                    session.counters.recall_materializations += 1;
+                }
+            }
+
+            try photon.ops.swaDecoderStackForwardWithRecall(
+                allocator,
+                cfg,
+                weights_ref.decoder(0),
+                u_l1,
+                e_dec_prompt,
+                n_pref_1,
+                r_1,
+                c1,
+                total_pos,
+                null,
+                tok_out,
+                capture,
+                recall_ctx,
+            );
+            session.counters.decoder_local_steps[0] += @intCast(n_pref_1 * r_1 + total_pos);
+
+            const last_tok_vec = tok_out[(total_pos - 1) * d_0_dec .. total_pos * d_0_dec];
+            @memcpy(session.active_token_rec, last_tok_vec);
+            photon.ops.lmHeadForward(last_tok_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+
+            session.swa_tokens_written = total_pos;
+            swa_cache.len = @min(total_pos, @as(usize, cfg.local_swa_window) + 1);
+            session.active_dec0_chunk_idx = plan.q_counts[1];
+
+            if (plan.r_counts[0] > 0) {
+                session.dec_kv[0].len = r_1;
+                const last_u = u_l1[(n_pref_1 - 1) * r_1 * d_0_dec .. n_pref_1 * r_1 * d_0_dec];
+                @memcpy(session.active_conv_prefix[0], last_u);
+            } else {
+                try photon.ops.converterForward(
+                    weights_ref.converter(0),
+                    session.active_rec_state[0],
+                    1,
+                    d_model,
+                    r_1,
+                    d_0_dec,
+                    session.active_conv_prefix[0],
+                );
+                session.counters.converter_invocations[0] += 1;
+
+                const pref_out = try allocator.alloc(f32, r_1 * d_0_dec);
+                defer allocator.free(pref_out);
+                try generation.prefill.cachedTransformerStackForwardAtPos(
+                    allocator,
+                    cfg,
+                    weights_ref.decoder(0),
+                    &session.dec_kv[0],
+                    session.active_conv_prefix[0],
+                    r_1,
+                    plan.q_counts[1] * c1,
+                    pref_out,
+                );
+                session.counters.decoder_local_steps[0] += @intCast(r_1);
+            }
+        } else {
+            // Path B (`inj >= 2`) with `W > 0`: initialize open decoders top-down and preload `dec_kv[0]` at global RoPE.
+            var lvl_rev: usize = num_levels;
+            while (lvl_rev > 1) {
+                lvl_rev -= 1;
+                const lvl = lvl_rev;
+                const r_l = cfg.prefix_lens[lvl];
+                const d_dec = cfg.decoderDimAt(lvl);
+                const open_len = plan.r_counts[lvl];
+                const local_len = r_l + open_len;
+
+                try photon.ops.converterForward(
+                    weights_ref.converter(lvl),
+                    session.active_rec_state[lvl],
+                    1,
+                    d_model,
+                    r_l,
+                    d_dec,
+                    session.active_conv_prefix[lvl],
+                );
+                session.counters.converter_invocations[lvl] += 1;
+
+                const local_in = try allocator.alloc(f32, local_len * d_dec);
+                defer allocator.free(local_in);
+                const local_out = try allocator.alloc(f32, local_len * d_dec);
+                defer allocator.free(local_out);
+
+                @memcpy(local_in[0 .. r_l * d_dec], session.active_conv_prefix[lvl]);
+                if (open_len > 0) {
+                    @memcpy(local_in[r_l * d_dec ..], session.open_enc_states[lvl][0 .. open_len * d_dec]);
+                }
+                try generation.prefill.cachedTransformerStackForward(
+                    allocator,
+                    cfg,
+                    weights_ref.decoder(lvl),
+                    &session.dec_kv[lvl],
+                    local_in,
+                    local_len,
+                    local_out,
+                );
+                session.counters.decoder_local_steps[lvl] += @intCast(local_len);
+                const last_vec = local_out[(local_len - 1) * d_dec .. local_len * d_dec];
+                @memcpy(session.active_rec_state[lvl - 1], last_vec);
+            }
+
+            const r_1 = cfg.prefix_lens[0];
+            try photon.ops.converterForward(
+                weights_ref.converter(0),
+                session.active_rec_state[0],
+                1,
+                d_model,
+                r_1,
+                d_0_dec,
+                session.active_conv_prefix[0],
+            );
+            session.counters.converter_invocations[0] += 1;
+            const pref_out = try allocator.alloc(f32, r_1 * d_0_dec);
+            defer allocator.free(pref_out);
+            try generation.prefill.cachedTransformerStackForwardAtPos(
+                allocator,
+                cfg,
+                weights_ref.decoder(0),
+                &session.dec_kv[0],
+                session.active_conv_prefix[0],
+                r_1,
+                plan.q_counts[1] * c1,
+                pref_out,
+            );
+            session.counters.decoder_local_steps[0] += @intCast(r_1);
+            session.active_dec0_chunk_idx = plan.q_counts[1];
+
+            if (session.effective_sparse_recall_k > 0 and top_enc_avg_probs.len > 0) {
+                const q_top = plan.q_counts[num_levels];
+                generation.prefill.updatePendingRecallBlocks(
+                    session,
+                    top_enc_avg_probs[(q_top - 1) * q_top .. q_top * q_top],
+                    q_top,
                 );
             }
+
+            if (plan.r_counts[0] > 0) {
+                const open_embs = try allocator.alloc(f32, plan.r_counts[0] * d_0_dec);
+                defer allocator.free(open_embs);
+                try photon.ops.embedLookup(session.open_tokens[0..plan.r_counts[0]], dec_emb_table, cfg.vocab_size, d_0_dec, open_embs);
+                const step_out = try allocator.alloc(f32, d_0_dec);
+                defer allocator.free(step_out);
+                for (0..plan.r_counts[0]) |ti| {
+                    try generation.prefill.stepSwaDec0Token(session, open_embs[ti * d_0_dec .. (ti + 1) * d_0_dec], step_out);
+                }
+                @memcpy(session.active_token_rec, step_out);
+                photon.ops.lmHeadForward(step_out, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            } else {
+                const last_vec = pref_out[(r_1 - 1) * d_0_dec .. r_1 * d_0_dec];
+                @memcpy(session.active_token_rec, last_vec);
+                photon.ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            }
         }
+    } else {
+        var lvl_rev: usize = num_levels;
+        while (lvl_rev > 0) {
+            lvl_rev -= 1;
+            const lvl = lvl_rev;
+            const r_l = cfg.prefix_lens[lvl];
+            const d_dec = cfg.decoderDimAt(lvl);
+            const open_len = plan.r_counts[lvl];
+            const local_len = r_l + open_len;
 
-        try generation.prefill.cachedTransformerStackForward(
-            allocator,
-            cfg,
-            weights_ref.decoder(lvl),
-            &session.dec_kv[lvl],
-            local_in,
-            local_len,
-            local_out,
-        );
-        session.counters.decoder_local_steps[lvl] += @intCast(local_len);
+            try photon.ops.converterForward(
+                weights_ref.converter(lvl),
+                session.active_rec_state[lvl],
+                1,
+                d_model,
+                r_l,
+                d_dec,
+                session.active_conv_prefix[lvl],
+            );
+            session.counters.converter_invocations[lvl] += 1;
 
-        const last_vec = local_out[(local_len - 1) * d_dec .. local_len * d_dec];
-        if (lvl > 0) {
-            @memcpy(session.active_rec_state[lvl - 1], last_vec);
-        } else {
-            @memcpy(session.active_token_rec, last_vec);
-            photon.ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            const local_in = try allocator.alloc(f32, local_len * d_dec);
+            defer allocator.free(local_in);
+            const local_out = try allocator.alloc(f32, local_len * d_dec);
+            defer allocator.free(local_out);
+
+            @memcpy(local_in[0 .. r_l * d_dec], session.active_conv_prefix[lvl]);
+            if (open_len > 0) {
+                if (lvl == 0) {
+                    try photon.ops.embedLookup(
+                        session.open_tokens[0..open_len],
+                        dec_emb_table,
+                        cfg.vocab_size,
+                        d_0_dec,
+                        local_in[r_l * d_dec ..],
+                    );
+                } else {
+                    @memcpy(
+                        local_in[r_l * d_dec ..],
+                        session.open_enc_states[lvl][0 .. open_len * d_dec],
+                    );
+                }
+            }
+
+            try generation.prefill.cachedTransformerStackForward(
+                allocator,
+                cfg,
+                weights_ref.decoder(lvl),
+                &session.dec_kv[lvl],
+                local_in,
+                local_len,
+                local_out,
+            );
+            session.counters.decoder_local_steps[lvl] += @intCast(local_len);
+
+            const last_vec = local_out[(local_len - 1) * d_dec .. local_len * d_dec];
+            if (lvl > 0) {
+                @memcpy(session.active_rec_state[lvl - 1], last_vec);
+            } else {
+                @memcpy(session.active_token_rec, last_vec);
+                photon.ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
+            }
         }
     }
 

@@ -1055,6 +1055,9 @@ pub fn generateFromReaderWithTokenizer(
                         session.gpu_stats.vision_prefill_dispatches,
                         session.gpu_stats.vision_decode_dispatches,
                     });
+                    if (session.gpu_stats.vision_encode_gpu_ns > 0) {
+                        try out.print("vision_encode_gpu_ms           : {d:.3}\n", .{formatMs(session.gpu_stats.vision_encode_gpu_ns)});
+                    }
                 }
                 if (opts.release_lower_encoders and (cli_images.len > 0 or weights.hasVision())) {
                     try out.print("vision_release_bytes           : {d}\n", .{vision_release_bytes});

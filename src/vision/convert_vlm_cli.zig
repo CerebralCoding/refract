@@ -20,7 +20,7 @@ fn printUsage(out: *Io.Writer) !void {
         \\refract-convert-vlm — Pure-Zig Apache-2.0 SmolVLM-256M/500M to PHOTON RFRT v2 Importer
         \\
         \\Usage:
-        \\  zig build convert-vlm -Doptimize=ReleaseFast -- --preset <256m|500m|both>
+        \\  zig build convert-vlm -Doptimize=ReleaseFast -- --preset <256m|500m|both|256m-v2|500m-v2|both-v2>
         \\  zig build convert-vlm -Doptimize=ReleaseFast -- --lm <lm.rfrt> --vlm-dir <hf_dir> --out <out.rfrt> [--max-seq-len 8192]
         \\  zig build convert-vlm -Doptimize=ReleaseFast -- --inspect-safetensors <model.safetensors>
         \\  zig build convert-vlm -Doptimize=ReleaseFast -- --gen-test-pngs <out_dir>
@@ -58,6 +58,14 @@ fn runGraft(
     });
     try out.print("vision_tensors     : {d} ({d} params)\n", .{ rep.vision_tensors_loaded, rep.vision_params });
     try out.print("lm_params          : {d}\n", .{rep.lm_params});
+    try out.print("refract_v2_meta    : swa_window={d} top_loops={d} mtp_heads={d} sparse_recall_k={d} indexer={d}/{d}\n", .{
+        rep.local_swa_window,
+        rep.top_encoder_loops,
+        rep.mtp_num_heads,
+        rep.sparse_recall_top_k,
+        rep.lightning_indexer_dim,
+        rep.lightning_indexer_heads,
+    });
     try out.print("total_params       : {d} ({d} tensors)\n", .{ rep.total_params, rep.total_tensors });
     try out.print("output_file_bytes  : {d} ({d:.2} MiB)\n", .{
         rep.output_bytes,
@@ -189,6 +197,30 @@ pub fn main(init: std.process.Init) !void {
                 "zig-out/models/smolphoton-360m-nax-distilled.rfrt",
                 "zig-out/hf-cache/SmolVLM-500M",
                 "zig-out/models/smolvlm-photon-500m.rfrt",
+                max_seq_len,
+            );
+        }
+        if (std.mem.eql(u8, p, "256m-v2") or std.mem.eql(u8, p, "both-v2")) {
+            try runGraft(
+                allocator,
+                io,
+                out,
+                "SmolVLM-PHOTON-256M-v2",
+                "zig-out/models/smolphoton-135m-rung6-indexer-k4.rfrt",
+                "zig-out/hf-cache/SmolVLM-256M",
+                "zig-out/models/smolvlm-photon-256m-v2.rfrt",
+                max_seq_len,
+            );
+        }
+        if (std.mem.eql(u8, p, "500m-v2") or std.mem.eql(u8, p, "both-v2")) {
+            try runGraft(
+                allocator,
+                io,
+                out,
+                "SmolVLM-PHOTON-500M-v2",
+                "zig-out/models/smolphoton-360m-v2.rfrt",
+                "zig-out/hf-cache/SmolVLM-500M",
+                "zig-out/models/smolvlm-photon-500m-v2.rfrt",
                 max_seq_len,
             );
         }

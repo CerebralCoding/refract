@@ -58,6 +58,12 @@ pub const GraftReport = struct {
     output_bytes: usize,
     sha256: [model.SHA256_SIZE]u8,
     enc_embed_projection_rmse: f64,
+    local_swa_window: u32 = 0,
+    top_encoder_loops: u32 = 1,
+    mtp_num_heads: u32 = 0,
+    sparse_recall_top_k: u32 = 0,
+    lightning_indexer_dim: u32 = 0,
+    lightning_indexer_heads: u32 = 0,
 };
 
 pub const GraftBytesResult = struct {
@@ -794,6 +800,12 @@ pub fn graftAndExportRfrtV2Bytes(
             .output_bytes = out_bytes.len,
             .sha256 = verify_reader.sha256(),
             .enc_embed_projection_rmse = rmse,
+            .local_swa_window = verify_reader.meta().local_swa_window,
+            .top_encoder_loops = verify_reader.meta().top_encoder_loops,
+            .mtp_num_heads = verify_reader.meta().mtp_num_heads,
+            .sparse_recall_top_k = verify_reader.meta().sparse_recall_top_k,
+            .lightning_indexer_dim = verify_reader.meta().lightning_indexer_dim,
+            .lightning_indexer_heads = verify_reader.meta().lightning_indexer_heads,
         },
     };
 }

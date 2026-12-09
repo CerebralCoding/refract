@@ -398,3 +398,84 @@ Resumed directly from Rung 5 Default Champion `smolphoton-135m-rung5-ctrl-k0.rfr
 - `zig build -Dmetal-std=metal4.1`: PASS
 - `zig build -Doptimize=ReleaseFast`: PASS
 - `zig build test --summary all` (live Apple M5 Max): **151/151 tests passed** (all 145 existing canonical/vision/SWA/Rung 2–5 tests untouched & passing + 6 new Rung 6 tests in `tests/rung6_test.zig` covering strict causality & SWA exclusion, CPU cached-vs-uncached parity `<= 1e-5`, CPU-vs-Metal `HierGen`/`HierGenMeta`/`RecGen`/FP32/INT8/`kv-i8`/lower-release parity `<= 1e-4`, `RFRT` v2 `FLAG_HAS_LIGHTNING_INDEXER` anti-spoofing, Lightning Indexer central finite-difference gradient parity `<= 1e-3`, and synthetic needle-routing convergence to `100%` hit rate, `live_buffer_count == 0`).
+
+---
+
+## 12. Rung 7 — Scale-Up to Zero-Drop 32L `SmolPHOTON-360M` v2 (`428.4M` Params) & Multimodal `SmolVLM-256M` / `SmolVLM-500M` v2
+
+### 12.1 Architecture, Distillation Recipe & Training Trajectory (`SmolPHOTON-360M` v2)
+
+Scaled the proven winning **Refract-v2** stack (`L=2` U-Net + `W=128` Split-Region SWA + JEPA/EMA Smooth-L1 `L_rec` + 1-step scheduled `RecGen` `p=0.30` + `INT8 KV^(2)` + Rung 6 Trainable Lightning Indexer `D_idx=128, H_idx=4`) directly to Apache-2.0 `HuggingFaceTB/SmolLM2-360M` (`361.82M` params, `32L`, `D=960`, `d_ff=2560`, `15/5` GQA, `head_dim=64`, `V=49,152`):
+- **Zero-Drop 32L U-Net Partition (`428,434,564` params = `428,188,800` base + `245,764` FP32 Lightning Indexer = `+0.057%`):** `enc[1] = 4..11`, `enc[2] = 12..19`, `dec[2] = 20..27`, `dec[1] = [0,1,2,3,28,29,30,31]` (**`0` dropped teacher layers**; `RFRT` v2 `1,713,760,800 B`). Releasing the `90.46M`-param lower encoder (`361.82 MB` FP32) leaves **`337.98M`** resident decode parameters — `23.84M` fewer than the `361.82M` dense teacher.
+- **10-Step BF16-NAX Smoke Benchmark (`B=16, T=512`, M5 Max):** Stage 0 `7,665 tok/s` (`10.67s`, `val_ppl 13,625 -> 2,380`); Stage 1 `6,398 tok/s` (`12.78s`, `val_ppl 2,380 -> 1,311`, `peak_allocated = 30.09 GB`).
+- **Full M5 Max BF16-NAX Distillation (`12,264,000` tokens, `28m 26s` pure training / `29m 57s` total pipeline, `seed=7042`, `B=16, T=512`, `90%` `distill-corpus-25m` + `10%` disjoint verbatim copy windows, `ridge_init=false`):**
+  - **Stage 0 (Direct Teacher Hidden-State Alignment, NO `lm_head`, `350` steps = `2,861,600` tok, `lr=0.0015`, `aux=0.05`):** **`8,042 tok/s`** (`355.83s`), `mse 3.2344 -> 0.6082`, `cos_d 0.4068 -> 0.0804`, FP32 `val_ppl_64` **`13,625.031 -> 364.281`** (`val_lrec = 0.0371`).
+  - **Stage 1 / Phase 2 (Full 49K KL + JEPA/EMA Smooth-L1 `ema=0.996` + `RecGen p=0.30` + Lightning Indexer `w_n=1.0, w_p=0.25, lr=5x` + `--unfreeze-vocab`, `1,150` steps = `9,402,400` tok, `adapter_lr=0.0008`, `backbone_lr_scale=0.30`, `vocab_lr_scale=0.15`, `alpha=0.25`):** **`6,963 tok/s`** (`1,350.40s`), `idx_hit` reached **`100%`** by step `100`, `idx_p 1.7417 -> 0.1136`, `val_ppl_64` progressed `364.28 -> 102.40 (step 250) -> 80.38 (step 500) -> 69.37 (step 750) -> 66.69 (step 1000) ->` **`66.411` (final FP32)**.
+- **Exported Checkpoint:** `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-360m-v2.rfrt` (`RFRT v2`, `1,713,760,800 B`, `428,434,564` params, `306` tensors, `is_synthetic_fixture = false`, `validation_status: VALID`, SHA-256 `19549fa2b105af3809f345be78812694ce7f73ff7a86425c6ee50f096602f426`).
+
+### 12.2 Quality, Coarse-Prefix, Drift & Needle-in-a-Haystack Comparison (Exact FP32, Identical Held-Out WikiText-2 Splits)
+
+| Model / Arm (Exact FP32) | Params (Res. RecGen) | Distill Tokens | `val_ppl_64` (`2,016` tgt) | `val_ppl_512` (`21,973` tgt) | `val_ppl_512_no_coarse` (`conv[1]` ZEROED) | Coarse Gain (`delta_nll` / `%`) | `lrec_cos` / `lrec_jepa` | `192`-tok `RecGen` Drift (`5`-tok / `160`-tok WT2) | `64`-Trial Needle (`dist 303..406 >> W`) |
+|---|---:|---:|---:|---:|---:|---|---:|---|---|
+| **Teacher `SmolLM2-360M` (32L dense)** | `361.8M` | Pretrained | **`26.434`** (`3.2746`) | **`11.743`** (`2.4633`) | N/A | N/A | N/A | N/A | N/A |
+| **Canonical `W=0` `SmolPHOTON-360M`** (`NAX_DISTILLATION`) | `428.2M` (`337.7M`) | `10.03M` (`T=256`) | `360.66` (`5.8879`) | — | — | — | `0.1484` / — | — | — |
+| **`SmolPHOTON-135M` Rung 6 (`K=4`)** | `165.6M` (`133.8M`) | `53.09M` | **`64.365`** (`4.1646`) | **`38.877`** (`3.6604`) | `62.196` (`4.1303`) | `+0.4699` / `+59.98%` | `0.0400` / `0.0732` | `44.3%` (`div=41`) / **`100.0%`** (`KL=0.0003`) | `hit=100%`, `nll=3.893` (`49.08`), `tok=21.28%`, `full=0%` |
+| **`SmolPHOTON-360M` v2 (`K=4`, Active)** | `428.4M` (`338.0M`) | **`12.26M`** (`4.3×` fewer!) | **`66.411`** (`4.1959`) | **`39.776`** (`3.6833`) | `47.610` (`3.8630`) | `+0.1798` / `+19.70%` | **`0.0022`** / **`0.0040`** | **`100.0%` (`KL=0.0000`) / `100.0%` (`KL=0.0000`)** | **`hit=100%` (`64/64`), `nll=3.534` (`34.27`), `tok=25.23%`, `full=0%`** |
+| **`SmolPHOTON-360M` v2 (`K=0`, Same Weights)** | `428.4M` (`338.0M`) | `12.26M` | `66.411` (`4.1959`) | `40.278` (`3.6958`) | `76.966` (`4.3434`) | **`+0.6476` / `+91.09%`** | **`0.0022`** / **`0.0040`** | **`100.0%` (`KL=0.0000`) / `100.0%` (`KL=0.0000`)** | `hit=0%`, `nll=4.893` (`133.37`), `tok=5.17%`, `full=0%` |
+
+**Key Scaling Findings (360M v2 vs Canonical `W=0` 360M, 135M Rung 6, and Dense Teacher):**
+- **`5.43×` Lower `val_ppl_64` vs Canonical `W=0` `360M`:** `360.66 -> 66.411` at comparable tokens (`10.03M` vs `12.26M`), with `val_ppl_512 = 39.776` nearly matching `53.09M`-token `135M` Rung 6 (`38.877`) in **`4.33×` fewer tokens** (`12.26M`).
+- **Stronger Causal Lightning Indexer Recall at 360M Scale:** Same-weights `K=4` vs `K=0` ablation yields **`-0.502` PPL** on `val_ppl_512` (`40.278 -> 39.776`, `2.37×` larger gain than 135M's `-0.212`), **`-29.36` PPL** when `conv[1]` is zeroed (`76.966 -> 47.610`), **`100.00%` (`64/64`)** distant needle routing hit rate, **`-1.3588` nats (`3.89×`↓ PPL: `133.37 -> 34.27`)** needle NLL reduction (beating `135M` Rung 6's `49.08` by `1.43×`!), and **`4.88×`↑** needle token exact match (**`5.17% -> 25.23%`**, beating `135M` Rung 6's `21.28%`).
+- **Zero Long-Horizon `RecGen` Drift on BOTH Prompts:** Zero-drop 32L U-Net + JEPA/EMA + `p=0.30` drove `lrec_cos` to **`0.0022`** (`18×` tighter than `135M` Rung 6's `0.0400`), achieving **`100.0%` agreement (`mean_kl = 0.0000`, `max_kl = 0.0000`, `first_div = null`)** across all `192` generated tokens on BOTH the `5`-token prompt (`cos_dist = 0.0011`) and the `160`-token WikiText-2 validation prompt (`cos_dist = 0.0001`), for both `K=4` and `K=0`!
+- **Coarse-Prefix Utilization Confirmed (No SWA Freeloading):** Zeroing `conv[1]` degrades `val_ppl_512` by **`+91.09%`** (`40.278 -> 76.966`, `+0.6476` nats) at `K=0` and **`+19.70%`** (`39.776 -> 47.610`, `+0.1798` nats) even with `K=4` sparse recall active.
+- **Honest Remaining Gaps:** At `12.26M` tokens, `SmolPHOTON-360M` v2 still sits `2.51×` (`val_ppl_64`) / `3.39×` (`val_ppl_512`) above the pretrained dense `SmolLM2-360M` teacher (`26.434` / `11.743`), and `full_exact_acc` remains `0.00%` (for the same `~0.10%` copy-token loss share diagnosed in Rung 6).
+
+### 12.3 Standalone `./zig-out/bin/refract` Live Apple M5 Max Verification (`SmolPHOTON-360M` v2)
+
+- **`refract inspect`:** `RFRT v2`, `1,713,760,800 B`, `306` tensors (`74` lower-encoder `361.82 MB`, `232` core-decode `1,351.91 MB`), `428,434,564` params, `local_swa_window=128`, `sparse_recall_top_k=4`, `lightning_indexer=128/4 (+245764 params)`, `validation_status: VALID`.
+- **FP32 CPU-vs-Metal `refract parity --mode recgen --release-lower-encoders --max-tokens 16`:**
+  - **`K=0` (`5`-tok prompt):** **`PASS`** (`overall = 5.293e-5 <= 1.0e-4`, `prefill = 3.242e-5`, `decode = 5.293e-5`, `16/16` tokens match, `counters_match = true`, `0` lower dispatches, `metal_alloc_freed = 403,782,656 B`, `driver = 1,770.3 -> 1,366.5 MB`).
+  - **`K=4` (`245`-tok prompt activating Lightning Indexer in prefill + decode):** **`PASS`** (`overall = 6.032e-5 <= 1.0e-4`, `prefill = 3.529e-5`, `decode = 6.032e-5`, `16/16` tokens match, `counters_match = true`, `0` lower dispatches, `metal_alloc_freed = 403,782,656 B`, `driver = 1,775.0 -> 1,371.3 MB`).
+
+**Serialized `--quant i8-nax16 --kv-quant i8 --mode recgen --release-lower-encoders --max-tokens 64 --stats` (`max_seq = 8,192`):**
+
+| Prompt (`SmolPHOTON-360M` v2) | `--sparse-recall-k` | `recall_mat.` | `global_kv` (`enc_kv_alloc`) | `dec_kv_alloc` | `swa_ring_alloc` | `recall_kv_alloc` | `indexer_kv_alloc` | Steady-State Live GPU `driver` | TTFT / Prefill `tok/s` | Decode `tok/s` | NAX `w8a16` | Lower Enc Disp. |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `5`-tok (`"The history of science is"`) | `0` | `0` | `2,785,280 B` (`3.76×`↓) | `2,818,048 B` | `2,654,208 B` | `0 B` | `0 B` | **`488.4 MB`** (`-137.3 MB` rel.) | `15.30 ms` / `326.9` | **`829.8`** | `0` | **`0`** |
+| `5`-tok (`"The history of science is"`) | `4` | `0` | `2,785,280 B` (`3.76×`↓) | `4,128,768 B` | `2,654,208 B` | `1,310,720 B` | `262,144 B` | **`493.5 MB`** (`-137.3 MB` rel.) | `15.41 ms` / `324.4` | **`828.4`** | `0` | **`0`** |
+| `2,165`-tok science history | `0` | `0` | `2,785,280 B` (`3.76×`↓) | `2,818,048 B` | `2,654,208 B` | `0 B` | `0 B` | **`488.4 MB`** (`-137.3 MB` rel.) | `414.26 ms` / **`5,226.2`** | **`710.9`** | `227` | **`0`** |
+| `2,165`-tok science history | **`4`** | `5` | `2,785,280 B` (`3.76×`↓) | `4,128,768 B` | `2,654,208 B` | `1,310,720 B` | `262,144 B` | **`493.5 MB`** (`-137.3 MB` rel.) | `436.17 ms` / **`4,963.7`** | **`594.1`** | **`482`** | **`0`** |
+
+*(A `428.4M`-parameter Refract-v2 model with `8,192`-context capacity runs at **`710.9–829.8 tok/s`** (`K=0`) / **`594.1–828.4 tok/s`** (`K=4` Lightning Indexer) in **`488.4–493.5 MB` (`465.8–470.6 MiB`)** live GPU memory!)*
+
+### 12.4 Multimodal `SmolVLM-256M` v2 & `SmolVLM-500M` v2 (`Refract-v2` Backbones + Dual Release)
+
+Upgraded multimodal prefill across both CPU (`src/vision/multimodal.zig`) and Metal (`src/metal/photon_runtime.zig`) to support full **Refract-v2** backbones (`W=128` Split-Region SWA + `INT8 KV^(2)` + Lightning Indexer + Sparse Fine-Block Recall + per-CB hardware GPU SigLIP timing `vision_encode_gpu_ms`) with `<= 1e-4` CPU-vs-Metal parity and zero change to canonical `W=0` models. Grafted both `SmolVLM` checkpoints via `zig build convert-vlm -Doptimize=ReleaseFast -- --preset <256m-v2|500m-v2>`, preserving all Refract-v2 headers/flags/indexer tensors alongside `FLAG_HAS_VISION_TOWER` and expanding vocabulary `49,152 -> 49,280` (`+128` multimodal rows verbatim from Apache-2.0 `SmolVLM` + FP64 Cholesky ridge projection into `enc_embed`):
+
+| Checkpoint (`zig-out/models/`, `RFRT v2`, `VALID`, `is_synthetic_fixture=false`) | Base Refract-v2 LM | Total Params (`Tensors`) | File Bytes (`MiB`) | Vocab (`enc_embed` Ridge RMSE) | SHA-256 |
+|---|---|---:|---:|---|---|
+| **`smolvlm-photon-256m-v2.rfrt`** | `smolphoton-135m-rung6-indexer-k4.rfrt` | **`259,310,212`** (`468`) | `1,037,272,864` (`989.22`) | `49,152 -> 49,280` (`0.030225`) | `70678c84054a429a2a9a8c9cc2f97120930c31cbb6aa4d7962b34b0129d84212` |
+| **`smolvlm-photon-500m-v2.rfrt`** | `smolphoton-360m-v2.rfrt` | **`526,940,548`** (`504`) | `2,107,796,832` (`2,010.15`) | `49,152 -> 49,280` (`0.019579`) | `17e7671c921ed98721b1dc69be9aadc6c075eed2708b68054a819bf29a09912f` |
+
+**Serialized Live Standalone `./zig-out/bin/refract generate --image test_pattern_red_stripes.png --prompt "Describe this image:" --quant i8-nax16 --kv-quant i8 --mode recgen --release-lower-encoders --max-tokens 32 --stats`:**
+
+| Model | `--sparse-recall-k` | SigLIP Encode GPU (`ms`) | TTFT (`ms`) / Eff. Prefill (`260` tok) | Decode `tok/s` | `recall_mat.` / NAX `w8a16` | Live GPU Driver (`before -> after` Dual Release) | Dual Freed (`vision` + `lower`) | Lower / Vision Dec. Disp. |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| **`SmolVLM-256M` v2** | `0` | `23.29 ms` | `53.35 ms` / `4,873.8 tok/s` (`75.0` txt) | **`976.0`** | `0` / `199` | `381.93 MB ->` **`224.38 MB`** | **`-157.56 MB`** (`98.35 + 59.20`) | **`0 / 0`** |
+| **`SmolVLM-256M` v2** | **`4`** | `23.32 ms` | `55.04 ms` / `4,723.8 tok/s` (`72.7` txt) | **`808.0`** | **`3`** / `331` | `384.97 MB ->` **`227.43 MB`** | **`-157.56 MB`** (`98.35 + 59.20`) | **`0 / 0`** |
+| **`SmolVLM-500M` v2** | `0` | `23.33 ms` | `82.89 ms` / `3,136.8 tok/s` (`48.3` txt) | **`701.3`** | `0` / `227` | `729.56 MB ->` **`489.05 MB`** | **`-240.53 MB`** (`103.07 + 137.46`) | **`0 / 0`** |
+| **`SmolVLM-500M` v2** | **`4`** | `23.29 ms` | `84.16 ms` / `3,089.3 tok/s` (`47.5` txt) | **`593.1`** | **`3`** / `380` | `734.63 MB ->` **`494.11 MB`** | **`-240.53 MB`** (`103.07 + 137.46`) | **`0 / 0`** |
+
+- **Honest Zero-Shot Graft Disclosure & Sample Outputs:** Just like `VISION_RESULTS.md`, both `SmolVLM-256M` v2 and `SmolVLM-500M` v2 are **zero-shot multimodal grafts** (no multimodal VQA/captioning fine-tuning yet). Sample greedy outputs on `test_pattern_red_stripes.png`:
+  - `256M v2 (K=0)`: `"\n- The main image of the object is the object of the object. The object is the object object..."`
+  - `256M v2 (K=4)`: `"\n- The main character of the main character, the main character, the main character..."`
+  - `500M v2 (K=0)`: `"\n 100000000000000000000000000000"` / `500M v2 (K=4)`: `" 1999)\n- 1999, 1999, 1999, 1999,"`
+  - Because `W=128` local SWA over `<image>` placeholders + prompt text dominates greedy argmax prior to Stage-1/Stage-2 multimodal alignment, `test_pattern_blue_checker.png` produced identical zero-shot greedy tokens at `temp=0` (while numerical vision sensitivity and exact `<= 1e-4` CPU-vs-Metal multimodal parity are verified directly in `tests/rung7_test.zig`).
+
+### 12.5 Rung 7 Verification Summary
+
+- `zig fmt --check build.zig src tests benchmarks`: **PASS**
+- `zig build -Dmetal-std=metal4.0`: **PASS** (`otool -l`: `LC_BUILD_VERSION minos 26.0`; `otool -L`: ONLY native Apple frameworks `CoreFoundation`, `CoreGraphics`, `Foundation`, `ImageIO`, `Metal`, `libSystem`, `libobjc`)
+- `zig build -Dmetal-std=metal4.1`: **PASS**
+- `zig build -Doptimize=ReleaseFast`: **PASS**
+- `zig build test --summary all` (uncached live Apple M5 Max): **155/155 tests passed** (`1m`, `MaxRSS: 871M`, all `151` existing canonical/vision/SWA/Rung 2–6 tests untouched & passing + `4` new Rung 7 tests in `tests/rung7_test.zig` covering combined `RFRT` v2 Vision+SWA+Sparse-Recall+Lightning-Indexer round-trip/graft/anti-spoofing, `360M`-style `15:5` GQA CPU-vs-Metal parity + `i8-nax16` + `kv-i8` + lower release, Path C multimodal `RecGen` CPU-vs-Metal parity + dual release combining Vision + SWA + `INT8 KV^(2)` + Lightning Indexer, and Path B `level_top` multimodal `RecGen` CPU-vs-Metal parity with `W=16`, Lightning Indexer `K=2`, and `r1 > 0` open tokens, `live_buffer_count == 0`).

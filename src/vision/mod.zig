@@ -50,4 +50,5 @@ pub const MultimodalPrefillOptions = multimodal.MultimodalPrefillOptions;
 pub const MultimodalPrefillReport = multimodal.MultimodalPrefillReport;
 pub const MultimodalPlan = multimodal.MultimodalPlan;
 pub const planMultimodalSegments = multimodal.planMultimodalSegments;
+pub const buildVirtualLevel0Tokens = multimodal.buildVirtualLevel0Tokens;
 pub const prefillMultimodalCpu = multimodal.prefillMultimodalCpu;

@@ -337,6 +337,8 @@ pub const MetalGpuStats = struct {
     vision_prefill_dispatches: u64 = 0,
     /// Dispatches executing Vision Tower ops during decode steps (MUST remain strictly `0`!).
     vision_decode_dispatches: u64 = 0,
+    /// GPU active time spent in Vision Tower encoding + multimodal stream assembly (ns).
+    vision_encode_gpu_ns: u64 = 0,
     /// Per-row INT8 linear dispatch breakdown (`0` in `.f32` mode).
     int8_matvec_dispatches: u64 = 0,
     int8_matmul_dispatches: u64 = 0,
@@ -2970,6 +2972,45 @@ pub const MetalSession = struct {
 
         try self.reset();
 
+        const total_pos = plan.q_counts[0];
+        const need_virtual_tokens = (cfg.local_swa_window > 0) or (self.effective_sparse_recall_k > 0);
+        const virtual_toks: []u32 = if (need_virtual_tokens)
+            try vision.buildVirtualLevel0Tokens(self.allocator, cfg, &vw.config, &plan, opts)
+        else
+            &.{};
+        defer if (virtual_toks.len > 0) self.allocator.free(virtual_toks);
+
+        if (self.effective_sparse_recall_k > 0 and virtual_toks.len > 0) {
+            try self.history_tokens.appendSlice(self.allocator, virtual_toks);
+        }
+
+        var virtual_tok_buf: ?Buffer = if (cfg.local_swa_window > 0 and total_pos > 0) blk: {
+            var vb = try self.device.allocShared(total_pos * @sizeOf(u32));
+            errdefer vb.deinit();
+            try vb.writeSlice(u32, virtual_toks);
+            break :blk vb;
+        } else null;
+        defer if (virtual_tok_buf) |*b| b.deinit();
+
+        const use_swa_prefill = (cfg.local_swa_window > 0) and (total_pos > 0) and (inj == 0 or inj == 1);
+        var n_pref: [MAX_LEVELS + 1]usize = @splat(0);
+        if (use_swa_prefill) {
+            n_pref[0] = total_pos;
+            for (1..num_levels + 1) |l| {
+                n_pref[l] = (total_pos + self.cum_strides[l] - 1) / self.cum_strides[l];
+            }
+        }
+        const meta_size = self.cum_strides[num_levels];
+        const use_indexer_recall = (self.effective_sparse_recall_k > 0) and (cfg.lightning_indexer_dim > 0);
+        const prefill_num_metas: usize = if (total_pos > 0) ((total_pos - 1) / meta_size) + 1 else 0;
+        const prefill_g_next: usize = total_pos / meta_size;
+        const prefill_max_elig: usize = if (use_swa_prefill and self.effective_sparse_recall_k > 0 and plan.q_counts[num_levels] > 0)
+            photon.ops.eligibleRecallBlockCount(@max(prefill_num_metas - 1, prefill_g_next), meta_size, cfg.local_swa_window)
+        else
+            0;
+        const use_recall_prefill = use_swa_prefill and (self.effective_sparse_recall_k > 0) and (prefill_max_elig > 0);
+        const capture_top_scores = (self.effective_sparse_recall_k > 0) and (plan.q_counts[num_levels] > 0) and (use_recall_prefill or (cfg.local_swa_window > 0 and inj >= 2));
+
         // Stage all text tokens (items + tail open tokens) into one contiguous shared u32 buffer.
         var total_text_stage: usize = plan.tail_open_tokens.len;
         for (plan.items.items) |it| {
@@ -3049,7 +3090,7 @@ pub const MetalSession = struct {
         var vit_scratch_buf = try self.device.allocPrivate(max_vit_scratch_bytes);
         defer vit_scratch_buf.deinit();
 
-        // Plan ONE temporary private prefill arena covering stream assembly + bottom-up PHOTON encoders.
+        // Plan ONE temporary private prefill arena covering stream assembly + bottom-up PHOTON encoders + SWA/recall.
         var max_enc_seq: usize = 1;
         for (0..num_levels) |lvl| {
             if (plan.q_counts[lvl + 1] > max_enc_seq) max_enc_seq = plan.q_counts[lvl + 1];
@@ -3064,8 +3105,18 @@ pub const MetalSession = struct {
             max_text_item_toks = plan.tail_open_tokens.len;
         }
 
+        var max_tf_seq: usize = @max(max_enc_seq, max_text_item_toks / c1 + 1);
+        var swa_cond_a_off: u64 = 0;
+        var swa_cond_b_off: u64 = 0;
+        var swa_u_all_off: u64 = 0;
+        var swa_e_dec_off: u64 = 0;
+        var swa_tok_out_off: u64 = 0;
+        var swa_batched_layout: SwaBatchedScratchLayout = undefined;
+        var swa_tmp_kv: ?MetalKvCache = null;
+        defer if (swa_tmp_kv) |*tkv| tkv.deinit();
+        var prefill_idx_q_off: u64 = 0;
+
         var planner = ArenaPlanner{};
-        const prefill_tf = try TransformerScratchLayout.reserve(&planner, cfg, @max(max_enc_seq, max_text_item_toks / c1 + 1));
         const prefill_x0_off = try planner.reserveFloats(@max(plan.injection_stream_len, max_text_item_toks) * cfg.d_0_enc);
         const prefill_a1_off = try planner.reserveFloats(@max(plan.q_counts[1], @max(plan.injection_stream_len, max_enc_seq)) * d_model);
         const prefill_agg_off = try planner.reserveFloats(@max(max_enc_seq, max_text_item_toks / c1 + 1) * d_model);
@@ -3080,17 +3131,73 @@ pub const MetalSession = struct {
             prefill_enc_offs[lvl] = try planner.reserveFloats(nf * d_model);
         }
         const prefill_chunk_normed_off = try planner.reserveFloats(max_chunk_norm_elems);
+
+        if (use_swa_prefill) {
+            var max_u_elems: usize = n_pref[1] * cfg.prefix_lens[0] * d_0_dec;
+            var max_local_hi: usize = 1;
+            for (1..num_levels) |lvl| {
+                const u_elems = n_pref[lvl + 1] * cfg.prefix_lens[lvl] * d_model;
+                if (u_elems > max_u_elems) max_u_elems = u_elems;
+                const win = cfg.prefix_lens[lvl] + cfg.chunk_sizes[lvl] - 1;
+                if (win > max_local_hi) max_local_hi = win;
+            }
+            if (max_local_hi > max_tf_seq) max_tf_seq = max_local_hi;
+
+            swa_cond_a_off = try planner.reserveFloats(n_pref[1] * d_model);
+            swa_cond_b_off = try planner.reserveFloats(n_pref[1] * d_model);
+            swa_u_all_off = try planner.reserveFloats(max_u_elems);
+            swa_e_dec_off = try planner.reserveFloats(total_pos * d_0_dec);
+            swa_tok_out_off = try planner.reserveFloats(total_pos * d_0_dec);
+            swa_batched_layout = try SwaBatchedScratchLayout.reserve(
+                &planner,
+                cfg,
+                n_pref[1] * cfg.prefix_lens[0],
+                total_pos,
+            );
+            if (num_levels > 1) {
+                swa_tmp_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, max_local_hi);
+            }
+        }
+        if (use_recall_prefill) {
+            const recall_mat_rows = prefill_max_elig * meta_size;
+            if (recall_mat_rows > max_tf_seq) max_tf_seq = recall_mat_rows;
+        }
+        if (capture_top_scores and use_indexer_recall and plan.q_counts[num_levels] > 0) {
+            prefill_idx_q_off = try planner.reserveFloats(plan.q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)));
+        }
+        const prefill_tf = try TransformerScratchLayout.reserve(&planner, cfg, max_tf_seq);
+
         var prefill_f16_off: u64 = 0;
         var prefill_has_f16 = false;
         if (self.weights.precision == .i8_row_f16) {
             const q_dim = cfg.n_heads * cfg.head_dim;
             const max_layer_in = @max(d_model, @max(q_dim, cfg.d_ff));
-            const max_f16_elems = @max(@max(max_enc_seq, max_text_item_toks / c1 + 1) * max_layer_in, max_chunk_norm_elems);
+            const max_rows_swa: usize = if (use_swa_prefill)
+                @max(n_pref[1] * cfg.prefix_lens[0], total_pos)
+            else
+                0;
+            const max_rows = @max(max_tf_seq, max_rows_swa);
+            const max_f16_elems = @max(max_rows * max_layer_in, max_chunk_norm_elems);
             prefill_f16_off = try planner.reserveHalfs(max_f16_elems);
             prefill_has_f16 = true;
         }
         var prefill_arena = try self.device.allocPrivate(planner.totalBytes());
         defer prefill_arena.deinit();
+
+        var prefill_scores_buf: ?Buffer = if (capture_top_scores)
+            try self.device.allocShared(plan.q_counts[num_levels] * plan.q_counts[num_levels] * @sizeOf(f32))
+        else
+            null;
+        defer if (prefill_scores_buf) |*b| b.deinit();
+
+        var prefill_recall_kv: ?MetalKvCache = null;
+        defer if (prefill_recall_kv) |*rkv| rkv.deinit();
+        var prefill_sel_counts_buf: ?Buffer = null;
+        defer if (prefill_sel_counts_buf) |*b| b.deinit();
+        var prefill_sel_blocks_buf: ?Buffer = null;
+        defer if (prefill_sel_blocks_buf) |*b| b.deinit();
+        var prefill_rope_buf: ?Buffer = null;
+        defer if (prefill_rope_buf) |*b| b.deinit();
 
         // Host open-token bookkeeping
         const r1 = plan.r_counts[0];
@@ -3107,12 +3214,6 @@ pub const MetalSession = struct {
             self.open_enc_counts[lvl] = plan.r_counts[lvl];
         }
 
-        // Encode entire multimodal prefill (ViT + stream assembly + causal PHOTON encoders +
-        // top-down local decoders + lm_head) inside ONE single Metal CommandBuffer!
-        var vision_dispatches: u64 = 0;
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-
         const prefill_lin = LinearContext{
             .kernels = self.kernels,
             .int8 = self.int8Lib(),
@@ -3125,9 +3226,14 @@ pub const MetalSession = struct {
         const agg_slice = BufferSlice.at(&prefill_arena, prefill_agg_off);
         const chunk_norm_slice = BufferSlice.at(&prefill_arena, prefill_chunk_normed_off);
 
-        // Encoder 1 (serial): ViT + modality-aligned injection stream assembly (zero readbacks!)
+        // CB 1 (serial): Vision Tower (SigLIP ViT + 4x4 projector) + modality-aligned stream assembly,
+        // profiled separately so callers observe exact hardware GPU SigLIP encode latency!
+        var vision_dispatches: u64 = 0;
+        var vision_encode_gpu_ns: u64 = 0;
         {
-            var enc = try cmd.beginComputeEncoder();
+            var vis_cmd = try self.device.beginCommandBuffer();
+            defer vis_cmd.deinit();
+            var enc = try vis_cmd.beginComputeEncoder();
             errdefer enc.end();
 
             if (inj == 0) {
@@ -3348,173 +3454,677 @@ pub const MetalSession = struct {
             }
 
             enc.end();
+            const vis_sample = try PhotonKernelLib.submitAndProfile(&vis_cmd, &self.profiler, "prefill_vision");
+            self.recordCommandTiming(vis_sample, true, 1);
+            vision_encode_gpu_ns = if (vis_sample.gpu_duration_ns > 0) vis_sample.gpu_duration_ns else vis_sample.host_submit_to_complete_ns;
+            self.gpu_stats.vision_encode_gpu_ns += vision_encode_gpu_ns;
         }
 
-        // Encoder 2 (concurrent): Causal PHOTON encoders + open states + top-down decoders + lm_head
-        {
-            var enc = try cmd.beginComputeEncoderConcurrent();
-            errdefer enc.end();
+        // CB 2 (concurrent): Causal PHOTON encoders (+ optional Indexer scores), open states,
+        // and top-down decoders (with split-region SWA + sparse recall when enabled).
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        var enc_active = true;
+        errdefer if (enc_active) enc.end();
 
-            if (inj == 0 or inj == 1) {
-                for (0..num_levels) |lvl| {
-                    const num_full = plan.q_counts[lvl + 1];
-                    if (num_full == 0) continue;
+        if (inj == 0 or inj == 1) {
+            for (0..num_levels) |lvl| {
+                const num_full = plan.q_counts[lvl + 1];
+                if (num_full == 0) continue;
 
-                    const enc_in = if (lvl == 0)
-                        a1_base_slice
-                    else blk: {
-                        const c_l = cfg.chunk_sizes[lvl];
-                        const prev_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl - 1]);
-                        try encodeChunker(
-                            prefill_lin,
+                const enc_in = if (lvl == 0)
+                    a1_base_slice
+                else blk: {
+                    const c_l = cfg.chunk_sizes[lvl];
+                    const prev_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl - 1]);
+                    try encodeChunker(
+                        prefill_lin,
+                        &enc,
+                        try self.weights.chunker(lvl),
+                        prev_out,
+                        chunk_norm_slice,
+                        agg_slice,
+                        num_full,
+                        c_l,
+                        d_model,
+                        d_model,
+                        cfg.norm_eps,
+                    );
+                    self.counters.chunker_invocations[lvl] += @intCast(num_full);
+                    self.counters.chunker_prefill_invocations[lvl] += @intCast(num_full);
+                    break :blk agg_slice;
+                };
+
+                const enc_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl]);
+                const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and prefill_scores_buf != null and !use_indexer_recall)
+                    BufferSlice.whole(&prefill_scores_buf.?)
+                else
+                    null;
+                try encodeEncoderStackWithAvgProbs(
+                    prefill_lin,
+                    &enc,
+                    cfg,
+                    self.weights,
+                    lvl,
+                    try self.weights.encoder(lvl),
+                    prefill_tf,
+                    &prefill_arena,
+                    &self.enc_kv[lvl],
+                    enc_in,
+                    enc_out,
+                    num_full,
+                    top_scores_slice,
+                );
+                if (lvl == top_lvl and use_indexer_recall and self.indexer_k_buf != null) {
+                    const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+                    const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+                    const d_h_idx: usize = d_idx / h_idx;
+                    const idx_k_slice = BufferSlice.whole(&self.indexer_k_buf.?);
+                    try self.kernels.encodeLinear(
+                        &enc,
+                        enc_out,
+                        self.weights.indexerWK().?,
+                        null,
+                        idx_k_slice,
+                        num_full,
+                        d_idx,
+                        d_model,
+                    );
+                    self.indexer_k_len = num_full;
+                    if (prefill_scores_buf != null) {
+                        const idx_q_slice = BufferSlice.at(&prefill_arena, prefill_idx_q_off);
+                        try self.kernels.encodeLinear(
                             &enc,
-                            try self.weights.chunker(lvl),
-                            prev_out,
-                            chunk_norm_slice,
-                            agg_slice,
+                            enc_out,
+                            self.weights.indexerWQ().?,
+                            null,
+                            idx_q_slice,
                             num_full,
-                            c_l,
+                            d_idx,
                             d_model,
-                            d_model,
-                            cfg.norm_eps,
                         );
-                        self.counters.chunker_invocations[lvl] += @intCast(num_full);
-                        self.counters.chunker_prefill_invocations[lvl] += @intCast(num_full);
-                        break :blk agg_slice;
-                    };
+                        enc.memoryBarrier();
+                        try self.kernels.encodeLightningIndexerScores(
+                            &enc,
+                            idx_q_slice,
+                            idx_k_slice,
+                            self.weights.indexerWHead().?,
+                            BufferSlice.whole(&prefill_scores_buf.?),
+                            num_full,
+                            num_full,
+                            0,
+                            h_idx,
+                            d_h_idx,
+                            num_full,
+                        );
+                    }
+                    enc.memoryBarrier();
+                }
+                self.counters.encoder_invocations[lvl] += @intCast(num_full);
+                self.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
+                self.counters.cache_updates[lvl] += @intCast(num_full);
+            }
 
+            // Save trailing open partial encoder states at levels 1 .. L - 1
+            for (1..num_levels) |lvl| {
+                const open_cnt = plan.r_counts[lvl];
+                if (open_cnt > 0) {
+                    const start_idx = plan.q_counts[lvl + 1] * cfg.chunk_sizes[lvl];
+                    const src_off = prefill_enc_offs[lvl - 1] + @as(u64, @intCast(start_idx * d_model)) * @sizeOf(f32);
+                    const dst_buf = &self.open_enc_states[lvl].?;
+                    try encodeCopyFloats(
+                        self.kernels,
+                        &enc,
+                        BufferSlice.at(&prefill_arena, src_off),
+                        BufferSlice.whole(dst_buf),
+                        open_cnt,
+                        d_model,
+                    );
+                }
+            }
+        } else {
+            // Path B: run top-level causal encoder over A^(L) + optional trailing partial lower states
+            const m_top = plan.q_counts[num_levels];
+            if (m_top > 0) {
+                const top_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[top_lvl]);
+                const top_scores_b: ?BufferSlice = if (prefill_scores_buf != null and !use_indexer_recall)
+                    BufferSlice.whole(&prefill_scores_buf.?)
+                else
+                    null;
+                try encodeEncoderStackWithAvgProbs(
+                    prefill_lin,
+                    &enc,
+                    cfg,
+                    self.weights,
+                    top_lvl,
+                    try self.weights.encoder(top_lvl),
+                    prefill_tf,
+                    &prefill_arena,
+                    &self.enc_kv[top_lvl],
+                    a1_base_slice,
+                    top_out,
+                    m_top,
+                    top_scores_b,
+                );
+                if (use_indexer_recall and self.indexer_k_buf != null) {
+                    const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+                    const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+                    const d_h_idx: usize = d_idx / h_idx;
+                    const idx_k_slice = BufferSlice.whole(&self.indexer_k_buf.?);
+                    try self.kernels.encodeLinear(
+                        &enc,
+                        top_out,
+                        self.weights.indexerWK().?,
+                        null,
+                        idx_k_slice,
+                        m_top,
+                        d_idx,
+                        d_model,
+                    );
+                    self.indexer_k_len = m_top;
+                    if (prefill_scores_buf != null) {
+                        const idx_q_slice = BufferSlice.at(&prefill_arena, prefill_idx_q_off);
+                        try self.kernels.encodeLinear(
+                            &enc,
+                            top_out,
+                            self.weights.indexerWQ().?,
+                            null,
+                            idx_q_slice,
+                            m_top,
+                            d_idx,
+                            d_model,
+                        );
+                        enc.memoryBarrier();
+                        try self.kernels.encodeLightningIndexerScores(
+                            &enc,
+                            idx_q_slice,
+                            idx_k_slice,
+                            self.weights.indexerWHead().?,
+                            BufferSlice.whole(&prefill_scores_buf.?),
+                            m_top,
+                            m_top,
+                            0,
+                            h_idx,
+                            d_h_idx,
+                            m_top,
+                        );
+                    }
+                    enc.memoryBarrier();
+                }
+                self.counters.encoder_invocations[top_lvl] += @intCast(m_top);
+                self.counters.enc_prefill_invocations[top_lvl] += @intCast(m_top);
+                self.counters.cache_updates[top_lvl] += @intCast(m_top);
+            }
+
+            const tail_q1 = plan.tail_open_tokens.len / c1;
+            if (tail_q1 > 0) {
+                const t_off = @as(u64, @intCast(tail_tok_offset)) * @sizeOf(u32);
+                try self.kernels.encodeEmbedLookup(
+                    &enc,
+                    BufferSlice.at(&tok_buf.?, t_off),
+                    try self.weights.encEmbed(),
+                    x0_base_slice,
+                    tail_q1 * c1,
+                    cfg.vocab_size,
+                    cfg.d_0_enc,
+                );
+                enc.memoryBarrier();
+                var prev_slice = x0_base_slice;
+                var prev_dim = cfg.d_0_enc;
+                var prev_count = tail_q1 * c1;
+                for (0..top_lvl) |lvl| {
+                    const c_l = cfg.chunk_sizes[lvl];
+                    const n_chunks = prev_count / c_l;
+                    if (n_chunks == 0) break;
+                    try encodeChunker(
+                        prefill_lin,
+                        &enc,
+                        try self.weights.chunker(lvl),
+                        prev_slice,
+                        chunk_norm_slice,
+                        agg_slice,
+                        n_chunks,
+                        c_l,
+                        prev_dim,
+                        d_model,
+                        cfg.norm_eps,
+                    );
                     const enc_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl]);
-                    try encodeEncoderStack(
+                    try encodeTransformerStack(
                         prefill_lin,
                         &enc,
                         cfg,
-                        self.weights,
-                        lvl,
                         try self.weights.encoder(lvl),
                         prefill_tf,
                         &prefill_arena,
                         &self.enc_kv[lvl],
-                        enc_in,
+                        agg_slice,
                         enc_out,
-                        num_full,
+                        n_chunks,
                     );
-                    self.counters.encoder_invocations[lvl] += @intCast(num_full);
-                    self.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
-                    self.counters.cache_updates[lvl] += @intCast(num_full);
-                }
-
-                // Save trailing open partial encoder states at levels 1 .. L - 1
-                for (1..num_levels) |lvl| {
-                    const open_cnt = plan.r_counts[lvl];
-                    if (open_cnt > 0) {
-                        const start_idx = plan.q_counts[lvl + 1] * cfg.chunk_sizes[lvl];
-                        const src_off = prefill_enc_offs[lvl - 1] + @as(u64, @intCast(start_idx * d_model)) * @sizeOf(f32);
-                        const dst_buf = &self.open_enc_states[lvl].?;
-                        try encodeCopyFloats(
-                            self.kernels,
-                            &enc,
-                            BufferSlice.at(&prefill_arena, src_off),
-                            BufferSlice.whole(dst_buf),
-                            open_cnt,
-                            d_model,
-                        );
+                    const open_next = n_chunks % cfg.chunk_sizes[lvl + 1];
+                    if (open_next > 0) {
+                        const start_off = prefill_enc_offs[lvl] + @as(u64, @intCast((n_chunks - open_next) * d_model)) * @sizeOf(f32);
+                        const dst_buf = &self.open_enc_states[lvl + 1].?;
+                        try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&prefill_arena, start_off), BufferSlice.whole(dst_buf), open_next, d_model);
                     }
+                    prev_slice = enc_out;
+                    prev_dim = d_model;
+                    prev_count = n_chunks;
                 }
-            } else {
-                // Path B: run top-level causal encoder over A^(L) + optional trailing partial lower states
-                const m_top = plan.q_counts[num_levels];
-                if (m_top > 0) {
-                    const top_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[top_lvl]);
-                    try encodeEncoderStack(
-                        prefill_lin,
+            }
+        }
+
+        // If sparse recall has eligible historical blocks, submit CB 2 now so CPU selects top-K
+        // blocks from Lightning Indexer / enc[L] scores, then open CB 3 for materialization + SWA decode.
+        var next_n_sel_prefill: usize = 0;
+        if (use_recall_prefill) {
+            enc.end();
+            enc_active = false;
+            const sample_enc = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_multimodal_enc_scores");
+            self.recordCommandTiming(sample_enc, true, 1);
+
+            const k_blk: usize = @intCast(self.effective_sparse_recall_k);
+            const q_top = plan.q_counts[num_levels];
+            const scores_f32 = try prefill_scores_buf.?.asSliceConst(f32);
+
+            prefill_sel_counts_buf = try self.device.allocShared(prefill_num_metas * @sizeOf(u32));
+            prefill_sel_blocks_buf = try self.device.allocShared(prefill_num_metas * k_blk * @sizeOf(u32));
+            prefill_rope_buf = try self.device.allocShared(prefill_max_elig * @sizeOf(u32));
+
+            const sel_counts_u32 = try prefill_sel_counts_buf.?.asSliceMut(u32);
+            const sel_blocks_u32 = try prefill_sel_blocks_buf.?.asSliceMut(u32);
+            const rope_u32 = try prefill_rope_buf.?.asSliceMut(u32);
+            @memset(sel_counts_u32, 0);
+            @memset(sel_blocks_u32, 0);
+
+            for (1..prefill_num_metas) |g| {
+                const elig = photon.ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
+                if (elig == 0) continue;
+                const score_row = scores_f32[(g - 1) * q_top .. g * q_top];
+                const dst = sel_blocks_u32[g * k_blk .. (g + 1) * k_blk];
+                sel_counts_u32[g] = @intCast(photon.ops.selectTopKRecallBlocks(score_row, elig, k_blk, dst));
+            }
+
+            const next_elig = photon.ops.eligibleRecallBlockCount(prefill_g_next, meta_size, cfg.local_swa_window);
+            next_n_sel_prefill = if (prefill_g_next >= 1 and next_elig > 0)
+                photon.ops.selectTopKRecallBlocks(
+                    scores_f32[(prefill_g_next - 1) * q_top .. prefill_g_next * q_top],
+                    next_elig,
+                    k_blk,
+                    &self.pending_recall_blocks,
+                )
+            else
+                0;
+            self.pending_recall_count = next_n_sel_prefill;
+
+            const r_1 = cfg.prefix_lens[0];
+            for (0..prefill_max_elig) |m| {
+                rope_u32[m] = @intCast(m * meta_size + r_1);
+            }
+
+            prefill_recall_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, prefill_max_elig * meta_size);
+
+            cmd.deinit();
+            cmd = try self.device.beginCommandBuffer();
+            enc = try cmd.beginComputeEncoderConcurrent();
+            enc_active = true;
+        } else if (capture_top_scores) {
+            // Path B (`inj >= 2`) with `W > 0` and sparse recall: read back top-level scores now
+            // to populate `pending_recall_blocks` and mark `recall_kv_dirty` (matching CPU Path B).
+            enc.end();
+            enc_active = false;
+            const sample_enc = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_multimodal_enc_scores");
+            self.recordCommandTiming(sample_enc, true, 1);
+
+            const k_blk: usize = @intCast(self.effective_sparse_recall_k);
+            const q_top = plan.q_counts[num_levels];
+            const scores_f32 = try prefill_scores_buf.?.asSliceConst(f32);
+            const elig = photon.ops.eligibleRecallBlockCount(q_top, meta_size, cfg.local_swa_window);
+            const n_sel = if (q_top >= 1 and elig > 0)
+                photon.ops.selectTopKRecallBlocks(
+                    scores_f32[(q_top - 1) * q_top .. q_top * q_top],
+                    elig,
+                    k_blk,
+                    &self.pending_recall_blocks,
+                )
+            else
+                0;
+            self.pending_recall_count = n_sel;
+            if (self.recall_kv) |*rkv| {
+                rkv.len = n_sel * meta_size;
+            }
+            self.recall_kv_dirty = (n_sel > 0);
+
+            cmd.deinit();
+            cmd = try self.device.beginCommandBuffer();
+            enc = try cmd.beginComputeEncoderConcurrent();
+            enc_active = true;
+        }
+
+        // 2. Open-chunk top-down decoder initialization (l = L .. 1)
+        if (plan.q_counts[num_levels] == 0) {
+            try encodeCopyFloats(self.kernels, &enc, self.weights.startLatent(), self.activeRecSlice(top_lvl), 1, d_model);
+        } else {
+            const last_top_off = prefill_enc_offs[top_lvl] + @as(u64, @intCast((plan.q_counts[num_levels] - 1) * d_model)) * @sizeOf(f32);
+            try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&prefill_arena, last_top_off), self.activeRecSlice(top_lvl), 1, d_model);
+        }
+
+        const local_in_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.local_in);
+        const local_out_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.local_out);
+        const open_tok_stage_off = @as(u64, @intCast(tail_tok_offset + plan.tail_open_tokens.len - r1)) * @sizeOf(u32);
+
+        if (cfg.local_swa_window > 0) {
+            if (total_pos == 0) {
+                try self.encodeCascadeTopDownFrom(&enc, top_lvl);
+            } else if (use_swa_prefill) {
+                const dec_lin = self.decodeLinearContext();
+
+                // 2a. Open-chunk top-down initialization for levels `L - 1 .. 1`.
+                var lvl_rev: usize = num_levels;
+                while (lvl_rev > 1) {
+                    lvl_rev -= 1;
+                    const lvl = lvl_rev;
+                    const r_l = cfg.prefix_lens[lvl];
+                    const d_dec = cfg.decoderDimAt(lvl);
+                    const open_len = plan.r_counts[lvl];
+                    const local_len = r_l + open_len;
+
+                    const conv_out = self.activeConvSlice(lvl);
+                    try dec_lin.encodeConverter(&enc, self.activeRecSlice(lvl), self.weights.converter(lvl), conv_out, 1, d_model, r_l, d_dec);
+                    enc.memoryBarrier();
+                    self.counters.converter_invocations[lvl] += 1;
+
+                    try encodeCopyFloats(self.kernels, &enc, conv_out, local_in_slice, r_l, d_dec);
+                    if (open_len > 0) {
+                        const hist_dst = BufferSlice.at(&self.decode_arena, self.decode_layout.local_in + @as(u64, @intCast(r_l * d_dec)) * @sizeOf(f32));
+                        const open_buf = &self.open_enc_states[lvl].?;
+                        try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), hist_dst, open_len, d_dec);
+                    }
+
+                    try encodeTransformerStack(
+                        dec_lin,
                         &enc,
                         cfg,
-                        self.weights,
-                        top_lvl,
-                        try self.weights.encoder(top_lvl),
-                        prefill_tf,
-                        &prefill_arena,
-                        &self.enc_kv[top_lvl],
-                        a1_base_slice,
-                        top_out,
-                        m_top,
+                        self.weights.decoder(lvl),
+                        self.decode_layout.tf,
+                        &self.decode_arena,
+                        &self.dec_kv[lvl],
+                        local_in_slice,
+                        local_out_slice,
+                        local_len,
                     );
-                    self.counters.encoder_invocations[top_lvl] += @intCast(m_top);
-                    self.counters.enc_prefill_invocations[top_lvl] += @intCast(m_top);
-                    self.counters.cache_updates[top_lvl] += @intCast(m_top);
+                    self.counters.decoder_local_steps[lvl] += @intCast(local_len);
+
+                    const last_vec_off = self.decode_layout.local_out + @as(u64, @intCast((local_len - 1) * d_dec)) * @sizeOf(f32);
+                    try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&self.decode_arena, last_vec_off), self.activeRecSlice(lvl - 1), 1, d_dec);
                 }
 
-                const tail_q1 = plan.tail_open_tokens.len / c1;
-                if (tail_q1 > 0) {
-                    const t_off = @as(u64, @intCast(tail_tok_offset)) * @sizeOf(u32);
-                    try self.kernels.encodeEmbedLookup(
-                        &enc,
-                        BufferSlice.at(&tok_buf.?, t_off),
-                        try self.weights.encEmbed(),
-                        x0_base_slice,
-                        tail_q1 * c1,
-                        cfg.vocab_size,
-                        cfg.d_0_enc,
-                    );
+                // 2b. Compute all level-1 conditioning latents `cond_l1[0..n_pref[1]]`.
+                const n_top_pref = n_pref[num_levels];
+                var cond_is_a = true;
+                try encodeCopyFloats(self.kernels, &enc, self.weights.startLatent(), BufferSlice.at(&prefill_arena, swa_cond_a_off), 1, d_model);
+                if (n_top_pref > 1) {
+                    const dst_tail = BufferSlice.at(&prefill_arena, swa_cond_a_off + @as(u64, @intCast(d_model)) * @sizeOf(f32));
+                    try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&prefill_arena, prefill_enc_offs[top_lvl]), dst_tail, n_top_pref - 1, d_model);
+                }
+
+                var d_lvl_rev: usize = num_levels;
+                while (d_lvl_rev > 1) {
+                    d_lvl_rev -= 1;
+                    const lvl = d_lvl_rev;
+                    const c_l = cfg.chunk_sizes[lvl];
+                    const r_l = cfg.prefix_lens[lvl];
+                    const n_curr = n_pref[lvl + 1];
+                    const n_child = n_pref[lvl];
+                    const cur_cond_slice = BufferSlice.at(&prefill_arena, if (cond_is_a) swa_cond_a_off else swa_cond_b_off);
+                    const next_cond_off = if (cond_is_a) swa_cond_b_off else swa_cond_a_off;
+                    const u_all_slice = BufferSlice.at(&prefill_arena, swa_u_all_off);
+
+                    try prefill_lin.encodeConverter(&enc, cur_cond_slice, self.weights.converter(lvl), u_all_slice, n_curr, d_model, r_l, d_model);
                     enc.memoryBarrier();
-                    var prev_slice = x0_base_slice;
-                    var prev_dim = cfg.d_0_enc;
-                    var prev_count = tail_q1 * c1;
-                    for (0..top_lvl) |lvl| {
-                        const c_l = cfg.chunk_sizes[lvl];
-                        const n_chunks = prev_count / c_l;
-                        if (n_chunks == 0) break;
-                        try encodeChunker(
-                            prefill_lin,
-                            &enc,
-                            try self.weights.chunker(lvl),
-                            prev_slice,
-                            chunk_norm_slice,
-                            agg_slice,
-                            n_chunks,
-                            c_l,
-                            prev_dim,
-                            d_model,
-                            cfg.norm_eps,
-                        );
-                        const enc_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl]);
+
+                    const tmp_kv = &swa_tmp_kv.?;
+                    for (0..n_curr) |g0| {
+                        const base = g0 * c_l;
+                        const m = @min(c_l, n_child - base);
+                        const local_win = r_l + m - 1;
+                        const pref_g = BufferSlice.at(&prefill_arena, swa_u_all_off + @as(u64, @intCast(g0 * r_l * d_model)) * @sizeOf(f32));
+                        try encodeCopyFloats(self.kernels, &enc, pref_g, local_in_slice, r_l, d_model);
+                        if (m > 1) {
+                            const hist_g = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl - 1] + @as(u64, @intCast(base * d_model)) * @sizeOf(f32));
+                            const hist_dst = BufferSlice.at(&self.decode_arena, self.decode_layout.local_in + @as(u64, @intCast(r_l * d_model)) * @sizeOf(f32));
+                            try encodeCopyFloats(self.kernels, &enc, hist_g, hist_dst, m - 1, d_model);
+                        }
+                        tmp_kv.reset();
                         try encodeTransformerStack(
                             prefill_lin,
                             &enc,
                             cfg,
-                            try self.weights.encoder(lvl),
+                            self.weights.decoder(lvl),
                             prefill_tf,
                             &prefill_arena,
-                            &self.enc_kv[lvl],
-                            agg_slice,
-                            enc_out,
-                            n_chunks,
+                            tmp_kv,
+                            local_in_slice,
+                            local_out_slice,
+                            local_win,
                         );
-                        const open_next = n_chunks % cfg.chunk_sizes[lvl + 1];
-                        if (open_next > 0) {
-                            const start_off = prefill_enc_offs[lvl] + @as(u64, @intCast((n_chunks - open_next) * d_model)) * @sizeOf(f32);
-                            const dst_buf = &self.open_enc_states[lvl + 1].?;
-                            try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&prefill_arena, start_off), BufferSlice.whole(dst_buf), open_next, d_model);
-                        }
-                        prev_slice = enc_out;
-                        prev_dim = d_model;
-                        prev_count = n_chunks;
+                        const slice_src = BufferSlice.at(&self.decode_arena, self.decode_layout.local_out + @as(u64, @intCast((r_l - 1) * d_model)) * @sizeOf(f32));
+                        const slice_dst = BufferSlice.at(&prefill_arena, next_cond_off + @as(u64, @intCast(base * d_model)) * @sizeOf(f32));
+                        try encodeCopyFloats(self.kernels, &enc, slice_src, slice_dst, m, d_model);
                     }
+                    cond_is_a = !cond_is_a;
+                }
+
+                // 2c. Level-0 batched split-region SWA (+ optional sparse recall) prefill over `virtual_toks`.
+                const n_pref_1 = n_pref[1];
+                const r_1 = cfg.prefix_lens[0];
+                const cond_l1 = BufferSlice.at(&prefill_arena, if (cond_is_a) swa_cond_a_off else swa_cond_b_off);
+                const u_l1_slice = BufferSlice.at(&prefill_arena, swa_u_all_off);
+                try prefill_lin.encodeConverter(&enc, cond_l1, self.weights.converter(0), u_l1_slice, n_pref_1, d_model, r_1, d_0_dec);
+                enc.memoryBarrier();
+                self.counters.converter_invocations[0] += @intCast(n_pref_1);
+
+                const e_dec_slice = BufferSlice.at(&prefill_arena, swa_e_dec_off);
+                try self.kernels.encodeEmbedLookup(
+                    &enc,
+                    BufferSlice.whole(&virtual_tok_buf.?),
+                    self.weights.decEmbed(),
+                    e_dec_slice,
+                    total_pos,
+                    cfg.vocab_size,
+                    d_0_dec,
+                );
+                enc.memoryBarrier();
+
+                const tok_out_slice = BufferSlice.at(&prefill_arena, swa_tok_out_off);
+                const skv = &(self.swa_kv.?);
+
+                var prefill_recall_ctx: ?MetalPrefillRecallCtx = null;
+                if (use_recall_prefill) {
+                    const prkv = &(prefill_recall_kv.?);
+                    try encodeMaterializeRecallBlocks(
+                        prefill_lin,
+                        &enc,
+                        cfg,
+                        self.weights.decoder(0),
+                        prefill_tf,
+                        &prefill_arena,
+                        e_dec_slice,
+                        BufferSlice.whole(&prefill_rope_buf.?),
+                        prefill_max_elig,
+                        meta_size,
+                        prkv,
+                    );
+                    const active_rkv = &(self.recall_kv.?);
+                    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+                    const blk_bytes = @as(u64, @intCast(meta_size * kv_dim)) * @sizeOf(f32);
+                    for (0..cfg.n_layers) |li| {
+                        const src_bufs = try prkv.layerBuffers(li);
+                        const dst_bufs = try active_rkv.layerBuffers(li);
+                        for (0..next_n_sel_prefill) |bi| {
+                            const m: usize = self.pending_recall_blocks[bi];
+                            const src_off = @as(u64, @intCast(m)) * blk_bytes;
+                            const dst_off = @as(u64, @intCast(bi)) * blk_bytes;
+                            try encodeCopyFloats(
+                                self.kernels,
+                                &enc,
+                                BufferSlice.at(src_bufs.k_cache.buffer, src_bufs.k_cache.offset + src_off),
+                                BufferSlice.at(dst_bufs.k_cache.buffer, dst_bufs.k_cache.offset + dst_off),
+                                meta_size,
+                                kv_dim,
+                            );
+                            try encodeCopyFloats(
+                                self.kernels,
+                                &enc,
+                                BufferSlice.at(src_bufs.v_cache.buffer, src_bufs.v_cache.offset + src_off),
+                                BufferSlice.at(dst_bufs.v_cache.buffer, dst_bufs.v_cache.offset + dst_off),
+                                meta_size,
+                                kv_dim,
+                            );
+                        }
+                    }
+                    active_rkv.len = next_n_sel_prefill * meta_size;
+                    self.recall_kv_dirty = false;
+                    self.counters.recall_materializations += 1;
+
+                    prefill_recall_ctx = .{
+                        .recall_kv = prkv,
+                        .meta_sel_counts = BufferSlice.whole(&prefill_sel_counts_buf.?),
+                        .meta_sel_blocks = BufferSlice.whole(&prefill_sel_blocks_buf.?),
+                        .meta_stride = meta_size,
+                        .max_k = @intCast(self.effective_sparse_recall_k),
+                    };
+                }
+
+                try encodeSwaDecoderStackBatchedWithRecall(
+                    prefill_lin,
+                    &enc,
+                    cfg,
+                    self.weights.decoder(0),
+                    swa_batched_layout,
+                    &prefill_arena,
+                    u_l1_slice,
+                    e_dec_slice,
+                    n_pref_1,
+                    r_1,
+                    c1,
+                    total_pos,
+                    null,
+                    tok_out_slice,
+                    if (r1 > 0) &self.dec_kv[0] else null,
+                    skv,
+                    prefill_recall_ctx,
+                );
+                self.counters.decoder_local_steps[0] += @intCast(n_pref_1 * r_1 + total_pos);
+
+                const last_tok_off = swa_tok_out_off + @as(u64, @intCast((total_pos - 1) * d_0_dec)) * @sizeOf(f32);
+                const last_tok_vec = BufferSlice.at(&prefill_arena, last_tok_off);
+                try encodeCopyFloats(self.kernels, &enc, last_tok_vec, self.activeTokenRecSlice(), 1, d_0_dec);
+                try dec_lin.encodeLinear(
+                    &enc,
+                    last_tok_vec,
+                    self.weights.lmHeadWeight(),
+                    null,
+                    BufferSlice.whole(&self.logits_readback),
+                    1,
+                    cfg.vocab_size,
+                    d_0_dec,
+                );
+
+                self.swa_tokens_written = total_pos;
+                skv.len = @min(total_pos, @as(usize, cfg.local_swa_window) + 1);
+                self.active_dec0_chunk_idx = plan.q_counts[1];
+
+                if (r1 > 0) {
+                    self.dec_kv[0].len = r_1;
+                    const last_u_off = swa_u_all_off + @as(u64, @intCast((n_pref_1 - 1) * r_1 * d_0_dec)) * @sizeOf(f32);
+                    try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&prefill_arena, last_u_off), self.activeConvSlice(0), r_1, d_0_dec);
+                } else {
+                    const conv_out = self.activeConvSlice(0);
+                    try dec_lin.encodeConverter(&enc, self.activeRecSlice(0), self.weights.converter(0), conv_out, 1, d_model, r_1, d_0_dec);
+                    enc.memoryBarrier();
+                    self.counters.converter_invocations[0] += 1;
+
+                    try encodeTransformerStackAtPos(
+                        dec_lin,
+                        &enc,
+                        cfg,
+                        self.weights.decoder(0),
+                        self.decode_layout.tf,
+                        &self.decode_arena,
+                        &self.dec_kv[0],
+                        conv_out,
+                        local_out_slice,
+                        r_1,
+                        plan.q_counts[1] * c1,
+                    );
+                    self.counters.decoder_local_steps[0] += @intCast(r_1);
+                }
+            } else {
+                // Path B (`inj >= 2`) with `W > 0`
+                const dec_lin = self.decodeLinearContext();
+                var lvl_rev: usize = num_levels;
+                while (lvl_rev > 1) {
+                    lvl_rev -= 1;
+                    const lvl = lvl_rev;
+                    const r_l = cfg.prefix_lens[lvl];
+                    const d_dec = cfg.decoderDimAt(lvl);
+                    const open_len = plan.r_counts[lvl];
+                    const local_len = r_l + open_len;
+                    const conv_out = self.activeConvSlice(lvl);
+                    try dec_lin.encodeConverter(&enc, self.activeRecSlice(lvl), self.weights.converter(lvl), conv_out, 1, d_model, r_l, d_dec);
+                    enc.memoryBarrier();
+                    self.counters.converter_invocations[lvl] += 1;
+                    try encodeCopyFloats(self.kernels, &enc, conv_out, local_in_slice, r_l, d_dec);
+                    if (open_len > 0) {
+                        const hist_dst = BufferSlice.at(&self.decode_arena, self.decode_layout.local_in + @as(u64, @intCast(r_l * d_dec)) * @sizeOf(f32));
+                        const open_buf = &self.open_enc_states[lvl].?;
+                        try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), hist_dst, open_len, d_dec);
+                    }
+                    try encodeTransformerStack(dec_lin, &enc, cfg, self.weights.decoder(lvl), self.decode_layout.tf, &self.decode_arena, &self.dec_kv[lvl], local_in_slice, local_out_slice, local_len);
+                    self.counters.decoder_local_steps[lvl] += @intCast(local_len);
+                    const last_vec_off = self.decode_layout.local_out + @as(u64, @intCast((local_len - 1) * d_dec)) * @sizeOf(f32);
+                    try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&self.decode_arena, last_vec_off), self.activeRecSlice(lvl - 1), 1, d_dec);
+                }
+                const r_1 = cfg.prefix_lens[0];
+                const conv_out = self.activeConvSlice(0);
+                try dec_lin.encodeConverter(&enc, self.activeRecSlice(0), self.weights.converter(0), conv_out, 1, d_model, r_1, d_0_dec);
+                enc.memoryBarrier();
+                self.counters.converter_invocations[0] += 1;
+                try encodeTransformerStackAtPos(dec_lin, &enc, cfg, self.weights.decoder(0), self.decode_layout.tf, &self.decode_arena, &self.dec_kv[0], conv_out, local_out_slice, r_1, plan.q_counts[1] * c1);
+                self.counters.decoder_local_steps[0] += @intCast(r_1);
+                self.active_dec0_chunk_idx = plan.q_counts[1];
+
+                if (r1 > 0) {
+                    try self.kernels.encodeEmbedLookup(
+                        &enc,
+                        BufferSlice.at(&tok_buf.?, open_tok_stage_off),
+                        self.weights.decEmbed(),
+                        local_in_slice,
+                        r1,
+                        cfg.vocab_size,
+                        d_0_dec,
+                    );
+                    enc.memoryBarrier();
+                    for (0..r1) |ti| {
+                        const tok_emb = BufferSlice.at(
+                            &self.decode_arena,
+                            self.decode_layout.local_in + @as(u64, @intCast(ti * d_0_dec)) * @sizeOf(f32),
+                        );
+                        try self.encodeStepSwaDec0Token(&enc, tok_emb, local_out_slice);
+                    }
+                    try encodeCopyFloats(self.kernels, &enc, local_out_slice, self.activeTokenRecSlice(), 1, d_0_dec);
+                    try dec_lin.encodeLinear(&enc, local_out_slice, self.weights.lmHeadWeight(), null, BufferSlice.whole(&self.logits_readback), 1, cfg.vocab_size, d_0_dec);
+                } else {
+                    const last_vec_off = self.decode_layout.local_out + @as(u64, @intCast((r_1 - 1) * d_0_dec)) * @sizeOf(f32);
+                    const last_vec = BufferSlice.at(&self.decode_arena, last_vec_off);
+                    try encodeCopyFloats(self.kernels, &enc, last_vec, self.activeTokenRecSlice(), 1, d_0_dec);
+                    try dec_lin.encodeLinear(&enc, last_vec, self.weights.lmHeadWeight(), null, BufferSlice.whole(&self.logits_readback), 1, cfg.vocab_size, d_0_dec);
                 }
             }
-
-            // 2. Open-chunk top-down decoder initialization (l = L .. 1)
-            if (plan.q_counts[num_levels] == 0) {
-                try encodeCopyFloats(self.kernels, &enc, self.weights.startLatent(), self.activeRecSlice(top_lvl), 1, d_model);
-            } else {
-                const last_top_off = prefill_enc_offs[top_lvl] + @as(u64, @intCast((plan.q_counts[num_levels] - 1) * d_model)) * @sizeOf(f32);
-                try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&prefill_arena, last_top_off), self.activeRecSlice(top_lvl), 1, d_model);
-            }
-
-            const local_in_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.local_in);
-            const local_out_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.local_out);
-            const open_tok_stage_off = @as(u64, @intCast(tail_tok_offset + plan.tail_open_tokens.len - r1)) * @sizeOf(u32);
-
+        } else {
             var lvl_rev: usize = num_levels;
             while (lvl_rev > 0) {
                 lvl_rev -= 1;
@@ -3586,35 +4196,36 @@ pub const MetalSession = struct {
                     );
                 }
             }
+        }
 
-            // 3. Seed RecGen `open_bottleneck` inside the SAME prefill command buffer
-            if (self.config.mode == .rec_gen) {
-                const bottleneck_buf = &self.open_bottleneck.?;
-                if (num_levels == 1) {
-                    self.open_bottleneck_len = r1;
-                    if (r1 > 0) {
-                        try self.kernels.encodeEmbedLookup(
-                            &enc,
-                            BufferSlice.at(&tok_buf.?, open_tok_stage_off),
-                            try self.weights.encEmbed(),
-                            BufferSlice.whole(bottleneck_buf),
-                            r1,
-                            cfg.vocab_size,
-                            cfg.d_0_enc,
-                        );
-                    }
-                } else {
-                    const r_top = plan.r_counts[top_lvl];
-                    self.open_bottleneck_len = r_top;
-                    if (r_top > 0) {
-                        const open_top = &self.open_enc_states[top_lvl].?;
-                        try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_top), BufferSlice.whole(bottleneck_buf), r_top, d_model);
-                    }
+        // 3. Seed RecGen `open_bottleneck` inside the SAME prefill command buffer
+        if (self.config.mode == .rec_gen) {
+            const bottleneck_buf = &self.open_bottleneck.?;
+            if (num_levels == 1) {
+                self.open_bottleneck_len = r1;
+                if (r1 > 0) {
+                    try self.kernels.encodeEmbedLookup(
+                        &enc,
+                        BufferSlice.at(&tok_buf.?, open_tok_stage_off),
+                        try self.weights.encEmbed(),
+                        BufferSlice.whole(bottleneck_buf),
+                        r1,
+                        cfg.vocab_size,
+                        cfg.d_0_enc,
+                    );
+                }
+            } else {
+                const r_top = plan.r_counts[top_lvl];
+                self.open_bottleneck_len = r_top;
+                if (r_top > 0) {
+                    const open_top = &self.open_enc_states[top_lvl].?;
+                    try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_top), BufferSlice.whole(bottleneck_buf), r_top, d_model);
                 }
             }
-
-            enc.end();
         }
+
+        enc.end();
+        enc_active = false;
 
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill_multimodal");
         self.recordCommandTiming(sample, true, 1);
@@ -3635,6 +4246,7 @@ pub const MetalSession = struct {
             .align_pad_tokens = plan.align_pad_tokens,
             .level1_stream_len = plan.q_counts[1],
             .vision_dispatches = vision_dispatches,
+            .vision_encode_gpu_ns = vision_encode_gpu_ns,
         };
     }
 
