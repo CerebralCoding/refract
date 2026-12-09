@@ -12,6 +12,7 @@ pub const META_BASE_SIZE: usize = 40;
 pub const LEVEL_META_SIZE: usize = 40;
 pub const VISION_HEADER_SIZE: usize = 96;
 pub const INDEXER_HEADER_SIZE: usize = 8;
+pub const COARSE_MOE_HEADER_SIZE: usize = 24;
 pub const PAYLOAD_ALIGNMENT: usize = 64;
 pub const SHA256_SIZE: usize = 32;
 
@@ -25,6 +26,9 @@ pub const MAX_MTP_HEADS: u32 = 16;
 pub const MAX_SPARSE_RECALL_K: u32 = 64;
 pub const MAX_LIGHTNING_INDEXER_DIM: u32 = 1024;
 pub const MAX_LIGHTNING_INDEXER_HEADS: u32 = 64;
+pub const MAX_MOE_EXPERTS: u32 = 256;
+pub const MAX_MOE_TOP_K: u32 = 64;
+pub const MAX_MOE_SHARED_EXPERTS: u32 = 16;
 pub const MAX_TENSOR_NAME_LEN: usize = 128;
 pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 
@@ -35,10 +39,11 @@ pub const FLAG_HAS_LOOPED_TOP_ENCODER: u32 = 1 << 3;
 pub const FLAG_HAS_MTP_HEADS: u32 = 1 << 4;
 pub const FLAG_HAS_SPARSE_RECALL: u32 = 1 << 5;
 pub const FLAG_HAS_LIGHTNING_INDEXER: u32 = 1 << 6;
+pub const FLAG_HAS_COARSE_MOE: u32 = 1 << 7;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V2: u32 =
-    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER | FLAG_HAS_MTP_HEADS | FLAG_HAS_SPARSE_RECALL | FLAG_HAS_LIGHTNING_INDEXER;
+    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER | FLAG_HAS_MTP_HEADS | FLAG_HAS_SPARSE_RECALL | FLAG_HAS_LIGHTNING_INDEXER | FLAG_HAS_COARSE_MOE;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -372,6 +377,40 @@ pub const VisionHeader = struct {
     }
 };
 
+/// 24-byte optional Section B4 asymmetric coarse MoE metadata header for RFRT v2 (ADR-0008).
+/// Applies strictly to top-level coarse encoder `enc[L]` ONLY; lower encoders and all decoders stay dense.
+pub const CoarseMoEHeader = struct {
+    moe_num_experts: u32 = 0,
+    moe_top_k: u32 = 0,
+    moe_num_shared_experts: u32 = 0,
+    moe_intermediate_size: u32 = 0,
+    moe_norm_topk_prob: u8 = 0,
+
+    pub fn validate(self: CoarseMoEHeader) ModelIoError!void {
+        if (self.moe_num_experts == 0) {
+            if (self.moe_top_k != 0 or self.moe_num_shared_experts != 0 or self.moe_intermediate_size != 0 or self.moe_norm_topk_prob != 0) {
+                return error.InvalidHierarchyConfig;
+            }
+            return;
+        }
+        if (self.moe_num_experts > MAX_MOE_EXPERTS) return error.InvalidHierarchyConfig;
+        if (self.moe_top_k == 0 or self.moe_top_k > self.moe_num_experts or self.moe_top_k > MAX_MOE_TOP_K) {
+            return error.InvalidHierarchyConfig;
+        }
+        if (self.moe_num_shared_experts > MAX_MOE_SHARED_EXPERTS) return error.InvalidHierarchyConfig;
+        if (self.moe_intermediate_size == 0) return error.InvalidHierarchyConfig;
+        if (self.moe_norm_topk_prob > 1) return error.InvalidMetadata;
+    }
+
+    pub fn eql(self: CoarseMoEHeader, other: CoarseMoEHeader) bool {
+        return self.moe_num_experts == other.moe_num_experts and
+            self.moe_top_k == other.moe_top_k and
+            self.moe_num_shared_experts == other.moe_num_shared_experts and
+            self.moe_intermediate_size == other.moe_intermediate_size and
+            self.moe_norm_topk_prob == other.moe_norm_topk_prob;
+    }
+};
+
 pub const Provenance = struct {
     is_synthetic_fixture: bool = false,
     seed: u64 = 0,
@@ -464,6 +503,11 @@ pub const UniformOptions = struct {
     sparse_recall_top_k: u32 = 0,
     lightning_indexer_dim: u32 = 0,
     lightning_indexer_heads: u32 = 0,
+    moe_num_experts: u32 = 0,
+    moe_top_k: u32 = 0,
+    moe_num_shared_experts: u32 = 0,
+    moe_intermediate_size: u32 = 0,
+    moe_norm_topk_prob: bool = false,
 };
 
 pub const HierarchyMeta = struct {
@@ -482,6 +526,11 @@ pub const HierarchyMeta = struct {
     sparse_recall_top_k: u32 = 0,
     lightning_indexer_dim: u32 = 0,
     lightning_indexer_heads: u32 = 0,
+    moe_num_experts: u32 = 0,
+    moe_top_k: u32 = 0,
+    moe_num_shared_experts: u32 = 0,
+    moe_intermediate_size: u32 = 0,
+    moe_norm_topk_prob: bool = false,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
 
     pub fn zeroLevel() LevelMeta {
@@ -526,6 +575,11 @@ pub const HierarchyMeta = struct {
             .sparse_recall_top_k = opts.sparse_recall_top_k,
             .lightning_indexer_dim = opts.lightning_indexer_dim,
             .lightning_indexer_heads = opts.lightning_indexer_heads,
+            .moe_num_experts = opts.moe_num_experts,
+            .moe_top_k = opts.moe_top_k,
+            .moe_num_shared_experts = opts.moe_num_shared_experts,
+            .moe_intermediate_size = opts.moe_intermediate_size,
+            .moe_norm_topk_prob = opts.moe_norm_topk_prob,
             .levels = @splat(zeroLevel()),
         };
 
@@ -585,6 +639,20 @@ pub const HierarchyMeta = struct {
         return self.cumStride(self.num_levels);
     }
 
+    pub fn coarseMoEHeader(self: *const HierarchyMeta) CoarseMoEHeader {
+        return .{
+            .moe_num_experts = self.moe_num_experts,
+            .moe_top_k = self.moe_top_k,
+            .moe_num_shared_experts = self.moe_num_shared_experts,
+            .moe_intermediate_size = self.moe_intermediate_size,
+            .moe_norm_topk_prob = if (self.moe_norm_topk_prob) 1 else 0,
+        };
+    }
+
+    pub fn hasCoarseMoE(self: *const HierarchyMeta) bool {
+        return self.moe_num_experts > 0;
+    }
+
     pub fn validate(self: *const HierarchyMeta) ModelIoError!void {
         if (self.num_levels == 0 or self.num_levels > MAX_LEVELS) {
             return error.InvalidHierarchyConfig;
@@ -625,6 +693,7 @@ pub const HierarchyMeta = struct {
                 return error.InvalidHierarchyConfig;
             }
         }
+        try self.coarseMoEHeader().validate();
 
         const b = try self.metaContextSize();
         if (self.max_seq_len != 0 and @as(u64, self.max_seq_len) < b) {
@@ -683,7 +752,14 @@ pub const HierarchyMeta = struct {
                 .pos_linear => 3,
                 .linear => 2,
             };
-            const enc_layer_tensors = std.math.mul(usize, lm.enc_layers, 9) catch return error.IntegerOverflow;
+            const is_top_moe = (lvl + 1 == self.num_levels and self.moe_num_experts > 0);
+            const enc_per_layer: usize = if (is_top_moe) blk: {
+                // 5 attn + attn_norm + ffn_norm = 6, +1 router, + 3 * (E + S) experts
+                const total_exp = std.math.add(usize, self.moe_num_experts, self.moe_num_shared_experts) catch return error.IntegerOverflow;
+                const exp_tensors = std.math.mul(usize, total_exp, 3) catch return error.IntegerOverflow;
+                break :blk std.math.add(usize, 7, exp_tensors) catch return error.IntegerOverflow;
+            } else 9;
+            const enc_layer_tensors = std.math.mul(usize, lm.enc_layers, enc_per_layer) catch return error.IntegerOverflow;
             const dec_layer_tensors = std.math.mul(usize, lm.dec_layers, 9) catch return error.IntegerOverflow;
             // +1 enc final_norm, +2 converter (weight+bias), +1 dec final_norm
             const level_total = blk: {
@@ -754,7 +830,18 @@ pub const HierarchyMeta = struct {
             total = try addChecked(total, chunker_params);
 
             // Encoder F^(l)
-            const enc_params = try stackParameters(d_l, lm.d_ff, q_dim, kv_dim, lm.enc_layers);
+            const enc_params = if (lvl + 1 == self.num_levels and self.moe_num_experts > 0)
+                try moeStackParameters(
+                    d_l,
+                    q_dim,
+                    kv_dim,
+                    lm.enc_layers,
+                    self.moe_num_experts,
+                    self.moe_num_shared_experts,
+                    self.moe_intermediate_size,
+                )
+            else
+                try stackParameters(d_l, lm.d_ff, q_dim, kv_dim, lm.enc_layers);
             total = try addChecked(total, enc_params);
 
             // Converter U^(l)
@@ -769,6 +856,83 @@ pub const HierarchyMeta = struct {
         }
 
         return total;
+    }
+
+    /// Active parameters evaluated per coarse step (excludes `(E - K_e)` inactive routed experts in `enc[L]`).
+    pub fn activeParametersPerCoarseStep(self: *const HierarchyMeta) ModelIoError!u64 {
+        const total = try self.totalParameters();
+        if (self.moe_num_experts == 0) return total;
+        const top_lm = self.levels[self.num_levels - 1];
+        const inactive_e: u64 = self.moe_num_experts - self.moe_top_k;
+        const per_expert = try mulChecked(3, try mulChecked(top_lm.hidden_dim, self.moe_intermediate_size));
+        const inactive_total = try mulChecked(top_lm.enc_layers, try mulChecked(inactive_e, per_expert));
+        return total - inactive_total;
+    }
+
+    /// Amortized active parameters per generated token in `RecGen` (`enc[L]` active params divided by `B = C_1 * ... * C_L`).
+    pub fn amortizedActiveParametersPerToken(self: *const HierarchyMeta) ModelIoError!f64 {
+        try self.validate();
+        const top_lvl = self.num_levels - 1;
+        var amortized: f64 = 0.0;
+
+        // Per-token embeddings/head/MTP (evaluated every token in RecGen)
+        amortized += @as(f64, @floatFromInt(try mulChecked(self.vocab_size, self.dec_embed_dim))); // dec_embed
+        amortized += @as(f64, @floatFromInt(try mulChecked(self.vocab_size, self.dec_embed_dim))); // lm_head
+        if (self.mtp_num_heads > 0) {
+            const mtp_p = try mulChecked(self.mtp_num_heads, try mulChecked(self.dec_embed_dim, try mulChecked(2, self.dec_embed_dim)));
+            amortized += @as(f64, @floatFromInt(mtp_p));
+        }
+
+        // Decoders & converters amortized by their invocation cadence (`C_{<=l-1}` for dec[l], `C_{<=l}` for conv[l])
+        for (0..self.num_levels) |lvl| {
+            const lm = self.levels[lvl];
+            const dec_dim: u64 = self.decHiddenDim(lvl);
+            const q_dim = try mulChecked(lm.n_heads, lm.head_dim);
+            const kv_dim = try mulChecked(lm.n_kv_heads, lm.head_dim);
+
+            const dec_stride: f64 = @floatFromInt(try self.cumStride(lvl));
+            const dec_params = try stackParameters(dec_dim, lm.d_ff, q_dim, kv_dim, lm.dec_layers);
+            amortized += @as(f64, @floatFromInt(dec_params)) / dec_stride;
+
+            const conv_stride: f64 = @floatFromInt(try self.cumStride(lvl + 1));
+            const conv_out = try mulChecked(lm.prefix_len, dec_dim);
+            const conv_params = try addChecked(try mulChecked(conv_out, lm.hidden_dim), conv_out);
+            amortized += @as(f64, @floatFromInt(conv_params)) / conv_stride;
+        }
+
+        // Top coarse encoder + top chunker + lightning indexer amortized by full meta-context stride B = C_{<=L}
+        const meta_stride: f64 = @floatFromInt(try self.metaContextSize());
+        const top_lm = self.levels[top_lvl];
+        const prev_dim: u64 = self.prevEncDim(top_lvl);
+        const flat_chunk_dim = try mulChecked(top_lm.chunk_size, prev_dim);
+        const top_chunker: u64 = switch (top_lm.chunker_type) {
+            .concat => 0,
+            .rmsnorm_linear, .pos_linear => try addChecked(try addChecked(try mulChecked(top_lm.hidden_dim, flat_chunk_dim), flat_chunk_dim), top_lm.hidden_dim),
+            .linear => try addChecked(try mulChecked(top_lm.hidden_dim, flat_chunk_dim), top_lm.hidden_dim),
+        };
+        const q_dim = try mulChecked(top_lm.n_heads, top_lm.head_dim);
+        const kv_dim = try mulChecked(top_lm.n_kv_heads, top_lm.head_dim);
+        const top_enc_active: u64 = if (self.moe_num_experts > 0)
+            try moeActiveStackParameters(
+                top_lm.hidden_dim,
+                q_dim,
+                kv_dim,
+                top_lm.enc_layers,
+                self.moe_num_experts,
+                self.moe_top_k,
+                self.moe_num_shared_experts,
+                self.moe_intermediate_size,
+            )
+        else
+            try stackParameters(top_lm.hidden_dim, top_lm.d_ff, q_dim, kv_dim, top_lm.enc_layers);
+
+        var coarse_active: u64 = try addChecked(top_chunker, top_enc_active);
+        if (self.lightning_indexer_dim > 0) {
+            const w_qk = try mulChecked(2, try mulChecked(self.lightning_indexer_dim, top_lm.hidden_dim));
+            coarse_active = try addChecked(coarse_active, try addChecked(w_qk, self.lightning_indexer_heads));
+        }
+        amortized += @as(f64, @floatFromInt(coarse_active)) / meta_stride;
+        return amortized;
     }
 
     pub fn eql(self: *const HierarchyMeta, other: *const HierarchyMeta) bool {
@@ -786,7 +950,8 @@ pub const HierarchyMeta = struct {
             self.mtp_num_heads != other.mtp_num_heads or
             self.sparse_recall_top_k != other.sparse_recall_top_k or
             self.lightning_indexer_dim != other.lightning_indexer_dim or
-            self.lightning_indexer_heads != other.lightning_indexer_heads)
+            self.lightning_indexer_heads != other.lightning_indexer_heads or
+            !self.coarseMoEHeader().eql(other.coarseMoEHeader()))
         {
             return false;
         }
@@ -996,6 +1161,47 @@ fn stackParameters(hidden: u64, d_ff: u64, q_dim: u64, kv_dim: u64, n_layers: u6
     return addChecked(layers_total, hidden);
 }
 
+fn moeStackParameters(
+    hidden: u64,
+    q_dim: u64,
+    kv_dim: u64,
+    n_layers: u64,
+    num_experts: u64,
+    num_shared: u64,
+    d_exp: u64,
+) ModelIoError!u64 {
+    const q_o = try mulChecked(2, try mulChecked(hidden, q_dim));
+    const k_v = try mulChecked(2, try mulChecked(hidden, kv_dim));
+    const router = try mulChecked(num_experts, hidden);
+    const total_exp = try addChecked(num_experts, num_shared);
+    const ffn = try mulChecked(total_exp, try mulChecked(3, try mulChecked(hidden, d_exp)));
+    const norms = try mulChecked(2, hidden);
+    const per_layer = try addChecked(try addChecked(q_o, k_v), try addChecked(try addChecked(router, ffn), norms));
+    const layers_total = try mulChecked(n_layers, per_layer);
+    return addChecked(layers_total, hidden);
+}
+
+fn moeActiveStackParameters(
+    hidden: u64,
+    q_dim: u64,
+    kv_dim: u64,
+    n_layers: u64,
+    num_experts: u64,
+    top_k: u64,
+    num_shared: u64,
+    d_exp: u64,
+) ModelIoError!u64 {
+    const q_o = try mulChecked(2, try mulChecked(hidden, q_dim));
+    const k_v = try mulChecked(2, try mulChecked(hidden, kv_dim));
+    const router = try mulChecked(num_experts, hidden);
+    const active_exp = try addChecked(top_k, num_shared);
+    const ffn = try mulChecked(active_exp, try mulChecked(3, try mulChecked(hidden, d_exp)));
+    const norms = try mulChecked(2, hidden);
+    const per_layer = try addChecked(try addChecked(q_o, k_v), try addChecked(try addChecked(router, ffn), norms));
+    const layers_total = try mulChecked(n_layers, per_layer);
+    return addChecked(layers_total, hidden);
+}
+
 fn makeExpected(
     dtype: core.DType,
     dims: []const usize,
@@ -1135,6 +1341,7 @@ pub fn generateExpectedManifestWithVision(
         }
 
         // 2. Context Encoder F^(l)
+        const is_top_moe = (lvl + 1 == meta.num_levels and meta.moe_num_experts > 0);
         for (0..lm.enc_layers) |layer_i| {
             out[idx] = try makeExpected(dt, &.{d_l}, enc_group, "level.{d}.encoder.layers.{d}.attn_norm.weight", .{ l1, layer_i });
             idx += 1;
@@ -1148,12 +1355,36 @@ pub fn generateExpectedManifestWithVision(
             idx += 1;
             out[idx] = try makeExpected(dt, &.{d_l}, enc_group, "level.{d}.encoder.layers.{d}.ffn_norm.weight", .{ l1, layer_i });
             idx += 1;
-            out[idx] = try makeExpected(dt, &.{ d_ff, d_l }, enc_group, "level.{d}.encoder.layers.{d}.ffn.w_gate", .{ l1, layer_i });
-            idx += 1;
-            out[idx] = try makeExpected(dt, &.{ d_ff, d_l }, enc_group, "level.{d}.encoder.layers.{d}.ffn.w_up", .{ l1, layer_i });
-            idx += 1;
-            out[idx] = try makeExpected(dt, &.{ d_l, d_ff }, enc_group, "level.{d}.encoder.layers.{d}.ffn.w_down", .{ l1, layer_i });
-            idx += 1;
+            if (is_top_moe) {
+                const n_exp: usize = meta.moe_num_experts;
+                const n_shared: usize = meta.moe_num_shared_experts;
+                const d_exp: usize = meta.moe_intermediate_size;
+                out[idx] = try makeExpected(dt, &.{ n_exp, d_l }, .top_encoder, "level.{d}.encoder.layers.{d}.moe.router.weight", .{ l1, layer_i });
+                idx += 1;
+                for (0..n_exp) |e| {
+                    out[idx] = try makeExpected(dt, &.{ d_exp, d_l }, .top_encoder, "level.{d}.encoder.layers.{d}.moe.experts.{d}.w_gate", .{ l1, layer_i, e });
+                    idx += 1;
+                    out[idx] = try makeExpected(dt, &.{ d_exp, d_l }, .top_encoder, "level.{d}.encoder.layers.{d}.moe.experts.{d}.w_up", .{ l1, layer_i, e });
+                    idx += 1;
+                    out[idx] = try makeExpected(dt, &.{ d_l, d_exp }, .top_encoder, "level.{d}.encoder.layers.{d}.moe.experts.{d}.w_down", .{ l1, layer_i, e });
+                    idx += 1;
+                }
+                for (0..n_shared) |s| {
+                    out[idx] = try makeExpected(dt, &.{ d_exp, d_l }, .top_encoder, "level.{d}.encoder.layers.{d}.moe.shared.{d}.w_gate", .{ l1, layer_i, s });
+                    idx += 1;
+                    out[idx] = try makeExpected(dt, &.{ d_exp, d_l }, .top_encoder, "level.{d}.encoder.layers.{d}.moe.shared.{d}.w_up", .{ l1, layer_i, s });
+                    idx += 1;
+                    out[idx] = try makeExpected(dt, &.{ d_l, d_exp }, .top_encoder, "level.{d}.encoder.layers.{d}.moe.shared.{d}.w_down", .{ l1, layer_i, s });
+                    idx += 1;
+                }
+            } else {
+                out[idx] = try makeExpected(dt, &.{ d_ff, d_l }, enc_group, "level.{d}.encoder.layers.{d}.ffn.w_gate", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{ d_ff, d_l }, enc_group, "level.{d}.encoder.layers.{d}.ffn.w_up", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{ d_l, d_ff }, enc_group, "level.{d}.encoder.layers.{d}.ffn.w_down", .{ l1, layer_i });
+                idx += 1;
+            }
         }
         out[idx] = try makeExpected(dt, &.{d_l}, enc_group, "level.{d}.encoder.final_norm.weight", .{l1});
         idx += 1;

@@ -100,6 +100,30 @@ pub const GenerationCounters = struct {
     /// `enc[L]`-indexed sparse fine-block recall materialization count (ADR-0006).
     recall_materializations: u64 = 0,
 
+    /// Asymmetric Coarse MoE router & active expert dispatch telemetry in `enc[L]` (ADR-0008).
+    moe_router_dispatches: u64 = 0,
+    moe_router_prefill_dispatches: u64 = 0,
+    moe_router_decode_dispatches: u64 = 0,
+    moe_expert_dispatches: u64 = 0,
+    moe_expert_prefill_dispatches: u64 = 0,
+    moe_expert_decode_dispatches: u64 = 0,
+
+    pub fn recordCoarseMoE(self: *GenerationCounters, cfg: *const photon.PhotonConfig, is_decode: bool) void {
+        if (cfg.moe_num_experts == 0) return;
+        const loops: u64 = @intCast(@max(cfg.top_encoder_loops, 1));
+        const r_disp: u64 = @as(u64, @intCast(cfg.n_layers)) * loops;
+        const e_disp: u64 = r_disp * (@as(u64, cfg.moe_top_k) + @as(u64, cfg.moe_num_shared_experts));
+        self.moe_router_dispatches += r_disp;
+        self.moe_expert_dispatches += e_disp;
+        if (is_decode) {
+            self.moe_router_decode_dispatches += r_disp;
+            self.moe_expert_decode_dispatches += e_disp;
+        } else {
+            self.moe_router_prefill_dispatches += r_disp;
+            self.moe_expert_prefill_dispatches += e_disp;
+        }
+    }
+
     pub fn mtpAcceptRate(self: *const GenerationCounters) f64 {
         if (self.mtp_draft_tokens == 0) return 0.0;
         return @as(f64, @floatFromInt(self.mtp_accepted_tokens)) / @as(f64, @floatFromInt(self.mtp_draft_tokens));
@@ -190,9 +214,23 @@ fn stackWeightBytes(s: *const photon.TransformerStackWeights) u64 {
         total += hostTensorBytes(&layer.w_v);
         total += hostTensorBytes(&layer.w_o);
         total += hostTensorBytes(&layer.ffn_norm);
-        total += hostTensorBytes(&layer.w_gate);
-        total += hostTensorBytes(&layer.w_up);
-        total += hostTensorBytes(&layer.w_down);
+        if (layer.moe) |*moe| {
+            total += hostTensorBytes(&moe.router);
+            for (moe.experts) |*exp_w| {
+                total += hostTensorBytes(&exp_w.w_gate);
+                total += hostTensorBytes(&exp_w.w_up);
+                total += hostTensorBytes(&exp_w.w_down);
+            }
+            for (moe.shared_experts) |*sh_w| {
+                total += hostTensorBytes(&sh_w.w_gate);
+                total += hostTensorBytes(&sh_w.w_up);
+                total += hostTensorBytes(&sh_w.w_down);
+            }
+        } else {
+            total += hostTensorBytes(&layer.w_gate);
+            total += hostTensorBytes(&layer.w_up);
+            total += hostTensorBytes(&layer.w_down);
+        }
     }
     return total;
 }

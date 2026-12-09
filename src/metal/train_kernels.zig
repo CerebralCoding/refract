@@ -217,6 +217,17 @@ pub const TeacherBlockAttnParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const MoeTrainParams = extern struct {
+    m: u32,
+    d_model: u32,
+    d_exp: u32,
+    num_experts: u32,
+    top_k: u32,
+    norm_topk_prob: u32,
+    lb_grad_scale: f32,
+    _pad0: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
@@ -235,6 +246,7 @@ comptime {
     std.debug.assert(@sizeOf(BatchedRecallRopeParams) == 32);
     std.debug.assert(@sizeOf(BatchedSwaRecallAttnParams) == 64);
     std.debug.assert(@sizeOf(TeacherBlockAttnParams) == 32);
+    std.debug.assert(@sizeOf(MoeTrainParams) == 32);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -283,6 +295,15 @@ pub const TrainKernelLib = struct {
     batched_swa_recall_attn_bwd_dkv_f32: Pipeline,
     batched_swa_recall_attn_bwd_drecall_kv_f32: Pipeline,
     teacher_block_attn_reduce_f32: Pipeline,
+    moe_train_router_softmax_topk_f32: Pipeline,
+    moe_train_router_stats_buckets_f32: Pipeline,
+    moe_train_routed_gate_up_f32: Pipeline,
+    moe_train_routed_down_f32: Pipeline,
+    moe_train_router_bwd_f32: Pipeline,
+    moe_train_routed_down_dx_f32: Pipeline,
+    moe_train_routed_gate_up_dx_f32: Pipeline,
+    moe_train_routed_down_dw_f32: Pipeline,
+    moe_train_routed_gate_up_dw_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -389,6 +410,24 @@ pub const TrainKernelLib = struct {
 
         var teacher_block_attn_reduce_f32 = try library.createPipeline("teacher_block_attn_reduce_f32");
         errdefer teacher_block_attn_reduce_f32.deinit();
+        var moe_train_router_softmax_topk_f32 = try library.createPipeline("moe_train_router_softmax_topk_f32");
+        errdefer moe_train_router_softmax_topk_f32.deinit();
+        var moe_train_router_stats_buckets_f32 = try library.createPipeline("moe_train_router_stats_buckets_f32");
+        errdefer moe_train_router_stats_buckets_f32.deinit();
+        var moe_train_routed_gate_up_f32 = try library.createPipeline("moe_train_routed_gate_up_f32");
+        errdefer moe_train_routed_gate_up_f32.deinit();
+        var moe_train_routed_down_f32 = try library.createPipeline("moe_train_routed_down_f32");
+        errdefer moe_train_routed_down_f32.deinit();
+        var moe_train_router_bwd_f32 = try library.createPipeline("moe_train_router_bwd_f32");
+        errdefer moe_train_router_bwd_f32.deinit();
+        var moe_train_routed_down_dx_f32 = try library.createPipeline("moe_train_routed_down_dx_f32");
+        errdefer moe_train_routed_down_dx_f32.deinit();
+        var moe_train_routed_gate_up_dx_f32 = try library.createPipeline("moe_train_routed_gate_up_dx_f32");
+        errdefer moe_train_routed_gate_up_dx_f32.deinit();
+        var moe_train_routed_down_dw_f32 = try library.createPipeline("moe_train_routed_down_dw_f32");
+        errdefer moe_train_routed_down_dw_f32.deinit();
+        var moe_train_routed_gate_up_dw_f32 = try library.createPipeline("moe_train_routed_gate_up_dw_f32");
+        errdefer moe_train_routed_gate_up_dw_f32.deinit();
 
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
@@ -452,6 +491,15 @@ pub const TrainKernelLib = struct {
             .batched_swa_recall_attn_bwd_dkv_f32 = batched_swa_recall_attn_bwd_dkv_f32,
             .batched_swa_recall_attn_bwd_drecall_kv_f32 = batched_swa_recall_attn_bwd_drecall_kv_f32,
             .teacher_block_attn_reduce_f32 = teacher_block_attn_reduce_f32,
+            .moe_train_router_softmax_topk_f32 = moe_train_router_softmax_topk_f32,
+            .moe_train_router_stats_buckets_f32 = moe_train_router_stats_buckets_f32,
+            .moe_train_routed_gate_up_f32 = moe_train_routed_gate_up_f32,
+            .moe_train_routed_down_f32 = moe_train_routed_down_f32,
+            .moe_train_router_bwd_f32 = moe_train_router_bwd_f32,
+            .moe_train_routed_down_dx_f32 = moe_train_routed_down_dx_f32,
+            .moe_train_routed_gate_up_dx_f32 = moe_train_routed_gate_up_dx_f32,
+            .moe_train_routed_down_dw_f32 = moe_train_routed_down_dw_f32,
+            .moe_train_routed_gate_up_dw_f32 = moe_train_routed_gate_up_dw_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -465,6 +513,15 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.moe_train_routed_gate_up_dw_f32.deinit();
+        self.moe_train_routed_down_dw_f32.deinit();
+        self.moe_train_routed_gate_up_dx_f32.deinit();
+        self.moe_train_routed_down_dx_f32.deinit();
+        self.moe_train_router_bwd_f32.deinit();
+        self.moe_train_routed_down_f32.deinit();
+        self.moe_train_routed_gate_up_f32.deinit();
+        self.moe_train_router_stats_buckets_f32.deinit();
+        self.moe_train_router_softmax_topk_f32.deinit();
         self.teacher_block_attn_reduce_f32.deinit();
         self.batched_swa_recall_attn_bwd_drecall_kv_f32.deinit();
         self.batched_swa_recall_attn_bwd_dkv_f32.deinit();
@@ -1921,6 +1978,393 @@ pub const TrainKernelLib = struct {
                 out_block_attn.binding(1),
             },
             &.{BytesBinding.fromValue(TeacherBlockAttnParams, &params, 2)},
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Rung 8: Asymmetric Coarse MoE Training Encoders (Forward + Backward)
+    // -----------------------------------------------------------------------
+
+    pub fn encodeMoeTrainRouterSoftmaxTopK(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        probs: BufferSlice,
+        topk_ids: BufferSlice,
+        topk_weights: BufferSlice,
+        topk_prob_sum: BufferSlice,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = 0,
+            .d_exp = 0,
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = if (norm_topk_prob) 1 else 0,
+            .lb_grad_scale = 0.0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(m)), 64);
+        try enc.dispatchThreads(
+            &self.moe_train_router_softmax_topk_f32,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                logits.binding(0),
+                probs.binding(1),
+                topk_ids.binding(2),
+                topk_weights.binding(3),
+                topk_prob_sum.binding(4),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeMoeTrainRouterStatsBuckets(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        probs: BufferSlice,
+        topk_ids: BufferSlice,
+        expert_frac: BufferSlice,
+        expert_offsets: BufferSlice,
+        bucket_slots: BufferSlice,
+        stats_out: BufferSlice,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = 0,
+            .d_exp = 0,
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = 0,
+            .lb_grad_scale = 0.0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.moe_train_router_stats_buckets_f32,
+            .{ 1, 1, 1 },
+            .{ 1, 1, 1 },
+            &.{
+                probs.binding(0),
+                topk_ids.binding(1),
+                expert_frac.binding(2),
+                expert_offsets.binding(3),
+                bucket_slots.binding(4),
+                stats_out.binding(5),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeMoeTrainRoutedGateUp(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        x_norm: BufferSlice,
+        topk_ids: BufferSlice,
+        w_gate: BufferSlice,
+        w_up: BufferSlice,
+        gate_out: BufferSlice,
+        up_out: BufferSlice,
+        hidden_out: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = 0,
+            .lb_grad_scale = 0.0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_train_routed_gate_up_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_train_routed_gate_up_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_train_routed_gate_up_f32,
+            .{ divCeilU64(@intCast(d_exp), rows_per_tg), @intCast(top_k), @intCast(m) },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                x_norm.binding(0),
+                topk_ids.binding(1),
+                w_gate.binding(2),
+                w_up.binding(3),
+                gate_out.binding(4),
+                up_out.binding(5),
+                hidden_out.binding(6),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeMoeTrainRoutedDown(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        hidden: BufferSlice,
+        topk_ids: BufferSlice,
+        topk_weights: BufferSlice,
+        w_down: BufferSlice,
+        expert_out: BufferSlice,
+        y_out: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = 0,
+            .lb_grad_scale = 0.0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_train_routed_down_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_train_routed_down_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_train_routed_down_f32,
+            .{ divCeilU64(@intCast(d_model), rows_per_tg), @intCast(m), 1 },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                hidden.binding(0),
+                topk_ids.binding(1),
+                topk_weights.binding(2),
+                w_down.binding(3),
+                expert_out.binding(4),
+                y_out.binding(5),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeMoeTrainRouterBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        d_out: BufferSlice,
+        expert_out: BufferSlice,
+        probs: BufferSlice,
+        topk_ids: BufferSlice,
+        topk_weights: BufferSlice,
+        topk_prob_sum: BufferSlice,
+        expert_frac: BufferSlice,
+        d_expert_out: BufferSlice,
+        d_logits: BufferSlice,
+        m: usize,
+        d_model: usize,
+        num_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+        lb_grad_scale: f32,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = 0,
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = if (norm_topk_prob) 1 else 0,
+            .lb_grad_scale = lb_grad_scale,
+        };
+        const tg_x: u64 = @min(@as(u64, 128), self.moe_train_router_bwd_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.moe_train_router_bwd_f32,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                d_out.binding(0),
+                expert_out.binding(1),
+                probs.binding(2),
+                topk_ids.binding(3),
+                topk_weights.binding(4),
+                topk_prob_sum.binding(5),
+                expert_frac.binding(6),
+                d_expert_out.binding(7),
+                d_logits.binding(8),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 9)},
+        );
+    }
+
+    pub fn encodeMoeTrainRoutedDownDx(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        d_expert_out: BufferSlice,
+        topk_ids: BufferSlice,
+        w_down: BufferSlice,
+        d_hidden: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = 0,
+            .lb_grad_scale = 0.0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d_exp)), 64);
+        try enc.dispatchThreads(
+            &self.moe_train_routed_down_dx_f32,
+            .{ @intCast(d_exp), @intCast(top_k), @intCast(m) },
+            .{ tg_x, 1, 1 },
+            &.{
+                d_expert_out.binding(0),
+                topk_ids.binding(1),
+                w_down.binding(2),
+                d_hidden.binding(3),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeMoeTrainRoutedGateUpDx(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        d_gate: BufferSlice,
+        d_up: BufferSlice,
+        topk_ids: BufferSlice,
+        w_gate: BufferSlice,
+        w_up: BufferSlice,
+        d_normed: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = 0,
+            .lb_grad_scale = 0.0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d_model)), 64);
+        try enc.dispatchThreads(
+            &self.moe_train_routed_gate_up_dx_f32,
+            .{ @intCast(d_model), @intCast(m), 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                d_gate.binding(0),
+                d_up.binding(1),
+                topk_ids.binding(2),
+                w_gate.binding(3),
+                w_up.binding(4),
+                d_normed.binding(5),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeMoeTrainRoutedDownDw(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        d_expert_out: BufferSlice,
+        hidden: BufferSlice,
+        expert_offsets: BufferSlice,
+        bucket_slots: BufferSlice,
+        g_w_down: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = 0,
+            .lb_grad_scale = 0.0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d_exp)), 16);
+        const tg_y: u64 = @min(@as(u64, @intCast(d_model)), 16);
+        try enc.dispatchThreads(
+            &self.moe_train_routed_down_dw_f32,
+            .{ @intCast(d_exp), @intCast(d_model), @intCast(num_experts) },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                d_expert_out.binding(0),
+                hidden.binding(1),
+                expert_offsets.binding(2),
+                bucket_slots.binding(3),
+                g_w_down.binding(4),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeMoeTrainRoutedGateUpDw(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        d_gate: BufferSlice,
+        d_up: BufferSlice,
+        x_norm: BufferSlice,
+        expert_offsets: BufferSlice,
+        bucket_slots: BufferSlice,
+        g_w_gate: BufferSlice,
+        g_w_up: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeTrainParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = 0,
+            .lb_grad_scale = 0.0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d_model)), 16);
+        const tg_y: u64 = @min(@as(u64, @intCast(d_exp)), 16);
+        try enc.dispatchThreads(
+            &self.moe_train_routed_gate_up_dw_f32,
+            .{ @intCast(d_model), @intCast(d_exp), @intCast(num_experts) },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                d_gate.binding(0),
+                d_up.binding(1),
+                x_norm.binding(2),
+                expert_offsets.binding(3),
+                bucket_slots.binding(4),
+                g_w_gate.binding(5),
+                g_w_up.binding(6),
+            },
+            &.{BytesBinding.fromValue(MoeTrainParams, &params, 7)},
         );
     }
 };

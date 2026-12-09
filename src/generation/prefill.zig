@@ -209,12 +209,9 @@ pub fn cachedTransformerStackForwardAtPosWithLastAvgProbs(
         }
 
         const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
-        const w_gate = try layer.w_gate.asSliceConst(f32);
-        const w_up = try layer.w_up.asSliceConst(f32);
-        const w_down = try layer.w_down.asSliceConst(f32);
 
         ops.rmsNormRows(h, ffn_norm, cfg.norm_eps, new_len, d, normed);
-        try ops.swigluFfn(allocator, normed, w_gate, w_up, w_down, new_len, d, cfg.d_ff, sub_out);
+        try ops.layerFfnForward(allocator, cfg, layer, normed, new_len, sub_out);
         for (0..new_len * d) |i| {
             h[i] += sub_out[i];
         }
@@ -406,12 +403,9 @@ pub fn cachedEncoderStackForwardWithLastAvgProbs(
             for (0..elems) |i| work[i] += sub_out[i];
 
             const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
-            const w_gate = try layer.w_gate.asSliceConst(f32);
-            const w_up = try layer.w_up.asSliceConst(f32);
-            const w_down = try layer.w_down.asSliceConst(f32);
 
             ops.rmsNormRows(work, ffn_norm, cfg.norm_eps, new_len, d, normed);
-            try ops.swigluFfn(allocator, normed, w_gate, w_up, w_down, new_len, d, cfg.d_ff, sub_out);
+            try ops.layerFfnForward(allocator, cfg, layer, normed, new_len, sub_out);
             for (0..elems) |i| work[i] += sub_out[i];
         }
 
@@ -1169,6 +1163,9 @@ pub fn prefillCore(
         session.counters.encoder_invocations[lvl] += @intCast(num_full);
         session.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
         session.counters.cache_updates[lvl] += @intCast(num_full);
+        if (lvl == num_levels - 1) {
+            session.counters.recordCoarseMoE(cfg, false);
+        }
     }
 
     // Save open trailing partial buffers at every level.

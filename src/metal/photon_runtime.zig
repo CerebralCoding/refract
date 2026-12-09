@@ -32,6 +32,7 @@ const MetalLinearWeight = photon_weights.MetalLinearWeight;
 const MetalChunkerSlices = photon_weights.MetalChunkerSlices;
 const MetalConverterSlices = photon_weights.MetalConverterSlices;
 const MetalStackSlices = photon_weights.MetalStackSlices;
+const MetalMoeLayerWeights = photon_weights.MetalMoeLayerWeights;
 const MetalTransformerLayerWeights = photon_weights.MetalTransformerLayerWeights;
 const MetalWeightsReleaseReport = photon_weights.MetalWeightsReleaseReport;
 
@@ -106,15 +107,29 @@ const TransformerScratchLayout = struct {
     ffn_up: u64,
     h_a: u64,
     h_b: u64,
+    moe_topk_ids: u64 = 0,
+    moe_topk_weights: u64 = 0,
+    moe_hidden: u64 = 0,
+    moe_expert_offsets: u64 = 0,
+    moe_bucket_slots: u64 = 0,
+    moe_expert_out: u64 = 0,
+    moe_shared_gate: u64 = 0,
+    moe_shared_up: u64 = 0,
+    moe_shared_out: u64 = 0,
 
     fn reserve(planner: *ArenaPlanner, cfg: *const PhotonConfig, max_seq: usize) RuntimeError!TransformerScratchLayout {
+        return reserveWithMoESeq(planner, cfg, max_seq, max_seq);
+    }
+
+    fn reserveWithMoESeq(planner: *ArenaPlanner, cfg: *const PhotonConfig, max_seq: usize, max_moe_seq_in: usize) RuntimeError!TransformerScratchLayout {
         const seq = @max(max_seq, 1);
+        const moe_seq = @max(max_moe_seq_in, 1);
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const ff = cfg.d_ff;
 
-        return .{
+        var layout = TransformerScratchLayout{
             .normed = try planner.reserveFloats(seq * d),
             .q = try planner.reserveFloats(seq * q_dim),
             .k = try planner.reserveFloats(seq * kv_dim),
@@ -127,6 +142,23 @@ const TransformerScratchLayout = struct {
             .h_a = try planner.reserveFloats(seq * d),
             .h_b = try planner.reserveFloats(seq * d),
         };
+        if (cfg.moe_num_experts > 0) {
+            const n_exp: usize = @intCast(cfg.moe_num_experts);
+            const top_k: usize = @intCast(cfg.moe_top_k);
+            const d_exp: usize = @intCast(cfg.moe_intermediate_size);
+            layout.moe_topk_ids = try planner.reserveFloats(moe_seq * top_k);
+            layout.moe_topk_weights = try planner.reserveFloats(moe_seq * top_k);
+            layout.moe_hidden = try planner.reserveFloats(moe_seq * top_k * d_exp);
+            layout.moe_expert_offsets = try planner.reserveFloats(n_exp + 1);
+            layout.moe_bucket_slots = try planner.reserveFloats(moe_seq * top_k);
+            layout.moe_expert_out = try planner.reserveFloats(moe_seq * top_k * d);
+            if (cfg.moe_num_shared_experts > 0) {
+                layout.moe_shared_gate = try planner.reserveFloats(moe_seq * d_exp);
+                layout.moe_shared_up = try planner.reserveFloats(moe_seq * d_exp);
+                layout.moe_shared_out = try planner.reserveFloats(moe_seq * d);
+            }
+        }
+        return layout;
     }
 
     fn layerScratch(self: TransformerScratchLayout, buf: *const Buffer) TransformerScratchBuffers {
@@ -554,6 +586,279 @@ fn encodeChunker(
     enc.memoryBarrier();
 }
 
+fn encodeMoeFfn(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    moe: MetalMoeLayerWeights,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    normed: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+) RuntimeError!void {
+    if (seq_len == 0) return;
+    const kernels = lin.kernels;
+    const d = cfg.d_model;
+    const n_exp: usize = @intCast(cfg.moe_num_experts);
+    const top_k: usize = @intCast(cfg.moe_top_k);
+    const d_exp: usize = @intCast(cfg.moe_intermediate_size);
+
+    const topk_ids = BufferSlice.at(scratch_buf, scratch_layout.moe_topk_ids);
+    const topk_weights = BufferSlice.at(scratch_buf, scratch_layout.moe_topk_weights);
+    const moe_hidden = BufferSlice.at(scratch_buf, scratch_layout.moe_hidden);
+
+    // 1. Router logits -> softmax -> deterministic top-k (+ optional renorm), zero CPU/GPU sync!
+    try kernels.encodeMoeRouterTopK(enc, normed, moe.router, topk_ids, topk_weights, seq_len, d, n_exp, top_k, cfg.moe_norm_topk_prob);
+    enc.memoryBarrier();
+
+    // 2. Routed experts SwiGLU + weighted accumulation
+    switch (moe.routed_w_gate) {
+        .f32 => {
+            try kernels.encodeMoeRoutedGateUpSiluF32(
+                enc,
+                normed,
+                topk_ids,
+                moe.routed_w_gate.f32,
+                moe.routed_w_up.f32,
+                moe_hidden,
+                seq_len,
+                d,
+                d_exp,
+                n_exp,
+                top_k,
+            );
+            enc.memoryBarrier();
+            try kernels.encodeMoeRoutedDownAccumF32(
+                enc,
+                moe_hidden,
+                topk_ids,
+                topk_weights,
+                moe.routed_w_down.f32,
+                out,
+                seq_len,
+                d,
+                d_exp,
+                n_exp,
+                top_k,
+                false,
+            );
+            enc.memoryBarrier();
+        },
+        .i8_row => {
+            if (seq_len <= 4) {
+                try kernels.encodeMoeRoutedGateUpSiluI8(
+                    enc,
+                    normed,
+                    topk_ids,
+                    moe.routed_w_gate.i8_row.weights,
+                    moe.routed_w_gate.i8_row.scales,
+                    moe.routed_w_up.i8_row.weights,
+                    moe.routed_w_up.i8_row.scales,
+                    moe_hidden,
+                    seq_len,
+                    d,
+                    d_exp,
+                    n_exp,
+                    top_k,
+                );
+                enc.memoryBarrier();
+                try kernels.encodeMoeRoutedDownAccumI8(
+                    enc,
+                    moe_hidden,
+                    topk_ids,
+                    topk_weights,
+                    moe.routed_w_down.i8_row.weights,
+                    moe.routed_w_down.i8_row.scales,
+                    out,
+                    seq_len,
+                    d,
+                    d_exp,
+                    n_exp,
+                    top_k,
+                    false,
+                );
+                enc.memoryBarrier();
+                if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 2;
+            } else {
+                const expert_offsets = BufferSlice.at(scratch_buf, scratch_layout.moe_expert_offsets);
+                const bucket_slots = BufferSlice.at(scratch_buf, scratch_layout.moe_bucket_slots);
+                const expert_out = BufferSlice.at(scratch_buf, scratch_layout.moe_expert_out);
+                try kernels.encodeMoeBuildExpertBuckets(enc, topk_ids, expert_offsets, bucket_slots, seq_len, n_exp, top_k);
+                enc.memoryBarrier();
+                try kernels.encodeMoeBucketGateUpSiluI8(
+                    enc,
+                    normed,
+                    expert_offsets,
+                    bucket_slots,
+                    moe.routed_w_gate.i8_row.weights,
+                    moe.routed_w_gate.i8_row.scales,
+                    moe.routed_w_up.i8_row.weights,
+                    moe.routed_w_up.i8_row.scales,
+                    moe_hidden,
+                    seq_len,
+                    d,
+                    d_exp,
+                    n_exp,
+                    top_k,
+                );
+                enc.memoryBarrier();
+                try kernels.encodeMoeBucketDownI8(
+                    enc,
+                    moe_hidden,
+                    expert_offsets,
+                    bucket_slots,
+                    moe.routed_w_down.i8_row.weights,
+                    moe.routed_w_down.i8_row.scales,
+                    expert_out,
+                    seq_len,
+                    d,
+                    d_exp,
+                    n_exp,
+                    top_k,
+                );
+                enc.memoryBarrier();
+                try kernels.encodeMoeWeightedReduce(enc, expert_out, topk_weights, out, seq_len, d, top_k, false);
+                enc.memoryBarrier();
+                if (lin.gpu_stats) |gs| gs.int8_matmul_dispatches += 2;
+            }
+        },
+    }
+
+    // 3. Always-active shared expert(s) SwiGLU (uses M5 NAX W8A16 automatically in prefill via lin.encodeLinear!)
+    if (moe.shared_w_gate.len > 0) {
+        const shared_gate = BufferSlice.at(scratch_buf, scratch_layout.moe_shared_gate);
+        const shared_up = BufferSlice.at(scratch_buf, scratch_layout.moe_shared_up);
+        const shared_out = BufferSlice.at(scratch_buf, scratch_layout.moe_shared_out);
+        for (0..moe.shared_w_gate.len) |s| {
+            try lin.encodeLinear(enc, normed, moe.sharedGate(s), null, shared_gate, seq_len, d_exp, d);
+            try lin.encodeLinear(enc, normed, moe.sharedUp(s), null, shared_up, seq_len, d_exp, d);
+            enc.memoryBarrier();
+            try kernels.encodeSiluMul(enc, shared_gate, shared_up, shared_gate, seq_len * d_exp);
+            enc.memoryBarrier();
+            try lin.encodeLinear(enc, shared_gate, moe.sharedDown(s), null, shared_out, seq_len, d, d_exp);
+            enc.memoryBarrier();
+            try kernels.encodeResidualAdd(enc, out, shared_out, out, seq_len * d);
+            enc.memoryBarrier();
+        }
+    }
+}
+
+fn encodeTransformerLayerMoE(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    weights: MetalTransformerLayerWeights,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    kv_cache: KvCacheBuffers,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+    pos_offset: usize,
+    cache_offset: usize,
+) RuntimeError!void {
+    if (seq_len == 0) return;
+    const kernels = lin.kernels;
+    const scratch = scratch_layout.layerScratch(scratch_buf);
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    const kv_len = std.math.add(usize, cache_offset, seq_len) catch return error.InvalidTransferRange;
+    if (kv_len > kv_cache.max_seq) return error.InvalidTransferRange;
+
+    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+    try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+    try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+    enc.memoryBarrier();
+
+    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+    try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+    enc.memoryBarrier();
+
+    if (kv_cache.precision == .i8) {
+        const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
+        const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
+        try kernels.encodeKvCacheAppendI8(enc, scratch.k, scratch.v, kv_cache.k_cache, kv_cache.v_cache, ks, vs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache_offset, kv_cache.max_seq);
+        enc.memoryBarrier();
+        try kernels.encodeCausalSdpaKvI8(enc, scratch.q, kv_cache.k_cache, kv_cache.v_cache, ks, vs, scratch.attn_ctx, seq_len, kv_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cache_offset);
+        enc.memoryBarrier();
+    } else {
+        try kernels.encodeKvCacheAppend(enc, scratch.k, scratch.v, kv_cache.k_cache, kv_cache.v_cache, seq_len, cfg.n_kv_heads, cfg.head_dim, cache_offset, kv_cache.max_seq);
+        enc.memoryBarrier();
+        try kernels.encodeCausalSdpa(enc, scratch.q, kv_cache.k_cache, kv_cache.v_cache, scratch.attn_ctx, seq_len, kv_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cache_offset);
+        enc.memoryBarrier();
+    }
+
+    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+    enc.memoryBarrier();
+
+    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+
+    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    try encodeMoeFfn(lin, enc, cfg, weights.moe.?, scratch_layout, scratch_buf, scratch.normed, scratch.sub_out, seq_len);
+
+    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+}
+
+fn encodeTransformerLayerSharedKvMoE(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    weights: MetalTransformerLayerWeights,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    kv_cache: KvCacheBuffers,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+    rope_pos_offset: usize,
+    cache_offset: usize,
+) RuntimeError!void {
+    const kernels = lin.kernels;
+    const scratch = scratch_layout.layerScratch(scratch_buf);
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const kv_len = cache_offset + seq_len;
+
+    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+    enc.memoryBarrier();
+
+    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, rope_pos_offset, cfg.rope_theta);
+    enc.memoryBarrier();
+
+    if (kv_cache.precision == .i8) {
+        const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
+        const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
+        try kernels.encodeCausalSdpaKvI8(enc, scratch.q, kv_cache.k_cache, kv_cache.v_cache, ks, vs, scratch.attn_ctx, seq_len, kv_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cache_offset);
+    } else {
+        try kernels.encodeCausalSdpa(enc, scratch.q, kv_cache.k_cache, kv_cache.v_cache, scratch.attn_ctx, seq_len, kv_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cache_offset);
+    }
+    enc.memoryBarrier();
+
+    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+    enc.memoryBarrier();
+
+    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+
+    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    try encodeMoeFfn(lin, enc, cfg, weights.moe.?, scratch_layout, scratch_buf, scratch.normed, scratch.sub_out, seq_len);
+
+    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+}
+
 fn encodeTransformerLayerQuantized(
     lin: LinearContext,
     enc: *ComputeEncoder,
@@ -776,7 +1081,22 @@ fn encodeTransformerStackAtPos(
             h_b;
         const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
         const kv_bufs = try kv_cache.layerBuffers(layer_idx);
-        if (stack.precision == .f32) {
+        if (stack.layers[layer_idx].moe != null) {
+            try encodeTransformerLayerMoE(
+                lin,
+                enc,
+                cfg,
+                stack.layerWeights(layer_idx),
+                scratch_layout,
+                scratch_buf,
+                kv_bufs,
+                layer_in,
+                layer_out,
+                seq_len,
+                rope_pos_offset,
+                cache_offset,
+            );
+        } else if (stack.precision == .f32) {
             try lin.kernels.encodeTransformerLayer(
                 enc,
                 layer_cfg,
@@ -1034,7 +1354,22 @@ fn encodeEncoderStackWithAvgProbs(
                 h_b;
             const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
             const kv_bufs = try kv_cache.layerBuffers(layer_idx);
-            if (stack.precision == .f32) {
+            if (stack.layers[layer_idx].moe != null) {
+                try encodeTransformerLayerSharedKvMoE(
+                    lin,
+                    enc,
+                    cfg,
+                    stack.layerWeights(layer_idx),
+                    scratch_layout,
+                    scratch_buf,
+                    kv_bufs,
+                    layer_in,
+                    layer_out,
+                    seq_len,
+                    old_len,
+                    old_len,
+                );
+            } else if (stack.precision == .f32) {
                 try lin.kernels.encodeTransformerLayerSharedKv(
                     enc,
                     layer_cfg,
@@ -1843,7 +2178,7 @@ const DecodeArenaLayout = struct {
         const need_f16 = precision == .i8_row_f16;
         const f16_scratch = if (need_f16) blk: {
             const q_dim = cfg.n_heads * cfg.head_dim;
-            const max_layer_in = @max(cfg.d_model, @max(q_dim, cfg.d_ff));
+            const max_layer_in = @max(cfg.d_model, @max(q_dim, @max(cfg.d_ff, @as(usize, cfg.moe_intermediate_size))));
             const max_f16_elems = @max(max_decode_seq * max_layer_in, max_meta_chunks * max_flat_in);
             break :blk try planner.reserveHalfs(max_f16_elems);
         } else 0;
@@ -3165,13 +3500,13 @@ pub const MetalSession = struct {
         if (capture_top_scores and use_indexer_recall and plan.q_counts[num_levels] > 0) {
             prefill_idx_q_off = try planner.reserveFloats(plan.q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)));
         }
-        const prefill_tf = try TransformerScratchLayout.reserve(&planner, cfg, max_tf_seq);
+        const prefill_tf = try TransformerScratchLayout.reserveWithMoESeq(&planner, cfg, max_tf_seq, @max(plan.q_counts[num_levels], 1));
 
         var prefill_f16_off: u64 = 0;
         var prefill_has_f16 = false;
         if (self.weights.precision == .i8_row_f16) {
             const q_dim = cfg.n_heads * cfg.head_dim;
-            const max_layer_in = @max(d_model, @max(q_dim, cfg.d_ff));
+            const max_layer_in = @max(d_model, @max(q_dim, @max(cfg.d_ff, @as(usize, cfg.moe_intermediate_size))));
             const max_rows_swa: usize = if (use_swa_prefill)
                 @max(n_pref[1] * cfg.prefix_lens[0], total_pos)
             else
@@ -3564,6 +3899,9 @@ pub const MetalSession = struct {
                 self.counters.encoder_invocations[lvl] += @intCast(num_full);
                 self.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
                 self.counters.cache_updates[lvl] += @intCast(num_full);
+                if (lvl == top_lvl) {
+                    self.counters.recordCoarseMoE(cfg, false);
+                }
             }
 
             // Save trailing open partial encoder states at levels 1 .. L - 1
@@ -3655,6 +3993,7 @@ pub const MetalSession = struct {
                 self.counters.encoder_invocations[top_lvl] += @intCast(m_top);
                 self.counters.enc_prefill_invocations[top_lvl] += @intCast(m_top);
                 self.counters.cache_updates[top_lvl] += @intCast(m_top);
+                self.counters.recordCoarseMoE(cfg, false);
             }
 
             const tail_q1 = plan.tail_open_tokens.len / c1;
@@ -4422,11 +4761,11 @@ pub const MetalSession = struct {
                     prefill_idx_q_off = try planner.reserveFloats(q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)));
                 }
             }
-            prefill_tf = try TransformerScratchLayout.reserve(&planner, cfg, max_tf_seq);
+            prefill_tf = try TransformerScratchLayout.reserveWithMoESeq(&planner, cfg, max_tf_seq, @max(q_counts[num_levels], 1));
 
             if (self.weights.precision == .i8_row_f16) {
                 const q_dim = cfg.n_heads * cfg.head_dim;
-                const max_layer_in = @max(d_model, @max(q_dim, cfg.d_ff));
+                const max_layer_in = @max(d_model, @max(q_dim, @max(cfg.d_ff, @as(usize, cfg.moe_intermediate_size))));
                 const max_rows_swa: usize = if (use_swa_prefill)
                     @max(n_pref[1] * cfg.prefix_lens[0], active_prompt.len)
                 else
@@ -4612,6 +4951,9 @@ pub const MetalSession = struct {
                 self.counters.encoder_invocations[lvl] += @intCast(num_full);
                 self.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
                 self.counters.cache_updates[lvl] += @intCast(num_full);
+                if (lvl == top_lvl) {
+                    self.counters.recordCoarseMoE(cfg, false);
+                }
             }
 
             // Save trailing open partial encoder states at levels 1 .. L - 1.
@@ -5303,6 +5645,9 @@ pub const MetalSession = struct {
                 .prefill => self.counters.enc_prefill_invocations[0] += 1,
                 .decode => self.counters.enc_decode_invocations[0] += 1,
             }
+            if (top_lvl == 0) {
+                self.counters.recordCoarseMoE(cfg, phase == .decode);
+            }
             self.counters.cache_updates[0] += 1;
             self.open_tokens_len = 0;
 
@@ -5384,6 +5729,9 @@ pub const MetalSession = struct {
                 switch (phase) {
                     .prefill => self.counters.enc_prefill_invocations[lvl] += 1,
                     .decode => self.counters.enc_decode_invocations[lvl] += 1,
+                }
+                if (lvl == top_lvl) {
+                    self.counters.recordCoarseMoE(cfg, phase == .decode);
                 }
                 self.counters.cache_updates[lvl] += 1;
                 self.open_enc_counts[lvl] = 0;
@@ -5675,6 +6023,9 @@ pub const MetalSession = struct {
             self.counters.encoder_invocations[lvl] += @intCast(num_chunks);
             self.counters.enc_decode_invocations[lvl] += @intCast(num_chunks);
             self.counters.cache_updates[lvl] += @intCast(num_chunks);
+            if (lvl == top_lvl) {
+                self.counters.recordCoarseMoE(cfg, true);
+            }
 
             const delta = cmd.dispatch_count - d_before;
             if (lvl == top_lvl) {
@@ -5938,6 +6289,7 @@ pub const MetalSession = struct {
             self.counters.enc_decode_invocations[0] += 1;
             self.counters.cache_updates[0] += 1;
             self.counters.recgen_bottleneck_updates += 1;
+            self.counters.recordCoarseMoE(cfg, true);
             self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
 
             self.open_bottleneck_len = 0;
@@ -6030,6 +6382,7 @@ pub const MetalSession = struct {
         self.counters.enc_decode_invocations[top_lvl] += 1;
         self.counters.cache_updates[top_lvl] += 1;
         self.counters.recgen_bottleneck_updates += 1;
+        self.counters.recordCoarseMoE(cfg, true);
         self.gpu_stats.top_encoder_decode_dispatches += cmd.dispatch_count - d_before;
 
         self.open_bottleneck_len = 0;

@@ -1157,6 +1157,189 @@ pub fn solveRidgeRegression(
     };
 }
 
+pub const UpcycleMoEOptions = struct {
+    num_experts: u32 = 8,
+    top_k: u32 = 2,
+    num_shared_experts: u32 = 1,
+    moe_intermediate_size: u32 = 512,
+    norm_topk_prob: bool = true,
+    router_init_std: f32 = 0.01,
+    expert_noise_std: f32 = 0.002,
+    seed: u64 = 42,
+};
+
+fn copyTensorData(dst: *HostTensor, src: *const HostTensor) photon.Error!void {
+    @memcpy(try dst.asSliceMut(f32), try src.asSliceConst(f32));
+}
+
+fn copyDenseLayerWeights(dst: *TransformerLayerWeights, src: *const TransformerLayerWeights) photon.Error!void {
+    try copyTensorData(&dst.attn_norm, &src.attn_norm);
+    try copyTensorData(&dst.w_q, &src.w_q);
+    try copyTensorData(&dst.w_k, &src.w_k);
+    try copyTensorData(&dst.w_v, &src.w_v);
+    try copyTensorData(&dst.w_o, &src.w_o);
+    try copyTensorData(&dst.ffn_norm, &src.ffn_norm);
+    try copyTensorData(&dst.w_gate, &src.w_gate);
+    try copyTensorData(&dst.w_up, &src.w_up);
+    try copyTensorData(&dst.w_down, &src.w_down);
+}
+
+/// Performs low-shock **Sparse Upcycling** on a dense `PhotonWeights` checkpoint, converting
+/// ONLY the top-level coarse encoder `enc[L]` FFN layers into fine-grained routed experts +
+/// optional shared expert(s) while preserving `dec[1..L]`, `enc[1..L-1]`, embeddings, chunkers,
+/// converters, and optional Lightning Indexer / MTP / Vision weights bit-for-bit.
+///
+/// Initialization guarantees scale preservation at step 0:
+/// - Shared experts copy contiguous dense FFN neuron slices at scale `1.0`.
+/// - Routed experts partition the remaining dense FFN neuron pool evenly (each neuron covered
+///   equally across experts) with `w_down` scaled to match the dense pool expectation under uniform
+///   routing, plus tiny Gaussian symmetry-breaking noise (`expert_noise_std`).
+/// - Router weights are initialized from `Normal(0, router_init_std)`.
+pub fn upcycleDenseToCoarseMoE(
+    allocator: std.mem.Allocator,
+    src: *const PhotonWeights,
+    opts: UpcycleMoEOptions,
+) (Error || photon.Error)!PhotonWeights {
+    if (src.config.hasCoarseMoE()) return error.IncompatibleDimensions;
+
+    var dst_cfg = src.config;
+    dst_cfg.moe_num_experts = opts.num_experts;
+    dst_cfg.moe_top_k = opts.top_k;
+    dst_cfg.moe_num_shared_experts = opts.num_shared_experts;
+    dst_cfg.moe_intermediate_size = opts.moe_intermediate_size;
+    dst_cfg.moe_norm_topk_prob = opts.norm_topk_prob;
+    try dst_cfg.validate();
+
+    var dst = try PhotonWeights.allocZeroed(allocator, dst_cfg);
+    errdefer dst.deinit();
+    dst.is_synthetic_fixture = src.is_synthetic_fixture;
+
+    try copyTensorData(&dst.enc_embed, &src.enc_embed);
+    try copyTensorData(&dst.dec_embed, &src.dec_embed);
+    try copyTensorData(&dst.lm_head, &src.lm_head);
+    if (src.start_latent) |*s| try copyTensorData(&dst.start_latent.?, s);
+    if (src.top_enc_loop_in_alpha) |*s| try copyTensorData(&dst.top_enc_loop_in_alpha.?, s);
+    if (src.top_enc_loop_out_alpha) |*s| try copyTensorData(&dst.top_enc_loop_out_alpha.?, s);
+    if (src.indexer_w_q) |*s| try copyTensorData(&dst.indexer_w_q.?, s);
+    if (src.indexer_w_k) |*s| try copyTensorData(&dst.indexer_w_k.?, s);
+    if (src.indexer_w_head) |*s| try copyTensorData(&dst.indexer_w_head.?, s);
+    if (src.mtp_head_projs) |src_mtp| {
+        for (dst.mtp_head_projs.?, src_mtp) |*dm, *sm| {
+            try copyTensorData(dm, sm);
+        }
+    }
+
+    const d = dst_cfg.d_model;
+    const d_ff = dst_cfg.d_ff;
+    const d_exp: usize = @intCast(opts.moe_intermediate_size);
+    const n_experts: usize = @intCast(opts.num_experts);
+    const top_k: usize = @intCast(opts.top_k);
+    const n_shared: usize = @intCast(opts.num_shared_experts);
+    const top_lvl = dst_cfg.num_levels - 1;
+
+    var rng = DeterministicRng.init(opts.seed ^ 0x4D4F455F_55504359);
+
+    for (dst.levels, src.levels, 0..) |*dlv, *slv, lvl| {
+        switch (slv.chunker) {
+            .concat => {},
+            .rmsnorm_linear => |*sc| {
+                try copyTensorData(&dlv.chunker.rmsnorm_linear.norm_weight, &sc.norm_weight);
+                try copyTensorData(&dlv.chunker.rmsnorm_linear.proj_weight, &sc.proj_weight);
+                try copyTensorData(&dlv.chunker.rmsnorm_linear.proj_bias, &sc.proj_bias);
+            },
+            .pos_linear => |*sc| {
+                try copyTensorData(&dlv.chunker.pos_linear.pos_emb, &sc.pos_emb);
+                try copyTensorData(&dlv.chunker.pos_linear.proj_weight, &sc.proj_weight);
+                try copyTensorData(&dlv.chunker.pos_linear.proj_bias, &sc.proj_bias);
+            },
+            .linear => |*sc| {
+                try copyTensorData(&dlv.chunker.linear.proj_weight, &sc.proj_weight);
+                try copyTensorData(&dlv.chunker.linear.proj_bias, &sc.proj_bias);
+            },
+        }
+        try copyTensorData(&dlv.converter.weight, &slv.converter.weight);
+        try copyTensorData(&dlv.converter.bias, &slv.converter.bias);
+        try copyTensorData(&dlv.encoder.final_norm, &slv.encoder.final_norm);
+        try copyTensorData(&dlv.decoder.final_norm, &slv.decoder.final_norm);
+
+        for (dlv.decoder.layers, slv.decoder.layers) |*dl, *sl| {
+            try copyDenseLayerWeights(dl, sl);
+        }
+
+        if (lvl != top_lvl) {
+            for (dlv.encoder.layers, slv.encoder.layers) |*dl, *sl| {
+                try copyDenseLayerWeights(dl, sl);
+            }
+        } else {
+            const shared_covered = @min(d_ff, n_shared * d_exp);
+            const pool_start: usize = if (d_ff > shared_covered) shared_covered else 0;
+            const pool_len: usize = if (d_ff > shared_covered) (d_ff - shared_covered) else d_ff;
+            const base_down_scale: f32 = @as(f32, @floatFromInt(pool_len)) / @as(f32, @floatFromInt(d_exp));
+            const routed_down_scale: f32 = if (opts.norm_topk_prob)
+                base_down_scale
+            else
+                base_down_scale * (@as(f32, @floatFromInt(n_experts)) / @as(f32, @floatFromInt(top_k)));
+
+            for (dlv.encoder.layers, slv.encoder.layers) |*dl, *sl| {
+                try copyTensorData(&dl.attn_norm, &sl.attn_norm);
+                try copyTensorData(&dl.w_q, &sl.w_q);
+                try copyTensorData(&dl.w_k, &sl.w_k);
+                try copyTensorData(&dl.w_v, &sl.w_v);
+                try copyTensorData(&dl.w_o, &sl.w_o);
+                try copyTensorData(&dl.ffn_norm, &sl.ffn_norm);
+
+                const src_gate = try sl.w_gate.asSliceConst(f32);
+                const src_up = try sl.w_up.asSliceConst(f32);
+                const src_down = try sl.w_down.asSliceConst(f32);
+
+                const moe = &(dl.moe.?);
+                for (try moe.router.asSliceMut(f32)) |*v| {
+                    v.* = rng.nextNormal(opts.router_init_std);
+                }
+
+                // Shared experts: exact contiguous slice from dense FFN (scale 1.0)
+                for (moe.shared_experts, 0..) |*sh, s_idx| {
+                    const dst_gate = try sh.w_gate.asSliceMut(f32);
+                    const dst_up = try sh.w_up.asSliceMut(f32);
+                    const dst_down = try sh.w_down.asSliceMut(f32);
+                    const base_h = (s_idx * d_exp) % d_ff;
+                    for (0..d_exp) |h| {
+                        const src_h = (base_h + h) % d_ff;
+                        @memcpy(dst_gate[h * d ..][0..d], src_gate[src_h * d ..][0..d]);
+                        @memcpy(dst_up[h * d ..][0..d], src_up[src_h * d ..][0..d]);
+                        for (0..d) |o| {
+                            dst_down[o * d_exp + h] = src_down[o * d_ff + src_h];
+                        }
+                    }
+                }
+
+                // Routed experts: evenly staggered slices across remaining dense neuron pool
+                for (moe.experts, 0..) |*ex, e_idx| {
+                    const dst_gate = try ex.w_gate.asSliceMut(f32);
+                    const dst_up = try ex.w_up.asSliceMut(f32);
+                    const dst_down = try ex.w_down.asSliceMut(f32);
+                    const start_h = (e_idx * pool_len) / n_experts;
+                    for (0..d_exp) |h| {
+                        const src_h = pool_start + ((start_h + h) % pool_len);
+                        for (0..d) |k| {
+                            const ng = if (opts.expert_noise_std > 0.0) rng.nextNormal(opts.expert_noise_std) else 0.0;
+                            const nu = if (opts.expert_noise_std > 0.0) rng.nextNormal(opts.expert_noise_std) else 0.0;
+                            dst_gate[h * d + k] = src_gate[src_h * d + k] + ng;
+                            dst_up[h * d + k] = src_up[src_h * d + k] + nu;
+                        }
+                        for (0..d) |o| {
+                            const nd = if (opts.expert_noise_std > 0.0) rng.nextNormal(opts.expert_noise_std) else 0.0;
+                            dst_down[o * d_exp + h] = src_down[o * d_ff + src_h] * routed_down_scale + nd;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return dst;
+}
+
 pub const ExportSummary = struct {
     byte_size: usize,
     total_params: u64,

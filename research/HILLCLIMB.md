@@ -479,3 +479,70 @@ Upgraded multimodal prefill across both CPU (`src/vision/multimodal.zig`) and Me
 - `zig build -Dmetal-std=metal4.1`: **PASS**
 - `zig build -Doptimize=ReleaseFast`: **PASS**
 - `zig build test --summary all` (uncached live Apple M5 Max): **155/155 tests passed** (`1m`, `MaxRSS: 871M`, all `151` existing canonical/vision/SWA/Rung 2–6 tests untouched & passing + `4` new Rung 7 tests in `tests/rung7_test.zig` covering combined `RFRT` v2 Vision+SWA+Sparse-Recall+Lightning-Indexer round-trip/graft/anti-spoofing, `360M`-style `15:5` GQA CPU-vs-Metal parity + `i8-nax16` + `kv-i8` + lower release, Path C multimodal `RecGen` CPU-vs-Metal parity + dual release combining Vision + SWA + `INT8 KV^(2)` + Lightning Indexer, and Path B `level_top` multimodal `RecGen` CPU-vs-Metal parity with `W=16`, Lightning Indexer `K=2`, and `r1 > 0` open tokens, `live_buffer_count == 0`).
+
+---
+
+## 13. Rung 8 — Asymmetric Coarse MoE in `enc[L]` ONLY (`ADR-0008`, `1/16×` Bandwidth Amortization)
+
+### 13.1 Architecture, Schema & Custom Metal 4 Kernels
+
+Implemented config-gated **Asymmetric Coarse MoE** restricted exclusively to top-level coarse encoder `enc[L]` (`dec[1]`, `dec[2]`, and `enc[1]` remain 100% dense; canonical `moe_num_experts = 0` untouched):
+- **Schema (`RFRT` v2 `FLAG_HAS_COARSE_MOE = 1 << 7` + 24-byte Section B4 `CoarseMoEHeader`):** Persists `moe_num_experts`, `moe_top_k`, `moe_num_shared_experts`, `moe_intermediate_size`, and `moe_norm_topk_prob` with strict anti-spoofing and `WeightGroup.top_encoder` (`core_decode_group`) residency so `--release-lower-encoders` frees `enc_embed` + `enc[1]` while preserving `enc[L]` MoE intact. `param_count` and `refract inspect` report `total_parameters`, `active_params_per_coarse_step`, and `amortized_active_per_token`.
+- **Custom MSL 4.0 / 4.1 Kernels (`kernels/photon_moe.metal`, `kernels/photon_train.metal`):** Independently authored FP32 router softmax + deterministic lowest-index tie-break top-$K_e$ + optional renorm, exact FP32 parity routed kernels, M5 SIMD `packed_char4` per-row INT8 decode (`M <= 4`) + GPU-bucketed 4-token amortized INT8 prefill (`M > 4`), and 9 exact FP32 MoE training forward + zero-atomic bucketed backward kernels (verified `<= 1.5e-3` via central finite differences across router, routed experts, shared expert, `ffn_norm`, `w_q`, and Switch/Mixtral load-balance loss `alpha_lb = 0.01`, `live_buffer_count == 0`).
+
+### 13.2 Real Learned Sparse Upcycling A/B on `SmolPHOTON-135M` (`is_synthetic_fixture = false`, `+6.13M` Tokens)
+
+Strictly matched-token A/B resuming from Rung 6 champion `smolphoton-135m-rung6-indexer-k4.rfrt` (`165,633,412` params, `64.365` / `38.877`), trained for exact **`+6,132,000` tokens** (`750` steps × `B=16` × `T=512`, `seed = 8042`, `59.22M` cumulative tokens) on the identical `66,764`-window corpus (`90%` `distill-corpus-25m` + `10%` disjoint verbatim copy windows) and optimizer schedule (`phase2_lr = 0.0004`, `backbone_lr_scale = 0.35`, `vocab_lr_scale = 0.15`, `indexer_lr_scale = 5.0`, `moe_lr_scale = 1.0`, `alpha_lb = 0.01`, `--unfreeze-vocab`, `--kl-mode full`, `--rec-loss-mode jepa-smooth-l1`, `ema = 0.996`, `p = 0.30`, `alpha = 0.25`):
+- **Control (`E=0`, dense `enc[2]`):** `zig-out/models/smolphoton-135m-rung8-ctrl-dense.rfrt` (`662,553,504 B`, `165,633,412` params, `is_synthetic_fixture = false`, SHA-256 `64e54301277a15cc2d09fc123885f9f2be04459b5cf588713be1199fb95488ae`), `431.65s` (`14,206 tok/s` BF16-NAX).
+- **Treatment (`E=8, K_e=2, S=1, D_exp=512` in `enc[2]` ONLY):** `zig-out/models/smolphoton-135m-rung8-moe-e8k2.rfrt` (`811,333,152 B`, `202,824,580` total / `165,665,668` active / `89,450,568` amortized params, `is_synthetic_fixture = false`, SHA-256 `66b0d349c18158633d1feb7bb9540d83667d0f69bf230971b4384b170bcbb5a1`), zero-shock step-0 upcycling (`val_ppl_64 = 64.367` vs `64.365` dense!), `465.03s` (`13,186 tok/s`, `-7.2%`).
+
+| Metric (Exact FP32, Identical Held-Out Splits) | Rung 6 Base (`53.09M` tok) | **Rung 8 Control Dense (`E=0`, `59.22M` tok)** | **Rung 8 Treatment Coarse-MoE (`E=8, K=2, S=1`, `59.22M` tok)** | Exact Matched Delta (MoE vs Control) |
+|---|---:|---:|---:|---|
+| Total / Active / Amortized Params | `165.6M` / `165.6M` / `89.4M` | `165.6M` / `165.6M` / `89.4M` | **`202.8M` / `165.7M` / `89.5M`** | `+37.19M` total (`+0.03M` active) |
+| Held-Out `val_ppl_64` (`T=64 <= W`, `2,016` tgt) | `64.365` (`4.1646`) | **`62.971` (`4.1427`)** | `63.034` (`4.1437`) | `+0.063` PPL (`+0.0010` nats; tied) |
+| Held-Out **`val_ppl_512` (`K=4`, `21,973` tgt)** | `38.877` (`3.6604`) | `38.052` (`3.6389`) | **`37.993` (`3.6374`)** | **`-0.059` PPL (`-0.0015` nats; MoE wins)** |
+| Held-Out **`val_ppl_512` (`K=0`, Same Weights)** | `39.089` (`3.6658`) | `38.348` (`3.6467`) | **`38.290` (`3.6452`)** | **`-0.058` PPL (`-0.0015` nats; MoE wins)** |
+| Held-Out `val_ppl_512_no_coarse` (`conv[1]` ZEROED) | `62.196` (`4.1303`) | `59.241` (`4.0816`) | **`59.070` (`4.0787`)** | **`-0.171` PPL (`+55.48%` coarse gain)** |
+| `64`-Trial Needle (`dist 303..406 >> W`, `329` tgt) | `hit=100%`, `ppl=49.08`, `tok=21.28%` | `hit=98.44%`, `ppl=23.587`, `tok=32.52%` | **`hit=100.00%`, `ppl=22.273`, `tok=33.13%`** | **`-1.314` PPL, `+0.61 pp` tok, `+1.56 pp` hit** |
+| `32`-tok `RecGen` Drift (`5`-tok prompt) | `100.0%` | **`100.0%` (`KL=0.0000`)** | **`100.0%` (`KL=0.0002`)** | Tied at `100.0%` |
+| `192`-tok `RecGen` Drift (`5`-tok / `160`-tok WT2) | `44.3%` / `100.0%` | **`100.0%` (`KL=0.0001`) / `100.0%` (`KL=0.0002`)** | `39.6%` (`div=52`) / `18.2%` (`div=27`) | **Regression:** hard top-2 router boundary flips |
+| `enc[2]` MoE Routing Balance / Entropy | N/A | N/A | Train `lb=1.008`, `ent=1.981/2.079` (`95.3%`); Val `lb=1.035`, `ent=1.520/2.079` (`73.1%`) | **Zero expert collapse** |
+
+**Standalone `./zig-out/bin/refract` Verification on Learned `SmolPHOTON-135M` Checkpoints (`is_synthetic_fixture = false`):**
+- **`refract inspect` (Treatment):** `RFRT v2`, `811,333,152 B`, `445` tensors (`65` lower-encoder `127.44 MB`, `380` core-decode `683.86 MB`), `202,824,580` total / `165,665,668` active / `89,450,568` amortized params, `validation_status: VALID`.
+- **`refract parity --mode recgen --release-lower-encoders --max-tokens 32` (Treatment, `31`-tok prompt):** **`PASS`** (`overall = 7.641e-5 <= 1.0e-4`, `prefill = 4.005e-5`, `decode = 7.641e-5`, `32/32` token match, `stop_match = true`, `counters_match = true`, **`lower_encoder_decode_dispatches = 0`**, `metal_alloc_freed = 149,480,448 B`, `driver = 845.3 -> 695.8 MB`).
+
+| Serialized `generate --quant i8-nax16 --kv-quant i8 --mode recgen --release-lower-encoders --max-tokens 64 --stats` | Prompt / `K` | TTFT / Prefill `tok/s` | Decode `tok/s` | `moe_router` (`pre`/`dec`) | `moe_expert` (`pre`/`dec`) | Lower Enc Disp. | Post-Release Live GPU `driver` |
+|---|---|---|---:|---:|---:|---:|---:|
+| **Control Dense (`165.6M`)** | `31`-tok / `K=0` | `15.20 ms` / `2,039.5` | `1,156.2` | `0 / 0` | `0 / 0` | `0` | `224.0 MB` (`-59.1 MB`) |
+| **Treatment Coarse-MoE (`202.8M`)** | `31`-tok / `K=0` | `15.16 ms` / `2,044.9` | **`1,157.3`** (`100.1%`) | **`7 / 28`** (`1/16×`) | **`21 / 84`** | **`0`** | `261.7 MB` (`-59.1 MB`) |
+| **Control Dense (`165.6M`)** | `182`-tok / `K=4` | `36.99 ms` / `4,919.7` | `816.4` | `0 / 0` | `0 / 0` | `0` | `227.0 MB` (`-59.1 MB`) |
+| **Treatment Coarse-MoE (`202.8M`)** | `182`-tok / `K=4` | `31.52 ms` / `5,774.4` | **`809.5`** (`99.2%`) | **`7 / 28`** (`1/16×`) | **`21 / 84`** | **`0`** | `265.6 MB` (`-59.1 MB`) |
+
+### 13.3 Real Apple M5 Max Multi-Billion-Parameter Synthetic Amortization Benchmark (`is_synthetic_fixture = true`)
+
+> **SYNTHETIC WEIGHTS (`is_synthetic_fixture = true`) — HARDWARE THROUGHPUT/MEMORY BENCHMARK ONLY (NO QUALITY CLAIMS).**
+> Executed live on Apple M5 Max (`Apple10`, `Metal 4`, `110,100 MiB` working set) via `zig build bench -Doptimize=ReleaseFast -- --moe-scale` (`L=2, C=[4,4], R=[2,2], V=32,000, D=2048, d_ff=5120, 16/4 GQA, head_dim=128, W=128`, `--quant i8-nax16 --kv-quant i8 --mode recgen --release-lower-encoders`, `prompt = 1,024`, `gen = 128` = `8` macro-chunks):
+
+| Synthetic Benchmark Arm (`is_synthetic_fixture = true`) | Total Params | RecGen Active / Amortized per Tok | Prefill `tok/s` (`ms`) | Decode `tok/s` (`p50 ITL`) | vs Matched-Total Dense (`4.54B`) | `moe_router` (`pre`/`dec`) & `moe_expert` | Lower Enc Disp. | Live GPU `driver` (`wt` alloc) |
+|---|---:|---:|---|---:|---|---|---:|---:|
+| **Dense `1.52B`** (`8L`, matched-active) | `1.52B` | `1.17B` / `0.58B` | `2,590.0` (`395.4 ms`) | **`399.2`** (`1.92 ms`) | `2.92×` dec / `3.23×` pre | `0 / 0` (`0`) | `0` | `1,880.5 MB` (`1,306.7 MB`) |
+| **Coarse-MoE `4.59B`** (`8L`, `enc[2]` `E=32, K=2, S=1, D_exp=2048`) | **`4.59B`** (`3.02×`) | `1.22B` / `0.58B` | **`2,553.0`** (`401.1 ms`, `98.6%`) | **`392.0`** (`1.90 ms`, **`98.2%`**) | **`2.87×` dec / `3.18×` pre** | **`8 / 64`** (`1/16×`) & `192` | **`0`** | `4,820.1 MB` (`4,242.5 MB`) |
+| **Coarse-MoE `7.82B`** (`8L`, `enc[2]` `E=64, K=2, S=1, D_exp=2048`) | **`7.82B`** (`5.14×`) | `1.22B` / `0.58B` | **`2,545.0`** (`402.4 ms`, `98.3%`) | **`377.2`** (`1.90 ms`, **`94.5%`**) | **`2.76×` dec / `3.17×` pre** | **`8 / 64`** (`1/16×`) & `192` | **`0`** | `7,900.1 MB` (`7,322.5 MB`) |
+| **Dense `4.54B`** (`26L`, matched-total) | `4.54B` | `3.44B` / `1.57B` | `802.7` (`1,275.8 ms`) | `136.8` (`5.39 ms`) | `1.00×` baseline | `0 / 0` (`0`) | `0` | `4,783.2 MB` (`3,471.2 MB`) |
+
+`Metal teardown accounting: live_buffer_count = 0, peak_allocated = 15,411 MiB` (zero swap, zero OOM).
+
+### 13.4 Honest Rung 8 Verdict
+
+- **Verdict: KEEP Opt-In (`--upcycle-moe`, `RFRT` v2 `FLAG_HAS_COARSE_MOE`) as Refract's Multi-Billion Capacity Scaling Mechanism; Keep Dense `enc[2]` Default (`smolphoton-135m-rung8-ctrl-dense.rfrt`, `62.971` / `38.052` / `100%` `192`-tok `RecGen`) for `135M`.**
+  - **Proven Hardware Win:** On Apple M5 Max, restricting MoE exclusively to `enc[L]` delivers true **`1/16×` MoE bandwidth amortization**: a **`4.59B`** Coarse-MoE runs at **`392.0 tok/s` (`98.2%` of `1.52B` dense, `2.87×` faster than `4.54B` dense)**, and a **`7.82B`** Coarse-MoE runs at **`377.2 tok/s` (`94.5%` of `1.52B` dense, `2.76×` faster than `4.54B` dense)** with zero buffer leaks.
+  - **Real Quality Win + Honest Drift Limitation at `135M`:** On the matched `+6.13M`-token `SmolPHOTON-135M` A/B, Treatment beat Control on `val_ppl_512` (`37.993` vs `38.052`), `val_ppl_512_k0` (`38.290` vs `38.348`), `val_ppl_512_no_coarse` (`59.070` vs `59.241`), and 64-trial distant needle (`22.273` vs `23.587` PPL, `33.13%` vs `32.52%` tok exact, `100.00%` vs `98.44%` hit) with zero expert collapse (`73.1%` held-out entropy) and `1,157.3 tok/s` (`100.1%` of dense) decode. However, hard top-2 expert selection amplifies tiny `X_hat^(1) != X^(1)` `RecGen` perturbations into discrete expert boundary flips on `192`-token greedy rollouts (`18.2%` vs Control's `100.0%`), and the `+37.2M` param PPL gain is modest at `135M` scale. Keeping Coarse-MoE opt-in (`moe_num_experts = 0` default) preserves `100%` canonical PHOTON and `100%` `192`-tok `RecGen` stability while unlocking multi-billion-parameter on-device scaling (and identifying router-consistency regularization on `X_hat^(1)` as a clean future improvement).
+
+### 13.5 Rung 8 Verification Summary
+
+- `zig fmt --check build.zig src tests benchmarks`: PASS
+- `zig build -Dmetal-std=metal4.0`: PASS (`minos 26.0`, native Apple frameworks only via `otool -l` & `otool -L`)
+- `zig build -Dmetal-std=metal4.1`: PASS
+- `zig build -Doptimize=ReleaseFast`: PASS
+- `zig build test --summary all` (uncached live Apple M5 Max): **159/159 tests passed** (all `155` existing canonical/vision/SWA/Rung 2–7 tests untouched & passing + `4` new Rung 8 tests in `tests/rung8_test.zig` covering standalone & combined `RFRT` v2 `FLAG_HAS_COARSE_MOE` round-trip/inspect/anti-spoofing, deterministic routing tie-breaking/causality/sparse upcycling, CPU-vs-Metal parity across `f32`/`i8`/`i8-nax16`/`kv-i8` for `HierGen` & `RecGen` with `--release-lower-encoders` + `0` lower dispatches + exact `1/16×` MoE cadence, and central finite-difference vs Metal analytic backward gradient check `<= 1.5e-3` across router/routed/shared/LB-loss/renorm-ON-OFF, `live_buffer_count == 0`).

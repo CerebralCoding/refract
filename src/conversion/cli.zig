@@ -50,6 +50,14 @@ const CliOptions = struct {
     indexer_loss_weight: f32 = 0.5,
     indexer_prose_loss_weight: f32 = 0.25,
     indexer_lr_scale: f32 = 5.0,
+    upcycle_moe: bool = false,
+    moe_experts: u32 = 8,
+    moe_top_k: u32 = 2,
+    moe_shared: u32 = 1,
+    moe_intermediate: u32 = 512,
+    moe_norm_topk_prob: bool = true,
+    moe_alpha_lb: f32 = 0.01,
+    moe_lr_scale: f32 = 1.0,
     needle_eval: bool = false,
     needle_eval_trials: usize = 64,
     needle_mix_ratio: f32 = 0.0,
@@ -231,6 +239,40 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.indexer_lr_scale = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.indexer_lr_scale) or opts.indexer_lr_scale < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--upcycle-moe")) {
+            opts.upcycle_moe = true;
+        } else if (std.mem.eql(u8, arg, "--moe-experts")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_experts = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.moe_experts == 0 or opts.moe_experts > photon.MAX_MOE_EXPERTS) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--moe-top-k")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_top_k = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.moe_top_k == 0 or opts.moe_top_k > photon.MAX_MOE_TOP_K) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--moe-shared")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_shared = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.moe_shared > photon.MAX_MOE_SHARED_EXPERTS) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--moe-intermediate")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_intermediate = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.moe_intermediate == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--moe-no-norm-topk")) {
+            opts.moe_norm_topk_prob = false;
+        } else if (std.mem.eql(u8, arg, "--moe-alpha-lb")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_alpha_lb = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.moe_alpha_lb) or opts.moe_alpha_lb < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--moe-lr-scale")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.moe_lr_scale = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.moe_lr_scale) or opts.moe_lr_scale < 0.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--needle-eval")) {
             opts.needle_eval = true;
         } else if (std.mem.eql(u8, arg, "--needle-eval-trials")) {
@@ -480,9 +522,25 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_v.asSliceConst(f32), try a_lay.w_v.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_o.asSliceConst(f32), try a_lay.w_o.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.ffn_norm.asSliceConst(f32), try a_lay.ffn_norm.asSliceConst(f32)));
-            max_diff = @max(max_diff, sliceDiff(try b_lay.w_gate.asSliceConst(f32), try a_lay.w_gate.asSliceConst(f32)));
-            max_diff = @max(max_diff, sliceDiff(try b_lay.w_up.asSliceConst(f32), try a_lay.w_up.asSliceConst(f32)));
-            max_diff = @max(max_diff, sliceDiff(try b_lay.w_down.asSliceConst(f32), try a_lay.w_down.asSliceConst(f32)));
+            if (b_lay.moe != null and a_lay.moe != null) {
+                const bm = &(b_lay.moe.?);
+                const am = &(a_lay.moe.?);
+                max_diff = @max(max_diff, sliceDiff(try bm.router.asSliceConst(f32), try am.router.asSliceConst(f32)));
+                for (bm.experts, am.experts) |*be, *ae| {
+                    max_diff = @max(max_diff, sliceDiff(try be.w_gate.asSliceConst(f32), try ae.w_gate.asSliceConst(f32)));
+                    max_diff = @max(max_diff, sliceDiff(try be.w_up.asSliceConst(f32), try ae.w_up.asSliceConst(f32)));
+                    max_diff = @max(max_diff, sliceDiff(try be.w_down.asSliceConst(f32), try ae.w_down.asSliceConst(f32)));
+                }
+                for (bm.shared_experts, am.shared_experts) |*bs, *as_| {
+                    max_diff = @max(max_diff, sliceDiff(try bs.w_gate.asSliceConst(f32), try as_.w_gate.asSliceConst(f32)));
+                    max_diff = @max(max_diff, sliceDiff(try bs.w_up.asSliceConst(f32), try as_.w_up.asSliceConst(f32)));
+                    max_diff = @max(max_diff, sliceDiff(try bs.w_down.asSliceConst(f32), try as_.w_down.asSliceConst(f32)));
+                }
+            } else {
+                max_diff = @max(max_diff, sliceDiff(try b_lay.w_gate.asSliceConst(f32), try a_lay.w_gate.asSliceConst(f32)));
+                max_diff = @max(max_diff, sliceDiff(try b_lay.w_up.asSliceConst(f32), try a_lay.w_up.asSliceConst(f32)));
+                max_diff = @max(max_diff, sliceDiff(try b_lay.w_down.asSliceConst(f32), try a_lay.w_down.asSliceConst(f32)));
+            }
         }
         for (bl.decoder.layers, al.decoder.layers) |*b_lay, *a_lay| {
             max_diff = @max(max_diff, sliceDiff(try b_lay.attn_norm.asSliceConst(f32), try a_lay.attn_norm.asSliceConst(f32)));
@@ -585,6 +643,14 @@ fn configsCompatible(loaded: photon.PhotonConfig, target: photon.PhotonConfig) b
     if ((loaded.lightning_indexer_dim != target.lightning_indexer_dim or loaded.lightning_indexer_heads != target.lightning_indexer_heads) and
         !(loaded.lightning_indexer_dim == 0 and target.lightning_indexer_dim > 0))
     {
+        return false;
+    }
+    const moe_same = loaded.moe_num_experts == target.moe_num_experts and
+        loaded.moe_top_k == target.moe_top_k and
+        loaded.moe_num_shared_experts == target.moe_num_shared_experts and
+        loaded.moe_intermediate_size == target.moe_intermediate_size and
+        loaded.moe_norm_topk_prob == target.moe_norm_topk_prob;
+    if (!moe_same and !(loaded.moe_num_experts == 0 and target.moe_num_experts > 0)) {
         return false;
     }
     for (0..loaded.num_levels) |lvl| {
@@ -1403,10 +1469,51 @@ pub fn main(init: std.process.Init) !void {
             target_cfg.lightning_indexer_heads = loaded.weights.config.lightning_indexer_heads;
             try target_cfg.validate();
         }
+        if (opts.upcycle_moe) {
+            target_cfg.moe_num_experts = opts.moe_experts;
+            target_cfg.moe_top_k = opts.moe_top_k;
+            target_cfg.moe_num_shared_experts = opts.moe_shared;
+            target_cfg.moe_intermediate_size = opts.moe_intermediate;
+            target_cfg.moe_norm_topk_prob = opts.moe_norm_topk_prob;
+            try target_cfg.validate();
+        } else if (loaded.weights.config.hasCoarseMoE()) {
+            target_cfg.moe_num_experts = loaded.weights.config.moe_num_experts;
+            target_cfg.moe_top_k = loaded.weights.config.moe_top_k;
+            target_cfg.moe_num_shared_experts = loaded.weights.config.moe_num_shared_experts;
+            target_cfg.moe_intermediate_size = loaded.weights.config.moe_intermediate_size;
+            target_cfg.moe_norm_topk_prob = loaded.weights.config.moe_norm_topk_prob;
+            try target_cfg.validate();
+        }
         if (!configsCompatible(loaded.weights.config, target_cfg)) {
             return error.IncompatibleHierarchyConfig;
         }
         arm_a_w = loaded.weights;
+        if (!arm_a_w.config.hasCoarseMoE() and target_cfg.hasCoarseMoE()) {
+            const upcycled = try conv_init.upcycleDenseToCoarseMoE(gpa, &arm_a_w, .{
+                .num_experts = target_cfg.moe_num_experts,
+                .top_k = target_cfg.moe_top_k,
+                .num_shared_experts = target_cfg.moe_num_shared_experts,
+                .moe_intermediate_size = target_cfg.moe_intermediate_size,
+                .norm_topk_prob = target_cfg.moe_norm_topk_prob,
+                .seed = opts.seed,
+            });
+            const old_params = arm_a_w.totalParams();
+            arm_a_w.deinit();
+            arm_a_w = upcycled;
+            const pc = try photon.param_count.compute(&arm_a_w.config);
+            try out.print("[4/5] Sparse-Upcycled enc[{d}] FFN -> Coarse MoE (E={d}, K={d}, shared={d}, D_exp={d}, norm_topk={}): total_params {d} -> {d}, active_per_coarse={d}, amortized_per_tok={d:.1}\n", .{
+                arm_a_w.config.num_levels,
+                target_cfg.moe_num_experts,
+                target_cfg.moe_top_k,
+                target_cfg.moe_num_shared_experts,
+                target_cfg.moe_intermediate_size,
+                target_cfg.moe_norm_topk_prob,
+                old_params,
+                pc.total,
+                pc.active_per_coarse_step,
+                pc.amortized_active_per_token,
+            });
+        }
         if (arm_a_w.config.sparse_recall_top_k != target_cfg.sparse_recall_top_k) {
             const old_k = arm_a_w.config.sparse_recall_top_k;
             arm_a_w.config.sparse_recall_top_k = target_cfg.sparse_recall_top_k;
@@ -1597,6 +1704,7 @@ pub fn main(init: std.process.Init) !void {
             .rec_loss_mode = opts.rec_loss_mode,
             .rec_ema_decay = opts.rec_ema_decay,
         },
+        .moe_alpha_lb = opts.moe_alpha_lb,
     };
 
     // Optional GPU-vs-CPU 1-step speedup benchmark (CPU vs Metal FP32 vs Metal BF16-NAX)
@@ -1899,6 +2007,7 @@ pub fn main(init: std.process.Init) !void {
                 .vocab_lr_scale = opts.vocab_lr_scale,
                 .loop_lr_scale = opts.loop_lr_scale,
                 .indexer_lr_scale = opts.indexer_lr_scale,
+                .moe_lr_scale = opts.moe_lr_scale,
                 .indexer_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_loss_weight else 0.0,
                 .indexer_prose_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_prose_loss_weight else 0.0,
                 .needle_targets = train_needle_targets_owned,
@@ -2152,6 +2261,12 @@ fn runLongContextAudit(
     const jepa_cfg = photon.LossConfig{ .alpha = opts.alpha, .stop_grad_target = true, .rec_loss_mode = .jepa_smooth_l1 };
 
     const long_on = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, false);
+    const long_moe_lb = eval_eng.last_moe_lb_loss;
+    const long_moe_ent = eval_eng.last_moe_entropy;
+    const long_k0: ?refract.training.EvalMetrics = if (weights.config.sparse_recall_top_k > 0)
+        try eval_eng.evalWindowsMetalWithRecall(long_windows, cos_cfg, 4, false, 0)
+    else
+        null;
     const long_jepa = try eval_eng.evalWindowsMetalWithOptions(long_windows, jepa_cfg, 4, false);
     const long_no_coarse = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, true);
 
@@ -2179,6 +2294,24 @@ fn runLongContextAudit(
         long_on.rec_loss,
         long_jepa.rec_loss,
     });
+    if (long_k0) |k0| {
+        try out.print("  val_nll_{d} (recall K=0)    : {d:.4}  val_ppl_{d}_k0      = {d:.3}\n", .{
+            long_T,
+            k0.token_nll,
+            long_T,
+            k0.perplexity,
+        });
+    }
+    if (weights.config.hasCoarseMoE()) {
+        const max_ent = @log(@as(f64, @floatFromInt(weights.config.moe_num_experts)));
+        try out.print("  enc[{d}] MoE routing stats   : moe_lb={d:.4}  entropy={d:.4}/{d:.4} ({d:.1}% of uniform)\n", .{
+            weights.config.num_levels,
+            long_moe_lb,
+            long_moe_ent,
+            max_ent,
+            if (max_ent > 0.0) (long_moe_ent / max_ent) * 100.0 else 0.0,
+        });
+    }
     try out.print("  val_nll_{d} (conv[1] ZEROED): {d:.4}  val_ppl_{d}_no_coarse = {d:.3}  (delta_nll={s}{d:.4}, delta_ppl={s}{d:.3} / {s}{d:.2}%)\n", .{
         long_T,
         long_no_coarse.token_nll,

@@ -17,6 +17,8 @@ const TimingSample = profiler_mod.TimingSample;
 
 /// Precompiled Metal library bytes for `kernels/photon_ops.metal`, built by `build.zig`.
 pub const photon_ops_metallib_bytes: []const u8 = @embedFile("photon_ops_metallib");
+/// Precompiled Metal library bytes for `kernels/photon_moe.metal`, built by `build.zig`.
+pub const photon_moe_metallib_bytes: []const u8 = @embedFile("photon_moe_metallib");
 
 /// Non-owning view into a Metal `Buffer` at a byte offset.
 pub const BufferSlice = struct {
@@ -217,6 +219,26 @@ pub const LightningIndexerParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const MoeRouterParams = extern struct {
+    m: u32,
+    d_model: u32,
+    num_experts: u32,
+    top_k: u32,
+    norm_topk_prob: u32,
+    _pad0: u32 = 0,
+};
+
+pub const MoeExpertParams = extern struct {
+    m: u32,
+    d_model: u32,
+    d_exp: u32,
+    num_experts: u32,
+    top_k: u32,
+    accumulate: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(RmsNormParams) == 16);
     std.debug.assert(@sizeOf(RopeParams) == 24);
@@ -237,6 +259,8 @@ comptime {
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallParams) == 48);
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallPrefillParams) == 48);
     std.debug.assert(@sizeOf(LightningIndexerParams) == 32);
+    std.debug.assert(@sizeOf(MoeRouterParams) == 24);
+    std.debug.assert(@sizeOf(MoeExpertParams) == 32);
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +364,16 @@ pub const PhotonKernelLib = struct {
     causal_sdpa_swa_recall_f32: Pipeline,
     causal_sdpa_swa_recall_prefill_f32: Pipeline,
     lightning_indexer_scores_f32: Pipeline,
+    moe_library: Library,
+    moe_router_topk_f32: Pipeline,
+    moe_routed_gate_up_silu_f32: Pipeline,
+    moe_routed_down_accum_f32: Pipeline,
+    moe_routed_gate_up_silu_i8_f32: Pipeline,
+    moe_routed_down_accum_i8_f32: Pipeline,
+    moe_build_expert_buckets_u32: Pipeline,
+    moe_bucket_gate_up_silu_i8_f32: Pipeline,
+    moe_bucket_down_i8_f32: Pipeline,
+    moe_weighted_reduce_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -436,6 +470,36 @@ pub const PhotonKernelLib = struct {
         var lightning_indexer_scores_f32 = try library.createPipeline("lightning_indexer_scores_f32");
         errdefer lightning_indexer_scores_f32.deinit();
 
+        var moe_library = try device.loadLibraryFromData(photon_moe_metallib_bytes);
+        errdefer moe_library.deinit();
+
+        var moe_router_topk_f32 = try moe_library.createPipeline("moe_router_topk_f32");
+        errdefer moe_router_topk_f32.deinit();
+
+        var moe_routed_gate_up_silu_f32 = try moe_library.createPipeline("moe_routed_gate_up_silu_f32");
+        errdefer moe_routed_gate_up_silu_f32.deinit();
+
+        var moe_routed_down_accum_f32 = try moe_library.createPipeline("moe_routed_down_accum_f32");
+        errdefer moe_routed_down_accum_f32.deinit();
+
+        var moe_routed_gate_up_silu_i8_f32 = try moe_library.createPipeline("moe_routed_gate_up_silu_i8_f32");
+        errdefer moe_routed_gate_up_silu_i8_f32.deinit();
+
+        var moe_routed_down_accum_i8_f32 = try moe_library.createPipeline("moe_routed_down_accum_i8_f32");
+        errdefer moe_routed_down_accum_i8_f32.deinit();
+
+        var moe_build_expert_buckets_u32 = try moe_library.createPipeline("moe_build_expert_buckets_u32");
+        errdefer moe_build_expert_buckets_u32.deinit();
+
+        var moe_bucket_gate_up_silu_i8_f32 = try moe_library.createPipeline("moe_bucket_gate_up_silu_i8_f32");
+        errdefer moe_bucket_gate_up_silu_i8_f32.deinit();
+
+        var moe_bucket_down_i8_f32 = try moe_library.createPipeline("moe_bucket_down_i8_f32");
+        errdefer moe_bucket_down_i8_f32.deinit();
+
+        var moe_weighted_reduce_f32 = try moe_library.createPipeline("moe_weighted_reduce_f32");
+        errdefer moe_weighted_reduce_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -467,10 +531,30 @@ pub const PhotonKernelLib = struct {
             .causal_sdpa_swa_recall_f32 = causal_sdpa_swa_recall_f32,
             .causal_sdpa_swa_recall_prefill_f32 = causal_sdpa_swa_recall_prefill_f32,
             .lightning_indexer_scores_f32 = lightning_indexer_scores_f32,
+            .moe_library = moe_library,
+            .moe_router_topk_f32 = moe_router_topk_f32,
+            .moe_routed_gate_up_silu_f32 = moe_routed_gate_up_silu_f32,
+            .moe_routed_down_accum_f32 = moe_routed_down_accum_f32,
+            .moe_routed_gate_up_silu_i8_f32 = moe_routed_gate_up_silu_i8_f32,
+            .moe_routed_down_accum_i8_f32 = moe_routed_down_accum_i8_f32,
+            .moe_build_expert_buckets_u32 = moe_build_expert_buckets_u32,
+            .moe_bucket_gate_up_silu_i8_f32 = moe_bucket_gate_up_silu_i8_f32,
+            .moe_bucket_down_i8_f32 = moe_bucket_down_i8_f32,
+            .moe_weighted_reduce_f32 = moe_weighted_reduce_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.moe_weighted_reduce_f32.deinit();
+        self.moe_bucket_down_i8_f32.deinit();
+        self.moe_bucket_gate_up_silu_i8_f32.deinit();
+        self.moe_build_expert_buckets_u32.deinit();
+        self.moe_routed_down_accum_i8_f32.deinit();
+        self.moe_routed_gate_up_silu_i8_f32.deinit();
+        self.moe_routed_down_accum_f32.deinit();
+        self.moe_routed_gate_up_silu_f32.deinit();
+        self.moe_router_topk_f32.deinit();
+        self.moe_library.deinit();
         self.lightning_indexer_scores_f32.deinit();
         self.causal_sdpa_swa_recall_prefill_f32.deinit();
         self.causal_sdpa_swa_recall_f32.deinit();
@@ -2091,6 +2175,374 @@ pub const PhotonKernelLib = struct {
                 out_scores.binding(3),
             },
             &.{BytesBinding.fromValue(LightningIndexerParams, &params, 4)},
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Rung 8: Asymmetric Coarse MoE Kernels (kernels/photon_moe.metal)
+    // -----------------------------------------------------------------------
+
+    pub fn encodeMoeRouterTopK(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x_norm: BufferSlice,
+        w_router: BufferSlice,
+        topk_ids: BufferSlice,
+        topk_weights: BufferSlice,
+        m: usize,
+        d_model: usize,
+        num_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeRouterParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .norm_topk_prob = if (norm_topk_prob) 1 else 0,
+        };
+        const tg_x: u64 = @min(@as(u64, 128), self.moe_router_topk_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.moe_router_topk_f32,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                x_norm.binding(0),
+                w_router.binding(1),
+                topk_ids.binding(2),
+                topk_weights.binding(3),
+            },
+            &.{BytesBinding.fromValue(MoeRouterParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeMoeRoutedGateUpSiluF32(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x_norm: BufferSlice,
+        topk_ids: BufferSlice,
+        w_gate: BufferSlice,
+        w_up: BufferSlice,
+        hidden: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .accumulate = 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_routed_gate_up_silu_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_routed_gate_up_silu_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_routed_gate_up_silu_f32,
+            .{ divCeilU64(@intCast(d_exp), rows_per_tg), @intCast(top_k), @intCast(m) },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                x_norm.binding(0),
+                topk_ids.binding(1),
+                w_gate.binding(2),
+                w_up.binding(3),
+                hidden.binding(4),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeMoeRoutedDownAccumF32(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        hidden: BufferSlice,
+        topk_ids: BufferSlice,
+        topk_weights: BufferSlice,
+        w_down: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+        accumulate: bool,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .accumulate = if (accumulate) 1 else 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_routed_down_accum_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_routed_down_accum_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_routed_down_accum_f32,
+            .{ divCeilU64(@intCast(d_model), rows_per_tg), @intCast(m), 1 },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                hidden.binding(0),
+                topk_ids.binding(1),
+                topk_weights.binding(2),
+                w_down.binding(3),
+                out.binding(4),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeMoeRoutedGateUpSiluI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x_norm: BufferSlice,
+        topk_ids: BufferSlice,
+        w_gate: BufferSlice,
+        s_gate: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        hidden: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .accumulate = 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_routed_gate_up_silu_i8_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_routed_gate_up_silu_i8_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_routed_gate_up_silu_i8_f32,
+            .{ divCeilU64(@intCast(d_exp), rows_per_tg), @intCast(top_k), @intCast(m) },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                x_norm.binding(0),
+                topk_ids.binding(1),
+                w_gate.binding(2),
+                s_gate.binding(3),
+                w_up.binding(4),
+                s_up.binding(5),
+                hidden.binding(6),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeMoeRoutedDownAccumI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        hidden: BufferSlice,
+        topk_ids: BufferSlice,
+        topk_weights: BufferSlice,
+        w_down: BufferSlice,
+        s_down: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+        accumulate: bool,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .accumulate = if (accumulate) 1 else 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_routed_down_accum_i8_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_routed_down_accum_i8_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_routed_down_accum_i8_f32,
+            .{ divCeilU64(@intCast(d_model), rows_per_tg), @intCast(m), 1 },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                hidden.binding(0),
+                topk_ids.binding(1),
+                topk_weights.binding(2),
+                w_down.binding(3),
+                s_down.binding(4),
+                out.binding(5),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeMoeBuildExpertBuckets(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        topk_ids: BufferSlice,
+        expert_offsets: BufferSlice,
+        bucket_slots: BufferSlice,
+        m: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = 0,
+            .d_exp = 0,
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .accumulate = 0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.moe_build_expert_buckets_u32,
+            .{ 1, 1, 1 },
+            .{ 1, 1, 1 },
+            &.{
+                topk_ids.binding(0),
+                expert_offsets.binding(1),
+                bucket_slots.binding(2),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeMoeBucketGateUpSiluI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x_norm: BufferSlice,
+        expert_offsets: BufferSlice,
+        bucket_slots: BufferSlice,
+        w_gate: BufferSlice,
+        s_gate: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        hidden: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .accumulate = 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_bucket_gate_up_silu_i8_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_bucket_gate_up_silu_i8_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_bucket_gate_up_silu_i8_f32,
+            .{ divCeilU64(@intCast(d_exp), rows_per_tg), @intCast(num_experts), 1 },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                x_norm.binding(0),
+                expert_offsets.binding(1),
+                bucket_slots.binding(2),
+                w_gate.binding(3),
+                s_gate.binding(4),
+                w_up.binding(5),
+                s_up.binding(6),
+                hidden.binding(7),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 8)},
+        );
+    }
+
+    pub fn encodeMoeBucketDownI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        hidden: BufferSlice,
+        expert_offsets: BufferSlice,
+        bucket_slots: BufferSlice,
+        w_down: BufferSlice,
+        s_down: BufferSlice,
+        expert_out: BufferSlice,
+        m: usize,
+        d_model: usize,
+        d_exp: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = try checkedU32(d_exp),
+            .num_experts = try checkedU32(num_experts),
+            .top_k = try checkedU32(top_k),
+            .accumulate = 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.moe_bucket_down_i8_f32.thread_execution_width);
+        const sg_per_tg: u64 = @min(@as(u64, 4), self.moe_bucket_down_i8_f32.max_total_threads_per_threadgroup / simd_w);
+        const rows_per_tg = sg_per_tg * 2;
+        try enc.dispatchThreadgroups(
+            &self.moe_bucket_down_i8_f32,
+            .{ divCeilU64(@intCast(d_model), rows_per_tg), @intCast(num_experts), 1 },
+            .{ sg_per_tg * simd_w, 1, 1 },
+            &.{
+                hidden.binding(0),
+                expert_offsets.binding(1),
+                bucket_slots.binding(2),
+                w_down.binding(3),
+                s_down.binding(4),
+                expert_out.binding(5),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeMoeWeightedReduce(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        expert_out: BufferSlice,
+        topk_weights: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        d_model: usize,
+        top_k: usize,
+        accumulate: bool,
+    ) MetalError!void {
+        if (m == 0) return;
+        const params = MoeExpertParams{
+            .m = try checkedU32(m),
+            .d_model = try checkedU32(d_model),
+            .d_exp = 0,
+            .num_experts = 0,
+            .top_k = try checkedU32(top_k),
+            .accumulate = if (accumulate) 1 else 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d_model)), 128);
+        try enc.dispatchThreads(
+            &self.moe_weighted_reduce_f32,
+            .{ @intCast(d_model), @intCast(m), 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                expert_out.binding(0),
+                topk_weights.binding(1),
+                out.binding(2),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 3)},
         );
     }
 };

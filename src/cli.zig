@@ -515,6 +515,16 @@ fn printCounters(out: *Io.Writer, counters: *const generation.GenerationCounters
             counters.recall_materializations,
         });
     }
+    if (counters.moe_router_dispatches > 0) {
+        try out.print("counters.coarse_moe            : moe_router_dispatches={d} (prefill={d} decode={d}) moe_expert_dispatches={d} (prefill={d} decode={d})\n", .{
+            counters.moe_router_dispatches,
+            counters.moe_router_prefill_dispatches,
+            counters.moe_router_decode_dispatches,
+            counters.moe_expert_dispatches,
+            counters.moe_expert_prefill_dispatches,
+            counters.moe_expert_decode_dispatches,
+        });
+    }
     if (counters.mtp_verify_steps > 0) {
         try out.print("counters.mtp                   : verify_steps={d} draft_tokens={d} accepted_tokens={d} accept_rate={d:.2}% tok_per_step={d:.3}\n", .{
             counters.mtp_verify_steps,
@@ -552,7 +562,13 @@ pub fn countersEqual(
         a.mtp_verify_steps != b.mtp_verify_steps or
         a.mtp_draft_tokens != b.mtp_draft_tokens or
         a.mtp_accepted_tokens != b.mtp_accepted_tokens or
-        a.recall_materializations != b.recall_materializations)
+        a.recall_materializations != b.recall_materializations or
+        a.moe_router_dispatches != b.moe_router_dispatches or
+        a.moe_router_prefill_dispatches != b.moe_router_prefill_dispatches or
+        a.moe_router_decode_dispatches != b.moe_router_decode_dispatches or
+        a.moe_expert_dispatches != b.moe_expert_dispatches or
+        a.moe_expert_prefill_dispatches != b.moe_expert_prefill_dispatches or
+        a.moe_expert_decode_dispatches != b.moe_expert_decode_dispatches)
     {
         return false;
     }
@@ -777,6 +793,18 @@ pub fn inspectReader(
             idx_params,
         });
     }
+    if (meta.moe_num_experts > 0) {
+        const meta_stride = try meta.metaContextSize();
+        try out.print("coarse_moe                     : enc[{d}] ONLY E={d} top_k={d} shared={d} d_exp={d} norm_topk={} (amortized 1/{d}x in RecGen, core_decode_group)\n", .{
+            meta.num_levels,
+            meta.moe_num_experts,
+            meta.moe_top_k,
+            meta.moe_num_shared_experts,
+            meta.moe_intermediate_size,
+            meta.moe_norm_topk_prob,
+            meta_stride,
+        });
+    }
     if (meta.mtp_num_heads > 0) {
         const mtp_params: u64 = @as(u64, meta.mtp_num_heads) * @as(u64, meta.dec_embed_dim) * 2 * @as(u64, meta.dec_embed_dim);
         try out.print("mtp_num_heads                  : {d} (dec[1] parallel chunk-conditioned MTP, +{d} params)\n", .{
@@ -846,6 +874,12 @@ pub fn inspectReader(
 
     try out.print("tensor_count                   : {d}\n", .{reader.tensorCount()});
     try out.print("total_parameters               : {d}\n", .{reader.totalParameters()});
+    if (meta.moe_num_experts > 0) {
+        const active_coarse = try meta.activeParametersPerCoarseStep();
+        const amortized_tok = try meta.amortizedActiveParametersPerToken();
+        try out.print("active_params_per_coarse_step  : {d}\n", .{active_coarse});
+        try out.print("amortized_active_per_token     : {d:.0}\n", .{amortized_tok});
+    }
     if (vision_tower_tensors > 0) {
         try out.print("vision_tower_group_bytes       : {d} ({d} tensors)\n", .{ vision_tower_bytes, vision_tower_tensors });
     }

@@ -11,6 +11,12 @@ pub const MAX_SPARSE_RECALL_K: u32 = 64;
 pub const MAX_LIGHTNING_INDEXER_DIM: u32 = 1024;
 /// Maximum supported trainable Lightning Indexer head count `H_idx` (ADR-0007).
 pub const MAX_LIGHTNING_INDEXER_HEADS: u32 = 64;
+/// Maximum supported routed experts `E` in top-level coarse encoder `enc[L]` (ADR-0008).
+pub const MAX_MOE_EXPERTS: u32 = 256;
+/// Maximum supported top-k active experts `K_e` in `enc[L]` MoE (ADR-0008).
+pub const MAX_MOE_TOP_K: u32 = 64;
+/// Maximum supported shared experts `S` in `enc[L]` MoE (ADR-0008).
+pub const MAX_MOE_SHARED_EXPERTS: u32 = 16;
 
 pub const PhotonError = error{
     InvalidHierarchyDepth,
@@ -125,6 +131,17 @@ pub const PhotonConfig = struct {
     lightning_indexer_dim: u32 = 0,
     /// Number of Lightning Indexer heads `H_idx` (`0` when `D_idx == 0`; `1..=64` dividing `D_idx` when `D_idx > 0`).
     lightning_indexer_heads: u32 = 0,
+    /// Optional Asymmetric Coarse MoE routed expert count `E` in top-level `enc[L]` ONLY (ADR-0008).
+    /// `0` = canonical dense `enc[L]` (zero extra parameters & zero overhead); `1..=256` replaces `enc[L]` FFN with MoE.
+    moe_num_experts: u32 = 0,
+    /// Active routed experts `K_e` selected per coarse step (`0` when `E == 0`; `1 <= K_e <= E` when `E > 0`).
+    moe_top_k: u32 = 0,
+    /// Optional always-active shared expert count `S` in `enc[L]` (`0..=16`; `0` when `E == 0`).
+    moe_num_shared_experts: u32 = 0,
+    /// Per-expert SwiGLU intermediate width `D_exp` (`0` when `E == 0`; `>= 1` when `E > 0`).
+    moe_intermediate_size: u32 = 0,
+    /// If `true`, renormalizes selected top-k routing probabilities `w_i = p_i / sum_j p_j` (`false` when `E == 0`).
+    moe_norm_topk_prob: bool = false,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -153,6 +170,11 @@ pub const PhotonConfig = struct {
             sparse_recall_top_k: u32 = 0,
             lightning_indexer_dim: u32 = 0,
             lightning_indexer_heads: u32 = 0,
+            moe_num_experts: u32 = 0,
+            moe_top_k: u32 = 0,
+            moe_num_shared_experts: u32 = 0,
+            moe_intermediate_size: u32 = 0,
+            moe_norm_topk_prob: bool = false,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -187,6 +209,11 @@ pub const PhotonConfig = struct {
             .sparse_recall_top_k = base.sparse_recall_top_k,
             .lightning_indexer_dim = base.lightning_indexer_dim,
             .lightning_indexer_heads = base.lightning_indexer_heads,
+            .moe_num_experts = base.moe_num_experts,
+            .moe_top_k = base.moe_top_k,
+            .moe_num_shared_experts = base.moe_num_shared_experts,
+            .moe_intermediate_size = base.moe_intermediate_size,
+            .moe_norm_topk_prob = base.moe_norm_topk_prob,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
@@ -242,6 +269,11 @@ pub const PhotonConfig = struct {
     /// Meta-context size `B = C_{\le L} = prod_{l=1}^L C_l`.
     pub fn metaContextSize(self: *const PhotonConfig) PhotonError!usize {
         return self.cumStride(self.num_levels);
+    }
+
+    /// True iff top-level coarse encoder `enc[L]` uses Asymmetric Coarse MoE (ADR-0008).
+    pub fn hasCoarseMoE(self: *const PhotonConfig) bool {
+        return self.moe_num_experts > 0;
     }
 
     /// Strict configuration validator enforcing PHOTON_SPEC §3.1-§3.5 and §7.1.
@@ -303,6 +335,18 @@ pub const PhotonConfig = struct {
             if (self.lightning_indexer_dim % self.lightning_indexer_heads != 0) {
                 return error.InvalidHyperparameter;
             }
+        }
+        if (self.moe_num_experts == 0) {
+            if (self.moe_top_k != 0 or self.moe_num_shared_experts != 0 or self.moe_intermediate_size != 0 or self.moe_norm_topk_prob) {
+                return error.InvalidHyperparameter;
+            }
+        } else {
+            if (self.moe_num_experts > MAX_MOE_EXPERTS) return error.InvalidHyperparameter;
+            if (self.moe_top_k == 0 or self.moe_top_k > self.moe_num_experts or self.moe_top_k > MAX_MOE_TOP_K) {
+                return error.InvalidHyperparameter;
+            }
+            if (self.moe_num_shared_experts > MAX_MOE_SHARED_EXPERTS) return error.InvalidHyperparameter;
+            if (self.moe_intermediate_size == 0) return error.InvalidHyperparameter;
         }
 
         if (self.tie_word_embeddings) {
