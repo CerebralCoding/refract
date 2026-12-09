@@ -26,4 +26,5 @@ comptime {
     _ = @import("rung9_test.zig");
     _ = @import("rung10_test.zig");
     _ = @import("longctx_test.zig");
+    _ = @import("perf_opt_test.zig");
 }

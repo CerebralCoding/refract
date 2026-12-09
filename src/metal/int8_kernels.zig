@@ -35,8 +35,16 @@ pub const LinearI8Params = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const LinearI8QkvParams = extern struct {
+    m: u32,
+    n_q: u32,
+    n_kv: u32,
+    k: u32,
+};
+
 comptime {
     std.debug.assert(@sizeOf(LinearI8Params) == 32);
+    std.debug.assert(@sizeOf(LinearI8QkvParams) == 16);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -143,6 +151,9 @@ pub const Int8KernelLib = struct {
 
     library: Library,
     matvec_i8_per_row_f32: Pipeline,
+    matvec_i8_add_residual_f32: Pipeline,
+    matvec_i8_qkv_f32: Pipeline,
+    matvec_i8_swiglu_f32: Pipeline,
     matvec_i8_per_row_small_m_f32: Pipeline,
     matvec_i8_group_f32: Pipeline,
     matmul_i8_per_row_f32: Pipeline,
@@ -162,6 +173,15 @@ pub const Int8KernelLib = struct {
 
         var matvec_i8_per_row_f32 = try library.createPipeline("matvec_i8_per_row_f32");
         errdefer matvec_i8_per_row_f32.deinit();
+
+        var matvec_i8_add_residual_f32 = try library.createPipeline("matvec_i8_add_residual_f32");
+        errdefer matvec_i8_add_residual_f32.deinit();
+
+        var matvec_i8_qkv_f32 = try library.createPipeline("matvec_i8_qkv_f32");
+        errdefer matvec_i8_qkv_f32.deinit();
+
+        var matvec_i8_swiglu_f32 = try library.createPipeline("matvec_i8_swiglu_f32");
+        errdefer matvec_i8_swiglu_f32.deinit();
 
         var matvec_i8_per_row_small_m_f32 = try library.createPipeline("matvec_i8_per_row_small_m_f32");
         errdefer matvec_i8_per_row_small_m_f32.deinit();
@@ -203,6 +223,9 @@ pub const Int8KernelLib = struct {
         return .{
             .library = library,
             .matvec_i8_per_row_f32 = matvec_i8_per_row_f32,
+            .matvec_i8_add_residual_f32 = matvec_i8_add_residual_f32,
+            .matvec_i8_qkv_f32 = matvec_i8_qkv_f32,
+            .matvec_i8_swiglu_f32 = matvec_i8_swiglu_f32,
             .matvec_i8_per_row_small_m_f32 = matvec_i8_per_row_small_m_f32,
             .matvec_i8_group_f32 = matvec_i8_group_f32,
             .matmul_i8_per_row_f32 = matmul_i8_per_row_f32,
@@ -222,6 +245,9 @@ pub const Int8KernelLib = struct {
         self.matmul_i8_per_row_f32.deinit();
         self.matvec_i8_group_f32.deinit();
         self.matvec_i8_per_row_small_m_f32.deinit();
+        self.matvec_i8_swiglu_f32.deinit();
+        self.matvec_i8_qkv_f32.deinit();
+        self.matvec_i8_add_residual_f32.deinit();
         self.matvec_i8_per_row_f32.deinit();
         self.library.deinit();
     }
@@ -284,6 +310,153 @@ pub const Int8KernelLib = struct {
             .{ simd_w * simd_groups, 1, 1 },
             &.{ x.binding(0), w_i8.binding(1), scales.binding(2), bias_slice.binding(3), out.binding(4) },
             &.{BytesBinding.fromValue(LinearI8Params, &params, 5)},
+        );
+    }
+
+    /// Encodes fused per-row INT8 matvec + residual add:
+    /// `out[m, n] = residual[m, n] + (X[m, k] @ W_i8[n, k]^T) * scales[n] + optional bias[n]`.
+    pub fn encodeMatvecPerRowAddResidual(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w_i8: BufferSlice,
+        scales: BufferSlice,
+        bias: ?BufferSlice,
+        residual: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+        const simd_w: u64 = self.matvec_i8_add_residual_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearI8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .group_size = try checkedU32(k),
+            .num_groups = 1,
+            .has_bias = if (bias != null) 1 else 0,
+        };
+
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+        const bias_slice = bias orelse x;
+
+        try enc.dispatchThreadgroups(
+            &self.matvec_i8_add_residual_f32,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x.binding(0), w_i8.binding(1), scales.binding(2), bias_slice.binding(3), residual.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(LinearI8Params, &params, 6)},
+        );
+    }
+
+    /// Encodes fused Q, K, V per-row INT8 matvec reading `x` once in ONE dispatch.
+    pub fn encodeMatvecQkv(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w_q: BufferSlice,
+        s_q: BufferSlice,
+        w_k: BufferSlice,
+        s_k: BufferSlice,
+        w_v: BufferSlice,
+        s_v: BufferSlice,
+        out_q: BufferSlice,
+        out_k: BufferSlice,
+        out_v: BufferSlice,
+        m: usize,
+        n_q: usize,
+        n_kv: usize,
+        k: usize,
+    ) MetalError!void {
+        const total_n = n_q + 2 * n_kv;
+        if (m == 0 or total_n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+        const simd_w: u64 = self.matvec_i8_qkv_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearI8QkvParams{
+            .m = try checkedU32(m),
+            .n_q = try checkedU32(n_q),
+            .n_kv = try checkedU32(n_kv),
+            .k = try checkedU32(k),
+        };
+
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(total_n), rows_per_tg);
+
+        try enc.dispatchThreadgroups(
+            &self.matvec_i8_qkv_f32,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{
+                x.binding(0),
+                w_q.binding(1),
+                s_q.binding(2),
+                w_k.binding(3),
+                s_k.binding(4),
+                w_v.binding(5),
+                s_v.binding(6),
+                out_q.binding(7),
+                out_k.binding(8),
+                out_v.binding(9),
+            },
+            &.{BytesBinding.fromValue(LinearI8QkvParams, &params, 10)},
+        );
+    }
+
+    /// Encodes fused SwiGLU per-row INT8 matvec: `out = silu(x @ W_gate^T) * (x @ W_up^T)`.
+    pub fn encodeMatvecSwiGlu(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w_gate: BufferSlice,
+        s_gate: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+        const simd_w: u64 = self.matvec_i8_swiglu_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearI8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .group_size = try checkedU32(k),
+            .num_groups = 1,
+            .has_bias = 0,
+        };
+
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+
+        try enc.dispatchThreadgroups(
+            &self.matvec_i8_swiglu_f32,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{
+                x.binding(0),
+                w_gate.binding(1),
+                s_gate.binding(2),
+                w_up.binding(3),
+                s_up.binding(4),
+                out.binding(5),
+            },
+            &.{BytesBinding.fromValue(LinearI8Params, &params, 6)},
         );
     }
 

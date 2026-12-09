@@ -26,6 +26,65 @@ struct LinearI8Params {
     uint _pad1;
 };
 
+struct LinearI8QkvParams {
+    uint m;
+    uint n_q;
+    uint n_kv;
+    uint k;
+};
+
+static inline void dot_i8_2rows(
+    device const float* x_row,
+    device const char* w_row0,
+    device const char* w_row1,
+    bool has_n1,
+    uint k_dim,
+    uint simd_lane,
+    thread float& acc0,
+    thread float& acc1
+) {
+    acc0 = 0.0f;
+    acc1 = 0.0f;
+
+    const uint k_vec_limit = k_dim & ~3u;
+    uint k = simd_lane * 4u;
+    for (; k + 128u < k_vec_limit; k += 256u) {
+        const float4 xv0 = float4(*(device const packed_float4*)(x_row + k));
+        const char4 w0_a = char4(*(device const packed_char4*)(w_row0 + k));
+        acc0 += dot(xv0, float4(w0_a));
+        if (has_n1) {
+            const char4 w1_a = char4(*(device const packed_char4*)(w_row1 + k));
+            acc1 += dot(xv0, float4(w1_a));
+        }
+
+        const uint k2 = k + 128u;
+        const float4 xv1 = float4(*(device const packed_float4*)(x_row + k2));
+        const char4 w0_b = char4(*(device const packed_char4*)(w_row0 + k2));
+        acc0 += dot(xv1, float4(w0_b));
+        if (has_n1) {
+            const char4 w1_b = char4(*(device const packed_char4*)(w_row1 + k2));
+            acc1 += dot(xv1, float4(w1_b));
+        }
+    }
+    for (; k < k_vec_limit; k += 128u) {
+        const float4 xv = float4(*(device const packed_float4*)(x_row + k));
+        const char4 w0_v = char4(*(device const packed_char4*)(w_row0 + k));
+        acc0 += dot(xv, float4(w0_v));
+        if (has_n1) {
+            const char4 w1_v = char4(*(device const packed_char4*)(w_row1 + k));
+            acc1 += dot(xv, float4(w1_v));
+        }
+    }
+    const uint k_tail = k_vec_limit + simd_lane;
+    if (k_tail < k_dim) {
+        const float xv = x_row[k_tail];
+        acc0 += xv * float(w_row0[k_tail]);
+        if (has_n1) {
+            acc1 += xv * float(w_row1[k_tail]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Baseline per-row INT8 matvec (Apple7..Apple10, M = 1 decode optimized)
 //    Y[m, n] = (sum_k X[m, k] * W_i8[n, k]) * scales[n] + optional bias[n]
@@ -60,49 +119,7 @@ kernel void matvec_i8_per_row_f32(
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-
-    const uint k_vec_limit = params.k & ~3u;
-    uint k = simd_lane * 4u;
-
-    // 2x unrolled vectorized loop: 256 elements per SIMD-group per iteration.
-    for (; k + 128u < k_vec_limit; k += 256u) {
-        const float4 xv0 = float4(*(device const packed_float4*)(x_row + k));
-        const char4 w0_a = char4(*(device const packed_char4*)(w_row0 + k));
-        acc0 += dot(xv0, float4(w0_a));
-        if (has_n1) {
-            const char4 w1_a = char4(*(device const packed_char4*)(w_row1 + k));
-            acc1 += dot(xv0, float4(w1_a));
-        }
-
-        const uint k2 = k + 128u;
-        const float4 xv1 = float4(*(device const packed_float4*)(x_row + k2));
-        const char4 w0_b = char4(*(device const packed_char4*)(w_row0 + k2));
-        acc0 += dot(xv1, float4(w0_b));
-        if (has_n1) {
-            const char4 w1_b = char4(*(device const packed_char4*)(w_row1 + k2));
-            acc1 += dot(xv1, float4(w1_b));
-        }
-    }
-
-    for (; k < k_vec_limit; k += 128u) {
-        const float4 xv = float4(*(device const packed_float4*)(x_row + k));
-        const char4 w0_v = char4(*(device const packed_char4*)(w_row0 + k));
-        acc0 += dot(xv, float4(w0_v));
-        if (has_n1) {
-            const char4 w1_v = char4(*(device const packed_char4*)(w_row1 + k));
-            acc1 += dot(xv, float4(w1_v));
-        }
-    }
-
-    // Scalar tail for non-multiple-of-4 K (lanes 0..2 cover remaining 1..3 elements).
-    const uint k_tail = k_vec_limit + simd_lane;
-    if (k_tail < params.k) {
-        const float xv = x_row[k_tail];
-        acc0 += xv * float(w_row0[k_tail]);
-        if (has_n1) {
-            acc1 += xv * float(w_row1[k_tail]);
-        }
-    }
+    dot_i8_2rows(x_row, w_row0, w_row1, has_n1, params.k, simd_lane, acc0, acc1);
 
     float total0 = simd_sum(acc0) * scales[n0];
     if (simd_lane == 0u) {
@@ -119,6 +136,240 @@ kernel void matvec_i8_per_row_f32(
                 total1 += bias[n1];
             }
             out[(size_t)m * (size_t)params.n + (size_t)n1] = total1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Fused Per-Row INT8 Matvec + Residual Add (W_o + residual, W_down + residual)
+//     out[m, n] = residual[m, n] + (X[m, :] . W_i8[n, :]) * scales[n] + optional bias[n]
+// ---------------------------------------------------------------------------
+
+kernel void matvec_i8_add_residual_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* residual [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearI8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m = tg_id.y;
+    if (n0 >= params.n || m >= params.m) {
+        return;
+    }
+
+    const bool has_n1 = (n1 < params.n);
+    device const float* x_row = x + (size_t)m * (size_t)params.k;
+    device const char* w_row0 = w + (size_t)n0 * (size_t)params.k;
+    device const char* w_row1 = has_n1 ? (w + (size_t)n1 * (size_t)params.k) : w_row0;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    dot_i8_2rows(x_row, w_row0, w_row1, has_n1, params.k, simd_lane, acc0, acc1);
+
+    const size_t row_off = (size_t)m * (size_t)params.n;
+    float total0 = simd_sum(acc0) * scales[n0];
+    if (simd_lane == 0u) {
+        if (params.has_bias != 0u) {
+            total0 += bias[n0];
+        }
+        out[row_off + (size_t)n0] = residual[row_off + (size_t)n0] + total0;
+    }
+
+    if (has_n1) {
+        float total1 = simd_sum(acc1) * scales[n1];
+        if (simd_lane == 0u) {
+            if (params.has_bias != 0u) {
+                total1 += bias[n1];
+            }
+            out[row_off + (size_t)n1] = residual[row_off + (size_t)n1] + total1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1d. Fused QKV Per-Row INT8 Matvec (reads normed X ONCE across Q, K, V)
+//     Grid covers total_n = n_q + 2 * n_kv rows; handles arbitrary GQA & odd dims.
+// ---------------------------------------------------------------------------
+
+kernel void matvec_i8_qkv_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w_q [[buffer(1)]],
+    device const float* s_q [[buffer(2)]],
+    device const char* w_k [[buffer(3)]],
+    device const float* s_k [[buffer(4)]],
+    device const char* w_v [[buffer(5)]],
+    device const float* s_v [[buffer(6)]],
+    device float* out_q [[buffer(7)]],
+    device float* out_k [[buffer(8)]],
+    device float* out_v [[buffer(9)]],
+    constant LinearI8QkvParams& params [[buffer(10)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n_qk = params.n_q + params.n_kv;
+    const uint total_n = n_qk + params.n_kv;
+    const uint r0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint r1 = r0 + 1u;
+    const uint m = tg_id.y;
+    if (r0 >= total_n || m >= params.m) {
+        return;
+    }
+    const bool has_r1 = (r1 < total_n);
+
+    device const float* x_row = x + (size_t)m * (size_t)params.k;
+
+    device const char* w_row0;
+    float scale0;
+    device float* dst0;
+    if (r0 < params.n_q) {
+        w_row0 = w_q + (size_t)r0 * (size_t)params.k;
+        scale0 = s_q[r0];
+        dst0 = out_q + (size_t)m * (size_t)params.n_q + (size_t)r0;
+    } else if (r0 < n_qk) {
+        const uint rk = r0 - params.n_q;
+        w_row0 = w_k + (size_t)rk * (size_t)params.k;
+        scale0 = s_k[rk];
+        dst0 = out_k + (size_t)m * (size_t)params.n_kv + (size_t)rk;
+    } else {
+        const uint rv = r0 - n_qk;
+        w_row0 = w_v + (size_t)rv * (size_t)params.k;
+        scale0 = s_v[rv];
+        dst0 = out_v + (size_t)m * (size_t)params.n_kv + (size_t)rv;
+    }
+
+    device const char* w_row1 = w_row0;
+    float scale1 = 0.0f;
+    device float* dst1 = dst0;
+    if (has_r1) {
+        if (r1 < params.n_q) {
+            w_row1 = w_q + (size_t)r1 * (size_t)params.k;
+            scale1 = s_q[r1];
+            dst1 = out_q + (size_t)m * (size_t)params.n_q + (size_t)r1;
+        } else if (r1 < n_qk) {
+            const uint rk = r1 - params.n_q;
+            w_row1 = w_k + (size_t)rk * (size_t)params.k;
+            scale1 = s_k[rk];
+            dst1 = out_k + (size_t)m * (size_t)params.n_kv + (size_t)rk;
+        } else {
+            const uint rv = r1 - n_qk;
+            w_row1 = w_v + (size_t)rv * (size_t)params.k;
+            scale1 = s_v[rv];
+            dst1 = out_v + (size_t)m * (size_t)params.n_kv + (size_t)rv;
+        }
+    }
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    dot_i8_2rows(x_row, w_row0, w_row1, has_r1, params.k, simd_lane, acc0, acc1);
+
+    const float total0 = simd_sum(acc0) * scale0;
+    if (simd_lane == 0u) {
+        *dst0 = total0;
+    }
+    if (has_r1) {
+        const float total1 = simd_sum(acc1) * scale1;
+        if (simd_lane == 0u) {
+            *dst1 = total1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1e. Fused SwiGLU Per-Row INT8 Matvec: out[m, n] = silu(X @ W_gate^T) * (X @ W_up^T)
+//     Reads normed X ONCE per (gate, up) row pair and eliminates intermediate buffers + barrier!
+// ---------------------------------------------------------------------------
+
+kernel void matvec_i8_swiglu_f32(
+    device const float* x [[buffer(0)]],
+    device const char* w_gate [[buffer(1)]],
+    device const float* scales_gate [[buffer(2)]],
+    device const char* w_up [[buffer(3)]],
+    device const float* scales_up [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearI8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m = tg_id.y;
+    if (n0 >= params.n || m >= params.m) {
+        return;
+    }
+
+    const bool has_n1 = (n1 < params.n);
+    device const float* x_row = x + (size_t)m * (size_t)params.k;
+    device const char* wg0 = w_gate + (size_t)n0 * (size_t)params.k;
+    device const char* wu0 = w_up + (size_t)n0 * (size_t)params.k;
+    device const char* wg1 = has_n1 ? (w_gate + (size_t)n1 * (size_t)params.k) : wg0;
+    device const char* wu1 = has_n1 ? (w_up + (size_t)n1 * (size_t)params.k) : wu0;
+
+    float ag0 = 0.0f, au0 = 0.0f;
+    float ag1 = 0.0f, au1 = 0.0f;
+
+    const uint k_vec_limit = params.k & ~3u;
+    uint k = simd_lane * 4u;
+    for (; k + 128u < k_vec_limit; k += 256u) {
+        const float4 xv0 = float4(*(device const packed_float4*)(x_row + k));
+        ag0 += dot(xv0, float4(char4(*(device const packed_char4*)(wg0 + k))));
+        au0 += dot(xv0, float4(char4(*(device const packed_char4*)(wu0 + k))));
+        if (has_n1) {
+            ag1 += dot(xv0, float4(char4(*(device const packed_char4*)(wg1 + k))));
+            au1 += dot(xv0, float4(char4(*(device const packed_char4*)(wu1 + k))));
+        }
+
+        const uint k2 = k + 128u;
+        const float4 xv1 = float4(*(device const packed_float4*)(x_row + k2));
+        ag0 += dot(xv1, float4(char4(*(device const packed_char4*)(wg0 + k2))));
+        au0 += dot(xv1, float4(char4(*(device const packed_char4*)(wu0 + k2))));
+        if (has_n1) {
+            ag1 += dot(xv1, float4(char4(*(device const packed_char4*)(wg1 + k2))));
+            au1 += dot(xv1, float4(char4(*(device const packed_char4*)(wu1 + k2))));
+        }
+    }
+    for (; k < k_vec_limit; k += 128u) {
+        const float4 xv = float4(*(device const packed_float4*)(x_row + k));
+        ag0 += dot(xv, float4(char4(*(device const packed_char4*)(wg0 + k))));
+        au0 += dot(xv, float4(char4(*(device const packed_char4*)(wu0 + k))));
+        if (has_n1) {
+            ag1 += dot(xv, float4(char4(*(device const packed_char4*)(wg1 + k))));
+            au1 += dot(xv, float4(char4(*(device const packed_char4*)(wu1 + k))));
+        }
+    }
+    const uint k_tail = k_vec_limit + simd_lane;
+    if (k_tail < params.k) {
+        const float xv = x_row[k_tail];
+        ag0 += xv * float(wg0[k_tail]);
+        au0 += xv * float(wu0[k_tail]);
+        if (has_n1) {
+            ag1 += xv * float(wg1[k_tail]);
+            au1 += xv * float(wu1[k_tail]);
+        }
+    }
+
+    const float g0 = simd_sum(ag0) * scales_gate[n0];
+    const float u0 = simd_sum(au0) * scales_up[n0];
+    if (simd_lane == 0u) {
+        out[(size_t)m * (size_t)params.n + (size_t)n0] = (g0 / (1.0f + exp(-g0))) * u0;
+    }
+
+    if (has_n1) {
+        const float g1 = simd_sum(ag1) * scales_gate[n1];
+        const float u1 = simd_sum(au1) * scales_up[n1];
+        if (simd_lane == 0u) {
+            out[(size_t)m * (size_t)params.n + (size_t)n1] = (g1 / (1.0f + exp(-g1))) * u1;
         }
     }
 }

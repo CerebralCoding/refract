@@ -464,14 +464,12 @@ void refract_metal_compute_dispatch_threads(
     const RefractMetalBytesBinding *bytes_bindings,
     size_t bytes_count
 ) {
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
-        bind_compute_args(enc, pipe, buffers, buffer_count, bytes_bindings, bytes_count);
-        MTLSize grid = MTLSizeMake((NSUInteger)grid_x, (NSUInteger)grid_y, (NSUInteger)grid_z);
-        MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
-        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
+    bind_compute_args(enc, pipe, buffers, buffer_count, bytes_bindings, bytes_count);
+    MTLSize grid = MTLSizeMake((NSUInteger)grid_x, (NSUInteger)grid_y, (NSUInteger)grid_z);
+    MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
 void refract_metal_compute_dispatch_threadgroups(
@@ -488,14 +486,12 @@ void refract_metal_compute_dispatch_threadgroups(
     const RefractMetalBytesBinding *bytes_bindings,
     size_t bytes_count
 ) {
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
-        id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
-        bind_compute_args(enc, pipe, buffers, buffer_count, bytes_bindings, bytes_count);
-        MTLSize grid = MTLSizeMake((NSUInteger)tg_grid_x, (NSUInteger)tg_grid_y, (NSUInteger)tg_grid_z);
-        MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    }
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
+    bind_compute_args(enc, pipe, buffers, buffer_count, bytes_bindings, bytes_count);
+    MTLSize grid = MTLSizeMake((NSUInteger)tg_grid_x, (NSUInteger)tg_grid_y, (NSUInteger)tg_grid_z);
+    MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
 void refract_metal_compute_end(RefractMetalComputeEncoder encoder) {

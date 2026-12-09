@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const refract = @import("refract");
 const vs_vanilla = @import("vs_vanilla.zig");
 const longctx_eval = @import("longctx_eval.zig");
+const perf_pass = @import("perf_pass.zig");
 
 const photon = refract.photon;
 const reference = refract.reference;
@@ -428,6 +429,11 @@ pub fn main(init: std.process.Init) !void {
     var run_vs_vanilla = false;
     var run_longctx = false;
     var run_longctx_eval = false;
+    var run_perf_pass = false;
+    var perf_tag: []const u8 = "run";
+    var perf_skip_vlm = false;
+    var perf_skip_kernels = false;
+    var perf_precision: metal.photon_weights.WeightPrecision = .i8_row_f16;
     var vs_scale: []const u8 = "all";
     var vs_parity_only = false;
     var vs_skip_quality = false;
@@ -462,6 +468,25 @@ pub fn main(init: std.process.Init) !void {
             run_longctx = true;
         } else if (std.mem.eql(u8, arg, "--longctx-eval")) {
             run_longctx_eval = true;
+        } else if (std.mem.eql(u8, arg, "--perf-pass")) {
+            run_perf_pass = true;
+        } else if (std.mem.eql(u8, arg, "--tag")) {
+            perf_tag = args_it.next() orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--skip-vlm")) {
+            perf_skip_vlm = true;
+        } else if (std.mem.eql(u8, arg, "--skip-kernels")) {
+            perf_skip_kernels = true;
+        } else if (std.mem.eql(u8, arg, "--quant")) {
+            const q_str = args_it.next() orelse return error.InvalidArgument;
+            if (std.mem.eql(u8, q_str, "f32")) {
+                perf_precision = .f32;
+            } else if (std.mem.eql(u8, q_str, "i8")) {
+                perf_precision = .i8_row;
+            } else if (std.mem.eql(u8, q_str, "i8-nax16")) {
+                perf_precision = .i8_row_f16;
+            } else {
+                return error.InvalidArgument;
+            }
         } else if (std.mem.eql(u8, arg, "--photon-ckpt")) {
             eval_photon_ckpt = args_it.next() orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--label")) {
@@ -494,6 +519,17 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--skip-concurrency")) {
             longctx_skip_concurrency = true;
         }
+    }
+
+    if (run_perf_pass) {
+        return perf_pass.run(allocator, io, .{
+            .json_out_path = json_out_path,
+            .scale_filter = vs_scale,
+            .tag = perf_tag,
+            .precision = perf_precision,
+            .skip_vlm = perf_skip_vlm,
+            .skip_kernels = perf_skip_kernels,
+        });
     }
 
     if (run_longctx_eval) {

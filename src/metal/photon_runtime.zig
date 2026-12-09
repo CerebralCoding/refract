@@ -388,6 +388,9 @@ pub const MetalGpuStats = struct {
     int8_nax_f16_dispatches: u64 = 0,
     /// Two-pass Split-K FlashDecoding SDPA activations during `q_len == 1` decode (`kv_len >= 512`).
     splitk_sdpa_dispatches: u64 = 0,
+    recall_blocks_materialized: u64 = 0,
+    recall_blocks_reused: u64 = 0,
+    recall_refreshes_skipped: u64 = 0,
     total_gpu_ns: u64 = 0,
     total_host_encode_ns: u64 = 0,
     total_host_submit_to_complete_ns: u64 = 0,
@@ -621,32 +624,46 @@ fn encodeTransformerLayerQuantized(
 
     const use_nax_f16 = lin.useNaxF16(seq_len);
 
-    // 1. Attention RMSNorm
-    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    // 2-4. Q, K, V linear projections (shared input cast once for W8A16 NAX; parallel under concurrent encoder)
-    if (use_nax_f16) {
+    // 1-4. Attention RMSNorm + Q, K, V projections
+    if (seq_len == 1) {
+        try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+        try ik.encodeMatvecQkv(
+            enc,
+            scratch.normed,
+            weights.w_q.i8_row.weights,
+            weights.w_q.i8_row.scales,
+            weights.w_k.i8_row.weights,
+            weights.w_k.i8_row.scales,
+            weights.w_v.i8_row.weights,
+            weights.w_v.i8_row.scales,
+            scratch.q,
+            scratch.k,
+            scratch.v,
+            1,
+            q_dim,
+            kv_dim,
+            cfg.d_model,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+    } else if (use_nax_f16) {
         const x_f16 = lin.f16_scratch.?;
-        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        try kernels.encodeRmsNormToF16(enc, input, weights.attn_norm, x_f16, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, null, scratch.q, seq_len, q_dim, cfg.d_model);
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, null, scratch.k, seq_len, kv_dim, cfg.d_model);
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, null, scratch.v, seq_len, kv_dim, cfg.d_model);
         if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 3;
     } else {
+        try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
         try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
         try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
         try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
     }
     enc.memoryBarrier();
 
-    // 5-6. In-place RoPE on Q and K
-    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-    try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-    enc.memoryBarrier();
-
-    // 7-8. GPU-side KV cache append + Causal multi-head / GQA SDPA (automatic Split-K for q_len == 1, kv_len >= 512)
+    // 5-7. Fused Q/K RoPE + GPU-side KV cache append + Causal multi-head / GQA SDPA
     const splitk_splits: usize = if (seq_len == 1)
         if (scratch.splitk) |sk| PhotonKernelLib.splitKNumSplits(@min(kv_len, cache_offset + 1), cfg.n_heads, sk.max_splits) else 1
     else
@@ -655,8 +672,9 @@ fn encodeTransformerLayerQuantized(
     if (kv_cache.precision == .i8) {
         const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
         const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-        try kernels.encodeKvCacheAppendI8(
+        try kernels.encodeRopeQkKvAppendI8(
             enc,
+            scratch.q,
             scratch.k,
             scratch.v,
             kv_cache.k_cache,
@@ -664,10 +682,13 @@ fn encodeTransformerLayerQuantized(
             ks,
             vs,
             seq_len,
+            cfg.n_heads,
             cfg.n_kv_heads,
             cfg.head_dim,
+            pos_offset,
             cache_offset,
             kv_cache.max_seq,
+            cfg.rope_theta,
         );
         enc.memoryBarrier();
 
@@ -708,17 +729,21 @@ fn encodeTransformerLayerQuantized(
         }
         enc.memoryBarrier();
     } else {
-        try kernels.encodeKvCacheAppend(
+        try kernels.encodeRopeQkKvAppend(
             enc,
+            scratch.q,
             scratch.k,
             scratch.v,
             kv_cache.k_cache,
             kv_cache.v_cache,
             seq_len,
+            cfg.n_heads,
             cfg.n_kv_heads,
             cfg.head_dim,
+            pos_offset,
             cache_offset,
             kv_cache.max_seq,
+            cfg.rope_theta,
         );
         enc.memoryBarrier();
 
@@ -757,43 +782,97 @@ fn encodeTransformerLayerQuantized(
         enc.memoryBarrier();
     }
 
-    // 9. Output projection W_o
-    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
-    enc.memoryBarrier();
-
-    // 10. Attention residual add: mid = input + sub_out
-    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
-    enc.memoryBarrier();
-
-    // 11. FFN RMSNorm
-    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    // 12-13. SwiGLU Gate and Up projections (shared input cast once for W8A16 NAX; parallel under concurrent encoder)
-    if (use_nax_f16) {
-        const x_f16 = lin.f16_scratch.?;
-        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+    // 9-16. W_o + residual + FFN RMSNorm + SwiGLU + W_down + residual
+    if (seq_len == 1) {
+        try ik.encodeMatvecPerRowAddResidual(
+            enc,
+            scratch.attn_ctx,
+            weights.w_o.i8_row.weights,
+            weights.w_o.i8_row.scales,
+            null,
+            input,
+            scratch.mid,
+            1,
+            cfg.d_model,
+            q_dim,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
         enc.memoryBarrier();
+
+        try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
+        try ik.encodeMatvecSwiGlu(
+            enc,
+            scratch.normed,
+            weights.w_gate.i8_row.weights,
+            weights.w_gate.i8_row.scales,
+            weights.w_up.i8_row.weights,
+            weights.w_up.i8_row.scales,
+            scratch.ffn_gate,
+            1,
+            cfg.d_ff,
+            cfg.d_model,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
+
+        try ik.encodeMatvecPerRowAddResidual(
+            enc,
+            scratch.ffn_gate,
+            weights.w_down.i8_row.weights,
+            weights.w_down.i8_row.scales,
+            null,
+            scratch.mid,
+            out,
+            1,
+            cfg.d_model,
+            cfg.d_ff,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
+    } else if (use_nax_f16) {
+        const x_f16 = lin.f16_scratch.?;
+        try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+        enc.memoryBarrier();
+
+        try kernels.encodeResidualAddRmsNormToF16(enc, input, scratch.sub_out, weights.ffn_norm, scratch.mid, x_f16, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_gate.i8_row.weights, weights.w_gate.i8_row.scales, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_up.i8_row.weights, weights.w_up.i8_row.scales, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
         if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 2;
+        enc.memoryBarrier();
+
+        try kernels.encodeSiluMulToF16(enc, scratch.ffn_gate, scratch.ffn_up, x_f16, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
+
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_down.i8_row.weights, weights.w_down.i8_row.scales, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 1;
+        enc.memoryBarrier();
+
+        try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+        enc.memoryBarrier();
     } else {
+        try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+        enc.memoryBarrier();
+
+        try kernels.encodeResidualAddRmsNorm(enc, input, scratch.sub_out, weights.ffn_norm, scratch.mid, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
         try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
         try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        enc.memoryBarrier();
+
+        try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
+
+        try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        enc.memoryBarrier();
+
+        try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+        enc.memoryBarrier();
     }
-    enc.memoryBarrier();
-
-    // 14. SwiGLU gating: ffn_gate = silu(ffn_gate) * ffn_up
-    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
-    enc.memoryBarrier();
-
-    // 15. Down projection W_down
-    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
-    enc.memoryBarrier();
-
-    // 16. FFN residual add: out = mid + sub_out
-    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
-    enc.memoryBarrier();
 }
 
 fn encodeTransformerStack(
@@ -945,13 +1024,47 @@ fn encodeMaterializeRecallBlocksTail(
     dst_tok_offset: usize,
     recall_kv: *MetalKvCache,
 ) RuntimeError!void {
+    return encodeMaterializeRecallBlocksTailWithSlots(
+        lin,
+        enc,
+        cfg,
+        stack,
+        scratch_layout,
+        scratch_buf,
+        tok_embs,
+        block_rope_starts,
+        null,
+        num_blocks,
+        span_len,
+        keep_tail,
+        dst_tok_offset,
+        recall_kv,
+    );
+}
+
+fn encodeMaterializeRecallBlocksTailWithSlots(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    stack: MetalStackSlices,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    tok_embs: BufferSlice,
+    block_rope_starts: BufferSlice,
+    dst_slots: ?BufferSlice,
+    num_blocks: usize,
+    span_len: usize,
+    keep_tail: usize,
+    dst_tok_offset: usize,
+    recall_kv: *MetalKvCache,
+) RuntimeError!void {
     const total_rows = num_blocks * span_len;
     const out_rows = num_blocks * keep_tail;
     if (total_rows == 0 or out_rows == 0) {
-        if (dst_tok_offset == 0) recall_kv.len = 0;
+        if (dst_slots == null and dst_tok_offset == 0) recall_kv.len = 0;
         return;
     }
-    if (dst_tok_offset + out_rows > recall_kv.capacity) return error.KvCacheOverflow;
+    if (dst_slots == null and dst_tok_offset + out_rows > recall_kv.capacity) return error.KvCacheOverflow;
 
     const kernels = lin.kernels;
     const d = cfg.d_model;
@@ -960,6 +1073,7 @@ fn encodeMaterializeRecallBlocksTail(
     const scratch = scratch_layout.layerScratch(scratch_buf);
     const h_a = scratch_layout.hA(scratch_buf);
     const h_b = scratch_layout.hB(scratch_buf);
+    const use_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_rows);
 
     for (0..cfg.n_layers) |layer_idx| {
         const lw = stack.layerWeights(layer_idx);
@@ -972,14 +1086,27 @@ fn encodeMaterializeRecallBlocksTail(
         const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
         const is_last = (layer_idx + 1 == cfg.n_layers);
 
-        try kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, scratch.normed, total_rows, d, cfg.norm_eps);
-        enc.memoryBarrier();
+        if (use_nax_f16) {
+            const ik = lin.int8.?;
+            const x_f16 = lin.f16_scratch.?;
+            try kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            if (!is_last) {
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, scratch.q, total_rows, q_dim, d);
+            }
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, scratch.k, total_rows, kv_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, scratch.v, total_rows, kv_dim, d);
+            if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += if (is_last) 2 else 3;
+        } else {
+            try kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, scratch.normed, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
 
-        if (!is_last) {
-            try lin.encodeLinear(enc, scratch.normed, lw.w_q, null, scratch.q, total_rows, q_dim, d);
+            if (!is_last) {
+                try lin.encodeLinear(enc, scratch.normed, lw.w_q, null, scratch.q, total_rows, q_dim, d);
+            }
+            try lin.encodeLinear(enc, scratch.normed, lw.w_k, null, scratch.k, total_rows, kv_dim, d);
+            try lin.encodeLinear(enc, scratch.normed, lw.w_v, null, scratch.v, total_rows, kv_dim, d);
         }
-        try lin.encodeLinear(enc, scratch.normed, lw.w_k, null, scratch.k, total_rows, kv_dim, d);
-        try lin.encodeLinear(enc, scratch.normed, lw.w_v, null, scratch.v, total_rows, kv_dim, d);
         enc.memoryBarrier();
 
         if (!is_last) {
@@ -1007,7 +1134,22 @@ fn encodeMaterializeRecallBlocksTail(
         enc.memoryBarrier();
 
         const rkv_bufs = try recall_kv.layerBuffers(layer_idx);
-        if (keep_tail == span_len) {
+        if (dst_slots) |slots_slice| {
+            try kernels.encodeKvCacheAppendStridedTailIndexed(
+                enc,
+                scratch.k,
+                scratch.v,
+                rkv_bufs.k_cache,
+                rkv_bufs.v_cache,
+                slots_slice,
+                num_blocks,
+                span_len,
+                keep_tail,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                rkv_bufs.max_seq,
+            );
+        } else if (keep_tail == span_len) {
             try kernels.encodeKvCacheAppend(
                 enc,
                 scratch.k,
@@ -1056,23 +1198,38 @@ fn encodeMaterializeRecallBlocksTail(
 
         try lin.encodeLinear(enc, scratch.attn_ctx, lw.w_o, null, scratch.sub_out, total_rows, d, q_dim);
         enc.memoryBarrier();
-        try kernels.encodeResidualAdd(enc, layer_in, scratch.sub_out, scratch.mid, total_rows * d);
-        enc.memoryBarrier();
-
-        try kernels.encodeRmsNorm(enc, scratch.mid, lw.ffn_norm, scratch.normed, total_rows, d, cfg.norm_eps);
-        enc.memoryBarrier();
-        try lin.encodeLinear(enc, scratch.normed, lw.w_gate, null, scratch.ffn_gate, total_rows, cfg.d_ff, d);
-        try lin.encodeLinear(enc, scratch.normed, lw.w_up, null, scratch.ffn_up, total_rows, cfg.d_ff, d);
-        enc.memoryBarrier();
-        try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, total_rows * cfg.d_ff);
-        enc.memoryBarrier();
-        try lin.encodeLinear(enc, scratch.ffn_gate, lw.w_down, null, scratch.sub_out, total_rows, d, cfg.d_ff);
-        enc.memoryBarrier();
+        if (use_nax_f16) {
+            const ik = lin.int8.?;
+            const x_f16 = lin.f16_scratch.?;
+            try kernels.encodeResidualAddRmsNormToF16(enc, layer_in, scratch.sub_out, lw.ffn_norm, scratch.mid, x_f16, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_gate.i8_row.weights, lw.w_gate.i8_row.scales, null, scratch.ffn_gate, total_rows, cfg.d_ff, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_up.i8_row.weights, lw.w_up.i8_row.scales, null, scratch.ffn_up, total_rows, cfg.d_ff, d);
+            if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 2;
+            enc.memoryBarrier();
+            try kernels.encodeSiluMulToF16(enc, scratch.ffn_gate, scratch.ffn_up, x_f16, total_rows * cfg.d_ff);
+            enc.memoryBarrier();
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_down.i8_row.weights, lw.w_down.i8_row.scales, null, scratch.sub_out, total_rows, d, cfg.d_ff);
+            if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 1;
+            enc.memoryBarrier();
+        } else {
+            try kernels.encodeResidualAddRmsNorm(enc, layer_in, scratch.sub_out, lw.ffn_norm, scratch.mid, scratch.normed, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            try lin.encodeLinear(enc, scratch.normed, lw.w_gate, null, scratch.ffn_gate, total_rows, cfg.d_ff, d);
+            try lin.encodeLinear(enc, scratch.normed, lw.w_up, null, scratch.ffn_up, total_rows, cfg.d_ff, d);
+            enc.memoryBarrier();
+            try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, total_rows * cfg.d_ff);
+            enc.memoryBarrier();
+            try lin.encodeLinear(enc, scratch.ffn_gate, lw.w_down, null, scratch.sub_out, total_rows, d, cfg.d_ff);
+            enc.memoryBarrier();
+        }
         try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, layer_out, total_rows * d);
         enc.memoryBarrier();
     }
 
-    recall_kv.len = dst_tok_offset + out_rows;
+    if (dst_slots == null) {
+        recall_kv.len = dst_tok_offset + out_rows;
+    }
 }
 
 fn encodeMaterializeContiguousRecallBlocksWithHalo(
@@ -1161,168 +1318,173 @@ fn encodeTransformerLayerSwaRecallQuantized(
     swa_window: usize,
     tok_pos: usize,
 ) RuntimeError!void {
-    if (recall_len == 0 or recall_kv == null) {
-        return encodeTransformerLayerSwaQuantized(
-            lin,
+    const kernels = lin.kernels;
+    const ik = lin.int8 orelse return error.LibraryLoadFailed;
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    const ring_cap = ring_kv.max_seq;
+    const use_recall = (recall_len > 0 and recall_kv != null);
+
+    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    if (seq_len == 1) {
+        try ik.encodeMatvecQkv(
             enc,
-            cfg,
-            weights,
-            scratch,
-            pref_kv,
-            ring_kv,
-            input,
-            out,
+            scratch.normed,
+            weights.w_q.i8_row.weights,
+            weights.w_q.i8_row.scales,
+            weights.w_k.i8_row.weights,
+            weights.w_k.i8_row.scales,
+            weights.w_v.i8_row.weights,
+            weights.w_v.i8_row.scales,
+            scratch.q,
+            scratch.k,
+            scratch.v,
+            1,
+            q_dim,
+            kv_dim,
+            cfg.d_model,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+    } else {
+        try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+    }
+    enc.memoryBarrier();
+
+    try kernels.encodeRopeQkSwaRingAppend(
+        enc,
+        scratch.q,
+        scratch.k,
+        scratch.v,
+        ring_kv.k_cache,
+        ring_kv.v_cache,
+        seq_len,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.head_dim,
+        tok_pos + prefix_len,
+        tok_pos,
+        ring_cap,
+        cfg.rope_theta,
+    );
+    enc.memoryBarrier();
+
+    if (use_recall) {
+        const rkv = recall_kv.?;
+        try kernels.encodeCausalSdpaSwaRecall(
+            enc,
+            scratch.q,
+            pref_kv.k_cache,
+            pref_kv.v_cache,
+            rkv.k_cache,
+            rkv.v_cache,
+            ring_kv.k_cache,
+            ring_kv.v_cache,
+            scratch.attn_ctx,
+            seq_len,
+            prefix_len,
+            recall_len,
+            chunk_size,
+            swa_window,
+            tok_pos,
+            ring_cap,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+        );
+    } else {
+        try kernels.encodeCausalSdpaSwa(
+            enc,
+            scratch.q,
+            pref_kv.k_cache,
+            pref_kv.v_cache,
+            ring_kv.k_cache,
+            ring_kv.v_cache,
+            scratch.attn_ctx,
             seq_len,
             prefix_len,
             chunk_size,
             swa_window,
             tok_pos,
+            ring_cap,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
         );
     }
-    const rkv = recall_kv.?;
-    const kernels = lin.kernels;
-    const q_dim = cfg.n_heads * cfg.head_dim;
-    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-    const ring_cap = ring_kv.max_seq;
-
-    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
     enc.memoryBarrier();
 
-    try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-    try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-    try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
-    enc.memoryBarrier();
+    if (seq_len == 1) {
+        try ik.encodeMatvecPerRowAddResidual(
+            enc,
+            scratch.attn_ctx,
+            weights.w_o.i8_row.weights,
+            weights.w_o.i8_row.scales,
+            null,
+            input,
+            scratch.mid,
+            1,
+            cfg.d_model,
+            q_dim,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
 
-    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-    try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-    enc.memoryBarrier();
+        try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
 
-    try kernels.encodeKvRingAppend(enc, scratch.k, scratch.v, ring_kv.k_cache, ring_kv.v_cache, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos, ring_cap);
-    enc.memoryBarrier();
+        try ik.encodeMatvecSwiGlu(
+            enc,
+            scratch.normed,
+            weights.w_gate.i8_row.weights,
+            weights.w_gate.i8_row.scales,
+            weights.w_up.i8_row.weights,
+            weights.w_up.i8_row.scales,
+            scratch.ffn_gate,
+            1,
+            cfg.d_ff,
+            cfg.d_model,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
 
-    try kernels.encodeCausalSdpaSwaRecall(
-        enc,
-        scratch.q,
-        pref_kv.k_cache,
-        pref_kv.v_cache,
-        rkv.k_cache,
-        rkv.v_cache,
-        ring_kv.k_cache,
-        ring_kv.v_cache,
-        scratch.attn_ctx,
-        seq_len,
-        prefix_len,
-        recall_len,
-        chunk_size,
-        swa_window,
-        tok_pos,
-        ring_cap,
-        cfg.n_heads,
-        cfg.n_kv_heads,
-        cfg.head_dim,
-    );
-    enc.memoryBarrier();
+        try ik.encodeMatvecPerRowAddResidual(
+            enc,
+            scratch.ffn_gate,
+            weights.w_down.i8_row.weights,
+            weights.w_down.i8_row.scales,
+            null,
+            scratch.mid,
+            out,
+            1,
+            cfg.d_model,
+            cfg.d_ff,
+        );
+        if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
+    } else {
+        try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+        enc.memoryBarrier();
 
-    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
-    enc.memoryBarrier();
+        try kernels.encodeResidualAddRmsNorm(enc, input, scratch.sub_out, weights.ffn_norm, scratch.mid, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
 
-    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
-    enc.memoryBarrier();
+        try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        enc.memoryBarrier();
 
-    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
+        try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
 
-    try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
-    try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
-    enc.memoryBarrier();
+        try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        enc.memoryBarrier();
 
-    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
-    enc.memoryBarrier();
-
-    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
-    enc.memoryBarrier();
-}
-
-fn encodeTransformerLayerSwaQuantized(
-    lin: LinearContext,
-    enc: *ComputeEncoder,
-    cfg: TransformerLayerConfig,
-    weights: MetalTransformerLayerWeights,
-    scratch: TransformerScratchBuffers,
-    pref_kv: KvCacheBuffers,
-    ring_kv: KvCacheBuffers,
-    input: BufferSlice,
-    out: BufferSlice,
-    seq_len: usize,
-    prefix_len: usize,
-    chunk_size: usize,
-    swa_window: usize,
-    tok_pos: usize,
-) RuntimeError!void {
-    const kernels = lin.kernels;
-    const q_dim = cfg.n_heads * cfg.head_dim;
-    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-    const ring_cap = ring_kv.max_seq;
-
-    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-    try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-    try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
-    enc.memoryBarrier();
-
-    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-    try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-    enc.memoryBarrier();
-
-    try kernels.encodeKvRingAppend(enc, scratch.k, scratch.v, ring_kv.k_cache, ring_kv.v_cache, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos, ring_cap);
-    enc.memoryBarrier();
-
-    try kernels.encodeCausalSdpaSwa(
-        enc,
-        scratch.q,
-        pref_kv.k_cache,
-        pref_kv.v_cache,
-        ring_kv.k_cache,
-        ring_kv.v_cache,
-        scratch.attn_ctx,
-        seq_len,
-        prefix_len,
-        chunk_size,
-        swa_window,
-        tok_pos,
-        ring_cap,
-        cfg.n_heads,
-        cfg.n_kv_heads,
-        cfg.head_dim,
-    );
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
-    enc.memoryBarrier();
-
-    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
-    enc.memoryBarrier();
-
-    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
-    try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
-    enc.memoryBarrier();
-
-    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
-    enc.memoryBarrier();
-
-    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
-    enc.memoryBarrier();
+        try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+    }
 }
 
 /// Scratch layout for batched multi-token split-region SWA prefill / trace in `dec[1]`.
@@ -1516,6 +1678,9 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
     const ffn_gate = BufferSlice.at(scratch_buf, layout.ffn_gate);
     const ffn_up = BufferSlice.at(scratch_buf, layout.ffn_up);
 
+    const use_pref_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_pref_rows);
+    const use_tok_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(num_tokens);
+
     for (0..cfg.n_layers) |layer_idx| {
         const lw = stack.layerWeights(layer_idx);
         const pref_in = if (layer_idx == 0) prefixes_in else if (layer_idx % 2 == 1) h_pref_a else h_pref_b;
@@ -1524,11 +1689,22 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
         const tok_out = if (layer_idx % 2 == 0) h_tok_a else h_tok_b;
 
         // 1. Prefix Q, K, V + RoPE (pos = k * C_1 + r)
-        try kernels.encodeRmsNorm(enc, pref_in, lw.attn_norm, normed, total_pref_rows, d, cfg.norm_eps);
-        enc.memoryBarrier();
-        try lin.encodeLinear(enc, normed, lw.w_q, null, q_pref, total_pref_rows, q_dim, d);
-        try lin.encodeLinear(enc, normed, lw.w_k, null, k_pref, total_pref_rows, kv_dim, d);
-        try lin.encodeLinear(enc, normed, lw.w_v, null, v_pref, total_pref_rows, kv_dim, d);
+        if (use_pref_nax_f16) {
+            const ik = lin.int8.?;
+            const x_f16 = lin.f16_scratch.?;
+            try kernels.encodeRmsNormToF16(enc, pref_in, lw.attn_norm, x_f16, total_pref_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, q_pref, total_pref_rows, q_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, k_pref, total_pref_rows, kv_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, v_pref, total_pref_rows, kv_dim, d);
+            if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 3;
+        } else {
+            try kernels.encodeRmsNorm(enc, pref_in, lw.attn_norm, normed, total_pref_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            try lin.encodeLinear(enc, normed, lw.w_q, null, q_pref, total_pref_rows, q_dim, d);
+            try lin.encodeLinear(enc, normed, lw.w_k, null, k_pref, total_pref_rows, kv_dim, d);
+            try lin.encodeLinear(enc, normed, lw.w_v, null, v_pref, total_pref_rows, kv_dim, d);
+        }
         enc.memoryBarrier();
 
         try kernels.encodeRopeChunkedPrefixInPlaceAtChunk(enc, q_pref, num_chunks, r_1, c_1, cfg.n_heads, cfg.head_dim, cfg.rope_theta, start_chunk_idx);
@@ -1559,28 +1735,52 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
         enc.memoryBarrier();
         try lin.encodeLinear(enc, attn_ctx, lw.w_o, null, sub_out, total_pref_rows, d, q_dim);
         enc.memoryBarrier();
-        try kernels.encodeResidualAdd(enc, pref_in, sub_out, mid, total_pref_rows * d);
-        enc.memoryBarrier();
-
-        try kernels.encodeRmsNorm(enc, mid, lw.ffn_norm, normed, total_pref_rows, d, cfg.norm_eps);
-        enc.memoryBarrier();
-        try lin.encodeLinear(enc, normed, lw.w_gate, null, ffn_gate, total_pref_rows, cfg.d_ff, d);
-        try lin.encodeLinear(enc, normed, lw.w_up, null, ffn_up, total_pref_rows, cfg.d_ff, d);
-        enc.memoryBarrier();
-        try kernels.encodeSiluMul(enc, ffn_gate, ffn_up, ffn_gate, total_pref_rows * cfg.d_ff);
-        enc.memoryBarrier();
-        try lin.encodeLinear(enc, ffn_gate, lw.w_down, null, sub_out, total_pref_rows, d, cfg.d_ff);
-        enc.memoryBarrier();
+        if (use_pref_nax_f16) {
+            const ik = lin.int8.?;
+            const x_f16 = lin.f16_scratch.?;
+            try kernels.encodeResidualAddRmsNormToF16(enc, pref_in, sub_out, lw.ffn_norm, mid, x_f16, total_pref_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_gate.i8_row.weights, lw.w_gate.i8_row.scales, null, ffn_gate, total_pref_rows, cfg.d_ff, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_up.i8_row.weights, lw.w_up.i8_row.scales, null, ffn_up, total_pref_rows, cfg.d_ff, d);
+            if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 2;
+            enc.memoryBarrier();
+            try kernels.encodeSiluMulToF16(enc, ffn_gate, ffn_up, x_f16, total_pref_rows * cfg.d_ff);
+            enc.memoryBarrier();
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_down.i8_row.weights, lw.w_down.i8_row.scales, null, sub_out, total_pref_rows, d, cfg.d_ff);
+            if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 1;
+            enc.memoryBarrier();
+        } else {
+            try kernels.encodeResidualAddRmsNorm(enc, pref_in, sub_out, lw.ffn_norm, mid, normed, total_pref_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            try lin.encodeLinear(enc, normed, lw.w_gate, null, ffn_gate, total_pref_rows, cfg.d_ff, d);
+            try lin.encodeLinear(enc, normed, lw.w_up, null, ffn_up, total_pref_rows, cfg.d_ff, d);
+            enc.memoryBarrier();
+            try kernels.encodeSiluMul(enc, ffn_gate, ffn_up, ffn_gate, total_pref_rows * cfg.d_ff);
+            enc.memoryBarrier();
+            try lin.encodeLinear(enc, ffn_gate, lw.w_down, null, sub_out, total_pref_rows, d, cfg.d_ff);
+            enc.memoryBarrier();
+        }
         try kernels.encodeResidualAdd(enc, mid, sub_out, pref_out, total_pref_rows * d);
         enc.memoryBarrier();
 
         // 3. Token Q, K, V + RoPE (pos = p + R_1) + split-region SWA over [k_pref, k_tok] + W_o + FFN
         if (num_tokens > 0) {
-            try kernels.encodeRmsNorm(enc, tok_in, lw.attn_norm, normed, num_tokens, d, cfg.norm_eps);
-            enc.memoryBarrier();
-            try lin.encodeLinear(enc, normed, lw.w_q, null, q_tok, num_tokens, q_dim, d);
-            try lin.encodeLinear(enc, normed, lw.w_k, null, k_tok, num_tokens, kv_dim, d);
-            try lin.encodeLinear(enc, normed, lw.w_v, null, v_tok, num_tokens, kv_dim, d);
+            if (use_tok_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                try kernels.encodeRmsNormToF16(enc, tok_in, lw.attn_norm, x_f16, num_tokens, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, q_tok, num_tokens, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, k_tok, num_tokens, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, v_tok, num_tokens, kv_dim, d);
+                if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 3;
+            } else {
+                try kernels.encodeRmsNorm(enc, tok_in, lw.attn_norm, normed, num_tokens, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try lin.encodeLinear(enc, normed, lw.w_q, null, q_tok, num_tokens, q_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_k, null, k_tok, num_tokens, kv_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_v, null, v_tok, num_tokens, kv_dim, d);
+            }
             enc.memoryBarrier();
 
             try kernels.encodeRopeInPlace(enc, q_tok, num_tokens, cfg.n_heads, cfg.head_dim, start_tok_pos + r_1, cfg.rope_theta);
@@ -1655,18 +1855,31 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
 
             try lin.encodeLinear(enc, attn_ctx, lw.w_o, null, sub_out, num_tokens, d, q_dim);
             enc.memoryBarrier();
-            try kernels.encodeResidualAdd(enc, tok_in, sub_out, mid, num_tokens * d);
-            enc.memoryBarrier();
-
-            try kernels.encodeRmsNorm(enc, mid, lw.ffn_norm, normed, num_tokens, d, cfg.norm_eps);
-            enc.memoryBarrier();
-            try lin.encodeLinear(enc, normed, lw.w_gate, null, ffn_gate, num_tokens, cfg.d_ff, d);
-            try lin.encodeLinear(enc, normed, lw.w_up, null, ffn_up, num_tokens, cfg.d_ff, d);
-            enc.memoryBarrier();
-            try kernels.encodeSiluMul(enc, ffn_gate, ffn_up, ffn_gate, num_tokens * cfg.d_ff);
-            enc.memoryBarrier();
-            try lin.encodeLinear(enc, ffn_gate, lw.w_down, null, sub_out, num_tokens, d, cfg.d_ff);
-            enc.memoryBarrier();
+            if (use_tok_nax_f16) {
+                const ik = lin.int8.?;
+                const x_f16 = lin.f16_scratch.?;
+                try kernels.encodeResidualAddRmsNormToF16(enc, tok_in, sub_out, lw.ffn_norm, mid, x_f16, num_tokens, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_gate.i8_row.weights, lw.w_gate.i8_row.scales, null, ffn_gate, num_tokens, cfg.d_ff, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_up.i8_row.weights, lw.w_up.i8_row.scales, null, ffn_up, num_tokens, cfg.d_ff, d);
+                if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 2;
+                enc.memoryBarrier();
+                try kernels.encodeSiluMulToF16(enc, ffn_gate, ffn_up, x_f16, num_tokens * cfg.d_ff);
+                enc.memoryBarrier();
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_down.i8_row.weights, lw.w_down.i8_row.scales, null, sub_out, num_tokens, d, cfg.d_ff);
+                if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 1;
+                enc.memoryBarrier();
+            } else {
+                try kernels.encodeResidualAddRmsNorm(enc, tok_in, sub_out, lw.ffn_norm, mid, normed, num_tokens, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try lin.encodeLinear(enc, normed, lw.w_gate, null, ffn_gate, num_tokens, cfg.d_ff, d);
+                try lin.encodeLinear(enc, normed, lw.w_up, null, ffn_up, num_tokens, cfg.d_ff, d);
+                enc.memoryBarrier();
+                try kernels.encodeSiluMul(enc, ffn_gate, ffn_up, ffn_gate, num_tokens * cfg.d_ff);
+                enc.memoryBarrier();
+                try lin.encodeLinear(enc, ffn_gate, lw.w_down, null, sub_out, num_tokens, d, cfg.d_ff);
+                enc.memoryBarrier();
+            }
             try kernels.encodeResidualAdd(enc, mid, sub_out, tok_out, num_tokens * d);
             enc.memoryBarrier();
         }
@@ -1733,6 +1946,9 @@ const DecodeArenaLayout = struct {
     has_recall: bool = false,
     indexer_q: u64 = 0,
     has_indexer: bool = false,
+    argmax_vals: u64 = 0,
+    argmax_idxs: u64 = 0,
+    fused_token_recs: u64 = 0,
     total_bytes: usize,
 
     fn plan(
@@ -1797,6 +2013,9 @@ const DecodeArenaLayout = struct {
         const recall_emb = if (has_recall) try planner.reserveFloats(recall_max_rows * d_0_dec) else 0;
         const has_indexer = effective_sparse_recall_k > 0;
         const indexer_q = if (has_indexer) try planner.reserveFloats(@intCast(cfg.lightning_indexer_dim)) else 0;
+        const argmax_vals = try planner.reserveFloats(photon_kernels.ARGMAX_MAX_BLOCKS);
+        const argmax_idxs = try planner.reserveFloats(photon_kernels.ARGMAX_MAX_BLOCKS);
+        const fused_token_recs = try planner.reserveFloats(MetalSession.MAX_FUSED_GREEDY_STEPS * d_0_dec);
 
         return .{
             .tf = tf,
@@ -1816,6 +2035,9 @@ const DecodeArenaLayout = struct {
             .has_recall = has_recall,
             .indexer_q = indexer_q,
             .has_indexer = has_indexer,
+            .argmax_vals = argmax_vals,
+            .argmax_idxs = argmax_idxs,
+            .fused_token_recs = fused_token_recs,
             .total_bytes = planner.totalBytes(),
         };
     }
@@ -1832,6 +2054,9 @@ const DecodeArenaLayout = struct {
 ///   freed immediately post-prefill unless `retain_encoder_for_multiturn = true`), with `0`
 ///   post-prefill lower-encoder GPU dispatches.
 pub const MetalSession = struct {
+    /// Maximum autoregressive greedy steps fused into ONE Metal CommandBuffer in `generate()`.
+    pub const MAX_FUSED_GREEDY_STEPS: usize = 16;
+
     allocator: std.mem.Allocator,
     device: *Device,
     kernels: *const PhotonKernelLib,
@@ -1862,6 +2087,9 @@ pub const MetalSession = struct {
     history_tokens: std.ArrayList(u32) = .empty,
     pending_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
     pending_recall_count: usize = 0,
+    resident_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    resident_recall_count: usize = 0,
+    recall_dedup_enabled: bool = true,
     last_used_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
     last_used_recall_count: usize = 0,
     recall_kv_dirty: bool = false,
@@ -1869,6 +2097,7 @@ pub const MetalSession = struct {
     recall_scores_readback: ?Buffer = null,
     recall_tok_buf: ?Buffer = null,
     recall_rope_buf: ?Buffer = null,
+    recall_dst_slot_buf: ?Buffer = null,
     // Optional O(T/B) private GPU Lightning Indexer key cache (ADR-0007)
     indexer_k_buf: ?Buffer = null,
     indexer_k_len: usize = 0,
@@ -1897,9 +2126,11 @@ pub const MetalSession = struct {
     decode_layout: DecodeArenaLayout,
     decode_arena: Buffer,
 
-    // Shared staging buffers for fast token upload and logits readback
+    // Shared staging buffers for fast token upload, GPU argmax token ring, and logits readback
     token_staging: Buffer,
     token_staging_cap: usize,
+    greedy_tok_buf: Buffer,
+    has_gpu_argmax_tok: bool,
     logits_readback: Buffer,
 
     // Host Convention-P next-token logits `[V]`
@@ -2036,6 +2267,12 @@ pub const MetalSession = struct {
             null;
         errdefer if (recall_rope_buf) |*b| b.deinit();
 
+        var recall_dst_slot_buf: ?Buffer = if (effective_sparse_recall_k > 0)
+            try device.allocShared(@as(usize, effective_sparse_recall_k) * @sizeOf(u32))
+        else
+            null;
+        errdefer if (recall_dst_slot_buf) |*b| b.deinit();
+
         var indexer_k_buf: ?Buffer = if (effective_sparse_recall_k > 0 and enc_kv[top_lvl].capacity > 0)
             try device.allocPrivate(enc_kv[top_lvl].capacity * @as(usize, @intCast(cfg.lightning_indexer_dim)) * @sizeOf(f32))
         else
@@ -2090,6 +2327,10 @@ pub const MetalSession = struct {
         var token_staging = try device.allocShared(token_staging_cap * @sizeOf(u32));
         errdefer token_staging.deinit();
 
+        var greedy_tok_buf = try device.allocShared((MAX_FUSED_GREEDY_STEPS + 1) * @sizeOf(u32));
+        errdefer greedy_tok_buf.deinit();
+        @memset(try greedy_tok_buf.asSliceMut(u32), 0);
+
         var logits_readback = try device.allocShared(cfg.vocab_size * @sizeOf(f32));
         errdefer logits_readback.deinit();
 
@@ -2122,11 +2363,15 @@ pub const MetalSession = struct {
             .history_tokens = .empty,
             .pending_recall_blocks = @splat(0),
             .pending_recall_count = 0,
+            .resident_recall_blocks = @splat(0),
+            .resident_recall_count = 0,
+            .recall_dedup_enabled = true,
             .recall_kv_dirty = false,
             .recall_scores_pending_meta_g = 0,
             .recall_scores_readback = recall_scores_readback,
             .recall_tok_buf = recall_tok_buf,
             .recall_rope_buf = recall_rope_buf,
+            .recall_dst_slot_buf = recall_dst_slot_buf,
             .indexer_k_buf = indexer_k_buf,
             .indexer_k_len = 0,
             .open_tokens = open_tokens,
@@ -2143,6 +2388,8 @@ pub const MetalSession = struct {
             .decode_arena = decode_arena,
             .token_staging = token_staging,
             .token_staging_cap = token_staging_cap,
+            .greedy_tok_buf = greedy_tok_buf,
+            .has_gpu_argmax_tok = false,
             .logits_readback = logits_readback,
             .last_logits = last_logits,
             .retained_tokens = .empty,
@@ -2166,6 +2413,7 @@ pub const MetalSession = struct {
         if (self.recall_scores_readback) |*b| b.deinit();
         if (self.recall_tok_buf) |*b| b.deinit();
         if (self.recall_rope_buf) |*b| b.deinit();
+        if (self.recall_dst_slot_buf) |*b| b.deinit();
         if (self.indexer_k_buf) |*b| b.deinit();
         self.history_tokens.deinit(self.allocator);
 
@@ -2182,6 +2430,7 @@ pub const MetalSession = struct {
         self.state_buf.deinit();
         self.decode_arena.deinit();
         self.token_staging.deinit();
+        self.greedy_tok_buf.deinit();
         self.logits_readback.deinit();
 
         if (self.owned_int8_kernels) |*ik| ik.deinit();
@@ -2353,6 +2602,8 @@ pub const MetalSession = struct {
         self.history_tokens.clearRetainingCapacity();
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
+        self.resident_recall_blocks = @splat(0);
+        self.resident_recall_count = 0;
         self.last_used_recall_blocks = @splat(0);
         self.last_used_recall_count = 0;
         self.recall_kv_dirty = false;
@@ -2374,6 +2625,7 @@ pub const MetalSession = struct {
         if (self.meta_pending_tokens.len > 0) @memset(self.meta_pending_tokens, 0);
         self.meta_pending_len = 0;
         self.open_bottleneck_len = 0;
+        self.has_gpu_argmax_tok = false;
         @memset(self.last_logits, 0.0);
 
         self.retained_tokens.clearRetainingCapacity();
@@ -2404,6 +2656,8 @@ pub const MetalSession = struct {
         self.history_tokens.clearAndFree(self.allocator);
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
+        self.resident_recall_blocks = @splat(0);
+        self.resident_recall_count = 0;
         self.last_used_recall_blocks = @splat(0);
         self.last_used_recall_count = 0;
         self.recall_kv_dirty = false;
@@ -2414,6 +2668,7 @@ pub const MetalSession = struct {
         self.open_enc_counts = @splat(0);
         self.meta_pending_len = 0;
         self.open_bottleneck_len = 0;
+        self.has_gpu_argmax_tok = false;
         self.retained_tokens.clearAndFree(self.allocator);
     }
 
@@ -2459,6 +2714,24 @@ pub const MetalSession = struct {
         );
         enc.memoryBarrier();
         self.recall_scores_pending_meta_g = self.indexer_k_len;
+    }
+
+    fn encodeGreedyArgmaxToSlot(
+        self: *const MetalSession,
+        enc: *ComputeEncoder,
+        slot: usize,
+    ) RuntimeError!void {
+        if (self.config.sampling.mode != .greedy) return;
+        const cfg = &self.weights.config;
+        try self.kernels.encodeArgmax(
+            enc,
+            BufferSlice.whole(&self.logits_readback),
+            BufferSlice.at(&self.decode_arena, self.decode_layout.argmax_vals),
+            BufferSlice.at(&self.decode_arena, self.decode_layout.argmax_idxs),
+            BufferSlice.at(&self.greedy_tok_buf, @as(u64, @intCast(slot)) * @sizeOf(u32)),
+            cfg.vocab_size,
+        );
+        enc.memoryBarrier();
     }
 
     /// Encodes top-down converter + bounded local decoder prefix prefill from `start_lvl` down to `0`
@@ -2532,6 +2805,8 @@ pub const MetalSession = struct {
                         cfg.vocab_size,
                         d_0_dec,
                     );
+                    enc.memoryBarrier();
+                    try self.encodeGreedyArgmaxToSlot(enc, 0);
                 }
             } else {
                 try encodeTransformerStack(
@@ -2566,6 +2841,7 @@ pub const MetalSession = struct {
         const elig = photon.ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
         if (elig == 0) {
             self.pending_recall_count = 0;
+            self.resident_recall_count = 0;
             self.recall_kv_dirty = false;
             if (self.recall_kv) |*rkv| rkv.len = 0;
             return;
@@ -2581,7 +2857,15 @@ pub const MetalSession = struct {
         self.pending_recall_count = n_sel;
         self.recall_kv_dirty = (n_sel > 0);
         if (n_sel == 0) {
+            self.resident_recall_count = 0;
             if (self.recall_kv) |*rkv| rkv.len = 0;
+        }
+    }
+
+    pub fn setRecallDedupEnabled(self: *MetalSession, enabled: bool) void {
+        self.recall_dedup_enabled = enabled;
+        if (!enabled) {
+            self.resident_recall_count = 0;
         }
     }
 
@@ -2596,6 +2880,7 @@ pub const MetalSession = struct {
         const n_sel = self.pending_recall_count;
         if (n_sel == 0) {
             rkv.len = 0;
+            self.resident_recall_count = 0;
             return;
         }
 
@@ -2605,89 +2890,221 @@ pub const MetalSession = struct {
         const d_0_dec = cfg.d0Dec();
         const total_rows = n_sel * meta_size;
 
-        const tok_dst = try self.recall_tok_buf.?.asSliceMut(u32);
-        const rope_dst = try self.recall_rope_buf.?.asSliceMut(u32);
-        const has_blk0 = (self.pending_recall_blocks[0] == 0);
-        var tok_cursor: usize = 0;
+        // Incremental Recall-Slot Dedup Cache: identify which pending blocks are already
+        // resident in `recall_kv` slots `0..resident_recall_count-1`, preserve exact
+        // ascending slot order (0.0 ULP bit-identical softmax vs full re-materialization),
+        // and run `dec[0]` (`H=16` halo + `16` target) ONLY on newly selected block IDs!
+        const can_reuse = self.recall_dedup_enabled and
+            self.resident_recall_count > 0 and
+            rkv.len == self.resident_recall_count * meta_size;
 
-        if (has_blk0) {
-            @memcpy(tok_dst[0..meta_size], self.history_tokens.items[0..meta_size]);
-            rope_dst[0] = @intCast(r_1);
-            const emb0 = BufferSlice.at(&self.decode_arena, self.decode_layout.recall_emb);
-            try self.kernels.encodeEmbedLookup(
-                enc,
-                BufferSlice.whole(&self.recall_tok_buf.?),
-                self.weights.decEmbed(),
-                emb0,
-                meta_size,
-                cfg.vocab_size,
-                d_0_dec,
-            );
-            enc.memoryBarrier();
-            try encodeMaterializeRecallBlocksTail(
-                self.decodeLinearContext(),
-                enc,
-                cfg,
-                self.weights.decoder(0),
-                self.decode_layout.tf,
-                &self.decode_arena,
-                emb0,
-                BufferSlice.whole(&self.recall_rope_buf.?),
-                1,
-                meta_size,
-                meta_size,
-                0,
-                rkv,
-            );
-            tok_cursor = meta_size;
-        }
-
-        const halo_start: usize = if (has_blk0) 1 else 0;
-        const n_halo = n_sel - halo_start;
-        if (n_halo > 0) {
-            const span_len = 2 * meta_size;
-            for (0..n_halo) |hi| {
-                const m: usize = self.pending_recall_blocks[halo_start + hi];
-                std.debug.assert(m > 0);
-                const src_start = (m - 1) * meta_size;
-                @memcpy(
-                    tok_dst[tok_cursor + hi * span_len .. tok_cursor + (hi + 1) * span_len],
-                    self.history_tokens.items[src_start .. src_start + span_len],
-                );
-                rope_dst[halo_start + hi] = @intCast(src_start + r_1);
+        var reuse_src_slot: [photon.MAX_SPARSE_RECALL_K]?usize = @splat(null);
+        var reused_count: usize = 0;
+        var moved_count: usize = 0;
+        if (can_reuse) {
+            for (0..n_sel) |dst_slot| {
+                const blk = self.pending_recall_blocks[dst_slot];
+                for (0..self.resident_recall_count) |old_slot| {
+                    if (self.resident_recall_blocks[old_slot] == blk) {
+                        reuse_src_slot[dst_slot] = old_slot;
+                        reused_count += 1;
+                        if (old_slot != dst_slot) moved_count += 1;
+                        break;
+                    }
+                }
             }
-            const emb_h = BufferSlice.at(
-                &self.decode_arena,
-                self.decode_layout.recall_emb + @as(u64, @intCast(tok_cursor * d_0_dec)) * @sizeOf(f32),
-            );
-            try self.kernels.encodeEmbedLookup(
-                enc,
-                BufferSlice.at(&self.recall_tok_buf.?, @as(u64, @intCast(tok_cursor)) * @sizeOf(u32)),
-                self.weights.decEmbed(),
-                emb_h,
-                n_halo * span_len,
-                cfg.vocab_size,
-                d_0_dec,
-            );
-            enc.memoryBarrier();
-            try encodeMaterializeRecallBlocksTail(
-                self.decodeLinearContext(),
-                enc,
-                cfg,
-                self.weights.decoder(0),
-                self.decode_layout.tf,
-                &self.decode_arena,
-                emb_h,
-                BufferSlice.at(&self.recall_rope_buf.?, @as(u64, @intCast(halo_start)) * @sizeOf(u32)),
-                n_halo,
-                span_len,
-                meta_size,
-                halo_start * meta_size,
-                rkv,
-            );
         }
+        const new_count = n_sel - reused_count;
+
+        // Fast path: 100% resident in exact same slots -> ZERO GPU dispatches!
+        if (new_count == 0 and moved_count == 0) {
+            rkv.len = total_rows;
+            self.resident_recall_blocks = self.pending_recall_blocks;
+            self.resident_recall_count = n_sel;
+            self.counters.recall_materializations += 1;
+            self.gpu_stats.recall_blocks_reused += @intCast(reused_count);
+            self.gpu_stats.recall_refreshes_skipped += 1;
+            return;
+        }
+
+        // Step A: Rearrange any reused resident slots whose index shifted (`old_slot != dst_slot`)
+        // using `decode_layout.tf.{k,v}` as cycle-safe per-layer staging scratch.
+        if (moved_count > 0) {
+            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            const blk_bytes = @as(u64, @intCast(meta_size * kv_dim)) * @sizeOf(f32);
+            const scratch = self.decode_layout.tf.layerScratch(&self.decode_arena);
+
+            for (0..cfg.n_layers) |li| {
+                const rkv_bufs = try rkv.layerBuffers(li);
+                var tmp_idx: usize = 0;
+                for (0..n_sel) |dst_slot| {
+                    const old_slot = reuse_src_slot[dst_slot] orelse continue;
+                    if (old_slot == dst_slot) continue;
+                    const src_off = @as(u64, @intCast(old_slot)) * blk_bytes;
+                    const tmp_off = @as(u64, @intCast(tmp_idx)) * blk_bytes;
+                    try encodeCopyFloats(
+                        self.kernels,
+                        enc,
+                        BufferSlice.at(rkv_bufs.k_cache.buffer, rkv_bufs.k_cache.offset + src_off),
+                        BufferSlice.at(scratch.k.buffer, scratch.k.offset + tmp_off),
+                        meta_size,
+                        kv_dim,
+                    );
+                    try encodeCopyFloats(
+                        self.kernels,
+                        enc,
+                        BufferSlice.at(rkv_bufs.v_cache.buffer, rkv_bufs.v_cache.offset + src_off),
+                        BufferSlice.at(scratch.v.buffer, scratch.v.offset + tmp_off),
+                        meta_size,
+                        kv_dim,
+                    );
+                    tmp_idx += 1;
+                }
+                enc.memoryBarrier();
+
+                tmp_idx = 0;
+                for (0..n_sel) |dst_slot| {
+                    const old_slot = reuse_src_slot[dst_slot] orelse continue;
+                    if (old_slot == dst_slot) continue;
+                    const tmp_off = @as(u64, @intCast(tmp_idx)) * blk_bytes;
+                    const dst_off = @as(u64, @intCast(dst_slot)) * blk_bytes;
+                    try encodeCopyFloats(
+                        self.kernels,
+                        enc,
+                        BufferSlice.at(scratch.k.buffer, scratch.k.offset + tmp_off),
+                        BufferSlice.at(rkv_bufs.k_cache.buffer, rkv_bufs.k_cache.offset + dst_off),
+                        meta_size,
+                        kv_dim,
+                    );
+                    try encodeCopyFloats(
+                        self.kernels,
+                        enc,
+                        BufferSlice.at(scratch.v.buffer, scratch.v.offset + tmp_off),
+                        BufferSlice.at(rkv_bufs.v_cache.buffer, rkv_bufs.v_cache.offset + dst_off),
+                        meta_size,
+                        kv_dim,
+                    );
+                    tmp_idx += 1;
+                }
+                enc.memoryBarrier();
+            }
+        }
+
+        // Step B: Materialize ONLY newly selected (non-resident) block IDs via `dec[0]`.
+        if (new_count > 0) {
+            const tok_dst = try self.recall_tok_buf.?.asSliceMut(u32);
+            const rope_dst = try self.recall_rope_buf.?.asSliceMut(u32);
+            const dst_slot_arr = try self.recall_dst_slot_buf.?.asSliceMut(u32);
+
+            var has_new_blk0 = false;
+            var blk0_dst_slot: usize = 0;
+            var new_halo_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+            var new_halo_dst_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
+            var n_new_halo: usize = 0;
+
+            for (0..n_sel) |dst_slot| {
+                if (reuse_src_slot[dst_slot] != null) continue;
+                const blk = self.pending_recall_blocks[dst_slot];
+                if (blk == 0) {
+                    has_new_blk0 = true;
+                    blk0_dst_slot = dst_slot;
+                } else {
+                    new_halo_blocks[n_new_halo] = blk;
+                    new_halo_dst_slots[n_new_halo] = @intCast(dst_slot);
+                    n_new_halo += 1;
+                }
+            }
+
+            var tok_cursor: usize = 0;
+            var rope_cursor: usize = 0;
+
+            if (has_new_blk0) {
+                @memcpy(tok_dst[0..meta_size], self.history_tokens.items[0..meta_size]);
+                rope_dst[0] = @intCast(r_1);
+                const emb0 = BufferSlice.at(&self.decode_arena, self.decode_layout.recall_emb);
+                try self.kernels.encodeEmbedLookup(
+                    enc,
+                    BufferSlice.whole(&self.recall_tok_buf.?),
+                    self.weights.decEmbed(),
+                    emb0,
+                    meta_size,
+                    cfg.vocab_size,
+                    d_0_dec,
+                );
+                enc.memoryBarrier();
+                try encodeMaterializeRecallBlocksTail(
+                    self.decodeLinearContext(),
+                    enc,
+                    cfg,
+                    self.weights.decoder(0),
+                    self.decode_layout.tf,
+                    &self.decode_arena,
+                    emb0,
+                    BufferSlice.whole(&self.recall_rope_buf.?),
+                    1,
+                    meta_size,
+                    meta_size,
+                    blk0_dst_slot * meta_size,
+                    rkv,
+                );
+                tok_cursor = meta_size;
+                rope_cursor = 1;
+            }
+
+            if (n_new_halo > 0) {
+                const span_len = 2 * meta_size;
+                for (0..n_new_halo) |hi| {
+                    const m: usize = new_halo_blocks[hi];
+                    std.debug.assert(m > 0);
+                    const src_start = (m - 1) * meta_size;
+                    @memcpy(
+                        tok_dst[tok_cursor + hi * span_len .. tok_cursor + (hi + 1) * span_len],
+                        self.history_tokens.items[src_start .. src_start + span_len],
+                    );
+                    rope_dst[rope_cursor + hi] = @intCast(src_start + r_1);
+                    dst_slot_arr[hi] = new_halo_dst_slots[hi];
+                }
+                const emb_h = BufferSlice.at(
+                    &self.decode_arena,
+                    self.decode_layout.recall_emb + @as(u64, @intCast(tok_cursor * d_0_dec)) * @sizeOf(f32),
+                );
+                try self.kernels.encodeEmbedLookup(
+                    enc,
+                    BufferSlice.at(&self.recall_tok_buf.?, @as(u64, @intCast(tok_cursor)) * @sizeOf(u32)),
+                    self.weights.decEmbed(),
+                    emb_h,
+                    n_new_halo * span_len,
+                    cfg.vocab_size,
+                    d_0_dec,
+                );
+                enc.memoryBarrier();
+                try encodeMaterializeRecallBlocksTailWithSlots(
+                    self.decodeLinearContext(),
+                    enc,
+                    cfg,
+                    self.weights.decoder(0),
+                    self.decode_layout.tf,
+                    &self.decode_arena,
+                    emb_h,
+                    BufferSlice.at(&self.recall_rope_buf.?, @as(u64, @intCast(rope_cursor)) * @sizeOf(u32)),
+                    BufferSlice.whole(&self.recall_dst_slot_buf.?),
+                    n_new_halo,
+                    span_len,
+                    meta_size,
+                    0,
+                    rkv,
+                );
+            }
+        } else {
+            self.gpu_stats.recall_refreshes_skipped += 1;
+        }
+
         rkv.len = total_rows;
+        self.resident_recall_blocks = self.pending_recall_blocks;
+        self.resident_recall_count = n_sel;
         self.counters.recall_materializations += 1;
+        self.gpu_stats.recall_blocks_materialized += @intCast(new_count);
+        self.gpu_stats.recall_blocks_reused += @intCast(reused_count);
     }
 
     fn encodeStepSwaDec0TokensBatch(
@@ -3919,6 +4336,8 @@ pub const MetalSession = struct {
                     }
                 }
                 active_rkv.len = next_n_sel_prefill * meta_size;
+                self.resident_recall_blocks = self.pending_recall_blocks;
+                self.resident_recall_count = next_n_sel_prefill;
                 self.recall_kv_dirty = false;
                 self.counters.recall_materializations += 1;
 
@@ -3965,6 +4384,8 @@ pub const MetalSession = struct {
                 cfg.vocab_size,
                 d_0_dec,
             );
+            enc.memoryBarrier();
+            try self.encodeGreedyArgmaxToSlot(&enc, 0);
 
             self.swa_tokens_written = total_pos;
             skv.len = @min(total_pos, @as(usize, cfg.local_swa_window) + 1);
@@ -4050,11 +4471,15 @@ pub const MetalSession = struct {
                 }
                 try encodeCopyFloats(self.kernels, &enc, local_out_slice, self.activeTokenRecSlice(), 1, d_0_dec);
                 try dec_lin.encodeLinear(&enc, local_out_slice, self.weights.lmHeadWeight(), null, BufferSlice.whole(&self.logits_readback), 1, cfg.vocab_size, d_0_dec);
+                enc.memoryBarrier();
+                try self.encodeGreedyArgmaxToSlot(&enc, 0);
             } else {
                 const last_vec_off = self.decode_layout.local_out + @as(u64, @intCast((r_1 - 1) * d_0_dec)) * @sizeOf(f32);
                 const last_vec = BufferSlice.at(&self.decode_arena, last_vec_off);
                 try encodeCopyFloats(self.kernels, &enc, last_vec, self.activeTokenRecSlice(), 1, d_0_dec);
                 try dec_lin.encodeLinear(&enc, last_vec, self.weights.lmHeadWeight(), null, BufferSlice.whole(&self.logits_readback), 1, cfg.vocab_size, d_0_dec);
+                enc.memoryBarrier();
+                try self.encodeGreedyArgmaxToSlot(&enc, 0);
             }
         }
 
@@ -4098,6 +4523,7 @@ pub const MetalSession = struct {
 
         self.counters.tokens_ingested = @intCast(plan.q_counts[0]);
         self.counters.tokens_prefilled = @intCast(plan.q_counts[0]);
+        self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy);
         self.is_prefilled = true;
 
         return .{
@@ -4956,6 +5382,8 @@ pub const MetalSession = struct {
                         }
                     }
                     active_rkv.len = next_n_sel_prefill * meta_size;
+                    self.resident_recall_blocks = self.pending_recall_blocks;
+                    self.resident_recall_count = next_n_sel_prefill;
 
                     prefill_recall_ctx = .{
                         .recall_kv = prkv,
@@ -4966,6 +5394,7 @@ pub const MetalSession = struct {
                     };
                 } else {
                     active_rkv.len = 0;
+                    self.resident_recall_count = 0;
                 }
                 self.recall_kv_dirty = false;
                 self.counters.recall_materializations += 1;
@@ -5007,6 +5436,8 @@ pub const MetalSession = struct {
                 cfg.vocab_size,
                 d_0_dec,
             );
+            enc.memoryBarrier();
+            try self.encodeGreedyArgmaxToSlot(&enc, 0);
 
             self.swa_tokens_written = active_prompt.len;
             skv.len = @min(active_prompt.len, @as(usize, cfg.local_swa_window) + 1);
@@ -5093,6 +5524,7 @@ pub const MetalSession = struct {
 
         self.counters.tokens_ingested = @intCast(active_prompt.len);
         self.counters.tokens_prefilled = @intCast(active_prompt.len);
+        self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy);
         self.is_prefilled = true;
     }
 
@@ -5151,6 +5583,8 @@ pub const MetalSession = struct {
                 d_0_dec,
             );
             enc.memoryBarrier();
+            try self.encodeGreedyArgmaxToSlot(enc, 0);
+            self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy);
             if (!is_boundary) return "hiergen_intra_chunk";
         }
 
@@ -5421,6 +5855,8 @@ pub const MetalSession = struct {
                 d_0_dec,
             );
             enc.memoryBarrier();
+            try self.encodeGreedyArgmaxToSlot(enc, 0);
+            self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy);
             if (!is_boundary) return "hiergen_meta_intra";
         }
 
@@ -5647,6 +6083,8 @@ pub const MetalSession = struct {
                 d_0_dec,
             );
             enc.memoryBarrier();
+            try self.encodeGreedyArgmaxToSlot(enc, 0);
+            self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy);
             if (self.open_tokens_len < c_top) return "recgen_l1_intra";
             return self.encodeRolloverChunkRecGen(cmd, enc);
         }
@@ -5678,6 +6116,8 @@ pub const MetalSession = struct {
                 d_0_dec,
             );
             enc.memoryBarrier();
+            try self.encodeGreedyArgmaxToSlot(enc, 0);
+            self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy);
             if (self.open_tokens_len < cfg.chunk_sizes[0]) return "recgen_intra_chunk";
         }
 
@@ -5909,7 +6349,11 @@ pub const MetalSession = struct {
             return error.ContextLengthExceeded;
         }
 
-        const tok = try self.sampler.sample(self.allocator, self.last_logits);
+        const tok: u32 = if (self.sampler.config.mode == .greedy and self.has_gpu_argmax_tok) blk: {
+            const gpu_tok = (try self.greedy_tok_buf.asSliceConst(u32))[0];
+            if (gpu_tok == photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
+            break :blk gpu_tok;
+        } else try self.sampler.sample(self.allocator, self.last_logits);
         const pos: usize = @intCast(self.counters.tokens_ingested);
         self.counters.tokens_emitted += 1;
 
@@ -6045,6 +6489,273 @@ pub const MetalSession = struct {
         return self.last_used_recall_blocks[0..self.last_used_recall_count];
     }
 
+    const FusedStepSnapshot = struct {
+        counters: GenerationCounters,
+        swa_tokens_written: usize,
+        swa_kv_len: usize,
+        active_dec0_chunk_idx: usize,
+        open_tokens_len: usize,
+        open_bottleneck_len: usize,
+        enc_kv_lens: [MAX_LEVELS]usize,
+        dec_kv_lens: [MAX_LEVELS]usize,
+        indexer_k_len: usize,
+        last_used_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32,
+        last_used_recall_count: usize,
+    };
+
+    fn captureFusedStepSnapshot(self: *const MetalSession) FusedStepSnapshot {
+        var enc_lens: [MAX_LEVELS]usize = @splat(0);
+        var dec_lens: [MAX_LEVELS]usize = @splat(0);
+        for (self.enc_kv, 0..) |c, i| enc_lens[i] = c.len;
+        for (self.dec_kv, 0..) |c, i| dec_lens[i] = c.len;
+        return .{
+            .counters = self.counters,
+            .swa_tokens_written = self.swa_tokens_written,
+            .swa_kv_len = self.swa_kv.len,
+            .active_dec0_chunk_idx = self.active_dec0_chunk_idx,
+            .open_tokens_len = self.open_tokens_len,
+            .open_bottleneck_len = self.open_bottleneck_len,
+            .enc_kv_lens = enc_lens,
+            .dec_kv_lens = dec_lens,
+            .indexer_k_len = self.indexer_k_len,
+            .last_used_recall_blocks = self.last_used_recall_blocks,
+            .last_used_recall_count = self.last_used_recall_count,
+        };
+    }
+
+    fn restoreFusedStepSnapshot(self: *MetalSession, snap: FusedStepSnapshot) void {
+        self.counters = snap.counters;
+        self.swa_tokens_written = snap.swa_tokens_written;
+        self.swa_kv.len = snap.swa_kv_len;
+        self.active_dec0_chunk_idx = snap.active_dec0_chunk_idx;
+        self.open_tokens_len = snap.open_tokens_len;
+        self.open_bottleneck_len = snap.open_bottleneck_len;
+        for (self.enc_kv, 0..) |*c, i| c.len = snap.enc_kv_lens[i];
+        for (self.dec_kv, 0..) |*c, i| c.len = snap.dec_kv_lens[i];
+        self.indexer_k_len = snap.indexer_k_len;
+        self.last_used_recall_blocks = snap.last_used_recall_blocks;
+        self.last_used_recall_count = snap.last_used_recall_count;
+        self.recall_scores_pending_meta_g = 0;
+    }
+
+    /// Multi-step fused CommandBuffer greedy decode for `.rec_gen`:
+    /// encodes up to `MAX_FUSED_GREEDY_STEPS` (8 when EOS active, 16 when EOS disabled)
+    /// consecutive decode steps into ONE Metal CommandBuffer where GPU `argmax_f32` feeds
+    /// `greedy_tok_buf` directly between steps. Guarantees 100% bit-identical token sequence,
+    /// counters, and post-EOS state (including `nextLogits()`) vs single-step `stepToken()`.
+    fn generateFusedGreedyRecGen(
+        self: *MetalSession,
+        allocator: std.mem.Allocator,
+        max_new_tokens: usize,
+        emitted: *std.ArrayList(u32),
+    ) RuntimeError!StopReason {
+        const cfg = &self.weights.config;
+        const num_levels = cfg.num_levels;
+        const d_0_dec = cfg.d0Dec();
+        const c_0 = cfg.chunk_sizes[0];
+        const can_hit_eos = (!self.config.ignore_eos) and (self.config.eos_token_id != null);
+        const eos_id: u32 = self.config.eos_token_id orelse 0;
+        const max_steps_per_cb: usize = if (can_hit_eos) 8 else MAX_FUSED_GREEDY_STEPS;
+        const bottleneck_buf = &self.open_bottleneck.?;
+
+        var stop_reason: StopReason = .max_tokens;
+        while (emitted.items.len < max_new_tokens) {
+            if (self.cancelled) {
+                stop_reason = .cancelled;
+                break;
+            }
+            if (self.counters.eos_hit) {
+                stop_reason = .eos;
+                break;
+            }
+            if (self.counters.tokens_ingested >= self.config.max_context_tokens) {
+                stop_reason = .context_limit;
+                break;
+            }
+
+            // Read next token `t_0` directly from GPU argmax slot 0 (or CPU fallback if not ready).
+            const t_0: u32 = if (self.has_gpu_argmax_tok) blk: {
+                const g = (try self.greedy_tok_buf.asSliceConst(u32))[0];
+                if (g == photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
+                break :blk g;
+            } else blk: {
+                const cpu_tok = try generation.Sampler.sample(&self.sampler, allocator, self.last_logits);
+                (try self.greedy_tok_buf.asSliceMut(u32))[0] = cpu_tok;
+                break :blk cpu_tok;
+            };
+
+            if (can_hit_eos and t_0 == eos_id) {
+                self.counters.tokens_emitted += 1;
+                self.counters.eos_hit = true;
+                try emitted.append(allocator, t_0);
+                stop_reason = .eos;
+                break;
+            }
+
+            const rem_out = max_new_tokens - emitted.items.len;
+            const rem_ctx = self.config.max_context_tokens - @as(usize, @intCast(self.counters.tokens_ingested));
+            const planned_steps = @min(max_steps_per_cb, @min(rem_out, rem_ctx));
+            std.debug.assert(planned_steps >= 1);
+
+            var snaps: [MAX_FUSED_GREEDY_STEPS]FusedStepSnapshot = undefined;
+            var actual_steps: usize = 0;
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+
+                const lin = self.decodeLinearContext();
+                const tok_emb = BufferSlice.at(&self.decode_arena, self.decode_layout.step_vec);
+
+                for (0..planned_steps) |s| {
+                    snaps[s] = self.captureFusedStepSnapshot();
+                    self.last_used_recall_blocks = self.pending_recall_blocks;
+                    self.last_used_recall_count = self.pending_recall_count;
+                    self.counters.tokens_emitted += 1;
+                    self.counters.tokens_ingested += 1;
+                    self.open_tokens_len += 1;
+
+                    if (num_levels == 1) {
+                        const b_off = @as(u64, @intCast(self.open_bottleneck_len * d_0_dec)) * @sizeOf(f32);
+                        self.open_bottleneck_len += 1;
+                        try encodeCopyFloats(
+                            self.kernels,
+                            &enc,
+                            self.activeTokenRecSlice(),
+                            BufferSlice.at(bottleneck_buf, b_off),
+                            1,
+                            d_0_dec,
+                        );
+                    }
+
+                    const tok_in_slice = BufferSlice.at(&self.greedy_tok_buf, @as(u64, @intCast(s)) * @sizeOf(u32));
+                    try self.kernels.encodeEmbedLookup(
+                        &enc,
+                        tok_in_slice,
+                        self.weights.decEmbed(),
+                        tok_emb,
+                        1,
+                        cfg.vocab_size,
+                        d_0_dec,
+                    );
+                    enc.memoryBarrier();
+                    try self.encodeStepSwaDec0Token(&enc, tok_emb, self.activeTokenRecSlice());
+
+                    if (can_hit_eos) {
+                        const rec_dst = BufferSlice.at(
+                            &self.decode_arena,
+                            self.decode_layout.fused_token_recs + @as(u64, @intCast(s * d_0_dec)) * @sizeOf(f32),
+                        );
+                        try encodeCopyFloats(self.kernels, &enc, self.activeTokenRecSlice(), rec_dst, 1, d_0_dec);
+                    }
+
+                    try lin.encodeLinear(
+                        &enc,
+                        self.activeTokenRecSlice(),
+                        self.weights.lmHeadWeight(),
+                        null,
+                        BufferSlice.whole(&self.logits_readback),
+                        1,
+                        cfg.vocab_size,
+                        d_0_dec,
+                    );
+                    enc.memoryBarrier();
+                    try self.encodeGreedyArgmaxToSlot(&enc, s + 1);
+
+                    if (self.open_tokens_len == c_0) {
+                        _ = try self.encodeRolloverChunkRecGen(&cmd, &enc);
+                    }
+
+                    actual_steps = s + 1;
+                    if (self.recall_scores_pending_meta_g > 0) {
+                        break;
+                    }
+                }
+                enc.end();
+            }
+
+            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "recgen_fused_greedy");
+            self.recordCommandTiming(sample, false, 1);
+
+            const toks_out = try self.greedy_tok_buf.asSliceConst(u32);
+            var open_pos = snaps[0].open_tokens_len;
+            var hit_eos = false;
+            var eos_step: usize = 0;
+
+            for (0..actual_steps) |s| {
+                const tok = toks_out[s];
+                if (tok == photon_kernels.ARGMAX_NON_FINITE_SENTINEL) {
+                    self.restoreFusedStepSnapshot(snaps[s]);
+                    return error.NonFiniteLogits;
+                }
+                try emitted.append(allocator, tok);
+                if (can_hit_eos and tok == eos_id) {
+                    hit_eos = true;
+                    eos_step = s;
+                    break;
+                }
+                self.open_tokens[open_pos] = tok;
+                open_pos += 1;
+                if (open_pos == c_0) open_pos = 0;
+                if (self.effective_sparse_recall_k > 0) {
+                    try self.history_tokens.append(self.allocator, tok);
+                }
+                if (self.config.retain_encoder_for_multiturn and !self.lower_encoders_released) {
+                    try self.retained_tokens.append(self.allocator, tok);
+                }
+            }
+
+            if (hit_eos) {
+                std.debug.assert(eos_step >= 1);
+                self.restoreFusedStepSnapshot(snaps[eos_step]);
+                self.resident_recall_count = 0;
+                self.counters.tokens_emitted += 1;
+                self.counters.eos_hit = true;
+
+                // Restore exact `active_token_rec` and `logits_readback` from step `eos_step - 1`
+                // so `nextLogits()` and `readActiveTokenRec()` are 100% bit-identical to single-step decode.
+                var restore_cmd = try self.device.beginCommandBuffer();
+                defer restore_cmd.deinit();
+                {
+                    var renc = try restore_cmd.beginComputeEncoderConcurrent();
+                    errdefer renc.end();
+                    const lin = self.decodeLinearContext();
+                    const rec_src = BufferSlice.at(
+                        &self.decode_arena,
+                        self.decode_layout.fused_token_recs + @as(u64, @intCast((eos_step - 1) * d_0_dec)) * @sizeOf(f32),
+                    );
+                    try encodeCopyFloats(self.kernels, &renc, rec_src, self.activeTokenRecSlice(), 1, d_0_dec);
+                    try lin.encodeLinear(
+                        &renc,
+                        self.activeTokenRecSlice(),
+                        self.weights.lmHeadWeight(),
+                        null,
+                        BufferSlice.whole(&self.logits_readback),
+                        1,
+                        cfg.vocab_size,
+                        d_0_dec,
+                    );
+                    renc.memoryBarrier();
+                    try self.encodeGreedyArgmaxToSlot(&renc, 0);
+                    renc.end();
+                }
+                _ = try PhotonKernelLib.submitAndProfile(&restore_cmd, &self.profiler, "recgen_eos_restore");
+                self.has_gpu_argmax_tok = true;
+                stop_reason = .eos;
+                break;
+            }
+
+            std.debug.assert(open_pos == self.open_tokens_len);
+            const next_tok = toks_out[actual_steps];
+            (try self.greedy_tok_buf.asSliceMut(u32))[0] = next_tok;
+            self.has_gpu_argmax_tok = true;
+            try self.finishDecodeStepPostSubmit();
+        }
+        return stop_reason;
+    }
+
     /// Runs multi-step autoregressive generation up to `options.max_new_tokens`, stopping cleanly
     /// on EOS, context limit (`max_context_tokens`), or cancellation.
     pub fn generate(
@@ -6068,30 +6779,40 @@ pub const MetalSession = struct {
             try captured_logits.ensureTotalCapacity(allocator, options.max_new_tokens * vocab_size);
         }
 
+        const use_fused_greedy = (self.config.mode == .rec_gen) and
+            (self.config.sampling.mode == .greedy) and
+            (self.sampler.config.mode == .greedy) and
+            (!options.capture_pre_sample_logits) and
+            (options.max_new_tokens >= 2);
+
         var stop_reason: StopReason = .max_tokens;
-        for (0..options.max_new_tokens) |_| {
-            if (self.cancelled) {
-                stop_reason = .cancelled;
-                break;
-            }
-            if (self.counters.eos_hit) {
-                stop_reason = .eos;
-                break;
-            }
-            if (self.counters.tokens_ingested >= self.config.max_context_tokens) {
-                stop_reason = .context_limit;
-                break;
-            }
+        if (use_fused_greedy) {
+            stop_reason = try self.generateFusedGreedyRecGen(allocator, options.max_new_tokens, &emitted);
+        } else {
+            for (0..options.max_new_tokens) |_| {
+                if (self.cancelled) {
+                    stop_reason = .cancelled;
+                    break;
+                }
+                if (self.counters.eos_hit) {
+                    stop_reason = .eos;
+                    break;
+                }
+                if (self.counters.tokens_ingested >= self.config.max_context_tokens) {
+                    stop_reason = .context_limit;
+                    break;
+                }
 
-            if (options.capture_pre_sample_logits) {
-                try captured_logits.appendSlice(allocator, self.last_logits);
-            }
+                if (options.capture_pre_sample_logits) {
+                    try captured_logits.appendSlice(allocator, self.last_logits);
+                }
 
-            const step = try self.stepToken();
-            try emitted.append(allocator, step.token);
-            if (step.is_eos) {
-                stop_reason = .eos;
-                break;
+                const step = try self.stepToken();
+                try emitted.append(allocator, step.token);
+                if (step.is_eos) {
+                    stop_reason = .eos;
+                    break;
+                }
             }
         }
 

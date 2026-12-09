@@ -662,34 +662,50 @@ fn encodeVanillaLayer(
     if (kv_len > kv_cache.max_seq) return error.KvCacheOverflow;
 
     const use_nax_f16 = lin.useNaxF16(seq_len);
+    const is_i8_m1 = (seq_len == 1) and (lin.precision.isQuantizedI8());
 
-    // 1. Attention RMSNorm
-    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    // 2-4. Q, K, V projections (shared F16 cast once for W8A16 NAX; concurrent under MTLDispatchTypeConcurrent)
-    if (use_nax_f16) {
+    // 1-4. Attention RMSNorm + Q, K, V projections
+    if (is_i8_m1) {
+        const ik = lin.int8.?;
+        try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+        try ik.encodeMatvecQkv(
+            enc,
+            scratch.normed,
+            weights.w_q.i8_row.weights,
+            weights.w_q.i8_row.scales,
+            weights.w_k.i8_row.weights,
+            weights.w_k.i8_row.scales,
+            weights.w_v.i8_row.weights,
+            weights.w_v.i8_row.scales,
+            scratch.q,
+            scratch.k,
+            scratch.v,
+            1,
+            q_dim,
+            kv_dim,
+            cfg.d_model,
+        );
+        lin.stats.int8_matvec_dispatches += 1;
+    } else if (use_nax_f16) {
         const ik = lin.int8.?;
         const x_f16 = lin.f16_scratch.?;
-        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        try kernels.encodeRmsNormToF16(enc, input, weights.attn_norm, x_f16, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, null, scratch.q, seq_len, q_dim, cfg.d_model);
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, null, scratch.k, seq_len, kv_dim, cfg.d_model);
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, null, scratch.v, seq_len, kv_dim, cfg.d_model);
         lin.stats.int8_nax_f16_dispatches += 3;
     } else {
+        try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
         try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
         try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
         try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
     }
     enc.memoryBarrier();
 
-    // 5-6. In-place RoPE on Q and K concurrently
-    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-    try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-    enc.memoryBarrier();
-
-    // 7-8. KV cache append + Causal GQA/MHA SDPA (shared Split-K FlashDecoding when q_len == 1, kv_len >= 512)
+    // 5-8. Fused Q/K RoPE + KV cache append + Causal GQA/MHA SDPA (shared Split-K FlashDecoding when q_len == 1, kv_len >= 512)
     const splitk_splits: usize = if (seq_len == 1)
         if (scratch.splitk) |sk| PhotonKernelLib.splitKNumSplits(@min(kv_len, cache_offset + 1), cfg.n_heads, sk.max_splits) else 1
     else
@@ -698,8 +714,9 @@ fn encodeVanillaLayer(
     if (kv_cache.precision == .i8) {
         const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
         const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-        try kernels.encodeKvCacheAppendI8(
+        try kernels.encodeRopeQkKvAppendI8(
             enc,
+            scratch.q,
             scratch.k,
             scratch.v,
             kv_cache.k_cache,
@@ -707,10 +724,13 @@ fn encodeVanillaLayer(
             ks,
             vs,
             seq_len,
+            cfg.n_heads,
             cfg.n_kv_heads,
             cfg.head_dim,
+            pos_offset,
             cache_offset,
             kv_cache.max_seq,
+            cfg.rope_theta,
         );
         enc.memoryBarrier();
         if (splitk_splits > 1) {
@@ -750,17 +770,21 @@ fn encodeVanillaLayer(
         }
         enc.memoryBarrier();
     } else {
-        try kernels.encodeKvCacheAppend(
+        try kernels.encodeRopeQkKvAppend(
             enc,
+            scratch.q,
             scratch.k,
             scratch.v,
             kv_cache.k_cache,
             kv_cache.v_cache,
             seq_len,
+            cfg.n_heads,
             cfg.n_kv_heads,
             cfg.head_dim,
+            pos_offset,
             cache_offset,
             kv_cache.max_seq,
+            cfg.rope_theta,
         );
         enc.memoryBarrier();
         if (splitk_splits > 1) {
@@ -797,44 +821,99 @@ fn encodeVanillaLayer(
         enc.memoryBarrier();
     }
 
-    // 9. Output projection W_o
-    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
-    enc.memoryBarrier();
+    // 9-16. W_o + residual + FFN RMSNorm + SwiGLU + W_down + residual
+    if (is_i8_m1) {
+        const ik = lin.int8.?;
+        try ik.encodeMatvecPerRowAddResidual(
+            enc,
+            scratch.attn_ctx,
+            weights.w_o.i8_row.weights,
+            weights.w_o.i8_row.scales,
+            null,
+            input,
+            scratch.mid,
+            1,
+            cfg.d_model,
+            q_dim,
+        );
+        lin.stats.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
 
-    // 10. Attention residual add
-    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
-    enc.memoryBarrier();
+        try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
 
-    // 11. FFN RMSNorm
-    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
+        try ik.encodeMatvecSwiGlu(
+            enc,
+            scratch.normed,
+            weights.w_gate.i8_row.weights,
+            weights.w_gate.i8_row.scales,
+            weights.w_up.i8_row.weights,
+            weights.w_up.i8_row.scales,
+            scratch.ffn_gate,
+            1,
+            cfg.d_ff,
+            cfg.d_model,
+        );
+        lin.stats.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
 
-    // 12-13. SwiGLU Gate + Up projections (shared F16 cast once for W8A16 NAX; concurrent)
-    if (use_nax_f16) {
+        try ik.encodeMatvecPerRowAddResidual(
+            enc,
+            scratch.ffn_gate,
+            weights.w_down.i8_row.weights,
+            weights.w_down.i8_row.scales,
+            null,
+            scratch.mid,
+            out,
+            1,
+            cfg.d_model,
+            cfg.d_ff,
+        );
+        lin.stats.int8_matvec_dispatches += 1;
+        enc.memoryBarrier();
+    } else if (use_nax_f16) {
         const ik = lin.int8.?;
         const x_f16 = lin.f16_scratch.?;
-        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
         enc.memoryBarrier();
+
+        try kernels.encodeResidualAddRmsNormToF16(enc, input, scratch.sub_out, weights.ffn_norm, scratch.mid, x_f16, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_gate.i8_row.weights, weights.w_gate.i8_row.scales, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
         try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_up.i8_row.weights, weights.w_up.i8_row.scales, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
         lin.stats.int8_nax_f16_dispatches += 2;
+        enc.memoryBarrier();
+
+        try kernels.encodeSiluMulToF16(enc, scratch.ffn_gate, scratch.ffn_up, x_f16, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
+
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_down.i8_row.weights, weights.w_down.i8_row.scales, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        lin.stats.int8_nax_f16_dispatches += 1;
+        enc.memoryBarrier();
+
+        try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+        enc.memoryBarrier();
     } else {
+        try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+        enc.memoryBarrier();
+
+        try kernels.encodeResidualAddRmsNorm(enc, input, scratch.sub_out, weights.ffn_norm, scratch.mid, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
         try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
         try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        enc.memoryBarrier();
+
+        try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
+
+        try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        enc.memoryBarrier();
+
+        try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+        enc.memoryBarrier();
     }
-    enc.memoryBarrier();
-
-    // 14. SwiGLU activation
-    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
-    enc.memoryBarrier();
-
-    // 15. Down projection W_down
-    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
-    enc.memoryBarrier();
-
-    // 16. FFN residual add
-    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
-    enc.memoryBarrier();
 }
 
 /// Benchmark-only flat vanilla `LlamaForCausalLM` Metal session with identical optimizations

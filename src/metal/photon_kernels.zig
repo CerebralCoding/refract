@@ -234,6 +234,25 @@ pub const LightningIndexerParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const ArgmaxParams = extern struct {
+    count: u32,
+    num_blocks: u32,
+};
+
+pub const RopeQkKvParams = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rope_pos_offset: u32,
+    kv_pos_offset: u32,
+    kv_cap: u32,
+    rope_theta: f32,
+};
+
+pub const ARGMAX_MAX_BLOCKS: usize = 64;
+pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
+
 comptime {
     std.debug.assert(@sizeOf(RmsNormParams) == 16);
     std.debug.assert(@sizeOf(RopeParams) == 24);
@@ -254,6 +273,8 @@ comptime {
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallParams) == 48);
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallPrefillParams) == 48);
     std.debug.assert(@sizeOf(LightningIndexerParams) == 32);
+    std.debug.assert(@sizeOf(ArgmaxParams) == 8);
+    std.debug.assert(@sizeOf(RopeQkKvParams) == 32);
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +377,7 @@ pub const PhotonKernelLib = struct {
     converter_proj_f32: Pipeline,
     kv_cache_append_f32: Pipeline,
     kv_cache_append_strided_tail_f32: Pipeline,
+    kv_cache_append_strided_tail_indexed_f32: Pipeline,
     kv_cache_append_i8_f32: Pipeline,
     causal_sdpa_kv_i8_f32: Pipeline,
     causal_sdpa_kv_i8_prefill_f32: Pipeline,
@@ -371,6 +393,15 @@ pub const PhotonKernelLib = struct {
     causal_sdpa_splitk_part_f32: Pipeline,
     causal_sdpa_splitk_kv_i8_part_f32: Pipeline,
     causal_sdpa_splitk_reduce_f32: Pipeline,
+    argmax_stage1_f32: Pipeline,
+    argmax_stage2_f32: Pipeline,
+    residual_add_rmsnorm_f32: Pipeline,
+    rmsnorm_f32_to_f16: Pipeline,
+    residual_add_rmsnorm_f32_to_f16: Pipeline,
+    silu_mul_f32_to_f16: Pipeline,
+    rope_qk_swa_ring_append_f32: Pipeline,
+    rope_qk_kv_append_f32: Pipeline,
+    rope_qk_kv_append_i8_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -420,6 +451,8 @@ pub const PhotonKernelLib = struct {
         errdefer kv_cache_append_f32.deinit();
         var kv_cache_append_strided_tail_f32 = try library.createPipeline("kv_cache_append_strided_tail_f32");
         errdefer kv_cache_append_strided_tail_f32.deinit();
+        var kv_cache_append_strided_tail_indexed_f32 = try library.createPipeline("kv_cache_append_strided_tail_indexed_f32");
+        errdefer kv_cache_append_strided_tail_indexed_f32.deinit();
 
         var kv_cache_append_i8_f32 = try library.createPipeline("kv_cache_append_i8_f32");
         errdefer kv_cache_append_i8_f32.deinit();
@@ -466,6 +499,33 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_splitk_reduce_f32 = try library.createPipeline("causal_sdpa_splitk_reduce_f32");
         errdefer causal_sdpa_splitk_reduce_f32.deinit();
 
+        var argmax_stage1_f32 = try library.createPipeline("argmax_stage1_f32");
+        errdefer argmax_stage1_f32.deinit();
+
+        var argmax_stage2_f32 = try library.createPipeline("argmax_stage2_f32");
+        errdefer argmax_stage2_f32.deinit();
+
+        var residual_add_rmsnorm_f32 = try library.createPipeline("residual_add_rmsnorm_f32");
+        errdefer residual_add_rmsnorm_f32.deinit();
+
+        var rmsnorm_f32_to_f16 = try library.createPipeline("rmsnorm_f32_to_f16");
+        errdefer rmsnorm_f32_to_f16.deinit();
+
+        var residual_add_rmsnorm_f32_to_f16 = try library.createPipeline("residual_add_rmsnorm_f32_to_f16");
+        errdefer residual_add_rmsnorm_f32_to_f16.deinit();
+
+        var silu_mul_f32_to_f16 = try library.createPipeline("silu_mul_f32_to_f16");
+        errdefer silu_mul_f32_to_f16.deinit();
+
+        var rope_qk_swa_ring_append_f32 = try library.createPipeline("rope_qk_swa_ring_append_f32");
+        errdefer rope_qk_swa_ring_append_f32.deinit();
+
+        var rope_qk_kv_append_f32 = try library.createPipeline("rope_qk_kv_append_f32");
+        errdefer rope_qk_kv_append_f32.deinit();
+
+        var rope_qk_kv_append_i8_f32 = try library.createPipeline("rope_qk_kv_append_i8_f32");
+        errdefer rope_qk_kv_append_i8_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -483,6 +543,7 @@ pub const PhotonKernelLib = struct {
             .converter_proj_f32 = converter_proj_f32,
             .kv_cache_append_f32 = kv_cache_append_f32,
             .kv_cache_append_strided_tail_f32 = kv_cache_append_strided_tail_f32,
+            .kv_cache_append_strided_tail_indexed_f32 = kv_cache_append_strided_tail_indexed_f32,
             .kv_cache_append_i8_f32 = kv_cache_append_i8_f32,
             .causal_sdpa_kv_i8_f32 = causal_sdpa_kv_i8_f32,
             .causal_sdpa_kv_i8_prefill_f32 = causal_sdpa_kv_i8_prefill_f32,
@@ -498,10 +559,28 @@ pub const PhotonKernelLib = struct {
             .causal_sdpa_splitk_part_f32 = causal_sdpa_splitk_part_f32,
             .causal_sdpa_splitk_kv_i8_part_f32 = causal_sdpa_splitk_kv_i8_part_f32,
             .causal_sdpa_splitk_reduce_f32 = causal_sdpa_splitk_reduce_f32,
+            .argmax_stage1_f32 = argmax_stage1_f32,
+            .argmax_stage2_f32 = argmax_stage2_f32,
+            .residual_add_rmsnorm_f32 = residual_add_rmsnorm_f32,
+            .rmsnorm_f32_to_f16 = rmsnorm_f32_to_f16,
+            .residual_add_rmsnorm_f32_to_f16 = residual_add_rmsnorm_f32_to_f16,
+            .silu_mul_f32_to_f16 = silu_mul_f32_to_f16,
+            .rope_qk_swa_ring_append_f32 = rope_qk_swa_ring_append_f32,
+            .rope_qk_kv_append_f32 = rope_qk_kv_append_f32,
+            .rope_qk_kv_append_i8_f32 = rope_qk_kv_append_i8_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.rope_qk_kv_append_i8_f32.deinit();
+        self.rope_qk_kv_append_f32.deinit();
+        self.rope_qk_swa_ring_append_f32.deinit();
+        self.silu_mul_f32_to_f16.deinit();
+        self.residual_add_rmsnorm_f32_to_f16.deinit();
+        self.rmsnorm_f32_to_f16.deinit();
+        self.residual_add_rmsnorm_f32.deinit();
+        self.argmax_stage2_f32.deinit();
+        self.argmax_stage1_f32.deinit();
         self.causal_sdpa_splitk_reduce_f32.deinit();
         self.causal_sdpa_splitk_kv_i8_part_f32.deinit();
         self.causal_sdpa_splitk_part_f32.deinit();
@@ -517,6 +596,7 @@ pub const PhotonKernelLib = struct {
         self.causal_sdpa_kv_i8_prefill_f32.deinit();
         self.causal_sdpa_kv_i8_prefill_mma_f32.deinit();
         self.kv_cache_append_i8_f32.deinit();
+        self.kv_cache_append_strided_tail_indexed_f32.deinit();
         self.kv_cache_append_strided_tail_f32.deinit();
         self.kv_cache_append_f32.deinit();
         self.converter_proj_f32.deinit();
@@ -1094,6 +1174,48 @@ pub const PhotonKernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{ k_in.binding(0), v_in.binding(1), k_cache.binding(2), v_cache.binding(3) },
             &.{BytesBinding.fromValue(KvCacheAppendTailParams, &params, 4)},
+        );
+    }
+
+    /// Writes trailing `keep_tail` rows of each `span_len`-row recall block into arbitrary
+    /// target block slots `dst_slots[bi] * keep_tail` inside `k_cache`/`v_cache`.
+    pub fn encodeKvCacheAppendStridedTailIndexed(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        dst_slots: BufferSlice,
+        num_blocks: usize,
+        span_len: usize,
+        keep_tail: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (num_blocks == 0 or keep_tail == 0) return;
+        if (keep_tail > span_len or n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        const total_out = std.math.mul(usize, num_blocks, keep_tail) catch return error.InvalidTransferRange;
+        if (total_out > max_seq) return error.InvalidTransferRange;
+
+        const kv_row_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.InvalidThreadgroupSize;
+        const params = KvCacheAppendTailParams{
+            .num_blocks = try checkedU32(num_blocks),
+            .span_len = try checkedU32(span_len),
+            .keep_tail = try checkedU32(keep_tail),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .cache_offset = 0,
+            .max_seq = try checkedU32(max_seq),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_row_dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.kv_cache_append_strided_tail_indexed_f32,
+            .{ @intCast(kv_row_dim), @intCast(total_out), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ k_in.binding(0), v_in.binding(1), k_cache.binding(2), v_cache.binding(3), dst_slots.binding(4) },
+            &.{BytesBinding.fromValue(KvCacheAppendTailParams, &params, 5)},
         );
     }
 
@@ -1732,10 +1854,11 @@ pub const PhotonKernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .scale = scale,
         };
+        const tg_x: u64 = if (q_len == 1) 256 else 128;
         try enc.dispatchThreadgroups(
             &self.causal_sdpa_swa_f32,
             .{ @intCast(n_heads), @intCast(q_len), 1 },
-            .{ 128, 1, 1 },
+            .{ tg_x, 1, 1 },
             &.{ q.binding(0), k_pref.binding(1), v_pref.binding(2), k_ring.binding(3), v_ring.binding(4), out.binding(5) },
             &.{BytesBinding.fromValue(CausalSdpaSwaParams, &params, 6)},
         );
@@ -1948,10 +2071,11 @@ pub const PhotonKernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .scale = scale,
         };
+        const tg_x: u64 = if (q_len == 1) 256 else 128;
         try enc.dispatchThreadgroups(
             &self.causal_sdpa_swa_recall_f32,
             .{ @intCast(n_heads), @intCast(q_len), 1 },
-            .{ 128, 1, 1 },
+            .{ tg_x, 1, 1 },
             &.{
                 q.binding(0),
                 k_pref.binding(1),
@@ -2171,6 +2295,304 @@ pub const PhotonKernelLib = struct {
                 out_scores.binding(3),
             },
             &.{BytesBinding.fromValue(LightningIndexerParams, &params, 4)},
+        );
+    }
+
+    /// Encodes 2-stage GPU greedy argmax (`logits[0..count] -> out_tok[0]`) with exact lowest-ID
+    /// tie-breaking and non-finite detection (`0xFFFFFFFF` sentinel).
+    /// Inserts the required memory barrier between stage 1 and stage 2.
+    pub fn encodeArgmax(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        block_vals: BufferSlice,
+        block_idxs: BufferSlice,
+        out_tok: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return error.InvalidThreadgroupSize;
+        const num_blocks: usize = @min(ARGMAX_MAX_BLOCKS, @max(@as(usize, 1), (count + 255) / 256));
+        const params = ArgmaxParams{
+            .count = try checkedU32(count),
+            .num_blocks = try checkedU32(num_blocks),
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.argmax_stage1_f32,
+            .{ @intCast(num_blocks), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ logits.binding(0), block_vals.binding(1), block_idxs.binding(2) },
+            &.{BytesBinding.fromValue(ArgmaxParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.argmax_stage2_f32,
+            .{ 1, 1, 1 },
+            .{ 64, 1, 1 },
+            &.{ block_vals.binding(0), block_idxs.binding(1), out_tok.binding(2) },
+            &.{BytesBinding.fromValue(ArgmaxParams, &params, 3)},
+        );
+    }
+
+    /// Encodes fused residual add + RMSNorm (`out_sum = a + b`, `out_normed = rmsnorm(out_sum)`).
+    pub fn encodeResidualAddRmsNorm(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        a: BufferSlice,
+        b: BufferSlice,
+        weight: BufferSlice,
+        out_sum: BufferSlice,
+        out_normed: BufferSlice,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        if (dim == 0) return error.InvalidThreadgroupSize;
+        const params = RmsNormParams{
+            .rows = try checkedU32(rows),
+            .dim = try checkedU32(dim),
+            .eps = eps,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.residual_add_rmsnorm_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.residual_add_rmsnorm_f32.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+        try enc.dispatchThreadgroups(
+            &self.residual_add_rmsnorm_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ a.binding(0), b.binding(1), weight.binding(2), out_sum.binding(3), out_normed.binding(4) },
+            &.{BytesBinding.fromValue(RmsNormParams, &params, 5)},
+        );
+    }
+
+    /// Encodes fused RMSNorm + FP16 cast for W8A16 NAX prefill.
+    pub fn encodeRmsNormToF16(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        weight: BufferSlice,
+        out_f16: BufferSlice,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        if (dim == 0) return error.InvalidThreadgroupSize;
+        const params = RmsNormParams{
+            .rows = try checkedU32(rows),
+            .dim = try checkedU32(dim),
+            .eps = eps,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.rmsnorm_f32_to_f16.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.rmsnorm_f32_to_f16.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+        try enc.dispatchThreadgroups(
+            &self.rmsnorm_f32_to_f16,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ x.binding(0), weight.binding(1), out_f16.binding(2) },
+            &.{BytesBinding.fromValue(RmsNormParams, &params, 3)},
+        );
+    }
+
+    /// Encodes fused residual add (FP32) + RMSNorm + FP16 cast for W8A16 NAX prefill.
+    pub fn encodeResidualAddRmsNormToF16(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        a: BufferSlice,
+        b: BufferSlice,
+        weight: BufferSlice,
+        out_sum: BufferSlice,
+        out_normed_f16: BufferSlice,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        if (dim == 0) return error.InvalidThreadgroupSize;
+        const params = RmsNormParams{
+            .rows = try checkedU32(rows),
+            .dim = try checkedU32(dim),
+            .eps = eps,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.residual_add_rmsnorm_f32_to_f16.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.residual_add_rmsnorm_f32_to_f16.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+        try enc.dispatchThreadgroups(
+            &self.residual_add_rmsnorm_f32_to_f16,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ a.binding(0), b.binding(1), weight.binding(2), out_sum.binding(3), out_normed_f16.binding(4) },
+            &.{BytesBinding.fromValue(RmsNormParams, &params, 5)},
+        );
+    }
+
+    /// Encodes fused SwiGLU gating + FP16 cast (`out_f16 = half(silu(gate) * up)`).
+    pub fn encodeSiluMulToF16(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        gate: BufferSlice,
+        up: BufferSlice,
+        out_f16: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = ElementwiseParams{ .count = try checkedU32(count) };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.silu_mul_f32_to_f16.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.silu_mul_f32_to_f16,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ gate.binding(0), up.binding(1), out_f16.binding(2) },
+            &.{BytesBinding.fromValue(ElementwiseParams, &params, 3)},
+        );
+    }
+
+    /// Encodes fused Q/K RoPE + SWA ring KV append in ONE dispatch.
+    pub fn encodeRopeQkSwaRingAppend(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_pos_offset: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0 or ring_cap == 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = RopeQkKvParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_pos_offset = try checkedU32(rope_pos_offset),
+            .kv_pos_offset = try checkedU32(start_tok_pos),
+            .kv_cap = try checkedU32(ring_cap),
+            .rope_theta = rope_theta,
+        };
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const total_heads: u64 = @intCast(n_heads + n_kv_heads);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(total_heads, @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.rope_qk_swa_ring_append_f32,
+            .{ half_dim, total_heads, @intCast(seq_len) },
+            .{ tg_x, tg_y, 1 },
+            &.{ q.binding(0), k_in.binding(1), v_in.binding(2), k_ring.binding(3), v_ring.binding(4) },
+            &.{BytesBinding.fromValue(RopeQkKvParams, &params, 5)},
+        );
+    }
+
+    /// Encodes fused Q/K RoPE + linear FP32 KV cache append in ONE dispatch.
+    pub fn encodeRopeQkKvAppend(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_pos_offset: usize,
+        cache_offset: usize,
+        max_seq: usize,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = RopeQkKvParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_pos_offset = try checkedU32(rope_pos_offset),
+            .kv_pos_offset = try checkedU32(cache_offset),
+            .kv_cap = try checkedU32(max_seq),
+            .rope_theta = rope_theta,
+        };
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const total_heads: u64 = @intCast(n_heads + n_kv_heads);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(total_heads, @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.rope_qk_kv_append_f32,
+            .{ half_dim, total_heads, @intCast(seq_len) },
+            .{ tg_x, tg_y, 1 },
+            &.{ q.binding(0), k_in.binding(1), v_in.binding(2), k_cache.binding(3), v_cache.binding(4) },
+            &.{BytesBinding.fromValue(RopeQkKvParams, &params, 5)},
+        );
+    }
+
+    /// Encodes fused Q/K RoPE + linear symmetric INT8 KV cache append in ONE dispatch.
+    pub fn encodeRopeQkKvAppendI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache_i8: BufferSlice,
+        v_cache_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_pos_offset: usize,
+        cache_offset: usize,
+        max_seq: usize,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const simd_w: u64 = self.rope_qk_kv_append_i8_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const params = RopeQkKvParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_pos_offset = try checkedU32(rope_pos_offset),
+            .kv_pos_offset = try checkedU32(cache_offset),
+            .kv_cap = try checkedU32(max_seq),
+            .rope_theta = rope_theta,
+        };
+        const total_heads: u64 = @intCast(n_heads + n_kv_heads);
+        try enc.dispatchThreadgroups(
+            &self.rope_qk_kv_append_i8_f32,
+            .{ total_heads, @intCast(seq_len), 1 },
+            .{ simd_w, 1, 1 },
+            &.{
+                q.binding(0),
+                k_in.binding(1),
+                v_in.binding(2),
+                k_cache_i8.binding(3),
+                v_cache_i8.binding(4),
+                k_scales.binding(5),
+                v_scales.binding(6),
+            },
+            &.{BytesBinding.fromValue(RopeQkKvParams, &params, 7)},
         );
     }
 };
