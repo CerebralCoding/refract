@@ -49,7 +49,6 @@ pub const GenerateOpts = struct {
     kv_quant: metal.KvPrecision = .f32,
     max_tokens: usize = 64,
     release_lower_encoders: bool = false,
-    enable_mtp: bool = false,
     sparse_recall_k: ?u32 = null,
     seed: u64 = 0,
     temperature: f32 = 0.0,
@@ -88,7 +87,6 @@ pub const ParityOpts = struct {
     mode: generation.GenerationMode = .hier_gen,
     max_tokens: usize = 16,
     release_lower_encoders: bool = false,
-    enable_mtp: bool = false,
     sparse_recall_k: ?u32 = null,
     max_abs_tolerance: f32 = 1e-4,
 };
@@ -221,10 +219,6 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--release-lower-encoders")) {
                 opts.release_lower_encoders = true;
-            } else if (std.mem.eql(u8, flag, "--mtp")) {
-                opts.enable_mtp = true;
-            } else if (std.mem.eql(u8, flag, "--no-mtp")) {
-                opts.enable_mtp = false;
             } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
@@ -292,10 +286,6 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--release-lower-encoders")) {
                 opts.release_lower_encoders = true;
-            } else if (std.mem.eql(u8, flag, "--mtp")) {
-                opts.enable_mtp = true;
-            } else if (std.mem.eql(u8, flag, "--no-mtp")) {
-                opts.enable_mtp = false;
             } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
@@ -357,8 +347,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --kv-quant <f32|i8>                    Coarse encoder KV cache precision on Metal (default: f32)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
         \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
-        \\  --mtp / --no-mtp                       Enable/disable lossless dec[1] MTP self-speculation (default: off; opt-in via --mtp)
-        \\  --sparse-recall-k <K>                  Override enc[L]-indexed sparse fine-block recall top-K (0=off, 1..64; SWA models only)
+        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; requires SWA + Lightning Indexer)
         \\  --seed <S>                             Deterministic sampler seed (default: 0)
         \\  --temp <T>                             Sampling temperature; 0 = greedy (default: 0)
         \\  --top-k <K>                            Top-k cutoff (requires K >= 1)
@@ -370,8 +359,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
         \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
-        \\  --mtp / --no-mtp                       Enable/disable lossless dec[1] MTP self-speculation (default: off; opt-in via --mtp)
-        \\  --sparse-recall-k <K>                  Override enc[L]-indexed sparse fine-block recall top-K (0=off, 1..64; SWA models only)
+        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; requires SWA + Lightning Indexer)
         \\
     , .{build_options.refract_version});
 }
@@ -525,24 +513,6 @@ fn printCounters(out: *Io.Writer, counters: *const generation.GenerationCounters
             counters.moe_expert_decode_dispatches,
         });
     }
-    if (counters.mtp_verify_steps > 0) {
-        try out.print("counters.mtp                   : verify_steps={d} draft_tokens={d} accepted_tokens={d} accept_rate={d:.2}% tok_per_step={d:.3}\n", .{
-            counters.mtp_verify_steps,
-            counters.mtp_draft_tokens,
-            counters.mtp_accepted_tokens,
-            counters.mtpAcceptRate() * 100.0,
-            counters.mtpTokensPerStep(),
-        });
-        try out.print("counters.mtp_heads             :", .{});
-        for (0..photon.MAX_MTP_HEADS) |h| {
-            const drafts = counters.mtp_head_drafts[h];
-            if (drafts == 0) continue;
-            const acc = counters.mtp_head_accepted[h];
-            const pct: f64 = 100.0 * @as(f64, @floatFromInt(acc)) / @as(f64, @floatFromInt(drafts));
-            try out.print(" +{d}={d}/{d} ({d:.1}%)", .{ h + 1, acc, drafts, pct });
-        }
-        try out.print("\n", .{});
-    }
 }
 
 pub fn countersEqual(
@@ -559,9 +529,6 @@ pub fn countersEqual(
         a.fallback_reencode_count != b.fallback_reencode_count or
         a.fallback_to_hiergen_count != b.fallback_to_hiergen_count or
         a.fallback_reason != b.fallback_reason or
-        a.mtp_verify_steps != b.mtp_verify_steps or
-        a.mtp_draft_tokens != b.mtp_draft_tokens or
-        a.mtp_accepted_tokens != b.mtp_accepted_tokens or
         a.recall_materializations != b.recall_materializations or
         a.moe_router_dispatches != b.moe_router_dispatches or
         a.moe_router_prefill_dispatches != b.moe_router_prefill_dispatches or
@@ -571,13 +538,6 @@ pub fn countersEqual(
         a.moe_expert_decode_dispatches != b.moe_expert_decode_dispatches)
     {
         return false;
-    }
-    for (0..photon.MAX_MTP_HEADS) |h| {
-        if (a.mtp_head_drafts[h] != b.mtp_head_drafts[h] or
-            a.mtp_head_accepted[h] != b.mtp_head_accepted[h])
-        {
-            return false;
-        }
     }
     for (0..num_levels) |lvl| {
         if (a.enc_prefill_invocations[lvl] != b.enc_prefill_invocations[lvl] or
@@ -767,19 +727,14 @@ pub fn inspectReader(
     if (meta.local_swa_window > 0) {
         try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
             meta.local_swa_window,
-            @as(u64, meta.local_swa_window) + 1 + @as(u64, meta.mtp_num_heads),
+            @as(u64, meta.local_swa_window) + 1,
         });
     }
     if (meta.sparse_recall_top_k > 0) {
         var meta_stride: u64 = 1;
         for (0..meta.num_levels) |lvl| meta_stride *= meta.levels[lvl].chunk_size;
-        const router_label: []const u8 = if (meta.lightning_indexer_dim > 0)
-            "lightning-indexer 3-branch recall"
-        else
-            "enc[L]-indexed 3-branch recall";
-        try out.print("sparse_recall_top_k            : {d} ({s}, <= {d} raw tokens)\n", .{
+        try out.print("sparse_recall_top_k            : {d} (lightning-indexer 3-branch recall, <= {d} raw tokens)\n", .{
             meta.sparse_recall_top_k,
-            router_label,
             @as(u64, meta.sparse_recall_top_k) * meta_stride,
         });
     }
@@ -804,32 +759,6 @@ pub fn inspectReader(
             meta.moe_norm_topk_prob,
             meta_stride,
         });
-    }
-    if (meta.mtp_num_heads > 0) {
-        const mtp_params: u64 = @as(u64, meta.mtp_num_heads) * @as(u64, meta.dec_embed_dim) * 2 * @as(u64, meta.dec_embed_dim);
-        try out.print("mtp_num_heads                  : {d} (dec[1] parallel chunk-conditioned MTP, +{d} params)\n", .{
-            meta.mtp_num_heads,
-            mtp_params,
-        });
-    }
-    if (meta.top_encoder_loops > 1) {
-        if (meta.dtype == .f32) {
-            const in_bytes = try reader.tensorBytes("top_enc_loop.in_alpha");
-            const out_bytes = try reader.tensorBytes("top_enc_loop.out_alpha");
-            const in_alpha: f32 = @bitCast(std.mem.readInt(u32, in_bytes[0..4], .little));
-            const out_alpha: f32 = @bitCast(std.mem.readInt(u32, out_bytes[0..4], .little));
-            const g_in: f32 = 1.0 / (1.0 + @exp(-in_alpha));
-            const g_out: f32 = std.math.tanh(out_alpha);
-            try out.print("top_encoder_loops              : {d} (LPT shared-KV, in_alpha={d:.4} g_in={d:.4}, out_alpha={d:.4} g_out={d:.4})\n", .{
-                meta.top_encoder_loops,
-                in_alpha,
-                g_in,
-                out_alpha,
-                g_out,
-            });
-        } else {
-            try out.print("top_encoder_loops              : {d} (LPT shared-KV)\n", .{meta.top_encoder_loops});
-        }
     }
 
     for (0..meta.num_levels) |lvl| {
@@ -956,7 +885,6 @@ pub fn generateFromReaderWithTokenizer(
         // Retain during prefill when --release-lower-encoders is requested so we can measure
         // the exact combined session+weights release transition right after prefill.
         .retain_encoder_for_multiturn = opts.release_lower_encoders,
-        .enable_mtp = opts.enable_mtp,
         .sparse_recall_top_k_override = opts.sparse_recall_k,
         .sampling = sampling,
     };
@@ -1108,7 +1036,7 @@ pub fn generateFromReaderWithTokenizer(
                 if (weights.config.local_swa_window > 0) {
                     try out.print("memory.swa_ring_bytes          : window={d} ring_slots={d} logical={d} alloc={d}\n", .{
                         weights.config.local_swa_window,
-                        @as(u64, weights.config.local_swa_window) + 1 + @as(u64, weights.config.mtp_num_heads),
+                        @as(u64, weights.config.local_swa_window) + 1,
                         session.swaKvLogicalBytes(),
                         session.swaKvAllocatedBytes(),
                     });
@@ -1319,7 +1247,6 @@ pub fn parityFromReaderWithTokenizer(
         .eos_token_id = eos_id,
         .ignore_eos = false,
         .retain_encoder_for_multiturn = opts.release_lower_encoders,
-        .enable_mtp = opts.enable_mtp,
         .sparse_recall_top_k_override = opts.sparse_recall_k,
         .sampling = .{ .mode = .greedy, .seed = 0 },
     };

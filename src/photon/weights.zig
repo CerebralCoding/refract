@@ -606,10 +606,6 @@ pub const PhotonWeights = struct {
     dec_embed: HostTensor, // [V, D_0_dec] (untied)
     lm_head: HostTensor, // [V, D_0_dec] (untied)
     start_latent: ?HostTensor, // [D_L] when start_latent_mode == .learned
-    top_enc_loop_in_alpha: ?HostTensor = null, // [1] when top_encoder_loops > 1 (init 0 -> sigmoid=0.5)
-    top_enc_loop_out_alpha: ?HostTensor = null, // [1] when top_encoder_loops > 1 (init 0 -> tanh=0.0)
-    /// Optional parallel MTP projection matrices `[D_0_dec, 2 * D_0_dec]` for `i in 0..mtp_num_heads` (ADR-0005).
-    mtp_head_projs: ?[]HostTensor = null,
     /// Optional trainable Lightning Indexer weights (ADR-0007): present iff `lightning_indexer_dim > 0`.
     indexer_w_q: ?HostTensor = null, // [D_idx, D_L]
     indexer_w_k: ?HostTensor = null, // [D_idx, D_L]
@@ -631,38 +627,6 @@ pub const PhotonWeights = struct {
             .zeros => null,
         };
         errdefer if (start_latent) |*sl| sl.deinit();
-
-        var top_enc_loop_in_alpha: ?HostTensor = if (cfg.top_encoder_loops > 1)
-            try HostTensor.allocZeroed(allocator, .f32, &.{1})
-        else
-            null;
-        errdefer if (top_enc_loop_in_alpha) |*t| t.deinit();
-
-        var top_enc_loop_out_alpha: ?HostTensor = if (cfg.top_encoder_loops > 1)
-            try HostTensor.allocZeroed(allocator, .f32, &.{1})
-        else
-            null;
-        errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
-
-        const mtp_head_projs: ?[]HostTensor = if (cfg.mtp_num_heads > 0) blk: {
-            const k: usize = @intCast(cfg.mtp_num_heads);
-            const projs = try allocator.alloc(HostTensor, k);
-            var mtp_init: usize = 0;
-            errdefer {
-                for (projs[0..mtp_init]) |*p| p.deinit();
-                allocator.free(projs);
-            }
-            const d_dec = cfg.d0Dec();
-            for (projs) |*p| {
-                p.* = try HostTensor.allocZeroed(allocator, .f32, &.{ d_dec, 2 * d_dec });
-                mtp_init += 1;
-            }
-            break :blk projs;
-        } else null;
-        errdefer if (mtp_head_projs) |projs| {
-            for (projs) |*p| p.deinit();
-            allocator.free(projs);
-        };
 
         var indexer_w_q: ?HostTensor = if (cfg.lightning_indexer_dim > 0)
             try HostTensor.allocZeroed(allocator, .f32, &.{ @as(usize, cfg.lightning_indexer_dim), cfg.d_model })
@@ -703,9 +667,6 @@ pub const PhotonWeights = struct {
             .dec_embed = dec_embed,
             .lm_head = lm_head,
             .start_latent = start_latent,
-            .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
-            .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
-            .mtp_head_projs = mtp_head_projs,
             .indexer_w_q = indexer_w_q,
             .indexer_w_k = indexer_w_k,
             .indexer_w_head = indexer_w_head,
@@ -726,36 +687,6 @@ pub const PhotonWeights = struct {
         else
             null;
         errdefer if (start_latent) |*sl| sl.deinit();
-
-        var top_enc_loop_in_alpha: ?HostTensor = if (self.top_enc_loop_in_alpha) |*t|
-            try cloneHostTensor(allocator, t)
-        else
-            null;
-        errdefer if (top_enc_loop_in_alpha) |*t| t.deinit();
-
-        var top_enc_loop_out_alpha: ?HostTensor = if (self.top_enc_loop_out_alpha) |*t|
-            try cloneHostTensor(allocator, t)
-        else
-            null;
-        errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
-
-        const mtp_head_projs: ?[]HostTensor = if (self.mtp_head_projs) |src_projs| blk: {
-            const projs = try allocator.alloc(HostTensor, src_projs.len);
-            var mtp_init: usize = 0;
-            errdefer {
-                for (projs[0..mtp_init]) |*p| p.deinit();
-                allocator.free(projs);
-            }
-            for (src_projs, 0..) |*src_p, i| {
-                projs[i] = try cloneHostTensor(allocator, src_p);
-                mtp_init += 1;
-            }
-            break :blk projs;
-        } else null;
-        errdefer if (mtp_head_projs) |projs| {
-            for (projs) |*p| p.deinit();
-            allocator.free(projs);
-        };
 
         var indexer_w_q: ?HostTensor = if (self.indexer_w_q) |*t|
             try cloneHostTensor(allocator, t)
@@ -794,9 +725,6 @@ pub const PhotonWeights = struct {
             .dec_embed = dec_embed,
             .lm_head = lm_head,
             .start_latent = start_latent,
-            .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
-            .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
-            .mtp_head_projs = mtp_head_projs,
             .indexer_w_q = indexer_w_q,
             .indexer_w_k = indexer_w_k,
             .indexer_w_head = indexer_w_head,
@@ -809,12 +737,6 @@ pub const PhotonWeights = struct {
         self.dec_embed.deinit();
         self.lm_head.deinit();
         if (self.start_latent) |*sl| sl.deinit();
-        if (self.top_enc_loop_in_alpha) |*t| t.deinit();
-        if (self.top_enc_loop_out_alpha) |*t| t.deinit();
-        if (self.mtp_head_projs) |projs| {
-            for (projs) |*p| p.deinit();
-            self.allocator.free(projs);
-        }
         if (self.indexer_w_q) |*t| t.deinit();
         if (self.indexer_w_k) |*t| t.deinit();
         if (self.indexer_w_head) |*t| t.deinit();
@@ -829,17 +751,6 @@ pub const PhotonWeights = struct {
         sum += @intCast(self.lm_head.desc.numel() catch unreachable);
         if (self.start_latent) |*sl| {
             sum += @intCast(sl.desc.numel() catch unreachable);
-        }
-        if (self.top_enc_loop_in_alpha) |*t| {
-            sum += @intCast(t.desc.numel() catch unreachable);
-        }
-        if (self.top_enc_loop_out_alpha) |*t| {
-            sum += @intCast(t.desc.numel() catch unreachable);
-        }
-        if (self.mtp_head_projs) |projs| {
-            for (projs) |*p| {
-                sum += @intCast(p.desc.numel() catch unreachable);
-            }
         }
         if (self.indexer_w_q) |*t| {
             sum += @intCast(t.desc.numel() catch unreachable);

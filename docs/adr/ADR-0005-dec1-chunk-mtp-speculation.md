@@ -1,6 +1,6 @@
 # ADR-0005: `dec[1]` Parallel Chunk-Conditioned MTP Self-Speculation
 
-- **Status:** Accepted (Opt-In via `--mtp`)
+- **Status:** Superseded / Pruned from runtime (see git history & `research/HILLCLIMB.md`; flag bit `1 << 4` retired as `FLAG_RETIRED_MTP_HEADS`; coalesced small-M Metal kernels retained)
 - **Date:** 2026-12-08
 - **Applies to:** Refract-v2 (`RFRT` v2, `dec[1]` generation runtime, frozen-backbone MTP trainer)
 

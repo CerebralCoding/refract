@@ -213,15 +213,15 @@ pub fn forward(
 
     const effective_recall_k: u32 = options.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
     if (effective_recall_k > config_mod.MAX_SPARSE_RECALL_K) return error.InvalidHyperparameter;
-    if (effective_recall_k > 0 and cfg.local_swa_window == 0) return error.InvalidHyperparameter;
+    if (effective_recall_k > 0 and (cfg.local_swa_window == 0 or cfg.lightning_indexer_dim == 0)) return error.InvalidHyperparameter;
 
-    var top_enc_avg_probs: []f32 = &.{};
-    defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
-    const use_lightning_indexer = effective_recall_k > 0 and cfg.lightning_indexer_dim > 0;
+    var indexer_scores: []f32 = &.{};
+    defer if (indexer_scores.len > 0) allocator.free(indexer_scores);
+    const use_lightning_indexer = effective_recall_k > 0;
 
     if (seq_len > 0) {
-        if (effective_recall_k > 0 and q_counts[num_levels] > 0) {
-            top_enc_avg_probs = try allocator.alloc(f32, q_counts[num_levels] * q_counts[num_levels]);
+        if (use_lightning_indexer and q_counts[num_levels] > 0) {
+            indexer_scores = try allocator.alloc(f32, q_counts[num_levels] * q_counts[num_levels]);
         }
         // 1. Token embeddings (strictly untied enc_embed vs dec_embed).
         const enc_emb_table = try weights.enc_embed.asSliceConst(f32);
@@ -258,35 +258,16 @@ pub fn forward(
                 agg_slice,
             );
 
-            const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0 and !use_lightning_indexer) top_enc_avg_probs else null;
-            if (lvl == num_levels - 1 and cfg.top_encoder_loops > 1) {
-                const in_alpha = (try weights.top_enc_loop_in_alpha.?.asSliceConst(f32))[0];
-                const out_alpha = (try weights.top_enc_loop_out_alpha.?.asSliceConst(f32))[0];
-                try ops.loopedEncoderStackForwardWithLastAvgProbs(
-                    allocator,
-                    cfg,
-                    &weights.levels[lvl].encoder,
-                    agg_slice,
-                    num_full,
-                    0,
-                    in_alpha,
-                    out_alpha,
-                    enc_slice,
-                    want_top_probs,
-                );
-            } else {
-                try ops.transformerStackForwardWithLastAvgProbs(
-                    allocator,
-                    cfg,
-                    &weights.levels[lvl].encoder,
-                    agg_slice,
-                    num_full,
-                    0,
-                    enc_slice,
-                    want_top_probs,
-                );
-            }
-            if (lvl == num_levels - 1 and use_lightning_indexer and top_enc_avg_probs.len > 0) {
+            try ops.transformerStackForward(
+                allocator,
+                cfg,
+                &weights.levels[lvl].encoder,
+                agg_slice,
+                num_full,
+                0,
+                enc_slice,
+            );
+            if (lvl == num_levels - 1 and use_lightning_indexer and indexer_scores.len > 0) {
                 const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
                 const dh_idx: usize = @as(usize, cfg.lightning_indexer_dim) / h_idx;
                 try ops.lightningIndexerScoresFromStates(
@@ -299,7 +280,7 @@ pub fn forward(
                     d_model,
                     h_idx,
                     dh_idx,
-                    top_enc_avg_probs,
+                    indexer_scores,
                 );
             }
         }
@@ -375,7 +356,7 @@ pub fn forward(
                 var recall_ctx: ?ops.SwaRecallContext = null;
                 var max_recall_toks: usize = 0;
 
-                if (effective_recall_k > 0 and num_tokens > 0 and top_enc_avg_probs.len > 0) {
+                if (effective_recall_k > 0 and num_tokens > 0 and indexer_scores.len > 0) {
                     const meta_size = try cfg.metaContextSize();
                     const num_metas = ((num_tokens - 1) / meta_size) + 1;
                     const max_elig = ops.eligibleRecallBlockCount(num_metas - 1, meta_size, cfg.local_swa_window);
@@ -390,7 +371,7 @@ pub fn forward(
                         for (1..num_metas) |g| {
                             const elig = ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
                             if (elig == 0) continue;
-                            const score_row = top_enc_avg_probs[(g - 1) * q_top .. g * q_top];
+                            const score_row = indexer_scores[(g - 1) * q_top .. g * q_top];
                             const dst = meta_sel_blocks[g * k_blk .. (g + 1) * k_blk];
                             const n_sel = ops.selectTopKRecallBlocks(score_row, elig, k_blk, dst);
                             meta_sel_counts[g] = @intCast(n_sel);

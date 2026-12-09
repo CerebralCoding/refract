@@ -31,7 +31,6 @@ fn cachedCausalAttention(
     head_dim: usize,
     rope_theta: f32,
     out: []f32,
-    avg_probs_out: ?[]f32,
 ) Error!void {
     std.debug.assert(x.len == new_len * d_model and out.len == new_len * d_model);
     if (new_len == 0) return;
@@ -39,16 +38,11 @@ fn cachedCausalAttention(
     const cache_len = cache.len;
     const total_len = std.math.add(usize, cache_len, new_len) catch return error.KvCacheOverflow;
     if (total_len > cache.capacity) return error.KvCacheOverflow;
-    if (avg_probs_out) |ap| {
-        std.debug.assert(ap.len == new_len * total_len);
-        @memset(ap, 0.0);
-    }
 
     const q_dim = n_heads * head_dim;
     const kv_dim = n_kv_heads * head_dim;
     const group_size = n_heads / n_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(n_heads));
 
     const q_buf = try allocator.alloc(f32, new_len * q_dim);
     defer allocator.free(q_buf);
@@ -106,9 +100,6 @@ fn cachedCausalAttention(
             @memset(out_head, 0.0);
             for (0..abs_q + 1) |k_pos| {
                 const prob = scores[k_pos] * inv_sum;
-                if (avg_probs_out) |ap| {
-                    ap[q_idx * total_len + k_pos] += prob * inv_heads;
-                }
                 const v_vec = v_layer[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |d| {
                     out_head[d] += prob * v_vec[d];
@@ -146,20 +137,6 @@ pub fn cachedTransformerStackForwardAtPos(
     rope_pos_offset: usize,
     out: []f32,
 ) Error!void {
-    return cachedTransformerStackForwardAtPosWithLastAvgProbs(allocator, cfg, stack, cache, input, new_len, rope_pos_offset, out, null);
-}
-
-pub fn cachedTransformerStackForwardAtPosWithLastAvgProbs(
-    allocator: std.mem.Allocator,
-    cfg: *const PhotonConfig,
-    stack: *const TransformerStackWeights,
-    cache: *KvCache,
-    input: []const f32,
-    new_len: usize,
-    rope_pos_offset: usize,
-    out: []f32,
-    last_avg_probs_out: ?[]f32,
-) Error!void {
     const d = cfg.d_model;
     std.debug.assert(input.len == new_len * d and out.len == new_len * d);
     if (new_len == 0) return;
@@ -183,7 +160,6 @@ pub fn cachedTransformerStackForwardAtPosWithLastAvgProbs(
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
 
-        const is_last = (layer_idx + 1 == stack.layers.len);
         ops.rmsNormRows(h, attn_norm, cfg.norm_eps, new_len, d, normed);
         try cachedCausalAttention(
             allocator,
@@ -202,7 +178,6 @@ pub fn cachedTransformerStackForwardAtPosWithLastAvgProbs(
             cfg.head_dim,
             cfg.rope_theta,
             sub_out,
-            if (is_last) last_avg_probs_out else null,
         );
         for (0..new_len * d) |i| {
             h[i] += sub_out[i];
@@ -223,96 +198,7 @@ pub fn cachedTransformerStackForwardAtPosWithLastAvgProbs(
     ops.rmsNormRows(h, final_norm, cfg.norm_eps, new_len, d, out);
 }
 
-/// Read-only shared-KV causal attention for LPT Recursion-1 loops `r = 1 .. R - 1` (ADR-0004).
-/// Assumes loop `0` already appended `[old_len .. old_len + new_len)` into `cache` (so `cache.len == old_len + new_len`).
-/// Computes ONLY `Q_r` + RoPE at `old_len` and attends causally (`0 .. old_len + q_idx`), NEVER mutating `cache`.
-fn cachedCausalAttentionSharedKv(
-    allocator: std.mem.Allocator,
-    x: []const f32,
-    w_q: []const f32,
-    w_o: []const f32,
-    cache: *const KvCache,
-    layer_idx: usize,
-    old_len: usize,
-    new_len: usize,
-    d_model: usize,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    rope_theta: f32,
-    out: []f32,
-    avg_probs_out: ?[]f32,
-) Error!void {
-    std.debug.assert(x.len == new_len * d_model and out.len == new_len * d_model);
-    if (new_len == 0) return;
-
-    const total_len = old_len + new_len;
-    std.debug.assert(cache.len == total_len);
-    if (avg_probs_out) |ap| {
-        std.debug.assert(ap.len == new_len * total_len);
-        @memset(ap, 0.0);
-    }
-
-    const q_dim = n_heads * head_dim;
-    const group_size = n_heads / n_kv_heads;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(n_heads));
-
-    const q_buf = try allocator.alloc(f32, new_len * q_dim);
-    defer allocator.free(q_buf);
-    const ctx_buf = try allocator.alloc(f32, new_len * q_dim);
-    defer allocator.free(ctx_buf);
-    const scores = try allocator.alloc(f32, total_len);
-    defer allocator.free(scores);
-
-    ops.linear(x, w_q, null, new_len, d_model, q_dim, q_buf);
-    ops.applyRopeInPlace(q_buf, new_len, n_heads, head_dim, old_len, rope_theta);
-
-    const k_layer = cache.layerKConst(layer_idx);
-    const v_layer = cache.layerVConst(layer_idx);
-
-    for (0..new_len) |q_idx| {
-        const abs_q = old_len + q_idx;
-        for (0..n_heads) |h| {
-            const kv_h = h / group_size;
-            const q_vec = q_buf[(q_idx * n_heads + h) * head_dim ..][0..head_dim];
-
-            var max_score: f32 = -std.math.inf(f32);
-            for (0..abs_q + 1) |k_pos| {
-                const k_vec = k_layer[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                var dot: f32 = 0.0;
-                for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
-                const s = dot * scale;
-                scores[k_pos] = s;
-                if (s > max_score) max_score = s;
-            }
-
-            var sum_exp: f32 = 0.0;
-            for (0..abs_q + 1) |k_pos| {
-                const e = @exp(scores[k_pos] - max_score);
-                scores[k_pos] = e;
-                sum_exp += e;
-            }
-            const inv_sum = 1.0 / sum_exp;
-
-            const out_head = ctx_buf[(q_idx * n_heads + h) * head_dim ..][0..head_dim];
-            @memset(out_head, 0.0);
-            for (0..abs_q + 1) |k_pos| {
-                const prob = scores[k_pos] * inv_sum;
-                if (avg_probs_out) |ap| {
-                    ap[q_idx * total_len + k_pos] += prob * inv_heads;
-                }
-                const v_vec = v_layer[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
-            }
-        }
-    }
-
-    ops.linear(ctx_buf, w_o, null, new_len, q_dim, d_model, out);
-}
-
-/// Runs encoder level `lvl` against `cache`, automatically applying LPT Recursion-1 shared-KV
-/// looping when `lvl == cfg.num_levels - 1 and cfg.top_encoder_loops > 1` (ADR-0004).
+/// Runs encoder level `lvl` incrementally against `cache`.
 pub fn cachedEncoderStackForward(
     allocator: std.mem.Allocator,
     cfg: *const PhotonConfig,
@@ -324,98 +210,9 @@ pub fn cachedEncoderStackForward(
     new_len: usize,
     out: []f32,
 ) Error!void {
-    return cachedEncoderStackForwardWithLastAvgProbs(allocator, cfg, weights_ref, lvl, stack, cache, input, new_len, out, null);
-}
-
-pub fn cachedEncoderStackForwardWithLastAvgProbs(
-    allocator: std.mem.Allocator,
-    cfg: *const PhotonConfig,
-    weights_ref: session_mod.WeightsRef,
-    lvl: usize,
-    stack: *const TransformerStackWeights,
-    cache: *KvCache,
-    input: []const f32,
-    new_len: usize,
-    out: []f32,
-    last_avg_probs_out: ?[]f32,
-) Error!void {
-    if (lvl != cfg.num_levels - 1 or cfg.top_encoder_loops <= 1 or new_len == 0) {
-        return cachedTransformerStackForwardAtPosWithLastAvgProbs(allocator, cfg, stack, cache, input, new_len, cache.len, out, last_avg_probs_out);
-    }
-
-    const old_len = cache.len;
-    const d = cfg.d_model;
-    const elems = new_len * d;
-    std.debug.assert(input.len == elems and out.len == elems);
-
-    const in_alpha = (try weights_ref.topEncLoopInAlpha().?.asSliceConst(f32))[0];
-    const out_alpha = (try weights_ref.topEncLoopOutAlpha().?.asSliceConst(f32))[0];
-    const g_in = ops.sigmoid(in_alpha);
-    const g_out = std.math.tanh(out_alpha);
-
-    const h_cur = try allocator.alloc(f32, elems);
-    defer allocator.free(h_cur);
-    const work = try allocator.alloc(f32, elems);
-    defer allocator.free(work);
-    const normed = try allocator.alloc(f32, elems);
-    defer allocator.free(normed);
-    const sub_out = try allocator.alloc(f32, elems);
-    defer allocator.free(sub_out);
-    const enc_out = try allocator.alloc(f32, elems);
-    defer allocator.free(enc_out);
-
-    // Loop r = 0: full stack writing KV^(L) at [old_len .. old_len + new_len) -> h_1 in `h_cur`.
-    try cachedTransformerStackForward(allocator, cfg, stack, cache, input, new_len, h_cur);
-
-    const final_norm = try stack.final_norm.asSliceConst(f32);
-    const loops: usize = cfg.top_encoder_loops;
-    for (1..loops) |loop_r| {
-        const is_last_loop = (loop_r + 1 == loops);
-        const one_minus_gin = 1.0 - g_in;
-        for (0..elems) |i| {
-            work[i] = one_minus_gin * input[i] + g_in * h_cur[i];
-        }
-
-        for (stack.layers, 0..) |*layer, layer_idx| {
-            const attn_norm = try layer.attn_norm.asSliceConst(f32);
-            const w_q = try layer.w_q.asSliceConst(f32);
-            const w_o = try layer.w_o.asSliceConst(f32);
-            const is_last_layer = (layer_idx + 1 == stack.layers.len);
-
-            ops.rmsNormRows(work, attn_norm, cfg.norm_eps, new_len, d, normed);
-            try cachedCausalAttentionSharedKv(
-                allocator,
-                normed,
-                w_q,
-                w_o,
-                cache,
-                layer_idx,
-                old_len,
-                new_len,
-                d,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                cfg.rope_theta,
-                sub_out,
-                if (is_last_loop and is_last_layer) last_avg_probs_out else null,
-            );
-            for (0..elems) |i| work[i] += sub_out[i];
-
-            const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
-
-            ops.rmsNormRows(work, ffn_norm, cfg.norm_eps, new_len, d, normed);
-            try ops.layerFfnForward(allocator, cfg, layer, normed, new_len, sub_out);
-            for (0..elems) |i| work[i] += sub_out[i];
-        }
-
-        ops.rmsNormRows(work, final_norm, cfg.norm_eps, new_len, d, enc_out);
-        for (0..elems) |i| {
-            h_cur[i] = h_cur[i] + g_out * (enc_out[i] - h_cur[i]);
-        }
-    }
-
-    @memcpy(out, h_cur);
+    _ = weights_ref;
+    _ = lvl;
+    return cachedTransformerStackForwardAtPos(allocator, cfg, stack, cache, input, new_len, cache.len, out);
 }
 
 /// Selects the deterministic top-K historical meta-contexts strictly outside `swa_window`
@@ -706,176 +503,6 @@ pub fn stepSwaDec0Token(
     ops.rmsNormVec(h, final_norm, cfg.norm_eps, out_vec);
 }
 
-/// Batched split-region SWA verification step for `dec[1]` (`M = 1 .. 1 + K`, ADR-0005).
-/// Runs `M` consecutive candidate tokens `[tok_0 .. tok_{M-1}]` at global positions `p_start .. p_start + M - 1`
-/// (RoPE `p + R_1`) in one pass against ephemeral `U_k` + persistent `swa_kv` ring (`ring_cap = W + 1 + K`),
-/// producing bit-identical outputs to calling `stepSwaDec0Token` sequentially `M` times.
-/// Does NOT advance `session.swa_tokens_written` or `swa_cache.len` — caller commits the accepted prefix `n_ingested`!
-pub fn stepSwaDec0TokensBatch(
-    session: *GenerationSession,
-    tok_embs: []const f32,
-    m: usize,
-    out_vecs: []f32,
-) Error!void {
-    try ensureRecallKvMaterialized(session);
-    const allocator = session.allocator;
-    const cfg = session.modelConfig();
-    const stack = session.weights_ref.decoder(0);
-    const d = cfg.d_model;
-    const r_1 = cfg.prefix_lens[0];
-    const swa_window: usize = cfg.local_swa_window;
-    std.debug.assert(swa_window > 0 and m >= 1 and tok_embs.len == m * d and out_vecs.len == m * d);
-
-    const pref_cache = &session.dec_kv[0];
-    std.debug.assert(pref_cache.len == r_1);
-    const swa_cache = &(session.swa_kv.?);
-    const ring_cap = swa_cache.capacity;
-    // Strict ring isolation guarantee (ADR-0005): writing `m` tokens must never overwrite live `[p_start - W .. p_start - 1]`.
-    std.debug.assert(ring_cap >= swa_window + m);
-    const recall_len: usize = if (session.recall_kv) |*rkv| rkv.len else 0;
-
-    const p_start = session.swa_tokens_written;
-    const n_heads = cfg.n_heads;
-    const n_kv_heads = cfg.n_kv_heads;
-    const head_dim = cfg.head_dim;
-    const q_dim = n_heads * head_dim;
-    const kv_dim = n_kv_heads * head_dim;
-    const group_size = n_heads / n_kv_heads;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-
-    const h = try allocator.alloc(f32, m * d);
-    defer allocator.free(h);
-    const normed = try allocator.alloc(f32, m * d);
-    defer allocator.free(normed);
-    const sub_out = try allocator.alloc(f32, m * d);
-    defer allocator.free(sub_out);
-    const q_buf = try allocator.alloc(f32, m * q_dim);
-    defer allocator.free(q_buf);
-    const k_buf = try allocator.alloc(f32, m * kv_dim);
-    defer allocator.free(k_buf);
-    const v_buf = try allocator.alloc(f32, m * kv_dim);
-    defer allocator.free(v_buf);
-    const ctx_buf = try allocator.alloc(f32, m * q_dim);
-    defer allocator.free(ctx_buf);
-    const scores = try allocator.alloc(f32, r_1 + recall_len + swa_window + 1);
-    defer allocator.free(scores);
-
-    @memcpy(h, tok_embs);
-
-    for (stack.layers, 0..) |*layer, layer_idx| {
-        const attn_norm = try layer.attn_norm.asSliceConst(f32);
-        const w_q = try layer.w_q.asSliceConst(f32);
-        const w_k = try layer.w_k.asSliceConst(f32);
-        const w_v = try layer.w_v.asSliceConst(f32);
-        const w_o = try layer.w_o.asSliceConst(f32);
-
-        ops.rmsNormRows(h, attn_norm, cfg.norm_eps, m, d, normed);
-        ops.linear(normed, w_q, null, m, d, q_dim, q_buf);
-        ops.linear(normed, w_k, null, m, d, kv_dim, k_buf);
-        ops.linear(normed, w_v, null, m, d, kv_dim, v_buf);
-
-        ops.applyRopeInPlace(q_buf, m, n_heads, head_dim, p_start + r_1, cfg.rope_theta);
-        ops.applyRopeInPlace(k_buf, m, n_kv_heads, head_dim, p_start + r_1, cfg.rope_theta);
-
-        // Write speculative tokens' (K, V) into slots `(p_start + qi) % ring_cap`.
-        const ring_k_mut = swa_cache.layerKMut(layer_idx);
-        const ring_v_mut = swa_cache.layerVMut(layer_idx);
-        for (0..m) |qi| {
-            const write_slot = (p_start + qi) % ring_cap;
-            @memcpy(ring_k_mut[write_slot * kv_dim .. (write_slot + 1) * kv_dim], k_buf[qi * kv_dim .. (qi + 1) * kv_dim]);
-            @memcpy(ring_v_mut[write_slot * kv_dim .. (write_slot + 1) * kv_dim], v_buf[qi * kv_dim .. (qi + 1) * kv_dim]);
-        }
-
-        const pref_k = pref_cache.layerKConst(layer_idx);
-        const pref_v = pref_cache.layerVConst(layer_idx);
-        const ring_k = swa_cache.layerKConst(layer_idx);
-        const ring_v = swa_cache.layerVConst(layer_idx);
-        const rec_k: []const f32 = if (recall_len > 0) session.recall_kv.?.layerKConst(layer_idx) else &.{};
-        const rec_v: []const f32 = if (recall_len > 0) session.recall_kv.?.layerVConst(layer_idx) else &.{};
-
-        for (0..m) |qi| {
-            const p = p_start + qi;
-            const q_start: usize = if (p > swa_window) p - swa_window else 0;
-            const tok_keys = p - q_start + 1;
-            const total_keys = r_1 + recall_len + tok_keys;
-
-            for (0..n_heads) |hd_idx| {
-                const kv_h = hd_idx / group_size;
-                const q_vec = q_buf[(qi * n_heads + hd_idx) * head_dim ..][0..head_dim];
-
-                var max_score: f32 = -std.math.inf(f32);
-                for (0..r_1) |kr| {
-                    const k_vec = pref_k[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                    var dot: f32 = 0.0;
-                    for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
-                    const s = dot * scale;
-                    scores[kr] = s;
-                    if (s > max_score) max_score = s;
-                }
-                for (0..recall_len) |ri| {
-                    const k_vec = rec_k[(ri * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                    var dot: f32 = 0.0;
-                    for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
-                    const s = dot * scale;
-                    scores[r_1 + ri] = s;
-                    if (s > max_score) max_score = s;
-                }
-                for (0..tok_keys) |ti| {
-                    const slot = (q_start + ti) % ring_cap;
-                    const k_vec = ring_k[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                    var dot: f32 = 0.0;
-                    for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
-                    const s = dot * scale;
-                    scores[r_1 + recall_len + ti] = s;
-                    if (s > max_score) max_score = s;
-                }
-
-                var sum_exp: f32 = 0.0;
-                for (0..total_keys) |idx| {
-                    const e = @exp(scores[idx] - max_score);
-                    scores[idx] = e;
-                    sum_exp += e;
-                }
-                const inv_sum = 1.0 / sum_exp;
-
-                const out_head = ctx_buf[(qi * n_heads + hd_idx) * head_dim ..][0..head_dim];
-                @memset(out_head, 0.0);
-                for (0..r_1) |kr| {
-                    const prob = scores[kr] * inv_sum;
-                    const v_vec = pref_v[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                    for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
-                }
-                for (0..recall_len) |ri| {
-                    const prob = scores[r_1 + ri] * inv_sum;
-                    const v_vec = rec_v[(ri * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                    for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
-                }
-                for (0..tok_keys) |ti| {
-                    const slot = (q_start + ti) % ring_cap;
-                    const prob = scores[r_1 + recall_len + ti] * inv_sum;
-                    const v_vec = ring_v[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                    for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
-                }
-            }
-        }
-
-        ops.linear(ctx_buf, w_o, null, m, q_dim, d, sub_out);
-        for (0..m * d) |i| h[i] += sub_out[i];
-
-        const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
-        const w_gate = try layer.w_gate.asSliceConst(f32);
-        const w_up = try layer.w_up.asSliceConst(f32);
-        const w_down = try layer.w_down.asSliceConst(f32);
-
-        ops.rmsNormRows(h, ffn_norm, cfg.norm_eps, m, d, normed);
-        try ops.swigluFfn(allocator, normed, w_gate, w_up, w_down, m, d, cfg.d_ff, sub_out);
-        for (0..m * d) |i| h[i] += sub_out[i];
-    }
-
-    const final_norm = try stack.final_norm.asSliceConst(f32);
-    ops.rmsNormRows(h, final_norm, cfg.norm_eps, m, d, out_vecs);
-}
-
 /// Resets bounded local decoder KV caches and runs converter + prefix prefill top-down
 /// from `start_lvl` down to level 0, saving `active_rec_state[lvl - 1]` for `lvl > 0`,
 /// `active_token_rec` at `lvl == 0`, and finishing with `lm_head` -> `session.last_logits`.
@@ -1059,13 +686,13 @@ pub fn prefillCore(
             if (buf.len > 0) allocator.free(buf);
         }
     }
-    var top_enc_avg_probs: []f32 = &.{};
-    defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
-    const use_lightning_indexer = session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0;
-    if (session.effective_sparse_recall_k > 0) {
+    var indexer_scores: []f32 = &.{};
+    defer if (indexer_scores.len > 0) allocator.free(indexer_scores);
+    const use_lightning_indexer = session.effective_sparse_recall_k > 0;
+    if (use_lightning_indexer) {
         try session.history_tokens.appendSlice(allocator, active_prompt);
         if (q_counts[num_levels] > 0) {
-            top_enc_avg_probs = try allocator.alloc(f32, q_counts[num_levels] * q_counts[num_levels]);
+            indexer_scores = try allocator.alloc(f32, q_counts[num_levels] * q_counts[num_levels]);
         }
     }
 
@@ -1119,8 +746,7 @@ pub fn prefillCore(
         const enc_out = try allocator.alloc(f32, num_full * d_model);
         enc_outputs[lvl] = enc_out;
 
-        const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0 and !use_lightning_indexer) top_enc_avg_probs else null;
-        try cachedEncoderStackForwardWithLastAvgProbs(
+        try cachedEncoderStackForward(
             allocator,
             cfg,
             weights_ref,
@@ -1130,7 +756,6 @@ pub fn prefillCore(
             agg,
             num_full,
             enc_out,
-            want_top_probs,
         );
         if (lvl == num_levels - 1 and use_lightning_indexer and num_full > 0) {
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
@@ -1142,11 +767,11 @@ pub fn prefillCore(
             // ALWAYS cache prompt block keys into `indexer_k` even if `max_elig == 0` during prefill!
             ops.linear(enc_out, w_k, null, num_full, d_model, d_idx, session.indexer_k[0 .. num_full * d_idx]);
             session.indexer_k_len = num_full;
-            if (top_enc_avg_probs.len > 0) {
+            if (indexer_scores.len > 0) {
                 const q_all = try allocator.alloc(f32, num_full * d_idx);
                 defer allocator.free(q_all);
                 ops.linear(enc_out, w_q, null, num_full, d_model, d_idx, q_all);
-                @memset(top_enc_avg_probs, 0.0);
+                @memset(indexer_scores, 0.0);
                 for (0..num_full) |q_idx| {
                     ops.lightningIndexerScoresRow(
                         q_all[q_idx * d_idx .. (q_idx + 1) * d_idx],
@@ -1155,7 +780,7 @@ pub fn prefillCore(
                         q_idx + 1,
                         h_idx,
                         dh_idx,
-                        top_enc_avg_probs[q_idx * num_full .. (q_idx + 1) * num_full],
+                        indexer_scores[q_idx * num_full .. (q_idx + 1) * num_full],
                     );
                 }
             }
@@ -1372,7 +997,6 @@ pub fn prefillCore(
                 .swa_ring_k = swa_cache.k,
                 .swa_ring_v = swa_cache.v,
                 .swa_ring_stride = swa_cache.capacity * kv_dim,
-                .swa_ring_cap = swa_cache.capacity,
             };
 
             var prefill_recall_k: []f32 = &.{};
@@ -1385,7 +1009,7 @@ pub fn prefillCore(
             defer if (meta_sel_blocks.len > 0) allocator.free(meta_sel_blocks);
             var recall_ctx: ?ops.SwaRecallContext = null;
 
-            if (session.effective_sparse_recall_k > 0 and top_enc_avg_probs.len > 0) {
+            if (session.effective_sparse_recall_k > 0 and indexer_scores.len > 0) {
                 const k_blk: usize = @intCast(session.effective_sparse_recall_k);
                 const meta_size = session.cum_strides[num_levels];
                 const q_top = q_counts[num_levels];
@@ -1403,7 +1027,7 @@ pub fn prefillCore(
                     for (1..num_metas) |g| {
                         const elig = ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
                         if (elig == 0) continue;
-                        const score_row = top_enc_avg_probs[(g - 1) * q_top .. g * q_top];
+                        const score_row = indexer_scores[(g - 1) * q_top .. g * q_top];
                         const dst = meta_sel_blocks[g * k_blk .. (g + 1) * k_blk];
                         meta_sel_counts[g] = @intCast(ops.selectTopKRecallBlocks(score_row, elig, k_blk, dst));
                     }
@@ -1412,7 +1036,7 @@ pub fn prefillCore(
                     const next_elig = ops.eligibleRecallBlockCount(g_next, meta_size, cfg.local_swa_window);
                     const next_n_sel = if (g_next >= 1 and next_elig > 0)
                         ops.selectTopKRecallBlocks(
-                            top_enc_avg_probs[(g_next - 1) * q_top .. g_next * q_top],
+                            indexer_scores[(g_next - 1) * q_top .. g_next * q_top],
                             next_elig,
                             k_blk,
                             &session.pending_recall_blocks,

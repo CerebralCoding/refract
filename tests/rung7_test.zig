@@ -253,12 +253,22 @@ test "Rung 7: RFRT v2 combined Vision + SWA + Sparse Recall + Lightning Indexer 
     const lm_meta_size = model.schema.META_BASE_SIZE + @as(usize, v2_reader.meta().num_levels) * model.schema.LEVEL_META_SIZE;
     const idx_hdr_off = model.schema.FIXED_HEADER_SIZE + lm_meta_size + model.schema.VISION_HEADER_SIZE;
 
-    // 3a. Clear FLAG_HAS_LIGHTNING_INDEXER while IndexerHeader bytes remain -> InvalidMetadataSize
+    // 3a. Clear FLAG_HAS_LIGHTNING_INDEXER while FLAG_HAS_SPARSE_RECALL remains set -> RetiredFeatureFlag
     {
         const bad = try allocator.dupe(u8, graft.bytes);
         defer allocator.free(bad);
         const cur_flags = std.mem.readInt(u32, bad[8..12], .little);
         std.mem.writeInt(u32, bad[8..12], cur_flags & ~model.FLAG_HAS_LIGHTNING_INDEXER, .little);
+        recomputeTrailerSha256(bad);
+        try testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
+    }
+
+    // 3a2. Clear both FLAG_HAS_LIGHTNING_INDEXER and FLAG_HAS_SPARSE_RECALL while IndexerHeader bytes remain -> InvalidMetadataSize
+    {
+        const bad = try allocator.dupe(u8, graft.bytes);
+        defer allocator.free(bad);
+        const cur_flags = std.mem.readInt(u32, bad[8..12], .little);
+        std.mem.writeInt(u32, bad[8..12], cur_flags & ~(model.FLAG_HAS_LIGHTNING_INDEXER | model.FLAG_HAS_SPARSE_RECALL), .little);
         recomputeTrailerSha256(bad);
         try testing.expectError(error.InvalidMetadataSize, model.CheckpointReader.openBorrowed(allocator, bad));
     }

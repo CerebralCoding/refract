@@ -90,14 +90,7 @@ pub const GenerationCounters = struct {
     fallback_to_hiergen_count: u64 = 0,
     fallback_reason: FallbackReason = .none,
 
-    /// MTP parallel self-speculation telemetry inside `dec[1]` (ADR-0005).
-    mtp_verify_steps: u64 = 0,
-    mtp_draft_tokens: u64 = 0,
-    mtp_accepted_tokens: u64 = 0,
-    mtp_head_drafts: [photon.MAX_MTP_HEADS]u64 = @splat(0),
-    mtp_head_accepted: [photon.MAX_MTP_HEADS]u64 = @splat(0),
-
-    /// `enc[L]`-indexed sparse fine-block recall materialization count (ADR-0006).
+    /// Lightning-Indexer-routed sparse fine-block recall materialization count (ADR-0007).
     recall_materializations: u64 = 0,
 
     /// Asymmetric Coarse MoE router & active expert dispatch telemetry in `enc[L]` (ADR-0008).
@@ -110,8 +103,7 @@ pub const GenerationCounters = struct {
 
     pub fn recordCoarseMoE(self: *GenerationCounters, cfg: *const photon.PhotonConfig, is_decode: bool) void {
         if (cfg.moe_num_experts == 0) return;
-        const loops: u64 = @intCast(@max(cfg.top_encoder_loops, 1));
-        const r_disp: u64 = @as(u64, @intCast(cfg.n_layers)) * loops;
+        const r_disp: u64 = @intCast(cfg.n_layers);
         const e_disp: u64 = r_disp * (@as(u64, cfg.moe_top_k) + @as(u64, cfg.moe_num_shared_experts));
         self.moe_router_dispatches += r_disp;
         self.moe_expert_dispatches += e_disp;
@@ -122,16 +114,6 @@ pub const GenerationCounters = struct {
             self.moe_router_prefill_dispatches += r_disp;
             self.moe_expert_prefill_dispatches += e_disp;
         }
-    }
-
-    pub fn mtpAcceptRate(self: *const GenerationCounters) f64 {
-        if (self.mtp_draft_tokens == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.mtp_accepted_tokens)) / @as(f64, @floatFromInt(self.mtp_draft_tokens));
-    }
-
-    pub fn mtpTokensPerStep(self: *const GenerationCounters) f64 {
-        if (self.mtp_verify_steps == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.tokens_emitted)) / @as(f64, @floatFromInt(self.mtp_verify_steps));
     }
 
     pub fn reset(self: *GenerationCounters) void {
@@ -154,11 +136,8 @@ pub const SessionConfig = struct {
     /// - `true`: retains lower encoder KV caches so external `appendTokens` can perform an explicit
     ///   counted fallback (or caller can invoke `releaseLowerEncoders()` manually later).
     retain_encoder_for_multiturn: bool = false,
-    /// Enable lossless parallel MTP self-speculation inside `dec[1]` when `cfg.mtp_num_heads > 0`
-    /// and `sampling.mode == .greedy` (ADR-0005). Set `false` (`--no-mtp`) for 1-token baseline comparison.
-    enable_mtp: bool = true,
-    /// Optional runtime override for `enc[L]`-indexed sparse fine-block recall top-K (ADR-0006).
-    /// `null` uses `model.config.sparse_recall_top_k`. `> 0` works zero-retrain on any SWA (`W > 0`) checkpoint.
+    /// Optional runtime override for Lightning-Indexer-routed sparse fine-block recall top-K (ADR-0007).
+    /// `null` uses `model.config.sparse_recall_top_k`. `> 0` requires `local_swa_window > 0` and `lightning_indexer_dim > 0`.
     sparse_recall_top_k_override: ?u32 = null,
     /// Deterministic sampling configuration.
     sampling: sampler_mod.SamplingConfig = .{},
@@ -257,14 +236,11 @@ pub const RecGenWeights = struct {
     // Always-resident top-level encoder group (level L):
     top_chunker: photon.ChunkerWeights,
     top_encoder: photon.TransformerStackWeights,
-    top_enc_loop_in_alpha: ?core.HostTensor = null,
-    top_enc_loop_out_alpha: ?core.HostTensor = null,
 
     // Always-resident decoder & output head group:
     dec_embed: core.HostTensor,
     lm_head: core.HostTensor,
     start_latent: ?core.HostTensor,
-    mtp_head_projs: ?[]core.HostTensor = null,
     indexer_w_q: ?core.HostTensor = null,
     indexer_w_k: ?core.HostTensor = null,
     indexer_w_head: ?core.HostTensor = null,
@@ -329,16 +305,6 @@ pub const RecGenWeights = struct {
         errdefer top_chunker.deinit();
         var top_encoder = try src.levels[top_lvl].encoder.clone(allocator);
         errdefer top_encoder.deinit();
-        var top_enc_loop_in_alpha: ?core.HostTensor = if (src.top_enc_loop_in_alpha) |*t|
-            try cloneHostTensor(allocator, t)
-        else
-            null;
-        errdefer if (top_enc_loop_in_alpha) |*t| t.deinit();
-        var top_enc_loop_out_alpha: ?core.HostTensor = if (src.top_enc_loop_out_alpha) |*t|
-            try cloneHostTensor(allocator, t)
-        else
-            null;
-        errdefer if (top_enc_loop_out_alpha) |*t| t.deinit();
 
         var dec_embed = try cloneHostTensor(allocator, &src.dec_embed);
         errdefer dec_embed.deinit();
@@ -349,24 +315,6 @@ pub const RecGenWeights = struct {
         else
             null;
         errdefer if (start_latent) |*sl| sl.deinit();
-
-        const mtp_head_projs: ?[]core.HostTensor = if (src.mtp_head_projs) |src_projs| blk: {
-            const projs = try allocator.alloc(core.HostTensor, src_projs.len);
-            var mtp_init: usize = 0;
-            errdefer {
-                for (projs[0..mtp_init]) |*p| p.deinit();
-                allocator.free(projs);
-            }
-            for (src_projs, 0..) |*src_p, i| {
-                projs[i] = try cloneHostTensor(allocator, src_p);
-                mtp_init += 1;
-            }
-            break :blk projs;
-        } else null;
-        errdefer if (mtp_head_projs) |projs| {
-            for (projs) |*p| p.deinit();
-            allocator.free(projs);
-        };
 
         var indexer_w_q: ?core.HostTensor = if (src.indexer_w_q) |*t|
             try cloneHostTensor(allocator, t)
@@ -423,12 +371,9 @@ pub const RecGenWeights = struct {
             .lower_encoders = lower_encoders,
             .top_chunker = top_chunker,
             .top_encoder = top_encoder,
-            .top_enc_loop_in_alpha = top_enc_loop_in_alpha,
-            .top_enc_loop_out_alpha = top_enc_loop_out_alpha,
             .dec_embed = dec_embed,
             .lm_head = lm_head,
             .start_latent = start_latent,
-            .mtp_head_projs = mtp_head_projs,
             .indexer_w_q = indexer_w_q,
             .indexer_w_k = indexer_w_k,
             .indexer_w_head = indexer_w_head,
@@ -457,15 +402,9 @@ pub const RecGenWeights = struct {
         }
         self.top_chunker.deinit();
         self.top_encoder.deinit();
-        if (self.top_enc_loop_in_alpha) |*t| t.deinit();
-        if (self.top_enc_loop_out_alpha) |*t| t.deinit();
         self.dec_embed.deinit();
         self.lm_head.deinit();
         if (self.start_latent) |*sl| sl.deinit();
-        if (self.mtp_head_projs) |projs| {
-            for (projs) |*p| p.deinit();
-            self.allocator.free(projs);
-        }
         if (self.indexer_w_q) |*t| t.deinit();
         if (self.indexer_w_k) |*t| t.deinit();
         if (self.indexer_w_head) |*t| t.deinit();
@@ -521,14 +460,9 @@ pub const RecGenWeights = struct {
         }
         total += chunkerWeightBytes(&self.top_chunker);
         total += stackWeightBytes(&self.top_encoder);
-        if (self.top_enc_loop_in_alpha) |*t| total += hostTensorBytes(t);
-        if (self.top_enc_loop_out_alpha) |*t| total += hostTensorBytes(t);
         total += hostTensorBytes(&self.dec_embed);
         total += hostTensorBytes(&self.lm_head);
         if (self.start_latent) |*sl| total += hostTensorBytes(sl);
-        if (self.mtp_head_projs) |projs| {
-            for (projs) |*p| total += hostTensorBytes(p);
-        }
         if (self.indexer_w_q) |*t| total += hostTensorBytes(t);
         if (self.indexer_w_k) |*t| total += hostTensorBytes(t);
         if (self.indexer_w_head) |*t| total += hostTensorBytes(t);
@@ -582,20 +516,6 @@ pub const WeightsRef = union(enum) {
         return switch (self) {
             .full => |w| if (w.start_latent) |*sl| sl else null,
             .recgen => |rw| if (rw.start_latent) |*sl| sl else null,
-        };
-    }
-
-    pub fn topEncLoopInAlpha(self: WeightsRef) ?*const core.HostTensor {
-        return switch (self) {
-            .full => |w| if (w.top_enc_loop_in_alpha) |*t| t else null,
-            .recgen => |rw| if (rw.top_enc_loop_in_alpha) |*t| t else null,
-        };
-    }
-
-    pub fn topEncLoopOutAlpha(self: WeightsRef) ?*const core.HostTensor {
-        return switch (self) {
-            .full => |w| if (w.top_enc_loop_out_alpha) |*t| t else null,
-            .recgen => |rw| if (rw.top_enc_loop_out_alpha) |*t| t else null,
         };
     }
 
@@ -654,13 +574,6 @@ pub const WeightsRef = union(enum) {
         return switch (self) {
             .full => |w| &w.levels[lvl].decoder,
             .recgen => |rw| &rw.decoders[lvl],
-        };
-    }
-
-    pub fn mtpHeadProj(self: WeightsRef, head_idx: usize) *const core.HostTensor {
-        return switch (self) {
-            .full => |w| &w.mtp_head_projs.?[head_idx],
-            .recgen => |rw| &rw.mtp_head_projs.?[head_idx],
         };
     }
 
@@ -937,7 +850,7 @@ pub const GenerationSession = struct {
         }
         const effective_recall_k: u32 = config.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
         if (effective_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidSessionConfig;
-        if (effective_recall_k > 0 and cfg.local_swa_window == 0) return error.InvalidSessionConfig;
+        if (effective_recall_k > 0 and (cfg.local_swa_window == 0 or cfg.lightning_indexer_dim == 0)) return error.InvalidSessionConfig;
 
         const sampler = try sampler_mod.Sampler.init(config.sampling);
 
@@ -980,7 +893,7 @@ pub const GenerationSession = struct {
             dec_init += 1;
         }
 
-        const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1 + @as(usize, cfg.mtp_num_heads);
+        const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1;
         var swa_kv: ?KvCache = if (cfg.local_swa_window > 0)
             try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, swa_ring_cap)
         else
@@ -1396,7 +1309,7 @@ pub const GenerationSession = struct {
     }
 
     pub fn indexerRoutingMode(self: *const GenerationSession) []const u8 {
-        return if (self.modelConfig().lightning_indexer_dim > 0) "lightning" else "enc_attn";
+        return if (self.effective_sparse_recall_k > 0 and self.modelConfig().lightning_indexer_dim > 0) "lightning" else "disabled";
     }
 
     pub fn indexerKvAllocatedBytes(self: *const GenerationSession) u64 {

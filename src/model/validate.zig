@@ -106,6 +106,16 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     }
 
     const flags = readU32Le(bytes, 8);
+    if (format_version == schema.FORMAT_VERSION_V2) {
+        if ((flags & schema.RETIRED_FLAGS_MASK) != 0) {
+            return error.RetiredFeatureFlag;
+        }
+        // Unguided enc[L]-attention sparse recall (FLAG_HAS_SPARSE_RECALL without
+        // FLAG_HAS_LIGHTNING_INDEXER) was retired; sparse recall requires Lightning Indexer.
+        if ((flags & schema.FLAG_HAS_SPARSE_RECALL) != 0 and (flags & schema.FLAG_HAS_LIGHTNING_INDEXER) == 0) {
+            return error.RetiredFeatureFlag;
+        }
+    }
     const allowed_flags: u32 = switch (format_version) {
         schema.FORMAT_VERSION_V1 => schema.KNOWN_FLAGS_MASK_V1,
         schema.FORMAT_VERSION_V2 => schema.KNOWN_FLAGS_MASK_V2,
@@ -238,8 +248,6 @@ fn parseHierarchyMeta(
     meta_bytes: []const u8,
     has_vision: bool,
     has_swa_flag: bool,
-    has_loop_flag: bool,
-    has_mtp_flag: bool,
     has_sparse_recall_flag: bool,
     has_lightning_indexer_flag: bool,
     has_coarse_moe_flag: bool,
@@ -257,26 +265,15 @@ fn parseHierarchyMeta(
     const norm_eps: f32 = @bitCast(readU32Le(meta_bytes, 24));
     const start_latent_mode = try schema.StartLatentMode.fromTag(meta_bytes[28]);
     const dtype = core.DType.fromTag(meta_bytes[29]) catch return error.InvalidMetadata;
-    const raw_mtp_heads: u32 = readU16Le(meta_bytes, 30);
+    // Bytes 30..32 (retired mtp_num_heads) and 36..40 (retired top_encoder_loops) MUST be zero.
+    if (!checkAllZero(meta_bytes[30..32])) return error.InvalidMetadata;
     const local_swa_window = readU32Le(meta_bytes, 32);
-    const raw_top_loops = readU32Le(meta_bytes, 36);
-    if (has_mtp_flag) {
-        if (raw_mtp_heads == 0) return error.UnsupportedFlags;
-    } else {
-        if (raw_mtp_heads != 0) return error.InvalidMetadata;
-    }
+    if (!checkAllZero(meta_bytes[36..40])) return error.InvalidMetadata;
     if (has_swa_flag) {
         if (local_swa_window == 0) return error.UnsupportedFlags;
     } else {
         if (local_swa_window != 0) return error.InvalidMetadata;
     }
-    if (has_loop_flag) {
-        if (raw_top_loops < 2) return error.UnsupportedFlags;
-    } else {
-        if (raw_top_loops != 0) return error.InvalidMetadata;
-    }
-    const top_encoder_loops: u32 = if (has_loop_flag) raw_top_loops else 1;
-    const mtp_num_heads: u32 = if (has_mtp_flag) raw_mtp_heads else 0;
 
     if (num_levels == 0 or num_levels > schema.MAX_LEVELS) {
         return error.InvalidHierarchyConfig;
@@ -301,8 +298,6 @@ fn parseHierarchyMeta(
         .start_latent_mode = start_latent_mode,
         .dtype = dtype,
         .local_swa_window = local_swa_window,
-        .top_encoder_loops = top_encoder_loops,
-        .mtp_num_heads = mtp_num_heads,
         .levels = @splat(HierarchyMeta.zeroLevel()),
     };
 
@@ -403,15 +398,13 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     const header = try parseFixedHeader(bytes);
     const has_vision = (header.flags & schema.FLAG_HAS_VISION_TOWER) != 0;
     const has_swa_flag = (header.flags & schema.FLAG_HAS_SWA_WINDOW) != 0;
-    const has_loop_flag = (header.flags & schema.FLAG_HAS_LOOPED_TOP_ENCODER) != 0;
-    const has_mtp_flag = (header.flags & schema.FLAG_HAS_MTP_HEADS) != 0;
     const has_sparse_recall_flag = (header.flags & schema.FLAG_HAS_SPARSE_RECALL) != 0;
     const has_lightning_indexer_flag = (header.flags & schema.FLAG_HAS_LIGHTNING_INDEXER) != 0;
     const has_coarse_moe_flag = (header.flags & schema.FLAG_HAS_COARSE_MOE) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_loop_flag, has_mtp_flag, has_sparse_recall_flag, has_lightning_indexer_flag, has_coarse_moe_flag);
+    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_sparse_recall_flag, has_lightning_indexer_flag, has_coarse_moe_flag);
     const meta = parsed_meta.meta;
     const vision = parsed_meta.vision;
 

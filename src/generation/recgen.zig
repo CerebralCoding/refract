@@ -196,7 +196,6 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
 }
 
 /// Executes the RecGen level-1 chunk rollover once `session.open_tokens_len == C_1`.
-/// Shared by sequential `ingestTokenRecGen` and batched MTP speculative verification (ADR-0005).
 pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
     const allocator = session.allocator;
     const weights_ref = session.weights_ref;
@@ -230,15 +229,8 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         session.counters.chunker_invocations[0] += 1;
         session.counters.chunker_decode_invocations[0] += 1;
 
-        const use_indexer = (session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0);
-        const want_top_probs = (session.effective_sparse_recall_k > 0 and !use_indexer);
-        const top_scores: []f32 = if (want_top_probs)
-            try allocator.alloc(f32, session.enc_kv[0].len + 1)
-        else
-            &.{};
-        defer if (want_top_probs) allocator.free(top_scores);
-
-        try prefill_mod.cachedEncoderStackForwardWithLastAvgProbs(
+        const use_indexer = (session.effective_sparse_recall_k > 0);
+        try prefill_mod.cachedEncoderStackForward(
             allocator,
             cfg,
             weights_ref,
@@ -248,12 +240,9 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
             agg,
             1,
             x_new_top,
-            if (want_top_probs) top_scores else null,
         );
         if (use_indexer) {
             try prefill_mod.updatePendingRecallBlocksFromIndexer(session, x_new_top, 1);
-        } else if (want_top_probs) {
-            prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[0].len);
         }
         session.counters.encoder_invocations[0] += 1;
         session.counters.enc_decode_invocations[0] += 1;
@@ -321,15 +310,8 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
     session.counters.chunker_invocations[top_lvl] += 1;
     session.counters.chunker_decode_invocations[top_lvl] += 1;
 
-    const use_indexer = (session.effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0);
-    const want_top_probs = (session.effective_sparse_recall_k > 0 and !use_indexer);
-    const top_scores: []f32 = if (want_top_probs)
-        try allocator.alloc(f32, session.enc_kv[top_lvl].len + 1)
-    else
-        &.{};
-    defer if (want_top_probs) allocator.free(top_scores);
-
-    try prefill_mod.cachedEncoderStackForwardWithLastAvgProbs(
+    const use_indexer = (session.effective_sparse_recall_k > 0);
+    try prefill_mod.cachedEncoderStackForward(
         allocator,
         cfg,
         weights_ref,
@@ -339,12 +321,9 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         agg,
         1,
         x_new_top,
-        if (want_top_probs) top_scores else null,
     );
     if (use_indexer) {
         try prefill_mod.updatePendingRecallBlocksFromIndexer(session, x_new_top, 1);
-    } else if (want_top_probs) {
-        prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[top_lvl].len);
     }
     session.counters.encoder_invocations[top_lvl] += 1;
     session.counters.enc_decode_invocations[top_lvl] += 1;

@@ -58,10 +58,8 @@ fn runGraft(
     });
     try out.print("vision_tensors     : {d} ({d} params)\n", .{ rep.vision_tensors_loaded, rep.vision_params });
     try out.print("lm_params          : {d}\n", .{rep.lm_params});
-    try out.print("refract_v2_meta    : swa_window={d} top_loops={d} mtp_heads={d} sparse_recall_k={d} indexer={d}/{d}\n", .{
+    try out.print("refract_v2_meta    : swa_window={d} sparse_recall_k={d} indexer={d}/{d}\n", .{
         rep.local_swa_window,
-        rep.top_encoder_loops,
-        rep.mtp_num_heads,
         rep.sparse_recall_top_k,
         rep.lightning_indexer_dim,
         rep.lightning_indexer_heads,

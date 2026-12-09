@@ -904,9 +904,6 @@ pub const MetalPhotonWeights = struct {
     dec_embed_offset: u64,
     lm_head_offset: MatrixOffset,
     start_latent_offset: u64,
-    top_enc_loop_in_alpha_offset: u64 = 0,
-    top_enc_loop_out_alpha_offset: u64 = 0,
-    mtp_head_proj_offsets: []MatrixOffset = &.{},
     indexer_w_q_offset: u64 = 0,
     indexer_w_k_offset: u64 = 0,
     indexer_w_head_offset: u64 = 0,
@@ -944,9 +941,6 @@ pub const MetalPhotonWeights = struct {
         dec_embed_offset: u64,
         lm_head_offset: MatrixOffset,
         start_latent_offset: u64,
-        top_enc_loop_in_alpha_offset: u64,
-        top_enc_loop_out_alpha_offset: u64,
-        mtp_head_proj_offsets: []MatrixOffset,
         indexer_w_q_offset: u64,
         indexer_w_k_offset: u64,
         indexer_w_head_offset: u64,
@@ -1002,19 +996,6 @@ pub const MetalPhotonWeights = struct {
             const lm_head_offset = try core_b.reserveLinear(cfg.vocab_size, cfg.d0Dec());
             // Always allocate a `[d_model]` FP32 slot for start_latent (zero-filled when `.zeros`).
             const start_latent_offset = try core_b.reserveF32(cfg.d_model);
-            const top_enc_loop_in_alpha_offset = if (cfg.top_encoder_loops > 1) try core_b.reserveF32(1) else 0;
-            const top_enc_loop_out_alpha_offset = if (cfg.top_encoder_loops > 1) try core_b.reserveF32(1) else 0;
-            const mtp_head_proj_offsets: []MatrixOffset = if (cfg.mtp_num_heads > 0) blk: {
-                const k: usize = @intCast(cfg.mtp_num_heads);
-                const offs = try allocator.alloc(MatrixOffset, k);
-                errdefer allocator.free(offs);
-                const d_dec = cfg.d0Dec();
-                for (offs) |*o| {
-                    o.* = try core_b.reserveLinear(d_dec, 2 * d_dec);
-                }
-                break :blk offs;
-            } else &.{};
-            errdefer if (mtp_head_proj_offsets.len > 0) allocator.free(mtp_head_proj_offsets);
             // Lightning Indexer weights stay exact FP32 in core_decode_group (< 0.1% params, zero quant noise).
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
             const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
@@ -1035,9 +1016,6 @@ pub const MetalPhotonWeights = struct {
                 .dec_embed_offset = dec_embed_offset,
                 .lm_head_offset = lm_head_offset,
                 .start_latent_offset = start_latent_offset,
-                .top_enc_loop_in_alpha_offset = top_enc_loop_in_alpha_offset,
-                .top_enc_loop_out_alpha_offset = top_enc_loop_out_alpha_offset,
-                .mtp_head_proj_offsets = mtp_head_proj_offsets,
                 .indexer_w_q_offset = indexer_w_q_offset,
                 .indexer_w_k_offset = indexer_w_k_offset,
                 .indexer_w_head_offset = indexer_w_head_offset,
@@ -1052,7 +1030,6 @@ pub const MetalPhotonWeights = struct {
             allocator.free(self.converter_offsets);
             for (self.decoder_offsets) |*s| s.deinit(allocator);
             allocator.free(self.decoder_offsets);
-            if (self.mtp_head_proj_offsets.len > 0) allocator.free(self.mtp_head_proj_offsets);
         }
     };
 
@@ -1106,17 +1083,6 @@ pub const MetalPhotonWeights = struct {
             if (src.start_latent) |*sl| {
                 try writeHostTensorAt(core_bytes, plan.start_latent_offset, sl);
             }
-            if (cfg.top_encoder_loops > 1) {
-                try writeHostTensorAt(core_bytes, plan.top_enc_loop_in_alpha_offset, &src.top_enc_loop_in_alpha.?);
-                try writeHostTensorAt(core_bytes, plan.top_enc_loop_out_alpha_offset, &src.top_enc_loop_out_alpha.?);
-            }
-            if (cfg.mtp_num_heads > 0) {
-                const projs = src.mtp_head_projs orelse return error.MissingTensor;
-                const d_dec = cfg.d0Dec();
-                for (plan.mtp_head_proj_offsets, 0..) |mo, head_i| {
-                    try writeHostLinearAt(allocator, core_bytes, mo, precision, &projs[head_i], d_dec, 2 * d_dec);
-                }
-            }
             if (cfg.lightning_indexer_dim > 0) {
                 const wq = src.indexer_w_q orelse return error.MissingTensor;
                 const wk = src.indexer_w_k orelse return error.MissingTensor;
@@ -1159,9 +1125,6 @@ pub const MetalPhotonWeights = struct {
             .dec_embed_offset = plan.dec_embed_offset,
             .lm_head_offset = plan.lm_head_offset,
             .start_latent_offset = plan.start_latent_offset,
-            .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
-            .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
-            .mtp_head_proj_offsets = plan.mtp_head_proj_offsets,
             .indexer_w_q_offset = plan.indexer_w_q_offset,
             .indexer_w_k_offset = plan.indexer_w_k_offset,
             .indexer_w_head_offset = plan.indexer_w_head_offset,
@@ -1257,15 +1220,6 @@ pub const MetalPhotonWeights = struct {
             if (cfg.start_latent_mode == .learned) {
                 try writeReaderTensorAt(core_bytes, plan.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
             }
-            if (cfg.top_encoder_loops > 1) {
-                try writeReaderTensorAt(core_bytes, plan.top_enc_loop_in_alpha_offset, reader, "top_enc_loop.in_alpha", .{}, &.{1});
-                try writeReaderTensorAt(core_bytes, plan.top_enc_loop_out_alpha_offset, reader, "top_enc_loop.out_alpha", .{}, &.{1});
-            }
-            if (cfg.mtp_num_heads > 0) {
-                for (plan.mtp_head_proj_offsets, 0..) |mo, head_i| {
-                    try writeReaderLinearAt(allocator, core_bytes, mo, precision, reader, "mtp.head.{d}.proj", .{head_i}, d_0_dec, 2 * d_0_dec);
-                }
-            }
             if (cfg.lightning_indexer_dim > 0) {
                 const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
                 const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
@@ -1309,9 +1263,6 @@ pub const MetalPhotonWeights = struct {
             .dec_embed_offset = plan.dec_embed_offset,
             .lm_head_offset = plan.lm_head_offset,
             .start_latent_offset = plan.start_latent_offset,
-            .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
-            .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
-            .mtp_head_proj_offsets = plan.mtp_head_proj_offsets,
             .indexer_w_q_offset = plan.indexer_w_q_offset,
             .indexer_w_k_offset = plan.indexer_w_k_offset,
             .indexer_w_head_offset = plan.indexer_w_head_offset,
@@ -1559,9 +1510,6 @@ pub const MetalPhotonWeights = struct {
             .dec_embed_offset = plan.dec_embed_offset,
             .lm_head_offset = plan.lm_head_offset,
             .start_latent_offset = plan.start_latent_offset,
-            .top_enc_loop_in_alpha_offset = plan.top_enc_loop_in_alpha_offset,
-            .top_enc_loop_out_alpha_offset = plan.top_enc_loop_out_alpha_offset,
-            .mtp_head_proj_offsets = plan.mtp_head_proj_offsets,
             .indexer_w_q_offset = plan.indexer_w_q_offset,
             .indexer_w_k_offset = plan.indexer_w_k_offset,
             .indexer_w_head_offset = plan.indexer_w_head_offset,
@@ -1599,7 +1547,6 @@ pub const MetalPhotonWeights = struct {
         self.allocator.free(self.converter_offsets);
         for (self.decoder_offsets) |*s| s.deinit(self.allocator);
         self.allocator.free(self.decoder_offsets);
-        if (self.mtp_head_proj_offsets.len > 0) self.allocator.free(self.mtp_head_proj_offsets);
     }
 
     /// Physically releases the Metal buffer backing `lower_encoder_group` (`enc_embed`,
@@ -1844,21 +1791,6 @@ pub const MetalPhotonWeights = struct {
 
     pub fn startLatent(self: *const MetalPhotonWeights) BufferSlice {
         return BufferSlice.at(&self.core_decode_buf, self.start_latent_offset);
-    }
-
-    pub fn topEncLoopInAlpha(self: *const MetalPhotonWeights) ?BufferSlice {
-        if (self.config.top_encoder_loops <= 1) return null;
-        return BufferSlice.at(&self.core_decode_buf, self.top_enc_loop_in_alpha_offset);
-    }
-
-    pub fn topEncLoopOutAlpha(self: *const MetalPhotonWeights) ?BufferSlice {
-        if (self.config.top_encoder_loops <= 1) return null;
-        return BufferSlice.at(&self.core_decode_buf, self.top_enc_loop_out_alpha_offset);
-    }
-
-    pub fn mtpHeadProj(self: *const MetalPhotonWeights, head_idx: usize) MetalLinearWeight {
-        std.debug.assert(head_idx < self.mtp_head_proj_offsets.len);
-        return self.mtp_head_proj_offsets[head_idx].linearWeight(&self.core_decode_buf, self.precision);
     }
 
     pub fn indexerWQ(self: *const MetalPhotonWeights) ?BufferSlice {

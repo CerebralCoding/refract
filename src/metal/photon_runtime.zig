@@ -807,58 +807,6 @@ fn encodeTransformerLayerMoE(
     enc.memoryBarrier();
 }
 
-fn encodeTransformerLayerSharedKvMoE(
-    lin: LinearContext,
-    enc: *ComputeEncoder,
-    cfg: *const PhotonConfig,
-    weights: MetalTransformerLayerWeights,
-    scratch_layout: TransformerScratchLayout,
-    scratch_buf: *const Buffer,
-    kv_cache: KvCacheBuffers,
-    input: BufferSlice,
-    out: BufferSlice,
-    seq_len: usize,
-    rope_pos_offset: usize,
-    cache_offset: usize,
-) RuntimeError!void {
-    const kernels = lin.kernels;
-    const scratch = scratch_layout.layerScratch(scratch_buf);
-    const q_dim = cfg.n_heads * cfg.head_dim;
-    const kv_len = cache_offset + seq_len;
-
-    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-    enc.memoryBarrier();
-
-    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, rope_pos_offset, cfg.rope_theta);
-    enc.memoryBarrier();
-
-    if (kv_cache.precision == .i8) {
-        const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
-        const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-        try kernels.encodeCausalSdpaKvI8(enc, scratch.q, kv_cache.k_cache, kv_cache.v_cache, ks, vs, scratch.attn_ctx, seq_len, kv_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cache_offset);
-    } else {
-        try kernels.encodeCausalSdpa(enc, scratch.q, kv_cache.k_cache, kv_cache.v_cache, scratch.attn_ctx, seq_len, kv_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cache_offset);
-    }
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
-    enc.memoryBarrier();
-
-    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
-    enc.memoryBarrier();
-
-    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    try encodeMoeFfn(lin, enc, cfg, weights.moe.?, scratch_layout, scratch_buf, scratch.normed, scratch.sub_out, seq_len);
-
-    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
-    enc.memoryBarrier();
-}
-
 fn encodeTransformerLayerQuantized(
     lin: LinearContext,
     enc: *ComputeEncoder,
@@ -1132,104 +1080,7 @@ fn encodeTransformerStackAtPos(
     kv_cache.len = new_len;
 }
 
-fn encodeTransformerLayerSharedKvQuantized(
-    lin: LinearContext,
-    enc: *ComputeEncoder,
-    cfg: TransformerLayerConfig,
-    weights: MetalTransformerLayerWeights,
-    scratch: TransformerScratchBuffers,
-    kv_cache: KvCacheBuffers,
-    input: BufferSlice,
-    out: BufferSlice,
-    seq_len: usize,
-    rope_pos_offset: usize,
-    cache_offset: usize,
-) RuntimeError!void {
-    const kernels = lin.kernels;
-    const q_dim = cfg.n_heads * cfg.head_dim;
-    const kv_len = cache_offset + seq_len;
-
-    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-    enc.memoryBarrier();
-
-    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, rope_pos_offset, cfg.rope_theta);
-    enc.memoryBarrier();
-
-    if (kv_cache.precision == .i8) {
-        const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
-        const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-        try kernels.encodeCausalSdpaKvI8(
-            enc,
-            scratch.q,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            ks,
-            vs,
-            scratch.attn_ctx,
-            seq_len,
-            kv_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cache_offset,
-        );
-    } else {
-        try kernels.encodeCausalSdpa(
-            enc,
-            scratch.q,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            scratch.attn_ctx,
-            seq_len,
-            kv_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cache_offset,
-        );
-    }
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
-    enc.memoryBarrier();
-
-    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
-    enc.memoryBarrier();
-
-    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-    enc.memoryBarrier();
-
-    const ik = lin.int8.?;
-    const use_nax_f16 = lin.precision == .i8_row_f16 and seq_len >= 8 and ik.hasNaxF16();
-    if (use_nax_f16) {
-        const x_f16 = lin.f16_scratch.?;
-        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
-        enc.memoryBarrier();
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_gate.i8_row.weights, weights.w_gate.i8_row.scales, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_up.i8_row.weights, weights.w_up.i8_row.scales, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
-        if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 2;
-    } else {
-        try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
-        try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
-    }
-    enc.memoryBarrier();
-
-    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
-    enc.memoryBarrier();
-
-    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
-    enc.memoryBarrier();
-
-    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
-    enc.memoryBarrier();
-}
-
-/// Encodes encoder stack at level `lvl`, running LPT Recursion-1 shared-KV looping on GPU
-/// when `lvl == cfg.num_levels - 1 and cfg.top_encoder_loops > 1` (ADR-0004).
-/// Requires `input` and `out` not to alias. Never appends extra KV entries beyond loop 0.
+/// Encodes encoder stack at level `lvl`.
 fn encodeEncoderStack(
     lin: LinearContext,
     enc: *ComputeEncoder,
@@ -1244,203 +1095,10 @@ fn encodeEncoderStack(
     out: BufferSlice,
     seq_len: usize,
 ) RuntimeError!void {
-    return encodeEncoderStackWithAvgProbs(
-        lin,
-        enc,
-        cfg,
-        weights,
-        lvl,
-        stack,
-        scratch_layout,
-        scratch_buf,
-        kv_cache,
-        input,
-        out,
-        seq_len,
-        null,
-    );
-}
-
-fn encodeEncoderStackWithAvgProbs(
-    lin: LinearContext,
-    enc: *ComputeEncoder,
-    cfg: *const PhotonConfig,
-    weights: *const MetalPhotonWeights,
-    lvl: usize,
-    stack: MetalStackSlices,
-    scratch_layout: TransformerScratchLayout,
-    scratch_buf: *const Buffer,
-    kv_cache: *MetalKvCache,
-    input: BufferSlice,
-    out: BufferSlice,
-    seq_len: usize,
-    last_avg_probs_out: ?BufferSlice,
-) RuntimeError!void {
+    _ = weights;
+    _ = lvl;
     if (seq_len == 0) return;
-    const old_len = kv_cache.len;
-    const scratch = scratch_layout.layerScratch(scratch_buf);
-
-    if (lvl != cfg.num_levels - 1 or cfg.top_encoder_loops <= 1) {
-        try encodeTransformerStack(lin, enc, cfg, stack, scratch_layout, scratch_buf, kv_cache, input, out, seq_len);
-        if (last_avg_probs_out) |avg_out| {
-            const last_kv = try kv_cache.layerBuffers(cfg.n_layers - 1);
-            if (last_kv.precision == .i8) {
-                const ks = last_kv.k_scales orelse return error.InvalidTransferRange;
-                try lin.kernels.encodeAttnHeadAvgProbsKvI8(
-                    enc,
-                    scratch.q,
-                    last_kv.k_cache,
-                    ks,
-                    avg_out,
-                    seq_len,
-                    kv_cache.len,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                    old_len,
-                );
-            } else {
-                try lin.kernels.encodeAttnHeadAvgProbs(
-                    enc,
-                    scratch.q,
-                    last_kv.k_cache,
-                    avg_out,
-                    seq_len,
-                    kv_cache.len,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                    old_len,
-                );
-            }
-            enc.memoryBarrier();
-        }
-        return;
-    }
-
-    std.debug.assert(input.buffer != out.buffer or input.offset != out.offset);
-
-    // Loop r = 0: full stack writing KV^(L) at [old_len .. old_len + seq_len) -> h_1 in `out`.
     try encodeTransformerStack(lin, enc, cfg, stack, scratch_layout, scratch_buf, kv_cache, input, out, seq_len);
-
-    const in_alpha = weights.topEncLoopInAlpha().?;
-    const out_alpha = weights.topEncLoopOutAlpha().?;
-
-    const layer_cfg = TransformerLayerConfig{
-        .d_model = cfg.d_model,
-        .d_ff = cfg.d_ff,
-        .n_heads = cfg.n_heads,
-        .n_kv_heads = cfg.n_kv_heads,
-        .head_dim = cfg.head_dim,
-        .norm_eps = cfg.norm_eps,
-        .rope_theta = cfg.rope_theta,
-    };
-    const h_a = scratch_layout.hA(scratch_buf);
-    const h_b = scratch_layout.hB(scratch_buf);
-    const elems = seq_len * cfg.d_model;
-    const loops: usize = cfg.top_encoder_loops;
-
-    // Loops r = 1 .. R - 1: read-only shared-KV passes (`kv_cache.len` stays `old_len + seq_len`).
-    for (1..loops) |loop_idx| {
-        try lin.kernels.encodeLoopMixIn(enc, input, out, in_alpha, h_b, elems);
-        enc.memoryBarrier();
-
-        for (0..cfg.n_layers) |layer_idx| {
-            const layer_in = if (layer_idx == 0)
-                h_b
-            else if (layer_idx % 2 == 1)
-                h_a
-            else
-                h_b;
-            const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
-            const kv_bufs = try kv_cache.layerBuffers(layer_idx);
-            if (stack.layers[layer_idx].moe != null) {
-                try encodeTransformerLayerSharedKvMoE(
-                    lin,
-                    enc,
-                    cfg,
-                    stack.layerWeights(layer_idx),
-                    scratch_layout,
-                    scratch_buf,
-                    kv_bufs,
-                    layer_in,
-                    layer_out,
-                    seq_len,
-                    old_len,
-                    old_len,
-                );
-            } else if (stack.precision == .f32) {
-                try lin.kernels.encodeTransformerLayerSharedKv(
-                    enc,
-                    layer_cfg,
-                    stack.layerBuffers(layer_idx),
-                    scratch,
-                    kv_bufs,
-                    layer_in,
-                    layer_out,
-                    seq_len,
-                    old_len,
-                    old_len,
-                );
-            } else {
-                try encodeTransformerLayerSharedKvQuantized(
-                    lin,
-                    enc,
-                    layer_cfg,
-                    stack.layerWeights(layer_idx),
-                    scratch,
-                    kv_bufs,
-                    layer_in,
-                    layer_out,
-                    seq_len,
-                    old_len,
-                    old_len,
-                );
-            }
-        }
-
-        if (loop_idx + 1 == loops) {
-            if (last_avg_probs_out) |avg_out| {
-                const last_kv = try kv_cache.layerBuffers(cfg.n_layers - 1);
-                if (last_kv.precision == .i8) {
-                    const ks = last_kv.k_scales orelse return error.InvalidTransferRange;
-                    try lin.kernels.encodeAttnHeadAvgProbsKvI8(
-                        enc,
-                        scratch.q,
-                        last_kv.k_cache,
-                        ks,
-                        avg_out,
-                        seq_len,
-                        kv_cache.len,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                        old_len,
-                    );
-                } else {
-                    try lin.kernels.encodeAttnHeadAvgProbs(
-                        enc,
-                        scratch.q,
-                        last_kv.k_cache,
-                        avg_out,
-                        seq_len,
-                        kv_cache.len,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                        old_len,
-                    );
-                }
-                enc.memoryBarrier();
-            }
-        }
-
-        const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
-        try lin.kernels.encodeRmsNorm(enc, last_h, stack.finalNorm(), scratch.sub_out, seq_len, cfg.d_model, cfg.norm_eps);
-        enc.memoryBarrier();
-        try lin.kernels.encodeLoopGateOut(enc, out, scratch.sub_out, out_alpha, out, elems);
-        enc.memoryBarrier();
-    }
 }
 
 /// Materializes `num_blocks` independent `block_len`-token fine blocks through `dec[1]` using
@@ -2113,12 +1771,6 @@ const DecodeArenaLayout = struct {
     meta_combined: u64,
     f16_scratch: u64,
     has_f16_scratch: bool,
-    mtp_z: u64 = 0,
-    mtp_delta: u64 = 0,
-    mtp_draft_h: u64 = 0,
-    mtp_verify_embs: u64 = 0,
-    mtp_verify_h: u64 = 0,
-    has_mtp: bool = false,
     recall_emb: u64 = 0,
     has_recall: bool = false,
     indexer_q: u64 = 0,
@@ -2145,9 +1797,8 @@ const DecodeArenaLayout = struct {
             @max(meta_size / cfg.chunk_sizes[0], 1)
         else
             1;
-        const mtp_max_verify: usize = 1 + @as(usize, cfg.mtp_num_heads);
         const recall_max_rows: usize = @as(usize, effective_sparse_recall_k) * meta_size;
-        const max_decode_seq = @max(@max(max_local_win, max_meta_chunks), @max(mtp_max_verify, recall_max_rows));
+        const max_decode_seq = @max(@max(max_local_win, max_meta_chunks), recall_max_rows);
         const max_tok_chunk = if (mode == .hier_gen_meta) meta_size else cfg.chunk_sizes[0];
         const max_meta_vecs = if (mode == .hier_gen_meta) @max(meta_size, 1) else 1;
         const max_vec_dim = @max(cfg.d_model, cfg.d_0_enc);
@@ -2183,14 +1834,7 @@ const DecodeArenaLayout = struct {
             break :blk try planner.reserveHalfs(max_f16_elems);
         } else 0;
 
-        const has_mtp = cfg.mtp_num_heads > 0;
-        const mtp_k: usize = @intCast(cfg.mtp_num_heads);
         const d_0_dec = cfg.d0Dec();
-        const mtp_z = if (has_mtp) try planner.reserveFloats(2 * d_0_dec) else 0;
-        const mtp_delta = if (has_mtp) try planner.reserveFloats(mtp_k * d_0_dec) else 0;
-        const mtp_draft_h = if (has_mtp) try planner.reserveFloats(mtp_k * d_0_dec) else 0;
-        const mtp_verify_embs = if (has_mtp) try planner.reserveFloats((1 + mtp_k) * d_0_dec) else 0;
-        const mtp_verify_h = if (has_mtp) try planner.reserveFloats((1 + mtp_k) * d_0_dec) else 0;
         const has_recall = recall_max_rows > 0;
         const recall_emb = if (has_recall) try planner.reserveFloats(recall_max_rows * d_0_dec) else 0;
         const has_indexer = effective_sparse_recall_k > 0 and cfg.lightning_indexer_dim > 0;
@@ -2210,12 +1854,6 @@ const DecodeArenaLayout = struct {
             .meta_combined = meta_combined,
             .f16_scratch = f16_scratch,
             .has_f16_scratch = need_f16,
-            .mtp_z = mtp_z,
-            .mtp_delta = mtp_delta,
-            .mtp_draft_h = mtp_draft_h,
-            .mtp_verify_embs = mtp_verify_embs,
-            .mtp_verify_h = mtp_verify_h,
-            .has_mtp = has_mtp,
             .recall_emb = recall_emb,
             .has_recall = has_recall,
             .indexer_q = indexer_q,
@@ -2304,12 +1942,6 @@ pub const MetalSession = struct {
     token_staging_cap: usize,
     logits_readback: Buffer,
 
-    // Optional MTP speculation buffers (allocated strictly when `cfg.mtp_num_heads > 0`, ADR-0005)
-    mtp_draft_logits: ?Buffer = null,
-    mtp_verify_tokens: ?Buffer = null,
-    mtp_verify_argmax: ?Buffer = null,
-    mtp_verify_logits: ?Buffer = null,
-
     // Host Convention-P next-token logits `[V]`
     last_logits: []f32,
 
@@ -2368,7 +2000,7 @@ pub const MetalSession = struct {
         else
             cfg.sparse_recall_top_k;
         if (effective_sparse_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidSessionConfig;
-        if (effective_sparse_recall_k > 0 and cfg.local_swa_window == 0) return error.InvalidSessionConfig;
+        if (effective_sparse_recall_k > 0 and (cfg.local_swa_window == 0 or cfg.lightning_indexer_dim == 0)) return error.InvalidSessionConfig;
 
         var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8() and borrowed_int8_kernels == null)
             try Int8KernelLib.init(device)
@@ -2416,7 +2048,7 @@ pub const MetalSession = struct {
             dec_init += 1;
         }
 
-        const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1 + @as(usize, cfg.mtp_num_heads);
+        const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1;
         var swa_kv: ?MetalKvCache = if (cfg.local_swa_window > 0)
             try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, swa_ring_cap)
         else
@@ -2505,22 +2137,6 @@ pub const MetalSession = struct {
         var logits_readback = try device.allocShared(cfg.vocab_size * @sizeOf(f32));
         errdefer logits_readback.deinit();
 
-        var mtp_draft_logits: ?Buffer = null;
-        var mtp_verify_tokens: ?Buffer = null;
-        var mtp_verify_argmax: ?Buffer = null;
-        var mtp_verify_logits: ?Buffer = null;
-        errdefer if (mtp_draft_logits) |*b| b.deinit();
-        errdefer if (mtp_verify_tokens) |*b| b.deinit();
-        errdefer if (mtp_verify_argmax) |*b| b.deinit();
-        errdefer if (mtp_verify_logits) |*b| b.deinit();
-        if (cfg.mtp_num_heads > 0) {
-            const k: usize = @intCast(cfg.mtp_num_heads);
-            mtp_draft_logits = try device.allocPrivate(k * cfg.vocab_size * @sizeOf(f32));
-            mtp_verify_tokens = try device.allocShared((1 + k) * @sizeOf(u32));
-            mtp_verify_argmax = try device.allocShared((1 + k) * @sizeOf(u32));
-            mtp_verify_logits = try device.allocShared((1 + k) * cfg.vocab_size * @sizeOf(f32));
-        }
-
         // Zero-copy Apple Silicon UMA view directly backed by `.shared` `logits_readback`.
         const last_logits = try logits_readback.asSliceMut(f32);
         @memset(last_logits, 0.0);
@@ -2572,10 +2188,6 @@ pub const MetalSession = struct {
             .token_staging = token_staging,
             .token_staging_cap = token_staging_cap,
             .logits_readback = logits_readback,
-            .mtp_draft_logits = mtp_draft_logits,
-            .mtp_verify_tokens = mtp_verify_tokens,
-            .mtp_verify_argmax = mtp_verify_argmax,
-            .mtp_verify_logits = mtp_verify_logits,
             .last_logits = last_logits,
             .retained_tokens = .empty,
             .lower_encoders_released = false,
@@ -2615,10 +2227,6 @@ pub const MetalSession = struct {
         self.decode_arena.deinit();
         self.token_staging.deinit();
         self.logits_readback.deinit();
-        if (self.mtp_draft_logits) |*b| b.deinit();
-        if (self.mtp_verify_tokens) |*b| b.deinit();
-        if (self.mtp_verify_argmax) |*b| b.deinit();
-        if (self.mtp_verify_logits) |*b| b.deinit();
 
         if (self.owned_int8_kernels) |*ik| ik.deinit();
         if (self.owned_vision_kernels) |*vk| vk.deinit();
@@ -3832,11 +3440,7 @@ pub const MetalSession = struct {
                 };
 
                 const enc_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl]);
-                const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and prefill_scores_buf != null and !use_indexer_recall)
-                    BufferSlice.whole(&prefill_scores_buf.?)
-                else
-                    null;
-                try encodeEncoderStackWithAvgProbs(
+                try encodeEncoderStack(
                     prefill_lin,
                     &enc,
                     cfg,
@@ -3849,7 +3453,6 @@ pub const MetalSession = struct {
                     enc_in,
                     enc_out,
                     num_full,
-                    top_scores_slice,
                 );
                 if (lvl == top_lvl and use_indexer_recall and self.indexer_k_buf != null) {
                     const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
@@ -3926,11 +3529,7 @@ pub const MetalSession = struct {
             const m_top = plan.q_counts[num_levels];
             if (m_top > 0) {
                 const top_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[top_lvl]);
-                const top_scores_b: ?BufferSlice = if (prefill_scores_buf != null and !use_indexer_recall)
-                    BufferSlice.whole(&prefill_scores_buf.?)
-                else
-                    null;
-                try encodeEncoderStackWithAvgProbs(
+                try encodeEncoderStack(
                     prefill_lin,
                     &enc,
                     cfg,
@@ -3943,7 +3542,6 @@ pub const MetalSession = struct {
                     a1_base_slice,
                     top_out,
                     m_top,
-                    top_scores_b,
                 );
                 if (use_indexer_recall and self.indexer_k_buf != null) {
                     const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
@@ -4884,11 +4482,7 @@ pub const MetalSession = struct {
                 self.counters.chunker_prefill_invocations[lvl] += @intCast(num_full);
 
                 const enc_out_slice = BufferSlice.at(arena_ref, prefill_enc_offs[lvl]);
-                const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and prefill_scores_buf != null and !use_indexer_recall)
-                    BufferSlice.whole(&prefill_scores_buf.?)
-                else
-                    null;
-                try encodeEncoderStackWithAvgProbs(
+                try encodeEncoderStack(
                     prefill_lin,
                     &enc,
                     cfg,
@@ -4901,7 +4495,6 @@ pub const MetalSession = struct {
                     agg_slice,
                     enc_out_slice,
                     num_full,
-                    top_scores_slice,
                 );
                 if (lvl == top_lvl and use_indexer_recall and self.indexer_k_buf != null) {
                     const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
@@ -5616,11 +5209,7 @@ pub const MetalSession = struct {
                 .decode => self.counters.chunker_decode_invocations[0] += 1,
             }
 
-            const top_scores_l0: ?BufferSlice = if (top_lvl == 0 and self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
-                BufferSlice.whole(&self.recall_scores_readback.?)
-            else
-                null;
-            try encodeEncoderStackWithAvgProbs(
+            try encodeEncoderStack(
                 lin,
                 enc,
                 cfg,
@@ -5633,11 +5222,8 @@ pub const MetalSession = struct {
                 agg_slice,
                 enc_vec_slice,
                 1,
-                top_scores_l0,
             );
-            if (top_scores_l0 != null) {
-                self.recall_scores_pending_meta_g = self.enc_kv[0].len;
-            } else if (top_lvl == 0 and cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+            if (top_lvl == 0 and self.effective_sparse_recall_k > 0) {
                 try self.encodeLightningIndexerTopStep(enc, enc_vec_slice);
             }
             self.counters.encoder_invocations[0] += 1;
@@ -5701,11 +5287,7 @@ pub const MetalSession = struct {
                     .decode => self.counters.chunker_decode_invocations[lvl] += 1,
                 }
 
-                const top_scores_lvl: ?BufferSlice = if (lvl == top_lvl and self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
-                    BufferSlice.whole(&self.recall_scores_readback.?)
-                else
-                    null;
-                try encodeEncoderStackWithAvgProbs(
+                try encodeEncoderStack(
                     lin,
                     enc,
                     cfg,
@@ -5718,11 +5300,8 @@ pub const MetalSession = struct {
                     agg_slice,
                     enc_vec_slice,
                     1,
-                    top_scores_lvl,
                 );
-                if (top_scores_lvl != null) {
-                    self.recall_scores_pending_meta_g = self.enc_kv[lvl].len;
-                } else if (lvl == top_lvl and cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+                if (lvl == top_lvl and self.effective_sparse_recall_k > 0) {
                     try self.encodeLightningIndexerTopStep(enc, enc_vec_slice);
                 }
                 self.counters.encoder_invocations[lvl] += 1;
@@ -5996,11 +5575,7 @@ pub const MetalSession = struct {
             self.counters.chunker_invocations[lvl] += @intCast(num_chunks);
             self.counters.chunker_decode_invocations[lvl] += @intCast(num_chunks);
 
-            const top_scores_meta: ?BufferSlice = if (lvl == top_lvl and self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
-                BufferSlice.whole(&self.recall_scores_readback.?)
-            else
-                null;
-            try encodeEncoderStackWithAvgProbs(
+            try encodeEncoderStack(
                 lin,
                 enc,
                 cfg,
@@ -6013,11 +5588,8 @@ pub const MetalSession = struct {
                 agg_slice,
                 next_dst,
                 num_chunks,
-                top_scores_meta,
             );
-            if (top_scores_meta != null) {
-                self.recall_scores_pending_meta_g = self.enc_kv[lvl].len;
-            } else if (lvl == top_lvl and cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+            if (lvl == top_lvl and self.effective_sparse_recall_k > 0) {
                 try self.encodeLightningIndexerTopStep(enc, next_dst);
             }
             self.counters.encoder_invocations[lvl] += @intCast(num_chunks);
@@ -6261,11 +5833,7 @@ pub const MetalSession = struct {
             self.counters.chunker_invocations[0] += 1;
             self.counters.chunker_decode_invocations[0] += 1;
 
-            const top_scores_rec_l1: ?BufferSlice = if (self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
-                BufferSlice.whole(&self.recall_scores_readback.?)
-            else
-                null;
-            try encodeEncoderStackWithAvgProbs(
+            try encodeEncoderStack(
                 lin,
                 enc,
                 cfg,
@@ -6278,11 +5846,8 @@ pub const MetalSession = struct {
                 agg_slice,
                 self.activeRecSlice(0),
                 1,
-                top_scores_rec_l1,
             );
-            if (top_scores_rec_l1 != null) {
-                self.recall_scores_pending_meta_g = self.enc_kv[0].len;
-            } else if (cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+            if (self.effective_sparse_recall_k > 0) {
                 try self.encodeLightningIndexerTopStep(enc, self.activeRecSlice(0));
             }
             self.counters.encoder_invocations[0] += 1;
@@ -6354,11 +5919,7 @@ pub const MetalSession = struct {
         self.counters.chunker_invocations[top_lvl] += 1;
         self.counters.chunker_decode_invocations[top_lvl] += 1;
 
-        const top_scores_rec: ?BufferSlice = if (self.recall_scores_readback != null and cfg.lightning_indexer_dim == 0)
-            BufferSlice.whole(&self.recall_scores_readback.?)
-        else
-            null;
-        try encodeEncoderStackWithAvgProbs(
+        try encodeEncoderStack(
             lin,
             enc,
             cfg,
@@ -6371,11 +5932,8 @@ pub const MetalSession = struct {
             agg_slice,
             self.activeRecSlice(top_lvl),
             1,
-            top_scores_rec,
         );
-        if (top_scores_rec != null) {
-            self.recall_scores_pending_meta_g = self.enc_kv[top_lvl].len;
-        } else if (cfg.lightning_indexer_dim > 0 and self.effective_sparse_recall_k > 0) {
+        if (self.effective_sparse_recall_k > 0) {
             try self.encodeLightningIndexerTopStep(enc, self.activeRecSlice(top_lvl));
         }
         self.counters.encoder_invocations[top_lvl] += 1;
@@ -6555,449 +6113,6 @@ pub const MetalSession = struct {
         return prepared.result;
     }
 
-    fn flushMtpDeferredState(
-        self: *MetalSession,
-        h_base_verify_idx: *?usize,
-        logits_verify_idx: *?usize,
-        cached_next_tok: *?u32,
-        pending_rollover: *bool,
-        verify_logits_f32: []const f32,
-    ) RuntimeError!void {
-        const cfg = &self.weights.config;
-        const vocab_size = cfg.vocab_size;
-        const d = cfg.d0Dec();
-
-        if (logits_verify_idx.*) |li| {
-            @memcpy(self.last_logits, verify_logits_f32[li * vocab_size .. (li + 1) * vocab_size]);
-            logits_verify_idx.* = null;
-            cached_next_tok.* = null;
-        }
-        if (h_base_verify_idx.* != null or pending_rollover.*) {
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoderConcurrent();
-                errdefer enc.end();
-                if (h_base_verify_idx.*) |hi| {
-                    const src = BufferSlice.at(
-                        &self.decode_arena,
-                        self.decode_layout.mtp_verify_h + @as(u64, @intCast(hi * d)) * @sizeOf(f32),
-                    );
-                    try encodeCopyFloats(self.kernels, &enc, src, self.activeTokenRecSlice(), 1, d);
-                }
-                if (pending_rollover.*) {
-                    switch (self.config.mode) {
-                        .hier_gen => _ = try self.encodeRolloverChunkEager(&cmd, &enc, .decode, true),
-                        .hier_gen_meta => _ = try self.encodeRolloverChunkMeta(&cmd, &enc, true),
-                        .rec_gen => _ = try self.encodeRolloverChunkRecGen(&cmd, &enc),
-                    }
-                }
-                enc.end();
-            }
-            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "mtp_sync_exit");
-            self.recordCommandTiming(sample, false, 1);
-            try self.finishDecodeStepPostSubmit();
-            h_base_verify_idx.* = null;
-            pending_rollover.* = false;
-        }
-    }
-
-    /// Fused 1-CB lossless parallel MTP self-speculation loop on Apple Silicon Metal (ADR-0005).
-    /// Folds any pending chunk rollover + Stage A (batched M=n_draft draft + GPU argmax) +
-    /// Stage B (batched M=1+n_draft dec[1] verify + lm_head + GPU argmax) into ONE Metal
-    /// CommandBuffer per verify step, with 0 lower-encoder dispatches in RecGen and exact
-    /// bit-identical greedy parity to `--no-mtp`.
-    fn generateMtpLoop(
-        self: *MetalSession,
-        allocator: std.mem.Allocator,
-        options: GenerateOptions,
-        emitted: *std.ArrayList(u32),
-        captured_logits: *std.ArrayList(f32),
-    ) RuntimeError!StopReason {
-        const cfg = &self.weights.config;
-        const d = cfg.d0Dec();
-        const vocab_size = cfg.vocab_size;
-        const c_1 = cfg.chunk_sizes[0];
-        const k_heads: usize = @intCast(cfg.mtp_num_heads);
-
-        const draft_logits_buf = &self.mtp_draft_logits.?;
-        const verify_tokens_buf = &self.mtp_verify_tokens.?;
-        const verify_argmax_buf = &self.mtp_verify_argmax.?;
-        const verify_logits_buf = &self.mtp_verify_logits.?;
-
-        const verify_tokens_u32 = try verify_tokens_buf.asSliceMut(u32);
-        const verify_argmax_u32 = try verify_argmax_buf.asSliceConst(u32);
-        const verify_logits_f32 = try verify_logits_buf.asSliceConst(f32);
-
-        const mtp_z_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.mtp_z);
-        const mtp_delta_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.mtp_delta);
-        const mtp_draft_h_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.mtp_draft_h);
-        const mtp_verify_embs_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.mtp_verify_embs);
-        const mtp_verify_h_slice = BufferSlice.at(&self.decode_arena, self.decode_layout.mtp_verify_h);
-
-        var h_base_verify_idx: ?usize = null;
-        var logits_verify_idx: ?usize = null;
-        var cached_next_tok: ?u32 = null;
-        var pending_rollover: bool = false;
-
-        var stop_reason: StopReason = .max_tokens;
-        while (emitted.items.len < options.max_new_tokens) {
-            if (self.cancelled) {
-                stop_reason = .cancelled;
-                break;
-            }
-            if (self.counters.eos_hit) {
-                stop_reason = .eos;
-                break;
-            }
-            const cur_ingested: usize = @intCast(self.counters.tokens_ingested);
-            if (cur_ingested >= self.config.max_context_tokens) {
-                stop_reason = .context_limit;
-                break;
-            }
-
-            const rem_new = options.max_new_tokens - emitted.items.len;
-            const rem_ctx = self.config.max_context_tokens - cur_ingested;
-            const max_extra_budget = @min(rem_new - 1, rem_ctx - 1);
-            const eff_open_len: usize = if (pending_rollover) 0 else self.open_tokens_len;
-
-            const max_extra_chunk: usize = if (cfg.local_swa_window > 0) blk: {
-                const rem_chunk = c_1 - eff_open_len;
-                break :blk if (rem_chunk > 1) rem_chunk - 1 else 0;
-            } else blk: {
-                const free_slots = (c_1 - 1) - eff_open_len;
-                break :blk if (free_slots >= 2) free_slots - 1 else 0;
-            };
-
-            const n_draft = @min(k_heads, @min(max_extra_budget, max_extra_chunk));
-            const can_inline_single_step = (cfg.local_swa_window > 0) and !(self.config.mode == .rec_gen and cfg.num_levels == 1);
-            if (n_draft == 0 and !can_inline_single_step) {
-                try self.flushMtpDeferredState(
-                    &h_base_verify_idx,
-                    &logits_verify_idx,
-                    &cached_next_tok,
-                    &pending_rollover,
-                    verify_logits_f32,
-                );
-                if (options.capture_pre_sample_logits) {
-                    try captured_logits.appendSlice(allocator, self.last_logits);
-                }
-                const step = try self.stepToken();
-                try emitted.append(allocator, step.token);
-                self.counters.mtp_verify_steps += 1;
-                if (step.is_eos) {
-                    stop_reason = .eos;
-                    break;
-                }
-                continue;
-            }
-
-            // Sample base token `tok_curr` (using GPU-computed argmax when available).
-            if (options.capture_pre_sample_logits) {
-                const cur_logits = if (logits_verify_idx) |li|
-                    verify_logits_f32[li * vocab_size .. (li + 1) * vocab_size]
-                else
-                    self.last_logits;
-                try captured_logits.appendSlice(allocator, cur_logits);
-            }
-            const tok_curr = if (cached_next_tok) |t| t else try generation.sampleGreedy(self.last_logits);
-            self.counters.tokens_emitted += 1;
-            try emitted.append(allocator, tok_curr);
-
-            const is_curr_eos = (!self.config.ignore_eos) and
-                (if (self.config.eos_token_id) |eos| tok_curr == eos else false);
-            if (is_curr_eos) {
-                self.counters.eos_hit = true;
-                self.counters.mtp_verify_steps += 1;
-                stop_reason = .eos;
-                break;
-            }
-
-            // If sparse recall is active and a pending rollover completes a meta-context boundary,
-            // flush the rollover first so enc[L] scores are read back and top-K recall blocks are
-            // selected BEFORE Stage B runs dec[1] on the new meta-context.
-            if (self.effective_sparse_recall_k > 0 and pending_rollover and (cur_ingested % self.cum_strides[cfg.num_levels] == 0)) {
-                try self.flushMtpDeferredState(
-                    &h_base_verify_idx,
-                    &logits_verify_idx,
-                    &cached_next_tok,
-                    &pending_rollover,
-                    verify_logits_f32,
-                );
-            }
-
-            // Stage A + Stage B (+ optional folded rollover) in ONE Metal CommandBuffer!
-            const m_verify = 1 + n_draft;
-            verify_tokens_u32[0] = tok_curr;
-
-            const prev_swa_written = self.swa_tokens_written;
-            const prev_dec0_len = self.dec_kv[0].len;
-            const lin = self.decodeLinearContext();
-
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoderConcurrent();
-                errdefer enc.end();
-
-                // Optional folded chunk rollover from previous step (W > 0, L >= 2 only).
-                if (pending_rollover) {
-                    switch (self.config.mode) {
-                        .hier_gen => _ = try self.encodeRolloverChunkEager(&cmd, &enc, .decode, true),
-                        .hier_gen_meta => _ = try self.encodeRolloverChunkMeta(&cmd, &enc, true),
-                        .rec_gen => _ = try self.encodeRolloverChunkRecGen(&cmd, &enc),
-                    }
-                    enc.memoryBarrier();
-                    pending_rollover = false;
-                }
-
-                const h_base_slice = if (h_base_verify_idx) |hi|
-                    BufferSlice.at(
-                        &self.decode_arena,
-                        self.decode_layout.mtp_verify_h + @as(u64, @intCast(hi * d)) * @sizeOf(f32),
-                    )
-                else
-                    self.activeTokenRecSlice();
-
-                // Save `h_base` for L == 1 RecGen open_bottleneck capture before `mtp_verify_h` is overwritten.
-                if (self.config.mode == .rec_gen and cfg.num_levels == 1) {
-                    const b_off = @as(u64, @intCast(self.open_bottleneck_len * d)) * @sizeOf(f32);
-                    try encodeCopyFloats(
-                        self.kernels,
-                        &enc,
-                        h_base_slice,
-                        BufferSlice.at(&self.open_bottleneck.?, b_off),
-                        1,
-                        d,
-                    );
-                }
-
-                // Stage A: Parallel Prefix-Conditioned Draft (`M = n_draft`, skipped when `n_draft == 0`)
-                if (n_draft > 0) {
-                    try self.kernels.encodeMtpConcat(&enc, h_base_slice, self.activeConvSlice(0), mtp_z_slice, d);
-                    enc.memoryBarrier();
-
-                    for (0..n_draft) |hi| {
-                        const delta_row = BufferSlice.at(
-                            &self.decode_arena,
-                            self.decode_layout.mtp_delta + @as(u64, @intCast(hi * d)) * @sizeOf(f32),
-                        );
-                        try lin.encodeLinear(&enc, mtp_z_slice, self.weights.mtpHeadProj(hi), null, delta_row, 1, d, 2 * d);
-                    }
-                    enc.memoryBarrier();
-
-                    try self.kernels.encodeAddRowBroadcast(&enc, mtp_delta_slice, h_base_slice, mtp_delta_slice, n_draft, d);
-                    enc.memoryBarrier();
-
-                    try self.kernels.encodeRmsNorm(
-                        &enc,
-                        mtp_delta_slice,
-                        self.weights.decoder(0).finalNorm(),
-                        mtp_draft_h_slice,
-                        n_draft,
-                        d,
-                        cfg.norm_eps,
-                    );
-                    enc.memoryBarrier();
-
-                    try lin.encodeLinear(
-                        &enc,
-                        mtp_draft_h_slice,
-                        self.weights.lmHeadWeight(),
-                        null,
-                        BufferSlice.whole(draft_logits_buf),
-                        n_draft,
-                        vocab_size,
-                        d,
-                    );
-                    enc.memoryBarrier();
-
-                    // Write drafted tokens `[d_1 .. d_{n_draft}]` directly into `verify_tokens[1 .. 1 + n_draft]`.
-                    try self.kernels.encodeArgmaxRows(
-                        &enc,
-                        BufferSlice.whole(draft_logits_buf),
-                        BufferSlice.whole(verify_tokens_buf),
-                        n_draft,
-                        vocab_size,
-                        1,
-                    );
-                    enc.memoryBarrier();
-                }
-
-                // Stage B: 1-Pass Batched Verify (`M = 1 + n_draft`) through `dec[1]` + `lm_head` + GPU argmax.
-                try self.kernels.encodeEmbedLookup(
-                    &enc,
-                    BufferSlice.whole(verify_tokens_buf),
-                    self.weights.decEmbed(),
-                    mtp_verify_embs_slice,
-                    m_verify,
-                    vocab_size,
-                    d,
-                );
-                enc.memoryBarrier();
-
-                if (cfg.local_swa_window > 0) {
-                    try self.encodeStepSwaDec0TokensBatch(&enc, mtp_verify_embs_slice, m_verify, mtp_verify_h_slice);
-                } else {
-                    try encodeTransformerStack(
-                        lin,
-                        &enc,
-                        cfg,
-                        self.weights.decoder(0),
-                        self.decode_layout.tf,
-                        &self.decode_arena,
-                        &self.dec_kv[0],
-                        mtp_verify_embs_slice,
-                        mtp_verify_h_slice,
-                        m_verify,
-                    );
-                }
-
-                try lin.encodeLinear(
-                    &enc,
-                    mtp_verify_h_slice,
-                    self.weights.lmHeadWeight(),
-                    null,
-                    BufferSlice.whole(verify_logits_buf),
-                    m_verify,
-                    vocab_size,
-                    d,
-                );
-                enc.memoryBarrier();
-
-                try self.kernels.encodeArgmaxRows(
-                    &enc,
-                    BufferSlice.whole(verify_logits_buf),
-                    BufferSlice.whole(verify_argmax_buf),
-                    m_verify,
-                    vocab_size,
-                    0,
-                );
-                enc.end();
-            }
-
-            const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "mtp_draft_verify");
-            self.recordCommandTiming(sample, false, 1);
-
-            // Stage C: Exact lossless acceptance & rollback (reads only `1 + n_draft` u32s!).
-            for (0..n_draft) |hi| {
-                if (verify_tokens_u32[1 + hi] >= vocab_size) return error.NonFiniteLogits;
-            }
-            for (0..m_verify) |mi| {
-                if (verify_argmax_u32[mi] >= vocab_size) return error.NonFiniteLogits;
-            }
-
-            self.counters.mtp_verify_steps += 1;
-            self.counters.mtp_draft_tokens += @intCast(n_draft);
-            for (0..n_draft) |hi| self.counters.mtp_head_drafts[hi] += 1;
-
-            var n_accepted: usize = 0;
-            for (0..n_draft) |j| {
-                const v_tok = verify_argmax_u32[j];
-                const is_v_eos = (!self.config.ignore_eos) and
-                    (if (self.config.eos_token_id) |eos| v_tok == eos else false);
-                if (v_tok == verify_tokens_u32[1 + j] and !is_v_eos) {
-                    if (options.capture_pre_sample_logits) {
-                        try captured_logits.appendSlice(
-                            allocator,
-                            verify_logits_f32[j * vocab_size .. (j + 1) * vocab_size],
-                        );
-                    }
-                    self.counters.tokens_emitted += 1;
-                    try emitted.append(allocator, v_tok);
-                    self.counters.mtp_head_accepted[j] += 1;
-                    n_accepted += 1;
-                } else {
-                    break;
-                }
-            }
-            self.counters.mtp_accepted_tokens += @intCast(n_accepted);
-
-            const n_ingested = 1 + n_accepted;
-            const last_idx = n_ingested - 1;
-
-            for (0..n_ingested) |i| {
-                const tok = verify_tokens_u32[i];
-                if (self.config.mode == .rec_gen and self.config.retain_encoder_for_multiturn and !self.lower_encoders_released) {
-                    try self.retained_tokens.append(self.allocator, tok);
-                }
-                if (self.effective_sparse_recall_k > 0) {
-                    try self.history_tokens.append(self.allocator, tok);
-                }
-                self.open_tokens[self.open_tokens_len] = tok;
-                self.open_tokens_len += 1;
-                if (self.config.mode == .hier_gen_meta) {
-                    self.meta_pending_tokens[self.meta_pending_len] = tok;
-                    self.meta_pending_len += 1;
-                }
-                self.counters.tokens_ingested += 1;
-            }
-
-            if (cfg.local_swa_window > 0) {
-                self.swa_tokens_written = prev_swa_written + n_ingested;
-                self.swa_kv.?.len = @min(self.swa_tokens_written, @as(usize, cfg.local_swa_window) + 1);
-            } else {
-                self.dec_kv[0].len = prev_dec0_len + n_ingested;
-            }
-            self.counters.decoder_local_steps[0] += @intCast(n_ingested);
-
-            logits_verify_idx = last_idx;
-            cached_next_tok = verify_argmax_u32[last_idx];
-
-            if (self.config.mode == .rec_gen and cfg.num_levels == 1) {
-                // `open_bottleneck[prev]` already received `h_base` above; copy `verify_h[0..n_accepted]`
-                // for accepted draft tokens + sync `activeTokenRecSlice()` + optional rollover.
-                const prev_b_len = self.open_bottleneck_len;
-                self.open_bottleneck_len = prev_b_len + n_ingested;
-                const do_roll = (self.open_tokens_len == c_1);
-                var sync_cmd = try self.device.beginCommandBuffer();
-                defer sync_cmd.deinit();
-                {
-                    var sync_enc = try sync_cmd.beginComputeEncoderConcurrent();
-                    errdefer sync_enc.end();
-                    if (n_accepted > 0) {
-                        const b_off = @as(u64, @intCast((prev_b_len + 1) * d)) * @sizeOf(f32);
-                        try encodeCopyFloats(
-                            self.kernels,
-                            &sync_enc,
-                            mtp_verify_h_slice,
-                            BufferSlice.at(&self.open_bottleneck.?, b_off),
-                            n_accepted,
-                            d,
-                        );
-                    }
-                    const last_h_src = BufferSlice.at(
-                        &self.decode_arena,
-                        self.decode_layout.mtp_verify_h + @as(u64, @intCast(last_idx * d)) * @sizeOf(f32),
-                    );
-                    try encodeCopyFloats(self.kernels, &sync_enc, last_h_src, self.activeTokenRecSlice(), 1, d);
-                    if (do_roll) {
-                        _ = try self.encodeRolloverChunkRecGen(&sync_cmd, &sync_enc);
-                    }
-                    sync_enc.end();
-                }
-                const sync_sample = try PhotonKernelLib.submitAndProfile(&sync_cmd, &self.profiler, "mtp_l1_sync");
-                self.recordCommandTiming(sync_sample, false, 1);
-                try self.finishDecodeStepPostSubmit();
-                h_base_verify_idx = null;
-                pending_rollover = false;
-            } else {
-                h_base_verify_idx = last_idx;
-                pending_rollover = (self.open_tokens_len == c_1);
-            }
-        }
-
-        // Flush final `last_logits`, `active_token_rec`, and any pending rollover before returning.
-        try self.flushMtpDeferredState(
-            &h_base_verify_idx,
-            &logits_verify_idx,
-            &cached_next_tok,
-            &pending_rollover,
-            verify_logits_f32,
-        );
-        return stop_reason;
-    }
-
     /// Runs multi-step autoregressive generation up to `options.max_new_tokens`, stopping cleanly
     /// on EOS, context limit (`max_context_tokens`), or cancellation.
     pub fn generate(
@@ -7022,37 +6137,29 @@ pub const MetalSession = struct {
         }
 
         var stop_reason: StopReason = .max_tokens;
-        const use_mtp = cfg.mtp_num_heads > 0 and
-            self.config.enable_mtp and
-            self.config.sampling.mode == .greedy;
+        for (0..options.max_new_tokens) |_| {
+            if (self.cancelled) {
+                stop_reason = .cancelled;
+                break;
+            }
+            if (self.counters.eos_hit) {
+                stop_reason = .eos;
+                break;
+            }
+            if (self.counters.tokens_ingested >= self.config.max_context_tokens) {
+                stop_reason = .context_limit;
+                break;
+            }
 
-        if (use_mtp) {
-            stop_reason = try self.generateMtpLoop(allocator, options, &emitted, &captured_logits);
-        } else {
-            for (0..options.max_new_tokens) |_| {
-                if (self.cancelled) {
-                    stop_reason = .cancelled;
-                    break;
-                }
-                if (self.counters.eos_hit) {
-                    stop_reason = .eos;
-                    break;
-                }
-                if (self.counters.tokens_ingested >= self.config.max_context_tokens) {
-                    stop_reason = .context_limit;
-                    break;
-                }
+            if (options.capture_pre_sample_logits) {
+                try captured_logits.appendSlice(allocator, self.last_logits);
+            }
 
-                if (options.capture_pre_sample_logits) {
-                    try captured_logits.appendSlice(allocator, self.last_logits);
-                }
-
-                const step = try self.stepToken();
-                try emitted.append(allocator, step.token);
-                if (step.is_eos) {
-                    stop_reason = .eos;
-                    break;
-                }
+            const step = try self.stepToken();
+            try emitted.append(allocator, step.token);
+            if (step.is_eos) {
+                stop_reason = .eos;
+                break;
             }
         }
 
@@ -7109,7 +6216,7 @@ pub const MetalSession = struct {
     }
 
     pub fn indexerRoutingMode(self: *const MetalSession) []const u8 {
-        return if (self.weights.config.lightning_indexer_dim > 0) "lightning" else "enc_attn";
+        return if (self.effective_sparse_recall_k > 0 and self.weights.config.lightning_indexer_dim > 0) "lightning" else "disabled";
     }
 
     pub fn indexerKvLogicalBytes(self: *const MetalSession) u64 {
@@ -7309,7 +6416,7 @@ pub fn forwardTraceMetalWithOptions(
     else
         cfg.sparse_recall_top_k;
     if (effective_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidHyperparameter;
-    if (effective_recall_k > 0 and cfg.local_swa_window == 0) return error.InvalidHyperparameter;
+    if (effective_recall_k > 0 and (cfg.local_swa_window == 0 or cfg.lightning_indexer_dim == 0)) return error.InvalidHyperparameter;
 
     const seq_len = tokens.len;
     for (tokens) |tok| {
@@ -7541,11 +6648,7 @@ pub fn forwardTraceMetalWithOptions(
         );
 
         shared_kv.reset();
-        const top_scores_slice: ?BufferSlice = if (lvl == top_lvl and trace_scores_buf != null and !use_trace_indexer)
-            BufferSlice.whole(&trace_scores_buf.?)
-        else
-            null;
-        try encodeEncoderStackWithAvgProbs(
+        try encodeEncoderStack(
             trace_lin,
             &enc,
             cfg,
@@ -7558,7 +6661,6 @@ pub fn forwardTraceMetalWithOptions(
             agg_slice,
             enc_slice,
             num_full,
-            top_scores_slice,
         );
         if (lvl == top_lvl and use_trace_indexer and trace_scores_buf != null) {
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);

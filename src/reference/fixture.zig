@@ -150,13 +150,6 @@ pub fn initSyntheticWeights(
         try initStackRandom(&lvl_w.decoder, &cfg, &rng);
     }
 
-    if (w.mtp_head_projs) |projs| {
-        const mtp_scale: f32 = 0.5 / @sqrt(@as(f32, @floatFromInt(2 * cfg.d0Dec())));
-        for (projs) |*p| {
-            fillNormal(try p.asSliceMut(f32), &rng, mtp_scale);
-        }
-    }
-
     if (cfg.lightning_indexer_dim > 0) {
         const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.d_model)));
         fillNormal(try w.indexer_w_q.?.asSliceMut(f32), &rng, idx_scale);

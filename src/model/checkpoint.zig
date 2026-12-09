@@ -72,7 +72,7 @@ pub const CheckpointWriter = struct {
     pub const Error = ModelIoError || core.CoreError || std.mem.Allocator.Error;
 
     pub fn init(allocator: std.mem.Allocator, meta: HierarchyMeta, provenance: Provenance) Error!CheckpointWriter {
-        const version: u32 = if (meta.local_swa_window > 0 or meta.top_encoder_loops > 1 or meta.mtp_num_heads > 0 or meta.sparse_recall_top_k > 0 or meta.lightning_indexer_dim > 0 or meta.moe_num_experts > 0)
+        const version: u32 = if (meta.local_swa_window > 0 or meta.sparse_recall_top_k > 0 or meta.lightning_indexer_dim > 0 or meta.moe_num_experts > 0)
             schema.FORMAT_VERSION_V2
         else
             schema.FORMAT_VERSION_V1;
@@ -223,8 +223,6 @@ pub const CheckpointWriter = struct {
         var flags: u32 = if (self.provenance.is_synthetic_fixture) schema.FLAG_IS_SYNTHETIC_FIXTURE else 0;
         if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
         if (self.meta.local_swa_window > 0) flags |= schema.FLAG_HAS_SWA_WINDOW;
-        if (self.meta.top_encoder_loops > 1) flags |= schema.FLAG_HAS_LOOPED_TOP_ENCODER;
-        if (self.meta.mtp_num_heads > 0) flags |= schema.FLAG_HAS_MTP_HEADS;
         if (self.meta.sparse_recall_top_k > 0) flags |= schema.FLAG_HAS_SPARSE_RECALL;
         if (has_indexer) flags |= schema.FLAG_HAS_LIGHTNING_INDEXER;
         if (has_coarse_moe) flags |= schema.FLAG_HAS_COARSE_MOE;
@@ -254,9 +252,9 @@ pub const CheckpointWriter = struct {
         writeU32Le(out, meta_off + 24, @bitCast(self.meta.norm_eps));
         out[meta_off + 28] = @backingInt(self.meta.start_latent_mode);
         out[meta_off + 29] = @backingInt(self.meta.dtype);
-        writeU16Le(out, meta_off + 30, @intCast(self.meta.mtp_num_heads));
+        writeU16Le(out, meta_off + 30, 0);
         writeU32Le(out, meta_off + 32, self.meta.local_swa_window);
-        writeU32Le(out, meta_off + 36, if (self.meta.top_encoder_loops > 1) self.meta.top_encoder_loops else 0);
+        writeU32Le(out, meta_off + 36, 0);
 
         for (0..self.meta.num_levels) |lvl| {
             const lm = self.meta.levels[lvl];
@@ -397,9 +395,7 @@ fn isNormTensorName(name: []const u8) bool {
 fn isZeroInitBiasTensorName(name: []const u8) bool {
     return std.mem.endsWith(u8, name, ".ln1.bias") or
         std.mem.endsWith(u8, name, ".ln2.bias") or
-        std.mem.eql(u8, name, "vision.post_ln.bias") or
-        std.mem.eql(u8, name, "top_enc_loop.in_alpha") or
-        std.mem.eql(u8, name, "top_enc_loop.out_alpha");
+        std.mem.eql(u8, name, "vision.post_ln.bias");
 }
 
 /// Deterministically generates a synthetic fixture checkpoint with `is_synthetic_fixture = true`

@@ -508,11 +508,11 @@ pub fn prefillMultimodalCpu(
     }
 
     const use_top_recall_scores = session.effective_sparse_recall_k > 0 and plan.q_counts[num_levels] > 0;
-    const top_enc_avg_probs: []f32 = if (use_top_recall_scores)
+    const indexer_scores: []f32 = if (use_top_recall_scores)
         try allocator.alloc(f32, plan.q_counts[num_levels] * plan.q_counts[num_levels])
     else
         &.{};
-    defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
+    defer if (indexer_scores.len > 0) allocator.free(indexer_scores);
 
     var enc_outputs: [MAX_LEVELS][]f32 = @splat(&.{});
     defer {
@@ -633,11 +633,7 @@ pub fn prefillMultimodalCpu(
             const enc_out = try allocator.alloc(f32, num_full * d_model);
             enc_outputs[lvl] = enc_out;
 
-            const want_enc_probs: ?[]f32 = if (lvl == top_lvl and top_enc_avg_probs.len > 0 and cfg.lightning_indexer_dim == 0)
-                top_enc_avg_probs
-            else
-                null;
-            try generation.prefill.cachedEncoderStackForwardWithLastAvgProbs(
+            try generation.prefill.cachedEncoderStackForward(
                 allocator,
                 cfg,
                 weights_ref,
@@ -647,9 +643,8 @@ pub fn prefillMultimodalCpu(
                 enc_in,
                 num_full,
                 enc_out,
-                want_enc_probs,
             );
-            if (lvl == top_lvl and cfg.lightning_indexer_dim > 0 and session.effective_sparse_recall_k > 0) {
+            if (lvl == top_lvl and session.effective_sparse_recall_k > 0) {
                 const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
                 const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
                 const dh_idx = d_idx / h_idx;
@@ -659,11 +654,11 @@ pub fn prefillMultimodalCpu(
                 if (num_full * d_idx > session.indexer_k.len) return error.KvCacheOverflow;
                 photon.ops.linear(enc_out, w_k, null, num_full, d_model, d_idx, session.indexer_k[0 .. num_full * d_idx]);
                 session.indexer_k_len = num_full;
-                if (top_enc_avg_probs.len > 0) {
+                if (indexer_scores.len > 0) {
                     const q_all = try allocator.alloc(f32, num_full * d_idx);
                     defer allocator.free(q_all);
                     photon.ops.linear(enc_out, w_q, null, num_full, d_model, d_idx, q_all);
-                    @memset(top_enc_avg_probs, 0.0);
+                    @memset(indexer_scores, 0.0);
                     for (0..num_full) |q_idx| {
                         photon.ops.lightningIndexerScoresRow(
                             q_all[q_idx * d_idx .. (q_idx + 1) * d_idx],
@@ -672,7 +667,7 @@ pub fn prefillMultimodalCpu(
                             q_idx + 1,
                             h_idx,
                             dh_idx,
-                            top_enc_avg_probs[q_idx * num_full .. (q_idx + 1) * num_full],
+                            indexer_scores[q_idx * num_full .. (q_idx + 1) * num_full],
                         );
                     }
                 }
@@ -791,11 +786,7 @@ pub fn prefillMultimodalCpu(
 
         const top_out = try allocator.alloc(f32, m_top * d_model);
         enc_outputs[top_lvl] = top_out;
-        const want_enc_probs_b: ?[]f32 = if (top_enc_avg_probs.len > 0 and cfg.lightning_indexer_dim == 0)
-            top_enc_avg_probs
-        else
-            null;
-        try generation.prefill.cachedEncoderStackForwardWithLastAvgProbs(
+        try generation.prefill.cachedEncoderStackForward(
             allocator,
             cfg,
             weights_ref,
@@ -805,9 +796,8 @@ pub fn prefillMultimodalCpu(
             a_top,
             m_top,
             top_out,
-            want_enc_probs_b,
         );
-        if (cfg.lightning_indexer_dim > 0 and session.effective_sparse_recall_k > 0 and m_top > 0) {
+        if (session.effective_sparse_recall_k > 0 and m_top > 0) {
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
             const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
             const dh_idx = d_idx / h_idx;
@@ -817,11 +807,11 @@ pub fn prefillMultimodalCpu(
             if (m_top * d_idx > session.indexer_k.len) return error.KvCacheOverflow;
             photon.ops.linear(top_out, w_k, null, m_top, d_model, d_idx, session.indexer_k[0 .. m_top * d_idx]);
             session.indexer_k_len = m_top;
-            if (top_enc_avg_probs.len > 0) {
+            if (indexer_scores.len > 0) {
                 const q_all = try allocator.alloc(f32, m_top * d_idx);
                 defer allocator.free(q_all);
                 photon.ops.linear(top_out, w_q, null, m_top, d_model, d_idx, q_all);
-                @memset(top_enc_avg_probs, 0.0);
+                @memset(indexer_scores, 0.0);
                 for (0..m_top) |q_idx| {
                     photon.ops.lightningIndexerScoresRow(
                         q_all[q_idx * d_idx .. (q_idx + 1) * d_idx],
@@ -830,7 +820,7 @@ pub fn prefillMultimodalCpu(
                         q_idx + 1,
                         h_idx,
                         dh_idx,
-                        top_enc_avg_probs[q_idx * m_top .. (q_idx + 1) * m_top],
+                        indexer_scores[q_idx * m_top .. (q_idx + 1) * m_top],
                     );
                 }
             }
@@ -1076,7 +1066,6 @@ pub fn prefillMultimodalCpu(
                 .swa_ring_k = swa_cache.k,
                 .swa_ring_v = swa_cache.v,
                 .swa_ring_stride = swa_cache.capacity * kv_dim,
-                .swa_ring_cap = swa_cache.capacity,
             };
 
             var prefill_recall_k: []f32 = &.{};
@@ -1089,7 +1078,7 @@ pub fn prefillMultimodalCpu(
             defer if (meta_sel_blocks.len > 0) allocator.free(meta_sel_blocks);
             var recall_ctx: ?photon.ops.SwaRecallContext = null;
 
-            if (session.effective_sparse_recall_k > 0 and top_enc_avg_probs.len > 0) {
+            if (session.effective_sparse_recall_k > 0 and indexer_scores.len > 0) {
                 const k_blk: usize = @intCast(session.effective_sparse_recall_k);
                 const meta_size = session.cum_strides[num_levels];
                 const q_top = plan.q_counts[num_levels];
@@ -1107,7 +1096,7 @@ pub fn prefillMultimodalCpu(
                     for (1..num_metas) |g| {
                         const elig = photon.ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
                         if (elig == 0) continue;
-                        const score_row = top_enc_avg_probs[(g - 1) * q_top .. g * q_top];
+                        const score_row = indexer_scores[(g - 1) * q_top .. g * q_top];
                         const dst = meta_sel_blocks[g * k_blk .. (g + 1) * k_blk];
                         meta_sel_counts[g] = @intCast(photon.ops.selectTopKRecallBlocks(score_row, elig, k_blk, dst));
                     }
@@ -1115,7 +1104,7 @@ pub fn prefillMultimodalCpu(
                     const next_elig = photon.ops.eligibleRecallBlockCount(g_next, meta_size, cfg.local_swa_window);
                     const next_n_sel = if (g_next >= 1 and next_elig > 0)
                         photon.ops.selectTopKRecallBlocks(
-                            top_enc_avg_probs[(g_next - 1) * q_top .. g_next * q_top],
+                            indexer_scores[(g_next - 1) * q_top .. g_next * q_top],
                             next_elig,
                             k_blk,
                             &session.pending_recall_blocks,
@@ -1298,11 +1287,11 @@ pub fn prefillMultimodalCpu(
             session.counters.decoder_local_steps[0] += @intCast(r_1);
             session.active_dec0_chunk_idx = plan.q_counts[1];
 
-            if (session.effective_sparse_recall_k > 0 and top_enc_avg_probs.len > 0) {
+            if (session.effective_sparse_recall_k > 0 and indexer_scores.len > 0) {
                 const q_top = plan.q_counts[num_levels];
                 generation.prefill.updatePendingRecallBlocks(
                     session,
-                    top_enc_avg_probs[(q_top - 1) * q_top .. q_top * q_top],
+                    indexer_scores[(q_top - 1) * q_top .. q_top * q_top],
                     q_top,
                 );
             }

@@ -21,9 +21,6 @@ comptime {
     _ = @import("vision_v4_v5_test.zig");
     _ = @import("swa_test.zig");
     _ = @import("rung2_test.zig");
-    _ = @import("rung3_test.zig");
-    _ = @import("rung4_test.zig");
-    _ = @import("rung5_test.zig");
     _ = @import("rung6_test.zig");
     _ = @import("rung7_test.zig");
     _ = @import("rung8_test.zig");

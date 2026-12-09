@@ -6,7 +6,6 @@ pub const forward = @import("forward.zig");
 pub const loss = @import("loss.zig");
 
 pub const MAX_LEVELS = config.MAX_LEVELS;
-pub const MAX_MTP_HEADS = config.MAX_MTP_HEADS;
 pub const MAX_SPARSE_RECALL_K = config.MAX_SPARSE_RECALL_K;
 pub const MAX_LIGHTNING_INDEXER_DIM = config.MAX_LIGHTNING_INDEXER_DIM;
 pub const MAX_LIGHTNING_INDEXER_HEADS = config.MAX_LIGHTNING_INDEXER_HEADS;

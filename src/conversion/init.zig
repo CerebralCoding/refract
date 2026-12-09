@@ -1187,7 +1187,7 @@ fn copyDenseLayerWeights(dst: *TransformerLayerWeights, src: *const TransformerL
 /// Performs low-shock **Sparse Upcycling** on a dense `PhotonWeights` checkpoint, converting
 /// ONLY the top-level coarse encoder `enc[L]` FFN layers into fine-grained routed experts +
 /// optional shared expert(s) while preserving `dec[1..L]`, `enc[1..L-1]`, embeddings, chunkers,
-/// converters, and optional Lightning Indexer / MTP / Vision weights bit-for-bit.
+/// converters, and optional Lightning Indexer / Vision weights bit-for-bit.
 ///
 /// Initialization guarantees scale preservation at step 0:
 /// - Shared experts copy contiguous dense FFN neuron slices at scale `1.0`.
@@ -1218,16 +1218,9 @@ pub fn upcycleDenseToCoarseMoE(
     try copyTensorData(&dst.dec_embed, &src.dec_embed);
     try copyTensorData(&dst.lm_head, &src.lm_head);
     if (src.start_latent) |*s| try copyTensorData(&dst.start_latent.?, s);
-    if (src.top_enc_loop_in_alpha) |*s| try copyTensorData(&dst.top_enc_loop_in_alpha.?, s);
-    if (src.top_enc_loop_out_alpha) |*s| try copyTensorData(&dst.top_enc_loop_out_alpha.?, s);
     if (src.indexer_w_q) |*s| try copyTensorData(&dst.indexer_w_q.?, s);
     if (src.indexer_w_k) |*s| try copyTensorData(&dst.indexer_w_k.?, s);
     if (src.indexer_w_head) |*s| try copyTensorData(&dst.indexer_w_head.?, s);
-    if (src.mtp_head_projs) |src_mtp| {
-        for (dst.mtp_head_projs.?, src_mtp) |*dm, *sm| {
-            try copyTensorData(dm, sm);
-        }
-    }
 
     const d = dst_cfg.d_model;
     const d_ff = dst_cfg.d_ff;

@@ -1,6 +1,6 @@
 # ADR-0004: Looped Top Coarse Encoder (`enc[L]`) with LPT Recursion-1 Shared KV
 
-- **Status:** Accepted (Refract-v2 Hill-Climb Rung 3)
+- **Status:** Superseded / Pruned from runtime (see git history & `research/HILLCLIMB.md`; flag bit `1 << 3` retired as `FLAG_RETIRED_LOOPED_TOP_ENCODER`)
 - **Date:** 2026-12-08
 - **Supersedes / Extends:** [ADR-0002](ADR-0002-dec1-split-region-swa.md), [ADR-0003](ADR-0003-jepa-lrec-and-int8-kv.md), [CHECKPOINT_SCHEMA.md](../CHECKPOINT_SCHEMA.md)
 - **References:**

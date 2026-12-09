@@ -162,13 +162,6 @@ pub const CausalSdpaSwaParams = extern struct {
     _pad1: u32 = 0,
 };
 
-pub const ArgmaxRowsParams = extern struct {
-    rows: u32,
-    vocab: u32,
-    out_offset: u32,
-    _pad: u32 = 0,
-};
-
 pub const RopeBlocksIndexedParams = extern struct {
     num_blocks: u32,
     block_len: u32,
@@ -254,7 +247,6 @@ comptime {
     std.debug.assert(@sizeOf(RopeChunkedPrefixParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaChunkedPrefixParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaSwaParams) == 48);
-    std.debug.assert(@sizeOf(ArgmaxRowsParams) == 16);
     std.debug.assert(@sizeOf(RopeBlocksIndexedParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallParams) == 48);
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallPrefillParams) == 48);
@@ -354,12 +346,6 @@ pub const PhotonKernelLib = struct {
     rope_chunked_prefix_f32: Pipeline,
     causal_sdpa_chunked_prefix_f32: Pipeline,
     causal_sdpa_swa_f32: Pipeline,
-    loop_mix_in_f32: Pipeline,
-    loop_gate_out_f32: Pipeline,
-    mtp_concat_f32: Pipeline,
-    argmax_rows_f32: Pipeline,
-    attn_head_avg_probs_f32: Pipeline,
-    attn_head_avg_probs_kv_i8_f32: Pipeline,
     rope_blocks_indexed_f32: Pipeline,
     causal_sdpa_swa_recall_f32: Pipeline,
     causal_sdpa_swa_recall_prefill_f32: Pipeline,
@@ -440,24 +426,6 @@ pub const PhotonKernelLib = struct {
         var causal_sdpa_swa_f32 = try library.createPipeline("causal_sdpa_swa_f32");
         errdefer causal_sdpa_swa_f32.deinit();
 
-        var loop_mix_in_f32 = try library.createPipeline("loop_mix_in_f32");
-        errdefer loop_mix_in_f32.deinit();
-
-        var loop_gate_out_f32 = try library.createPipeline("loop_gate_out_f32");
-        errdefer loop_gate_out_f32.deinit();
-
-        var mtp_concat_f32 = try library.createPipeline("mtp_concat_f32");
-        errdefer mtp_concat_f32.deinit();
-
-        var argmax_rows_f32 = try library.createPipeline("argmax_rows_f32");
-        errdefer argmax_rows_f32.deinit();
-
-        var attn_head_avg_probs_f32 = try library.createPipeline("attn_head_avg_probs_f32");
-        errdefer attn_head_avg_probs_f32.deinit();
-
-        var attn_head_avg_probs_kv_i8_f32 = try library.createPipeline("attn_head_avg_probs_kv_i8_f32");
-        errdefer attn_head_avg_probs_kv_i8_f32.deinit();
-
         var rope_blocks_indexed_f32 = try library.createPipeline("rope_blocks_indexed_f32");
         errdefer rope_blocks_indexed_f32.deinit();
 
@@ -521,12 +489,6 @@ pub const PhotonKernelLib = struct {
             .rope_chunked_prefix_f32 = rope_chunked_prefix_f32,
             .causal_sdpa_chunked_prefix_f32 = causal_sdpa_chunked_prefix_f32,
             .causal_sdpa_swa_f32 = causal_sdpa_swa_f32,
-            .loop_mix_in_f32 = loop_mix_in_f32,
-            .loop_gate_out_f32 = loop_gate_out_f32,
-            .mtp_concat_f32 = mtp_concat_f32,
-            .argmax_rows_f32 = argmax_rows_f32,
-            .attn_head_avg_probs_f32 = attn_head_avg_probs_f32,
-            .attn_head_avg_probs_kv_i8_f32 = attn_head_avg_probs_kv_i8_f32,
             .rope_blocks_indexed_f32 = rope_blocks_indexed_f32,
             .causal_sdpa_swa_recall_f32 = causal_sdpa_swa_recall_f32,
             .causal_sdpa_swa_recall_prefill_f32 = causal_sdpa_swa_recall_prefill_f32,
@@ -559,12 +521,6 @@ pub const PhotonKernelLib = struct {
         self.causal_sdpa_swa_recall_prefill_f32.deinit();
         self.causal_sdpa_swa_recall_f32.deinit();
         self.rope_blocks_indexed_f32.deinit();
-        self.attn_head_avg_probs_kv_i8_f32.deinit();
-        self.attn_head_avg_probs_f32.deinit();
-        self.argmax_rows_f32.deinit();
-        self.mtp_concat_f32.deinit();
-        self.loop_gate_out_f32.deinit();
-        self.loop_mix_in_f32.deinit();
         self.causal_sdpa_swa_f32.deinit();
         self.causal_sdpa_chunked_prefix_f32.deinit();
         self.rope_chunked_prefix_f32.deinit();
@@ -1596,264 +1552,6 @@ pub const PhotonKernelLib = struct {
 
         try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
         enc.memoryBarrier();
-    }
-
-    /// Encodes `out[0..dim] = a[0..dim]`, `out[dim..2*dim] = b[0..dim]` for MTP input concat (ADR-0005).
-    pub fn encodeMtpConcat(
-        self: *const PhotonKernelLib,
-        enc: *ComputeEncoder,
-        a: BufferSlice,
-        b: BufferSlice,
-        out: BufferSlice,
-        dim: usize,
-    ) MetalError!void {
-        if (dim == 0) return;
-        const params = ElementwiseParams{ .count = try checkedU32(dim) };
-        const total = 2 * dim;
-        const tg_x: u64 = @min(@as(u64, @intCast(total)), @min(@as(u64, 256), self.mtp_concat_f32.max_total_threads_per_threadgroup));
-        try enc.dispatchThreads(
-            &self.mtp_concat_f32,
-            .{ @intCast(total), 1, 1 },
-            .{ tg_x, 1, 1 },
-            &.{ a.binding(0), b.binding(1), out.binding(2) },
-            &.{BytesBinding.fromValue(ElementwiseParams, &params, 3)},
-        );
-    }
-
-    /// Encodes exact lowest-ID greedy argmax across `rows` rows of `[rows, vocab]` logits,
-    /// writing token IDs to `out_tokens[out_offset .. out_offset + rows]` (`0xFFFF_FFFF` if non-finite).
-    pub fn encodeArgmaxRows(
-        self: *const PhotonKernelLib,
-        enc: *ComputeEncoder,
-        logits: BufferSlice,
-        out_tokens: BufferSlice,
-        rows: usize,
-        vocab: usize,
-        out_offset: usize,
-    ) MetalError!void {
-        if (rows == 0) return;
-        if (vocab == 0) return error.InvalidThreadgroupSize;
-        const params = ArgmaxRowsParams{
-            .rows = try checkedU32(rows),
-            .vocab = try checkedU32(vocab),
-            .out_offset = try checkedU32(out_offset),
-        };
-        const simd_w: u64 = @max(@as(u64, 1), self.argmax_rows_f32.thread_execution_width);
-        const max_tg: u64 = @min(@as(u64, 256), self.argmax_rows_f32.max_total_threads_per_threadgroup);
-        const aligned = divCeilU64(@intCast(vocab), simd_w) * simd_w;
-        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned));
-        try enc.dispatchThreadgroups(
-            &self.argmax_rows_f32,
-            .{ @intCast(rows), 1, 1 },
-            .{ tg_x, 1, 1 },
-            &.{ logits.binding(0), out_tokens.binding(1) },
-            &.{BytesBinding.fromValue(ArgmaxRowsParams, &params, 2)},
-        );
-    }
-
-    /// Encodes looped top-encoder input mixing: `out = (1 - sigmoid(in_alpha)) * h0 + sigmoid(in_alpha) * hr`.
-    pub fn encodeLoopMixIn(
-        self: *const PhotonKernelLib,
-        enc: *ComputeEncoder,
-        h0: BufferSlice,
-        hr: BufferSlice,
-        in_alpha: BufferSlice,
-        out: BufferSlice,
-        count: usize,
-    ) MetalError!void {
-        if (count == 0) return;
-        const params = ElementwiseParams{ .count = try checkedU32(count) };
-        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.loop_mix_in_f32.max_total_threads_per_threadgroup));
-        try enc.dispatchThreads(
-            &self.loop_mix_in_f32,
-            .{ @intCast(count), 1, 1 },
-            .{ tg_x, 1, 1 },
-            &.{ h0.binding(0), hr.binding(1), in_alpha.binding(2), out.binding(3) },
-            &.{BytesBinding.fromValue(ElementwiseParams, &params, 4)},
-        );
-    }
-
-    /// Encodes looped top-encoder residual gate update: `out = hr + tanh(out_alpha) * (enc_out - hr)`.
-    pub fn encodeLoopGateOut(
-        self: *const PhotonKernelLib,
-        enc: *ComputeEncoder,
-        hr: BufferSlice,
-        enc_out: BufferSlice,
-        out_alpha: BufferSlice,
-        out: BufferSlice,
-        count: usize,
-    ) MetalError!void {
-        if (count == 0) return;
-        const params = ElementwiseParams{ .count = try checkedU32(count) };
-        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.loop_gate_out_f32.max_total_threads_per_threadgroup));
-        try enc.dispatchThreads(
-            &self.loop_gate_out_f32,
-            .{ @intCast(count), 1, 1 },
-            .{ tg_x, 1, 1 },
-            &.{ hr.binding(0), enc_out.binding(1), out_alpha.binding(2), out.binding(3) },
-            &.{BytesBinding.fromValue(ElementwiseParams, &params, 4)},
-        );
-    }
-
-    /// Encodes a single FP32 Transformer layer for LPT Recursion-1 shared-KV loops `r >= 1` (ADR-0004).
-    /// Computes ONLY `Q` + RoPE and attends causally against already-written `kv_cache` (`.f32` or `.i8`)
-    /// without projecting `K`/`V` or appending to `kv_cache`.
-    pub fn encodeTransformerLayerSharedKv(
-        self: *const PhotonKernelLib,
-        enc: *ComputeEncoder,
-        cfg: TransformerLayerConfig,
-        weights: TransformerLayerBuffers,
-        scratch: TransformerScratchBuffers,
-        kv_cache: KvCacheBuffers,
-        input: BufferSlice,
-        out: BufferSlice,
-        seq_len: usize,
-        rope_pos_offset: usize,
-        cache_offset: usize,
-    ) MetalError!void {
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_len = cache_offset + seq_len;
-
-        try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-        enc.memoryBarrier();
-
-        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        enc.memoryBarrier();
-
-        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, rope_pos_offset, cfg.rope_theta);
-        enc.memoryBarrier();
-
-        if (kv_cache.precision == .i8) {
-            const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
-            const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-            try self.encodeCausalSdpaKvI8(
-                enc,
-                scratch.q,
-                kv_cache.k_cache,
-                kv_cache.v_cache,
-                ks,
-                vs,
-                scratch.attn_ctx,
-                seq_len,
-                kv_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                cache_offset,
-            );
-        } else {
-            try self.encodeCausalSdpa(
-                enc,
-                scratch.q,
-                kv_cache.k_cache,
-                kv_cache.v_cache,
-                scratch.attn_ctx,
-                seq_len,
-                kv_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                cache_offset,
-            );
-        }
-        enc.memoryBarrier();
-
-        try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
-        enc.memoryBarrier();
-
-        try self.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
-        enc.memoryBarrier();
-
-        try self.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
-        enc.memoryBarrier();
-
-        try self.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
-        enc.memoryBarrier();
-
-        try self.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
-        enc.memoryBarrier();
-
-        try self.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
-        enc.memoryBarrier();
-
-        try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
-        enc.memoryBarrier();
-    }
-
-    /// Encodes causal head-averaged attention weights `[q_len, kv_len]` from rotated `q` and FP32 `k_cache` (ADR-0006).
-    pub fn encodeAttnHeadAvgProbs(
-        self: *const PhotonKernelLib,
-        enc: *ComputeEncoder,
-        q: BufferSlice,
-        k_cache: BufferSlice,
-        avg_probs: BufferSlice,
-        q_len: usize,
-        kv_len: usize,
-        n_heads: usize,
-        n_kv_heads: usize,
-        head_dim: usize,
-        q_pos_offset: usize,
-    ) MetalError!void {
-        if (q_len == 0 or kv_len == 0) return;
-        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
-            return error.InvalidThreadgroupSize;
-        }
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-        const params = CausalSdpaParams{
-            .q_len = try checkedU32(q_len),
-            .kv_len = try checkedU32(kv_len),
-            .n_heads = try checkedU32(n_heads),
-            .n_kv_heads = try checkedU32(n_kv_heads),
-            .head_dim = try checkedU32(head_dim),
-            .q_pos_offset = try checkedU32(q_pos_offset),
-            .scale = scale,
-        };
-        try enc.dispatchThreadgroups(
-            &self.attn_head_avg_probs_f32,
-            .{ @intCast(q_len), 1, 1 },
-            .{ 128, 1, 1 },
-            &.{ q.binding(0), k_cache.binding(1), avg_probs.binding(2) },
-            &.{BytesBinding.fromValue(CausalSdpaParams, &params, 3)},
-        );
-    }
-
-    /// Encodes causal head-averaged attention weights `[q_len, kv_len]` from rotated `q` and INT8 `k_cache_i8` (ADR-0006).
-    pub fn encodeAttnHeadAvgProbsKvI8(
-        self: *const PhotonKernelLib,
-        enc: *ComputeEncoder,
-        q: BufferSlice,
-        k_cache_i8: BufferSlice,
-        k_scales: BufferSlice,
-        avg_probs: BufferSlice,
-        q_len: usize,
-        kv_len: usize,
-        n_heads: usize,
-        n_kv_heads: usize,
-        head_dim: usize,
-        q_pos_offset: usize,
-    ) MetalError!void {
-        if (q_len == 0 or kv_len == 0) return;
-        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
-            return error.InvalidThreadgroupSize;
-        }
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-        const params = CausalSdpaParams{
-            .q_len = try checkedU32(q_len),
-            .kv_len = try checkedU32(kv_len),
-            .n_heads = try checkedU32(n_heads),
-            .n_kv_heads = try checkedU32(n_kv_heads),
-            .head_dim = try checkedU32(head_dim),
-            .q_pos_offset = try checkedU32(q_pos_offset),
-            .scale = scale,
-        };
-        try enc.dispatchThreadgroups(
-            &self.attn_head_avg_probs_kv_i8_f32,
-            .{ @intCast(q_len), 1, 1 },
-            .{ 128, 1, 1 },
-            &.{ q.binding(0), k_cache_i8.binding(1), k_scales.binding(2), avg_probs.binding(3) },
-            &.{BytesBinding.fromValue(CausalSdpaParams, &params, 4)},
-        );
     }
 
     /// Encodes indexed per-block RoPE (`pos = block_rope_starts[bi] + b`) in-place over `[num_blocks * block_len, n_heads, head_dim]`.

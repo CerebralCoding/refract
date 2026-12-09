@@ -28,7 +28,7 @@ zig build -Dmetal-std=metal4.1
 zig build -Dmetal-std=metal4.0
 zig build -Dtarget=aarch64-macos.27.0
 
-# Run the complete 112-test verification matrix on Apple Silicon
+# Run the complete 147-test verification matrix on Apple Silicon
 zig build test --summary all
 
 # Hardware & Metal 4 / MSL 4.1 capability probe + GPU self-test
@@ -79,7 +79,7 @@ zig build bench -Doptimize=ReleaseFast -- --json benchmarks/results/m5_max_g6.js
 
 All measurements were captured directly on **Apple M5 Max** (18-core CPU, 40-core `MTLGPUFamilyApple10` GPU, 128 GiB unified memory, macOS `27.2.1`, Zig `0.17.1`, MSL `4.1`):
 
-- **Verification Matrix (`zig build test --summary all`):** `112/112` tests pass across 18 suites — core Tensor ABI, Metal probe, FP32 PHOTON CPU oracle, `RFRT` v1/v2 schema & anti-spoofing, `HierGen`/`RecGen`, custom MSL 4.0/4.1 compute + INT8/BF16 NAX + Flash-SDPA vision kernels, CPU-vs-Metal parity, pure-Zig training/conversion/distillation, concurrent multi-session & `MultimodalBudget` scheduling, Apple `ImageIO` bridge, multimodal hybrid prefill & dual post-prefill release, and standalone CLI E2E.
+- **Verification Matrix (`zig build test --summary all`):** `147/147` tests pass across 25 suites — core Tensor ABI, Metal probe, FP32 PHOTON CPU oracle, `RFRT` v1/v2 schema & anti-spoofing (including explicit rejection of retired experimental flag bits), `HierGen`/`RecGen`, custom MSL 4.0/4.1 compute + INT8/BF16 NAX + Flash-SDPA vision + Coarse-MoE kernels, CPU-vs-Metal parity, pure-Zig training/conversion/distillation, concurrent multi-session & `MultimodalBudget` scheduling, Apple `ImageIO` bridge, multimodal hybrid prefill & dual post-prefill release, opt-in Refract-v2 extensions (`W=128` SWA, JEPA/EMA + INT8 global KV, Lightning-Indexer sparse fine-block recall, asymmetric Coarse MoE in `enc[L]`), and standalone CLI E2E.
 - **Vision-Language (`V0`–`V5`, [research/VISION_RESULTS.md](research/VISION_RESULTS.md)):** Clean-room SigLIP ViT + native Apple `ImageIO`/`CoreGraphics` + `RFRT` v2 + Path C Level-1 hybrid prefill (`64×` patch-to-`KV^(2)` compression):
   - Tiled `simdgroup_float8x8` Flash-SDPA (`kernels/vision_ops.metal`) reduces `512×512` SigLIP-Base-512 `i8-nax16` tile latency from `134.08 ms` -> **`14.91 ms`** (**`8.99×`** speedup; `12× SDPA = 8.07 ms`; `<= 1e-4` FP32 parity).
   - Pure-Zig Apache-2.0 `SmolVLM-256M`/`500M` zero-shot grafts (`259.2M` / `526.7M` params, `V=49,152 -> 49,280`) run live on Apple M5 Max in `i8-nax16` at **`30.9 ms` / `38.0 ms` TTFT** and **`493–830` / `426–571` tok/s**, physically freeing both `vision_tower_group` and `lower_encoder_group` post-prefill (`-165.7 MiB` -> `216.0 MiB` resident on `256M`; `-258.8 MiB` -> `470.3 MiB` resident on `500M`, `0` vision & `0` lower-encoder decode dispatches).
@@ -102,8 +102,8 @@ All measurements were captured directly on **Apple M5 Max** (18-core CPU, 40-cor
 - `src/scheduler/` — `MemoryBudget` and `ConcurrentScheduler` (admission control, backpressure, cancellation, multi-queue execution)
 - `src/training/` — Pure-Zig FP32 reverse-mode autograd, matched Vanilla Transformer baseline, AdamW trainer, and `refract-train` CLI
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
-- `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`)
-- `tests/` — 11 verification suites covering all Mandate §12 acceptance criteria
+- `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`, `photon_moe.metal`)
+- `tests/` — 25 verification suites (`147` tests) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, and winning Refract-v2 opt-in extensions (`SWA`, `JEPA/INT8-KV`, `Lightning Indexer`, `Coarse MoE`)
 - `benchmarks/` — Pure-Zig serialized benchmark driver (`bench.zig`), raw JSON results, and analysis
 - `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), [PLAN.md](docs/PLAN.md), [STATUS.md](docs/STATUS.md)
 - `research/` — [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md), [TRAINING.md](research/TRAINING.md), [CONVERSION_DESIGN.md](research/CONVERSION_DESIGN.md)

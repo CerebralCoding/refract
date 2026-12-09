@@ -24,8 +24,6 @@ pub const ParamBreakdown = struct {
     dec_embed: u64,
     lm_head: u64,
     start_latent: u64,
-    top_enc_loop: u64 = 0,
-    mtp_heads: u64 = 0,
     lightning_indexer: u64 = 0,
     top_enc_moe_total: u64 = 0,
     top_enc_moe_active: u64 = 0,
@@ -232,13 +230,6 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         levels_sum = try addChecked(levels_sum, try levels[lvl].subtotal());
     }
 
-    const top_enc_loop: u64 = if (cfg.top_encoder_loops > 1) 2 else 0;
-    const mtp_heads: u64 = if (cfg.mtp_num_heads > 0) blk: {
-        const d_dec: u64 = @intCast(cfg.d0Dec());
-        const proj_in = try mulChecked(2, d_dec);
-        const per_head = try mulChecked(d_dec, proj_in);
-        break :blk try mulChecked(@intCast(cfg.mtp_num_heads), per_head);
-    } else 0;
     const lightning_indexer: u64 = if (cfg.lightning_indexer_dim > 0) blk: {
         const d_idx: u64 = @intCast(cfg.lightning_indexer_dim);
         const h_idx: u64 = @intCast(cfg.lightning_indexer_heads);
@@ -250,8 +241,6 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
     var table_total = try addChecked(enc_embed, dec_embed);
     table_total = try addChecked(table_total, lm_head);
     table_total = try addChecked(table_total, levels_sum);
-    table_total = try addChecked(table_total, top_enc_loop);
-    table_total = try addChecked(table_total, mtp_heads);
     table_total = try addChecked(table_total, lightning_indexer);
     const total = try addChecked(table_total, start_latent);
     const inactive_moe = top_enc_moe_total - top_enc_moe_active;
@@ -259,8 +248,8 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
     const active_recgen_per_coarse_step = active_per_coarse_step - lower_encoder_params;
 
     // Amortized active parameters per generated token in RecGen:
-    // per-token dec_embed + lm_head + mtp + sum_l (dec[l] / C_{<=l-1} + conv[l] / C_{<=l}) + (top_chunker + active_enc[L] + indexer) / B
-    var amortized: f64 = @floatFromInt(dec_embed + lm_head + mtp_heads);
+    // per-token dec_embed + lm_head + sum_l (dec[l] / C_{<=l-1} + conv[l] / C_{<=l}) + (top_chunker + active_enc[L] + indexer) / B
+    var amortized: f64 = @floatFromInt(dec_embed + lm_head);
     for (0..cfg.num_levels) |lvl| {
         const dec_stride: f64 = @floatFromInt(try cfg.cumStride(lvl));
         const conv_stride: f64 = @floatFromInt(try cfg.cumStride(lvl + 1));
@@ -270,7 +259,7 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
     const top_lvl = cfg.num_levels - 1;
     const meta_stride: f64 = @floatFromInt(try cfg.metaContextSize());
     const top_enc_active = levels[top_lvl].encoder - inactive_moe;
-    const coarse_active = levels[top_lvl].chunker + top_enc_active + lightning_indexer + top_enc_loop;
+    const coarse_active = levels[top_lvl].chunker + top_enc_active + lightning_indexer;
     amortized += @as(f64, @floatFromInt(coarse_active)) / meta_stride;
 
     return .{
@@ -278,8 +267,6 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         .dec_embed = dec_embed,
         .lm_head = lm_head,
         .start_latent = start_latent,
-        .top_enc_loop = top_enc_loop,
-        .mtp_heads = mtp_heads,
         .lightning_indexer = lightning_indexer,
         .top_enc_moe_total = top_enc_moe_total,
         .top_enc_moe_active = top_enc_moe_active,

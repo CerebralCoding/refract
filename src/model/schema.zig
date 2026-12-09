@@ -22,7 +22,6 @@ pub const SPEC_VERSION_FIELD_LEN: usize = 16;
 pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
 
 pub const MAX_LEVELS: usize = 8;
-pub const MAX_MTP_HEADS: u32 = 16;
 pub const MAX_SPARSE_RECALL_K: u32 = 64;
 pub const MAX_LIGHTNING_INDEXER_DIM: u32 = 1024;
 pub const MAX_LIGHTNING_INDEXER_HEADS: u32 = 64;
@@ -35,21 +34,27 @@ pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 pub const FLAG_IS_SYNTHETIC_FIXTURE: u32 = 1 << 0;
 pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 1;
 pub const FLAG_HAS_SWA_WINDOW: u32 = 1 << 2;
-pub const FLAG_HAS_LOOPED_TOP_ENCODER: u32 = 1 << 3;
-pub const FLAG_HAS_MTP_HEADS: u32 = 1 << 4;
+/// Retired experimental flag bit (previously Rung 3 looped `enc[L]`, ADR-0004).
+/// Reserved so legacy checkpoints are explicitly rejected with `error.RetiredFeatureFlag`.
+pub const FLAG_RETIRED_LOOPED_TOP_ENCODER: u32 = 1 << 3;
+/// Retired experimental flag bit (previously Rung 4 parallel MTP heads, ADR-0005).
+/// Reserved so legacy checkpoints are explicitly rejected with `error.RetiredFeatureFlag`.
+pub const FLAG_RETIRED_MTP_HEADS: u32 = 1 << 4;
+pub const RETIRED_FLAGS_MASK: u32 = FLAG_RETIRED_LOOPED_TOP_ENCODER | FLAG_RETIRED_MTP_HEADS;
 pub const FLAG_HAS_SPARSE_RECALL: u32 = 1 << 5;
 pub const FLAG_HAS_LIGHTNING_INDEXER: u32 = 1 << 6;
 pub const FLAG_HAS_COARSE_MOE: u32 = 1 << 7;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V2: u32 =
-    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER | FLAG_HAS_MTP_HEADS | FLAG_HAS_SPARSE_RECALL | FLAG_HAS_LIGHTNING_INDEXER | FLAG_HAS_COARSE_MOE;
+    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_SPARSE_RECALL | FLAG_HAS_LIGHTNING_INDEXER | FLAG_HAS_COARSE_MOE;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
     InvalidMagic,
     UnsupportedFormatVersion,
     UnsupportedFlags,
+    RetiredFeatureFlag,
     InvalidHeader,
     UnsupportedArchitecture,
     InvalidMetadata,
@@ -498,8 +503,6 @@ pub const UniformOptions = struct {
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
     local_swa_window: u32 = 0,
-    top_encoder_loops: u32 = 1,
-    mtp_num_heads: u32 = 0,
     sparse_recall_top_k: u32 = 0,
     lightning_indexer_dim: u32 = 0,
     lightning_indexer_heads: u32 = 0,
@@ -521,8 +524,6 @@ pub const HierarchyMeta = struct {
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
     local_swa_window: u32 = 0,
-    top_encoder_loops: u32 = 1,
-    mtp_num_heads: u32 = 0,
     sparse_recall_top_k: u32 = 0,
     lightning_indexer_dim: u32 = 0,
     lightning_indexer_heads: u32 = 0,
@@ -570,8 +571,6 @@ pub const HierarchyMeta = struct {
             .start_latent_mode = opts.start_latent_mode,
             .dtype = opts.dtype,
             .local_swa_window = opts.local_swa_window,
-            .top_encoder_loops = opts.top_encoder_loops,
-            .mtp_num_heads = opts.mtp_num_heads,
             .sparse_recall_top_k = opts.sparse_recall_top_k,
             .lightning_indexer_dim = opts.lightning_indexer_dim,
             .lightning_indexer_heads = opts.lightning_indexer_heads,
@@ -669,16 +668,10 @@ pub const HierarchyMeta = struct {
         if (!self.dtype.isFloatingPoint()) {
             return error.InvalidHierarchyConfig;
         }
-        if (self.top_encoder_loops == 0) {
-            return error.InvalidHierarchyConfig;
-        }
-        if (self.mtp_num_heads > MAX_MTP_HEADS) {
-            return error.InvalidHierarchyConfig;
-        }
         if (self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
             return error.InvalidHierarchyConfig;
         }
-        if (self.sparse_recall_top_k > 0 and self.local_swa_window == 0) {
+        if (self.sparse_recall_top_k > 0 and (self.local_swa_window == 0 or self.lightning_indexer_dim == 0)) {
             return error.InvalidHierarchyConfig;
         }
         if (self.lightning_indexer_dim == 0) {
@@ -733,13 +726,9 @@ pub const HierarchyMeta = struct {
 
     pub fn expectedTensorCount(self: *const HierarchyMeta) ModelIoError!usize {
         if (self.num_levels == 0 or self.num_levels > MAX_LEVELS) return error.InvalidHierarchyConfig;
-        // enc_embed, dec_embed, lm_head (+ optional start_latent + optional top_enc_loop.{in,out}_alpha)
+        // enc_embed, dec_embed, lm_head (+ optional start_latent + optional lightning indexer)
         var count: usize = 3;
         if (self.start_latent_mode == .learned) count += 1;
-        if (self.top_encoder_loops > 1) count += 2;
-        if (self.mtp_num_heads > 0) {
-            count = std.math.add(usize, count, self.mtp_num_heads) catch return error.IntegerOverflow;
-        }
         if (self.lightning_indexer_dim > 0) {
             count = std.math.add(usize, count, 3) catch return error.IntegerOverflow;
         }
@@ -787,14 +776,6 @@ pub const HierarchyMeta = struct {
 
         if (self.start_latent_mode == .learned) {
             total = try addChecked(total, self.levels[self.num_levels - 1].hidden_dim);
-        }
-        if (self.top_encoder_loops > 1) {
-            total = try addChecked(total, 2);
-        }
-        if (self.mtp_num_heads > 0) {
-            const mtp_in = try mulChecked(2, self.dec_embed_dim);
-            const per_head = try mulChecked(self.dec_embed_dim, mtp_in);
-            total = try addChecked(total, try mulChecked(self.mtp_num_heads, per_head));
         }
         if (self.lightning_indexer_dim > 0) {
             const top_dim: u64 = self.levels[self.num_levels - 1].hidden_dim;
@@ -875,13 +856,9 @@ pub const HierarchyMeta = struct {
         const top_lvl = self.num_levels - 1;
         var amortized: f64 = 0.0;
 
-        // Per-token embeddings/head/MTP (evaluated every token in RecGen)
+        // Per-token embeddings/head (evaluated every token in RecGen)
         amortized += @as(f64, @floatFromInt(try mulChecked(self.vocab_size, self.dec_embed_dim))); // dec_embed
         amortized += @as(f64, @floatFromInt(try mulChecked(self.vocab_size, self.dec_embed_dim))); // lm_head
-        if (self.mtp_num_heads > 0) {
-            const mtp_p = try mulChecked(self.mtp_num_heads, try mulChecked(self.dec_embed_dim, try mulChecked(2, self.dec_embed_dim)));
-            amortized += @as(f64, @floatFromInt(mtp_p));
-        }
 
         // Decoders & converters amortized by their invocation cadence (`C_{<=l-1}` for dec[l], `C_{<=l}` for conv[l])
         for (0..self.num_levels) |lvl| {
@@ -946,8 +923,6 @@ pub const HierarchyMeta = struct {
             self.start_latent_mode != other.start_latent_mode or
             self.dtype != other.dtype or
             self.local_swa_window != other.local_swa_window or
-            self.top_encoder_loops != other.top_encoder_loops or
-            self.mtp_num_heads != other.mtp_num_heads or
             self.sparse_recall_top_k != other.sparse_recall_top_k or
             self.lightning_indexer_dim != other.lightning_indexer_dim or
             self.lightning_indexer_heads != other.lightning_indexer_heads or
@@ -1267,22 +1242,6 @@ pub fn generateExpectedManifestWithVision(
         const top_dim: usize = meta.levels[meta.num_levels - 1].hidden_dim;
         out[idx] = try makeExpected(dt, &.{top_dim}, .decoder_and_head, "start_latent", .{});
         idx += 1;
-    }
-
-    if (meta.top_encoder_loops > 1) {
-        out[idx] = try makeExpected(dt, &.{1}, .top_encoder, "top_enc_loop.in_alpha", .{});
-        idx += 1;
-        out[idx] = try makeExpected(dt, &.{1}, .top_encoder, "top_enc_loop.out_alpha", .{});
-        idx += 1;
-    }
-
-    if (meta.mtp_num_heads > 0) {
-        const dec_d: usize = meta.dec_embed_dim;
-        const mtp_in: usize = std.math.mul(usize, 2, dec_d) catch return error.IntegerOverflow;
-        for (0..meta.mtp_num_heads) |head_i| {
-            out[idx] = try makeExpected(dt, &.{ dec_d, mtp_in }, .decoder_and_head, "mtp.head.{d}.proj", .{head_i});
-            idx += 1;
-        }
     }
 
     if (meta.lightning_indexer_dim > 0) {

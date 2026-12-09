@@ -1,6 +1,6 @@
 # ADR-0006: `enc[L]`-Indexed Sparse Fine-Block Recall in `dec[1]` (3-Branch NSA Isomorphism)
 
-- **Status:** Accepted
+- **Status:** Superseded / Pruned from runtime — unguided `enc[L]`-attention routing removed; Lightning-Indexer-routed sparse fine-block recall retained in [ADR-0007](ADR-0007-lightning-indexer.md) (see git history & `research/HILLCLIMB.md`)
 - **Date:** 2026-12-08
 - **Scope:** `PhotonConfig`, `RFRT` v2 binary schema (`FLAG_HAS_SPARSE_RECALL`), CPU Oracle (`forward`), CPU/Metal cached generation (`HierGen`, `HierGenMeta`, `RecGen`), Apple Silicon Metal inference & training/conversion (`metal4.0` & `metal4.1`), `refract` & `refract-convert` CLIs.
 - **Frozen Baseline Guarantee:** Canonical ACL 2026 PHOTON (`W = 0, loops = 1, mtp = 0, kv_quant = f32, sparse_recall_top_k = 0`) and Rung 1–4 (`sparse_recall_top_k = 0`) remain 100% untouched.

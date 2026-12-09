@@ -455,56 +455,13 @@ pub fn causalAttention(
     rope_theta: f32,
     out: []f32,
 ) Error!void {
-    return causalAttentionWithAvgProbs(
-        allocator,
-        x,
-        w_q,
-        w_k,
-        w_v,
-        w_o,
-        seq_len,
-        d_model,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        pos_offset,
-        rope_theta,
-        out,
-        null,
-    );
-}
-
-/// Same as `causalAttention`, optionally recording head-averaged causal softmax probabilities
-/// `avg_probs_out[q_pos * seq_len + k_pos]` (`0 <= k_pos <= q_pos`, 0 elsewhere) for ADR-0006 routing.
-pub fn causalAttentionWithAvgProbs(
-    allocator: std.mem.Allocator,
-    x: []const f32,
-    w_q: []const f32,
-    w_k: []const f32,
-    w_v: []const f32,
-    w_o: []const f32,
-    seq_len: usize,
-    d_model: usize,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    pos_offset: usize,
-    rope_theta: f32,
-    out: []f32,
-    avg_probs_out: ?[]f32,
-) Error!void {
     std.debug.assert(x.len == seq_len * d_model and out.len == seq_len * d_model);
-    if (avg_probs_out) |ap| {
-        std.debug.assert(ap.len == seq_len * seq_len);
-        @memset(ap, 0.0);
-    }
     if (seq_len == 0) return;
 
     const q_dim = n_heads * head_dim;
     const kv_dim = n_kv_heads * head_dim;
     const group_size = n_heads / n_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(n_heads));
 
     const q_buf = try allocator.alloc(f32, seq_len * q_dim);
     defer allocator.free(q_buf);
@@ -554,9 +511,6 @@ pub fn causalAttentionWithAvgProbs(
             @memset(out_head, 0.0);
             for (0..q_pos + 1) |k_pos| {
                 const prob = scores[k_pos] * inv_sum;
-                if (avg_probs_out) |ap| {
-                    ap[q_pos * seq_len + k_pos] += prob * inv_heads;
-                }
                 const v_vec = v_buf[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |d| {
                     out_head[d] += prob * v_vec[d];
@@ -579,21 +533,6 @@ pub fn transformerStackForward(
     pos_offset: usize,
     out: []f32,
 ) Error!void {
-    return transformerStackForwardWithLastAvgProbs(allocator, cfg, stack, input, seq_len, pos_offset, out, null);
-}
-
-/// Same as `transformerStackForward`, optionally capturing the final layer's head-averaged
-/// causal attention weights `[seq_len, seq_len]` for `enc[L]` sparse recall routing (ADR-0006).
-pub fn transformerStackForwardWithLastAvgProbs(
-    allocator: std.mem.Allocator,
-    cfg: *const PhotonConfig,
-    stack: *const TransformerStackWeights,
-    input: []const f32,
-    seq_len: usize,
-    pos_offset: usize,
-    out: []f32,
-    last_avg_probs_out: ?[]f32,
-) Error!void {
     const d = cfg.d_model;
     std.debug.assert(input.len == seq_len * d and out.len == seq_len * d);
     if (seq_len == 0) return;
@@ -607,16 +546,15 @@ pub fn transformerStackForwardWithLastAvgProbs(
 
     @memcpy(h, input);
 
-    for (stack.layers, 0..) |*layer, li| {
+    for (stack.layers) |*layer| {
         const attn_norm = try layer.attn_norm.asSliceConst(f32);
         const w_q = try layer.w_q.asSliceConst(f32);
         const w_k = try layer.w_k.asSliceConst(f32);
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
 
-        const is_last = (li + 1 == stack.layers.len);
         rmsNormRows(h, attn_norm, cfg.norm_eps, seq_len, d, normed);
-        try causalAttentionWithAvgProbs(
+        try causalAttention(
             allocator,
             normed,
             w_q,
@@ -631,7 +569,6 @@ pub fn transformerStackForwardWithLastAvgProbs(
             pos_offset,
             cfg.rope_theta,
             sub_out,
-            if (is_last) last_avg_probs_out else null,
         );
         for (0..seq_len * d) |i| {
             h[i] += sub_out[i];
@@ -650,317 +587,6 @@ pub fn transformerStackForwardWithLastAvgProbs(
     rmsNormRows(h, final_norm, cfg.norm_eps, seq_len, d, out);
 }
 
-pub inline fn sigmoid(x: f32) f32 {
-    return 1.0 / (1.0 + @exp(-x));
-}
-
-/// Causal multi-head / GQA attention for LPT Recursion-1 shared-KV loops (ADR-0004):
-/// computes only `Q_r = RoPE(x @ W_q^T)` and attends causally (`0..q_pos`) against
-/// precomputed loop-0 rotated keys `k_shared` and values `v_shared` (`[seq_len, kv_dim]`).
-pub fn causalAttentionSharedKv(
-    allocator: std.mem.Allocator,
-    x: []const f32,
-    w_q: []const f32,
-    k_shared: []const f32,
-    v_shared: []const f32,
-    w_o: []const f32,
-    seq_len: usize,
-    d_model: usize,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    pos_offset: usize,
-    rope_theta: f32,
-    out: []f32,
-) Error!void {
-    return causalAttentionSharedKvWithAvgProbs(
-        allocator,
-        x,
-        w_q,
-        k_shared,
-        v_shared,
-        w_o,
-        seq_len,
-        d_model,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        pos_offset,
-        rope_theta,
-        out,
-        null,
-    );
-}
-
-pub fn causalAttentionSharedKvWithAvgProbs(
-    allocator: std.mem.Allocator,
-    x: []const f32,
-    w_q: []const f32,
-    k_shared: []const f32,
-    v_shared: []const f32,
-    w_o: []const f32,
-    seq_len: usize,
-    d_model: usize,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    pos_offset: usize,
-    rope_theta: f32,
-    out: []f32,
-    avg_probs_out: ?[]f32,
-) Error!void {
-    const q_dim = n_heads * head_dim;
-    const kv_dim = n_kv_heads * head_dim;
-    const group_size = n_heads / n_kv_heads;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
-    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(n_heads));
-
-    std.debug.assert(x.len == seq_len * d_model);
-    std.debug.assert(k_shared.len == seq_len * kv_dim);
-    std.debug.assert(v_shared.len == seq_len * kv_dim);
-    std.debug.assert(out.len == seq_len * d_model);
-    if (avg_probs_out) |ap| {
-        std.debug.assert(ap.len == seq_len * seq_len);
-        @memset(ap, 0.0);
-    }
-
-    const q = try allocator.alloc(f32, seq_len * q_dim);
-    defer allocator.free(q);
-    const ctx = try allocator.alloc(f32, seq_len * q_dim);
-    defer allocator.free(ctx);
-    const scores = try allocator.alloc(f32, seq_len);
-    defer allocator.free(scores);
-
-    linear(x, w_q, null, seq_len, d_model, q_dim, q);
-    applyRopeInPlace(q, seq_len, n_heads, head_dim, pos_offset, rope_theta);
-
-    for (0..seq_len) |q_pos| {
-        for (0..n_heads) |h| {
-            const kv_h = h / group_size;
-            const q_vec = q[(q_pos * n_heads + h) * head_dim ..][0..head_dim];
-
-            var max_score: f32 = -std.math.inf(f32);
-            for (0..q_pos + 1) |k_pos| {
-                const k_vec = k_shared[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                var dot: f32 = 0.0;
-                for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
-                const s = dot * scale;
-                scores[k_pos] = s;
-                if (s > max_score) max_score = s;
-            }
-
-            var sum_exp: f32 = 0.0;
-            for (0..q_pos + 1) |k_pos| {
-                const e = @exp(scores[k_pos] - max_score);
-                scores[k_pos] = e;
-                sum_exp += e;
-            }
-            const inv_sum = 1.0 / sum_exp;
-
-            const out_head = ctx[(q_pos * n_heads + h) * head_dim ..][0..head_dim];
-            @memset(out_head, 0.0);
-            for (0..q_pos + 1) |k_pos| {
-                const prob = scores[k_pos] * inv_sum;
-                if (avg_probs_out) |ap| {
-                    ap[q_pos * seq_len + k_pos] += prob * inv_heads;
-                }
-                const v_vec = v_shared[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
-                for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
-            }
-        }
-    }
-
-    linear(ctx, w_o, null, seq_len, q_dim, d_model, out);
-}
-
-/// Looped top coarse encoder `enc[L]` with LPT Recursion-1 Shared KV (ADR-0004):
-/// - Loop `r = 0`: full encoder stack on `h_0 = input`, capturing rotated `K_0, V_0` per layer -> `h_1`.
-/// - Loops `r = 1 .. R - 1`: `x_in = (1 - g_in) * h_0 + g_in * h_r`, query-only shared-KV attention
-///   against `K_0, V_0` + FFN + `final_norm` -> `enc_out_r`, `h_{r+1} = h_r + g_out * (enc_out_r - h_r)`.
-pub fn loopedEncoderStackForward(
-    allocator: std.mem.Allocator,
-    cfg: *const PhotonConfig,
-    stack: *const weights_mod.TransformerStackWeights,
-    input: []const f32,
-    seq_len: usize,
-    pos_offset: usize,
-    in_alpha: f32,
-    out_alpha: f32,
-    out: []f32,
-) Error!void {
-    return loopedEncoderStackForwardWithLastAvgProbs(allocator, cfg, stack, input, seq_len, pos_offset, in_alpha, out_alpha, out, null);
-}
-
-pub fn loopedEncoderStackForwardWithLastAvgProbs(
-    allocator: std.mem.Allocator,
-    cfg: *const PhotonConfig,
-    stack: *const weights_mod.TransformerStackWeights,
-    input: []const f32,
-    seq_len: usize,
-    pos_offset: usize,
-    in_alpha: f32,
-    out_alpha: f32,
-    out: []f32,
-    last_avg_probs_out: ?[]f32,
-) Error!void {
-    const loops: usize = cfg.top_encoder_loops;
-    if (loops <= 1) {
-        return transformerStackForwardWithLastAvgProbs(allocator, cfg, stack, input, seq_len, pos_offset, out, last_avg_probs_out);
-    }
-
-    const d = cfg.d_model;
-    const q_dim = cfg.n_heads * cfg.head_dim;
-    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-    const group_size = cfg.n_heads / cfg.n_kv_heads;
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
-    const elems = seq_len * d;
-    std.debug.assert(input.len == elems and out.len == elems);
-
-    const g_in = sigmoid(in_alpha);
-    const g_out = std.math.tanh(out_alpha);
-
-    const layer_kv_elems = seq_len * kv_dim;
-    const k_shared = try allocator.alloc(f32, cfg.n_layers * layer_kv_elems);
-    defer allocator.free(k_shared);
-    const v_shared = try allocator.alloc(f32, cfg.n_layers * layer_kv_elems);
-    defer allocator.free(v_shared);
-
-    const h_cur = try allocator.alloc(f32, elems);
-    defer allocator.free(h_cur);
-    const work = try allocator.alloc(f32, elems);
-    defer allocator.free(work);
-    const normed = try allocator.alloc(f32, elems);
-    defer allocator.free(normed);
-    const sub_out = try allocator.alloc(f32, elems);
-    defer allocator.free(sub_out);
-    const enc_out = try allocator.alloc(f32, elems);
-    defer allocator.free(enc_out);
-
-    const q_buf = try allocator.alloc(f32, seq_len * q_dim);
-    defer allocator.free(q_buf);
-    const ctx_buf = try allocator.alloc(f32, seq_len * q_dim);
-    defer allocator.free(ctx_buf);
-    const scores = try allocator.alloc(f32, seq_len);
-    defer allocator.free(scores);
-
-    const final_norm = try stack.final_norm.asSliceConst(f32);
-
-    // Loop r = 0: full stack capturing rotated K_0 and V_0 per layer -> h_1 in `h_cur`.
-    @memcpy(work, input);
-    for (stack.layers, 0..) |*layer, li| {
-        const attn_norm = try layer.attn_norm.asSliceConst(f32);
-        const w_q = try layer.w_q.asSliceConst(f32);
-        const w_k = try layer.w_k.asSliceConst(f32);
-        const w_v = try layer.w_v.asSliceConst(f32);
-        const w_o = try layer.w_o.asSliceConst(f32);
-
-        rmsNormRows(work, attn_norm, cfg.norm_eps, seq_len, d, normed);
-
-        const k_layer = k_shared[li * layer_kv_elems .. (li + 1) * layer_kv_elems];
-        const v_layer = v_shared[li * layer_kv_elems .. (li + 1) * layer_kv_elems];
-        linear(normed, w_q, null, seq_len, d, q_dim, q_buf);
-        linear(normed, w_k, null, seq_len, d, kv_dim, k_layer);
-        linear(normed, w_v, null, seq_len, d, kv_dim, v_layer);
-
-        applyRopeInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-        applyRopeInPlace(k_layer, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-
-        for (0..seq_len) |q_pos| {
-            for (0..cfg.n_heads) |h| {
-                const kv_h = h / group_size;
-                const q_vec = q_buf[(q_pos * cfg.n_heads + h) * cfg.head_dim ..][0..cfg.head_dim];
-
-                var max_score: f32 = -std.math.inf(f32);
-                for (0..q_pos + 1) |k_pos| {
-                    const k_vec = k_layer[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
-                    var dot: f32 = 0.0;
-                    for (0..cfg.head_dim) |di| dot += q_vec[di] * k_vec[di];
-                    const s = dot * scale;
-                    scores[k_pos] = s;
-                    if (s > max_score) max_score = s;
-                }
-
-                var sum_exp: f32 = 0.0;
-                for (0..q_pos + 1) |k_pos| {
-                    const e = @exp(scores[k_pos] - max_score);
-                    scores[k_pos] = e;
-                    sum_exp += e;
-                }
-                const inv_sum = 1.0 / sum_exp;
-
-                const out_head = ctx_buf[(q_pos * cfg.n_heads + h) * cfg.head_dim ..][0..cfg.head_dim];
-                @memset(out_head, 0.0);
-                for (0..q_pos + 1) |k_pos| {
-                    const prob = scores[k_pos] * inv_sum;
-                    const v_vec = v_layer[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
-                    for (0..cfg.head_dim) |di| out_head[di] += prob * v_vec[di];
-                }
-            }
-        }
-
-        linear(ctx_buf, w_o, null, seq_len, q_dim, d, sub_out);
-        for (0..elems) |i| work[i] += sub_out[i];
-
-        const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
-
-        rmsNormRows(work, ffn_norm, cfg.norm_eps, seq_len, d, normed);
-        try layerFfnForward(allocator, cfg, layer, normed, seq_len, sub_out);
-        for (0..elems) |i| work[i] += sub_out[i];
-    }
-    rmsNormRows(work, final_norm, cfg.norm_eps, seq_len, d, h_cur);
-
-    // Loops r = 1 .. R - 1: LPT Recursion-1 shared-KV passes.
-    for (1..loops) |loop_r| {
-        const is_last_loop = (loop_r + 1 == loops);
-        const one_minus_gin = 1.0 - g_in;
-        for (0..elems) |i| {
-            work[i] = one_minus_gin * input[i] + g_in * h_cur[i];
-        }
-
-        for (stack.layers, 0..) |*layer, li| {
-            const attn_norm = try layer.attn_norm.asSliceConst(f32);
-            const w_q = try layer.w_q.asSliceConst(f32);
-            const w_o = try layer.w_o.asSliceConst(f32);
-            const k_layer = k_shared[li * layer_kv_elems .. (li + 1) * layer_kv_elems];
-            const v_layer = v_shared[li * layer_kv_elems .. (li + 1) * layer_kv_elems];
-            const is_last_layer = (li + 1 == stack.layers.len);
-
-            rmsNormRows(work, attn_norm, cfg.norm_eps, seq_len, d, normed);
-            try causalAttentionSharedKvWithAvgProbs(
-                allocator,
-                normed,
-                w_q,
-                k_layer,
-                v_layer,
-                w_o,
-                seq_len,
-                d,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                pos_offset,
-                cfg.rope_theta,
-                sub_out,
-                if (is_last_loop and is_last_layer) last_avg_probs_out else null,
-            );
-            for (0..elems) |i| work[i] += sub_out[i];
-
-            const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
-
-            rmsNormRows(work, ffn_norm, cfg.norm_eps, seq_len, d, normed);
-            try layerFfnForward(allocator, cfg, layer, normed, seq_len, sub_out);
-            for (0..elems) |i| work[i] += sub_out[i];
-        }
-
-        rmsNormRows(work, final_norm, cfg.norm_eps, seq_len, d, enc_out);
-        for (0..elems) |i| {
-            h_cur[i] = h_cur[i] + g_out * (enc_out[i] - h_cur[i]);
-        }
-    }
-
-    @memcpy(out, h_cur);
-}
-
 /// Optional per-layer KV capture buffers populated by `swaDecoderStackForward` during cached prefill.
 /// - `last_pref_k` / `last_pref_v`: `[n_layers, r_1, kv_dim]` capturing the final chunk's ephemeral prefix KV.
 /// - `swa_ring_k` / `swa_ring_v`: `[n_layers, W + 1, kv_dim]` capturing the tail `min(num_tokens, W + 1)` token KVs
@@ -972,8 +598,6 @@ pub const SwaKvCapture = struct {
     swa_ring_k: ?[]f32 = null,
     swa_ring_v: ?[]f32 = null,
     swa_ring_stride: usize = 0,
-    /// Optional explicit ring capacity (`0` defaults to `swa_window + 1`; set to `W + 1 + K` when MTP is active).
-    swa_ring_cap: usize = 0,
 };
 
 /// Materialized per-block recall K/V context for 3-region `dec[1]` split-attention (ADR-0006).
@@ -1262,10 +886,9 @@ pub fn swaSplitRegionAttentionLayerWithRecall(
             if (num_tokens > 0) {
                 const dst_rv = cap.swa_ring_v.?;
                 const dst_layer_off = layer_idx * cap.swa_ring_stride;
-                const cap_ring = if (cap.swa_ring_cap > 0) cap.swa_ring_cap else ring_cap;
-                const tail_start: usize = if (num_tokens > cap_ring) num_tokens - cap_ring else 0;
+                const tail_start: usize = if (num_tokens > ring_cap) num_tokens - ring_cap else 0;
                 for (tail_start..num_tokens) |p| {
-                    const slot = p % cap_ring;
+                    const slot = p % ring_cap;
                     const src_off = p * kv_dim;
                     const dst_off = dst_layer_off + slot * kv_dim;
                     @memcpy(dst_rk[dst_off .. dst_off + kv_dim], k_tok[src_off .. src_off + kv_dim]);

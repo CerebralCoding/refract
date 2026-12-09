@@ -3,9 +3,7 @@ const core = @import("../core/mod.zig");
 
 /// Maximum supported PHOTON hierarchy depth `L`.
 pub const MAX_LEVELS: usize = 8;
-/// Maximum supported parallel MTP speculation heads `K` inside `dec[1]` (ADR-0005).
-pub const MAX_MTP_HEADS: u32 = 16;
-/// Maximum supported `enc[L]`-indexed sparse fine-block recall top-K blocks in `dec[1]` (ADR-0006).
+/// Maximum supported Lightning-Indexer-routed sparse fine-block recall top-K blocks in `dec[1]`.
 pub const MAX_SPARSE_RECALL_K: u32 = 64;
 /// Maximum supported trainable Lightning Indexer projection dimension `D_idx` (ADR-0007).
 pub const MAX_LIGHTNING_INDEXER_DIM: u32 = 1024;
@@ -117,17 +115,11 @@ pub const PhotonConfig = struct {
     /// Optional split-region sliding-window attention (SWA) window in `dec[1]` (ADR-0002).
     /// `0` = exact canonical PHOTON; `W > 0` = causal local token ring of `W` past tokens + current token (`W + 1` slots).
     local_swa_window: u32 = 0,
-    /// Number of recurrent passes through the top coarse encoder `enc[L]` with LPT Recursion-1 shared KV (ADR-0004).
-    /// `1` = exact canonical PHOTON / Rung 1-2 behavior (zero extra parameters); `R > 1` adds 2 loop gate scalars.
-    top_encoder_loops: u32 = 1,
-    /// Number of parallel chunk-conditioned MTP speculation heads in `dec[1]` (ADR-0005).
-    /// `0` = disabled (zero extra parameters); `K > 0` adds `K` `[D, 2*D]` projections in `core_decode_group`.
-    mtp_num_heads: u32 = 0,
-    /// Optional `enc[L]`-indexed sparse fine-block recall top-`K` meta-contexts in `dec[1]` (ADR-0006).
-    /// `0` = disabled (zero extra parameters & zero overhead); `K > 0` requires `local_swa_window > 0`.
+    /// Optional Lightning-Indexer-routed sparse fine-block recall top-`K` meta-contexts in `dec[1]` (ADR-0007).
+    /// `0` = disabled (zero extra parameters & zero overhead); `K > 0` requires `local_swa_window > 0` and `lightning_indexer_dim > 0`.
     sparse_recall_top_k: u32 = 0,
     /// Optional trainable DeepSeek-V3.2-style Lightning Indexer projection dimension `D_idx` (ADR-0007).
-    /// `0` = disabled (falls back to Rung 5 `enc[L]` attention routing); `> 0` requires `local_swa_window > 0`.
+    /// `0` = disabled; `> 0` requires `local_swa_window > 0`.
     lightning_indexer_dim: u32 = 0,
     /// Number of Lightning Indexer heads `H_idx` (`0` when `D_idx == 0`; `1..=64` dividing `D_idx` when `D_idx > 0`).
     lightning_indexer_heads: u32 = 0,
@@ -165,8 +157,6 @@ pub const PhotonConfig = struct {
             tie_word_embeddings: bool = false,
             rec_loss_include_token_level: bool = false,
             local_swa_window: u32 = 0,
-            top_encoder_loops: u32 = 1,
-            mtp_num_heads: u32 = 0,
             sparse_recall_top_k: u32 = 0,
             lightning_indexer_dim: u32 = 0,
             lightning_indexer_heads: u32 = 0,
@@ -204,8 +194,6 @@ pub const PhotonConfig = struct {
             .tie_word_embeddings = base.tie_word_embeddings,
             .rec_loss_include_token_level = base.rec_loss_include_token_level,
             .local_swa_window = base.local_swa_window,
-            .top_encoder_loops = base.top_encoder_loops,
-            .mtp_num_heads = base.mtp_num_heads,
             .sparse_recall_top_k = base.sparse_recall_top_k,
             .lightning_indexer_dim = base.lightning_indexer_dim,
             .lightning_indexer_heads = base.lightning_indexer_heads,
@@ -312,16 +300,10 @@ pub const PhotonConfig = struct {
         if (!std.math.isFinite(self.norm_eps) or self.norm_eps <= 0.0) {
             return error.InvalidHyperparameter;
         }
-        if (self.top_encoder_loops == 0) {
-            return error.InvalidHyperparameter;
-        }
-        if (self.mtp_num_heads > MAX_MTP_HEADS) {
-            return error.InvalidHyperparameter;
-        }
         if (self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
             return error.InvalidHyperparameter;
         }
-        if (self.sparse_recall_top_k > 0 and self.local_swa_window == 0) {
+        if (self.sparse_recall_top_k > 0 and (self.local_swa_window == 0 or self.lightning_indexer_dim == 0)) {
             return error.InvalidHyperparameter;
         }
         if (self.lightning_indexer_dim == 0) {
