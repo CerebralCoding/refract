@@ -129,6 +129,17 @@ pub const CausalSdpaParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const CausalSdpaSplitKParams = extern struct {
+    kv_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    q_pos_offset: u32,
+    num_splits: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
 pub const KvRingAppendParams = extern struct {
     seq_len: u32,
     n_kv_heads: u32,
@@ -145,6 +156,8 @@ pub const RopeChunkedPrefixParams = extern struct {
     n_heads: u32,
     head_dim: u32,
     rope_theta: f32,
+    start_chunk_idx: u32 = 0,
+    _pad: u32 = 0,
 };
 
 pub const CausalSdpaChunkedPrefixParams = extern struct {
@@ -232,8 +245,9 @@ comptime {
     std.debug.assert(@sizeOf(ChunkConcatParams) == 16);
     std.debug.assert(@sizeOf(KvCacheAppendParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaParams) == 32);
+    std.debug.assert(@sizeOf(CausalSdpaSplitKParams) == 32);
     std.debug.assert(@sizeOf(KvRingAppendParams) == 24);
-    std.debug.assert(@sizeOf(RopeChunkedPrefixParams) == 24);
+    std.debug.assert(@sizeOf(RopeChunkedPrefixParams) == 32);
     std.debug.assert(@sizeOf(CausalSdpaChunkedPrefixParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaSwaParams) == 48);
     std.debug.assert(@sizeOf(RopeBlocksIndexedParams) == 24);
@@ -268,6 +282,18 @@ pub const TransformerLayerBuffers = struct {
     w_down: BufferSlice, // [d_model, d_ff]
 };
 
+pub const SPLITK_MIN_KV_LEN: usize = 512;
+pub const SPLITK_MAX_SPLITS: usize = 64;
+pub const SPLITK_TARGET_CHUNK: usize = 256;
+
+/// Pre-allocated scratch slices for two-pass Split-K FlashDecoding (`q_len == 1`).
+pub const SplitKScratchBuffers = struct {
+    partial_max: BufferSlice, // [n_heads, max_splits] f32
+    partial_sum: BufferSlice, // [n_heads, max_splits] f32
+    partial_out: BufferSlice, // [n_heads, max_splits, head_dim] f32
+    max_splits: usize = SPLITK_MAX_SPLITS,
+};
+
 pub const TransformerScratchBuffers = struct {
     normed: BufferSlice, // [seq_len, d_model]
     q: BufferSlice, // [seq_len, n_heads * head_dim]
@@ -278,6 +304,7 @@ pub const TransformerScratchBuffers = struct {
     mid: BufferSlice, // [seq_len, d_model]
     ffn_gate: BufferSlice, // [seq_len, d_ff]
     ffn_up: BufferSlice, // [seq_len, d_ff]
+    splitk: ?SplitKScratchBuffers = null,
 };
 
 pub const KvPrecision = enum {
@@ -330,6 +357,8 @@ pub const PhotonKernelLib = struct {
     kv_cache_append_strided_tail_f32: Pipeline,
     kv_cache_append_i8_f32: Pipeline,
     causal_sdpa_kv_i8_f32: Pipeline,
+    causal_sdpa_kv_i8_prefill_f32: Pipeline,
+    causal_sdpa_kv_i8_prefill_mma_f32: Pipeline,
     kv_ring_append_f32: Pipeline,
     rope_chunked_prefix_f32: Pipeline,
     causal_sdpa_chunked_prefix_f32: Pipeline,
@@ -338,6 +367,9 @@ pub const PhotonKernelLib = struct {
     causal_sdpa_swa_recall_f32: Pipeline,
     causal_sdpa_swa_recall_prefill_f32: Pipeline,
     lightning_indexer_scores_f32: Pipeline,
+    causal_sdpa_splitk_part_f32: Pipeline,
+    causal_sdpa_splitk_kv_i8_part_f32: Pipeline,
+    causal_sdpa_splitk_reduce_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -393,6 +425,10 @@ pub const PhotonKernelLib = struct {
 
         var causal_sdpa_kv_i8_f32 = try library.createPipeline("causal_sdpa_kv_i8_f32");
         errdefer causal_sdpa_kv_i8_f32.deinit();
+        var causal_sdpa_kv_i8_prefill_f32 = try library.createPipeline("causal_sdpa_kv_i8_prefill_f32");
+        errdefer causal_sdpa_kv_i8_prefill_f32.deinit();
+        var causal_sdpa_kv_i8_prefill_mma_f32 = try library.createPipeline("causal_sdpa_kv_i8_prefill_mma_f32");
+        errdefer causal_sdpa_kv_i8_prefill_mma_f32.deinit();
 
         var kv_ring_append_f32 = try library.createPipeline("kv_ring_append_f32");
         errdefer kv_ring_append_f32.deinit();
@@ -418,6 +454,15 @@ pub const PhotonKernelLib = struct {
         var lightning_indexer_scores_f32 = try library.createPipeline("lightning_indexer_scores_f32");
         errdefer lightning_indexer_scores_f32.deinit();
 
+        var causal_sdpa_splitk_part_f32 = try library.createPipeline("causal_sdpa_splitk_part_f32");
+        errdefer causal_sdpa_splitk_part_f32.deinit();
+
+        var causal_sdpa_splitk_kv_i8_part_f32 = try library.createPipeline("causal_sdpa_splitk_kv_i8_part_f32");
+        errdefer causal_sdpa_splitk_kv_i8_part_f32.deinit();
+
+        var causal_sdpa_splitk_reduce_f32 = try library.createPipeline("causal_sdpa_splitk_reduce_f32");
+        errdefer causal_sdpa_splitk_reduce_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -436,6 +481,8 @@ pub const PhotonKernelLib = struct {
             .kv_cache_append_strided_tail_f32 = kv_cache_append_strided_tail_f32,
             .kv_cache_append_i8_f32 = kv_cache_append_i8_f32,
             .causal_sdpa_kv_i8_f32 = causal_sdpa_kv_i8_f32,
+            .causal_sdpa_kv_i8_prefill_f32 = causal_sdpa_kv_i8_prefill_f32,
+            .causal_sdpa_kv_i8_prefill_mma_f32 = causal_sdpa_kv_i8_prefill_mma_f32,
             .kv_ring_append_f32 = kv_ring_append_f32,
             .rope_chunked_prefix_f32 = rope_chunked_prefix_f32,
             .causal_sdpa_chunked_prefix_f32 = causal_sdpa_chunked_prefix_f32,
@@ -444,10 +491,16 @@ pub const PhotonKernelLib = struct {
             .causal_sdpa_swa_recall_f32 = causal_sdpa_swa_recall_f32,
             .causal_sdpa_swa_recall_prefill_f32 = causal_sdpa_swa_recall_prefill_f32,
             .lightning_indexer_scores_f32 = lightning_indexer_scores_f32,
+            .causal_sdpa_splitk_part_f32 = causal_sdpa_splitk_part_f32,
+            .causal_sdpa_splitk_kv_i8_part_f32 = causal_sdpa_splitk_kv_i8_part_f32,
+            .causal_sdpa_splitk_reduce_f32 = causal_sdpa_splitk_reduce_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.causal_sdpa_splitk_reduce_f32.deinit();
+        self.causal_sdpa_splitk_kv_i8_part_f32.deinit();
+        self.causal_sdpa_splitk_part_f32.deinit();
         self.lightning_indexer_scores_f32.deinit();
         self.causal_sdpa_swa_recall_prefill_f32.deinit();
         self.causal_sdpa_swa_recall_f32.deinit();
@@ -457,6 +510,8 @@ pub const PhotonKernelLib = struct {
         self.rope_chunked_prefix_f32.deinit();
         self.kv_ring_append_f32.deinit();
         self.causal_sdpa_kv_i8_f32.deinit();
+        self.causal_sdpa_kv_i8_prefill_f32.deinit();
+        self.causal_sdpa_kv_i8_prefill_mma_f32.deinit();
         self.kv_cache_append_i8_f32.deinit();
         self.kv_cache_append_strided_tail_f32.deinit();
         self.kv_cache_append_f32.deinit();
@@ -1108,6 +1163,43 @@ pub const PhotonKernelLib = struct {
             .scale = scale,
         };
 
+        if (q_len >= 16 and head_dim <= 64) {
+            const q_blocks = (q_len + 31) / 32;
+            try enc.dispatchThreadgroups(
+                &self.causal_sdpa_kv_i8_prefill_mma_f32,
+                .{ @intCast(n_heads), @intCast(q_blocks), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache_i8.binding(1),
+                    v_cache_i8.binding(2),
+                    k_scales.binding(3),
+                    v_scales.binding(4),
+                    out.binding(5),
+                },
+                &.{BytesBinding.fromValue(CausalSdpaParams, &params, 6)},
+            );
+            return;
+        }
+        if (q_len >= 8 and head_dim <= 128 and self.causal_sdpa_kv_i8_prefill_f32.max_total_threads_per_threadgroup >= 256) {
+            const q_blocks = (q_len + 7) / 8;
+            try enc.dispatchThreadgroups(
+                &self.causal_sdpa_kv_i8_prefill_f32,
+                .{ @intCast(n_heads), @intCast(q_blocks), 1 },
+                .{ 256, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache_i8.binding(1),
+                    v_cache_i8.binding(2),
+                    k_scales.binding(3),
+                    v_scales.binding(4),
+                    out.binding(5),
+                },
+                &.{BytesBinding.fromValue(CausalSdpaParams, &params, 6)},
+            );
+            return;
+        }
+
         try enc.dispatchThreadgroups(
             &self.causal_sdpa_kv_i8_f32,
             .{ @intCast(n_heads), @intCast(q_len), 1 },
@@ -1121,6 +1213,153 @@ pub const PhotonKernelLib = struct {
                 out.binding(5),
             },
             &.{BytesBinding.fromValue(CausalSdpaParams, &params, 6)},
+        );
+    }
+
+    /// Computes dynamic Split-K partition count for `q_len == 1` decode SDPA.
+    /// Returns `1` when `valid_kv < SPLITK_MIN_KV_LEN` (single-pass SDPA), otherwise returns
+    /// `2..=max_splits` so `n_heads * num_splits` saturates Apple Silicon GPU cores (40+ TGs).
+    pub fn splitKNumSplits(valid_kv: usize, n_heads: usize, max_splits: usize) usize {
+        if (valid_kv < SPLITK_MIN_KV_LEN or max_splits <= 1) return 1;
+        const by_chunk = (valid_kv + SPLITK_TARGET_CHUNK - 1) / SPLITK_TARGET_CHUNK;
+        const min_for_cores = if (n_heads > 0)
+            @min((valid_kv + 63) / 64, (40 + n_heads - 1) / n_heads)
+        else
+            1;
+        return @min(max_splits, @max(@as(usize, 2), @max(by_chunk, min_for_cores)));
+    }
+
+    /// Encodes exact two-pass Split-K FlashDecoding (`q_len == 1`, FP32 KV cache).
+    pub fn encodeCausalSdpaSplitK(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        splitk: SplitKScratchBuffers,
+        out: BufferSlice,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (kv_len == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0 or num_splits == 0 or num_splits > splitk.max_splits) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (self.causal_sdpa_splitk_part_f32.thread_execution_width != 32) {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaSplitKParams{
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .num_splits = try checkedU32(num_splits),
+            .scale = scale,
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_splitk_part_f32,
+            .{ @intCast(n_heads), @intCast(num_splits), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache.binding(1),
+                v_cache.binding(2),
+                splitk.partial_max.binding(3),
+                splitk.partial_sum.binding(4),
+                splitk.partial_out.binding(5),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSplitKParams, &params, 6)},
+        );
+        enc.memoryBarrier();
+
+        const reduce_tg_x: u64 = @min(@as(u64, 128), self.causal_sdpa_splitk_reduce_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_splitk_reduce_f32,
+            .{ @intCast(n_heads), 1, 1 },
+            .{ reduce_tg_x, 1, 1 },
+            &.{
+                splitk.partial_max.binding(0),
+                splitk.partial_sum.binding(1),
+                splitk.partial_out.binding(2),
+                out.binding(3),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSplitKParams, &params, 4)},
+        );
+    }
+
+    /// Encodes exact two-pass Split-K FlashDecoding (`q_len == 1`, symmetric per-token-per-head INT8 KV cache).
+    pub fn encodeCausalSdpaSplitKKvI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache_i8: BufferSlice,
+        v_cache_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        splitk: SplitKScratchBuffers,
+        out: BufferSlice,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        if (kv_len == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0 or num_splits == 0 or num_splits > splitk.max_splits) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (self.causal_sdpa_splitk_kv_i8_part_f32.thread_execution_width != 32) {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaSplitKParams{
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .num_splits = try checkedU32(num_splits),
+            .scale = scale,
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_splitk_kv_i8_part_f32,
+            .{ @intCast(n_heads), @intCast(num_splits), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache_i8.binding(1),
+                v_cache_i8.binding(2),
+                k_scales.binding(3),
+                v_scales.binding(4),
+                splitk.partial_max.binding(5),
+                splitk.partial_sum.binding(6),
+                splitk.partial_out.binding(7),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSplitKParams, &params, 8)},
+        );
+        enc.memoryBarrier();
+
+        const reduce_tg_x: u64 = @min(@as(u64, 128), self.causal_sdpa_splitk_reduce_f32.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_splitk_reduce_f32,
+            .{ @intCast(n_heads), 1, 1 },
+            .{ reduce_tg_x, 1, 1 },
+            &.{
+                splitk.partial_max.binding(0),
+                splitk.partial_sum.binding(1),
+                splitk.partial_out.binding(2),
+                out.binding(3),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSplitKParams, &params, 4)},
         );
     }
 
@@ -1164,7 +1403,12 @@ pub const PhotonKernelLib = struct {
         try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
         enc.memoryBarrier();
 
-        // 7-8. GPU-side KV cache append + causal multi-head / GQA SDPA
+        // 7-8. GPU-side KV cache append + causal multi-head / GQA SDPA (automatic Split-K for q_len == 1, kv_len >= 512)
+        const splitk_splits: usize = if (seq_len == 1)
+            if (scratch.splitk) |sk| splitKNumSplits(@min(kv_len, cache_offset + 1), cfg.n_heads, sk.max_splits) else 1
+        else
+            1;
+
         if (kv_cache.precision == .i8) {
             const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
             const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
@@ -1184,21 +1428,40 @@ pub const PhotonKernelLib = struct {
             );
             enc.memoryBarrier();
 
-            try self.encodeCausalSdpaKvI8(
-                enc,
-                scratch.q,
-                kv_cache.k_cache,
-                kv_cache.v_cache,
-                ks,
-                vs,
-                scratch.attn_ctx,
-                seq_len,
-                kv_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                cache_offset,
-            );
+            if (splitk_splits > 1) {
+                try self.encodeCausalSdpaSplitKKvI8(
+                    enc,
+                    scratch.q,
+                    kv_cache.k_cache,
+                    kv_cache.v_cache,
+                    ks,
+                    vs,
+                    scratch.splitk.?,
+                    scratch.attn_ctx,
+                    kv_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    cache_offset,
+                    splitk_splits,
+                );
+            } else {
+                try self.encodeCausalSdpaKvI8(
+                    enc,
+                    scratch.q,
+                    kv_cache.k_cache,
+                    kv_cache.v_cache,
+                    ks,
+                    vs,
+                    scratch.attn_ctx,
+                    seq_len,
+                    kv_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    cache_offset,
+                );
+            }
             enc.memoryBarrier();
         } else {
             try self.encodeKvCacheAppend(
@@ -1216,19 +1479,36 @@ pub const PhotonKernelLib = struct {
             enc.memoryBarrier();
 
             // 8. Causal multi-head / GQA SDPA (`q_pos_offset = cache_offset` so RoPE `pos_offset` may differ for chunk-k prefixes)
-            try self.encodeCausalSdpa(
-                enc,
-                scratch.q,
-                kv_cache.k_cache,
-                kv_cache.v_cache,
-                scratch.attn_ctx,
-                seq_len,
-                kv_len,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                cache_offset,
-            );
+            if (splitk_splits > 1) {
+                try self.encodeCausalSdpaSplitK(
+                    enc,
+                    scratch.q,
+                    kv_cache.k_cache,
+                    kv_cache.v_cache,
+                    scratch.splitk.?,
+                    scratch.attn_ctx,
+                    kv_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    cache_offset,
+                    splitk_splits,
+                );
+            } else {
+                try self.encodeCausalSdpa(
+                    enc,
+                    scratch.q,
+                    kv_cache.k_cache,
+                    kv_cache.v_cache,
+                    scratch.attn_ctx,
+                    seq_len,
+                    kv_len,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                    cache_offset,
+                );
+            }
             enc.memoryBarrier();
         }
 
@@ -1297,7 +1577,8 @@ pub const PhotonKernelLib = struct {
         );
     }
 
-    /// Encodes chunked ephemeral prefix RoPE (`pos = k * chunk_size + r`) in-place over `[num_chunks * prefix_len, n_heads, head_dim]`.
+    /// Encodes chunked ephemeral prefix RoPE (`pos = (start_chunk_idx + k) * chunk_size + r`)
+    /// in-place over `[num_chunks * prefix_len, n_heads, head_dim]`.
     pub fn encodeRopeChunkedPrefixInPlace(
         self: *const PhotonKernelLib,
         enc: *ComputeEncoder,
@@ -1309,6 +1590,31 @@ pub const PhotonKernelLib = struct {
         head_dim: usize,
         rope_theta: f32,
     ) MetalError!void {
+        return self.encodeRopeChunkedPrefixInPlaceAtChunk(
+            enc,
+            data,
+            num_chunks,
+            prefix_len,
+            chunk_size,
+            n_heads,
+            head_dim,
+            rope_theta,
+            0,
+        );
+    }
+
+    pub fn encodeRopeChunkedPrefixInPlaceAtChunk(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        start_chunk_idx: usize,
+    ) MetalError!void {
         if (num_chunks == 0 or prefix_len == 0) return;
         if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) return error.InvalidThreadgroupSize;
 
@@ -1319,6 +1625,7 @@ pub const PhotonKernelLib = struct {
             .n_heads = try checkedU32(n_heads),
             .head_dim = try checkedU32(head_dim),
             .rope_theta = rope_theta,
+            .start_chunk_idx = try checkedU32(start_chunk_idx),
         };
         const half_dim: u64 = @intCast(head_dim / 2);
         const total_rows: u64 = @intCast(num_chunks * prefix_len);

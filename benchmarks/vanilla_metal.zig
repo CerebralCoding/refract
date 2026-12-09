@@ -23,6 +23,8 @@ const LayerOffsets = metal.photon_weights.LayerOffsets;
 const MetalTransformerLayerWeights = metal.photon_weights.MetalTransformerLayerWeights;
 const TransformerScratchBuffers = metal.TransformerScratchBuffers;
 const TransformerLayerConfig = metal.TransformerLayerConfig;
+const SplitKScratchBuffers = metal.SplitKScratchBuffers;
+const SPLITK_MAX_SPLITS = metal.SPLITK_MAX_SPLITS;
 const SafetensorsFile = model.SafetensorsFile;
 const TeacherConfig = conversion.TeacherConfig;
 const TeacherWeights = conversion.TeacherWeights;
@@ -486,8 +488,13 @@ const VanillaScratchLayout = struct {
     ffn_up: u64,
     f16_scratch: u64,
     has_f16: bool,
+    splitk_max: u64 = 0,
+    splitk_sum: u64 = 0,
+    splitk_out: u64 = 0,
+    splitk_max_splits: usize = 0,
+    has_splitk: bool = false,
 
-    fn reserve(planner: *ArenaPlanner, cfg: *const TeacherConfig, max_seq: usize, need_f16: bool) !VanillaScratchLayout {
+    fn reserve(planner: *ArenaPlanner, cfg: *const TeacherConfig, max_seq: usize, need_f16: bool, splitk_max_splits: usize) !VanillaScratchLayout {
         const seq = @max(max_seq, 1);
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
@@ -510,6 +517,10 @@ const VanillaScratchLayout = struct {
             try planner.reserveHalfs(seq * @max(d, @max(q_dim, ff)))
         else
             0;
+        const has_splitk = splitk_max_splits > 1;
+        const splitk_max = if (has_splitk) try planner.reserveFloats(cfg.n_heads * splitk_max_splits) else 0;
+        const splitk_sum = if (has_splitk) try planner.reserveFloats(cfg.n_heads * splitk_max_splits) else 0;
+        const splitk_out = if (has_splitk) try planner.reserveFloats(cfg.n_heads * splitk_max_splits * cfg.head_dim) else 0;
 
         return .{
             .h_in = h_in,
@@ -526,6 +537,11 @@ const VanillaScratchLayout = struct {
             .ffn_up = ffn_up,
             .f16_scratch = f16_scratch,
             .has_f16 = need_f16,
+            .splitk_max = splitk_max,
+            .splitk_sum = splitk_sum,
+            .splitk_out = splitk_out,
+            .splitk_max_splits = splitk_max_splits,
+            .has_splitk = has_splitk,
         };
     }
 
@@ -540,6 +556,12 @@ const VanillaScratchLayout = struct {
             .mid = BufferSlice.at(buf, self.mid),
             .ffn_gate = BufferSlice.at(buf, self.ffn_gate),
             .ffn_up = BufferSlice.at(buf, self.ffn_up),
+            .splitk = if (self.has_splitk) .{
+                .partial_max = BufferSlice.at(buf, self.splitk_max),
+                .partial_sum = BufferSlice.at(buf, self.splitk_sum),
+                .partial_out = BufferSlice.at(buf, self.splitk_out),
+                .max_splits = self.splitk_max_splits,
+            } else null,
         };
     }
 };
@@ -552,6 +574,7 @@ pub const VanillaGpuStats = struct {
     int8_matmul_dispatches: u64 = 0,
     int8_nax_f32_dispatches: u64 = 0,
     int8_nax_f16_dispatches: u64 = 0,
+    splitk_sdpa_dispatches: u64 = 0,
     prefill_gpu_ns: u64 = 0,
     decode_gpu_ns: u64 = 0,
     total_host_submit_ns: u64 = 0,
@@ -666,7 +689,12 @@ fn encodeVanillaLayer(
     try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
     enc.memoryBarrier();
 
-    // 7-8. KV cache append + Causal GQA/MHA SDPA (`f32` or `i8` KV)
+    // 7-8. KV cache append + Causal GQA/MHA SDPA (shared Split-K FlashDecoding when q_len == 1, kv_len >= 512)
+    const splitk_splits: usize = if (seq_len == 1)
+        if (scratch.splitk) |sk| PhotonKernelLib.splitKNumSplits(@min(kv_len, cache_offset + 1), cfg.n_heads, sk.max_splits) else 1
+    else
+        1;
+
     if (kv_cache.precision == .i8) {
         const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
         const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
@@ -685,21 +713,41 @@ fn encodeVanillaLayer(
             kv_cache.max_seq,
         );
         enc.memoryBarrier();
-        try kernels.encodeCausalSdpaKvI8(
-            enc,
-            scratch.q,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            ks,
-            vs,
-            scratch.attn_ctx,
-            seq_len,
-            kv_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cache_offset,
-        );
+        if (splitk_splits > 1) {
+            try kernels.encodeCausalSdpaSplitKKvI8(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                ks,
+                vs,
+                scratch.splitk.?,
+                scratch.attn_ctx,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+                splitk_splits,
+            );
+            lin.stats.splitk_sdpa_dispatches += 1;
+        } else {
+            try kernels.encodeCausalSdpaKvI8(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                ks,
+                vs,
+                scratch.attn_ctx,
+                seq_len,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+            );
+        }
         enc.memoryBarrier();
     } else {
         try kernels.encodeKvCacheAppend(
@@ -715,19 +763,37 @@ fn encodeVanillaLayer(
             kv_cache.max_seq,
         );
         enc.memoryBarrier();
-        try kernels.encodeCausalSdpa(
-            enc,
-            scratch.q,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            scratch.attn_ctx,
-            seq_len,
-            kv_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cache_offset,
-        );
+        if (splitk_splits > 1) {
+            try kernels.encodeCausalSdpaSplitK(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                scratch.splitk.?,
+                scratch.attn_ctx,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+                splitk_splits,
+            );
+            lin.stats.splitk_sdpa_dispatches += 1;
+        } else {
+            try kernels.encodeCausalSdpa(
+                enc,
+                scratch.q,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                scratch.attn_ctx,
+                seq_len,
+                kv_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+            );
+        }
         enc.memoryBarrier();
     }
 
@@ -812,7 +878,7 @@ pub const VanillaMetalSession = struct {
         errdefer kv_cache.deinit();
 
         var dec_planner = ArenaPlanner{};
-        const decode_layout = try VanillaScratchLayout.reserve(&dec_planner, cfg, 1, false);
+        const decode_layout = try VanillaScratchLayout.reserve(&dec_planner, cfg, 1, false, SPLITK_MAX_SPLITS);
         var decode_arena = try device.allocPrivate(dec_planner.totalBytes());
         errdefer decode_arena.deinit();
 
@@ -868,7 +934,7 @@ pub const VanillaMetalSession = struct {
         const need_f16 = (self.weights.precision == .i8_row_f16 and chunk_cap >= Int8KernelLib.nax_min_m and self.int8 != null and self.int8.?.hasNaxF16());
 
         var pre_planner = ArenaPlanner{};
-        const pre_layout = try VanillaScratchLayout.reserve(&pre_planner, cfg, chunk_cap, need_f16);
+        const pre_layout = try VanillaScratchLayout.reserve(&pre_planner, cfg, chunk_cap, need_f16, 0);
         var pre_arena = try self.device.allocPrivate(pre_planner.totalBytes());
         defer pre_arena.deinit();
 
@@ -899,7 +965,13 @@ pub const VanillaMetalSession = struct {
 
         var start: usize = 0;
         while (start < prompt.len) {
-            const cur_len = @min(chunk_cap, prompt.len - start);
+            // Bound per-CB attention work at >32K context to stay well below macOS GPU watchdog
+            // while keeping >= 8 Q-blocks per head (72..256 TGs >= 40 Apple M5 Max GPU cores).
+            const cur_cap: usize = if (start >= 32768)
+                @min(chunk_cap, 256)
+            else
+                chunk_cap;
+            const cur_len = @min(cur_cap, prompt.len - start);
             const is_last_chunk = (start + cur_len == prompt.len);
 
             var cmd = try self.device.beginCommandBuffer();
@@ -987,8 +1059,13 @@ pub const VanillaMetalSession = struct {
         return next_tok;
     }
 
-    /// Feeds one token into the KV cache and updates `lastLogits()` in 1 concurrent Metal CB.
-    pub fn ingestSingleToken(self: *VanillaMetalSession, token: u32) !void {
+    /// Encodes a single-token decode step into a caller-provided concurrent `ComputeEncoder`
+    /// (for apples-to-apples multi-queue concurrent benchmarking against `MetalSession`).
+    pub fn encodeIngestSingleToken(
+        self: *VanillaMetalSession,
+        enc: *ComputeEncoder,
+        token: u32,
+    ) !void {
         if (self.kv_cache.len >= self.max_seq) return error.KvCacheOverflow;
         const cfg = &self.weights.config;
         const d = cfg.d_model;
@@ -1018,57 +1095,61 @@ pub const VanillaMetalSession = struct {
             .stats = &self.gpu_stats,
         };
 
+        try self.kernels.encodeEmbedLookup(
+            enc,
+            BufferSlice.whole(&self.step_tok_buf),
+            self.weights.embedTokens(),
+            h_in,
+            1,
+            cfg.vocab_size,
+            d,
+        );
+        enc.memoryBarrier();
+
+        for (0..cfg.n_layers) |li| {
+            const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
+            const layer_out = if (li % 2 == 0) h_a else h_b;
+            const kv_bufs = try self.kv_cache.layerBuffers(li);
+            try encodeVanillaLayer(
+                lin,
+                enc,
+                layer_cfg,
+                self.weights.layerWeights(li),
+                scratch,
+                kv_bufs,
+                layer_in,
+                layer_out,
+                1,
+                pos,
+                pos,
+            );
+        }
+
+        const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+        try self.kernels.encodeRmsNorm(enc, last_h, self.weights.finalNorm(), scratch.normed, 1, d, cfg.norm_eps);
+        enc.memoryBarrier();
+        try lin.encodeLinear(
+            enc,
+            scratch.normed,
+            self.weights.lmHead(),
+            null,
+            BufferSlice.whole(&self.logits_readback),
+            1,
+            cfg.vocab_size,
+            d,
+        );
+        enc.memoryBarrier();
+        self.kv_cache.len = pos + 1;
+    }
+
+    /// Feeds one token into the KV cache and updates `lastLogits()` in 1 concurrent Metal CB.
+    pub fn ingestSingleToken(self: *VanillaMetalSession, token: u32) !void {
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         {
             var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
-
-            try self.kernels.encodeEmbedLookup(
-                &enc,
-                BufferSlice.whole(&self.step_tok_buf),
-                self.weights.embedTokens(),
-                h_in,
-                1,
-                cfg.vocab_size,
-                d,
-            );
-            enc.memoryBarrier();
-
-            for (0..cfg.n_layers) |li| {
-                const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
-                const layer_out = if (li % 2 == 0) h_a else h_b;
-                const kv_bufs = try self.kv_cache.layerBuffers(li);
-                try encodeVanillaLayer(
-                    lin,
-                    &enc,
-                    layer_cfg,
-                    self.weights.layerWeights(li),
-                    scratch,
-                    kv_bufs,
-                    layer_in,
-                    layer_out,
-                    1,
-                    pos,
-                    pos,
-                );
-            }
-
-            const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
-            try self.kernels.encodeRmsNorm(&enc, last_h, self.weights.finalNorm(), scratch.normed, 1, d, cfg.norm_eps);
-            enc.memoryBarrier();
-            try lin.encodeLinear(
-                &enc,
-                scratch.normed,
-                self.weights.lmHead(),
-                null,
-                BufferSlice.whole(&self.logits_readback),
-                1,
-                cfg.vocab_size,
-                d,
-            );
-            enc.memoryBarrier();
-
+            try self.encodeIngestSingleToken(&enc, token);
             enc.end();
         }
 
@@ -1077,7 +1158,6 @@ pub const VanillaMetalSession = struct {
         self.gpu_stats.total_dispatches += sample.dispatch_count;
         self.gpu_stats.decode_gpu_ns += sample.gpu_duration_ns;
         self.gpu_stats.total_host_submit_ns += sample.host_submit_to_complete_ns;
-        self.kv_cache.len = pos + 1;
     }
 
     /// Evaluates exact FP32 next-token NLL / PPL over packed `windows` on Metal GPU
@@ -1096,7 +1176,7 @@ pub const VanillaMetalSession = struct {
         const v = cfg.vocab_size;
 
         var eval_planner = ArenaPlanner{};
-        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, max_win, false);
+        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, max_win, false, 0);
         var eval_arena = try self.device.allocPrivate(eval_planner.totalBytes());
         defer eval_arena.deinit();
 
@@ -1224,7 +1304,7 @@ pub const VanillaMetalSession = struct {
         const v = cfg.vocab_size;
 
         var eval_planner = ArenaPlanner{};
-        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, max_len, false);
+        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, max_len, false, 0);
         var eval_arena = try self.device.allocPrivate(eval_planner.totalBytes());
         defer eval_arena.deinit();
 
@@ -1358,6 +1438,7 @@ pub const ParityGateResult = struct {
     overall_max_abs_diff: f64,
     tokens_matched: usize,
     all_tokens_identical: bool,
+    splitk_sdpa_dispatches: u64,
     live_buffers_after_teardown: usize,
     passed: bool,
 };
@@ -1394,6 +1475,7 @@ pub fn verifyCpuVsMetalParity(
     var prefill_err: f64 = 0.0;
     var decode_err: f64 = 0.0;
     var matched: usize = 0;
+    var splitk_dispatches: u64 = 0;
 
     {
         var gpu_w = try VanillaMetalWeights.uploadFromTeacherWeights(allocator, device, &tw, .f32);
@@ -1425,6 +1507,7 @@ pub fn verifyCpuVsMetalParity(
                 if (err_step > decode_err) decode_err = err_step;
             }
         }
+        splitk_dispatches = gpu_sess.gpu_stats.splitk_sdpa_dispatches;
     }
 
     const live_after = device.accounting.live_buffer_count;
@@ -1442,6 +1525,7 @@ pub fn verifyCpuVsMetalParity(
         .overall_max_abs_diff = overall,
         .tokens_matched = matched,
         .all_tokens_identical = all_ok,
+        .splitk_sdpa_dispatches = splitk_dispatches,
         .live_buffers_after_teardown = leaked,
         .passed = passed,
     };

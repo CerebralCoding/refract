@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // ---------------------------------------------------------------------------
@@ -90,6 +91,17 @@ struct CausalSdpaParams {
     uint _pad;
 };
 
+struct CausalSdpaSplitKParams {
+    uint kv_len;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint q_pos_offset;
+    uint num_splits;
+    float scale;
+    uint _pad;
+};
+
 struct KvRingAppendParams {
     uint seq_len;
     uint n_kv_heads;
@@ -106,6 +118,8 @@ struct RopeChunkedPrefixParams {
     uint n_heads;
     uint head_dim;
     float rope_theta;
+    uint start_chunk_idx;
+    uint _pad;
 };
 
 struct CausalSdpaChunkedPrefixParams {
@@ -971,7 +985,7 @@ kernel void rope_chunked_prefix_f32(
         return;
     }
 
-    const uint chunk_idx = row_idx / params.prefix_len;
+    const uint chunk_idx = params.start_chunk_idx + (row_idx / params.prefix_len);
     const uint pref_idx = row_idx % params.prefix_len;
     const float pos = float(chunk_idx * params.chunk_size + pref_idx);
     const float exponent = float(2u * pair_idx) / float(params.head_dim);
@@ -1760,6 +1774,337 @@ kernel void causal_sdpa_kv_i8_f32(
 }
 
 // ---------------------------------------------------------------------------
+// 18b. Tiled FlashAttention-2 Prefill Causal SDPA over INT8 KV Cache (head_dim <= 128)
+//      Shared between Refract encoder prefill and benchmark vanilla prefill.
+//      Grid: (n_heads, ceil(q_len / 8), 1); TG: (256, 1, 1) = 8 SIMD-groups (1 query/SG).
+//      Cooperatively stages BK=32 INT8 K/V rows in threadgroup memory (8.25 KiB),
+//      cutting DRAM KV reads by 8x and computing all 32 tile exps in 1 parallel SIMD step.
+// ---------------------------------------------------------------------------
+
+kernel void causal_sdpa_kv_i8_prefill_f32(
+    device const float* q [[buffer(0)]],
+    device const char* k_cache_i8 [[buffer(1)]],
+    device const char* v_cache_i8 [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant CausalSdpaParams& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint q_block_start = tg_id.y * 8u;
+    if (head >= params.n_heads || q_block_start >= params.q_len || params.head_dim > 128u) {
+        return;
+    }
+
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+    const uint q_idx = q_block_start + simd_id;
+    const bool valid_q = (q_idx < params.q_len);
+    const uint q_block_end = min(params.q_len, q_block_start + 8u);
+    const uint max_valid_kv = min(params.kv_len, params.q_pos_offset + q_block_end);
+    const uint valid_kv = valid_q ? min(params.kv_len, params.q_pos_offset + q_idx + 1u) : 0u;
+
+    const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+    const uint num_chunks = (params.head_dim + 31u) >> 5;
+
+    float q_reg[4];
+    float acc[4];
+    for (uint c = 0u; c < num_chunks; ++c) {
+        const uint d = c * 32u + simd_lane;
+        q_reg[c] = (valid_q && d < params.head_dim) ? q[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+
+    threadgroup char k_tile[32][128];
+    threadgroup char v_tile[32][128];
+    threadgroup float k_sc_tile[32];
+    threadgroup float v_sc_tile[32];
+
+    for (uint tile_start = 0u; tile_start < max_valid_kv; tile_start += 32u) {
+        const uint tile_len = min(32u, max_valid_kv - tile_start);
+
+        if (tid < tile_len) {
+            const size_t s_idx = (size_t)(tile_start + tid) * (size_t)params.n_kv_heads + (size_t)kv_head;
+            k_sc_tile[tid] = k_scales[s_idx];
+            v_sc_tile[tid] = v_scales[s_idx];
+        }
+        for (uint tk = simd_id; tk < tile_len; tk += 8u) {
+            const size_t kv_base = (size_t)(tile_start + tk) * kv_stride + kv_head_off;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    k_tile[tk][d] = k_cache_i8[kv_base + d];
+                    v_tile[tk][d] = v_cache_i8[kv_base + d];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint my_tile_len = (valid_kv > tile_start) ? min(tile_len, valid_kv - tile_start) : 0u;
+        if (my_tile_len > 0u) {
+            float lane_score = -FLT_MAX;
+            for (uint tk = 0u; tk < my_tile_len; ++tk) {
+                float partial = 0.0f;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        partial = fma(q_reg[c], float(k_tile[tk][d]), partial);
+                    }
+                }
+                const float score = simd_sum(partial) * k_sc_tile[tk] * params.scale;
+                if (simd_lane == tk) {
+                    lane_score = score;
+                }
+            }
+
+            const float tile_max = simd_max(lane_score);
+            const float new_max = (l_i > 0.0f) ? max(m_i, tile_max) : tile_max;
+            const float rescale = (l_i > 0.0f) ? exp(m_i - new_max) : 0.0f;
+            const float my_w = (simd_lane < my_tile_len) ? exp(lane_score - new_max) : 0.0f;
+            const float my_vw = (simd_lane < my_tile_len) ? (my_w * v_sc_tile[simd_lane]) : 0.0f;
+            const float tile_sum = simd_sum(my_w);
+
+            if (l_i > 0.0f) {
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    acc[c] *= rescale;
+                }
+            }
+            l_i = l_i * rescale + tile_sum;
+            m_i = new_max;
+
+            for (uint tk = 0u; tk < my_tile_len; ++tk) {
+                const float vw = simd_shuffle(my_vw, ushort(tk));
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = fma(vw, float(v_tile[tk][d]), acc[c]);
+                    }
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_q) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        for (uint c = 0u; c < num_chunks; ++c) {
+            const uint d = c * 32u + simd_lane;
+            if (d < params.head_dim) {
+                out[q_base + d] = acc[c] * inv_l;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18c. FlashAttention-2 Simdgroup-Matrix (FP32 8x8 MMA) Prefill SDPA over INT8 KV
+//      Shared between Refract encoder prefill and benchmark vanilla prefill.
+//      Grid: (n_heads, ceil(q_len / 32), 1); TG: (128, 1, 1) = 4 SIMD-groups (8 queries/SG).
+//      Each TG shares BK=32 dequantized K/V tiles across BQ=32 queries (32x DRAM KV reuse)
+//      and executes Q@K^T and P@V on hardware simdgroup_float8x8 matrix units (head_dim <= 64).
+// ---------------------------------------------------------------------------
+
+kernel void causal_sdpa_kv_i8_prefill_mma_f32(
+    device const float* q [[buffer(0)]],
+    device const char* k_cache_i8 [[buffer(1)]],
+    device const char* v_cache_i8 [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant CausalSdpaParams& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint q_tg_start = tg_id.y * 32u;
+    if (head >= params.n_heads || q_tg_start >= params.q_len || params.head_dim > 64u) {
+        return;
+    }
+
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+    const uint q_sg_start = q_tg_start + simd_id * 8u;
+    const uint q_tg_end = min(params.q_len, q_tg_start + 32u);
+    const uint max_valid_kv = min(params.kv_len, params.q_pos_offset + q_tg_end);
+    const uint d_pad = (params.head_dim + 7u) & ~7u;
+    const uint d_blocks = d_pad >> 3;
+
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+
+    // 20 KiB total threadgroup SRAM (fits cleanly with multi-TG occupancy on Apple Silicon).
+    threadgroup float kv_tile[32][64];
+    threadgroup float s_tile[4][8][32];
+    threadgroup float o_tile[4][8][64];
+
+    // Stage this SIMD-group's 8 queries into o_tile[simd_id], then load into q_mat registers.
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint q_idx = q_sg_start + r;
+        const bool vq = (q_idx < params.q_len);
+        const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
+        for (uint d = simd_lane; d < d_pad; d += 32u) {
+            o_tile[simd_id][r][d] = (vq && d < params.head_dim) ? q[q_base + d] : 0.0f;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 q_mat[8];
+    simdgroup_float8x8 o_mat[8];
+    for (uint db = 0u; db < d_blocks; ++db) {
+        simdgroup_load(q_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+        o_mat[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float m_i[8];
+    float l_i[8];
+    uint valid_kv_row[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        m_i[r] = -FLT_MAX;
+        l_i[r] = 0.0f;
+        const uint q_idx = q_sg_start + r;
+        valid_kv_row[r] = (q_idx < params.q_len) ? min(params.kv_len, params.q_pos_offset + q_idx + 1u) : 0u;
+    }
+
+    for (uint tile_start = 0u; tile_start < max_valid_kv; tile_start += 32u) {
+        const uint tile_len = min(32u, max_valid_kv - tile_start);
+
+        // 1. Cooperatively dequantize K tile * (k_scale * params.scale) into kv_tile[32][64].
+        for (uint tk = simd_id; tk < 32u; tk += 4u) {
+            if (tk < tile_len) {
+                const uint k_pos = tile_start + tk;
+                const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+                const size_t sc_idx = (size_t)k_pos * (size_t)params.n_kv_heads + (size_t)kv_head;
+                const float ks_scaled = k_scales[sc_idx] * params.scale;
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = (d < params.head_dim) ? (float(k_cache_i8[kv_base + d]) * ks_scaled) : 0.0f;
+                }
+            } else {
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. S[8, 32] = Q[8, D] @ K^T[D, 32] using hardware simdgroup_float8x8 MMA.
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            simdgroup_float8x8 acc_s = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_float8x8 k_sub;
+                simdgroup_load(k_sub, &kv_tile[kb * 8u][db * 8u], 64u, ulong2(0u, 0u), true);
+                simdgroup_multiply_accumulate(acc_s, q_mat[db], k_sub, acc_s);
+            }
+            simdgroup_store(acc_s, &s_tile[simd_id][0][kb * 8u], 32u);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Exact online softmax across the 32 keys (1 lane per key) + rescale tracking.
+        float rescale_row[8];
+        bool need_rescale = false;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint my_tile_len = (valid_kv_row[r] > tile_start) ? min(tile_len, valid_kv_row[r] - tile_start) : 0u;
+            if (my_tile_len > 0u) {
+                const float s = (simd_lane < my_tile_len) ? s_tile[simd_id][r][simd_lane] : -FLT_MAX;
+                const float tile_max = simd_max(s);
+                const float new_max = (l_i[r] > 0.0f) ? max(m_i[r], tile_max) : tile_max;
+                const float rs = (l_i[r] > 0.0f) ? exp(m_i[r] - new_max) : 0.0f;
+                const float w = (simd_lane < my_tile_len) ? exp(s - new_max) : 0.0f;
+                const float tile_sum = simd_sum(w);
+                s_tile[simd_id][r][simd_lane] = w;
+                if (l_i[r] > 0.0f && rs != 1.0f) {
+                    need_rescale = true;
+                }
+                rescale_row[r] = (l_i[r] > 0.0f) ? rs : 1.0f;
+                l_i[r] = l_i[r] * rs + tile_sum;
+                m_i[r] = new_max;
+            } else {
+                s_tile[simd_id][r][simd_lane] = 0.0f;
+                rescale_row[r] = 1.0f;
+            }
+        }
+
+        if (need_rescale) {
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_store(o_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = 0u; r < 8u; ++r) {
+                const float rs = rescale_row[r];
+                if (rs != 1.0f) {
+                    for (uint d = simd_lane; d < d_pad; d += 32u) {
+                        o_tile[simd_id][r][d] *= rs;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_load(o_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Cooperatively dequantize V tile * v_scale into kv_tile[32][64].
+        for (uint tk = simd_id; tk < 32u; tk += 4u) {
+            if (tk < tile_len) {
+                const uint k_pos = tile_start + tk;
+                const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+                const size_t sc_idx = (size_t)k_pos * (size_t)params.n_kv_heads + (size_t)kv_head;
+                const float vs = v_scales[sc_idx];
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = (d < params.head_dim) ? (float(v_cache_i8[kv_base + d]) * vs) : 0.0f;
+                }
+            } else {
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. O[8, D] += P[8, 32] @ V[32, D] using hardware simdgroup_float8x8 MMA.
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            simdgroup_float8x8 p_sub;
+            simdgroup_load(p_sub, &s_tile[simd_id][0][kb * 8u], 32u);
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_float8x8 v_sub;
+                simdgroup_load(v_sub, &kv_tile[kb * 8u][db * 8u], 64u);
+                simdgroup_multiply_accumulate(o_mat[db], p_sub, v_sub, o_mat[db]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store normalized outputs from o_mat[db] via o_tile[simd_id].
+    for (uint db = 0u; db < d_blocks; ++db) {
+        simdgroup_store(o_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint q_idx = q_sg_start + r;
+        if (q_idx < params.q_len) {
+            const float inv_l = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;
+            const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
+            for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+                out[q_base + d] = o_tile[simd_id][r][d] * inv_l;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 19. Indexed Per-Block RoPE for Sparse Fine-Block Recall Materialization (ADR-0007)
 //     Grid: (half_dim, n_heads, num_blocks * block_len)
 //     Row `bi * block_len + b` gets exact global RoPE position `block_rope_starts[bi] + b`.
@@ -2405,4 +2750,560 @@ kernel void lightning_indexer_scores_f32(
         }
     }
     out_scores[out_idx] = score;
+}
+
+// ---------------------------------------------------------------------------
+// 27. Shared Two-Pass Split-K FlashDecoding for q_len == 1 Decode (FP32 & INT8 KV)
+//     Pass 1 partitions 0..valid_kv across `num_splits` KV splits so `n_heads * num_splits`
+//     saturates all Apple Silicon GPU cores even for GQA models (e.g. 9-head 135M, 15-head 360M).
+//     Each split writes exact online-softmax stats `(m_s, l_s)` and unnormalized `u_s[d]`.
+//     Pass 2 performs exact log-sum-exp reduction across splits 0..num_splits-1 into `out`.
+// ---------------------------------------------------------------------------
+
+kernel void causal_sdpa_splitk_part_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_cache [[buffer(1)]],
+    device const float* v_cache [[buffer(2)]],
+    device float* partial_max [[buffer(3)]],
+    device float* partial_sum [[buffer(4)]],
+    device float* partial_out [[buffer(5)]],
+    constant CausalSdpaSplitKParams& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint split_idx = tg_id.y;
+    if (head >= params.n_heads || split_idx >= params.num_splits || params.num_splits == 0u) {
+        return;
+    }
+
+    const uint valid_kv = min(params.kv_len, params.q_pos_offset + 1u);
+    const ulong chunk = (valid_kv == 0u) ? 0ul : (((ulong)valid_kv + (ulong)params.num_splits - 1ul) / (ulong)params.num_splits);
+    const ulong split_start_ul = (ulong)split_idx * chunk;
+    const ulong split_end_ul = min((ulong)valid_kv, split_start_ul + chunk);
+
+    const size_t meta_idx = (size_t)head * (size_t)params.num_splits + (size_t)split_idx;
+    const size_t out_base = meta_idx * (size_t)params.head_dim;
+
+    if (split_start_ul >= split_end_ul) {
+        if (tid == 0u) {
+            partial_max[meta_idx] = -FLT_MAX;
+            partial_sum[meta_idx] = 0.0f;
+        }
+        for (uint d = tid; d < params.head_dim; d += tg_size.x) {
+            partial_out[out_base + d] = 0.0f;
+        }
+        return;
+    }
+
+    const uint split_start = (uint)split_start_ul;
+    const uint split_end = (uint)split_end_ul;
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+
+    const size_t q_base = (size_t)head * (size_t)params.head_dim;
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+
+    threadgroup float tg_max[4];
+    threadgroup float tg_sum[4];
+    threadgroup float tg_factor[4];
+    threadgroup float tg_acc[4][32];
+
+    if (params.head_dim <= 256u) {
+        const uint num_chunks = (params.head_dim + 31u) >> 5;
+        float q_reg[8];
+        float acc[8];
+
+        for (uint c = 0u; c < num_chunks; ++c) {
+            const uint d = c * 32u + simd_lane;
+            q_reg[c] = (d < params.head_dim) ? q[q_base + d] : 0.0f;
+            acc[c] = 0.0f;
+        }
+
+        float sg_max = -FLT_MAX;
+        float sg_sum = 0.0f;
+        bool sg_active = false;
+
+        for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+            const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+
+            float partial = 0.0f;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    partial += q_reg[c] * k_cache[kv_base + d];
+                }
+            }
+            const float score = simd_sum(partial) * params.scale;
+
+            if (!sg_active) {
+                sg_max = score;
+                sg_sum = 1.0f;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = v_cache[kv_base + d];
+                    }
+                }
+                sg_active = true;
+            } else {
+                const float new_max = max(sg_max, score);
+                const float rescale = exp(sg_max - new_max);
+                const float weight = exp(score - new_max);
+                sg_sum = sg_sum * rescale + weight;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = acc[c] * rescale + weight * v_cache[kv_base + d];
+                    }
+                }
+                sg_max = new_max;
+            }
+        }
+
+        if (simd_lane == 0u) {
+            tg_max[simd_id] = sg_max;
+            tg_sum[simd_id] = sg_active ? sg_sum : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u && simd_lane == 0u) {
+            float s_max = -FLT_MAX;
+            bool any = false;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (tg_sum[s] > 0.0f) {
+                    s_max = any ? max(s_max, tg_max[s]) : tg_max[s];
+                    any = true;
+                }
+            }
+            float s_sum = 0.0f;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (tg_sum[s] > 0.0f) {
+                    float f = exp(tg_max[s] - s_max);
+                    tg_factor[s] = f;
+                    s_sum += tg_sum[s] * f;
+                } else {
+                    tg_factor[s] = 0.0f;
+                }
+            }
+            partial_max[meta_idx] = s_max;
+            partial_sum[meta_idx] = s_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float my_factor = tg_factor[simd_id];
+        for (uint c = 0u; c < num_chunks; ++c) {
+            tg_acc[simd_id][simd_lane] = acc[c] * my_factor;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    partial_out[out_base + d] =
+                        (tg_acc[0][simd_lane] + tg_acc[1][simd_lane]) +
+                        (tg_acc[2][simd_lane] + tg_acc[3][simd_lane]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        float sg_max = -FLT_MAX;
+        bool sg_active = false;
+        for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+            const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+            float partial = 0.0f;
+            for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+                partial += q[q_base + d] * k_cache[kv_base + d];
+            }
+            const float score = simd_sum(partial) * params.scale;
+            sg_max = sg_active ? max(sg_max, score) : score;
+            sg_active = true;
+        }
+        if (simd_lane == 0u) {
+            tg_max[simd_id] = sg_max;
+            tg_sum[simd_id] = sg_active ? 1.0f : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u && simd_lane == 0u) {
+            float s_max = -FLT_MAX;
+            bool any = false;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (tg_sum[s] > 0.0f) {
+                    s_max = any ? max(s_max, tg_max[s]) : tg_max[s];
+                    any = true;
+                }
+            }
+            tg_max[0] = s_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float s_max = tg_max[0];
+
+        float sg_sum = 0.0f;
+        for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+            const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+            float partial = 0.0f;
+            for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+                partial += q[q_base + d] * k_cache[kv_base + d];
+            }
+            sg_sum += exp(simd_sum(partial) * params.scale - s_max);
+        }
+        if (simd_lane == 0u) {
+            tg_sum[simd_id] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u && simd_lane == 0u) {
+            const float s_sum = (tg_sum[0] + tg_sum[1]) + (tg_sum[2] + tg_sum[3]);
+            partial_max[meta_idx] = s_max;
+            partial_sum[meta_idx] = s_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d_base = 0u; d_base < params.head_dim; d_base += 32u) {
+            const uint d = d_base + simd_lane;
+            float val_acc = 0.0f;
+            for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+                const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+                float partial = 0.0f;
+                for (uint dd = simd_lane; dd < params.head_dim; dd += 32u) {
+                    partial += q[q_base + dd] * k_cache[kv_base + dd];
+                }
+                const float w = exp(simd_sum(partial) * params.scale - s_max);
+                if (d < params.head_dim) {
+                    val_acc += w * v_cache[kv_base + d];
+                }
+            }
+            tg_acc[simd_id][simd_lane] = val_acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u && d < params.head_dim) {
+                partial_out[out_base + d] =
+                    (tg_acc[0][simd_lane] + tg_acc[1][simd_lane]) +
+                    (tg_acc[2][simd_lane] + tg_acc[3][simd_lane]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void causal_sdpa_splitk_kv_i8_part_f32(
+    device const float* q [[buffer(0)]],
+    device const char* k_cache_i8 [[buffer(1)]],
+    device const char* v_cache_i8 [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device float* partial_max [[buffer(5)]],
+    device float* partial_sum [[buffer(6)]],
+    device float* partial_out [[buffer(7)]],
+    constant CausalSdpaSplitKParams& params [[buffer(8)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint split_idx = tg_id.y;
+    if (head >= params.n_heads || split_idx >= params.num_splits || params.num_splits == 0u) {
+        return;
+    }
+
+    const uint valid_kv = min(params.kv_len, params.q_pos_offset + 1u);
+    const ulong chunk = (valid_kv == 0u) ? 0ul : (((ulong)valid_kv + (ulong)params.num_splits - 1ul) / (ulong)params.num_splits);
+    const ulong split_start_ul = (ulong)split_idx * chunk;
+    const ulong split_end_ul = min((ulong)valid_kv, split_start_ul + chunk);
+
+    const size_t meta_idx = (size_t)head * (size_t)params.num_splits + (size_t)split_idx;
+    const size_t out_base = meta_idx * (size_t)params.head_dim;
+
+    if (split_start_ul >= split_end_ul) {
+        if (tid == 0u) {
+            partial_max[meta_idx] = -FLT_MAX;
+            partial_sum[meta_idx] = 0.0f;
+        }
+        for (uint d = tid; d < params.head_dim; d += tg_size.x) {
+            partial_out[out_base + d] = 0.0f;
+        }
+        return;
+    }
+
+    const uint split_start = (uint)split_start_ul;
+    const uint split_end = (uint)split_end_ul;
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+
+    const size_t q_base = (size_t)head * (size_t)params.head_dim;
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+
+    threadgroup float tg_max[4];
+    threadgroup float tg_sum[4];
+    threadgroup float tg_factor[4];
+    threadgroup float tg_acc[4][32];
+
+    if (params.head_dim <= 256u) {
+        const uint num_chunks = (params.head_dim + 31u) >> 5;
+        float q_reg[8];
+        float acc[8];
+
+        for (uint c = 0u; c < num_chunks; ++c) {
+            const uint d = c * 32u + simd_lane;
+            q_reg[c] = (d < params.head_dim) ? q[q_base + d] : 0.0f;
+            acc[c] = 0.0f;
+        }
+
+        float sg_max = -FLT_MAX;
+        float sg_sum = 0.0f;
+        bool sg_active = false;
+
+        for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+            const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+            const size_t scale_idx = (size_t)k_pos * (size_t)params.n_kv_heads + (size_t)kv_head;
+            const float ks = k_scales[scale_idx];
+            const float vs = v_scales[scale_idx];
+
+            float partial = 0.0f;
+            for (uint c = 0u; c < num_chunks; ++c) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    partial += q_reg[c] * float(k_cache_i8[kv_base + d]);
+                }
+            }
+            const float score = simd_sum(partial) * ks * params.scale;
+
+            if (!sg_active) {
+                sg_max = score;
+                sg_sum = 1.0f;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = vs * float(v_cache_i8[kv_base + d]);
+                    }
+                }
+                sg_active = true;
+            } else {
+                const float new_max = max(sg_max, score);
+                const float rescale = exp(sg_max - new_max);
+                const float weight = exp(score - new_max);
+                const float v_weight = weight * vs;
+                sg_sum = sg_sum * rescale + weight;
+                for (uint c = 0u; c < num_chunks; ++c) {
+                    const uint d = c * 32u + simd_lane;
+                    if (d < params.head_dim) {
+                        acc[c] = acc[c] * rescale + v_weight * float(v_cache_i8[kv_base + d]);
+                    }
+                }
+                sg_max = new_max;
+            }
+        }
+
+        if (simd_lane == 0u) {
+            tg_max[simd_id] = sg_max;
+            tg_sum[simd_id] = sg_active ? sg_sum : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u && simd_lane == 0u) {
+            float s_max = -FLT_MAX;
+            bool any = false;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (tg_sum[s] > 0.0f) {
+                    s_max = any ? max(s_max, tg_max[s]) : tg_max[s];
+                    any = true;
+                }
+            }
+            float s_sum = 0.0f;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (tg_sum[s] > 0.0f) {
+                    float f = exp(tg_max[s] - s_max);
+                    tg_factor[s] = f;
+                    s_sum += tg_sum[s] * f;
+                } else {
+                    tg_factor[s] = 0.0f;
+                }
+            }
+            partial_max[meta_idx] = s_max;
+            partial_sum[meta_idx] = s_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float my_factor = tg_factor[simd_id];
+        for (uint c = 0u; c < num_chunks; ++c) {
+            tg_acc[simd_id][simd_lane] = acc[c] * my_factor;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                const uint d = c * 32u + simd_lane;
+                if (d < params.head_dim) {
+                    partial_out[out_base + d] =
+                        (tg_acc[0][simd_lane] + tg_acc[1][simd_lane]) +
+                        (tg_acc[2][simd_lane] + tg_acc[3][simd_lane]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        float sg_max = -FLT_MAX;
+        bool sg_active = false;
+        for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+            const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+            const size_t scale_idx = (size_t)k_pos * (size_t)params.n_kv_heads + (size_t)kv_head;
+            const float ks = k_scales[scale_idx];
+            float partial = 0.0f;
+            for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+                partial += q[q_base + d] * float(k_cache_i8[kv_base + d]);
+            }
+            const float score = simd_sum(partial) * ks * params.scale;
+            sg_max = sg_active ? max(sg_max, score) : score;
+            sg_active = true;
+        }
+        if (simd_lane == 0u) {
+            tg_max[simd_id] = sg_max;
+            tg_sum[simd_id] = sg_active ? 1.0f : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u && simd_lane == 0u) {
+            float s_max = -FLT_MAX;
+            bool any = false;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (tg_sum[s] > 0.0f) {
+                    s_max = any ? max(s_max, tg_max[s]) : tg_max[s];
+                    any = true;
+                }
+            }
+            tg_max[0] = s_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float s_max = tg_max[0];
+
+        float sg_sum = 0.0f;
+        for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+            const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+            const size_t scale_idx = (size_t)k_pos * (size_t)params.n_kv_heads + (size_t)kv_head;
+            const float ks = k_scales[scale_idx];
+            float partial = 0.0f;
+            for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+                partial += q[q_base + d] * float(k_cache_i8[kv_base + d]);
+            }
+            sg_sum += exp(simd_sum(partial) * ks * params.scale - s_max);
+        }
+        if (simd_lane == 0u) {
+            tg_sum[simd_id] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id == 0u && simd_lane == 0u) {
+            const float s_sum = (tg_sum[0] + tg_sum[1]) + (tg_sum[2] + tg_sum[3]);
+            partial_max[meta_idx] = s_max;
+            partial_sum[meta_idx] = s_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d_base = 0u; d_base < params.head_dim; d_base += 32u) {
+            const uint d = d_base + simd_lane;
+            float val_acc = 0.0f;
+            for (uint k_pos = split_start + simd_id; k_pos < split_end; k_pos += 4u) {
+                const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+                const size_t scale_idx = (size_t)k_pos * (size_t)params.n_kv_heads + (size_t)kv_head;
+                const float ks = k_scales[scale_idx];
+                const float vs = v_scales[scale_idx];
+                float partial = 0.0f;
+                for (uint dd = simd_lane; dd < params.head_dim; dd += 32u) {
+                    partial += q[q_base + dd] * float(k_cache_i8[kv_base + dd]);
+                }
+                const float w = exp(simd_sum(partial) * ks * params.scale - s_max);
+                if (d < params.head_dim) {
+                    val_acc += w * (vs * float(v_cache_i8[kv_base + d]));
+                }
+            }
+            tg_acc[simd_id][simd_lane] = val_acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u && d < params.head_dim) {
+                partial_out[out_base + d] =
+                    (tg_acc[0][simd_lane] + tg_acc[1][simd_lane]) +
+                    (tg_acc[2][simd_lane] + tg_acc[3][simd_lane]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void causal_sdpa_splitk_reduce_f32(
+    device const float* partial_max [[buffer(0)]],
+    device const float* partial_sum [[buffer(1)]],
+    device const float* partial_out [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant CausalSdpaSplitKParams& params [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    const uint head = tg_id;
+    if (head >= params.n_heads) {
+        return;
+    }
+
+    const size_t meta_base = (size_t)head * (size_t)params.num_splits;
+    const size_t out_base = (size_t)head * (size_t)params.head_dim;
+
+    threadgroup float tg_scalars[2]; // [0] = g_max, [1] = inv_g_sum
+    threadgroup float tg_w[64];
+
+    if (tid == 0u) {
+        float g_max = -FLT_MAX;
+        bool any = false;
+        for (uint s = 0u; s < params.num_splits; ++s) {
+            if (partial_sum[meta_base + (size_t)s] > 0.0f) {
+                const float m_s = partial_max[meta_base + (size_t)s];
+                g_max = any ? max(g_max, m_s) : m_s;
+                any = true;
+            }
+        }
+        if (!any) {
+            tg_scalars[0] = -FLT_MAX;
+            tg_scalars[1] = 0.0f;
+        } else {
+            float g_sum = 0.0f;
+            for (uint s = 0u; s < params.num_splits; ++s) {
+                const float l_s = partial_sum[meta_base + (size_t)s];
+                const float w_s = (l_s > 0.0f) ? exp(partial_max[meta_base + (size_t)s] - g_max) : 0.0f;
+                if (s < 64u) {
+                    tg_w[s] = w_s;
+                }
+                g_sum += l_s * w_s;
+            }
+            tg_scalars[0] = g_max;
+            tg_scalars[1] = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float g_max = tg_scalars[0];
+    const float inv_g_sum = tg_scalars[1];
+    if (inv_g_sum == 0.0f) {
+        for (uint d = tid; d < params.head_dim; d += tg_size) {
+            out[out_base + d] = 0.0f;
+        }
+        return;
+    }
+
+    for (uint d = tid; d < params.head_dim; d += tg_size) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < params.num_splits; ++s) {
+            float w_s;
+            if (s < 64u) {
+                w_s = tg_w[s];
+            } else {
+                const float l_s = partial_sum[meta_base + (size_t)s];
+                w_s = (l_s > 0.0f) ? exp(partial_max[meta_base + (size_t)s] - g_max) : 0.0f;
+            }
+            if (w_s > 0.0f) {
+                acc += partial_out[(meta_base + (size_t)s) * (size_t)params.head_dim + (size_t)d] * w_s;
+            }
+        }
+        out[out_base + d] = acc * inv_g_sum;
+    }
 }

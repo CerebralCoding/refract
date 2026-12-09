@@ -28,8 +28,8 @@ All quality metrics are exact FP32 on identical held-out WikiText-2 (`2,016` tar
 | **`SmolVLM-PHOTON-256M` v2** (SigLIP-512 + `135M` v2) | `259.3M` (`133.8M`) | Zero-shot graft | — | — | — | — | `<=1e-4` | `23.3 ms` SigLIP, **`976`** (`K=0`) / **`808`** (`K=4`) tok/s | `224–227 MB` (`-158 MB` dual) |
 | **`SmolVLM-PHOTON-500M` v2** (SigLIP-512 + `360M` v2) | `526.9M` (`338.0M`) | Zero-shot graft | — | — | — | — | `<=1e-4` | `23.3 ms` SigLIP, **`701`** (`K=0`) / **`593`** (`K=4`) tok/s | `489–494 MB` (`-241 MB` dual) |
 
-- **Apples-to-Apples vs Vanilla `SmolLM2` on Apple M5 Max ([benchmarks/VS_VANILLA.md](benchmarks/VS_VANILLA.md)):** Using a benchmark-only flat `LlamaForCausalLM` Metal runner (`benchmarks/vanilla_metal.zig`, identical `i8-nax16` + `kv-i8` kernels & `MTLDispatchTypeConcurrent` barriers, verified `2.8e-5–5.2e-5 <= 1e-4` CPU-vs-Metal FP32 parity across `135M`/`360M`/`1.7B`), `SmolPHOTON` v2 delivers **`2.24×–2.46×`** faster short-context decode (`ctx=64`, weight-BW bound; **`19.1×–56.4×`** at `ctx=7,936` under identical non-Split-K SDPA), **`4.11×–6.94×`** faster `7,936`-tok prefill (while Vanilla is `1.49×–3.44×` faster at `ctx=64` prefill), **`24.8×–33.8×`** smaller `8,192`-ctx KV cache (`93.5×–127.3×` vs Vanilla `kv-f32`), and **`32%–40%`** lower steady-state live GPU `driver` memory (`1,696` vs `2,836 MiB` at `1.7B`), while 2T–11T-token pretrained Vanilla `SmolLM2` still leads on WikiText-2 PPL (`19.5`/`8.4` vs `61.0`/`37.5` at `1.7B`) and 64-trial distant Needle copy (`88.2%` tok / `39.1%` full vs `45.6%` / `0.0%`).
-- **Verification Matrix (`zig build test --summary all`):** `146/146` tests pass across 26 suites (`live_buffer_count == 0`) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, and all proven Refract-v2 extensions (`W=128` SWA, JEPA/EMA + `INT8 KV^(2)`, Lightning-Indexer Sparse Recall + built-in `H=16` halo, `1.7B` `32:32` MHA 6L/stack geometry, and retired-flag rejection).
+- **Apples-to-Apples vs Vanilla `SmolLM2` on Apple M5 Max ([benchmarks/VS_VANILLA.md](benchmarks/VS_VANILLA.md) & [benchmarks/LONG_CONTEXT.md](benchmarks/LONG_CONTEXT.md)):** Using a benchmark-only flat `LlamaForCausalLM` Metal runner (`benchmarks/vanilla_metal.zig`, sharing identical `i8-nax16`, `kv-i8`, **Two-Pass Split-K FlashDecoding**, and **`simdgroup_float8x8` FlashAttention-2 prefill** kernels; verified `2.67e-5–4.58e-5 <= 1e-4` Split-K-active FP32 CPU-vs-Metal parity, `16/16` tokens, `0` leaks across `135M`/`360M`/`1.7B`), Split-K lifts Vanilla `8K` decode **`5.39×–16.40×`** (`16.5/16.2/19.4 -> 270.6/159.4/104.6 tok/s`). Against that fair Split-K baseline, `SmolPHOTON` v2 still delivers **`2.91×–4.24×`** faster `8K` decode and **`12.82×–19.13×`** faster `64K` (`65,472`) decode (staying flat at `921 / 689 / 440 tok/s` `K=0` and `783 / 571 / 380 tok/s` `K=4` vs Vanilla `61.1 / 38.6 / 23.0 tok/s`), **`55×–60×`** faster `64K` prefill (`7.08 s` vs `412.1 s` at `1.7B`), **`50×–61×`** smaller `64K` KV (`114.8 MiB` vs `6.38 GiB` at `1.7B`, `4.79×` lower live GPU `driver` memory), and at `c=8` concurrent `8,192`-ctx `1.7B` sessions **`4.76×`** (`K=0`, `665.5` vs `139.7 tok/s`) / **`3.98×`** (`K=4`, `556.5 tok/s`) aggregate throughput in **`1.84–2.04 GiB`** vs **`8.35 GiB`** GPU memory (`>8K` exceeds `SmolLM2`'s native `8K` RoPE window and measures strictly hardware scaling; 2T–11T-token Vanilla `SmolLM2` still leads on WikiText-2 PPL `19.5`/`8.4` vs `61.0`/`37.5` and 64-trial Needle copy `88.2%`/`39.1%` vs `45.6%`/`0.0%`).
+- **Verification Matrix (`zig build test --summary all`):** `151/151` tests pass across 27 suites (`live_buffer_count == 0`) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, Split-K FlashDecoding & `64K` long-context scaling (`longctx_test.zig`), and all proven Refract-v2 extensions (`W=128` SWA, JEPA/EMA + `INT8 KV^(2)`, Lightning-Indexer Sparse Recall + built-in `H=16` halo, `1.7B` `32:32` MHA 6L/stack geometry, and retired-flag rejection).
 - **Synthetic FP32 Concurrency & Scaling Benchmarks ([benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)):** On the explicit `16.5M` synthetic fixture (`is_synthetic_fixture=true`), multi-queue concurrent Metal scheduling (`c=8`) scales `RecGen` `1,793 -> 4,472 tok/s` (`2.49×`, `0.0` bit-identical parity), and `32,768`-token `RecGen` holds `5.0×` lower encoder KV than `HierGen` with `0 B` lower-encoder KV.
 
 ## Build, Test & Standalone CLI
@@ -42,7 +42,7 @@ zig build -Doptimize=ReleaseFast
 zig build -Dmetal-std=metal4.0
 zig build -Dmetal-std=metal4.1
 
-# Run full 146-test live Apple Silicon verification matrix
+# Run full 151-test live Apple Silicon verification matrix
 zig build test --summary all
 
 # Hardware & Metal 4 capability probe + GPU self-test
@@ -86,6 +86,7 @@ zig build convert -Doptimize=ReleaseFast -- --help
 zig build convert-vlm -Doptimize=ReleaseFast -- --preset 500m-v2
 zig build bench -Doptimize=ReleaseFast -- --json benchmarks/results/m5_max_g6.json
 zig build bench -Doptimize=ReleaseFast -- --vs-vanilla --json benchmarks/results/m5_max_vs_vanilla.json
+zig build bench -Doptimize=ReleaseFast -- --longctx --json benchmarks/results/m5_max_longctx_splitk.json
 ```
 
 ## Repository Layout
@@ -101,7 +102,7 @@ zig build bench -Doptimize=ReleaseFast -- --vs-vanilla --json benchmarks/results
 - `src/conversion/` — Dense `LlamaForCausalLM` -> PHOTON initialization (`smol135m`, `smol360m`, `smol1.7b`), BF16-NAX Metal distillation (Stage-0 hidden alignment, full/top-K KL, JEPA/EMA, Lightning Indexer), and `refract-convert` CLI
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
 - `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`)
-- `tests/` — 26 verification suites (`146` tests) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, and proven Refract-v2 extensions
+- `tests/` — 27 verification suites (`151` tests) covering canonical ACL 2026 PHOTON (`G0`–`G7`), Vision `V0`–`V5`, Split-K & `64K` long-context scaling, and proven Refract-v2 extensions
 - `benchmarks/` — Pure-Zig serialized benchmark driver (`bench.zig`), raw JSON results, and analysis
 - `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), [STATUS.md](docs/STATUS.md), and ADRs (`docs/adr/`)
 - `research/` — [HILLCLIMB.md](research/HILLCLIMB.md), [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md), [TRAINING.md](research/TRAINING.md), [VISION_RESULTS.md](research/VISION_RESULTS.md)
