@@ -930,7 +930,7 @@ pub const VanillaMetalSession = struct {
 
         const cfg = &self.weights.config;
         const d = cfg.d_model;
-        const chunk_cap = @min(prompt.len, PREFILL_CHUNK_TOKENS);
+        const chunk_cap: usize = @min(prompt.len, PREFILL_CHUNK_TOKENS);
         const need_f16 = (self.weights.precision == .i8_row_f16 and chunk_cap >= Int8KernelLib.nax_min_m and self.int8 != null and self.int8.?.hasNaxF16());
 
         var pre_planner = ArenaPlanner{};
@@ -968,10 +968,10 @@ pub const VanillaMetalSession = struct {
             // Bound per-CB attention work at >32K context to stay well below macOS GPU watchdog
             // while keeping >= 8 Q-blocks per head (72..256 TGs >= 40 Apple M5 Max GPU cores).
             const cur_cap: usize = if (start >= 32768)
-                @min(chunk_cap, 256)
+                @min(chunk_cap, @as(usize, 256))
             else
                 chunk_cap;
-            const cur_len = @min(cur_cap, prompt.len - start);
+            const cur_len: usize = @min(cur_cap, prompt.len - start);
             const is_last_chunk = (start + cur_len == prompt.len);
 
             var cmd = try self.device.beginCommandBuffer();
@@ -1174,16 +1174,17 @@ pub const VanillaMetalSession = struct {
         const cfg = &self.weights.config;
         const d = cfg.d_model;
         const v = cfg.vocab_size;
+        const chunk_cap: usize = @min(max_win, PREFILL_CHUNK_TOKENS);
 
         var eval_planner = ArenaPlanner{};
-        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, max_win, false, 0);
+        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, chunk_cap, false, 0);
         var eval_arena = try self.device.allocPrivate(eval_planner.totalBytes());
         defer eval_arena.deinit();
 
-        var tok_buf = try self.device.allocShared(max_win * @sizeOf(u32));
+        var tok_buf = try self.device.allocShared(chunk_cap * @sizeOf(u32));
         defer tok_buf.deinit();
 
-        var logits_buf = try self.device.allocShared(max_win * v * @sizeOf(f32));
+        var logits_buf = try self.device.allocShared(chunk_cap * v * @sizeOf(f32));
         defer logits_buf.deinit();
 
         const layer_cfg = TransformerLayerConfig{
@@ -1214,47 +1215,55 @@ pub const VanillaMetalSession = struct {
         for (windows) |win| {
             if (win.len < 2) continue;
             self.kv_cache.reset();
-            const tok_mut = try tok_buf.asSliceMut(u32);
-            @memcpy(tok_mut[0..win.len], win);
+            var offset: usize = 0;
+            while (offset < win.len) {
+                const chunk_len: usize = @min(chunk_cap, win.len - offset);
+                const tok_mut = try tok_buf.asSliceMut(u32);
+                @memcpy(tok_mut[0..chunk_len], win[offset .. offset + chunk_len]);
 
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            {
-                var enc = try cmd.beginComputeEncoderConcurrent();
-                errdefer enc.end();
+                var cmd = try self.device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    errdefer enc.end();
 
-                try self.kernels.encodeEmbedLookup(&enc, BufferSlice.whole(&tok_buf), self.weights.embedTokens(), h_in, win.len, v, d);
-                enc.memoryBarrier();
+                    try self.kernels.encodeEmbedLookup(&enc, BufferSlice.whole(&tok_buf), self.weights.embedTokens(), h_in, chunk_len, v, d);
+                    enc.memoryBarrier();
 
-                for (0..cfg.n_layers) |li| {
-                    const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
-                    const layer_out = if (li % 2 == 0) h_a else h_b;
-                    const kv_bufs = try self.kv_cache.layerBuffers(li);
-                    try encodeVanillaLayer(lin, &enc, layer_cfg, self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, win.len, 0, 0);
+                    for (0..cfg.n_layers) |li| {
+                        const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
+                        const layer_out = if (li % 2 == 0) h_a else h_b;
+                        const kv_bufs = try self.kv_cache.layerBuffers(li);
+                        try encodeVanillaLayer(lin, &enc, layer_cfg, self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, chunk_len, offset, offset);
+                    }
+
+                    const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+                    try self.kernels.encodeRmsNorm(&enc, last_h, self.weights.finalNorm(), scratch.normed, chunk_len, d, cfg.norm_eps);
+                    enc.memoryBarrier();
+                    try lin.encodeLinear(&enc, scratch.normed, self.weights.lmHead(), null, BufferSlice.whole(&logits_buf), chunk_len, v, d);
+                    enc.memoryBarrier();
+
+                    enc.end();
                 }
+                _ = try cmd.commitAndWait(null, "vanilla_eval_ppl");
+                self.kv_cache.len = offset + chunk_len;
 
-                const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
-                try self.kernels.encodeRmsNorm(&enc, last_h, self.weights.finalNorm(), scratch.normed, win.len, d, cfg.norm_eps);
-                enc.memoryBarrier();
-                try lin.encodeLinear(&enc, scratch.normed, self.weights.lmHead(), null, BufferSlice.whole(&logits_buf), win.len, v, d);
-                enc.memoryBarrier();
-
-                enc.end();
-            }
-            _ = try cmd.commitAndWait(null, "vanilla_eval_ppl");
-
-            const all_logits = try logits_buf.asSliceConst(f32);
-            for (1..win.len) |p| {
-                const target = win[p];
-                const row = all_logits[(p - 1) * v ..][0..v];
-                var max_val: f32 = -std.math.inf(f32);
-                for (row) |val| {
-                    if (val > max_val) max_val = val;
+                const all_logits = try logits_buf.asSliceConst(f32);
+                for (0..chunk_len) |ci| {
+                    const next_pos = offset + ci + 1;
+                    if (next_pos >= win.len) break;
+                    const target = win[next_pos];
+                    const row = all_logits[ci * v ..][0..v];
+                    var max_val: f32 = -std.math.inf(f32);
+                    for (row) |val| {
+                        if (val > max_val) max_val = val;
+                    }
+                    var sum_exp: f64 = 0.0;
+                    for (row) |val| sum_exp += @exp(@as(f64, @floatCast(val - max_val)));
+                    total_nll += @as(f64, @floatCast(max_val)) + @log(sum_exp) - @as(f64, @floatCast(row[target]));
+                    total_targets += 1;
                 }
-                var sum_exp: f64 = 0.0;
-                for (row) |val| sum_exp += @exp(@as(f64, @floatCast(val - max_val)));
-                total_nll += @as(f64, @floatCast(max_val)) + @log(sum_exp) - @as(f64, @floatCast(row[target]));
-                total_targets += 1;
+                offset += chunk_len;
             }
         }
 

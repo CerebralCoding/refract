@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const refract = @import("refract");
 const vs_vanilla = @import("vs_vanilla.zig");
+const longctx_eval = @import("longctx_eval.zig");
 
 const photon = refract.photon;
 const reference = refract.reference;
@@ -426,11 +427,23 @@ pub fn main(init: std.process.Init) !void {
     var quick = false;
     var run_vs_vanilla = false;
     var run_longctx = false;
+    var run_longctx_eval = false;
     var vs_scale: []const u8 = "all";
     var vs_parity_only = false;
     var vs_skip_quality = false;
     var longctx_max_ctx: usize = 65472;
     var longctx_skip_concurrency = false;
+    var eval_photon_ckpt: ?[]const u8 = null;
+    var eval_label: ?[]const u8 = null;
+    var eval_skip_vanilla = false;
+    var eval_skip_photon = false;
+    var eval_skip_niah = false;
+    var eval_skip_multi = false;
+    var eval_skip_ppl = false;
+    var eval_trials_per_cell: usize = 4;
+    var eval_multi_trials: usize = 16;
+    var merge_json_inputs: std.ArrayList([]const u8) = .empty;
+    defer merge_json_inputs.deinit(allocator);
 
     var args_it = try init.minimal.args.iterateAllocator(allocator);
     defer args_it.deinit();
@@ -438,12 +451,37 @@ pub fn main(init: std.process.Init) !void {
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--json")) {
             json_out_path = args_it.next() orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--merge-json")) {
+            const p = args_it.next() orelse return error.InvalidArgument;
+            try merge_json_inputs.append(allocator, p);
         } else if (std.mem.eql(u8, arg, "--quick")) {
             quick = true;
         } else if (std.mem.eql(u8, arg, "--vs-vanilla")) {
             run_vs_vanilla = true;
         } else if (std.mem.eql(u8, arg, "--longctx")) {
             run_longctx = true;
+        } else if (std.mem.eql(u8, arg, "--longctx-eval")) {
+            run_longctx_eval = true;
+        } else if (std.mem.eql(u8, arg, "--photon-ckpt")) {
+            eval_photon_ckpt = args_it.next() orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--label")) {
+            eval_label = args_it.next() orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--skip-vanilla")) {
+            eval_skip_vanilla = true;
+        } else if (std.mem.eql(u8, arg, "--skip-photon")) {
+            eval_skip_photon = true;
+        } else if (std.mem.eql(u8, arg, "--skip-niah")) {
+            eval_skip_niah = true;
+        } else if (std.mem.eql(u8, arg, "--skip-multi")) {
+            eval_skip_multi = true;
+        } else if (std.mem.eql(u8, arg, "--skip-ppl")) {
+            eval_skip_ppl = true;
+        } else if (std.mem.eql(u8, arg, "--trials-per-cell")) {
+            const raw = args_it.next() orelse return error.InvalidArgument;
+            eval_trials_per_cell = try std.fmt.parseInt(usize, raw, 10);
+        } else if (std.mem.eql(u8, arg, "--multi-trials")) {
+            const raw = args_it.next() orelse return error.InvalidArgument;
+            eval_multi_trials = try std.fmt.parseInt(usize, raw, 10);
         } else if (std.mem.eql(u8, arg, "--scale")) {
             vs_scale = args_it.next() orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--parity-only")) {
@@ -456,6 +494,26 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--skip-concurrency")) {
             longctx_skip_concurrency = true;
         }
+    }
+
+    if (run_longctx_eval) {
+        if (merge_json_inputs.items.len > 0) {
+            const out_p = json_out_path orelse return error.InvalidArgument;
+            return longctx_eval.mergeJsonReports(allocator, io, out_p, merge_json_inputs.items);
+        }
+        return longctx_eval.run(allocator, io, .{
+            .json_out_path = json_out_path,
+            .scale_filter = vs_scale,
+            .photon_ckpt_override = eval_photon_ckpt,
+            .label_override = eval_label,
+            .skip_vanilla = eval_skip_vanilla,
+            .skip_photon = eval_skip_photon,
+            .skip_niah = eval_skip_niah,
+            .skip_multi = eval_skip_multi,
+            .skip_ppl = eval_skip_ppl,
+            .trials_per_cell = eval_trials_per_cell,
+            .multi_trials = eval_multi_trials,
+        });
     }
 
     if (run_longctx) {

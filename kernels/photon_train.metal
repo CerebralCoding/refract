@@ -68,12 +68,12 @@ struct CrossEntropyKlParams {
     uint seq_len;
     uint valid_len;
     uint vocab_size;
-    uint top_k;       // 0 = pure CE (for topk kernel); ignored by full_kl kernel
-    uint do_backward; // 1 = write d_logits, 0 = eval only
+    uint top_k;          // 0 = pure CE (for topk kernel); ignored by full_kl kernel
+    uint do_backward;    // 1 = write d_logits, 0 = eval only
     float scale_ce;
     float scale_kl;
     float inv_tau;
-    uint _pad0;
+    uint use_row_weights; // 1 = multiply per-row CE/KL scales by row_weights[tg_id]
     uint _pad1;
     uint _pad2;
 };
@@ -1450,6 +1450,7 @@ kernel void cross_entropy_topk_kl_f32(
     device float* row_nll_out [[buffer(5)]],
     device float* row_kl_out [[buffer(6)]],
     constant CrossEntropyKlParams& params [[buffer(7)]],
+    device const float* row_weights [[buffer(8)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]],
@@ -1549,6 +1550,9 @@ kernel void cross_entropy_topk_kl_f32(
     const float inv_sum1 = 1.0f / total_sum1;
     const float total_sumt = use_kl ? sg_buf2[0] : 1.0f;
     const float inv_sumt = use_kl ? (1.0f / total_sumt) : 0.0f;
+    const float rw = (params.use_row_weights != 0u) ? row_weights[tg_id] : 1.0f;
+    const float eff_scale_ce = params.scale_ce * rw;
+    const float eff_scale_kl = params.scale_kl * rw;
 
     // Pass 3: write dense softmax gradient contribution
     if (params.do_backward != 0u) {
@@ -1558,9 +1562,9 @@ kernel void cross_entropy_topk_kl_f32(
             const float p1 = exp(diff) * inv_sum1;
             if (use_kl) {
                 const float pt = exp(diff * params.inv_tau) * inv_sumt;
-                d_row[v] = p1 * params.scale_ce + pt * params.scale_kl;
+                d_row[v] = p1 * eff_scale_ce + pt * eff_scale_kl;
             } else {
-                d_row[v] = p1 * params.scale_ce;
+                d_row[v] = p1 * eff_scale_ce;
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -1572,7 +1576,7 @@ kernel void cross_entropy_topk_kl_f32(
         const float lse1 = max_val + log(total_sum1);
         row_nll_out[tg_id] = lse1 - row[target];
         if (params.do_backward != 0u) {
-            d_logits[row_off + target] -= params.scale_ce;
+            d_logits[row_off + target] -= eff_scale_ce;
         }
 
         float kl_acc = 0.0f;
@@ -1583,7 +1587,7 @@ kernel void cross_entropy_topk_kl_f32(
                 const uint tid_k = distill_ids[k_off + ki];
                 const float q = distill_probs[k_off + ki];
                 if (params.do_backward != 0u) {
-                    d_logits[row_off + tid_k] -= q * params.scale_kl;
+                    d_logits[row_off + tid_k] -= q * eff_scale_kl;
                 }
                 if (q > 1e-12f) {
                     const float log_p_t = row[tid_k] * params.inv_tau - lset;
@@ -1610,6 +1614,7 @@ kernel void cross_entropy_full_kl_f32(
     device float* row_nll_out [[buffer(4)]],
     device float* row_kl_out [[buffer(5)]],
     constant CrossEntropyKlParams& params [[buffer(6)]],
+    device const float* row_weights [[buffer(7)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]],
@@ -1745,6 +1750,9 @@ kernel void cross_entropy_full_kl_f32(
     const float inv_tt = use_kl ? (1.0f / tot_tt) : 0.0f;
     const float log_st = use_kl ? log(tot_st) : 0.0f;
     const float log_tt = use_kl ? log(tot_tt) : 0.0f;
+    const float rw = (params.use_row_weights != 0u) ? row_weights[tg_id] : 1.0f;
+    const float eff_scale_ce = params.scale_ce * rw;
+    const float eff_scale_kl = params.scale_kl * rw;
 
     // Pass 3: write full-vocab gradient + reduce exact full-vocab KL
     float local_kl = 0.0f;
@@ -1760,7 +1768,7 @@ kernel void cross_entropy_full_kl_f32(
             const float p_tt = exp(t_scaled) * inv_tt;
             if (params.do_backward != 0u) {
                 const float p_s1 = exp(sdiff) * inv_s1;
-                d_row[v] = p_s1 * params.scale_ce + (p_st - p_tt) * params.scale_kl;
+                d_row[v] = p_s1 * eff_scale_ce + (p_st - p_tt) * eff_scale_kl;
             }
             if (p_tt > 1e-12f) {
                 const float term = p_tt * ((t_scaled - log_tt) - (s_scaled - log_st));
@@ -1771,7 +1779,7 @@ kernel void cross_entropy_full_kl_f32(
             }
         } else if (params.do_backward != 0u) {
             const float p_s1 = exp(sdiff) * inv_s1;
-            d_row[v] = p_s1 * params.scale_ce;
+            d_row[v] = p_s1 * eff_scale_ce;
         }
     }
 
@@ -1796,7 +1804,7 @@ kernel void cross_entropy_full_kl_f32(
         row_nll_out[tg_id] = (s_max + log(tot_s1)) - s_row[target];
         row_kl_out[tg_id] = use_kl ? max(0.0f, sg_buf1[0]) : 0.0f;
         if (params.do_backward != 0u) {
-            d_row[target] -= params.scale_ce;
+            d_row[target] -= eff_scale_ce;
         }
     }
 }

@@ -53,6 +53,7 @@ const CliOptions = struct {
     needle_eval: bool = false,
     needle_eval_trials: usize = 64,
     needle_mix_ratio: f32 = 0.0,
+    needle_answer_weight: f32 = 1.0,
     ridge_init: bool = false,
     ridge_windows: usize = 64,
     ridge_lambda: f64 = 0.01,
@@ -196,6 +197,11 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.needle_mix_ratio = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.needle_mix_ratio) or opts.needle_mix_ratio < 0.0 or opts.needle_mix_ratio >= 1.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--needle-answer-weight")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.needle_answer_weight = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.needle_answer_weight) or opts.needle_answer_weight < 1.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--ridge-init")) {
             opts.ridge_init = true;
         } else if (std.mem.eql(u8, arg, "--ridge-windows")) {
@@ -855,6 +861,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --needle-eval                  Run 64-trial held-out Exact Verbatim Needle-in-a-Haystack eval (distance 256..400 >> W=128)
             \\  --needle-eval-trials <N>       Number of held-out needle trials (default: 64)
             \\  --needle-mix-ratio <F>         Mix fraction F in [0, 1) of synthetic long-range verbatim copy windows into training (default: 0.0)
+            \\  --needle-answer-weight <F>     Per-token CE/KL loss multiplier on verbatim needle answer spans (default: 1.0)
             \\  --ridge-init                   Run closed-form FP64 Cholesky Ridge Regression adapter init before SGD
             \\  --ridge-windows <N>            Calibration windows for --ridge-init (default: 64)
             \\  --ridge-lambda <F>             Relative ridge regularization for --ridge-init (default: 0.01)
@@ -1037,7 +1044,7 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} sparse_recall_k={d} indexer={d}/{d}(w_n={d:.2},w_p={d:.2},lr={d:.1}x) needle_mix={d:.2} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} sparse_recall_k={d} indexer={d}/{d}(w_n={d:.2},w_p={d:.2},lr={d:.1}x) needle_mix={d:.2}(ans_w={d:.1}x) ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
@@ -1050,6 +1057,7 @@ pub fn main(init: std.process.Init) !void {
         opts.indexer_prose_loss_weight,
         opts.indexer_lr_scale,
         opts.needle_mix_ratio,
+        opts.needle_answer_weight,
         opts.ridge_init,
         opts.stage0_steps,
         opts.phase1_steps,
@@ -1140,6 +1148,14 @@ pub fn main(init: std.process.Init) !void {
     const unified_tok = model.Tokenizer{ .bpe = tok };
     var needle_train_set: ?metal_distill.NeedleTrialSet = null;
     defer if (needle_train_set) |*ns| ns.deinit();
+    var long_niah_sets: [5]?metal_distill.NiahTrialSet = @splat(null);
+    defer for (&long_niah_sets) |*opt_s| {
+        if (opt_s.*) |*s| s.deinit();
+    };
+    var long_multi_set: ?metal_distill.MultiNeedleTrialSet = null;
+    defer if (long_multi_set) |*ms| ms.deinit();
+    var total_needle_added: usize = 0;
+    var total_multi_added: usize = 0;
     var mixed_train_windows: ?[][]const u32 = null;
     defer if (mixed_train_windows) |mw| gpa.free(mw);
     var train_needle_targets_owned: ?[]?metal_distill.NeedleSupervisionTarget = null;
@@ -1149,41 +1165,139 @@ pub fn main(init: std.process.Init) !void {
         const ratio_f64: f64 = @floatCast(opts.needle_mix_ratio);
         const raw_n: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(base_train_windows.len)) * ratio_f64 / (1.0 - ratio_f64)))));
         const n_needle = @min(raw_n, 16384);
-        needle_train_set = try metal_distill.buildNeedleTrials(
-            gpa,
-            &unified_tok,
-            train_tokens,
-            n_needle,
-            opts.seq_len,
-            0x74726169_6E000001 ^ opts.seed,
-            false,
-        );
-        const combined = try gpa.alloc([]const u32, base_train_windows.len + n_needle);
-        @memcpy(combined[0..base_train_windows.len], base_train_windows);
-        const targets = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, base_train_windows.len + n_needle);
-        @memset(targets[0..base_train_windows.len], null);
         const meta_stride_train = try target_cfg.cumStride(target_cfg.num_levels);
-        for (needle_train_set.?.trials, 0..) |tr, ni| {
-            combined[base_train_windows.len + ni] = tr.tokens;
-            targets[base_train_windows.len + ni] = .{
-                .answer_meta_start = tr.answer_start / meta_stride_train,
-                .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
-                .needle_block_start = tr.needle_code_start / meta_stride_train,
-                .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
-            };
+
+        if (opts.seq_len >= 1024) {
+            // Long-context Tier 2B mix: ~70% multi-depth single-needle (10/30/50/70/90%) + ~30% 2-fact Multi-Needle
+            const n_multi = (n_needle * 3) / 10;
+            const n_single = n_needle - n_multi;
+            const depths = [_]usize{ 10, 30, 50, 70, 90 };
+            const base_per_depth = n_single / depths.len;
+            const rem_depth = n_single % depths.len;
+            const swa_w = if (target_cfg.local_swa_window > 0) target_cfg.local_swa_window else 128;
+
+            for (depths, 0..) |d_pct, di| {
+                const cnt = base_per_depth + @as(usize, if (di < rem_depth) 1 else 0);
+                if (cnt == 0) continue;
+                long_niah_sets[di] = try metal_distill.buildNiahDepthTrials(
+                    gpa,
+                    &unified_tok,
+                    train_tokens,
+                    opts.seq_len,
+                    d_pct,
+                    cnt,
+                    swa_w,
+                    meta_stride_train,
+                    (0x74726169_6E200001 ^ opts.seed) + @as(u64, @intCast(d_pct)) * 97,
+                    false,
+                );
+                total_needle_added += cnt;
+            }
+            if (n_multi > 0) {
+                long_multi_set = try metal_distill.buildMultiNeedleTrials(
+                    gpa,
+                    &unified_tok,
+                    train_tokens,
+                    opts.seq_len,
+                    n_multi,
+                    swa_w,
+                    meta_stride_train,
+                    0x74726169_6E300001 ^ opts.seed,
+                    false,
+                );
+                total_needle_added += n_multi;
+                total_multi_added = n_multi;
+            }
+
+            const combined = try gpa.alloc([]const u32, base_train_windows.len + total_needle_added);
+            @memcpy(combined[0..base_train_windows.len], base_train_windows);
+            const targets = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, base_train_windows.len + total_needle_added);
+            @memset(targets[0..base_train_windows.len], null);
+
+            var cursor: usize = base_train_windows.len;
+            for (long_niah_sets) |opt_s| {
+                if (opt_s) |ns| {
+                    for (ns.trials) |tr| {
+                        combined[cursor] = tr.tokens;
+                        targets[cursor] = .{
+                            .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
+                            .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
+                            .needle_block_start = tr.needle_code_start / meta_stride_train,
+                            .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
+                            .answer_tok_start = tr.answer_start,
+                            .answer_tok_end = tr.answer_start + tr.answer_len,
+                        };
+                        cursor += 1;
+                    }
+                }
+            }
+            if (long_multi_set) |ms| {
+                for (ms.trials) |tr| {
+                    combined[cursor] = tr.tokens;
+                    targets[cursor] = .{
+                        .answer_meta_start = (tr.answer1_start - 1) / meta_stride_train,
+                        .answer_meta_end = (tr.answer1_start + tr.answer1_len - 1) / meta_stride_train,
+                        .needle_block_start = tr.needle1_code_start / meta_stride_train,
+                        .needle_block_end = (tr.needle1_code_start + tr.needle1_code_len - 1) / meta_stride_train,
+                        .answer_tok_start = tr.answer1_start,
+                        .answer_tok_end = tr.answer1_start + tr.answer1_len,
+                        .has_second_span = true,
+                        .second_span = .{
+                            .answer_meta_start = (tr.answer2_start - 1) / meta_stride_train,
+                            .answer_meta_end = (tr.answer2_start + tr.answer2_len - 1) / meta_stride_train,
+                            .needle_block_start = tr.needle2_code_start / meta_stride_train,
+                            .needle_block_end = (tr.needle2_code_start + tr.needle2_code_len - 1) / meta_stride_train,
+                            .answer_tok_start = tr.answer2_start,
+                            .answer_tok_end = tr.answer2_start + tr.answer2_len,
+                        },
+                    };
+                    cursor += 1;
+                }
+            }
+            mixed_train_windows = combined;
+            train_needle_targets_owned = targets;
+            break :blk_mix combined;
+        } else {
+            needle_train_set = try metal_distill.buildNeedleTrials(
+                gpa,
+                &unified_tok,
+                train_tokens,
+                n_needle,
+                opts.seq_len,
+                0x74726169_6E000001 ^ opts.seed,
+                false,
+            );
+            total_needle_added = needle_train_set.?.trials.len;
+            const combined = try gpa.alloc([]const u32, base_train_windows.len + n_needle);
+            @memcpy(combined[0..base_train_windows.len], base_train_windows);
+            const targets = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, base_train_windows.len + n_needle);
+            @memset(targets[0..base_train_windows.len], null);
+            for (needle_train_set.?.trials, 0..) |tr, ni| {
+                combined[base_train_windows.len + ni] = tr.tokens;
+                targets[base_train_windows.len + ni] = .{
+                    .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
+                    .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
+                    .needle_block_start = tr.needle_code_start / meta_stride_train,
+                    .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
+                    .answer_tok_start = tr.answer_start,
+                    .answer_tok_end = tr.answer_start + tr.answer_len,
+                };
+            }
+            mixed_train_windows = combined;
+            train_needle_targets_owned = targets;
+            break :blk_mix combined;
         }
-        mixed_train_windows = combined;
-        train_needle_targets_owned = targets;
-        break :blk_mix combined;
     } else base_train_windows;
     const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
     defer gpa.free(val_windows);
 
-    if (needle_train_set) |ns| {
-        try out.print("  [Needle Mix] Added {d} synthetic long-range verbatim copy windows ({d:.1}% of {d} total train windows; disjoint train tags)\n", .{
-            ns.trials.len,
-            100.0 * @as(f64, @floatFromInt(ns.trials.len)) / @as(f64, @floatFromInt(train_windows.len)),
+    if (total_needle_added > 0) {
+        try out.print("  [Needle Mix] Added {d} synthetic long-range verbatim copy windows ({d} multi-needle, {d:.1}% of {d} total train windows; ans_w={d:.1}x; disjoint train tags)\n", .{
+            total_needle_added,
+            total_multi_added,
+            100.0 * @as(f64, @floatFromInt(total_needle_added)) / @as(f64, @floatFromInt(train_windows.len)),
             train_windows.len,
+            opts.needle_answer_weight,
         });
     }
 
@@ -1638,6 +1752,7 @@ pub fn main(init: std.process.Init) !void {
             .indexer_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_loss_weight else 0.0,
             .indexer_prose_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_prose_loss_weight else 0.0,
             .needle_targets = train_needle_targets_owned,
+            .needle_answer_weight = opts.needle_answer_weight,
             .weight_decay = 0.01,
             .grad_clip_norm = 1.0,
             .warmup_steps = @max(opts.phase1_steps / 10, 1),
@@ -1739,6 +1854,7 @@ pub fn main(init: std.process.Init) !void {
                 .indexer_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_loss_weight else 0.0,
                 .indexer_prose_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_prose_loss_weight else 0.0,
                 .needle_targets = train_needle_targets_owned,
+                .needle_answer_weight = opts.needle_answer_weight,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.phase2_steps / 15, 1),

@@ -1862,6 +1862,8 @@ pub const MetalSession = struct {
     history_tokens: std.ArrayList(u32) = .empty,
     pending_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
     pending_recall_count: usize = 0,
+    last_used_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0),
+    last_used_recall_count: usize = 0,
     recall_kv_dirty: bool = false,
     recall_scores_pending_meta_g: usize = 0,
     recall_scores_readback: ?Buffer = null,
@@ -2357,6 +2359,8 @@ pub const MetalSession = struct {
         self.history_tokens.clearRetainingCapacity();
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
+        self.last_used_recall_blocks = @splat(0);
+        self.last_used_recall_count = 0;
         self.recall_kv_dirty = false;
         self.recall_scores_pending_meta_g = 0;
         self.swa_tokens_written = 0;
@@ -2406,6 +2410,8 @@ pub const MetalSession = struct {
         self.history_tokens.clearAndFree(self.allocator);
         self.pending_recall_blocks = @splat(0);
         self.pending_recall_count = 0;
+        self.last_used_recall_blocks = @splat(0);
+        self.last_used_recall_count = 0;
         self.recall_kv_dirty = false;
         self.recall_scores_pending_meta_g = 0;
         self.swa_tokens_written = 0;
@@ -3702,6 +3708,10 @@ pub const MetalSession = struct {
             else
                 0;
             self.pending_recall_count = next_n_sel_prefill;
+            const last_g_mm = prefill_num_metas - 1;
+            const last_cnt_mm: usize = sel_counts_u32[last_g_mm];
+            self.last_used_recall_count = last_cnt_mm;
+            @memcpy(self.last_used_recall_blocks[0..last_cnt_mm], sel_blocks_u32[last_g_mm * k_blk ..][0..last_cnt_mm]);
 
             const r_1 = cfg.prefix_lens[0];
             for (0..prefill_max_elig) |m| {
@@ -3736,6 +3746,8 @@ pub const MetalSession = struct {
             else
                 0;
             self.pending_recall_count = n_sel;
+            self.last_used_recall_count = n_sel;
+            @memcpy(self.last_used_recall_blocks[0..n_sel], self.pending_recall_blocks[0..n_sel]);
             if (self.recall_kv) |*rkv| {
                 rkv.len = n_sel * meta_size;
             }
@@ -4681,6 +4693,14 @@ pub const MetalSession = struct {
             } else 0;
             self.pending_recall_count = next_n_sel_prefill;
             for (self.pending_recall_blocks[0..next_n_sel_prefill]) |blk| used_block[blk] = true;
+            if (tail_num_metas > 0) {
+                const last_gl = tail_num_metas - 1;
+                const last_cnt: usize = sel_counts_u32[last_gl];
+                self.last_used_recall_count = last_cnt;
+                @memcpy(self.last_used_recall_blocks[0..last_cnt], sel_blocks_u32[last_gl * k_blk ..][0..last_cnt]);
+            } else {
+                self.last_used_recall_count = 0;
+            }
 
             const block_to_slot = try self.allocator.alloc(u32, prefill_max_elig);
             defer self.allocator.free(block_to_slot);
@@ -6245,6 +6265,8 @@ pub const MetalSession = struct {
         step: PreparedDecodeStep,
     ) RuntimeError!struct { label: []const u8, dispatches: u32 } {
         if (!step.needs_gpu) return .{ .label = "eos", .dispatches = 0 };
+        self.last_used_recall_blocks = self.pending_recall_blocks;
+        self.last_used_recall_count = self.pending_recall_count;
         const before = cmd.dispatch_count;
         const label = switch (self.config.mode) {
             .hier_gen => try self.encodeIngestTokenEager(cmd, enc, step.result.token, .decode),
@@ -6296,6 +6318,49 @@ pub const MetalSession = struct {
         self.recordCommandTiming(sample, false, 1);
         try self.finishDecodeStepPostSubmit();
         return prepared.result;
+    }
+
+    /// Executes a single teacher-forced decode step with an explicit `token` ID (without sampling),
+    /// using the exact active decode mode (including `.rec_gen` with released lower encoders).
+    pub fn stepForcedToken(self: *MetalSession, token: u32) RuntimeError!StepResult {
+        if (self.cancelled) return error.Cancelled;
+        if (!self.is_prefilled) return error.SessionNotPrefilled;
+        if (token >= self.weights.config.vocab_size) return error.TokenIdOutOfRange;
+        if (self.counters.tokens_ingested >= self.config.max_context_tokens) {
+            return error.ContextLengthExceeded;
+        }
+
+        const pos: usize = @intCast(self.counters.tokens_ingested);
+        self.counters.tokens_emitted += 1;
+        const prepared = PreparedDecodeStep{
+            .result = .{
+                .token = token,
+                .is_eos = false,
+                .position = pos,
+            },
+            .needs_gpu = true,
+        };
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var label: []const u8 = "decode_step";
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            const encoded = try self.encodePreparedDecodeStep(&cmd, &enc, prepared);
+            label = encoded.label;
+            enc.end();
+        }
+
+        const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, label);
+        self.recordCommandTiming(sample, false, 1);
+        try self.finishDecodeStepPostSubmit();
+        return prepared.result;
+    }
+
+    /// Returns the exact historical meta-block indices attended by `dec[1]` when producing `nextLogits()`.
+    pub fn activeRecallBlocks(self: *const MetalSession) []const u32 {
+        return self.last_used_recall_blocks[0..self.last_used_recall_count];
     }
 
     /// Runs multi-step autoregressive generation up to `options.max_new_tokens`, stopping cleanly

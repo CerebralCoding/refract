@@ -80,7 +80,7 @@ pub const CrossEntropyKlParams = extern struct {
     scale_ce: f32,
     scale_kl: f32,
     inv_tau: f32,
-    _pad0: u32 = 0,
+    use_row_weights: u32 = 0,
     _pad1: u32 = 0,
     _pad2: u32 = 0,
 };
@@ -982,6 +982,51 @@ pub const TrainKernelLib = struct {
         scale_kl: f32,
         inv_tau: f32,
     ) MetalError!void {
+        return self.encodeCrossEntropyTopKKlWeighted(
+            enc,
+            logits,
+            tokens,
+            distill_ids,
+            distill_probs,
+            d_logits,
+            row_nll_out,
+            row_kl_out,
+            null,
+            num_seqs,
+            seq_len,
+            valid_len,
+            vocab_size,
+            top_k,
+            do_backward,
+            scale_ce,
+            scale_kl,
+            inv_tau,
+        );
+    }
+
+    /// Encodes fused GPU softmax + cross-entropy + optional top-K teacher KL distillation
+    /// with optional per-token loss weight mask `row_weights [num_seqs * seq_len]`.
+    pub fn encodeCrossEntropyTopKKlWeighted(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        tokens: BufferSlice,
+        distill_ids: ?BufferSlice,
+        distill_probs: ?BufferSlice,
+        d_logits: BufferSlice,
+        row_nll_out: BufferSlice,
+        row_kl_out: BufferSlice,
+        row_weights: ?BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        valid_len: usize,
+        vocab_size: usize,
+        top_k: usize,
+        do_backward: bool,
+        scale_ce: f32,
+        scale_kl: f32,
+        inv_tau: f32,
+    ) MetalError!void {
         const total_rows = std.math.mul(usize, num_seqs, seq_len) catch return error.InvalidThreadgroupSize;
         if (total_rows == 0 or vocab_size == 0) return;
 
@@ -995,6 +1040,7 @@ pub const TrainKernelLib = struct {
             .scale_ce = scale_ce,
             .scale_kl = scale_kl,
             .inv_tau = inv_tau,
+            .use_row_weights = if (row_weights != null) 1 else 0,
         };
 
         const simd_w: u64 = @max(@as(u64, 1), self.cross_entropy_topk_kl_f32.thread_execution_width);
@@ -1004,6 +1050,7 @@ pub const TrainKernelLib = struct {
 
         const ids_slice = distill_ids orelse tokens;
         const probs_slice = distill_probs orelse logits;
+        const weights_slice = row_weights orelse row_nll_out;
 
         try enc.dispatchThreadgroups(
             &self.cross_entropy_topk_kl_f32,
@@ -1017,6 +1064,7 @@ pub const TrainKernelLib = struct {
                 d_logits.binding(4),
                 row_nll_out.binding(5),
                 row_kl_out.binding(6),
+                weights_slice.binding(8),
             },
             &.{BytesBinding.fromValue(CrossEntropyKlParams, &params, 7)},
         );
@@ -1041,6 +1089,47 @@ pub const TrainKernelLib = struct {
         scale_kl: f32,
         inv_tau: f32,
     ) MetalError!void {
+        return self.encodeCrossEntropyFullKlWeighted(
+            enc,
+            student_logits,
+            tokens,
+            teacher_logits,
+            d_logits,
+            row_nll_out,
+            row_kl_out,
+            null,
+            num_seqs,
+            seq_len,
+            valid_len,
+            vocab_size,
+            do_backward,
+            scale_ce,
+            scale_kl,
+            inv_tau,
+        );
+    }
+
+    /// Encodes fused GPU exact full-vocab cross-entropy + online dense teacher KL distillation
+    /// with optional per-token loss weight mask `row_weights [num_seqs * seq_len]`.
+    pub fn encodeCrossEntropyFullKlWeighted(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        student_logits: BufferSlice,
+        tokens: BufferSlice,
+        teacher_logits: BufferSlice,
+        d_logits: BufferSlice,
+        row_nll_out: BufferSlice,
+        row_kl_out: BufferSlice,
+        row_weights: ?BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        valid_len: usize,
+        vocab_size: usize,
+        do_backward: bool,
+        scale_ce: f32,
+        scale_kl: f32,
+        inv_tau: f32,
+    ) MetalError!void {
         const total_rows = std.math.mul(usize, num_seqs, seq_len) catch return error.InvalidThreadgroupSize;
         if (total_rows == 0 or vocab_size == 0) return;
 
@@ -1054,12 +1143,14 @@ pub const TrainKernelLib = struct {
             .scale_ce = scale_ce,
             .scale_kl = scale_kl,
             .inv_tau = inv_tau,
+            .use_row_weights = if (row_weights != null) 1 else 0,
         };
 
         const simd_w: u64 = @max(@as(u64, 1), self.cross_entropy_full_kl_f32.thread_execution_width);
         const max_tg: u64 = @min(@as(u64, 256), self.cross_entropy_full_kl_f32.max_total_threads_per_threadgroup);
         const aligned_v = divCeilU64(@intCast(vocab_size), simd_w) * simd_w;
         const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_v));
+        const weights_slice = row_weights orelse row_nll_out;
 
         try enc.dispatchThreadgroups(
             &self.cross_entropy_full_kl_f32,
@@ -1072,6 +1163,7 @@ pub const TrainKernelLib = struct {
                 d_logits.binding(3),
                 row_nll_out.binding(4),
                 row_kl_out.binding(5),
+                weights_slice.binding(7),
             },
             &.{BytesBinding.fromValue(CrossEntropyKlParams, &params, 6)},
         );

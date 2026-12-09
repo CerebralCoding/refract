@@ -2487,11 +2487,24 @@ pub const DistillTargetSource = union(enum) {
     },
 };
 
+pub const NeedleSupervisionSpan = struct {
+    answer_meta_start: usize = 0,
+    answer_meta_end: usize = 0,
+    needle_block_start: usize = 0,
+    needle_block_end: usize = 0,
+    answer_tok_start: usize = 0,
+    answer_tok_end: usize = 0,
+};
+
 pub const NeedleSupervisionTarget = struct {
     answer_meta_start: usize,
     answer_meta_end: usize,
     needle_block_start: usize,
     needle_block_end: usize,
+    answer_tok_start: usize = 0,
+    answer_tok_end: usize = 0,
+    has_second_span: bool = false,
+    second_span: NeedleSupervisionSpan = .{},
 };
 
 pub const DistillStepOptions = struct {
@@ -2506,6 +2519,8 @@ pub const DistillStepOptions = struct {
     sparse_recall_top_k_override: ?u32 = null,
     /// Optional per-window needle supervision targets for Lightning Indexer exact block CE (ADR-0007).
     needle_targets: ?[]const ?NeedleSupervisionTarget = null,
+    /// Optional per-token CE/KL loss multiplier on verbatim needle answer spans (`1.0` = unweighted).
+    needle_answer_weight: f32 = 1.0,
     /// Optional dense teacher block-aggregated attention `[B, M_t, M_t]` for Lightning Indexer prose KL (ADR-0007).
     teacher_block_attn: ?[]const f32 = null,
     teacher_block_attn_metas: usize = 0,
@@ -3806,6 +3821,7 @@ pub const MetalDistillEngine = struct {
         SharedArena.sizeU32s(&act, batch_size * seq_len); // flat_tokens
         SharedArena.sizeFloats(&act, batch_size * seq_len); // row_nll / row_mse
         SharedArena.sizeFloats(&act, batch_size * seq_len); // row_kl / row_cos
+        SharedArena.sizeFloats(&act, batch_size * seq_len); // row_weights
         if (top_k > 0) {
             SharedArena.sizeU32s(&act, batch_size * (seq_len - 1) * top_k); // distill_ids
             SharedArena.sizeFloats(&act, batch_size * (seq_len - 1) * top_k); // distill_probs
@@ -4748,7 +4764,10 @@ pub const MetalDistillEngine = struct {
                     if (elig == 0) continue;
                     var is_needle_row = false;
                     if (nt_opt) |nt| {
-                        if (g >= nt.answer_meta_start and g <= nt.answer_meta_end and nt.needle_block_start < elig) {
+                        const m_start = if (nt.has_second_span) @min(nt.answer_meta_start, nt.second_span.answer_meta_start) else nt.answer_meta_start;
+                        const m_end = if (nt.has_second_span) @max(nt.answer_meta_end, nt.second_span.answer_meta_end) else nt.answer_meta_end;
+                        const has_valid_blk = (nt.needle_block_start < elig) or (nt.has_second_span and nt.second_span.needle_block_start < elig);
+                        if (g >= m_start and g <= m_end and has_valid_blk) {
                             is_needle_row = true;
                             if (step_opts.indexer_loss_weight > 0.0) n_needle_rows += 1;
                         }
@@ -4784,13 +4803,27 @@ pub const MetalDistillEngine = struct {
                         if (elig == 0) continue;
 
                         var is_needle_row = false;
-                        var n_blk_s: usize = 0;
-                        var n_blk_e: usize = 0;
+                        var has_s1 = false;
+                        var n_blk1_s: usize = 0;
+                        var n_blk1_e: usize = 0;
+                        var has_s2 = false;
+                        var n_blk2_s: usize = 0;
+                        var n_blk2_e: usize = 0;
                         if (nt_opt) |nt| {
-                            if (g >= nt.answer_meta_start and g <= nt.answer_meta_end and nt.needle_block_start < elig) {
-                                is_needle_row = true;
-                                n_blk_s = nt.needle_block_start;
-                                n_blk_e = @min(nt.needle_block_end, elig - 1);
+                            const m_start = if (nt.has_second_span) @min(nt.answer_meta_start, nt.second_span.answer_meta_start) else nt.answer_meta_start;
+                            const m_end = if (nt.has_second_span) @max(nt.answer_meta_end, nt.second_span.answer_meta_end) else nt.answer_meta_end;
+                            if (g >= m_start and g <= m_end) {
+                                if (nt.needle_block_start < elig) {
+                                    has_s1 = true;
+                                    n_blk1_s = nt.needle_block_start;
+                                    n_blk1_e = @min(nt.needle_block_end, elig - 1);
+                                }
+                                if (nt.has_second_span and nt.second_span.needle_block_start < elig) {
+                                    has_s2 = true;
+                                    n_blk2_s = nt.second_span.needle_block_start;
+                                    n_blk2_e = @min(nt.second_span.needle_block_end, elig - 1);
+                                }
+                                is_needle_row = has_s1 or has_s2;
                             }
                         }
 
@@ -4829,26 +4862,34 @@ pub const MetalDistillEngine = struct {
                         @memset(tgt_row[0..elig], 0.0);
                         var row_weight: f32 = 0.0;
                         if (do_needle) {
-                            const n_pos = n_blk_e - n_blk_s + 1;
+                            var n_pos: usize = 0;
+                            for (0..elig) |m| {
+                                const in1 = has_s1 and (m >= n_blk1_s and m <= n_blk1_e);
+                                const in2 = has_s2 and (m >= n_blk2_s and m <= n_blk2_e);
+                                if (in1 or in2) n_pos += 1;
+                            }
                             const inv_pos: f32 = 1.0 / @as(f32, @floatFromInt(n_pos));
                             var row_ce: f64 = 0.0;
-                            for (n_blk_s..n_blk_e + 1) |m| {
-                                tgt_row[m] = inv_pos;
-                                const log_p = @as(f64, @floatCast(score_row[m] * inv_tau_idx)) - log_z;
-                                row_ce += -@as(f64, @floatCast(inv_pos)) * log_p;
+                            for (0..elig) |m| {
+                                const in1 = has_s1 and (m >= n_blk1_s and m <= n_blk1_e);
+                                const in2 = has_s2 and (m >= n_blk2_s and m <= n_blk2_e);
+                                if (in1 or in2) {
+                                    tgt_row[m] = inv_pos;
+                                    const log_p = @as(f64, @floatCast(score_row[m] * inv_tau_idx)) - log_z;
+                                    row_ce += -@as(f64, @floatCast(inv_pos)) * log_p;
+                                }
                             }
                             needle_loss_sum += row_ce;
                             row_weight = step_opts.indexer_loss_weight / @as(f32, @floatFromInt(n_needle_rows));
 
                             const n_sel = photon.ops.selectTopKRecallBlocks(score_row[0..elig], elig, k_blk_eval, tmp_sel);
-                            var hit = false;
+                            var hit1 = !has_s1;
+                            var hit2 = !has_s2;
                             for (tmp_sel[0..n_sel]) |sel_m| {
-                                if (sel_m >= n_blk_s and sel_m <= n_blk_e) {
-                                    hit = true;
-                                    break;
-                                }
+                                if (has_s1 and sel_m >= n_blk1_s and sel_m <= n_blk1_e) hit1 = true;
+                                if (has_s2 and sel_m >= n_blk2_s and sel_m <= n_blk2_e) hit2 = true;
                             }
-                            if (hit) needle_hits += 1;
+                            if (hit1 and hit2) needle_hits += 1;
                         } else {
                             const m_t = step_opts.teacher_block_attn_metas;
                             const t_row = step_opts.teacher_block_attn.?[(b * m_t + g) * m_t ..][0..elig];
@@ -5272,6 +5313,33 @@ pub const MetalDistillEngine = struct {
         const d_logits = self.act_arena.allocFloats(if (do_backward) batch_size * seq_len * vocab_size else 1);
         const row_nll = self.act_arena.allocFloats(batch_size * seq_len);
         const row_kl = self.act_arena.allocFloats(batch_size * seq_len);
+        const row_weights_view = self.act_arena.allocFloats(batch_size * seq_len);
+        var use_row_weights = false;
+        if (step_opts.needle_answer_weight != 1.0 and step_opts.needle_targets != null) {
+            @memset(row_weights_view.data, 1.0);
+            const nts = step_opts.needle_targets.?;
+            for (0..batch_size) |b| {
+                if (nts[b]) |nt| {
+                    if (nt.answer_tok_end > nt.answer_tok_start) {
+                        const s1 = @max(nt.answer_tok_start, @as(usize, 1));
+                        const e1 = @min(nt.answer_tok_end, seq_len);
+                        for (s1..e1) |p| {
+                            row_weights_view.data[b * seq_len + p] = step_opts.needle_answer_weight;
+                            use_row_weights = true;
+                        }
+                    }
+                    if (nt.has_second_span and nt.second_span.answer_tok_end > nt.second_span.answer_tok_start) {
+                        const s2 = @max(nt.second_span.answer_tok_start, @as(usize, 1));
+                        const e2 = @min(nt.second_span.answer_tok_end, seq_len);
+                        for (s2..e2) |p| {
+                            row_weights_view.data[b * seq_len + p] = step_opts.needle_answer_weight;
+                            use_row_weights = true;
+                        }
+                    }
+                }
+            }
+        }
+        const row_weights_slice: ?BufferSlice = if (use_row_weights) row_weights_view.slice else null;
 
         const use_kl = switch (distill_src) {
             .none => false,
@@ -5345,7 +5413,7 @@ pub const MetalDistillEngine = struct {
 
             switch (distill_src) {
                 .online_teacher_logits => |t_logits_slice| {
-                    try self.train_kernels.encodeCrossEntropyFullKl(
+                    try self.train_kernels.encodeCrossEntropyFullKlWeighted(
                         &enc,
                         logits.slice,
                         flat_tokens.slice,
@@ -5353,6 +5421,7 @@ pub const MetalDistillEngine = struct {
                         d_logits.slice,
                         row_nll.slice,
                         row_kl.slice,
+                        row_weights_slice,
                         batch_size,
                         seq_len,
                         seq_len,
@@ -5364,7 +5433,7 @@ pub const MetalDistillEngine = struct {
                     );
                 },
                 else => {
-                    try self.train_kernels.encodeCrossEntropyTopKKl(
+                    try self.train_kernels.encodeCrossEntropyTopKKlWeighted(
                         &enc,
                         logits.slice,
                         flat_tokens.slice,
@@ -5373,6 +5442,7 @@ pub const MetalDistillEngine = struct {
                         d_logits.slice,
                         row_nll.slice,
                         row_kl.slice,
+                        row_weights_slice,
                         batch_size,
                         seq_len,
                         seq_len,
@@ -5396,8 +5466,9 @@ pub const MetalDistillEngine = struct {
         for (0..batch_size) |b| {
             for (1..seq_len) |p| {
                 const idx = b * seq_len + p;
-                nll_sum += @as(f64, @floatCast(row_nll.data[idx]));
-                kl_sum += @as(f64, @floatCast(row_kl.data[idx]));
+                const w: f64 = if (use_row_weights) @as(f64, @floatCast(row_weights_view.data[idx])) else 1.0;
+                nll_sum += w * @as(f64, @floatCast(row_nll.data[idx]));
+                kl_sum += w * @as(f64, @floatCast(row_kl.data[idx]));
             }
         }
         const total_targets = batch_size * num_targets_per_seq;
@@ -8456,6 +8527,8 @@ pub const MetalDistillConfig = struct {
     indexer_enc_grad_scale: f32 = 1.0,
     /// Optional 1-to-1 per-window needle supervision metadata matching `train_windows` (ADR-0007).
     needle_targets: ?[]const ?NeedleSupervisionTarget = null,
+    /// Per-token CE/KL loss multiplier on verbatim needle answer spans (`1.0` = unweighted).
+    needle_answer_weight: f32 = 1.0,
     weight_decay: f32 = 0.01,
     grad_clip_norm: f32 = 1.0,
     warmup_steps: usize = 20,
@@ -8628,6 +8701,7 @@ pub fn calibratePhotonMetal(
                 .use_scheduled_rollout = use_sched,
                 .use_ema_target = use_ema,
                 .needle_targets = if (batch_needle_targets.len > 0) batch_needle_targets else null,
+                .needle_answer_weight = cfg.needle_answer_weight,
                 .teacher_block_attn = teacher_ba_slice,
                 .teacher_block_attn_metas = teacher_ba_metas,
                 .indexer_loss_weight = cfg.indexer_loss_weight,
@@ -9547,7 +9621,7 @@ pub const NeedleEvalMetrics = struct {
     mean_distance: f64,
 };
 
-const NEEDLE_TRAIN_TAGS = [_][]const u8{
+pub const NEEDLE_TRAIN_TAGS = [_][]const u8{
     "RecordTag",
     "TokenRef",
     "EntryKey",
@@ -9558,7 +9632,7 @@ const NEEDLE_TRAIN_TAGS = [_][]const u8{
     "UnitTag",
 };
 
-const NEEDLE_EVAL_TAGS = [_][]const u8{
+pub const NEEDLE_EVAL_TAGS = [_][]const u8{
     "VaultKey",
     "BeaconId",
     "CipherTag",
@@ -9843,5 +9917,391 @@ pub fn evalNeedleTrialsMetal(
         .min_distance = min_dist,
         .max_distance = max_dist,
         .mean_distance = @as(f64, @floatFromInt(sum_dist)) / @as(f64, @floatFromInt(trials.len)),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 Long-Context NIAH Depth-Grid (1K..8K x 10%..90%) & 2-Fact Multi-Needle
+// ---------------------------------------------------------------------------
+
+pub const NiahTrial = struct {
+    tokens: []u32,
+    seq_len: usize,
+    target_depth_pct: usize,
+    actual_depth_pct: f64,
+    needle_code_start: usize,
+    needle_code_len: usize,
+    answer_start: usize,
+    answer_len: usize,
+    distance: usize,
+};
+
+pub const NiahTrialSet = struct {
+    allocator: std.mem.Allocator,
+    trials: []NiahTrial,
+
+    pub fn deinit(self: *NiahTrialSet) void {
+        for (self.trials) |t| self.allocator.free(t.tokens);
+        self.allocator.free(self.trials);
+    }
+};
+
+pub const MultiNeedleTrial = struct {
+    tokens: []u32,
+    seq_len: usize,
+    needle1_code_start: usize,
+    needle1_code_len: usize,
+    needle2_code_start: usize,
+    needle2_code_len: usize,
+    answer1_start: usize,
+    answer1_len: usize,
+    answer2_start: usize,
+    answer2_len: usize,
+    distance1: usize,
+    distance2: usize,
+};
+
+pub const MultiNeedleTrialSet = struct {
+    allocator: std.mem.Allocator,
+    trials: []MultiNeedleTrial,
+
+    pub fn deinit(self: *MultiNeedleTrialSet) void {
+        for (self.trials) |t| self.allocator.free(t.tokens);
+        self.allocator.free(self.trials);
+    }
+};
+
+/// Builds deterministic long-context single-needle trials at a specified `target_depth_pct`
+/// (`10, 30, 50, 70, 90`) with 1 distractor key, guaranteeing `distance >= max(swa_window + 32, 160)`
+/// and `needle_code` strictly inside eligible recall blocks (`m < eligibleRecallBlockCount`).
+/// `is_eval = true` uses strictly disjoint `NEEDLE_EVAL_TAGS`; `is_eval = false` uses `NEEDLE_TRAIN_TAGS`.
+pub fn buildNiahDepthTrials(
+    allocator: std.mem.Allocator,
+    tok: *const model.Tokenizer,
+    haystack_tokens: []const u32,
+    seq_len: usize,
+    target_depth_pct: usize,
+    num_trials: usize,
+    swa_window: u32,
+    meta_stride: usize,
+    seed: u64,
+    is_eval: bool,
+) !NiahTrialSet {
+    if (seq_len < 512 or haystack_tokens.len < seq_len or meta_stride == 0) return error.InsufficientTokens;
+
+    const tags: []const []const u8 = if (is_eval) &NEEDLE_EVAL_TAGS else &NEEDLE_TRAIN_TAGS;
+    const trials = try allocator.alloc(NiahTrial, num_trials);
+    var init_count: usize = 0;
+    errdefer {
+        for (trials[0..init_count]) |t| allocator.free(t.tokens);
+        allocator.free(trials);
+    }
+
+    var rng = DeterministicRng.init(seed);
+    const end_toks = try tok.encode(allocator, ".\n");
+    defer allocator.free(end_toks);
+
+    const min_dist_req: usize = @max(@as(usize, swa_window) + 32, 160);
+
+    for (0..num_trials) |ti| {
+        const win = try allocator.alloc(u32, seq_len);
+        errdefer allocator.free(win);
+
+        const max_hay_start = haystack_tokens.len - seq_len;
+        const hay_start: usize = if (max_hay_start > 0) @intCast(rng.nextU64() % max_hay_start) else 0;
+        @memcpy(win, haystack_tokens[hay_start .. hay_start + seq_len]);
+
+        const t_tag_idx: usize = @intCast(rng.nextU64() % tags.len);
+        const d_tag_idx: usize = (t_tag_idx + 1 + @as(usize, @intCast(rng.nextU64() % (tags.len - 1)))) % tags.len;
+        var t_code_buf: [6]u8 = undefined;
+        var d_code_buf: [6]u8 = undefined;
+        const t_code = sampleAlphanumCode(&rng, &t_code_buf);
+        var d_code = sampleAlphanumCode(&rng, &d_code_buf);
+        while (std.mem.eql(u8, t_code, d_code)) {
+            d_code = sampleAlphanumCode(&rng, &d_code_buf);
+        }
+
+        var buf_stmt: [128]u8 = undefined;
+        var buf_dist: [128]u8 = undefined;
+        var buf_query: [192]u8 = undefined;
+        var buf_tcode: [16]u8 = undefined;
+        var buf_dcode: [16]u8 = undefined;
+
+        const stmt_pre_txt = std.fmt.bufPrint(&buf_stmt, "\nRemember the record: {s} is", .{tags[t_tag_idx]}) catch unreachable;
+        const dist_pre_txt = std.fmt.bufPrint(&buf_dist, "\nRemember the record: {s} is", .{tags[d_tag_idx]}) catch unreachable;
+        const query_pre_txt = std.fmt.bufPrint(&buf_query, "\nLookup {s}: retrieve the exact code recorded earlier in this document for {s}. The value is", .{ tags[t_tag_idx], tags[t_tag_idx] }) catch unreachable;
+        const t_code_txt = std.fmt.bufPrint(&buf_tcode, " {s}", .{t_code}) catch unreachable;
+        const d_code_txt = std.fmt.bufPrint(&buf_dcode, " {s}", .{d_code}) catch unreachable;
+
+        const stmt_pre_toks = try tok.encode(allocator, stmt_pre_txt);
+        defer allocator.free(stmt_pre_toks);
+        const dist_pre_toks = try tok.encode(allocator, dist_pre_txt);
+        defer allocator.free(dist_pre_toks);
+        const query_pre_toks = try tok.encode(allocator, query_pre_txt);
+        defer allocator.free(query_pre_toks);
+        const t_code_toks = try tok.encode(allocator, t_code_txt);
+        defer allocator.free(t_code_toks);
+        const d_code_toks = try tok.encode(allocator, d_code_txt);
+        defer allocator.free(d_code_toks);
+
+        const needle_total = stmt_pre_toks.len + t_code_toks.len + end_toks.len;
+        const dist_total = dist_pre_toks.len + d_code_toks.len + end_toks.len;
+        const query_total = query_pre_toks.len + t_code_toks.len + end_toks.len;
+
+        const query_pos = seq_len - query_total - 2;
+        const answer_start = query_pos + query_pre_toks.len;
+
+        // Enforce strict SWA exclusion and Lightning Indexer block eligibility for the entire needle code.
+        const q_meta = (answer_start - 1) / meta_stride;
+        const elig = photon.ops.eligibleRecallBlockCount(q_meta, meta_stride, swa_window);
+        const max_code_end_by_elig = elig * meta_stride;
+        const max_needle_end_by_dist = answer_start -| min_dist_req;
+        const max_needle_end = @min(max_code_end_by_elig, max_needle_end_by_dist);
+        if (max_needle_end <= 16 + needle_total) return error.InsufficientTokens;
+
+        const max_needle_pos = max_needle_end - needle_total;
+        const raw_target_pos = (seq_len * target_depth_pct) / 100;
+        const jitter_span: usize = @min(@as(usize, 16), max_needle_pos -| 16);
+        const jitter: isize = if (jitter_span > 0)
+            @as(isize, @intCast(rng.nextU64() % (jitter_span + 1))) - @as(isize, @intCast(jitter_span / 2))
+        else
+            0;
+        const clamped_center = @min(@max(raw_target_pos, @as(usize, 16)), max_needle_pos);
+        const jittered_i: isize = @as(isize, @intCast(clamped_center)) + jitter;
+        const needle_pos: usize = @intCast(@min(@max(jittered_i, @as(isize, 16)), @as(isize, @intCast(max_needle_pos))));
+
+        var cur = needle_pos;
+        @memcpy(win[cur .. cur + stmt_pre_toks.len], stmt_pre_toks);
+        cur += stmt_pre_toks.len;
+        const needle_code_start = cur;
+        @memcpy(win[cur .. cur + t_code_toks.len], t_code_toks);
+        cur += t_code_toks.len;
+        @memcpy(win[cur .. cur + end_toks.len], end_toks);
+        const needle_end = cur + end_toks.len;
+
+        // Place distractor key-value strictly non-overlapping and well beyond W=128.
+        if (max_needle_end > dist_total + 48) {
+            const dist_max_pos = max_needle_end - dist_total;
+            const d_pos: usize = if (needle_pos > max_needle_pos / 2) blk_d: {
+                const hi = needle_pos -| (dist_total + 32);
+                const lo: usize = 16;
+                break :blk_d if (hi > lo) lo + @as(usize, @intCast(rng.nextU64() % (hi - lo))) else lo;
+            } else blk_d: {
+                const lo = @min(needle_end + 48, dist_max_pos);
+                const hi = dist_max_pos;
+                break :blk_d if (hi > lo) lo + @as(usize, @intCast(rng.nextU64() % (hi - lo))) else lo;
+            };
+            const overlaps = (d_pos < needle_end + 8) and (d_pos + dist_total + 8 > needle_pos);
+            if (!overlaps and d_pos + dist_total <= max_needle_end) {
+                var dc = d_pos;
+                @memcpy(win[dc .. dc + dist_pre_toks.len], dist_pre_toks);
+                dc += dist_pre_toks.len;
+                @memcpy(win[dc .. dc + d_code_toks.len], d_code_toks);
+                dc += d_code_toks.len;
+                @memcpy(win[dc .. dc + end_toks.len], end_toks);
+            }
+        }
+
+        var qc = query_pos;
+        @memcpy(win[qc .. qc + query_pre_toks.len], query_pre_toks);
+        qc += query_pre_toks.len;
+        @memcpy(win[qc .. qc + t_code_toks.len], t_code_toks);
+        qc += t_code_toks.len;
+        @memcpy(win[qc .. qc + end_toks.len], end_toks);
+
+        trials[ti] = .{
+            .tokens = win,
+            .seq_len = seq_len,
+            .target_depth_pct = target_depth_pct,
+            .actual_depth_pct = (@as(f64, @floatFromInt(needle_pos)) / @as(f64, @floatFromInt(seq_len))) * 100.0,
+            .needle_code_start = needle_code_start,
+            .needle_code_len = t_code_toks.len,
+            .answer_start = answer_start,
+            .answer_len = t_code_toks.len,
+            .distance = answer_start - needle_end,
+        };
+        init_count += 1;
+    }
+
+    return .{
+        .allocator = allocator,
+        .trials = trials,
+    };
+}
+
+/// Builds deterministic 2-fact Multi-Needle trials placing Fact 1 at ~20% depth,
+/// Distractor at ~42% depth, and Fact 2 at ~65% depth (all strictly distinct tags & codes,
+/// all strictly beyond `W = swa_window`), querying BOTH facts simultaneously at the end.
+pub fn buildMultiNeedleTrials(
+    allocator: std.mem.Allocator,
+    tok: *const model.Tokenizer,
+    haystack_tokens: []const u32,
+    seq_len: usize,
+    num_trials: usize,
+    swa_window: u32,
+    meta_stride: usize,
+    seed: u64,
+    is_eval: bool,
+) !MultiNeedleTrialSet {
+    if (seq_len < 1024 or haystack_tokens.len < seq_len or meta_stride == 0) return error.InsufficientTokens;
+
+    const tags: []const []const u8 = if (is_eval) &NEEDLE_EVAL_TAGS else &NEEDLE_TRAIN_TAGS;
+    if (tags.len < 3) return error.InvalidHyperparameter;
+
+    const trials = try allocator.alloc(MultiNeedleTrial, num_trials);
+    var init_count: usize = 0;
+    errdefer {
+        for (trials[0..init_count]) |t| allocator.free(t.tokens);
+        allocator.free(trials);
+    }
+
+    var rng = DeterministicRng.init(seed);
+    const end_toks = try tok.encode(allocator, ".\n");
+    defer allocator.free(end_toks);
+
+    const min_dist_req: usize = @max(@as(usize, swa_window) + 32, 160);
+
+    for (0..num_trials) |ti| {
+        const win = try allocator.alloc(u32, seq_len);
+        errdefer allocator.free(win);
+
+        const max_hay_start = haystack_tokens.len - seq_len;
+        const hay_start: usize = if (max_hay_start > 0) @intCast(rng.nextU64() % max_hay_start) else 0;
+        @memcpy(win, haystack_tokens[hay_start .. hay_start + seq_len]);
+
+        // Pick 3 strictly distinct tags & 3 strictly distinct 6-char codes.
+        const t1_idx: usize = @intCast(rng.nextU64() % tags.len);
+        const t2_idx: usize = (t1_idx + 1 + @as(usize, @intCast(rng.nextU64() % (tags.len - 1)))) % tags.len;
+        var d_idx: usize = @intCast(rng.nextU64() % tags.len);
+        while (d_idx == t1_idx or d_idx == t2_idx) {
+            d_idx = (d_idx + 1) % tags.len;
+        }
+
+        var c1_buf: [6]u8 = undefined;
+        var c2_buf: [6]u8 = undefined;
+        var cd_buf: [6]u8 = undefined;
+        const c1 = sampleAlphanumCode(&rng, &c1_buf);
+        var c2 = sampleAlphanumCode(&rng, &c2_buf);
+        while (std.mem.eql(u8, c2, c1)) c2 = sampleAlphanumCode(&rng, &c2_buf);
+        var cd = sampleAlphanumCode(&rng, &cd_buf);
+        while (std.mem.eql(u8, cd, c1) or std.mem.eql(u8, cd, c2)) cd = sampleAlphanumCode(&rng, &cd_buf);
+
+        var buf_s1: [128]u8 = undefined;
+        var buf_s2: [128]u8 = undefined;
+        var buf_sd: [128]u8 = undefined;
+        var buf_q1: [256]u8 = undefined;
+        var buf_q2: [128]u8 = undefined;
+        var buf_c1: [16]u8 = undefined;
+        var buf_c2: [16]u8 = undefined;
+        var buf_cd: [16]u8 = undefined;
+
+        const s1_txt = std.fmt.bufPrint(&buf_s1, "\nRemember the record: {s} is", .{tags[t1_idx]}) catch unreachable;
+        const s2_txt = std.fmt.bufPrint(&buf_s2, "\nRemember the record: {s} is", .{tags[t2_idx]}) catch unreachable;
+        const sd_txt = std.fmt.bufPrint(&buf_sd, "\nRemember the record: {s} is", .{tags[d_idx]}) catch unreachable;
+        const q1_txt = std.fmt.bufPrint(&buf_q1, "\nLookup {s} and {s}: retrieve both exact codes recorded earlier in this document for {s} and {s}. The value for {s} is", .{ tags[t1_idx], tags[t2_idx], tags[t1_idx], tags[t2_idx], tags[t1_idx] }) catch unreachable;
+        const q2_txt = std.fmt.bufPrint(&buf_q2, " and the value for {s} is", .{tags[t2_idx]}) catch unreachable;
+        const c1_txt = std.fmt.bufPrint(&buf_c1, " {s}", .{c1}) catch unreachable;
+        const c2_txt = std.fmt.bufPrint(&buf_c2, " {s}", .{c2}) catch unreachable;
+        const cd_txt = std.fmt.bufPrint(&buf_cd, " {s}", .{cd}) catch unreachable;
+
+        const s1_toks = try tok.encode(allocator, s1_txt);
+        defer allocator.free(s1_toks);
+        const s2_toks = try tok.encode(allocator, s2_txt);
+        defer allocator.free(s2_toks);
+        const sd_toks = try tok.encode(allocator, sd_txt);
+        defer allocator.free(sd_toks);
+        const q1_toks = try tok.encode(allocator, q1_txt);
+        defer allocator.free(q1_toks);
+        const q2_toks = try tok.encode(allocator, q2_txt);
+        defer allocator.free(q2_toks);
+        const c1_toks = try tok.encode(allocator, c1_txt);
+        defer allocator.free(c1_toks);
+        const c2_toks = try tok.encode(allocator, c2_txt);
+        defer allocator.free(c2_toks);
+        const cd_toks = try tok.encode(allocator, cd_txt);
+        defer allocator.free(cd_toks);
+
+        const n1_total = s1_toks.len + c1_toks.len + end_toks.len;
+        const n2_total = s2_toks.len + c2_toks.len + end_toks.len;
+        const nd_total = sd_toks.len + cd_toks.len + end_toks.len;
+        const q_total = q1_toks.len + c1_toks.len + q2_toks.len + c2_toks.len + end_toks.len;
+
+        const query_pos = seq_len - q_total - 2;
+        const answer1_start = query_pos + q1_toks.len;
+        const answer2_start = answer1_start + c1_toks.len + q2_toks.len;
+
+        const q1_meta = (answer1_start - 1) / meta_stride;
+        const elig1 = photon.ops.eligibleRecallBlockCount(q1_meta, meta_stride, swa_window);
+        const max_fact_end = @min(elig1 * meta_stride, answer1_start -| min_dist_req);
+
+        const jitter1: usize = @intCast(rng.nextU64() % 33);
+        const jitterd: usize = @intCast(rng.nextU64() % 33);
+        const jitter2: usize = @intCast(rng.nextU64() % 33);
+
+        const pos1 = @min(@max((seq_len * 20) / 100 + jitter1 -| 16, @as(usize, 16)), max_fact_end -| (n1_total + n2_total + nd_total + 128));
+        const posd = @max(pos1 + n1_total + 32, (seq_len * 42) / 100 + jitterd -| 16);
+        const pos2 = @min(@max(posd + nd_total + 32, (seq_len * 65) / 100 + jitter2 -| 16), max_fact_end -| n2_total);
+        if (pos2 + n2_total > max_fact_end) return error.InsufficientTokens;
+
+        // Write Fact 1
+        var p1 = pos1;
+        @memcpy(win[p1 .. p1 + s1_toks.len], s1_toks);
+        p1 += s1_toks.len;
+        const n1_code_start = p1;
+        @memcpy(win[p1 .. p1 + c1_toks.len], c1_toks);
+        p1 += c1_toks.len;
+        @memcpy(win[p1 .. p1 + end_toks.len], end_toks);
+        const n1_end = p1 + end_toks.len;
+
+        // Write Distractor
+        var pd = posd;
+        @memcpy(win[pd .. pd + sd_toks.len], sd_toks);
+        pd += sd_toks.len;
+        @memcpy(win[pd .. pd + cd_toks.len], cd_toks);
+        pd += cd_toks.len;
+        @memcpy(win[pd .. pd + end_toks.len], end_toks);
+
+        // Write Fact 2
+        var p2 = pos2;
+        @memcpy(win[p2 .. p2 + s2_toks.len], s2_toks);
+        p2 += s2_toks.len;
+        const n2_code_start = p2;
+        @memcpy(win[p2 .. p2 + c2_toks.len], c2_toks);
+        p2 += c2_toks.len;
+        @memcpy(win[p2 .. p2 + end_toks.len], end_toks);
+        const n2_end = p2 + end_toks.len;
+
+        // Write Joint 2-Fact Query
+        var qc = query_pos;
+        @memcpy(win[qc .. qc + q1_toks.len], q1_toks);
+        qc += q1_toks.len;
+        @memcpy(win[qc .. qc + c1_toks.len], c1_toks);
+        qc += c1_toks.len;
+        @memcpy(win[qc .. qc + q2_toks.len], q2_toks);
+        qc += q2_toks.len;
+        @memcpy(win[qc .. qc + c2_toks.len], c2_toks);
+        qc += c2_toks.len;
+        @memcpy(win[qc .. qc + end_toks.len], end_toks);
+
+        trials[ti] = .{
+            .tokens = win,
+            .seq_len = seq_len,
+            .needle1_code_start = n1_code_start,
+            .needle1_code_len = c1_toks.len,
+            .needle2_code_start = n2_code_start,
+            .needle2_code_len = c2_toks.len,
+            .answer1_start = answer1_start,
+            .answer1_len = c1_toks.len,
+            .answer2_start = answer2_start,
+            .answer2_len = c2_toks.len,
+            .distance1 = answer1_start - n1_end,
+            .distance2 = answer2_start - n2_end,
+        };
+        init_count += 1;
+    }
+
+    return .{
+        .allocator = allocator,
+        .trials = trials,
     };
 }

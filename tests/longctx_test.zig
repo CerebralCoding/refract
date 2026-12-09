@@ -3,9 +3,11 @@ const testing = std.testing;
 const refract = @import("refract");
 
 const metal = refract.metal;
+const model = refract.model;
 const photon = refract.photon;
 const generation = refract.generation;
 const reference = refract.reference;
+const conversion = refract.conversion;
 
 const Device = metal.Device;
 const PhotonKernelLib = metal.PhotonKernelLib;
@@ -902,4 +904,516 @@ test "tiled FlashAttention-2 INT8 KV prefill SDPA matches CPU reference across G
         try testing.expectEqual(live_before, device.accounting.live_buffer_count);
     }
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "tiled FlashAttention-2 FP32 prefill SDPA matches CPU reference across GQA and incremental offsets" {
+    const allocator = testing.allocator;
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    var kernels = try PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    const Case = struct {
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_len: usize,
+        q_pos_offset: usize,
+        kv_len: usize,
+    };
+    const cases = [_]Case{
+        .{ .n_heads = 9, .n_kv_heads = 3, .head_dim = 64, .q_len = 37, .q_pos_offset = 128, .kv_len = 165 },
+        .{ .n_heads = 15, .n_kv_heads = 5, .head_dim = 64, .q_len = 64, .q_pos_offset = 192, .kv_len = 256 },
+        .{ .n_heads = 32, .n_kv_heads = 32, .head_dim = 64, .q_len = 24, .q_pos_offset = 200, .kv_len = 224 },
+    };
+
+    for (cases, 0..) |c, ci| {
+        const live_before = device.accounting.live_buffer_count;
+        var prng = std.Random.DefaultPrng.init(0xF32A_0001 + @as(u64, ci) * 9973);
+        const rng = prng.random();
+
+        const q_host = try allocator.alloc(f32, c.q_len * c.n_heads * c.head_dim);
+        defer allocator.free(q_host);
+        const k_host = try allocator.alloc(f32, c.kv_len * c.n_kv_heads * c.head_dim);
+        defer allocator.free(k_host);
+        const v_host = try allocator.alloc(f32, c.kv_len * c.n_kv_heads * c.head_dim);
+        defer allocator.free(v_host);
+        for (q_host) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.45;
+        for (k_host) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.45;
+        for (v_host) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.45;
+
+        const out_ref = try allocator.alloc(f32, c.q_len * c.n_heads * c.head_dim);
+        defer allocator.free(out_ref);
+        const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(c.head_dim)));
+        const group_size = c.n_heads / c.n_kv_heads;
+        for (0..c.q_len) |qi| {
+            const valid_kv = @min(c.kv_len, c.q_pos_offset + qi + 1);
+            for (0..c.n_heads) |h| {
+                const kvh = h / group_size;
+                const q_row = q_host[(qi * c.n_heads + h) * c.head_dim ..][0..c.head_dim];
+                var max_s: f64 = -std.math.inf(f64);
+                const scores = try allocator.alloc(f64, valid_kv);
+                defer allocator.free(scores);
+                for (0..valid_kv) |kp| {
+                    const k_row = k_host[(kp * c.n_kv_heads + kvh) * c.head_dim ..][0..c.head_dim];
+                    var dot: f64 = 0.0;
+                    for (0..c.head_dim) |d| dot += @as(f64, q_row[d]) * @as(f64, k_row[d]);
+                    scores[kp] = dot * scale;
+                    if (scores[kp] > max_s) max_s = scores[kp];
+                }
+                var sum_e: f64 = 0.0;
+                for (scores) |*s| {
+                    s.* = @exp(s.* - max_s);
+                    sum_e += s.*;
+                }
+                const out_row = out_ref[(qi * c.n_heads + h) * c.head_dim ..][0..c.head_dim];
+                @memset(out_row, 0.0);
+                for (0..valid_kv) |kp| {
+                    const w = scores[kp] / sum_e;
+                    const v_row = v_host[(kp * c.n_kv_heads + kvh) * c.head_dim ..][0..c.head_dim];
+                    for (0..c.head_dim) |d| out_row[d] += @floatCast(w * @as(f64, v_row[d]));
+                }
+            }
+        }
+
+        {
+            var q_buf = try device.allocShared(q_host.len * @sizeOf(f32));
+            defer q_buf.deinit();
+            var k_buf = try device.allocShared(k_host.len * @sizeOf(f32));
+            defer k_buf.deinit();
+            var v_buf = try device.allocShared(v_host.len * @sizeOf(f32));
+            defer v_buf.deinit();
+            var out_buf = try device.allocShared(q_host.len * @sizeOf(f32));
+            defer out_buf.deinit();
+            try q_buf.writeSlice(f32, q_host);
+            try k_buf.writeSlice(f32, k_host);
+            try v_buf.writeSlice(f32, v_host);
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            try kernels.encodeCausalSdpa(
+                &enc,
+                BufferSlice.whole(&q_buf),
+                BufferSlice.whole(&k_buf),
+                BufferSlice.whole(&v_buf),
+                BufferSlice.whole(&out_buf),
+                c.q_len,
+                c.kv_len,
+                c.n_heads,
+                c.n_kv_heads,
+                c.head_dim,
+                c.q_pos_offset,
+            );
+            enc.end();
+            _ = try cmd.commitAndWait(null, "test_tiled_prefill_f32");
+
+            const got = try out_buf.asSliceConst(f32);
+            try testing.expect(maxAbsDiff(got, out_ref) <= 1e-5);
+        }
+        try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+    }
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "Tier 2B: per-token --needle-answer-weight finite-difference vs Metal analytic backward parity (CE + full KL, <= 1.5e-3, 0 leaks)" {
+    const allocator = testing.allocator;
+
+    var cfg = try photon.PhotonConfig.initLevels(&.{ 2, 2 }, &.{ 2, 2 }, .{
+        .vocab_size = 32,
+        .d_0_enc = 16,
+        .d_model = 16,
+        .d_ff = 32,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 4,
+        .n_layers = 2,
+        .level1_chunker_type = .rmsnorm_linear,
+        .local_swa_window = 8,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 8,
+        .lightning_indexer_heads = 2,
+    });
+    cfg.d_0_dec = 16;
+
+    var weights = try reference.initSyntheticWeights(allocator, cfg, 0x72B0_0001);
+    defer weights.deinit();
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    {
+        var train_kernels = try metal.TrainKernelLib.init(&device);
+        defer train_kernels.deinit();
+        var photon_kernels = try PhotonKernelLib.init(&device);
+        defer photon_kernels.deinit();
+
+        const seq_len: usize = 24;
+        const batch_size: usize = 2;
+        const t0 = try reference.generateTokens(allocator, cfg.vocab_size, seq_len, 0x72B0_1001);
+        defer allocator.free(t0);
+        const t1 = try reference.generateTokens(allocator, cfg.vocab_size, seq_len, 0x72B0_1002);
+        defer allocator.free(t1);
+        const batch = [_][]const u32{ t0, t1 };
+
+        // Window 0: single-span answer tokens [18..21); Window 1: 2-span Multi-Needle answer tokens [14..16) & [20..22)
+        const needle_tgts = [_]?conversion.metal_distill.NeedleSupervisionTarget{
+            .{
+                .answer_meta_start = 4,
+                .answer_meta_end = 5,
+                .needle_block_start = 0,
+                .needle_block_end = 0,
+                .answer_tok_start = 18,
+                .answer_tok_end = 21,
+            },
+            .{
+                .answer_meta_start = 3,
+                .answer_meta_end = 3,
+                .needle_block_start = 0,
+                .needle_block_end = 0,
+                .answer_tok_start = 14,
+                .answer_tok_end = 16,
+                .has_second_span = true,
+                .second_span = .{
+                    .answer_meta_start = 5,
+                    .answer_meta_end = 5,
+                    .needle_block_start = 1,
+                    .needle_block_end = 1,
+                    .answer_tok_start = 20,
+                    .answer_tok_end = 22,
+                },
+            },
+        };
+
+        var engine = try conversion.metal_distill.MetalDistillEngine.initWithPrecision(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            cfg,
+            .f32,
+        );
+        defer engine.deinit();
+        try engine.uploadWeights(&weights);
+
+        // Synthetic fixed teacher logits for exact full-vocab weighted CE + KL verification
+        const t_logits_host = try allocator.alloc(f32, batch_size * seq_len * cfg.vocab_size);
+        defer allocator.free(t_logits_host);
+        fillDeterministic(t_logits_host, 0x72B0_2001, 0.8);
+        var t_logits_buf = try device.allocShared(t_logits_host.len * @sizeOf(f32));
+        defer t_logits_buf.deinit();
+        try t_logits_buf.writeSlice(f32, t_logits_host);
+
+        const mask = conversion.calibrate.TrainableMask.phase2FullBackbone(&cfg, true);
+        const step_opts = conversion.metal_distill.DistillStepOptions{
+            .needle_targets = &needle_tgts,
+            .needle_answer_weight = 15.0,
+        };
+
+        // Test both pure CE and combined CE + full teacher KL
+        const modes = [_]struct {
+            lcfg: conversion.calibrate.DistillLossConfig,
+            src: conversion.metal_distill.DistillTargetSource,
+        }{
+            .{
+                .lcfg = .{ .lambda_ce = 1.0, .lambda_kl = 0.0, .temperature = 1.0, .loss_cfg = .{ .alpha = 0.0, .stop_grad_target = true } },
+                .src = .none,
+            },
+            .{
+                .lcfg = .{ .lambda_ce = 0.5, .lambda_kl = 0.5, .temperature = 2.0, .loss_cfg = .{ .alpha = 0.0, .stop_grad_target = true } },
+                .src = .{ .online_teacher_logits = BufferSlice.whole(&t_logits_buf) },
+            },
+        };
+
+        for (modes) |m| {
+            engine.params.zeroAllGrads();
+            _ = try engine.forwardBackwardBatchDistillEx(&batch, &mask, m.src, m.lcfg, 0.5, true, step_opts);
+
+            // Check analytic vs central finite-difference gradients across lm_head, dec[1] w_q, dec[1] w_v, conv[1]
+            const Probe = struct { w: []f32, g: []const f32, idx: usize };
+            const probes = [_]Probe{
+                .{ .w = engine.params.w.lm_head.data, .g = engine.params.g.lm_head.data, .idx = 17 },
+                .{ .w = engine.params.w.levels[0].decoder.layers[0].w_q.data, .g = engine.params.g.levels[0].decoder.layers[0].w_q.data, .idx = 11 },
+                .{ .w = engine.params.w.levels[0].decoder.layers[1].w_v.data, .g = engine.params.g.levels[0].decoder.layers[1].w_v.data, .idx = 5 },
+                .{ .w = engine.params.w.levels[0].converter.weight.data, .g = engine.params.g.levels[0].converter.weight.data, .idx = 23 },
+            };
+
+            const eps: f32 = 2e-3;
+            const use_kl = (m.lcfg.lambda_kl > 0.0);
+            const eff_ce: f64 = if (use_kl) m.lcfg.lambda_ce else 1.0;
+            const eff_kl: f64 = if (use_kl) m.lcfg.lambda_kl else 0.0;
+            const tau2: f64 = @as(f64, m.lcfg.temperature) * @as(f64, m.lcfg.temperature);
+
+            for (probes) |pr| {
+                const analytic: f64 = @floatCast(pr.g[pr.idx]);
+                const orig = pr.w[pr.idx];
+
+                pr.w[pr.idx] = orig + eps;
+                const mp = try engine.forwardBackwardBatchDistillEx(&batch, &mask, m.src, m.lcfg, 0.5, false, step_opts);
+                const lp = eff_ce * mp.token_nll + eff_kl * tau2 * mp.kl_loss;
+
+                pr.w[pr.idx] = orig - eps;
+                const mm = try engine.forwardBackwardBatchDistillEx(&batch, &mask, m.src, m.lcfg, 0.5, false, step_opts);
+                const lm = eff_ce * mm.token_nll + eff_kl * tau2 * mm.kl_loss;
+
+                pr.w[pr.idx] = orig;
+
+                const fd = (lp - lm) / (2.0 * @as(f64, eps));
+                const abs_err = @abs(analytic - fd);
+                const rel_err = abs_err / @max(@abs(fd), 1e-3);
+                try testing.expect(abs_err <= 1.5e-3 or rel_err <= 1.5e-3);
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "Tier 2B: T = 2,048 forward+backward smoke (W=128, Lightning Indexer, H=16 halo, answer-weight, 0 leaks)" {
+    const allocator = testing.allocator;
+
+    var cfg = try photon.PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
+        .vocab_size = 64,
+        .d_0_enc = 16,
+        .d_model = 32,
+        .d_ff = 64,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .n_layers = 2,
+        .level1_chunker_type = .rmsnorm_linear,
+        .local_swa_window = 128,
+        .sparse_recall_top_k = 4,
+        .lightning_indexer_dim = 16,
+        .lightning_indexer_heads = 4,
+    });
+    cfg.d_0_dec = 32;
+
+    var weights = try reference.initSyntheticWeights(allocator, cfg, 0x2048_0001);
+    defer weights.deinit();
+
+    var device = try Device.initDefault();
+    defer device.deinit();
+    {
+        var train_kernels = try metal.TrainKernelLib.init(&device);
+        defer train_kernels.deinit();
+        var photon_kernels = try PhotonKernelLib.init(&device);
+        defer photon_kernels.deinit();
+
+        const seq_len: usize = 2048;
+        const seq = try reference.generateTokens(allocator, cfg.vocab_size, seq_len, 0x2048_0002);
+        defer allocator.free(seq);
+        const batch = [_][]const u32{seq};
+
+        const needle_tgts = [_]?conversion.metal_distill.NeedleSupervisionTarget{
+            .{
+                .answer_meta_start = 126,
+                .answer_meta_end = 126,
+                .needle_block_start = 25,
+                .needle_block_end = 26,
+                .answer_tok_start = 2020,
+                .answer_tok_end = 2026,
+                .has_second_span = true,
+                .second_span = .{
+                    .answer_meta_start = 127,
+                    .answer_meta_end = 127,
+                    .needle_block_start = 82,
+                    .needle_block_end = 83,
+                    .answer_tok_start = 2036,
+                    .answer_tok_end = 2042,
+                },
+            },
+        };
+
+        var engine = try conversion.metal_distill.MetalDistillEngine.initWithPrecision(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            cfg,
+            .f32,
+        );
+        defer engine.deinit();
+        try engine.uploadWeights(&weights);
+        engine.params.zeroAllGrads();
+
+        const mask = conversion.calibrate.TrainableMask.phase2FullBackbone(&cfg, true);
+        const lcfg = conversion.calibrate.DistillLossConfig{
+            .lambda_ce = 1.0,
+            .lambda_kl = 0.0,
+            .temperature = 1.0,
+            .loss_cfg = .{ .alpha = 0.25, .stop_grad_target = true, .rec_loss_mode = .jepa_smooth_l1 },
+        };
+
+        const res = try engine.forwardBackwardBatchDistillEx(&batch, &mask, .none, lcfg, 1.0, true, .{
+            .needle_targets = &needle_tgts,
+            .needle_answer_weight = 20.0,
+            .indexer_loss_weight = 1.0,
+        });
+
+        try testing.expect(std.math.isFinite(res.token_nll) and res.token_nll > 0.0);
+        try testing.expect(std.math.isFinite(res.rec_loss) and res.rec_loss >= 0.0);
+        try testing.expect(std.math.isFinite(res.indexer_needle_loss) and res.indexer_needle_loss > 0.0);
+        try testing.expectEqual(@as(usize, 2), res.indexer_needle_count);
+
+        var dec1_grad_sq: f64 = 0.0;
+        for (engine.params.g.levels[0].decoder.layers[0].w_q.data) |v| {
+            try testing.expect(std.math.isFinite(v));
+            dec1_grad_sq += @as(f64, v) * @as(f64, v);
+        }
+        try testing.expect(dec1_grad_sq > 0.0);
+
+        var idx_grad_sq: f64 = 0.0;
+        for (engine.params.g.indexer_w_q.?.data) |v| {
+            try testing.expect(std.math.isFinite(v));
+            idx_grad_sq += @as(f64, v) * @as(f64, v);
+        }
+        try testing.expect(idx_grad_sq > 0.0);
+    }
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "Tier 2A: deterministic NIAH depth-grid & Multi-Needle causality and strict train/eval tag disjointness" {
+    const allocator = testing.allocator;
+
+    // 1. Strict case-insensitive disjointness between train and eval tag namespaces
+    for (conversion.metal_distill.NEEDLE_TRAIN_TAGS) |tt| {
+        for (conversion.metal_distill.NEEDLE_EVAL_TAGS) |et| {
+            try testing.expect(!std.ascii.eqlIgnoreCase(tt, et));
+        }
+    }
+
+    const tok = model.Tokenizer{ .byte = .{} };
+    const haystack = try allocator.alloc(u32, 16384);
+    defer allocator.free(haystack);
+    const prose = "The quick brown fox jumps over the lazy dog in a quiet valley of tall pines. ";
+    for (0..haystack.len) |i| {
+        haystack[i] = prose[i % prose.len];
+    }
+
+    const swa_w: u32 = 128;
+    const meta_stride: usize = 16;
+
+    // 2. Verify NIAH depth grid across 1K, 2K, 4K, 8K x 10%, 30%, 50%, 70%, 90%
+    const lengths = [_]usize{ 1024, 2048, 4096, 8192 };
+    const depths = [_]usize{ 10, 30, 50, 70, 90 };
+    for (lengths) |seq_len| {
+        for (depths) |d_pct| {
+            const seed = 0xD157_0001 + @as(u64, seq_len) * 100 + @as(u64, d_pct);
+            var eval_set = try conversion.metal_distill.buildNiahDepthTrials(
+                allocator,
+                &tok,
+                haystack,
+                seq_len,
+                d_pct,
+                2,
+                swa_w,
+                meta_stride,
+                seed,
+                true,
+            );
+            defer eval_set.deinit();
+
+            var eval_set_rep = try conversion.metal_distill.buildNiahDepthTrials(
+                allocator,
+                &tok,
+                haystack,
+                seq_len,
+                d_pct,
+                2,
+                swa_w,
+                meta_stride,
+                seed,
+                true,
+            );
+            defer eval_set_rep.deinit();
+
+            var train_set = try conversion.metal_distill.buildNiahDepthTrials(
+                allocator,
+                &tok,
+                haystack,
+                seq_len,
+                d_pct,
+                2,
+                swa_w,
+                meta_stride,
+                seed,
+                false,
+            );
+            defer train_set.deinit();
+
+            for (eval_set.trials, eval_set_rep.trials) |tr, tr2| {
+                try testing.expectEqual(seq_len, tr.tokens.len);
+                try testing.expectEqualSlices(u32, tr.tokens, tr2.tokens);
+                try testing.expect(tr.distance >= 160);
+                try testing.expect(tr.distance > swa_w);
+                try testing.expectEqualSlices(
+                    u32,
+                    tr.tokens[tr.needle_code_start .. tr.needle_code_start + tr.needle_code_len],
+                    tr.tokens[tr.answer_start .. tr.answer_start + tr.answer_len],
+                );
+                const q_meta = (tr.answer_start - 1) / meta_stride;
+                const elig = photon.ops.eligibleRecallBlockCount(q_meta, meta_stride, swa_w);
+                const blk_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride;
+                try testing.expect(blk_end < elig);
+
+                const decoded = try tok.decode(allocator, tr.tokens);
+                defer allocator.free(decoded);
+                for (conversion.metal_distill.NEEDLE_TRAIN_TAGS) |tt| {
+                    try testing.expect(std.mem.indexOf(u8, decoded, tt) == null);
+                }
+            }
+            for (train_set.trials) |tr| {
+                const decoded = try tok.decode(allocator, tr.tokens);
+                defer allocator.free(decoded);
+                for (conversion.metal_distill.NEEDLE_EVAL_TAGS) |et| {
+                    try testing.expect(std.mem.indexOf(u8, decoded, et) == null);
+                }
+            }
+        }
+    }
+
+    // 3. Verify 2-Fact Multi-Needle causality, verbatim codes, block eligibility, and tag disjointness at 2K & 4K
+    for ([_]usize{ 2048, 4096 }) |seq_len| {
+        var mset = try conversion.metal_distill.buildMultiNeedleTrials(
+            allocator,
+            &tok,
+            haystack,
+            seq_len,
+            4,
+            swa_w,
+            meta_stride,
+            0xD157_2001 + @as(u64, seq_len),
+            true,
+        );
+        defer mset.deinit();
+
+        for (mset.trials) |tr| {
+            try testing.expectEqual(seq_len, tr.tokens.len);
+            try testing.expect(tr.distance1 >= 160 and tr.distance2 >= 160);
+            try testing.expect(tr.needle2_code_start > tr.needle1_code_start + tr.needle1_code_len);
+            try testing.expect(tr.answer2_start > tr.answer1_start + tr.answer1_len);
+            try testing.expectEqualSlices(
+                u32,
+                tr.tokens[tr.needle1_code_start .. tr.needle1_code_start + tr.needle1_code_len],
+                tr.tokens[tr.answer1_start .. tr.answer1_start + tr.answer1_len],
+            );
+            try testing.expectEqualSlices(
+                u32,
+                tr.tokens[tr.needle2_code_start .. tr.needle2_code_start + tr.needle2_code_len],
+                tr.tokens[tr.answer2_start .. tr.answer2_start + tr.answer2_len],
+            );
+            const q1_meta = (tr.answer1_start - 1) / meta_stride;
+            const elig1 = photon.ops.eligibleRecallBlockCount(q1_meta, meta_stride, swa_w);
+            try testing.expect((tr.needle1_code_start + tr.needle1_code_len - 1) / meta_stride < elig1);
+            try testing.expect((tr.needle2_code_start + tr.needle2_code_len - 1) / meta_stride < elig1);
+
+            const decoded = try tok.decode(allocator, tr.tokens);
+            defer allocator.free(decoded);
+            for (conversion.metal_distill.NEEDLE_TRAIN_TAGS) |tt| {
+                try testing.expect(std.mem.indexOf(u8, decoded, tt) == null);
+            }
+        }
+    }
 }

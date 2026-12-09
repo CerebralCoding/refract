@@ -2105,6 +2105,189 @@ kernel void causal_sdpa_kv_i8_prefill_mma_f32(
 }
 
 // ---------------------------------------------------------------------------
+// 18b. Tiled simdgroup_float8x8 FlashAttention-2 FP32 Causal SDPA Prefill
+//      Grid: (n_heads, ceil(q_len / 32), 1); TG: (128, 1, 1) = 4 SIMD-groups.
+//      32x KV DRAM reuse in 20 KiB threadgroup SRAM; exact online softmax.
+// ---------------------------------------------------------------------------
+
+kernel void causal_sdpa_prefill_mma_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_cache [[buffer(1)]],
+    device const float* v_cache [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant CausalSdpaParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    (void)tid;
+    const uint head = tg_id.x;
+    const uint q_tg_start = tg_id.y * 32u;
+    if (head >= params.n_heads || q_tg_start >= params.q_len || params.head_dim > 64u) {
+        return;
+    }
+
+    const uint group_size = params.n_heads / params.n_kv_heads;
+    const uint kv_head = head / group_size;
+    const uint q_sg_start = q_tg_start + simd_id * 8u;
+    const uint q_tg_end = min(params.q_len, q_tg_start + 32u);
+    const uint max_valid_kv = min(params.kv_len, params.q_pos_offset + q_tg_end);
+    const uint d_pad = (params.head_dim + 7u) & ~7u;
+    const uint d_blocks = d_pad >> 3;
+
+    const size_t kv_stride = (size_t)params.n_kv_heads * (size_t)params.head_dim;
+    const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
+
+    threadgroup float kv_tile[32][64];
+    threadgroup float s_tile[4][8][32];
+    threadgroup float o_tile[4][8][64];
+
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint q_idx = q_sg_start + r;
+        const bool vq = (q_idx < params.q_len);
+        const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
+        for (uint d = simd_lane; d < d_pad; d += 32u) {
+            o_tile[simd_id][r][d] = (vq && d < params.head_dim) ? (q[q_base + d] * params.scale) : 0.0f;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 q_mat[8];
+    simdgroup_float8x8 o_mat[8];
+    for (uint db = 0u; db < d_blocks; ++db) {
+        simdgroup_load(q_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+        o_mat[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float m_i[8];
+    float l_i[8];
+    uint valid_kv_row[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        m_i[r] = -FLT_MAX;
+        l_i[r] = 0.0f;
+        const uint q_idx = q_sg_start + r;
+        valid_kv_row[r] = (q_idx < params.q_len) ? min(params.kv_len, params.q_pos_offset + q_idx + 1u) : 0u;
+    }
+
+    for (uint tile_start = 0u; tile_start < max_valid_kv; tile_start += 32u) {
+        const uint tile_len = min(32u, max_valid_kv - tile_start);
+
+        for (uint tk = simd_id; tk < 32u; tk += 4u) {
+            if (tk < tile_len) {
+                const uint k_pos = tile_start + tk;
+                const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = (d < params.head_dim) ? k_cache[kv_base + d] : 0.0f;
+                }
+            } else {
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            simdgroup_float8x8 acc_s = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_float8x8 k_sub;
+                simdgroup_load(k_sub, &kv_tile[kb * 8u][db * 8u], 64u, ulong2(0u, 0u), true);
+                simdgroup_multiply_accumulate(acc_s, q_mat[db], k_sub, acc_s);
+            }
+            simdgroup_store(acc_s, &s_tile[simd_id][0][kb * 8u], 32u);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float rescale_row[8];
+        bool need_rescale = false;
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint my_tile_len = (valid_kv_row[r] > tile_start) ? min(tile_len, valid_kv_row[r] - tile_start) : 0u;
+            if (my_tile_len > 0u) {
+                const float s = (simd_lane < my_tile_len) ? s_tile[simd_id][r][simd_lane] : -FLT_MAX;
+                const float tile_max = simd_max(s);
+                const float new_max = (l_i[r] > 0.0f) ? max(m_i[r], tile_max) : tile_max;
+                const float rs = (l_i[r] > 0.0f) ? exp(m_i[r] - new_max) : 0.0f;
+                const float w = (simd_lane < my_tile_len) ? exp(s - new_max) : 0.0f;
+                const float tile_sum = simd_sum(w);
+                s_tile[simd_id][r][simd_lane] = w;
+                if (l_i[r] > 0.0f && rs != 1.0f) {
+                    need_rescale = true;
+                }
+                rescale_row[r] = (l_i[r] > 0.0f) ? rs : 1.0f;
+                l_i[r] = l_i[r] * rs + tile_sum;
+                m_i[r] = new_max;
+            } else {
+                s_tile[simd_id][r][simd_lane] = 0.0f;
+                rescale_row[r] = 1.0f;
+            }
+        }
+
+        if (need_rescale) {
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_store(o_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = 0u; r < 8u; ++r) {
+                const float rs = rescale_row[r];
+                if (rs != 1.0f) {
+                    for (uint d = simd_lane; d < d_pad; d += 32u) {
+                        o_tile[simd_id][r][d] *= rs;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_load(o_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint tk = simd_id; tk < 32u; tk += 4u) {
+            if (tk < tile_len) {
+                const uint k_pos = tile_start + tk;
+                const size_t kv_base = (size_t)k_pos * kv_stride + kv_head_off;
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = (d < params.head_dim) ? v_cache[kv_base + d] : 0.0f;
+                }
+            } else {
+                for (uint d = simd_lane; d < d_pad; d += 32u) {
+                    kv_tile[tk][d] = 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kb = 0u; kb < 4u; ++kb) {
+            simdgroup_float8x8 p_sub;
+            simdgroup_load(p_sub, &s_tile[simd_id][0][kb * 8u], 32u);
+            for (uint db = 0u; db < d_blocks; ++db) {
+                simdgroup_float8x8 v_sub;
+                simdgroup_load(v_sub, &kv_tile[kb * 8u][db * 8u], 64u);
+                simdgroup_multiply_accumulate(o_mat[db], p_sub, v_sub, o_mat[db]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint db = 0u; db < d_blocks; ++db) {
+        simdgroup_store(o_mat[db], &o_tile[simd_id][0][db * 8u], 64u);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint q_idx = q_sg_start + r;
+        if (q_idx < params.q_len) {
+            const float inv_l = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;
+            const size_t q_base = ((size_t)q_idx * (size_t)params.n_heads + (size_t)head) * (size_t)params.head_dim;
+            for (uint d = simd_lane; d < params.head_dim; d += 32u) {
+                out[q_base + d] = o_tile[simd_id][r][d] * inv_l;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 19. Indexed Per-Block RoPE for Sparse Fine-Block Recall Materialization (ADR-0007)
 //     Grid: (half_dim, n_heads, num_blocks * block_len)
 //     Row `bi * block_len + b` gets exact global RoPE position `block_rope_starts[bi] + b`.

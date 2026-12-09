@@ -351,6 +351,7 @@ pub const PhotonKernelLib = struct {
     matvec_small_m_f32: Pipeline,
     matmul_f32: Pipeline,
     causal_sdpa_f32: Pipeline,
+    causal_sdpa_prefill_mma_f32: Pipeline,
     chunk_concat_f32: Pipeline,
     converter_proj_f32: Pipeline,
     kv_cache_append_f32: Pipeline,
@@ -429,6 +430,8 @@ pub const PhotonKernelLib = struct {
         errdefer causal_sdpa_kv_i8_prefill_f32.deinit();
         var causal_sdpa_kv_i8_prefill_mma_f32 = try library.createPipeline("causal_sdpa_kv_i8_prefill_mma_f32");
         errdefer causal_sdpa_kv_i8_prefill_mma_f32.deinit();
+        var causal_sdpa_prefill_mma_f32 = try library.createPipeline("causal_sdpa_prefill_mma_f32");
+        errdefer causal_sdpa_prefill_mma_f32.deinit();
 
         var kv_ring_append_f32 = try library.createPipeline("kv_ring_append_f32");
         errdefer kv_ring_append_f32.deinit();
@@ -475,6 +478,7 @@ pub const PhotonKernelLib = struct {
             .matvec_small_m_f32 = matvec_small_m_f32,
             .matmul_f32 = matmul_f32,
             .causal_sdpa_f32 = causal_sdpa_f32,
+            .causal_sdpa_prefill_mma_f32 = causal_sdpa_prefill_mma_f32,
             .chunk_concat_f32 = chunk_concat_f32,
             .converter_proj_f32 = converter_proj_f32,
             .kv_cache_append_f32 = kv_cache_append_f32,
@@ -517,6 +521,7 @@ pub const PhotonKernelLib = struct {
         self.kv_cache_append_f32.deinit();
         self.converter_proj_f32.deinit();
         self.chunk_concat_f32.deinit();
+        self.causal_sdpa_prefill_mma_f32.deinit();
         self.causal_sdpa_f32.deinit();
         self.matmul_f32.deinit();
         self.matvec_small_m_f32.deinit();
@@ -874,6 +879,18 @@ pub const PhotonKernelLib = struct {
             .q_pos_offset = try checkedU32(q_pos_offset),
             .scale = scale,
         };
+
+        if (q_len >= 16 and kv_len >= 128 and head_dim <= 64) {
+            const q_blocks = (q_len + 31) / 32;
+            try enc.dispatchThreadgroups(
+                &self.causal_sdpa_prefill_mma_f32,
+                .{ @intCast(n_heads), @intCast(q_blocks), 1 },
+                .{ 128, 1, 1 },
+                &.{ q.binding(0), k_cache.binding(1), v_cache.binding(2), out.binding(3) },
+                &.{BytesBinding.fromValue(CausalSdpaParams, &params, 4)},
+            );
+            return;
+        }
 
         try enc.dispatchThreadgroups(
             &self.causal_sdpa_f32,
