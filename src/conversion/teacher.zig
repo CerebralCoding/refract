@@ -297,6 +297,7 @@ fn jsonF32(val: std.json.Value) ?f32 {
 
 const VEC_LEN: usize = 8;
 const VecF32 = @Vector(VEC_LEN, f32);
+const VecF64 = @Vector(VEC_LEN, f64);
 
 /// Returns a bounded thread count suitable for Apple Silicon (`1 .. min(cpu_count, max_threads)`).
 pub fn defaultThreadCount(max_threads: usize) usize {
@@ -330,53 +331,53 @@ pub fn linearForwardRange(
             const w2 = weight[(o + 2) * in_dim ..][0..in_dim];
             const w3 = weight[(o + 3) * in_dim ..][0..in_dim];
 
-            var a0: VecF32 = @splat(0.0);
-            var a1: VecF32 = @splat(0.0);
-            var a2: VecF32 = @splat(0.0);
-            var a3: VecF32 = @splat(0.0);
+            var a0: VecF64 = @splat(0.0);
+            var a1: VecF64 = @splat(0.0);
+            var a2: VecF64 = @splat(0.0);
+            var a3: VecF64 = @splat(0.0);
 
             var k: usize = 0;
             while (k < vec_end) : (k += VEC_LEN) {
-                const vx: VecF32 = x_row[k..][0..VEC_LEN].*;
-                a0 = @mulAdd(VecF32, vx, w0[k..][0..VEC_LEN].*, a0);
-                a1 = @mulAdd(VecF32, vx, w1[k..][0..VEC_LEN].*, a1);
-                a2 = @mulAdd(VecF32, vx, w2[k..][0..VEC_LEN].*, a2);
-                a3 = @mulAdd(VecF32, vx, w3[k..][0..VEC_LEN].*, a3);
+                const vx: VecF64 = @floatCast(@as(VecF32, x_row[k..][0..VEC_LEN].*));
+                a0 = @mulAdd(VecF64, vx, @floatCast(@as(VecF32, w0[k..][0..VEC_LEN].*)), a0);
+                a1 = @mulAdd(VecF64, vx, @floatCast(@as(VecF32, w1[k..][0..VEC_LEN].*)), a1);
+                a2 = @mulAdd(VecF64, vx, @floatCast(@as(VecF32, w2[k..][0..VEC_LEN].*)), a2);
+                a3 = @mulAdd(VecF64, vx, @floatCast(@as(VecF32, w3[k..][0..VEC_LEN].*)), a3);
             }
 
-            var s0: f32 = (if (bias) |b| b[o + 0] else 0.0) + @reduce(.Add, a0);
-            var s1: f32 = (if (bias) |b| b[o + 1] else 0.0) + @reduce(.Add, a1);
-            var s2: f32 = (if (bias) |b| b[o + 2] else 0.0) + @reduce(.Add, a2);
-            var s3: f32 = (if (bias) |b| b[o + 3] else 0.0) + @reduce(.Add, a3);
+            var s0: f64 = (if (bias) |b| @as(f64, @floatCast(b[o + 0])) else 0.0) + @reduce(.Add, a0);
+            var s1: f64 = (if (bias) |b| @as(f64, @floatCast(b[o + 1])) else 0.0) + @reduce(.Add, a1);
+            var s2: f64 = (if (bias) |b| @as(f64, @floatCast(b[o + 2])) else 0.0) + @reduce(.Add, a2);
+            var s3: f64 = (if (bias) |b| @as(f64, @floatCast(b[o + 3])) else 0.0) + @reduce(.Add, a3);
 
             while (k < in_dim) : (k += 1) {
-                const xv = x_row[k];
-                s0 += xv * w0[k];
-                s1 += xv * w1[k];
-                s2 += xv * w2[k];
-                s3 += xv * w3[k];
+                const xv: f64 = @floatCast(x_row[k]);
+                s0 += xv * @as(f64, @floatCast(w0[k]));
+                s1 += xv * @as(f64, @floatCast(w1[k]));
+                s2 += xv * @as(f64, @floatCast(w2[k]));
+                s3 += xv * @as(f64, @floatCast(w3[k]));
             }
 
-            out_row[o + 0] = s0;
-            out_row[o + 1] = s1;
-            out_row[o + 2] = s2;
-            out_row[o + 3] = s3;
+            out_row[o + 0] = @floatCast(s0);
+            out_row[o + 1] = @floatCast(s1);
+            out_row[o + 2] = @floatCast(s2);
+            out_row[o + 3] = @floatCast(s3);
         }
 
         while (o < o_end) : (o += 1) {
             const w_row = weight[o * in_dim ..][0..in_dim];
-            var v_acc: VecF32 = @splat(0.0);
+            var v_acc: VecF64 = @splat(0.0);
             var k: usize = 0;
             while (k < vec_end) : (k += VEC_LEN) {
-                const vx: VecF32 = x_row[k..][0..VEC_LEN].*;
-                const vw: VecF32 = w_row[k..][0..VEC_LEN].*;
-                v_acc = @mulAdd(VecF32, vx, vw, v_acc);
+                const vx: VecF64 = @floatCast(@as(VecF32, x_row[k..][0..VEC_LEN].*));
+                const vw: VecF64 = @floatCast(@as(VecF32, w_row[k..][0..VEC_LEN].*));
+                v_acc = @mulAdd(VecF64, vx, vw, v_acc);
             }
-            var acc: f32 = (if (bias) |b| b[o] else 0.0) + @reduce(.Add, v_acc);
+            var acc: f64 = (if (bias) |b| @as(f64, @floatCast(b[o])) else 0.0) + @reduce(.Add, v_acc);
             while (k < in_dim) : (k += 1) {
-                acc += x_row[k] * w_row[k];
+                acc += @as(f64, @floatCast(x_row[k])) * @as(f64, @floatCast(w_row[k]));
             }
-            out_row[o] = acc;
+            out_row[o] = @floatCast(acc);
         }
     }
 }
@@ -797,7 +798,7 @@ fn teacherLayerForward(
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
 
     // 1. Attention sublayer
-    training.autograd.rmsNormRowsForward(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed, null);
+    photon.ops.rmsNormRows(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed);
     linearForwardParallel(normed, try layer.w_q.asSliceConst(f32), null, seq_len, d, q_dim, q_buf, num_threads);
     linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_buf, num_threads);
     linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf, num_threads);
@@ -841,7 +842,7 @@ fn teacherLayerForward(
     for (0..seq_len * d) |i| h[i] += sub_out[i];
 
     // 2. SwiGLU FFN sublayer
-    training.autograd.rmsNormRowsForward(h, try layer.ffn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed, null);
+    photon.ops.rmsNormRows(h, try layer.ffn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed);
     linearForwardParallel(normed, try layer.w_gate.asSliceConst(f32), null, seq_len, d, cfg.d_ff, gate, num_threads);
     linearForwardParallel(normed, try layer.w_up.asSliceConst(f32), null, seq_len, d, cfg.d_ff, up, num_threads);
 
@@ -925,7 +926,7 @@ pub fn forwardLogitsWithCapture(
     }
 
     if (logits_out) |lo| {
-        training.autograd.rmsNormRowsForward(h, try weights.final_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed, null);
+        photon.ops.rmsNormRows(h, try weights.final_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed);
         linearForwardParallel(
             normed,
             try weights.lmHeadTensor().asSliceConst(f32),
@@ -1130,7 +1131,7 @@ pub fn teacherCachedStep(
     try photon.ops.embedLookup(tokens, try weights.embed_tokens.asSliceConst(f32), cfg.vocab_size, d, h);
 
     for (weights.layers, 0..) |*layer, li| {
-        training.autograd.rmsNormRowsForward(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed, null);
+        photon.ops.rmsNormRows(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed);
         linearForwardParallel(normed, try layer.w_q.asSliceConst(f32), null, seq_len, d, q_dim, q_buf, num_threads);
         linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_buf, num_threads);
         linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf, num_threads);
@@ -1179,7 +1180,7 @@ pub fn teacherCachedStep(
         linearForwardParallel(ctx_buf, try layer.w_o.asSliceConst(f32), null, seq_len, q_dim, d, sub_out, num_threads);
         for (0..seq_len * d) |i| h[i] += sub_out[i];
 
-        training.autograd.rmsNormRowsForward(h, try layer.ffn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed, null);
+        photon.ops.rmsNormRows(h, try layer.ffn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed);
         linearForwardParallel(normed, try layer.w_gate.asSliceConst(f32), null, seq_len, d, cfg.d_ff, gate, num_threads);
         linearForwardParallel(normed, try layer.w_up.asSliceConst(f32), null, seq_len, d, cfg.d_ff, up, num_threads);
         for (0..seq_len * cfg.d_ff) |i| {
@@ -1195,7 +1196,7 @@ pub fn teacherCachedStep(
     // Only project the last position's hidden state to vocab logits.
     const last_h = h[(seq_len - 1) * d ..][0..d];
     const last_normed = normed[0..d];
-    training.autograd.rmsNormRowsForward(last_h, try weights.final_norm.asSliceConst(f32), cfg.norm_eps, 1, d, last_normed, null);
+    photon.ops.rmsNormRows(last_h, try weights.final_norm.asSliceConst(f32), cfg.norm_eps, 1, d, last_normed);
     linearForwardParallel(
         last_normed,
         try weights.lmHeadTensor().asSliceConst(f32),

@@ -1,0 +1,1448 @@
+const std = @import("std");
+const refract = @import("refract");
+
+const core = refract.core;
+const model = refract.model;
+const metal = refract.metal;
+const generation = refract.generation;
+const conversion = refract.conversion;
+
+const Device = metal.Device;
+const Buffer = metal.Buffer;
+const ComputeEncoder = metal.ComputeEncoder;
+const BufferSlice = metal.BufferSlice;
+const PhotonKernelLib = metal.PhotonKernelLib;
+const Int8KernelLib = metal.int8_kernels.Int8KernelLib;
+const MetalKvCache = metal.MetalKvCache;
+const KvCacheBuffers = metal.KvCacheBuffers;
+const KvPrecision = metal.KvPrecision;
+const WeightPrecision = metal.photon_weights.WeightPrecision;
+const MetalLinearWeight = metal.photon_weights.MetalLinearWeight;
+const MatrixOffset = metal.photon_weights.MatrixOffset;
+const LayerOffsets = metal.photon_weights.LayerOffsets;
+const MetalTransformerLayerWeights = metal.photon_weights.MetalTransformerLayerWeights;
+const TransformerScratchBuffers = metal.TransformerScratchBuffers;
+const TransformerLayerConfig = metal.TransformerLayerConfig;
+const SafetensorsFile = model.SafetensorsFile;
+const TeacherConfig = conversion.TeacherConfig;
+const TeacherWeights = conversion.TeacherWeights;
+const TeacherKvCache = conversion.TeacherKvCache;
+const NeedleTrial = conversion.metal_distill.NeedleTrial;
+
+const SLICE_ALIGN_F32: u64 = 16;
+const SLICE_ALIGN_I8: u64 = 64;
+pub const PREFILL_CHUNK_TOKENS: usize = 512;
+
+fn alignUp(val: u64, alignment: u64) u64 {
+    return (val + alignment - 1) & ~(alignment - 1);
+}
+
+fn sliceAlignFor(precision: WeightPrecision) u64 {
+    return if (precision.isQuantizedI8()) SLICE_ALIGN_I8 else SLICE_ALIGN_F32;
+}
+
+const WeightLayoutBuilder = struct {
+    precision: WeightPrecision,
+    slice_align: u64,
+    cursor: u64 = 0,
+    tensor_bytes: u64 = 0,
+    fp32_reference_bytes: u64 = 0,
+    linear_fp32_bytes: u64 = 0,
+    linear_quantized_bytes: u64 = 0,
+    quantized_matrix_count: usize = 0,
+
+    fn init(precision: WeightPrecision) WeightLayoutBuilder {
+        return .{
+            .precision = precision,
+            .slice_align = sliceAlignFor(precision),
+        };
+    }
+
+    fn reserveRaw(self: *WeightLayoutBuilder, bytes: u64) !u64 {
+        const aligned = alignUp(self.cursor, self.slice_align);
+        const end = std.math.add(u64, aligned, bytes) catch return error.ByteSizeOverflow;
+        self.cursor = end;
+        return aligned;
+    }
+
+    fn reserveF32(self: *WeightLayoutBuilder, elems: usize) !u64 {
+        const bytes: u64 = @intCast(std.math.mul(usize, elems, @sizeOf(f32)) catch return error.ByteSizeOverflow);
+        const off = try self.reserveRaw(bytes);
+        self.tensor_bytes += bytes;
+        self.fp32_reference_bytes += bytes;
+        return off;
+    }
+
+    fn reserveLinear(self: *WeightLayoutBuilder, rows: usize, cols: usize) !MatrixOffset {
+        const elems = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
+        const fp32_bytes: u64 = @intCast(std.math.mul(usize, elems, @sizeOf(f32)) catch return error.ByteSizeOverflow);
+        if (!self.precision.isQuantizedI8()) {
+            const data_off = try self.reserveRaw(fp32_bytes);
+            self.tensor_bytes += fp32_bytes;
+            self.fp32_reference_bytes += fp32_bytes;
+            return .{ .data = data_off, .scales = 0 };
+        }
+        const i8_bytes: u64 = @intCast(elems);
+        const scale_bytes: u64 = @intCast(std.math.mul(usize, rows, @sizeOf(f32)) catch return error.ByteSizeOverflow);
+        const data_off = try self.reserveRaw(i8_bytes);
+        const scale_off = try self.reserveRaw(scale_bytes);
+        const q_bytes = i8_bytes + scale_bytes;
+        self.tensor_bytes += q_bytes;
+        self.fp32_reference_bytes += fp32_bytes;
+        self.linear_fp32_bytes += fp32_bytes;
+        self.linear_quantized_bytes += q_bytes;
+        self.quantized_matrix_count += 1;
+        return .{ .data = data_off, .scales = scale_off };
+    }
+
+    fn totalBytes(self: WeightLayoutBuilder) usize {
+        return @intCast(@max(alignUp(self.cursor, self.slice_align), self.slice_align));
+    }
+};
+
+fn writeF32SliceAt(dst_bytes: []u8, offset: u64, values: []const f32) !void {
+    const src = std.mem.sliceAsBytes(values);
+    const off: usize = @intCast(offset);
+    if (off + src.len > dst_bytes.len) return error.BufferTooSmall;
+    @memcpy(dst_bytes[off .. off + src.len], src);
+}
+
+fn writeLinearF32At(
+    allocator: std.mem.Allocator,
+    dst_bytes: []u8,
+    offset: MatrixOffset,
+    precision: WeightPrecision,
+    values: []const f32,
+    rows: usize,
+    cols: usize,
+) !void {
+    if (!precision.isQuantizedI8()) {
+        return writeF32SliceAt(dst_bytes, offset.data, values);
+    }
+    var q = try core.quant.quantizeRowWiseI8(allocator, values, rows, cols);
+    defer q.deinit();
+
+    const data_src = std.mem.sliceAsBytes(q.data);
+    const data_off: usize = @intCast(offset.data);
+    if (data_off + data_src.len > dst_bytes.len) return error.BufferTooSmall;
+    @memcpy(dst_bytes[data_off .. data_off + data_src.len], data_src);
+
+    const scale_src = std.mem.sliceAsBytes(q.scales);
+    const scale_off: usize = @intCast(offset.scales);
+    if (scale_off + scale_src.len > dst_bytes.len) return error.BufferTooSmall;
+    @memcpy(dst_bytes[scale_off .. scale_off + scale_src.len], scale_src);
+}
+
+fn loadSafetensorsCheckedF32(
+    sf: *const SafetensorsFile,
+    name: []const u8,
+    expected_shape: []const usize,
+    scratch_f32: []f32,
+) ![]const f32 {
+    const info = sf.findTensor(name) orelse return error.TensorNotFound;
+    if (info.shape.len != expected_shape.len) return error.ShapeMismatch;
+    var expected_numel: usize = 1;
+    for (info.shape, expected_shape) |actual, expected| {
+        if (actual != expected) return error.ShapeMismatch;
+        expected_numel *= expected;
+    }
+    if (expected_numel > scratch_f32.len) return error.BufferTooSmall;
+    const dst = scratch_f32[0..expected_numel];
+    try sf.copyTensorAsF32(name, dst);
+    return dst;
+}
+
+fn fmtLayerName(buf: *[128]u8, comptime fmt: []const u8, layer_idx: usize) []const u8 {
+    return std.fmt.bufPrint(buf, fmt, .{layer_idx}) catch unreachable;
+}
+
+/// GPU-resident flat `LlamaForCausalLM` weights (benchmark-only).
+/// Supports exact FP32 (`.f32`) and symmetric per-row INT8 (`.i8_row`, `.i8_row_f16` / `i8-nax16`),
+/// using the exact same weight layout and quantization scheme as `MetalPhotonWeights`.
+pub const VanillaMetalWeights = struct {
+    allocator: std.mem.Allocator,
+    config: TeacherConfig,
+    precision: WeightPrecision,
+    buf: Buffer,
+    embed_offset: u64,
+    lm_head_offset: MatrixOffset,
+    layers: []LayerOffsets,
+    final_norm_offset: u64,
+    tensor_bytes: u64,
+    fp32_reference_bytes: u64,
+    linear_fp32_bytes: u64,
+    linear_quantized_bytes: u64,
+    quantized_matrix_count: usize,
+
+    const Plan = struct {
+        builder: WeightLayoutBuilder,
+        embed_offset: u64,
+        lm_head_offset: MatrixOffset,
+        layers: []LayerOffsets,
+        final_norm_offset: u64,
+
+        fn init(allocator: std.mem.Allocator, cfg: *const TeacherConfig, precision: WeightPrecision) !Plan {
+            var b = WeightLayoutBuilder.init(precision);
+            const d = cfg.d_model;
+            const q_dim = cfg.n_heads * cfg.head_dim;
+            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+            const ff = cfg.d_ff;
+
+            const embed_offset = try b.reserveF32(cfg.vocab_size * d);
+            const layers = try allocator.alloc(LayerOffsets, cfg.n_layers);
+            errdefer allocator.free(layers);
+
+            for (layers) |*lo| {
+                lo.* = .{
+                    .attn_norm = try b.reserveF32(d),
+                    .w_q = try b.reserveLinear(q_dim, d),
+                    .w_k = try b.reserveLinear(kv_dim, d),
+                    .w_v = try b.reserveLinear(kv_dim, d),
+                    .w_o = try b.reserveLinear(d, q_dim),
+                    .ffn_norm = try b.reserveF32(d),
+                    .w_gate = try b.reserveLinear(ff, d),
+                    .w_up = try b.reserveLinear(ff, d),
+                    .w_down = try b.reserveLinear(d, ff),
+                };
+            }
+            const final_norm_offset = try b.reserveF32(d);
+            // In FP32 with tied embeddings, share the exact embed_tokens slice; in INT8, store
+            // per-row quantized lm_head alongside FP32 embed_tokens (identical to MetalPhotonWeights).
+            const lm_head_offset: MatrixOffset = if (!precision.isQuantizedI8() and cfg.tie_word_embeddings)
+                .{ .data = embed_offset, .scales = 0 }
+            else
+                try b.reserveLinear(cfg.vocab_size, d);
+
+            return .{
+                .builder = b,
+                .embed_offset = embed_offset,
+                .lm_head_offset = lm_head_offset,
+                .layers = layers,
+                .final_norm_offset = final_norm_offset,
+            };
+        }
+    };
+
+    pub fn uploadFromDir(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        device: *Device,
+        dir_path: []const u8,
+        precision: WeightPrecision,
+    ) !VanillaMetalWeights {
+        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+        defer dir.close(io);
+
+        const cfg_bytes = try dir.readFileAlloc(io, "config.json", allocator, .unlimited);
+        defer allocator.free(cfg_bytes);
+        const cfg = try TeacherConfig.parseConfigJson(allocator, cfg_bytes);
+
+        var sf = try SafetensorsFile.openFile(allocator, dir, io, "model.safetensors");
+        defer sf.deinit();
+
+        return uploadFromSafetensors(allocator, device, &sf, cfg, precision);
+    }
+
+    pub fn uploadFromSafetensors(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        sf: *const SafetensorsFile,
+        cfg: TeacherConfig,
+        precision: WeightPrecision,
+    ) !VanillaMetalWeights {
+        try cfg.validate();
+        const plan = try Plan.init(allocator, &cfg, precision);
+        errdefer allocator.free(plan.layers);
+
+        const total_bytes = plan.builder.totalBytes();
+        var staging = try device.allocShared(total_bytes);
+        defer staging.deinit();
+        const dst_bytes = try staging.asBytesMut();
+        @memset(dst_bytes, 0);
+
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const ff = cfg.d_ff;
+        const max_elems = @max(cfg.vocab_size * d, @max(ff * d, q_dim * d));
+        const tmp_f32 = try allocator.alloc(f32, max_elems);
+        defer allocator.free(tmp_f32);
+
+        // Embeddings (FP32) + tied/untied lm_head
+        const emb_vals = try loadSafetensorsCheckedF32(sf, "model.embed_tokens.weight", &.{ cfg.vocab_size, d }, tmp_f32);
+        try writeF32SliceAt(dst_bytes, plan.embed_offset, emb_vals);
+        if (precision.isQuantizedI8() or !cfg.tie_word_embeddings) {
+            if (!cfg.tie_word_embeddings and sf.findTensor("lm_head.weight") != null) {
+                const head_vals = try loadSafetensorsCheckedF32(sf, "lm_head.weight", &.{ cfg.vocab_size, d }, tmp_f32);
+                try writeLinearF32At(allocator, dst_bytes, plan.lm_head_offset, precision, head_vals, cfg.vocab_size, d);
+            } else {
+                try writeLinearF32At(allocator, dst_bytes, plan.lm_head_offset, precision, emb_vals, cfg.vocab_size, d);
+            }
+        }
+
+        // Final RMSNorm
+        const fnorm_vals = try loadSafetensorsCheckedF32(sf, "model.norm.weight", &.{d}, tmp_f32);
+        try writeF32SliceAt(dst_bytes, plan.final_norm_offset, fnorm_vals);
+
+        // Transformer layers
+        var name_buf: [128]u8 = undefined;
+        for (plan.layers, 0..) |lo, i| {
+            const an = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.input_layernorm.weight", i), &.{d}, tmp_f32);
+            try writeF32SliceAt(dst_bytes, lo.attn_norm, an);
+
+            const wq = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", i), &.{ q_dim, d }, tmp_f32);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_q, precision, wq, q_dim, d);
+
+            const wk = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.k_proj.weight", i), &.{ kv_dim, d }, tmp_f32);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_k, precision, wk, kv_dim, d);
+
+            const wv = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.v_proj.weight", i), &.{ kv_dim, d }, tmp_f32);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_v, precision, wv, kv_dim, d);
+
+            const wo = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", i), &.{ d, q_dim }, tmp_f32);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_o, precision, wo, d, q_dim);
+
+            const fn_w = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.post_attention_layernorm.weight", i), &.{d}, tmp_f32);
+            try writeF32SliceAt(dst_bytes, lo.ffn_norm, fn_w);
+
+            const wg = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.mlp.gate_proj.weight", i), &.{ ff, d }, tmp_f32);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_gate, precision, wg, ff, d);
+
+            const wu = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.mlp.up_proj.weight", i), &.{ ff, d }, tmp_f32);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_up, precision, wu, ff, d);
+
+            const wd = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.mlp.down_proj.weight", i), &.{ d, ff }, tmp_f32);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_down, precision, wd, d, ff);
+        }
+
+        var priv = try device.allocPrivate(total_bytes);
+        errdefer priv.deinit();
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        try cmd.encodeBlitCopy(&staging, 0, &priv, 0, staging.logical_bytes);
+        _ = try cmd.commitAndWait(null, "vanilla_upload_weights");
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .precision = precision,
+            .buf = priv,
+            .embed_offset = plan.embed_offset,
+            .lm_head_offset = plan.lm_head_offset,
+            .layers = plan.layers,
+            .final_norm_offset = plan.final_norm_offset,
+            .tensor_bytes = plan.builder.tensor_bytes,
+            .fp32_reference_bytes = plan.builder.fp32_reference_bytes,
+            .linear_fp32_bytes = plan.builder.linear_fp32_bytes,
+            .linear_quantized_bytes = plan.builder.linear_quantized_bytes,
+            .quantized_matrix_count = plan.builder.quantized_matrix_count,
+        };
+    }
+
+    pub fn uploadFromTeacherWeights(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        tw: *const TeacherWeights,
+        precision: WeightPrecision,
+    ) !VanillaMetalWeights {
+        const cfg = tw.config;
+        const plan = try Plan.init(allocator, &cfg, precision);
+        errdefer allocator.free(plan.layers);
+
+        const total_bytes = plan.builder.totalBytes();
+        var staging = try device.allocShared(total_bytes);
+        defer staging.deinit();
+        const dst_bytes = try staging.asBytesMut();
+        @memset(dst_bytes, 0);
+
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const ff = cfg.d_ff;
+
+        try writeF32SliceAt(dst_bytes, plan.embed_offset, try tw.embed_tokens.asSliceConst(f32));
+        if (precision.isQuantizedI8() or !cfg.tie_word_embeddings) {
+            try writeLinearF32At(
+                allocator,
+                dst_bytes,
+                plan.lm_head_offset,
+                precision,
+                try tw.lmHeadTensor().asSliceConst(f32),
+                cfg.vocab_size,
+                d,
+            );
+        }
+        try writeF32SliceAt(dst_bytes, plan.final_norm_offset, try tw.final_norm.asSliceConst(f32));
+
+        for (tw.layers, plan.layers) |*layer, lo| {
+            try writeF32SliceAt(dst_bytes, lo.attn_norm, try layer.attn_norm.asSliceConst(f32));
+            try writeLinearF32At(allocator, dst_bytes, lo.w_q, precision, try layer.w_q.asSliceConst(f32), q_dim, d);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_k, precision, try layer.w_k.asSliceConst(f32), kv_dim, d);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_v, precision, try layer.w_v.asSliceConst(f32), kv_dim, d);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_o, precision, try layer.w_o.asSliceConst(f32), d, q_dim);
+            try writeF32SliceAt(dst_bytes, lo.ffn_norm, try layer.ffn_norm.asSliceConst(f32));
+            try writeLinearF32At(allocator, dst_bytes, lo.w_gate, precision, try layer.w_gate.asSliceConst(f32), ff, d);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_up, precision, try layer.w_up.asSliceConst(f32), ff, d);
+            try writeLinearF32At(allocator, dst_bytes, lo.w_down, precision, try layer.w_down.asSliceConst(f32), d, ff);
+        }
+
+        var priv = try device.allocPrivate(total_bytes);
+        errdefer priv.deinit();
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        try cmd.encodeBlitCopy(&staging, 0, &priv, 0, staging.logical_bytes);
+        _ = try cmd.commitAndWait(null, "vanilla_upload_weights");
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .precision = precision,
+            .buf = priv,
+            .embed_offset = plan.embed_offset,
+            .lm_head_offset = plan.lm_head_offset,
+            .layers = plan.layers,
+            .final_norm_offset = plan.final_norm_offset,
+            .tensor_bytes = plan.builder.tensor_bytes,
+            .fp32_reference_bytes = plan.builder.fp32_reference_bytes,
+            .linear_fp32_bytes = plan.builder.linear_fp32_bytes,
+            .linear_quantized_bytes = plan.builder.linear_quantized_bytes,
+            .quantized_matrix_count = plan.builder.quantized_matrix_count,
+        };
+    }
+
+    pub fn deinit(self: *VanillaMetalWeights) void {
+        self.buf.deinit();
+        self.allocator.free(self.layers);
+    }
+
+    pub fn embedTokens(self: *const VanillaMetalWeights) BufferSlice {
+        return BufferSlice.at(&self.buf, self.embed_offset);
+    }
+
+    pub fn finalNorm(self: *const VanillaMetalWeights) BufferSlice {
+        return BufferSlice.at(&self.buf, self.final_norm_offset);
+    }
+
+    pub fn lmHead(self: *const VanillaMetalWeights) MetalLinearWeight {
+        return self.lm_head_offset.linearWeight(&self.buf, self.precision);
+    }
+
+    pub fn layerWeights(self: *const VanillaMetalWeights, idx: usize) MetalTransformerLayerWeights {
+        const lo = self.layers[idx];
+        return .{
+            .attn_norm = BufferSlice.at(&self.buf, lo.attn_norm),
+            .w_q = lo.w_q.linearWeight(&self.buf, self.precision),
+            .w_k = lo.w_k.linearWeight(&self.buf, self.precision),
+            .w_v = lo.w_v.linearWeight(&self.buf, self.precision),
+            .w_o = lo.w_o.linearWeight(&self.buf, self.precision),
+            .ffn_norm = BufferSlice.at(&self.buf, lo.ffn_norm),
+            .w_gate = lo.w_gate.linearWeight(&self.buf, self.precision),
+            .w_up = lo.w_up.linearWeight(&self.buf, self.precision),
+            .w_down = lo.w_down.linearWeight(&self.buf, self.precision),
+        };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Arena Planner & Linear Dispatch (Exact Match to Refract MetalSession)
+// ---------------------------------------------------------------------------
+
+const ArenaPlanner = struct {
+    cursor: u64 = 0,
+
+    fn reserveFloats(self: *ArenaPlanner, elems: usize) !u64 {
+        const bytes: u64 = @intCast(std.math.mul(usize, elems, @sizeOf(f32)) catch return error.ByteSizeOverflow);
+        const aligned = alignUp(self.cursor, SLICE_ALIGN_F32);
+        const end = std.math.add(u64, aligned, bytes) catch return error.ByteSizeOverflow;
+        self.cursor = end;
+        return aligned;
+    }
+
+    fn reserveHalfs(self: *ArenaPlanner, elems: usize) !u64 {
+        const bytes: u64 = @intCast(std.math.mul(usize, elems, @sizeOf(u16)) catch return error.ByteSizeOverflow);
+        const aligned = alignUp(self.cursor, SLICE_ALIGN_F32);
+        const end = std.math.add(u64, aligned, bytes) catch return error.ByteSizeOverflow;
+        self.cursor = end;
+        return aligned;
+    }
+
+    fn totalBytes(self: ArenaPlanner) usize {
+        return @intCast(@max(alignUp(self.cursor, SLICE_ALIGN_F32), SLICE_ALIGN_F32));
+    }
+};
+
+const VanillaScratchLayout = struct {
+    h_in: u64,
+    h_a: u64,
+    h_b: u64,
+    normed: u64,
+    q: u64,
+    k: u64,
+    v: u64,
+    attn_ctx: u64,
+    sub_out: u64,
+    mid: u64,
+    ffn_gate: u64,
+    ffn_up: u64,
+    f16_scratch: u64,
+    has_f16: bool,
+
+    fn reserve(planner: *ArenaPlanner, cfg: *const TeacherConfig, max_seq: usize, need_f16: bool) !VanillaScratchLayout {
+        const seq = @max(max_seq, 1);
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const ff = cfg.d_ff;
+
+        const h_in = try planner.reserveFloats(seq * d);
+        const h_a = try planner.reserveFloats(seq * d);
+        const h_b = try planner.reserveFloats(seq * d);
+        const normed = try planner.reserveFloats(seq * d);
+        const q = try planner.reserveFloats(seq * q_dim);
+        const k = try planner.reserveFloats(seq * kv_dim);
+        const v = try planner.reserveFloats(seq * kv_dim);
+        const attn_ctx = try planner.reserveFloats(seq * q_dim);
+        const sub_out = try planner.reserveFloats(seq * d);
+        const mid = try planner.reserveFloats(seq * d);
+        const ffn_gate = try planner.reserveFloats(seq * ff);
+        const ffn_up = try planner.reserveFloats(seq * ff);
+        const f16_scratch = if (need_f16)
+            try planner.reserveHalfs(seq * @max(d, @max(q_dim, ff)))
+        else
+            0;
+
+        return .{
+            .h_in = h_in,
+            .h_a = h_a,
+            .h_b = h_b,
+            .normed = normed,
+            .q = q,
+            .k = k,
+            .v = v,
+            .attn_ctx = attn_ctx,
+            .sub_out = sub_out,
+            .mid = mid,
+            .ffn_gate = ffn_gate,
+            .ffn_up = ffn_up,
+            .f16_scratch = f16_scratch,
+            .has_f16 = need_f16,
+        };
+    }
+
+    fn layerScratch(self: VanillaScratchLayout, buf: *const Buffer) TransformerScratchBuffers {
+        return .{
+            .normed = BufferSlice.at(buf, self.normed),
+            .q = BufferSlice.at(buf, self.q),
+            .k = BufferSlice.at(buf, self.k),
+            .v = BufferSlice.at(buf, self.v),
+            .attn_ctx = BufferSlice.at(buf, self.attn_ctx),
+            .sub_out = BufferSlice.at(buf, self.sub_out),
+            .mid = BufferSlice.at(buf, self.mid),
+            .ffn_gate = BufferSlice.at(buf, self.ffn_gate),
+            .ffn_up = BufferSlice.at(buf, self.ffn_up),
+        };
+    }
+};
+
+pub const VanillaGpuStats = struct {
+    prefill_command_buffers: u64 = 0,
+    decode_command_buffers: u64 = 0,
+    total_dispatches: u64 = 0,
+    int8_matvec_dispatches: u64 = 0,
+    int8_matmul_dispatches: u64 = 0,
+    int8_nax_f32_dispatches: u64 = 0,
+    int8_nax_f16_dispatches: u64 = 0,
+    prefill_gpu_ns: u64 = 0,
+    decode_gpu_ns: u64 = 0,
+    total_host_submit_ns: u64 = 0,
+
+    pub fn reset(self: *VanillaGpuStats) void {
+        self.* = .{};
+    }
+};
+
+const LinearCtx = struct {
+    kernels: *const PhotonKernelLib,
+    int8: ?*const Int8KernelLib,
+    precision: WeightPrecision,
+    f16_scratch: ?BufferSlice,
+    stats: *VanillaGpuStats,
+
+    fn useNaxF16(self: LinearCtx, m: usize) bool {
+        if (self.precision != .i8_row_f16) return false;
+        if (m < Int8KernelLib.nax_min_m) return false;
+        if (self.f16_scratch == null) return false;
+        const ik = self.int8 orelse return false;
+        return ik.hasNaxF16();
+    }
+
+    fn encodeLinear(
+        self: LinearCtx,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: MetalLinearWeight,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) !void {
+        if (m == 0 or n == 0) return;
+        switch (w) {
+            .f32 => |w_f32| {
+                try self.kernels.encodeLinear(enc, x, w_f32, bias, out, m, n, k);
+            },
+            .i8_row => |w_i8| {
+                const ik = self.int8 orelse return error.LibraryLoadFailed;
+                if (m == 1) {
+                    try ik.encodeMatvecPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, 1, n, k);
+                    self.stats.int8_matvec_dispatches += 1;
+                } else if (m <= 4) {
+                    try ik.encodeMatvecPerRowSmallM(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    self.stats.int8_matmul_dispatches += 1;
+                } else if (self.useNaxF16(m)) {
+                    const x_f16 = self.f16_scratch.?;
+                    try ik.encodeCastF32ToF16(enc, x, x_f16, m * k);
+                    enc.memoryBarrier();
+                    try ik.encodeMatmulNaxPerRowF16(enc, x_f16, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    self.stats.int8_nax_f16_dispatches += 1;
+                } else if (m >= Int8KernelLib.nax_min_m and ik.hasNax()) {
+                    try ik.encodeMatmulNaxPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    self.stats.int8_nax_f32_dispatches += 1;
+                } else {
+                    try ik.encodeMatmulPerRow(enc, x, w_i8.weights, w_i8.scales, bias, out, m, n, k);
+                    self.stats.int8_matmul_dispatches += 1;
+                }
+            },
+        }
+    }
+};
+
+fn encodeVanillaLayer(
+    lin: LinearCtx,
+    enc: *ComputeEncoder,
+    cfg: TransformerLayerConfig,
+    weights: MetalTransformerLayerWeights,
+    scratch: TransformerScratchBuffers,
+    kv_cache: KvCacheBuffers,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+    pos_offset: usize,
+    cache_offset: usize,
+) !void {
+    if (seq_len == 0) return;
+    const kernels = lin.kernels;
+    const q_dim = cfg.n_heads * cfg.head_dim;
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    const kv_len = cache_offset + seq_len;
+    if (kv_len > kv_cache.max_seq) return error.KvCacheOverflow;
+
+    const use_nax_f16 = lin.useNaxF16(seq_len);
+
+    // 1. Attention RMSNorm
+    try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    // 2-4. Q, K, V projections (shared F16 cast once for W8A16 NAX; concurrent under MTLDispatchTypeConcurrent)
+    if (use_nax_f16) {
+        const ik = lin.int8.?;
+        const x_f16 = lin.f16_scratch.?;
+        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        lin.stats.int8_nax_f16_dispatches += 3;
+    } else {
+        try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+    }
+    enc.memoryBarrier();
+
+    // 5-6. In-place RoPE on Q and K concurrently
+    try kernels.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+    try kernels.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+    enc.memoryBarrier();
+
+    // 7-8. KV cache append + Causal GQA/MHA SDPA (`f32` or `i8` KV)
+    if (kv_cache.precision == .i8) {
+        const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
+        const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
+        try kernels.encodeKvCacheAppendI8(
+            enc,
+            scratch.k,
+            scratch.v,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            ks,
+            vs,
+            seq_len,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+            kv_cache.max_seq,
+        );
+        enc.memoryBarrier();
+        try kernels.encodeCausalSdpaKvI8(
+            enc,
+            scratch.q,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            ks,
+            vs,
+            scratch.attn_ctx,
+            seq_len,
+            kv_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+        );
+        enc.memoryBarrier();
+    } else {
+        try kernels.encodeKvCacheAppend(
+            enc,
+            scratch.k,
+            scratch.v,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            seq_len,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+            kv_cache.max_seq,
+        );
+        enc.memoryBarrier();
+        try kernels.encodeCausalSdpa(
+            enc,
+            scratch.q,
+            kv_cache.k_cache,
+            kv_cache.v_cache,
+            scratch.attn_ctx,
+            seq_len,
+            kv_len,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cache_offset,
+        );
+        enc.memoryBarrier();
+    }
+
+    // 9. Output projection W_o
+    try lin.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+    enc.memoryBarrier();
+
+    // 10. Attention residual add
+    try kernels.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+
+    // 11. FFN RMSNorm
+    try kernels.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+    enc.memoryBarrier();
+
+    // 12-13. SwiGLU Gate + Up projections (shared F16 cast once for W8A16 NAX; concurrent)
+    if (use_nax_f16) {
+        const ik = lin.int8.?;
+        const x_f16 = lin.f16_scratch.?;
+        try ik.encodeCastF32ToF16(enc, scratch.normed, x_f16, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_gate.i8_row.weights, weights.w_gate.i8_row.scales, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_up.i8_row.weights, weights.w_up.i8_row.scales, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        lin.stats.int8_nax_f16_dispatches += 2;
+    } else {
+        try lin.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+    }
+    enc.memoryBarrier();
+
+    // 14. SwiGLU activation
+    try kernels.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+    enc.memoryBarrier();
+
+    // 15. Down projection W_down
+    try lin.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+    enc.memoryBarrier();
+
+    // 16. FFN residual add
+    try kernels.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+    enc.memoryBarrier();
+}
+
+/// Benchmark-only flat vanilla `LlamaForCausalLM` Metal session with identical optimizations
+/// to Refract's `MetalSession`: `MTLDispatchTypeConcurrent`, fused command buffers,
+/// `i8-nax16` M5 NAX GEMM + `matvec_i8_per_row_f32` decode, `kv-i8` / `kv-f32`, zero-copy UMA logits,
+/// and transient prefill scratch freed before steady-state decode.
+pub const VanillaMetalSession = struct {
+    allocator: std.mem.Allocator,
+    device: *Device,
+    kernels: *const PhotonKernelLib,
+    int8: ?*const Int8KernelLib,
+    weights: *const VanillaMetalWeights,
+    max_seq: usize,
+    kv_cache: MetalKvCache,
+    decode_layout: VanillaScratchLayout,
+    decode_arena: Buffer,
+    step_tok_buf: Buffer,
+    logits_readback: Buffer,
+    sampler: generation.Sampler,
+    gpu_stats: VanillaGpuStats = .{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        kernels: *const PhotonKernelLib,
+        int8: ?*const Int8KernelLib,
+        weights: *const VanillaMetalWeights,
+        max_seq: usize,
+        kv_precision: KvPrecision,
+        sampling_cfg: generation.SamplingConfig,
+    ) !VanillaMetalSession {
+        const cfg = &weights.config;
+        var kv_cache = try MetalKvCache.initWithPrecision(
+            device,
+            cfg.n_layers,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            max_seq,
+            kv_precision,
+        );
+        errdefer kv_cache.deinit();
+
+        var dec_planner = ArenaPlanner{};
+        const decode_layout = try VanillaScratchLayout.reserve(&dec_planner, cfg, 1, false);
+        var decode_arena = try device.allocPrivate(dec_planner.totalBytes());
+        errdefer decode_arena.deinit();
+
+        var step_tok_buf = try device.allocShared(@sizeOf(u32));
+        errdefer step_tok_buf.deinit();
+
+        var logits_readback = try device.allocShared(cfg.vocab_size * @sizeOf(f32));
+        errdefer logits_readback.deinit();
+
+        const sampler = try generation.Sampler.init(sampling_cfg);
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .kernels = kernels,
+            .int8 = int8,
+            .weights = weights,
+            .max_seq = max_seq,
+            .kv_cache = kv_cache,
+            .decode_layout = decode_layout,
+            .decode_arena = decode_arena,
+            .step_tok_buf = step_tok_buf,
+            .logits_readback = logits_readback,
+            .sampler = sampler,
+        };
+    }
+
+    pub fn deinit(self: *VanillaMetalSession) void {
+        self.logits_readback.deinit();
+        self.step_tok_buf.deinit();
+        self.decode_arena.deinit();
+        self.kv_cache.deinit();
+    }
+
+    pub fn lastLogits(self: *const VanillaMetalSession) ![]const f32 {
+        return (try self.logits_readback.asSliceConst(f32))[0..self.weights.config.vocab_size];
+    }
+
+    /// Prefills `prompt` in chunks of `PREFILL_CHUNK_TOKENS` using transient prefill scratch
+    /// (freed on return so steady-state decode residency holds zero prefill scratch), populating
+    /// `lastLogits()` with the final prompt position's next-token logits.
+    pub fn prefill(self: *VanillaMetalSession, prompt: []const u32) !void {
+        if (prompt.len == 0) return error.InsufficientTokens;
+        if (prompt.len > self.max_seq) return error.KvCacheOverflow;
+
+        self.kv_cache.reset();
+        self.gpu_stats.reset();
+        self.sampler.reset();
+
+        const cfg = &self.weights.config;
+        const d = cfg.d_model;
+        const chunk_cap = @min(prompt.len, PREFILL_CHUNK_TOKENS);
+        const need_f16 = (self.weights.precision == .i8_row_f16 and chunk_cap >= Int8KernelLib.nax_min_m and self.int8 != null and self.int8.?.hasNaxF16());
+
+        var pre_planner = ArenaPlanner{};
+        const pre_layout = try VanillaScratchLayout.reserve(&pre_planner, cfg, chunk_cap, need_f16);
+        var pre_arena = try self.device.allocPrivate(pre_planner.totalBytes());
+        defer pre_arena.deinit();
+
+        var tok_buf = try self.device.allocShared(prompt.len * @sizeOf(u32));
+        defer tok_buf.deinit();
+        try tok_buf.writeSlice(u32, prompt);
+
+        const layer_cfg = TransformerLayerConfig{
+            .d_model = cfg.d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .norm_eps = cfg.norm_eps,
+            .rope_theta = cfg.rope_theta,
+        };
+        const scratch = pre_layout.layerScratch(&pre_arena);
+        const h_in = BufferSlice.at(&pre_arena, pre_layout.h_in);
+        const h_a = BufferSlice.at(&pre_arena, pre_layout.h_a);
+        const h_b = BufferSlice.at(&pre_arena, pre_layout.h_b);
+        const lin = LinearCtx{
+            .kernels = self.kernels,
+            .int8 = self.int8,
+            .precision = self.weights.precision,
+            .f16_scratch = if (pre_layout.has_f16) BufferSlice.at(&pre_arena, pre_layout.f16_scratch) else null,
+            .stats = &self.gpu_stats,
+        };
+
+        var start: usize = 0;
+        while (start < prompt.len) {
+            const cur_len = @min(chunk_cap, prompt.len - start);
+            const is_last_chunk = (start + cur_len == prompt.len);
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+
+                try self.kernels.encodeEmbedLookup(
+                    &enc,
+                    BufferSlice.at(&tok_buf, @as(u64, @intCast(start)) * @sizeOf(u32)),
+                    self.weights.embedTokens(),
+                    h_in,
+                    cur_len,
+                    cfg.vocab_size,
+                    d,
+                );
+                enc.memoryBarrier();
+
+                for (0..cfg.n_layers) |li| {
+                    const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
+                    const layer_out = if (li % 2 == 0) h_a else h_b;
+                    const kv_bufs = try self.kv_cache.layerBuffers(li);
+                    try encodeVanillaLayer(
+                        lin,
+                        &enc,
+                        layer_cfg,
+                        self.weights.layerWeights(li),
+                        scratch,
+                        kv_bufs,
+                        layer_in,
+                        layer_out,
+                        cur_len,
+                        start,
+                        start,
+                    );
+                }
+
+                if (is_last_chunk) {
+                    const last_h_base = if (cfg.n_layers % 2 == 1) pre_layout.h_a else pre_layout.h_b;
+                    const last_row_off = last_h_base + @as(u64, @intCast((cur_len - 1) * d)) * @sizeOf(f32);
+                    try self.kernels.encodeRmsNorm(
+                        &enc,
+                        BufferSlice.at(&pre_arena, last_row_off),
+                        self.weights.finalNorm(),
+                        scratch.normed,
+                        1,
+                        d,
+                        cfg.norm_eps,
+                    );
+                    enc.memoryBarrier();
+                    try lin.encodeLinear(
+                        &enc,
+                        scratch.normed,
+                        self.weights.lmHead(),
+                        null,
+                        BufferSlice.whole(&self.logits_readback),
+                        1,
+                        cfg.vocab_size,
+                        d,
+                    );
+                    enc.memoryBarrier();
+                }
+
+                enc.end();
+            }
+
+            const sample = try cmd.commitAndWait(null, "vanilla_prefill");
+            self.gpu_stats.prefill_command_buffers += 1;
+            self.gpu_stats.total_dispatches += sample.dispatch_count;
+            self.gpu_stats.prefill_gpu_ns += sample.gpu_duration_ns;
+            self.gpu_stats.total_host_submit_ns += sample.host_submit_to_complete_ns;
+
+            self.kv_cache.len = start + cur_len;
+            start += cur_len;
+        }
+    }
+
+    /// Samples next token from `lastLogits()`, then executes 1 batched concurrent Metal decode
+    /// step for that token (exact same contract as `MetalSession.stepToken()`).
+    pub fn stepToken(self: *VanillaMetalSession) !u32 {
+        const logits = try self.lastLogits();
+        const next_tok = try self.sampler.sample(self.allocator, logits);
+        try self.ingestSingleToken(next_tok);
+        return next_tok;
+    }
+
+    /// Feeds one token into the KV cache and updates `lastLogits()` in 1 concurrent Metal CB.
+    pub fn ingestSingleToken(self: *VanillaMetalSession, token: u32) !void {
+        if (self.kv_cache.len >= self.max_seq) return error.KvCacheOverflow;
+        const cfg = &self.weights.config;
+        const d = cfg.d_model;
+        const pos = self.kv_cache.len;
+
+        const tok_slice = try self.step_tok_buf.asSliceMut(u32);
+        tok_slice[0] = token;
+
+        const layer_cfg = TransformerLayerConfig{
+            .d_model = cfg.d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .norm_eps = cfg.norm_eps,
+            .rope_theta = cfg.rope_theta,
+        };
+        const scratch = self.decode_layout.layerScratch(&self.decode_arena);
+        const h_in = BufferSlice.at(&self.decode_arena, self.decode_layout.h_in);
+        const h_a = BufferSlice.at(&self.decode_arena, self.decode_layout.h_a);
+        const h_b = BufferSlice.at(&self.decode_arena, self.decode_layout.h_b);
+        const lin = LinearCtx{
+            .kernels = self.kernels,
+            .int8 = self.int8,
+            .precision = self.weights.precision,
+            .f16_scratch = null,
+            .stats = &self.gpu_stats,
+        };
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+
+            try self.kernels.encodeEmbedLookup(
+                &enc,
+                BufferSlice.whole(&self.step_tok_buf),
+                self.weights.embedTokens(),
+                h_in,
+                1,
+                cfg.vocab_size,
+                d,
+            );
+            enc.memoryBarrier();
+
+            for (0..cfg.n_layers) |li| {
+                const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
+                const layer_out = if (li % 2 == 0) h_a else h_b;
+                const kv_bufs = try self.kv_cache.layerBuffers(li);
+                try encodeVanillaLayer(
+                    lin,
+                    &enc,
+                    layer_cfg,
+                    self.weights.layerWeights(li),
+                    scratch,
+                    kv_bufs,
+                    layer_in,
+                    layer_out,
+                    1,
+                    pos,
+                    pos,
+                );
+            }
+
+            const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+            try self.kernels.encodeRmsNorm(&enc, last_h, self.weights.finalNorm(), scratch.normed, 1, d, cfg.norm_eps);
+            enc.memoryBarrier();
+            try lin.encodeLinear(
+                &enc,
+                scratch.normed,
+                self.weights.lmHead(),
+                null,
+                BufferSlice.whole(&self.logits_readback),
+                1,
+                cfg.vocab_size,
+                d,
+            );
+            enc.memoryBarrier();
+
+            enc.end();
+        }
+
+        const sample = try cmd.commitAndWait(null, "vanilla_decode");
+        self.gpu_stats.decode_command_buffers += 1;
+        self.gpu_stats.total_dispatches += sample.dispatch_count;
+        self.gpu_stats.decode_gpu_ns += sample.gpu_duration_ns;
+        self.gpu_stats.total_host_submit_ns += sample.host_submit_to_complete_ns;
+        self.kv_cache.len = pos + 1;
+    }
+
+    /// Evaluates exact FP32 next-token NLL / PPL over packed `windows` on Metal GPU
+    /// (same `p = 1..win.len-1` targets as `evalTeacherTokenNll` & PHOTON Convention P).
+    pub fn evalWindowsPplMetal(
+        self: *VanillaMetalSession,
+        windows: []const []const u32,
+    ) !struct { token_nll: f64, perplexity: f64, total_targets: usize } {
+        if (windows.len == 0) return .{ .token_nll = 0.0, .perplexity = 1.0, .total_targets = 0 };
+        var max_win: usize = 0;
+        for (windows) |w| max_win = @max(max_win, w.len);
+        if (max_win > self.max_seq) return error.KvCacheOverflow;
+
+        const cfg = &self.weights.config;
+        const d = cfg.d_model;
+        const v = cfg.vocab_size;
+
+        var eval_planner = ArenaPlanner{};
+        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, max_win, false);
+        var eval_arena = try self.device.allocPrivate(eval_planner.totalBytes());
+        defer eval_arena.deinit();
+
+        var tok_buf = try self.device.allocShared(max_win * @sizeOf(u32));
+        defer tok_buf.deinit();
+
+        var logits_buf = try self.device.allocShared(max_win * v * @sizeOf(f32));
+        defer logits_buf.deinit();
+
+        const layer_cfg = TransformerLayerConfig{
+            .d_model = cfg.d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .norm_eps = cfg.norm_eps,
+            .rope_theta = cfg.rope_theta,
+        };
+        const scratch = eval_layout.layerScratch(&eval_arena);
+        const h_in = BufferSlice.at(&eval_arena, eval_layout.h_in);
+        const h_a = BufferSlice.at(&eval_arena, eval_layout.h_a);
+        const h_b = BufferSlice.at(&eval_arena, eval_layout.h_b);
+        var dummy_stats = VanillaGpuStats{};
+        const lin = LinearCtx{
+            .kernels = self.kernels,
+            .int8 = self.int8,
+            .precision = self.weights.precision,
+            .f16_scratch = null,
+            .stats = &dummy_stats,
+        };
+
+        var total_nll: f64 = 0.0;
+        var total_targets: usize = 0;
+
+        for (windows) |win| {
+            if (win.len < 2) continue;
+            self.kv_cache.reset();
+            const tok_mut = try tok_buf.asSliceMut(u32);
+            @memcpy(tok_mut[0..win.len], win);
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+
+                try self.kernels.encodeEmbedLookup(&enc, BufferSlice.whole(&tok_buf), self.weights.embedTokens(), h_in, win.len, v, d);
+                enc.memoryBarrier();
+
+                for (0..cfg.n_layers) |li| {
+                    const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
+                    const layer_out = if (li % 2 == 0) h_a else h_b;
+                    const kv_bufs = try self.kv_cache.layerBuffers(li);
+                    try encodeVanillaLayer(lin, &enc, layer_cfg, self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, win.len, 0, 0);
+                }
+
+                const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+                try self.kernels.encodeRmsNorm(&enc, last_h, self.weights.finalNorm(), scratch.normed, win.len, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try lin.encodeLinear(&enc, scratch.normed, self.weights.lmHead(), null, BufferSlice.whole(&logits_buf), win.len, v, d);
+                enc.memoryBarrier();
+
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "vanilla_eval_ppl");
+
+            const all_logits = try logits_buf.asSliceConst(f32);
+            for (1..win.len) |p| {
+                const target = win[p];
+                const row = all_logits[(p - 1) * v ..][0..v];
+                var max_val: f32 = -std.math.inf(f32);
+                for (row) |val| {
+                    if (val > max_val) max_val = val;
+                }
+                var sum_exp: f64 = 0.0;
+                for (row) |val| sum_exp += @exp(@as(f64, @floatCast(val - max_val)));
+                total_nll += @as(f64, @floatCast(max_val)) + @log(sum_exp) - @as(f64, @floatCast(row[target]));
+                total_targets += 1;
+            }
+        }
+
+        const mean_nll = if (total_targets > 0) total_nll / @as(f64, @floatFromInt(total_targets)) else 0.0;
+        return .{
+            .token_nll = mean_nll,
+            .perplexity = @exp(mean_nll),
+            .total_targets = total_targets,
+        };
+    }
+
+    /// Evaluates the exact same 64-trial distant verbatim Needle-in-a-Haystack probe (`dist 303..406`)
+    /// in exact FP32 on Metal GPU, matching `evalNeedleTrialsMetal` target conditioning 1-to-1.
+    pub fn evalNeedleMetal(
+        self: *VanillaMetalSession,
+        trials: []const NeedleTrial,
+    ) !struct {
+        num_trials: usize,
+        total_answer_tokens: usize,
+        needle_nll: f64,
+        needle_ppl: f64,
+        token_exact_acc: f64,
+        full_exact_acc: f64,
+        min_distance: usize,
+        max_distance: usize,
+        mean_distance: f64,
+    } {
+        if (trials.len == 0) {
+            return .{
+                .num_trials = 0,
+                .total_answer_tokens = 0,
+                .needle_nll = 0.0,
+                .needle_ppl = 1.0,
+                .token_exact_acc = 0.0,
+                .full_exact_acc = 0.0,
+                .min_distance = 0,
+                .max_distance = 0,
+                .mean_distance = 0.0,
+            };
+        }
+        var max_len: usize = 0;
+        for (trials) |tr| max_len = @max(max_len, tr.tokens.len);
+        if (max_len > self.max_seq) return error.KvCacheOverflow;
+
+        const cfg = &self.weights.config;
+        const d = cfg.d_model;
+        const v = cfg.vocab_size;
+
+        var eval_planner = ArenaPlanner{};
+        const eval_layout = try VanillaScratchLayout.reserve(&eval_planner, cfg, max_len, false);
+        var eval_arena = try self.device.allocPrivate(eval_planner.totalBytes());
+        defer eval_arena.deinit();
+
+        var tok_buf = try self.device.allocShared(max_len * @sizeOf(u32));
+        defer tok_buf.deinit();
+
+        var logits_buf = try self.device.allocShared(max_len * v * @sizeOf(f32));
+        defer logits_buf.deinit();
+
+        const layer_cfg = TransformerLayerConfig{
+            .d_model = cfg.d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .norm_eps = cfg.norm_eps,
+            .rope_theta = cfg.rope_theta,
+        };
+        const scratch = eval_layout.layerScratch(&eval_arena);
+        const h_in = BufferSlice.at(&eval_arena, eval_layout.h_in);
+        const h_a = BufferSlice.at(&eval_arena, eval_layout.h_a);
+        const h_b = BufferSlice.at(&eval_arena, eval_layout.h_b);
+        var dummy_stats = VanillaGpuStats{};
+        const lin = LinearCtx{
+            .kernels = self.kernels,
+            .int8 = self.int8,
+            .precision = self.weights.precision,
+            .f16_scratch = null,
+            .stats = &dummy_stats,
+        };
+
+        var total_nll: f64 = 0.0;
+        var total_answer_tokens: usize = 0;
+        var token_matches: usize = 0;
+        var full_matches: usize = 0;
+        var min_dist: usize = std.math.maxInt(usize);
+        var max_dist: usize = 0;
+        var sum_dist: usize = 0;
+
+        for (trials) |tr| {
+            self.kv_cache.reset();
+            const seq_len = tr.tokens.len;
+            const tok_mut = try tok_buf.asSliceMut(u32);
+            @memcpy(tok_mut[0..seq_len], tr.tokens);
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+
+                try self.kernels.encodeEmbedLookup(&enc, BufferSlice.whole(&tok_buf), self.weights.embedTokens(), h_in, seq_len, v, d);
+                enc.memoryBarrier();
+
+                for (0..cfg.n_layers) |li| {
+                    const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
+                    const layer_out = if (li % 2 == 0) h_a else h_b;
+                    const kv_bufs = try self.kv_cache.layerBuffers(li);
+                    try encodeVanillaLayer(lin, &enc, layer_cfg, self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, seq_len, 0, 0);
+                }
+
+                const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+                try self.kernels.encodeRmsNorm(&enc, last_h, self.weights.finalNorm(), scratch.normed, seq_len, d, cfg.norm_eps);
+                enc.memoryBarrier();
+                try lin.encodeLinear(&enc, scratch.normed, self.weights.lmHead(), null, BufferSlice.whole(&logits_buf), seq_len, v, d);
+                enc.memoryBarrier();
+
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "vanilla_eval_needle");
+
+            if (tr.distance < min_dist) min_dist = tr.distance;
+            if (tr.distance > max_dist) max_dist = tr.distance;
+            sum_dist += tr.distance;
+
+            const all_logits = try logits_buf.asSliceConst(f32);
+            var all_exact = true;
+            for (0..tr.answer_len) |j| {
+                // Standard causal LM: logits[p - 1] predicts tokens[p] conditioned on tokens[0..p-1].
+                const tgt_pos = tr.answer_start + j;
+                const tgt_tok = tr.tokens[tgt_pos];
+                const row = all_logits[(tgt_pos - 1) * v ..][0..v];
+
+                var max_val: f32 = -std.math.inf(f32);
+                var argmax_id: u32 = 0;
+                for (row, 0..) |val, vi| {
+                    if (val > max_val) {
+                        max_val = val;
+                        argmax_id = @intCast(vi);
+                    }
+                }
+                var sum_exp: f64 = 0.0;
+                for (row) |val| sum_exp += @exp(@as(f64, @floatCast(val - max_val)));
+                const log_p = @as(f64, @floatCast(row[tgt_tok] - max_val)) - @log(sum_exp);
+                total_nll += -log_p;
+                total_answer_tokens += 1;
+                if (argmax_id == tgt_tok) {
+                    token_matches += 1;
+                } else {
+                    all_exact = false;
+                }
+            }
+            if (all_exact and tr.answer_len > 0) full_matches += 1;
+        }
+
+        const mean_nll = if (total_answer_tokens > 0) total_nll / @as(f64, @floatFromInt(total_answer_tokens)) else 0.0;
+        return .{
+            .num_trials = trials.len,
+            .total_answer_tokens = total_answer_tokens,
+            .needle_nll = mean_nll,
+            .needle_ppl = @exp(mean_nll),
+            .token_exact_acc = if (total_answer_tokens > 0) @as(f64, @floatFromInt(token_matches)) / @as(f64, @floatFromInt(total_answer_tokens)) else 0.0,
+            .full_exact_acc = @as(f64, @floatFromInt(full_matches)) / @as(f64, @floatFromInt(trials.len)),
+            .min_distance = min_dist,
+            .max_distance = max_dist,
+            .mean_distance = @as(f64, @floatFromInt(sum_dist)) / @as(f64, @floatFromInt(trials.len)),
+        };
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Mandatory CPU (LlamaTeacher) vs Metal FP32 Parity Gate
+// ---------------------------------------------------------------------------
+
+pub const ParityGateResult = struct {
+    model_name: []const u8,
+    prompt_tokens: usize,
+    decode_tokens: usize,
+    prefill_max_abs_diff: f64,
+    decode_max_abs_diff: f64,
+    overall_max_abs_diff: f64,
+    tokens_matched: usize,
+    all_tokens_identical: bool,
+    live_buffers_after_teardown: usize,
+    passed: bool,
+};
+
+fn maxAbsDiffF32(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var m: f64 = 0.0;
+    for (a, b) |x, y| {
+        const d: f64 = @abs(@as(f64, x) - @as(f64, y));
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+/// Runs exact FP32 CPU (`src/conversion/teacher.zig`) vs Metal FP32 (`VanillaMetalSession`)
+/// parity gate over `prompt_tokens` + `decode_steps` greedy autoregressive steps.
+pub fn verifyCpuVsMetalParity(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: *Device,
+    kernels: *const PhotonKernelLib,
+    model_name: []const u8,
+    hf_dir: []const u8,
+    prompt_tokens: []const u32,
+    decode_steps: usize,
+    max_tol: f64,
+) !ParityGateResult {
+    const live_before = device.accounting.live_buffer_count;
+    const num_threads = conversion.teacher.defaultThreadCount(16);
+
+    var tw = try TeacherWeights.loadFromDir(allocator, io, hf_dir);
+    defer tw.deinit();
+
+    var prefill_err: f64 = 0.0;
+    var decode_err: f64 = 0.0;
+    var matched: usize = 0;
+
+    {
+        var gpu_w = try VanillaMetalWeights.uploadFromTeacherWeights(allocator, device, &tw, .f32);
+        defer gpu_w.deinit();
+
+        const cap = prompt_tokens.len + decode_steps + 4;
+        var cpu_kv = try TeacherKvCache.init(allocator, &tw.config, cap);
+        defer cpu_kv.deinit();
+        const cpu_logits = try allocator.alloc(f32, tw.config.vocab_size);
+        defer allocator.free(cpu_logits);
+
+        var gpu_sess = try VanillaMetalSession.init(allocator, device, kernels, null, &gpu_w, cap, .f32, .{ .mode = .greedy });
+        defer gpu_sess.deinit();
+
+        try conversion.teacher.teacherCachedStep(allocator, &tw, &cpu_kv, prompt_tokens, cpu_logits, num_threads);
+        try gpu_sess.prefill(prompt_tokens);
+
+        prefill_err = maxAbsDiffF32(cpu_logits, try gpu_sess.lastLogits());
+
+        for (0..decode_steps) |step_idx| {
+            const cpu_tok = try generation.sampleGreedy(cpu_logits);
+            const gpu_tok = try generation.sampleGreedy(try gpu_sess.lastLogits());
+            if (cpu_tok == gpu_tok) matched += 1;
+
+            if (step_idx + 1 < decode_steps) {
+                try conversion.teacher.teacherCachedStep(allocator, &tw, &cpu_kv, &.{cpu_tok}, cpu_logits, num_threads);
+                try gpu_sess.ingestSingleToken(gpu_tok);
+                const err_step = maxAbsDiffF32(cpu_logits, try gpu_sess.lastLogits());
+                if (err_step > decode_err) decode_err = err_step;
+            }
+        }
+    }
+
+    const live_after = device.accounting.live_buffer_count;
+    const leaked = live_after -| live_before;
+    const overall = @max(prefill_err, decode_err);
+    const all_ok = (matched == decode_steps);
+    const passed = (overall <= max_tol) and all_ok and (leaked == 0);
+
+    return .{
+        .model_name = model_name,
+        .prompt_tokens = prompt_tokens.len,
+        .decode_tokens = decode_steps,
+        .prefill_max_abs_diff = prefill_err,
+        .decode_max_abs_diff = decode_err,
+        .overall_max_abs_diff = overall,
+        .tokens_matched = matched,
+        .all_tokens_identical = all_ok,
+        .live_buffers_after_teardown = leaked,
+        .passed = passed,
+    };
+}

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const refract = @import("refract");
+const vs_vanilla = @import("vs_vanilla.zig");
 
 const photon = refract.photon;
 const reference = refract.reference;
@@ -423,6 +424,10 @@ pub fn main(init: std.process.Init) !void {
 
     var json_out_path: ?[]const u8 = null;
     var quick = false;
+    var run_vs_vanilla = false;
+    var vs_scale: []const u8 = "all";
+    var vs_parity_only = false;
+    var vs_skip_quality = false;
 
     var args_it = try init.minimal.args.iterateAllocator(allocator);
     defer args_it.deinit();
@@ -432,7 +437,24 @@ pub fn main(init: std.process.Init) !void {
             json_out_path = args_it.next() orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--quick")) {
             quick = true;
+        } else if (std.mem.eql(u8, arg, "--vs-vanilla")) {
+            run_vs_vanilla = true;
+        } else if (std.mem.eql(u8, arg, "--scale")) {
+            vs_scale = args_it.next() orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--parity-only")) {
+            vs_parity_only = true;
+        } else if (std.mem.eql(u8, arg, "--skip-quality")) {
+            vs_skip_quality = true;
         }
+    }
+
+    if (run_vs_vanilla) {
+        return vs_vanilla.run(allocator, io, .{
+            .json_out_path = json_out_path,
+            .scale_filter = vs_scale,
+            .parity_only = vs_parity_only,
+            .skip_quality = vs_skip_quality,
+        });
     }
 
     var device = try metal.Device.initDefault();
