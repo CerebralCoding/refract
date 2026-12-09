@@ -637,7 +637,7 @@ pub const TrainableMask = struct {
             .dec_embed = false,
             .lm_head = false,
             .start_latent = (cfg.start_latent_mode == .learned),
-            .lightning_indexer = (cfg.lightning_indexer_dim > 0),
+            .lightning_indexer = true,
         };
         for (0..cfg.num_levels) |lvl| {
             mask.chunker[lvl] = (cfg.chunkerTypeAt(lvl) != .concat);
@@ -698,9 +698,9 @@ pub const TrainableMask = struct {
             if (weights.start_latent) |*sl| sum += @intCast(sl.desc.numel() catch unreachable);
         }
         if (self.lightning_indexer) {
-            if (weights.indexer_w_q) |*t| sum += @intCast(t.desc.numel() catch unreachable);
-            if (weights.indexer_w_k) |*t| sum += @intCast(t.desc.numel() catch unreachable);
-            if (weights.indexer_w_head) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+            sum += @intCast(weights.indexer_w_q.desc.numel() catch unreachable);
+            sum += @intCast(weights.indexer_w_k.desc.numel() catch unreachable);
+            sum += @intCast(weights.indexer_w_head.desc.numel() catch unreachable);
         }
         for (weights.levels, 0..) |*lw, lvl| {
             if (self.chunker[lvl]) sum += lw.chunker.totalParams();
@@ -1278,12 +1278,27 @@ fn stackForwardCachedSimd(
     seq_len: usize,
     out: []f32,
 ) Error!training.autograd.StackActivationCache {
+    return stackForwardCachedSimdEx(allocator, cfg, layers, final_norm_w, input, seq_len, null, out);
+}
+
+fn stackForwardCachedSimdEx(
+    allocator: std.mem.Allocator,
+    cfg: training.StackConfig,
+    layers: []const TransformerLayerWeights,
+    final_norm_w: *const core.HostTensor,
+    input: []const f32,
+    seq_len: usize,
+    swa_opt: ?training.autograd.SwaShape,
+    out: []f32,
+) Error!training.autograd.StackActivationCache {
     const d = cfg.d_model;
     const q_dim = cfg.n_heads * cfg.head_dim;
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
     const group_size = cfg.n_heads / cfg.n_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
     const tri_len = seq_len * (seq_len + 1) / 2;
+    const probs_len = if (swa_opt) |sw| cfg.n_heads * seq_len * sw.maxKeys() else cfg.n_heads * tri_len;
+    const scores_len = if (swa_opt) |sw| sw.maxKeys() else seq_len;
 
     const layer_caches = try allocator.alloc(training.autograd.LayerActivationCache, cfg.n_layers);
     var initialized: usize = 0;
@@ -1296,7 +1311,7 @@ fn stackForwardCachedSimd(
     errdefer allocator.free(h);
     const sub_out = try allocator.alloc(f32, seq_len * d);
     defer allocator.free(sub_out);
-    const scores = try allocator.alloc(f32, seq_len);
+    const scores = try allocator.alloc(f32, scores_len);
     defer allocator.free(scores);
 
     @memcpy(h, input);
@@ -1316,7 +1331,7 @@ fn stackForwardCachedSimd(
         errdefer allocator.free(k_rot);
         const v_buf = try allocator.alloc(f32, seq_len * kv_dim);
         errdefer allocator.free(v_buf);
-        const attn_probs = try allocator.alloc(f32, cfg.n_heads * tri_len);
+        const attn_probs = try allocator.alloc(f32, probs_len);
         errdefer allocator.free(attn_probs);
         const ctx_buf = try allocator.alloc(f32, seq_len * q_dim);
         errdefer allocator.free(ctx_buf);
@@ -1335,46 +1350,52 @@ fn stackForwardCachedSimd(
 
         training.autograd.rmsNormRowsForward(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, attn_normed, attn_inv_rms);
         teacher.linearForwardSimd(attn_normed, try layer.w_q.asSliceConst(f32), null, seq_len, d, q_dim, q_rot);
-        training.autograd.applyRopeForwardInPlace(q_rot, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
-
         teacher.linearForwardSimd(attn_normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_rot);
-        training.autograd.applyRopeForwardInPlace(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
         teacher.linearForwardSimd(attn_normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf);
-        const k_src: []const f32 = k_rot;
-        const v_src: []const f32 = v_buf;
 
-        for (0..seq_len) |q_pos| {
-            const row_off = q_pos * (q_pos + 1) / 2;
-            for (0..cfg.n_heads) |head| {
-                const kv_h = head / group_size;
-                const q_vec = q_rot[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
+        if (swa_opt) |sw| {
+            training.autograd.applySwaRopeForwardInPlace(q_rot, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+            training.autograd.applySwaRopeForwardInPlace(k_rot, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            training.autograd.swaAttentionForward(cfg, sw, q_rot, k_rot, v_buf, attn_probs, ctx_buf, scores);
+        } else {
+            training.autograd.applyRopeForwardInPlace(q_rot, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
+            training.autograd.applyRopeForwardInPlace(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            const k_src: []const f32 = k_rot;
+            const v_src: []const f32 = v_buf;
 
-                var max_score: f32 = -std.math.inf(f32);
-                for (0..q_pos + 1) |k_pos| {
-                    const k_vec = k_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
-                    var dot: f32 = 0.0;
-                    for (0..cfg.head_dim) |j| dot += q_vec[j] * k_vec[j];
-                    const s = dot * scale;
-                    scores[k_pos] = s;
-                    if (s > max_score) max_score = s;
-                }
+            for (0..seq_len) |q_pos| {
+                const row_off = q_pos * (q_pos + 1) / 2;
+                for (0..cfg.n_heads) |head| {
+                    const kv_h = head / group_size;
+                    const q_vec = q_rot[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
 
-                var sum_exp: f32 = 0.0;
-                for (0..q_pos + 1) |k_pos| {
-                    const e = @exp(scores[k_pos] - max_score);
-                    scores[k_pos] = e;
-                    sum_exp += e;
-                }
-                const inv_sum = 1.0 / sum_exp;
-                const probs_row = attn_probs[head * tri_len + row_off ..][0 .. q_pos + 1];
-                const out_head = ctx_buf[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
-                @memset(out_head, 0.0);
+                    var max_score: f32 = -std.math.inf(f32);
+                    for (0..q_pos + 1) |k_pos| {
+                        const k_vec = k_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                        var dot: f32 = 0.0;
+                        for (0..cfg.head_dim) |j| dot += q_vec[j] * k_vec[j];
+                        const s = dot * scale;
+                        scores[k_pos] = s;
+                        if (s > max_score) max_score = s;
+                    }
 
-                for (0..q_pos + 1) |k_pos| {
-                    const prob = scores[k_pos] * inv_sum;
-                    probs_row[k_pos] = prob;
-                    const v_vec = v_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
-                    for (0..cfg.head_dim) |j| out_head[j] += prob * v_vec[j];
+                    var sum_exp: f32 = 0.0;
+                    for (0..q_pos + 1) |k_pos| {
+                        const e = @exp(scores[k_pos] - max_score);
+                        scores[k_pos] = e;
+                        sum_exp += e;
+                    }
+                    const inv_sum = 1.0 / sum_exp;
+                    const probs_row = attn_probs[head * tri_len + row_off ..][0 .. q_pos + 1];
+                    const out_head = ctx_buf[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
+                    @memset(out_head, 0.0);
+
+                    for (0..q_pos + 1) |k_pos| {
+                        const prob = scores[k_pos] * inv_sum;
+                        probs_row[k_pos] = prob;
+                        const v_vec = v_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                        for (0..cfg.head_dim) |j| out_head[j] += prob * v_vec[j];
+                    }
                 }
             }
         }
@@ -1424,6 +1445,7 @@ fn stackForwardCachedSimd(
         .allocator = allocator,
         .seq_len = seq_len,
         .pos_offset = 0,
+        .swa = swa_opt,
         .layers = layer_caches,
         .h_final_in = h,
         .final_inv_rms = final_inv_rms,
@@ -1482,7 +1504,8 @@ fn stackBackwardMaskedSimd(
     defer allocator.free(dk);
     const dv = try allocator.alloc(f32, seq_len * kv_dim);
     defer allocator.free(dv);
-    const d_prob = try allocator.alloc(f32, seq_len);
+    const d_prob_len = if (cache.swa) |sw| sw.maxKeys() else seq_len;
+    const d_prob = try allocator.alloc(f32, d_prob_len);
     defer allocator.free(d_prob);
 
     var li: usize = cfg.n_layers;
@@ -1569,46 +1592,53 @@ fn stackBackwardMaskedSimd(
         @memset(dk, 0.0);
         @memset(dv, 0.0);
 
-        const k_src: []const f32 = lc.k_rot;
-        const v_src: []const f32 = lc.v_buf;
+        if (cache.swa) |sw| {
+            training.autograd.swaAttentionBackward(cfg, sw, lc.q_rot, lc.k_rot, lc.v_buf, lc.attn_probs, d_ctx, dq, dk, dv, d_prob);
+            training.autograd.applySwaRopeBackwardInPlace(dq, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+            training.autograd.applySwaRopeBackwardInPlace(dk, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+        } else {
+            const k_src: []const f32 = lc.k_rot;
+            const v_src: []const f32 = lc.v_buf;
 
-        for (0..seq_len) |q_pos| {
-            const row_off = q_pos * (q_pos + 1) / 2;
-            for (0..cfg.n_heads) |head| {
-                const kv_h = head / group_size;
-                const d_out_head = d_ctx[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
-                const probs_row = lc.attn_probs[head * tri_len + row_off ..][0 .. q_pos + 1];
+            for (0..seq_len) |q_pos| {
+                const row_off = q_pos * (q_pos + 1) / 2;
+                for (0..cfg.n_heads) |head| {
+                    const kv_h = head / group_size;
+                    const d_out_head = d_ctx[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
+                    const probs_row = lc.attn_probs[head * tri_len + row_off ..][0 .. q_pos + 1];
 
-                var dot_pd: f32 = 0.0;
-                for (0..q_pos + 1) |k_pos| {
-                    const prob = probs_row[k_pos];
-                    const v_vec = v_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
-                    const dv_vec = dv[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                    var dot_pd: f32 = 0.0;
+                    for (0..q_pos + 1) |k_pos| {
+                        const prob = probs_row[k_pos];
+                        const v_vec = v_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                        const dv_vec = dv[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
 
-                    var dp: f32 = 0.0;
-                    for (0..cfg.head_dim) |j| {
-                        dp += d_out_head[j] * v_vec[j];
-                        dv_vec[j] += prob * d_out_head[j];
+                        var dp: f32 = 0.0;
+                        for (0..cfg.head_dim) |j| {
+                            dp += d_out_head[j] * v_vec[j];
+                            dv_vec[j] += prob * d_out_head[j];
+                        }
+                        d_prob[k_pos] = dp;
+                        dot_pd += prob * dp;
                     }
-                    d_prob[k_pos] = dp;
-                    dot_pd += prob * dp;
-                }
 
-                const q_vec = lc.q_rot[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
-                const dq_vec = dq[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
-                for (0..q_pos + 1) |k_pos| {
-                    const d_score = probs_row[k_pos] * (d_prob[k_pos] - dot_pd) * scale;
-                    const k_vec = k_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
-                    const dk_vec = dk[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
-                    for (0..cfg.head_dim) |j| {
-                        dq_vec[j] += d_score * k_vec[j];
-                        dk_vec[j] += d_score * q_vec[j];
+                    const q_vec = lc.q_rot[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
+                    const dq_vec = dq[(q_pos * cfg.n_heads + head) * cfg.head_dim ..][0..cfg.head_dim];
+                    for (0..q_pos + 1) |k_pos| {
+                        const d_score = probs_row[k_pos] * (d_prob[k_pos] - dot_pd) * scale;
+                        const k_vec = k_src[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                        const dk_vec = dk[(k_pos * cfg.n_kv_heads + kv_h) * cfg.head_dim ..][0..cfg.head_dim];
+                        for (0..cfg.head_dim) |j| {
+                            dq_vec[j] += d_score * k_vec[j];
+                            dk_vec[j] += d_score * q_vec[j];
+                        }
                     }
                 }
             }
-        }
 
-        training.autograd.applyRopeBackwardInPlace(dq, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
+            training.autograd.applyRopeBackwardInPlace(dq, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
+            training.autograd.applyRopeBackwardInPlace(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+        }
 
         @memset(d_normed, 0.0);
         teacher.linearBackwardSimd(
@@ -1623,7 +1653,6 @@ fn stackBackwardMaskedSimd(
             null,
         );
 
-        training.autograd.applyRopeBackwardInPlace(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
         teacher.linearBackwardSimd(
             lc.attn_normed,
             try layer.w_k.asSliceConst(f32),
@@ -2030,38 +2059,73 @@ pub fn photonForwardBackwardDistill(
             level_caches[lvl].conv_prefixes,
         );
 
-        const hist_stream: []const f32 = if (lvl == 0) dec_token_inputs else level_caches[lvl - 1].enc_states;
-        const max_local_len = r_l + c_l - 1;
-        const local_in = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(local_in);
-        const local_out = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(local_out);
+        if (lvl == 0) {
+            const num_tokens = seq_len - 1;
+            const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+            const sw = training.autograd.SwaShape{
+                .num_chunks = num_active_chunks,
+                .r_1 = r_l,
+                .c_1 = c_l,
+                .num_tokens = num_tokens,
+                .swa_window = cfg.local_swa_window,
+            };
+            const pref_rows = sw.prefRows();
+            const seq_rows = sw.seqRows();
+            const swa_in = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(swa_in);
+            const swa_out = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(swa_out);
 
-        for (0..n_curr) |g0| {
-            const base = g0 * c_l;
-            const m = @min(c_l, n_child - base);
-            const local_len = r_l + m - 1;
+            @memcpy(swa_in[0 .. pref_rows * d_dec], level_caches[0].conv_prefixes[0 .. pref_rows * d_dec]);
+            @memcpy(swa_in[pref_rows * d_dec .. seq_rows * d_dec], dec_token_inputs[0 .. num_tokens * d_dec]);
 
-            @memcpy(local_in[0 .. r_l * d_dec], level_caches[lvl].conv_prefixes[g0 * r_l * d_dec ..][0 .. r_l * d_dec]);
-            if (m > 1) {
-                @memcpy(local_in[r_l * d_dec .. local_len * d_dec], hist_stream[base * d_dec .. (base + m - 1) * d_dec]);
-            }
-
-            level_caches[lvl].dec_chunk_caches[g0] = try stackForwardCachedSimd(
+            level_caches[0].dec_chunk_caches[0] = try stackForwardCachedSimdEx(
                 allocator,
                 stack_cfg,
-                weights.levels[lvl].decoder.layers,
-                &weights.levels[lvl].decoder.final_norm,
-                local_in[0 .. local_len * d_dec],
-                local_len,
-                local_out[0 .. local_len * d_dec],
+                weights.levels[0].decoder.layers,
+                &weights.levels[0].decoder.final_norm,
+                swa_in,
+                seq_rows,
+                sw,
+                swa_out,
             );
 
-            const start_off = (r_l - 1) * d_dec;
-            @memcpy(
-                level_caches[lvl].dec_reconstructions[base * d_dec .. (base + m) * d_dec],
-                local_out[start_off .. start_off + m * d_dec],
-            );
+            @memcpy(level_caches[0].dec_reconstructions[0..d_dec], swa_out[(r_l - 1) * d_dec .. r_l * d_dec]);
+            @memcpy(level_caches[0].dec_reconstructions[d_dec .. seq_len * d_dec], swa_out[pref_rows * d_dec .. seq_rows * d_dec]);
+        } else {
+            const hist_stream: []const f32 = level_caches[lvl - 1].enc_states;
+            const max_local_len = r_l + c_l - 1;
+            const local_in = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(local_in);
+            const local_out = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(local_out);
+
+            for (0..n_curr) |g0| {
+                const base = g0 * c_l;
+                const m = @min(c_l, n_child - base);
+                const local_len = r_l + m - 1;
+
+                @memcpy(local_in[0 .. r_l * d_dec], level_caches[lvl].conv_prefixes[g0 * r_l * d_dec ..][0 .. r_l * d_dec]);
+                if (m > 1) {
+                    @memcpy(local_in[r_l * d_dec .. local_len * d_dec], hist_stream[base * d_dec .. (base + m - 1) * d_dec]);
+                }
+
+                level_caches[lvl].dec_chunk_caches[g0] = try stackForwardCachedSimd(
+                    allocator,
+                    stack_cfg,
+                    weights.levels[lvl].decoder.layers,
+                    &weights.levels[lvl].decoder.final_norm,
+                    local_in[0 .. local_len * d_dec],
+                    local_len,
+                    local_out[0 .. local_len * d_dec],
+                );
+
+                const start_off = (r_l - 1) * d_dec;
+                @memcpy(
+                    level_caches[lvl].dec_reconstructions[base * d_dec .. (base + m) * d_dec],
+                    local_out[start_off .. start_off + m * d_dec],
+                );
+            }
         }
     }
 
@@ -2292,42 +2356,73 @@ pub fn photonForwardBackwardDistill(
         defer allocator.free(d_u);
         @memset(d_u, 0.0);
 
-        const max_local_len = r_l + c_l - 1;
-        const d_local_out = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(d_local_out);
-        const d_local_in = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(d_local_in);
-
-        const d_hist_stream: []f32 = if (lvl == 0) d_dec_token_inputs else d_enc_states[lvl - 1];
-
-        for (0..n_curr) |g0| {
-            const base = g0 * c_l;
-            const m = @min(c_l, n_child - base);
-            const local_len = r_l + m - 1;
-
-            const d_lo = d_local_out[0 .. local_len * d_dec];
-            const d_li = d_local_in[0 .. local_len * d_dec];
+        if (lvl == 0) {
+            const cache_swa = &level_caches[0].dec_chunk_caches[0];
+            const sw = cache_swa.swa.?;
+            const pref_rows = sw.prefRows();
+            const seq_rows = sw.seqRows();
+            const d_lo = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(d_lo);
+            const d_li = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(d_li);
             @memset(d_lo, 0.0);
             @memset(d_li, 0.0);
 
-            const start_off = (r_l - 1) * d_dec;
-            @memcpy(d_lo[start_off .. start_off + m * d_dec], d_dec_recs[lvl][base * d_dec .. (base + m) * d_dec]);
+            @memcpy(d_lo[(r_l - 1) * d_dec .. r_l * d_dec], d_dec_recs[0][0..d_dec]);
+            @memcpy(d_lo[pref_rows * d_dec .. seq_rows * d_dec], d_dec_recs[0][d_dec .. seq_len * d_dec]);
 
             try stackBackwardMaskedSimd(
                 allocator,
                 stack_cfg,
-                weights.levels[lvl].decoder.layers,
-                &weights.levels[lvl].decoder.final_norm,
-                grads.levels[lvl].dec_layers,
-                grads.levels[lvl].dec_final_norm,
-                &level_caches[lvl].dec_chunk_caches[g0],
+                weights.levels[0].decoder.layers,
+                &weights.levels[0].decoder.final_norm,
+                grads.levels[0].dec_layers,
+                grads.levels[0].dec_final_norm,
+                cache_swa,
                 d_lo,
                 d_li,
             );
 
-            @memcpy(d_u[g0 * r_l * d_dec ..][0 .. r_l * d_dec], d_li[0 .. r_l * d_dec]);
-            if (m > 1) {
-                addSlice(d_hist_stream[base * d_dec .. (base + m - 1) * d_dec], d_li[r_l * d_dec .. local_len * d_dec]);
+            @memcpy(d_u[0 .. pref_rows * d_dec], d_li[0 .. pref_rows * d_dec]);
+            addSlice(d_dec_token_inputs[0 .. sw.num_tokens * d_dec], d_li[pref_rows * d_dec .. seq_rows * d_dec]);
+        } else {
+            const max_local_len = r_l + c_l - 1;
+            const d_local_out = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(d_local_out);
+            const d_local_in = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(d_local_in);
+
+            const d_hist_stream: []f32 = d_enc_states[lvl - 1];
+
+            for (0..n_curr) |g0| {
+                const base = g0 * c_l;
+                const m = @min(c_l, n_child - base);
+                const local_len = r_l + m - 1;
+
+                const d_lo = d_local_out[0 .. local_len * d_dec];
+                const d_li = d_local_in[0 .. local_len * d_dec];
+                @memset(d_lo, 0.0);
+                @memset(d_li, 0.0);
+
+                const start_off = (r_l - 1) * d_dec;
+                @memcpy(d_lo[start_off .. start_off + m * d_dec], d_dec_recs[lvl][base * d_dec .. (base + m) * d_dec]);
+
+                try stackBackwardMaskedSimd(
+                    allocator,
+                    stack_cfg,
+                    weights.levels[lvl].decoder.layers,
+                    &weights.levels[lvl].decoder.final_norm,
+                    grads.levels[lvl].dec_layers,
+                    grads.levels[lvl].dec_final_norm,
+                    &level_caches[lvl].dec_chunk_caches[g0],
+                    d_lo,
+                    d_li,
+                );
+
+                @memcpy(d_u[g0 * r_l * d_dec ..][0 .. r_l * d_dec], d_li[0 .. r_l * d_dec]);
+                if (m > 1) {
+                    addSlice(d_hist_stream[base * d_dec .. (base + m - 1) * d_dec], d_li[r_l * d_dec .. local_len * d_dec]);
+                }
             }
         }
 
@@ -2649,49 +2744,86 @@ pub fn photonForwardBackwardHiddenAlign(
             level_caches[lvl].conv_prefixes,
         );
 
-        const hist_stream: []const f32 = if (lvl == 0) dec_token_inputs else level_caches[lvl - 1].enc_states;
-        const chunk_caches = try allocator.alloc(training.autograd.StackActivationCache, n_curr);
-        var cc_init: usize = 0;
-        errdefer {
-            for (chunk_caches[0..cc_init]) |*cc| cc.deinit();
-            allocator.free(chunk_caches);
-        }
+        if (lvl == 0) {
+            const num_tokens = seq_len - 1;
+            const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+            const sw = training.autograd.SwaShape{
+                .num_chunks = num_active_chunks,
+                .r_1 = r_l,
+                .c_1 = c_l,
+                .num_tokens = num_tokens,
+                .swa_window = cfg.local_swa_window,
+            };
+            const pref_rows = sw.prefRows();
+            const seq_rows = sw.seqRows();
+            const chunk_caches = try allocator.alloc(training.autograd.StackActivationCache, 1);
+            errdefer allocator.free(chunk_caches);
+            const swa_in = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(swa_in);
+            const swa_out = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(swa_out);
 
-        const max_local_len = r_l + c_l - 1;
-        const local_in = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(local_in);
-        const local_out = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(local_out);
+            @memcpy(swa_in[0 .. pref_rows * d_dec], level_caches[0].conv_prefixes[0 .. pref_rows * d_dec]);
+            @memcpy(swa_in[pref_rows * d_dec .. seq_rows * d_dec], dec_token_inputs[0 .. num_tokens * d_dec]);
 
-        for (0..n_curr) |g0| {
-            const base = g0 * c_l;
-            const m = @min(c_l, n_child - base);
-            const local_len = r_l + m - 1;
-
-            const prefix_g = level_caches[lvl].conv_prefixes[g0 * r_l * d_dec ..][0 .. r_l * d_dec];
-            @memcpy(local_in[0 .. r_l * d_dec], prefix_g);
-            if (m > 1) {
-                @memcpy(local_in[r_l * d_dec .. local_len * d_dec], hist_stream[base * d_dec .. (base + m - 1) * d_dec]);
-            }
-
-            chunk_caches[g0] = try stackForwardCachedSimd(
+            chunk_caches[0] = try stackForwardCachedSimdEx(
                 allocator,
                 stack_cfg,
-                weights.levels[lvl].decoder.layers,
-                &weights.levels[lvl].decoder.final_norm,
-                local_in[0 .. local_len * d_dec],
-                local_len,
-                local_out[0 .. local_len * d_dec],
+                weights.levels[0].decoder.layers,
+                &weights.levels[0].decoder.final_norm,
+                swa_in,
+                seq_rows,
+                sw,
+                swa_out,
             );
-            cc_init += 1;
+            @memcpy(level_caches[0].dec_reconstructions[0..d_dec], swa_out[(r_l - 1) * d_dec .. r_l * d_dec]);
+            @memcpy(level_caches[0].dec_reconstructions[d_dec .. seq_len * d_dec], swa_out[pref_rows * d_dec .. seq_rows * d_dec]);
+            level_caches[0].dec_chunk_caches = chunk_caches;
+        } else {
+            const hist_stream: []const f32 = level_caches[lvl - 1].enc_states;
+            const chunk_caches = try allocator.alloc(training.autograd.StackActivationCache, n_curr);
+            var cc_init: usize = 0;
+            errdefer {
+                for (chunk_caches[0..cc_init]) |*cc| cc.deinit();
+                allocator.free(chunk_caches);
+            }
 
-            const start_off = (r_l - 1) * d_dec;
-            @memcpy(
-                level_caches[lvl].dec_reconstructions[base * d_dec .. (base + m) * d_dec],
-                local_out[start_off .. start_off + m * d_dec],
-            );
+            const max_local_len = r_l + c_l - 1;
+            const local_in = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(local_in);
+            const local_out = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(local_out);
+
+            for (0..n_curr) |g0| {
+                const base = g0 * c_l;
+                const m = @min(c_l, n_child - base);
+                const local_len = r_l + m - 1;
+
+                const prefix_g = level_caches[lvl].conv_prefixes[g0 * r_l * d_dec ..][0 .. r_l * d_dec];
+                @memcpy(local_in[0 .. r_l * d_dec], prefix_g);
+                if (m > 1) {
+                    @memcpy(local_in[r_l * d_dec .. local_len * d_dec], hist_stream[base * d_dec .. (base + m - 1) * d_dec]);
+                }
+
+                chunk_caches[g0] = try stackForwardCachedSimd(
+                    allocator,
+                    stack_cfg,
+                    weights.levels[lvl].decoder.layers,
+                    &weights.levels[lvl].decoder.final_norm,
+                    local_in[0 .. local_len * d_dec],
+                    local_len,
+                    local_out[0 .. local_len * d_dec],
+                );
+                cc_init += 1;
+
+                const start_off = (r_l - 1) * d_dec;
+                @memcpy(
+                    level_caches[lvl].dec_reconstructions[base * d_dec .. (base + m) * d_dec],
+                    local_out[start_off .. start_off + m * d_dec],
+                );
+            }
+            level_caches[lvl].dec_chunk_caches = chunk_caches;
         }
-        level_caches[lvl].dec_chunk_caches = chunk_caches;
     }
 
     // Allocate backward accumulators
@@ -2897,42 +3029,73 @@ pub fn photonForwardBackwardHiddenAlign(
         defer allocator.free(d_u);
         @memset(d_u, 0.0);
 
-        const max_local_len = r_l + c_l - 1;
-        const d_local_out = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(d_local_out);
-        const d_local_in = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(d_local_in);
-
-        const d_hist_stream: []f32 = if (lvl == 0) d_dec_token_inputs else d_enc_states[lvl - 1];
-
-        for (0..n_curr) |g0| {
-            const base = g0 * c_l;
-            const m = @min(c_l, n_child - base);
-            const local_len = r_l + m - 1;
-
-            const d_lo = d_local_out[0 .. local_len * d_dec];
-            const d_li = d_local_in[0 .. local_len * d_dec];
+        if (lvl == 0) {
+            const cache_swa = &level_caches[0].dec_chunk_caches[0];
+            const sw = cache_swa.swa.?;
+            const pref_rows = sw.prefRows();
+            const seq_rows = sw.seqRows();
+            const d_lo = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(d_lo);
+            const d_li = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(d_li);
             @memset(d_lo, 0.0);
             @memset(d_li, 0.0);
 
-            const start_off = (r_l - 1) * d_dec;
-            @memcpy(d_lo[start_off .. start_off + m * d_dec], d_dec_recs[lvl][base * d_dec .. (base + m) * d_dec]);
+            @memcpy(d_lo[(r_l - 1) * d_dec .. r_l * d_dec], d_dec_recs[0][0..d_dec]);
+            @memcpy(d_lo[pref_rows * d_dec .. seq_rows * d_dec], d_dec_recs[0][d_dec .. seq_len * d_dec]);
 
             try stackBackwardMaskedSimd(
                 allocator,
                 stack_cfg,
-                weights.levels[lvl].decoder.layers,
-                &weights.levels[lvl].decoder.final_norm,
-                grads.levels[lvl].dec_layers,
-                grads.levels[lvl].dec_final_norm,
-                &level_caches[lvl].dec_chunk_caches[g0],
+                weights.levels[0].decoder.layers,
+                &weights.levels[0].decoder.final_norm,
+                grads.levels[0].dec_layers,
+                grads.levels[0].dec_final_norm,
+                cache_swa,
                 d_lo,
                 d_li,
             );
 
-            @memcpy(d_u[g0 * r_l * d_dec ..][0 .. r_l * d_dec], d_li[0 .. r_l * d_dec]);
-            if (m > 1) {
-                addSlice(d_hist_stream[base * d_dec .. (base + m - 1) * d_dec], d_li[r_l * d_dec .. local_len * d_dec]);
+            @memcpy(d_u[0 .. pref_rows * d_dec], d_li[0 .. pref_rows * d_dec]);
+            addSlice(d_dec_token_inputs[0 .. sw.num_tokens * d_dec], d_li[pref_rows * d_dec .. seq_rows * d_dec]);
+        } else {
+            const max_local_len = r_l + c_l - 1;
+            const d_local_out = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(d_local_out);
+            const d_local_in = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(d_local_in);
+
+            const d_hist_stream: []f32 = d_enc_states[lvl - 1];
+
+            for (0..n_curr) |g0| {
+                const base = g0 * c_l;
+                const m = @min(c_l, n_child - base);
+                const local_len = r_l + m - 1;
+
+                const d_lo = d_local_out[0 .. local_len * d_dec];
+                const d_li = d_local_in[0 .. local_len * d_dec];
+                @memset(d_lo, 0.0);
+                @memset(d_li, 0.0);
+
+                const start_off = (r_l - 1) * d_dec;
+                @memcpy(d_lo[start_off .. start_off + m * d_dec], d_dec_recs[lvl][base * d_dec .. (base + m) * d_dec]);
+
+                try stackBackwardMaskedSimd(
+                    allocator,
+                    stack_cfg,
+                    weights.levels[lvl].decoder.layers,
+                    &weights.levels[lvl].decoder.final_norm,
+                    grads.levels[lvl].dec_layers,
+                    grads.levels[lvl].dec_final_norm,
+                    &level_caches[lvl].dec_chunk_caches[g0],
+                    d_lo,
+                    d_li,
+                );
+
+                @memcpy(d_u[g0 * r_l * d_dec ..][0 .. r_l * d_dec], d_li[0 .. r_l * d_dec]);
+                if (m > 1) {
+                    addSlice(d_hist_stream[base * d_dec .. (base + m - 1) * d_dec], d_li[r_l * d_dec .. local_len * d_dec]);
+                }
             }
         }
 
@@ -3478,34 +3641,69 @@ fn evalSingleWindowSimd(
             conv_prefixes,
         );
 
-        const hist_stream: []const f32 = if (lvl == 0) dec_token_inputs else enc_states[lvl - 1];
-        const max_local_len = r_l + c_l - 1;
-        const local_in = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(local_in);
-        const local_out = try allocator.alloc(f32, max_local_len * d_dec);
-        defer allocator.free(local_out);
+        if (lvl == 0) {
+            const num_tokens = seq_len - 1;
+            const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+            const sw = training.autograd.SwaShape{
+                .num_chunks = num_active_chunks,
+                .r_1 = r_l,
+                .c_1 = c_l,
+                .num_tokens = num_tokens,
+                .swa_window = cfg.local_swa_window,
+            };
+            const pref_rows = sw.prefRows();
+            const seq_rows = sw.seqRows();
+            const swa_in = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(swa_in);
+            const swa_out = try allocator.alloc(f32, seq_rows * d_dec);
+            defer allocator.free(swa_out);
 
-        for (0..n_curr) |g0| {
-            const base = g0 * c_l;
-            const m = @min(c_l, n_child - base);
-            const local_len = r_l + m - 1;
-            @memcpy(local_in[0 .. r_l * d_dec], conv_prefixes[g0 * r_l * d_dec ..][0 .. r_l * d_dec]);
-            if (m > 1) {
-                @memcpy(local_in[r_l * d_dec .. local_len * d_dec], hist_stream[base * d_dec .. (base + m - 1) * d_dec]);
-            }
-            var dc = try stackForwardCachedSimd(
+            @memcpy(swa_in[0 .. pref_rows * d_dec], conv_prefixes[0 .. pref_rows * d_dec]);
+            @memcpy(swa_in[pref_rows * d_dec .. seq_rows * d_dec], dec_token_inputs[0 .. num_tokens * d_dec]);
+            var dc = try stackForwardCachedSimdEx(
                 allocator,
                 stack_cfg,
-                weights.levels[lvl].decoder.layers,
-                &weights.levels[lvl].decoder.final_norm,
-                local_in[0 .. local_len * d_dec],
-                local_len,
-                local_out[0 .. local_len * d_dec],
+                weights.levels[0].decoder.layers,
+                &weights.levels[0].decoder.final_norm,
+                swa_in,
+                seq_rows,
+                sw,
+                swa_out,
             );
             dc.deinit();
 
-            const start_off = (r_l - 1) * d_dec;
-            @memcpy(dec_recs[lvl][base * d_dec .. (base + m) * d_dec], local_out[start_off .. start_off + m * d_dec]);
+            @memcpy(dec_recs[0][0..d_dec], swa_out[(r_l - 1) * d_dec .. r_l * d_dec]);
+            @memcpy(dec_recs[0][d_dec .. seq_len * d_dec], swa_out[pref_rows * d_dec .. seq_rows * d_dec]);
+        } else {
+            const hist_stream: []const f32 = enc_states[lvl - 1];
+            const max_local_len = r_l + c_l - 1;
+            const local_in = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(local_in);
+            const local_out = try allocator.alloc(f32, max_local_len * d_dec);
+            defer allocator.free(local_out);
+
+            for (0..n_curr) |g0| {
+                const base = g0 * c_l;
+                const m = @min(c_l, n_child - base);
+                const local_len = r_l + m - 1;
+                @memcpy(local_in[0 .. r_l * d_dec], conv_prefixes[g0 * r_l * d_dec ..][0 .. r_l * d_dec]);
+                if (m > 1) {
+                    @memcpy(local_in[r_l * d_dec .. local_len * d_dec], hist_stream[base * d_dec .. (base + m - 1) * d_dec]);
+                }
+                var dc = try stackForwardCachedSimd(
+                    allocator,
+                    stack_cfg,
+                    weights.levels[lvl].decoder.layers,
+                    &weights.levels[lvl].decoder.final_norm,
+                    local_in[0 .. local_len * d_dec],
+                    local_len,
+                    local_out[0 .. local_len * d_dec],
+                );
+                dc.deinit();
+
+                const start_off = (r_l - 1) * d_dec;
+                @memcpy(dec_recs[lvl][base * d_dec .. (base + m) * d_dec], local_out[start_off .. start_off + m * d_dec]);
+            }
         }
     }
 

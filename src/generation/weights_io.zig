@@ -16,11 +16,11 @@ pub const Error = WeightsIoError ||
     std.mem.Allocator.Error;
 
 pub const SaveOptions = struct {
-    /// Deterministic provenance seed written into the RFRT v1 header.
+    /// Deterministic provenance seed written into the RFRT header.
     provenance_seed: u64 = 0,
     /// Optional `max_seq_len` recorded in Section B (`0` = runtime-chosen).
     max_seq_len: u32 = 0,
-    /// Specification version tag written into the RFRT v1 header.
+    /// Specification version tag written into the RFRT header.
     spec_version: []const u8 = model.DEFAULT_SPEC_VERSION,
 };
 
@@ -222,14 +222,9 @@ pub fn populateWriter(writer: *model.CheckpointWriter, weights: *const photon.Ph
     if (weights.start_latent) |*sl| {
         try stageNamedTensor(writer, "start_latent", .{}, sl);
     }
-    if (weights.config.lightning_indexer_dim > 0) {
-        const w_q = &(weights.indexer_w_q orelse return error.MissingTensor);
-        const w_k = &(weights.indexer_w_k orelse return error.MissingTensor);
-        const w_head = &(weights.indexer_w_head orelse return error.MissingTensor);
-        try stageNamedTensor(writer, "indexer.w_q", .{}, w_q);
-        try stageNamedTensor(writer, "indexer.w_k", .{}, w_k);
-        try stageNamedTensor(writer, "indexer.w_head", .{}, w_head);
-    }
+    try stageNamedTensor(writer, "indexer.w_q", .{}, &weights.indexer_w_q);
+    try stageNamedTensor(writer, "indexer.w_k", .{}, &weights.indexer_w_k);
+    try stageNamedTensor(writer, "indexer.w_head", .{}, &weights.indexer_w_head);
 
     for (weights.levels, 0..) |*lvl_w, lvl| {
         const l1 = lvl + 1;
@@ -258,7 +253,7 @@ pub fn populateWriter(writer: *model.CheckpointWriter, weights: *const photon.Ph
     }
 }
 
-/// Serializes `photon.PhotonWeights` into a 64-byte aligned, SHA-256-protected RFRT v1 checkpoint buffer,
+/// Serializes `photon.PhotonWeights` into a 64-byte aligned, SHA-256-protected RFRT checkpoint buffer,
 /// propagating `weights.is_synthetic_fixture` faithfully into checkpoint provenance.
 pub fn saveWeightsToBytes(
     allocator: std.mem.Allocator,
@@ -279,7 +274,7 @@ pub fn saveWeightsToBytes(
     return writer.writeToOwnedBytes(allocator);
 }
 
-/// Serializes `photon.PhotonWeights` directly to an RFRT v1 checkpoint file.
+/// Serializes `photon.PhotonWeights` directly to an RFRT checkpoint file.
 pub fn saveWeightsToFile(
     allocator: std.mem.Allocator,
     weights: *const photon.PhotonWeights,
@@ -353,15 +348,9 @@ pub fn loadWeightsFromReader(
     if (weights.start_latent) |*sl| {
         try copyNamedTensor(reader, "start_latent", .{}, sl);
     }
-    if (weights.indexer_w_q) |*w_q| {
-        try copyNamedTensor(reader, "indexer.w_q", .{}, w_q);
-    }
-    if (weights.indexer_w_k) |*w_k| {
-        try copyNamedTensor(reader, "indexer.w_k", .{}, w_k);
-    }
-    if (weights.indexer_w_head) |*w_head| {
-        try copyNamedTensor(reader, "indexer.w_head", .{}, w_head);
-    }
+    try copyNamedTensor(reader, "indexer.w_q", .{}, &weights.indexer_w_q);
+    try copyNamedTensor(reader, "indexer.w_k", .{}, &weights.indexer_w_k);
+    try copyNamedTensor(reader, "indexer.w_head", .{}, &weights.indexer_w_head);
 
     for (weights.levels, 0..) |*lvl_w, lvl| {
         const l1 = lvl + 1;
@@ -402,14 +391,14 @@ pub fn loadWeightsFromReader(
     };
 }
 
-/// Validates raw RFRT v1 bytes and materializes `LoadedWeights`.
+/// Validates raw RFRT bytes and materializes `LoadedWeights`.
 pub fn loadWeightsFromBytes(allocator: std.mem.Allocator, bytes: []const u8) Error!LoadedWeights {
     var reader = try model.CheckpointReader.openBorrowed(allocator, bytes);
     defer reader.deinit();
     return loadWeightsFromReader(allocator, &reader);
 }
 
-/// Loads and validates an RFRT v1 checkpoint file into `LoadedWeights`.
+/// Loads and validates an RFRT checkpoint file into `LoadedWeights`.
 pub fn loadWeightsFromFile(
     allocator: std.mem.Allocator,
     dir: std.Io.Dir,

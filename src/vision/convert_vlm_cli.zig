@@ -17,10 +17,10 @@ fn formatSha256Hex(digest: [model.SHA256_SIZE]u8) [model.SHA256_SIZE * 2]u8 {
 
 fn printUsage(out: *Io.Writer) !void {
     try out.print(
-        \\refract-convert-vlm — Pure-Zig Apache-2.0 SmolVLM-256M/500M to PHOTON RFRT v2 Importer
+        \\refract-convert-vlm — Pure-Zig Apache-2.0 SmolVLM-256M/500M to PHOTON RFRT Importer
         \\
         \\Usage:
-        \\  zig build convert-vlm -Doptimize=ReleaseFast -- --preset <256m|500m|both|256m-v2|500m-v2|both-v2>
+        \\  zig build convert-vlm -Doptimize=ReleaseFast -- --preset <256m|500m|both>
         \\  zig build convert-vlm -Doptimize=ReleaseFast -- --lm <lm.rfrt> --vlm-dir <hf_dir> --out <out.rfrt> [--max-seq-len 8192]
         \\  zig build convert-vlm -Doptimize=ReleaseFast -- --inspect-safetensors <model.safetensors>
         \\  zig build convert-vlm -Doptimize=ReleaseFast -- --gen-test-pngs <out_dir>
@@ -41,10 +41,10 @@ fn runGraft(
     try out.print("=== Importing {s} ===\n", .{label});
     try out.print("base_lm_checkpoint : {s}\n", .{lm_path});
     try out.print("smolvlm_hf_dir     : {s}\n", .{vlm_dir});
-    try out.print("output_rfrt_v2     : {s}\n", .{out_path});
+    try out.print("output_rfrt        : {s}\n", .{out_path});
     try out.flush();
 
-    const rep = try smolvlm.graftAndExportRfrtV2File(allocator, io, lm_path, vlm_dir, out_path, .{
+    const rep = try smolvlm.graftAndExportRfrtFile(allocator, io, lm_path, vlm_dir, out_path, .{
         .max_seq_len = max_seq_len,
         .num_threads = 8,
     });
@@ -58,7 +58,7 @@ fn runGraft(
     });
     try out.print("vision_tensors     : {d} ({d} params)\n", .{ rep.vision_tensors_loaded, rep.vision_params });
     try out.print("lm_params          : {d}\n", .{rep.lm_params});
-    try out.print("refract_v2_meta    : swa_window={d} sparse_recall_k={d} indexer={d}/{d}\n", .{
+    try out.print("refract_meta       : swa_window={d} sparse_recall_k={d} indexer={d}/{d}\n", .{
         rep.local_swa_window,
         rep.sparse_recall_top_k,
         rep.lightning_indexer_dim,
@@ -70,7 +70,7 @@ fn runGraft(
         @as(f64, @floatFromInt(rep.output_bytes)) / (1024.0 * 1024.0),
     });
     try out.print("sha256             : {s}\n", .{&sha_hex});
-    try out.print("validation_status  : VALID (RFRT v2, is_synthetic_fixture=false)\n\n", .{});
+    try out.print("validation_status  : VALID (RFRT, is_synthetic_fixture=false)\n\n", .{});
     try out.flush();
 }
 
@@ -179,8 +179,8 @@ pub fn main(init: std.process.Init) !void {
                 allocator,
                 io,
                 out,
-                "SmolVLM-PHOTON-256M-L2-U7",
-                "zig-out/models/smolphoton-135m-nax-distilled.rfrt",
+                "SmolVLM-PHOTON-256M",
+                "zig-out/models/smolphoton-135m.rfrt",
                 "zig-out/hf-cache/SmolVLM-256M",
                 "zig-out/models/smolvlm-photon-256m.rfrt",
                 max_seq_len,
@@ -191,34 +191,10 @@ pub fn main(init: std.process.Init) !void {
                 allocator,
                 io,
                 out,
-                "SmolVLM-PHOTON-500M-L2-U8",
-                "zig-out/models/smolphoton-360m-nax-distilled.rfrt",
+                "SmolVLM-PHOTON-500M",
+                "zig-out/models/smolphoton-360m.rfrt",
                 "zig-out/hf-cache/SmolVLM-500M",
                 "zig-out/models/smolvlm-photon-500m.rfrt",
-                max_seq_len,
-            );
-        }
-        if (std.mem.eql(u8, p, "256m-v2") or std.mem.eql(u8, p, "both-v2")) {
-            try runGraft(
-                allocator,
-                io,
-                out,
-                "SmolVLM-PHOTON-256M-v2",
-                "zig-out/models/smolphoton-135m-rung6-indexer-k4.rfrt",
-                "zig-out/hf-cache/SmolVLM-256M",
-                "zig-out/models/smolvlm-photon-256m-v2.rfrt",
-                max_seq_len,
-            );
-        }
-        if (std.mem.eql(u8, p, "500m-v2") or std.mem.eql(u8, p, "both-v2")) {
-            try runGraft(
-                allocator,
-                io,
-                out,
-                "SmolVLM-PHOTON-500M-v2",
-                "zig-out/models/smolphoton-360m-v2.rfrt",
-                "zig-out/hf-cache/SmolVLM-500M",
-                "zig-out/models/smolvlm-photon-500m-v2.rfrt",
                 max_seq_len,
             );
         }

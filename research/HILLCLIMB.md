@@ -707,3 +707,10 @@ Downloaded Apache-2.0 `HuggingFaceTB/SmolLM2-1.7B` (pinned HF commit `effd688a12
 - `zig build -Dmetal-std=metal4.1`: PASS
 - `zig build -Doptimize=ReleaseFast`: PASS
 - `zig build test --summary all` (uncached live Apple M5 Max): **146/146 tests passed** across 26 suites (`live_buffer_count == 0`, including `tests/rung10_test.zig`: explicit `RetiredFeatureFlag` rejection for `1<<7`, `1<<3`, `1<<4`, and unguided `1<<5`, plus `SmolLM2-1.7B` preset & `32:32` MHA 6L/stack `W=128` + Lightning Indexer + built-in `H=16` halo CPU-vs-Metal `RecGen` parity + `i8-nax16` + `kv-i8` + lower release).
+
+---
+
+## 17. Closing Note — Promotion to Unified Default (`REFRACT-UNIFY-DEFAULT`)
+
+Following the empirical outcomes of Rungs 1–10 and Tier 1–2 long-context evaluation, the proven winning architecture (**Split-Region SWA + JEPA/EMA Scheduled `RecGen` + `INT8 KV^(2)` + Trainable Lightning Indexer with built-in `H=16` Causal Warm-Up Halo + Apple M5 NAX `i8-nax16` + optional SigLIP Vision tower**) was promoted pre-release to become **Refract's sole default architecture**. All legacy `W = 0` pure-PHOTON branches and `RFRT` v1/v2 retired-flag migration layers were pruned into a single clean `FORMAT_VERSION = 1` schema (`FLAG_HAS_VISION_TOWER = 1 << 0` as the sole optional flag), the temporary `"v2"` / `"Refract-v2"` moniker was retired across active code, CLI, schema, and `README.md`, and all 5 trained local checkpoints (`smolphoton-{135m,360m,1.7b}.rfrt`, `smolvlm-photon-{256m,500m}.rfrt`) were repackaged bit-exact into the unified format (`154/154` live Apple M5 Max tests pass, `live_buffer_count == 0`).
+

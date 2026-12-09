@@ -261,6 +261,7 @@ fn runScaleMode(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, opts: CliOption
         .n_layers = opts.n_layers,
         .chunker_type = .rmsnorm_linear,
         .start_latent_mode = .learned,
+        .local_swa_window = @intCast(seq_len),
     });
 
     var device = try metal.Device.initDefault();
@@ -465,7 +466,7 @@ fn runScaleMode(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, opts: CliOption
 
     const a0_hex = formatHexDigest(ckpt_a0.sha256);
     const a25_hex = formatHexDigest(ckpt_a25.sha256);
-    try out.print("\n--- Verified Learned RFRT v1 Checkpoints (is_synthetic_fixture=false) ---\n", .{});
+    try out.print("\n--- Verified Learned RFRT Checkpoints (is_synthetic_fixture=false) ---\n", .{});
     try out.print("{s}/refract-native-photon-l2-a0.rfrt   : bytes={d} params={d} sha256={s}\n", .{ out_dir, ckpt_a0.bytes.len, ckpt_a0.total_params, a0_hex });
     try out.print("{s}/refract-native-photon-l2-a025.rfrt : bytes={d} params={d} sha256={s}\n", .{ out_dir, ckpt_a25.bytes.len, ckpt_a25.total_params, a25_hex });
     try out.flush();
@@ -627,7 +628,7 @@ pub fn main(init: std.process.Init) !void {
             \\Options:
             \\  --scale             Run Metal GPU-accelerated scaled L=2 C=[4,4] training on WikiText-2
             \\  --corpus-dir <dir>  WikiText-2 HF JSON cache dir (--scale default: zig-out/hf-cache/wikitext2-full)
-            \\  --out <dir>         Directory to export trained RFRT v1 .rfrt checkpoints
+            \\  --out <dir>         Directory to export trained RFRT .rfrt checkpoints
             \\  --train-pages <N>   WikiText-2 train pages (100 rows/page, --scale default: 80)
             \\  --val-pages <N>     WikiText-2 validation pages (100 rows/page, --scale default: 10)
             \\  --layers <N>        Transformer layers per stack (--scale default: 3)
@@ -862,7 +863,7 @@ pub fn main(init: std.process.Init) !void {
     const l1_hex = formatHexDigest(l1_ckpt.sha256);
     const l2_a0_hex = formatHexDigest(l2_a0_ckpt.sha256);
     const l2_a25_hex = formatHexDigest(l2_a25_ckpt.sha256);
-    try out.print("\n--- Verified Learned RFRT v1 Checkpoints (is_synthetic_fixture=false) ---\n", .{});
+    try out.print("\n--- Verified Learned RFRT Checkpoints (is_synthetic_fixture=false) ---\n", .{});
     try out.print("photon_l1.rfrt          : bytes={d} params={d} sha256={s}\n", .{ l1_ckpt.bytes.len, l1_ckpt.total_params, l1_hex });
     try out.print("photon_l2_alpha0.rfrt   : bytes={d} params={d} sha256={s}\n", .{ l2_a0_ckpt.bytes.len, l2_a0_ckpt.total_params, l2_a0_hex });
     try out.print("photon_l2_alpha025.rfrt : bytes={d} params={d} sha256={s}\n", .{ l2_a25_ckpt.bytes.len, l2_a25_ckpt.total_params, l2_a25_hex });

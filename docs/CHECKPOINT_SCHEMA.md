@@ -1,7 +1,7 @@
-# Refract Versioned Checkpoint Schema (`RFRT` v1 / v2)
+# Refract Unified Checkpoint Schema (`RFRT`)
 
-- **Status**: Normative Model I/O Contract (`src/model/**`, `RFRT` v1 text-only + backwards-compatible `RFRT` v2 multimodal vision extension)
-- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md) (§3), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md) (§5), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](adr/ADR-0004-looped-coarse-encoder-lpt.md) (§4), [`docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md`](adr/ADR-0005-dec1-chunk-mtp-speculation.md) (§4), [`docs/adr/ADR-0006-sparse-fine-block-recall.md`](adr/ADR-0006-sparse-fine-block-recall.md) (§4), [`docs/adr/ADR-0007-lightning-indexer.md`](adr/ADR-0007-lightning-indexer.md) (§3), & [`docs/adr/ADR-0008-asymmetric-coarse-moe.md`](adr/ADR-0008-asymmetric-coarse-moe.md) (§3)
+- **Status**: Normative Model I/O Contract (`src/model/**`, single-version unified `RFRT` for text and multimodal checkpoints)
+- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md), [`docs/adr/ADR-0007-lightning-indexer.md`](adr/ADR-0007-lightning-indexer.md)
 - **Core Tensor ABI**: [`docs/TENSOR_ABI.md`](TENSOR_ABI.md) (§2)
 - **Clean-Room & Anti-Spoofing Policy**: [`docs/MANDATE.md`](MANDATE.md) (§2, §7, §8, §12)
 
@@ -9,10 +9,10 @@
 
 ## 1. Design Principles
 
-1. **PHOTON-Native Explicit Hierarchy**: Every checkpoint explicitly declares its hierarchical depth $L$, per-level chunk sizes $C_1 \dots C_L$, converter prefix lengths $R_1 \dots R_L$, encoder/decoder dimensions, layer counts, chunker variants, and starting latent mode.
-2. **Zero-Copy Apple Silicon Alignment**: All tensor payloads are stored in canonical row-major little-endian layout with strict **64-byte alignment** (both section base and per-tensor relative offsets), ready for zero-copy `mmap` and Metal `newBufferWithBytesNoCopy` in Gate G4+.
-3. **Strict Provenance & Synthetic Fixture Marking**: Synthetic test fixtures MUST set `FLAG_IS_SYNTHETIC_FIXTURE` (`flags & 0x1 != 0`) and record their deterministic `provenance_seed` and `spec_version`. Never present synthetic fixtures as trained weights.
-4. **Hard Anti-Spoofing & Integrity**: Foreign formats (including `"GGUF"`), non-PHOTON architecture tags, missing/extra/duplicate/mismatched tensors, overlapping/unaligned payloads, integer overflows, truncations, and 1-bit payload corruptions fail explicitly with typed errors.
+1. **Unified Refract-Native Hierarchy**: Every checkpoint explicitly declares its hierarchical depth $L$, per-level chunk sizes $C_1 \dots C_L$, converter prefix lengths $R_1 \dots R_L$, encoder/decoder dimensions, layer counts, chunker variants, starting latent mode, `dec[1]` split-region sliding window $W > 0$, sparse fine-block recall default $K > 0$, and trainable Lightning Indexer geometry ($D_{\text{idx}} > 0, H_{\text{idx}} > 0$).
+2. **Zero-Copy Apple Silicon Alignment**: All tensor payloads are stored in canonical row-major little-endian layout with strict **64-byte alignment** (both section base and per-tensor relative offsets), ready for zero-copy `mmap` and Metal `newBufferWithBytesNoCopy`.
+3. **Strict Provenance & Synthetic Fixture Marking**: Synthetic test fixtures MUST set `is_synthetic_fixture = 1` in the Base Metadata Block and record their deterministic `provenance_seed` and `spec_version`. Never present synthetic fixtures as trained weights.
+4. **Hard Anti-Spoofing & Integrity**: Foreign formats (including `"GGUF"`), non-PHOTON architecture tags, unknown format versions, unknown flag bits, missing/extra/duplicate/mismatched tensors, overlapping/unaligned payloads, integer overflows, truncations, and 1-bit payload corruptions fail explicitly with typed errors.
 
 ---
 
@@ -22,7 +22,8 @@
 +---------------------------------------------------------------+  offset 0
 | Section A: Fixed File Header (128 bytes)                      |
 +---------------------------------------------------------------+  offset 128 (= meta_offset)
-| Section B: Hierarchy Metadata (40 + 40 * L bytes)             |
+| Section B: Hierarchy Metadata (48 + 40 * L bytes)             |
+|   + Optional Section B2: VisionHeader (96 bytes, if vision)   |
 +---------------------------------------------------------------+  offset table_offset
 | Section C: Tensor Directory Table (table_size bytes)          |
 +---------------------------------------------------------------+  table_offset + table_size
@@ -39,17 +40,17 @@
 
 ### 2.1 Section A — Fixed File Header (128 bytes)
 
-| Offset | Size | Type | Field | Normative Constraint (v1 / v2) |
+| Offset | Size | Type | Field | Normative Constraint |
 |---:|---:|---|---|---|
 | `0` | 4 | `[4]u8` | `magic` | Exact ASCII `"RFRT"`. `"GGUF"` fails explicitly with `UnsupportedFormatGguf`; any other value fails with `InvalidMagic`. |
-| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, and/or Lightning-Indexer-routed sparse fine-block recall). Any other value fails with `UnsupportedFormatVersion`. |
-| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): **RETIRED** (`FLAG_RETIRED_LOOPED_TOP_ENCODER`, previously Rung 3 looped `enc[L]`, ADR-0004 — explicitly rejected with `RetiredFeatureFlag`). Bit `4` (`0x0000_0010`): **RETIRED** (`FLAG_RETIRED_MTP_HEADS`, previously Rung 4 parallel MTP heads, ADR-0005 — explicitly rejected with `RetiredFeatureFlag`). Bit `5` (`0x0000_0020`): `FLAG_HAS_SPARSE_RECALL` (v2 only; MUST be set iff `sparse_recall_top_k > 0`; **requires** `FLAG_HAS_LIGHTNING_INDEXER` — unguided bit `5` without bit `6` is explicitly rejected with `RetiredFeatureFlag`). Bit `6` (`0x0000_0040`): `FLAG_HAS_LIGHTNING_INDEXER` (v2 only; MUST be set iff `lightning_indexer_dim > 0`). Bit `7` (`0x0000_0080`): **RETIRED** (`FLAG_RETIRED_COARSE_MOE`, previously Rung 8/9 asymmetric coarse MoE in `enc[L]`, ADR-0008 — explicitly rejected with `RetiredFeatureFlag`). Bits `8..31` reserved and MUST be `0` (`UnsupportedFlags`). |
+| `4` | 4 | `u32` | `format_version` | MUST equal `1` (`FORMAT_VERSION`). Any other value fails with `UnsupportedFormatVersion`. |
+| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `FLAG_HAS_VISION_TOWER` (multimodal checkpoint containing Section B2 `VisionHeader` and `vision.*` tensors). Bits `1..31` are reserved and MUST be `0` (`UnsupportedFlags`). |
 | `12` | 4 | `u32` | `header_size` | MUST equal `128` (`InvalidHeader`). |
 | `16` | 32 | `[32]u8` | `arch_tag` | Exact ASCII `"photon-hierarchical"` followed by `0x00` padding to 32 bytes. Any other tag (e.g. `"llama"`, `"transformer"`, `"qwen3"`) fails with `UnsupportedArchitecture`. |
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
 | `64` | 8 | `u64` | `provenance_seed` | Deterministic fixture/run RNG seed (`0` if unseeded). |
 | `72` | 8 | `u64` | `meta_offset` | MUST equal `128`. |
-| `80` | 8 | `u64` | `meta_size` | MUST equal `40 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0) + (8 if FLAG_HAS_LIGHTNING_INDEXER else 0)`. |
+| `80` | 8 | `u64` | `meta_size` | MUST equal `48 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0)`. |
 | `88` | 8 | `u64` | `table_offset` | MUST equal `meta_offset + meta_size`. |
 | `96` | 8 | `u64` | `table_size` | Exact byte length of Section C. |
 | `104` | 8 | `u64` | `payload_offset` | MUST equal `alignUp(table_offset + table_size, 64)` and `payload_offset % 64 == 0`. |
@@ -59,9 +60,9 @@
 
 Total file length MUST satisfy `file_size == payload_offset + payload_size + 32` (checked arithmetic; shorter fails with `TruncatedFile`, longer fails with `TrailingData`).
 
-### 2.2 Section B — Hierarchy Metadata (`40 + 40 * L` bytes)
+### 2.2 Section B — Hierarchy Metadata (`48 + 40 * L` bytes)
 
-#### Base Metadata Block (40 bytes)
+#### Base Metadata Block (48 bytes)
 
 | Offset | Size | Type | Field | Constraint |
 |---:|---:|---|---|---|
@@ -72,11 +73,14 @@ Total file length MUST satisfy `file_size == payload_offset + payload_size + 32`
 | `16` | 4 | `u32` | `max_seq_len` ($T_{\max}$) | `0` (runtime-chosen) or `>= B = C_1 * ... * C_L` |
 | `20` | 4 | `f32` | `rope_theta` | Finite and `> 0.0` (IEEE-754 little-endian bits; default `10000.0`) |
 | `24` | 4 | `f32` | `norm_eps` | Finite and `> 0.0` (IEEE-754 little-endian bits; default `1e-5`) |
-| `28` | 1 | `u8` | `start_latent_mode` | `0 = learned` (default), `1 = zeros` (Tables 16–18 parity) |
+| `28` | 1 | `u8` | `start_latent_mode` | `0 = learned` (default), `1 = zeros` |
 | `29` | 1 | `u8` | `dtype` | `core.DType` tag; MUST be floating-point: `0 = f32`, `1 = f16`, `2 = bf16` |
-| `30` | 2 | `u16` | `reserved` | Retired (`mtp_num_heads`, ADR-0005). MUST be `0x0000` (`InvalidMetadata`). |
-| `32` | 4 | `u32` | `local_swa_window` | Optional `dec[1]` split-region SWA window $W$ (ADR-0002). `0` = canonical PHOTON; `> 0` requires `format_version == 2` and `FLAG_HAS_SWA_WINDOW` set (mismatch rejected). |
-| `36` | 4 | `u32` | `reserved` | Retired (`top_encoder_loops`, ADR-0004). MUST be `0x0000_0000` (`InvalidMetadata`). |
+| `30` | 1 | `u8` | `is_synthetic_fixture` | `0 = trained/real checkpoint`, `1 = deterministic synthetic test fixture`; any other value fails with `InvalidMetadata` |
+| `31` | 1 | `u8` | `reserved` | MUST be `0x00` (`InvalidMetadata`) |
+| `32` | 4 | `u32` | `local_swa_window` | Required `dec[1]` split-region SWA window $W$ (`>= 1`, default `128`) |
+| `36` | 4 | `u32` | `sparse_recall_top_k` | Required default sparse fine-block recall top-$K_{\text{blk}}$ (`1 <= K <= 64`, default `4`; still overridable to `0` at runtime via `--sparse-recall-k 0`) |
+| `40` | 4 | `u32` | `lightning_indexer_dim` | Required Lightning Indexer hidden width $D_{\text{idx}}$ (`1 <= D_idx <= 1024`, default `128`, divisible by `lightning_indexer_heads`) |
+| `44` | 4 | `u32` | `lightning_indexer_heads` | Required Lightning Indexer head count $H_{\text{idx}}$ (`1 <= H_idx <= 64`, default `4`, divides `lightning_indexer_dim`) |
 
 #### Per-Level Metadata Record (40 bytes × $L$, ordered `lvl = 0 .. L - 1` for 1-based $l = \text{lvl} + 1$)
 
@@ -92,12 +96,11 @@ Total file length MUST satisfy `file_size == payload_offset + payload_size + 32`
 | `28` | 4 | `u32` | `enc_layers` ($N_{\text{enc}, l}$) | `>= 1` |
 | `32` | 4 | `u32` | `dec_layers` ($N_{\text{dec}, l}$) | `>= 1` |
 | `36` | 1 | `u8` | `chunker_type` | `0 = concat`, `1 = rmsnorm_linear`, `2 = pos_linear`, `3 = linear` |
-| `37` | 1 | `u8` | `reserved` | MUST be `0x00` |
-| `38` | 2 | `u16` | `sparse_recall_top_k` / `reserved` | For `lvl == 0` (`dec[1]`): optional Lightning-Indexer-routed sparse fine-block recall top-$K_{\text{blk}}$ (ADR-0006/ADR-0007, `0 <= K <= 64`, `> 0` requires `format_version == 2`, `FLAG_HAS_SPARSE_RECALL | FLAG_HAS_LIGHTNING_INDEXER` both set, `local_swa_window > 0`, and `lightning_indexer_dim > 0`; mismatch rejected). For `lvl >= 1`: MUST be `0x0000` (`InvalidMetadata`). |
+| `37` | 3 | `[3]u8` | `reserved` | MUST be all `0x00` (`InvalidMetadata`) |
 
-#### Section B2 — Optional `VisionHeader` (96 bytes, RFRT v2 with `FLAG_HAS_VISION_TOWER`)
+#### Section B2 — Optional `VisionHeader` (96 bytes, iff `FLAG_HAS_VISION_TOWER`)
 
-Present immediately after the `L` per-level metadata records iff `format_version == 2` and `(flags & FLAG_HAS_VISION_TOWER) != 0`:
+Present immediately after the `L` per-level metadata records iff `(flags & FLAG_HAS_VISION_TOWER) != 0`:
 
 | Offset | Size | Type | Field | Constraint |
 |---:|---:|---|---|---|
@@ -122,16 +125,6 @@ Present immediately after the `L` per-level metadata records iff `format_version
 | `76` | 4 | `u32` | `vision_end_token_id` | `0xFFFF_FFFF` if unused, else `< vocab_size` |
 | `80` | 16 | `[16]u8` | `reserved` | MUST be all `0x00` (`NonZeroPadding`) |
 
-#### Section B3 — Optional `IndexerHeader` (8 bytes, RFRT v2 with `FLAG_HAS_LIGHTNING_INDEXER`)
-
-Present immediately after the `L` per-level metadata records (and Section B2 `VisionHeader` if present) iff `format_version == 2` and `(flags & FLAG_HAS_LIGHTNING_INDEXER) != 0` (ADR-0007 §3):
-
-| Offset | Size | Type | Field | Constraint |
-|---:|---:|---|---|---|
-| `0` | 2 | `u16` | `lightning_indexer_dim` ($D_{\text{idx}}$) | `1 <= D_idx <= 1024`; requires `local_swa_window > 0` and `D_idx % H_idx == 0` |
-| `2` | 2 | `u16` | `lightning_indexer_heads` ($H_{\text{idx}}$) | `1 <= H_idx <= 64`; divides `lightning_indexer_dim` |
-| `4` | 4 | `[4]u8` | `reserved` | MUST be all `0x00` (`NonZeroPadding`) |
-
 ### 2.3 Section C — Tensor Directory Table
 
 Contains `tensor_count` contiguous variable-length entries spanning exactly `table_size` bytes:
@@ -151,20 +144,20 @@ Contains `tensor_count` contiguous variable-length entries spanning exactly `tab
 
 - Tensor data is dense row-major (C-contiguous) in little-endian element representation (`f32`, IEEE `f16`, or `bf16` `u16`).
 - `CheckpointWriter` emits tensors in canonical manifest order, 64-byte aligned, with deterministic `0x00` padding between tensors and at the end of Section D.
-- Section E is the 32-byte `SHA-256` digest computed over `bytes[0 .. file_size - 32]` (covering Fixed Header + Hierarchy Metadata + Tensor Directory Table + Alignment Padding + Full Tensor Payload).
+- Section E is the 32-byte `SHA-256` digest computed over `bytes[0 .. file_size - 32]` (covering Fixed Header + Hierarchy Metadata + Optional VisionHeader + Tensor Directory Table + Alignment Padding + Full Tensor Payload).
 
 ---
 
 ## 3. Canonical Tensor Naming Table (Levels $l = 1 \dots L$)
 
-Checkpoint tensor names use 1-based level indices `l = 1 .. L` (matching `PHOTON_SPEC.md` §3/§8; 0-based runtime index is `lvl = l - 1`) and 0-based layer indices `i = 0 .. N - 1`.
+Checkpoint tensor names use 1-based level indices `l = 1 .. L` (0-based runtime index is `lvl = l - 1`) and 0-based layer indices `i = 0 .. N - 1`.
 
 Define for each level $l \in \{1, \dots, L\}$:
 - `prev_enc_dim` $= D_0^{\text{enc}}$ if $l = 1$, else $D_{l-1}$
 - `dec_dim` $= D_0^{\text{dec}}$ if $l = 1$, else $D_{l-1}$
 - `q_dim` $= n_{h, l} \cdot d_{h, l}$, `kv_dim` $= n_{kv, l} \cdot d_{h, l}$
 
-### 3.1 Global Embeddings, Output Head & Top-Level Starting Latent
+### 3.1 Global Embeddings, Output Head, Starting Latent & Lightning Indexer
 
 | Canonical Name | Shape | Presence Condition | Weight Group |
 |---|---|---|---|
@@ -172,9 +165,9 @@ Define for each level $l \in \{1, \dots, L\}$:
 | `dec_embed.weight` | `[V, D_0_dec]` | Always (untied) | `decoder_and_head` |
 | `lm_head.weight` | `[V, D_0_dec]` | Always (untied) | `decoder_and_head` |
 | `start_latent` | `[D_L]` | Present **iff** `start_latent_mode == learned` | `decoder_and_head` |
-| `indexer.w_q` | `[D_idx, D_L]` | Present **iff** `lightning_indexer_dim > 0` | `decoder_and_head` |
-| `indexer.w_k` | `[D_idx, D_L]` | Present **iff** `lightning_indexer_dim > 0` | `decoder_and_head` |
-| `indexer.w_head` | `[H_idx]` | Present **iff** `lightning_indexer_dim > 0` | `decoder_and_head` |
+| `indexer.w_q` | `[D_idx, D_L]` | Always required | `decoder_and_head` (`core_decode_group`) |
+| `indexer.w_k` | `[D_idx, D_L]` | Always required | `decoder_and_head` (`core_decode_group`) |
+| `indexer.w_head` | `[H_idx]` | Always required | `decoder_and_head` (`core_decode_group`) |
 
 ### 3.2 Per-Level Tensors (Repeated for $l = 1 \dots L$)
 
@@ -208,11 +201,7 @@ For each encoder layer `i = 0 .. enc_layers - 1`:
 | `level.{l}.encoder.layers.{i}.ffn.w_up` | `[d_ff, D_l]` |
 | `level.{l}.encoder.layers.{i}.ffn.w_down` | `[D_l, d_ff]` |
 
-Followed by the per-stack final RMSNorm:
-
-| Canonical Name | Shape |
-|---|---|
-| `level.{l}.encoder.final_norm.weight` | `[D_l]` |
+Followed by `level.{l}.encoder.final_norm.weight` (`[D_l]`).
 
 #### Context Converter $\mathcal{U}_\theta^{(l)}$ (`decoder_and_head`)
 
@@ -221,7 +210,7 @@ Followed by the per-stack final RMSNorm:
 | `level.{l}.converter.weight` | `[R_l * dec_dim, D_l]` |
 | `level.{l}.converter.bias` | `[R_l * dec_dim]` |
 
-*(Row-major layout with prefix index `r` as the outer axis: `U[r, d] = y[r * dec_dim + d]`, matching `PHOTON_SPEC.md` §3.4.)*
+*(Row-major layout with prefix index `r` as the outer axis: `U[r, d] = y[r * dec_dim + d]`.)*
 
 #### Context Decoder $\mathcal{G}_\theta^{(l)}$ (`decoder_and_head`)
 
@@ -239,13 +228,9 @@ For each decoder layer `i = 0 .. dec_layers - 1`:
 | `level.{l}.decoder.layers.{i}.ffn.w_up` | `[d_ff, dec_dim]` |
 | `level.{l}.decoder.layers.{i}.ffn.w_down` | `[dec_dim, d_ff]` |
 
-Followed by the per-stack final RMSNorm:
+Followed by `level.{l}.decoder.final_norm.weight` (`[dec_dim]`).
 
-| Canonical Name | Shape |
-|---|---|
-| `level.{l}.decoder.final_norm.weight` | `[dec_dim]` |
-
-### 3.3 Vision Tower & Multimodal Projector Tensors (`WeightGroup.vision_tower = 3`, RFRT v2 with `FLAG_HAS_VISION_TOWER`)
+### 3.3 Vision Tower & Multimodal Projector Tensors (`WeightGroup.vision_tower = 3`, iff `FLAG_HAS_VISION_TOWER`)
 
 Let $N_p = (\text{image\_size} / \text{patch\_size})^2$, $D_{\text{proj\_in}} = D_v \cdot \text{spatial\_merge\_size}^2$, and $D_{\text{proj\_out}} = D_0^{\text{enc}}$ if `injection_level == 0`, else $D_{\text{injection\_level}}$:
 
@@ -274,18 +259,17 @@ Let $N_p = (\text{image\_size} / \text{patch\_size})^2$, $D_{\text{proj\_in}} = 
 1. **Foreign Format & Magic Rejection**:
    - Prefix `"GGUF"` $\to$ `error.UnsupportedFormatGguf`.
    - Prefix $\neq$ `"RFRT"` $\to$ `error.InvalidMagic`.
-   - `format_version` not in `{1, 2}` $\to$ `error.UnsupportedFormatVersion`.
-   - `format_version == 1` with `FLAG_HAS_VISION_TOWER != 0` $\to$ `error.UnsupportedFlags`.
-2. **Header, Architecture & Provenance Validation**:
-   - Rejects truncated headers (`TruncatedFile`), wrong `header_size` (`InvalidHeader`), retired flag bits (`1 << 3`, `1 << 4`, `1 << 5` without `1 << 6`, or `1 << 7` $\to$ `RetiredFeatureFlag`), reserved flag bits (`UnsupportedFlags`), `payload_alignment != 64` (`InvalidAlignment`), non-PHOTON `arch_tag` (`UnsupportedArchitecture`), invalid `spec_version` (`InvalidMetadata`).
+   - `format_version != 1` $\to$ `error.UnsupportedFormatVersion`.
+2. **Header, Flags, Architecture & Provenance Validation**:
+   - Rejects truncated headers (`TruncatedFile`), wrong `header_size` (`InvalidHeader`), any flag bit outside `FLAG_HAS_VISION_TOWER (1 << 0)` (`UnsupportedFlags`), `payload_alignment != 64` (`InvalidAlignment`), non-PHOTON `arch_tag` (`UnsupportedArchitecture`), invalid `spec_version` (`InvalidMetadata`).
    - Rejects section offset/size integer overflow (`IntegerOverflow`), non-contiguous sections (`InvalidHeader`), unaligned `payload_offset` / `payload_size` (`InvalidAlignment`), truncated or oversized files (`TruncatedFile` / `TrailingData`), and non-zero header-to-payload gap bytes (`NonZeroPadding`).
 3. **Hierarchy & Vision Metadata Invariants**:
-   - Validates `L`, `V`, `D_0_enc`, `D_0_dec`, `max_seq_len`, `rope_theta`, `norm_eps`, `start_latent_mode`, floating-point `dtype`, and every `LevelMeta` (`C_l`, `R_l`, `D_l`, `d_ff`, `n_heads`, `n_kv_heads`, `head_dim % 2 == 0`, `n_heads % n_kv_heads == 0`, `concat` dimension identity `D_l == C_l * prev_enc_dim`, checked cumulative strides and total parameter count).
-   - Validates `meta_size == 40 + 40 * L + (96 if FLAG_HAS_VISION_TOWER else 0) + (8 if FLAG_HAS_LIGHTNING_INDEXER else 0)` (`InvalidMetadataSize`); when vision is enabled, validates zeroed `VisionHeader.reserved` (`NonZeroPadding`) and all `VisionHeader` dimensions, divisibility, finite normalization parameters, token IDs, and `injection_level <= L` (`InvalidVisionConfig`).
+   - Validates `L`, `V`, `D_0_enc`, `D_0_dec`, `max_seq_len`, `rope_theta`, `norm_eps`, `start_latent_mode`, floating-point `dtype`, `is_synthetic_fixture in {0, 1}`, zeroed reserved bytes, required `local_swa_window >= 1`, `1 <= sparse_recall_top_k <= 64`, `1 <= lightning_indexer_dim <= 1024`, `1 <= lightning_indexer_heads <= 64` dividing `lightning_indexer_dim`, and every `LevelMeta` (`C_l`, `R_l`, `D_l`, `d_ff`, `n_heads`, `n_kv_heads`, `head_dim % 2 == 0`, `n_heads % n_kv_heads == 0`, `concat` dimension identity `D_l == C_l * prev_enc_dim`, checked cumulative strides and total parameter count).
+   - Validates `meta_size == 48 + 40 * L + (96 if FLAG_HAS_VISION_TOWER else 0)` (`InvalidMetadataSize`); when vision is enabled, validates zeroed `VisionHeader.reserved` (`NonZeroPadding`) and all `VisionHeader` dimensions, divisibility, finite normalization parameters, token IDs, and `injection_level <= L` (`InvalidVisionConfig`).
 4. **Tensor Table & Payload Geometry**:
    - Rejects truncated/overlong tables (`TruncatedTable` / `InvalidTableSize`), invalid names/dtypes/ranks, dimension or byte-size overflow (`IntegerOverflow`), `byte_size != shape.byteSize(dtype)` (`TensorByteSizeMismatch`), `payload_rel_offset % 64 != 0` (`UnalignedTensorOffset`), out-of-bounds payloads (`TensorOutOfBounds`), duplicate tensor names (`DuplicateTensor`), and overlapping payload byte ranges (`OverlappingTensorData`).
 5. **Exact Canonical Manifest Equivalence**:
-   - Rejects any `"vision.*"` tensor on a text-only checkpoint (`UnexpectedTensor`), any unexpected/extra tensor (`UnexpectedTensor`), any missing required tensor (`MissingTensor`), any shape mismatch including projector output dim vs. `targetInjectionDim(injection_level)` (`TensorShapeMismatch`), any dtype mismatch (`TensorDTypeMismatch`), and any total parameter count discrepancy across LM + vision (`ParameterCountMismatch`).
+   - Rejects any `"vision.*"` tensor on a text-only checkpoint (`UnexpectedTensor`), any unexpected/extra tensor (`UnexpectedTensor`), any missing required tensor (including `indexer.{w_q,w_k,w_head}`) (`MissingTensor`), any shape mismatch including projector output dim vs. `targetInjectionDim(injection_level)` (`TensorShapeMismatch`), any dtype mismatch (`TensorDTypeMismatch`), and any total parameter count discrepancy across LM + vision (`ParameterCountMismatch`).
 6. **Whole-File SHA-256 Digest & Runtime Capability Guard**:
    - Verifies `SHA-256(bytes[0 .. file_size - 32]) == trailer` in constant time (covering Section B2 `VisionHeader` and all vision payloads); any 1-bit flip fails with `error.ChecksumMismatch`.
    - `CheckpointReader.requireVision()` rejects text-only checkpoints with `error.ModelDoesNotSupportVision`.

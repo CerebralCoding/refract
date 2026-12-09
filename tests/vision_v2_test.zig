@@ -542,7 +542,7 @@ test "metal SigLIP ViT end-to-end parity (FP32, INT8-W8A32 NAX, INT8-NAX16), bid
         }
     }
 
-    // 1b. RFRT v2 checkpoint -> MetalVisionWeights.uploadFromCheckpointReader (standard 0.02 init scale: INT8-NAX16 <= 5e-3 vs FP32!)
+    // 1b. Multimodal RFRT checkpoint -> MetalVisionWeights.uploadFromCheckpointReader (standard 0.02 init scale: INT8-NAX16 <= 5e-3 vs FP32!)
     {
         const lm_meta = try model.HierarchyMeta.initUniform(.{
             .vocab_size = 64,

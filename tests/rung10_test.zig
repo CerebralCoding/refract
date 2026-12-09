@@ -24,10 +24,9 @@ fn maxAbsDiff(a: []const f32, b: []const f32) f32 {
     return m;
 }
 
-test "Rung 10: explicit RetiredFeatureFlag rejection for FLAG_RETIRED_COARSE_MOE (1<<7), 1<<3, 1<<4, and unguided 1<<5" {
+test "Rung 10: unified RFRT schema rejects all unsupported header flag bits (bits 1..31) and version != 1" {
     const allocator = testing.allocator;
 
-    // Start from a valid RFRT v2 checkpoint with SWA + Lightning Indexer + Sparse Recall
     var meta = model.HierarchyMeta.tinyL2Uniform();
     meta.local_swa_window = 16;
     meta.sparse_recall_top_k = 2;
@@ -38,53 +37,24 @@ test "Rung 10: explicit RetiredFeatureFlag rejection for FLAG_RETIRED_COARSE_MOE
     const valid_bytes = try model.serializeSyntheticFixtureWithVision(allocator, meta, null, 1001);
     defer allocator.free(valid_bytes);
 
-    // Sanity check: baseline valid RFRT v2 opens cleanly
+    // Baseline unified RFRT checkpoint opens cleanly with version=1 and flags=0 (text-only)
     {
         var reader = try model.CheckpointReader.openBorrowed(allocator, valid_bytes);
         defer reader.deinit();
-        try testing.expectEqual(@as(u32, model.schema.FORMAT_VERSION_V2), reader.formatVersion());
+        try testing.expectEqual(@as(u32, model.FORMAT_VERSION), reader.formatVersion());
+        try testing.expectEqual(@as(u32, 0), reader.validated.header.flags);
         try testing.expectEqual(@as(u32, 16), reader.meta().local_swa_window);
         try testing.expectEqual(@as(u32, 2), reader.meta().sparse_recall_top_k);
         try testing.expectEqual(@as(u32, 16), reader.meta().lightning_indexer_dim);
     }
 
-    const base_flags = std.mem.readInt(u32, valid_bytes[8..12], .little);
-
-    // 1. FLAG_RETIRED_COARSE_MOE (1 << 7) -> error.RetiredFeatureFlag
-    {
+    // Any flag bit outside FLAG_HAS_VISION_TOWER (1 << 0) is strictly rejected with error.UnsupportedFlags
+    for ([_]u32{ 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 31 }) |bad_bit| {
         const bad = try allocator.dupe(u8, valid_bytes);
         defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], base_flags | model.FLAG_RETIRED_COARSE_MOE, .little);
+        std.mem.writeInt(u32, bad[8..12], bad_bit, .little);
         recomputeTrailerSha256(bad);
-        try testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2. FLAG_RETIRED_LOOPED_TOP_ENCODER (1 << 3) -> error.RetiredFeatureFlag
-    {
-        const bad = try allocator.dupe(u8, valid_bytes);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], base_flags | model.FLAG_RETIRED_LOOPED_TOP_ENCODER, .little);
-        recomputeTrailerSha256(bad);
-        try testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 3. FLAG_RETIRED_MTP_HEADS (1 << 4) -> error.RetiredFeatureFlag
-    {
-        const bad = try allocator.dupe(u8, valid_bytes);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], base_flags | model.FLAG_RETIRED_MTP_HEADS, .little);
-        recomputeTrailerSha256(bad);
-        try testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 4. Unguided FLAG_HAS_SPARSE_RECALL (1 << 5) without FLAG_HAS_LIGHTNING_INDEXER (1 << 6) -> error.RetiredFeatureFlag
-    {
-        const bad = try allocator.dupe(u8, valid_bytes);
-        defer allocator.free(bad);
-        const unguided_flags = (base_flags | model.FLAG_HAS_SPARSE_RECALL) & ~model.FLAG_HAS_LIGHTNING_INDEXER;
-        std.mem.writeInt(u32, bad[8..12], unguided_flags, .little);
-        recomputeTrailerSha256(bad);
-        try testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
+        try testing.expectError(error.UnsupportedFlags, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 }
 

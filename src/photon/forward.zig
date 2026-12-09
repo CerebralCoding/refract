@@ -213,7 +213,6 @@ pub fn forward(
 
     const effective_recall_k: u32 = options.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
     if (effective_recall_k > config_mod.MAX_SPARSE_RECALL_K) return error.InvalidHyperparameter;
-    if (effective_recall_k > 0 and (cfg.local_swa_window == 0 or cfg.lightning_indexer_dim == 0)) return error.InvalidHyperparameter;
 
     var indexer_scores: []f32 = &.{};
     defer if (indexer_scores.len > 0) allocator.free(indexer_scores);
@@ -273,9 +272,9 @@ pub fn forward(
                 try ops.lightningIndexerScoresFromStates(
                     allocator,
                     enc_slice,
-                    try weights.indexer_w_q.?.asSliceConst(f32),
-                    try weights.indexer_w_k.?.asSliceConst(f32),
-                    try weights.indexer_w_head.?.asSliceConst(f32),
+                    try weights.indexer_w_q.asSliceConst(f32),
+                    try weights.indexer_w_k.asSliceConst(f32),
+                    try weights.indexer_w_head.asSliceConst(f32),
                     num_full,
                     d_model,
                     h_idx,
@@ -340,7 +339,7 @@ pub fn forward(
 
             const x_hat_child = try level_traces[lvl].dec_reconstructions.asSliceMut(f32);
 
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks: usize = if (num_tokens == 0) 1 else ((num_tokens - 1) / c_l) + 1;
                 std.debug.assert(num_active_chunks <= n_curr);

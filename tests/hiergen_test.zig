@@ -333,6 +333,9 @@ test "G2-CACHE-BOUNDS: local decoder KV caches remain strictly <= R_l + C_l - 1 
             expected_enc_bytes += enc_b;
             expected_dec_bytes += dec_b;
         }
+        // Bounded O(1) SWA ring (`<= W + 1`) and optional bounded sparse recall KV (`<= K * B`).
+        try testing.expect(session.swa_kv.len <= cfg.local_swa_window + 1);
+        expected_dec_bytes += session.swaKvLogicalBytes() + session.recallKvLogicalBytes();
 
         try testing.expectEqual(expected_enc_bytes, session.totalEncoderKvLogicalBytes());
         try testing.expectEqual(expected_dec_bytes, session.totalDecoderKvLogicalBytes());

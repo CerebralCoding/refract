@@ -44,25 +44,25 @@ const ALL_SCALES = [_]ScaleSpec{
         .id = "135m",
         .label = "135M",
         .vanilla_name = "SmolLM2-135M",
-        .photon_name = "SmolPHOTON-135M (Rung 8 dense)",
+        .photon_name = "SmolPHOTON-135M",
         .hf_dir = "zig-out/hf-cache/SmolLM2-135M",
-        .photon_ckpt = "zig-out/models/smolphoton-135m-rung8-ctrl-dense.rfrt",
+        .photon_ckpt = "zig-out/models/smolphoton-135m.rfrt",
     },
     .{
         .id = "360m",
         .label = "360M",
         .vanilla_name = "SmolLM2-360M",
-        .photon_name = "SmolPHOTON-360M v2",
+        .photon_name = "SmolPHOTON-360M",
         .hf_dir = "zig-out/hf-cache/SmolLM2-360M",
-        .photon_ckpt = "zig-out/models/smolphoton-360m-v2.rfrt",
+        .photon_ckpt = "zig-out/models/smolphoton-360m.rfrt",
     },
     .{
         .id = "1.7b",
         .label = "1.7B",
         .vanilla_name = "SmolLM2-1.7B",
-        .photon_name = "SmolPHOTON-1.7B v2",
+        .photon_name = "SmolPHOTON-1.7B",
         .hf_dir = "zig-out/hf-cache/SmolLM2-1.7B",
-        .photon_ckpt = "zig-out/models/smolphoton-1.7b-v2.rfrt",
+        .photon_ckpt = "zig-out/models/smolphoton-1.7b.rfrt",
     },
 };
 
@@ -901,7 +901,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         }
 
         // ---------------------------------------------------------------
-        // 2. SmolPHOTON v2 (K=4 & K=0, Exact FP32, RecGen + Lower Release)
+        // 2. SmolPHOTON (K=4 & K=0, Exact FP32, RecGen + Lower Release)
         // ---------------------------------------------------------------
         if (!opts.skip_photon) {
             const live_before = device.accounting.live_buffer_count;

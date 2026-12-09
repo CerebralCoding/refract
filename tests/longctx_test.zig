@@ -1265,7 +1265,7 @@ test "Tier 2B: T = 2,048 forward+backward smoke (W=128, Lightning Indexer, H=16 
         try testing.expect(dec1_grad_sq > 0.0);
 
         var idx_grad_sq: f64 = 0.0;
-        for (engine.params.g.indexer_w_q.?.data) |v| {
+        for (engine.params.g.indexer_w_q.data) |v| {
             try testing.expect(std.math.isFinite(v));
             idx_grad_sq += @as(f64, v) * @as(f64, v);
         }

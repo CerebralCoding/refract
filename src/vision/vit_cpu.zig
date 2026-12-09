@@ -259,7 +259,7 @@ pub const VisionWeights = struct {
         };
     }
 
-    /// Stages all FP32 vision tensors directly into an RFRT v2 `CheckpointWriter` (zero-copy).
+    /// Stages all FP32 vision tensors directly into an RFRT `CheckpointWriter` (zero-copy).
     /// `self` must remain alive until `writer.writeToOwnedBytes(...)` completes.
     pub fn stageToCheckpointWriter(
         self: *const VisionWeights,
@@ -347,7 +347,7 @@ pub const VisionWeights = struct {
         return out;
     }
 
-    /// Loads `VisionWeights` (converting `f32`/`f16`/`bf16` to FP32) from a validated RFRT v2 reader.
+    /// Loads `VisionWeights` (converting `f32`/`f16`/`bf16` to FP32) from a validated RFRT reader.
     /// Fails with `error.ModelDoesNotSupportVision` on text-only checkpoints.
     pub fn loadFromCheckpointReader(
         allocator: std.mem.Allocator,

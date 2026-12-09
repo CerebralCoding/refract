@@ -168,6 +168,22 @@ test "G7-E2E-2: CLI argument parser and invalid option rejection" {
     const insp = try cli.parseArgs(&.{ "inspect", "--model", "foo.rfrt" });
     try testing.expectEqualStrings("foo.rfrt", insp.inspect.model_path);
 
+    // Out-of-the-box `refract generate` defaults: recgen + release_lower_encoders ON + auto NAX/INT8 quant & KV-INT8
+    const gen_def = try cli.parseArgs(&.{ "generate", "--model", "m.rfrt", "--prompt", "hello" });
+    try testing.expectEqual(generation.GenerationMode.rec_gen, gen_def.generate.mode);
+    try testing.expect(gen_def.generate.release_lower_encoders);
+    try testing.expect(gen_def.generate.quant == null);
+    try testing.expect(gen_def.generate.kv_quant == null);
+
+    // Opt-outs: --keep-lower-encoders and --mode hiergen
+    const gen_keep = try cli.parseArgs(&.{ "generate", "--model", "m.rfrt", "--prompt", "hello", "--keep-lower-encoders" });
+    try testing.expectEqual(generation.GenerationMode.rec_gen, gen_keep.generate.mode);
+    try testing.expect(!gen_keep.generate.release_lower_encoders);
+
+    const gen_hier = try cli.parseArgs(&.{ "generate", "--model", "m.rfrt", "--prompt", "hello", "--mode", "hiergen" });
+    try testing.expectEqual(generation.GenerationMode.hier_gen, gen_hier.generate.mode);
+    try testing.expect(!gen_hier.generate.release_lower_encoders);
+
     const gen = try cli.parseArgs(&.{
         "generate",
         "--model",

@@ -82,6 +82,11 @@ pub fn initTrainablePhotonWeights(
         if (norm_sq == 0.0) sl_slice[0] = 0.05;
     }
 
+    const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.d_model)));
+    fillNormal(try w.indexer_w_q.asSliceMut(f32), &rng, idx_scale);
+    fillNormal(try w.indexer_w_k.asSliceMut(f32), &rng, idx_scale);
+    @memset(try w.indexer_w_head.asSliceMut(f32), 1.0 / @as(f32, @floatFromInt(cfg.lightning_indexer_heads)));
+
     const q_dim = cfg.n_heads * cfg.head_dim;
     const stack_layers = cfg.n_layers;
 
@@ -490,7 +495,7 @@ pub fn trainVanilla(
 }
 
 // ---------------------------------------------------------------------------
-// Checkpoint Export (RFRT v1, is_synthetic_fixture = false) & Text Generation
+// Checkpoint Export (RFRT, is_synthetic_fixture = false) & Text Generation
 // ---------------------------------------------------------------------------
 
 pub const ExportedCheckpoint = struct {
@@ -504,7 +509,7 @@ pub const ExportedCheckpoint = struct {
     }
 };
 
-/// Serializes trained PHOTON weights to an RFRT v1 checkpoint (`is_synthetic_fixture = false`),
+/// Serializes trained PHOTON weights to an RFRT checkpoint (`is_synthetic_fixture = false`),
 /// validates the emitted binary via `CheckpointReader`, and returns the verified buffer + SHA-256.
 pub fn exportLearnedCheckpointBytes(
     allocator: std.mem.Allocator,

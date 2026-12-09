@@ -163,7 +163,7 @@ fn buildSyntheticSmolVlmSafetensors(
     return out;
 }
 
-test "Rung 7: RFRT v2 combined Vision + SWA + Sparse Recall + Lightning Indexer round-trip, graft preservation, and header anti-spoofing" {
+test "Rung 7: unified RFRT combined Vision + SWA + Sparse Recall + Lightning Indexer round-trip, graft preservation, and header anti-spoofing" {
     const allocator = testing.allocator;
 
     // 1. Verify SmolLM2-360M zero-drop 32L U-Net partition + Lightning Indexer exact parameter math.
@@ -197,7 +197,7 @@ test "Rung 7: RFRT v2 combined Vision + SWA + Sparse Recall + Lightning Indexer 
     const pc360 = try photon.param_count.compute(&cfg360);
     try testing.expectEqual(@as(u64, 428_434_564), pc360.total);
 
-    // 2. Round-trip RFRT v2 with FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_SPARSE_RECALL | FLAG_HAS_LIGHTNING_INDEXER.
+    // 2. Round-trip unified RFRT with FLAG_HAS_VISION_TOWER + SWA + Sparse Recall + Lightning Indexer.
     var base_meta = model.HierarchyMeta.tinyL2Uniform();
     base_meta.local_swa_window = 128;
     base_meta.sparse_recall_top_k = 4;
@@ -220,8 +220,8 @@ test "Rung 7: RFRT v2 combined Vision + SWA + Sparse Recall + Lightning Indexer 
     var sf = try model.SafetensorsFile.openBorrowed(allocator, st_bytes);
     defer sf.deinit();
 
-    // Graft onto the Refract-v2 base LM and assert EVERY v2 flag, header, and indexer tensor survives!
-    var graft = try smolvlm.graftAndExportRfrtV2Bytes(allocator, &base_reader, &sf, vis_cfg, 72, .{
+    // Graft onto the base LM and assert EVERY metadata field, vision header, and indexer tensor survives!
+    var graft = try smolvlm.graftAndExportRfrtBytes(allocator, &base_reader, &sf, vis_cfg, 72, .{
         .max_seq_len = 512,
         .num_threads = 2,
     });
@@ -232,73 +232,48 @@ test "Rung 7: RFRT v2 combined Vision + SWA + Sparse Recall + Lightning Indexer 
     try testing.expectEqual(@as(u32, 16), graft.report.lightning_indexer_dim);
     try testing.expectEqual(@as(u32, 4), graft.report.lightning_indexer_heads);
 
-    var v2_reader = try model.CheckpointReader.openBorrowed(allocator, graft.bytes);
-    defer v2_reader.deinit();
-    try testing.expectEqual(@as(u32, 2), v2_reader.formatVersion());
-    const expected_flags: u32 = model.FLAG_HAS_VISION_TOWER |
-        model.FLAG_HAS_SWA_WINDOW |
-        model.FLAG_HAS_SPARSE_RECALL |
-        model.FLAG_HAS_LIGHTNING_INDEXER;
-    try testing.expectEqual(expected_flags, v2_reader.validated.header.flags & expected_flags);
-    try testing.expectEqual(@as(u32, 128), v2_reader.meta().local_swa_window);
-    try testing.expectEqual(@as(u32, 4), v2_reader.meta().sparse_recall_top_k);
-    try testing.expectEqual(@as(u32, 16), v2_reader.meta().lightning_indexer_dim);
-    try testing.expectEqual(@as(u32, 4), v2_reader.meta().lightning_indexer_heads);
-    _ = try v2_reader.requireVision();
-    try testing.expectEqualSlices(f32, try base_reader.tensorSlice(f32, "indexer.w_q"), try v2_reader.tensorSlice(f32, "indexer.w_q"));
-    try testing.expectEqualSlices(f32, try base_reader.tensorSlice(f32, "indexer.w_k"), try v2_reader.tensorSlice(f32, "indexer.w_k"));
-    try testing.expectEqualSlices(f32, try base_reader.tensorSlice(f32, "indexer.w_head"), try v2_reader.tensorSlice(f32, "indexer.w_head"));
+    var mm_reader = try model.CheckpointReader.openBorrowed(allocator, graft.bytes);
+    defer mm_reader.deinit();
+    try testing.expectEqual(@as(u32, model.FORMAT_VERSION), mm_reader.formatVersion());
+    try testing.expectEqual(model.FLAG_HAS_VISION_TOWER, mm_reader.validated.header.flags);
+    try testing.expectEqual(@as(u32, 128), mm_reader.meta().local_swa_window);
+    try testing.expectEqual(@as(u32, 4), mm_reader.meta().sparse_recall_top_k);
+    try testing.expectEqual(@as(u32, 16), mm_reader.meta().lightning_indexer_dim);
+    try testing.expectEqual(@as(u32, 4), mm_reader.meta().lightning_indexer_heads);
+    _ = try mm_reader.requireVision();
+    try testing.expectEqualSlices(f32, try base_reader.tensorSlice(f32, "indexer.w_q"), try mm_reader.tensorSlice(f32, "indexer.w_q"));
+    try testing.expectEqualSlices(f32, try base_reader.tensorSlice(f32, "indexer.w_k"), try mm_reader.tensorSlice(f32, "indexer.w_k"));
+    try testing.expectEqualSlices(f32, try base_reader.tensorSlice(f32, "indexer.w_head"), try mm_reader.tensorSlice(f32, "indexer.w_head"));
 
     // 3. Corrupted / mismatched combined header rejection (with valid trailer SHA-256).
-    const lm_meta_size = model.schema.META_BASE_SIZE + @as(usize, v2_reader.meta().num_levels) * model.schema.LEVEL_META_SIZE;
-    const idx_hdr_off = model.schema.FIXED_HEADER_SIZE + lm_meta_size + model.schema.VISION_HEADER_SIZE;
+    const lm_meta_size = model.schema.META_BASE_SIZE + @as(usize, mm_reader.meta().num_levels) * model.schema.LEVEL_META_SIZE;
+    const vis_hdr_off = model.schema.FIXED_HEADER_SIZE + lm_meta_size;
 
-    // 3a. Clear FLAG_HAS_LIGHTNING_INDEXER while FLAG_HAS_SPARSE_RECALL remains set -> RetiredFeatureFlag
+    // 3a. Clear FLAG_HAS_VISION_TOWER while VisionHeader bytes remain -> InvalidMetadataSize
     {
         const bad = try allocator.dupe(u8, graft.bytes);
         defer allocator.free(bad);
-        const cur_flags = std.mem.readInt(u32, bad[8..12], .little);
-        std.mem.writeInt(u32, bad[8..12], cur_flags & ~model.FLAG_HAS_LIGHTNING_INDEXER, .little);
-        recomputeTrailerSha256(bad);
-        try testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 3a2. Clear both FLAG_HAS_LIGHTNING_INDEXER and FLAG_HAS_SPARSE_RECALL while IndexerHeader bytes remain -> InvalidMetadataSize
-    {
-        const bad = try allocator.dupe(u8, graft.bytes);
-        defer allocator.free(bad);
-        const cur_flags = std.mem.readInt(u32, bad[8..12], .little);
-        std.mem.writeInt(u32, bad[8..12], cur_flags & ~(model.FLAG_HAS_LIGHTNING_INDEXER | model.FLAG_HAS_SPARSE_RECALL), .little);
+        std.mem.writeInt(u32, bad[8..12], 0, .little);
         recomputeTrailerSha256(bad);
         try testing.expectError(error.InvalidMetadataSize, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 3b. Clear FLAG_HAS_VISION_TOWER while VisionHeader bytes remain -> InvalidMetadataSize
+    // 3b. Non-zero reserved padding in VisionHeader [80..96] -> NonZeroPadding
     {
         const bad = try allocator.dupe(u8, graft.bytes);
         defer allocator.free(bad);
-        const cur_flags = std.mem.readInt(u32, bad[8..12], .little);
-        std.mem.writeInt(u32, bad[8..12], cur_flags & ~model.FLAG_HAS_VISION_TOWER, .little);
-        recomputeTrailerSha256(bad);
-        try testing.expectError(error.InvalidMetadataSize, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 3c. Non-zero reserved padding in IndexerHeader [4..8] -> NonZeroPadding
-    {
-        const bad = try allocator.dupe(u8, graft.bytes);
-        defer allocator.free(bad);
-        bad[idx_hdr_off + 5] = 0x42;
+        bad[vis_hdr_off + 85] = 0x42;
         recomputeTrailerSha256(bad);
         try testing.expectError(error.NonZeroPadding, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 3d. FLAG_HAS_SWA_WINDOW set with local_swa_window == 0 -> UnsupportedFlags
+    // 3c. Zero local_swa_window in combined multimodal checkpoint -> InvalidHierarchyConfig
     {
         const bad = try allocator.dupe(u8, graft.bytes);
         defer allocator.free(bad);
         std.mem.writeInt(u32, bad[model.schema.FIXED_HEADER_SIZE + 32 ..][0..4], 0, .little);
         recomputeTrailerSha256(bad);
-        try testing.expectError(error.UnsupportedFlags, model.CheckpointReader.openBorrowed(allocator, bad));
+        try testing.expectError(error.InvalidHierarchyConfig, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 }
 

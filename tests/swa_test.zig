@@ -480,35 +480,24 @@ test "SWA CPU-vs-Metal parity: forwardTrace, HierGen & RecGen >W ring wraps, .f3
 }
 
 // ---------------------------------------------------------------------------
-// 4. RFRT v2 FLAG_HAS_SWA_WINDOW Round-Trip, CLI Inspect & Anti-Spoofing Guards
+// 4. RFRT Unified SWA/Indexer Round-Trip, CLI Inspect & Anti-Spoofing Guards
 // ---------------------------------------------------------------------------
 
-test "RFRT FLAG_HAS_SWA_WINDOW round-trip, v1/v2 compat, inspect output, and anti-spoofing rejection" {
-    // 4a. Canonical W == 0 still writes RFRT v1 identically
-    const cfg_canon = makeTinySwaConfig(2, 0);
-    var w_canon = try refract.reference.initSyntheticWeights(testing.allocator, cfg_canon, 111);
-    defer w_canon.deinit();
-    const bytes_v1 = try generation.saveWeightsToBytes(testing.allocator, &w_canon, .{ .provenance_seed = 111 });
-    defer testing.allocator.free(bytes_v1);
-    {
-        var r1 = try model.CheckpointReader.openBorrowed(testing.allocator, bytes_v1);
-        defer r1.deinit();
-        try testing.expectEqual(model.FORMAT_VERSION_V1, r1.formatVersion());
-        try testing.expectEqual(@as(u32, 0), r1.meta().local_swa_window);
-    }
-
-    // 4b. W == 128 writes RFRT v2 with FLAG_HAS_SWA_WINDOW and round-trips bit-identically
+test "RFRT unified SWA/Indexer round-trip, inspect output, and anti-spoofing rejection" {
+    // 4a. W == 128 writes unified RFRT v1 with flags == 0 and round-trips bit-identically
     const cfg_swa = makeTinySwaConfig(2, 128);
     var w_swa = try refract.reference.initSyntheticWeights(testing.allocator, cfg_swa, 222);
     defer w_swa.deinit();
-    const bytes_v2 = try generation.saveWeightsToBytes(testing.allocator, &w_swa, .{ .provenance_seed = 222 });
-    defer testing.allocator.free(bytes_v2);
+    const bytes_ckpt = try generation.saveWeightsToBytes(testing.allocator, &w_swa, .{ .provenance_seed = 222 });
+    defer testing.allocator.free(bytes_ckpt);
     {
-        var r2 = try model.CheckpointReader.openBorrowed(testing.allocator, bytes_v2);
+        var r2 = try model.CheckpointReader.openBorrowed(testing.allocator, bytes_ckpt);
         defer r2.deinit();
-        try testing.expectEqual(model.FORMAT_VERSION_V2, r2.formatVersion());
+        try testing.expectEqual(model.FORMAT_VERSION, r2.formatVersion());
+        try testing.expectEqual(@as(u32, 0), r2.validated.header.flags);
         try testing.expectEqual(@as(u32, 128), r2.meta().local_swa_window);
-        try testing.expect((r2.validated.header.flags & model.FLAG_HAS_SWA_WINDOW) != 0);
+        try testing.expect(r2.meta().lightning_indexer_dim > 0);
+        try testing.expect(r2.meta().lightning_indexer_heads > 0);
 
         // Verify `refract inspect` prints `local_swa_window`
         var out_buf: [8192]u8 = undefined;
@@ -518,7 +507,7 @@ test "RFRT FLAG_HAS_SWA_WINDOW round-trip, v1/v2 compat, inspect output, and ant
         try testing.expect(std.mem.indexOf(u8, inspect_txt, "local_swa_window               : 128") != null);
     }
 
-    var reloaded = try generation.loadWeightsFromBytes(testing.allocator, bytes_v2);
+    var reloaded = try generation.loadWeightsFromBytes(testing.allocator, bytes_ckpt);
     defer reloaded.deinit();
     try testing.expectEqual(@as(u32, 128), reloaded.weights.config.local_swa_window);
 
@@ -529,7 +518,7 @@ test "RFRT FLAG_HAS_SWA_WINDOW round-trip, v1/v2 compat, inspect output, and ant
     defer f_re.deinit();
     try testing.expectEqual(@as(f32, 0.0), maxAbsDiff(try f_orig.logits.asSliceConst(f32), try f_re.logits.asSliceConst(f32)));
 
-    // 4c. Multimodal RFRT v2 with BOTH vision tower AND SWA window round-trips cleanly
+    // 4b. Multimodal unified RFRT with vision tower AND SWA window round-trips cleanly
     {
         var lm_meta = model.HierarchyMeta.tinyL2Uniform();
         lm_meta.local_swa_window = 64;
@@ -540,12 +529,13 @@ test "RFRT FLAG_HAS_SWA_WINDOW round-trip, v1/v2 compat, inspect output, and ant
 
         var r_mm = try model.CheckpointReader.openBorrowed(testing.allocator, mm_bytes);
         defer r_mm.deinit();
-        try testing.expectEqual(model.FORMAT_VERSION_V2, r_mm.formatVersion());
+        try testing.expectEqual(model.FORMAT_VERSION, r_mm.formatVersion());
+        try testing.expectEqual(model.FLAG_HAS_VISION_TOWER, r_mm.validated.header.flags);
         try testing.expect(r_mm.hasVision());
         try testing.expectEqual(@as(u32, 64), r_mm.meta().local_swa_window);
     }
 
-    // 4d. Anti-spoofing negative tests (recomputing SHA-256 so parser rejects on exact flag/metadata check!)
+    // 4c. Anti-spoofing negative tests (recomputing SHA-256 so parser rejects on exact flag/metadata check!)
     const resign = struct {
         fn run(buf: []u8) void {
             const t_off = buf.len - model.SHA256_SIZE;
@@ -554,45 +544,52 @@ test "RFRT FLAG_HAS_SWA_WINDOW round-trip, v1/v2 compat, inspect output, and ant
         }
     }.run;
 
-    // Guard A: v1 with FLAG_HAS_SWA_WINDOW -> UnsupportedFlags
+    // Guard A: unsupported format version 2 -> UnsupportedFormatVersion
     {
-        const bad = try testing.allocator.dupe(u8, bytes_v2);
+        const bad = try testing.allocator.dupe(u8, bytes_ckpt);
         defer testing.allocator.free(bad);
-        writeU32Le(bad, 4, model.FORMAT_VERSION_V1);
+        writeU32Le(bad, 4, 2);
+        resign(bad);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, bad));
+    }
+    // Guard B: unsupported flag bit (1 << 1) -> UnsupportedFlags
+    {
+        const bad = try testing.allocator.dupe(u8, bytes_ckpt);
+        defer testing.allocator.free(bad);
+        writeU32Le(bad, 8, 1 << 1);
         resign(bad);
         try testing.expectError(error.UnsupportedFlags, model.validateBytes(testing.allocator, bad));
     }
-    // Guard B: v2 with FLAG_HAS_SWA_WINDOW set AND local_swa_window == 0 -> UnsupportedFlags
+    // Guard C: local_swa_window == 0 -> InvalidHierarchyConfig
     {
-        const bad = try testing.allocator.dupe(u8, bytes_v2);
+        const bad = try testing.allocator.dupe(u8, bytes_ckpt);
         defer testing.allocator.free(bad);
         writeU32Le(bad, model.FIXED_HEADER_SIZE + 32, 0);
         resign(bad);
-        try testing.expectError(error.UnsupportedFlags, model.validateBytes(testing.allocator, bad));
+        try testing.expectError(error.InvalidHierarchyConfig, model.validateBytes(testing.allocator, bad));
     }
-    // Guard C: v2 with FLAG_HAS_SWA_WINDOW CLEAR AND local_swa_window > 0 -> InvalidMetadata
+    // Guard D: invalid is_synthetic_fixture byte (offset 30) or non-zero reserved byte (offset 31) -> InvalidMetadata
     {
-        const bad = try testing.allocator.dupe(u8, bytes_v2);
+        const bad = try testing.allocator.dupe(u8, bytes_ckpt);
         defer testing.allocator.free(bad);
-        const old_flags = std.mem.readInt(u32, bad[8..12], .little);
-        writeU32Le(bad, 8, old_flags & ~model.FLAG_HAS_SWA_WINDOW);
-        resign(bad);
-        try testing.expectError(error.InvalidMetadata, model.validateBytes(testing.allocator, bad));
-    }
-    // Guard D: v2 with non-zero reserved_lo (offset 30) or reserved_hi (offset 36) -> InvalidMetadata
-    {
-        const bad = try testing.allocator.dupe(u8, bytes_v2);
-        defer testing.allocator.free(bad);
-        bad[model.FIXED_HEADER_SIZE + 30] = 0x01;
+        bad[model.FIXED_HEADER_SIZE + 30] = 0x02;
         resign(bad);
         try testing.expectError(error.InvalidMetadata, model.validateBytes(testing.allocator, bad));
     }
     {
-        const bad = try testing.allocator.dupe(u8, bytes_v2);
+        const bad = try testing.allocator.dupe(u8, bytes_ckpt);
         defer testing.allocator.free(bad);
-        bad[model.FIXED_HEADER_SIZE + 36] = 0x01;
+        bad[model.FIXED_HEADER_SIZE + 31] = 0x01;
         resign(bad);
         try testing.expectError(error.InvalidMetadata, model.validateBytes(testing.allocator, bad));
+    }
+    // Guard E: lightning_indexer_dim == 0 -> InvalidHierarchyConfig
+    {
+        const bad = try testing.allocator.dupe(u8, bytes_ckpt);
+        defer testing.allocator.free(bad);
+        writeU32Le(bad, model.FIXED_HEADER_SIZE + 40, 0);
+        resign(bad);
+        try testing.expectError(error.InvalidHierarchyConfig, model.validateBytes(testing.allocator, bad));
     }
 }
 

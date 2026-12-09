@@ -459,7 +459,7 @@ test "Rung 2 jepa-smooth-l1 loss & gradient finite-difference check (<= 1e-3) an
         }
     }
 
-    // 3b. End-to-end CPU-vs-Metal parity (W=0) AND finite-difference gradient check (<= 1e-3) on W=0 & W=4
+    // 3b. End-to-end Metal finite-difference gradient check (<= 1e-3) on W=4 & W=8
     var device = try metal.Device.initDefault();
     defer {
         testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch {};
@@ -486,7 +486,7 @@ test "Rung 2 jepa-smooth-l1 loss & gradient finite-difference check (<= 1e-3) an
         },
     };
 
-    for ([_]u32{ 0, 4 }) |swa_w| {
+    for ([_]u32{ 4, 8 }) |swa_w| {
         const cfg = try photon.PhotonConfig.initLevels(&.{ 2, 2 }, &.{ 2, 2 }, .{
             .vocab_size = 16,
             .d_0_enc = 8,

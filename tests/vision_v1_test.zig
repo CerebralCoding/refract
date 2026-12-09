@@ -139,17 +139,18 @@ const RawEntry = struct {
     byte_size: u64,
 };
 
-const RawV2Opts = struct {
-    version: u32 = model.FORMAT_VERSION_V2,
-    flags: u32 = model.FLAG_IS_SYNTHETIC_FIXTURE | model.FLAG_HAS_VISION_TOWER,
+const RawUnifiedOpts = struct {
+    version: u32 = model.FORMAT_VERSION,
+    flags: u32 = model.FLAG_HAS_VISION_TOWER,
+    is_synthetic_fixture: bool = true,
     vision_bytes: ?[model.VISION_HEADER_SIZE]u8 = null,
     entries: []const RawEntry,
 };
 
-fn buildRawV2Checkpoint(
+fn buildRawCheckpoint(
     allocator: std.mem.Allocator,
     meta: model.HierarchyMeta,
-    opts: RawV2Opts,
+    opts: RawUnifiedOpts,
 ) ![]align(64) u8 {
     var table_size: u64 = 0;
     var max_end: u64 = 0;
@@ -197,6 +198,12 @@ fn buildRawV2Checkpoint(
     writeU32Le(out, moff + 24, @bitCast(meta.norm_eps));
     out[moff + 28] = @backingInt(meta.start_latent_mode);
     out[moff + 29] = @backingInt(meta.dtype);
+    out[moff + 30] = if (opts.is_synthetic_fixture) 1 else 0;
+    out[moff + 31] = 0;
+    writeU32Le(out, moff + 32, meta.local_swa_window);
+    writeU32Le(out, moff + 36, meta.sparse_recall_top_k);
+    writeU32Le(out, moff + 40, meta.lightning_indexer_dim);
+    writeU32Le(out, moff + 44, meta.lightning_indexer_heads);
 
     for (0..meta.num_levels) |lvl| {
         const lm = meta.levels[lvl];
@@ -295,8 +302,8 @@ test "VisionConfig exact parameter accounting matches SigLIP-Base-512, SmolVLM-2
     try testing.expectEqual(@as(u64, 86_433_024), sum256.vision_tower_params);
     try testing.expectEqual(@as(u64, 7_077_888), sum256.projector_params);
     try testing.expectEqual(@as(u64, 93_510_912), sum256.vision_total_params);
-    try testing.expectEqual(@as(u64, 165_651_840), sum256.lm_total_params);
-    try testing.expectEqual(@as(u64, 259_162_752), sum256.multimodal_total_params);
+    try testing.expectEqual(@as(u64, 165_799_300), sum256.lm_total_params);
+    try testing.expectEqual(@as(u64, 259_310_212), sum256.multimodal_total_params);
     try testing.expectEqual(@as(usize, 198), sum256.vision_tensor_count);
 
     // Cross-check manifest parameter total against closed-form formula for 256M
@@ -315,8 +322,8 @@ test "VisionConfig exact parameter accounting matches SigLIP-Base-512, SmolVLM-2
     try testing.expectEqual(@as(u64, 86_433_024), sum500.vision_tower_params);
     try testing.expectEqual(@as(u64, 11_796_480), sum500.projector_params);
     try testing.expectEqual(@as(u64, 98_229_504), sum500.vision_total_params);
-    try testing.expectEqual(@as(u64, 428_465_280), sum500.lm_total_params);
-    try testing.expectEqual(@as(u64, 526_694_784), sum500.multimodal_total_params);
+    try testing.expectEqual(@as(u64, 428_711_044), sum500.lm_total_params);
+    try testing.expectEqual(@as(u64, 526_940_548), sum500.multimodal_total_params);
     try testing.expectEqual(@as(usize, 198), sum500.vision_tensor_count);
 
     const vh500 = try cfg500.toVisionHeader(&lm500);
@@ -668,36 +675,36 @@ test "Native Apple ImageIO/CoreGraphics PNG decode, resize, normalize, tiling, a
     try testing.expectError(error.FileNotFound, vision.decodeFile("/nonexistent/refract/missing_image_v1.png", 1024));
 }
 
-test "RFRT v1 backwards compatibility and RFRT v2 multimodal round-trip with VisionWeights" {
+test "RFRT text-only and multimodal round-trip with VisionWeights" {
     const lm_meta = model.HierarchyMeta.tinyL2Uniform();
     const vis_cfg = vision.VisionConfig.tinyDeterministic();
     const vh = try vis_cfg.toVisionHeader(&lm_meta);
 
-    // 1. Existing RFRT v1 checkpoint stays 100% intact and fails Guard #6 (requireVision)
-    const v1_bytes = try model.serializeSyntheticFixture(testing.allocator, lm_meta, 501);
-    defer testing.allocator.free(v1_bytes);
-    var v1_reader = try model.CheckpointReader.openBorrowed(testing.allocator, v1_bytes);
-    defer v1_reader.deinit();
-    try testing.expectEqual(model.FORMAT_VERSION_V1, v1_reader.formatVersion());
-    try testing.expect(!v1_reader.hasVision());
-    try testing.expect(v1_reader.visionHeader() == null);
-    try testing.expectError(error.ModelDoesNotSupportVision, v1_reader.requireVision());
-    try testing.expectError(error.ModelDoesNotSupportVision, vision.VisionWeights.loadFromCheckpointReader(testing.allocator, &v1_reader));
+    // 1. Text-only RFRT checkpoint fails requireVision()
+    const text_bytes = try model.serializeSyntheticFixture(testing.allocator, lm_meta, 501);
+    defer testing.allocator.free(text_bytes);
+    var text_reader = try model.CheckpointReader.openBorrowed(testing.allocator, text_bytes);
+    defer text_reader.deinit();
+    try testing.expectEqual(model.FORMAT_VERSION, text_reader.formatVersion());
+    try testing.expect(!text_reader.hasVision());
+    try testing.expect(text_reader.visionHeader() == null);
+    try testing.expectError(error.ModelDoesNotSupportVision, text_reader.requireVision());
+    try testing.expectError(error.ModelDoesNotSupportVision, vision.VisionWeights.loadFromCheckpointReader(testing.allocator, &text_reader));
 
-    // 2. Text-only RFRT v2 checkpoint (FLAG_HAS_VISION_TOWER == 0)
-    const v2_text_bytes = try model.serializeSyntheticFixtureWithVision(testing.allocator, lm_meta, null, 502);
-    defer testing.allocator.free(v2_text_bytes);
-    var v2_text_reader = try model.CheckpointReader.openBorrowed(testing.allocator, v2_text_bytes);
-    defer v2_text_reader.deinit();
-    try testing.expectEqual(model.FORMAT_VERSION_V2, v2_text_reader.formatVersion());
-    try testing.expect(!v2_text_reader.hasVision());
-    try testing.expectError(error.ModelDoesNotSupportVision, v2_text_reader.requireVision());
+    // 2. Text-only checkpoint via serializeSyntheticFixtureWithVision(..., null)
+    const text_null_bytes = try model.serializeSyntheticFixtureWithVision(testing.allocator, lm_meta, null, 502);
+    defer testing.allocator.free(text_null_bytes);
+    var text_null_reader = try model.CheckpointReader.openBorrowed(testing.allocator, text_null_bytes);
+    defer text_null_reader.deinit();
+    try testing.expectEqual(model.FORMAT_VERSION, text_null_reader.formatVersion());
+    try testing.expect(!text_null_reader.hasVision());
+    try testing.expectError(error.ModelDoesNotSupportVision, text_null_reader.requireVision());
 
-    // 3. Full RFRT v2 multimodal round-trip: stage LM + VisionWeights -> write -> read -> reload -> bit-identical ViT!
+    // 3. Full multimodal RFRT round-trip: stage LM + VisionWeights -> write -> read -> reload -> bit-identical ViT!
     var src_vision = try vision.VisionWeights.initSynthetic(testing.allocator, vis_cfg, 2026);
     defer src_vision.deinit();
 
-    var writer = try model.CheckpointWriter.initV2(
+    var writer = try model.CheckpointWriter.initWithVision(
         testing.allocator,
         lm_meta,
         vh,
@@ -705,31 +712,31 @@ test "RFRT v1 backwards compatibility and RFRT v2 multimodal round-trip with Vis
     );
     defer writer.deinit();
 
-    // Reuse LM tensors from v1_reader
-    for (v1_reader.entries()) |entry| {
-        var hv = try v1_reader.tensorHostView(entry.name);
+    // Reuse LM tensors from text_reader
+    for (text_reader.entries()) |entry| {
+        var hv = try text_reader.tensorHostView(entry.name);
         defer hv.deinit();
         try writer.addHostTensor(entry.name, &hv);
     }
     try src_vision.stageToCheckpointWriter(&writer);
 
-    const v2_mm_bytes = try writer.writeToOwnedBytes(testing.allocator);
-    defer testing.allocator.free(v2_mm_bytes);
+    const mm_bytes = try writer.writeToOwnedBytes(testing.allocator);
+    defer testing.allocator.free(mm_bytes);
 
-    var v2_reader = try model.CheckpointReader.openBorrowed(testing.allocator, v2_mm_bytes);
-    defer v2_reader.deinit();
+    var mm_reader = try model.CheckpointReader.openBorrowed(testing.allocator, mm_bytes);
+    defer mm_reader.deinit();
 
-    try testing.expectEqual(model.FORMAT_VERSION_V2, v2_reader.formatVersion());
-    try testing.expect(v2_reader.hasVision());
-    try testing.expect(v2_reader.visionHeader().?.eql(vh));
+    try testing.expectEqual(model.FORMAT_VERSION, mm_reader.formatVersion());
+    try testing.expect(mm_reader.hasVision());
+    try testing.expect(mm_reader.visionHeader().?.eql(vh));
 
     const summary = try vis_cfg.multimodalParamSummary(&lm_meta);
-    try testing.expectEqual(summary.multimodal_total_params, v2_reader.totalParameters());
-    try testing.expectEqual(summary.total_tensor_count, v2_reader.tensorCount());
+    try testing.expectEqual(summary.multimodal_total_params, mm_reader.totalParameters());
+    try testing.expectEqual(summary.total_tensor_count, mm_reader.tensorCount());
 
     // Verify strict WeightGroup.vision_tower isolation!
     var vision_group_count: usize = 0;
-    for (v2_reader.entries()) |entry| {
+    for (mm_reader.entries()) |entry| {
         const is_vision_name = std.mem.startsWith(u8, entry.name, "vision.");
         if (is_vision_name) {
             try testing.expectEqual(model.WeightGroup.vision_tower, entry.group);
@@ -741,7 +748,7 @@ test "RFRT v1 backwards compatibility and RFRT v2 multimodal round-trip with Vis
     try testing.expectEqual(summary.vision_tensor_count, vision_group_count);
 
     // Reload VisionWeights and prove bit-identical ViT output
-    var loaded_vision = try vision.VisionWeights.loadFromCheckpointReader(testing.allocator, &v2_reader);
+    var loaded_vision = try vision.VisionWeights.loadFromCheckpointReader(testing.allocator, &mm_reader);
     defer loaded_vision.deinit();
     try testing.expect(loaded_vision.config.eql(vis_cfg));
 
@@ -756,7 +763,7 @@ test "RFRT v1 backwards compatibility and RFRT v2 multimodal round-trip with Vis
     defer y_loaded.deinit();
     try testing.expectEqualSlices(f32, try y_src.asSliceConst(f32), try y_loaded.asSliceConst(f32));
 
-    // 4. Verify BF16 RFRT v2 synthetic fixture + injection_level = .level_0 and .level_top round-trips
+    // 4. Verify BF16 multimodal synthetic fixture + injection_level = .level_0 and .level_top round-trips
     for ([_]vision.InjectionLevel{ .level_0, .level_1, .level_top }) |inj| {
         var bf16_lm = model.HierarchyMeta.tinyL2ExactRec();
         bf16_lm.dtype = .bf16;
@@ -777,7 +784,7 @@ test "RFRT v1 backwards compatibility and RFRT v2 multimodal round-trip with Vis
     }
 }
 
-test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
+test "RFRT strict anti-spoofing: all vision guards verified negatively" {
     const lm_meta = model.HierarchyMeta.tinyL2ExactRec();
     const vis_cfg = vision.VisionConfig.tinyExactRec();
     const vh = try vis_cfg.toVisionHeader(&lm_meta);
@@ -799,31 +806,31 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
     const lm_entries = try manifestToRawEntries(testing.allocator, &lm_manifest, &lm_dims);
     defer testing.allocator.free(lm_entries);
 
-    // Guard 1: Flag-Version Coupling (v1 + FLAG_HAS_VISION_TOWER -> UnsupportedFlags; v2 + bit 2 -> UnsupportedFlags)
+    // Guard 1: Unsupported version (2) -> UnsupportedFormatVersion; unsupported flag bit -> UnsupportedFlags
     {
-        const bad_v1 = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
-            .version = model.FORMAT_VERSION_V1,
-            .flags = model.FLAG_IS_SYNTHETIC_FIXTURE | model.FLAG_HAS_VISION_TOWER,
+        const bad_ver = try buildRawCheckpoint(testing.allocator, lm_meta, .{
+            .version = 2,
+            .flags = model.FLAG_HAS_VISION_TOWER,
             .vision_bytes = vh_bytes,
             .entries = mm_entries,
         });
-        defer testing.allocator.free(bad_v1);
-        try testing.expectError(error.UnsupportedFlags, model.validateBytes(testing.allocator, bad_v1));
+        defer testing.allocator.free(bad_ver);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, bad_ver));
 
-        const bad_v2_flag = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
-            .version = model.FORMAT_VERSION_V2,
-            .flags = model.FLAG_HAS_VISION_TOWER | (1 << 2),
+        const bad_flag = try buildRawCheckpoint(testing.allocator, lm_meta, .{
+            .version = model.FORMAT_VERSION,
+            .flags = model.FLAG_HAS_VISION_TOWER | (1 << 1),
             .vision_bytes = vh_bytes,
             .entries = mm_entries,
         });
-        defer testing.allocator.free(bad_v2_flag);
-        try testing.expectError(error.UnsupportedFlags, model.validateBytes(testing.allocator, bad_v2_flag));
+        defer testing.allocator.free(bad_flag);
+        try testing.expectError(error.UnsupportedFlags, model.validateBytes(testing.allocator, bad_flag));
     }
 
     // Guard 2: VisionHeader required iff FLAG_HAS_VISION_TOWER + zeroed reserved bytes
     {
         // Flag set, VisionHeader missing
-        const missing_vh = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
+        const missing_vh = try buildRawCheckpoint(testing.allocator, lm_meta, .{
             .flags = model.FLAG_HAS_VISION_TOWER,
             .vision_bytes = null,
             .entries = mm_entries,
@@ -832,8 +839,8 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
         try testing.expectError(error.InvalidMetadataSize, model.validateBytes(testing.allocator, missing_vh));
 
         // Flag clear, VisionHeader smuggled
-        const smuggled_vh = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
-            .flags = model.FLAG_IS_SYNTHETIC_FIXTURE,
+        const smuggled_vh = try buildRawCheckpoint(testing.allocator, lm_meta, .{
+            .flags = 0,
             .vision_bytes = vh_bytes,
             .entries = lm_entries,
         });
@@ -843,7 +850,7 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
         // Non-zero byte inside VisionHeader.reserved[80..96]
         var bad_pad = vh_bytes;
         bad_pad[95] = 0x01;
-        const pad_buf = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
+        const pad_buf = try buildRawCheckpoint(testing.allocator, lm_meta, .{
             .vision_bytes = bad_pad,
             .entries = mm_entries,
         });
@@ -858,7 +865,7 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
         bad_inj.injection_level = 3;
         var vb: [model.VISION_HEADER_SIZE]u8 = undefined;
         serializeVisionHeader(&vb, bad_inj);
-        const buf = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
+        const buf = try buildRawCheckpoint(testing.allocator, lm_meta, .{
             .vision_bytes = vb,
             .entries = mm_entries,
         });
@@ -871,7 +878,7 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
         bad_tok.image_token_id = lm_meta.vocab_size;
         var vb: [model.VISION_HEADER_SIZE]u8 = undefined;
         serializeVisionHeader(&vb, bad_tok);
-        const buf = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
+        const buf = try buildRawCheckpoint(testing.allocator, lm_meta, .{
             .vision_bytes = vb,
             .entries = mm_entries,
         });
@@ -888,7 +895,7 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
         const wrong_dims = [_]u64{ 8, bad_proj[last_idx].dims[1] };
         bad_proj[last_idx].dims = &wrong_dims;
         bad_proj[last_idx].byte_size = 8 * bad_proj[last_idx].dims[1] * 4;
-        const buf = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
+        const buf = try buildRawCheckpoint(testing.allocator, lm_meta, .{
             .vision_bytes = vh_bytes,
             .entries = bad_proj,
         });
@@ -911,8 +918,8 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
             .payload_rel_offset = next_off,
             .byte_size = 8 * 4,
         };
-        const buf = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
-            .flags = model.FLAG_IS_SYNTHETIC_FIXTURE,
+        const buf = try buildRawCheckpoint(testing.allocator, lm_meta, .{
+            .flags = 0,
             .vision_bytes = null,
             .entries = extra,
         });
@@ -923,17 +930,17 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
     // Guard 5: Missing vision tensor, extra vision tensor, and 1-bit flip in VisionHeader / vision payload
     {
         // Drop last tensor (vision.projector.weight)
-        const missing_buf = try buildRawV2Checkpoint(testing.allocator, lm_meta, .{
+        const missing_buf = try buildRawCheckpoint(testing.allocator, lm_meta, .{
             .vision_bytes = vh_bytes,
             .entries = mm_entries[0 .. mm_entries.len - 1],
         });
         defer testing.allocator.free(missing_buf);
         try testing.expectError(error.MissingTensor, model.validateBytes(testing.allocator, missing_buf));
 
-        // 1-bit corruption inside VisionHeader (offset 128 + 40 + 40*2 + 8 = patch_size) -> ChecksumMismatch
-        const valid_v2 = try model.serializeSyntheticFixtureWithVision(testing.allocator, lm_meta, vh, 808);
-        defer testing.allocator.free(valid_v2);
-        const flip_vh = try testing.allocator.dupe(u8, valid_v2);
+        // 1-bit corruption inside VisionHeader -> ChecksumMismatch
+        const valid_mm = try model.serializeSyntheticFixtureWithVision(testing.allocator, lm_meta, vh, 808);
+        defer testing.allocator.free(valid_mm);
+        const flip_vh = try testing.allocator.dupe(u8, valid_mm);
         defer testing.allocator.free(flip_vh);
         // Flip a bit in image_mean[0] (stays finite, so fails strictly on SHA-256!)
         const vh_base: usize = model.FIXED_HEADER_SIZE + model.schema.META_BASE_SIZE + lm_meta.num_levels * model.schema.LEVEL_META_SIZE;
@@ -941,7 +948,7 @@ test "RFRT v2 strict anti-spoofing: all 6 vision guards verified negatively" {
         try testing.expectError(error.ChecksumMismatch, model.validateBytes(testing.allocator, flip_vh));
 
         // 1-bit corruption inside vision payload -> ChecksumMismatch
-        const flip_payload = try testing.allocator.dupe(u8, valid_v2);
+        const flip_payload = try testing.allocator.dupe(u8, valid_mm);
         defer testing.allocator.free(flip_payload);
         flip_payload[flip_payload.len - model.SHA256_SIZE - 8] ^= 0x01;
         try testing.expectError(error.ChecksumMismatch, model.validateBytes(testing.allocator, flip_payload));

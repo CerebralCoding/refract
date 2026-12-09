@@ -41,11 +41,11 @@ const CliOptions = struct {
     out_name: ?[]const u8 = null,
     preset: conv_init.ConversionPreset = .auto,
     layer_map: conv_init.LayerMapMode = .sequential,
-    swa_window: u32 = 0,
-    sparse_recall_k: u32 = 0,
+    swa_window: u32 = photon.DEFAULT_LOCAL_SWA_WINDOW,
+    sparse_recall_k: u32 = photon.DEFAULT_SPARSE_RECALL_TOP_K,
     sparse_recall_k_explicit: bool = false,
-    indexer_dim: u32 = 0,
-    indexer_heads: u32 = 0,
+    indexer_dim: u32 = photon.DEFAULT_LIGHTNING_INDEXER_DIM,
+    indexer_heads: u32 = photon.DEFAULT_LIGHTNING_INDEXER_HEADS,
     indexer_explicit: bool = false,
     indexer_loss_weight: f32 = 0.5,
     indexer_prose_loss_weight: f32 = 0.25,
@@ -80,9 +80,9 @@ const CliOptions = struct {
     lambda_kl: f32 = 0.5,
     distill_temp: f32 = 2.0,
     alpha: f32 = 0.25,
-    rec_loss_mode: photon.RecLossMode = .cosine,
+    rec_loss_mode: photon.RecLossMode = .jepa_smooth_l1,
     rec_ema_decay: f32 = 0.996,
-    rec_scheduled_p: f32 = 0.0,
+    rec_scheduled_p: f32 = 0.30,
     long_eval: bool = false,
     long_eval_seq_len: usize = 512,
     long_drift_tokens: usize = 192,
@@ -152,6 +152,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.swa_window = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.swa_window == 0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--sparse-recall-k")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -162,13 +163,13 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.indexer_dim = try std.fmt.parseInt(u32, args[i], 10);
-            if (opts.indexer_dim > photon.MAX_LIGHTNING_INDEXER_DIM) return error.InvalidArguments;
+            if (opts.indexer_dim == 0 or opts.indexer_dim > photon.MAX_LIGHTNING_INDEXER_DIM) return error.InvalidArguments;
             opts.indexer_explicit = true;
         } else if (std.mem.eql(u8, arg, "--indexer-heads")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.indexer_heads = try std.fmt.parseInt(u32, args[i], 10);
-            if (opts.indexer_heads > photon.MAX_LIGHTNING_INDEXER_HEADS) return error.InvalidArguments;
+            if (opts.indexer_heads == 0 or opts.indexer_heads > photon.MAX_LIGHTNING_INDEXER_HEADS) return error.InvalidArguments;
             opts.indexer_explicit = true;
         } else if (std.mem.eql(u8, arg, "--indexer-loss-weight")) {
             i += 1;
@@ -471,8 +472,8 @@ fn configsCompatible(loaded: photon.PhotonConfig, target: photon.PhotonConfig) b
     {
         return false;
     }
-    if ((loaded.lightning_indexer_dim != target.lightning_indexer_dim or loaded.lightning_indexer_heads != target.lightning_indexer_heads) and
-        !(loaded.lightning_indexer_dim == 0 and target.lightning_indexer_dim > 0))
+    if (loaded.lightning_indexer_dim != target.lightning_indexer_dim or
+        loaded.lightning_indexer_heads != target.lightning_indexer_heads)
     {
         return false;
     }
@@ -853,11 +854,11 @@ pub fn main(init: std.process.Init) !void {
             \\Options:
             \\  --backend <metal|cpu>          Execution backend (default: metal)
             \\  --train-precision <bf16-nax|f32>  Metal training precision (default: bf16-nax, auto-fallback to f32)
-            \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT v1 checkpoint
+            \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT checkpoint
             \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet>  L=2 teacher layer map (default: sequential)
-            \\  --swa-window <W>               dec[1] split-region SWA window (0 = canonical PHOTON; default: 0)
-            \\  --sparse-recall-k <K>          Lightning-Indexer-routed sparse fine-block recall top-K (0 = off, 1..64; requires SWA + --indexer-dim > 0)
+            \\  --swa-window <W>               dec[1] split-region SWA window (required > 0; default: 128)
+            \\  --sparse-recall-k <K>          Lightning-Indexer-routed sparse fine-block recall top-K (1..64; default: 4; 0 allowed for eval ablation)
             \\  --needle-eval                  Run 64-trial held-out Exact Verbatim Needle-in-a-Haystack eval (distance 256..400 >> W=128)
             \\  --needle-eval-trials <N>       Number of held-out needle trials (default: 64)
             \\  --needle-mix-ratio <F>         Mix fraction F in [0, 1) of synthetic long-range verbatim copy windows into training (default: 0.0)
@@ -874,7 +875,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --hf-dir <dir>                 HF teacher directory (config.json, tokenizer.json, model.safetensors)
             \\  --corpus-dir <dir>             Training corpus directory (train_*.json)
             \\  --val-corpus-dir <dir>         Held-out validation directory (val_*.json; default: --corpus-dir)
-            \\  --out-dir <dir>                Output directory for validated RFRT v1 .rfrt checkpoints
+            \\  --out-dir <dir>                Output directory for validated RFRT .rfrt checkpoints
             \\  --out-name <file>              Explicit final distilled checkpoint filename
             \\  --seq-len <T>                  Training sequence length divisible by 16 (default: 128)
             \\  --eval-seq-len <T>             Held-out validation window length divisible by 16 (default: 64)
@@ -889,8 +890,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --phase2-lr <F>                Phase 2 peak adapter LR (default: 0.0006)
             \\  --backbone-lr-scale <F>        Differential LR multiplier for pretrained layers (default: 0.2)
             \\  --vocab-lr-scale <F>           Differential LR multiplier for unfrozen dec_embed/lm_head (default: 0.15)
-            \\  --indexer-dim <D>              Lightning Indexer projection dim D_idx (0=off, e.g. 128; ADR-0007)
-            \\  --indexer-heads <H>            Lightning Indexer head count H_idx (divides D_idx, e.g. 4)
+            \\  --indexer-dim <D>              Lightning Indexer projection dim D_idx (required > 0; default: 128)
+            \\  --indexer-heads <H>            Lightning Indexer head count H_idx (divides D_idx; default: 4)
             \\  --indexer-loss-weight <F>      Lightning Indexer exact needle CE supervision weight (default: 0.5)
             \\  --indexer-prose-loss-weight <F> Lightning Indexer dense teacher block-attention KL weight (default: 0.25)
             \\  --indexer-lr-scale <F>         Differential LR multiplier for indexer.{w_q,w_k,w_head} (default: 5.0)
@@ -898,9 +899,9 @@ pub fn main(init: std.process.Init) !void {
             \\  --lambda-kl <F>                Teacher KL distillation weight (default: 0.5)
             \\  --temp <F>                     Distillation temperature (default: 2.0)
             \\  --alpha <F>                    Recursive consistency L_rec weight (default: 0.25)
-            \\  --rec-loss-mode <cosine|jepa-smooth-l1>  L_rec formulation (default: cosine)
+            \\  --rec-loss-mode <cosine|jepa-smooth-l1>  L_rec formulation (default: jepa-smooth-l1)
             \\  --rec-ema-decay <F>            EMA momentum for JEPA lower encoder target in [0, 1) (default: 0.996)
-            \\  --rec-scheduled-p <F>          1-step RecGen scheduled latent rollout probability in [0, 1] (default: 0.0)
+            \\  --rec-scheduled-p <F>          1-step RecGen scheduled latent rollout probability in [0, 1] (default: 0.30)
             \\  --long-eval                    Run T=512 (> 4xW) WikiText-2 eval, conv[1] zeroing ablation & 192-tok RecGen drift
             \\  --long-eval-seq-len <T>        Long-context eval window length divisible by 16 (default: 512)
             \\  --long-drift-tokens <K>        Rollout steps for long RecGen drift audit (default: 192)
@@ -980,7 +981,7 @@ pub fn main(init: std.process.Init) !void {
     target_cfg.local_swa_window = opts.swa_window;
     target_cfg.lightning_indexer_dim = opts.indexer_dim;
     target_cfg.lightning_indexer_heads = opts.indexer_heads;
-    if (opts.resume_path == null or opts.indexer_explicit) {
+    if (opts.sparse_recall_k > 0) {
         target_cfg.sparse_recall_top_k = opts.sparse_recall_k;
     }
     try target_cfg.validate();
@@ -1174,7 +1175,7 @@ pub fn main(init: std.process.Init) !void {
             const depths = [_]usize{ 10, 30, 50, 70, 90 };
             const base_per_depth = n_single / depths.len;
             const rem_depth = n_single % depths.len;
-            const swa_w = if (target_cfg.local_swa_window > 0) target_cfg.local_swa_window else 128;
+            const swa_w = target_cfg.local_swa_window;
 
             for (depths, 0..) |d_pct, di| {
                 const cnt = base_per_depth + @as(usize, if (di < rem_depth) 1 else 0);
@@ -1358,13 +1359,13 @@ pub fn main(init: std.process.Init) !void {
     if (opts.resume_path) |rp| {
         var loaded = try generation.loadWeightsFromFile(gpa, Io.Dir.cwd(), io, rp);
         errdefer loaded.deinit();
-        if (!opts.indexer_explicit and loaded.weights.config.lightning_indexer_dim > 0) {
+        if (!opts.indexer_explicit) {
             target_cfg.lightning_indexer_dim = loaded.weights.config.lightning_indexer_dim;
             target_cfg.lightning_indexer_heads = loaded.weights.config.lightning_indexer_heads;
         }
-        if (opts.sparse_recall_k_explicit) {
+        if (opts.sparse_recall_k_explicit and opts.sparse_recall_k > 0) {
             target_cfg.sparse_recall_top_k = opts.sparse_recall_k;
-        } else if (loaded.weights.config.sparse_recall_top_k > 0) {
+        } else {
             target_cfg.sparse_recall_top_k = loaded.weights.config.sparse_recall_top_k;
         }
         try target_cfg.validate();
@@ -1378,36 +1379,6 @@ pub fn main(init: std.process.Init) !void {
             try out.print("[4/5] Updated resumed checkpoint sparse_recall_top_k {d} -> {d} (+0 weight params)\n", .{
                 old_k,
                 target_cfg.sparse_recall_top_k,
-            });
-        }
-        if (arm_a_w.config.lightning_indexer_dim == 0 and target_cfg.lightning_indexer_dim > 0) {
-            const d_idx: usize = @intCast(target_cfg.lightning_indexer_dim);
-            const h_idx: usize = @intCast(target_cfg.lightning_indexer_heads);
-            const d_top = arm_a_w.config.d_model;
-            var wq = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{ d_idx, d_top });
-            errdefer wq.deinit();
-            var wk = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{ d_idx, d_top });
-            errdefer wk.deinit();
-            var wh = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{h_idx});
-            errdefer wh.deinit();
-
-            var idx_rng = refract.reference.DeterministicRng.init(opts.seed ^ 0x4944585F_52554E47);
-            const std_idx: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d_top)));
-            for (try wq.asSliceMut(f32)) |*v| v.* = idx_rng.nextNormal(std_idx);
-            for (try wk.asSliceMut(f32)) |*v| v.* = idx_rng.nextNormal(std_idx);
-            const inv_h: f32 = 1.0 / @as(f32, @floatFromInt(h_idx));
-            @memset(try wh.asSliceMut(f32), inv_h);
-
-            arm_a_w.indexer_w_q = wq;
-            arm_a_w.indexer_w_k = wk;
-            arm_a_w.indexer_w_head = wh;
-            arm_a_w.config.lightning_indexer_dim = target_cfg.lightning_indexer_dim;
-            arm_a_w.config.lightning_indexer_heads = target_cfg.lightning_indexer_heads;
-            const added_params: u64 = 2 * @as(u64, d_idx) * @as(u64, d_top) + @as(u64, h_idx);
-            try out.print("[4/5] Upgraded resumed checkpoint lightning_indexer 0 -> dim={d} heads={d} (+{d} FP32 params)\n", .{
-                d_idx,
-                h_idx,
-                added_params,
             });
         }
         var hex_buf: [64]u8 = undefined;
@@ -1749,8 +1720,8 @@ pub fn main(init: std.process.Init) !void {
             .backbone_lr_scale = 0.0,
             .vocab_lr_scale = 0.0,
             .indexer_lr_scale = opts.indexer_lr_scale,
-            .indexer_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_loss_weight else 0.0,
-            .indexer_prose_loss_weight = if (target_cfg.lightning_indexer_dim > 0) opts.indexer_prose_loss_weight else 0.0,
+            .indexer_loss_weight = opts.indexer_loss_weight,
+            .indexer_prose_loss_weight = opts.indexer_prose_loss_weight,
             .needle_targets = train_needle_targets_owned,
             .needle_answer_weight = opts.needle_answer_weight,
             .weight_decay = 0.01,
@@ -2134,10 +2105,7 @@ fn runLongContextAudit(
     const jepa_cfg = photon.LossConfig{ .alpha = opts.alpha, .stop_grad_target = true, .rec_loss_mode = .jepa_smooth_l1 };
 
     const long_on = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, false);
-    const long_k0: ?refract.training.EvalMetrics = if (weights.config.sparse_recall_top_k > 0)
-        try eval_eng.evalWindowsMetalWithRecall(long_windows, cos_cfg, 4, false, 0)
-    else
-        null;
+    const long_k0 = try eval_eng.evalWindowsMetalWithRecall(long_windows, cos_cfg, 4, false, 0);
     const long_jepa = try eval_eng.evalWindowsMetalWithOptions(long_windows, jepa_cfg, 4, false);
     const long_no_coarse = try eval_eng.evalWindowsMetalWithOptions(long_windows, cos_cfg, 4, true);
 
@@ -2165,14 +2133,12 @@ fn runLongContextAudit(
         long_on.rec_loss,
         long_jepa.rec_loss,
     });
-    if (long_k0) |k0| {
-        try out.print("  val_nll_{d} (recall K=0)    : {d:.4}  val_ppl_{d}_k0      = {d:.3}\n", .{
-            long_T,
-            k0.token_nll,
-            long_T,
-            k0.perplexity,
-        });
-    }
+    try out.print("  val_nll_{d} (recall K=0)    : {d:.4}  val_ppl_{d}_k0      = {d:.3}\n", .{
+        long_T,
+        long_k0.token_nll,
+        long_T,
+        long_k0.perplexity,
+    });
     try out.print("  val_nll_{d} (conv[1] ZEROED): {d:.4}  val_ppl_{d}_no_coarse = {d:.3}  (delta_nll={s}{d:.4}, delta_ppl={s}{d:.3} / {s}{d:.2}%)\n", .{
         long_T,
         long_no_coarse.token_nll,
@@ -2278,7 +2244,6 @@ fn runNeedleAudit(
     try eval_eng.uploadWeights(weights);
 
     const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else weights.config.sparse_recall_top_k;
-    if (eff_k > 0 and weights.config.lightning_indexer_dim == 0) return error.InvalidHyperparameter;
     const m = try metal_distill.evalNeedleTrialsMetal(&eval_eng, trial_set.trials, 4, eff_k);
     const router_mode: []const u8 = if (eff_k > 0) "lightning" else "none";
 

@@ -98,7 +98,7 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     if (bytes.len < 8) return error.TruncatedFile;
 
     const format_version = readU32Le(bytes, 4);
-    if (format_version != schema.FORMAT_VERSION_V1 and format_version != schema.FORMAT_VERSION_V2) {
+    if (format_version != schema.FORMAT_VERSION) {
         return error.UnsupportedFormatVersion;
     }
     if (bytes.len < schema.FIXED_HEADER_SIZE + schema.SHA256_SIZE) {
@@ -106,22 +106,7 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
     }
 
     const flags = readU32Le(bytes, 8);
-    if (format_version == schema.FORMAT_VERSION_V2) {
-        if ((flags & schema.RETIRED_FLAGS_MASK) != 0) {
-            return error.RetiredFeatureFlag;
-        }
-        // Unguided enc[L]-attention sparse recall (FLAG_HAS_SPARSE_RECALL without
-        // FLAG_HAS_LIGHTNING_INDEXER) was retired; sparse recall requires Lightning Indexer.
-        if ((flags & schema.FLAG_HAS_SPARSE_RECALL) != 0 and (flags & schema.FLAG_HAS_LIGHTNING_INDEXER) == 0) {
-            return error.RetiredFeatureFlag;
-        }
-    }
-    const allowed_flags: u32 = switch (format_version) {
-        schema.FORMAT_VERSION_V1 => schema.KNOWN_FLAGS_MASK_V1,
-        schema.FORMAT_VERSION_V2 => schema.KNOWN_FLAGS_MASK_V2,
-        else => unreachable,
-    };
-    if ((flags & ~allowed_flags) != 0) {
+    if ((flags & ~schema.KNOWN_FLAGS_MASK) != 0) {
         return error.UnsupportedFlags;
     }
 
@@ -132,9 +117,8 @@ fn parseFixedHeader(bytes: []const u8) ModelIoError!FixedHeader {
 
     try parseArchTag(bytes[16..48]);
 
-    const is_synthetic = (flags & schema.FLAG_IS_SYNTHETIC_FIXTURE) != 0;
     const provenance_seed = readU64Le(bytes, 64);
-    const provenance = try parseSpecVersion(bytes[48..64], is_synthetic, provenance_seed);
+    const provenance = try parseSpecVersion(bytes[48..64], false, provenance_seed);
 
     const meta_offset = readU64Le(bytes, 72);
     const meta_size = readU64Le(bytes, 80);
@@ -242,14 +226,12 @@ fn parseVisionHeader(v_bytes: []const u8, meta: *const HierarchyMeta) ModelIoErr
 const ParsedMeta = struct {
     meta: HierarchyMeta,
     vision: ?schema.VisionHeader,
+    is_synthetic_fixture: bool,
 };
 
 fn parseHierarchyMeta(
     meta_bytes: []const u8,
     has_vision: bool,
-    has_swa_flag: bool,
-    has_sparse_recall_flag: bool,
-    has_lightning_indexer_flag: bool,
 ) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
@@ -264,23 +246,23 @@ fn parseHierarchyMeta(
     const norm_eps: f32 = @bitCast(readU32Le(meta_bytes, 24));
     const start_latent_mode = try schema.StartLatentMode.fromTag(meta_bytes[28]);
     const dtype = core.DType.fromTag(meta_bytes[29]) catch return error.InvalidMetadata;
-    // Bytes 30..32 (retired mtp_num_heads) and 36..40 (retired top_encoder_loops) MUST be zero.
-    if (!checkAllZero(meta_bytes[30..32])) return error.InvalidMetadata;
+    const is_synthetic_fixture: bool = switch (meta_bytes[30]) {
+        0 => false,
+        1 => true,
+        else => return error.InvalidMetadata,
+    };
+    if (meta_bytes[31] != 0) return error.InvalidMetadata;
     const local_swa_window = readU32Le(meta_bytes, 32);
-    if (!checkAllZero(meta_bytes[36..40])) return error.InvalidMetadata;
-    if (has_swa_flag) {
-        if (local_swa_window == 0) return error.UnsupportedFlags;
-    } else {
-        if (local_swa_window != 0) return error.InvalidMetadata;
-    }
+    const sparse_recall_top_k = readU32Le(meta_bytes, 36);
+    const lightning_indexer_dim = readU32Le(meta_bytes, 40);
+    const lightning_indexer_heads = readU32Le(meta_bytes, 44);
 
     if (num_levels == 0 or num_levels > schema.MAX_LEVELS) {
         return error.InvalidHierarchyConfig;
     }
 
     const lm_meta_size = schema.META_BASE_SIZE + @as(usize, num_levels) * schema.LEVEL_META_SIZE;
-    const vision_end = lm_meta_size + (if (has_vision) schema.VISION_HEADER_SIZE else 0);
-    const expected_meta_size = vision_end + (if (has_lightning_indexer_flag) schema.INDEXER_HEADER_SIZE else 0);
+    const expected_meta_size = lm_meta_size + (if (has_vision) schema.VISION_HEADER_SIZE else 0);
     if (meta_bytes.len != expected_meta_size) {
         return error.InvalidMetadataSize;
     }
@@ -296,6 +278,9 @@ fn parseHierarchyMeta(
         .start_latent_mode = start_latent_mode,
         .dtype = dtype,
         .local_swa_window = local_swa_window,
+        .sparse_recall_top_k = sparse_recall_top_k,
+        .lightning_indexer_dim = lightning_indexer_dim,
+        .lightning_indexer_heads = lightning_indexer_heads,
         .levels = @splat(HierarchyMeta.zeroLevel()),
     };
 
@@ -303,18 +288,7 @@ fn parseHierarchyMeta(
         const off = schema.META_BASE_SIZE + lvl * schema.LEVEL_META_SIZE;
         const rec = meta_bytes[off .. off + schema.LEVEL_META_SIZE];
         const chunker_type = try schema.ChunkerType.fromTag(rec[36]);
-        if (lvl == 0) {
-            if (rec[37] != 0) return error.InvalidMetadata;
-            const raw_sparse_k: u32 = readU16Le(rec, 38);
-            if (has_sparse_recall_flag) {
-                if (raw_sparse_k == 0) return error.UnsupportedFlags;
-                meta.sparse_recall_top_k = raw_sparse_k;
-            } else {
-                if (raw_sparse_k != 0) return error.InvalidMetadata;
-            }
-        } else {
-            if (!checkAllZero(rec[37..40])) return error.InvalidMetadata;
-        }
+        if (!checkAllZero(rec[37..40])) return error.InvalidMetadata;
 
         meta.levels[lvl] = .{
             .chunk_size = readU32Le(rec, 0),
@@ -330,25 +304,16 @@ fn parseHierarchyMeta(
         };
     }
 
-    if (has_lightning_indexer_flag) {
-        const idx_bytes = meta_bytes[vision_end..expected_meta_size];
-        if (!checkAllZero(idx_bytes[4..8])) return error.NonZeroPadding;
-        const raw_idx_dim: u32 = readU16Le(idx_bytes, 0);
-        const raw_idx_heads: u32 = readU16Le(idx_bytes, 2);
-        if (raw_idx_dim == 0 or raw_idx_heads == 0) return error.UnsupportedFlags;
-        meta.lightning_indexer_dim = raw_idx_dim;
-        meta.lightning_indexer_heads = raw_idx_heads;
-    }
-
     try meta.validate();
     const vision: ?schema.VisionHeader = if (has_vision)
-        try parseVisionHeader(meta_bytes[lm_meta_size..vision_end], &meta)
+        try parseVisionHeader(meta_bytes[lm_meta_size..expected_meta_size], &meta)
     else
         null;
 
     return .{
         .meta = meta,
         .vision = vision,
+        .is_synthetic_fixture = is_synthetic_fixture,
     };
 }
 
@@ -371,18 +336,16 @@ fn validateTensorName(name: []const u8) ModelIoError!void {
     }
 }
 
-/// Strictly validates a complete RFRT v1 or RFRT v2 checkpoint buffer.
+/// Strictly validates a complete unified `RFRT` checkpoint buffer.
 /// All TensorEntry.name slices borrow directly from `bytes`.
 pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateError!ValidatedCheckpoint {
-    const header = try parseFixedHeader(bytes);
+    var header = try parseFixedHeader(bytes);
     const has_vision = (header.flags & schema.FLAG_HAS_VISION_TOWER) != 0;
-    const has_swa_flag = (header.flags & schema.FLAG_HAS_SWA_WINDOW) != 0;
-    const has_sparse_recall_flag = (header.flags & schema.FLAG_HAS_SPARSE_RECALL) != 0;
-    const has_lightning_indexer_flag = (header.flags & schema.FLAG_HAS_LIGHTNING_INDEXER) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_sparse_recall_flag, has_lightning_indexer_flag);
+    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision);
+    header.provenance.is_synthetic_fixture = parsed_meta.is_synthetic_fixture;
     const meta = parsed_meta.meta;
     const vision = parsed_meta.vision;
 

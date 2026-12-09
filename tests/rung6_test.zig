@@ -46,7 +46,7 @@ fn makeTestTokens(comptime len: usize, seed_offset: u32) [len]u32 {
     return out;
 }
 
-test "Rung 6: RFRT v2 FLAG_HAS_LIGHTNING_INDEXER round-trip, inspect & anti-spoofing" {
+test "Rung 6: unified RFRT Lightning Indexer round-trip, inspect & metadata anti-spoofing" {
     const allocator = std.testing.allocator;
     const cfg = makeRung6Config(2, 8, 16, 4);
     var weights = try refract.reference.initSyntheticWeights(allocator, cfg, 6061);
@@ -62,16 +62,16 @@ test "Rung 6: RFRT v2 FLAG_HAS_LIGHTNING_INDEXER round-trip, inspect & anti-spoo
     });
     defer allocator.free(raw);
 
-    // 1. Valid RFRT v2 round-trip
+    // 1. Valid unified RFRT round-trip
     var reader = try model.CheckpointReader.openBorrowed(allocator, raw);
     defer reader.deinit();
-    try std.testing.expectEqual(@as(u32, model.FORMAT_VERSION_V2), reader.formatVersion());
+    try std.testing.expectEqual(@as(u32, model.FORMAT_VERSION), reader.formatVersion());
     const flags = std.mem.readInt(u32, raw[8..12], .little);
-    try std.testing.expect((flags & model.FLAG_HAS_LIGHTNING_INDEXER) != 0);
+    try std.testing.expectEqual(@as(u32, 0), flags);
     try std.testing.expectEqual(@as(u32, 16), reader.meta().lightning_indexer_dim);
     try std.testing.expectEqual(@as(u32, 4), reader.meta().lightning_indexer_heads);
 
-    // Inspect prints lightning_indexer & updated sparse_recall_top_k label
+    // Inspect prints lightning_indexer & sparse_recall_top_k
     var inspect_buf: [4096]u8 = undefined;
     var inspect_w = std.Io.Writer.fixed(&inspect_buf);
     try cli.inspectReader(allocator, &reader, "memory://rung6.rfrt", &inspect_w);
@@ -85,16 +85,16 @@ test "Rung 6: RFRT v2 FLAG_HAS_LIGHTNING_INDEXER round-trip, inspect & anti-spoo
     try std.testing.expectEqual(@as(u32, 16), loaded.weights.config.lightning_indexer_dim);
     try std.testing.expectEqual(@as(u32, 4), loaded.weights.config.lightning_indexer_heads);
     try std.testing.expectEqual(@as(f32, 0.0), maxAbsDiff(
-        try weights.indexer_w_q.?.asSliceConst(f32),
-        try loaded.weights.indexer_w_q.?.asSliceConst(f32),
+        try weights.indexer_w_q.asSliceConst(f32),
+        try loaded.weights.indexer_w_q.asSliceConst(f32),
     ));
     try std.testing.expectEqual(@as(f32, 0.0), maxAbsDiff(
-        try weights.indexer_w_k.?.asSliceConst(f32),
-        try loaded.weights.indexer_w_k.?.asSliceConst(f32),
+        try weights.indexer_w_k.asSliceConst(f32),
+        try loaded.weights.indexer_w_k.asSliceConst(f32),
     ));
     try std.testing.expectEqual(@as(f32, 0.0), maxAbsDiff(
-        try weights.indexer_w_head.?.asSliceConst(f32),
-        try loaded.weights.indexer_w_head.?.asSliceConst(f32),
+        try weights.indexer_w_head.asSliceConst(f32),
+        try loaded.weights.indexer_w_head.asSliceConst(f32),
     ));
 
     const fixSha = struct {
@@ -105,216 +105,107 @@ test "Rung 6: RFRT v2 FLAG_HAS_LIGHTNING_INDEXER round-trip, inspect & anti-spoo
         }
     }.run;
 
-    // Section B3 offset = FixedHeader(128) + BaseMeta(40) + 2 * LevelMeta(40) = 248
-    const b3_off: usize = 128 + 40 + 2 * 40;
+    const moff: usize = model.FIXED_HEADER_SIZE;
+    const lvl0_off: usize = moff + model.schema.META_BASE_SIZE;
+    const lvl1_off: usize = lvl0_off + model.schema.LEVEL_META_SIZE;
 
-    // 2a. Negative: FLAG_HAS_LIGHTNING_INDEXER set with dim == 0 -> rejected
+    // 2a. Negative: lightning_indexer_dim == 0 -> InvalidHierarchyConfig
     {
         const bad = try allocator.dupe(u8, raw);
         defer allocator.free(bad);
-        std.mem.writeInt(u16, bad[b3_off .. b3_off + 2], 0, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.UnsupportedFlags, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2b. Negative: FLAG_HAS_LIGHTNING_INDEXER set with heads == 0 -> rejected
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u16, bad[b3_off + 2 .. b3_off + 4], 0, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.UnsupportedFlags, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2c. Negative: dim % heads != 0 (dim=16, heads=3) -> rejected
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u16, bad[b3_off + 2 .. b3_off + 4], 3, .little);
+        std.mem.writeInt(u32, bad[moff + 40 ..][0..4], 0, .little);
         fixSha(bad);
         try std.testing.expectError(error.InvalidHierarchyConfig, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 2d. Negative: non-zero reserved bytes 4..8 in IndexerHeader -> rejected
+    // 2b. Negative: lightning_indexer_heads == 0 -> InvalidHierarchyConfig
     {
         const bad = try allocator.dupe(u8, raw);
         defer allocator.free(bad);
-        bad[b3_off + 4] = 0x5A;
-        fixSha(bad);
-        try std.testing.expectError(error.NonZeroPadding, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2e. Negative: FLAG_HAS_LIGHTNING_INDEXER set in RFRT v1 header -> rejected
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[4..8], model.FORMAT_VERSION_V1, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.UnsupportedFlags, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2f. Negative: FLAG_HAS_LIGHTNING_INDEXER cleared while FLAG_HAS_SPARSE_RECALL stays set -> RetiredFeatureFlag
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], flags & ~model.FLAG_HAS_LIGHTNING_INDEXER, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2f2. Negative: both FLAG_HAS_LIGHTNING_INDEXER and FLAG_HAS_SPARSE_RECALL cleared while meta_size includes B3 -> InvalidMetadataSize
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], flags & ~(model.FLAG_HAS_LIGHTNING_INDEXER | model.FLAG_HAS_SPARSE_RECALL), .little);
-        std.mem.writeInt(u16, bad[206..208], 0, .little); // LevelMeta[0].sparse_recall_top_k
-        fixSha(bad);
-        try std.testing.expectError(error.InvalidMetadataSize, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2g. Negative: FLAG_HAS_LIGHTNING_INDEXER set with local_swa_window == 0 -> rejected
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], flags & ~(model.FLAG_HAS_SWA_WINDOW | model.FLAG_HAS_SPARSE_RECALL), .little);
-        std.mem.writeInt(u32, bad[160..164], 0, .little); // BaseMeta.local_swa_window
-        std.mem.writeInt(u16, bad[206..208], 0, .little); // LevelMeta[0].sparse_recall_top_k
+        std.mem.writeInt(u32, bad[moff + 44 ..][0..4], 0, .little);
         fixSha(bad);
         try std.testing.expectError(error.InvalidHierarchyConfig, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 2h. Negative: FLAG_HAS_SPARSE_RECALL set with sparse_recall_top_k == 0 -> UnsupportedFlags
+    // 2c. Negative: dim % heads != 0 (dim=16, heads=3) -> InvalidHierarchyConfig
     {
         const bad = try allocator.dupe(u8, raw);
         defer allocator.free(bad);
-        std.mem.writeInt(u16, bad[206..208], 0, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.UnsupportedFlags, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2i. Negative: FLAG_HAS_SPARSE_RECALL cleared with nonzero LevelMeta[0] bytes 38..40 -> InvalidMetadata
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], flags & ~model.FLAG_HAS_SPARSE_RECALL, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.InvalidMetadata, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2j. Negative: FLAG_HAS_SPARSE_RECALL set with sparse_recall_top_k > MAX_SPARSE_RECALL_K -> InvalidHierarchyConfig
-    {
-        const bad = try allocator.dupe(u8, raw);
-        defer allocator.free(bad);
-        std.mem.writeInt(u16, bad[206..208], @intCast(model.MAX_SPARSE_RECALL_K + 1), .little);
+        std.mem.writeInt(u32, bad[moff + 44 ..][0..4], 3, .little);
         fixSha(bad);
         try std.testing.expectError(error.InvalidHierarchyConfig, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 2k. Negative: nonzero LevelMeta[0] reserved byte 37 (offset 205) -> InvalidMetadata
+    // 2d. Negative: local_swa_window == 0 -> InvalidHierarchyConfig
     {
         const bad = try allocator.dupe(u8, raw);
         defer allocator.free(bad);
-        bad[205] = 0x01;
+        std.mem.writeInt(u32, bad[moff + 32 ..][0..4], 0, .little);
         fixSha(bad);
-        try std.testing.expectError(error.InvalidMetadata, model.CheckpointReader.openBorrowed(allocator, bad));
+        try std.testing.expectError(error.InvalidHierarchyConfig, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 2l. Negative: nonzero LevelMeta[1] reserved bytes 38..40 (offset 246) -> InvalidMetadata
+    // 2e. Negative: sparse_recall_top_k == 0 or > MAX_SPARSE_RECALL_K -> InvalidHierarchyConfig
     {
         const bad = try allocator.dupe(u8, raw);
         defer allocator.free(bad);
-        std.mem.writeInt(u16, bad[246..248], 1, .little);
+        std.mem.writeInt(u32, bad[moff + 36 ..][0..4], 0, .little);
+        fixSha(bad);
+        try std.testing.expectError(error.InvalidHierarchyConfig, model.CheckpointReader.openBorrowed(allocator, bad));
+    }
+    {
+        const bad = try allocator.dupe(u8, raw);
+        defer allocator.free(bad);
+        std.mem.writeInt(u32, bad[moff + 36 ..][0..4], model.MAX_SPARSE_RECALL_K + 1, .little);
+        fixSha(bad);
+        try std.testing.expectError(error.InvalidHierarchyConfig, model.CheckpointReader.openBorrowed(allocator, bad));
+    }
+
+    // 2f. Negative: invalid is_synthetic_fixture byte (2) or non-zero reserved byte 31 -> InvalidMetadata
+    {
+        const bad = try allocator.dupe(u8, raw);
+        defer allocator.free(bad);
+        bad[moff + 30] = 2;
         fixSha(bad);
         try std.testing.expectError(error.InvalidMetadata, model.CheckpointReader.openBorrowed(allocator, bad));
     }
-}
-
-test "Rung 6: retired RFRT v2 flag bits (1<<3, 1<<4, unguided 1<<5) & nonzero retired metadata bytes rejected" {
-    const allocator = std.testing.allocator;
-    // Start from a valid SWA-only RFRT v2 checkpoint (W=8, no indexer, no sparse recall)
-    const cfg_swa = makeRung6Config(0, 8, 0, 0);
-    var w_swa = try refract.reference.initSyntheticWeights(allocator, cfg_swa, 6069);
-    defer w_swa.deinit();
-
-    const raw_swa = try generation.saveWeightsToBytes(allocator, &w_swa, .{
-        .max_seq_len = 256,
-        .provenance_seed = 6069,
-    });
-    defer allocator.free(raw_swa);
-
-    const fixSha = struct {
-        fn run(buf: []u8) void {
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(buf[0 .. buf.len - 32], &digest, .{});
-            @memcpy(buf[buf.len - 32 ..], &digest);
-        }
-    }.run;
-
-    const orig_flags = std.mem.readInt(u32, raw_swa[8..12], .little);
-    try std.testing.expectEqual(@as(u32, model.FORMAT_VERSION_V2), std.mem.readInt(u32, raw_swa[4..8], .little));
-    try std.testing.expect((orig_flags & model.FLAG_HAS_SWA_WINDOW) != 0);
-
-    // 1. Retired bit 1 << 3 (FLAG_RETIRED_LOOPED_TOP_ENCODER) -> error.RetiredFeatureFlag
     {
-        const bad = try allocator.dupe(u8, raw_swa);
+        const bad = try allocator.dupe(u8, raw);
         defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], orig_flags | model.FLAG_RETIRED_LOOPED_TOP_ENCODER, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 2. Retired bit 1 << 4 (FLAG_RETIRED_MTP_HEADS) -> error.RetiredFeatureFlag
-    {
-        const bad = try allocator.dupe(u8, raw_swa);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], orig_flags | model.FLAG_RETIRED_MTP_HEADS, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 3. Unguided FLAG_HAS_SPARSE_RECALL (1 << 5) WITHOUT FLAG_HAS_LIGHTNING_INDEXER (1 << 6) -> error.RetiredFeatureFlag
-    {
-        const bad = try allocator.dupe(u8, raw_swa);
-        defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[8..12], orig_flags | model.FLAG_HAS_SPARSE_RECALL, .little);
-        std.mem.writeInt(u16, bad[206..208], 2, .little);
-        fixSha(bad);
-        try std.testing.expectError(error.RetiredFeatureFlag, model.CheckpointReader.openBorrowed(allocator, bad));
-    }
-
-    // 4. Nonzero retired BaseMeta bytes 30..32 (formerly mtp_num_heads, file offset 128 + 30 = 158) -> error.InvalidMetadata
-    {
-        const bad = try allocator.dupe(u8, raw_swa);
-        defer allocator.free(bad);
-        std.mem.writeInt(u16, bad[158..160], 3, .little);
+        bad[moff + 31] = 1;
         fixSha(bad);
         try std.testing.expectError(error.InvalidMetadata, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 5. Nonzero retired BaseMeta bytes 36..40 (formerly top_encoder_loops, file offset 128 + 36 = 164) -> error.InvalidMetadata
+    // 2g. Negative: nonzero LevelMeta[0] or LevelMeta[1] reserved bytes 37..40 -> InvalidMetadata
     {
-        const bad = try allocator.dupe(u8, raw_swa);
+        const bad = try allocator.dupe(u8, raw);
         defer allocator.free(bad);
-        std.mem.writeInt(u32, bad[164..168], 3, .little);
+        bad[lvl0_off + 37] = 0x01;
+        fixSha(bad);
+        try std.testing.expectError(error.InvalidMetadata, model.CheckpointReader.openBorrowed(allocator, bad));
+    }
+    {
+        const bad = try allocator.dupe(u8, raw);
+        defer allocator.free(bad);
+        std.mem.writeInt(u16, bad[lvl1_off + 38 ..][0..2], 1, .little);
         fixSha(bad);
         try std.testing.expectError(error.InvalidMetadata, model.CheckpointReader.openBorrowed(allocator, bad));
     }
 
-    // 6. Runtime guards: sparse_recall_top_k > 0 without Lightning Indexer is rejected in config & runtime overrides!
+    // 2h. Config validation rejects legacy W == 0, indexer_dim == 0, or sparse_recall_top_k == 0
     {
-        var bad_cfg = cfg_swa;
-        bad_cfg.sparse_recall_top_k = 2;
+        var bad_cfg = cfg;
+        bad_cfg.local_swa_window = 0;
         try std.testing.expectError(error.InvalidHyperparameter, bad_cfg.validate());
 
-        const toks = makeTestTokens(16, 1);
-        try std.testing.expectError(error.InvalidHyperparameter, photon.forward.forward(allocator, &w_swa, &toks, .{
-            .sparse_recall_top_k_override = 2,
-        }));
-        try std.testing.expectError(error.InvalidSessionConfig, generation.GenerationSession.init(allocator, &w_swa, .{
-            .mode = .rec_gen,
-            .max_context_tokens = 64,
-            .sparse_recall_top_k_override = 2,
-        }));
+        bad_cfg = cfg;
+        bad_cfg.lightning_indexer_dim = 0;
+        try std.testing.expectError(error.InvalidHyperparameter, bad_cfg.validate());
+
+        bad_cfg = cfg;
+        bad_cfg.sparse_recall_top_k = 0;
+        try std.testing.expectError(error.InvalidHyperparameter, bad_cfg.validate());
     }
 }
 
@@ -664,20 +555,20 @@ test "Rung 6: Lightning Indexer finite-difference gradient check (needle CE + te
         }{
             .{
                 .name = "indexer.w_q",
-                .param = try weights.indexer_w_q.?.asSliceMut(f32),
-                .grad = try grads.indexer_w_q.?.asSliceConst(f32),
+                .param = try weights.indexer_w_q.asSliceMut(f32),
+                .grad = try grads.indexer_w_q.asSliceConst(f32),
                 .indices = .{ 0, 17, 63, 127 },
             },
             .{
                 .name = "indexer.w_k",
-                .param = try weights.indexer_w_k.?.asSliceMut(f32),
-                .grad = try grads.indexer_w_k.?.asSliceConst(f32),
+                .param = try weights.indexer_w_k.asSliceMut(f32),
+                .grad = try grads.indexer_w_k.asSliceConst(f32),
                 .indices = .{ 0, 19, 64, 126 },
             },
             .{
                 .name = "indexer.w_head",
-                .param = try weights.indexer_w_head.?.asSliceMut(f32),
-                .grad = try grads.indexer_w_head.?.asSliceConst(f32),
+                .param = try weights.indexer_w_head.asSliceMut(f32),
+                .grad = try grads.indexer_w_head.asSliceConst(f32),
                 .indices = .{ 0, 1, 0, 1 },
             },
             .{
@@ -961,8 +852,8 @@ test "Rung 6: distant needle-sensitivity proof strictly beyond W (pos < p - W - 
 
 test "Rung 6: CLI parity --sparse-recall-k 2 --mode recgen --release-lower-encoders" {
     const allocator = std.testing.allocator;
-    // Header default K=0 with Lightning Indexer present -> runtime override --sparse-recall-k 2!
-    const cfg = makeRung6Config(0, 4, 16, 4);
+    // Header default K=4 with Lightning Indexer present -> runtime override --sparse-recall-k 2!
+    const cfg = makeRung6Config(4, 4, 16, 4);
     var weights = try refract.reference.initSyntheticWeights(allocator, cfg, 6072);
     defer weights.deinit();
 

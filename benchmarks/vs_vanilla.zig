@@ -50,25 +50,25 @@ const ALL_SCALES = [_]ScaleSpec{
         .id = "135m",
         .label = "135M",
         .vanilla_name = "SmolLM2-135M",
-        .photon_name = "SmolPHOTON-135M (Rung 8 dense)",
+        .photon_name = "SmolPHOTON-135M",
         .hf_dir = "zig-out/hf-cache/SmolLM2-135M",
-        .photon_ckpt = "zig-out/models/smolphoton-135m-rung8-ctrl-dense.rfrt",
+        .photon_ckpt = "zig-out/models/smolphoton-135m.rfrt",
     },
     .{
         .id = "360m",
         .label = "360M",
         .vanilla_name = "SmolLM2-360M",
-        .photon_name = "SmolPHOTON-360M v2",
+        .photon_name = "SmolPHOTON-360M",
         .hf_dir = "zig-out/hf-cache/SmolLM2-360M",
-        .photon_ckpt = "zig-out/models/smolphoton-360m-v2.rfrt",
+        .photon_ckpt = "zig-out/models/smolphoton-360m.rfrt",
     },
     .{
         .id = "1.7b",
         .label = "1.7B",
         .vanilla_name = "SmolLM2-1.7B",
-        .photon_name = "SmolPHOTON-1.7B v2",
+        .photon_name = "SmolPHOTON-1.7B",
         .hf_dir = "zig-out/hf-cache/SmolLM2-1.7B",
-        .photon_ckpt = "zig-out/models/smolphoton-1.7b-v2.rfrt",
+        .photon_ckpt = "zig-out/models/smolphoton-1.7b.rfrt",
     },
 };
 
@@ -729,7 +729,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         }
         if (device.accounting.live_buffer_count != live_v_before) return error.BufferLeakDetected;
 
-        // 2c. SmolPHOTON v2 (i8-nax16 + kv-i8, RecGen, --release-lower-encoders) K=0 & K=4 + Text Samples
+        // 2c. SmolPHOTON (i8-nax16 + kv-i8, RecGen, --release-lower-encoders) K=0 & K=4 + Text Samples
         var reader = try model.CheckpointReader.openFile(allocator, std.Io.Dir.cwd(), io, spec.photon_ckpt);
         defer reader.deinit();
 
@@ -776,7 +776,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
             }
         }
 
-        // Capture SmolPHOTON v2 verbatim text samples (greedy + sampled, K=4 and K=0)
+        // Capture SmolPHOTON verbatim text samples (greedy + sampled, K=4 and K=0)
         for (TEXT_PROMPTS, 0..) |ptext, pi| {
             const pids = try tok.encode(allocator, ptext);
             defer allocator.free(pids);
@@ -1425,7 +1425,7 @@ pub fn runLongCtx(allocator: std.mem.Allocator, io: std.Io, opts: LongCtxOptions
         }
         if (device.accounting.live_buffer_count != live_v_before) return error.BufferLeakDetected;
 
-        // 2b. SmolPHOTON v2 (RecGen, --release-lower-encoders, i8-nax16 + kv-i8, K=0 & K=4)
+        // 2b. SmolPHOTON (RecGen, --release-lower-encoders, i8-nax16 + kv-i8, K=0 & K=4)
         var reader = try model.CheckpointReader.openFile(allocator, std.Io.Dir.cwd(), io, spec.photon_ckpt);
         defer reader.deinit();
 

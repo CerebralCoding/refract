@@ -115,7 +115,6 @@ pub const CheckpointWriter = struct {
     allocator: std.mem.Allocator,
     meta: HierarchyMeta,
     vision: ?schema.VisionHeader = null,
-    format_version: u32 = schema.FORMAT_VERSION_V1,
     provenance: Provenance,
     manifest: ExpectedManifest,
     expected_index: std.StringHashMap(usize),
@@ -124,28 +123,14 @@ pub const CheckpointWriter = struct {
     pub const Error = ModelIoError || core.CoreError || std.mem.Allocator.Error;
 
     pub fn init(allocator: std.mem.Allocator, meta: HierarchyMeta, provenance: Provenance) Error!CheckpointWriter {
-        const version: u32 = if (meta.local_swa_window > 0 or meta.sparse_recall_top_k > 0 or meta.lightning_indexer_dim > 0)
-            schema.FORMAT_VERSION_V2
-        else
-            schema.FORMAT_VERSION_V1;
-        return initInternal(allocator, meta, null, version, provenance);
+        return initWithVision(allocator, meta, null, provenance);
     }
 
-    /// Initializes an RFRT v2 checkpoint writer (with optional 96-byte VisionHeader).
-    pub fn initV2(
+    /// Initializes a unified `RFRT` checkpoint writer with optional 96-byte `VisionHeader`.
+    pub fn initWithVision(
         allocator: std.mem.Allocator,
         meta: HierarchyMeta,
         vision: ?schema.VisionHeader,
-        provenance: Provenance,
-    ) Error!CheckpointWriter {
-        return initInternal(allocator, meta, vision, schema.FORMAT_VERSION_V2, provenance);
-    }
-
-    fn initInternal(
-        allocator: std.mem.Allocator,
-        meta: HierarchyMeta,
-        vision: ?schema.VisionHeader,
-        format_version: u32,
         provenance: Provenance,
     ) Error!CheckpointWriter {
         try meta.validate();
@@ -173,7 +158,6 @@ pub const CheckpointWriter = struct {
             .allocator = allocator,
             .meta = meta,
             .vision = vision,
-            .format_version = format_version,
             .provenance = provenance,
             .manifest = manifest,
             .expected_index = expected_index,
@@ -224,7 +208,7 @@ pub const CheckpointWriter = struct {
         try self.addTensor(td);
     }
 
-    /// Serializes a deterministic, 64-byte aligned, SHA-256-protected RFRT v1 checkpoint buffer.
+    /// Serializes a deterministic, 64-byte aligned, SHA-256-protected `RFRT` checkpoint buffer.
     /// Caller owns the returned 64-byte-aligned buffer and must free it with `out_allocator`.
     pub fn writeToOwnedBytes(self: *const CheckpointWriter, out_allocator: std.mem.Allocator) Error![]align(schema.PAYLOAD_ALIGNMENT) u8 {
         const count = self.manifest.tensors.len;
@@ -252,11 +236,9 @@ pub const CheckpointWriter = struct {
         }
 
         const has_vision = self.vision != null;
-        const has_indexer = self.meta.lightning_indexer_dim > 0;
         const meta_offset: u64 = schema.FIXED_HEADER_SIZE;
         const lm_meta_size: u64 = schema.META_BASE_SIZE + @as(u64, self.meta.num_levels) * schema.LEVEL_META_SIZE;
-        const vision_end_rel: u64 = lm_meta_size + (if (has_vision) @as(u64, schema.VISION_HEADER_SIZE) else 0);
-        const meta_size: u64 = vision_end_rel + (if (has_indexer) @as(u64, schema.INDEXER_HEADER_SIZE) else 0);
+        const meta_size: u64 = lm_meta_size + (if (has_vision) @as(u64, schema.VISION_HEADER_SIZE) else 0);
         const table_offset = std.math.add(u64, meta_offset, meta_size) catch return error.IntegerOverflow;
         const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
         const payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
@@ -269,12 +251,8 @@ pub const CheckpointWriter = struct {
 
         // Section A: Fixed File Header (128 bytes)
         @memcpy(out[0..4], &schema.MAGIC);
-        writeU32Le(out, 4, self.format_version);
-        var flags: u32 = if (self.provenance.is_synthetic_fixture) schema.FLAG_IS_SYNTHETIC_FIXTURE else 0;
-        if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
-        if (self.meta.local_swa_window > 0) flags |= schema.FLAG_HAS_SWA_WINDOW;
-        if (self.meta.sparse_recall_top_k > 0) flags |= schema.FLAG_HAS_SPARSE_RECALL;
-        if (has_indexer) flags |= schema.FLAG_HAS_LIGHTNING_INDEXER;
+        writeU32Le(out, 4, schema.FORMAT_VERSION);
+        const flags: u32 = if (has_vision) schema.FLAG_HAS_VISION_TOWER else 0;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -290,7 +268,7 @@ pub const CheckpointWriter = struct {
         writeU32Le(out, 120, @intCast(count));
         writeU32Le(out, 124, schema.PAYLOAD_ALIGNMENT);
 
-        // Section B: Hierarchy Metadata
+        // Section B: Hierarchy Metadata (48-byte base + 40 * L level records)
         const meta_off: usize = @intCast(meta_offset);
         writeU32Le(out, meta_off + 0, self.meta.num_levels);
         writeU32Le(out, meta_off + 4, self.meta.vocab_size);
@@ -301,9 +279,12 @@ pub const CheckpointWriter = struct {
         writeU32Le(out, meta_off + 24, @bitCast(self.meta.norm_eps));
         out[meta_off + 28] = @backingInt(self.meta.start_latent_mode);
         out[meta_off + 29] = @backingInt(self.meta.dtype);
-        writeU16Le(out, meta_off + 30, 0);
+        out[meta_off + 30] = if (self.provenance.is_synthetic_fixture) 1 else 0;
+        out[meta_off + 31] = 0;
         writeU32Le(out, meta_off + 32, self.meta.local_swa_window);
-        writeU32Le(out, meta_off + 36, 0);
+        writeU32Le(out, meta_off + 36, self.meta.sparse_recall_top_k);
+        writeU32Le(out, meta_off + 40, self.meta.lightning_indexer_dim);
+        writeU32Le(out, meta_off + 44, self.meta.lightning_indexer_heads);
 
         for (0..self.meta.num_levels) |lvl| {
             const lm = self.meta.levels[lvl];
@@ -318,12 +299,10 @@ pub const CheckpointWriter = struct {
             writeU32Le(out, loff + 28, lm.enc_layers);
             writeU32Le(out, loff + 32, lm.dec_layers);
             out[loff + 36] = @backingInt(lm.chunker_type);
-            if (lvl == 0 and self.meta.sparse_recall_top_k > 0) {
-                writeU16Le(out, loff + 38, @intCast(self.meta.sparse_recall_top_k));
-            }
+            // loff + 37..40 already zero-initialized
         }
 
-        // Section B2: Optional VisionHeader (96 bytes, RFRT v2 with FLAG_HAS_VISION_TOWER)
+        // Section B2: Optional VisionHeader (96 bytes, iff FLAG_HAS_VISION_TOWER)
         if (self.vision) |vh| {
             const voff: usize = meta_off + @as(usize, @intCast(lm_meta_size));
             writeU32Le(out, voff + 0, @backingInt(vh.vision_arch));
@@ -350,14 +329,6 @@ pub const CheckpointWriter = struct {
             writeU32Le(out, voff + 72, vh.vision_start_token_id);
             writeU32Le(out, voff + 76, vh.vision_end_token_id);
             // voff + 80..96 already zero-initialized
-        }
-
-        // Section B3: Optional IndexerHeader (8 bytes, RFRT v2 with FLAG_HAS_LIGHTNING_INDEXER)
-        if (has_indexer) {
-            const ioff: usize = meta_off + @as(usize, @intCast(vision_end_rel));
-            writeU16Le(out, ioff + 0, @intCast(self.meta.lightning_indexer_dim));
-            writeU16Le(out, ioff + 2, @intCast(self.meta.lightning_indexer_heads));
-            // ioff + 4..8 already zero-initialized
         }
 
         // Section C: Tensor Directory Table + Section D: 64-byte aligned Payload
@@ -437,37 +408,24 @@ fn isZeroInitBiasTensorName(name: []const u8) bool {
 }
 
 /// Deterministically generates a synthetic fixture checkpoint with `is_synthetic_fixture = true`
-/// and explicit provenance seed for testing and Gate G1-G4 verification.
+/// and explicit provenance seed for testing.
 pub fn serializeSyntheticFixture(
     allocator: std.mem.Allocator,
     meta: HierarchyMeta,
     seed: u64,
 ) CheckpointWriter.Error![]align(schema.PAYLOAD_ALIGNMENT) u8 {
-    return serializeSyntheticFixtureInternal(allocator, meta, null, schema.FORMAT_VERSION_V1, seed);
+    return serializeSyntheticFixtureWithVision(allocator, meta, null, seed);
 }
 
-/// Deterministically generates a synthetic RFRT v2 multimodal fixture checkpoint with `VisionHeader`.
+/// Deterministically generates a synthetic unified `RFRT` checkpoint with optional `VisionHeader`.
 pub fn serializeSyntheticFixtureWithVision(
     allocator: std.mem.Allocator,
     meta: HierarchyMeta,
     vision: ?schema.VisionHeader,
     seed: u64,
 ) CheckpointWriter.Error![]align(schema.PAYLOAD_ALIGNMENT) u8 {
-    return serializeSyntheticFixtureInternal(allocator, meta, vision, schema.FORMAT_VERSION_V2, seed);
-}
-
-fn serializeSyntheticFixtureInternal(
-    allocator: std.mem.Allocator,
-    meta: HierarchyMeta,
-    vision: ?schema.VisionHeader,
-    format_version: u32,
-    seed: u64,
-) CheckpointWriter.Error![]align(schema.PAYLOAD_ALIGNMENT) u8 {
     try meta.validate();
-    var writer = if (format_version == schema.FORMAT_VERSION_V2)
-        try CheckpointWriter.initV2(allocator, meta, vision, Provenance.syntheticFixture(seed))
-    else
-        try CheckpointWriter.init(allocator, meta, Provenance.syntheticFixture(seed));
+    var writer = try CheckpointWriter.initWithVision(allocator, meta, vision, Provenance.syntheticFixture(seed));
     defer writer.deinit();
 
     var total_raw_bytes: usize = 0;
@@ -493,10 +451,7 @@ fn serializeSyntheticFixtureInternal(
         const is_norm = isNormTensorName(exp.name());
         const is_zero_bias = isZeroInitBiasTensorName(exp.name());
         const is_indexer_head = std.mem.eql(u8, exp.name(), "indexer.w_head");
-        const idx_head_val: f32 = if (is_indexer_head and meta.lightning_indexer_heads > 0)
-            1.0 / @as(f32, @floatFromInt(meta.lightning_indexer_heads))
-        else
-            0.0;
+        const idx_head_val: f32 = 1.0 / @as(f32, @floatFromInt(meta.lightning_indexer_heads));
         for (0..count) |e| {
             const val: f32 = if (is_norm)
                 1.0

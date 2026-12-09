@@ -814,9 +814,9 @@ pub const MetalPhotonWeights = struct {
             // Lightning Indexer weights stay exact FP32 in core_decode_group (< 0.1% params, zero quant noise).
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
             const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
-            const indexer_w_q_offset = if (d_idx > 0) try core_b.reserveF32(d_idx * cfg.d_model) else 0;
-            const indexer_w_k_offset = if (d_idx > 0) try core_b.reserveF32(d_idx * cfg.d_model) else 0;
-            const indexer_w_head_offset = if (d_idx > 0) try core_b.reserveF32(h_idx) else 0;
+            const indexer_w_q_offset = try core_b.reserveF32(d_idx * cfg.d_model);
+            const indexer_w_k_offset = try core_b.reserveF32(d_idx * cfg.d_model);
+            const indexer_w_head_offset = try core_b.reserveF32(h_idx);
 
             return .{
                 .lower_builder = lower,
@@ -898,14 +898,9 @@ pub const MetalPhotonWeights = struct {
             if (src.start_latent) |*sl| {
                 try writeHostTensorAt(core_bytes, plan.start_latent_offset, sl);
             }
-            if (cfg.lightning_indexer_dim > 0) {
-                const wq = src.indexer_w_q orelse return error.MissingTensor;
-                const wk = src.indexer_w_k orelse return error.MissingTensor;
-                const wh = src.indexer_w_head orelse return error.MissingTensor;
-                try writeHostTensorAt(core_bytes, plan.indexer_w_q_offset, &wq);
-                try writeHostTensorAt(core_bytes, plan.indexer_w_k_offset, &wk);
-                try writeHostTensorAt(core_bytes, plan.indexer_w_head_offset, &wh);
-            }
+            try writeHostTensorAt(core_bytes, plan.indexer_w_q_offset, &src.indexer_w_q);
+            try writeHostTensorAt(core_bytes, plan.indexer_w_k_offset, &src.indexer_w_k);
+            try writeHostTensorAt(core_bytes, plan.indexer_w_head_offset, &src.indexer_w_head);
 
             var lower_buf = try finalizeGroupBuffer(device, &lower_staging, options.storage_mode);
             errdefer lower_buf.deinit();
@@ -1035,7 +1030,7 @@ pub const MetalPhotonWeights = struct {
             if (cfg.start_latent_mode == .learned) {
                 try writeReaderTensorAt(core_bytes, plan.start_latent_offset, reader, "start_latent", .{}, &.{d_model});
             }
-            if (cfg.lightning_indexer_dim > 0) {
+            {
                 const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
                 const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
                 try writeReaderTensorAt(core_bytes, plan.indexer_w_q_offset, reader, "indexer.w_q", .{}, &.{ d_idx, d_model });
@@ -1389,18 +1384,15 @@ pub const MetalPhotonWeights = struct {
         return BufferSlice.at(&self.core_decode_buf, self.start_latent_offset);
     }
 
-    pub fn indexerWQ(self: *const MetalPhotonWeights) ?BufferSlice {
-        if (self.config.lightning_indexer_dim == 0) return null;
+    pub fn indexerWQ(self: *const MetalPhotonWeights) BufferSlice {
         return BufferSlice.at(&self.core_decode_buf, self.indexer_w_q_offset);
     }
 
-    pub fn indexerWK(self: *const MetalPhotonWeights) ?BufferSlice {
-        if (self.config.lightning_indexer_dim == 0) return null;
+    pub fn indexerWK(self: *const MetalPhotonWeights) BufferSlice {
         return BufferSlice.at(&self.core_decode_buf, self.indexer_w_k_offset);
     }
 
-    pub fn indexerWHead(self: *const MetalPhotonWeights) ?BufferSlice {
-        if (self.config.lightning_indexer_dim == 0) return null;
+    pub fn indexerWHead(self: *const MetalPhotonWeights) BufferSlice {
         return BufferSlice.at(&self.core_decode_buf, self.indexer_w_head_offset);
     }
 };

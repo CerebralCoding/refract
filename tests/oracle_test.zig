@@ -41,14 +41,15 @@ test "TV-01: exact parameter counts for published 600M, 900M, 1.2B (Candidate A)
     try testing.expectEqual(@as(u64, 126_106_240), p600_z.levels[0].decoder);
     try testing.expectEqual(@as(u64, 53_248_000), p600_z.lm_head);
     try testing.expectEqual(@as(u64, 0), p600_z.start_latent);
-    try testing.expectEqual(@as(u64, 646_399_104), p600_z.total);
-    try testing.expectEqual(@as(u64, 646_399_104), p600_z.table_total_without_start_latent);
+    try testing.expectEqual(@as(u64, 425_988), p600_z.lightning_indexer);
+    try testing.expectEqual(@as(u64, 646_825_092), p600_z.total);
+    try testing.expectEqual(@as(u64, 646_825_092), p600_z.table_total_without_start_latent);
 
     const cfg600_l = PhotonConfig.published600M(.learned);
     const p600_l = try photon.param_count.compute(&cfg600_l);
-    try testing.expectEqual(@as(u64, 646_400_768), p600_l.total);
+    try testing.expectEqual(@as(u64, 646_826_756), p600_l.total);
 
-    // 900M (P1 Table 17)
+    // 900M (P1 Table 17 + Lightning Indexer 128/4)
     const cfg900_z = PhotonConfig.published900M(.zeros);
     const p900_z = try photon.param_count.compute(&cfg900_z);
     try testing.expectEqual(@as(u64, 14_336_000), p900_z.enc_embed);
@@ -56,13 +57,13 @@ test "TV-01: exact parameter counts for published 600M, 900M, 1.2B (Candidate A)
     try testing.expectEqual(@as(u64, 12_854_016), p900_z.levels[1].chunker);
     try testing.expectEqual(@as(u64, 6_426_112), p900_z.levels[1].converter);
     try testing.expectEqual(@as(u64, 57_344_000), p900_z.dec_embed);
-    try testing.expectEqual(@as(u64, 907_162_368), p900_z.total);
+    try testing.expectEqual(@as(u64, 907_621_124), p900_z.total);
 
     const cfg900_l = PhotonConfig.published900M(.learned);
     const p900_l = try photon.param_count.compute(&cfg900_l);
-    try testing.expectEqual(@as(u64, 907_164_160), p900_l.total);
+    try testing.expectEqual(@as(u64, 907_622_916), p900_l.total);
 
-    // 1.2B (P1 Table 18, Candidate A resolved: 1920 -> 1920, R=2)
+    // 1.2B (P1 Table 18, Candidate A resolved: 1920 -> 1920, R=2 + Lightning Indexer 128/4)
     const cfg1200_z = PhotonConfig.published1_2B(.zeros);
     const p1200_z = try photon.param_count.compute(&cfg1200_z);
     try testing.expectEqual(@as(u64, 15_360_000), p1200_z.enc_embed);
@@ -72,19 +73,19 @@ test "TV-01: exact parameter counts for published 600M, 900M, 1.2B (Candidate A)
     try testing.expectEqual(@as(u64, 7_376_640), p1200_z.levels[0].converter);
     try testing.expectEqual(@as(u64, 61_440_000), p1200_z.dec_embed);
     try testing.expectEqual(@as(u64, 61_440_000), p1200_z.lm_head);
-    try testing.expectEqual(@as(u64, 1_229_531_520), p1200_z.total);
+    try testing.expectEqual(@as(u64, 1_230_023_044), p1200_z.total);
 
     const cfg1200_l = PhotonConfig.published1_2B(.learned);
     const p1200_l = try photon.param_count.compute(&cfg1200_l);
-    try testing.expectEqual(@as(u64, 1_229_533_440), p1200_l.total);
+    try testing.expectEqual(@as(u64, 1_230_024_964), p1200_l.total);
 
     // All 5 tiny configs T1..T5 (verified both analytically AND against allocated HostTensors)
     const tiny_cases = [_]struct { cfg: PhotonConfig, expected: u64 }{
-        .{ .cfg = PhotonConfig.tinyL1(), .expected = 48_032 },
-        .{ .cfg = PhotonConfig.tinyL2Uniform(), .expected = 95_680 },
-        .{ .cfg = PhotonConfig.tinyL2Nonuniform(), .expected = 94_080 },
-        .{ .cfg = PhotonConfig.tinyL3Nonuniform(), .expected = 72_704 },
-        .{ .cfg = PhotonConfig.tinyL2ExactRec(), .expected = 13_376 },
+        .{ .cfg = PhotonConfig.tinyL1(), .expected = 49_060 },
+        .{ .cfg = PhotonConfig.tinyL2Uniform(), .expected = 96_708 },
+        .{ .cfg = PhotonConfig.tinyL2Nonuniform(), .expected = 95_108 },
+        .{ .cfg = PhotonConfig.tinyL3Nonuniform(), .expected = 73_732 },
+        .{ .cfg = PhotonConfig.tinyL2ExactRec(), .expected = 13_634 },
     };
 
     for (tiny_cases) |tc| {
@@ -309,41 +310,49 @@ test "TV-03 & TV-05: local decoder isolation, bounded attention window, and shif
     var out_long = try photon.forward.forward(testing.allocator, &weights, tokens_long, .{ .capture_trace = true });
     defer out_long.deinit();
     const trace = &out_long.trace.?;
+    const meta_b = try cfg.metaContextSize();
     for (0..cfg.num_levels) |lvl| {
-        const max_allowed = cfg.prefix_lens[lvl] + cfg.chunk_sizes[lvl] - 1;
-        try testing.expect(trace.levels[lvl].max_local_window_used <= max_allowed);
-        try testing.expectEqual(max_allowed, trace.levels[lvl].max_local_window_used);
+        if (lvl == 0) {
+            // dec[1] uses bounded Split-Region SWA (R_1 + W + 1 + <= K * B recalled tokens).
+            const max_swa_allowed = cfg.prefix_lens[0] + cfg.local_swa_window + 1 + cfg.sparse_recall_top_k * meta_b;
+            try testing.expect(trace.levels[0].max_local_window_used <= max_swa_allowed);
+            try testing.expect(trace.levels[0].max_local_window_used >= cfg.prefix_lens[0] + cfg.local_swa_window + 1);
+        } else {
+            const max_allowed = cfg.prefix_lens[lvl] + cfg.chunk_sizes[lvl] - 1;
+            try testing.expect(trace.levels[lvl].max_local_window_used <= max_allowed);
+            try testing.expectEqual(max_allowed, trace.levels[lvl].max_local_window_used);
+        }
     }
 
-    // 2. Direct local isolation: chunk g=5 of dec[1] decoded solely from U^(1)[5] and its own
-    //    local token embeddings matches full forward trace bit-identically (zero cross-chunk attention).
-    const g: usize = 5;
-    const c1 = cfg.chunk_sizes[0];
-    const r1 = cfg.prefix_lens[0];
-    const d0 = cfg.d0Dec();
+    // 2. Direct local isolation on higher-level decoder dec[2]: chunk g=2 of dec[2] decoded solely from
+    //    U^(2)[2] and its own local enc[1] states matches full forward trace bit-identically (zero cross-chunk attention).
+    const g2: usize = 2;
+    const c2 = cfg.chunk_sizes[1];
+    const r2 = cfg.prefix_lens[1];
+    const d1 = cfg.decoderDimAt(1);
 
-    const u1_all = try trace.levels[0].conv_prefixes.asSliceConst(f32);
-    const e_dec_all = try trace.dec_token_inputs.asSliceConst(f32);
-    const x_hat0_all = try trace.levels[0].dec_reconstructions.asSliceConst(f32);
+    const u2_all = try trace.levels[1].conv_prefixes.asSliceConst(f32);
+    const enc1_all = try trace.levels[0].enc_states.asSliceConst(f32);
+    const x_hat1_all = try trace.levels[1].dec_reconstructions.asSliceConst(f32);
 
-    const prefix_g = u1_all[g * r1 * d0 .. (g + 1) * r1 * d0];
-    const hist_g = e_dec_all[g * c1 * d0 .. (g * c1 + c1 - 1) * d0];
+    const prefix_g2 = u2_all[g2 * r2 * d1 .. (g2 + 1) * r2 * d1];
+    const hist_g2 = enc1_all[g2 * c2 * d1 .. (g2 * c2 + c2 - 1) * d1];
 
-    const isolated_out = try testing.allocator.alloc(f32, c1 * d0);
+    const isolated_out = try testing.allocator.alloc(f32, c2 * d1);
     defer testing.allocator.free(isolated_out);
     try photon.forward.decodeLocalChunk(
         testing.allocator,
         &cfg,
-        &weights.levels[0].decoder,
-        prefix_g,
-        hist_g,
-        r1,
-        c1,
-        d0,
+        &weights.levels[1].decoder,
+        prefix_g2,
+        hist_g2,
+        r2,
+        c2,
+        d1,
         isolated_out,
     );
-    const full_chunk_g = x_hat0_all[g * c1 * d0 .. (g + 1) * c1 * d0];
-    try testing.expectEqual(@as(f32, 0.0), maxAbsDiff(isolated_out, full_chunk_g));
+    const full_chunk_g2 = x_hat1_all[g2 * c2 * d1 .. (g2 + 1) * c2 * d1];
+    try testing.expectEqual(@as(f32, 0.0), maxAbsDiff(isolated_out, full_chunk_g2));
 
     // 3. Same-meta-context perturbation (TV-05 shifted teacher-forced local decoder contract):
     //    Perturb t[4] (first token of level-1 chunk 1 inside meta-context 0).

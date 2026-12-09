@@ -15,7 +15,8 @@ const RawEntrySpec = struct {
 const RawBuildOptions = struct {
     magic: [4]u8 = model.MAGIC,
     version: u32 = model.FORMAT_VERSION,
-    flags: u32 = model.FLAG_IS_SYNTHETIC_FIXTURE,
+    flags: u32 = 0,
+    is_synthetic_fixture: bool = true,
     arch_tag: []const u8 = model.ARCH_TAG,
     spec_version: []const u8 = model.DEFAULT_SPEC_VERSION,
     seed: u64 = 12345,
@@ -93,6 +94,12 @@ fn buildRawCheckpoint(
     writeU32Le(out, moff + 24, @bitCast(meta.norm_eps));
     out[moff + 28] = @backingInt(meta.start_latent_mode);
     out[moff + 29] = @backingInt(meta.dtype);
+    out[moff + 30] = if (opts.is_synthetic_fixture) 1 else 0;
+    out[moff + 31] = 0;
+    writeU32Le(out, moff + 32, meta.local_swa_window);
+    writeU32Le(out, moff + 36, meta.sparse_recall_top_k);
+    writeU32Le(out, moff + 40, meta.lightning_indexer_dim);
+    writeU32Le(out, moff + 44, meta.lightning_indexer_heads);
 
     for (0..meta.num_levels) |lvl| {
         const lm = meta.levels[lvl];
@@ -174,17 +181,17 @@ test "exact parameter counts and canonical manifests match PHOTON_SPEC §8.2 and
         expected_params: u64,
         expected_meta_ctx: u64,
     }{
-        .{ .meta = model.HierarchyMeta.tinyL1(), .expected_params = 48_032, .expected_meta_ctx = 4 },
-        .{ .meta = model.HierarchyMeta.tinyL2Uniform(), .expected_params = 95_680, .expected_meta_ctx = 16 },
-        .{ .meta = model.HierarchyMeta.tinyL2Nonuniform(), .expected_params = 94_080, .expected_meta_ctx = 6 },
-        .{ .meta = model.HierarchyMeta.tinyL3Nonuniform(), .expected_params = 72_704, .expected_meta_ctx = 12 },
-        .{ .meta = model.HierarchyMeta.tinyL2ExactRec(), .expected_params = 13_376, .expected_meta_ctx = 4 },
-        .{ .meta = model.HierarchyMeta.published600M(.zeros), .expected_params = 646_399_104, .expected_meta_ctx = 16 },
-        .{ .meta = model.HierarchyMeta.published600M(.learned), .expected_params = 646_400_768, .expected_meta_ctx = 16 },
-        .{ .meta = model.HierarchyMeta.published900M(.zeros), .expected_params = 907_162_368, .expected_meta_ctx = 16 },
-        .{ .meta = model.HierarchyMeta.published900M(.learned), .expected_params = 907_164_160, .expected_meta_ctx = 16 },
-        .{ .meta = model.HierarchyMeta.published1_2B(.zeros), .expected_params = 1_229_531_520, .expected_meta_ctx = 16 },
-        .{ .meta = model.HierarchyMeta.published1_2B(.learned), .expected_params = 1_229_533_440, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.tinyL1(), .expected_params = 49_060, .expected_meta_ctx = 4 },
+        .{ .meta = model.HierarchyMeta.tinyL2Uniform(), .expected_params = 96_708, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.tinyL2Nonuniform(), .expected_params = 95_108, .expected_meta_ctx = 6 },
+        .{ .meta = model.HierarchyMeta.tinyL3Nonuniform(), .expected_params = 73_732, .expected_meta_ctx = 12 },
+        .{ .meta = model.HierarchyMeta.tinyL2ExactRec(), .expected_params = 13_634, .expected_meta_ctx = 4 },
+        .{ .meta = model.HierarchyMeta.published600M(.zeros), .expected_params = 646_825_092, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published600M(.learned), .expected_params = 646_826_756, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published900M(.zeros), .expected_params = 907_621_124, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published900M(.learned), .expected_params = 907_622_916, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published1_2B(.zeros), .expected_params = 1_230_023_044, .expected_meta_ctx = 16 },
+        .{ .meta = model.HierarchyMeta.published1_2B(.learned), .expected_params = 1_230_024_964, .expected_meta_ctx = 16 },
     };
 
     for (cases) |c| {
@@ -211,9 +218,13 @@ test "exact parameter counts and canonical manifests match PHOTON_SPEC §8.2 and
         .chunk_sizes = &.{ 2, 2 },
         .prefix_lens = &.{ 2, 2 },
         .chunker_types = &.{ .concat, .pos_linear },
+        .local_swa_window = 8,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 8,
+        .lightning_indexer_heads = 2,
     });
     // pos_linear has identical param count to rmsnorm_linear (4D^2+5D -> C_2*D_1*D_2 + C_2*D_1 + D_2)
-    try testing.expectEqual(@as(u64, 13_376), try pos_meta.totalParameters());
+    try testing.expectEqual(@as(u64, 13_634), try pos_meta.totalParameters());
 
     const linear_meta = try model.HierarchyMeta.initUniform(.{
         .vocab_size = 32,
@@ -227,9 +238,13 @@ test "exact parameter counts and canonical manifests match PHOTON_SPEC §8.2 and
         .chunk_sizes = &.{ 2, 2 },
         .prefix_lens = &.{ 2, 2 },
         .chunker_types = &.{ .concat, .linear },
+        .local_swa_window = 8,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 8,
+        .lightning_indexer_heads = 2,
     });
     // linear omits the C_2 * D_1 = 32 norm/pos parameters
-    try testing.expectEqual(@as(u64, 13_376 - 32), try linear_meta.totalParameters());
+    try testing.expectEqual(@as(u64, 13_634 - 32), try linear_meta.totalParameters());
 }
 
 test "round-trip serialization and deserialization for L=1, L=2, L=3, and nonuniform C=(2,3)" {
@@ -394,15 +409,18 @@ test "negative tests: anti-spoofing (GGUF, bad magic, plain Transformer arch, un
         try testing.expectError(error.InvalidMagic, model.validateBytes(testing.allocator, bad_magic));
     }
 
-    // 3. Unsupported version (v0 and v3; v1 and v2 are supported)
+    // 3. Unsupported version (only FORMAT_VERSION = 1 is supported)
     {
-        const v3 = try testing.allocator.dupe(u8, valid);
-        defer testing.allocator.free(v3);
-        writeU32Le(v3, 4, 3);
-        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v3));
+        const bad_ver = try testing.allocator.dupe(u8, valid);
+        defer testing.allocator.free(bad_ver);
+        writeU32Le(bad_ver, 4, 2);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, bad_ver));
 
-        writeU32Le(v3, 4, 0);
-        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, v3));
+        writeU32Le(bad_ver, 4, 3);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, bad_ver));
+
+        writeU32Le(bad_ver, 4, 0);
+        try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, bad_ver));
     }
 
     // 4. Plain Transformer architecture tag spoofing (even with valid SHA-256!)

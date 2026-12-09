@@ -677,8 +677,10 @@ test "C2-LOADER-4: CLI --tokenizer argument parsing, vocab validation & BPE gene
         try cli.generateFromReaderWithTokenizer(allocator, &reader_272, &bpe_tok, .{
             .model_path = "<in-memory>",
             .prompt = "hello world",
+            .mode = .hier_gen,
             .backend = .cpu,
             .max_tokens = 4,
+            .release_lower_encoders = false,
             .stats = true,
         }, &w);
         try testing.expect(std.mem.indexOf(u8, w.buffered(), "prompt_tokens                  : 2") != null);

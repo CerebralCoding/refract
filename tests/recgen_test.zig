@@ -210,18 +210,25 @@ test "G3-THEOREM-B6: first-meta-context bit-identity between .rec_gen and .hier_
             try gen.runPrefill(&meta_sess, prompt);
             try gen.runPrefill(&rec_sess, prompt);
 
-            // Across the ENTIRE first generated meta-context (`0 .. B - 1`), `.rec_gen` and `.hier_gen_meta`
-            // execute identical hat-fed top-down updates -> MUST be bit-for-bit identical!
+            // Across the ENTIRE first generated meta-context (`0 .. B - 1`, plus predicting `t[B]` from
+            // `t[B - 1]` under SWA shifted-AR), `.rec_gen` and `.hier_gen_meta` execute identical hat-fed
+            // top-down updates -> MUST be bit-for-bit identical!
             for (0..meta_b) |_| {
                 try expectBitIdenticalF32(try meta_sess.nextLogits(), try rec_sess.nextLogits());
                 const m_step = try gen.stepToken(&meta_sess);
                 const r_step = try gen.stepToken(&rec_sess);
                 try testing.expectEqual(m_step.token, r_step.token);
             }
+            // Under split-region SWA, `t[B - 1]`'s output still used meta-context 0's prefix `U`,
+            // while `t[B]` is the first token decoded against the new meta-context 1 prefix updated
+            // from `X^(L-1)` in `.hier_gen_meta` vs `X_hat^(L-1)` in `.rec_gen`.
+            try expectBitIdenticalF32(try meta_sess.nextLogits(), try rec_sess.nextLogits());
+            const m_boundary = try gen.stepToken(&meta_sess);
+            const r_boundary = try gen.stepToken(&rec_sess);
+            try testing.expectEqual(m_boundary.token, r_boundary.token);
 
-            // Immediately after the B-th token completes the first generated meta-context,
-            // top-level encoder receives `X^(L-1)` in `.hier_gen_meta` vs `X_hat^(L-1)` in `.rec_gen`,
-            // so `nextLogits()` predicting token B MUST diverge on arbitrary non-consistent weights!
+            // Immediately after ingesting `t[B]` against the diverged meta-context 1 prefix,
+            // `nextLogits()` predicting `t[B + 1]` MUST diverge on arbitrary non-consistent weights!
             const post_diff = maxAbsDiff(try meta_sess.nextLogits(), try rec_sess.nextLogits());
             try testing.expect(post_diff > 1e-4);
         }

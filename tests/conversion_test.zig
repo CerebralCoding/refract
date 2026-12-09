@@ -91,17 +91,17 @@ test "conversion: exact SmolLM2-135M and SmolPHOTON-L2-U7 parameter counts and c
     try std.testing.expectEqual(t_cfg.totalParams(), parsed_cfg.totalParams());
     try std.testing.expectEqual(@as(usize, 64), parsed_cfg.head_dim);
 
-    // Verify exact SmolPHOTON-L2-U7 parameter count (165,485,952) via both param_count and RFRT manifest!
+    // Verify exact SmolPHOTON-L2-U7 parameter count (165,633,412 with Lightning Indexer) via both param_count and RFRT manifest!
     const p_cfg = conv_init.smolPhotonL2U7Config();
     try p_cfg.validate();
     const breakdown = try photon.param_count.compute(&p_cfg);
     try std.testing.expectEqual(conv_init.SMOLPHOTON_L2_U7_EXACT_PARAMS, breakdown.total);
-    try std.testing.expectEqual(@as(u64, 165_485_952), breakdown.total);
+    try std.testing.expectEqual(@as(u64, 165_633_412), breakdown.total);
 
     const meta = try generation.configToMeta(&p_cfg, 8192);
     var manifest = try model.generateExpectedManifest(allocator, &meta);
     defer manifest.deinit();
-    try std.testing.expectEqual(@as(u64, 165_485_952), try manifest.totalParameters());
+    try std.testing.expectEqual(@as(u64, 165_633_412), try manifest.totalParameters());
 
     // Verify exact lower-encoder releasable count (31,859,136) and Arm B adapter count (9,740,160).
     var lower_enc_params: u64 = 0;
@@ -114,15 +114,16 @@ test "conversion: exact SmolLM2-135M and SmolPHOTON-L2-U7 parameter counts and c
     try std.testing.expectEqual(@as(u64, 31_859_136), lower_enc_params);
 
     // Verify exact Arm B trainable adapter parameter count mathematically:
-    // enc_embed (7,077,888) + chunker[2] (1,329,984) + conv[1] (664,704) + conv[2] (664,704) + start_latent (576) + 4*final_norm (2,304) = 9,740,160.
+    // enc_embed (7,077,888) + chunker[2] (1,329,984) + conv[1] (664,704) + conv[2] (664,704) + start_latent (576) + 4*final_norm (2,304) + lightning_indexer (147,460) = 9,887,620.
     const expected_adapters: u64 = breakdown.enc_embed +
         breakdown.levels[1].chunker +
         breakdown.levels[0].converter +
         breakdown.levels[1].converter +
         breakdown.start_latent +
-        4 * @as(u64, p_cfg.d_model);
+        4 * @as(u64, p_cfg.d_model) +
+        breakdown.lightning_indexer;
     try std.testing.expectEqual(conv_init.SMOLPHOTON_L2_U7_ADAPTER_PARAMS, expected_adapters);
-    try std.testing.expectEqual(@as(u64, 9_740_160), expected_adapters);
+    try std.testing.expectEqual(@as(u64, 9_887_620), expected_adapters);
 
     // Verify symmetric layer mapping for N=30, n=7 (`0..6`, `7..13`, drops `14..15`, `16..22`, `23..29`).
     const mapping = try conv_init.computeLayerMapping(30, 7);
@@ -207,12 +208,12 @@ test "conversion: exact SmolLM2-360M and zero-drop SmolPHOTON-360M-L2-U8 paramet
 
     const breakdown = try photon.param_count.compute(&p_cfg);
     try std.testing.expectEqual(conv_init.SMOLPHOTON_360M_L2_U8_EXACT_PARAMS, breakdown.total);
-    try std.testing.expectEqual(@as(u64, 428_188_800), breakdown.total);
+    try std.testing.expectEqual(@as(u64, 428_434_564), breakdown.total);
 
     const meta = try generation.configToMeta(&p_cfg, 8192);
     var manifest = try model.generateExpectedManifest(allocator, &meta);
     defer manifest.deinit();
-    try std.testing.expectEqual(@as(u64, 428_188_800), try manifest.totalParameters());
+    try std.testing.expectEqual(@as(u64, 428_434_564), try manifest.totalParameters());
 
     // Exact lower-encoder releasable count (90,456,000): enc_embed (11,796,480) + enc[1] 8 layers (78,658,560) + norm (960).
     var lower_enc_params: u64 = 0;
@@ -223,20 +224,21 @@ test "conversion: exact SmolLM2-360M and zero-drop SmolPHOTON-360M-L2-U8 paramet
     }
     try std.testing.expectEqual(conv_init.SMOLPHOTON_360M_L2_U8_LOWER_ENCODER_PARAMS, lower_enc_params);
     try std.testing.expectEqual(@as(u64, 90_456_000), lower_enc_params);
-    // Resident decode params (337,732,800) are strictly fewer than the 361,821,120-param dense teacher!
-    try std.testing.expectEqual(@as(u64, 337_732_800), breakdown.total - lower_enc_params);
+    // Resident decode params (337,978,564) are strictly fewer than the 361,821,120-param dense teacher!
+    try std.testing.expectEqual(@as(u64, 337_978_564), breakdown.total - lower_enc_params);
     try std.testing.expect(breakdown.total - lower_enc_params < t_cfg.totalParams());
 
-    // Exact Arm B adapter count (19,182,720):
-    // enc_embed (11,796,480) + chunker[2] (3,691,200) + conv[1] (1,845,120) + conv[2] (1,845,120) + start_latent (960) + 4*final_norm (3,840).
+    // Exact Arm B adapter count (19,428,484):
+    // enc_embed (11,796,480) + chunker[2] (3,691,200) + conv[1] (1,845,120) + conv[2] (1,845,120) + start_latent (960) + 4*final_norm (3,840) + lightning_indexer (245,764).
     const expected_adapters: u64 = breakdown.enc_embed +
         breakdown.levels[1].chunker +
         breakdown.levels[0].converter +
         breakdown.levels[1].converter +
         breakdown.start_latent +
-        4 * @as(u64, p_cfg.d_model);
+        4 * @as(u64, p_cfg.d_model) +
+        breakdown.lightning_indexer;
     try std.testing.expectEqual(conv_init.SMOLPHOTON_360M_L2_U8_ADAPTER_PARAMS, expected_adapters);
-    try std.testing.expectEqual(@as(u64, 19_182_720), expected_adapters);
+    try std.testing.expectEqual(@as(u64, 19_428_484), expected_adapters);
 
     // Generic LlamaForCausalLM auto-detection (e.g. 24-layer custom teacher -> zero-drop n_layers=6/stack).
     const generic_cfg = teacher.TeacherConfig{

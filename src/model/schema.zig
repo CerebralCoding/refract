@@ -4,14 +4,11 @@ const core = @import("../core/mod.zig");
 pub const MAGIC: [4]u8 = "RFRT".*;
 pub const GGUF_MAGIC: [4]u8 = "GGUF".*;
 pub const FORMAT_VERSION: u32 = 1;
-pub const FORMAT_VERSION_V1: u32 = 1;
-pub const FORMAT_VERSION_V2: u32 = 2;
 
 pub const FIXED_HEADER_SIZE: usize = 128;
-pub const META_BASE_SIZE: usize = 40;
+pub const META_BASE_SIZE: usize = 48;
 pub const LEVEL_META_SIZE: usize = 40;
 pub const VISION_HEADER_SIZE: usize = 96;
-pub const INDEXER_HEADER_SIZE: usize = 8;
 pub const PAYLOAD_ALIGNMENT: usize = 64;
 pub const SHA256_SIZE: usize = 32;
 
@@ -27,32 +24,16 @@ pub const MAX_LIGHTNING_INDEXER_HEADS: u32 = 64;
 pub const MAX_TENSOR_NAME_LEN: usize = 128;
 pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 
-pub const FLAG_IS_SYNTHETIC_FIXTURE: u32 = 1 << 0;
-pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 1;
-pub const FLAG_HAS_SWA_WINDOW: u32 = 1 << 2;
-/// Retired experimental flag bit (previously Rung 3 looped `enc[L]`, ADR-0004).
-/// Reserved so legacy checkpoints are explicitly rejected with `error.RetiredFeatureFlag`.
-pub const FLAG_RETIRED_LOOPED_TOP_ENCODER: u32 = 1 << 3;
-/// Retired experimental flag bit (previously Rung 4 parallel MTP heads, ADR-0005).
-/// Reserved so legacy checkpoints are explicitly rejected with `error.RetiredFeatureFlag`.
-pub const FLAG_RETIRED_MTP_HEADS: u32 = 1 << 4;
-pub const FLAG_HAS_SPARSE_RECALL: u32 = 1 << 5;
-pub const FLAG_HAS_LIGHTNING_INDEXER: u32 = 1 << 6;
-/// Retired experimental flag bit (previously Rung 8/9 asymmetric Coarse-MoE in `enc[L]`, ADR-0008).
-/// Reserved so legacy checkpoints are explicitly rejected with `error.RetiredFeatureFlag`.
-pub const FLAG_RETIRED_COARSE_MOE: u32 = 1 << 7;
-pub const RETIRED_FLAGS_MASK: u32 = FLAG_RETIRED_LOOPED_TOP_ENCODER | FLAG_RETIRED_MTP_HEADS | FLAG_RETIRED_COARSE_MOE;
-pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
-pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
-pub const KNOWN_FLAGS_MASK_V2: u32 =
-    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_SPARSE_RECALL | FLAG_HAS_LIGHTNING_INDEXER;
+/// Sole optional feature flag bit in the unified `RFRT` header: multimodal vision tower present.
+/// All other flag bits (`1..31`) MUST be zero (`error.UnsupportedFlags`).
+pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 0;
+pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
     InvalidMagic,
     UnsupportedFormatVersion,
     UnsupportedFlags,
-    RetiredFeatureFlag,
     InvalidHeader,
     UnsupportedArchitecture,
     InvalidMetadata,
@@ -163,7 +144,7 @@ pub const VisionPosMode = enum(u8) {
     }
 };
 
-/// 96-byte optional Section B2 vision metadata header for RFRT v2 (ADR-0001 §3.2).
+/// 96-byte optional Section B2 vision metadata header (present iff `FLAG_HAS_VISION_TOWER` is set).
 pub const VisionHeader = struct {
     vision_arch: VisionArch = .siglip_vit,
     image_size: u32,
@@ -466,10 +447,10 @@ pub const UniformOptions = struct {
     norm_eps: f32 = 1e-5,
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
-    local_swa_window: u32 = 0,
-    sparse_recall_top_k: u32 = 0,
-    lightning_indexer_dim: u32 = 0,
-    lightning_indexer_heads: u32 = 0,
+    local_swa_window: u32 = 128,
+    sparse_recall_top_k: u32 = 4,
+    lightning_indexer_dim: u32 = 128,
+    lightning_indexer_heads: u32 = 4,
 };
 
 pub const HierarchyMeta = struct {
@@ -482,10 +463,10 @@ pub const HierarchyMeta = struct {
     norm_eps: f32 = 1e-5,
     start_latent_mode: StartLatentMode = .learned,
     dtype: core.DType = .f32,
-    local_swa_window: u32 = 0,
-    sparse_recall_top_k: u32 = 0,
-    lightning_indexer_dim: u32 = 0,
-    lightning_indexer_heads: u32 = 0,
+    local_swa_window: u32 = 128,
+    sparse_recall_top_k: u32 = 4,
+    lightning_indexer_dim: u32 = 128,
+    lightning_indexer_heads: u32 = 4,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
 
     pub fn zeroLevel() LevelMeta {
@@ -603,23 +584,20 @@ pub const HierarchyMeta = struct {
         if (!self.dtype.isFloatingPoint()) {
             return error.InvalidHierarchyConfig;
         }
-        if (self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
+        if (self.local_swa_window == 0) {
             return error.InvalidHierarchyConfig;
         }
-        if (self.sparse_recall_top_k > 0 and (self.local_swa_window == 0 or self.lightning_indexer_dim == 0)) {
+        if (self.sparse_recall_top_k == 0 or self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
             return error.InvalidHierarchyConfig;
         }
-        if (self.lightning_indexer_dim == 0) {
-            if (self.lightning_indexer_heads != 0) return error.InvalidHierarchyConfig;
-        } else {
-            if (self.local_swa_window == 0) return error.InvalidHierarchyConfig;
-            if (self.lightning_indexer_dim > MAX_LIGHTNING_INDEXER_DIM) return error.InvalidHierarchyConfig;
-            if (self.lightning_indexer_heads == 0 or self.lightning_indexer_heads > MAX_LIGHTNING_INDEXER_HEADS) {
-                return error.InvalidHierarchyConfig;
-            }
-            if (self.lightning_indexer_dim % self.lightning_indexer_heads != 0) {
-                return error.InvalidHierarchyConfig;
-            }
+        if (self.lightning_indexer_dim == 0 or self.lightning_indexer_dim > MAX_LIGHTNING_INDEXER_DIM) {
+            return error.InvalidHierarchyConfig;
+        }
+        if (self.lightning_indexer_heads == 0 or self.lightning_indexer_heads > MAX_LIGHTNING_INDEXER_HEADS) {
+            return error.InvalidHierarchyConfig;
+        }
+        if (self.lightning_indexer_dim % self.lightning_indexer_heads != 0) {
+            return error.InvalidHierarchyConfig;
         }
 
         const b = try self.metaContextSize();
@@ -660,12 +638,9 @@ pub const HierarchyMeta = struct {
 
     pub fn expectedTensorCount(self: *const HierarchyMeta) ModelIoError!usize {
         if (self.num_levels == 0 or self.num_levels > MAX_LEVELS) return error.InvalidHierarchyConfig;
-        // enc_embed, dec_embed, lm_head (+ optional start_latent + optional lightning indexer)
-        var count: usize = 3;
+        // enc_embed, dec_embed, lm_head + lightning indexer (w_q, w_k, w_head) + optional start_latent
+        var count: usize = 6;
         if (self.start_latent_mode == .learned) count += 1;
-        if (self.lightning_indexer_dim > 0) {
-            count = std.math.add(usize, count, 3) catch return error.IntegerOverflow;
-        }
 
         for (0..self.num_levels) |lvl| {
             const lm = self.levels[lvl];
@@ -704,7 +679,7 @@ pub const HierarchyMeta = struct {
         if (self.start_latent_mode == .learned) {
             total = try addChecked(total, self.levels[self.num_levels - 1].hidden_dim);
         }
-        if (self.lightning_indexer_dim > 0) {
+        {
             const top_dim: u64 = self.levels[self.num_levels - 1].hidden_dim;
             const w_qk = try mulChecked(2, try mulChecked(self.lightning_indexer_dim, top_dim));
             total = try addChecked(total, w_qk);
@@ -792,6 +767,10 @@ pub const HierarchyMeta = struct {
             .n_layers = 2,
             .chunk_sizes = &.{4},
             .prefix_lens = &.{2},
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
@@ -807,6 +786,10 @@ pub const HierarchyMeta = struct {
             .n_layers = 2,
             .chunk_sizes = &.{ 4, 4 },
             .prefix_lens = &.{ 2, 2 },
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
@@ -822,6 +805,10 @@ pub const HierarchyMeta = struct {
             .n_layers = 2,
             .chunk_sizes = &.{ 2, 3 },
             .prefix_lens = &.{ 2, 1 },
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
@@ -837,6 +824,10 @@ pub const HierarchyMeta = struct {
             .n_layers = 1,
             .chunk_sizes = &.{ 2, 3, 2 },
             .prefix_lens = &.{ 2, 2, 2 },
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
@@ -852,6 +843,10 @@ pub const HierarchyMeta = struct {
             .n_layers = 1,
             .chunk_sizes = &.{ 2, 2 },
             .prefix_lens = &.{ 2, 2 },
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 8,
+            .lightning_indexer_heads = 2,
         }) catch unreachable;
     }
 
@@ -1008,8 +1003,8 @@ pub fn generateExpectedManifest(
     return generateExpectedManifestWithVision(allocator, meta, null);
 }
 
-/// Generates the exact canonical ordered manifest of LM + optional RFRT v2 vision tensors
-/// matching PHOTON_SPEC.md §3/§8, CHECKPOINT_SCHEMA.md §3, and ADR-0001 §3.3.
+/// Generates the exact canonical ordered manifest of LM + optional vision tensors
+/// matching `CHECKPOINT_SCHEMA.md` §3.
 pub fn generateExpectedManifestWithVision(
     allocator: std.mem.Allocator,
     meta: *const HierarchyMeta,
@@ -1045,7 +1040,7 @@ pub fn generateExpectedManifestWithVision(
         idx += 1;
     }
 
-    if (meta.lightning_indexer_dim > 0) {
+    {
         const top_dim: usize = meta.levels[meta.num_levels - 1].hidden_dim;
         const d_idx: usize = meta.lightning_indexer_dim;
         const h_idx: usize = meta.lightning_indexer_heads;

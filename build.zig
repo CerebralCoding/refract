@@ -381,7 +381,7 @@ pub fn build(b: *std.Build) void {
     convert_cmd.addPassthruArgs();
     convert_step.dependOn(&convert_cmd.step);
 
-    // `zig build convert-vlm -- <args>` (Pure-Zig Apache-2.0 SmolVLM-256M/500M RFRT v2 importer)
+    // `zig build convert-vlm -- <args>` (Pure-Zig Apache-2.0 SmolVLM-256M/500M RFRT importer)
     const convert_vlm_mod = b.createModule(.{
         .root_source_file = b.path("src/vision/convert_vlm_cli.zig"),
         .target = target,
@@ -394,7 +394,7 @@ pub fn build(b: *std.Build) void {
         .name = "refract-convert-vlm",
         .root_module = convert_vlm_mod,
     });
-    const convert_vlm_step = b.step("convert-vlm", "Import Apache-2.0 SmolVLM-256M/500M SigLIP+projector into RFRT v2 PHOTON checkpoints");
+    const convert_vlm_step = b.step("convert-vlm", "Import Apache-2.0 SmolVLM-256M/500M SigLIP+projector into RFRT PHOTON checkpoints");
     const convert_vlm_cmd = b.addRunArtifact(convert_vlm_exe);
     convert_vlm_cmd.addPassthruArgs();
     convert_vlm_step.dependOn(&convert_vlm_cmd.step);

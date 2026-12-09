@@ -471,9 +471,9 @@ test "G6-INT8-RT-2: Weight compression (3.5x-3.95x), physical RecGen lower-encod
 test "G6-INT8-RT-3: CLI --quant argument parsing, CPU rejection, --help documentation, and end-to-end RFRT INT8 generation" {
     const allocator = testing.allocator;
 
-    // 1. Argument parsing for f32, i8, i8-nax16
+    // 1. Argument parsing for default (auto NAX/INT8 on Metal), f32, i8, i8-nax16
     const cmd_default = try cli.parseArgs(&.{ "generate", "--model", "m.rfrt", "--prompt", "hi" });
-    try testing.expectEqual(WeightPrecision.f32, cmd_default.generate.quant);
+    try testing.expectEqual(@as(?WeightPrecision, null), cmd_default.generate.quant);
 
     const cmd_f32 = try cli.parseArgs(&.{ "generate", "--model", "m.rfrt", "--prompt", "hi", "--quant", "f32" });
     try testing.expectEqual(WeightPrecision.f32, cmd_f32.generate.quant);

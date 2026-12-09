@@ -476,7 +476,7 @@ test "dual post-prefill release: physically frees vision_tower_group + lower_enc
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
 
-test "CLI RFRT v2 inspect and repeatable --image generate smoke test (in-memory pure-Zig PNG)" {
+test "CLI multimodal RFRT inspect and repeatable --image generate smoke test (in-memory pure-Zig PNG)" {
     // 1. CLI arg parsing with repeatable --image
     const cmd = try cli.parseArgs(&.{
         "generate",
@@ -497,7 +497,7 @@ test "CLI RFRT v2 inspect and repeatable --image generate smoke test (in-memory 
     try testing.expectEqualStrings("a.png", cmd.generate.images()[0]);
     try testing.expectEqualStrings("b.png", cmd.generate.images()[1]);
 
-    // 2. Build RFRT v2 checkpoint (vocab=259 -> built-in byte tokenizer!) + in-memory PNG on tmpDir
+    // 2. Build multimodal RFRT checkpoint (vocab=259 -> built-in byte tokenizer!) + in-memory PNG on tmpDir
     const lm_meta = try model.HierarchyMeta.initUniform(.{
         .vocab_size = 259,
         .enc_embed_dim = 8,
@@ -522,13 +522,13 @@ test "CLI RFRT v2 inspect and repeatable --image generate smoke test (in-memory 
     var reader = try model.CheckpointReader.openBorrowed(testing.allocator, ckpt_bytes);
     defer reader.deinit();
 
-    // 3. `refract inspect` on RFRT v2 prints VisionHeader + vision_tower_group_bytes
+    // 3. `refract inspect` on multimodal RFRT prints VisionHeader + vision_tower_group_bytes
     {
         var out_buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out_buf.deinit();
         try cli.inspectReader(testing.allocator, &reader, "vlm_test.rfrt", &out_buf.writer);
         const text = out_buf.written();
-        try testing.expect(std.mem.indexOf(u8, text, "RFRT v2") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "RFRT v1") != null);
         try testing.expect(std.mem.indexOf(u8, text, "vision_tower                   : arch=siglip_vit") != null);
         try testing.expect(std.mem.indexOf(u8, text, "vision_tower_group_bytes") != null);
     }

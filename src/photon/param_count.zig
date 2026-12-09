@@ -158,13 +158,13 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         levels_sum = try addChecked(levels_sum, try levels[lvl].subtotal());
     }
 
-    const lightning_indexer: u64 = if (cfg.lightning_indexer_dim > 0) blk: {
+    const lightning_indexer: u64 = blk: {
         const d_idx: u64 = @intCast(cfg.lightning_indexer_dim);
         const h_idx: u64 = @intCast(cfg.lightning_indexer_heads);
         const d_top: u64 = @intCast(cfg.d_model);
         const w_qk = try mulChecked(2, try mulChecked(d_idx, d_top));
         break :blk try addChecked(w_qk, h_idx);
-    } else 0;
+    };
 
     var table_total = try addChecked(enc_embed, dec_embed);
     table_total = try addChecked(table_total, lm_head);

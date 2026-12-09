@@ -733,8 +733,8 @@ pub fn expandPhotonWeightsVocabInPlace(
 
 /// Grafts pretrained `SmolVLM` vision tower + `4x4` projector onto a validated `SmolPHOTON`
 /// LM checkpoint, expands vocabulary (`V_old -> target_vocab_size`), and exports + self-validates
-/// a complete 64-byte-aligned SHA-256-protected `RFRT` v2 multimodal checkpoint buffer.
-pub fn graftAndExportRfrtV2Bytes(
+/// a complete 64-byte-aligned SHA-256-protected unified `RFRT` multimodal checkpoint buffer.
+pub fn graftAndExportRfrtBytes(
     allocator: std.mem.Allocator,
     base_lm_reader: *const model.CheckpointReader,
     sf: *const SafetensorsFile,
@@ -766,7 +766,7 @@ pub fn graftAndExportRfrtV2Bytes(
     const vh = try vis_cfg.toVisionHeader(&lm_meta);
     const prov = try model.Provenance.init(false, opts.provenance_seed, opts.spec_version);
 
-    var writer = try model.CheckpointWriter.initV2(allocator, lm_meta, vh, prov);
+    var writer = try model.CheckpointWriter.initWithVision(allocator, lm_meta, vh, prov);
     defer writer.deinit();
 
     try generation.weights_io.populateWriter(&writer, &loaded.weights);
@@ -775,7 +775,7 @@ pub fn graftAndExportRfrtV2Bytes(
     const out_bytes = try writer.writeToOwnedBytes(allocator);
     errdefer allocator.free(out_bytes);
 
-    // Strictly validate the generated RFRT v2 artifact before returning.
+    // Strictly validate the generated RFRT artifact before returning.
     var verify_reader = try model.CheckpointReader.openBorrowed(allocator, out_bytes);
     defer verify_reader.deinit();
 
@@ -806,9 +806,9 @@ pub fn graftAndExportRfrtV2Bytes(
     };
 }
 
-/// End-to-end file importer: reads `lm_ckpt_path` (`RFRT` v1) + `hf_dir/{config.json,model.safetensors}`,
-/// writes a validated `RFRT` v2 multimodal checkpoint to `out_rfrt_path`, and returns `GraftReport`.
-pub fn graftAndExportRfrtV2File(
+/// End-to-end file importer: reads `lm_ckpt_path` (`RFRT`) + `hf_dir/{config.json,model.safetensors}`,
+/// writes a validated unified `RFRT` multimodal checkpoint to `out_rfrt_path`, and returns `GraftReport`.
+pub fn graftAndExportRfrtFile(
     allocator: std.mem.Allocator,
     io: Io,
     lm_ckpt_path: []const u8,
@@ -833,7 +833,7 @@ pub fn graftAndExportRfrtV2File(
     var sf = try SafetensorsFile.openFile(allocator, cwd, io, st_path);
     defer sf.deinit();
 
-    var res = try graftAndExportRfrtV2Bytes(
+    var res = try graftAndExportRfrtBytes(
         allocator,
         &lm_reader,
         &sf,

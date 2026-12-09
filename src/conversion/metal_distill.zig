@@ -1369,9 +1369,9 @@ const MetalModelViews = struct {
     dec_embed: SharedView,
     lm_head: SharedView,
     start_latent: ?SharedView,
-    indexer_w_q: ?SharedView = null,
-    indexer_w_k: ?SharedView = null,
-    indexer_w_head: ?SharedView = null,
+    indexer_w_q: SharedView,
+    indexer_w_k: SharedView,
+    indexer_w_head: SharedView,
     levels: []MetalLevelViews,
 };
 
@@ -1413,7 +1413,7 @@ const MetalParamArena = struct {
         if (cfg.start_latent_mode == .learned) {
             SharedArena.sizeFloats(&cursor, d);
         }
-        if (cfg.lightning_indexer_dim > 0) {
+        {
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
             const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
             SharedArena.sizeFloats(&cursor, d_idx * d);
@@ -1480,18 +1480,9 @@ const MetalParamArena = struct {
             arena.allocFloats(d)
         else
             null;
-        const indexer_w_q: ?SharedView = if (cfg.lightning_indexer_dim > 0)
-            arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d)
-        else
-            null;
-        const indexer_w_k: ?SharedView = if (cfg.lightning_indexer_dim > 0)
-            arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d)
-        else
-            null;
-        const indexer_w_head: ?SharedView = if (cfg.lightning_indexer_dim > 0)
-            arena.allocFloats(@intCast(cfg.lightning_indexer_heads))
-        else
-            null;
+        const indexer_w_q = arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d);
+        const indexer_w_k = arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d);
+        const indexer_w_head = arena.allocFloats(@intCast(cfg.lightning_indexer_heads));
 
         const levels = try allocator.alloc(MetalLevelViews, cfg.num_levels);
         var init_lvls: usize = 0;
@@ -1808,15 +1799,9 @@ const MetalParamArena = struct {
         if (self.w.start_latent) |sl| {
             @memcpy(sl.data, try weights.start_latent.?.asSliceConst(f32));
         }
-        if (self.w.indexer_w_q) |v| {
-            @memcpy(v.data, try weights.indexer_w_q.?.asSliceConst(f32));
-        }
-        if (self.w.indexer_w_k) |v| {
-            @memcpy(v.data, try weights.indexer_w_k.?.asSliceConst(f32));
-        }
-        if (self.w.indexer_w_head) |v| {
-            @memcpy(v.data, try weights.indexer_w_head.?.asSliceConst(f32));
-        }
+        @memcpy(self.w.indexer_w_q.data, try weights.indexer_w_q.asSliceConst(f32));
+        @memcpy(self.w.indexer_w_k.data, try weights.indexer_w_k.asSliceConst(f32));
+        @memcpy(self.w.indexer_w_head.data, try weights.indexer_w_head.asSliceConst(f32));
         for (self.w.levels, weights.levels) |*dst_l, *src_l| {
             switch (dst_l.chunker) {
                 .concat => {},
@@ -1874,15 +1859,9 @@ const MetalParamArena = struct {
         if (self.w.start_latent) |sl| {
             @memcpy(try dst.start_latent.?.asSliceMut(f32), sl.data);
         }
-        if (self.w.indexer_w_q) |v| {
-            @memcpy(try dst.indexer_w_q.?.asSliceMut(f32), v.data);
-        }
-        if (self.w.indexer_w_k) |v| {
-            @memcpy(try dst.indexer_w_k.?.asSliceMut(f32), v.data);
-        }
-        if (self.w.indexer_w_head) |v| {
-            @memcpy(try dst.indexer_w_head.?.asSliceMut(f32), v.data);
-        }
+        @memcpy(try dst.indexer_w_q.asSliceMut(f32), self.w.indexer_w_q.data);
+        @memcpy(try dst.indexer_w_k.asSliceMut(f32), self.w.indexer_w_k.data);
+        @memcpy(try dst.indexer_w_head.asSliceMut(f32), self.w.indexer_w_head.data);
         for (self.w.levels, dst.levels) |*src_l, *dst_l| {
             switch (src_l.chunker) {
                 .concat => {},
@@ -1942,15 +1921,9 @@ const MetalParamArena = struct {
         if (self.g.start_latent) |sl| {
             @memcpy(try dst.start_latent.?.asSliceMut(f32), sl.data);
         }
-        if (self.g.indexer_w_q) |v| {
-            @memcpy(try dst.indexer_w_q.?.asSliceMut(f32), v.data);
-        }
-        if (self.g.indexer_w_k) |v| {
-            @memcpy(try dst.indexer_w_k.?.asSliceMut(f32), v.data);
-        }
-        if (self.g.indexer_w_head) |v| {
-            @memcpy(try dst.indexer_w_head.?.asSliceMut(f32), v.data);
-        }
+        @memcpy(try dst.indexer_w_q.asSliceMut(f32), self.g.indexer_w_q.data);
+        @memcpy(try dst.indexer_w_k.asSliceMut(f32), self.g.indexer_w_k.data);
+        @memcpy(try dst.indexer_w_head.asSliceMut(f32), self.g.indexer_w_head.data);
         for (self.g.levels, dst.levels) |*src_l, *dst_l| {
             switch (src_l.chunker) {
                 .concat => {},
@@ -2094,9 +2067,9 @@ const MetalDiffAdamW = struct {
             if (params.w.start_latent) |sl| SharedArena.sizeFloats(&state_bytes, sl.data.len);
         }
         if (mask.lightning_indexer) {
-            if (params.w.indexer_w_q) |v| SharedArena.sizeFloats(&state_bytes, v.data.len);
-            if (params.w.indexer_w_k) |v| SharedArena.sizeFloats(&state_bytes, v.data.len);
-            if (params.w.indexer_w_head) |v| SharedArena.sizeFloats(&state_bytes, v.data.len);
+            SharedArena.sizeFloats(&state_bytes, params.w.indexer_w_q.data.len);
+            SharedArena.sizeFloats(&state_bytes, params.w.indexer_w_k.data.len);
+            SharedArena.sizeFloats(&state_bytes, params.w.indexer_w_head.data.len);
         }
         for (params.w.levels, 0..) |*wl, lvl| {
             if (mask.chunker[lvl]) {
@@ -2157,15 +2130,9 @@ const MetalDiffAdamW = struct {
             }
         }
         if (mask.lightning_indexer) {
-            if (params.w.indexer_w_q) |v| {
-                try appendEntry(allocator, &list, &m_arena, &v_arena, v, params.g.indexer_w_q.?, null, true, indexer_lr_scale);
-            }
-            if (params.w.indexer_w_k) |v| {
-                try appendEntry(allocator, &list, &m_arena, &v_arena, v, params.g.indexer_w_k.?, null, true, indexer_lr_scale);
-            }
-            if (params.w.indexer_w_head) |v| {
-                try appendEntry(allocator, &list, &m_arena, &v_arena, v, params.g.indexer_w_head.?, null, false, indexer_lr_scale);
-            }
+            try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.indexer_w_q, params.g.indexer_w_q, null, true, indexer_lr_scale);
+            try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.indexer_w_k, params.g.indexer_w_k, null, true, indexer_lr_scale);
+            try appendEntry(allocator, &list, &m_arena, &v_arena, params.w.indexer_w_head, params.g.indexer_w_head, null, false, indexer_lr_scale);
         }
         for (params.w.levels, params.g.levels, 0..) |*wl, *gl, lvl| {
             const bl_opt: ?*const MetalLevelBf16Views = if (wb_opt) |*wb| &wb.levels[lvl] else null;
@@ -3829,7 +3796,7 @@ pub const MetalDistillEngine = struct {
         SharedArena.sizeFloats(&act, batch_size * seq_len * cfg.d_0_enc); // d_enc_token_inputs
         SharedArena.sizeFloats(&act, batch_size * seq_len * d_0_dec); // d_dec_token_inputs
         SharedArena.sizeFloats(&act, batch_size * n_counts[num_levels] * d_model); // d_top_shifted_latents
-        if (cfg.lightning_indexer_dim > 0 and q_counts[num_levels] > 0) {
+        if (q_counts[num_levels] > 0) {
             const idx_elems = batch_size * q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim));
             SharedArena.sizeFloats(&act, idx_elems); // idx_q
             SharedArena.sizeFloats(&act, idx_elems); // idx_k
@@ -3879,7 +3846,7 @@ pub const MetalDistillEngine = struct {
                 if (total_chunks > max_stack_rows) max_stack_rows = total_chunks;
             }
 
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const meta_stride = try cfg.cumStride(num_levels);
@@ -4053,10 +4020,9 @@ pub const MetalDistillEngine = struct {
         }
 
         const effective_recall_k: u32 = step_opts.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
-        if (effective_recall_k > 0 and cfg.lightning_indexer_dim == 0) return error.InvalidHyperparameter;
         const meta_stride_top = try cfg.cumStride(num_levels);
         const recall_num_metas = ((seq_len - 2) / meta_stride_top) + 1;
-        const recall_max_elig: usize = if (cfg.local_swa_window > 0 and effective_recall_k > 0 and q_counts[num_levels] > 0)
+        const recall_max_elig: usize = if (effective_recall_k > 0 and q_counts[num_levels] > 0)
             photon.ops.eligibleRecallBlockCount(recall_num_metas - 1, meta_stride_top, cfg.local_swa_window)
         else
             0;
@@ -4118,7 +4084,7 @@ pub const MetalDistillEngine = struct {
             const conv_in = batch_size * n_counts[l] * d_model;
             if (conv_in > max_fwd_conv_in) max_fwd_conv_in = conv_in;
             const full_chunks = n_child / c_l;
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const r = batch_size * (num_active_chunks * r_l + num_tokens);
@@ -4703,8 +4669,8 @@ pub const MetalDistillEngine = struct {
             }
         }
 
-        // 3b. Optional Lightning Indexer projections (Q_idx, K_idx) & supervision (ADR-0007)
-        const use_lightning_indexer = cfg.lightning_indexer_dim > 0 and q_top > 0;
+        // 3b. Lightning Indexer projections (Q_idx, K_idx) & supervision
+        const use_lightning_indexer = q_top > 0;
         var idx_q_view: ?SharedView = null;
         var idx_k_view: ?SharedView = null;
         var d_idx_q_view: ?SharedView = null;
@@ -4724,8 +4690,8 @@ pub const MetalDistillEngine = struct {
                 var cmd = try self.device.beginCommandBuffer();
                 defer cmd.deinit();
                 var enc = try cmd.beginComputeEncoderConcurrent();
-                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_q.?.slice, null, iq.slice, total_top, d_idx, d_model);
-                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_k.?.slice, null, ik.slice, total_top, d_idx, d_model);
+                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_q.slice, null, iq.slice, total_top, d_idx, d_model);
+                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_k.slice, null, ik.slice, total_top, d_idx, d_model);
                 enc.end();
                 _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_indexer");
             }
@@ -4742,7 +4708,7 @@ pub const MetalDistillEngine = struct {
         }
 
         // Compute Lightning Indexer supervision losses & gradients (needle CE + dense teacher prose KL)
-        if (use_lightning_indexer and cfg.local_swa_window > 0 and (step_opts.indexer_loss_weight > 0.0 or step_opts.indexer_prose_loss_weight > 0.0)) {
+        if (use_lightning_indexer and (step_opts.indexer_loss_weight > 0.0 or step_opts.indexer_prose_loss_weight > 0.0)) {
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
             const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
             const d_h_idx: usize = d_idx / h_idx;
@@ -4751,7 +4717,7 @@ pub const MetalDistillEngine = struct {
             const inv_tau_idx: f32 = 1.0 / tau_idx;
             const iq_data = idx_q_view.?.data;
             const ik_data = idx_k_view.?.data;
-            const wh_data = self.params.w.indexer_w_head.?.data;
+            const wh_data = self.params.w.indexer_w_head.data;
             const k_blk_eval: usize = @intCast(@max(effective_recall_k, 1));
 
             // Pass 1: count supervised needle rows and prose rows so loss denominators are exact
@@ -4911,7 +4877,7 @@ pub const MetalDistillEngine = struct {
                             idx_has_grad = true;
                             const diq_row = d_idx_q_view.?.data[(b * q_top + q_pos) * d_idx ..][0..d_idx];
                             const dik_seq = d_idx_k_view.?.data[b * q_top * d_idx ..][0 .. q_top * d_idx];
-                            const g_wh: ?[]f32 = if (mask.lightning_indexer) self.params.g.indexer_w_head.?.data else null;
+                            const g_wh: ?[]f32 = if (mask.lightning_indexer) self.params.g.indexer_w_head.data else null;
 
                             for (0..elig) |m| {
                                 const g_score: f32 = row_weight * (prob_row[m] - tgt_row[m]) * inv_tau_idx;
@@ -5015,7 +4981,7 @@ pub const MetalDistillEngine = struct {
             const full_chunks = n_child / c_l;
             const tail_m = n_child - full_chunks * c_l;
 
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const k_blk: usize = @intCast(effective_recall_k);
@@ -5054,7 +5020,7 @@ pub const MetalDistillEngine = struct {
                     const d_h_idx: usize = d_idx / h_idx;
                     const iq_data = idx_q_view.?.data;
                     const ik_data = idx_k_view.?.data;
-                    const wh_data = self.params.w.indexer_w_head.?.data;
+                    const wh_data = self.params.w.indexer_w_head.data;
                     for (0..batch_size) |b| {
                         const k_seq = ik_data[b * q_top * d_idx ..][0 .. q_top * d_idx];
                         for (1..recall_num_metas) |g| {
@@ -5726,7 +5692,7 @@ pub const MetalDistillEngine = struct {
             const hist_seq_len = if (lvl == 0) seq_len else q_counts[l - 1];
             const start_off = (r_l - 1) * d_dec;
 
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const cache_swa = &level_caches[0].dec_full_cache.?;
                 const sw = cache_swa.swa_shape.?;
                 const pref_rows = sw.num_chunks * sw.prefix_len;
@@ -6167,8 +6133,8 @@ pub const MetalDistillEngine = struct {
                 var cmd = try self.device.beginCommandBuffer();
                 defer cmd.deinit();
                 var enc = try cmd.beginComputeEncoderConcurrent();
-                try self.train_kernels.encodeMatmulGradW(&enc, diq.slice, level_caches[top_lvl].enc_states.slice, self.params.g.indexer_w_q.?.slice, total_top, d_idx, d_model, true);
-                try self.train_kernels.encodeMatmulGradW(&enc, dik.slice, level_caches[top_lvl].enc_states.slice, self.params.g.indexer_w_k.?.slice, total_top, d_idx, d_model, true);
+                try self.train_kernels.encodeMatmulGradW(&enc, diq.slice, level_caches[top_lvl].enc_states.slice, self.params.g.indexer_w_q.slice, total_top, d_idx, d_model, true);
+                try self.train_kernels.encodeMatmulGradW(&enc, dik.slice, level_caches[top_lvl].enc_states.slice, self.params.g.indexer_w_k.slice, total_top, d_idx, d_model, true);
                 enc.end();
                 _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_indexer_dw");
             }
@@ -6180,9 +6146,9 @@ pub const MetalDistillEngine = struct {
                 var cmd = try self.device.beginCommandBuffer();
                 defer cmd.deinit();
                 var enc = try cmd.beginComputeEncoderConcurrent();
-                try self.train_kernels.encodeMatmulGradX(&enc, diq.slice, self.params.w.indexer_w_q.?.slice, d_enc_states[top_lvl].slice, total_top, d_idx, d_model, true);
+                try self.train_kernels.encodeMatmulGradX(&enc, diq.slice, self.params.w.indexer_w_q.slice, d_enc_states[top_lvl].slice, total_top, d_idx, d_model, true);
                 enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradX(&enc, dik.slice, self.params.w.indexer_w_k.?.slice, d_enc_states[top_lvl].slice, total_top, d_idx, d_model, true);
+                try self.train_kernels.encodeMatmulGradX(&enc, dik.slice, self.params.w.indexer_w_k.slice, d_enc_states[top_lvl].slice, total_top, d_idx, d_model, true);
                 enc.end();
                 _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_indexer_dx");
             }
@@ -6533,10 +6499,9 @@ pub const MetalDistillEngine = struct {
 
         const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
         const effective_recall_k: u32 = cfg.sparse_recall_top_k;
-        if (effective_recall_k > 0 and cfg.lightning_indexer_dim == 0) return error.InvalidHyperparameter;
         const meta_stride_top = try cfg.cumStride(num_levels);
         const recall_num_metas = ((seq_len - 2) / meta_stride_top) + 1;
-        const recall_max_elig: usize = if (cfg.local_swa_window > 0 and effective_recall_k > 0 and q_counts[num_levels] > 0)
+        const recall_max_elig: usize = if (effective_recall_k > 0 and q_counts[num_levels] > 0)
             photon.ops.eligibleRecallBlockCount(recall_num_metas - 1, meta_stride_top, cfg.local_swa_window)
         else
             0;
@@ -6586,7 +6551,7 @@ pub const MetalDistillEngine = struct {
             const conv_in = batch_size * n_counts[l] * d_model;
             if (conv_in > max_fwd_conv_in) max_fwd_conv_in = conv_in;
             const full_chunks = n_child / c_l;
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const r = batch_size * (num_active_chunks * r_l + num_tokens);
@@ -6772,8 +6737,8 @@ pub const MetalDistillEngine = struct {
             }
         }
 
-        // 3b. Optional Lightning Indexer projections (Q_idx, K_idx) for Stage-0 routing (ADR-0007)
-        const use_lightning_indexer = cfg.lightning_indexer_dim > 0 and q_top > 0;
+        // 3b. Lightning Indexer projections (Q_idx, K_idx) for Stage-0 routing
+        const use_lightning_indexer = q_top > 0;
         var idx_q_view: ?SharedView = null;
         var idx_k_view: ?SharedView = null;
         if (use_lightning_indexer) {
@@ -6785,8 +6750,8 @@ pub const MetalDistillEngine = struct {
                 var cmd = try self.device.beginCommandBuffer();
                 defer cmd.deinit();
                 var enc = try cmd.beginComputeEncoderConcurrent();
-                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_q.?.slice, null, iq.slice, total_top, d_idx, d_model);
-                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_k.?.slice, null, ik.slice, total_top, d_idx, d_model);
+                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_q.slice, null, iq.slice, total_top, d_idx, d_model);
+                try self.train_kernels.encodeMatmul(&enc, level_caches[top_lvl].enc_states.slice, self.params.w.indexer_w_k.slice, null, ik.slice, total_top, d_idx, d_model);
                 enc.end();
                 _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "stage0_fwd_indexer");
             }
@@ -6857,7 +6822,7 @@ pub const MetalDistillEngine = struct {
             const full_chunks = n_child / c_l;
             const tail_m = n_child - full_chunks * c_l;
 
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const k_blk: usize = @intCast(effective_recall_k);
@@ -6896,7 +6861,7 @@ pub const MetalDistillEngine = struct {
                     const d_h_idx: usize = d_idx / h_idx;
                     const iq_data = idx_q_view.?.data;
                     const ik_data = idx_k_view.?.data;
-                    const wh_data = self.params.w.indexer_w_head.?.data;
+                    const wh_data = self.params.w.indexer_w_head.data;
                     for (0..batch_size) |b| {
                         const k_seq = ik_data[b * q_top * d_idx ..][0 .. q_top * d_idx];
                         for (1..recall_num_metas) |g| {
@@ -7503,7 +7468,7 @@ pub const MetalDistillEngine = struct {
             const hist_seq_len = if (lvl == 0) seq_len else q_counts[l - 1];
             const start_off = (r_l - 1) * d_dec;
 
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const cache_swa = &level_caches[0].dec_full_cache.?;
                 const sw = cache_swa.swa_shape.?;
                 const pref_rows = sw.num_chunks * sw.prefix_len;
@@ -8211,7 +8176,7 @@ pub const MetalDistillEngine = struct {
             const c_flat = batch_size * q_l * c_l * cfg.chunkerInputDim(lvl);
             if (c_flat > max_fwd_chunk_flat) max_fwd_chunk_flat = c_flat;
             const full_chunks = n_child / c_l;
-            if (lvl == 0 and cfg.local_swa_window > 0) {
+            if (lvl == 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const r = batch_size * (num_active_chunks * r_l + num_tokens);
@@ -8611,7 +8576,7 @@ pub fn calibratePhotonMetal(
         &.{};
     defer if (batch_needle_targets.len > 0) allocator.free(batch_needle_targets);
     const meta_stride_top = try weights.config.cumStride(weights.config.num_levels);
-    const want_teacher_block_attn = weights.config.lightning_indexer_dim > 0 and cfg.indexer_prose_loss_weight > 0.0 and teacher_runner != null;
+    const want_teacher_block_attn = cfg.indexer_prose_loss_weight > 0.0 and teacher_runner != null;
 
     const seq_len = train_windows[0].len;
     const top_k = if (distill_cache) |dc| dc.top_k else 0;
@@ -8735,77 +8700,43 @@ pub fn calibratePhotonMetal(
                 const tps = if (elapsed_s > 0.0) @as(f64, @floatFromInt(tokens_processed)) / elapsed_s else 0.0;
                 if (do_val) {
                     const mid_val = try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size);
-                    if (weights.config.lightning_indexer_dim > 0) {
-                        lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
-                            step_idx + 1,
-                            cfg.steps,
-                            tokens_processed,
-                            res.token_nll,
-                            res.kl_loss,
-                            res.rec_loss,
-                            res.indexer_needle_loss,
-                            res.indexer_prose_loss,
-                            res.indexer_needle_hit * 100.0,
-                            res.indexer_needle_count,
-                            mid_val.token_nll,
-                            mid_val.perplexity,
-                            mid_val.rec_loss,
-                            opt_res.lr,
-                            opt_res.grad_norm,
-                            elapsed_s,
-                            tps,
-                        }) catch {};
-                    } else {
-                        lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
-                            step_idx + 1,
-                            cfg.steps,
-                            tokens_processed,
-                            res.token_nll,
-                            res.kl_loss,
-                            res.rec_loss,
-                            mid_val.token_nll,
-                            mid_val.perplexity,
-                            mid_val.rec_loss,
-                            opt_res.lr,
-                            opt_res.grad_norm,
-                            elapsed_s,
-                            tps,
-                        }) catch {};
-                    }
+                    lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                        step_idx + 1,
+                        cfg.steps,
+                        tokens_processed,
+                        res.token_nll,
+                        res.kl_loss,
+                        res.rec_loss,
+                        res.indexer_needle_loss,
+                        res.indexer_prose_loss,
+                        res.indexer_needle_hit * 100.0,
+                        res.indexer_needle_count,
+                        mid_val.token_nll,
+                        mid_val.perplexity,
+                        mid_val.rec_loss,
+                        opt_res.lr,
+                        opt_res.grad_norm,
+                        elapsed_s,
+                        tps,
+                    }) catch {};
                 } else {
-                    if (weights.config.lightning_indexer_dim > 0) {
-                        lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
-                            step_idx + 1,
-                            cfg.steps,
-                            tokens_processed,
-                            res.token_nll,
-                            @exp(res.token_nll),
-                            res.kl_loss,
-                            res.rec_loss,
-                            res.indexer_needle_loss,
-                            res.indexer_prose_loss,
-                            res.indexer_needle_hit * 100.0,
-                            res.indexer_needle_count,
-                            opt_res.lr,
-                            opt_res.grad_norm,
-                            elapsed_s,
-                            tps,
-                        }) catch {};
-                    } else {
-                        lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
-                            step_idx + 1,
-                            cfg.steps,
-                            tokens_processed,
-                            res.token_nll,
-                            @exp(res.token_nll),
-                            res.kl_loss,
-                            res.rec_loss,
-                            opt_res.lr,
-                            opt_res.grad_norm,
-                            elapsed_s,
-                            tps,
-                        }) catch {};
-                    }
+                    lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                        step_idx + 1,
+                        cfg.steps,
+                        tokens_processed,
+                        res.token_nll,
+                        @exp(res.token_nll),
+                        res.kl_loss,
+                        res.rec_loss,
+                        res.indexer_needle_loss,
+                        res.indexer_prose_loss,
+                        res.indexer_needle_hit * 100.0,
+                        res.indexer_needle_count,
+                        opt_res.lr,
+                        opt_res.grad_norm,
+                        elapsed_s,
+                        tps,
+                    }) catch {};
                 }
                 lw.flush() catch {};
             }

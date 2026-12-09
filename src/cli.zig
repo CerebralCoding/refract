@@ -43,12 +43,15 @@ pub const GenerateOpts = struct {
     tokenizer_path: ?[]const u8 = null,
     image_paths: [MAX_CLI_IMAGES][]const u8 = @splat(&.{}),
     image_count: usize = 0,
-    mode: generation.GenerationMode = .hier_gen,
+    mode: generation.GenerationMode = .rec_gen,
     backend: Backend = .metal,
-    quant: metal.photon_weights.WeightPrecision = .f32,
-    kv_quant: metal.KvPrecision = .f32,
+    /// `null` auto-selects `i8-nax16` on Apple M5+ (Apple10 + Metal 4), `i8` on earlier Metal GPUs, and `f32` on CPU.
+    quant: ?metal.photon_weights.WeightPrecision = null,
+    /// `null` auto-selects `i8` on Metal and `f32` on CPU.
+    kv_quant: ?metal.KvPrecision = null,
     max_tokens: usize = 64,
-    release_lower_encoders: bool = false,
+    /// Defaults to `true` in `recgen` mode (use `--keep-lower-encoders` to retain them) and `false` otherwise.
+    release_lower_encoders: bool = true,
     sparse_recall_k: ?u32 = null,
     seed: u64 = 0,
     temperature: f32 = 0.0,
@@ -189,6 +192,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         var model_path: ?[]const u8 = null;
         var prompt: ?[]const u8 = null;
         var opts = GenerateOpts{ .model_path = "", .prompt = "" };
+        var release_explicit: ?bool = null;
 
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
@@ -218,7 +222,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const raw = try nextValue(args, &i);
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--release-lower-encoders")) {
-                opts.release_lower_encoders = true;
+                release_explicit = true;
+            } else if (std.mem.eql(u8, flag, "--keep-lower-encoders")) {
+                release_explicit = false;
             } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
@@ -249,14 +255,19 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             }
         }
 
-        if (opts.release_lower_encoders and opts.mode != .rec_gen) {
+        if (release_explicit == true and opts.mode != .rec_gen) {
             return error.InvalidArgument;
         }
-        if (opts.quant.isQuantizedI8() and opts.backend != .metal) {
-            return error.InvalidArgument;
+        opts.release_lower_encoders = release_explicit orelse (opts.mode == .rec_gen);
+        if (opts.quant) |q| {
+            if (q.isQuantizedI8() and opts.backend != .metal) {
+                return error.InvalidArgument;
+            }
         }
-        if (opts.kv_quant == .i8 and opts.backend != .metal) {
-            return error.InvalidArgument;
+        if (opts.kv_quant) |kvq| {
+            if (kvq == .i8 and opts.backend != .metal) {
+                return error.InvalidArgument;
+            }
         }
         opts.model_path = model_path orelse return error.MissingArgument;
         opts.prompt = prompt orelse return error.MissingArgument;
@@ -341,13 +352,14 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\Generate options:
         \\  --tokenizer <path/to/tokenizer.json>   Hugging Face BPE tokenizer (required when vocab_size != 259)
         \\  --image <path>                         Input image (repeatable; PNG/JPEG/HEIC/WebP via Apple ImageIO)
-        \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
+        \\  --mode <recgen|hiergen|hiergen-meta>   Decoding mode (default: recgen)
         \\  --backend <metal|cpu>                  Execution backend (default: metal)
-        \\  --quant <f32|i8|i8-nax16>              Weight precision on Metal (default: f32)
-        \\  --kv-quant <f32|i8>                    Coarse encoder KV cache precision on Metal (default: f32)
+        \\  --quant <f32|i8|i8-nax16>              Weight precision on Metal (default: i8-nax16 on M5+, else i8; f32 on CPU)
+        \\  --kv-quant <f32|i8>                    Coarse encoder KV cache precision on Metal (default: i8; f32 on CPU)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
-        \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
-        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; built-in H=16 halo; requires SWA + Indexer)
+        \\  --release-lower-encoders               Physically release lower-encoder (& vision) KV & weights (default ON in recgen)
+        \\  --keep-lower-encoders                  Retain lower-encoder (& vision) weights/KV during recgen decode
+        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (default: model config; 0=off, 1..64; built-in H=16 halo)
         \\  --seed <S>                             Deterministic sampler seed (default: 0)
         \\  --temp <T>                             Sampling temperature; 0 = greedy (default: 0)
         \\  --top-k <K>                            Top-k cutoff (requires K >= 1)
@@ -359,7 +371,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
         \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
         \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
-        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; built-in H=16 halo; requires SWA + Indexer)
+        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; built-in H=16 halo)
         \\
     , .{build_options.refract_version});
 }
@@ -708,13 +720,11 @@ pub fn inspectReader(
     try out.print("start_latent_mode              : {s}\n", .{@tagName(meta.start_latent_mode)});
     try out.print("rope_theta                     : {d:.1}\n", .{meta.rope_theta});
     try out.print("norm_eps                       : {e:.2}\n", .{meta.norm_eps});
-    if (meta.local_swa_window > 0) {
-        try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
-            meta.local_swa_window,
-            @as(u64, meta.local_swa_window) + 1,
-        });
-    }
-    if (meta.sparse_recall_top_k > 0) {
+    try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
+        meta.local_swa_window,
+        @as(u64, meta.local_swa_window) + 1,
+    });
+    {
         var meta_stride: u64 = 1;
         for (0..meta.num_levels) |lvl| meta_stride *= meta.levels[lvl].chunk_size;
         try out.print("sparse_recall_top_k            : {d} (lightning-indexer 3-branch recall, <= {d} raw tokens)\n", .{
@@ -722,7 +732,7 @@ pub fn inspectReader(
             @as(u64, meta.sparse_recall_top_k) * meta_stride,
         });
     }
-    if (meta.lightning_indexer_dim > 0) {
+    {
         const d_top: u64 = meta.levels[meta.num_levels - 1].hidden_dim;
         const idx_params: u64 = 2 * @as(u64, meta.lightning_indexer_dim) * d_top + @as(u64, meta.lightning_indexer_heads);
         try out.print("lightning_indexer              : dim={d} heads={d} head_dim={d} (+{d} params, FP32 in core_decode_group)\n", .{
@@ -843,14 +853,16 @@ pub fn generateFromReaderWithTokenizer(
     const min_ctx = extra_visual_ctx + prompt_ids.len + opts.max_tokens + 16;
     const max_ctx = @max(min_ctx, @as(usize, meta.max_seq_len));
 
+    const do_release_lower = opts.release_lower_encoders and opts.mode == .rec_gen;
+
     const sess_cfg = generation.SessionConfig{
         .mode = opts.mode,
         .max_context_tokens = max_ctx,
         .eos_token_id = eos_id,
         .ignore_eos = false,
-        // Retain during prefill when --release-lower-encoders is requested so we can measure
+        // Retain during prefill when lower-encoder release is enabled so we can measure
         // the exact combined session+weights release transition right after prefill.
-        .retain_encoder_for_multiturn = opts.release_lower_encoders,
+        .retain_encoder_for_multiturn = do_release_lower,
         .sparse_recall_top_k_override = opts.sparse_recall_k,
         .sampling = sampling,
     };
@@ -862,8 +874,12 @@ pub fn generateFromReaderWithTokenizer(
             var kernels = try metal.PhotonKernelLib.init(&device);
             defer kernels.deinit();
 
+            const effective_quant: metal.photon_weights.WeightPrecision = opts.quant orelse
+                if (device.info.supports_apple10 and device.info.supports_metal4) .i8_row_f16 else .i8_row;
+            const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
+
             var weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, reader, .{
-                .precision = opts.quant,
+                .precision = effective_quant,
             });
             defer weights.deinit();
             const load_comp = weights.compressionStats();
@@ -875,7 +891,7 @@ pub fn generateFromReaderWithTokenizer(
                 null,
                 &weights,
                 sess_cfg,
-                opts.kv_quant,
+                effective_kv_quant,
             );
             defer session.deinit();
 
@@ -890,7 +906,7 @@ pub fn generateFromReaderWithTokenizer(
             var release_report: ?metal.MetalFullReleaseReport = null;
             var dual_release_report: ?metal.MetalDualReleaseReport = null;
             var vision_release_bytes: u64 = 0;
-            if (opts.release_lower_encoders) {
+            if (do_release_lower) {
                 if (weights.hasVision()) {
                     const dual = session.releaseVisionAndLowerEncoders(&weights);
                     dual_release_report = dual;
@@ -930,7 +946,7 @@ pub fn generateFromReaderWithTokenizer(
                 try out.print("backend                        : metal ({s})\n", .{device.info.name()});
                 try out.print("mode                           : {s}\n", .{modeName(opts.mode)});
                 try out.print("quant                          : {s} (compression={d:.2}x overall, {d:.2}x linear, fp32_ref={d}B -> resident={d}B, quantized_mats={d})\n", .{
-                    opts.quant.name(),
+                    effective_quant.name(),
                     load_comp.overall_compression_ratio,
                     load_comp.linear_compression_ratio,
                     load_comp.fp32_reference_bytes,
@@ -949,13 +965,13 @@ pub fn generateFromReaderWithTokenizer(
                     else
                         1.0;
                     try out.print("kv_quant                       : {s} (enc_kv_alloc={d}B vs fp32_ref={d}B, ratio={d:.2}x)\n", .{
-                        opts.kv_quant.name(),
+                        effective_kv_quant.name(),
                         mem.enc_kv_allocated_bytes,
                         fp32_enc_kv_ref,
                         kv_ratio,
                     });
                 }
-                if (opts.quant.isQuantizedI8()) {
+                if (effective_quant.isQuantizedI8()) {
                     try out.print("int8_dispatches                : matvec={d} matmul={d} nax_w8a32={d} nax_w8a16={d}\n", .{
                         session.gpu_stats.int8_matvec_dispatches,
                         session.gpu_stats.int8_matmul_dispatches,
@@ -987,7 +1003,7 @@ pub fn generateFromReaderWithTokenizer(
                         try out.print("vision_encode_gpu_ms           : {d:.3}\n", .{formatMs(session.gpu_stats.vision_encode_gpu_ns)});
                     }
                 }
-                if (opts.release_lower_encoders and (cli_images.len > 0 or weights.hasVision())) {
+                if (do_release_lower and (cli_images.len > 0 or weights.hasVision())) {
                     try out.print("vision_release_bytes           : {d}\n", .{vision_release_bytes});
                 }
                 try printCounters(out, &session.counters, weights.config.num_levels);
@@ -999,14 +1015,12 @@ pub fn generateFromReaderWithTokenizer(
                     mem.dec_kv_logical_bytes,
                     mem.dec_kv_allocated_bytes,
                 });
-                if (weights.config.local_swa_window > 0) {
-                    try out.print("memory.swa_ring_bytes          : window={d} ring_slots={d} logical={d} alloc={d}\n", .{
-                        weights.config.local_swa_window,
-                        @as(u64, weights.config.local_swa_window) + 1,
-                        session.swaKvLogicalBytes(),
-                        session.swaKvAllocatedBytes(),
-                    });
-                }
+                try out.print("memory.swa_ring_bytes          : window={d} ring_slots={d} logical={d} alloc={d}\n", .{
+                    weights.config.local_swa_window,
+                    @as(u64, weights.config.local_swa_window) + 1,
+                    session.swaKvLogicalBytes(),
+                    session.swaKvAllocatedBytes(),
+                });
                 if (session.effectiveSparseRecallK() > 0) {
                     try out.print("sparse_recall                  : sparse_recall_k={d} indexer_routing_mode={s} recall_materializations={d} recall_kv_alloc={d} recall_kv_logical={d} indexer_kv_alloc={d} history_tokens_bytes={d}\n", .{
                         session.effectiveSparseRecallK(),
@@ -1055,24 +1069,28 @@ pub fn generateFromReaderWithTokenizer(
             }
         },
         .cpu => {
-            if (opts.quant.isQuantizedI8()) {
-                try out.print(
-                    "error: --quant {s} is only supported with --backend metal (CPU reference backend supports --quant f32 only)\n",
-                    .{opts.quant.name()},
-                );
-                return error.InvalidArgument;
+            if (opts.quant) |q| {
+                if (q.isQuantizedI8()) {
+                    try out.print(
+                        "error: --quant {s} is only supported with --backend metal (CPU reference backend supports --quant f32 only)\n",
+                        .{q.name()},
+                    );
+                    return error.InvalidArgument;
+                }
             }
-            if (opts.kv_quant == .i8) {
-                try out.print(
-                    "error: --kv-quant {s} is only supported with --backend metal (CPU reference backend supports --kv-quant f32 only)\n",
-                    .{opts.kv_quant.name()},
-                );
-                return error.InvalidArgument;
+            if (opts.kv_quant) |kvq| {
+                if (kvq == .i8) {
+                    try out.print(
+                        "error: --kv-quant {s} is only supported with --backend metal (CPU reference backend supports --kv-quant f32 only)\n",
+                        .{kvq.name()},
+                    );
+                    return error.InvalidArgument;
+                }
             }
             var loaded = try generation.loadWeightsFromReader(allocator, reader);
             defer loaded.deinit();
 
-            var rec_weights_opt: ?generation.RecGenWeights = if (opts.release_lower_encoders)
+            var rec_weights_opt: ?generation.RecGenWeights = if (do_release_lower)
                 try generation.RecGenWeights.fromPhotonWeightsClone(allocator, &loaded.weights)
             else
                 null;
@@ -1095,7 +1113,7 @@ pub fn generateFromReaderWithTokenizer(
             const t_prefill = metal.profiler.hostTimeNs();
 
             var cpu_release: ?generation.ReleaseReport = null;
-            if (opts.release_lower_encoders) {
+            if (do_release_lower) {
                 cpu_release = session.releaseLowerEncodersAndWeights();
             }
 

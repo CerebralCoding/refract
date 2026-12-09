@@ -158,7 +158,7 @@ fn buildSyntheticSmolVlmSafetensors(
     return out;
 }
 
-test "V4 SmolVLM safetensors importer: config parse, BF16->FP32 SigLIP load, vocab expansion (64->72), and RFRT v2 Metal execution" {
+test "V4 SmolVLM safetensors importer: config parse, BF16->FP32 SigLIP load, vocab expansion (64->72), and multimodal RFRT Metal execution" {
     testing.refAllDecls(smolvlm);
 
     // 1. Verify SmolVLM config.json parser against authentic 256M/500M schema
@@ -204,8 +204,8 @@ test "V4 SmolVLM safetensors importer: config parse, BF16->FP32 SigLIP load, voc
     var sf = try model.SafetensorsFile.openBorrowed(testing.allocator, st_bytes);
     defer sf.deinit();
 
-    // 4. Graft & export validated RFRT v2 bytes
-    var graft = try smolvlm.graftAndExportRfrtV2Bytes(testing.allocator, &base_reader, &sf, vis_cfg, 72, .{
+    // 4. Graft & export validated multimodal RFRT bytes
+    var graft = try smolvlm.graftAndExportRfrtBytes(testing.allocator, &base_reader, &sf, vis_cfg, 72, .{
         .max_seq_len = 256,
         .num_threads = 2,
     });
@@ -217,22 +217,22 @@ test "V4 SmolVLM safetensors importer: config parse, BF16->FP32 SigLIP load, voc
     try testing.expectEqual(try vis_cfg.expectedTensorCount(), graft.report.vision_tensors_loaded);
     try testing.expect(std.math.isFinite(graft.report.enc_embed_projection_rmse));
 
-    var v2_reader = try model.CheckpointReader.openBorrowed(testing.allocator, graft.bytes);
-    defer v2_reader.deinit();
-    try testing.expectEqual(@as(u32, 2), v2_reader.formatVersion());
-    try testing.expect(!v2_reader.provenance().is_synthetic_fixture);
-    try testing.expectEqual(@as(u32, 72), v2_reader.meta().vocab_size);
-    const vh = try v2_reader.requireVision();
+    var mm_reader = try model.CheckpointReader.openBorrowed(testing.allocator, graft.bytes);
+    defer mm_reader.deinit();
+    try testing.expectEqual(model.FORMAT_VERSION, mm_reader.formatVersion());
+    try testing.expect(!mm_reader.provenance().is_synthetic_fixture);
+    try testing.expectEqual(@as(u32, 72), mm_reader.meta().vocab_size);
+    const vh = try mm_reader.requireVision();
     try testing.expectEqual(@as(u8, 1), vh.injection_level);
     try testing.expectEqual(@as(u32, 68), vh.image_token_id);
 
     // 5. Verify base vocab rows 0..64 copied verbatim and added rows 64..72 match SmolVLM BF16->FP32
     const old_dec = try base_reader.tensorSlice(f32, "dec_embed.weight");
-    const new_dec = try v2_reader.tensorSlice(f32, "dec_embed.weight");
+    const new_dec = try mm_reader.tensorSlice(f32, "dec_embed.weight");
     try testing.expectEqualSlices(f32, old_dec, new_dec[0..old_dec.len]);
 
     const old_enc = try base_reader.tensorSlice(f32, "enc_embed.weight");
-    const new_enc = try v2_reader.tensorSlice(f32, "enc_embed.weight");
+    const new_enc = try mm_reader.tensorSlice(f32, "enc_embed.weight");
     try testing.expectEqualSlices(f32, old_enc, new_enc[0..old_enc.len]);
 
     const expected_vlm_emb = try testing.allocator.alloc(f32, 72 * 32);
@@ -252,16 +252,16 @@ test "V4 SmolVLM safetensors importer: config parse, BF16->FP32 SigLIP load, voc
     const expected_proj = try testing.allocator.alloc(f32, 32 * 64);
     defer testing.allocator.free(expected_proj);
     try sf.copyTensorAsF32("model.connector.modality_projection.proj.weight", expected_proj);
-    const v2_proj = try v2_reader.tensorSlice(f32, "vision.projector.weight");
-    try testing.expectEqualSlices(f32, expected_proj, v2_proj);
+    const mm_proj = try mm_reader.tensorSlice(f32, "vision.projector.weight");
+    try testing.expectEqualSlices(f32, expected_proj, mm_proj);
 
-    // 7. Verify the grafted RFRT v2 executes end-to-end on Apple Silicon Metal with dual release!
+    // 7. Verify the grafted multimodal RFRT executes end-to-end on Apple Silicon Metal with dual release!
     var device = try metal.Device.initDefault();
     defer device.deinit();
     {
         var kernels = try metal.PhotonKernelLib.init(&device);
         defer kernels.deinit();
-        var mw = try metal.MetalPhotonWeights.uploadFromCheckpointReader(testing.allocator, &device, &v2_reader, .{
+        var mw = try metal.MetalPhotonWeights.uploadFromCheckpointReader(testing.allocator, &device, &mm_reader, .{
             .precision = .f32,
         });
         defer mw.deinit();

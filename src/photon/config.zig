@@ -7,8 +7,16 @@ pub const MAX_LEVELS: usize = 8;
 pub const MAX_SPARSE_RECALL_K: u32 = 64;
 /// Maximum supported trainable Lightning Indexer projection dimension `D_idx` (ADR-0007).
 pub const MAX_LIGHTNING_INDEXER_DIM: u32 = 1024;
-/// Maximum supported trainable Lightning Indexer head count `H_idx` (ADR-0007).
+/// Maximum supported trainable Lightning Indexer head count `H_idx`.
 pub const MAX_LIGHTNING_INDEXER_HEADS: u32 = 64;
+/// Default split-region SWA window `W` for `dec[1]`.
+pub const DEFAULT_LOCAL_SWA_WINDOW: u32 = 128;
+/// Default Lightning-Indexer sparse fine-block recall `top-K`.
+pub const DEFAULT_SPARSE_RECALL_TOP_K: u32 = 4;
+/// Default Lightning Indexer projection dimension `D_idx`.
+pub const DEFAULT_LIGHTNING_INDEXER_DIM: u32 = 128;
+/// Default Lightning Indexer head count `H_idx`.
+pub const DEFAULT_LIGHTNING_INDEXER_HEADS: u32 = 4;
 
 pub const PhotonError = error{
     InvalidHierarchyDepth,
@@ -106,17 +114,16 @@ pub const PhotonConfig = struct {
     tie_word_embeddings: bool = false,
     /// Optional inclusion of level-1 token embeddings in `L_rec` (only valid if `d_0_enc == d_0_dec`).
     rec_loss_include_token_level: bool = false,
-    /// Optional split-region sliding-window attention (SWA) window in `dec[1]` (ADR-0002).
-    /// `0` = exact canonical PHOTON; `W > 0` = causal local token ring of `W` past tokens + current token (`W + 1` slots).
-    local_swa_window: u32 = 0,
-    /// Optional Lightning-Indexer-routed sparse fine-block recall top-`K` meta-contexts in `dec[1]` (ADR-0007).
-    /// `0` = disabled (zero extra parameters & zero overhead); `K > 0` requires `local_swa_window > 0` and `lightning_indexer_dim > 0`.
-    sparse_recall_top_k: u32 = 0,
-    /// Optional trainable DeepSeek-V3.2-style Lightning Indexer projection dimension `D_idx` (ADR-0007).
-    /// `0` = disabled; `> 0` requires `local_swa_window > 0`.
-    lightning_indexer_dim: u32 = 0,
-    /// Number of Lightning Indexer heads `H_idx` (`0` when `D_idx == 0`; `1..=64` dividing `D_idx` when `D_idx > 0`).
-    lightning_indexer_heads: u32 = 0,
+    /// Split-region sliding-window attention (SWA) window in `dec[1]` (REQUIRED `> 0`; default `128`).
+    /// Causal local token ring of `W` past tokens + current token (`W + 1` slots).
+    local_swa_window: u32 = 128,
+    /// Lightning-Indexer-routed sparse fine-block recall top-`K` meta-contexts in `dec[1]` (REQUIRED `1..=64`; default `4`).
+    /// Overridable to `0` at runtime via session config / `--sparse-recall-k 0`.
+    sparse_recall_top_k: u32 = 4,
+    /// Trainable Lightning Indexer projection dimension `D_idx` (REQUIRED `1..=1024`; default `128`).
+    lightning_indexer_dim: u32 = 128,
+    /// Number of Lightning Indexer heads `H_idx` (REQUIRED `1..=64`, dividing `D_idx`; default `4`).
+    lightning_indexer_heads: u32 = 4,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -139,10 +146,10 @@ pub const PhotonConfig = struct {
             start_latent_mode: StartLatentMode = .learned,
             tie_word_embeddings: bool = false,
             rec_loss_include_token_level: bool = false,
-            local_swa_window: u32 = 0,
-            sparse_recall_top_k: u32 = 0,
-            lightning_indexer_dim: u32 = 0,
-            lightning_indexer_heads: u32 = 0,
+            local_swa_window: u32 = 128,
+            sparse_recall_top_k: u32 = 4,
+            lightning_indexer_dim: u32 = 128,
+            lightning_indexer_heads: u32 = 4,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -268,23 +275,20 @@ pub const PhotonConfig = struct {
         if (!std.math.isFinite(self.norm_eps) or self.norm_eps <= 0.0) {
             return error.InvalidHyperparameter;
         }
-        if (self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
+        if (self.local_swa_window == 0) {
             return error.InvalidHyperparameter;
         }
-        if (self.sparse_recall_top_k > 0 and (self.local_swa_window == 0 or self.lightning_indexer_dim == 0)) {
+        if (self.sparse_recall_top_k == 0 or self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
             return error.InvalidHyperparameter;
         }
-        if (self.lightning_indexer_dim == 0) {
-            if (self.lightning_indexer_heads != 0) return error.InvalidHyperparameter;
-        } else {
-            if (self.local_swa_window == 0) return error.InvalidHyperparameter;
-            if (self.lightning_indexer_dim > MAX_LIGHTNING_INDEXER_DIM) return error.InvalidHyperparameter;
-            if (self.lightning_indexer_heads == 0 or self.lightning_indexer_heads > MAX_LIGHTNING_INDEXER_HEADS) {
-                return error.InvalidHyperparameter;
-            }
-            if (self.lightning_indexer_dim % self.lightning_indexer_heads != 0) {
-                return error.InvalidHyperparameter;
-            }
+        if (self.lightning_indexer_dim == 0 or self.lightning_indexer_dim > MAX_LIGHTNING_INDEXER_DIM) {
+            return error.InvalidHyperparameter;
+        }
+        if (self.lightning_indexer_heads == 0 or self.lightning_indexer_heads > MAX_LIGHTNING_INDEXER_HEADS) {
+            return error.InvalidHyperparameter;
+        }
+        if (self.lightning_indexer_dim % self.lightning_indexer_heads != 0) {
+            return error.InvalidHyperparameter;
         }
 
         if (self.tie_word_embeddings) {
@@ -358,9 +362,9 @@ pub const PhotonConfig = struct {
         }) catch unreachable;
     }
 
-    // --- Tiny deterministic test configurations T1..T5 (PHOTON_SPEC §8.3) ---
+    // --- Tiny deterministic test configurations T1..T5 ---
 
-    /// T1 (`tiny-L1`): L=1, C=[4], R=[2], exact params = 48,032.
+    /// T1 (`tiny-L1`): L=1, C=[4], R=[2], W=8, K=2, indexer=16/4.
     pub fn tinyL1() PhotonConfig {
         return initLevels(&.{4}, &.{2}, .{
             .vocab_size = 64,
@@ -371,10 +375,14 @@ pub const PhotonConfig = struct {
             .n_kv_heads = 4,
             .head_dim = 8,
             .n_layers = 2,
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
-    /// T2 (`tiny-L2-uniform`): L=2, C=[4,4], R=[2,2], exact params = 95,680.
+    /// T2 (`tiny-L2-uniform`): L=2, C=[4,4], R=[2,2], W=8, K=2, indexer=16/4.
     pub fn tinyL2Uniform() PhotonConfig {
         return initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
             .vocab_size = 64,
@@ -385,10 +393,14 @@ pub const PhotonConfig = struct {
             .n_kv_heads = 4,
             .head_dim = 8,
             .n_layers = 2,
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
-    /// T3 (`tiny-L2-nonuniform`): L=2, C=[2,3], R=[2,1], exact params = 94,080.
+    /// T3 (`tiny-L2-nonuniform`): L=2, C=[2,3], R=[2,1], W=8, K=2, indexer=16/4.
     pub fn tinyL2Nonuniform() PhotonConfig {
         return initLevels(&.{ 2, 3 }, &.{ 2, 1 }, .{
             .vocab_size = 64,
@@ -399,10 +411,14 @@ pub const PhotonConfig = struct {
             .n_kv_heads = 4,
             .head_dim = 8,
             .n_layers = 2,
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
-    /// T4 (`tiny-L3-nonuniform`): L=3, C=[2,3,2], R=[2,2,2], GQA (n_kv=2 < n_h=4), exact params = 72,704.
+    /// T4 (`tiny-L3-nonuniform`): L=3, C=[2,3,2], R=[2,2,2], GQA (n_kv=2 < n_h=4), W=8, K=2, indexer=16/4.
     pub fn tinyL3Nonuniform() PhotonConfig {
         return initLevels(&.{ 2, 3, 2 }, &.{ 2, 2, 2 }, .{
             .vocab_size = 64,
@@ -413,10 +429,14 @@ pub const PhotonConfig = struct {
             .n_kv_heads = 2,
             .head_dim = 8,
             .n_layers = 1,
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 16,
+            .lightning_indexer_heads = 4,
         }) catch unreachable;
     }
 
-    /// T5 (`tiny-L2-exact-rec`): L=2, C=[2,2], R=[2,2], exact params = 13,376.
+    /// T5 (`tiny-L2-exact-rec`): L=2, C=[2,2], R=[2,2], W=8, K=2, indexer=8/2.
     pub fn tinyL2ExactRec() PhotonConfig {
         return initLevels(&.{ 2, 2 }, &.{ 2, 2 }, .{
             .vocab_size = 32,
@@ -427,6 +447,10 @@ pub const PhotonConfig = struct {
             .n_kv_heads = 2,
             .head_dim = 8,
             .n_layers = 1,
+            .local_swa_window = 8,
+            .sparse_recall_top_k = 2,
+            .lightning_indexer_dim = 8,
+            .lightning_indexer_heads = 2,
         }) catch unreachable;
     }
 };

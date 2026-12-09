@@ -26,29 +26,29 @@ pub const Error = InitError ||
     generation.WeightsIoError ||
     model.ValidateError;
 
-/// Exact `SmolPHOTON-L2-U7` parameter count verified in `research/CONVERSION_DESIGN.md` §1.3.
-pub const SMOLPHOTON_L2_U7_EXACT_PARAMS: u64 = 165_485_952;
-/// Exact `SmolPHOTON-L2-U7` Arm B frozen-backbone adapter trainable parameter count (`CONVERSION_DESIGN.md` §2.2).
-pub const SMOLPHOTON_L2_U7_ADAPTER_PARAMS: u64 = 9_740_160;
+/// Exact `SmolPHOTON-L2-U7` parameter count (including 128/4 Lightning Indexer = +147,460 params).
+pub const SMOLPHOTON_L2_U7_EXACT_PARAMS: u64 = 165_633_412;
+/// Exact `SmolPHOTON-L2-U7` Arm B frozen-backbone adapter trainable parameter count (including Lightning Indexer).
+pub const SMOLPHOTON_L2_U7_ADAPTER_PARAMS: u64 = 9_887_620;
 /// Exact `SmolPHOTON-L2-U7` lower-encoder parameter count released in RecGen (`enc_embed` + `enc[1]`).
 pub const SMOLPHOTON_L2_U7_LOWER_ENCODER_PARAMS: u64 = 31_859_136;
 
-/// Exact zero-drop `SmolPHOTON-135M-L1-U15` parameter count (30 layers = 15L enc[1] + 15L dec[1], 0 dropped).
-pub const SMOLPHOTON_L1_U15_EXACT_PARAMS: u64 = 170_570_304;
-/// Exact `SmolPHOTON-135M-L1-U15` frozen-backbone adapter trainable parameter count.
-pub const SMOLPHOTON_L1_U15_ADAPTER_PARAMS: u64 = 7_744_320;
+/// Exact zero-drop `SmolPHOTON-135M-L1-U15` parameter count (30 layers = 15L enc[1] + 15L dec[1] + 128/4 Indexer).
+pub const SMOLPHOTON_L1_U15_EXACT_PARAMS: u64 = 170_717_764;
+/// Exact `SmolPHOTON-135M-L1-U15` frozen-backbone adapter trainable parameter count (including Lightning Indexer).
+pub const SMOLPHOTON_L1_U15_ADAPTER_PARAMS: u64 = 7_891_780;
 
-/// Exact zero-drop `SmolPHOTON-360M-L2-U8` parameter count (32 layers = 4 stacks x 8 layers, 0 dropped).
-pub const SMOLPHOTON_360M_L2_U8_EXACT_PARAMS: u64 = 428_188_800;
-/// Exact `SmolPHOTON-360M-L2-U8` Arm B frozen-backbone adapter trainable parameter count.
-pub const SMOLPHOTON_360M_L2_U8_ADAPTER_PARAMS: u64 = 19_182_720;
+/// Exact zero-drop `SmolPHOTON-360M-L2-U8` parameter count (32 layers = 4 stacks x 8 layers + 128/4 Indexer = +245,764).
+pub const SMOLPHOTON_360M_L2_U8_EXACT_PARAMS: u64 = 428_434_564;
+/// Exact `SmolPHOTON-360M-L2-U8` Arm B frozen-backbone adapter trainable parameter count (including Lightning Indexer).
+pub const SMOLPHOTON_360M_L2_U8_ADAPTER_PARAMS: u64 = 19_428_484;
 /// Exact `SmolPHOTON-360M-L2-U8` lower-encoder parameter count released in RecGen (`enc_embed` + `enc[1]`).
 pub const SMOLPHOTON_360M_L2_U8_LOWER_ENCODER_PARAMS: u64 = 90_456_000;
 
-/// Exact zero-drop `SmolPHOTON-1.7B-L2-U6` parameter count (24 layers = 4 stacks x 6 layers, 0 dropped).
-pub const SMOLPHOTON_1_7B_L2_U6_EXACT_PARAMS: u64 = 1_870_786_560;
-/// Exact `SmolPHOTON-1.7B-L2-U6` Arm B frozen-backbone adapter trainable parameter count.
-pub const SMOLPHOTON_1_7B_L2_U6_ADAPTER_PARAMS: u64 = 58_748_928;
+/// Exact zero-drop `SmolPHOTON-1.7B-L2-U6` parameter count (24 layers = 4 stacks x 6 layers + 128/4 Indexer = +524,292).
+pub const SMOLPHOTON_1_7B_L2_U6_EXACT_PARAMS: u64 = 1_871_310_852;
+/// Exact `SmolPHOTON-1.7B-L2-U6` Arm B frozen-backbone adapter trainable parameter count (including Lightning Indexer).
+pub const SMOLPHOTON_1_7B_L2_U6_ADAPTER_PARAMS: u64 = 59_273_220;
 /// Exact `SmolPHOTON-1.7B-L2-U6` lower-encoder parameter count released in RecGen (`enc_embed` + `enc[1]`).
 pub const SMOLPHOTON_1_7B_L2_U6_LOWER_ENCODER_PARAMS: u64 = 427_845_632;
 
@@ -937,14 +937,11 @@ pub fn initPhotonFromTeacher(
         }
     }
 
-    // 6. Optional Lightning Indexer projections (Normal(0, 1/sqrt(D)); w_head already 1/H_idx)
-    if (w.indexer_w_q) |*wq| {
+    // 6. Lightning Indexer projections (Normal(0, 1/sqrt(D)); w_head already 1/H_idx)
+    {
         const std_idx: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
-        for (try wq.asSliceMut(f32)) |*v| v.* = rng.nextNormal(std_idx);
-    }
-    if (w.indexer_w_k) |*wk| {
-        const std_idx: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
-        for (try wk.asSliceMut(f32)) |*v| v.* = rng.nextNormal(std_idx);
+        for (try w.indexer_w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(std_idx);
+        for (try w.indexer_w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(std_idx);
     }
 
     return w;
