@@ -18,6 +18,9 @@ pub const ForwardOptions = struct {
     valid_mask: ?[]const bool = null,
     /// When `true`, retains all intermediate streams in `ForwardOutput.trace`.
     capture_trace: bool = false,
+    /// Optional runtime override for `enc[L]`-indexed sparse fine-block recall top-K (ADR-0006).
+    /// `null` uses `weights.config.sparse_recall_top_k`.
+    sparse_recall_top_k_override: ?u32 = null,
 };
 
 /// Per-level non-conflated intermediate streams (PHOTON_SPEC §2.2).
@@ -208,7 +211,17 @@ pub fn forward(
     var logits = try HostTensor.allocZeroed(allocator, .f32, &.{ seq_len, cfg.vocab_size });
     errdefer logits.deinit();
 
+    const effective_recall_k: u32 = options.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
+    if (effective_recall_k > config_mod.MAX_SPARSE_RECALL_K) return error.InvalidHyperparameter;
+    if (effective_recall_k > 0 and cfg.local_swa_window == 0) return error.InvalidHyperparameter;
+
+    var top_enc_avg_probs: []f32 = &.{};
+    defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
+
     if (seq_len > 0) {
+        if (effective_recall_k > 0 and q_counts[num_levels] > 0) {
+            top_enc_avg_probs = try allocator.alloc(f32, q_counts[num_levels] * q_counts[num_levels]);
+        }
         // 1. Token embeddings (strictly untied enc_embed vs dec_embed).
         const enc_emb_table = try weights.enc_embed.asSliceConst(f32);
         const dec_emb_table = try weights.dec_embed.asSliceConst(f32);
@@ -244,10 +257,11 @@ pub fn forward(
                 agg_slice,
             );
 
+            const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0) top_enc_avg_probs else null;
             if (lvl == num_levels - 1 and cfg.top_encoder_loops > 1) {
                 const in_alpha = (try weights.top_enc_loop_in_alpha.?.asSliceConst(f32))[0];
                 const out_alpha = (try weights.top_enc_loop_out_alpha.?.asSliceConst(f32))[0];
-                try ops.loopedEncoderStackForward(
+                try ops.loopedEncoderStackForwardWithLastAvgProbs(
                     allocator,
                     cfg,
                     &weights.levels[lvl].encoder,
@@ -257,9 +271,10 @@ pub fn forward(
                     in_alpha,
                     out_alpha,
                     enc_slice,
+                    want_top_probs,
                 );
             } else {
-                try ops.transformerStackForward(
+                try ops.transformerStackForwardWithLastAvgProbs(
                     allocator,
                     cfg,
                     &weights.levels[lvl].encoder,
@@ -267,6 +282,7 @@ pub fn forward(
                     num_full,
                     0,
                     enc_slice,
+                    want_top_probs,
                 );
             }
         }
@@ -331,7 +347,73 @@ pub fn forward(
                 const num_active_chunks: usize = if (num_tokens == 0) 1 else ((num_tokens - 1) / c_l) + 1;
                 std.debug.assert(num_active_chunks <= n_curr);
 
-                try ops.swaDecoderStackForward(
+                var recall_k_buf: []f32 = &.{};
+                defer if (recall_k_buf.len > 0) allocator.free(recall_k_buf);
+                var recall_v_buf: []f32 = &.{};
+                defer if (recall_v_buf.len > 0) allocator.free(recall_v_buf);
+                var meta_sel_counts: []u32 = &.{};
+                defer if (meta_sel_counts.len > 0) allocator.free(meta_sel_counts);
+                var meta_sel_blocks: []u32 = &.{};
+                defer if (meta_sel_blocks.len > 0) allocator.free(meta_sel_blocks);
+                var recall_ctx: ?ops.SwaRecallContext = null;
+                var max_recall_toks: usize = 0;
+
+                if (effective_recall_k > 0 and num_tokens > 0 and top_enc_avg_probs.len > 0) {
+                    const meta_size = try cfg.metaContextSize();
+                    const num_metas = ((num_tokens - 1) / meta_size) + 1;
+                    const max_elig = ops.eligibleRecallBlockCount(num_metas - 1, meta_size, cfg.local_swa_window);
+                    if (max_elig > 0) {
+                        const k_blk: usize = @intCast(effective_recall_k);
+                        meta_sel_counts = try allocator.alloc(u32, num_metas);
+                        @memset(meta_sel_counts, 0);
+                        meta_sel_blocks = try allocator.alloc(u32, num_metas * k_blk);
+                        @memset(meta_sel_blocks, 0);
+
+                        const q_top = q_counts[num_levels];
+                        for (1..num_metas) |g| {
+                            const elig = ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
+                            if (elig == 0) continue;
+                            const score_row = top_enc_avg_probs[(g - 1) * q_top .. g * q_top];
+                            const dst = meta_sel_blocks[g * k_blk .. (g + 1) * k_blk];
+                            const n_sel = ops.selectTopKRecallBlocks(score_row, elig, k_blk, dst);
+                            meta_sel_counts[g] = @intCast(n_sel);
+                            if (n_sel * meta_size > max_recall_toks) max_recall_toks = n_sel * meta_size;
+                        }
+
+                        // Materialize all unique eligible historical blocks `0 .. max_elig - 1` once.
+                        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+                        const layer_stride = max_elig * meta_size * kv_dim;
+                        recall_k_buf = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                        recall_v_buf = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                        const rope_starts = try allocator.alloc(usize, max_elig);
+                        defer allocator.free(rope_starts);
+                        for (0..max_elig) |m| rope_starts[m] = m * meta_size + r_l;
+
+                        try ops.materializeRecallBlocksKv(
+                            allocator,
+                            cfg,
+                            &weights.levels[0].decoder,
+                            e_dec_slice[0 .. max_elig * meta_size * d_dec],
+                            rope_starts,
+                            max_elig,
+                            meta_size,
+                            recall_k_buf,
+                            recall_v_buf,
+                            layer_stride,
+                        );
+                        recall_ctx = .{
+                            .recall_k = recall_k_buf,
+                            .recall_v = recall_v_buf,
+                            .layer_stride = layer_stride,
+                            .block_len = meta_size,
+                            .max_k_blocks = k_blk,
+                            .meta_sel_counts = meta_sel_counts,
+                            .meta_sel_blocks = meta_sel_blocks,
+                        };
+                    }
+                }
+
+                try ops.swaDecoderStackForwardWithRecall(
                     allocator,
                     cfg,
                     &weights.levels[0].decoder,
@@ -344,8 +426,9 @@ pub fn forward(
                     x_hat_child[0..d_dec],
                     x_hat_child[d_dec .. seq_len * d_dec],
                     null,
+                    recall_ctx,
                 );
-                level_traces[0].max_local_window_used = r_l + @min(num_tokens, @as(usize, cfg.local_swa_window) + 1);
+                level_traces[0].max_local_window_used = r_l + max_recall_toks + @min(num_tokens, @as(usize, cfg.local_swa_window) + 1);
             } else {
                 var max_win: usize = 0;
                 for (0..n_curr) |g0| {

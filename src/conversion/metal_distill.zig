@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
+const model = @import("../model/mod.zig");
 const photon = @import("../photon/mod.zig");
 const generation = @import("../generation/mod.zig");
 const reference = @import("../reference/mod.zig");
@@ -2177,14 +2178,32 @@ const SwaAttnShape = struct {
     chunk_size: usize,
     num_tokens: usize,
     swa_window: usize,
+    recall_max_keys: usize = 0,
 
     fn seqRows(self: SwaAttnShape) usize {
         return self.num_chunks * self.prefix_len + self.num_tokens;
     }
 
     fn probsPerHead(self: SwaAttnShape) usize {
-        return self.seqRows() * (self.prefix_len + self.swa_window + 1);
+        return self.seqRows() * (self.prefix_len + self.recall_max_keys + self.swa_window + 1);
     }
+};
+
+const RecallRopeShape = struct {
+    num_seqs: usize,
+    num_blocks: usize,
+    block_len: usize,
+    rope_base: usize,
+};
+
+const SwaRecallMeta = struct {
+    meta_stride: usize,
+    num_metas: usize,
+    max_k: usize,
+    max_elig_blocks: usize,
+    recall_cache: *const BatchedStackCache,
+    meta_sel_counts: SharedU32View,
+    meta_sel_blocks: SharedU32View,
 };
 
 const BatchedStackCache = struct {
@@ -2192,6 +2211,7 @@ const BatchedStackCache = struct {
     seq_len: usize,
     pos_offset: usize,
     swa_shape: ?SwaAttnShape = null,
+    recall_rope_shape: ?RecallRopeShape = null,
     layers: []BatchedLayerCache,
     h_final_in: SharedView,
     final_inv_rms: SharedView,
@@ -2293,6 +2313,8 @@ pub const DistillStepOptions = struct {
     use_ema_target: bool = false,
     /// Diagnostic ablation: zeroes `conv[1]` output (`U_k^(1)`) during eval (`do_backward == false`).
     zero_coarse_prefix_lvl0: bool = false,
+    /// Optional runtime override for sparse fine-block recall `K` (`null` uses `config.sparse_recall_top_k`, ADR-0006).
+    sparse_recall_top_k_override: ?u32 = null,
 };
 
 const EmaLowerLevelViews = struct {
@@ -2638,6 +2660,11 @@ pub const MetalDistillEngine = struct {
     probe_arena: SharedArena,
     ema_lower: ?EmaLowerEncoder,
     layer_cache_pool: std.ArrayList(BatchedLayerCache),
+    last_logits_view: ?SharedView = null,
+    last_recall_sel_counts: ?SharedU32View = null,
+    last_recall_sel_blocks: ?SharedU32View = null,
+    last_recall_num_metas: usize = 0,
+    last_recall_max_k: usize = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -3128,7 +3155,7 @@ pub const MetalDistillEngine = struct {
         act_bf16: ?SharedU16View,
         save_probs: bool,
     ) Error!BatchedStackCache {
-        return self.batchedStackForwardGpuInternal(cfg, stack_w, stack_bf16, input, num_seqs, seq_len, pos_offset, swa_shape, null, out, sub_out, act_bf16, save_probs);
+        return self.batchedStackForwardGpuInternal(cfg, stack_w, stack_bf16, input, num_seqs, seq_len, pos_offset, swa_shape, null, null, null, out, sub_out, act_bf16, save_probs);
     }
 
     fn batchedStackForwardGpuInternal(
@@ -3141,6 +3168,8 @@ pub const MetalDistillEngine = struct {
         seq_len: usize,
         pos_offset: usize,
         swa_shape: ?SwaAttnShape,
+        swa_recall_meta: ?SwaRecallMeta,
+        recall_rope_shape: ?RecallRopeShape,
         shared_kv_source: ?*const BatchedStackCache,
         out: SharedView,
         sub_out: SharedView,
@@ -3214,27 +3243,62 @@ pub const MetalDistillEngine = struct {
                     try self.train_kernels.encodeBatchedSwaRope(&enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
                 }
                 enc.memoryBarrier();
-                try self.train_kernels.encodeBatchedSwaPrefixAttnFwd(
-                    &enc,
-                    lc.q_rot.slice,
-                    lc.k_rot.slice,
-                    lc.v_buf.slice,
-                    lc.ctx_buf.slice,
-                    if (save_probs) lc.attn_probs.slice else null,
-                    num_seqs,
-                    sw.num_chunks,
-                    sw.prefix_len,
-                    sw.chunk_size,
-                    sw.num_tokens,
-                    sw.swa_window,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                );
+                if (swa_recall_meta) |rm| {
+                    try self.train_kernels.encodeBatchedSwaRecallAttnFwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        rm.recall_cache.layers[li].k_rot.slice,
+                        rm.recall_cache.layers[li].v_buf.slice,
+                        rm.meta_sel_counts.slice,
+                        rm.meta_sel_blocks.slice,
+                        lc.ctx_buf.slice,
+                        if (save_probs) lc.attn_probs.slice else null,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        sw.chunk_size,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        rm.meta_stride,
+                        rm.num_metas,
+                        rm.max_k,
+                        rm.max_elig_blocks,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                } else {
+                    try self.train_kernels.encodeBatchedSwaPrefixAttnFwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        lc.ctx_buf.slice,
+                        if (save_probs) lc.attn_probs.slice else null,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        sw.chunk_size,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                }
             } else {
-                try self.train_kernels.encodeBatchedRope(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                if (shared_kv_source == null) {
-                    try self.train_kernels.encodeBatchedRope(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                if (recall_rope_shape) |rr| {
+                    try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
+                    if (shared_kv_source == null) {
+                        try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+                    }
+                } else {
+                    try self.train_kernels.encodeBatchedRope(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                    if (shared_kv_source == null) {
+                        try self.train_kernels.encodeBatchedRope(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                    }
                 }
                 enc.memoryBarrier();
                 try self.train_kernels.encodeBatchedCausalAttnFwd(
@@ -3309,6 +3373,7 @@ pub const MetalDistillEngine = struct {
             .seq_len = seq_len,
             .pos_offset = pos_offset,
             .swa_shape = swa_shape,
+            .recall_rope_shape = recall_rope_shape,
             .layers = layers,
             .h_final_in = h_final_in,
             .final_inv_rms = final_inv_rms,
@@ -3356,6 +3421,9 @@ pub const MetalDistillEngine = struct {
             null,
             null,
             null,
+            null,
+            null,
+            null,
             d_out,
             d_input_accum,
             dh,
@@ -3389,6 +3457,9 @@ pub const MetalDistillEngine = struct {
         dv_shared_accum_out: ?[]const SharedView,
         extra_dk_in: ?[]const SharedView,
         extra_dv_in: ?[]const SharedView,
+        swa_recall_meta: ?SwaRecallMeta,
+        d_recall_k_out: ?[]const SharedView,
+        d_recall_v_out: ?[]const SharedView,
         d_out: SharedView,
         d_input_accum: SharedView,
         dh: SharedView,
@@ -3536,28 +3607,63 @@ pub const MetalDistillEngine = struct {
             enc.memoryBarrier();
 
             if (cache.swa_shape) |sw| {
-                try self.train_kernels.encodeBatchedSwaPrefixAttnBwd(
-                    &enc,
-                    lc.q_rot.slice,
-                    lc.k_rot.slice,
-                    lc.v_buf.slice,
-                    lc.attn_probs.slice,
-                    lc.ctx_buf.slice,
-                    d_ctx.slice,
-                    dot_pd_scratch.slice,
-                    dq.slice,
-                    dk.slice,
-                    dv.slice,
-                    num_seqs,
-                    sw.num_chunks,
-                    sw.prefix_len,
-                    sw.chunk_size,
-                    sw.num_tokens,
-                    sw.swa_window,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                );
+                if (swa_recall_meta) |rm| {
+                    try self.train_kernels.encodeBatchedSwaRecallAttnBwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        rm.recall_cache.layers[li].k_rot.slice,
+                        rm.recall_cache.layers[li].v_buf.slice,
+                        rm.meta_sel_counts.slice,
+                        rm.meta_sel_blocks.slice,
+                        lc.attn_probs.slice,
+                        lc.ctx_buf.slice,
+                        d_ctx.slice,
+                        dot_pd_scratch.slice,
+                        dq.slice,
+                        dk.slice,
+                        dv.slice,
+                        d_recall_k_out.?[li].slice,
+                        d_recall_v_out.?[li].slice,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        sw.chunk_size,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        rm.meta_stride,
+                        rm.num_metas,
+                        rm.max_k,
+                        rm.max_elig_blocks,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                } else {
+                    try self.train_kernels.encodeBatchedSwaPrefixAttnBwd(
+                        &enc,
+                        lc.q_rot.slice,
+                        lc.k_rot.slice,
+                        lc.v_buf.slice,
+                        lc.attn_probs.slice,
+                        lc.ctx_buf.slice,
+                        d_ctx.slice,
+                        dot_pd_scratch.slice,
+                        dq.slice,
+                        dk.slice,
+                        dv.slice,
+                        num_seqs,
+                        sw.num_chunks,
+                        sw.prefix_len,
+                        sw.chunk_size,
+                        sw.num_tokens,
+                        sw.swa_window,
+                        cfg.n_heads,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    );
+                }
                 enc.memoryBarrier();
 
                 try self.train_kernels.encodeBatchedSwaRope(&enc, dq.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
@@ -3593,8 +3699,13 @@ pub const MetalDistillEngine = struct {
                         try self.train_kernels.encodeResidualAddSave(&enc, dv.slice, extra_dv_in.?[li].slice, null, total_rows * kv_dim);
                         enc.memoryBarrier();
                     }
-                    try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
-                    try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                    if (cache.recall_rope_shape) |rr| {
+                        try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dq.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, false);
+                        try self.train_kernels.encodeBatchedRecallBlockRope(&enc, dk.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, false);
+                    } else {
+                        try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                        try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                    }
                 }
             }
             enc.memoryBarrier();
@@ -3748,6 +3859,8 @@ pub const MetalDistillEngine = struct {
                 seq_len,
                 0,
                 null,
+                null,
+                null,
                 loop0_ptr,
                 enc_r,
                 sub_out,
@@ -3858,6 +3971,9 @@ pub const MetalDistillEngine = struct {
                 dv_shared_accum,
                 null,
                 null,
+                null,
+                null,
+                null,
                 d_enc_out_r,
                 d_x_in_r,
                 dh,
@@ -3897,6 +4013,9 @@ pub const MetalDistillEngine = struct {
             null,
             dk_shared_accum,
             dv_shared_accum,
+            null,
+            null,
+            null,
             d_h,
             d_input_accum,
             dh,
@@ -3928,6 +4047,8 @@ pub const MetalDistillEngine = struct {
         }
     }
 
+    const ArenaByteSizes = struct { act_bytes: usize, scratch_bytes: usize };
+
     fn computeRequiredArenaBytes(
         cfg: *const PhotonConfig,
         batch_size: usize,
@@ -3935,7 +4056,19 @@ pub const MetalDistillEngine = struct {
         top_k: usize,
         enable_bf16: bool,
         include_lm_head: bool,
-    ) photon.Error!struct { act_bytes: usize, scratch_bytes: usize } {
+    ) photon.Error!ArenaByteSizes {
+        return computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k, enable_bf16, include_lm_head, cfg.sparse_recall_top_k);
+    }
+
+    fn computeRequiredArenaBytesWithRecall(
+        cfg: *const PhotonConfig,
+        batch_size: usize,
+        seq_len: usize,
+        top_k: usize,
+        enable_bf16: bool,
+        include_lm_head: bool,
+        effective_recall_k: u32,
+    ) photon.Error!ArenaByteSizes {
         const num_levels = cfg.num_levels;
         const d_model = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
@@ -4037,12 +4170,19 @@ pub const MetalDistillEngine = struct {
             if (lvl == 0 and cfg.local_swa_window > 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+                const meta_stride = try cfg.cumStride(num_levels);
+                const num_metas = ((num_tokens - 1) / meta_stride) + 1;
+                const max_elig = if (effective_recall_k > 0 and q_counts[num_levels] > 0)
+                    photon.ops.eligibleRecallBlockCount(num_metas - 1, meta_stride, cfg.local_swa_window)
+                else
+                    0;
                 const sw = SwaAttnShape{
                     .num_chunks = num_active_chunks,
                     .prefix_len = r_l,
                     .chunk_size = c_l,
                     .num_tokens = num_tokens,
                     .swa_window = cfg.local_swa_window,
+                    .recall_max_keys = if (max_elig > 0) @as(usize, effective_recall_k) * meta_stride else 0,
                 };
                 const seq_rows = sw.seqRows();
                 const rows = batch_size * seq_rows;
@@ -4050,6 +4190,22 @@ pub const MetalDistillEngine = struct {
                 SharedArena.sizeFloats(&act, rows * d_dec);
                 sizeStackCacheWithSwa(&act, stack_cfg, batch_size, seq_rows, sw);
                 if (rows > max_stack_rows) max_stack_rows = rows;
+                if (max_elig > 0) {
+                    const recall_rows = batch_size * max_elig * meta_stride;
+                    const kv_dim_r = cfg.n_kv_heads * cfg.head_dim;
+                    SharedArena.sizeU32s(&act, batch_size * num_metas);
+                    SharedArena.sizeU32s(&act, batch_size * num_metas * @as(usize, effective_recall_k));
+                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_embs
+                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_out
+                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_d_out
+                    SharedArena.sizeFloats(&act, recall_rows * d_dec); // recall_d_in
+                    sizeStackCache(&act, stack_cfg, batch_size * max_elig, meta_stride);
+                    for (0..cfg.n_layers) |_| {
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r);
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r);
+                    }
+                    if (recall_rows > max_stack_rows) max_stack_rows = recall_rows;
+                }
             } else {
                 const full_chunks = n_child / c_l;
                 const tail_m = n_child - full_chunks * c_l;
@@ -4165,17 +4321,31 @@ pub const MetalDistillEngine = struct {
             n_counts[l] = (seq_len + stride - 1) / stride;
         }
 
+        const effective_recall_k: u32 = step_opts.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
+        const meta_stride_top = try cfg.cumStride(num_levels);
+        const recall_num_metas = ((seq_len - 2) / meta_stride_top) + 1;
+        const recall_max_elig: usize = if (cfg.local_swa_window > 0 and effective_recall_k > 0 and q_counts[num_levels] > 0)
+            photon.ops.eligibleRecallBlockCount(recall_num_metas - 1, meta_stride_top, cfg.local_swa_window)
+        else
+            0;
+        const use_sparse_recall = recall_max_elig > 0;
+
         const top_k_alloc: usize = switch (distill_src) {
             .topk_cache => |tc| tc.top_k,
             else => 0,
         };
         const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
-        const sizes = try computeRequiredArenaBytes(cfg, batch_size, seq_len, top_k_alloc, use_bf16, true);
+        const sizes = try computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k_alloc, use_bf16, true, effective_recall_k);
         try self.act_arena.ensureCapacity(self.device, sizes.act_bytes);
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
         self.layer_cache_pool.clearRetainingCapacity();
-        try self.layer_cache_pool.ensureTotalCapacity(self.allocator, (num_levels * 3 + @as(usize, cfg.top_encoder_loops)) * cfg.n_layers);
+        try self.layer_cache_pool.ensureTotalCapacity(self.allocator, (num_levels * 3 + @as(usize, cfg.top_encoder_loops) + 1) * cfg.n_layers);
+        self.last_logits_view = null;
+        self.last_recall_sel_counts = null;
+        self.last_recall_sel_blocks = null;
+        self.last_recall_num_metas = 0;
+        self.last_recall_max_k = 0;
 
         // 1. Embeddings into unified memory
         const enc_token_inputs = self.act_arena.allocFloats(batch_size * seq_len * cfg.d_0_enc);
@@ -4221,6 +4391,10 @@ pub const MetalDistillEngine = struct {
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const r = batch_size * (num_active_chunks * r_l + num_tokens);
                 if (r > max_stack_rows) max_stack_rows = r;
+                if (use_sparse_recall) {
+                    const rr = batch_size * recall_max_elig * meta_stride_top;
+                    if (rr > max_stack_rows) max_stack_rows = rr;
+                }
             } else {
                 if (full_chunks > 0) {
                     const r = batch_size * full_chunks * (r_l + c_l - 1);
@@ -4819,6 +4993,7 @@ pub const MetalDistillEngine = struct {
             }
             level_caches[lvl].chunker_cache = c_cache;
 
+            const save_enc_probs = do_backward or (lvl == top_lvl and use_sparse_recall);
             if (lvl == top_lvl and cfg.top_encoder_loops > 1) {
                 level_caches[lvl].enc_loop_cache = try self.batchedLoopedTopEncoderForwardGpu(
                     stack_cfg,
@@ -4831,7 +5006,7 @@ pub const MetalDistillEngine = struct {
                     level_caches[lvl].enc_states,
                     fwd_sub_out,
                     fwd_act_bf16,
-                    do_backward,
+                    save_enc_probs,
                     &level_caches[lvl].enc_stack_cache,
                 );
             } else {
@@ -4846,7 +5021,7 @@ pub const MetalDistillEngine = struct {
                     level_caches[lvl].enc_states,
                     fwd_sub_out,
                     fwd_act_bf16,
-                    do_backward,
+                    save_enc_probs,
                 );
             }
         }
@@ -4867,6 +5042,9 @@ pub const MetalDistillEngine = struct {
                 @memcpy(dst[d_model .. n_top * d_model], src);
             }
         }
+
+        var recall_mat_cache: ?BatchedStackCache = null;
+        var recall_meta_opt: ?SwaRecallMeta = null;
 
         // 4. Top-down tree-aligned recursive decoding
         var lvl_rev: usize = num_levels;
@@ -4931,12 +5109,14 @@ pub const MetalDistillEngine = struct {
             if (lvl == 0 and cfg.local_swa_window > 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+                const k_blk: usize = @intCast(effective_recall_k);
                 const sw = SwaAttnShape{
                     .num_chunks = num_active_chunks,
                     .prefix_len = r_l,
                     .chunk_size = c_l,
                     .num_tokens = num_tokens,
                     .swa_window = cfg.local_swa_window,
+                    .recall_max_keys = if (use_sparse_recall) k_blk * meta_stride_top else 0,
                 };
                 const pref_rows = num_active_chunks * r_l;
                 const seq_rows = sw.seqRows();
@@ -4951,9 +5131,92 @@ pub const MetalDistillEngine = struct {
                     @memcpy(dst[pref_rows * d_dec .. seq_rows * d_dec], tok_src);
                 }
 
+                if (use_sparse_recall) {
+                    const sel_counts = self.act_arena.allocU32s(batch_size * recall_num_metas);
+                    const sel_blocks = self.act_arena.allocU32s(batch_size * recall_num_metas * k_blk);
+                    @memset(sel_counts.data, 0);
+                    @memset(sel_blocks.data, 0);
+
+                    const enc_last_probs: []const f32 = if (level_caches[top_lvl].enc_loop_cache) |*elc|
+                        elc.loop_caches[elc.loop_caches.len - 1].layers[cfg.n_layers - 1].attn_probs.data
+                    else
+                        level_caches[top_lvl].enc_stack_cache.?.layers[cfg.n_layers - 1].attn_probs.data;
+                    const tri_per_head = q_top * (q_top + 1) / 2;
+                    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(cfg.n_heads));
+                    const avg_row = try self.allocator.alloc(f32, q_top);
+                    defer self.allocator.free(avg_row);
+
+                    for (0..batch_size) |b| {
+                        for (1..recall_num_metas) |g| {
+                            const elig = photon.ops.eligibleRecallBlockCount(g, meta_stride_top, cfg.local_swa_window);
+                            if (elig == 0) continue;
+                            const q_pos = g - 1;
+                            const row_tri_off = q_pos * (q_pos + 1) / 2;
+                            @memset(avg_row[0..elig], 0.0);
+                            for (0..cfg.n_heads) |hd| {
+                                const head_base = (b * cfg.n_heads + hd) * tri_per_head + row_tri_off;
+                                for (0..elig) |m| {
+                                    avg_row[m] += enc_last_probs[head_base + m];
+                                }
+                            }
+                            for (0..elig) |m| avg_row[m] *= inv_heads;
+                            const dst_blk = sel_blocks.data[(b * recall_num_metas + g) * k_blk ..][0..k_blk];
+                            sel_counts.data[b * recall_num_metas + g] = @intCast(
+                                photon.ops.selectTopKRecallBlocks(avg_row[0..elig], elig, k_blk, dst_blk),
+                            );
+                        }
+                    }
+
+                    const recall_seq_rows = recall_max_elig * meta_stride_top;
+                    const recall_embs = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
+                    const recall_out = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
+                    for (0..batch_size) |b| {
+                        @memcpy(
+                            recall_embs.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec],
+                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec],
+                        );
+                    }
+
+                    recall_mat_cache = try self.batchedStackForwardGpuInternal(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        recall_embs,
+                        batch_size * recall_max_elig,
+                        meta_stride_top,
+                        0,
+                        null,
+                        null,
+                        RecallRopeShape{
+                            .num_seqs = batch_size,
+                            .num_blocks = recall_max_elig,
+                            .block_len = meta_stride_top,
+                            .rope_base = r_l,
+                        },
+                        null,
+                        recall_out,
+                        fwd_sub_out,
+                        fwd_act_bf16,
+                        do_backward,
+                    );
+                    recall_meta_opt = .{
+                        .meta_stride = meta_stride_top,
+                        .num_metas = recall_num_metas,
+                        .max_k = k_blk,
+                        .max_elig_blocks = recall_max_elig,
+                        .recall_cache = &recall_mat_cache.?,
+                        .meta_sel_counts = sel_counts,
+                        .meta_sel_blocks = sel_blocks,
+                    };
+                    self.last_recall_sel_counts = sel_counts;
+                    self.last_recall_sel_blocks = sel_blocks;
+                    self.last_recall_num_metas = recall_num_metas;
+                    self.last_recall_max_k = k_blk;
+                }
+
                 level_caches[0].dec_full_in = dec_in;
                 level_caches[0].dec_full_out = dec_out;
-                level_caches[0].dec_full_cache = try self.batchedStackForwardGpuWithSwa(
+                level_caches[0].dec_full_cache = try self.batchedStackForwardGpuInternal(
                     stack_cfg,
                     &self.params.w.levels[0].decoder,
                     if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
@@ -4962,6 +5225,9 @@ pub const MetalDistillEngine = struct {
                     seq_rows,
                     0,
                     sw,
+                    recall_meta_opt,
+                    null,
+                    null,
                     dec_out,
                     fwd_sub_out,
                     fwd_act_bf16,
@@ -5073,6 +5339,7 @@ pub const MetalDistillEngine = struct {
 
         // 5. Fused GPU LM Head + Softmax + CE + KL Loss & d_logits in ONE CommandBuffer!
         const logits = self.act_arena.allocFloats(batch_size * seq_len * vocab_size);
+        self.last_logits_view = logits;
         const d_logits = self.act_arena.allocFloats(if (do_backward) batch_size * seq_len * vocab_size else 1);
         const row_nll = self.act_arena.allocFloats(batch_size * seq_len);
         const row_kl = self.act_arena.allocFloats(batch_size * seq_len);
@@ -5473,31 +5740,125 @@ pub const MetalDistillEngine = struct {
                     @memcpy(dst[pref_rows * d_dec .. seq_rows * d_dec], src[d_dec .. seq_len * d_dec]);
                 }
 
-                try self.batchedStackBackwardGpu(
-                    stack_cfg,
-                    &self.params.w.levels[0].decoder,
-                    &self.params.g.levels[0].decoder,
-                    if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                    mask.dec_layer_mask[0],
-                    mask.dec_final_norm[0],
-                    cache_swa,
-                    d_lo,
-                    d_li,
-                    dh,
-                    d_ffn_hidden,
-                    d_gate,
-                    d_up,
-                    d_normed,
-                    d_ctx,
-                    dot_pd_scratch,
-                    dq,
-                    dk,
-                    dv,
-                    bf16_a,
-                    bf16_b,
-                    bf16_c,
-                    bf16_x,
-                );
+                if (recall_meta_opt) |rm| {
+                    const recall_rows = batch_size * rm.max_elig_blocks * rm.meta_stride;
+                    const kv_dim_r = cfg.n_kv_heads * cfg.head_dim;
+                    const d_recall_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_recall_k);
+                    const d_recall_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_recall_v);
+                    for (0..cfg.n_layers) |li| {
+                        d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                    }
+
+                    try self.batchedStackBackwardGpuInternal(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        &self.params.g.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        mask.dec_layer_mask[0],
+                        mask.dec_final_norm[0],
+                        cache_swa,
+                        false,
+                        null,
+                        null,
+                        null,
+                        null,
+                        rm,
+                        d_recall_k,
+                        d_recall_v,
+                        d_lo,
+                        d_li,
+                        dh,
+                        d_ffn_hidden,
+                        d_gate,
+                        d_up,
+                        d_normed,
+                        d_ctx,
+                        dot_pd_scratch,
+                        dq,
+                        dk,
+                        dv,
+                        bf16_a,
+                        bf16_b,
+                        bf16_c,
+                        bf16_x,
+                    );
+
+                    // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack into dec[1] weights & dec_embed!
+                    const recall_d_out = self.act_arena.allocFloats(recall_rows * d_dec);
+                    const recall_d_in = self.act_arena.allocFloats(recall_rows * d_dec);
+                    @memset(recall_d_out.data, 0.0);
+                    @memset(recall_d_in.data, 0.0);
+
+                    try self.batchedStackBackwardGpuInternal(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        &self.params.g.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        mask.dec_layer_mask[0],
+                        false,
+                        rm.recall_cache,
+                        false,
+                        null,
+                        null,
+                        d_recall_k,
+                        d_recall_v,
+                        null,
+                        null,
+                        null,
+                        recall_d_out,
+                        recall_d_in,
+                        dh,
+                        d_ffn_hidden,
+                        d_gate,
+                        d_up,
+                        d_normed,
+                        d_ctx,
+                        dot_pd_scratch,
+                        dq,
+                        dk,
+                        dv,
+                        bf16_a,
+                        bf16_b,
+                        bf16_c,
+                        bf16_x,
+                    );
+
+                    const recall_seq_rows = rm.max_elig_blocks * rm.meta_stride;
+                    for (0..batch_size) |b| {
+                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec];
+                        const src_rec = recall_d_in.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec];
+                        for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                    }
+                } else {
+                    try self.batchedStackBackwardGpu(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        &self.params.g.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        mask.dec_layer_mask[0],
+                        mask.dec_final_norm[0],
+                        cache_swa,
+                        d_lo,
+                        d_li,
+                        dh,
+                        d_ffn_hidden,
+                        d_gate,
+                        d_up,
+                        d_normed,
+                        d_ctx,
+                        dot_pd_scratch,
+                        dq,
+                        dk,
+                        dv,
+                        bf16_a,
+                        bf16_b,
+                        bf16_c,
+                        bf16_x,
+                    );
+                }
 
                 for (0..batch_size) |b| {
                     const src_li = d_li.data[b * seq_rows * d_dec ..][0 .. seq_rows * d_dec];
@@ -5986,6 +6347,17 @@ pub const MetalDistillEngine = struct {
         eval_batch_size: usize,
         zero_coarse_prefix_lvl0: bool,
     ) Error!training.EvalMetrics {
+        return self.evalWindowsMetalWithRecall(windows, loss_cfg, eval_batch_size, zero_coarse_prefix_lvl0, null);
+    }
+
+    pub fn evalWindowsMetalWithRecall(
+        self: *MetalDistillEngine,
+        windows: []const []const u32,
+        loss_cfg: LossConfig,
+        eval_batch_size: usize,
+        zero_coarse_prefix_lvl0: bool,
+        sparse_recall_k_override: ?u32,
+    ) Error!training.EvalMetrics {
         if (windows.len == 0) {
             return .{ .token_nll = 0.0, .perplexity = 1.0, .rec_loss = 0.0, .total_targets = 0 };
         }
@@ -6013,7 +6385,10 @@ pub const MetalDistillEngine = struct {
                 d_cfg,
                 0.0,
                 false,
-                .{ .zero_coarse_prefix_lvl0 = zero_coarse_prefix_lvl0 },
+                .{
+                    .zero_coarse_prefix_lvl0 = zero_coarse_prefix_lvl0,
+                    .sparse_recall_top_k_override = sparse_recall_k_override,
+                },
             );
             const w_f: f64 = @floatFromInt(res.valid_targets);
             total_nll += res.token_nll * w_f;
@@ -6074,13 +6449,22 @@ pub const MetalDistillEngine = struct {
         }
 
         const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
+        const effective_recall_k: u32 = cfg.sparse_recall_top_k;
+        const meta_stride_top = try cfg.cumStride(num_levels);
+        const recall_num_metas = ((seq_len - 2) / meta_stride_top) + 1;
+        const recall_max_elig: usize = if (cfg.local_swa_window > 0 and effective_recall_k > 0 and q_counts[num_levels] > 0)
+            photon.ops.eligibleRecallBlockCount(recall_num_metas - 1, meta_stride_top, cfg.local_swa_window)
+        else
+            0;
+        const use_sparse_recall = recall_max_elig > 0;
+
         // include_lm_head = false -> ZERO logits / d_logits / bf16_d_logits GPU memory!
         const sizes = try computeRequiredArenaBytes(cfg, batch_size, seq_len, 0, use_bf16, false);
         try self.act_arena.ensureCapacity(self.device, sizes.act_bytes + 4 * batch_size * seq_len * @sizeOf(f32));
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
         self.layer_cache_pool.clearRetainingCapacity();
-        try self.layer_cache_pool.ensureTotalCapacity(self.allocator, (num_levels * 3 + @as(usize, cfg.top_encoder_loops)) * cfg.n_layers);
+        try self.layer_cache_pool.ensureTotalCapacity(self.allocator, (num_levels * 3 + @as(usize, cfg.top_encoder_loops) + 1) * cfg.n_layers);
 
         // 1. Embeddings into unified memory
         const enc_token_inputs = self.act_arena.allocFloats(batch_size * seq_len * cfg.d_0_enc);
@@ -6123,6 +6507,10 @@ pub const MetalDistillEngine = struct {
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
                 const r = batch_size * (num_active_chunks * r_l + num_tokens);
                 if (r > max_stack_rows) max_stack_rows = r;
+                if (use_sparse_recall) {
+                    const rr = batch_size * recall_max_elig * meta_stride_top;
+                    if (rr > max_stack_rows) max_stack_rows = rr;
+                }
             } else {
                 if (full_chunks > 0) {
                     const r = batch_size * full_chunks * (r_l + c_l - 1);
@@ -6276,6 +6664,7 @@ pub const MetalDistillEngine = struct {
             }
             level_caches[lvl].chunker_cache = c_cache;
 
+            const save_enc_probs = do_backward or (lvl == top_lvl and use_sparse_recall);
             if (lvl == top_lvl and cfg.top_encoder_loops > 1) {
                 level_caches[lvl].enc_loop_cache = try self.batchedLoopedTopEncoderForwardGpu(
                     stack_cfg,
@@ -6288,7 +6677,7 @@ pub const MetalDistillEngine = struct {
                     level_caches[lvl].enc_states,
                     fwd_sub_out,
                     fwd_act_bf16,
-                    do_backward,
+                    save_enc_probs,
                     &level_caches[lvl].enc_stack_cache,
                 );
             } else {
@@ -6303,7 +6692,7 @@ pub const MetalDistillEngine = struct {
                     level_caches[lvl].enc_states,
                     fwd_sub_out,
                     fwd_act_bf16,
-                    do_backward,
+                    save_enc_probs,
                 );
             }
         }
@@ -6324,6 +6713,9 @@ pub const MetalDistillEngine = struct {
                 @memcpy(dst[d_model .. n_top * d_model], src);
             }
         }
+
+        var recall_mat_cache: ?BatchedStackCache = null;
+        var recall_meta_opt: ?SwaRecallMeta = null;
 
         // 4. Top-down tree-aligned recursive decoding
         var lvl_rev: usize = num_levels;
@@ -6384,12 +6776,14 @@ pub const MetalDistillEngine = struct {
             if (lvl == 0 and cfg.local_swa_window > 0) {
                 const num_tokens = seq_len - 1;
                 const num_active_chunks = ((num_tokens - 1) / c_l) + 1;
+                const k_blk: usize = @intCast(effective_recall_k);
                 const sw = SwaAttnShape{
                     .num_chunks = num_active_chunks,
                     .prefix_len = r_l,
                     .chunk_size = c_l,
                     .num_tokens = num_tokens,
                     .swa_window = cfg.local_swa_window,
+                    .recall_max_keys = if (use_sparse_recall) k_blk * meta_stride_top else 0,
                 };
                 const pref_rows = num_active_chunks * r_l;
                 const seq_rows = sw.seqRows();
@@ -6404,9 +6798,92 @@ pub const MetalDistillEngine = struct {
                     @memcpy(dst[pref_rows * d_dec .. seq_rows * d_dec], tok_src);
                 }
 
+                if (use_sparse_recall) {
+                    const sel_counts = self.act_arena.allocU32s(batch_size * recall_num_metas);
+                    const sel_blocks = self.act_arena.allocU32s(batch_size * recall_num_metas * k_blk);
+                    @memset(sel_counts.data, 0);
+                    @memset(sel_blocks.data, 0);
+
+                    const enc_last_probs: []const f32 = if (level_caches[top_lvl].enc_loop_cache) |*elc|
+                        elc.loop_caches[elc.loop_caches.len - 1].layers[cfg.n_layers - 1].attn_probs.data
+                    else
+                        level_caches[top_lvl].enc_stack_cache.?.layers[cfg.n_layers - 1].attn_probs.data;
+                    const tri_per_head = q_top * (q_top + 1) / 2;
+                    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(cfg.n_heads));
+                    const avg_row = try self.allocator.alloc(f32, q_top);
+                    defer self.allocator.free(avg_row);
+
+                    for (0..batch_size) |b| {
+                        for (1..recall_num_metas) |g| {
+                            const elig = photon.ops.eligibleRecallBlockCount(g, meta_stride_top, cfg.local_swa_window);
+                            if (elig == 0) continue;
+                            const q_pos = g - 1;
+                            const row_tri_off = q_pos * (q_pos + 1) / 2;
+                            @memset(avg_row[0..elig], 0.0);
+                            for (0..cfg.n_heads) |hd| {
+                                const head_base = (b * cfg.n_heads + hd) * tri_per_head + row_tri_off;
+                                for (0..elig) |m| {
+                                    avg_row[m] += enc_last_probs[head_base + m];
+                                }
+                            }
+                            for (0..elig) |m| avg_row[m] *= inv_heads;
+                            const dst_blk = sel_blocks.data[(b * recall_num_metas + g) * k_blk ..][0..k_blk];
+                            sel_counts.data[b * recall_num_metas + g] = @intCast(
+                                photon.ops.selectTopKRecallBlocks(avg_row[0..elig], elig, k_blk, dst_blk),
+                            );
+                        }
+                    }
+
+                    const recall_seq_rows = recall_max_elig * meta_stride_top;
+                    const recall_embs = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
+                    const recall_out = self.act_arena.allocFloats(batch_size * recall_seq_rows * d_dec);
+                    for (0..batch_size) |b| {
+                        @memcpy(
+                            recall_embs.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec],
+                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec],
+                        );
+                    }
+
+                    recall_mat_cache = try self.batchedStackForwardGpuInternal(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        recall_embs,
+                        batch_size * recall_max_elig,
+                        meta_stride_top,
+                        0,
+                        null,
+                        null,
+                        RecallRopeShape{
+                            .num_seqs = batch_size,
+                            .num_blocks = recall_max_elig,
+                            .block_len = meta_stride_top,
+                            .rope_base = r_l,
+                        },
+                        null,
+                        recall_out,
+                        fwd_sub_out,
+                        fwd_act_bf16,
+                        do_backward,
+                    );
+                    recall_meta_opt = .{
+                        .meta_stride = meta_stride_top,
+                        .num_metas = recall_num_metas,
+                        .max_k = k_blk,
+                        .max_elig_blocks = recall_max_elig,
+                        .recall_cache = &recall_mat_cache.?,
+                        .meta_sel_counts = sel_counts,
+                        .meta_sel_blocks = sel_blocks,
+                    };
+                    self.last_recall_sel_counts = sel_counts;
+                    self.last_recall_sel_blocks = sel_blocks;
+                    self.last_recall_num_metas = recall_num_metas;
+                    self.last_recall_max_k = k_blk;
+                }
+
                 level_caches[0].dec_full_in = dec_in;
                 level_caches[0].dec_full_out = dec_out;
-                level_caches[0].dec_full_cache = try self.batchedStackForwardGpuWithSwa(
+                level_caches[0].dec_full_cache = try self.batchedStackForwardGpuInternal(
                     stack_cfg,
                     &self.params.w.levels[0].decoder,
                     if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
@@ -6415,6 +6892,9 @@ pub const MetalDistillEngine = struct {
                     seq_rows,
                     0,
                     sw,
+                    recall_meta_opt,
+                    null,
+                    null,
                     dec_out,
                     fwd_sub_out,
                     fwd_act_bf16,
@@ -6896,31 +7376,125 @@ pub const MetalDistillEngine = struct {
                     @memcpy(dst[pref_rows * d_dec .. seq_rows * d_dec], src[d_dec .. seq_len * d_dec]);
                 }
 
-                try self.batchedStackBackwardGpu(
-                    stack_cfg,
-                    &self.params.w.levels[0].decoder,
-                    &self.params.g.levels[0].decoder,
-                    if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                    mask.dec_layer_mask[0],
-                    mask.dec_final_norm[0],
-                    cache_swa,
-                    d_lo,
-                    d_li,
-                    dh,
-                    d_ffn_hidden,
-                    d_gate,
-                    d_up,
-                    d_normed,
-                    d_ctx,
-                    dot_pd_scratch,
-                    dq,
-                    dk,
-                    dv,
-                    bf16_a,
-                    bf16_b,
-                    bf16_c,
-                    bf16_x,
-                );
+                if (recall_meta_opt) |rm| {
+                    const recall_rows = batch_size * rm.max_elig_blocks * rm.meta_stride;
+                    const kv_dim_r = cfg.n_kv_heads * cfg.head_dim;
+                    const d_recall_k = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_recall_k);
+                    const d_recall_v = try self.allocator.alloc(SharedView, cfg.n_layers);
+                    defer self.allocator.free(d_recall_v);
+                    for (0..cfg.n_layers) |li| {
+                        d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                    }
+
+                    try self.batchedStackBackwardGpuInternal(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        &self.params.g.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        mask.dec_layer_mask[0],
+                        mask.dec_final_norm[0],
+                        cache_swa,
+                        false,
+                        null,
+                        null,
+                        null,
+                        null,
+                        rm,
+                        d_recall_k,
+                        d_recall_v,
+                        d_lo,
+                        d_li,
+                        dh,
+                        d_ffn_hidden,
+                        d_gate,
+                        d_up,
+                        d_normed,
+                        d_ctx,
+                        dot_pd_scratch,
+                        dq,
+                        dk,
+                        dv,
+                        bf16_a,
+                        bf16_b,
+                        bf16_c,
+                        bf16_x,
+                    );
+
+                    // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack into dec[1] weights & dec_embed!
+                    const recall_d_out = self.act_arena.allocFloats(recall_rows * d_dec);
+                    const recall_d_in = self.act_arena.allocFloats(recall_rows * d_dec);
+                    @memset(recall_d_out.data, 0.0);
+                    @memset(recall_d_in.data, 0.0);
+
+                    try self.batchedStackBackwardGpuInternal(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        &self.params.g.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        mask.dec_layer_mask[0],
+                        false,
+                        rm.recall_cache,
+                        false,
+                        null,
+                        null,
+                        d_recall_k,
+                        d_recall_v,
+                        null,
+                        null,
+                        null,
+                        recall_d_out,
+                        recall_d_in,
+                        dh,
+                        d_ffn_hidden,
+                        d_gate,
+                        d_up,
+                        d_normed,
+                        d_ctx,
+                        dot_pd_scratch,
+                        dq,
+                        dk,
+                        dv,
+                        bf16_a,
+                        bf16_b,
+                        bf16_c,
+                        bf16_x,
+                    );
+
+                    const recall_seq_rows = rm.max_elig_blocks * rm.meta_stride;
+                    for (0..batch_size) |b| {
+                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. recall_seq_rows * d_dec];
+                        const src_rec = recall_d_in.data[b * recall_seq_rows * d_dec ..][0 .. recall_seq_rows * d_dec];
+                        for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                    }
+                } else {
+                    try self.batchedStackBackwardGpu(
+                        stack_cfg,
+                        &self.params.w.levels[0].decoder,
+                        &self.params.g.levels[0].decoder,
+                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                        mask.dec_layer_mask[0],
+                        mask.dec_final_norm[0],
+                        cache_swa,
+                        d_lo,
+                        d_li,
+                        dh,
+                        d_ffn_hidden,
+                        d_gate,
+                        d_up,
+                        d_normed,
+                        d_ctx,
+                        dot_pd_scratch,
+                        dq,
+                        dk,
+                        dv,
+                        bf16_a,
+                        bf16_b,
+                        bf16_c,
+                        bf16_x,
+                    );
+                }
 
                 for (0..batch_size) |b| {
                     const src_li = d_li.data[b * seq_rows * d_dec ..][0 .. seq_rows * d_dec];
@@ -10068,5 +10642,341 @@ pub fn trainMtpHeadsMetal(
         .final_eval = final_eval,
         .elapsed_ns = nowNs() -| t_start,
         .effective_precision = effective_precision,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Exact Verbatim Needle-in-a-Haystack / Long-Range Key-Value Copy Benchmark
+// & Synthetic Training Mix (ADR-0006, strictly beyond SWA window W = 128)
+// ---------------------------------------------------------------------------
+
+pub const NeedleTrial = struct {
+    tokens: []u32,
+    needle_code_start: usize,
+    needle_code_len: usize,
+    answer_start: usize,
+    answer_len: usize,
+    distance: usize,
+};
+
+pub const NeedleTrialSet = struct {
+    allocator: std.mem.Allocator,
+    trials: []NeedleTrial,
+
+    pub fn deinit(self: *NeedleTrialSet) void {
+        for (self.trials) |t| self.allocator.free(t.tokens);
+        self.allocator.free(self.trials);
+    }
+};
+
+pub const NeedleEvalMetrics = struct {
+    num_trials: usize,
+    total_answer_tokens: usize,
+    needle_nll: f64,
+    needle_ppl: f64,
+    token_exact_acc: f64,
+    full_exact_acc: f64,
+    routing_hit_rate: f64,
+    min_distance: usize,
+    max_distance: usize,
+    mean_distance: f64,
+};
+
+const NEEDLE_TRAIN_TAGS = [_][]const u8{
+    "RecordTag",
+    "TokenRef",
+    "EntryKey",
+    "FileCode",
+    "NodeId",
+    "PortPin",
+    "SlotRef",
+    "UnitTag",
+};
+
+const NEEDLE_EVAL_TAGS = [_][]const u8{
+    "VaultKey",
+    "BeaconId",
+    "CipherTag",
+    "ArchiveCode",
+    "SectorPin",
+    "RelayMark",
+    "EchoSeal",
+    "OrbitCode",
+};
+
+const NEEDLE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+fn sampleAlphanumCode(rng: *DeterministicRng, out_buf: *[6]u8) []const u8 {
+    for (0..6) |i| {
+        const idx: usize = @intCast(rng.nextU64() % NEEDLE_ALPHABET.len);
+        out_buf[i] = NEEDLE_ALPHABET[idx];
+    }
+    return out_buf[0..6];
+}
+
+/// Builds deterministic long-range verbatim key-value copy windows (`distance = 256..400 >> W = 128`)
+/// using `haystack_tokens` as distractor filler.
+/// - `is_eval = false`: uses disjoint training tag namespace & training seed.
+/// - `is_eval = true`: uses disjoint held-out eval tag namespace & held-out seed.
+pub fn buildNeedleTrials(
+    allocator: std.mem.Allocator,
+    tok: *const model.Tokenizer,
+    haystack_tokens: []const u32,
+    num_trials: usize,
+    seq_len: usize,
+    seed: u64,
+    is_eval: bool,
+) !NeedleTrialSet {
+    if (seq_len < 384 or haystack_tokens.len < seq_len) return error.InsufficientTokens;
+
+    const tags: []const []const u8 = if (is_eval) &NEEDLE_EVAL_TAGS else &NEEDLE_TRAIN_TAGS;
+    const trials = try allocator.alloc(NeedleTrial, num_trials);
+    var init_count: usize = 0;
+    errdefer {
+        for (trials[0..init_count]) |t| allocator.free(t.tokens);
+        allocator.free(trials);
+    }
+
+    var rng = DeterministicRng.init(seed);
+    const end_toks = try tok.encode(allocator, ".\n");
+    defer allocator.free(end_toks);
+
+    for (0..num_trials) |ti| {
+        const win = try allocator.alloc(u32, seq_len);
+        errdefer allocator.free(win);
+
+        // Fill entire window from contiguous haystack slice.
+        const max_hay_start = haystack_tokens.len - seq_len;
+        const hay_start: usize = if (max_hay_start > 0) @intCast(rng.nextU64() % max_hay_start) else 0;
+        @memcpy(win, haystack_tokens[hay_start .. hay_start + seq_len]);
+
+        // Pick distinct target tag & distractor tag + distinct 6-char alphanumeric passcodes.
+        const t_tag_idx: usize = @intCast(rng.nextU64() % tags.len);
+        const d_tag_idx: usize = (t_tag_idx + 1 + @as(usize, @intCast(rng.nextU64() % (tags.len - 1)))) % tags.len;
+        var t_code_buf: [6]u8 = undefined;
+        var d_code_buf: [6]u8 = undefined;
+        const t_code = sampleAlphanumCode(&rng, &t_code_buf);
+        const d_code = sampleAlphanumCode(&rng, &d_code_buf);
+
+        var buf_stmt: [128]u8 = undefined;
+        var buf_dist: [128]u8 = undefined;
+        var buf_query: [192]u8 = undefined;
+        var buf_tcode: [16]u8 = undefined;
+        var buf_dcode: [16]u8 = undefined;
+
+        const stmt_pre_txt = std.fmt.bufPrint(&buf_stmt, "\nRemember the record: {s} is", .{tags[t_tag_idx]}) catch unreachable;
+        const dist_pre_txt = std.fmt.bufPrint(&buf_dist, "\nRemember the record: {s} is", .{tags[d_tag_idx]}) catch unreachable;
+        // Include `{s}` >= 16 tokens before `answer_start` so `enc[L]` has causally
+        // encoded the queried key before the meta-context boundary at `answer_start`.
+        const query_pre_txt = std.fmt.bufPrint(&buf_query, "\nLookup {s}: retrieve the exact code recorded earlier in this document for {s}. The value is", .{ tags[t_tag_idx], tags[t_tag_idx] }) catch unreachable;
+        const t_code_txt = std.fmt.bufPrint(&buf_tcode, " {s}", .{t_code}) catch unreachable;
+        const d_code_txt = std.fmt.bufPrint(&buf_dcode, " {s}", .{d_code}) catch unreachable;
+
+        const stmt_pre_toks = try tok.encode(allocator, stmt_pre_txt);
+        defer allocator.free(stmt_pre_toks);
+        const dist_pre_toks = try tok.encode(allocator, dist_pre_txt);
+        defer allocator.free(dist_pre_toks);
+        const query_pre_toks = try tok.encode(allocator, query_pre_txt);
+        defer allocator.free(query_pre_toks);
+        const t_code_toks = try tok.encode(allocator, t_code_txt);
+        defer allocator.free(t_code_toks);
+        const d_code_toks = try tok.encode(allocator, d_code_txt);
+        defer allocator.free(d_code_toks);
+
+        // Place target needle at pos in [16..64] (strictly outside SWA when queried near 384..464!)
+        const needle_pos: usize = 16 + @as(usize, @intCast(rng.nextU64() % 49));
+        var cur = needle_pos;
+        @memcpy(win[cur .. cur + stmt_pre_toks.len], stmt_pre_toks);
+        cur += stmt_pre_toks.len;
+        const needle_code_start = cur;
+        @memcpy(win[cur .. cur + t_code_toks.len], t_code_toks);
+        cur += t_code_toks.len;
+        @memcpy(win[cur .. cur + end_toks.len], end_toks);
+        const needle_end = cur + end_toks.len;
+
+        // Place distractor needle at pos in [128..208] so retrieval must distinguish keys.
+        const dist_pos: usize = @max(needle_end + 16, 128 + @as(usize, @intCast(rng.nextU64() % 65)));
+        const dist_total = dist_pre_toks.len + d_code_toks.len + end_toks.len;
+        if (dist_pos + dist_total < seq_len - 160) {
+            var dc = dist_pos;
+            @memcpy(win[dc .. dc + dist_pre_toks.len], dist_pre_toks);
+            dc += dist_pre_toks.len;
+            @memcpy(win[dc .. dc + d_code_toks.len], d_code_toks);
+            dc += d_code_toks.len;
+            @memcpy(win[dc .. dc + end_toks.len], end_toks);
+        }
+
+        // Place query at pos ensuring distance = answer_start - needle_end in [256..400] (>> W=128)
+        const query_total = query_pre_toks.len + t_code_toks.len + end_toks.len;
+        const min_query_pos = @max(needle_end + 256, 352);
+        const max_query_pos = @min(needle_end + 384, seq_len - query_total - 4);
+        const query_pos: usize = if (max_query_pos > min_query_pos)
+            min_query_pos + @as(usize, @intCast(rng.nextU64() % (max_query_pos - min_query_pos + 1)))
+        else
+            min_query_pos;
+
+        var qc = query_pos;
+        @memcpy(win[qc .. qc + query_pre_toks.len], query_pre_toks);
+        qc += query_pre_toks.len;
+        const answer_start = qc;
+        @memcpy(win[qc .. qc + t_code_toks.len], t_code_toks);
+        qc += t_code_toks.len;
+        @memcpy(win[qc .. qc + end_toks.len], end_toks);
+
+        trials[ti] = .{
+            .tokens = win,
+            .needle_code_start = needle_code_start,
+            .needle_code_len = t_code_toks.len,
+            .answer_start = answer_start,
+            .answer_len = t_code_toks.len,
+            .distance = answer_start - needle_end,
+        };
+        init_count += 1;
+    }
+
+    return .{
+        .allocator = allocator,
+        .trials = trials,
+    };
+}
+
+/// Evaluates Exact Verbatim Needle-in-a-Haystack / Key-Value Copy accuracy, NLL, and `enc[L]` routing hit rate on GPU.
+pub fn evalNeedleTrialsMetal(
+    engine: *MetalDistillEngine,
+    trials: []const NeedleTrial,
+    eval_batch_size: usize,
+    sparse_recall_k_override: ?u32,
+) Error!NeedleEvalMetrics {
+    if (trials.len == 0) {
+        return .{
+            .num_trials = 0,
+            .total_answer_tokens = 0,
+            .needle_nll = 0.0,
+            .needle_ppl = 1.0,
+            .token_exact_acc = 0.0,
+            .full_exact_acc = 0.0,
+            .routing_hit_rate = 0.0,
+            .min_distance = 0,
+            .max_distance = 0,
+            .mean_distance = 0.0,
+        };
+    }
+
+    const bs = @max(eval_batch_size, 1);
+    const vocab_size = engine.config.vocab_size;
+    const meta_stride = try engine.config.cumStride(engine.config.num_levels);
+    const dummy_mask = TrainableMask{};
+    const d_cfg = DistillLossConfig{
+        .lambda_ce = 1.0,
+        .lambda_kl = 0.0,
+        .temperature = 1.0,
+    };
+
+    const batch_slices = try engine.allocator.alloc([]const u32, bs);
+    defer engine.allocator.free(batch_slices);
+
+    var total_nll: f64 = 0.0;
+    var total_answer_tokens: usize = 0;
+    var token_matches: usize = 0;
+    var full_matches: usize = 0;
+    var routing_hits: usize = 0;
+    var min_dist: usize = std.math.maxInt(usize);
+    var max_dist: usize = 0;
+    var sum_dist: usize = 0;
+
+    var idx: usize = 0;
+    while (idx < trials.len) {
+        const end = @min(idx + bs, trials.len);
+        const cur_bs = end - idx;
+        for (0..cur_bs) |bi| {
+            batch_slices[bi] = trials[idx + bi].tokens;
+        }
+        _ = try engine.forwardBackwardBatchDistillEx(
+            batch_slices[0..cur_bs],
+            &dummy_mask,
+            .none,
+            d_cfg,
+            0.0,
+            false,
+            .{ .sparse_recall_top_k_override = sparse_recall_k_override },
+        );
+
+        const logits_all = engine.last_logits_view.?.data;
+        const seq_len = trials[idx].tokens.len;
+        const sel_counts_opt = engine.last_recall_sel_counts;
+        const sel_blocks_opt = engine.last_recall_sel_blocks;
+        const num_metas = engine.last_recall_num_metas;
+        const max_k = engine.last_recall_max_k;
+
+        for (0..cur_bs) |bi| {
+            const tr = trials[idx + bi];
+            if (tr.distance < min_dist) min_dist = tr.distance;
+            if (tr.distance > max_dist) max_dist = tr.distance;
+            sum_dist += tr.distance;
+
+            var all_exact = true;
+            for (0..tr.answer_len) |j| {
+                // Under Convention P, logits[p] predicts tokens[p] (conditioned on tokens[0..p-1]).
+                const pos_pred = tr.answer_start + j;
+                const tgt_tok = tr.tokens[tr.answer_start + j];
+                const row = logits_all[(bi * seq_len + pos_pred) * vocab_size ..][0..vocab_size];
+
+                var max_val: f32 = -std.math.inf(f32);
+                var argmax_id: u32 = 0;
+                for (row, 0..) |v, vi| {
+                    if (v > max_val) {
+                        max_val = v;
+                        argmax_id = @intCast(vi);
+                    }
+                }
+                var sum_exp: f64 = 0.0;
+                for (row) |v| {
+                    sum_exp += @exp(@as(f64, @floatCast(v - max_val)));
+                }
+                const log_p = @as(f64, @floatCast(row[tgt_tok] - max_val)) - @log(sum_exp);
+                total_nll += -log_p;
+                total_answer_tokens += 1;
+                if (argmax_id == tgt_tok) {
+                    token_matches += 1;
+                } else {
+                    all_exact = false;
+                }
+            }
+            if (all_exact and tr.answer_len > 0) full_matches += 1;
+
+            // Check whether enc[L] routed ANY block overlapping the target needle code at `answer_start`'s meta-context.
+            if (sel_counts_opt != null and sel_blocks_opt != null and max_k > 0) {
+                const q_meta = tr.answer_start / meta_stride;
+                const n_blk_start = tr.needle_code_start / meta_stride;
+                const n_blk_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride;
+                if (q_meta < num_metas) {
+                    const sel_k = sel_counts_opt.?.data[bi * num_metas + q_meta];
+                    const blk_slice = sel_blocks_opt.?.data[(bi * num_metas + q_meta) * max_k ..][0..sel_k];
+                    var hit = false;
+                    for (blk_slice) |m| {
+                        if (m >= n_blk_start and m <= n_blk_end) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (hit) routing_hits += 1;
+                }
+            }
+        }
+        idx = end;
+    }
+
+    const mean_nll = if (total_answer_tokens > 0) total_nll / @as(f64, @floatFromInt(total_answer_tokens)) else 0.0;
+    return .{
+        .num_trials = trials.len,
+        .total_answer_tokens = total_answer_tokens,
+        .needle_nll = mean_nll,
+        .needle_ppl = @exp(mean_nll),
+        .token_exact_acc = if (total_answer_tokens > 0) @as(f64, @floatFromInt(token_matches)) / @as(f64, @floatFromInt(total_answer_tokens)) else 0.0,
+        .full_exact_acc = @as(f64, @floatFromInt(full_matches)) / @as(f64, @floatFromInt(trials.len)),
+        .routing_hit_rate = @as(f64, @floatFromInt(routing_hits)) / @as(f64, @floatFromInt(trials.len)),
+        .min_distance = min_dist,
+        .max_distance = max_dist,
+        .mean_distance = @as(f64, @floatFromInt(sum_dist)) / @as(f64, @floatFromInt(trials.len)),
     };
 }

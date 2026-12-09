@@ -18,6 +18,7 @@ pub const ARCH_TAG = schema.ARCH_TAG;
 pub const DEFAULT_SPEC_VERSION = schema.DEFAULT_SPEC_VERSION;
 pub const MAX_LEVELS = schema.MAX_LEVELS;
 pub const MAX_MTP_HEADS = schema.MAX_MTP_HEADS;
+pub const MAX_SPARSE_RECALL_K = schema.MAX_SPARSE_RECALL_K;
 pub const MAX_TENSOR_NAME_LEN = schema.MAX_TENSOR_NAME_LEN;
 pub const UNUSED_VISION_TOKEN_ID = schema.UNUSED_VISION_TOKEN_ID;
 pub const FLAG_IS_SYNTHETIC_FIXTURE = schema.FLAG_IS_SYNTHETIC_FIXTURE;
@@ -25,6 +26,7 @@ pub const FLAG_HAS_VISION_TOWER = schema.FLAG_HAS_VISION_TOWER;
 pub const FLAG_HAS_SWA_WINDOW = schema.FLAG_HAS_SWA_WINDOW;
 pub const FLAG_HAS_LOOPED_TOP_ENCODER = schema.FLAG_HAS_LOOPED_TOP_ENCODER;
 pub const FLAG_HAS_MTP_HEADS = schema.FLAG_HAS_MTP_HEADS;
+pub const FLAG_HAS_SPARSE_RECALL = schema.FLAG_HAS_SPARSE_RECALL;
 
 pub const ModelIoError = schema.ModelIoError;
 pub const ChunkerType = schema.ChunkerType;

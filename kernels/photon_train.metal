@@ -169,6 +169,36 @@ struct MtpCeTopkKlParams {
     uint _pad1;
 };
 
+struct BatchedRecallRopeParams {
+    uint num_seqs;
+    uint num_blocks;
+    uint block_len;
+    uint rope_base;
+    uint n_heads;
+    uint head_dim;
+    float rope_theta;
+    float dir;
+};
+
+struct BatchedSwaRecallAttnParams {
+    uint num_seqs;
+    uint num_chunks;
+    uint prefix_len;
+    uint chunk_size;
+    uint num_tokens;
+    uint swa_window;
+    uint meta_stride;
+    uint num_metas;
+    uint max_k;
+    uint max_elig_blocks;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint save_probs;
+    float scale;
+    uint _pad;
+};
+
 // ---------------------------------------------------------------------------
 // 1. Forward Tiled SIMD-group GEMM:
 //    Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]
@@ -3072,5 +3102,714 @@ kernel void mtp_ce_topk_kl_f32(
             }
         }
         row_kl_out[tg_id] = kl;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 26. Batched Recall-Block RoPE Forward & Backward (ADR-0006)
+//     Grid: (half_dim, n_heads, num_seqs * num_blocks * block_len)
+//     Block `m` (`0..num_blocks-1`) token `b` (`0..block_len-1`) uses exact global
+//     RoPE position `m * block_len + b + rope_base` (`dir = +1.0f` fwd, `-1.0f` bwd).
+// ---------------------------------------------------------------------------
+
+kernel void batched_recall_block_rope_f32(
+    device float* data [[buffer(0)]],
+    constant BatchedRecallRopeParams& params [[buffer(1)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint half_dim = params.head_dim >> 1;
+    const uint pair_idx = gid.x;
+    const uint head_idx = gid.y;
+    const uint flat_row = gid.z;
+    const uint total_rows = params.num_seqs * params.num_blocks * params.block_len;
+    if (pair_idx >= half_dim || head_idx >= params.n_heads || flat_row >= total_rows) {
+        return;
+    }
+
+    const uint blk_rows = params.num_blocks * params.block_len;
+    const uint row_in_seq = flat_row % blk_rows;
+    const uint m = row_in_seq / params.block_len;
+    const uint b = row_in_seq % params.block_len;
+    const float pos = float(m * params.block_len + b + params.rope_base);
+
+    const float exponent = float(2u * pair_idx) / float(params.head_dim);
+    const float inv_freq = 1.0f / pow(params.rope_theta, exponent);
+    const float angle = pos * inv_freq;
+    const float cos_a = cos(angle);
+    const float sin_a = sin(angle) * params.dir;
+
+    const size_t base = ((size_t)flat_row * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
+    const float x0 = data[base + pair_idx];
+    const float x1 = data[base + pair_idx + half_dim];
+    data[base + pair_idx] = x0 * cos_a - x1 * sin_a;
+    data[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+}
+
+// ---------------------------------------------------------------------------
+// 27. 3-Region Split-Attention SWA + Sparse Fine-Block Recall Forward (ADR-0006)
+//     Grid: tg_grid = (seq_rows, n_heads, num_seqs), tg = (32, 1, 1).
+//     Saved `attn_probs` layout: `[num_seqs, n_heads, seq_rows, max_keys]`
+//     where `max_keys = prefix_len + max_k * meta_stride + swa_window + 1`.
+// ---------------------------------------------------------------------------
+
+kernel void batched_swa_recall_attn_fwd_f32(
+    device const float* q_rot [[buffer(0)]],
+    device const float* k_rot [[buffer(1)]],
+    device const float* v_buf [[buffer(2)]],
+    device const float* recall_k [[buffer(3)]],
+    device const float* recall_v [[buffer(4)]],
+    device const uint* meta_sel_counts [[buffer(5)]],
+    device const uint* meta_sel_blocks [[buffer(6)]],
+    device float* ctx_buf [[buffer(7)]],
+    device float* attn_probs [[buffer(8)]],
+    constant BatchedSwaRecallAttnParams& params [[buffer(9)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id.x;
+    const uint head = tg_id.y;
+    const uint s_idx = tg_id.z;
+    const uint pref_rows = params.num_chunks * params.prefix_len;
+    const uint seq_rows = pref_rows + params.num_tokens;
+    if (row >= seq_rows || head >= params.n_heads || s_idx >= params.num_seqs) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint n_heads = params.n_heads;
+    const uint n_kv_heads = params.n_kv_heads;
+    const uint group_size = n_heads / n_kv_heads;
+    const uint kv_h = head / group_size;
+    const uint max_keys = params.prefix_len + params.max_k * params.meta_stride + params.swa_window + 1u;
+
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_rows * (size_t)n_heads * (size_t)head_dim;
+    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_rows * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t recall_seq_rows = (size_t)params.max_elig_blocks * (size_t)params.meta_stride;
+    const size_t recall_seq_base = (size_t)s_idx * recall_seq_rows * (size_t)n_kv_heads * (size_t)head_dim;
+
+    const size_t q_row_off = q_seq_base + ((size_t)row * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+    device const float* q_vec = q_rot + q_row_off;
+    device float* out_vec = ctx_buf + q_row_off;
+
+    const size_t prob_base =
+        (((size_t)s_idx * (size_t)n_heads + (size_t)head) * (size_t)seq_rows + (size_t)row) * (size_t)max_keys;
+
+    const bool is_pref = (row < pref_rows);
+    uint k_chunk = 0u;
+    uint num_pref_keys = 0u;
+    uint g_meta = 0u;
+    uint num_recall_keys = 0u;
+    uint tok_q_start = 0u;
+    uint num_tok_keys = 0u;
+    if (is_pref) {
+        k_chunk = row / params.prefix_len;
+        const uint r = row % params.prefix_len;
+        num_pref_keys = r + 1u;
+    } else {
+        const uint p = row - pref_rows;
+        k_chunk = p / params.chunk_size;
+        num_pref_keys = params.prefix_len;
+        g_meta = p / params.meta_stride;
+        const uint sel_k = meta_sel_counts[(size_t)s_idx * (size_t)params.num_metas + (size_t)g_meta];
+        num_recall_keys = sel_k * params.meta_stride;
+        tok_q_start = (p > params.swa_window) ? (p - params.swa_window) : 0u;
+        num_tok_keys = p - tok_q_start + 1u;
+    }
+    const uint pref_plus_recall = num_pref_keys + num_recall_keys;
+    const uint total_keys = pref_plus_recall + num_tok_keys;
+    const uint pref_key_base = k_chunk * params.prefix_len;
+    const size_t meta_blk_base = ((size_t)s_idx * (size_t)params.num_metas + (size_t)g_meta) * (size_t)params.max_k;
+
+    float q_reg[8];
+    float out_reg[8];
+    const uint n_regs = (head_dim <= 256u) ? ((head_dim + 31u) >> 5) : 0u;
+    for (uint r = 0u; r < n_regs; ++r) {
+        const uint d = lane + r * 32u;
+        q_reg[r] = (d < head_dim) ? q_vec[d] : 0.0f;
+        out_reg[r] = 0.0f;
+    }
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    for (uint ki = 0u; ki < total_keys; ++ki) {
+        device const float* k_vec;
+        if (ki < num_pref_keys) {
+            const uint k_row = pref_key_base + ki;
+            k_vec = k_rot + kv_seq_base + ((size_t)k_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+        } else if (ki < pref_plus_recall) {
+            const uint ri = ki - num_pref_keys;
+            const uint bi = ri / params.meta_stride;
+            const uint b = ri % params.meta_stride;
+            const uint m = meta_sel_blocks[meta_blk_base + (size_t)bi];
+            const size_t r_row = (size_t)m * (size_t)params.meta_stride + (size_t)b;
+            k_vec = recall_k + recall_seq_base + (r_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+        } else {
+            const uint k_row = pref_rows + tok_q_start + (ki - pref_plus_recall);
+            k_vec = k_rot + kv_seq_base + ((size_t)k_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+        }
+        float partial = 0.0f;
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) partial += q_reg[r] * k_vec[d];
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                partial += q_vec[d] * k_vec[d];
+            }
+        }
+        const float s = simd_sum(partial) * params.scale;
+        const float m_new = max(m_val, s);
+        l_val = l_val * exp(m_val - m_new) + exp(s - m_new);
+        m_val = m_new;
+    }
+    const float inv_sum = 1.0f / l_val;
+
+    if (n_regs == 0u) {
+        for (uint d = lane; d < head_dim; d += 32u) out_vec[d] = 0.0f;
+    }
+    for (uint ki = 0u; ki < total_keys; ++ki) {
+        device const float* k_vec;
+        device const float* v_vec;
+        if (ki < num_pref_keys) {
+            const uint k_row = pref_key_base + ki;
+            const size_t kv_off = kv_seq_base + ((size_t)k_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            k_vec = k_rot + kv_off;
+            v_vec = v_buf + kv_off;
+        } else if (ki < pref_plus_recall) {
+            const uint ri = ki - num_pref_keys;
+            const uint bi = ri / params.meta_stride;
+            const uint b = ri % params.meta_stride;
+            const uint m = meta_sel_blocks[meta_blk_base + (size_t)bi];
+            const size_t r_row = (size_t)m * (size_t)params.meta_stride + (size_t)b;
+            const size_t kv_off = recall_seq_base + (r_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            k_vec = recall_k + kv_off;
+            v_vec = recall_v + kv_off;
+        } else {
+            const uint k_row = pref_rows + tok_q_start + (ki - pref_plus_recall);
+            const size_t kv_off = kv_seq_base + ((size_t)k_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            k_vec = k_rot + kv_off;
+            v_vec = v_buf + kv_off;
+        }
+        float partial = 0.0f;
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) partial += q_reg[r] * k_vec[d];
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                partial += q_vec[d] * k_vec[d];
+            }
+        }
+        const float s = simd_sum(partial) * params.scale;
+        const float prob = exp(s - m_val) * inv_sum;
+        if (params.save_probs != 0u && lane == 0u) {
+            attn_probs[prob_base + ki] = prob;
+        }
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) out_reg[r] += prob * v_vec[d];
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                out_vec[d] += prob * v_vec[d];
+            }
+        }
+    }
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < head_dim) out_vec[d] = out_reg[r];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 28a. 3-Region SWA + Recall Attention Backward: dQ + dot_pd (ADR-0006)
+//      Grid: tg_grid = (seq_rows, n_heads, num_seqs), tg = (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void batched_swa_recall_attn_bwd_dq_f32(
+    device const float* k_rot [[buffer(0)]],
+    device const float* v_buf [[buffer(1)]],
+    device const float* recall_k [[buffer(2)]],
+    device const float* recall_v [[buffer(3)]],
+    device const uint* meta_sel_counts [[buffer(4)]],
+    device const uint* meta_sel_blocks [[buffer(5)]],
+    device const float* attn_probs [[buffer(6)]],
+    device const float* ctx_buf [[buffer(7)]],
+    device const float* d_ctx [[buffer(8)]],
+    device float* dq [[buffer(9)]],
+    device float* dot_pd_out [[buffer(10)]],
+    constant BatchedSwaRecallAttnParams& params [[buffer(11)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id.x;
+    const uint head = tg_id.y;
+    const uint s_idx = tg_id.z;
+    const uint pref_rows = params.num_chunks * params.prefix_len;
+    const uint seq_rows = pref_rows + params.num_tokens;
+    if (row >= seq_rows || head >= params.n_heads || s_idx >= params.num_seqs) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint n_heads = params.n_heads;
+    const uint n_kv_heads = params.n_kv_heads;
+    const uint group_size = n_heads / n_kv_heads;
+    const uint kv_h = head / group_size;
+    const uint max_keys = params.prefix_len + params.max_k * params.meta_stride + params.swa_window + 1u;
+
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_rows * (size_t)n_heads * (size_t)head_dim;
+    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_rows * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t recall_seq_rows = (size_t)params.max_elig_blocks * (size_t)params.meta_stride;
+    const size_t recall_seq_base = (size_t)s_idx * recall_seq_rows * (size_t)n_kv_heads * (size_t)head_dim;
+
+    const size_t q_row_off = q_seq_base + ((size_t)row * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+    device const float* do_vec = d_ctx + q_row_off;
+    device const float* ctx_vec = ctx_buf + q_row_off;
+    device float* dq_vec = dq + q_row_off;
+
+    const size_t prob_base =
+        (((size_t)s_idx * (size_t)n_heads + (size_t)head) * (size_t)seq_rows + (size_t)row) * (size_t)max_keys;
+
+    float do_reg[8];
+    float dq_reg[8];
+    const uint n_regs = (head_dim <= 256u) ? ((head_dim + 31u) >> 5) : 0u;
+    float dot_pd_partial = 0.0f;
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            const float dv_val = (d < head_dim) ? do_vec[d] : 0.0f;
+            do_reg[r] = dv_val;
+            dq_reg[r] = 0.0f;
+            if (d < head_dim) dot_pd_partial += dv_val * ctx_vec[d];
+        }
+    } else {
+        for (uint d = lane; d < head_dim; d += 32u) {
+            dot_pd_partial += do_vec[d] * ctx_vec[d];
+            dq_vec[d] = 0.0f;
+        }
+    }
+    const float dot_pd = simd_sum(dot_pd_partial);
+    if (lane == 0u) {
+        dot_pd_out[((size_t)s_idx * (size_t)seq_rows + (size_t)row) * (size_t)n_heads + (size_t)head] = dot_pd;
+    }
+
+    const bool is_pref = (row < pref_rows);
+    uint k_chunk = 0u;
+    uint num_pref_keys = 0u;
+    uint g_meta = 0u;
+    uint num_recall_keys = 0u;
+    uint tok_q_start = 0u;
+    uint num_tok_keys = 0u;
+    if (is_pref) {
+        k_chunk = row / params.prefix_len;
+        const uint r = row % params.prefix_len;
+        num_pref_keys = r + 1u;
+    } else {
+        const uint p = row - pref_rows;
+        k_chunk = p / params.chunk_size;
+        num_pref_keys = params.prefix_len;
+        g_meta = p / params.meta_stride;
+        const uint sel_k = meta_sel_counts[(size_t)s_idx * (size_t)params.num_metas + (size_t)g_meta];
+        num_recall_keys = sel_k * params.meta_stride;
+        tok_q_start = (p > params.swa_window) ? (p - params.swa_window) : 0u;
+        num_tok_keys = p - tok_q_start + 1u;
+    }
+    const uint pref_plus_recall = num_pref_keys + num_recall_keys;
+    const uint total_keys = pref_plus_recall + num_tok_keys;
+    const uint pref_key_base = k_chunk * params.prefix_len;
+    const size_t meta_blk_base = ((size_t)s_idx * (size_t)params.num_metas + (size_t)g_meta) * (size_t)params.max_k;
+
+    for (uint ki = 0u; ki < total_keys; ++ki) {
+        device const float* k_vec;
+        device const float* v_vec;
+        if (ki < num_pref_keys) {
+            const uint k_row = pref_key_base + ki;
+            const size_t kv_off = kv_seq_base + ((size_t)k_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            k_vec = k_rot + kv_off;
+            v_vec = v_buf + kv_off;
+        } else if (ki < pref_plus_recall) {
+            const uint ri = ki - num_pref_keys;
+            const uint bi = ri / params.meta_stride;
+            const uint b = ri % params.meta_stride;
+            const uint m = meta_sel_blocks[meta_blk_base + (size_t)bi];
+            const size_t r_row = (size_t)m * (size_t)params.meta_stride + (size_t)b;
+            const size_t kv_off = recall_seq_base + (r_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            k_vec = recall_k + kv_off;
+            v_vec = recall_v + kv_off;
+        } else {
+            const uint k_row = pref_rows + tok_q_start + (ki - pref_plus_recall);
+            const size_t kv_off = kv_seq_base + ((size_t)k_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+            k_vec = k_rot + kv_off;
+            v_vec = v_buf + kv_off;
+        }
+        const float prob = attn_probs[prob_base + ki];
+
+        float dp_partial = 0.0f;
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) dp_partial += do_reg[r] * v_vec[d];
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                dp_partial += do_vec[d] * v_vec[d];
+            }
+        }
+        const float dp = simd_sum(dp_partial);
+        const float d_score = prob * (dp - dot_pd) * params.scale;
+
+        if (n_regs > 0u) {
+            for (uint r = 0u; r < n_regs; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < head_dim) dq_reg[r] += d_score * k_vec[d];
+            }
+        } else {
+            for (uint d = lane; d < head_dim; d += 32u) {
+                dq_vec[d] += d_score * k_vec[d];
+            }
+        }
+    }
+
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < head_dim) dq_vec[d] = dq_reg[r];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 28b. 3-Region SWA + Recall Attention Backward: dK + dV for Region 1 (Prefix)
+//      and Region 3 (SWA Tokens) — Zero Atomics! (ADR-0006)
+//      Grid: tg_grid = (seq_rows, n_kv_heads, num_seqs), tg = (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void batched_swa_recall_attn_bwd_dkv_f32(
+    device const float* q_rot [[buffer(0)]],
+    device const float* v_buf [[buffer(1)]],
+    device const uint* meta_sel_counts [[buffer(2)]],
+    device const float* attn_probs [[buffer(3)]],
+    device const float* d_ctx [[buffer(4)]],
+    device const float* dot_pd_buf [[buffer(5)]],
+    device float* dk [[buffer(6)]],
+    device float* dv [[buffer(7)]],
+    constant BatchedSwaRecallAttnParams& params [[buffer(8)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint k_row = tg_id.x;
+    const uint kv_h = tg_id.y;
+    const uint s_idx = tg_id.z;
+    const uint pref_rows = params.num_chunks * params.prefix_len;
+    const uint seq_rows = pref_rows + params.num_tokens;
+    if (k_row >= seq_rows || kv_h >= params.n_kv_heads || s_idx >= params.num_seqs) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint n_heads = params.n_heads;
+    const uint n_kv_heads = params.n_kv_heads;
+    const uint group_size = n_heads / n_kv_heads;
+    const uint max_keys = params.prefix_len + params.max_k * params.meta_stride + params.swa_window + 1u;
+
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_rows * (size_t)n_heads * (size_t)head_dim;
+    const size_t kv_seq_base = (size_t)s_idx * (size_t)seq_rows * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t kv_row_off = kv_seq_base + ((size_t)k_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+    device const float* v_vec = v_buf + kv_row_off;
+    device float* dk_vec = dk + kv_row_off;
+    device float* dv_vec = dv + kv_row_off;
+
+    float v_reg[8];
+    float dk_reg[8];
+    float dv_reg[8];
+    const uint n_regs = (head_dim <= 256u) ? ((head_dim + 31u) >> 5) : 0u;
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            v_reg[r] = (d < head_dim) ? v_vec[d] : 0.0f;
+            dk_reg[r] = 0.0f;
+            dv_reg[r] = 0.0f;
+        }
+    } else {
+        for (uint d = lane; d < head_dim; d += 32u) {
+            dk_vec[d] = 0.0f;
+            dv_vec[d] = 0.0f;
+        }
+    }
+
+    const bool is_pref_key = (k_row < pref_rows);
+
+    for (uint h_off = 0u; h_off < group_size; ++h_off) {
+        const uint head = kv_h * group_size + h_off;
+        const size_t head_prob_base =
+            ((size_t)s_idx * (size_t)n_heads + (size_t)head) * (size_t)seq_rows * (size_t)max_keys;
+
+        if (is_pref_key) {
+            const uint k_chunk = k_row / params.prefix_len;
+            const uint kr = k_row % params.prefix_len;
+
+            for (uint qr = kr; qr < params.prefix_len; ++qr) {
+                const uint q_row = k_chunk * params.prefix_len + qr;
+                const size_t q_row_off = q_seq_base + ((size_t)q_row * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+                device const float* q_vec = q_rot + q_row_off;
+                device const float* do_vec = d_ctx + q_row_off;
+                const float prob = attn_probs[head_prob_base + (size_t)q_row * (size_t)max_keys + (size_t)kr];
+                const float dot_pd = dot_pd_buf[((size_t)s_idx * (size_t)seq_rows + (size_t)q_row) * (size_t)n_heads + (size_t)head];
+
+                float dp_partial = 0.0f;
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) dp_partial += do_vec[d] * v_reg[r];
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) dp_partial += do_vec[d] * v_vec[d];
+                }
+                const float d_score = prob * (simd_sum(dp_partial) - dot_pd) * params.scale;
+
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) {
+                            dv_reg[r] += prob * do_vec[d];
+                            dk_reg[r] += d_score * q_vec[d];
+                        }
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) {
+                        dv_vec[d] += prob * do_vec[d];
+                        dk_vec[d] += d_score * q_vec[d];
+                    }
+                }
+            }
+
+            const uint p_start = k_chunk * params.chunk_size;
+            const uint p_end = min(params.num_tokens, (k_chunk + 1u) * params.chunk_size);
+            for (uint p = p_start; p < p_end; ++p) {
+                const uint q_row = pref_rows + p;
+                const size_t q_row_off = q_seq_base + ((size_t)q_row * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+                device const float* q_vec = q_rot + q_row_off;
+                device const float* do_vec = d_ctx + q_row_off;
+                const float prob = attn_probs[head_prob_base + (size_t)q_row * (size_t)max_keys + (size_t)kr];
+                const float dot_pd = dot_pd_buf[((size_t)s_idx * (size_t)seq_rows + (size_t)q_row) * (size_t)n_heads + (size_t)head];
+
+                float dp_partial = 0.0f;
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) dp_partial += do_vec[d] * v_reg[r];
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) dp_partial += do_vec[d] * v_vec[d];
+                }
+                const float d_score = prob * (simd_sum(dp_partial) - dot_pd) * params.scale;
+
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) {
+                            dv_reg[r] += prob * do_vec[d];
+                            dk_reg[r] += d_score * q_vec[d];
+                        }
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) {
+                        dv_vec[d] += prob * do_vec[d];
+                        dk_vec[d] += d_score * q_vec[d];
+                    }
+                }
+            }
+        } else {
+            const uint q_pos = k_row - pref_rows;
+            const uint p_end_excl = min(params.num_tokens, q_pos + params.swa_window + 1u);
+            for (uint p = q_pos; p < p_end_excl; ++p) {
+                const uint q_row = pref_rows + p;
+                const uint g_meta = p / params.meta_stride;
+                const uint sel_k = meta_sel_counts[(size_t)s_idx * (size_t)params.num_metas + (size_t)g_meta];
+                const uint p_q_start = (p > params.swa_window) ? (p - params.swa_window) : 0u;
+                const uint prob_ki = params.prefix_len + sel_k * params.meta_stride + (q_pos - p_q_start);
+                const size_t q_row_off = q_seq_base + ((size_t)q_row * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+                device const float* q_vec = q_rot + q_row_off;
+                device const float* do_vec = d_ctx + q_row_off;
+                const float prob = attn_probs[head_prob_base + (size_t)q_row * (size_t)max_keys + (size_t)prob_ki];
+                const float dot_pd = dot_pd_buf[((size_t)s_idx * (size_t)seq_rows + (size_t)q_row) * (size_t)n_heads + (size_t)head];
+
+                float dp_partial = 0.0f;
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) dp_partial += do_vec[d] * v_reg[r];
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) dp_partial += do_vec[d] * v_vec[d];
+                }
+                const float d_score = prob * (simd_sum(dp_partial) - dot_pd) * params.scale;
+
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) {
+                            dv_reg[r] += prob * do_vec[d];
+                            dk_reg[r] += d_score * q_vec[d];
+                        }
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) {
+                        dv_vec[d] += prob * do_vec[d];
+                        dk_vec[d] += d_score * q_vec[d];
+                    }
+                }
+            }
+        }
+    }
+
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < head_dim) {
+                dk_vec[d] = dk_reg[r];
+                dv_vec[d] = dv_reg[r];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 28c. 3-Region SWA + Recall Attention Backward: dK_recall + dV_recall
+//      for Region 2 (Selected Historical Fine Blocks) — Zero Atomics! (ADR-0006)
+//      Grid: tg_grid = (max_elig_blocks * meta_stride, n_kv_heads, num_seqs), tg = (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void batched_swa_recall_attn_bwd_drecall_kv_f32(
+    device const float* q_rot [[buffer(0)]],
+    device const float* recall_v [[buffer(1)]],
+    device const uint* meta_sel_counts [[buffer(2)]],
+    device const uint* meta_sel_blocks [[buffer(3)]],
+    device const float* attn_probs [[buffer(4)]],
+    device const float* d_ctx [[buffer(5)]],
+    device const float* dot_pd_buf [[buffer(6)]],
+    device float* d_recall_k [[buffer(7)]],
+    device float* d_recall_v [[buffer(8)]],
+    constant BatchedSwaRecallAttnParams& params [[buffer(9)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint r_row = tg_id.x;
+    const uint kv_h = tg_id.y;
+    const uint s_idx = tg_id.z;
+    const uint recall_seq_rows = params.max_elig_blocks * params.meta_stride;
+    if (r_row >= recall_seq_rows || kv_h >= params.n_kv_heads || s_idx >= params.num_seqs) {
+        return;
+    }
+
+    const uint pref_rows = params.num_chunks * params.prefix_len;
+    const uint seq_rows = pref_rows + params.num_tokens;
+    const uint head_dim = params.head_dim;
+    const uint n_heads = params.n_heads;
+    const uint n_kv_heads = params.n_kv_heads;
+    const uint group_size = n_heads / n_kv_heads;
+    const uint max_keys = params.prefix_len + params.max_k * params.meta_stride + params.swa_window + 1u;
+
+    const uint m_blk = r_row / params.meta_stride;
+    const uint b_tok = r_row % params.meta_stride;
+
+    const size_t q_seq_base = (size_t)s_idx * (size_t)seq_rows * (size_t)n_heads * (size_t)head_dim;
+    const size_t recall_seq_base = (size_t)s_idx * (size_t)recall_seq_rows * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t rv_row_off = recall_seq_base + ((size_t)r_row * (size_t)n_kv_heads + (size_t)kv_h) * (size_t)head_dim;
+    device const float* v_vec = recall_v + rv_row_off;
+    device float* dk_vec = d_recall_k + rv_row_off;
+    device float* dv_vec = d_recall_v + rv_row_off;
+
+    float v_reg[8];
+    float dk_reg[8];
+    float dv_reg[8];
+    const uint n_regs = (head_dim <= 256u) ? ((head_dim + 31u) >> 5) : 0u;
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            v_reg[r] = (d < head_dim) ? v_vec[d] : 0.0f;
+            dk_reg[r] = 0.0f;
+            dv_reg[r] = 0.0f;
+        }
+    } else {
+        for (uint d = lane; d < head_dim; d += 32u) {
+            dk_vec[d] = 0.0f;
+            dv_vec[d] = 0.0f;
+        }
+    }
+
+    for (uint g = 0u; g < params.num_metas; ++g) {
+        const uint sel_k = meta_sel_counts[(size_t)s_idx * (size_t)params.num_metas + (size_t)g];
+        if (sel_k == 0u) continue;
+        const size_t blk_base = ((size_t)s_idx * (size_t)params.num_metas + (size_t)g) * (size_t)params.max_k;
+        uint found_bi = 0xFFFFFFFFu;
+        for (uint bi = 0u; bi < sel_k; ++bi) {
+            if (meta_sel_blocks[blk_base + (size_t)bi] == m_blk) {
+                found_bi = bi;
+                break;
+            }
+        }
+        if (found_bi == 0xFFFFFFFFu) continue;
+
+        const uint prob_ki = params.prefix_len + found_bi * params.meta_stride + b_tok;
+        const uint p_start = g * params.meta_stride;
+        const uint p_end = min(params.num_tokens, (g + 1u) * params.meta_stride);
+
+        for (uint h_off = 0u; h_off < group_size; ++h_off) {
+            const uint head = kv_h * group_size + h_off;
+            const size_t head_prob_base =
+                ((size_t)s_idx * (size_t)n_heads + (size_t)head) * (size_t)seq_rows * (size_t)max_keys;
+
+            for (uint p = p_start; p < p_end; ++p) {
+                const uint q_row = pref_rows + p;
+                const size_t q_row_off = q_seq_base + ((size_t)q_row * (size_t)n_heads + (size_t)head) * (size_t)head_dim;
+                device const float* q_vec = q_rot + q_row_off;
+                device const float* do_vec = d_ctx + q_row_off;
+                const float prob = attn_probs[head_prob_base + (size_t)q_row * (size_t)max_keys + (size_t)prob_ki];
+                const float dot_pd = dot_pd_buf[((size_t)s_idx * (size_t)seq_rows + (size_t)q_row) * (size_t)n_heads + (size_t)head];
+
+                float dp_partial = 0.0f;
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) dp_partial += do_vec[d] * v_reg[r];
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) dp_partial += do_vec[d] * v_vec[d];
+                }
+                const float d_score = prob * (simd_sum(dp_partial) - dot_pd) * params.scale;
+
+                if (n_regs > 0u) {
+                    for (uint r = 0u; r < n_regs; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < head_dim) {
+                            dv_reg[r] += prob * do_vec[d];
+                            dk_reg[r] += d_score * q_vec[d];
+                        }
+                    }
+                } else {
+                    for (uint d = lane; d < head_dim; d += 32u) {
+                        dv_vec[d] += prob * do_vec[d];
+                        dk_vec[d] += d_score * q_vec[d];
+                    }
+                }
+            }
+        }
+    }
+
+    if (n_regs > 0u) {
+        for (uint r = 0u; r < n_regs; ++r) {
+            const uint d = lane + r * 32u;
+            if (d < head_dim) {
+                dk_vec[d] = dk_reg[r];
+                dv_vec[d] = dv_reg[r];
+            }
+        }
     }
 }

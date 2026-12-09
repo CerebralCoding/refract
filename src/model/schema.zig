@@ -21,6 +21,7 @@ pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
 
 pub const MAX_LEVELS: usize = 8;
 pub const MAX_MTP_HEADS: u32 = 16;
+pub const MAX_SPARSE_RECALL_K: u32 = 64;
 pub const MAX_TENSOR_NAME_LEN: usize = 128;
 pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 
@@ -29,10 +30,11 @@ pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 1;
 pub const FLAG_HAS_SWA_WINDOW: u32 = 1 << 2;
 pub const FLAG_HAS_LOOPED_TOP_ENCODER: u32 = 1 << 3;
 pub const FLAG_HAS_MTP_HEADS: u32 = 1 << 4;
+pub const FLAG_HAS_SPARSE_RECALL: u32 = 1 << 5;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V1: u32 = FLAG_IS_SYNTHETIC_FIXTURE;
 pub const KNOWN_FLAGS_MASK_V2: u32 =
-    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER | FLAG_HAS_MTP_HEADS;
+    FLAG_IS_SYNTHETIC_FIXTURE | FLAG_HAS_VISION_TOWER | FLAG_HAS_SWA_WINDOW | FLAG_HAS_LOOPED_TOP_ENCODER | FLAG_HAS_MTP_HEADS | FLAG_HAS_SPARSE_RECALL;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -455,6 +457,7 @@ pub const UniformOptions = struct {
     local_swa_window: u32 = 0,
     top_encoder_loops: u32 = 1,
     mtp_num_heads: u32 = 0,
+    sparse_recall_top_k: u32 = 0,
 };
 
 pub const HierarchyMeta = struct {
@@ -470,6 +473,7 @@ pub const HierarchyMeta = struct {
     local_swa_window: u32 = 0,
     top_encoder_loops: u32 = 1,
     mtp_num_heads: u32 = 0,
+    sparse_recall_top_k: u32 = 0,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
 
     pub fn zeroLevel() LevelMeta {
@@ -511,6 +515,7 @@ pub const HierarchyMeta = struct {
             .local_swa_window = opts.local_swa_window,
             .top_encoder_loops = opts.top_encoder_loops,
             .mtp_num_heads = opts.mtp_num_heads,
+            .sparse_recall_top_k = opts.sparse_recall_top_k,
             .levels = @splat(zeroLevel()),
         };
 
@@ -590,6 +595,12 @@ pub const HierarchyMeta = struct {
             return error.InvalidHierarchyConfig;
         }
         if (self.mtp_num_heads > MAX_MTP_HEADS) {
+            return error.InvalidHierarchyConfig;
+        }
+        if (self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
+            return error.InvalidHierarchyConfig;
+        }
+        if (self.sparse_recall_top_k > 0 and self.local_swa_window == 0) {
             return error.InvalidHierarchyConfig;
         }
 
@@ -741,7 +752,8 @@ pub const HierarchyMeta = struct {
             self.dtype != other.dtype or
             self.local_swa_window != other.local_swa_window or
             self.top_encoder_loops != other.top_encoder_loops or
-            self.mtp_num_heads != other.mtp_num_heads)
+            self.mtp_num_heads != other.mtp_num_heads or
+            self.sparse_recall_top_k != other.sparse_recall_top_k)
         {
             return false;
         }

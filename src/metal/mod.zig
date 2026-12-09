@@ -64,7 +64,9 @@ pub const MetalSession = photon_runtime.MetalSession;
 pub const PreparedDecodeStep = photon_runtime.MetalSession.PreparedDecodeStep;
 pub const MetalLevelTrace = photon_runtime.MetalLevelTrace;
 pub const MetalForwardTrace = photon_runtime.MetalForwardTrace;
+pub const MetalForwardOptions = photon_runtime.MetalForwardOptions;
 pub const forwardTraceMetal = photon_runtime.forwardTraceMetal;
+pub const forwardTraceMetalWithOptions = photon_runtime.forwardTraceMetalWithOptions;
 
 /// Precompiled Metal library bytes for `kernels/probe.metal`, built by `build.zig`.
 pub const probe_metallib_bytes: []const u8 = @embedFile("probe_metallib");

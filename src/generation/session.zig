@@ -97,6 +97,9 @@ pub const GenerationCounters = struct {
     mtp_head_drafts: [photon.MAX_MTP_HEADS]u64 = @splat(0),
     mtp_head_accepted: [photon.MAX_MTP_HEADS]u64 = @splat(0),
 
+    /// `enc[L]`-indexed sparse fine-block recall materialization count (ADR-0006).
+    recall_materializations: u64 = 0,
+
     pub fn mtpAcceptRate(self: *const GenerationCounters) f64 {
         if (self.mtp_draft_tokens == 0) return 0.0;
         return @as(f64, @floatFromInt(self.mtp_accepted_tokens)) / @as(f64, @floatFromInt(self.mtp_draft_tokens));
@@ -130,6 +133,9 @@ pub const SessionConfig = struct {
     /// Enable lossless parallel MTP self-speculation inside `dec[1]` when `cfg.mtp_num_heads > 0`
     /// and `sampling.mode == .greedy` (ADR-0005). Set `false` (`--no-mtp`) for 1-token baseline comparison.
     enable_mtp: bool = true,
+    /// Optional runtime override for `enc[L]`-indexed sparse fine-block recall top-K (ADR-0006).
+    /// `null` uses `model.config.sparse_recall_top_k`. `> 0` works zero-retrain on any SWA (`W > 0`) checkpoint.
+    sparse_recall_top_k_override: ?u32 = null,
     /// Deterministic sampling configuration.
     sampling: sampler_mod.SamplingConfig = .{},
 };
@@ -749,6 +755,17 @@ pub const GenerationSession = struct {
     swa_tokens_written: usize,
     /// Active chunk index `k = floor(p / C_1)` whose ephemeral prefix `U_k` currently resides in `dec_kv[0]`.
     active_dec0_chunk_idx: usize,
+    /// Effective sparse fine-block recall top-K (`config.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k`).
+    effective_sparse_recall_k: u32,
+    /// Ephemeral `O(1)` recalled fine-block KV buffer (`<= K_blk * B` slots per `dec[1]` layer, ADR-0006).
+    recall_kv: ?KvCache,
+    /// Raw `u32` token history (`O(T)` IDs only; allocated strictly when `effective_sparse_recall_k > 0`).
+    /// Preserved across `RecGen` lower-encoder release so `dec[1]` can materialize recalled blocks on demand.
+    history_tokens: std.ArrayList(u32),
+    /// Pending selected historical meta-context indices for the active meta-context (sorted ascending).
+    pending_recall_blocks: [photon.MAX_SPARSE_RECALL_K]u32,
+    pending_recall_count: usize,
+    recall_kv_dirty: bool,
 
     /// Level-0 trailing partial tokens waiting to form a level-1 chunk (capacity `C_1`).
     open_tokens: []u32,
@@ -827,6 +844,9 @@ pub const GenerationSession = struct {
         if (config.eos_token_id) |eos| {
             if (eos >= cfg.vocab_size) return error.InvalidSessionConfig;
         }
+        const effective_recall_k: u32 = config.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
+        if (effective_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidSessionConfig;
+        if (effective_recall_k > 0 and cfg.local_swa_window == 0) return error.InvalidSessionConfig;
 
         const sampler = try sampler_mod.Sampler.init(config.sampling);
 
@@ -875,6 +895,13 @@ pub const GenerationSession = struct {
         else
             null;
         errdefer if (swa_kv) |*skv| skv.deinit();
+
+        const recall_cap: usize = @as(usize, effective_recall_k) * meta_size;
+        var recall_kv: ?KvCache = if (effective_recall_k > 0)
+            try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, recall_cap)
+        else
+            null;
+        errdefer if (recall_kv) |*rkv| rkv.deinit();
 
         const open_tokens = try allocator.alloc(u32, cfg.chunk_sizes[0]);
         errdefer allocator.free(open_tokens);
@@ -963,6 +990,12 @@ pub const GenerationSession = struct {
             .swa_kv = swa_kv,
             .swa_tokens_written = 0,
             .active_dec0_chunk_idx = 0,
+            .effective_sparse_recall_k = effective_recall_k,
+            .recall_kv = recall_kv,
+            .history_tokens = .empty,
+            .pending_recall_blocks = @splat(0),
+            .pending_recall_count = 0,
+            .recall_kv_dirty = false,
             .open_tokens = open_tokens,
             .open_tokens_len = 0,
             .open_enc_states = open_enc_states,
@@ -992,6 +1025,8 @@ pub const GenerationSession = struct {
         self.allocator.free(self.dec_kv);
 
         if (self.swa_kv) |*skv| skv.deinit();
+        if (self.recall_kv) |*rkv| rkv.deinit();
+        self.history_tokens.deinit(self.allocator);
 
         self.allocator.free(self.open_tokens);
 
@@ -1082,6 +1117,14 @@ pub const GenerationSession = struct {
             if (skv.v.len > 0) @memset(skv.v, 0.0);
             skv.len = 0;
         }
+        if (self.recall_kv) |*rkv| {
+            try rkv.ensureAllocated();
+            rkv.reset();
+        }
+        self.history_tokens.clearRetainingCapacity();
+        self.pending_recall_blocks = @splat(0);
+        self.pending_recall_count = 0;
+        self.recall_kv_dirty = false;
         self.swa_tokens_written = 0;
         self.active_dec0_chunk_idx = 0;
 
@@ -1127,6 +1170,10 @@ pub const GenerationSession = struct {
         for (self.enc_kv) |*c| c.release();
         for (self.dec_kv) |*c| c.release();
         if (self.swa_kv) |*skv| skv.release();
+        if (self.recall_kv) |*rkv| rkv.release();
+        self.history_tokens.clearAndFree(self.allocator);
+        self.pending_recall_count = 0;
+        self.recall_kv_dirty = false;
         self.swa_tokens_written = 0;
         self.active_dec0_chunk_idx = 0;
         self.open_tokens_len = 0;
@@ -1213,10 +1260,27 @@ pub const GenerationSession = struct {
         return if (self.swa_kv) |*skv| skv.allocatedBytes() else 0;
     }
 
+    pub fn effectiveSparseRecallK(self: *const GenerationSession) u32 {
+        return self.effective_sparse_recall_k;
+    }
+
+    pub fn recallKvLogicalBytes(self: *const GenerationSession) u64 {
+        return if (self.recall_kv) |*rkv| rkv.logicalBytes() else 0;
+    }
+
+    pub fn recallKvAllocatedBytes(self: *const GenerationSession) u64 {
+        return if (self.recall_kv) |*rkv| rkv.allocatedBytes() else 0;
+    }
+
+    pub fn historyTokensBytes(self: *const GenerationSession) u64 {
+        return @as(u64, @intCast(self.history_tokens.items.len)) * @sizeOf(u32);
+    }
+
     pub fn totalDecoderKvLogicalBytes(self: *const GenerationSession) u64 {
         var total: u64 = 0;
         for (self.dec_kv) |*c| total += c.logicalBytes();
         if (self.swa_kv) |*skv| total += skv.logicalBytes();
+        if (self.recall_kv) |*rkv| total += rkv.logicalBytes();
         return total;
     }
 
@@ -1229,6 +1293,7 @@ pub const GenerationSession = struct {
         for (self.enc_kv) |*c| total += c.allocatedBytes();
         for (self.dec_kv) |*c| total += c.allocatedBytes();
         if (self.swa_kv) |*skv| total += skv.allocatedBytes();
+        if (self.recall_kv) |*rkv| total += rkv.allocatedBytes();
         return total;
     }
 

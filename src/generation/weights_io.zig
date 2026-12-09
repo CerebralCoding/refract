@@ -106,6 +106,7 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
         .local_swa_window = cfg.local_swa_window,
         .top_encoder_loops = cfg.top_encoder_loops,
         .mtp_num_heads = cfg.mtp_num_heads,
+        .sparse_recall_top_k = cfg.sparse_recall_top_k,
     });
 }
 
@@ -171,6 +172,7 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             .local_swa_window = meta.local_swa_window,
             .top_encoder_loops = meta.top_encoder_loops,
             .mtp_num_heads = meta.mtp_num_heads,
+            .sparse_recall_top_k = meta.sparse_recall_top_k,
         },
     );
 }

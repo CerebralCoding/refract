@@ -176,6 +176,36 @@ pub const MtpCeTopkKlParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const BatchedRecallRopeParams = extern struct {
+    num_seqs: u32,
+    num_blocks: u32,
+    block_len: u32,
+    rope_base: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rope_theta: f32,
+    dir: f32,
+};
+
+pub const BatchedSwaRecallAttnParams = extern struct {
+    num_seqs: u32,
+    num_chunks: u32,
+    prefix_len: u32,
+    chunk_size: u32,
+    num_tokens: u32,
+    swa_window: u32,
+    meta_stride: u32,
+    num_metas: u32,
+    max_k: u32,
+    max_elig_blocks: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    save_probs: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
@@ -191,6 +221,8 @@ comptime {
     std.debug.assert(@sizeOf(BatchedSwaRopeParams) == 48);
     std.debug.assert(@sizeOf(BatchedSwaAttnParams) == 48);
     std.debug.assert(@sizeOf(MtpCeTopkKlParams) == 32);
+    std.debug.assert(@sizeOf(BatchedRecallRopeParams) == 32);
+    std.debug.assert(@sizeOf(BatchedSwaRecallAttnParams) == 64);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -233,6 +265,11 @@ pub const TrainKernelLib = struct {
     batched_swa_prefix_attn_bwd_dq_f32: Pipeline,
     batched_swa_prefix_attn_bwd_dkv_f32: Pipeline,
     mtp_ce_topk_kl_f32: Pipeline,
+    batched_recall_block_rope_f32: Pipeline,
+    batched_swa_recall_attn_fwd_f32: Pipeline,
+    batched_swa_recall_attn_bwd_dq_f32: Pipeline,
+    batched_swa_recall_attn_bwd_dkv_f32: Pipeline,
+    batched_swa_recall_attn_bwd_drecall_kv_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -322,6 +359,21 @@ pub const TrainKernelLib = struct {
         var mtp_ce_topk_kl_f32 = try library.createPipeline("mtp_ce_topk_kl_f32");
         errdefer mtp_ce_topk_kl_f32.deinit();
 
+        var batched_recall_block_rope_f32 = try library.createPipeline("batched_recall_block_rope_f32");
+        errdefer batched_recall_block_rope_f32.deinit();
+
+        var batched_swa_recall_attn_fwd_f32 = try library.createPipeline("batched_swa_recall_attn_fwd_f32");
+        errdefer batched_swa_recall_attn_fwd_f32.deinit();
+
+        var batched_swa_recall_attn_bwd_dq_f32 = try library.createPipeline("batched_swa_recall_attn_bwd_dq_f32");
+        errdefer batched_swa_recall_attn_bwd_dq_f32.deinit();
+
+        var batched_swa_recall_attn_bwd_dkv_f32 = try library.createPipeline("batched_swa_recall_attn_bwd_dkv_f32");
+        errdefer batched_swa_recall_attn_bwd_dkv_f32.deinit();
+
+        var batched_swa_recall_attn_bwd_drecall_kv_f32 = try library.createPipeline("batched_swa_recall_attn_bwd_drecall_kv_f32");
+        errdefer batched_swa_recall_attn_bwd_drecall_kv_f32.deinit();
+
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
         errdefer if (cast_f32_to_bf16) |*p| p.deinit();
@@ -378,6 +430,11 @@ pub const TrainKernelLib = struct {
             .batched_swa_prefix_attn_bwd_dq_f32 = batched_swa_prefix_attn_bwd_dq_f32,
             .batched_swa_prefix_attn_bwd_dkv_f32 = batched_swa_prefix_attn_bwd_dkv_f32,
             .mtp_ce_topk_kl_f32 = mtp_ce_topk_kl_f32,
+            .batched_recall_block_rope_f32 = batched_recall_block_rope_f32,
+            .batched_swa_recall_attn_fwd_f32 = batched_swa_recall_attn_fwd_f32,
+            .batched_swa_recall_attn_bwd_dq_f32 = batched_swa_recall_attn_bwd_dq_f32,
+            .batched_swa_recall_attn_bwd_dkv_f32 = batched_swa_recall_attn_bwd_dkv_f32,
+            .batched_swa_recall_attn_bwd_drecall_kv_f32 = batched_swa_recall_attn_bwd_drecall_kv_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -391,6 +448,11 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.batched_swa_recall_attn_bwd_drecall_kv_f32.deinit();
+        self.batched_swa_recall_attn_bwd_dkv_f32.deinit();
+        self.batched_swa_recall_attn_bwd_dq_f32.deinit();
+        self.batched_swa_recall_attn_fwd_f32.deinit();
+        self.batched_recall_block_rope_f32.deinit();
         self.mtp_ce_topk_kl_f32.deinit();
         self.batched_swa_prefix_attn_bwd_dkv_f32.deinit();
         self.batched_swa_prefix_attn_bwd_dq_f32.deinit();
@@ -1578,5 +1640,230 @@ pub const TrainKernelLib = struct {
             },
             &.{BytesBinding.fromValue(MtpCeTopkKlParams, &params, 8)},
         );
+    }
+
+    /// Encodes batched recall-block RoPE forward (`forward = true`) or backward (`forward = false`).
+    pub fn encodeBatchedRecallBlockRope(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        num_seqs: usize,
+        num_blocks: usize,
+        block_len: usize,
+        rope_base: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+        forward: bool,
+    ) MetalError!void {
+        const total_rows = num_seqs * num_blocks * block_len;
+        if (total_rows == 0) return;
+        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) return error.InvalidThreadgroupSize;
+        const params = BatchedRecallRopeParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_len = try checkedU32(block_len),
+            .rope_base = try checkedU32(rope_base),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_theta = rope_theta,
+            .dir = if (forward) 1.0 else -1.0,
+        };
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.batched_recall_block_rope_f32,
+            .{ half_dim, @intCast(n_heads), @intCast(total_rows) },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(BatchedRecallRopeParams, &params, 1)},
+        );
+    }
+
+    /// Encodes 3-region split-attention SWA + sparse fine-block recall forward (`batched_swa_recall_attn_fwd_f32`).
+    pub fn encodeBatchedSwaRecallAttnFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        q_rot: BufferSlice,
+        k_rot: BufferSlice,
+        v_buf: BufferSlice,
+        recall_k: BufferSlice,
+        recall_v: BufferSlice,
+        meta_sel_counts: BufferSlice,
+        meta_sel_blocks: BufferSlice,
+        ctx_buf: BufferSlice,
+        attn_probs: ?BufferSlice,
+        num_seqs: usize,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        num_tokens: usize,
+        swa_window: usize,
+        meta_stride: usize,
+        num_metas: usize,
+        max_k: usize,
+        max_elig_blocks: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        const seq_rows = num_chunks * prefix_len + num_tokens;
+        if (num_seqs == 0 or seq_rows == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = BatchedSwaRecallAttnParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_chunks = try checkedU32(num_chunks),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .num_tokens = try checkedU32(num_tokens),
+            .swa_window = try checkedU32(swa_window),
+            .meta_stride = try checkedU32(meta_stride),
+            .num_metas = try checkedU32(num_metas),
+            .max_k = try checkedU32(max_k),
+            .max_elig_blocks = try checkedU32(max_elig_blocks),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .save_probs = if (attn_probs != null) 1 else 0,
+            .scale = scale,
+        };
+        const probs_slice = attn_probs orelse ctx_buf;
+        try enc.dispatchThreadgroups(
+            &self.batched_swa_recall_attn_fwd_f32,
+            .{ @intCast(seq_rows), @intCast(n_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{
+                q_rot.binding(0),
+                k_rot.binding(1),
+                v_buf.binding(2),
+                recall_k.binding(3),
+                recall_v.binding(4),
+                meta_sel_counts.binding(5),
+                meta_sel_blocks.binding(6),
+                ctx_buf.binding(7),
+                probs_slice.binding(8),
+            },
+            &.{BytesBinding.fromValue(BatchedSwaRecallAttnParams, &params, 9)},
+        );
+    }
+
+    /// Encodes 3-region split-attention SWA + sparse fine-block recall backward
+    /// (`dq` + `dot_pd`, then deterministic zero-atomic `dk/dv` and `d_recall_k/d_recall_v`).
+    pub fn encodeBatchedSwaRecallAttnBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        q_rot: BufferSlice,
+        k_rot: BufferSlice,
+        v_buf: BufferSlice,
+        recall_k: BufferSlice,
+        recall_v: BufferSlice,
+        meta_sel_counts: BufferSlice,
+        meta_sel_blocks: BufferSlice,
+        attn_probs: BufferSlice,
+        ctx_buf: BufferSlice,
+        d_ctx: BufferSlice,
+        dot_pd_scratch: BufferSlice,
+        dq: BufferSlice,
+        dk: BufferSlice,
+        dv: BufferSlice,
+        d_recall_k: BufferSlice,
+        d_recall_v: BufferSlice,
+        num_seqs: usize,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        num_tokens: usize,
+        swa_window: usize,
+        meta_stride: usize,
+        num_metas: usize,
+        max_k: usize,
+        max_elig_blocks: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        const seq_rows = num_chunks * prefix_len + num_tokens;
+        const recall_seq_rows = max_elig_blocks * meta_stride;
+        if (num_seqs == 0 or seq_rows == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = BatchedSwaRecallAttnParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_chunks = try checkedU32(num_chunks),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .num_tokens = try checkedU32(num_tokens),
+            .swa_window = try checkedU32(swa_window),
+            .meta_stride = try checkedU32(meta_stride),
+            .num_metas = try checkedU32(num_metas),
+            .max_k = try checkedU32(max_k),
+            .max_elig_blocks = try checkedU32(max_elig_blocks),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .save_probs = 1,
+            .scale = scale,
+        };
+        try enc.dispatchThreadgroups(
+            &self.batched_swa_recall_attn_bwd_dq_f32,
+            .{ @intCast(seq_rows), @intCast(n_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{
+                k_rot.binding(0),
+                v_buf.binding(1),
+                recall_k.binding(2),
+                recall_v.binding(3),
+                meta_sel_counts.binding(4),
+                meta_sel_blocks.binding(5),
+                attn_probs.binding(6),
+                ctx_buf.binding(7),
+                d_ctx.binding(8),
+                dq.binding(9),
+                dot_pd_scratch.binding(10),
+            },
+            &.{BytesBinding.fromValue(BatchedSwaRecallAttnParams, &params, 11)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.batched_swa_recall_attn_bwd_dkv_f32,
+            .{ @intCast(seq_rows), @intCast(n_kv_heads), @intCast(num_seqs) },
+            .{ 32, 1, 1 },
+            &.{
+                q_rot.binding(0),
+                v_buf.binding(1),
+                meta_sel_counts.binding(2),
+                attn_probs.binding(3),
+                d_ctx.binding(4),
+                dot_pd_scratch.binding(5),
+                dk.binding(6),
+                dv.binding(7),
+            },
+            &.{BytesBinding.fromValue(BatchedSwaRecallAttnParams, &params, 8)},
+        );
+        if (recall_seq_rows > 0) {
+            try enc.dispatchThreadgroups(
+                &self.batched_swa_recall_attn_bwd_drecall_kv_f32,
+                .{ @intCast(recall_seq_rows), @intCast(n_kv_heads), @intCast(num_seqs) },
+                .{ 32, 1, 1 },
+                &.{
+                    q_rot.binding(0),
+                    recall_v.binding(1),
+                    meta_sel_counts.binding(2),
+                    meta_sel_blocks.binding(3),
+                    attn_probs.binding(4),
+                    d_ctx.binding(5),
+                    dot_pd_scratch.binding(6),
+                    d_recall_k.binding(7),
+                    d_recall_v.binding(8),
+                },
+                &.{BytesBinding.fromValue(BatchedSwaRecallAttnParams, &params, 9)},
+            );
+        }
     }
 };

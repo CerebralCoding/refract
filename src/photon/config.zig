@@ -5,6 +5,8 @@ const core = @import("../core/mod.zig");
 pub const MAX_LEVELS: usize = 8;
 /// Maximum supported parallel MTP speculation heads `K` inside `dec[1]` (ADR-0005).
 pub const MAX_MTP_HEADS: u32 = 16;
+/// Maximum supported `enc[L]`-indexed sparse fine-block recall top-K blocks in `dec[1]` (ADR-0006).
+pub const MAX_SPARSE_RECALL_K: u32 = 64;
 
 pub const PhotonError = error{
     InvalidHierarchyDepth,
@@ -111,6 +113,9 @@ pub const PhotonConfig = struct {
     /// Number of parallel chunk-conditioned MTP speculation heads in `dec[1]` (ADR-0005).
     /// `0` = disabled (zero extra parameters); `K > 0` adds `K` `[D, 2*D]` projections in `core_decode_group`.
     mtp_num_heads: u32 = 0,
+    /// Optional `enc[L]`-indexed sparse fine-block recall top-`K` meta-contexts in `dec[1]` (ADR-0006).
+    /// `0` = disabled (zero extra parameters & zero overhead); `K > 0` requires `local_swa_window > 0`.
+    sparse_recall_top_k: u32 = 0,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -136,6 +141,7 @@ pub const PhotonConfig = struct {
             local_swa_window: u32 = 0,
             top_encoder_loops: u32 = 1,
             mtp_num_heads: u32 = 0,
+            sparse_recall_top_k: u32 = 0,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -167,6 +173,7 @@ pub const PhotonConfig = struct {
             .local_swa_window = base.local_swa_window,
             .top_encoder_loops = base.top_encoder_loops,
             .mtp_num_heads = base.mtp_num_heads,
+            .sparse_recall_top_k = base.sparse_recall_top_k,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
@@ -264,6 +271,12 @@ pub const PhotonConfig = struct {
             return error.InvalidHyperparameter;
         }
         if (self.mtp_num_heads > MAX_MTP_HEADS) {
+            return error.InvalidHyperparameter;
+        }
+        if (self.sparse_recall_top_k > MAX_SPARSE_RECALL_K) {
+            return error.InvalidHyperparameter;
+        }
+        if (self.sparse_recall_top_k > 0 and self.local_swa_window == 0) {
             return error.InvalidHyperparameter;
         }
 

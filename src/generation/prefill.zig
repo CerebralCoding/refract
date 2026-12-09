@@ -31,6 +31,7 @@ fn cachedCausalAttention(
     head_dim: usize,
     rope_theta: f32,
     out: []f32,
+    avg_probs_out: ?[]f32,
 ) Error!void {
     std.debug.assert(x.len == new_len * d_model and out.len == new_len * d_model);
     if (new_len == 0) return;
@@ -38,11 +39,16 @@ fn cachedCausalAttention(
     const cache_len = cache.len;
     const total_len = std.math.add(usize, cache_len, new_len) catch return error.KvCacheOverflow;
     if (total_len > cache.capacity) return error.KvCacheOverflow;
+    if (avg_probs_out) |ap| {
+        std.debug.assert(ap.len == new_len * total_len);
+        @memset(ap, 0.0);
+    }
 
     const q_dim = n_heads * head_dim;
     const kv_dim = n_kv_heads * head_dim;
     const group_size = n_heads / n_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(n_heads));
 
     const q_buf = try allocator.alloc(f32, new_len * q_dim);
     defer allocator.free(q_buf);
@@ -100,6 +106,9 @@ fn cachedCausalAttention(
             @memset(out_head, 0.0);
             for (0..abs_q + 1) |k_pos| {
                 const prob = scores[k_pos] * inv_sum;
+                if (avg_probs_out) |ap| {
+                    ap[q_idx * total_len + k_pos] += prob * inv_heads;
+                }
                 const v_vec = v_layer[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |d| {
                     out_head[d] += prob * v_vec[d];
@@ -137,6 +146,20 @@ pub fn cachedTransformerStackForwardAtPos(
     rope_pos_offset: usize,
     out: []f32,
 ) Error!void {
+    return cachedTransformerStackForwardAtPosWithLastAvgProbs(allocator, cfg, stack, cache, input, new_len, rope_pos_offset, out, null);
+}
+
+pub fn cachedTransformerStackForwardAtPosWithLastAvgProbs(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    stack: *const TransformerStackWeights,
+    cache: *KvCache,
+    input: []const f32,
+    new_len: usize,
+    rope_pos_offset: usize,
+    out: []f32,
+    last_avg_probs_out: ?[]f32,
+) Error!void {
     const d = cfg.d_model;
     std.debug.assert(input.len == new_len * d and out.len == new_len * d);
     if (new_len == 0) return;
@@ -160,6 +183,7 @@ pub fn cachedTransformerStackForwardAtPos(
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
 
+        const is_last = (layer_idx + 1 == stack.layers.len);
         ops.rmsNormRows(h, attn_norm, cfg.norm_eps, new_len, d, normed);
         try cachedCausalAttention(
             allocator,
@@ -178,6 +202,7 @@ pub fn cachedTransformerStackForwardAtPos(
             cfg.head_dim,
             cfg.rope_theta,
             sub_out,
+            if (is_last) last_avg_probs_out else null,
         );
         for (0..new_len * d) |i| {
             h[i] += sub_out[i];
@@ -219,16 +244,22 @@ fn cachedCausalAttentionSharedKv(
     head_dim: usize,
     rope_theta: f32,
     out: []f32,
+    avg_probs_out: ?[]f32,
 ) Error!void {
     std.debug.assert(x.len == new_len * d_model and out.len == new_len * d_model);
     if (new_len == 0) return;
 
     const total_len = old_len + new_len;
     std.debug.assert(cache.len == total_len);
+    if (avg_probs_out) |ap| {
+        std.debug.assert(ap.len == new_len * total_len);
+        @memset(ap, 0.0);
+    }
 
     const q_dim = n_heads * head_dim;
     const group_size = n_heads / n_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    const inv_heads: f32 = 1.0 / @as(f32, @floatFromInt(n_heads));
 
     const q_buf = try allocator.alloc(f32, new_len * q_dim);
     defer allocator.free(q_buf);
@@ -271,6 +302,9 @@ fn cachedCausalAttentionSharedKv(
             @memset(out_head, 0.0);
             for (0..abs_q + 1) |k_pos| {
                 const prob = scores[k_pos] * inv_sum;
+                if (avg_probs_out) |ap| {
+                    ap[q_idx * total_len + k_pos] += prob * inv_heads;
+                }
                 const v_vec = v_layer[(k_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
             }
@@ -293,8 +327,23 @@ pub fn cachedEncoderStackForward(
     new_len: usize,
     out: []f32,
 ) Error!void {
+    return cachedEncoderStackForwardWithLastAvgProbs(allocator, cfg, weights_ref, lvl, stack, cache, input, new_len, out, null);
+}
+
+pub fn cachedEncoderStackForwardWithLastAvgProbs(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    weights_ref: session_mod.WeightsRef,
+    lvl: usize,
+    stack: *const TransformerStackWeights,
+    cache: *KvCache,
+    input: []const f32,
+    new_len: usize,
+    out: []f32,
+    last_avg_probs_out: ?[]f32,
+) Error!void {
     if (lvl != cfg.num_levels - 1 or cfg.top_encoder_loops <= 1 or new_len == 0) {
-        return cachedTransformerStackForward(allocator, cfg, stack, cache, input, new_len, out);
+        return cachedTransformerStackForwardAtPosWithLastAvgProbs(allocator, cfg, stack, cache, input, new_len, cache.len, out, last_avg_probs_out);
     }
 
     const old_len = cache.len;
@@ -323,7 +372,8 @@ pub fn cachedEncoderStackForward(
 
     const final_norm = try stack.final_norm.asSliceConst(f32);
     const loops: usize = cfg.top_encoder_loops;
-    for (1..loops) |_| {
+    for (1..loops) |loop_r| {
+        const is_last_loop = (loop_r + 1 == loops);
         const one_minus_gin = 1.0 - g_in;
         for (0..elems) |i| {
             work[i] = one_minus_gin * input[i] + g_in * h_cur[i];
@@ -333,6 +383,7 @@ pub fn cachedEncoderStackForward(
             const attn_norm = try layer.attn_norm.asSliceConst(f32);
             const w_q = try layer.w_q.asSliceConst(f32);
             const w_o = try layer.w_o.asSliceConst(f32);
+            const is_last_layer = (layer_idx + 1 == stack.layers.len);
 
             ops.rmsNormRows(work, attn_norm, cfg.norm_eps, new_len, d, normed);
             try cachedCausalAttentionSharedKv(
@@ -350,6 +401,7 @@ pub fn cachedEncoderStackForward(
                 cfg.head_dim,
                 cfg.rope_theta,
                 sub_out,
+                if (is_last_loop and is_last_layer) last_avg_probs_out else null,
             );
             for (0..elems) |i| work[i] += sub_out[i];
 
@@ -372,17 +424,79 @@ pub fn cachedEncoderStackForward(
     @memcpy(out, h_cur);
 }
 
-/// Single-token split-region SWA step for `dec[1]` (`lvl == 0`, `cfg.local_swa_window > 0`, ADR-0002).
-/// - Uses RoPE position `p + R_1` (`p = session.swa_tokens_written`).
-/// - Writes `(K, V)` into persistent `swa_kv` ring buffer at slot `p % (W + 1)`.
-/// - Attends in exact chronological order over:
-///   1. Active ephemeral prefix `dec_kv[0][0..R_1-1]` (`U_k`)
-///   2. Persistent local token ring `swa_kv[max(0, p - W)..p]` (inclusive, `<= W + 1` slots).
+/// Selects the deterministic top-K historical meta-contexts strictly outside `swa_window`
+/// for upcoming meta-context `next_meta_idx` from `enc[L]`'s head-averaged attention weights `scores` (ADR-0006).
+/// Marks `recall_kv_dirty` so materialization runs lazily on the next `dec[1]` token step (matching Metal 1-CB decode).
+pub fn updatePendingRecallBlocks(session: *GenerationSession, scores: []const f32, next_meta_idx: usize) void {
+    const k_blk = session.effective_sparse_recall_k;
+    if (k_blk == 0) return;
+    const cfg = session.modelConfig();
+    const meta_size = session.cum_strides[cfg.num_levels];
+    const elig = ops.eligibleRecallBlockCount(next_meta_idx, meta_size, cfg.local_swa_window);
+    const n_sel = ops.selectTopKRecallBlocks(scores, elig, k_blk, &session.pending_recall_blocks);
+    session.pending_recall_count = n_sel;
+    if (session.recall_kv) |*rkv| {
+        rkv.len = n_sel * meta_size;
+    }
+    session.recall_kv_dirty = (n_sel > 0);
+}
+
+/// Lazily materializes `session.pending_recall_blocks[0..pending_recall_count]` into `session.recall_kv`
+/// via one batched per-block causal `dec[1]` pass over raw `history_tokens` (ADR-0006).
+pub fn ensureRecallKvMaterialized(session: *GenerationSession) Error!void {
+    if (!session.recall_kv_dirty) return;
+    session.recall_kv_dirty = false;
+    const n_sel = session.pending_recall_count;
+    if (n_sel == 0) return;
+
+    const allocator = session.allocator;
+    const cfg = session.modelConfig();
+    const meta_size = session.cum_strides[cfg.num_levels];
+    const r_1 = cfg.prefix_lens[0];
+    const d_0_dec = cfg.d0Dec();
+    const n_recall = n_sel * meta_size;
+
+    const tok_ids = try allocator.alloc(u32, n_recall);
+    defer allocator.free(tok_ids);
+    const rope_starts = try allocator.alloc(usize, n_sel);
+    defer allocator.free(rope_starts);
+
+    for (0..n_sel) |bi| {
+        const m: usize = session.pending_recall_blocks[bi];
+        const base = m * meta_size;
+        @memcpy(tok_ids[bi * meta_size .. (bi + 1) * meta_size], session.history_tokens.items[base .. base + meta_size]);
+        rope_starts[bi] = base + r_1;
+    }
+
+    const dec_emb_table = try session.weights_ref.decEmbed().asSliceConst(f32);
+    const embs = try allocator.alloc(f32, n_recall * d_0_dec);
+    defer allocator.free(embs);
+    try ops.embedLookup(tok_ids, dec_emb_table, cfg.vocab_size, d_0_dec, embs);
+
+    const rkv = &(session.recall_kv.?);
+    try ops.materializeRecallBlocksKv(
+        allocator,
+        cfg,
+        session.weights_ref.decoder(0),
+        embs,
+        rope_starts,
+        n_sel,
+        meta_size,
+        rkv.k,
+        rkv.v,
+        rkv.layerStride(),
+    );
+    rkv.len = n_recall;
+    session.counters.recall_materializations += 1;
+}
+
+/// Single-token split-region SWA (+ optional sparse fine-block recall, ADR-0006) step for `dec[1]`.
 pub fn stepSwaDec0Token(
     session: *GenerationSession,
     tok_emb: []const f32,
     out_vec: []f32,
 ) Error!void {
+    try ensureRecallKvMaterialized(session);
     const allocator = session.allocator;
     const cfg = session.modelConfig();
     const stack = session.weights_ref.decoder(0);
@@ -396,12 +510,13 @@ pub fn stepSwaDec0Token(
     const swa_cache = &(session.swa_kv.?);
     const ring_cap = swa_cache.capacity;
     std.debug.assert(ring_cap >= swa_window + 1);
+    const recall_len: usize = if (session.recall_kv) |*rkv| rkv.len else 0;
 
     const p = session.swa_tokens_written;
     const write_slot = p % ring_cap;
     const q_start: usize = if (p > swa_window) p - swa_window else 0;
     const tok_keys = p - q_start + 1;
-    const total_keys = r_1 + tok_keys;
+    const total_keys = r_1 + recall_len + tok_keys;
 
     const n_heads = cfg.n_heads;
     const n_kv_heads = cfg.n_kv_heads;
@@ -455,6 +570,8 @@ pub fn stepSwaDec0Token(
         const pref_v = pref_cache.layerVConst(layer_idx);
         const ring_k = swa_cache.layerKConst(layer_idx);
         const ring_v = swa_cache.layerVConst(layer_idx);
+        const rec_k: []const f32 = if (recall_len > 0) session.recall_kv.?.layerKConst(layer_idx) else &.{};
+        const rec_v: []const f32 = if (recall_len > 0) session.recall_kv.?.layerVConst(layer_idx) else &.{};
 
         for (0..n_heads) |hd_idx| {
             const kv_h = hd_idx / group_size;
@@ -470,14 +587,23 @@ pub fn stepSwaDec0Token(
                 scores[kr] = s;
                 if (s > max_score) max_score = s;
             }
-            // Region 2: Persistent token ring `q_start..p` in exact chronological order.
+            // Region 2: Ephemeral recalled fine blocks recall_kv[0..recall_len-1].
+            for (0..recall_len) |ri| {
+                const k_vec = rec_k[(ri * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                var dot: f32 = 0.0;
+                for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
+                const s = dot * scale;
+                scores[r_1 + ri] = s;
+                if (s > max_score) max_score = s;
+            }
+            // Region 3: Persistent token ring `q_start..p` in exact chronological order.
             for (0..tok_keys) |ti| {
                 const slot = (q_start + ti) % ring_cap;
                 const k_vec = ring_k[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 var dot: f32 = 0.0;
                 for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
                 const s = dot * scale;
-                scores[r_1 + ti] = s;
+                scores[r_1 + recall_len + ti] = s;
                 if (s > max_score) max_score = s;
             }
 
@@ -496,9 +622,14 @@ pub fn stepSwaDec0Token(
                 const v_vec = pref_v[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
             }
+            for (0..recall_len) |ri| {
+                const prob = scores[r_1 + ri] * inv_sum;
+                const v_vec = rec_v[(ri * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
+            }
             for (0..tok_keys) |ti| {
                 const slot = (q_start + ti) % ring_cap;
-                const prob = scores[r_1 + ti] * inv_sum;
+                const prob = scores[r_1 + recall_len + ti] * inv_sum;
                 const v_vec = ring_v[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
             }
@@ -536,6 +667,7 @@ pub fn stepSwaDec0TokensBatch(
     m: usize,
     out_vecs: []f32,
 ) Error!void {
+    try ensureRecallKvMaterialized(session);
     const allocator = session.allocator;
     const cfg = session.modelConfig();
     const stack = session.weights_ref.decoder(0);
@@ -550,6 +682,7 @@ pub fn stepSwaDec0TokensBatch(
     const ring_cap = swa_cache.capacity;
     // Strict ring isolation guarantee (ADR-0005): writing `m` tokens must never overwrite live `[p_start - W .. p_start - 1]`.
     std.debug.assert(ring_cap >= swa_window + m);
+    const recall_len: usize = if (session.recall_kv) |*rkv| rkv.len else 0;
 
     const p_start = session.swa_tokens_written;
     const n_heads = cfg.n_heads;
@@ -574,7 +707,7 @@ pub fn stepSwaDec0TokensBatch(
     defer allocator.free(v_buf);
     const ctx_buf = try allocator.alloc(f32, m * q_dim);
     defer allocator.free(ctx_buf);
-    const scores = try allocator.alloc(f32, r_1 + swa_window + 1);
+    const scores = try allocator.alloc(f32, r_1 + recall_len + swa_window + 1);
     defer allocator.free(scores);
 
     @memcpy(h, tok_embs);
@@ -607,12 +740,14 @@ pub fn stepSwaDec0TokensBatch(
         const pref_v = pref_cache.layerVConst(layer_idx);
         const ring_k = swa_cache.layerKConst(layer_idx);
         const ring_v = swa_cache.layerVConst(layer_idx);
+        const rec_k: []const f32 = if (recall_len > 0) session.recall_kv.?.layerKConst(layer_idx) else &.{};
+        const rec_v: []const f32 = if (recall_len > 0) session.recall_kv.?.layerVConst(layer_idx) else &.{};
 
         for (0..m) |qi| {
             const p = p_start + qi;
             const q_start: usize = if (p > swa_window) p - swa_window else 0;
             const tok_keys = p - q_start + 1;
-            const total_keys = r_1 + tok_keys;
+            const total_keys = r_1 + recall_len + tok_keys;
 
             for (0..n_heads) |hd_idx| {
                 const kv_h = hd_idx / group_size;
@@ -627,13 +762,21 @@ pub fn stepSwaDec0TokensBatch(
                     scores[kr] = s;
                     if (s > max_score) max_score = s;
                 }
+                for (0..recall_len) |ri| {
+                    const k_vec = rec_k[(ri * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    var dot: f32 = 0.0;
+                    for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
+                    const s = dot * scale;
+                    scores[r_1 + ri] = s;
+                    if (s > max_score) max_score = s;
+                }
                 for (0..tok_keys) |ti| {
                     const slot = (q_start + ti) % ring_cap;
                     const k_vec = ring_k[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                     var dot: f32 = 0.0;
                     for (0..head_dim) |di| dot += q_vec[di] * k_vec[di];
                     const s = dot * scale;
-                    scores[r_1 + ti] = s;
+                    scores[r_1 + recall_len + ti] = s;
                     if (s > max_score) max_score = s;
                 }
 
@@ -652,9 +795,14 @@ pub fn stepSwaDec0TokensBatch(
                     const v_vec = pref_v[(kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                     for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
                 }
+                for (0..recall_len) |ri| {
+                    const prob = scores[r_1 + ri] * inv_sum;
+                    const v_vec = rec_v[(ri * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
+                    for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
+                }
                 for (0..tok_keys) |ti| {
                     const slot = (q_start + ti) % ring_cap;
-                    const prob = scores[r_1 + ti] * inv_sum;
+                    const prob = scores[r_1 + recall_len + ti] * inv_sum;
                     const v_vec = ring_v[(slot * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                     for (0..head_dim) |di| out_head[di] += prob * v_vec[di];
                 }
@@ -861,6 +1009,14 @@ pub fn prefillCore(
             if (buf.len > 0) allocator.free(buf);
         }
     }
+    var top_enc_avg_probs: []f32 = &.{};
+    defer if (top_enc_avg_probs.len > 0) allocator.free(top_enc_avg_probs);
+    if (session.effective_sparse_recall_k > 0) {
+        try session.history_tokens.appendSlice(allocator, active_prompt);
+        if (q_counts[num_levels] > 0) {
+            top_enc_avg_probs = try allocator.alloc(f32, q_counts[num_levels] * q_counts[num_levels]);
+        }
+    }
 
     // 1. Bottom-up full-chunks-only encoder prefill (l = 1 .. L).
     for (0..num_levels) |lvl| {
@@ -912,7 +1068,8 @@ pub fn prefillCore(
         const enc_out = try allocator.alloc(f32, num_full * d_model);
         enc_outputs[lvl] = enc_out;
 
-        try cachedEncoderStackForward(
+        const want_top_probs: ?[]f32 = if (lvl == num_levels - 1 and top_enc_avg_probs.len > 0) top_enc_avg_probs else null;
+        try cachedEncoderStackForwardWithLastAvgProbs(
             allocator,
             cfg,
             weights_ref,
@@ -922,6 +1079,7 @@ pub fn prefillCore(
             agg,
             num_full,
             enc_out,
+            want_top_probs,
         );
         session.counters.encoder_invocations[lvl] += @intCast(num_full);
         session.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
@@ -1135,7 +1293,103 @@ pub fn prefillCore(
                 .swa_ring_cap = swa_cache.capacity,
             };
 
-            try ops.swaDecoderStackForward(
+            var prefill_recall_k: []f32 = &.{};
+            defer if (prefill_recall_k.len > 0) allocator.free(prefill_recall_k);
+            var prefill_recall_v: []f32 = &.{};
+            defer if (prefill_recall_v.len > 0) allocator.free(prefill_recall_v);
+            var meta_sel_counts: []u32 = &.{};
+            defer if (meta_sel_counts.len > 0) allocator.free(meta_sel_counts);
+            var meta_sel_blocks: []u32 = &.{};
+            defer if (meta_sel_blocks.len > 0) allocator.free(meta_sel_blocks);
+            var recall_ctx: ?ops.SwaRecallContext = null;
+
+            if (session.effective_sparse_recall_k > 0 and top_enc_avg_probs.len > 0) {
+                const k_blk: usize = @intCast(session.effective_sparse_recall_k);
+                const meta_size = session.cum_strides[num_levels];
+                const q_top = q_counts[num_levels];
+                const num_metas = ((active_prompt.len - 1) / meta_size) + 1;
+                const g_next = active_prompt.len / meta_size;
+                const max_g = @max(num_metas - 1, g_next);
+                const max_elig = ops.eligibleRecallBlockCount(max_g, meta_size, cfg.local_swa_window);
+
+                if (max_elig > 0) {
+                    meta_sel_counts = try allocator.alloc(u32, num_metas);
+                    @memset(meta_sel_counts, 0);
+                    meta_sel_blocks = try allocator.alloc(u32, num_metas * k_blk);
+                    @memset(meta_sel_blocks, 0);
+
+                    for (1..num_metas) |g| {
+                        const elig = ops.eligibleRecallBlockCount(g, meta_size, cfg.local_swa_window);
+                        if (elig == 0) continue;
+                        const score_row = top_enc_avg_probs[(g - 1) * q_top .. g * q_top];
+                        const dst = meta_sel_blocks[g * k_blk .. (g + 1) * k_blk];
+                        meta_sel_counts[g] = @intCast(ops.selectTopKRecallBlocks(score_row, elig, k_blk, dst));
+                    }
+
+                    // Select blocks for upcoming open meta-context `g_next`
+                    const next_elig = ops.eligibleRecallBlockCount(g_next, meta_size, cfg.local_swa_window);
+                    const next_n_sel = if (g_next >= 1 and next_elig > 0)
+                        ops.selectTopKRecallBlocks(
+                            top_enc_avg_probs[(g_next - 1) * q_top .. g_next * q_top],
+                            next_elig,
+                            k_blk,
+                            &session.pending_recall_blocks,
+                        )
+                    else
+                        0;
+                    session.pending_recall_count = next_n_sel;
+
+                    // Materialize all unique eligible historical blocks `0 .. max_elig - 1` once.
+                    const layer_stride = max_elig * meta_size * kv_dim;
+                    prefill_recall_k = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                    prefill_recall_v = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                    const rope_starts = try allocator.alloc(usize, max_elig);
+                    defer allocator.free(rope_starts);
+                    for (0..max_elig) |m| rope_starts[m] = m * meta_size + r_1;
+
+                    try ops.materializeRecallBlocksKv(
+                        allocator,
+                        cfg,
+                        weights_ref.decoder(0),
+                        e_dec_prompt[0 .. max_elig * meta_size * d_0_dec],
+                        rope_starts,
+                        max_elig,
+                        meta_size,
+                        prefill_recall_k,
+                        prefill_recall_v,
+                        layer_stride,
+                    );
+                    recall_ctx = .{
+                        .recall_k = prefill_recall_k,
+                        .recall_v = prefill_recall_v,
+                        .layer_stride = layer_stride,
+                        .block_len = meta_size,
+                        .max_k_blocks = k_blk,
+                        .meta_sel_counts = meta_sel_counts,
+                        .meta_sel_blocks = meta_sel_blocks,
+                    };
+
+                    // Populate active `session.recall_kv` for `g_next` directly from the materialized blocks.
+                    const rkv = &(session.recall_kv.?);
+                    const blk_elems = meta_size * kv_dim;
+                    for (0..cfg.n_layers) |li| {
+                        const src_layer_k = prefill_recall_k[li * layer_stride ..];
+                        const src_layer_v = prefill_recall_v[li * layer_stride ..];
+                        const dst_layer_k = rkv.layerKMut(li);
+                        const dst_layer_v = rkv.layerVMut(li);
+                        for (0..next_n_sel) |bi| {
+                            const m: usize = session.pending_recall_blocks[bi];
+                            @memcpy(dst_layer_k[bi * blk_elems .. (bi + 1) * blk_elems], src_layer_k[m * blk_elems .. (m + 1) * blk_elems]);
+                            @memcpy(dst_layer_v[bi * blk_elems .. (bi + 1) * blk_elems], src_layer_v[m * blk_elems .. (m + 1) * blk_elems]);
+                        }
+                    }
+                    rkv.len = next_n_sel * meta_size;
+                    session.recall_kv_dirty = false;
+                    session.counters.recall_materializations += 1;
+                }
+            }
+
+            try ops.swaDecoderStackForwardWithRecall(
                 allocator,
                 cfg,
                 weights_ref.decoder(0),
@@ -1148,6 +1402,7 @@ pub fn prefillCore(
                 null,
                 tok_out,
                 capture,
+                recall_ctx,
             );
             session.counters.decoder_local_steps[0] += @intCast(n_pref_1 * r_1 + active_prompt.len);
 

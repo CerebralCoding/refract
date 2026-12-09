@@ -1,7 +1,7 @@
 # Refract Versioned Checkpoint Schema (`RFRT` v1 / v2)
 
 - **Status**: Normative Model I/O Contract (`src/model/**`, `RFRT` v1 text-only + backwards-compatible `RFRT` v2 multimodal vision extension)
-- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md) (§3), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md) (§5), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](adr/ADR-0004-looped-coarse-encoder-lpt.md) (§4), & [`docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md`](adr/ADR-0005-dec1-chunk-mtp-speculation.md) (§4)
+- **Upstream Architectural Spec**: [`docs/PHOTON_SPEC.md`](PHOTON_SPEC.md) (§3, §6, §8), [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md) (§3), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](adr/ADR-0002-dec1-split-region-swa.md) (§5), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](adr/ADR-0004-looped-coarse-encoder-lpt.md) (§4), [`docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md`](adr/ADR-0005-dec1-chunk-mtp-speculation.md) (§4), & [`docs/adr/ADR-0006-sparse-fine-block-recall.md`](adr/ADR-0006-sparse-fine-block-recall.md) (§4)
 - **Core Tensor ABI**: [`docs/TENSOR_ABI.md`](TENSOR_ABI.md) (§2)
 - **Clean-Room & Anti-Spoofing Policy**: [`docs/MANDATE.md`](MANDATE.md) (§2, §7, §8, §12)
 
@@ -42,8 +42,8 @@
 | Offset | Size | Type | Field | Normative Constraint (v1 / v2) |
 |---:|---:|---|---|---|
 | `0` | 4 | `[4]u8` | `magic` | Exact ASCII `"RFRT"`. `"GGUF"` fails explicitly with `UnsupportedFormatGguf`; any other value fails with `InvalidMagic`. |
-| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, looped top coarse encoder `enc[L]`, and/or `dec[1]` parallel MTP heads). Any other value fails with `UnsupportedFormatVersion`. |
-| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): `FLAG_HAS_LOOPED_TOP_ENCODER` (v2 only; MUST be set iff `top_encoder_loops > 1`). Bit `4` (`0x0000_0010`): `FLAG_HAS_MTP_HEADS` (v2 only; MUST be set iff `mtp_num_heads > 0`). Bits `5..31` reserved and MUST be `0` (`UnsupportedFlags`). |
+| `4` | 4 | `u32` | `format_version` | MUST equal `1` (canonical text-only) or `2` (optional vision tower, `dec[1]` split-region SWA, looped top coarse encoder `enc[L]`, `dec[1]` parallel MTP heads, and/or `enc[L]`-indexed sparse fine-block recall). Any other value fails with `UnsupportedFormatVersion`. |
+| `8` | 4 | `u32` | `flags` | Bit `0` (`0x0000_0001`): `is_synthetic_fixture`. Bit `1` (`0x0000_0002`): `FLAG_HAS_VISION_TOWER` (v2 only). Bit `2` (`0x0000_0004`): `FLAG_HAS_SWA_WINDOW` (v2 only; MUST be set iff `local_swa_window > 0`). Bit `3` (`0x0000_0008`): `FLAG_HAS_LOOPED_TOP_ENCODER` (v2 only; MUST be set iff `top_encoder_loops > 1`). Bit `4` (`0x0000_0010`): `FLAG_HAS_MTP_HEADS` (v2 only; MUST be set iff `mtp_num_heads > 0`). Bit `5` (`0x0000_0020`): `FLAG_HAS_SPARSE_RECALL` (v2 only; MUST be set iff `sparse_recall_top_k > 0`). Bits `6..31` reserved and MUST be `0` (`UnsupportedFlags`). |
 | `12` | 4 | `u32` | `header_size` | MUST equal `128` (`InvalidHeader`). |
 | `16` | 32 | `[32]u8` | `arch_tag` | Exact ASCII `"photon-hierarchical"` followed by `0x00` padding to 32 bytes. Any other tag (e.g. `"llama"`, `"transformer"`, `"qwen3"`) fails with `UnsupportedArchitecture`. |
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
@@ -92,7 +92,8 @@ Total file length MUST satisfy `file_size == payload_offset + payload_size + 32`
 | `28` | 4 | `u32` | `enc_layers` ($N_{\text{enc}, l}$) | `>= 1` |
 | `32` | 4 | `u32` | `dec_layers` ($N_{\text{dec}, l}$) | `>= 1` |
 | `36` | 1 | `u8` | `chunker_type` | `0 = concat`, `1 = rmsnorm_linear`, `2 = pos_linear`, `3 = linear` |
-| `37` | 3 | `[3]u8` | `reserved` | MUST be all `0x00` |
+| `37` | 1 | `u8` | `reserved` | MUST be `0x00` |
+| `38` | 2 | `u16` | `sparse_recall_top_k` / `reserved` | For `lvl == 0` (`dec[1]`): optional `enc[L]`-indexed sparse fine-block recall top-$K_{\text{blk}}$ (ADR-0006, `0 <= K <= 64`, `> 0` requires `format_version == 2`, `FLAG_HAS_SPARSE_RECALL` set, and `local_swa_window > 0`; mismatch rejected). For `lvl >= 1`: MUST be `0x0000` (`InvalidMetadata`). |
 
 #### Section B2 — Optional `VisionHeader` (96 bytes, RFRT v2 with `FLAG_HAS_VISION_TOWER`)
 

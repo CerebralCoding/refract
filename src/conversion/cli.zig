@@ -42,6 +42,11 @@ const CliOptions = struct {
     preset: conv_init.ConversionPreset = .auto,
     layer_map: conv_init.LayerMapMode = .sequential,
     swa_window: u32 = 0,
+    sparse_recall_k: u32 = 0,
+    sparse_recall_k_explicit: bool = false,
+    needle_eval: bool = false,
+    needle_eval_trials: usize = 64,
+    needle_mix_ratio: f32 = 0.0,
     top_loops: u32 = 1,
     top_loops_explicit: bool = false,
     loop_lr_scale: f32 = 10.0,
@@ -187,6 +192,24 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.mtp_lambda_kl = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.mtp_lambda_kl) or opts.mtp_lambda_kl < 0.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--sparse-recall-k")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.sparse_recall_k = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.sparse_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidArguments;
+            opts.sparse_recall_k_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--needle-eval")) {
+            opts.needle_eval = true;
+        } else if (std.mem.eql(u8, arg, "--needle-eval-trials")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.needle_eval_trials = try std.fmt.parseInt(usize, args[i], 10);
+            if (opts.needle_eval_trials == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--needle-mix-ratio")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.needle_mix_ratio = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.needle_mix_ratio) or opts.needle_mix_ratio < 0.0 or opts.needle_mix_ratio >= 1.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--ridge-init")) {
             opts.ridge_init = true;
         } else if (std.mem.eql(u8, arg, "--ridge-windows")) {
@@ -913,6 +936,10 @@ pub fn main(init: std.process.Init) !void {
             \\  --preset <auto|smol135m|smol135m-l1|smol360m>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet>  L=2 teacher layer map (default: sequential)
             \\  --swa-window <W>               dec[1] split-region SWA window (0 = canonical PHOTON; default: 0)
+            \\  --sparse-recall-k <K>          enc[L]-indexed sparse fine-block recall top-K (0 = off, 1..64; SWA only; +0 params)
+            \\  --needle-eval                  Run 64-trial held-out Exact Verbatim Needle-in-a-Haystack eval (distance 256..400 >> W=128)
+            \\  --needle-eval-trials <N>       Number of held-out needle trials (default: 64)
+            \\  --needle-mix-ratio <F>         Mix fraction F in [0, 1) of synthetic long-range verbatim copy windows into training (default: 0.0)
             \\  --ridge-init                   Run closed-form FP64 Cholesky Ridge Regression adapter init before SGD
             \\  --ridge-windows <N>            Calibration windows for --ridge-init (default: 64)
             \\  --ridge-lambda <F>             Relative ridge regularization for --ridge-init (default: 0.01)
@@ -1038,6 +1065,7 @@ pub fn main(init: std.process.Init) !void {
     var target_cfg = spec.target_cfg;
     target_cfg.local_swa_window = opts.swa_window;
     target_cfg.top_encoder_loops = opts.top_loops;
+    target_cfg.sparse_recall_top_k = opts.sparse_recall_k;
     try target_cfg.validate();
     const max_seq_len_u32: u32 = @intCast(t_weights.config.max_position_embeddings);
 
@@ -1099,12 +1127,14 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} top_loops={d} loop_lr_scale={d:.1} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} sparse_recall_k={d} needle_mix={d:.2} top_loops={d} loop_lr_scale={d:.1} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
         spec.mapping.mode.name(),
         opts.swa_window,
+        opts.sparse_recall_k,
+        opts.needle_mix_ratio,
         opts.top_loops,
         opts.loop_lr_scale,
         opts.ridge_init,
@@ -1191,10 +1221,46 @@ pub fn main(init: std.process.Init) !void {
     else
         0;
 
-    const train_windows = try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, effective_train_cap);
-    defer gpa.free(train_windows);
+    const base_train_windows = try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, effective_train_cap);
+    defer gpa.free(base_train_windows);
+
+    const unified_tok = model.Tokenizer{ .bpe = tok };
+    var needle_train_set: ?metal_distill.NeedleTrialSet = null;
+    defer if (needle_train_set) |*ns| ns.deinit();
+    var mixed_train_windows: ?[][]const u32 = null;
+    defer if (mixed_train_windows) |mw| gpa.free(mw);
+
+    const train_windows: []const []const u32 = if (!opts.eval_only and opts.needle_mix_ratio > 0.0 and base_train_windows.len > 0) blk_mix: {
+        const ratio_f64: f64 = @floatCast(opts.needle_mix_ratio);
+        const raw_n: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(base_train_windows.len)) * ratio_f64 / (1.0 - ratio_f64)))));
+        const n_needle = @min(raw_n, 16384);
+        needle_train_set = try metal_distill.buildNeedleTrials(
+            gpa,
+            &unified_tok,
+            train_tokens,
+            n_needle,
+            opts.seq_len,
+            0x74726169_6E000001 ^ opts.seed,
+            false,
+        );
+        const combined = try gpa.alloc([]const u32, base_train_windows.len + n_needle);
+        @memcpy(combined[0..base_train_windows.len], base_train_windows);
+        for (needle_train_set.?.trials, 0..) |tr, ni| {
+            combined[base_train_windows.len + ni] = tr.tokens;
+        }
+        mixed_train_windows = combined;
+        break :blk_mix combined;
+    } else base_train_windows;
     const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
     defer gpa.free(val_windows);
+
+    if (needle_train_set) |ns| {
+        try out.print("  [Needle Mix] Added {d} synthetic long-range verbatim copy windows ({d:.1}% of {d} total train windows; disjoint train tags)\n", .{
+            ns.trials.len,
+            100.0 * @as(f64, @floatFromInt(ns.trials.len)) / @as(f64, @floatFromInt(train_windows.len)),
+            train_windows.len,
+        });
+    }
 
     try out.print("[2/5] Tokenized corpus ({d} threads): train_tokens={d} ({d} windows x {d}), held-out val_tokens={d} ({d} windows x {d} = {d} targets) in {d:.2}s\n", .{
         num_threads,
@@ -1257,10 +1323,22 @@ pub fn main(init: std.process.Init) !void {
             target_cfg.top_encoder_loops = loaded.weights.config.top_encoder_loops;
             try target_cfg.validate();
         }
+        if (!opts.sparse_recall_k_explicit and loaded.weights.config.sparse_recall_top_k > 0) {
+            target_cfg.sparse_recall_top_k = loaded.weights.config.sparse_recall_top_k;
+            try target_cfg.validate();
+        }
         if (!configsCompatible(loaded.weights.config, target_cfg)) {
             return error.IncompatibleHierarchyConfig;
         }
         arm_a_w = loaded.weights;
+        if (arm_a_w.config.sparse_recall_top_k != target_cfg.sparse_recall_top_k) {
+            const old_k = arm_a_w.config.sparse_recall_top_k;
+            arm_a_w.config.sparse_recall_top_k = target_cfg.sparse_recall_top_k;
+            try out.print("[4/5] Updated resumed checkpoint sparse_recall_top_k {d} -> {d} (+0 weight params)\n", .{
+                old_k,
+                target_cfg.sparse_recall_top_k,
+            });
+        }
         if (arm_a_w.config.top_encoder_loops == 1 and target_cfg.top_encoder_loops > 1) {
             arm_a_w.top_enc_loop_in_alpha = try refract.core.HostTensor.allocZeroed(gpa, .f32, &.{1});
             errdefer if (arm_a_w.top_enc_loop_in_alpha) |*t| {
@@ -1335,6 +1413,19 @@ pub fn main(init: std.process.Init) !void {
                 &arm_a_w,
                 val_tokens,
                 prompt_ids,
+                opts,
+                out,
+            );
+        }
+        if (opts.needle_eval and opts.backend == .metal) {
+            try runNeedleAudit(
+                gpa,
+                &metal_dev.?,
+                &train_kernels.?,
+                &photon_kernels.?,
+                &arm_a_w,
+                &unified_tok,
+                val_tokens,
                 opts,
                 out,
             );
@@ -1879,6 +1970,19 @@ pub fn main(init: std.process.Init) !void {
             out,
         );
     }
+    if (opts.needle_eval and opts.backend == .metal) {
+        try runNeedleAudit(
+            gpa,
+            &metal_dev.?,
+            &train_kernels.?,
+            &photon_kernels.?,
+            &final_w,
+            &unified_tok,
+            val_tokens,
+            opts,
+            out,
+        );
+    }
 
     if (metal_dev) |*d| {
         try out.print("Metal device accounting before teardown: live_buffers={d} peak_allocated={d} B\n", .{
@@ -2024,6 +2128,71 @@ fn runLongContextAudit(
         }
     }
     try out.print("  long_eval_elapsed_s          : {d:.2}s\n\n", .{formatSec(nowNs() -| t0)});
+    try out.flush();
+}
+
+/// Runs the deterministic 64-trial held-out Exact Verbatim Needle-in-a-Haystack / Key-Value Copy Benchmark
+/// strictly beyond `W = 128` (`distance = 256..400` tokens, exact FP32 on Apple Silicon Metal).
+fn runNeedleAudit(
+    allocator: std.mem.Allocator,
+    device: *metal.Device,
+    train_kernels: *const metal.TrainKernelLib,
+    photon_kernels: *const metal.PhotonKernelLib,
+    weights: *const photon.PhotonWeights,
+    tok: *const model.Tokenizer,
+    val_tokens: []const u32,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const t0 = nowNs();
+    const seq_len = opts.long_eval_seq_len;
+    var trial_set = try metal_distill.buildNeedleTrials(
+        allocator,
+        tok,
+        val_tokens,
+        opts.needle_eval_trials,
+        seq_len,
+        0x52554E47_35000001,
+        true,
+    );
+    defer trial_set.deinit();
+
+    var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(
+        allocator,
+        device,
+        train_kernels,
+        photon_kernels,
+        null,
+        weights.config,
+        .f32,
+    );
+    defer eval_eng.deinit();
+    try eval_eng.uploadWeights(weights);
+
+    const eff_k: u32 = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else weights.config.sparse_recall_top_k;
+    const m = try metal_distill.evalNeedleTrialsMetal(&eval_eng, trial_set.trials, 4, eff_k);
+
+    try out.print("\n=== Exact Verbatim Needle-in-a-Haystack / Copy Probe (T={d}, W={d}, sparse_k={d}, Exact FP32) ===\n", .{
+        seq_len,
+        weights.config.local_swa_window,
+        eff_k,
+    });
+    try out.print("  trials={d} answer_tokens={d} distance_tokens=[{d}..{d}] (mean={d:.1} >> W={d})\n", .{
+        m.num_trials,
+        m.total_answer_tokens,
+        m.min_distance,
+        m.max_distance,
+        m.mean_distance,
+        weights.config.local_swa_window,
+    });
+    try out.print("  needle_nll={d:.4}  needle_ppl={d:.3}  tok_exact_acc={d:.2}%  full_exact_acc={d:.2}%  routing_hit_rate={d:.2}%\n", .{
+        m.needle_nll,
+        m.needle_ppl,
+        m.token_exact_acc * 100.0,
+        m.full_exact_acc * 100.0,
+        m.routing_hit_rate * 100.0,
+    });
+    try out.print("  needle_eval_elapsed_s        : {d:.2}s\n\n", .{formatSec(nowNs() -| t0)});
     try out.flush();
 }
 

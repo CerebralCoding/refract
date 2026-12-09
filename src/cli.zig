@@ -50,6 +50,7 @@ pub const GenerateOpts = struct {
     max_tokens: usize = 64,
     release_lower_encoders: bool = false,
     enable_mtp: bool = false,
+    sparse_recall_k: ?u32 = null,
     seed: u64 = 0,
     temperature: f32 = 0.0,
     top_k: ?usize = null,
@@ -88,6 +89,7 @@ pub const ParityOpts = struct {
     max_tokens: usize = 16,
     release_lower_encoders: bool = false,
     enable_mtp: bool = false,
+    sparse_recall_k: ?u32 = null,
     max_abs_tolerance: f32 = 1e-4,
 };
 
@@ -223,6 +225,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.enable_mtp = true;
             } else if (std.mem.eql(u8, flag, "--no-mtp")) {
                 opts.enable_mtp = false;
+            } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
+                if (val > photon.MAX_SPARSE_RECALL_K) return error.InvalidArgument;
+                opts.sparse_recall_k = val;
             } else if (std.mem.eql(u8, flag, "--seed")) {
                 const raw = try nextValue(args, &i);
                 opts.seed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
@@ -289,6 +296,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.enable_mtp = true;
             } else if (std.mem.eql(u8, flag, "--no-mtp")) {
                 opts.enable_mtp = false;
+            } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
+                if (val > photon.MAX_SPARSE_RECALL_K) return error.InvalidArgument;
+                opts.sparse_recall_k = val;
             } else {
                 return error.InvalidArgument;
             }
@@ -346,6 +358,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
         \\  --release-lower-encoders               Physically release lower-encoder KV & weights (recgen only)
         \\  --mtp / --no-mtp                       Enable/disable lossless dec[1] MTP self-speculation (default: off; opt-in via --mtp)
+        \\  --sparse-recall-k <K>                  Override enc[L]-indexed sparse fine-block recall top-K (0=off, 1..64; SWA models only)
         \\  --seed <S>                             Deterministic sampler seed (default: 0)
         \\  --temp <T>                             Sampling temperature; 0 = greedy (default: 0)
         \\  --top-k <K>                            Top-k cutoff (requires K >= 1)
@@ -358,6 +371,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
         \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
         \\  --mtp / --no-mtp                       Enable/disable lossless dec[1] MTP self-speculation (default: off; opt-in via --mtp)
+        \\  --sparse-recall-k <K>                  Override enc[L]-indexed sparse fine-block recall top-K (0=off, 1..64; SWA models only)
         \\
     , .{build_options.refract_version});
 }
@@ -496,6 +510,11 @@ fn printCounters(out: *Io.Writer, counters: *const generation.GenerationCounters
         counters.fallback_reencode_count,
         counters.fallback_to_hiergen_count,
     });
+    if (counters.recall_materializations > 0) {
+        try out.print("counters.sparse_recall         : recall_materializations={d}\n", .{
+            counters.recall_materializations,
+        });
+    }
     if (counters.mtp_verify_steps > 0) {
         try out.print("counters.mtp                   : verify_steps={d} draft_tokens={d} accepted_tokens={d} accept_rate={d:.2}% tok_per_step={d:.3}\n", .{
             counters.mtp_verify_steps,
@@ -532,7 +551,8 @@ pub fn countersEqual(
         a.fallback_reason != b.fallback_reason or
         a.mtp_verify_steps != b.mtp_verify_steps or
         a.mtp_draft_tokens != b.mtp_draft_tokens or
-        a.mtp_accepted_tokens != b.mtp_accepted_tokens)
+        a.mtp_accepted_tokens != b.mtp_accepted_tokens or
+        a.recall_materializations != b.recall_materializations)
     {
         return false;
     }
@@ -734,6 +754,14 @@ pub fn inspectReader(
             @as(u64, meta.local_swa_window) + 1 + @as(u64, meta.mtp_num_heads),
         });
     }
+    if (meta.sparse_recall_top_k > 0) {
+        var meta_stride: u64 = 1;
+        for (0..meta.num_levels) |lvl| meta_stride *= meta.levels[lvl].chunk_size;
+        try out.print("sparse_recall_top_k            : {d} (enc[L]-indexed 3-branch recall, <= {d} raw tokens, +0 params)\n", .{
+            meta.sparse_recall_top_k,
+            @as(u64, meta.sparse_recall_top_k) * meta_stride,
+        });
+    }
     if (meta.mtp_num_heads > 0) {
         const mtp_params: u64 = @as(u64, meta.mtp_num_heads) * @as(u64, meta.dec_embed_dim) * 2 * @as(u64, meta.dec_embed_dim);
         try out.print("mtp_num_heads                  : {d} (dec[1] parallel chunk-conditioned MTP, +{d} params)\n", .{
@@ -880,6 +908,7 @@ pub fn generateFromReaderWithTokenizer(
         // the exact combined session+weights release transition right after prefill.
         .retain_encoder_for_multiturn = opts.release_lower_encoders,
         .enable_mtp = opts.enable_mtp,
+        .sparse_recall_top_k_override = opts.sparse_recall_k,
         .sampling = sampling,
     };
 
@@ -1032,6 +1061,15 @@ pub fn generateFromReaderWithTokenizer(
                         session.swaKvAllocatedBytes(),
                     });
                 }
+                if (session.effectiveSparseRecallK() > 0) {
+                    try out.print("sparse_recall                  : sparse_recall_k={d} recall_materializations={d} recall_kv_alloc={d} recall_kv_logical={d} history_tokens_bytes={d}\n", .{
+                        session.effectiveSparseRecallK(),
+                        session.counters.recall_materializations,
+                        session.recallKvAllocatedBytes(),
+                        session.recallKvLogicalBytes(),
+                        session.historyTokensBytes(),
+                    });
+                }
                 try out.print("memory.weights_bytes           : logical={d} allocated={d} (lower_released={})\n", .{
                     mem.weights_logical_bytes,
                     mem.weights_allocated_bytes,
@@ -1154,6 +1192,15 @@ pub fn generateFromReaderWithTokenizer(
                     session.totalAllocatedKvBytes(),
                     session.lowerEncoderAllocatedKvBytes(),
                 });
+                if (session.effectiveSparseRecallK() > 0) {
+                    try out.print("sparse_recall                  : sparse_recall_k={d} recall_materializations={d} recall_kv_alloc={d} recall_kv_logical={d} history_tokens_bytes={d}\n", .{
+                        session.effectiveSparseRecallK(),
+                        session.counters.recall_materializations,
+                        session.recallKvAllocatedBytes(),
+                        session.recallKvLogicalBytes(),
+                        session.historyTokensBytes(),
+                    });
+                }
                 if (cpu_release) |rep| {
                     try out.print("lower_encoder_release          : kv_freed={d} open_state_freed={d} weights_freed={d} total_freed={d}\n", .{
                         rep.kv_bytes_released,
@@ -1217,6 +1264,7 @@ pub fn parityFromReaderWithTokenizer(
         .ignore_eos = false,
         .retain_encoder_for_multiturn = opts.release_lower_encoders,
         .enable_mtp = opts.enable_mtp,
+        .sparse_recall_top_k_override = opts.sparse_recall_k,
         .sampling = .{ .mode = .greedy, .seed = 0 },
     };
 

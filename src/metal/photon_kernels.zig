@@ -167,6 +167,45 @@ pub const ArgmaxRowsParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const RopeBlocksIndexedParams = extern struct {
+    num_blocks: u32,
+    block_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rope_theta: f32,
+    _pad: u32 = 0,
+};
+
+pub const CausalSdpaSwaRecallParams = extern struct {
+    q_len: u32,
+    prefix_len: u32,
+    recall_len: u32,
+    chunk_size: u32,
+    swa_window: u32,
+    start_tok_pos: u32,
+    ring_cap: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
+pub const CausalSdpaSwaRecallPrefillParams = extern struct {
+    q_len: u32,
+    prefix_len: u32,
+    chunk_size: u32,
+    meta_stride: u32,
+    max_k: u32,
+    swa_window: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(RmsNormParams) == 16);
     std.debug.assert(@sizeOf(RopeParams) == 24);
@@ -183,6 +222,9 @@ comptime {
     std.debug.assert(@sizeOf(CausalSdpaChunkedPrefixParams) == 24);
     std.debug.assert(@sizeOf(CausalSdpaSwaParams) == 48);
     std.debug.assert(@sizeOf(ArgmaxRowsParams) == 16);
+    std.debug.assert(@sizeOf(RopeBlocksIndexedParams) == 24);
+    std.debug.assert(@sizeOf(CausalSdpaSwaRecallParams) == 48);
+    std.debug.assert(@sizeOf(CausalSdpaSwaRecallPrefillParams) == 48);
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +322,11 @@ pub const PhotonKernelLib = struct {
     loop_gate_out_f32: Pipeline,
     mtp_concat_f32: Pipeline,
     argmax_rows_f32: Pipeline,
+    attn_head_avg_probs_f32: Pipeline,
+    attn_head_avg_probs_kv_i8_f32: Pipeline,
+    rope_blocks_indexed_f32: Pipeline,
+    causal_sdpa_swa_recall_f32: Pipeline,
+    causal_sdpa_swa_recall_prefill_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -358,6 +405,21 @@ pub const PhotonKernelLib = struct {
         var argmax_rows_f32 = try library.createPipeline("argmax_rows_f32");
         errdefer argmax_rows_f32.deinit();
 
+        var attn_head_avg_probs_f32 = try library.createPipeline("attn_head_avg_probs_f32");
+        errdefer attn_head_avg_probs_f32.deinit();
+
+        var attn_head_avg_probs_kv_i8_f32 = try library.createPipeline("attn_head_avg_probs_kv_i8_f32");
+        errdefer attn_head_avg_probs_kv_i8_f32.deinit();
+
+        var rope_blocks_indexed_f32 = try library.createPipeline("rope_blocks_indexed_f32");
+        errdefer rope_blocks_indexed_f32.deinit();
+
+        var causal_sdpa_swa_recall_f32 = try library.createPipeline("causal_sdpa_swa_recall_f32");
+        errdefer causal_sdpa_swa_recall_f32.deinit();
+
+        var causal_sdpa_swa_recall_prefill_f32 = try library.createPipeline("causal_sdpa_swa_recall_prefill_f32");
+        errdefer causal_sdpa_swa_recall_prefill_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -383,10 +445,20 @@ pub const PhotonKernelLib = struct {
             .loop_gate_out_f32 = loop_gate_out_f32,
             .mtp_concat_f32 = mtp_concat_f32,
             .argmax_rows_f32 = argmax_rows_f32,
+            .attn_head_avg_probs_f32 = attn_head_avg_probs_f32,
+            .attn_head_avg_probs_kv_i8_f32 = attn_head_avg_probs_kv_i8_f32,
+            .rope_blocks_indexed_f32 = rope_blocks_indexed_f32,
+            .causal_sdpa_swa_recall_f32 = causal_sdpa_swa_recall_f32,
+            .causal_sdpa_swa_recall_prefill_f32 = causal_sdpa_swa_recall_prefill_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.causal_sdpa_swa_recall_prefill_f32.deinit();
+        self.causal_sdpa_swa_recall_f32.deinit();
+        self.rope_blocks_indexed_f32.deinit();
+        self.attn_head_avg_probs_kv_i8_f32.deinit();
+        self.attn_head_avg_probs_f32.deinit();
         self.argmax_rows_f32.deinit();
         self.mtp_concat_f32.deinit();
         self.loop_gate_out_f32.deinit();
@@ -1582,6 +1654,358 @@ pub const PhotonKernelLib = struct {
                 cache_offset,
             );
         }
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);
+        enc.memoryBarrier();
+
+        try self.encodeResidualAdd(enc, input, scratch.sub_out, scratch.mid, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+
+        try self.encodeRmsNorm(enc, scratch.mid, weights.ffn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.normed, weights.w_gate, null, scratch.ffn_gate, seq_len, cfg.d_ff, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_up, null, scratch.ffn_up, seq_len, cfg.d_ff, cfg.d_model);
+        enc.memoryBarrier();
+
+        try self.encodeSiluMul(enc, scratch.ffn_gate, scratch.ffn_up, scratch.ffn_gate, seq_len * cfg.d_ff);
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.ffn_gate, weights.w_down, null, scratch.sub_out, seq_len, cfg.d_model, cfg.d_ff);
+        enc.memoryBarrier();
+
+        try self.encodeResidualAdd(enc, scratch.mid, scratch.sub_out, out, seq_len * cfg.d_model);
+        enc.memoryBarrier();
+    }
+
+    /// Encodes causal head-averaged attention weights `[q_len, kv_len]` from rotated `q` and FP32 `k_cache` (ADR-0006).
+    pub fn encodeAttnHeadAvgProbs(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        avg_probs: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+    ) MetalError!void {
+        if (q_len == 0 or kv_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .scale = scale,
+        };
+        try enc.dispatchThreadgroups(
+            &self.attn_head_avg_probs_f32,
+            .{ @intCast(q_len), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_cache.binding(1), avg_probs.binding(2) },
+            &.{BytesBinding.fromValue(CausalSdpaParams, &params, 3)},
+        );
+    }
+
+    /// Encodes causal head-averaged attention weights `[q_len, kv_len]` from rotated `q` and INT8 `k_cache_i8` (ADR-0006).
+    pub fn encodeAttnHeadAvgProbsKvI8(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache_i8: BufferSlice,
+        k_scales: BufferSlice,
+        avg_probs: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+    ) MetalError!void {
+        if (q_len == 0 or kv_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .scale = scale,
+        };
+        try enc.dispatchThreadgroups(
+            &self.attn_head_avg_probs_kv_i8_f32,
+            .{ @intCast(q_len), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_cache_i8.binding(1), k_scales.binding(2), avg_probs.binding(3) },
+            &.{BytesBinding.fromValue(CausalSdpaParams, &params, 4)},
+        );
+    }
+
+    /// Encodes indexed per-block RoPE (`pos = block_rope_starts[bi] + b`) in-place over `[num_blocks * block_len, n_heads, head_dim]`.
+    pub fn encodeRopeBlocksIndexedInPlace(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        block_rope_starts: BufferSlice,
+        num_blocks: usize,
+        block_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_theta: f32,
+    ) MetalError!void {
+        if (num_blocks == 0 or block_len == 0) return;
+        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) return error.InvalidThreadgroupSize;
+
+        const params = RopeBlocksIndexedParams{
+            .num_blocks = try checkedU32(num_blocks),
+            .block_len = try checkedU32(block_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rope_theta = rope_theta,
+        };
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const total_rows: u64 = @intCast(num_blocks * block_len);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.rope_blocks_indexed_f32,
+            .{ half_dim, @intCast(n_heads), total_rows },
+            .{ tg_x, tg_y, 1 },
+            &.{ data.binding(0), block_rope_starts.binding(1) },
+            &.{BytesBinding.fromValue(RopeBlocksIndexedParams, &params, 2)},
+        );
+    }
+
+    /// Encodes 3-region split-attention SDPA (`causal_sdpa_swa_recall_f32`) over `[k_pref, k_recall, k_ring]`.
+    pub fn encodeCausalSdpaSwaRecall(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_recall: BufferSlice,
+        v_recall: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        recall_len: usize,
+        chunk_size: usize,
+        swa_window: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (recall_len == 0) {
+            return self.encodeCausalSdpaSwa(
+                enc,
+                q,
+                k_pref,
+                v_pref,
+                k_ring,
+                v_ring,
+                out,
+                q_len,
+                prefix_len,
+                chunk_size,
+                swa_window,
+                start_tok_pos,
+                ring_cap,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+            );
+        }
+        if (prefix_len == 0 or chunk_size == 0 or swa_window == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaSwaRecallParams{
+            .q_len = try checkedU32(q_len),
+            .prefix_len = try checkedU32(prefix_len),
+            .recall_len = try checkedU32(recall_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .swa_window = try checkedU32(swa_window),
+            .start_tok_pos = try checkedU32(start_tok_pos),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = scale,
+        };
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_swa_recall_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_pref.binding(1),
+                v_pref.binding(2),
+                k_recall.binding(3),
+                v_recall.binding(4),
+                k_ring.binding(5),
+                v_ring.binding(6),
+                out.binding(7),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSwaRecallParams, &params, 8)},
+        );
+    }
+
+    /// Encodes 3-region split-attention prefill/trace SDPA (`causal_sdpa_swa_recall_prefill_f32`).
+    pub fn encodeCausalSdpaSwaRecallPrefill(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_pref: BufferSlice,
+        v_pref: BufferSlice,
+        k_recall_all: BufferSlice,
+        v_recall_all: BufferSlice,
+        k_tok: BufferSlice,
+        v_tok: BufferSlice,
+        meta_sel_counts: BufferSlice,
+        meta_sel_blocks: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        meta_stride: usize,
+        max_k: usize,
+        swa_window: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (prefix_len == 0 or chunk_size == 0 or meta_stride == 0 or max_k == 0 or swa_window == 0 or n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const params = CausalSdpaSwaRecallPrefillParams{
+            .q_len = try checkedU32(q_len),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .meta_stride = try checkedU32(meta_stride),
+            .max_k = try checkedU32(max_k),
+            .swa_window = try checkedU32(swa_window),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = scale,
+        };
+        try enc.dispatchThreadgroups(
+            &self.causal_sdpa_swa_recall_prefill_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_pref.binding(1),
+                v_pref.binding(2),
+                k_recall_all.binding(3),
+                v_recall_all.binding(4),
+                k_tok.binding(5),
+                v_tok.binding(6),
+                meta_sel_counts.binding(7),
+                meta_sel_blocks.binding(8),
+                out.binding(9),
+            },
+            &.{BytesBinding.fromValue(CausalSdpaSwaRecallPrefillParams, &params, 10)},
+        );
+    }
+
+    /// Encodes a batched FP32 3-region SWA + sparse recall Transformer layer in `dec[1]`.
+    pub fn encodeTransformerLayerSwaRecallBatch(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        cfg: TransformerLayerConfig,
+        weights: TransformerLayerBuffers,
+        scratch: TransformerScratchBuffers,
+        pref_kv: KvCacheBuffers,
+        recall_kv: ?KvCacheBuffers,
+        recall_len: usize,
+        ring_kv: KvCacheBuffers,
+        input: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        swa_window: usize,
+        tok_pos: usize,
+    ) MetalError!void {
+        if (recall_len == 0 or recall_kv == null) {
+            return self.encodeTransformerLayerSwaBatch(
+                enc,
+                cfg,
+                weights,
+                scratch,
+                pref_kv,
+                ring_kv,
+                input,
+                out,
+                seq_len,
+                prefix_len,
+                chunk_size,
+                swa_window,
+                tok_pos,
+            );
+        }
+        const rkv = recall_kv.?;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const ring_cap = ring_kv.max_seq;
+
+        try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
+        enc.memoryBarrier();
+
+        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        enc.memoryBarrier();
+
+        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
+        try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
+        enc.memoryBarrier();
+
+        try self.encodeKvRingAppend(enc, scratch.k, scratch.v, ring_kv.k_cache, ring_kv.v_cache, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos, ring_cap);
+        enc.memoryBarrier();
+
+        try self.encodeCausalSdpaSwaRecall(
+            enc,
+            scratch.q,
+            pref_kv.k_cache,
+            pref_kv.v_cache,
+            rkv.k_cache,
+            rkv.v_cache,
+            ring_kv.k_cache,
+            ring_kv.v_cache,
+            scratch.attn_ctx,
+            seq_len,
+            prefix_len,
+            recall_len,
+            chunk_size,
+            swa_window,
+            tok_pos,
+            ring_cap,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+        );
         enc.memoryBarrier();
 
         try self.encodeLinear(enc, scratch.attn_ctx, weights.w_o, null, scratch.sub_out, seq_len, cfg.d_model, q_dim);

@@ -107,6 +107,9 @@ pub fn ingestTokenRecGen(session: *GenerationSession, tok: u32) Error!void {
     const num_levels = cfg.num_levels;
     const d_0_dec = cfg.d0Dec();
 
+    if (session.effective_sparse_recall_k > 0) {
+        try session.history_tokens.append(allocator, tok);
+    }
     if (session.config.retain_encoder_for_multiturn and !session.lower_encoders_released) {
         try session.retained_tokens.append(allocator, tok);
     }
@@ -227,7 +230,14 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         session.counters.chunker_invocations[0] += 1;
         session.counters.chunker_decode_invocations[0] += 1;
 
-        try prefill_mod.cachedEncoderStackForward(
+        const want_top_probs = (session.effective_sparse_recall_k > 0);
+        const top_scores: []f32 = if (want_top_probs)
+            try allocator.alloc(f32, session.enc_kv[0].len + 1)
+        else
+            &.{};
+        defer if (want_top_probs) allocator.free(top_scores);
+
+        try prefill_mod.cachedEncoderStackForwardWithLastAvgProbs(
             allocator,
             cfg,
             weights_ref,
@@ -237,7 +247,11 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
             agg,
             1,
             x_new_top,
+            if (want_top_probs) top_scores else null,
         );
+        if (want_top_probs) {
+            prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[0].len);
+        }
         session.counters.encoder_invocations[0] += 1;
         session.counters.enc_decode_invocations[0] += 1;
         session.counters.cache_updates[0] += 1;
@@ -303,7 +317,14 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
     session.counters.chunker_invocations[top_lvl] += 1;
     session.counters.chunker_decode_invocations[top_lvl] += 1;
 
-    try prefill_mod.cachedEncoderStackForward(
+    const want_top_probs = (session.effective_sparse_recall_k > 0);
+    const top_scores: []f32 = if (want_top_probs)
+        try allocator.alloc(f32, session.enc_kv[top_lvl].len + 1)
+    else
+        &.{};
+    defer if (want_top_probs) allocator.free(top_scores);
+
+    try prefill_mod.cachedEncoderStackForwardWithLastAvgProbs(
         allocator,
         cfg,
         weights_ref,
@@ -313,7 +334,11 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         agg,
         1,
         x_new_top,
+        if (want_top_probs) top_scores else null,
     );
+    if (want_top_probs) {
+        prefill_mod.updatePendingRecallBlocks(session, top_scores, session.enc_kv[top_lvl].len);
+    }
     session.counters.encoder_invocations[top_lvl] += 1;
     session.counters.enc_decode_invocations[top_lvl] += 1;
     session.counters.cache_updates[top_lvl] += 1;

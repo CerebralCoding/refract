@@ -240,6 +240,7 @@ fn parseHierarchyMeta(
     has_swa_flag: bool,
     has_loop_flag: bool,
     has_mtp_flag: bool,
+    has_sparse_recall_flag: bool,
 ) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
@@ -305,7 +306,18 @@ fn parseHierarchyMeta(
         const off = schema.META_BASE_SIZE + lvl * schema.LEVEL_META_SIZE;
         const rec = meta_bytes[off .. off + schema.LEVEL_META_SIZE];
         const chunker_type = try schema.ChunkerType.fromTag(rec[36]);
-        if (!checkAllZero(rec[37..40])) return error.InvalidMetadata;
+        if (lvl == 0) {
+            if (rec[37] != 0) return error.InvalidMetadata;
+            const raw_sparse_k: u32 = readU16Le(rec, 38);
+            if (has_sparse_recall_flag) {
+                if (raw_sparse_k == 0) return error.UnsupportedFlags;
+                meta.sparse_recall_top_k = raw_sparse_k;
+            } else {
+                if (raw_sparse_k != 0) return error.InvalidMetadata;
+            }
+        } else {
+            if (!checkAllZero(rec[37..40])) return error.InvalidMetadata;
+        }
 
         meta.levels[lvl] = .{
             .chunk_size = readU32Le(rec, 0),
@@ -360,10 +372,11 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     const has_swa_flag = (header.flags & schema.FLAG_HAS_SWA_WINDOW) != 0;
     const has_loop_flag = (header.flags & schema.FLAG_HAS_LOOPED_TOP_ENCODER) != 0;
     const has_mtp_flag = (header.flags & schema.FLAG_HAS_MTP_HEADS) != 0;
+    const has_sparse_recall_flag = (header.flags & schema.FLAG_HAS_SPARSE_RECALL) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_loop_flag, has_mtp_flag);
+    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_swa_flag, has_loop_flag, has_mtp_flag, has_sparse_recall_flag);
     const meta = parsed_meta.meta;
     const vision = parsed_meta.vision;
 

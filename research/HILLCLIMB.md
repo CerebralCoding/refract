@@ -1,9 +1,9 @@
 # Refract-v2 Hillclimbing Ledger (`HILLCLIMB.md`)
 
-**Living Benchmark Ledger:** Frozen Canonical ACL 2026 PHOTON (`W=0`) $\rightarrow$ Rung 1 (`dec[1]` Split-Region SWA `W=128`) $\rightarrow$ Rung 2 (`JEPA/EMA L_rec` + 1-Step `RecGen` Scheduled Rollout + `T=512` Long-Context Training + INT8 Global `KV`) $\rightarrow$ Rung 3 (`enc[2]` Looped Coarse Encoder `R=3` w/ LPT Recursion-1 Shared KV — Matched-Token A/B vs `R=1`)  
+**Living Benchmark Ledger:** Frozen Canonical ACL 2026 PHOTON (`W=0`) $\rightarrow$ Rung 1 (`dec[1]` Split-Region SWA `W=128`) $\rightarrow$ Rung 2 (`JEPA/EMA L_rec` + 1-Step `RecGen` Scheduled Rollout + `T=512` Long-Context Training + INT8 Global `KV`) $\rightarrow$ Rung 3 (`enc[2]` Looped Coarse Encoder `R=3` w/ LPT Shared KV) $\rightarrow$ Rung 4 (Lossless 4-Token Parallel MTP Self-Speculation) $\rightarrow$ Rung 5 (`enc[L]`-Indexed Sparse Fine-Block Recall — 3-Branch NSA Isomorphism)  
 **Hardware:** Apple M5 Max (`Apple10`, `Metal 4`, `BF16-NAX`, Unified Memory, `macOS 26.0+` arm64, `minos 26.0`, MSL 4.0 & MSL 4.1)  
-**Architecture Contracts:** [`docs/PHOTON_SPEC.md`](../docs/PHOTON_SPEC.md) (Frozen Canonical), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](../docs/adr/ADR-0002-dec1-split-region-swa.md) (Rung 1), [`docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md`](../docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md) (Rung 2), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](../docs/adr/ADR-0004-looped-coarse-encoder-lpt.md) (Rung 3)  
-**Implementation:** Pure Zig `0.17.1` + native Apple Metal ONLY (zero Python, PyTorch, JS, or shell scripts; zero Mote/V1–V4 code; canonical `W=0, loops=1, kv_quant=f32, rec_loss_mode=cosine, rec_scheduled_p=0` 100% untouched).
+**Architecture Contracts:** [`docs/PHOTON_SPEC.md`](../docs/PHOTON_SPEC.md) (Frozen Canonical), [`docs/adr/ADR-0002-dec1-split-region-swa.md`](../docs/adr/ADR-0002-dec1-split-region-swa.md) (Rung 1), [`docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md`](../docs/adr/ADR-0003-jepa-lrec-and-int8-kv.md) (Rung 2), [`docs/adr/ADR-0004-looped-coarse-encoder-lpt.md`](../docs/adr/ADR-0004-looped-coarse-encoder-lpt.md) (Rung 3), [`docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md`](../docs/adr/ADR-0005-dec1-chunk-mtp-speculation.md) (Rung 4), [`docs/adr/ADR-0006-sparse-fine-block-recall.md`](../docs/adr/ADR-0006-sparse-fine-block-recall.md) (Rung 5)  
+**Implementation:** Pure Zig `0.17.1` + native Apple Metal ONLY (zero Python, PyTorch, JS, or shell scripts; zero Mote/V1–V4 code; canonical `W=0, loops=1, mtp=0, kv_quant=f32, sparse_recall_top_k=0, rec_loss_mode=cosine, rec_scheduled_p=0` 100% untouched).
 
 > **EPISTEMIC & PROVENANCE STATEMENT**
 > - **Identical Teacher, Corpus, and Held-Out Splits:** Every rung is distilled from Apache-2.0 `HuggingFaceTB/SmolLM2-135M` (`134.5M` params, `30L`) on the cached `30,765,556`-token WikiText-2 + FineWeb-Edu corpus (`zig-out/hf-cache/distill-corpus-25m/`) and evaluated in **exact FP32** on the identical held-out WikiText-2 validation split (`zig-out/hf-cache/wikitext2/`, `22,464` tokens):
@@ -22,8 +22,11 @@
 | **Frozen Canonical (`W=0`)** | `smolphoton-135m-fast-l2.rfrt` (`1d646e3f`) | `24.48M` (`T=256`) | `256.004` (`5.5452`) | `165.908` (`5.1114`) | `7,220.107` (`8.8846`) | `+3.7732` / `+7,054.2` (`+4,252%`) | `0.2126` / `0.4117` | `KL=10.2113`, `agree=9.4%`, `first_div=3` | `KL=8.7541`, `agree=19.3%`, `first_div=4` |
 | **Rung 1 (`SWA W=128`)** | `smolphoton-135m-swa128-l2-22m.rfrt` (`4693b6ec`) | `22.44M` (`T=256`) | `81.060` (`4.3952`) | `50.354` (`3.9191`) | `110.292` (`4.7031`) | **`+0.7841`** / **`+59.94`** (`+119.04%`) | `0.0641` / `0.1155` | `KL=0.0005`, `agree=100.0%`, `cos_d=0.5611` | **`KL=5.4447`, `agree=15.1%`, `first_div=27`** (EXPOSED COLLAPSE!) |
 | **Rung 2 (`JEPA/EMA + p=0.30 + T=512 + INT8 KV`)** | `smolphoton-135m-rung2.rfrt` (`d3ffa55b`) | `34.70M` (`+12.26M` at `T=512`) | `71.600` (`4.2711`) | `43.025` (`3.7618`) | `91.417` (`4.5154`) | `+0.7537` / `+48.39` (`+112.47%`) | **`0.0457`** / **`0.0825`** | `KL=1.5134`, `agree=74.0%`, `cos_d=0.1024`, `first_div=137` | **`KL=0.0001`, `agree=100.0%`, `cos_d=0.0293`, `first_div=null`** |
-| **Rung 3 Control (`R=1`, Active Champion)** | `smolphoton-135m-rung3-ctrl-r1.rfrt` (`21dcb68d`) | `40.83M` (`+6.13M` at `T=512`) | **`69.225`** (`4.2374`) | **`41.325`** (`3.7215`) | `87.571` (`4.4724`) | **`+0.7510`** / **`+46.25`** (`+111.90%`) | `0.0547` / `0.0991` | `KL=4.3886`, `agree=30.7%`, `cos_d=0.1509`, `first_div=33` | `KL=3.4465`, `agree=46.9%`, `cos_d=0.0606`, `first_div=89` |
+| **Rung 3 Control (`R=1`)** | `smolphoton-135m-rung3-ctrl-r1.rfrt` (`21dcb68d`) | `40.83M` (`+6.13M` at `T=512`) | `69.225` (`4.2374`) | `41.325` (`3.7215`) | `87.571` (`4.4724`) | `+0.7510` / `+46.25` (`+111.90%`) | `0.0547` / `0.0991` | `KL=4.3886`, `agree=30.7%`, `cos_d=0.1509`, `first_div=33` | `KL=3.4465`, `agree=46.9%`, `cos_d=0.0606`, `first_div=89` |
 | **Rung 3 Treatment (`R=3` Looped `enc[2]` + LPT Shared KV)** | `smolphoton-135m-rung3-loop-r3.rfrt` (`153224bc`) | `40.83M` (`+6.13M` at `T=512`) | `69.220` (`4.2373`) | `41.325` (`3.7215`) | `87.578` (`4.4725`) | `+0.7511` / `+46.25` (`+111.92%`) | `0.0550` / `0.0997` | `KL=4.3887`, `agree=30.7%`, `cos_d=0.1467`, `first_div=33` | `KL=6.1558`, `agree=13.5%`, `cos_d=0.0648`, `first_div=20` |
+| **Rung 4 (`MTP K=3`, Frozen Backbone)** | `smolphoton-135m-rung4-mtp.rfrt` (`899ae27f`) | `40.83M` base (`+12.26M` MTP heads) | `69.225` (`0.000` delta) | `41.325` (`0.000` delta) | `87.571` | `+0.7510` / `+46.25` | `0.0547` / `0.0991` | `128/128` bit-identical to `--no-mtp` | `128/128` bit-identical to `--no-mtp` |
+| **Rung 5 Control (`sparse_k=0`, Active Default Champion)** | `smolphoton-135m-rung5-ctrl-k0.rfrt` (`a4fbf614`) | `46.96M` (`+6.13M`, `10%` needle mix) | **`67.532`** (`4.2126`) | `39.955` (`3.6877`) | `83.729` (`4.4276`) | `+0.7398` / `+43.77` (`+109.56%`) | `0.0608` / `0.1106` | **`KL=0.0004`, `agree=100.0%`, `cos_d=0.1789`, `first_div=null`** | `KL=4.0692`, `agree=31.3%`, `cos_d=0.1797`, `first_div=59` |
+| **Rung 5 Treatment (`sparse_k=4`, `64` Recalled Raw Tokens)** | `smolphoton-135m-rung5-recall-k4.rfrt` (`8375b2f5`) | `46.96M` (`+6.13M`, `10%` needle mix) | `68.050` (`4.2202`) | **`39.644`** (`3.6799`) | **`60.680`** (`4.1056`) | `+0.4257` / `+21.04` (`+53.06%`) | `0.0603` / `0.1096` | `KL=1.4970`, `agree=57.8%`, `cos_d=0.1716`, `first_div=72` | `KL=6.0641`, `agree=12.0%`, `cos_d=0.0781`, `first_div=19` |
 
 ---
 
@@ -229,4 +232,97 @@ All runs serialized standalone via `./zig-out/bin/refract generate` on `smolphot
 - **Honest Verdict: DROP FROM DEFAULT (KEEP OPT-IN via `--mtp`).**
   - Because `--mtp` does not beat standard 1-token `dec[1]` across all workloads on live Apple M5 Max (`+4.5%` to `+15.0%` on short prompts, but `-1.0%` to `-4.3%` on 2,648-token WikiText-2 prose), CLI default `enable_mtp` is set to `false` (opt-in via explicit `--mtp`).
   - All Rung 4 infrastructure (`RFRT` v2 `FLAG_HAS_MTP_HEADS`, coalesced small-M FP32/INT8 kernels, 100% lossless CPU/Metal 1-CB speculation + SWA rollback, frozen-backbone MTP trainer, and `tests/rung4_test.zig`) is retained cleanly with zero regression on canonical PHOTON and Rung 1–3 (`138/138` tests pass).
-  - Active quality & speed champion remains `smolphoton-135m-rung3-ctrl-r1.rfrt` (`val_ppl_64 = 69.225`, `val_ppl_512 = 41.325`), with `smolphoton-135m-rung4-mtp.rfrt` available for opt-in `--mtp` workloads (`0.000` PPL delta).
+  - Active quality & speed champion after Rung 4 remained `smolphoton-135m-rung3-ctrl-r1.rfrt` (`val_ppl_64 = 69.225`, `val_ppl_512 = 41.325`), with `smolphoton-135m-rung4-mtp.rfrt` available for opt-in `--mtp` workloads (`0.000` PPL delta).
+
+---
+
+## 9. Rung 5 — `enc[L]`-Indexed Sparse Fine-Block Recall (`ADR-0006`, 3-Branch NSA Isomorphism on Apple Silicon UMA)
+
+### 9.1 Design & Implementation
+
+- **Contract:** [docs/adr/ADR-0006-sparse-fine-block-recall.md](../docs/adr/ADR-0006-sparse-fine-block-recall.md)
+- **Zero Extra Weight Parameters (`+0` params / `+0 B` checkpoint weight overhead):** Config-gated via `sparse_recall_top_k: u32 = 0` (`0` = disabled; canonical PHOTON and Rung 1–4 100% untouched). Persisted optionally via `RFRT` v2 `FLAG_HAS_SPARSE_RECALL = 1 << 5` and `u16 sparse_recall_top_k` in `LevelMeta[0]` reserved bytes `38..40`, and overridable at runtime via `--sparse-recall-k <K>` on `refract generate` and `refract parity`.
+- **3-Branch NSA Isomorphism on Apple Silicon UMA (`K_blk = 4` -> up to `64` recalled raw tokens):**
+  1. **Branch 1 (Global Coarse Prefix):** Existing `enc[2] -> dec[2] -> conv[1]` (`U_k^{(1)}`, `R_1 = 2` slots).
+  2. **Branch 2 (`enc[L]`-Indexed Sparse Fine-Block Recall):** At each 16-token meta-context boundary `g`, `enc[2]`'s top layer head-averaged causal attention weights over `0..g-1` rank historical meta-contexts strictly outside the active `W = 128` SWA window (excluding any block overlapping `[max(0, g*16 - W), g*16 - 1]`). The top-`K_blk` (`<= 4`) blocks are materialized on demand from raw `u32` `history_tokens` (`4 B/tok`, `512 KiB` at `128K` ctx — zero dense full-context KV!) via ONE batched `dec[1]` forward pass (`M = N_recall <= 64`, hitting Apple M5 NAX `W8A32`/`W8A16`!) with independent chunk-local causal attention and exact original global RoPE `orig_pos + R_1`, populating an ephemeral `O(1)` `recall_kv` buffer (`688,128 B` = `672 KiB` for `K_blk = 4` across all 7 `dec[1]` layers).
+  3. **Branch 3 (Local Sliding Window):** Existing persistent `O(1)` `swa_kv` ring (`W + 1 = 129` slots, `1.33 MiB`).
+- **Training & Verbatim Needle-in-a-Haystack Harness:** Full 3-region `dec[1]` forward + backward on Apple Silicon Metal (stop-grad through discrete top-`K` indices, exact gradients into `Q_tok`, `K_recall`, `V_recall`, `dec[1]` weights, and `dec_embed` verified `<= 1e-3` via central finite differences), plus deterministic 64-trial `--needle-eval` (`distance = 303..406 >> W = 128`, disjoint held-out tags & random 6-character alphanumeric passcodes, causal `>16`-token query prefix so `enc[2]` sees the queried tag before the answer meta-context boundary).
+
+### 9.2 Zero-Retrain Check on Rung 3 Champion (`smolphoton-135m-rung3-ctrl-r1.rfrt`, Exact FP32)
+
+| Runtime `--sparse-recall-k` | `val_ppl_64` | `val_ppl_512` (`conv[1]` ON) | `val_ppl_512_no_coarse` (`conv[1]` ZEROED) | `192`-tok `RecGen` Drift (`160`-tok val prompt) | Needle NLL (`64` trials, `dist 303..406`) | Needle `tok_exact` / `full_exact` | `enc[2]` Routing Hit Rate |
+|---:|---:|---:|---:|---|---:|---:|---:|
+| **`0` (Baseline)** | `69.225` | **`41.325`** | `87.571` (`+111.90%`) | `KL=3.4465`, `agree=46.9%`, `first_div=89` | **`7.1278`** (`1246.2` PPL) | `0.00%` / `0.00%` | `0.00%` |
+| **`2` (`<=32` tok)** | `69.225` | `41.338` (`+0.013`) | `71.070` (`-16.50`↓) | **`KL=1.1761`, `agree=80.7%`, `first_div=144`** | `7.1340` (`1253.9` PPL) | `0.30%` / `0.00%` | `3.13%` |
+| **`4` (`<=64` tok)** | `69.225` | `41.402` (`+0.077`) | **`67.294` (`-20.28`↓)** | `KL=4.5271`, `agree=20.8%`, `first_div=27` | `7.1410` (`1262.7` PPL) | `0.30%` / `0.00%` | `4.69%` |
+
+*(Zero-retrain sparse recall causes negligible perturbation on full `val_ppl_512` (`+0.013` to `+0.077` PPL) while cutting `conv[1]`-ablated perplexity by **`-20.28` PPL zero-shot** (`87.571 -> 67.294`), proving `dec[1]` already attends meaningfully to recalled blocks at exact global RoPE positions!)*
+
+### 9.3 Strictly Controlled Matched-Token A/B (`+6.13M` Tokens at `T = 512`, `10%` Verbatim Copy Mix, `seed = 5042`)
+
+Both arms resumed from `smolphoton-135m-rung3-ctrl-r1.rfrt` (`69.225` / `41.325`) with identical data (`66,764` windows = `90%` WikiText-2/FineWeb-Edu + `10%` `6,676` synthetic long-range verbatim copy windows with disjoint training tags), seed (`5042`), token budget (`750` steps × `B=16` × `T=512` = `6,132,000` tokens), optimizer (`phase2_lr = 0.0004`, `backbone_lr_scale = 0.35`, `vocab_lr_scale = 0.15`, `--unfreeze-vocab`), and distillation losses (`--kl-mode full`, `--rec-loss-mode jepa-smooth-l1`, `ema = 0.996`, `p = 0.30`, `alpha = 0.25`):
+- **Control (`sparse_k = 0`):** `smolphoton-135m-rung5-ctrl-k0.rfrt` (`661,963,488 B`, `165,485,952` params, SHA-256 `a4fbf614d44d71bbffc9a9c7f9b3fb16f74d93c4def5f14903a5900a9fd2f5cd`)
+- **Treatment (`sparse_k = 4`):** `smolphoton-135m-rung5-recall-k4.rfrt` (`661,963,488 B` = **`+0 B`**, `165,485,952` params = **`+0` params**, SHA-256 `8375b2f5840cc8d3c0b78bbad5255d25ee87eaa36af6014054123520bd3e47c5`)
+
+| Metric (Exact FP32, Identical Held-Out Splits) | Control (`sparse_k = 0`) | Treatment (`sparse_k = 4`) | Treatment Ablated (`--sparse-recall-k 0`, Same Weights) | Delta (Treatment vs Control) |
+|---|---:|---:|---:|---|
+| Train Throughput (`750` steps, BF16-NAX) | **`18,396 tok/s`** (`333.3 s`) | `14,448 tok/s` (`424.4 s`) | — | `-21.5%` train speed |
+| Final `T=512` Train NLL / KL (Step 750) | `4.1671` / `0.4437` | **`4.1585` / `0.4414`** | — | Treatment lower at all 6 logged steps |
+| Held-Out `val_ppl_64` (`T=64 <= W`, `2,016` tgt) | **`67.532`** (`4.2126`) | `68.050` (`4.2202`) | `68.050` (`4.2202`) | `+0.518` PPL (recall inactive at `T=64`) |
+| Held-Out **`val_ppl_512`** (`T=512 > 4×W`, `21,973` tgt) | `39.955` (`3.6877`) | **`39.644`** (`3.6799`) | `40.057` (`3.6903`) | **`-0.311` PPL (`-0.78%` win; `-0.413` vs own `K=0` ablation!)** |
+| Held-Out **`val_ppl_512_no_coarse`** (`conv[1]` ZEROED) | `83.729` (`4.4276`) | **`60.680`** (`4.1056`) | `82.553` (`4.4134`) | **`-23.05` PPL (`-27.5%`↓; `-21.87` vs own `K=0` ablation!)** |
+| `192`-tok `RecGen` Drift (`5`-tok prompt) | **`KL=0.0004`, `100.0%` (`first_div=null`)** | `KL=1.4970`, `57.8%` (`first_div=72`) | `KL=1.2693`, `68.8%` (`first_div=72`) | Discrete top-`K` boundary flips amplify drift |
+| `192`-tok `RecGen` Drift (`160`-tok WT2 prompt) | `KL=4.0692`, `31.3%` (`first_div=59`) | `KL=6.0641`, `12.0%` (`first_div=19`) | `KL=3.8925`, `34.4%` (`first_div=61`) | Discrete top-`K` boundary flips amplify drift |
+| **Held-Out Verbatim Needle NLL / PPL** (`dist 303..406`) | **`4.9270`** (`137.96` PPL) | `4.9388` (`139.61` PPL) | `4.9172` (`136.62` PPL) | `+0.0118` nats (no verbatim gain) |
+| **Held-Out Needle `tok_exact` / `full_exact`** (`329` tok / `64` tr) | `4.86%` / `0.00%` | `4.86%` / `0.00%` | `4.86%` / `0.00%` | `0.00%` delta — **verbatim recall unsolved** |
+| **`enc[2]` Needle Routing Hit Rate** (`64` trials) | `0.00%` | **`3.13%`** (`2/64` trials) | `0.00%` | **Root cause: stop-grad `enc[2]` attn ≠ key-value router** |
+
+### 9.4 Standalone `./zig-out/bin/refract` Live Apple M5 Max Verification & Speed/Memory Benchmarks
+
+- **`refract inspect`:** Both `ctrl-k0.rfrt` and `recall-k4.rfrt` report `RFRT v2`, `661,963,488 B` (`+0 B`), `165,485,952` params (`+0` params), `validation_status: VALID`; `recall-k4.rfrt` prints `sparse_recall_top_k : 4 (enc[L]-indexed 3-branch recall, <= 64 raw tokens, +0 params)`.
+- **`refract parity --mode recgen --release-lower-encoders --sparse-recall-k 4 --max-tokens 16` (`241`-token prompt activating recall in prefill + decode):** **`PASS`** (`overall = 5.341e-5 <= 1.0e-4`, `prefill = 4.292e-5`, `decode = 5.341e-5`, `tokens match = true`, `stop_match = true`, `counters_match = true`, **`lower_encoder_decode_dispatches = 0`**, `metal_alloc_freed = 149,480,448 B`, `driver = 694.7 -> 545.2 MB`).
+
+**Live `--kv-quant i8 --mode recgen --release-lower-encoders --max-tokens 64 --stats` Throughput & Memory (`max_seq = 8,192`):**
+
+| Prompt & Quant | `--sparse-recall-k` | `recall_mat.` | `recall_kv_alloc` | `history_tokens` | Post-Release `driver_current` | TTFT / Prefill | Decode `tok/s` | NAX Dispatches | Lower Enc Disp. |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `5`-tok (`ctrl-k0`, `i8`) | `0` | `0` | `0 B` | `0 B` | `223.4 MB` | `11.07 ms` / `451.5` | `1,031.0` | `0` | `0` |
+| `5`-tok (`recall-k4`, `i8`) | `4` | `0` | `688,128 B` (`672 KiB`) | `276 B` | `226.0 MB` (`+2.6 MB`) | `8.95 ms` / `559.0` | **`1,178.2`** | `0` | `0` |
+| `2,129`-tok (`recall-k4`, `i8`) | `0` | `0` | `0 B` | `0 B` | `223.4 MB` | `227.61 ms` / `9,353.8` | **`949.5`** | `199` (`w8a32`) | `0` |
+| `2,129`-tok (`recall-k4`, `i8`) | **`4`** | `5` | **`688,128 B` (`672 KiB`)** | **`8,772 B`** | `226.0 MB` (`+2.6 MB`) | `234.16 ms` / `9,092.3` (`-2.8%`) | `794.3` (`-16.3%`) | **`419`** (`w8a32`) | **`0`** |
+| `2,129`-tok (`recall-k4`, `i8-nax16`) | `0` | `0` | `0 B` | `0 B` | `223.4 MB` | `214.80 ms` / `9,911.5` | **`995.8`** | `199` (`w8a16`) | `0` |
+| `2,129`-tok (`recall-k4`, `i8-nax16`) | **`4`** | `5` | **`688,128 B` (`672 KiB`)** | **`8,772 B`** | `226.2 MB` (`+2.8 MB`) | `220.12 ms` / `9,671.9` (`-2.4%`) | `803.4` (`-19.3%`) | **`419`** (`w8a16`) | **`0`** |
+
+### 9.5 Root-Cause Diagnosis & Honest Rung 5 Verdict
+
+- **What Worked:** `enc[L]`-indexed 3-branch sparse recall is the **first architectural rung since Rung 2 to beat a matched-token Control on long-context WikiText-2 `val_ppl_512`** (`39.644` vs `39.955`, `-0.311` PPL; `-0.413` PPL vs its own `K=0` ablation; `-23.05` PPL with `conv[1]` ablated), with **zero extra parameters**, **`672 KiB` `O(1)` `recall_kv_alloc`**, **`0` lower-encoder dispatches**, **`5.341e-5` CPU-vs-Metal parity**, and **`803.4 tok/s` `i8-nax16` decode at `2,129` tokens**.
+- **What Did Not Work (Why Exact Verbatim Needle Retrieval Failed):** Both arms stayed at `4.86%` token accuracy / `0.00%` full-passcode accuracy at `distance = 303..406 >> W = 128`, with `enc[2]` routing hitting the needle block on only **`3.13%` (`2/64`)** of trials. Because discrete top-`K` selection has stop-grad, `enc[2]` receives NO direct retrieval gradient from Branch 2; its head-averaged attention weights remain dominated by attention sinks and general topical context (which genuinely lowers WikiText-2 perplexity!) rather than key-conditioned exact needle lookup. In addition, discrete top-`K` boundary flips worsen long-horizon `RecGen` drift (`57.8%` vs `100.0%` on 5-tok; `12.0%` vs `31.3%` on 160-tok) and on-demand 64-token `dec[1]` materialization costs `-16.3%` to `-19.3%` long-context decode throughput (`-21.5%` training throughput).
+- **Honest Verdict: DROP FROM DEFAULT (KEEP OPT-IN via `--sparse-recall-k <K>`, default `0`).**
+  - Promote **Rung 5 Control (`sparse_k = 0`)** (`zig-out/models/smolphoton-135m-rung5-ctrl-k0.rfrt`, `val_ppl_64 = 67.532`, `val_ppl_512 = 39.955`, `100.0%` 192-tok 5-tok `RecGen` agree, `949.5–1,031.0 tok/s`) as the **active default champion**.
+  - Retain `smolphoton-135m-rung5-recall-k4.rfrt` (`val_ppl_512 = 39.644`, `-0.311` vs Control) and `--sparse-recall-k <K>` as a clean, zero-parameter **opt-in long-context mode**.
+  - **Concrete Future Unlock (Rung 6+):** Replacing stop-grad `enc[2]` head-averaged scores with a lightweight **differentiable / teacher-attention-supervised block router** directly addresses the `3.13%` routing bottleneck without changing the `O(1)` 3-branch UMA inference architecture.
+
+### 9.6 Rung 5 Verification Summary
+
+- `zig fmt --check build.zig src tests benchmarks`: PASS
+- `zig build -Dmetal-std=metal4.0`: PASS (`minos 26.0`, native Apple frameworks only via `otool -l` & `otool -L`)
+- `zig build -Dmetal-std=metal4.1`: PASS
+- `zig build -Doptimize=ReleaseFast`: PASS
+- `zig build test --summary all` (live Apple M5 Max): **145/145 tests passed** (all 138 existing canonical/vision/SWA/Rung 2–4 tests untouched & passing + 7 new Rung 5 tests in `tests/rung5_test.zig` covering strict causality, distant needle sensitivity beyond `W`, CPU cached-vs-uncached parity, CPU-vs-Metal `HierGen`/`RecGen`/INT8/`kv-i8`/lower-release/Looped+MTP parity, `RFRT` v2 `FLAG_HAS_SPARSE_RECALL` anti-spoofing, 3-region training finite-diff gradient parity `<= 1e-3`, and Needle-in-a-Haystack builder/eval, `live_buffer_count == 0`).
+
+---
+
+## 10. Final 5-Rung Hillclimbing Executive Summary (`SmolPHOTON-135M`, `L=2 unet`, Apple M5 Max)
+
+Across 5 strictly controlled rungs from Frozen Canonical ACL 2026 PHOTON (`W = 0`) to Refract-v2 (`46.96M` cumulative distillation tokens), held-out long-context WikiText-2 perplexity (`T = 512`) dropped **`4.18×`** (**`165.908` $\rightarrow$ `39.644`**, default champion **`39.955`**), short-context perplexity (`T = 64`) dropped **`3.79×`** (**`256.004` $\rightarrow$ `67.532`**), global top-level KV shrank **`3.73×`** via INT8 KV (`1.41 MiB` allocated at `8,192` ctx), and standalone live Apple M5 Max `RecGen` decode reached **`949.5–1,031.0 tok/s`** (`i8` / `i8-nax16` + `kv-i8`, `223.4 MB` total resident GPU memory, `0` lower-encoder decode dispatches) with **zero regression on canonical ACL 2026 PHOTON** (`145/145` tests pass).
+
+| Rung | Architecture / Training Change | Key Measured Evidence (Matched-Token / Live M5 Max) | Verdict |
+|---|---|---|---|
+| **Rung 1** (`ADR-0002`) | `dec[1]` Split-Region SWA (`W = 128`, monotonic global RoPE, `1.33 MiB` `O(1)` ring) | `val_ppl_64` `256.0 -> 81.06`, `val_ppl_512` `165.91 -> 50.35` (`3.29×`↓), `896.7 tok/s` `i8` RecGen; exposed `160`-tok `RecGen` drift collapse | **KEEP (Default)** |
+| **Rung 2** (`ADR-0003`) | `T = 512 (>4×W)` + JEPA/EMA `L_rec` + 1-Step Scheduled Rollout (`p=0.30`) + `--kv-quant i8` | `val_ppl_512` `50.35 -> 43.03` (`-14.6%`), `160+192` `RecGen` drift `KL 5.44 -> 0.0001` (`100%` agree), `3.73×` smaller `enc_kv` w/ identical outputs & zero speed loss | **KEEP (Default Training + Opt-In `--kv-quant i8`)** |
+| **Rung 3** (`ADR-0004`) | Looped Top Coarse Encoder `enc[2]` (`R = 3`) + LPT Recursion-1 Shared KV (`+2` scalars) | Exact `0.000` matched-token `val_ppl_512` delta (`41.325` vs `41.325`), worse `160`-tok drift, `-3.9%` to `-8.7%` decode speed (exact `1.00×` KV verified) | **DROP from Default (Opt-In `--top-loops R`)** |
+| **Rung 4** (`ADR-0005`) | Lossless 4-Token Parallel MTP Self-Speculation (`K = 3`, `+1.91 MiB` INT8, frozen backbone) | `0.000` PPL delta, `128/128` bit-identical tokens; `+4.5%` to `+15.0%` short prompt (`tau=1.39–1.41`), `-1.0%` to `-4.3%` long WT2 (`tau=1.15–1.17`) due to 135M `lm_head` bandwidth | **DROP from Default (Opt-In `--mtp`)** |
+| **Rung 5** (`ADR-0006`) | `enc[L]`-Indexed Sparse Fine-Block Recall (`K = 4`, `<=64` raw tokens, `+0` params, `672 KiB` `O(1)` KV) | Beats matched-token Control on `val_ppl_512` (**`39.644` vs `39.955`**, `-23.05` PPL `conv[1]`-zeroed), `5.341e-5` parity, `803.4 tok/s` `i8-nax16`; fails verbatim needle (`3.13%` stop-grad routing hit rate), `-16%` to `-19%` long decode speed | **DROP from Default (Opt-In `--sparse-recall-k <K>`)** |
+
+**Active Default Champion:** `zig-out/models/smolphoton-135m-rung5-ctrl-k0.rfrt` (`val_ppl_64 = 67.532`, `val_ppl_512 = 39.955`, `100.0%` `5`-tok `192`-step `RecGen` agreement, `949.5–1,031.0 tok/s` `i8` / `995.8 tok/s` `i8-nax16` with `--kv-quant i8`, `223.4 MB` resident GPU memory, `0` lower-encoder dispatches).  
+**Active Opt-In Long-Context Champion:** `zig-out/models/smolphoton-135m-rung5-recall-k4.rfrt` (`val_ppl_512 = 39.644` with `--sparse-recall-k 4`, `803.4 tok/s` `i8-nax16` at `2,129` tokens, `226.2 MB` resident GPU memory, `0` lower-encoder dispatches).

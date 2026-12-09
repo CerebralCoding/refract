@@ -23,4 +23,5 @@ comptime {
     _ = @import("rung2_test.zig");
     _ = @import("rung3_test.zig");
     _ = @import("rung4_test.zig");
+    _ = @import("rung5_test.zig");
 }
