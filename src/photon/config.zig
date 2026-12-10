@@ -72,6 +72,7 @@ pub const RopeScalingKind = enum(u32) {
     linear = 1,
     llama3 = 2,
     yarn = 3,
+    nyquist_stride = 4,
 };
 
 /// RoPE frequency scaling parameters supporting standard (`none`), `linear`, `llama3` smooth-step,
@@ -140,8 +141,18 @@ pub const PhotonConfig = struct {
     n_kv_heads: usize,
     /// Per-head dimension `head_dim` (must be even for RoPE).
     head_dim: usize,
-    /// Number of Transformer layers `N` per encoder/decoder stack.
-    n_layers: usize,
+    /// Default uniform Transformer layers `N` per stack (used when `enc_layers[lvl]`/`dec_layers[lvl]` is 0).
+    n_layers: usize = 0,
+    /// Optional explicit per-level encoder layer counts (`0` falls back to `n_layers`).
+    enc_layers: [MAX_LEVELS]usize = @splat(0),
+    /// Optional explicit per-level decoder layer counts (`0` falls back to `n_layers`).
+    dec_layers: [MAX_LEVELS]usize = @splat(0),
+    /// Per-level encoder NoPE bitmasks (bit `i == 1` => encoder layer `i` skips RoPE).
+    enc_nope_mask: [MAX_LEVELS]u64 = @splat(0),
+    /// Per-level decoder NoPE bitmasks (bit `i == 1` => decoder layer `i` skips RoPE).
+    dec_nope_mask: [MAX_LEVELS]u64 = @splat(0),
+    /// When true, encoder stacks `enc[l]` (`cumStride(l) > 1`) apply Nyquist-clamped stride RoPE.
+    use_stride_rope: bool = false,
 
     /// Rotary positional embedding base frequency `rope_theta`.
     rope_theta: f32 = 10000.0,
@@ -189,7 +200,12 @@ pub const PhotonConfig = struct {
             n_heads: usize,
             n_kv_heads: usize,
             head_dim: usize,
-            n_layers: usize,
+            n_layers: usize = 0,
+            enc_layers: ?[]const usize = null,
+            dec_layers: ?[]const usize = null,
+            enc_nope_mask: ?[]const u64 = null,
+            dec_nope_mask: ?[]const u64 = null,
+            use_stride_rope: bool = false,
             rope_theta: f32 = 10000.0,
             norm_eps: f32 = 1e-5,
             level1_chunker_type: ChunkerType = .concat,
@@ -211,6 +227,27 @@ pub const PhotonConfig = struct {
         if (prefix_lens_in.len != chunk_sizes_in.len) {
             return error.InvalidPrefixLength;
         }
+        if (base.enc_layers) |el| {
+            if (el.len != chunk_sizes_in.len) return error.InvalidLayerCount;
+        }
+        if (base.dec_layers) |dl| {
+            if (dl.len != chunk_sizes_in.len) return error.InvalidLayerCount;
+        }
+        if (base.enc_nope_mask) |em| {
+            if (em.len != chunk_sizes_in.len) return error.InvalidLayerCount;
+        }
+        if (base.dec_nope_mask) |dm| {
+            if (dm.len != chunk_sizes_in.len) return error.InvalidLayerCount;
+        }
+
+        const resolved_n_layers: usize = if (base.n_layers != 0)
+            base.n_layers
+        else if (base.dec_layers) |dl|
+            dl[0]
+        else if (base.enc_layers) |el|
+            el[0]
+        else
+            0;
 
         var cfg = PhotonConfig{
             .num_levels = chunk_sizes_in.len,
@@ -223,7 +260,8 @@ pub const PhotonConfig = struct {
             .n_heads = base.n_heads,
             .n_kv_heads = base.n_kv_heads,
             .head_dim = base.head_dim,
-            .n_layers = base.n_layers,
+            .n_layers = resolved_n_layers,
+            .use_stride_rope = base.use_stride_rope,
             .rope_theta = base.rope_theta,
             .norm_eps = base.norm_eps,
             .level1_chunker_type = base.level1_chunker_type,
@@ -240,6 +278,10 @@ pub const PhotonConfig = struct {
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
+            cfg.enc_layers[i] = if (base.enc_layers) |el| el[i] else base.n_layers;
+            cfg.dec_layers[i] = if (base.dec_layers) |dl| dl[i] else base.n_layers;
+            cfg.enc_nope_mask[i] = if (base.enc_nope_mask) |em| em[i] else 0;
+            cfg.dec_nope_mask[i] = if (base.dec_nope_mask) |dm| dm[i] else 0;
         }
         for (prefix_lens_in, 0..) |r, i| {
             cfg.prefix_lens[i] = r;
@@ -258,6 +300,80 @@ pub const PhotonConfig = struct {
 
     pub fn prefixLens(self: *const PhotonConfig) []const usize {
         return self.prefix_lens[0..self.num_levels];
+    }
+
+    /// Number of Transformer layers in encoder stack `enc[lvl + 1]`.
+    pub fn encLayersAt(self: *const PhotonConfig, lvl: usize) usize {
+        std.debug.assert(lvl < self.num_levels);
+        return if (self.enc_layers[lvl] != 0) self.enc_layers[lvl] else self.n_layers;
+    }
+
+    /// Number of Transformer layers in decoder stack `dec[lvl + 1]`.
+    pub fn decLayersAt(self: *const PhotonConfig, lvl: usize) usize {
+        std.debug.assert(lvl < self.num_levels);
+        return if (self.dec_layers[lvl] != 0) self.dec_layers[lvl] else self.n_layers;
+    }
+
+    /// Maximum Transformer layer count across all active encoder and decoder stacks.
+    pub fn maxStackLayers(self: *const PhotonConfig) usize {
+        var m: usize = 0;
+        for (0..self.num_levels) |lvl| {
+            m = @max(m, @max(self.encLayersAt(lvl), self.decLayersAt(lvl)));
+        }
+        return m;
+    }
+
+    /// Returns true if all active encoder and decoder stacks share the same layer count.
+    pub fn isUniformLayers(self: *const PhotonConfig) bool {
+        if (self.num_levels == 0) return true;
+        const n0 = self.encLayersAt(0);
+        for (0..self.num_levels) |lvl| {
+            if (self.encLayersAt(lvl) != n0 or self.decLayersAt(lvl) != n0) return false;
+        }
+        return true;
+    }
+
+    /// Returns whether encoder layer `layer_idx` at 0-based `lvl` applies RoPE (`true`) or NoPE (`false`).
+    pub fn encLayerUsesRope(self: *const PhotonConfig, lvl: usize, layer_idx: usize) bool {
+        std.debug.assert(lvl < self.num_levels);
+        if (layer_idx >= 64) return true;
+        return (self.enc_nope_mask[lvl] & (@as(u64, 1) << @intCast(layer_idx))) == 0;
+    }
+
+    /// Returns whether decoder layer `layer_idx` at 0-based `lvl` applies RoPE (`true`) or NoPE (`false`).
+    pub fn decLayerUsesRope(self: *const PhotonConfig, lvl: usize, layer_idx: usize) bool {
+        std.debug.assert(lvl < self.num_levels);
+        if (layer_idx >= 64) return true;
+        return (self.dec_nope_mask[lvl] & (@as(u64, 1) << @intCast(layer_idx))) == 0;
+    }
+
+    /// Returns true if any active encoder or decoder stack has a non-zero NoPE mask.
+    pub fn hasAnyNopeMask(self: *const PhotonConfig) bool {
+        for (0..self.num_levels) |lvl| {
+            if (self.enc_nope_mask[lvl] != 0 or self.dec_nope_mask[lvl] != 0) return true;
+        }
+        return false;
+    }
+
+    /// Effective Nyquist-clamped RoPE stride multiplier for encoder stack `enc[lvl + 1]`.
+    /// Returns `1.0` when `use_stride_rope == false`.
+    pub fn encRopeStrideAt(self: *const PhotonConfig, lvl: usize) f32 {
+        std.debug.assert(lvl < self.num_levels);
+        if (!self.use_stride_rope) return 1.0;
+        const s = self.cumStride(lvl + 1) catch 1;
+        return @floatFromInt(s);
+    }
+
+    /// Returns `RopeScaling` for encoder stack `enc[lvl + 1]` (Nyquist-clamped stride RoPE when enabled).
+    pub fn encRopeScalingAt(self: *const PhotonConfig, lvl: usize) RopeScaling {
+        const stride_f = self.encRopeStrideAt(lvl);
+        if (stride_f > 1.0) {
+            return .{
+                .kind = .nyquist_stride,
+                .factor = stride_f,
+            };
+        }
+        return self.rope_scaling;
     }
 
     /// Returns the chunker type for 0-based level `lvl` (`0` = level 1, `lvl >= 1` = level `l >= 2`).
@@ -312,7 +428,19 @@ pub const PhotonConfig = struct {
             if (d_dec_lat != self.d_model) return error.LatentWidthMismatch;
         }
 
-        if (self.n_layers == 0) return error.InvalidLayerCount;
+        for (0..self.num_levels) |lvl| {
+            const el = self.encLayersAt(lvl);
+            const dl = self.decLayersAt(lvl);
+            if (el == 0 or dl == 0) return error.InvalidLayerCount;
+            if (self.enc_nope_mask[lvl] != 0 and el < 64) {
+                const valid_bits: u64 = (@as(u64, 1) << @intCast(el)) - 1;
+                if ((self.enc_nope_mask[lvl] & ~valid_bits) != 0) return error.InvalidHyperparameter;
+            }
+            if (self.dec_nope_mask[lvl] != 0 and dl < 64) {
+                const valid_bits: u64 = (@as(u64, 1) << @intCast(dl)) - 1;
+                if ((self.dec_nope_mask[lvl] & ~valid_bits) != 0) return error.InvalidHyperparameter;
+            }
+        }
 
         // Validate attention head configuration (explicit `head_dim` allowed with `n_heads * head_dim != d_model`, e.g. Qwen3).
         // Explicitly exempt `d_0_enc` per PHOTON_SPEC §3.2 (no self-attention at level 0).

@@ -63,8 +63,10 @@ fn cachedCausalAttention(
     if (extras.q_norm) |qn| ops.applyPerHeadRmsNormInPlace(q_buf, qn, extras.norm_eps, new_len, n_heads, head_dim);
     if (extras.k_norm) |kn| ops.applyPerHeadRmsNormInPlace(k_new, kn, extras.norm_eps, new_len, n_kv_heads, head_dim);
 
-    ops.applyRopeInPlace(q_buf, new_len, n_heads, head_dim, rope_pos_offset, rope_theta);
-    ops.applyRopeInPlace(k_new, new_len, n_kv_heads, head_dim, rope_pos_offset, rope_theta);
+    if (extras.use_rope) {
+        ops.applyRopeScaledInPlace(q_buf, new_len, n_heads, head_dim, rope_pos_offset, rope_theta, extras.rope_scaling);
+        ops.applyRopeScaledInPlace(k_new, new_len, n_kv_heads, head_dim, rope_pos_offset, rope_theta, extras.rope_scaling);
+    }
 
     const k_layer_mut = cache.layerKMut(layer_idx);
     const v_layer_mut = cache.layerVMut(layer_idx);
@@ -141,6 +143,21 @@ pub fn cachedTransformerStackForwardAtPos(
     rope_pos_offset: usize,
     out: []f32,
 ) Error!void {
+    return cachedTransformerStackForwardAtPosWithRope(allocator, cfg, stack, cache, input, new_len, rope_pos_offset, 0, .{}, out);
+}
+
+pub fn cachedTransformerStackForwardAtPosWithRope(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    stack: *const TransformerStackWeights,
+    cache: *KvCache,
+    input: []const f32,
+    new_len: usize,
+    rope_pos_offset: usize,
+    nope_mask: u64,
+    rope_scaling: photon.RopeScaling,
+    out: []f32,
+) Error!void {
     const d = cfg.d_model;
     std.debug.assert(input.len == new_len * d and out.len == new_len * d);
     if (new_len == 0) return;
@@ -163,6 +180,7 @@ pub fn cachedTransformerStackForwardAtPos(
         const w_k = try layer.w_k.asSliceConst(f32);
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
+        const use_rope = if (layer_idx < 64) ((nope_mask & (@as(u64, 1) << @intCast(layer_idx))) == 0) else true;
 
         const extras = ops.AttentionExtras{
             .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
@@ -171,6 +189,8 @@ pub fn cachedTransformerStackForwardAtPos(
             .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
             .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
             .norm_eps = cfg.norm_eps,
+            .use_rope = use_rope,
+            .rope_scaling = rope_scaling,
         };
 
         ops.rmsNormRows(h, attn_norm, cfg.norm_eps, new_len, d, normed);
@@ -225,8 +245,18 @@ pub fn cachedEncoderStackForward(
     out: []f32,
 ) Error!void {
     _ = weights_ref;
-    _ = lvl;
-    return cachedTransformerStackForwardAtPos(allocator, cfg, stack, cache, input, new_len, cache.len, out);
+    return cachedTransformerStackForwardAtPosWithRope(
+        allocator,
+        cfg,
+        stack,
+        cache,
+        input,
+        new_len,
+        cache.len,
+        cfg.enc_nope_mask[lvl],
+        cfg.encRopeScalingAt(lvl),
+        out,
+    );
 }
 
 /// Selects the deterministic top-K historical meta-contexts strictly outside `swa_window`
@@ -453,8 +483,10 @@ pub fn stepSwaDec0Token(
         if (q_norm) |qn| ops.applyPerHeadRmsNormInPlace(q_buf, qn, cfg.norm_eps, 1, n_heads, head_dim);
         if (k_norm) |kn| ops.applyPerHeadRmsNormInPlace(k_buf, kn, cfg.norm_eps, 1, n_kv_heads, head_dim);
 
-        ops.applyRopeInPlace(q_buf, 1, n_heads, head_dim, p + r_1, cfg.rope_theta);
-        ops.applyRopeInPlace(k_buf, 1, n_kv_heads, head_dim, p + r_1, cfg.rope_theta);
+        if (cfg.decLayerUsesRope(0, layer_idx)) {
+            ops.applyRopeInPlace(q_buf, 1, n_heads, head_dim, p + r_1, cfg.rope_theta);
+            ops.applyRopeInPlace(k_buf, 1, n_kv_heads, head_dim, p + r_1, cfg.rope_theta);
+        }
 
         // Write token p's (K, V) into persistent O(1) ring slot `p % (W + 1)`.
         const ring_k_mut = swa_cache.layerKMut(layer_idx);
@@ -593,7 +625,7 @@ pub fn cascadeTopDownFrom(session: *GenerationSession, start_lvl: usize) Error!v
         if (lvl == 0) {
             const chunk_idx = session.swa_tokens_written / cfg.chunk_sizes[0];
             session.active_dec0_chunk_idx = chunk_idx;
-            try cachedTransformerStackForwardAtPos(
+            try cachedTransformerStackForwardAtPosWithRope(
                 allocator,
                 cfg,
                 weights_ref.decoder(0),
@@ -601,6 +633,8 @@ pub fn cascadeTopDownFrom(session: *GenerationSession, start_lvl: usize) Error!v
                 session.active_conv_prefix[0],
                 r_l,
                 chunk_idx * cfg.chunk_sizes[0],
+                cfg.dec_nope_mask[0],
+                .{},
                 local_out,
             );
             session.counters.decoder_local_steps[0] += @intCast(r_l);
@@ -612,13 +646,16 @@ pub fn cascadeTopDownFrom(session: *GenerationSession, start_lvl: usize) Error!v
                 ops.lmHeadForward(last_vec, lm_head_w, 1, d_0_dec, cfg.vocab_size, session.last_logits);
             }
         } else {
-            try cachedTransformerStackForward(
+            try cachedTransformerStackForwardAtPosWithRope(
                 allocator,
                 cfg,
                 weights_ref.decoder(lvl),
                 &session.dec_kv[lvl],
                 session.active_conv_prefix[lvl],
                 r_l,
+                session.dec_kv[lvl].len,
+                cfg.dec_nope_mask[lvl],
+                .{},
                 local_out,
             );
             session.counters.decoder_local_steps[lvl] += @intCast(r_l);
@@ -637,13 +674,16 @@ pub fn stepLocalDecoder(
     out_vec: []f32,
 ) Error!void {
     const cfg = session.modelConfig();
-    try cachedTransformerStackForward(
+    try cachedTransformerStackForwardAtPosWithRope(
         session.allocator,
         cfg,
         session.weights_ref.decoder(lvl),
         &session.dec_kv[lvl],
         input_vec,
         1,
+        session.dec_kv[lvl].len,
+        cfg.dec_nope_mask[lvl],
+        .{},
         out_vec,
     );
     session.counters.decoder_local_steps[lvl] += 1;
@@ -915,13 +955,16 @@ pub fn prefillCore(
                 );
             }
 
-            try cachedTransformerStackForward(
+            try cachedTransformerStackForwardAtPosWithRope(
                 allocator,
                 cfg,
                 weights_ref.decoder(lvl),
                 &session.dec_kv[lvl],
                 local_in,
                 local_len,
+                session.dec_kv[lvl].len,
+                cfg.dec_nope_mask[lvl],
+                .{},
                 local_out,
             );
             session.counters.decoder_local_steps[lvl] += @intCast(local_len);
@@ -989,13 +1032,15 @@ pub fn prefillCore(
                 if (m > 1) {
                     @memcpy(local_in[r_l * d_model ..], hist_stream[base * d_model .. (base + m - 1) * d_model]);
                 }
-                try ops.transformerStackForward(
+                try ops.transformerStackForwardWithRope(
                     allocator,
                     cfg,
                     weights_ref.decoder(lvl),
                     local_in,
                     local_len,
                     0,
+                    cfg.dec_nope_mask[lvl],
+                    .{},
                     local_out,
                 );
                 @memcpy(
@@ -1092,8 +1137,8 @@ pub fn prefillCore(
 
                 // Materialize all unique eligible historical blocks `0 .. max_elig - 1` once.
                 const layer_stride = max_elig * meta_size * kv_dim;
-                prefill_recall_k = try allocator.alloc(f32, cfg.n_layers * layer_stride);
-                prefill_recall_v = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                prefill_recall_k = try allocator.alloc(f32, cfg.decLayersAt(0) * layer_stride);
+                prefill_recall_v = try allocator.alloc(f32, cfg.decLayersAt(0) * layer_stride);
                 try ops.materializeContiguousRecallBlocksWithHalo(
                     allocator,
                     cfg,
@@ -1119,7 +1164,7 @@ pub fn prefillCore(
                 // Populate active `session.recall_kv` for `g_next` directly from the materialized blocks.
                 const rkv = &(session.recall_kv.?);
                 const blk_elems = meta_size * kv_dim;
-                for (0..cfg.n_layers) |li| {
+                for (0..cfg.decLayersAt(0)) |li| {
                     const src_layer_k = prefill_recall_k[li * layer_stride ..];
                     const src_layer_v = prefill_recall_v[li * layer_stride ..];
                     const dst_layer_k = rkv.layerKMut(li);
@@ -1181,7 +1226,7 @@ pub fn prefillCore(
 
             const pref_out = try allocator.alloc(f32, r_1 * d_0_dec);
             defer allocator.free(pref_out);
-            try cachedTransformerStackForwardAtPos(
+            try cachedTransformerStackForwardAtPosWithRope(
                 allocator,
                 cfg,
                 weights_ref.decoder(0),
@@ -1189,6 +1234,8 @@ pub fn prefillCore(
                 session.active_conv_prefix[0],
                 r_1,
                 q_counts[1] * c_1,
+                cfg.dec_nope_mask[0],
+                .{},
                 pref_out,
             );
             session.counters.decoder_local_steps[0] += @intCast(r_1);

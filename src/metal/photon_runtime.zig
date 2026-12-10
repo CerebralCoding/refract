@@ -624,16 +624,17 @@ fn allocAndEncodeCaptureSnapshot(
         errdefer enc_out_buf.deinit();
         try cmd.encodeBlitCopy(enc_out_slices[lvl].buffer, enc_out_slices[lvl].offset, &enc_out_buf, 0, out_bytes);
 
+        const enc_n_layers = cfg.encLayersAt(lvl);
         if (src_kv.precision == .f32) {
             const active_bytes = try checkedFloatBytes(q_cap * kv_dim);
             const layer_bytes = alignUp(active_bytes, SLICE_ALIGN);
-            const k_total = std.math.mul(u64, @intCast(cfg.n_layers), layer_bytes) catch return error.ByteSizeOverflow;
+            const k_total = std.math.mul(u64, @intCast(enc_n_layers), layer_bytes) catch return error.ByteSizeOverflow;
             const v_base = alignUp(k_total, SLICE_ALIGN);
             const total_bytes = std.math.add(u64, v_base, k_total) catch return error.ByteSizeOverflow;
 
             var kv_buf = try device.allocPrivate(@intCast(total_bytes));
             errdefer kv_buf.deinit();
-            for (0..cfg.n_layers) |li| {
+            for (0..enc_n_layers) |li| {
                 const li_u64: u64 = @intCast(li);
                 try cmd.encodeBlitCopy(src_buf, li_u64 * src_kv.layer_bytes, &kv_buf, li_u64 * layer_bytes, active_bytes);
                 try cmd.encodeBlitCopy(
@@ -647,7 +648,7 @@ fn allocAndEncodeCaptureSnapshot(
             snap.levels[lvl] = .{
                 .enc_kv_len = q_cap,
                 .kv_precision = .f32,
-                .n_layers = cfg.n_layers,
+                .n_layers = enc_n_layers,
                 .n_kv_heads = cfg.n_kv_heads,
                 .head_dim = cfg.head_dim,
                 .layer_bytes = layer_bytes,
@@ -658,19 +659,19 @@ fn allocAndEncodeCaptureSnapshot(
         } else {
             const active_q_bytes: u64 = @intCast(q_cap * kv_dim);
             const layer_bytes = alignUp(active_q_bytes, SLICE_ALIGN);
-            const k_total = std.math.mul(u64, @intCast(cfg.n_layers), layer_bytes) catch return error.ByteSizeOverflow;
+            const k_total = std.math.mul(u64, @intCast(enc_n_layers), layer_bytes) catch return error.ByteSizeOverflow;
             const v_base = alignUp(k_total, SLICE_ALIGN);
             const k_scales_off = alignUp(std.math.add(u64, v_base, k_total) catch return error.ByteSizeOverflow, SLICE_ALIGN);
 
             const active_s_bytes = try checkedFloatBytes(q_cap * cfg.n_kv_heads);
             const scale_layer_bytes = alignUp(active_s_bytes, SLICE_ALIGN);
-            const s_total = std.math.mul(u64, @intCast(cfg.n_layers), scale_layer_bytes) catch return error.ByteSizeOverflow;
+            const s_total = std.math.mul(u64, @intCast(enc_n_layers), scale_layer_bytes) catch return error.ByteSizeOverflow;
             const v_scales_off = alignUp(std.math.add(u64, k_scales_off, s_total) catch return error.ByteSizeOverflow, SLICE_ALIGN);
             const total_bytes = std.math.add(u64, v_scales_off, s_total) catch return error.ByteSizeOverflow;
 
             var kv_buf = try device.allocPrivate(@intCast(total_bytes));
             errdefer kv_buf.deinit();
-            for (0..cfg.n_layers) |li| {
+            for (0..enc_n_layers) |li| {
                 const li_u64: u64 = @intCast(li);
                 try cmd.encodeBlitCopy(src_buf, li_u64 * src_kv.layer_bytes, &kv_buf, li_u64 * layer_bytes, active_q_bytes);
                 try cmd.encodeBlitCopy(
@@ -698,7 +699,7 @@ fn allocAndEncodeCaptureSnapshot(
             snap.levels[lvl] = .{
                 .enc_kv_len = q_cap,
                 .kv_precision = .i8,
-                .n_layers = cfg.n_layers,
+                .n_layers = enc_n_layers,
                 .n_kv_heads = cfg.n_kv_heads,
                 .head_dim = cfg.head_dim,
                 .layer_bytes = layer_bytes,
@@ -941,10 +942,17 @@ fn encodeTransformerLayerQuantized(
     else
         1;
 
+    const rope_stride: f32 = if (!cfg.use_rope)
+        0.0
+    else if (cfg.rope_scaling.kind == .nyquist_stride)
+        cfg.rope_scaling.factor
+    else
+        1.0;
+
     if (kv_cache.precision == .i8) {
         const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
         const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-        try kernels.encodeRopeQkKvAppendI8(
+        try kernels.encodeRopeQkKvAppendI8WithStride(
             enc,
             scratch.q,
             scratch.k,
@@ -961,6 +969,7 @@ fn encodeTransformerLayerQuantized(
             cache_offset,
             kv_cache.max_seq,
             cfg.rope_theta,
+            rope_stride,
         );
         enc.memoryBarrier();
 
@@ -1001,7 +1010,7 @@ fn encodeTransformerLayerQuantized(
         }
         enc.memoryBarrier();
     } else {
-        try kernels.encodeRopeQkKvAppend(
+        try kernels.encodeRopeQkKvAppendWithStride(
             enc,
             scratch.q,
             scratch.k,
@@ -1016,6 +1025,7 @@ fn encodeTransformerLayerQuantized(
             cache_offset,
             kv_cache.max_seq,
             cfg.rope_theta,
+            rope_stride,
         );
         enc.memoryBarrier();
 
@@ -1159,7 +1169,7 @@ fn encodeTransformerStack(
     out: BufferSlice,
     seq_len: usize,
 ) RuntimeError!void {
-    return encodeTransformerStackAtPos(
+    return encodeTransformerStackAtPosWithRope(
         lin,
         enc,
         cfg,
@@ -1171,6 +1181,39 @@ fn encodeTransformerStack(
         out,
         seq_len,
         kv_cache.len,
+        0,
+        .{},
+    );
+}
+
+fn encodeTransformerStackWithRope(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    stack: MetalStackSlices,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    kv_cache: *MetalKvCache,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+    nope_mask: u64,
+    rope_scaling: photon.RopeScaling,
+) RuntimeError!void {
+    return encodeTransformerStackAtPosWithRope(
+        lin,
+        enc,
+        cfg,
+        stack,
+        scratch_layout,
+        scratch_buf,
+        kv_cache,
+        input,
+        out,
+        seq_len,
+        kv_cache.len,
+        nope_mask,
+        rope_scaling,
     );
 }
 
@@ -1187,25 +1230,61 @@ fn encodeTransformerStackAtPos(
     seq_len: usize,
     rope_pos_offset: usize,
 ) RuntimeError!void {
+    return encodeTransformerStackAtPosWithRope(
+        lin,
+        enc,
+        cfg,
+        stack,
+        scratch_layout,
+        scratch_buf,
+        kv_cache,
+        input,
+        out,
+        seq_len,
+        rope_pos_offset,
+        0,
+        .{},
+    );
+}
+
+fn encodeTransformerStackAtPosWithRope(
+    lin: LinearContext,
+    enc: *ComputeEncoder,
+    cfg: *const PhotonConfig,
+    stack: MetalStackSlices,
+    scratch_layout: TransformerScratchLayout,
+    scratch_buf: *const Buffer,
+    kv_cache: *MetalKvCache,
+    input: BufferSlice,
+    out: BufferSlice,
+    seq_len: usize,
+    rope_pos_offset: usize,
+    nope_mask: u64,
+    rope_scaling: photon.RopeScaling,
+) RuntimeError!void {
     if (seq_len == 0) return;
     const cache_offset = kv_cache.len;
     const new_len = std.math.add(usize, cache_offset, seq_len) catch return error.KvCacheOverflow;
     if (new_len > kv_cache.capacity) return error.KvCacheOverflow;
 
-    const layer_cfg = TransformerLayerConfig{
-        .d_model = cfg.d_model,
-        .d_ff = cfg.d_ff,
-        .n_heads = cfg.n_heads,
-        .n_kv_heads = cfg.n_kv_heads,
-        .head_dim = cfg.head_dim,
-        .norm_eps = cfg.norm_eps,
-        .rope_theta = cfg.rope_theta,
-    };
+    const stack_layers = stack.layers.len;
     const scratch = scratch_layout.layerScratch(scratch_buf);
     const h_a = scratch_layout.hA(scratch_buf);
     const h_b = scratch_layout.hB(scratch_buf);
 
-    for (0..cfg.n_layers) |layer_idx| {
+    for (0..stack_layers) |layer_idx| {
+        const use_rope = if (layer_idx < 64) ((nope_mask & (@as(u64, 1) << @intCast(layer_idx))) == 0) else true;
+        const layer_cfg = TransformerLayerConfig{
+            .d_model = cfg.d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .norm_eps = cfg.norm_eps,
+            .rope_theta = cfg.rope_theta,
+            .rope_scaling = rope_scaling,
+            .use_rope = use_rope,
+        };
         const layer_in = if (layer_idx == 0)
             input
         else if (layer_idx % 2 == 1)
@@ -1251,13 +1330,13 @@ fn encodeTransformerStackAtPos(
         }
     }
 
-    const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+    const last_h = if (stack_layers % 2 == 1) h_a else h_b;
     try lin.kernels.encodeRmsNorm(enc, last_h, stack.finalNorm(), out, seq_len, cfg.d_model, cfg.norm_eps);
     enc.memoryBarrier();
     kv_cache.len = new_len;
 }
 
-/// Encodes encoder stack at level `lvl`.
+/// Encodes encoder stack at level `lvl` (applying per-layer NoPE mask and Nyquist-clamped stride RoPE).
 fn encodeEncoderStack(
     lin: LinearContext,
     enc: *ComputeEncoder,
@@ -1273,9 +1352,21 @@ fn encodeEncoderStack(
     seq_len: usize,
 ) RuntimeError!void {
     _ = weights;
-    _ = lvl;
     if (seq_len == 0) return;
-    try encodeTransformerStack(lin, enc, cfg, stack, scratch_layout, scratch_buf, kv_cache, input, out, seq_len);
+    try encodeTransformerStackWithRope(
+        lin,
+        enc,
+        cfg,
+        stack,
+        scratch_layout,
+        scratch_buf,
+        kv_cache,
+        input,
+        out,
+        seq_len,
+        cfg.enc_nope_mask[lvl],
+        cfg.encRopeScalingAt(lvl),
+    );
 }
 
 /// Materializes `num_blocks` independent `block_len`-token fine blocks through `dec[1]` using
@@ -1347,7 +1438,8 @@ fn encodeMaterializeRecallBlocksTailWithSlots(
     const h_b = scratch_layout.hB(scratch_buf);
     const use_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_rows);
 
-    for (0..cfg.n_layers) |layer_idx| {
+    const dec0_layers = stack.layers.len;
+    for (0..dec0_layers) |layer_idx| {
         const lw = stack.layerWeights(layer_idx);
         const layer_in = if (layer_idx == 0)
             tok_embs
@@ -1356,7 +1448,7 @@ fn encodeMaterializeRecallBlocksTailWithSlots(
         else
             h_b;
         const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
-        const is_last = (layer_idx + 1 == cfg.n_layers);
+        const is_last = (layer_idx + 1 == dec0_layers);
 
         if (use_nax_f16) {
             const ik = lin.int8.?;
@@ -1389,29 +1481,31 @@ fn encodeMaterializeRecallBlocksTailWithSlots(
             enc.memoryBarrier();
         }
 
-        if (!is_last) {
+        if (cfg.decLayerUsesRope(0, layer_idx)) {
+            if (!is_last) {
+                try kernels.encodeRopeBlocksIndexedInPlace(
+                    enc,
+                    scratch.q,
+                    block_rope_starts,
+                    num_blocks,
+                    span_len,
+                    cfg.n_heads,
+                    cfg.head_dim,
+                    cfg.rope_theta,
+                );
+            }
             try kernels.encodeRopeBlocksIndexedInPlace(
                 enc,
-                scratch.q,
+                scratch.k,
                 block_rope_starts,
                 num_blocks,
                 span_len,
-                cfg.n_heads,
+                cfg.n_kv_heads,
                 cfg.head_dim,
                 cfg.rope_theta,
             );
+            enc.memoryBarrier();
         }
-        try kernels.encodeRopeBlocksIndexedInPlace(
-            enc,
-            scratch.k,
-            block_rope_starts,
-            num_blocks,
-            span_len,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cfg.rope_theta,
-        );
-        enc.memoryBarrier();
 
         const rkv_bufs = try recall_kv.layerBuffers(layer_idx);
         if (dst_slots) |slots_slice| {
@@ -1643,7 +1737,7 @@ fn encodeTransformerLayerSwaRecallQuantized(
         enc.memoryBarrier();
     }
 
-    try kernels.encodeRopeQkSwaRingAppend(
+    try kernels.encodeRopeQkSwaRingAppendWithStride(
         enc,
         scratch.q,
         scratch.k,
@@ -1658,6 +1752,7 @@ fn encodeTransformerLayerSwaRecallQuantized(
         tok_pos,
         ring_cap,
         cfg.rope_theta,
+        if (cfg.use_rope) 1.0 else 0.0,
     );
     enc.memoryBarrier();
 
@@ -1970,8 +2065,10 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
     const use_pref_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_pref_rows);
     const use_tok_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(num_tokens);
 
-    for (0..cfg.n_layers) |layer_idx| {
+    const dec0_layers = stack.layers.len;
+    for (0..dec0_layers) |layer_idx| {
         const lw = stack.layerWeights(layer_idx);
+        const use_rope = cfg.decLayerUsesRope(0, layer_idx);
         const pref_in = if (layer_idx == 0) prefixes_in else if (layer_idx % 2 == 1) h_pref_a else h_pref_b;
         const pref_out = if (layer_idx % 2 == 0) h_pref_a else h_pref_b;
         const tok_in = if (layer_idx == 0) tokens_in else if (layer_idx % 2 == 1) h_tok_a else h_tok_b;
@@ -2002,9 +2099,11 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
             enc.memoryBarrier();
         }
 
-        try kernels.encodeRopeChunkedPrefixInPlaceAtChunk(enc, q_pref, num_chunks, r_1, c_1, cfg.n_heads, cfg.head_dim, cfg.rope_theta, start_chunk_idx);
-        try kernels.encodeRopeChunkedPrefixInPlaceAtChunk(enc, k_pref, num_chunks, r_1, c_1, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, start_chunk_idx);
-        enc.memoryBarrier();
+        if (use_rope) {
+            try kernels.encodeRopeChunkedPrefixInPlaceAtChunk(enc, q_pref, num_chunks, r_1, c_1, cfg.n_heads, cfg.head_dim, cfg.rope_theta, start_chunk_idx);
+            try kernels.encodeRopeChunkedPrefixInPlaceAtChunk(enc, k_pref, num_chunks, r_1, c_1, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, start_chunk_idx);
+            enc.memoryBarrier();
+        }
 
         // Optional capture of last chunk's prefix KV into `dec_kv[0]`.
         if (capture_pref_kv) |pkv| {
@@ -2084,9 +2183,11 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
                 enc.memoryBarrier();
             }
 
-            try kernels.encodeRopeInPlace(enc, q_tok, num_tokens, cfg.n_heads, cfg.head_dim, start_tok_pos + r_1, cfg.rope_theta);
-            try kernels.encodeRopeInPlace(enc, k_tok, num_tokens, cfg.n_kv_heads, cfg.head_dim, start_tok_pos + r_1, cfg.rope_theta);
-            enc.memoryBarrier();
+            if (use_rope) {
+                try kernels.encodeRopeInPlace(enc, q_tok, num_tokens, cfg.n_heads, cfg.head_dim, start_tok_pos + r_1, cfg.rope_theta);
+                try kernels.encodeRopeInPlace(enc, k_tok, num_tokens, cfg.n_kv_heads, cfg.head_dim, start_tok_pos + r_1, cfg.rope_theta);
+                enc.memoryBarrier();
+            }
 
             if (capture_swa_kv) |skv| {
                 const skv_bufs = try skv.layerBuffers(layer_idx);
@@ -2186,8 +2287,8 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
         }
     }
 
-    const last_pref_h_off = if (cfg.n_layers % 2 == 1) layout.h_pref_a else layout.h_pref_b;
-    const last_tok_h = if (cfg.n_layers % 2 == 1) h_tok_a else h_tok_b;
+    const last_pref_h_off = if (dec0_layers % 2 == 1) layout.h_pref_a else layout.h_pref_b;
+    const last_tok_h = if (dec0_layers % 2 == 1) h_tok_a else h_tok_b;
     if (out_prefix0_last) |dst_p0| {
         const p0_off = last_pref_h_off + @as(u64, @intCast((r_1 - 1) * d)) * @sizeOf(f32);
         try kernels.encodeRmsNorm(enc, BufferSlice.at(scratch_buf, p0_off), stack.finalNorm(), dst_p0, 1, d, cfg.norm_eps);
@@ -2561,7 +2662,7 @@ pub const MetalSession = struct {
         }
         for (0..num_levels) |lvl| {
             const cap = config.max_context_tokens / cum_strides[lvl + 1];
-            enc_kv[lvl] = try MetalKvCache.initWithPrecision(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, cap, kv_precision);
+            enc_kv[lvl] = try MetalKvCache.initWithPrecision(device, cfg.encLayersAt(lvl), cfg.n_kv_heads, cfg.head_dim, cap, kv_precision);
             enc_init += 1;
         }
 
@@ -2576,17 +2677,17 @@ pub const MetalSession = struct {
                 cfg.prefix_lens[0]
             else
                 cfg.prefix_lens[lvl] + cfg.chunk_sizes[lvl] - 1;
-            dec_kv[lvl] = try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, local_cap);
+            dec_kv[lvl] = try MetalKvCache.init(device, cfg.decLayersAt(lvl), cfg.n_kv_heads, cfg.head_dim, local_cap);
             dec_init += 1;
         }
 
         const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1;
-        var swa_kv = try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, swa_ring_cap);
+        var swa_kv = try MetalKvCache.init(device, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, swa_ring_cap);
         errdefer swa_kv.deinit();
 
         const recall_cap: usize = @as(usize, effective_sparse_recall_k) * meta_size;
         var recall_kv: ?MetalKvCache = if (recall_cap > 0)
-            try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, recall_cap)
+            try MetalKvCache.init(device, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, recall_cap)
         else
             null;
         errdefer if (recall_kv) |*rkv| rkv.deinit();
@@ -3155,7 +3256,7 @@ pub const MetalSession = struct {
             if (lvl == 0) {
                 const chunk_idx = self.swa_tokens_written / cfg.chunk_sizes[0];
                 self.active_dec0_chunk_idx = chunk_idx;
-                try encodeTransformerStackAtPos(
+                try encodeTransformerStackAtPosWithRope(
                     lin,
                     enc,
                     cfg,
@@ -3167,6 +3268,8 @@ pub const MetalSession = struct {
                     local_out_slice,
                     r_l,
                     chunk_idx * cfg.chunk_sizes[0],
+                    cfg.dec_nope_mask[0],
+                    .{},
                 );
                 self.counters.decoder_local_steps[0] += @intCast(r_l);
                 if (self.swa_tokens_written == 0) {
@@ -3187,7 +3290,7 @@ pub const MetalSession = struct {
                     try self.encodeGreedyArgmaxToSlot(enc, 0);
                 }
             } else {
-                try encodeTransformerStack(
+                try encodeTransformerStackWithRope(
                     lin,
                     enc,
                     cfg,
@@ -3198,6 +3301,8 @@ pub const MetalSession = struct {
                     conv_out,
                     local_out_slice,
                     r_l,
+                    cfg.dec_nope_mask[lvl],
+                    .{},
                 );
                 self.counters.decoder_local_steps[lvl] += @intCast(r_l);
 
@@ -3312,7 +3417,7 @@ pub const MetalSession = struct {
             const blk_bytes = @as(u64, @intCast(meta_size * kv_dim)) * @sizeOf(f32);
             const scratch = self.decode_layout.tf.layerScratch(&self.decode_arena);
 
-            for (0..cfg.n_layers) |li| {
+            for (0..cfg.decLayersAt(0)) |li| {
                 const rkv_bufs = try rkv.layerBuffers(li);
                 var tmp_idx: usize = 0;
                 for (0..n_sel) |dst_slot| {
@@ -3520,8 +3625,11 @@ pub const MetalSession = struct {
         const scratch = self.decode_layout.tf.layerScratch(&self.decode_arena);
         const h_a = self.decode_layout.tf.hA(&self.decode_arena);
         const h_b = self.decode_layout.tf.hB(&self.decode_arena);
+        const dec0_layers = stack.layers.len;
 
-        for (0..cfg.n_layers) |layer_idx| {
+        for (0..dec0_layers) |layer_idx| {
+            var layer_cfg_i = layer_cfg;
+            layer_cfg_i.use_rope = cfg.decLayerUsesRope(0, layer_idx);
             const layer_in = if (layer_idx == 0)
                 tok_embs
             else if (layer_idx % 2 == 1)
@@ -3538,7 +3646,7 @@ pub const MetalSession = struct {
             if (stack.precision == .f32) {
                 try self.kernels.encodeTransformerLayerSwaRecallBatch(
                     enc,
-                    layer_cfg,
+                    layer_cfg_i,
                     stack.layerBuffers(layer_idx),
                     scratch,
                     pref_bufs,
@@ -3557,7 +3665,7 @@ pub const MetalSession = struct {
                 try encodeTransformerLayerSwaRecallQuantized(
                     lin,
                     enc,
-                    layer_cfg,
+                    layer_cfg_i,
                     stack.layerWeights(layer_idx),
                     scratch,
                     pref_bufs,
@@ -3575,7 +3683,7 @@ pub const MetalSession = struct {
             }
         }
 
-        const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
+        const last_h = if (dec0_layers % 2 == 1) h_a else h_b;
         try self.kernels.encodeRmsNorm(enc, last_h, stack.finalNorm(), out, m, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
     }
@@ -3603,7 +3711,7 @@ pub const MetalSession = struct {
         out: BufferSlice,
     ) RuntimeError!void {
         const cfg = &self.weights.config;
-        try encodeTransformerStack(
+        try encodeTransformerStackWithRope(
             self.decodeLinearContext(),
             enc,
             cfg,
@@ -3614,6 +3722,8 @@ pub const MetalSession = struct {
             input,
             out,
             1,
+            cfg.dec_nope_mask[lvl],
+            .{},
         );
         self.counters.decoder_local_steps[lvl] += 1;
     }
@@ -3900,7 +4010,7 @@ pub const MetalSession = struct {
                 total_pos,
             );
             if (num_levels > 1) {
-                swa_tmp_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, max_local_hi);
+                swa_tmp_kv = try MetalKvCache.init(self.device, cfg.maxStackLayers(), cfg.n_kv_heads, cfg.head_dim, max_local_hi);
             }
         }
         var prefill_halo_emb_off: u64 = 0;
@@ -4141,7 +4251,7 @@ pub const MetalSession = struct {
                                 self.counters.chunker_invocations[lvl] += @intCast(n_chunks);
                                 self.counters.chunker_prefill_invocations[lvl] += @intCast(n_chunks);
                                 const enc_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl]);
-                                try encodeTransformerStack(
+                                try encodeTransformerStackWithRope(
                                     prefill_lin,
                                     &enc,
                                     cfg,
@@ -4152,6 +4262,8 @@ pub const MetalSession = struct {
                                     agg_slice,
                                     enc_out,
                                     n_chunks,
+                                    cfg.enc_nope_mask[lvl],
+                                    cfg.encRopeScalingAt(lvl),
                                 );
                                 self.counters.encoder_invocations[lvl] += @intCast(n_chunks);
                                 self.counters.enc_prefill_invocations[lvl] += @intCast(n_chunks);
@@ -4431,7 +4543,7 @@ pub const MetalSession = struct {
                         cfg.norm_eps,
                     );
                     const enc_out = BufferSlice.at(&prefill_arena, prefill_enc_offs[lvl]);
-                    try encodeTransformerStack(
+                    try encodeTransformerStackWithRope(
                         prefill_lin,
                         &enc,
                         cfg,
@@ -4442,6 +4554,8 @@ pub const MetalSession = struct {
                         agg_slice,
                         enc_out,
                         n_chunks,
+                        cfg.enc_nope_mask[lvl],
+                        cfg.encRopeScalingAt(lvl),
                     );
                     const open_next = n_chunks % cfg.chunk_sizes[lvl + 1];
                     if (open_next > 0) {
@@ -4508,7 +4622,7 @@ pub const MetalSession = struct {
                 rope_u32[m] = @intCast(m * meta_size + r_1);
             }
 
-            prefill_recall_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, prefill_max_elig * meta_size);
+            prefill_recall_kv = try MetalKvCache.init(self.device, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, prefill_max_elig * meta_size);
 
             cmd.deinit();
             cmd = try self.device.beginCommandBuffer();
@@ -4588,7 +4702,7 @@ pub const MetalSession = struct {
                     try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), hist_dst, open_len, d_dec);
                 }
 
-                try encodeTransformerStack(
+                try encodeTransformerStackWithRope(
                     dec_lin,
                     &enc,
                     cfg,
@@ -4599,6 +4713,8 @@ pub const MetalSession = struct {
                     local_in_slice,
                     local_out_slice,
                     local_len,
+                    cfg.dec_nope_mask[lvl],
+                    .{},
                 );
                 self.counters.decoder_local_steps[lvl] += @intCast(local_len);
 
@@ -4643,7 +4759,7 @@ pub const MetalSession = struct {
                         try encodeCopyFloats(self.kernels, &enc, hist_g, hist_dst, m - 1, d_model);
                     }
                     tmp_kv.reset();
-                    try encodeTransformerStack(
+                    try encodeTransformerStackWithRope(
                         prefill_lin,
                         &enc,
                         cfg,
@@ -4654,6 +4770,8 @@ pub const MetalSession = struct {
                         local_in_slice,
                         local_out_slice,
                         local_win,
+                        cfg.dec_nope_mask[lvl],
+                        .{},
                     );
                     const slice_src = BufferSlice.at(&self.decode_arena, self.decode_layout.local_out + @as(u64, @intCast((r_l - 1) * d_model)) * @sizeOf(f32));
                     const slice_dst = BufferSlice.at(&prefill_arena, next_cond_off + @as(u64, @intCast(base * d_model)) * @sizeOf(f32));
@@ -4706,7 +4824,7 @@ pub const MetalSession = struct {
                 const active_rkv = &(self.recall_kv.?);
                 const kv_dim = cfg.n_kv_heads * cfg.head_dim;
                 const blk_bytes = @as(u64, @intCast(meta_size * kv_dim)) * @sizeOf(f32);
-                for (0..cfg.n_layers) |li| {
+                for (0..cfg.decLayersAt(0)) |li| {
                     const src_bufs = try prkv.layerBuffers(li);
                     const dst_bufs = try active_rkv.layerBuffers(li);
                     for (0..next_n_sel_prefill) |bi| {
@@ -4797,7 +4915,7 @@ pub const MetalSession = struct {
                 enc.memoryBarrier();
                 self.counters.converter_invocations[0] += 1;
 
-                try encodeTransformerStackAtPos(
+                try encodeTransformerStackAtPosWithRope(
                     dec_lin,
                     &enc,
                     cfg,
@@ -4809,6 +4927,8 @@ pub const MetalSession = struct {
                     local_out_slice,
                     r_1,
                     plan.q_counts[1] * c1,
+                    cfg.dec_nope_mask[0],
+                    .{},
                 );
                 self.counters.decoder_local_steps[0] += @intCast(r_1);
             }
@@ -4833,7 +4953,7 @@ pub const MetalSession = struct {
                     const open_buf = &self.open_enc_states[lvl].?;
                     try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), hist_dst, open_len, d_dec);
                 }
-                try encodeTransformerStack(dec_lin, &enc, cfg, self.weights.decoder(lvl), self.decode_layout.tf, &self.decode_arena, &self.dec_kv[lvl], local_in_slice, local_out_slice, local_len);
+                try encodeTransformerStackWithRope(dec_lin, &enc, cfg, self.weights.decoder(lvl), self.decode_layout.tf, &self.decode_arena, &self.dec_kv[lvl], local_in_slice, local_out_slice, local_len, cfg.dec_nope_mask[lvl], .{});
                 self.counters.decoder_local_steps[lvl] += @intCast(local_len);
                 const last_vec_off = self.decode_layout.local_out + @as(u64, @intCast((local_len - 1) * d_dec)) * @sizeOf(f32);
                 try encodeCopyFloats(self.kernels, &enc, BufferSlice.at(&self.decode_arena, last_vec_off), self.activeRecSlice(lvl - 1), 1, d_dec);
@@ -4843,7 +4963,7 @@ pub const MetalSession = struct {
             try dec_lin.encodeConverter(&enc, self.activeRecSlice(0), self.weights.converter(0), conv_out, 1, d_model, r_1, d_0_dec);
             enc.memoryBarrier();
             self.counters.converter_invocations[0] += 1;
-            try encodeTransformerStackAtPos(dec_lin, &enc, cfg, self.weights.decoder(0), self.decode_layout.tf, &self.decode_arena, &self.dec_kv[0], conv_out, local_out_slice, r_1, plan.q_counts[1] * c1);
+            try encodeTransformerStackAtPosWithRope(dec_lin, &enc, cfg, self.weights.decoder(0), self.decode_layout.tf, &self.decode_arena, &self.dec_kv[0], conv_out, local_out_slice, r_1, plan.q_counts[1] * c1, cfg.dec_nope_mask[0], .{});
             self.counters.decoder_local_steps[0] += @intCast(r_1);
             self.active_dec0_chunk_idx = plan.q_counts[1];
 
@@ -5063,7 +5183,7 @@ pub const MetalSession = struct {
             // Layer l depends on at most W prior tokens of layer l-1, so all N layers + final
             // (W+1) ring slots are 100% mathematically identical when starting at a meta-aligned
             // offset `S <= T - (N * W + 1)`.
-            const swa_receptive_len = cfg.n_layers * @as(usize, cfg.local_swa_window) + 1;
+            const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             tail_meta_start = if (active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
@@ -5134,7 +5254,7 @@ pub const MetalSession = struct {
                     tail_tok_len,
                 );
                 if (num_levels > 1) {
-                    swa_tmp_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, max_local_hi);
+                    swa_tmp_kv = try MetalKvCache.init(self.device, cfg.maxStackLayers(), cfg.n_kv_heads, cfg.head_dim, max_local_hi);
                 }
             }
 
@@ -5561,7 +5681,7 @@ pub const MetalSession = struct {
                     rope_u32[halo_start + hi] = @intCast(src_start + r_1);
                 }
 
-                prefill_recall_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, n_unique * meta_size);
+                prefill_recall_kv = try MetalKvCache.init(self.device, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, n_unique * meta_size);
             }
 
             cmd.deinit();
@@ -5643,7 +5763,7 @@ pub const MetalSession = struct {
                     try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), hist_dst, open_len, d_dec);
                 }
 
-                try encodeTransformerStack(
+                try encodeTransformerStackWithRope(
                     dec_lin,
                     &enc,
                     cfg,
@@ -5654,6 +5774,8 @@ pub const MetalSession = struct {
                     local_in_slice,
                     local_out_slice,
                     local_len,
+                    cfg.dec_nope_mask[lvl],
+                    .{},
                 );
                 self.counters.decoder_local_steps[lvl] += @intCast(local_len);
 
@@ -5704,7 +5826,7 @@ pub const MetalSession = struct {
                         try encodeCopyFloats(self.kernels, &enc, hist_g, hist_dst, m - 1, d_model);
                     }
                     tmp_kv.reset();
-                    try encodeTransformerStack(
+                    try encodeTransformerStackWithRope(
                         prefill_lin,
                         &enc,
                         cfg,
@@ -5715,6 +5837,8 @@ pub const MetalSession = struct {
                         local_in_slice,
                         local_out_slice,
                         local_win,
+                        cfg.dec_nope_mask[lvl],
+                        .{},
                     );
                     const slice_src = BufferSlice.at(&self.decode_arena, self.decode_layout.local_out + @as(u64, @intCast((r_l - 1) * d_model)) * @sizeOf(f32));
                     const slice_dst = BufferSlice.at(arena_ref, next_cond_off + @as(u64, @intCast(base * d_model)) * @sizeOf(f32));
@@ -5825,7 +5949,7 @@ pub const MetalSession = struct {
                     // Copy selected blocks for upcoming open meta-context `g_next` into `self.recall_kv`.
                     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
                     const blk_bytes = @as(u64, @intCast(meta_size * kv_dim)) * @sizeOf(f32);
-                    for (0..cfg.n_layers) |li| {
+                    for (0..cfg.decLayersAt(0)) |li| {
                         const src_bufs = try prkv.layerBuffers(li);
                         const dst_bufs = try active_rkv.layerBuffers(li);
                         for (0..next_n_sel_prefill) |bi| {
@@ -5924,7 +6048,7 @@ pub const MetalSession = struct {
                 enc.memoryBarrier();
                 self.counters.converter_invocations[0] += 1;
 
-                try encodeTransformerStackAtPos(
+                try encodeTransformerStackAtPosWithRope(
                     dec_lin,
                     &enc,
                     cfg,
@@ -5936,6 +6060,8 @@ pub const MetalSession = struct {
                     local_out_slice,
                     r_1,
                     q_counts[1] * c_1,
+                    cfg.dec_nope_mask[0],
+                    .{},
                 );
                 self.counters.decoder_local_steps[0] += @intCast(r_1);
             }
@@ -6405,7 +6531,7 @@ pub const MetalSession = struct {
             for (1..num_levels + 1) |l| {
                 n_pref[l] = (active_prompt.len + self.cum_strides[l] - 1) / self.cum_strides[l];
             }
-            const swa_receptive_len = cfg.n_layers * @as(usize, cfg.local_swa_window) + 1;
+            const swa_receptive_len = cfg.decLayersAt(0) * @as(usize, cfg.local_swa_window) + 1;
             tail_meta_start = if (active_prompt.len > swa_receptive_len)
                 (active_prompt.len - swa_receptive_len) / meta_size
             else
@@ -6487,7 +6613,7 @@ pub const MetalSession = struct {
                     tail_tok_len,
                 );
                 if (num_levels > 1) {
-                    swa_tmp_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, max_local_hi);
+                    swa_tmp_kv = try MetalKvCache.init(self.device, cfg.maxStackLayers(), cfg.n_kv_heads, cfg.head_dim, max_local_hi);
                 }
             }
 
@@ -6855,7 +6981,7 @@ pub const MetalSession = struct {
                     rope_u32[halo_start + hi] = @intCast(src_start + r_1);
                 }
 
-                prefill_recall_kv = try MetalKvCache.init(self.device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, n_unique * meta_size);
+                prefill_recall_kv = try MetalKvCache.init(self.device, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, n_unique * meta_size);
             }
 
             cmd.deinit();
@@ -6938,7 +7064,7 @@ pub const MetalSession = struct {
                     try encodeCopyFloats(self.kernels, &enc, BufferSlice.whole(open_buf), hist_dst, open_len, d_dec);
                 }
 
-                try encodeTransformerStack(
+                try encodeTransformerStackWithRope(
                     dec_lin,
                     &enc,
                     cfg,
@@ -6949,6 +7075,8 @@ pub const MetalSession = struct {
                     local_in_slice,
                     local_out_slice,
                     local_len,
+                    cfg.dec_nope_mask[lvl],
+                    .{},
                 );
                 self.counters.decoder_local_steps[lvl] += @intCast(local_len);
 
@@ -7002,7 +7130,7 @@ pub const MetalSession = struct {
                         try encodeCopyFloats(self.kernels, &enc, hist_g, hist_dst, m - 1, d_model);
                     }
                     tmp_kv.reset();
-                    try encodeTransformerStack(
+                    try encodeTransformerStackWithRope(
                         prefill_lin,
                         &enc,
                         cfg,
@@ -7013,6 +7141,8 @@ pub const MetalSession = struct {
                         local_in_slice,
                         local_out_slice,
                         local_win,
+                        cfg.dec_nope_mask[lvl],
+                        .{},
                     );
                     const slice_src = BufferSlice.at(&self.decode_arena, self.decode_layout.local_out + @as(u64, @intCast((r_l - 1) * d_model)) * @sizeOf(f32));
                     const slice_dst = BufferSlice.at(arena_ref, next_cond_off + @as(u64, @intCast(base * d_model)) * @sizeOf(f32));
@@ -7122,7 +7252,7 @@ pub const MetalSession = struct {
 
                     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
                     const blk_bytes = @as(u64, @intCast(meta_size * kv_dim)) * @sizeOf(f32);
-                    for (0..cfg.n_layers) |li| {
+                    for (0..cfg.decLayersAt(0)) |li| {
                         const src_bufs = try prkv.layerBuffers(li);
                         const dst_bufs = try active_rkv.layerBuffers(li);
                         for (0..next_n_sel_prefill) |bi| {
@@ -7219,7 +7349,7 @@ pub const MetalSession = struct {
                 enc.memoryBarrier();
                 self.counters.converter_invocations[0] += 1;
 
-                try encodeTransformerStackAtPos(
+                try encodeTransformerStackAtPosWithRope(
                     dec_lin,
                     &enc,
                     cfg,
@@ -7231,6 +7361,8 @@ pub const MetalSession = struct {
                     local_out_slice,
                     r_1,
                     q_counts[1] * c_1,
+                    cfg.dec_nope_mask[0],
+                    .{},
                 );
                 self.counters.decoder_local_steps[0] += @intCast(r_1);
             }
@@ -9043,7 +9175,7 @@ pub fn forwardTraceMetalWithOptions(
     var scratch_buf = try device.allocPrivate(scratch_planner.totalBytes());
     defer scratch_buf.deinit();
 
-    var shared_kv = try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, max_stack_seq);
+    var shared_kv = try MetalKvCache.init(device, cfg.maxStackLayers(), cfg.n_kv_heads, cfg.head_dim, max_stack_seq);
     defer shared_kv.deinit();
 
     const trace_lin = LinearContext{
@@ -9183,7 +9315,7 @@ pub fn forwardTraceMetalWithOptions(
             rope_u32[m] = @intCast(m * meta_stride + r_1);
         }
 
-        trace_recall_kv = try MetalKvCache.init(device, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, trace_max_elig * meta_stride);
+        trace_recall_kv = try MetalKvCache.init(device, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, trace_max_elig * meta_stride);
 
         cmd.deinit();
         cmd = try device.beginCommandBuffer();
@@ -9301,7 +9433,7 @@ pub fn forwardTraceMetalWithOptions(
                 }
 
                 shared_kv.reset();
-                try encodeTransformerStack(
+                try encodeTransformerStackWithRope(
                     trace_lin,
                     &enc,
                     cfg,
@@ -9312,6 +9444,8 @@ pub fn forwardTraceMetalWithOptions(
                     local_in_slice,
                     local_out_slice,
                     local_win,
+                    cfg.dec_nope_mask[lvl],
+                    .{},
                 );
 
                 const slice_src = BufferSlice.at(&scratch_buf, local_out_off + @as(u64, @intCast((r_l - 1) * d_dec)) * @sizeOf(f32));
@@ -9565,8 +9699,10 @@ pub const MetalBatchedRecGenExecutor = struct {
             enc.memoryBarrier();
         }
 
-        for (0..cfg.n_layers) |layer_idx| {
+        const dec0_layers = stack.layers.len;
+        for (0..dec0_layers) |layer_idx| {
             const lw = stack.layerWeights(layer_idx);
+            const dec0_rope_stride: f32 = if (cfg.decLayerUsesRope(0, layer_idx)) 1.0 else 0.0;
             const layer_in = if (layer_idx == 0) tok_embs else if (layer_idx % 2 == 1) h_a else h_b;
             const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
 
@@ -9606,7 +9742,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                 const q_b = BufferSlice.at(&self.arena, self.layout.tf.q + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
                 const k_b = BufferSlice.at(&self.arena, self.layout.tf.k + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
                 const v_b = BufferSlice.at(&self.arena, self.layout.tf.v + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
-                try self.kernels.encodeRopeQkSwaRingAppend(
+                try self.kernels.encodeRopeQkSwaRingAppendWithStride(
                     enc,
                     q_b,
                     k_b,
@@ -9621,6 +9757,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                     p,
                     ring_bufs.max_seq,
                     cfg.rope_theta,
+                    dec0_rope_stride,
                 );
             }
             enc.memoryBarrier();
@@ -9704,7 +9841,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                 self.gpu_stats.int8_nax_f16_dispatches += 1;
                 enc.memoryBarrier();
 
-                if (layer_idx + 1 < cfg.n_layers) {
+                if (layer_idx + 1 < dec0_layers) {
                     const next_lw = stack.layerWeights(layer_idx + 1);
                     try self.kernels.encodeResidualAddRmsNormToF16(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, x_f16, c, d, cfg.norm_eps);
                 } else if (out_f16_direct) {
@@ -9730,7 +9867,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                 try lin.encodeLinear(enc, scratch.ffn_gate, lw.w_down, null, scratch.sub_out, c, d, cfg.d_ff);
                 enc.memoryBarrier();
 
-                if (layer_idx + 1 < cfg.n_layers) {
+                if (layer_idx + 1 < dec0_layers) {
                     const next_lw = stack.layerWeights(layer_idx + 1);
                     try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, scratch.normed, c, d, cfg.norm_eps);
                 } else {
@@ -9788,8 +9925,19 @@ pub const MetalBatchedRecGenExecutor = struct {
         const h_a = self.layout.tf.hA(&self.arena);
         const h_b = self.layout.tf.hB(&self.arena);
 
-        for (0..cfg.n_layers) |layer_idx| {
+        const stack_layers = stack.layers.len;
+        for (0..stack_layers) |layer_idx| {
             const lw = stack.layerWeights(layer_idx);
+            const use_rope = if (kv_kind == .enc_top)
+                cfg.encLayerUsesRope(lvl, layer_idx)
+            else
+                cfg.decLayerUsesRope(lvl, layer_idx);
+            const stack_rope_stride: f32 = if (!use_rope)
+                0.0
+            else if (kv_kind == .enc_top)
+                cfg.encRopeStrideAt(lvl)
+            else
+                1.0;
             const layer_in = if (layer_idx == 0) input else if (layer_idx % 2 == 1) h_a else h_b;
             const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
 
@@ -9835,7 +9983,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                 const v_j = BufferSlice.at(&self.arena, self.layout.tf.v + @as(u64, @intCast(j * per_sess_rows * kv_dim)) * @sizeOf(f32));
 
                 if (kv_bufs.precision == .i8) {
-                    try self.kernels.encodeRopeQkKvAppendI8(
+                    try self.kernels.encodeRopeQkKvAppendI8WithStride(
                         enc,
                         q_j,
                         k_j,
@@ -9852,9 +10000,10 @@ pub const MetalBatchedRecGenExecutor = struct {
                         cache_offset,
                         kv_bufs.max_seq,
                         cfg.rope_theta,
+                        stack_rope_stride,
                     );
                 } else {
-                    try self.kernels.encodeRopeQkKvAppend(
+                    try self.kernels.encodeRopeQkKvAppendWithStride(
                         enc,
                         q_j,
                         k_j,
@@ -9869,6 +10018,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                         cache_offset,
                         kv_bufs.max_seq,
                         cfg.rope_theta,
+                        stack_rope_stride,
                     );
                 }
             }
@@ -9876,7 +10026,7 @@ pub const MetalBatchedRecGenExecutor = struct {
 
             // For dec[0] prefix prefill during decode (swa_tokens_written > 0), only dec_kv[0]
             // is read by subsequent SWA tokens; the last layer's hidden output is unused.
-            if (skip_final_layer_tail and layer_idx + 1 == cfg.n_layers) {
+            if (skip_final_layer_tail and layer_idx + 1 == stack_layers) {
                 break;
             }
 
@@ -9995,7 +10145,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                 self.gpu_stats.int8_nax_f16_dispatches += 1;
                 enc.memoryBarrier();
 
-                if (layer_idx + 1 < cfg.n_layers) {
+                if (layer_idx + 1 < stack_layers) {
                     const next_lw = stack.layerWeights(layer_idx + 1);
                     try self.kernels.encodeResidualAddRmsNormToF16(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, x_f16, total_rows, d, cfg.norm_eps);
                 } else {
@@ -10019,7 +10169,7 @@ pub const MetalBatchedRecGenExecutor = struct {
                 try lin.encodeLinear(enc, scratch.ffn_gate, lw.w_down, null, scratch.sub_out, total_rows, d, cfg.d_ff);
                 enc.memoryBarrier();
 
-                if (layer_idx + 1 < cfg.n_layers) {
+                if (layer_idx + 1 < stack_layers) {
                     const next_lw = stack.layerWeights(layer_idx + 1);
                     try self.kernels.encodeResidualAddRmsNorm(enc, scratch.mid, scratch.sub_out, next_lw.attn_norm, layer_out, scratch.normed, total_rows, d, cfg.norm_eps);
                 } else {
@@ -10304,10 +10454,10 @@ pub const MetalBatchedRecGenExecutor = struct {
                 if (lvl == 0) {
                     const chunk_idx = sess.swa_tokens_written / cfg.chunk_sizes[0];
                     sess.active_dec0_chunk_idx = chunk_idx;
-                    try encodeTransformerStackAtPos(sess_lin, enc, cfg, self.weights.decoder(0), sess.decode_layout.tf, &sess.decode_arena, &sess.dec_kv[0], conv_out, local_out_slice, r_l, chunk_idx * cfg.chunk_sizes[0]);
+                    try encodeTransformerStackAtPosWithRope(sess_lin, enc, cfg, self.weights.decoder(0), sess.decode_layout.tf, &sess.decode_arena, &sess.dec_kv[0], conv_out, local_out_slice, r_l, chunk_idx * cfg.chunk_sizes[0], cfg.dec_nope_mask[0], .{});
                     sess.counters.decoder_local_steps[0] += @intCast(r_l);
                 } else {
-                    try encodeTransformerStack(sess_lin, enc, cfg, self.weights.decoder(lvl), sess.decode_layout.tf, &sess.decode_arena, &sess.dec_kv[lvl], conv_out, local_out_slice, r_l);
+                    try encodeTransformerStackWithRope(sess_lin, enc, cfg, self.weights.decoder(lvl), sess.decode_layout.tf, &sess.decode_arena, &sess.dec_kv[lvl], conv_out, local_out_slice, r_l, cfg.dec_nope_mask[lvl], .{});
                     sess.counters.decoder_local_steps[lvl] += @intCast(r_l);
                     const last_vec_off = sess.decode_layout.local_out + @as(u64, @intCast((r_l - 1) * d_dec)) * @sizeOf(f32);
                     try encodeCopyFloats(self.kernels, enc, BufferSlice.at(&sess.decode_arena, last_vec_off), sess.activeRecSlice(lvl - 1), 1, d_dec);

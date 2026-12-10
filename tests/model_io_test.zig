@@ -859,7 +859,7 @@ test "negative tests: unsupported flags, mismatched tensor byte_size, and refAll
     // Unsupported reserved header flag bits (bits 3..31)
     {
         const buf = try buildRawCheckpoint(testing.allocator, meta, .{
-            .flags = 0x0000_0008,
+            .flags = 0x0000_0020,
             .entries = base_entries,
         });
         defer testing.allocator.free(buf);

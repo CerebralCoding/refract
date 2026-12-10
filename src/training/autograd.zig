@@ -27,6 +27,13 @@ pub const StackConfig = struct {
     norm_eps: f32 = 1e-5,
     has_qkv_bias: bool = false,
     has_qk_norm: bool = false,
+    nope_mask: u64 = 0,
+    rope_stride: f32 = 1.0,
+
+    pub fn layerUsesRope(self: StackConfig, li: usize) bool {
+        if (li >= 64) return true;
+        return (self.nope_mask & (@as(u64, 1) << @intCast(li))) == 0;
+    }
 
     pub fn fromPhoton(cfg: *const PhotonConfig) StackConfig {
         return .{
@@ -40,6 +47,40 @@ pub const StackConfig = struct {
             .norm_eps = cfg.norm_eps,
             .has_qkv_bias = cfg.has_qkv_bias,
             .has_qk_norm = cfg.has_qk_norm,
+        };
+    }
+
+    pub fn fromPhotonEncoder(cfg: *const PhotonConfig, lvl: usize) StackConfig {
+        return .{
+            .d_model = cfg.d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .n_layers = cfg.encLayersAt(lvl),
+            .rope_theta = cfg.rope_theta,
+            .norm_eps = cfg.norm_eps,
+            .has_qkv_bias = cfg.has_qkv_bias,
+            .has_qk_norm = cfg.has_qk_norm,
+            .nope_mask = cfg.enc_nope_mask[lvl],
+            .rope_stride = cfg.encRopeStrideAt(lvl),
+        };
+    }
+
+    pub fn fromPhotonDecoder(cfg: *const PhotonConfig, lvl: usize) StackConfig {
+        return .{
+            .d_model = cfg.d_model,
+            .d_ff = cfg.d_ff,
+            .n_heads = cfg.n_heads,
+            .n_kv_heads = cfg.n_kv_heads,
+            .head_dim = cfg.head_dim,
+            .n_layers = cfg.decLayersAt(lvl),
+            .rope_theta = cfg.rope_theta,
+            .norm_eps = cfg.norm_eps,
+            .has_qkv_bias = cfg.has_qkv_bias,
+            .has_qk_norm = cfg.has_qk_norm,
+            .nope_mask = cfg.dec_nope_mask[lvl],
+            .rope_stride = 1.0,
         };
     }
 };
@@ -238,6 +279,63 @@ fn computeRopeInvFreq(head_dim: usize, rope_theta: f32, inv_freq: []f32) void {
     for (0..half) |i| {
         const exponent: f32 = @as(f32, @floatFromInt(2 * i)) * inv_head_dim;
         inv_freq[i] = 1.0 / std.math.pow(f32, rope_theta, exponent);
+    }
+}
+
+/// Forward half-split LLaMA RoPE in-place with Nyquist-clamped stride support (`rope_stride == 1.0` == standard).
+pub fn applyRopeForwardInPlaceStride(
+    buf: []f32,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    rope_theta: f32,
+    rope_stride: f32,
+) void {
+    if (rope_stride <= 1.0) {
+        applyRopeForwardInPlace(buf, seq_len, n_heads, head_dim, pos_offset, rope_theta);
+        return;
+    }
+    const scaling = photon.RopeScaling{ .kind = .nyquist_stride, .factor = rope_stride };
+    photon.ops.applyRopeScaledInPlace(buf, seq_len, n_heads, head_dim, pos_offset, rope_theta, scaling);
+}
+
+/// Exact inverse/transpose half-split LLaMA RoPE in-place with Nyquist-clamped stride support.
+pub fn applyRopeBackwardInPlaceStride(
+    buf: []f32,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    rope_theta: f32,
+    rope_stride: f32,
+) void {
+    if (rope_stride <= 1.0) {
+        applyRopeBackwardInPlace(buf, seq_len, n_heads, head_dim, pos_offset, rope_theta);
+        return;
+    }
+    std.debug.assert(head_dim % 2 == 0);
+    std.debug.assert(buf.len == seq_len * n_heads * head_dim);
+    if (seq_len == 0) return;
+
+    const half = head_dim / 2;
+    const scaling = photon.RopeScaling{ .kind = .nyquist_stride, .factor = rope_stride };
+    for (0..seq_len) |s| {
+        const pos_f: f32 = @floatFromInt(pos_offset + s);
+        for (0..n_heads) |h| {
+            const base = (s * n_heads + h) * head_dim;
+            for (0..half) |i| {
+                const inv_f = photon.ops.ropeInvFreqAt(i, head_dim, rope_theta, scaling);
+                const angle = pos_f * inv_f;
+                const cos_a = @cos(angle);
+                const sin_a = @sin(angle);
+
+                const g0 = buf[base + i];
+                const g1 = buf[base + i + half];
+                buf[base + i] = g0 * cos_a + g1 * sin_a;
+                buf[base + i + half] = -g0 * sin_a + g1 * cos_a;
+            }
+        }
     }
 }
 
@@ -893,12 +991,16 @@ pub fn transformerStackForwardCachedEx(
         linearForward(attn_normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf);
 
         if (swa_opt) |sw| {
-            applySwaRopeForwardInPlace(q_rot, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
-            applySwaRopeForwardInPlace(k_rot, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                applySwaRopeForwardInPlace(q_rot, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+                applySwaRopeForwardInPlace(k_rot, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            }
             swaAttentionForward(cfg, sw, q_rot, k_rot, v_buf, attn_probs, ctx_buf, scores);
         } else {
-            applyRopeForwardInPlace(q_rot, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-            applyRopeForwardInPlace(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                applyRopeForwardInPlaceStride(q_rot, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride);
+                applyRopeForwardInPlaceStride(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride);
+            }
 
             for (0..seq_len) |q_pos| {
                 const row_off = q_pos * (q_pos + 1) / 2;
@@ -1144,8 +1246,10 @@ pub fn transformerStackBackward(
 
         if (cache.swa) |sw| {
             swaAttentionBackward(cfg, sw, lc.q_rot, lc.k_rot, lc.v_buf, lc.attn_probs, d_ctx, dq, dk, dv, d_prob);
-            applySwaRopeBackwardInPlace(dq, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
-            applySwaRopeBackwardInPlace(dk, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                applySwaRopeBackwardInPlace(dq, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+                applySwaRopeBackwardInPlace(dk, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            }
         } else {
             for (0..seq_len) |q_pos| {
                 const row_off = q_pos * (q_pos + 1) / 2;
@@ -1183,8 +1287,10 @@ pub fn transformerStackBackward(
                 }
             }
 
-            applyRopeBackwardInPlace(dq, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta);
-            applyRopeBackwardInPlace(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                applyRopeBackwardInPlaceStride(dq, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride);
+                applyRopeBackwardInPlaceStride(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride);
+            }
         }
 
         @memset(d_normed, 0.0);
@@ -1501,7 +1607,6 @@ pub fn photonForwardBackward(
     const d_model = cfg.d_model;
     const d_0_dec = cfg.d0Dec();
     const vocab_size = cfg.vocab_size;
-    const stack_cfg = StackConfig.fromPhoton(cfg);
 
     var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
     var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -1598,7 +1703,7 @@ pub fn photonForwardBackward(
 
         level_caches[lvl].enc_stack_cache = try transformerStackForwardCached(
             allocator,
-            stack_cfg,
+            StackConfig.fromPhotonEncoder(cfg, lvl),
             weights.levels[lvl].encoder.layers,
             &weights.levels[lvl].encoder.final_norm,
             level_caches[lvl].agg_summaries,
@@ -1674,7 +1779,7 @@ pub fn photonForwardBackward(
 
             level_caches[0].dec_chunk_caches[0] = try transformerStackForwardCachedEx(
                 allocator,
-                stack_cfg,
+                StackConfig.fromPhotonDecoder(cfg, 0),
                 weights.levels[0].decoder.layers,
                 &weights.levels[0].decoder.final_norm,
                 swa_in,
@@ -1710,7 +1815,7 @@ pub fn photonForwardBackward(
 
                 level_caches[lvl].dec_chunk_caches[g0] = try transformerStackForwardCached(
                     allocator,
-                    stack_cfg,
+                    StackConfig.fromPhotonDecoder(cfg, lvl),
                     weights.levels[lvl].decoder.layers,
                     &weights.levels[lvl].decoder.final_norm,
                     local_in[0 .. local_len * d_dec],
@@ -1942,7 +2047,7 @@ pub fn photonForwardBackward(
 
             try transformerStackBackward(
                 allocator,
-                stack_cfg,
+                StackConfig.fromPhotonDecoder(cfg, 0),
                 weights.levels[0].decoder.layers,
                 &weights.levels[0].decoder.final_norm,
                 grads.levels[0].decoder.layers,
@@ -1983,7 +2088,7 @@ pub fn photonForwardBackward(
 
                 try transformerStackBackward(
                     allocator,
-                    stack_cfg,
+                    StackConfig.fromPhotonDecoder(cfg, lvl),
                     weights.levels[lvl].decoder.layers,
                     &weights.levels[lvl].decoder.final_norm,
                     grads.levels[lvl].decoder.layers,
@@ -2059,7 +2164,7 @@ pub fn photonForwardBackward(
 
         try transformerStackBackward(
             allocator,
-            stack_cfg,
+            StackConfig.fromPhotonEncoder(cfg, lvl),
             weights.levels[lvl].encoder.layers,
             &weights.levels[lvl].encoder.final_norm,
             grads.levels[lvl].encoder.layers,

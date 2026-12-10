@@ -192,10 +192,14 @@ pub const ConversionPreset = enum {
 pub const LayerMapMode = enum {
     sequential,
     unet,
+    asymmetric,
+    full_dec1,
 
     pub fn parse(text: []const u8) ?LayerMapMode {
         if (std.mem.eql(u8, text, "sequential")) return .sequential;
         if (std.mem.eql(u8, text, "unet")) return .unet;
+        if (std.mem.eql(u8, text, "asymmetric")) return .asymmetric;
+        if (std.mem.eql(u8, text, "full-dec1") or std.mem.eql(u8, text, "full_dec1")) return .full_dec1;
         return null;
     }
 
@@ -203,8 +207,19 @@ pub const LayerMapMode = enum {
         return switch (self) {
             .sequential => "sequential",
             .unet => "unet",
+            .asymmetric => "asymmetric",
+            .full_dec1 => "full-dec1",
         };
     }
+};
+
+pub const AsymmetricOverrides = struct {
+    enc1_layers: ?usize = null,
+    enc2_layers: ?usize = null,
+    dec2_layers: ?usize = null,
+    dec1_layers: ?usize = null,
+    level1_chunker_type: ?photon.ChunkerType = null,
+    use_stride_rope: bool = false,
 };
 
 pub const MAX_STACK_LAYERS: usize = 64;
@@ -229,18 +244,140 @@ pub fn resolveTargetSpec(
     return resolveTargetSpecWithLayerMap(teacher_cfg, preset, .sequential);
 }
 
-/// Resolves a PHOTON conversion target (`L=2` or `L=1`) from any `LlamaForCausalLM` `TeacherConfig`,
-/// explicit `--preset <auto|smol135m|smol135m-l1|smol360m>`, and `--layer-map <sequential|unet>`.
+/// Resolves a PHOTON conversion target (`L=2` or `L=1`) from any dense `TeacherConfig`,
+/// explicit `--preset`, `--layer-map <sequential|unet|asymmetric|full-dec1>`, and optional
+/// per-stack overrides (`--dec1-layers`, `--enc2-layers`, `--enc1-layers`, `--dec2-layers`,
+/// `--l1-chunker`, `--stride-rope`). Always propagates per-layer NoPE masks from `teacher_cfg`.
 pub fn resolveTargetSpecWithLayerMap(
     teacher_cfg: TeacherConfig,
     preset: ConversionPreset,
     layer_map_mode: LayerMapMode,
 ) (InitError || photon.PhotonError)!TargetSpec {
+    return resolveTargetSpecEx(teacher_cfg, preset, layer_map_mode, .{});
+}
+
+/// Default asymmetric `(enc1, enc2, dec2, dec1)` layer budget for a teacher with `N` layers:
+/// - `N == 36` (SmolLM3-3B / Qwen3-8B): `enc1=2, enc2=8, dec2=2, dec1=24`
+/// - `N == 32` (Llama-3-8B / SmolLM2-360M): `enc1=2, enc2=6, dec2=2, dec1=20`
+/// - `N == 28` (Qwen2.5-7B-Instruct): `enc1=2, enc2=6, dec2=2, dec1=18`
+/// - General `N >= 4`: `dec1 ~ 2/3 N`, `enc2 ~ 1/5 N`, `enc1 = max(1, N/16)`, `dec2 = max(1, N/16)`
+pub fn defaultAsymmetricCounts(teacher_layers: usize) [4]usize {
+    if (teacher_layers == 36) return .{ 2, 8, 2, 24 };
+    if (teacher_layers == 32) return .{ 2, 6, 2, 20 };
+    if (teacher_layers == 28) return .{ 2, 6, 2, 18 };
+    if (teacher_layers >= 12) {
+        const enc1: usize = @max(@as(usize, 1), teacher_layers / 16);
+        const dec2: usize = @max(@as(usize, 1), teacher_layers / 16);
+        const enc2: usize = @max(@as(usize, 1), teacher_layers / 5);
+        const used = enc1 + enc2 + dec2;
+        const dec1: usize = if (teacher_layers > used) teacher_layers - used else 1;
+        return .{ enc1, enc2, dec2, dec1 };
+    }
+    const dec1: usize = @max(@as(usize, 1), (teacher_layers * 2) / 3);
+    return .{ 1, 1, 1, dec1 };
+}
+
+pub fn applyTeacherNopeMasksToConfig(
+    teacher_cfg: TeacherConfig,
+    mapping: *const LayerMapping,
+    target_cfg: *PhotonConfig,
+) void {
+    target_cfg.enc_nope_mask = @splat(0);
+    target_cfg.dec_nope_mask = @splat(0);
+    for (mapping.enc1Slice(), 0..) |t_li, i| {
+        if (!teacher_cfg.layerUsesRope(t_li) and i < 64) {
+            target_cfg.enc_nope_mask[0] |= (@as(u64, 1) << @intCast(i));
+        }
+    }
+    for (mapping.dec1Slice(), 0..) |t_li, i| {
+        if (!teacher_cfg.layerUsesRope(t_li) and i < 64) {
+            target_cfg.dec_nope_mask[0] |= (@as(u64, 1) << @intCast(i));
+        }
+    }
+    if (target_cfg.num_levels >= 2) {
+        for (mapping.enc2Slice(), 0..) |t_li, i| {
+            if (!teacher_cfg.layerUsesRope(t_li) and i < 64) {
+                target_cfg.enc_nope_mask[1] |= (@as(u64, 1) << @intCast(i));
+            }
+        }
+        for (mapping.dec2Slice(), 0..) |t_li, i| {
+            if (!teacher_cfg.layerUsesRope(t_li) and i < 64) {
+                target_cfg.dec_nope_mask[1] |= (@as(u64, 1) << @intCast(i));
+            }
+        }
+    }
+}
+
+pub fn resolveTargetSpecEx(
+    teacher_cfg: TeacherConfig,
+    preset: ConversionPreset,
+    layer_map_mode: LayerMapMode,
+    overrides: AsymmetricOverrides,
+) (InitError || photon.PhotonError)!TargetSpec {
+    const has_explicit_stack_override = overrides.enc1_layers != null or
+        overrides.enc2_layers != null or
+        overrides.dec2_layers != null or
+        overrides.dec1_layers != null;
+
+    if (layer_map_mode == .asymmetric or layer_map_mode == .full_dec1 or has_explicit_stack_override) {
+        const defaults = defaultAsymmetricCounts(teacher_cfg.n_layers);
+        const enc1_c: usize = if (overrides.enc1_layers) |v| v else if (layer_map_mode == .full_dec1) 1 else defaults[0];
+        const enc2_c: usize = if (overrides.enc2_layers) |v| v else if (layer_map_mode == .full_dec1) 1 else defaults[1];
+        const dec2_c: usize = if (overrides.dec2_layers) |v| v else if (layer_map_mode == .full_dec1) 1 else defaults[2];
+        const dec1_c: usize = if (overrides.dec1_layers) |v| v else if (layer_map_mode == .full_dec1) teacher_cfg.n_layers else defaults[3];
+
+        const mapping = if (layer_map_mode == .full_dec1 and !has_explicit_stack_override)
+            try computeFullDec1LayerMapping(teacher_cfg.n_layers, enc1_c, enc2_c, dec2_c)
+        else
+            try computeAsymmetricLayerMapping(teacher_cfg.n_layers, enc1_c, enc2_c, dec2_c, dec1_c, null, null);
+
+        var target_cfg = try buildL2TargetConfigAsymmetric(
+            teacher_cfg,
+            enc1_c,
+            enc2_c,
+            dec2_c,
+            dec1_c,
+            4,
+            4,
+            2,
+            2,
+            overrides.level1_chunker_type orelse .concat,
+            overrides.use_stride_rope,
+        );
+        applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
+
+        const teacher_label: []const u8 = if (teacher_cfg.isSmolLm3_3B())
+            "SmolLM3-3B"
+        else if (teacher_cfg.isSmolLm2_1_7B())
+            "SmolLM2-1.7B"
+        else if (teacher_cfg.isSmolLm2_360M())
+            "SmolLM2-360M"
+        else if (teacher_cfg.isSmolLm2_135M())
+            "SmolLM2-135M"
+        else
+            "DenseTransformer";
+
+        const is_full = (layer_map_mode == .full_dec1);
+        return .{
+            .resolved_preset = preset,
+            .target_cfg = target_cfg,
+            .mapping = mapping,
+            .dropped_layers = mapping.droppedLayers(teacher_cfg.n_layers),
+            .top_enc_teacher_layer = mapping.topEncoderTeacherLayer(),
+            .teacher_label = teacher_label,
+            .target_label = if (is_full) "PHOTON-L2-FullDec1" else "PHOTON-L2-Asym",
+            .file_prefix = if (is_full) "photon-l2-full-dec1" else "photon-l2-asym",
+        };
+    }
+
     switch (preset) {
         .smol135m => {
             if (!teacher_cfg.isSmolLm2_135M()) return error.IncompatibleDimensions;
-            const target_cfg = smolPhotonL2U7Config();
+            var target_cfg = smolPhotonL2U7Config();
+            if (overrides.level1_chunker_type) |ct| target_cfg.level1_chunker_type = ct;
+            target_cfg.use_stride_rope = overrides.use_stride_rope;
             const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, target_cfg.n_layers, 2, layer_map_mode);
+            applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
             return .{
                 .resolved_preset = .smol135m,
                 .target_cfg = target_cfg,
@@ -254,8 +391,11 @@ pub fn resolveTargetSpecWithLayerMap(
         },
         .smol135m_l1 => {
             if (!teacher_cfg.isSmolLm2_135M()) return error.IncompatibleDimensions;
-            const target_cfg = smolPhotonL1U15Config();
+            var target_cfg = smolPhotonL1U15Config();
+            if (overrides.level1_chunker_type) |ct| target_cfg.level1_chunker_type = ct;
+            target_cfg.use_stride_rope = overrides.use_stride_rope;
             const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, target_cfg.n_layers, 1, .sequential);
+            applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
             return .{
                 .resolved_preset = .smol135m_l1,
                 .target_cfg = target_cfg,
@@ -269,8 +409,11 @@ pub fn resolveTargetSpecWithLayerMap(
         },
         .smol360m => {
             if (!teacher_cfg.isSmolLm2_360M()) return error.IncompatibleDimensions;
-            const target_cfg = smolPhoton360ML2U8Config();
+            var target_cfg = smolPhoton360ML2U8Config();
+            if (overrides.level1_chunker_type) |ct| target_cfg.level1_chunker_type = ct;
+            target_cfg.use_stride_rope = overrides.use_stride_rope;
             const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, target_cfg.n_layers, 2, layer_map_mode);
+            applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
             return .{
                 .resolved_preset = .smol360m,
                 .target_cfg = target_cfg,
@@ -284,8 +427,11 @@ pub fn resolveTargetSpecWithLayerMap(
         },
         .smol1_7b => {
             if (!teacher_cfg.isSmolLm2_1_7B()) return error.IncompatibleDimensions;
-            const target_cfg = smolPhoton1_7BL2U6Config();
+            var target_cfg = smolPhoton1_7BL2U6Config();
+            if (overrides.level1_chunker_type) |ct| target_cfg.level1_chunker_type = ct;
+            target_cfg.use_stride_rope = overrides.use_stride_rope;
             const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, target_cfg.n_layers, 2, layer_map_mode);
+            applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
             return .{
                 .resolved_preset = .smol1_7b,
                 .target_cfg = target_cfg,
@@ -299,8 +445,11 @@ pub fn resolveTargetSpecWithLayerMap(
         },
         .smol3b => {
             if (!teacher_cfg.isSmolLm3_3B()) return error.IncompatibleDimensions;
-            const target_cfg = smolPhoton3BL2U9Config();
+            var target_cfg = smolPhoton3BL2U9Config();
+            if (overrides.level1_chunker_type) |ct| target_cfg.level1_chunker_type = ct;
+            target_cfg.use_stride_rope = overrides.use_stride_rope;
             const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, target_cfg.n_layers, 2, layer_map_mode);
+            applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
             return .{
                 .resolved_preset = .smol3b,
                 .target_cfg = target_cfg,
@@ -314,20 +463,23 @@ pub fn resolveTargetSpecWithLayerMap(
         },
         .auto => {
             if (teacher_cfg.isSmolLm2_135M()) {
-                return resolveTargetSpecWithLayerMap(teacher_cfg, .smol135m, layer_map_mode);
+                return resolveTargetSpecEx(teacher_cfg, .smol135m, layer_map_mode, overrides);
             }
             if (teacher_cfg.isSmolLm2_360M()) {
-                return resolveTargetSpecWithLayerMap(teacher_cfg, .smol360m, layer_map_mode);
+                return resolveTargetSpecEx(teacher_cfg, .smol360m, layer_map_mode, overrides);
             }
             if (teacher_cfg.isSmolLm2_1_7B()) {
-                return resolveTargetSpecWithLayerMap(teacher_cfg, .smol1_7b, layer_map_mode);
+                return resolveTargetSpecEx(teacher_cfg, .smol1_7b, layer_map_mode, overrides);
             }
             if (teacher_cfg.isSmolLm3_3B()) {
-                return resolveTargetSpecWithLayerMap(teacher_cfg, .smol3b, layer_map_mode);
+                return resolveTargetSpecEx(teacher_cfg, .smol3b, layer_map_mode, overrides);
             }
             const n_per_stack = teacher_cfg.n_layers / 4;
-            const target_cfg = try buildL2TargetConfig(teacher_cfg, n_per_stack, 4, 4, 2, 2);
+            var target_cfg = try buildL2TargetConfig(teacher_cfg, n_per_stack, 4, 4, 2, 2);
+            if (overrides.level1_chunker_type) |ct| target_cfg.level1_chunker_type = ct;
+            target_cfg.use_stride_rope = overrides.use_stride_rope;
             const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, n_per_stack, 2, layer_map_mode);
+            applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
             return .{
                 .resolved_preset = .auto,
                 .target_cfg = target_cfg,
@@ -408,6 +560,57 @@ pub fn buildL2TargetConfig(
     });
 }
 
+/// Constructs a validated `L=2` PHOTON target config with explicit asymmetric per-stack layer counts.
+pub fn buildL2TargetConfigAsymmetric(
+    teacher_cfg: TeacherConfig,
+    enc1_layers: usize,
+    enc2_layers: usize,
+    dec2_layers: usize,
+    dec1_layers: usize,
+    c1: usize,
+    c2: usize,
+    r1: usize,
+    r2: usize,
+    level1_chunker_type: photon.ChunkerType,
+    use_stride_rope: bool,
+) (InitError || photon.PhotonError)!PhotonConfig {
+    if (c1 == 0 or c2 == 0 or r1 == 0 or r2 == 0) return error.InvalidChunkFactor;
+    if (teacher_cfg.d_model % c1 != 0) return error.InvalidChunkFactor;
+    if (enc1_layers == 0 or enc2_layers == 0 or dec2_layers == 0 or dec1_layers == 0) {
+        return error.InsufficientTeacherLayers;
+    }
+    if (enc1_layers > teacher_cfg.n_layers or enc2_layers > teacher_cfg.n_layers or
+        dec2_layers > teacher_cfg.n_layers or dec1_layers > teacher_cfg.n_layers)
+    {
+        return error.InsufficientTeacherLayers;
+    }
+
+    var cfg = try PhotonConfig.initLevels(&.{ c1, c2 }, &.{ r1, r2 }, .{
+        .vocab_size = teacher_cfg.vocab_size,
+        .d_0_enc = teacher_cfg.d_model / c1,
+        .d_model = teacher_cfg.d_model,
+        .d_ff = teacher_cfg.d_ff,
+        .n_heads = teacher_cfg.n_heads,
+        .n_kv_heads = teacher_cfg.n_kv_heads,
+        .head_dim = teacher_cfg.head_dim,
+        .n_layers = dec1_layers,
+        .rope_theta = teacher_cfg.rope_theta,
+        .norm_eps = teacher_cfg.norm_eps,
+        .has_qkv_bias = teacher_cfg.has_qkv_bias,
+        .has_qk_norm = teacher_cfg.has_qk_norm,
+        .level1_chunker_type = level1_chunker_type,
+        .chunker_type = .rmsnorm_linear,
+        .start_latent_mode = .learned,
+        .use_stride_rope = use_stride_rope,
+    });
+    cfg.enc_layers[0] = enc1_layers;
+    cfg.enc_layers[1] = enc2_layers;
+    cfg.dec_layers[0] = dec1_layers;
+    cfg.dec_layers[1] = dec2_layers;
+    try cfg.validate();
+    return cfg;
+}
+
 pub const InitOptions = struct {
     seed: u64 = 42,
     /// When true, initializes `enc_embed` (`[V, D_0_enc]`) via truncated SVD/PCA of centered
@@ -419,8 +622,14 @@ pub const InitOptions = struct {
     start_latent_mean: ?[]const f32 = null,
     /// Thread count for parallel covariance & projection during SVD init.
     num_threads: usize = 8,
-    /// Teacher-to-PHOTON layer mapping strategy (`sequential` or `unet` for `L=2`).
+    /// Teacher-to-PHOTON layer mapping strategy.
     layer_map_mode: LayerMapMode = .sequential,
+    /// Optional explicit precomputed layer mapping (takes precedence over `layer_map_mode`).
+    explicit_mapping: ?LayerMapping = null,
+    /// When true, initializes `conv[1]` with `W = 0, b = [dec_embed(bos_token_id); R_1]` (Zero-Shock BOS-sink).
+    bos_sink_conv1: bool = false,
+    /// BOS token ID used when `bos_sink_conv1 == true`.
+    bos_token_id: u32 = 0,
 };
 
 pub const LayerMapping = struct {
@@ -431,50 +640,268 @@ pub const LayerMapping = struct {
     dec2_start: usize = 0,
     dec1_start: usize = 0,
     layers_per_stack: usize,
+    enc1_count: usize = 0,
+    enc2_count: usize = 0,
+    dec2_count: usize = 0,
+    dec1_count: usize = 0,
     enc1_layers: [MAX_STACK_LAYERS]usize = @splat(0),
     enc2_layers: [MAX_STACK_LAYERS]usize = @splat(0),
     dec2_layers: [MAX_STACK_LAYERS]usize = @splat(0),
     dec1_layers: [MAX_STACK_LAYERS]usize = @splat(0),
+    /// Optional LaCo merge partner for each `dec[1]` layer (when set, delta-merges partner into `dec1_layers[i]`).
+    dec1_merge_partner: [MAX_STACK_LAYERS]?usize = @splat(null),
+
+    pub fn enc1Len(self: LayerMapping) usize {
+        return if (self.enc1_count > 0) self.enc1_count else self.layers_per_stack;
+    }
+
+    pub fn enc2Len(self: LayerMapping) usize {
+        if (self.num_levels < 2) return 0;
+        return if (self.enc2_count > 0) self.enc2_count else self.layers_per_stack;
+    }
+
+    pub fn dec2Len(self: LayerMapping) usize {
+        if (self.num_levels < 2) return 0;
+        return if (self.dec2_count > 0) self.dec2_count else self.layers_per_stack;
+    }
+
+    pub fn dec1Len(self: LayerMapping) usize {
+        return if (self.dec1_count > 0) self.dec1_count else self.layers_per_stack;
+    }
 
     pub fn droppedLayers(self: LayerMapping, teacher_layers: usize) usize {
+        if (self.mode == .asymmetric or self.mode == .full_dec1) {
+            // Count unique teacher layers unused across all stacks.
+            var used: [128]bool = @splat(false);
+            const cap = @min(teacher_layers, used.len);
+            for (self.enc1_layers[0..self.enc1Len()]) |li| {
+                if (li < cap) used[li] = true;
+            }
+            for (self.dec1_layers[0..self.dec1Len()]) |li| {
+                if (li < cap) used[li] = true;
+            }
+            if (self.num_levels >= 2) {
+                for (self.enc2_layers[0..self.enc2Len()]) |li| {
+                    if (li < cap) used[li] = true;
+                }
+                for (self.dec2_layers[0..self.dec2Len()]) |li| {
+                    if (li < cap) used[li] = true;
+                }
+            }
+            var unused: usize = 0;
+            for (0..cap) |li| {
+                if (!used[li]) unused += 1;
+            }
+            return unused;
+        }
         return teacher_layers - 2 * self.num_levels * self.layers_per_stack;
     }
 
     pub fn topEncoderTeacherLayer(self: LayerMapping) usize {
         return if (self.num_levels == 1)
-            self.enc1_layers[self.layers_per_stack - 1]
+            self.enc1_layers[self.enc1Len() - 1]
         else
-            self.enc2_layers[self.layers_per_stack - 1];
+            self.enc2_layers[self.enc2Len() - 1];
     }
 
     pub fn enc1LastTeacherLayer(self: LayerMapping) usize {
-        return self.enc1_layers[self.layers_per_stack - 1];
+        return self.enc1_layers[self.enc1Len() - 1];
     }
 
     pub fn enc2LastTeacherLayer(self: LayerMapping) usize {
-        return self.enc2_layers[self.layers_per_stack - 1];
+        return self.enc2_layers[self.enc2Len() - 1];
     }
 
     pub fn dec2LastTeacherLayer(self: LayerMapping) usize {
-        return self.dec2_layers[self.layers_per_stack - 1];
+        return self.dec2_layers[self.dec2Len() - 1];
     }
 
     pub fn enc1Slice(self: *const LayerMapping) []const usize {
-        return self.enc1_layers[0..self.layers_per_stack];
+        return self.enc1_layers[0..self.enc1Len()];
     }
 
     pub fn enc2Slice(self: *const LayerMapping) []const usize {
-        return self.enc2_layers[0..self.layers_per_stack];
+        return self.enc2_layers[0..self.enc2Len()];
     }
 
     pub fn dec2Slice(self: *const LayerMapping) []const usize {
-        return self.dec2_layers[0..self.layers_per_stack];
+        return self.dec2_layers[0..self.dec2Len()];
     }
 
     pub fn dec1Slice(self: *const LayerMapping) []const usize {
-        return self.dec1_layers[0..self.layers_per_stack];
+        return self.dec1_layers[0..self.dec1Len()];
     }
 };
+
+/// Exact zero-shock `full-dec1` mapping: `dec[1] = 0..N-1` (all teacher layers!),
+/// `enc[1]` from early layers, `enc[2]` from middle layers, `dec[2]` from late-mid layers.
+pub fn computeFullDec1LayerMapping(
+    teacher_layers: usize,
+    enc1_count: usize,
+    enc2_count: usize,
+    dec2_count: usize,
+) InitError!LayerMapping {
+    if (teacher_layers == 0 or teacher_layers > MAX_STACK_LAYERS) return error.InsufficientTeacherLayers;
+    if (enc1_count == 0 or enc2_count == 0 or dec2_count == 0) return error.InsufficientTeacherLayers;
+    if (enc1_count > teacher_layers or enc2_count > teacher_layers or dec2_count > teacher_layers) {
+        return error.InsufficientTeacherLayers;
+    }
+
+    var m = LayerMapping{
+        .num_levels = 2,
+        .mode = .full_dec1,
+        .layers_per_stack = teacher_layers,
+        .enc1_count = enc1_count,
+        .enc2_count = enc2_count,
+        .dec2_count = dec2_count,
+        .dec1_count = teacher_layers,
+    };
+    for (0..teacher_layers) |i| m.dec1_layers[i] = i;
+
+    m.enc1_start = 0;
+    for (0..enc1_count) |i| m.enc1_layers[i] = i;
+
+    const mid_start = if (teacher_layers > enc2_count) (teacher_layers - enc2_count) / 2 else 0;
+    m.enc2_start = mid_start;
+    for (0..enc2_count) |i| m.enc2_layers[i] = mid_start + i;
+
+    const d2_start = if (teacher_layers > dec2_count + 1) teacher_layers - dec2_count - 1 else 0;
+    m.dec2_start = d2_start;
+    for (0..dec2_count) |i| m.dec2_layers[i] = d2_start + i;
+    return m;
+}
+
+/// Computes an asymmetric `L=2` teacher-to-PHOTON layer mapping.
+/// - When `bi_scores` is provided (`len == teacher_layers`), selects `dec1_count` layers for `dec[1]`
+///   by always protecting the first 2 and last 2 teacher layers and keeping the highest Block Influence
+///   (`BI_i`) interior layers in ascending order. Otherwise uses an early+late U-Net split.
+/// - When `retrieval_scores` is provided (`len == teacher_layers`), selects `enc2_count` layers for
+///   `enc[2]` by keeping the highest retrieval-head scoring layers in ascending order. Otherwise picks
+///   interior mid-depth layers.
+pub fn computeAsymmetricLayerMapping(
+    teacher_layers: usize,
+    enc1_count: usize,
+    enc2_count: usize,
+    dec2_count: usize,
+    dec1_count: usize,
+    bi_scores: ?[]const f64,
+    retrieval_scores: ?[]const f64,
+) InitError!LayerMapping {
+    if (teacher_layers == 0 or teacher_layers > MAX_STACK_LAYERS) return error.InsufficientTeacherLayers;
+    if (enc1_count == 0 or enc2_count == 0 or dec2_count == 0 or dec1_count == 0) return error.InsufficientTeacherLayers;
+    if (enc1_count > teacher_layers or enc2_count > teacher_layers or
+        dec2_count > teacher_layers or dec1_count > teacher_layers)
+    {
+        return error.InsufficientTeacherLayers;
+    }
+
+    var m = LayerMapping{
+        .num_levels = 2,
+        .mode = .asymmetric,
+        .layers_per_stack = dec1_count,
+        .enc1_count = enc1_count,
+        .enc2_count = enc2_count,
+        .dec2_count = dec2_count,
+        .dec1_count = dec1_count,
+    };
+
+    // 1. `dec[1]` selection: protect early/late layers + highest-BI interior layers
+    if (dec1_count == teacher_layers) {
+        for (0..teacher_layers) |i| m.dec1_layers[i] = i;
+    } else if (bi_scores) |bi| {
+        if (bi.len != teacher_layers) return error.InsufficientTeacherLayers;
+        var selected: [MAX_STACK_LAYERS]bool = @splat(false);
+        var sel_cnt: usize = 0;
+
+        // Protect first 2 and last 2 layers (if budget allows)
+        const protect_early: usize = @min(@as(usize, 2), @min(dec1_count, teacher_layers));
+        for (0..protect_early) |i| {
+            selected[i] = true;
+            sel_cnt += 1;
+        }
+        const protect_late: usize = @min(@as(usize, 2), dec1_count - sel_cnt);
+        for (0..protect_late) |k| {
+            const idx = teacher_layers - 1 - k;
+            if (!selected[idx]) {
+                selected[idx] = true;
+                sel_cnt += 1;
+            }
+        }
+        // Greedily pick highest-BI remaining layers
+        while (sel_cnt < dec1_count) {
+            var best_idx: usize = 0;
+            var best_val: f64 = -1.0e30;
+            for (0..teacher_layers) |i| {
+                if (selected[i]) continue;
+                if (bi[i] > best_val) {
+                    best_val = bi[i];
+                    best_idx = i;
+                }
+            }
+            selected[best_idx] = true;
+            sel_cnt += 1;
+        }
+        var out_i: usize = 0;
+        for (0..teacher_layers) |i| {
+            if (selected[i]) {
+                m.dec1_layers[out_i] = i;
+                out_i += 1;
+            }
+        }
+    } else {
+        // Analytic default without BI scores: keep early ~35% + late ~65% (preserves layer 0 & final layers)
+        const early = @max(@as(usize, 1), dec1_count / 3);
+        const late = dec1_count - early;
+        for (0..early) |i| m.dec1_layers[i] = i;
+        for (0..late) |i| m.dec1_layers[early + i] = teacher_layers - late + i;
+    }
+    m.dec1_start = m.dec1_layers[0];
+
+    // 2. `enc[1]` selection: early layers (`0..enc1_count-1`)
+    m.enc1_start = 0;
+    for (0..enc1_count) |i| m.enc1_layers[i] = i;
+
+    // 3. `enc[2]` selection: highest retrieval-head scoring layers (or mid-depth block)
+    if (retrieval_scores) |rs| {
+        if (rs.len != teacher_layers) return error.InsufficientTeacherLayers;
+        var selected: [MAX_STACK_LAYERS]bool = @splat(false);
+        for (0..enc2_count) |_| {
+            var best_idx: usize = 0;
+            var best_val: f64 = -1.0e30;
+            for (0..teacher_layers) |i| {
+                if (selected[i]) continue;
+                if (rs[i] > best_val) {
+                    best_val = rs[i];
+                    best_idx = i;
+                }
+            }
+            selected[best_idx] = true;
+        }
+        var out_i: usize = 0;
+        for (0..teacher_layers) |i| {
+            if (selected[i]) {
+                m.enc2_layers[out_i] = i;
+                out_i += 1;
+            }
+        }
+        m.enc2_start = m.enc2_layers[0];
+    } else {
+        const mid_start = if (teacher_layers > enc2_count) (teacher_layers / 3) else 0;
+        const clamped_start = @min(mid_start, teacher_layers - enc2_count);
+        m.enc2_start = clamped_start;
+        for (0..enc2_count) |i| m.enc2_layers[i] = clamped_start + i;
+    }
+
+    // 4. `dec[2]` selection: mid-late bridge layers
+    const d2_start = if (teacher_layers > dec2_count)
+        @min((teacher_layers * 2) / 3, teacher_layers - dec2_count)
+    else
+        0;
+    m.dec2_start = d2_start;
+    for (0..dec2_count) |i| m.dec2_layers[i] = d2_start + i;
+
+    return m;
+}
 
 /// Canonical symmetric teacher-layer partition for `L=2` uniform-stack PHOTON:
 /// - For `N=30, n=7`: `enc[1]=0..6`, `enc[2]=7..13`, drops middle `14..15`, `dec[2]=16..22`, `dec[1]=23..29`.
@@ -504,6 +931,10 @@ pub fn computeLayerMappingWithMode(
         .num_levels = num_levels,
         .mode = if (num_levels == 1) .sequential else mode,
         .layers_per_stack = layers_per_stack,
+        .enc1_count = layers_per_stack,
+        .enc2_count = if (num_levels >= 2) layers_per_stack else 0,
+        .dec2_count = if (num_levels >= 2) layers_per_stack else 0,
+        .dec1_count = layers_per_stack,
     };
 
     if (num_levels == 1) {
@@ -547,6 +978,13 @@ pub fn computeLayerMappingWithMode(
             for (0..late) |i| {
                 m.dec1_layers[early + i] = teacher_layers - late + i;
             }
+        },
+        .asymmetric => {
+            const defaults = defaultAsymmetricCounts(teacher_layers);
+            return computeAsymmetricLayerMapping(teacher_layers, defaults[0], defaults[1], defaults[2], defaults[3], null, null);
+        },
+        .full_dec1 => {
+            return computeFullDec1LayerMapping(teacher_layers, 1, 1, 1);
         },
     }
     return m;
@@ -844,20 +1282,41 @@ fn initEncEmbedSvd(
     }
 }
 
+/// Zero-Shock BOS-Sink initialization for `conv[1]`:
+/// Sets `conv[1].weight = 0` and `conv[1].bias[r * D .. (r + 1) * D] = dec_embed[bos_token_id]`
+/// for every prefix slot `r in 0..R_1`, so `dec[1]`'s Region-1 prefix behaves identically to
+/// the teacher's native BOS attention sink at step 0 without stealing softmax mass.
+pub fn initConv1BosSink(weights: *PhotonWeights, bos_token_id: u32) Error!void {
+    const cfg = &weights.config;
+    const d = cfg.d0Dec();
+    const r1 = cfg.prefix_lens[0];
+    if (bos_token_id >= cfg.vocab_size) return error.IncompatibleDimensions;
+
+    const dec_emb = try weights.dec_embed.asSliceConst(f32);
+    const bos_vec = dec_emb[@as(usize, bos_token_id) * d ..][0..d];
+    const conv_w = try weights.levels[0].converter.weight.asSliceMut(f32);
+    const conv_b = try weights.levels[0].converter.bias.asSliceMut(f32);
+    @memset(conv_w, 0.0);
+    for (0..r1) |r| {
+        @memcpy(conv_b[r * d ..][0..d], bos_vec);
+    }
+}
+
 /// Initializes a complete `L=1` or `L=2` PHOTON model from a dense `LlamaForCausalLM` teacher
-/// (supporting both `sequential` and `unet` layer maps):
-/// - Copies teacher layers into `enc[1..L]` and `dec[1..L]`.
+/// (supporting `sequential`, `unet`, `asymmetric`, and `full-dec1` layer maps):
+/// - Copies teacher layers into `enc[1..L]` and `dec[1..L]` (propagating NoPE masks).
 /// - Clones `dec[1].final_norm` from teacher `model.norm`, sets intermediate stack `final_norm = 1.0`.
 /// - Clones `dec_embed` and untied `lm_head` from teacher `embed_tokens`.
-/// - Initializes `enc_embed` via truncated SVD (or random normal ablation), mean-pool `chunker[2]` (for `L=2`),
-///   near-identity split `conv[1..L]`, and non-zero `start_latent`.
+/// - Initializes `enc_embed` via truncated SVD (or random normal ablation), mean-pool chunkers,
+///   near-identity split or BOS-sink `conv[1]`, and non-zero `start_latent`.
 /// - Sets `is_synthetic_fixture = false` (real converted weights).
 pub fn initPhotonFromTeacher(
     allocator: std.mem.Allocator,
     t_weights: *const TeacherWeights,
-    target_cfg: PhotonConfig,
+    target_cfg_in: PhotonConfig,
     opts: InitOptions,
 ) Error!PhotonWeights {
+    var target_cfg = target_cfg_in;
     try target_cfg.validate();
     if (target_cfg.num_levels != 1 and target_cfg.num_levels != 2) return error.UnsupportedHierarchyDepth;
 
@@ -874,12 +1333,29 @@ pub fn initPhotonFromTeacher(
         return error.IncompatibleDimensions;
     }
 
-    const mapping = try computeLayerMappingWithMode(
-        t_cfg.n_layers,
-        target_cfg.n_layers,
-        target_cfg.num_levels,
-        opts.layer_map_mode,
-    );
+    const mapping: LayerMapping = if (opts.explicit_mapping) |em|
+        em
+    else if (opts.layer_map_mode == .full_dec1)
+        try computeFullDec1LayerMapping(t_cfg.n_layers, target_cfg.encLayersAt(0), if (target_cfg.num_levels >= 2) target_cfg.encLayersAt(1) else 1, if (target_cfg.num_levels >= 2) target_cfg.decLayersAt(1) else 1)
+    else if (opts.layer_map_mode == .asymmetric or !target_cfg.isUniformLayers())
+        try computeAsymmetricLayerMapping(
+            t_cfg.n_layers,
+            target_cfg.encLayersAt(0),
+            if (target_cfg.num_levels >= 2) target_cfg.encLayersAt(1) else 1,
+            if (target_cfg.num_levels >= 2) target_cfg.decLayersAt(1) else 1,
+            target_cfg.decLayersAt(0),
+            null,
+            null,
+        )
+    else
+        try computeLayerMappingWithMode(
+            t_cfg.n_layers,
+            target_cfg.n_layers,
+            target_cfg.num_levels,
+            opts.layer_map_mode,
+        );
+
+    applyTeacherNopeMasksToConfig(t_cfg.*, &mapping, &target_cfg);
 
     var w = try PhotonWeights.allocZeroed(allocator, target_cfg);
     errdefer w.deinit();
@@ -913,78 +1389,84 @@ pub fn initPhotonFromTeacher(
         for (enc_emb_slice) |*v| v.* = rng.nextNormal(if (std_dev > 0.0) std_dev else 0.02);
     }
 
-    // 2. Partitioned Backbone Transformer Stacks
-    if (target_cfg.num_levels == 1) {
-        for (0..mapping.layers_per_stack) |i| {
-            try copyTransformerLayer(&t_weights.layers[mapping.enc1_layers[i]], &w.levels[0].encoder.layers[i]);
-            try copyTransformerLayer(&t_weights.layers[mapping.dec1_layers[i]], &w.levels[0].decoder.layers[i]);
+    // 2. Partitioned Backbone Transformer Stacks (supports asymmetric per-stack layer counts)
+    for (mapping.enc1Slice(), 0..) |t_li, i| {
+        try copyTransformerLayer(&t_weights.layers[t_li], &w.levels[0].encoder.layers[i]);
+    }
+    for (mapping.dec1Slice(), 0..) |t_li, i| {
+        try copyTransformerLayer(&t_weights.layers[t_li], &w.levels[0].decoder.layers[i]);
+    }
+    @memset(try w.levels[0].encoder.final_norm.asSliceMut(f32), 1.0);
+    try copyHostTensor(&t_weights.final_norm, &w.levels[0].decoder.final_norm);
+
+    if (target_cfg.num_levels >= 2) {
+        for (mapping.enc2Slice(), 0..) |t_li, i| {
+            try copyTransformerLayer(&t_weights.layers[t_li], &w.levels[1].encoder.layers[i]);
         }
-        @memset(try w.levels[0].encoder.final_norm.asSliceMut(f32), 1.0);
-        try copyHostTensor(&t_weights.final_norm, &w.levels[0].decoder.final_norm);
-    } else {
-        for (0..mapping.layers_per_stack) |i| {
-            try copyTransformerLayer(&t_weights.layers[mapping.enc1_layers[i]], &w.levels[0].encoder.layers[i]);
-            try copyTransformerLayer(&t_weights.layers[mapping.enc2_layers[i]], &w.levels[1].encoder.layers[i]);
-            try copyTransformerLayer(&t_weights.layers[mapping.dec2_layers[i]], &w.levels[1].decoder.layers[i]);
-            try copyTransformerLayer(&t_weights.layers[mapping.dec1_layers[i]], &w.levels[0].decoder.layers[i]);
+        for (mapping.dec2Slice(), 0..) |t_li, i| {
+            try copyTransformerLayer(&t_weights.layers[t_li], &w.levels[1].decoder.layers[i]);
         }
-        @memset(try w.levels[0].encoder.final_norm.asSliceMut(f32), 1.0);
         @memset(try w.levels[1].encoder.final_norm.asSliceMut(f32), 1.0);
         @memset(try w.levels[1].decoder.final_norm.asSliceMut(f32), 1.0);
-        try copyHostTensor(&t_weights.final_norm, &w.levels[0].decoder.final_norm);
     }
 
-    // 3. Context Chunker `chunker[2]` (`L >= 2`, mean-pool linear init)
-    if (target_cfg.num_levels >= 2) {
-        switch (w.levels[1].chunker) {
+    // 3. Context Chunkers (mean-pool / near-identity init for any non-concat chunker at levels 0..L-1)
+    for (0..target_cfg.num_levels) |lvl| {
+        const c_l = target_cfg.chunk_sizes[lvl];
+        const d_in = target_cfg.chunkerInputDim(lvl);
+        const flat_in = c_l * d_in;
+        switch (w.levels[lvl].chunker) {
+            .concat => {},
             .rmsnorm_linear => |*cw| {
                 @memset(try cw.norm_weight.asSliceMut(f32), 1.0);
                 const proj_w = try cw.proj_weight.asSliceMut(f32);
-                const c2 = target_cfg.chunk_sizes[1];
-                const flat_in = c2 * d;
-                const inv_c2: f32 = 1.0 / @as(f32, @floatFromInt(c2));
-
                 for (proj_w) |*v| v.* = rng.nextNormal(0.005);
-                for (0..d) |out_i| {
-                    for (0..c2) |slot| {
-                        proj_w[out_i * flat_in + slot * d + out_i] += inv_c2;
+                if (d_in == d) {
+                    const inv_c: f32 = 1.0 / @as(f32, @floatFromInt(c_l));
+                    for (0..d) |out_i| {
+                        for (0..c_l) |slot| proj_w[out_i * flat_in + slot * d + out_i] += inv_c;
                     }
+                } else if (flat_in == d) {
+                    for (0..d) |out_i| proj_w[out_i * flat_in + out_i] += 1.0;
                 }
                 @memset(try cw.proj_bias.asSliceMut(f32), 0.0);
             },
             .linear => |*cw| {
                 const proj_w = try cw.proj_weight.asSliceMut(f32);
-                const c2 = target_cfg.chunk_sizes[1];
-                const flat_in = c2 * d;
-                const inv_c2: f32 = 1.0 / @as(f32, @floatFromInt(c2));
                 for (proj_w) |*v| v.* = rng.nextNormal(0.005);
-                for (0..d) |out_i| {
-                    for (0..c2) |slot| {
-                        proj_w[out_i * flat_in + slot * d + out_i] += inv_c2;
+                if (d_in == d) {
+                    const inv_c: f32 = 1.0 / @as(f32, @floatFromInt(c_l));
+                    for (0..d) |out_i| {
+                        for (0..c_l) |slot| proj_w[out_i * flat_in + slot * d + out_i] += inv_c;
                     }
+                } else if (flat_in == d) {
+                    for (0..d) |out_i| proj_w[out_i * flat_in + out_i] += 1.0;
                 }
                 @memset(try cw.proj_bias.asSliceMut(f32), 0.0);
             },
             .pos_linear => |*cw| {
                 @memset(try cw.pos_emb.asSliceMut(f32), 0.0);
                 const proj_w = try cw.proj_weight.asSliceMut(f32);
-                const c2 = target_cfg.chunk_sizes[1];
-                const flat_in = c2 * d;
-                const inv_c2: f32 = 1.0 / @as(f32, @floatFromInt(c2));
                 for (proj_w) |*v| v.* = rng.nextNormal(0.005);
-                for (0..d) |out_i| {
-                    for (0..c2) |slot| {
-                        proj_w[out_i * flat_in + slot * d + out_i] += inv_c2;
+                if (d_in == d) {
+                    const inv_c: f32 = 1.0 / @as(f32, @floatFromInt(c_l));
+                    for (0..d) |out_i| {
+                        for (0..c_l) |slot| proj_w[out_i * flat_in + slot * d + out_i] += inv_c;
                     }
+                } else if (flat_in == d) {
+                    for (0..d) |out_i| proj_w[out_i * flat_in + out_i] += 1.0;
                 }
                 @memset(try cw.proj_bias.asSliceMut(f32), 0.0);
             },
-            .concat => {},
         }
     }
 
-    // 4. Context Converters `conv[1..L]` (near-identity split init)
+    // 4. Context Converters `conv[1..L]` (near-identity split init, or Zero-Shock BOS-sink for conv[1])
     for (0..target_cfg.num_levels) |lvl| {
+        if (lvl == 0 and opts.bos_sink_conv1) {
+            try initConv1BosSink(&w, opts.bos_token_id);
+            continue;
+        }
         const r_l = target_cfg.prefix_lens[lvl];
         const conv_w = try w.levels[lvl].converter.weight.asSliceMut(f32);
         const conv_b = try w.levels[lvl].converter.bias.asSliceMut(f32);
@@ -1332,4 +1814,45 @@ pub fn exportConvertedCheckpointFile(
         .sha256 = reader.sha256(),
         .is_synthetic_fixture = reader.provenance().is_synthetic_fixture,
     };
+}
+
+/// Checks whether a loaded PHOTON checkpoint configuration is structurally compatible with a
+/// target configuration for `--resume` (including asymmetric per-level stack depths, per-layer
+/// NoPE bitmasks, and Nyquist stride RoPE).
+pub fn configsCompatible(loaded: PhotonConfig, target: PhotonConfig) bool {
+    if (loaded.vocab_size != target.vocab_size or
+        loaded.d_0_enc != target.d_0_enc or
+        loaded.d_model != target.d_model or
+        loaded.d0Dec() != target.d0Dec() or
+        loaded.d_ff != target.d_ff or
+        loaded.n_heads != target.n_heads or
+        loaded.n_kv_heads != target.n_kv_heads or
+        loaded.head_dim != target.head_dim or
+        loaded.num_levels != target.num_levels or
+        loaded.start_latent_mode != target.start_latent_mode or
+        loaded.local_swa_window != target.local_swa_window or
+        loaded.use_stride_rope != target.use_stride_rope)
+    {
+        return false;
+    }
+    if (loaded.lightning_indexer_dim != target.lightning_indexer_dim or
+        loaded.lightning_indexer_heads != target.lightning_indexer_heads or
+        loaded.has_qkv_bias != target.has_qkv_bias or
+        loaded.has_qk_norm != target.has_qk_norm)
+    {
+        return false;
+    }
+    for (0..loaded.num_levels) |lvl| {
+        if (loaded.chunk_sizes[lvl] != target.chunk_sizes[lvl] or
+            loaded.prefix_lens[lvl] != target.prefix_lens[lvl] or
+            loaded.encLayersAt(lvl) != target.encLayersAt(lvl) or
+            loaded.decLayersAt(lvl) != target.decLayersAt(lvl) or
+            loaded.enc_nope_mask[lvl] != target.enc_nope_mask[lvl] or
+            loaded.dec_nope_mask[lvl] != target.dec_nope_mask[lvl] or
+            loaded.chunkerTypeAt(lvl) != target.chunkerTypeAt(lvl))
+        {
+            return false;
+        }
+    }
+    return true;
 }

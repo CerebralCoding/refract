@@ -48,8 +48,8 @@ test "Rung 10: unified RFRT schema rejects all unsupported header flag bits (bit
         try testing.expectEqual(@as(u32, 16), reader.meta().lightning_indexer_dim);
     }
 
-    // Any flag bit outside KNOWN_FLAGS_MASK (bits 0..2) is strictly rejected with error.UnsupportedFlags
-    for ([_]u32{ 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 31 }) |bad_bit| {
+    // Any flag bit outside KNOWN_FLAGS_MASK (bits 0..4) is strictly rejected with error.UnsupportedFlags
+    for ([_]u32{ 1 << 5, 1 << 6, 1 << 7, 1 << 31 }) |bad_bit| {
         const bad = try allocator.dupe(u8, valid_bytes);
         defer allocator.free(bad);
         std.mem.writeInt(u32, bad[8..12], bad_bit, .little);

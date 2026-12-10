@@ -2,6 +2,8 @@ pub const teacher = @import("teacher.zig");
 pub const init = @import("init.zig");
 pub const calibrate = @import("calibrate.zig");
 pub const metal_distill = @import("metal_distill.zig");
+pub const wsp = @import("wsp.zig");
+pub const lora = @import("lora.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;
@@ -44,6 +46,7 @@ pub const computeLayerMappingWithMode = init.computeLayerMappingWithMode;
 pub const initPhotonFromTeacher = init.initPhotonFromTeacher;
 pub const solveRidgeRegression = init.solveRidgeRegression;
 pub const exportConvertedCheckpointFile = init.exportConvertedCheckpointFile;
+pub const configsCompatible = init.configsCompatible;
 
 pub const DISTILL_TOP_K = calibrate.DISTILL_TOP_K;
 pub const TeacherDistillCache = calibrate.TeacherDistillCache;

@@ -234,6 +234,8 @@ fn parseHierarchyMeta(
     has_vision: bool,
     has_qkv_bias: bool,
     has_qk_norm: bool,
+    has_nope_mask: bool,
+    has_stride_rope: bool,
 ) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
@@ -264,7 +266,9 @@ fn parseHierarchyMeta(
     }
 
     const lm_meta_size = schema.META_BASE_SIZE + @as(usize, num_levels) * schema.LEVEL_META_SIZE;
-    const expected_meta_size = lm_meta_size + (if (has_vision) schema.VISION_HEADER_SIZE else 0);
+    const vision_meta_size: usize = if (has_vision) schema.VISION_HEADER_SIZE else 0;
+    const nope_meta_size: usize = if (has_nope_mask) @as(usize, num_levels) * schema.NOPE_MASK_PER_LEVEL_BYTES else 0;
+    const expected_meta_size = lm_meta_size + vision_meta_size + nope_meta_size;
     if (meta_bytes.len != expected_meta_size) {
         return error.InvalidMetadataSize;
     }
@@ -285,6 +289,7 @@ fn parseHierarchyMeta(
         .lightning_indexer_heads = lightning_indexer_heads,
         .has_qkv_bias = has_qkv_bias,
         .has_qk_norm = has_qk_norm,
+        .use_stride_rope = has_stride_rope,
         .levels = @splat(HierarchyMeta.zeroLevel()),
     };
 
@@ -308,9 +313,18 @@ fn parseHierarchyMeta(
         };
     }
 
+    if (has_nope_mask) {
+        const noff_base = lm_meta_size + vision_meta_size;
+        for (0..num_levels) |lvl| {
+            const noff = noff_base + lvl * schema.NOPE_MASK_PER_LEVEL_BYTES;
+            meta.levels[lvl].enc_nope_mask = readU64Le(meta_bytes, noff + 0);
+            meta.levels[lvl].dec_nope_mask = readU64Le(meta_bytes, noff + 8);
+        }
+    }
+
     try meta.validate();
     const vision: ?schema.VisionHeader = if (has_vision)
-        try parseVisionHeader(meta_bytes[lm_meta_size..expected_meta_size], &meta)
+        try parseVisionHeader(meta_bytes[lm_meta_size .. lm_meta_size + vision_meta_size], &meta)
     else
         null;
 
@@ -347,10 +361,19 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     const has_vision = (header.flags & schema.FLAG_HAS_VISION_TOWER) != 0;
     const has_qkv_bias = (header.flags & schema.FLAG_HAS_QKV_BIAS) != 0;
     const has_qk_norm = (header.flags & schema.FLAG_HAS_QK_NORM) != 0;
+    const has_nope_mask = (header.flags & schema.FLAG_HAS_NOPE_MASK) != 0;
+    const has_stride_rope = (header.flags & schema.FLAG_HAS_STRIDE_ROPE) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_qkv_bias, has_qk_norm);
+    const parsed_meta = try parseHierarchyMeta(
+        bytes[meta_start..meta_end],
+        has_vision,
+        has_qkv_bias,
+        has_qk_norm,
+        has_nope_mask,
+        has_stride_rope,
+    );
     header.provenance.is_synthetic_fixture = parsed_meta.is_synthetic_fixture;
     const meta = parsed_meta.meta;
     const vision = parsed_meta.vision;

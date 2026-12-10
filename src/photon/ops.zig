@@ -69,6 +69,20 @@ pub fn ropeInvFreqAt(
             const ramp = std.math.clamp((idx_f - bounds.low) / (bounds.high - bounds.low), 0.0, 1.0);
             break :blk (base_inv_freq / scaling.factor) * ramp + base_inv_freq * (1.0 - ramp);
         },
+        .nyquist_stride => blk: {
+            if (scaling.factor <= 1.0) break :blk base_inv_freq;
+            const scaled_w: f32 = base_inv_freq * scaling.factor;
+            const pi: f32 = 3.14159265358979323846;
+            const nyq_lo: f32 = 0.75 * pi;
+            if (scaled_w <= nyq_lo) {
+                break :blk scaled_w;
+            } else if (scaled_w >= pi) {
+                break :blk base_inv_freq;
+            } else {
+                const t: f32 = (pi - scaled_w) / (0.25 * pi);
+                break :blk base_inv_freq * (1.0 + t * (scaling.factor - 1.0));
+            }
+        },
     };
 }
 
@@ -367,7 +381,8 @@ pub fn lightningIndexerScoresFromStates(
     }
 }
 
-/// Optional per-layer attention projection biases (Qwen2.5) and per-head QK-RMSNorm (Qwen3).
+/// Optional per-layer attention projection biases (Qwen2.5), per-head QK-RMSNorm (Qwen3),
+/// per-layer RoPE/NoPE control (SmolLM3), and RoPE frequency scaling / Nyquist-clamped stride RoPE.
 pub const AttentionExtras = struct {
     q_bias: ?[]const f32 = null,
     k_bias: ?[]const f32 = null,
@@ -375,6 +390,8 @@ pub const AttentionExtras = struct {
     q_norm: ?[]const f32 = null,
     k_norm: ?[]const f32 = null,
     norm_eps: f32 = 1e-5,
+    use_rope: bool = true,
+    rope_scaling: config_mod.RopeScaling = .{},
 };
 
 /// Applies per-head RMSNorm in-place on `[rows, n_heads, head_dim]` with weight `[head_dim]`.
@@ -474,8 +491,10 @@ pub fn causalAttentionEx(
     if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_buf, qn, extras.norm_eps, seq_len, n_heads, head_dim);
     if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_buf, kn, extras.norm_eps, seq_len, n_kv_heads, head_dim);
 
-    applyRopeInPlace(q_buf, seq_len, n_heads, head_dim, pos_offset, rope_theta);
-    applyRopeInPlace(k_buf, seq_len, n_kv_heads, head_dim, pos_offset, rope_theta);
+    if (extras.use_rope) {
+        applyRopeScaledInPlace(q_buf, seq_len, n_heads, head_dim, pos_offset, rope_theta, extras.rope_scaling);
+        applyRopeScaledInPlace(k_buf, seq_len, n_kv_heads, head_dim, pos_offset, rope_theta, extras.rope_scaling);
+    }
 
     for (0..seq_len) |q_pos| {
         for (0..n_heads) |h| {
@@ -529,6 +548,22 @@ pub fn transformerStackForward(
     pos_offset: usize,
     out: []f32,
 ) Error!void {
+    return transformerStackForwardWithRope(allocator, cfg, stack, input, seq_len, pos_offset, 0, .{}, out);
+}
+
+/// Runs an `N`-layer pre-norm LLaMA causal Transformer stack + final RMSNorm with per-layer NoPE
+/// bitmask (`bit li == 1` skips RoPE) and optional RoPE frequency/stride scaling.
+pub fn transformerStackForwardWithRope(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    stack: *const TransformerStackWeights,
+    input: []const f32,
+    seq_len: usize,
+    pos_offset: usize,
+    nope_mask: u64,
+    rope_scaling: config_mod.RopeScaling,
+    out: []f32,
+) Error!void {
     const d = cfg.d_model;
     std.debug.assert(input.len == seq_len * d and out.len == seq_len * d);
     if (seq_len == 0) return;
@@ -542,12 +577,13 @@ pub fn transformerStackForward(
 
     @memcpy(h, input);
 
-    for (stack.layers) |*layer| {
+    for (stack.layers, 0..) |*layer, li| {
         const attn_norm = try layer.attn_norm.asSliceConst(f32);
         const w_q = try layer.w_q.asSliceConst(f32);
         const w_k = try layer.w_k.asSliceConst(f32);
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
+        const use_rope = if (li < 64) ((nope_mask & (@as(u64, 1) << @intCast(li))) == 0) else true;
 
         const extras = AttentionExtras{
             .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
@@ -556,6 +592,8 @@ pub fn transformerStackForward(
             .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
             .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
             .norm_eps = cfg.norm_eps,
+            .use_rope = use_rope,
+            .rope_scaling = rope_scaling,
         };
 
         rmsNormRows(h, attn_norm, cfg.norm_eps, seq_len, d, normed);
@@ -721,9 +759,12 @@ pub fn materializeRecallBlocksKvTail(
         linear(normed, w_v, v_bias, total_rows, d, kv_dim, v_buf);
         if (k_norm) |kn| applyPerHeadRmsNormInPlace(k_buf, kn, cfg.norm_eps, total_rows, cfg.n_kv_heads, cfg.head_dim);
 
-        for (0..n_blocks) |bi| {
-            const kv_off = bi * span_len * kv_dim;
-            applyRopeInPlace(k_buf[kv_off .. kv_off + span_len * kv_dim], span_len, cfg.n_kv_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
+        const use_rope = cfg.decLayerUsesRope(0, li);
+        if (use_rope) {
+            for (0..n_blocks) |bi| {
+                const kv_off = bi * span_len * kv_dim;
+                applyRopeInPlace(k_buf[kv_off .. kv_off + span_len * kv_dim], span_len, cfg.n_kv_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
+            }
         }
 
         const dst_layer_off = li * out_layer_stride;
@@ -742,9 +783,11 @@ pub fn materializeRecallBlocksKvTail(
         const q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null;
         linear(normed, w_q, q_bias, total_rows, d, q_dim, q_buf);
         if (q_norm) |qn| applyPerHeadRmsNormInPlace(q_buf, qn, cfg.norm_eps, total_rows, cfg.n_heads, cfg.head_dim);
-        for (0..n_blocks) |bi| {
-            const q_off = bi * span_len * q_dim;
-            applyRopeInPlace(q_buf[q_off .. q_off + span_len * q_dim], span_len, cfg.n_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
+        if (use_rope) {
+            for (0..n_blocks) |bi| {
+                const q_off = bi * span_len * q_dim;
+                applyRopeInPlace(q_buf[q_off .. q_off + span_len * q_dim], span_len, cfg.n_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
+            }
         }
 
         // Independent per-block causal self-attention within each `span_len`-token span.
@@ -1020,11 +1063,13 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
     if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_pref, qn, extras.norm_eps, total_pref_rows, n_heads, head_dim);
     if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_pref, kn, extras.norm_eps, total_pref_rows, n_kv_heads, head_dim);
 
-    for (0..num_chunks) |k| {
-        const q_off = k * r_1 * q_dim;
-        const kv_off = k * r_1 * kv_dim;
-        applyRopeInPlace(q_pref[q_off .. q_off + r_1 * q_dim], r_1, n_heads, head_dim, k * c_1, rope_theta);
-        applyRopeInPlace(k_pref[kv_off .. kv_off + r_1 * kv_dim], r_1, n_kv_heads, head_dim, k * c_1, rope_theta);
+    if (extras.use_rope) {
+        for (0..num_chunks) |k| {
+            const q_off = k * r_1 * q_dim;
+            const kv_off = k * r_1 * kv_dim;
+            applyRopeInPlace(q_pref[q_off .. q_off + r_1 * q_dim], r_1, n_heads, head_dim, k * c_1, rope_theta);
+            applyRopeInPlace(k_pref[kv_off .. kv_off + r_1 * kv_dim], r_1, n_kv_heads, head_dim, k * c_1, rope_theta);
+        }
     }
 
     const q_tok = try allocator.alloc(f32, num_tokens * q_dim);
@@ -1042,8 +1087,10 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
         linear(norm_tok, w_v, extras.v_bias, num_tokens, d_model, kv_dim, v_tok);
         if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_tok, qn, extras.norm_eps, num_tokens, n_heads, head_dim);
         if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_tok, kn, extras.norm_eps, num_tokens, n_kv_heads, head_dim);
-        applyRopeInPlace(q_tok, num_tokens, n_heads, head_dim, r_1, rope_theta);
-        applyRopeInPlace(k_tok, num_tokens, n_kv_heads, head_dim, r_1, rope_theta);
+        if (extras.use_rope) {
+            applyRopeInPlace(q_tok, num_tokens, n_heads, head_dim, r_1, rope_theta);
+            applyRopeInPlace(k_tok, num_tokens, n_kv_heads, head_dim, r_1, rope_theta);
+        }
     }
 
     if (capture) |cap| {
@@ -1307,6 +1354,7 @@ pub fn swaDecoderStackForwardWithRecall(
             .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
             .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
             .norm_eps = cfg.norm_eps,
+            .use_rope = cfg.decLayerUsesRope(0, layer_idx),
         };
 
         rmsNormRows(h_pref, attn_norm, cfg.norm_eps, total_pref_rows, d, norm_pref);

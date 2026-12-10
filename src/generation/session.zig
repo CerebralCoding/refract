@@ -838,7 +838,7 @@ pub const GenerationSession = struct {
         }
         for (0..num_levels) |lvl| {
             const cap = config.max_context_tokens / cum_strides[lvl + 1];
-            enc_kv[lvl] = try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, cap);
+            enc_kv[lvl] = try KvCache.init(allocator, cfg.encLayersAt(lvl), cfg.n_kv_heads, cfg.head_dim, cap);
             enc_init += 1;
         }
 
@@ -853,17 +853,17 @@ pub const GenerationSession = struct {
                 cfg.prefix_lens[0]
             else
                 cfg.prefix_lens[lvl] + cfg.chunk_sizes[lvl] - 1;
-            dec_kv[lvl] = try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, local_cap);
+            dec_kv[lvl] = try KvCache.init(allocator, cfg.decLayersAt(lvl), cfg.n_kv_heads, cfg.head_dim, local_cap);
             dec_init += 1;
         }
 
         const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1;
-        var swa_kv = try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, swa_ring_cap);
+        var swa_kv = try KvCache.init(allocator, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, swa_ring_cap);
         errdefer swa_kv.deinit();
 
         const recall_cap: usize = @as(usize, effective_recall_k) * meta_size;
         var recall_kv: ?KvCache = if (effective_recall_k > 0)
-            try KvCache.init(allocator, cfg.n_layers, cfg.n_kv_heads, cfg.head_dim, recall_cap)
+            try KvCache.init(allocator, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, recall_cap)
         else
             null;
         errdefer if (recall_kv) |*rkv| rkv.deinit();

@@ -920,11 +920,13 @@ pub fn inspectReader(
     try out.print("start_latent_mode              : {s}\n", .{@tagName(meta.start_latent_mode)});
     try out.print("rope_theta                     : {d:.1}\n", .{meta.rope_theta});
     try out.print("norm_eps                       : {e:.2}\n", .{meta.norm_eps});
-    try out.print("flags                          : 0x{x} (vision={} qkv_bias={} qk_norm={})\n", .{
+    try out.print("flags                          : 0x{x} (vision={} qkv_bias={} qk_norm={} nope_mask={} stride_rope={})\n", .{
         reader.flags(),
         reader.hasVision(),
         meta.has_qkv_bias,
         meta.has_qk_norm,
+        meta.hasAnyNopeMask(),
+        meta.use_stride_rope,
     });
     try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
         meta.local_swa_window,
@@ -951,22 +953,43 @@ pub fn inspectReader(
 
     for (0..meta.num_levels) |lvl| {
         const lm = meta.levels[lvl];
-        try out.print(
-            "level[{d}]                       : C={d} R={d} D={d} d_ff={d} heads={d}/{d} head_dim={d} enc_layers={d} dec_layers={d} chunker={s}\n",
-            .{
-                lvl + 1,
-                lm.chunk_size,
-                lm.prefix_len,
-                lm.hidden_dim,
-                lm.d_ff,
-                lm.n_heads,
-                lm.n_kv_heads,
-                lm.head_dim,
-                lm.enc_layers,
-                lm.dec_layers,
-                @tagName(lm.chunker_type),
-            },
-        );
+        if (lm.enc_nope_mask != 0 or lm.dec_nope_mask != 0) {
+            try out.print(
+                "level[{d}]                       : C={d} R={d} D={d} d_ff={d} heads={d}/{d} head_dim={d} enc_layers={d} dec_layers={d} chunker={s} enc_nope=0x{x} dec_nope=0x{x}\n",
+                .{
+                    lvl + 1,
+                    lm.chunk_size,
+                    lm.prefix_len,
+                    lm.hidden_dim,
+                    lm.d_ff,
+                    lm.n_heads,
+                    lm.n_kv_heads,
+                    lm.head_dim,
+                    lm.enc_layers,
+                    lm.dec_layers,
+                    @tagName(lm.chunker_type),
+                    lm.enc_nope_mask,
+                    lm.dec_nope_mask,
+                },
+            );
+        } else {
+            try out.print(
+                "level[{d}]                       : C={d} R={d} D={d} d_ff={d} heads={d}/{d} head_dim={d} enc_layers={d} dec_layers={d} chunker={s}\n",
+                .{
+                    lvl + 1,
+                    lm.chunk_size,
+                    lm.prefix_len,
+                    lm.hidden_dim,
+                    lm.d_ff,
+                    lm.n_heads,
+                    lm.n_kv_heads,
+                    lm.head_dim,
+                    lm.enc_layers,
+                    lm.dec_layers,
+                    @tagName(lm.chunker_type),
+                },
+            );
+        }
     }
 
     if (reader.visionHeader()) |vh| {

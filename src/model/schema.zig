@@ -9,6 +9,7 @@ pub const FIXED_HEADER_SIZE: usize = 128;
 pub const META_BASE_SIZE: usize = 48;
 pub const LEVEL_META_SIZE: usize = 40;
 pub const VISION_HEADER_SIZE: usize = 96;
+pub const NOPE_MASK_PER_LEVEL_BYTES: usize = 16;
 pub const PAYLOAD_ALIGNMENT: usize = 64;
 pub const SHA256_SIZE: usize = 32;
 
@@ -28,11 +29,19 @@ pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 /// - bit 0: multimodal vision tower present (`VisionHeader` + `vision.*` tensors)
 /// - bit 1: QKV attention projection biases present (`attn.{q,k,v}_bias` per layer)
 /// - bit 2: per-head QK-RMSNorm weights present (`attn.{q,k}_norm` of shape `[head_dim]` per layer)
-/// All unknown flag bits (`3..31`) MUST be zero (`error.UnsupportedFlags`).
+/// - bit 3: per-stack NoPE bitmasks present (`16 * num_levels` bytes appended to Section B)
+/// - bit 4: Nyquist-clamped stride RoPE enabled on encoder stacks (`pos * S_l` for `S_l * w_i < pi`)
+/// All unknown flag bits (`5..31`) MUST be zero (`error.UnsupportedFlags`).
 pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 0;
 pub const FLAG_HAS_QKV_BIAS: u32 = 1 << 1;
 pub const FLAG_HAS_QK_NORM: u32 = 1 << 2;
-pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER | FLAG_HAS_QKV_BIAS | FLAG_HAS_QK_NORM;
+pub const FLAG_HAS_NOPE_MASK: u32 = 1 << 3;
+pub const FLAG_HAS_STRIDE_ROPE: u32 = 1 << 4;
+pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER |
+    FLAG_HAS_QKV_BIAS |
+    FLAG_HAS_QK_NORM |
+    FLAG_HAS_NOPE_MASK |
+    FLAG_HAS_STRIDE_ROPE;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -419,6 +428,20 @@ pub const LevelMeta = struct {
     enc_layers: u32,
     dec_layers: u32,
     chunker_type: ChunkerType,
+    /// Per-layer NoPE bitmask for `encoder` stack (bit `i == 1` => layer `i` skips RoPE).
+    enc_nope_mask: u64 = 0,
+    /// Per-layer NoPE bitmask for `decoder` stack (bit `i == 1` => layer `i` skips RoPE).
+    dec_nope_mask: u64 = 0,
+
+    pub fn encLayerUsesRope(self: LevelMeta, layer_idx: usize) bool {
+        if (layer_idx >= 64) return true;
+        return (self.enc_nope_mask & (@as(u64, 1) << @intCast(layer_idx))) == 0;
+    }
+
+    pub fn decLayerUsesRope(self: LevelMeta, layer_idx: usize) bool {
+        if (layer_idx >= 64) return true;
+        return (self.dec_nope_mask & (@as(u64, 1) << @intCast(layer_idx))) == 0;
+    }
 
     pub fn eql(self: LevelMeta, other: LevelMeta) bool {
         return self.chunk_size == other.chunk_size and
@@ -430,7 +453,9 @@ pub const LevelMeta = struct {
             self.head_dim == other.head_dim and
             self.enc_layers == other.enc_layers and
             self.dec_layers == other.dec_layers and
-            self.chunker_type == other.chunker_type;
+            self.chunker_type == other.chunker_type and
+            self.enc_nope_mask == other.enc_nope_mask and
+            self.dec_nope_mask == other.dec_nope_mask;
     }
 };
 
@@ -458,6 +483,11 @@ pub const UniformOptions = struct {
     lightning_indexer_heads: u32 = 4,
     has_qkv_bias: bool = false,
     has_qk_norm: bool = false,
+    enc_layers_per_level: ?[]const u32 = null,
+    dec_layers_per_level: ?[]const u32 = null,
+    enc_nope_masks: ?[]const u64 = null,
+    dec_nope_masks: ?[]const u64 = null,
+    use_stride_rope: bool = false,
 };
 
 pub const HierarchyMeta = struct {
@@ -476,7 +506,18 @@ pub const HierarchyMeta = struct {
     lightning_indexer_heads: u32 = 4,
     has_qkv_bias: bool = false,
     has_qk_norm: bool = false,
+    use_stride_rope: bool = false,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
+
+    pub fn hasAnyNopeMask(self: *const HierarchyMeta) bool {
+        const n: usize = @min(@as(usize, self.num_levels), MAX_LEVELS);
+        for (0..n) |lvl| {
+            if (self.levels[lvl].enc_nope_mask != 0 or self.levels[lvl].dec_nope_mask != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     pub fn zeroLevel() LevelMeta {
         return .{
@@ -503,6 +544,18 @@ pub const HierarchyMeta = struct {
         if (opts.chunker_types) |cts| {
             if (cts.len != opts.chunk_sizes.len) return error.InvalidHierarchyConfig;
         }
+        if (opts.enc_layers_per_level) |el| {
+            if (el.len != opts.chunk_sizes.len) return error.InvalidHierarchyConfig;
+        }
+        if (opts.dec_layers_per_level) |dl| {
+            if (dl.len != opts.chunk_sizes.len) return error.InvalidHierarchyConfig;
+        }
+        if (opts.enc_nope_masks) |em| {
+            if (em.len != opts.chunk_sizes.len) return error.InvalidHierarchyConfig;
+        }
+        if (opts.dec_nope_masks) |dm| {
+            if (dm.len != opts.chunk_sizes.len) return error.InvalidHierarchyConfig;
+        }
 
         var meta = HierarchyMeta{
             .num_levels = @intCast(opts.chunk_sizes.len),
@@ -520,6 +573,7 @@ pub const HierarchyMeta = struct {
             .lightning_indexer_heads = opts.lightning_indexer_heads,
             .has_qkv_bias = opts.has_qkv_bias,
             .has_qk_norm = opts.has_qk_norm,
+            .use_stride_rope = opts.use_stride_rope,
             .levels = @splat(zeroLevel()),
         };
 
@@ -539,9 +593,11 @@ pub const HierarchyMeta = struct {
                 .n_heads = opts.n_heads,
                 .n_kv_heads = opts.n_kv_heads,
                 .head_dim = opts.head_dim,
-                .enc_layers = opts.n_layers,
-                .dec_layers = opts.n_layers,
+                .enc_layers = if (opts.enc_layers_per_level) |el| el[lvl] else opts.n_layers,
+                .dec_layers = if (opts.dec_layers_per_level) |dl| dl[lvl] else opts.n_layers,
                 .chunker_type = ct,
+                .enc_nope_mask = if (opts.enc_nope_masks) |em| em[lvl] else 0,
+                .dec_nope_mask = if (opts.dec_nope_masks) |dm| dm[lvl] else 0,
             };
         }
 
@@ -624,6 +680,14 @@ pub const HierarchyMeta = struct {
             if (lm.n_heads % lm.n_kv_heads != 0) return error.InvalidHierarchyConfig;
             if (lm.head_dim < 2 or lm.head_dim % 2 != 0) return error.InvalidHierarchyConfig;
             if (lm.enc_layers == 0 or lm.dec_layers == 0) return error.InvalidHierarchyConfig;
+            if (lm.enc_nope_mask != 0 and lm.enc_layers < 64) {
+                const valid_enc_bits: u64 = (@as(u64, 1) << @intCast(lm.enc_layers)) - 1;
+                if ((lm.enc_nope_mask & ~valid_enc_bits) != 0) return error.InvalidMetadata;
+            }
+            if (lm.dec_nope_mask != 0 and lm.dec_layers < 64) {
+                const valid_dec_bits: u64 = (@as(u64, 1) << @intCast(lm.dec_layers)) - 1;
+                if ((lm.dec_nope_mask & ~valid_dec_bits) != 0) return error.InvalidMetadata;
+            }
 
             // Checked head projections
             _ = std.math.mul(u64, lm.n_heads, lm.head_dim) catch return error.IntegerOverflow;
@@ -760,7 +824,8 @@ pub const HierarchyMeta = struct {
             self.lightning_indexer_dim != other.lightning_indexer_dim or
             self.lightning_indexer_heads != other.lightning_indexer_heads or
             self.has_qkv_bias != other.has_qkv_bias or
-            self.has_qk_norm != other.has_qk_norm)
+            self.has_qk_norm != other.has_qk_norm or
+            self.use_stride_rope != other.use_stride_rope)
         {
             return false;
         }

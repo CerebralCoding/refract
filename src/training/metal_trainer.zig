@@ -233,8 +233,9 @@ const MetalParamArena = struct {
             }
 
             // Encoder + Decoder stacks
-            for (0..2) |_| {
-                for (0..cfg.n_layers) |_| {
+            const stack_layer_counts = [2]usize{ cfg.encLayersAt(lvl), cfg.decLayersAt(lvl) };
+            for (stack_layer_counts) |n_sl| {
+                for (0..n_sl) |_| {
                     SharedArena.sizeFloats(&cursor, d);
                     SharedArena.sizeFloats(&cursor, q_dim * d);
                     SharedArena.sizeFloats(&cursor, kv_dim * d);
@@ -303,7 +304,7 @@ const MetalParamArena = struct {
                 } },
             };
 
-            const enc_layers = try allocator.alloc(MetalLayerViews, cfg.n_layers);
+            const enc_layers = try allocator.alloc(MetalLayerViews, cfg.encLayersAt(lvl));
             errdefer allocator.free(enc_layers);
             for (enc_layers) |*l| {
                 l.* = .{
@@ -326,7 +327,7 @@ const MetalParamArena = struct {
                 .bias = arena.allocFloats(conv_out),
             };
 
-            const dec_layers = try allocator.alloc(MetalLayerViews, cfg.n_layers);
+            const dec_layers = try allocator.alloc(MetalLayerViews, cfg.decLayersAt(lvl));
             errdefer allocator.free(dec_layers);
             for (dec_layers) |*l| {
                 l.* = .{
@@ -994,10 +995,15 @@ pub const MetalPhotonTrainer = struct {
             try self.train_kernels.encodeMatmul(&enc, lc0.attn_normed.slice, lw0.w_q.slice, null, lc0.q_rot.slice, total_rows, q_dim, d);
             try self.train_kernels.encodeMatmul(&enc, lc0.attn_normed.slice, lw0.w_k.slice, null, lc0.k_rot.slice, total_rows, kv_dim, d);
             try self.train_kernels.encodeMatmul(&enc, lc0.attn_normed.slice, lw0.w_v.slice, null, lc0.v_buf.slice, total_rows, kv_dim, d);
-            if (swa_opt == null) {
+            if (swa_opt == null and cfg.layerUsesRope(0)) {
                 enc.memoryBarrier();
-                try self.train_kernels.encodeBatchedRope(&enc, lc0.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                try self.train_kernels.encodeBatchedRope(&enc, lc0.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                if (cfg.rope_stride > 1.0) {
+                    try self.photon_kernels.encodeBatchedRopeStride(&enc, lc0.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                    try self.photon_kernels.encodeBatchedRopeStride(&enc, lc0.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                } else {
+                    try self.train_kernels.encodeBatchedRope(&enc, lc0.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                    try self.train_kernels.encodeBatchedRope(&enc, lc0.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                }
             }
             enc.end();
             _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "train_fwd_pre_attn");
@@ -1016,8 +1022,10 @@ pub const MetalPhotonTrainer = struct {
                     const v_s = lc.v_buf.data[s_idx * kv_stride ..][0..kv_stride];
                     const p_s = lc.attn_probs.data[s_idx * probs_per_seq ..][0..probs_per_seq];
                     const c_s = lc.ctx_buf.data[s_idx * q_stride ..][0..q_stride];
-                    autograd.applySwaRopeForwardInPlace(q_s, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
-                    autograd.applySwaRopeForwardInPlace(k_s, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+                    if (cfg.layerUsesRope(li)) {
+                        autograd.applySwaRopeForwardInPlace(q_s, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+                        autograd.applySwaRopeForwardInPlace(k_s, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+                    }
                     autograd.swaAttentionForward(cfg, sw, q_s, k_s, v_s, p_s, c_s, self.scores_scratch[0..scores_len]);
                 }
             } else {
@@ -1064,10 +1072,15 @@ pub const MetalPhotonTrainer = struct {
                 try self.train_kernels.encodeMatmul(&enc, next_lc.attn_normed.slice, next_lw.w_q.slice, null, next_lc.q_rot.slice, total_rows, q_dim, d);
                 try self.train_kernels.encodeMatmul(&enc, next_lc.attn_normed.slice, next_lw.w_k.slice, null, next_lc.k_rot.slice, total_rows, kv_dim, d);
                 try self.train_kernels.encodeMatmul(&enc, next_lc.attn_normed.slice, next_lw.w_v.slice, null, next_lc.v_buf.slice, total_rows, kv_dim, d);
-                if (swa_opt == null) {
+                if (swa_opt == null and cfg.layerUsesRope(li + 1)) {
                     enc.memoryBarrier();
-                    try self.train_kernels.encodeBatchedRope(&enc, next_lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                    try self.train_kernels.encodeBatchedRope(&enc, next_lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                    if (cfg.rope_stride > 1.0) {
+                        try self.photon_kernels.encodeBatchedRopeStride(&enc, next_lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                        try self.photon_kernels.encodeBatchedRopeStride(&enc, next_lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                    } else {
+                        try self.train_kernels.encodeBatchedRope(&enc, next_lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                        try self.train_kernels.encodeBatchedRope(&enc, next_lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                    }
                 }
             } else {
                 try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, null, total_rows * d);
@@ -1204,8 +1217,10 @@ pub const MetalPhotonTrainer = struct {
                     const dk_s = dk.data[s_idx * kv_stride ..][0..kv_stride];
                     const dv_s = dv.data[s_idx * kv_stride ..][0..kv_stride];
                     autograd.swaAttentionBackward(cfg, sw, q_s, k_s, v_s, p_s, dctx_s, dq_s, dk_s, dv_s, self.scores_scratch[0..scores_len]);
-                    autograd.applySwaRopeBackwardInPlace(dq_s, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
-                    autograd.applySwaRopeBackwardInPlace(dk_s, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+                    if (cfg.layerUsesRope(li)) {
+                        autograd.applySwaRopeBackwardInPlace(dq_s, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+                        autograd.applySwaRopeBackwardInPlace(dk_s, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+                    }
                 }
             } else {
                 // CPU SIMD causal attention backward
@@ -1231,9 +1246,14 @@ pub const MetalPhotonTrainer = struct {
                 defer cmd.deinit();
                 var enc = try cmd.beginComputeEncoderConcurrent();
 
-                if (cache.swa == null) {
-                    try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
-                    try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                if (cache.swa == null and cfg.layerUsesRope(li)) {
+                    if (cfg.rope_stride > 1.0) {
+                        try self.photon_kernels.encodeBatchedRopeStride(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
+                        try self.photon_kernels.encodeBatchedRopeStride(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, cfg.rope_stride, -1.0);
+                    } else {
+                        try self.train_kernels.encodeBatchedRope(&enc, dq.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                        try self.train_kernels.encodeBatchedRope(&enc, dk.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, cache.pos_offset, cfg.rope_theta, false);
+                    }
                     enc.memoryBarrier();
                 }
 
@@ -1283,7 +1303,6 @@ pub const MetalPhotonTrainer = struct {
         const d_model = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
         const vocab_size = cfg.vocab_size;
-        const stack_cfg = StackConfig.fromPhoton(cfg);
 
         var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
         var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -1343,7 +1362,7 @@ pub const MetalPhotonTrainer = struct {
                     },
                     .linear => {},
                 }
-                sizeStackCache(&act, stack_cfg, batch_size, q_l);
+                sizeStackCache(&act, StackConfig.fromPhotonEncoder(cfg, lvl), batch_size, q_l);
                 if (total_chunks > max_stack_rows) max_stack_rows = total_chunks;
             }
 
@@ -1361,17 +1380,18 @@ pub const MetalPhotonTrainer = struct {
                 const rows = batch_size * seq_rows;
                 SharedArena.sizeFloats(&act, rows * d_dec); // dec_full_in
                 SharedArena.sizeFloats(&act, rows * d_dec); // dec_full_out
-                sizeStackCacheWithSwa(&act, stack_cfg, batch_size, seq_rows, sw);
+                sizeStackCacheWithSwa(&act, StackConfig.fromPhotonDecoder(cfg, 0), batch_size, seq_rows, sw);
                 if (rows > max_stack_rows) max_stack_rows = rows;
             } else {
                 const full_chunks = n_child / c_l;
                 const tail_m = n_child - full_chunks * c_l;
+                const dec_sc = StackConfig.fromPhotonDecoder(cfg, lvl);
                 if (full_chunks > 0) {
                     const local_len = r_l + c_l - 1;
                     const rows = batch_size * full_chunks * local_len;
                     SharedArena.sizeFloats(&act, rows * d_dec); // dec_full_in
                     SharedArena.sizeFloats(&act, rows * d_dec); // dec_full_out
-                    sizeStackCache(&act, stack_cfg, batch_size * full_chunks, local_len);
+                    sizeStackCache(&act, dec_sc, batch_size * full_chunks, local_len);
                     if (rows > max_stack_rows) max_stack_rows = rows;
                 }
                 if (tail_m > 0) {
@@ -1379,7 +1399,7 @@ pub const MetalPhotonTrainer = struct {
                     const rows = batch_size * local_len;
                     SharedArena.sizeFloats(&act, rows * d_dec); // dec_tail_in
                     SharedArena.sizeFloats(&act, rows * d_dec); // dec_tail_out
-                    sizeStackCache(&act, stack_cfg, batch_size, local_len);
+                    sizeStackCache(&act, dec_sc, batch_size, local_len);
                     if (rows > max_stack_rows) max_stack_rows = rows;
                 }
             }
@@ -1446,7 +1466,6 @@ pub const MetalPhotonTrainer = struct {
         const d_model = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
         const vocab_size = cfg.vocab_size;
-        const stack_cfg = StackConfig.fromPhoton(cfg);
 
         var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
         var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -1463,7 +1482,7 @@ pub const MetalPhotonTrainer = struct {
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
         self.layer_cache_pool.clearRetainingCapacity();
-        try self.layer_cache_pool.ensureTotalCapacity(self.allocator, num_levels * 3 * cfg.n_layers);
+        try self.layer_cache_pool.ensureTotalCapacity(self.allocator, num_levels * 3 * cfg.maxStackLayers());
 
         // 1. Embeddings on CPU directly into unified memory
         const enc_token_inputs = self.act_arena.allocFloats(batch_size * seq_len * cfg.d_0_enc);
@@ -1621,7 +1640,7 @@ pub const MetalPhotonTrainer = struct {
             level_caches[lvl].chunker_cache = c_cache;
 
             level_caches[lvl].enc_stack_cache = try self.batchedStackForward(
-                stack_cfg,
+                StackConfig.fromPhotonEncoder(cfg, lvl),
                 &self.params.w.levels[lvl].encoder,
                 level_caches[lvl].agg_summaries,
                 batch_size,
@@ -1711,7 +1730,7 @@ pub const MetalPhotonTrainer = struct {
                 level_caches[0].dec_full_in = dec_in;
                 level_caches[0].dec_full_out = dec_out;
                 level_caches[0].dec_full_cache = try self.batchedStackForwardEx(
-                    stack_cfg,
+                    StackConfig.fromPhotonDecoder(cfg, 0),
                     &self.params.w.levels[0].decoder,
                     dec_in,
                     batch_size,
@@ -1762,7 +1781,7 @@ pub const MetalPhotonTrainer = struct {
                     level_caches[lvl].dec_full_in = dec_in;
                     level_caches[lvl].dec_full_out = dec_out;
                     level_caches[lvl].dec_full_cache = try self.batchedStackForward(
-                        stack_cfg,
+                        StackConfig.fromPhotonDecoder(cfg, lvl),
                         &self.params.w.levels[lvl].decoder,
                         dec_in,
                         total_chunks,
@@ -1807,7 +1826,7 @@ pub const MetalPhotonTrainer = struct {
                     level_caches[lvl].dec_tail_in = dec_in;
                     level_caches[lvl].dec_tail_out = dec_out;
                     level_caches[lvl].dec_tail_cache = try self.batchedStackForward(
-                        stack_cfg,
+                        StackConfig.fromPhotonDecoder(cfg, lvl),
                         &self.params.w.levels[lvl].decoder,
                         dec_in,
                         batch_size,
@@ -2114,7 +2133,7 @@ pub const MetalPhotonTrainer = struct {
                 }
 
                 try self.batchedStackBackward(
-                    stack_cfg,
+                    StackConfig.fromPhotonDecoder(cfg, 0),
                     &self.params.w.levels[0].decoder,
                     &self.params.g.levels[0].decoder,
                     cache_swa,
@@ -2163,7 +2182,7 @@ pub const MetalPhotonTrainer = struct {
                     }
 
                     try self.batchedStackBackward(
-                        stack_cfg,
+                        StackConfig.fromPhotonDecoder(cfg, lvl),
                         &self.params.w.levels[lvl].decoder,
                         &self.params.g.levels[lvl].decoder,
                         &level_caches[lvl].dec_full_cache.?,
@@ -2213,7 +2232,7 @@ pub const MetalPhotonTrainer = struct {
                     }
 
                     try self.batchedStackBackward(
-                        stack_cfg,
+                        StackConfig.fromPhotonDecoder(cfg, lvl),
                         &self.params.w.levels[lvl].decoder,
                         &self.params.g.levels[lvl].decoder,
                         &level_caches[lvl].dec_tail_cache.?,
@@ -2325,7 +2344,7 @@ pub const MetalPhotonTrainer = struct {
             @memset(d_agg.data, 0.0);
 
             try self.batchedStackBackward(
-                stack_cfg,
+                StackConfig.fromPhotonEncoder(cfg, lvl),
                 &self.params.w.levels[lvl].encoder,
                 &self.params.g.levels[lvl].encoder,
                 &level_caches[lvl].enc_stack_cache.?,

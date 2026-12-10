@@ -667,23 +667,24 @@ pub const TrainableMask = struct {
     pub fn armCSelectiveUnfreeze(cfg: *const PhotonConfig) TrainableMask {
         var mask = armBAdaptersOnly(cfg);
         for (0..cfg.num_levels) |lvl| {
-            mask.enc_layer_mask[lvl] = interfaceLayerBits(cfg.n_layers, 1);
-            mask.dec_layer_mask[lvl] = interfaceLayerBits(cfg.n_layers, if (lvl == 0) 3 else 1);
+            mask.enc_layer_mask[lvl] = interfaceLayerBits(cfg.encLayersAt(lvl), 1);
+            mask.dec_layer_mask[lvl] = interfaceLayerBits(cfg.decLayersAt(lvl), if (lvl == 0) 3 else 1);
         }
         return mask;
     }
 
     /// Phase 2 (Full Backbone Unfreeze for Multi-Million-Token GPU Distillation):
-    /// Unfreezes ALL adapters AND ALL `n_layers` Transformer layers across every encoder and decoder stack.
+    /// Unfreezes ALL adapters AND ALL Transformer layers across every encoder and decoder stack.
     /// Optionally unfreezes `dec_embed` and `lm_head` when `unfreeze_vocab == true`.
     pub fn phase2FullBackbone(cfg: *const PhotonConfig, unfreeze_vocab: bool) TrainableMask {
         var mask = armBAdaptersOnly(cfg);
         mask.dec_embed = unfreeze_vocab;
         mask.lm_head = unfreeze_vocab;
-        const all_bits: u64 = if (cfg.n_layers >= 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(cfg.n_layers)) - 1);
         for (0..cfg.num_levels) |lvl| {
-            mask.enc_layer_mask[lvl] = all_bits;
-            mask.dec_layer_mask[lvl] = all_bits;
+            const el = cfg.encLayersAt(lvl);
+            const dl = cfg.decLayersAt(lvl);
+            mask.enc_layer_mask[lvl] = if (el >= 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(el)) - 1);
+            mask.dec_layer_mask[lvl] = if (dl >= 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(dl)) - 1);
         }
         return mask;
     }
@@ -888,10 +889,12 @@ const LevelGradBuf = struct {
         mask: *const TrainableMask,
         lvl: usize,
     ) std.mem.Allocator.Error!LevelGradBuf {
+        const enc_n = cfg.encLayersAt(lvl);
+        const dec_n = cfg.decLayersAt(lvl);
         var res = LevelGradBuf{
             .allocator = allocator,
-            .enc_layers = try allocator.alloc(?LayerGradBuf, cfg.n_layers),
-            .dec_layers = try allocator.alloc(?LayerGradBuf, cfg.n_layers),
+            .enc_layers = try allocator.alloc(?LayerGradBuf, enc_n),
+            .dec_layers = try allocator.alloc(?LayerGradBuf, dec_n),
         };
         @memset(res.enc_layers, null);
         @memset(res.dec_layers, null);
@@ -927,10 +930,12 @@ const LevelGradBuf = struct {
             }
         }
 
-        for (0..cfg.n_layers) |i| {
+        for (0..enc_n) |i| {
             if (mask.isEncLayerTrainable(lvl, i)) {
                 res.enc_layers[i] = try LayerGradBuf.allocZeroed(allocator, cfg);
             }
+        }
+        for (0..dec_n) |i| {
             if (mask.isDecLayerTrainable(lvl, i)) {
                 res.dec_layers[i] = try LayerGradBuf.allocZeroed(allocator, cfg);
             }
@@ -1421,12 +1426,16 @@ fn stackForwardCachedSimdEx(
         teacher.linearForwardSimd(attn_normed, try layer.w_v.asSliceConst(f32), vb, seq_len, d, kv_dim, v_buf);
 
         if (swa_opt) |sw| {
-            training.autograd.applySwaRopeForwardInPlace(q_rot, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
-            training.autograd.applySwaRopeForwardInPlace(k_rot, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                training.autograd.applySwaRopeForwardInPlace(q_rot, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+                training.autograd.applySwaRopeForwardInPlace(k_rot, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            }
             training.autograd.swaAttentionForward(cfg, sw, q_rot, k_rot, v_buf, attn_probs, ctx_buf, scores);
         } else {
-            training.autograd.applyRopeForwardInPlace(q_rot, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
-            training.autograd.applyRopeForwardInPlace(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                training.autograd.applyRopeForwardInPlaceStride(q_rot, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_stride);
+                training.autograd.applyRopeForwardInPlaceStride(k_rot, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_stride);
+            }
             const k_src: []const f32 = k_rot;
             const v_src: []const f32 = v_buf;
 
@@ -1665,8 +1674,10 @@ fn stackBackwardMaskedSimd(
 
         if (cache.swa) |sw| {
             training.autograd.swaAttentionBackward(cfg, sw, lc.q_rot, lc.k_rot, lc.v_buf, lc.attn_probs, d_ctx, dq, dk, dv, d_prob);
-            training.autograd.applySwaRopeBackwardInPlace(dq, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
-            training.autograd.applySwaRopeBackwardInPlace(dk, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                training.autograd.applySwaRopeBackwardInPlace(dq, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
+                training.autograd.applySwaRopeBackwardInPlace(dk, sw, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta);
+            }
         } else {
             const k_src: []const f32 = lc.k_rot;
             const v_src: []const f32 = lc.v_buf;
@@ -1707,8 +1718,10 @@ fn stackBackwardMaskedSimd(
                 }
             }
 
-            training.autograd.applyRopeBackwardInPlace(dq, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
-            training.autograd.applyRopeBackwardInPlace(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+            if (cfg.layerUsesRope(li)) {
+                training.autograd.applyRopeBackwardInPlaceStride(dq, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_stride);
+                training.autograd.applyRopeBackwardInPlaceStride(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_stride);
+            }
         }
 
         const dq_pre: ?[]f32 = if (layer.q_norm != null) try allocator.alloc(f32, seq_len * q_dim) else null;
@@ -2030,7 +2043,6 @@ pub fn photonForwardBackwardDistill(
     const d_model = cfg.d_model;
     const d_0_dec = cfg.d0Dec();
     const vocab_size = cfg.vocab_size;
-    const stack_cfg = training.StackConfig.fromPhoton(cfg);
 
     var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
     var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -2112,7 +2124,7 @@ pub fn photonForwardBackwardDistill(
         );
         level_caches[lvl].enc_stack_cache = try stackForwardCachedSimd(
             allocator,
-            stack_cfg,
+            training.StackConfig.fromPhotonEncoder(cfg, lvl),
             weights.levels[lvl].encoder.layers,
             &weights.levels[lvl].encoder.final_norm,
             level_caches[lvl].agg_summaries,
@@ -2186,7 +2198,7 @@ pub fn photonForwardBackwardDistill(
 
             level_caches[0].dec_chunk_caches[0] = try stackForwardCachedSimdEx(
                 allocator,
-                stack_cfg,
+                training.StackConfig.fromPhotonDecoder(cfg, 0),
                 weights.levels[0].decoder.layers,
                 &weights.levels[0].decoder.final_norm,
                 swa_in,
@@ -2217,7 +2229,7 @@ pub fn photonForwardBackwardDistill(
 
                 level_caches[lvl].dec_chunk_caches[g0] = try stackForwardCachedSimd(
                     allocator,
-                    stack_cfg,
+                    training.StackConfig.fromPhotonDecoder(cfg, lvl),
                     weights.levels[lvl].decoder.layers,
                     &weights.levels[lvl].decoder.final_norm,
                     local_in[0 .. local_len * d_dec],
@@ -2478,7 +2490,7 @@ pub fn photonForwardBackwardDistill(
 
             try stackBackwardMaskedSimd(
                 allocator,
-                stack_cfg,
+                training.StackConfig.fromPhotonDecoder(cfg, 0),
                 weights.levels[0].decoder.layers,
                 &weights.levels[0].decoder.final_norm,
                 grads.levels[0].dec_layers,
@@ -2514,7 +2526,7 @@ pub fn photonForwardBackwardDistill(
 
                 try stackBackwardMaskedSimd(
                     allocator,
-                    stack_cfg,
+                    training.StackConfig.fromPhotonDecoder(cfg, lvl),
                     weights.levels[lvl].decoder.layers,
                     &weights.levels[lvl].decoder.final_norm,
                     grads.levels[lvl].dec_layers,
@@ -2576,7 +2588,7 @@ pub fn photonForwardBackwardDistill(
 
         try stackBackwardMaskedSimd(
             allocator,
-            stack_cfg,
+            training.StackConfig.fromPhotonEncoder(cfg, lvl),
             weights.levels[lvl].encoder.layers,
             &weights.levels[lvl].encoder.final_norm,
             grads.levels[lvl].enc_layers,
@@ -2720,7 +2732,6 @@ pub fn photonForwardBackwardHiddenAlign(
     const d_model = cfg.d_model;
     const d_0_dec = cfg.d0Dec();
     const vocab_size = cfg.vocab_size;
-    const stack_cfg = training.StackConfig.fromPhoton(cfg);
 
     var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
     var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -2800,7 +2811,7 @@ pub fn photonForwardBackwardHiddenAlign(
         );
         level_caches[lvl].enc_stack_cache = try stackForwardCachedSimd(
             allocator,
-            stack_cfg,
+            training.StackConfig.fromPhotonEncoder(cfg, lvl),
             weights.levels[lvl].encoder.layers,
             &weights.levels[lvl].encoder.final_norm,
             level_caches[lvl].agg_summaries,
@@ -2873,7 +2884,7 @@ pub fn photonForwardBackwardHiddenAlign(
 
             chunk_caches[0] = try stackForwardCachedSimdEx(
                 allocator,
-                stack_cfg,
+                training.StackConfig.fromPhotonDecoder(cfg, 0),
                 weights.levels[0].decoder.layers,
                 &weights.levels[0].decoder.final_norm,
                 swa_in,
@@ -2912,7 +2923,7 @@ pub fn photonForwardBackwardHiddenAlign(
 
                 chunk_caches[g0] = try stackForwardCachedSimd(
                     allocator,
-                    stack_cfg,
+                    training.StackConfig.fromPhotonDecoder(cfg, lvl),
                     weights.levels[lvl].decoder.layers,
                     &weights.levels[lvl].decoder.final_norm,
                     local_in[0 .. local_len * d_dec],
@@ -3151,7 +3162,7 @@ pub fn photonForwardBackwardHiddenAlign(
 
             try stackBackwardMaskedSimd(
                 allocator,
-                stack_cfg,
+                training.StackConfig.fromPhotonDecoder(cfg, 0),
                 weights.levels[0].decoder.layers,
                 &weights.levels[0].decoder.final_norm,
                 grads.levels[0].dec_layers,
@@ -3187,7 +3198,7 @@ pub fn photonForwardBackwardHiddenAlign(
 
                 try stackBackwardMaskedSimd(
                     allocator,
-                    stack_cfg,
+                    training.StackConfig.fromPhotonDecoder(cfg, lvl),
                     weights.levels[lvl].decoder.layers,
                     &weights.levels[lvl].decoder.final_norm,
                     grads.levels[lvl].dec_layers,
@@ -3249,7 +3260,7 @@ pub fn photonForwardBackwardHiddenAlign(
 
         try stackBackwardMaskedSimd(
             allocator,
-            stack_cfg,
+            training.StackConfig.fromPhotonEncoder(cfg, lvl),
             weights.levels[lvl].encoder.layers,
             &weights.levels[lvl].encoder.final_norm,
             grads.levels[lvl].enc_layers,
@@ -3634,7 +3645,6 @@ fn evalSingleWindowSimd(
     const d_model = cfg.d_model;
     const d_0_dec = cfg.d0Dec();
     const vocab_size = cfg.vocab_size;
-    const stack_cfg = training.StackConfig.fromPhoton(cfg);
 
     var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
     var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -3699,7 +3709,7 @@ fn evalSingleWindowSimd(
 
         var ec = try stackForwardCachedSimd(
             allocator,
-            stack_cfg,
+            training.StackConfig.fromPhotonEncoder(cfg, lvl),
             weights.levels[lvl].encoder.layers,
             &weights.levels[lvl].encoder.final_norm,
             agg,
@@ -3767,7 +3777,7 @@ fn evalSingleWindowSimd(
             @memcpy(swa_in[pref_rows * d_dec .. seq_rows * d_dec], dec_token_inputs[0 .. num_tokens * d_dec]);
             var dc = try stackForwardCachedSimdEx(
                 allocator,
-                stack_cfg,
+                training.StackConfig.fromPhotonDecoder(cfg, 0),
                 weights.levels[0].decoder.layers,
                 &weights.levels[0].decoder.final_norm,
                 swa_in,
@@ -3797,7 +3807,7 @@ fn evalSingleWindowSimd(
                 }
                 var dc = try stackForwardCachedSimd(
                     allocator,
-                    stack_cfg,
+                    training.StackConfig.fromPhotonDecoder(cfg, lvl),
                     weights.levels[lvl].decoder.layers,
                     &weights.levels[lvl].decoder.final_norm,
                     local_in[0 .. local_len * d_dec],

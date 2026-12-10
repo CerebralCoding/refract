@@ -377,13 +377,13 @@ const GroupBuilder = struct {
         };
     }
 
-    fn reserveStack(self: *GroupBuilder, allocator: std.mem.Allocator, cfg: *const PhotonConfig) WeightsError!StackOffsets {
+    fn reserveStack(self: *GroupBuilder, allocator: std.mem.Allocator, cfg: *const PhotonConfig, n_layers: usize) WeightsError!StackOffsets {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const ff = cfg.d_ff;
 
-        const layers = try allocator.alloc(LayerOffsets, cfg.n_layers);
+        const layers = try allocator.alloc(LayerOffsets, n_layers);
         errdefer allocator.free(layers);
 
         for (layers) |*layer| {
@@ -817,13 +817,13 @@ pub const MetalPhotonWeights = struct {
 
             for (0..top_lvl) |lvl| {
                 lower_chunkers[lvl] = try lower.reserveChunker(cfg, lvl);
-                lower_encoders[lvl] = try lower.reserveStack(allocator, cfg);
+                lower_encoders[lvl] = try lower.reserveStack(allocator, cfg, cfg.encLayersAt(lvl));
                 le_init += 1;
             }
 
             // Core decode group: top chunker/encoder, all converters/decoders, dec_embed, lm_head, start_latent
             const top_chunker_offset = try core_b.reserveChunker(cfg, top_lvl);
-            var top_encoder_offset = try core_b.reserveStack(allocator, cfg);
+            var top_encoder_offset = try core_b.reserveStack(allocator, cfg, cfg.encLayersAt(top_lvl));
             errdefer top_encoder_offset.deinit(allocator);
 
             const converters = try allocator.alloc(ConverterOffsets, num_levels);
@@ -838,7 +838,7 @@ pub const MetalPhotonWeights = struct {
 
             for (0..num_levels) |lvl| {
                 converters[lvl] = try core_b.reserveConverter(cfg, lvl);
-                decoders[lvl] = try core_b.reserveStack(allocator, cfg);
+                decoders[lvl] = try core_b.reserveStack(allocator, cfg, cfg.decLayersAt(lvl));
                 dec_init += 1;
             }
 

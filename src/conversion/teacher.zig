@@ -205,7 +205,7 @@ pub const TeacherConfig = struct {
         }
         switch (self.rope_scaling.kind) {
             .none => {},
-            .linear => {
+            .linear, .nyquist_stride => {
                 if (!std.math.isFinite(self.rope_scaling.factor) or self.rope_scaling.factor <= 0.0) {
                     return error.UnsupportedRopeConfig;
                 }

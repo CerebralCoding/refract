@@ -180,7 +180,15 @@ pub const TransformerStackWeights = struct {
     final_norm: HostTensor, // [D]
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!TransformerStackWeights {
-        const layers = try allocator.alloc(TransformerLayerWeights, cfg.n_layers);
+        return allocZeroedWithLayers(allocator, cfg, cfg.n_layers);
+    }
+
+    pub fn allocZeroedWithLayers(
+        allocator: std.mem.Allocator,
+        cfg: *const PhotonConfig,
+        n_layers: usize,
+    ) Error!TransformerStackWeights {
+        const layers = try allocator.alloc(TransformerLayerWeights, n_layers);
         var initialized: usize = 0;
         errdefer {
             for (layers[0..initialized]) |*layer| layer.deinit();
@@ -434,11 +442,11 @@ pub const LevelWeights = struct {
     ) Error!LevelWeights {
         var chunker = try ChunkerWeights.allocZeroed(allocator, cfg, lvl);
         errdefer chunker.deinit();
-        var encoder = try TransformerStackWeights.allocZeroed(allocator, cfg);
+        var encoder = try TransformerStackWeights.allocZeroedWithLayers(allocator, cfg, cfg.encLayersAt(lvl));
         errdefer encoder.deinit();
         var converter = try ConverterWeights.allocZeroed(allocator, cfg, lvl);
         errdefer converter.deinit();
-        var decoder = try TransformerStackWeights.allocZeroed(allocator, cfg);
+        var decoder = try TransformerStackWeights.allocZeroedWithLayers(allocator, cfg, cfg.decLayersAt(lvl));
         errdefer decoder.deinit();
         return .{
             .chunker = chunker,

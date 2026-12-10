@@ -236,9 +236,12 @@ pub const CheckpointWriter = struct {
         }
 
         const has_vision = self.vision != null;
+        const has_nope_mask = self.meta.hasAnyNopeMask();
         const meta_offset: u64 = schema.FIXED_HEADER_SIZE;
         const lm_meta_size: u64 = schema.META_BASE_SIZE + @as(u64, self.meta.num_levels) * schema.LEVEL_META_SIZE;
-        const meta_size: u64 = lm_meta_size + (if (has_vision) @as(u64, schema.VISION_HEADER_SIZE) else 0);
+        const vision_meta_size: u64 = if (has_vision) schema.VISION_HEADER_SIZE else 0;
+        const nope_meta_size: u64 = if (has_nope_mask) @as(u64, self.meta.num_levels) * schema.NOPE_MASK_PER_LEVEL_BYTES else 0;
+        const meta_size: u64 = lm_meta_size + vision_meta_size + nope_meta_size;
         const table_offset = std.math.add(u64, meta_offset, meta_size) catch return error.IntegerOverflow;
         const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
         const payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
@@ -256,6 +259,8 @@ pub const CheckpointWriter = struct {
         if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
         if (self.meta.has_qkv_bias) flags |= schema.FLAG_HAS_QKV_BIAS;
         if (self.meta.has_qk_norm) flags |= schema.FLAG_HAS_QK_NORM;
+        if (has_nope_mask) flags |= schema.FLAG_HAS_NOPE_MASK;
+        if (self.meta.use_stride_rope) flags |= schema.FLAG_HAS_STRIDE_ROPE;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -332,6 +337,16 @@ pub const CheckpointWriter = struct {
             writeU32Le(out, voff + 72, vh.vision_start_token_id);
             writeU32Le(out, voff + 76, vh.vision_end_token_id);
             // voff + 80..96 already zero-initialized
+        }
+
+        // Section B3: Optional Per-Stack NoPE Bitmasks (`16 * L` bytes, iff FLAG_HAS_NOPE_MASK)
+        if (has_nope_mask) {
+            const noff_base: usize = meta_off + @as(usize, @intCast(lm_meta_size + vision_meta_size));
+            for (0..self.meta.num_levels) |lvl| {
+                const noff = noff_base + lvl * schema.NOPE_MASK_PER_LEVEL_BYTES;
+                writeU64Le(out, noff + 0, self.meta.levels[lvl].enc_nope_mask);
+                writeU64Le(out, noff + 8, self.meta.levels[lvl].dec_nope_mask);
+            }
         }
 
         // Section C: Tensor Directory Table + Section D: 64-byte aligned Payload
@@ -582,6 +597,14 @@ pub const CheckpointReader = struct {
 
     pub fn hasQkNorm(self: *const CheckpointReader) bool {
         return self.validated.meta.has_qk_norm;
+    }
+
+    pub fn hasNopeMask(self: *const CheckpointReader) bool {
+        return (self.validated.header.flags & schema.FLAG_HAS_NOPE_MASK) != 0;
+    }
+
+    pub fn hasStrideRope(self: *const CheckpointReader) bool {
+        return self.validated.meta.use_stride_rope;
     }
 
     pub fn hasVision(self: *const CheckpointReader) bool {

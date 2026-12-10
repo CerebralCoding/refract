@@ -113,6 +113,21 @@ pub fn decodeLocalChunk(
     d_dec: usize,
     out_chunk: []f32,
 ) Error!void {
+    return decodeLocalChunkWithMask(allocator, cfg, dec_stack, prefix, history, prefix_len, num_outputs, d_dec, 0, out_chunk);
+}
+
+pub fn decodeLocalChunkWithMask(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    dec_stack: *const weights_mod.TransformerStackWeights,
+    prefix: []const f32,
+    history: []const f32,
+    prefix_len: usize,
+    num_outputs: usize,
+    d_dec: usize,
+    nope_mask: u64,
+    out_chunk: []f32,
+) Error!void {
     std.debug.assert(num_outputs >= 1);
     std.debug.assert(prefix.len == prefix_len * d_dec);
     std.debug.assert(history.len == (num_outputs - 1) * d_dec);
@@ -130,7 +145,7 @@ pub fn decodeLocalChunk(
     }
 
     // Local decoder RoPE ALWAYS resets to position 0 at every chunk boundary (PHOTON_SPEC §3.1).
-    try ops.transformerStackForward(allocator, cfg, dec_stack, local_in, local_len, 0, local_out);
+    try ops.transformerStackForwardWithRope(allocator, cfg, dec_stack, local_in, local_len, 0, nope_mask, .{}, local_out);
 
     // Discard redundant prefix positions `[0 .. R_l - 2]`, retain `[R_l - 1 .. R_l + num_outputs - 2]`.
     const start_off = (prefix_len - 1) * d_dec;
@@ -257,13 +272,15 @@ pub fn forward(
                 agg_slice,
             );
 
-            try ops.transformerStackForward(
+            try ops.transformerStackForwardWithRope(
                 allocator,
                 cfg,
                 &weights.levels[lvl].encoder,
                 agg_slice,
                 num_full,
                 0,
+                cfg.enc_nope_mask[lvl],
+                cfg.encRopeScalingAt(lvl),
                 enc_slice,
             );
             if (lvl == num_levels - 1 and use_lightning_indexer and indexer_scores.len > 0) {
@@ -380,8 +397,8 @@ pub fn forward(
                         // Materialize all unique eligible historical blocks `0 .. max_elig - 1` once.
                         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
                         const layer_stride = max_elig * meta_size * kv_dim;
-                        recall_k_buf = try allocator.alloc(f32, cfg.n_layers * layer_stride);
-                        recall_v_buf = try allocator.alloc(f32, cfg.n_layers * layer_stride);
+                        recall_k_buf = try allocator.alloc(f32, cfg.decLayersAt(0) * layer_stride);
+                        recall_v_buf = try allocator.alloc(f32, cfg.decLayersAt(0) * layer_stride);
                         try ops.materializeContiguousRecallBlocksWithHalo(
                             allocator,
                             cfg,
@@ -441,7 +458,7 @@ pub fn forward(
                         &[_]f32{};
                     const out_g = x_hat_child[base * d_dec .. (base + m) * d_dec];
 
-                    try decodeLocalChunk(
+                    try decodeLocalChunkWithMask(
                         allocator,
                         cfg,
                         &weights.levels[lvl].decoder,
@@ -450,6 +467,7 @@ pub fn forward(
                         r_l,
                         m,
                         d_dec,
+                        cfg.dec_nope_mask[lvl],
                         out_g,
                     );
                 }

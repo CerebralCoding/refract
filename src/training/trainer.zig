@@ -88,7 +88,6 @@ pub fn initTrainablePhotonWeights(
     @memset(try w.indexer_w_head.asSliceMut(f32), 1.0 / @as(f32, @floatFromInt(cfg.lightning_indexer_heads)));
 
     const q_dim = cfg.n_heads * cfg.head_dim;
-    const stack_layers = cfg.n_layers;
 
     for (w.levels, 0..) |*lvl_w, lvl| {
         const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
@@ -111,8 +110,9 @@ pub fn initTrainablePhotonWeights(
             },
         }
 
+        const enc_layers = cfg.encLayersAt(lvl);
         for (lvl_w.encoder.layers) |*layer| {
-            try initLayerWeightsForTraining(layer, cfg.d_model, q_dim, cfg.d_ff, stack_layers, &rng);
+            try initLayerWeightsForTraining(layer, cfg.d_model, q_dim, cfg.d_ff, enc_layers, &rng);
         }
         @memset(try lvl_w.encoder.final_norm.asSliceMut(f32), 1.0);
 
@@ -120,8 +120,9 @@ pub fn initTrainablePhotonWeights(
         fillNormal(try lvl_w.converter.weight.asSliceMut(f32), &rng, conv_scale);
         @memset(try lvl_w.converter.bias.asSliceMut(f32), 0.0);
 
+        const dec_layers = cfg.decLayersAt(lvl);
         for (lvl_w.decoder.layers) |*layer| {
-            try initLayerWeightsForTraining(layer, cfg.d_model, q_dim, cfg.d_ff, stack_layers, &rng);
+            try initLayerWeightsForTraining(layer, cfg.d_model, q_dim, cfg.d_ff, dec_layers, &rng);
         }
         @memset(try lvl_w.decoder.final_norm.asSliceMut(f32), 1.0);
     }

@@ -819,7 +819,7 @@ test "RFRT strict anti-spoofing: all vision guards verified negatively" {
 
         const bad_flag = try buildRawCheckpoint(testing.allocator, lm_meta, .{
             .version = model.FORMAT_VERSION,
-            .flags = model.FLAG_HAS_VISION_TOWER | (1 << 3),
+            .flags = model.FLAG_HAS_VISION_TOWER | (1 << 5),
             .vision_bytes = vh_bytes,
             .entries = mm_entries,
         });

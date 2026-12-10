@@ -12,6 +12,7 @@ pub const FIXED_HEADER_SIZE = schema.FIXED_HEADER_SIZE;
 pub const META_BASE_SIZE = schema.META_BASE_SIZE;
 pub const LEVEL_META_SIZE = schema.LEVEL_META_SIZE;
 pub const VISION_HEADER_SIZE = schema.VISION_HEADER_SIZE;
+pub const NOPE_MASK_PER_LEVEL_BYTES = schema.NOPE_MASK_PER_LEVEL_BYTES;
 pub const PAYLOAD_ALIGNMENT = schema.PAYLOAD_ALIGNMENT;
 pub const SHA256_SIZE = schema.SHA256_SIZE;
 pub const ARCH_TAG = schema.ARCH_TAG;
@@ -25,6 +26,8 @@ pub const UNUSED_VISION_TOKEN_ID = schema.UNUSED_VISION_TOKEN_ID;
 pub const FLAG_HAS_VISION_TOWER = schema.FLAG_HAS_VISION_TOWER;
 pub const FLAG_HAS_QKV_BIAS = schema.FLAG_HAS_QKV_BIAS;
 pub const FLAG_HAS_QK_NORM = schema.FLAG_HAS_QK_NORM;
+pub const FLAG_HAS_NOPE_MASK = schema.FLAG_HAS_NOPE_MASK;
+pub const FLAG_HAS_STRIDE_ROPE = schema.FLAG_HAS_STRIDE_ROPE;
 pub const KNOWN_FLAGS_MASK = schema.KNOWN_FLAGS_MASK;
 
 pub const ModelIoError = schema.ModelIoError;

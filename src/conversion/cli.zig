@@ -11,6 +11,8 @@ const teacher = conversion.teacher;
 const conv_init = conversion.init;
 const calibrate = conversion.calibrate;
 const metal_distill = conversion.metal_distill;
+const wsp = conversion.wsp;
+const lora = conversion.lora;
 
 const Backend = enum {
     metal,
@@ -105,6 +107,22 @@ const CliOptions = struct {
     fetch_wikitext_pages: usize = 0,
     fetch_fineweb_pages: usize = 0,
     fetch_only: bool = false,
+    // Track F: Streaming WSP Stage A + Offline Teacher Top-K Cache + Frozen-Backbone LoRA
+    wsp_init: bool = false,
+    wsp_cal_tokens: usize = 4096,
+    dec1_layers: ?usize = null,
+    enc2_layers: ?usize = null,
+    enc1_layers: ?usize = null,
+    dec2_layers: ?usize = null,
+    stride_rope: bool = false,
+    l1_chunker: photon.ChunkerType = .concat,
+    bos_sink_conv1: bool = true,
+    bos_token_id: ?u32 = null,
+    offline_teacher_cache: ?[]const u8 = null,
+    offline_cache_windows: usize = 0,
+    lora_rank: usize = 0,
+    lora_alpha: f32 = 16.0,
+    lora_lr_scale: f32 = 1.0,
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -398,6 +416,71 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.fetch_fineweb_pages = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--fetch-only")) {
             opts.fetch_only = true;
+        } else if (std.mem.eql(u8, arg, "--wsp-init")) {
+            opts.wsp_init = true;
+        } else if (std.mem.eql(u8, arg, "--wsp-cal-tokens")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.wsp_cal_tokens = try std.fmt.parseInt(usize, args[i], 10);
+            if (opts.wsp_cal_tokens < 64) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--dec1-layers")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.dec1_layers = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--enc2-layers")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.enc2_layers = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--enc1-layers")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.enc1_layers = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--dec2-layers")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.dec2_layers = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--stride-rope")) {
+            opts.stride_rope = true;
+        } else if (std.mem.eql(u8, arg, "--l1-chunker")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            if (std.mem.eql(u8, args[i], "concat")) {
+                opts.l1_chunker = .concat;
+            } else if (std.mem.eql(u8, args[i], "rmsnorm_linear") or std.mem.eql(u8, args[i], "rmsnorm-linear")) {
+                opts.l1_chunker = .rmsnorm_linear;
+            } else if (std.mem.eql(u8, args[i], "linear")) {
+                opts.l1_chunker = .linear;
+            } else {
+                return error.InvalidArguments;
+            }
+        } else if (std.mem.eql(u8, arg, "--bos-sink-conv1")) {
+            opts.bos_sink_conv1 = true;
+        } else if (std.mem.eql(u8, arg, "--no-bos-sink-conv1")) {
+            opts.bos_sink_conv1 = false;
+        } else if (std.mem.eql(u8, arg, "--bos-token-id")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.bos_token_id = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--offline-teacher-cache")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.offline_teacher_cache = args[i];
+        } else if (std.mem.eql(u8, arg, "--offline-cache-windows")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.offline_cache_windows = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--lora-rank")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.lora_rank = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--lora-alpha")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.lora_alpha = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--lora-lr-scale")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.lora_lr_scale = try std.fmt.parseFloat(f32, args[i]);
         } else {
             return error.InvalidArguments;
         }
@@ -508,37 +591,7 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
 }
 
 fn configsCompatible(loaded: photon.PhotonConfig, target: photon.PhotonConfig) bool {
-    if (loaded.vocab_size != target.vocab_size or
-        loaded.d_0_enc != target.d_0_enc or
-        loaded.d_model != target.d_model or
-        loaded.d0Dec() != target.d0Dec() or
-        loaded.d_ff != target.d_ff or
-        loaded.n_heads != target.n_heads or
-        loaded.n_kv_heads != target.n_kv_heads or
-        loaded.head_dim != target.head_dim or
-        loaded.n_layers != target.n_layers or
-        loaded.num_levels != target.num_levels or
-        loaded.start_latent_mode != target.start_latent_mode or
-        loaded.local_swa_window != target.local_swa_window)
-    {
-        return false;
-    }
-    if (loaded.lightning_indexer_dim != target.lightning_indexer_dim or
-        loaded.lightning_indexer_heads != target.lightning_indexer_heads or
-        loaded.has_qkv_bias != target.has_qkv_bias or
-        loaded.has_qk_norm != target.has_qk_norm)
-    {
-        return false;
-    }
-    for (0..loaded.num_levels) |lvl| {
-        if (loaded.chunk_sizes[lvl] != target.chunk_sizes[lvl] or
-            loaded.prefix_lens[lvl] != target.prefix_lens[lvl] or
-            loaded.chunkerTypeAt(lvl) != target.chunkerTypeAt(lvl))
-        {
-            return false;
-        }
-    }
-    return true;
+    return conversion.configsCompatible(loaded, target);
 }
 
 /// Benchmarks exact 1-step CPU vs Metal FP32 GPU vs Metal BF16-NAX GPU (CE, Full-KL, Top-64 KL, Stage-0 Hidden) throughput.
@@ -909,7 +962,15 @@ pub fn main(init: std.process.Init) !void {
             \\  --train-precision <bf16-nax|f32>  Metal training precision (default: bf16-nax, auto-fallback to f32)
             \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT checkpoint
             \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b|smol3b>  Target PHOTON preset (default: auto)
-            \\  --layer-map <sequential|unet>  L=2 teacher layer map (default: sequential)
+            \\  --layer-map <sequential|unet|asymmetric|full-dec1>  L=2 teacher layer map (default: sequential)
+            \\  --wsp-init                     Run Streaming 1-Layer-at-a-Time WSP Stage A compiler (BI + Retrieval + Dual Ridge + BOS-sink)
+            \\  --wsp-cal-tokens <N>           Calibration tokens for --wsp-init (default: 4096)
+            \\  --dec1-layers / --enc2-layers / --enc1-layers / --dec2-layers <N>  Explicit asymmetric stack layer counts
+            \\  --stride-rope                  Enable Nyquist-clamped cumulative-stride RoPE on enc[l]
+            \\  --l1-chunker <concat|rmsnorm_linear|linear>  Level-1 chunker type (default: concat)
+            \\  --bos-sink-conv1 / --no-bos-sink-conv1  Zero-shock BOS-sink conv[1] init (default: ON in --wsp-init)
+            \\  --offline-teacher-cache <path> Compact RFTK v1 top-K teacher cache (streams 1 layer at a time, then frees teacher!)
+            \\  --lora-rank <R> / --lora-alpha <F> / --lora-lr-scale <S>  Frozen-backbone FP32 LoRA folded cleanly into RFRT v1 at export
             \\  --swa-window <W>               dec[1] split-region SWA window (required > 0; default: 128)
             \\  --sparse-recall-k <K>          Lightning-Indexer-routed sparse fine-block recall top-K (1..64; default: 4; 0 allowed for eval ablation)
             \\  --needle-eval                  Run 64-trial held-out Exact Verbatim Needle-in-a-Haystack eval (distance 256..400 >> W=128)
@@ -1019,6 +1080,12 @@ pub fn main(init: std.process.Init) !void {
         }
         try out.flush();
         if (opts.fetch_only) return;
+    }
+
+    // Track F Streaming WSP / Offline-Teacher / Frozen-Backbone LoRA fast path (O(1 layer) teacher UMA!)
+    if (opts.wsp_init or opts.offline_teacher_cache != null or opts.lora_rank > 0) {
+        try runWspPipeline(gpa, io, opts, out);
+        return;
     }
 
     const num_threads = if (opts.threads > 0) opts.threads else teacher.defaultThreadCount(16);
@@ -2489,14 +2556,17 @@ fn runNeedleAudit(
     );
     defer trial_set.deinit();
 
-    var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecision(
+    const frozen_mask = calibrate.TrainableMask{};
+    const eval_prec: metal_distill.TrainPrecision = if (weights.totalParams() > 2_000_000_000 and train_kernels.hasBf16Nax()) .bf16_nax else .f32;
+    var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecisionAndMask(
         allocator,
         device,
         train_kernels,
         photon_kernels,
         null,
         weights.config,
-        .f32,
+        eval_prec,
+        &frozen_mask,
     );
     defer eval_eng.deinit();
     try eval_eng.uploadWeights(weights);
@@ -2505,11 +2575,12 @@ fn runNeedleAudit(
     const m = try metal_distill.evalNeedleTrialsMetal(&eval_eng, trial_set.trials, 4, eff_k);
     const router_mode: []const u8 = if (eff_k > 0) "lightning" else "none";
 
-    try out.print("\n=== Exact Verbatim Needle-in-a-Haystack / Copy Probe (T={d}, W={d}, sparse_k={d}, router={s}, Exact FP32) ===\n", .{
+    try out.print("\n=== Exact Verbatim Needle-in-a-Haystack / Copy Probe (T={d}, W={d}, sparse_k={d}, router={s}, {s}) ===\n", .{
         seq_len,
         weights.config.local_swa_window,
         eff_k,
         router_mode,
+        eval_prec.name(),
     });
     try out.print("  trials={d} answer_tokens={d} distance_tokens=[{d}..{d}] (mean={d:.1} >> W={d})\n", .{
         m.num_trials,
@@ -2527,5 +2598,372 @@ fn runNeedleAudit(
         m.routing_hit_rate * 100.0,
     });
     try out.print("  needle_eval_elapsed_s        : {d:.2}s\n\n", .{formatSec(nowNs() -| t0)});
+    try out.flush();
+}
+
+/// Dedicated Streaming WSP Stage A + Offline-Teacher Top-K Cache + Frozen-Backbone LoRA Stage B
+/// pipeline. Never loads a full multi-GiB dense teacher into RAM simultaneously!
+fn runWspPipeline(
+    gpa: std.mem.Allocator,
+    io: Io,
+    opts: CliOptions,
+    out: *Io.Writer,
+) !void {
+    const t_pipeline_start = nowNs();
+    const num_threads = if (opts.threads > 0) opts.threads else teacher.defaultThreadCount(16);
+    const val_corpus_dir = opts.val_corpus_dir orelse opts.corpus_dir;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var train_kernels = try metal.TrainKernelLib.init(&device);
+    defer train_kernels.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    const effective_precision = metal_distill.TrainPrecision.resolve(opts.train_precision, &train_kernels);
+
+    // 1. Open tokenizer & read ONLY `config.json` (< 2 KB)
+    const cfg_and_tok = blk: {
+        var hf_dir = try Io.Dir.cwd().openDir(io, opts.hf_dir, .{});
+        defer hf_dir.close(io);
+        const cfg_bytes = try hf_dir.readFileAlloc(io, "config.json", gpa, .unlimited);
+        defer gpa.free(cfg_bytes);
+        const parsed_cfg = try teacher.TeacherConfig.parseConfigJson(gpa, cfg_bytes);
+        const loaded_tok = try model.BpeTokenizer.openFile(gpa, hf_dir, io, "tokenizer.json");
+        break :blk .{ .t_cfg = parsed_cfg, .tok = loaded_tok };
+    };
+    const t_cfg = cfg_and_tok.t_cfg;
+    var tok = cfg_and_tok.tok;
+    defer tok.deinit();
+    const unified_tok = model.Tokenizer{ .bpe = tok };
+    const bos_id: u32 = opts.bos_token_id orelse tok.bosId() orelse tok.eosId() orelse 0;
+    const max_seq_len_u32: u32 = @intCast(t_cfg.max_position_embeddings);
+
+    try out.print("=== Refract WSP Compiler Pipeline (Metal {s}, {s}) ===\n", .{
+        effective_precision.name(),
+        device.info.name(),
+    });
+    try out.print("hf_dir={s} | layer_map={s} | stride_rope={} | l1_chunker={s} | bos_sink={} (bos_id={d}) | lora_r={d}\n", .{
+        opts.hf_dir,
+        opts.layer_map.name(),
+        opts.stride_rope,
+        @tagName(opts.l1_chunker),
+        opts.bos_sink_conv1,
+        bos_id,
+        opts.lora_rank,
+    });
+    try out.flush();
+
+    // 2. Load & tokenize train and held-out validation splits
+    const train_tokens: []u32 = if (opts.eval_only and opts.resume_path != null)
+        try gpa.alloc(u32, 0)
+    else
+        try calibrate.loadWikiTextSplitParallel(gpa, io, opts.corpus_dir, "train_", &tok, num_threads);
+    defer gpa.free(train_tokens);
+    const val_tokens = try calibrate.loadWikiTextSplitParallel(gpa, io, val_corpus_dir, "val_", &tok, num_threads);
+    defer gpa.free(val_tokens);
+
+    const train_windows = try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, opts.train_windows_cap);
+    defer gpa.free(train_windows);
+    const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
+    defer gpa.free(val_windows);
+
+    try out.print("[1/4] Tokenized corpus: train={d} tok ({d} win x {d}) | val={d} tok ({d} win x {d})\n", .{
+        train_tokens.len,
+        train_windows.len,
+        opts.seq_len,
+        val_tokens.len,
+        val_windows.len,
+        opts.eval_seq_len,
+    });
+    try out.flush();
+
+    // 3. Stage A: Streaming 1-Layer-at-a-Time WSP Init OR --resume
+    var weights: photon.PhotonWeights = undefined;
+    var peak_stage_a_gpu: u64 = 0;
+    if (opts.resume_path) |rp| {
+        var loaded = try generation.loadWeightsFromFile(gpa, Io.Dir.cwd(), io, rp);
+        errdefer loaded.deinit();
+        weights = loaded.weights;
+        if (opts.sparse_recall_k_explicit) {
+            weights.config.sparse_recall_top_k = opts.sparse_recall_k;
+        }
+        try out.print("[2/4] Resumed {s} (params={d})\n", .{ rp, weights.totalParams() });
+        try out.flush();
+    } else {
+        const cal_source = if (train_windows.len > 0) train_windows else val_windows;
+        var wsp_rep = try wsp.runStreamingWspInit(
+            gpa,
+            io,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            opts.hf_dir,
+            cal_source,
+            .{
+                .preset = opts.preset,
+                .layer_map_mode = opts.layer_map,
+                .overrides = .{
+                    .enc1_layers = opts.enc1_layers,
+                    .enc2_layers = opts.enc2_layers,
+                    .dec2_layers = opts.dec2_layers,
+                    .dec1_layers = opts.dec1_layers,
+                    .level1_chunker_type = opts.l1_chunker,
+                    .use_stride_rope = opts.stride_rope,
+                },
+                .swa_window = opts.swa_window,
+                .sparse_recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else photon.DEFAULT_SPARSE_RECALL_TOP_K,
+                .indexer_dim = opts.indexer_dim,
+                .indexer_heads = opts.indexer_heads,
+                .lambda_rel = opts.ridge_lambda,
+                .bos_sink_conv1 = opts.bos_sink_conv1,
+                .bos_token_id = bos_id,
+                .seed = opts.seed,
+                .num_threads = num_threads,
+                .precision = effective_precision,
+                .max_cal_tokens = opts.wsp_cal_tokens,
+            },
+            out,
+        );
+        peak_stage_a_gpu = wsp_rep.peak_gpu_allocated_bytes;
+        weights = wsp_rep.weights;
+        wsp_rep.deinitMeta(gpa);
+    }
+    defer weights.deinit();
+
+    // Step-0 held-out validation eval (masked frozen precision so 8B fits in < 18 GiB!)
+    const frozen_mask = calibrate.TrainableMask{};
+    const eval_prec: metal_distill.TrainPrecision = if (weights.totalParams() > 2_000_000_000 and train_kernels.hasBf16Nax()) .bf16_nax else .f32;
+    const step0_eval = blk: {
+        var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecisionAndMask(
+            gpa,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            weights.config,
+            eval_prec,
+            &frozen_mask,
+        );
+        defer eval_eng.deinit();
+        try eval_eng.uploadWeights(&weights);
+        break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 4);
+    };
+    try out.print(
+        "[2/4] Step-0 WSP Held-Out Eval ({s}): params={d} val_nll_{d}={d:.4} val_ppl_{d}={d:.3} val_lrec={d:.4} | stageA_peak_gpu={d:.2} GiB\n",
+        .{
+            eval_prec.name(),
+            weights.totalParams(),
+            opts.eval_seq_len,
+            step0_eval.token_nll,
+            opts.eval_seq_len,
+            step0_eval.perplexity,
+            step0_eval.rec_loss,
+            @as(f64, @floatFromInt(peak_stage_a_gpu)) / (1024.0 * 1024.0 * 1024.0),
+        },
+    );
+    try out.flush();
+
+    // 4. Optional Stage B: Offline Teacher Top-K Cache + Frozen-Backbone LoRA Polish
+    const stage_b_steps: usize = if (opts.eval_only) 0 else if (opts.steps_override) |n| n else if (opts.phase1_steps_explicit) opts.phase1_steps else opts.phase1_steps;
+    if (!opts.eval_only and stage_b_steps > 0) {
+        var offline_reader_opt: ?lora.OfflineTopKCacheReader = null;
+        defer if (offline_reader_opt) |*r| r.deinit();
+
+        const cache_wins: []const []const u32 = if (opts.offline_cache_windows > 0 and opts.offline_cache_windows < train_windows.len)
+            train_windows[0..opts.offline_cache_windows]
+        else
+            train_windows;
+
+        if (opts.offline_teacher_cache) |cache_path| {
+            // Try opening existing cache first; if missing or mismatched, stream teacher once to generate it!
+            offline_reader_opt = lora.OfflineTopKCacheReader.open(
+                gpa,
+                io,
+                cache_path,
+                weights.config.vocab_size,
+                opts.seq_len,
+                opts.kl_topk,
+            ) catch |err| blk_gen: {
+                try out.print("[3/4] Generating offline top-K cache ({s}) due to {s}...\n", .{ cache_path, @errorName(err) });
+                try out.flush();
+                try lora.generateOfflineTopKCacheStreaming(
+                    gpa,
+                    io,
+                    &device,
+                    &train_kernels,
+                    &photon_kernels,
+                    opts.hf_dir,
+                    cache_wins,
+                    opts.kl_topk,
+                    opts.distill_temp,
+                    effective_precision,
+                    cache_path,
+                    out,
+                );
+                break :blk_gen try lora.OfflineTopKCacheReader.open(
+                    gpa,
+                    io,
+                    cache_path,
+                    weights.config.vocab_size,
+                    opts.seq_len,
+                    opts.kl_topk,
+                );
+            };
+        }
+
+        const train_mask = if (opts.freeze_backbone or opts.lora_rank > 0)
+            calibrate.TrainableMask.armBAdaptersOnly(&weights.config)
+        else
+            calibrate.TrainableMask.armCSelectiveUnfreeze(&weights.config);
+
+        const distill_loss_cfg = calibrate.DistillLossConfig{
+            .lambda_ce = opts.lambda_ce,
+            .lambda_kl = if (offline_reader_opt != null) opts.lambda_kl else 0.0,
+            .temperature = opts.distill_temp,
+            .loss_cfg = .{
+                .alpha = opts.alpha,
+                .stop_grad_target = true,
+                .rec_loss_mode = opts.rec_loss_mode,
+                .rec_ema_decay = opts.rec_ema_decay,
+            },
+        };
+        const log_ev = if (opts.log_every > 0) opts.log_every else @max(stage_b_steps / 10, 1);
+        const eval_ev = if (opts.eval_every > 0) opts.eval_every else @max(stage_b_steps / 4, 1);
+
+        try out.print(
+            "[3/4] Stage B Polish ({s}, offline_cache={}, lora_r={d}): steps={d} batch={d} seq={d} lr={d:.5} lambda_ce={d:.2} lambda_kl={d:.2}\n",
+            .{
+                effective_precision.name(),
+                offline_reader_opt != null,
+                opts.lora_rank,
+                stage_b_steps,
+                opts.batch_size,
+                opts.seq_len,
+                opts.adapter_lr,
+                distill_loss_cfg.lambda_ce,
+                distill_loss_cfg.lambda_kl,
+            },
+        );
+        try out.flush();
+
+        const b_sum = try metal_distill.calibratePhotonMetal(
+            gpa,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            &weights,
+            train_mask,
+            cache_wins,
+            null, // ZERO co-resident teacher!
+            null,
+            val_windows,
+            .{
+                .steps = stage_b_steps,
+                .batch_size = opts.batch_size,
+                .seed = opts.seed + 300,
+                .adapter_lr = opts.adapter_lr,
+                .min_lr = opts.adapter_lr * 0.1,
+                .backbone_lr_scale = 0.0,
+                .vocab_lr_scale = 0.0,
+                .indexer_lr_scale = opts.indexer_lr_scale,
+                .indexer_loss_weight = 0.0,
+                .indexer_prose_loss_weight = 0.0,
+                .weight_decay = 0.01,
+                .grad_clip_norm = 1.0,
+                .warmup_steps = @max(stage_b_steps / 10, 1),
+                .distill = distill_loss_cfg,
+                .log_every = log_ev,
+                .eval_every = eval_ev,
+                .eval_batch_size = 4,
+                .precision = effective_precision,
+                .kl_mode = .topk64,
+                .kl_topk = opts.kl_topk,
+                .rec_scheduled_p = opts.rec_scheduled_p,
+                .lora_cfg = .{
+                    .rank = opts.lora_rank,
+                    .alpha = opts.lora_alpha,
+                    .lr_scale = opts.lora_lr_scale,
+                    .seed = opts.seed + 777,
+                },
+                .offline_topk_cache = if (offline_reader_opt) |*r| r else null,
+            },
+            out,
+        );
+        const b_tps = if (b_sum.elapsed_ns > 0) @as(f64, @floatFromInt(b_sum.tokens_processed)) / formatSec(b_sum.elapsed_ns) else 0.0;
+        try out.print(
+            "[3/4] Stage B Done: tokens={d} val_nll_{d}={d:.4} val_ppl_{d}={d:.3} val_lrec={d:.4} ({d:.2}s, {d:.0} tok/s)\n",
+            .{ b_sum.tokens_processed, opts.eval_seq_len, b_sum.val_eval.token_nll, opts.eval_seq_len, b_sum.val_eval.perplexity, b_sum.val_eval.rec_loss, formatSec(b_sum.elapsed_ns), b_tps },
+        );
+        try out.flush();
+    }
+
+    // 5. Export validated RFRT v1 checkpoint (with folded LoRA weights — zero runtime overhead!)
+    if (!opts.no_export) {
+        const out_fname = opts.out_name orelse "photon-wsp.rfrt";
+        const exp = try conv_init.exportConvertedCheckpointFile(gpa, io, &weights, opts.out_dir, out_fname, opts.seed + 401, max_seq_len_u32);
+        const hex = exp.formatHex();
+        try out.print(
+            "[4/4] Exported RFRT v1: {s}/{s} ({d} bytes, {d} params, sha256={s})\n",
+            .{ opts.out_dir, out_fname, exp.byte_size, exp.total_params, hex[0..64] },
+        );
+        try out.flush();
+    }
+
+    // 6. Optional long-context eval (val_ppl_512 + 192-tok RecGen agree) & NIAH (no teacher required!)
+    if (opts.long_eval) {
+        const long_wins = try calibrate.buildPackedWindows(gpa, val_tokens, opts.long_eval_seq_len, opts.long_eval_seq_len, 16);
+        defer gpa.free(long_wins);
+        if (long_wins.len > 0) {
+            var eval_eng = try metal_distill.MetalDistillEngine.initWithPrecisionAndMask(
+                gpa,
+                &device,
+                &train_kernels,
+                &photon_kernels,
+                null,
+                weights.config,
+                eval_prec,
+                &frozen_mask,
+            );
+            defer eval_eng.deinit();
+            try eval_eng.uploadWeights(&weights);
+            const le = try eval_eng.evalWindowsMetal(long_wins, .{ .alpha = opts.alpha, .stop_grad_target = true }, 2);
+            try out.print(
+                "[Long-Eval] T={d} ({d} win): val_nll_{d}={d:.4} val_ppl_{d}={d:.3} val_lrec={d:.4}\n",
+                .{ opts.long_eval_seq_len, long_wins.len, opts.long_eval_seq_len, le.token_nll, opts.long_eval_seq_len, le.perplexity, le.rec_loss },
+            );
+        }
+        const prompt_ids = try tok.encode(gpa, opts.prompt);
+        defer gpa.free(prompt_ids);
+        const drift = try metal_distill.measureRolloutDriftMetal(
+            gpa,
+            &device,
+            &photon_kernels,
+            &weights,
+            prompt_ids,
+            .hier_gen,
+            .rec_gen,
+            opts.long_drift_tokens,
+            .{ .mode = .greedy },
+        );
+        try out.print(
+            "[Long-Eval] RecGen drift ({d} tok): agree={d:.1}% mean_kl={d:.4} first_div={any}\n",
+            .{ opts.long_drift_tokens, drift.token_agreement_rate * 100.0, drift.mean_kl_divergence, drift.first_token_divergence_step },
+        );
+        try out.flush();
+    }
+
+    if (opts.needle_eval) {
+        try runNeedleAudit(gpa, &device, &train_kernels, &photon_kernels, &weights, &unified_tok, val_tokens, opts, out);
+    }
+
+    try out.print(
+        "WSP Pipeline Complete: total_wall={d:.2}s | peak_device_alloc={d:.2} GiB | live_buffers={d}\n",
+        .{
+            formatSec(nowNs() -| t_pipeline_start),
+            @as(f64, @floatFromInt(device.accounting.peak_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            device.accounting.live_buffer_count,
+        },
+    );
     try out.flush();
 }

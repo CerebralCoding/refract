@@ -145,17 +145,6 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         .zeros => 0,
     };
 
-    const stack_params = try stackParamCountEx(
-        cfg.d_model,
-        cfg.d_ff,
-        cfg.n_heads,
-        cfg.n_kv_heads,
-        cfg.head_dim,
-        cfg.n_layers,
-        cfg.has_qkv_bias,
-        cfg.has_qk_norm,
-    );
-
     var levels: [MAX_LEVELS]LevelParamCounts = @splat(.{});
     var levels_sum: u64 = 0;
 
@@ -166,16 +155,36 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
             cfg.chunkerInputDim(lvl),
             cfg.d_model,
         );
+        const enc_params = try stackParamCountEx(
+            cfg.d_model,
+            cfg.d_ff,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.encLayersAt(lvl),
+            cfg.has_qkv_bias,
+            cfg.has_qk_norm,
+        );
         const cv = try converterParamCount(
             cfg.d_model,
             cfg.decoderDimAt(lvl),
             cfg.prefix_lens[lvl],
         );
+        const dec_params = try stackParamCountEx(
+            cfg.d_model,
+            cfg.d_ff,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.decLayersAt(lvl),
+            cfg.has_qkv_bias,
+            cfg.has_qk_norm,
+        );
         levels[lvl] = .{
             .chunker = ch,
-            .encoder = stack_params,
+            .encoder = enc_params,
             .converter = cv,
-            .decoder = stack_params,
+            .decoder = dec_params,
         };
         levels_sum = try addChecked(levels_sum, try levels[lvl].subtotal());
     }

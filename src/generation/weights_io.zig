@@ -78,11 +78,19 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
     var chunk_sizes: [photon.MAX_LEVELS]u32 = @splat(0);
     var prefix_lens: [photon.MAX_LEVELS]u32 = @splat(0);
     var chunker_types: [photon.MAX_LEVELS]model.ChunkerType = @splat(.concat);
+    var enc_layers: [photon.MAX_LEVELS]u32 = @splat(0);
+    var dec_layers: [photon.MAX_LEVELS]u32 = @splat(0);
+    var enc_nope: [photon.MAX_LEVELS]u64 = @splat(0);
+    var dec_nope: [photon.MAX_LEVELS]u64 = @splat(0);
 
     for (0..cfg.num_levels) |lvl| {
         chunk_sizes[lvl] = try castU32(cfg.chunk_sizes[lvl]);
         prefix_lens[lvl] = try castU32(cfg.prefix_lens[lvl]);
         chunker_types[lvl] = toModelChunkerType(cfg.chunkerTypeAt(lvl));
+        enc_layers[lvl] = try castU32(cfg.encLayersAt(lvl));
+        dec_layers[lvl] = try castU32(cfg.decLayersAt(lvl));
+        enc_nope[lvl] = cfg.enc_nope_mask[lvl];
+        dec_nope[lvl] = cfg.dec_nope_mask[lvl];
     }
 
     return model.HierarchyMeta.initUniform(.{
@@ -94,7 +102,12 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
         .n_heads = try castU32(cfg.n_heads),
         .n_kv_heads = try castU32(cfg.n_kv_heads),
         .head_dim = try castU32(cfg.head_dim),
-        .n_layers = try castU32(cfg.n_layers),
+        .n_layers = enc_layers[0],
+        .enc_layers_per_level = enc_layers[0..cfg.num_levels],
+        .dec_layers_per_level = dec_layers[0..cfg.num_levels],
+        .enc_nope_masks = enc_nope[0..cfg.num_levels],
+        .dec_nope_masks = dec_nope[0..cfg.num_levels],
+        .use_stride_rope = cfg.use_stride_rope,
         .chunk_sizes = chunk_sizes[0..cfg.num_levels],
         .prefix_lens = prefix_lens[0..cfg.num_levels],
         .chunker_types = chunker_types[0..cfg.num_levels],
@@ -125,10 +138,13 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
 
     const l0 = meta.levels[0];
     if (meta.dec_embed_dim != l0.hidden_dim) return error.IncompatibleHierarchyConfig;
-    if (l0.enc_layers != l0.dec_layers) return error.IncompatibleHierarchyConfig;
 
     var chunk_sizes: [photon.MAX_LEVELS]usize = @splat(0);
     var prefix_lens: [photon.MAX_LEVELS]usize = @splat(0);
+    var enc_layers: [photon.MAX_LEVELS]usize = @splat(0);
+    var dec_layers: [photon.MAX_LEVELS]usize = @splat(0);
+    var enc_nope: [photon.MAX_LEVELS]u64 = @splat(0);
+    var dec_nope: [photon.MAX_LEVELS]u64 = @splat(0);
     const higher_chunker_type: photon.ChunkerType = if (num_levels >= 2)
         toPhotonChunkerType(meta.levels[1].chunker_type)
     else
@@ -140,9 +156,7 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             lm.d_ff != l0.d_ff or
             lm.n_heads != l0.n_heads or
             lm.n_kv_heads != l0.n_kv_heads or
-            lm.head_dim != l0.head_dim or
-            lm.enc_layers != l0.enc_layers or
-            lm.dec_layers != l0.dec_layers)
+            lm.head_dim != l0.head_dim)
         {
             return error.IncompatibleHierarchyConfig;
         }
@@ -151,6 +165,10 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
         }
         chunk_sizes[lvl] = lm.chunk_size;
         prefix_lens[lvl] = lm.prefix_len;
+        enc_layers[lvl] = lm.enc_layers;
+        dec_layers[lvl] = lm.dec_layers;
+        enc_nope[lvl] = lm.enc_nope_mask;
+        dec_nope[lvl] = lm.dec_nope_mask;
     }
 
     return photon.PhotonConfig.initLevels(
@@ -165,7 +183,12 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             .n_heads = l0.n_heads,
             .n_kv_heads = l0.n_kv_heads,
             .head_dim = l0.head_dim,
-            .n_layers = l0.enc_layers,
+            .n_layers = l0.dec_layers,
+            .enc_layers = enc_layers[0..num_levels],
+            .dec_layers = dec_layers[0..num_levels],
+            .enc_nope_mask = enc_nope[0..num_levels],
+            .dec_nope_mask = dec_nope[0..num_levels],
+            .use_stride_rope = meta.use_stride_rope,
             .rope_theta = meta.rope_theta,
             .norm_eps = meta.norm_eps,
             .level1_chunker_type = toPhotonChunkerType(l0.chunker_type),

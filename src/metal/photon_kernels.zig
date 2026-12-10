@@ -76,6 +76,22 @@ pub const RopeScaledParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const BatchedRopeStrideParams = extern struct {
+    batch_size: u32,
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    pos_offset: u32,
+    rope_theta: f32,
+    rope_stride: f32,
+    dir: f32,
+};
+
+pub const AxpyParams = extern struct {
+    count: u32,
+    alpha: f32,
+};
+
 pub const ElementwiseParams = extern struct {
     count: u32,
     _pad: u32 = 0,
@@ -264,6 +280,8 @@ pub const RopeQkKvParams = extern struct {
     kv_pos_offset: u32,
     kv_cap: u32,
     rope_theta: f32,
+    rope_stride: f32 = 1.0,
+    _pad: u32 = 0,
 };
 
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
@@ -291,7 +309,9 @@ comptime {
     std.debug.assert(@sizeOf(CausalSdpaSwaRecallPrefillParams) == 48);
     std.debug.assert(@sizeOf(LightningIndexerParams) == 32);
     std.debug.assert(@sizeOf(ArgmaxParams) == 8);
-    std.debug.assert(@sizeOf(RopeQkKvParams) == 32);
+    std.debug.assert(@sizeOf(RopeQkKvParams) == 40);
+    std.debug.assert(@sizeOf(BatchedRopeStrideParams) == 32);
+    std.debug.assert(@sizeOf(AxpyParams) == 8);
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +327,7 @@ pub const TransformerLayerConfig = struct {
     norm_eps: f32,
     rope_theta: f32,
     rope_scaling: photon.RopeScaling = .{},
+    use_rope: bool = true,
 };
 
 pub const TransformerLayerBuffers = struct {
@@ -426,6 +447,8 @@ pub const PhotonKernelLib = struct {
     rope_qk_swa_ring_append_f32: Pipeline,
     rope_qk_kv_append_f32: Pipeline,
     rope_qk_kv_append_i8_f32: Pipeline,
+    batched_rope_stride_f32: Pipeline,
+    axpy_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!PhotonKernelLib {
         return initFromData(device, photon_ops_metallib_bytes);
@@ -553,6 +576,12 @@ pub const PhotonKernelLib = struct {
         var rope_qk_kv_append_i8_f32 = try library.createPipeline("rope_qk_kv_append_i8_f32");
         errdefer rope_qk_kv_append_i8_f32.deinit();
 
+        var batched_rope_stride_f32 = try library.createPipeline("batched_rope_stride_f32");
+        errdefer batched_rope_stride_f32.deinit();
+
+        var axpy_f32 = try library.createPipeline("axpy_f32");
+        errdefer axpy_f32.deinit();
+
         return .{
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
@@ -596,10 +625,14 @@ pub const PhotonKernelLib = struct {
             .rope_qk_swa_ring_append_f32 = rope_qk_swa_ring_append_f32,
             .rope_qk_kv_append_f32 = rope_qk_kv_append_f32,
             .rope_qk_kv_append_i8_f32 = rope_qk_kv_append_i8_f32,
+            .batched_rope_stride_f32 = batched_rope_stride_f32,
+            .axpy_f32 = axpy_f32,
         };
     }
 
     pub fn deinit(self: *PhotonKernelLib) void {
+        self.axpy_f32.deinit();
+        self.batched_rope_stride_f32.deinit();
         self.rope_qk_kv_append_i8_f32.deinit();
         self.rope_qk_kv_append_f32.deinit();
         self.rope_qk_swa_ring_append_f32.deinit();
@@ -1627,10 +1660,12 @@ pub const PhotonKernelLib = struct {
             enc.memoryBarrier();
         }
 
-        // 5-6. In-place RoPE on Q and K (independent; execute in parallel under concurrent encoder)
-        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-        try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-        enc.memoryBarrier();
+        // 5-6. In-place RoPE on Q and K (skipped cleanly on NoPE layers; supports Nyquist-clamped stride RoPE)
+        if (cfg.use_rope) {
+            try self.encodeRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodeRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
+            enc.memoryBarrier();
+        }
 
         // 7-8. GPU-side KV cache append + causal multi-head / GQA SDPA (automatic Split-K for q_len == 1, kv_len >= 512)
         const splitk_splits: usize = if (seq_len == 1)
@@ -2021,9 +2056,11 @@ pub const PhotonKernelLib = struct {
             enc.memoryBarrier();
         }
 
-        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-        try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-        enc.memoryBarrier();
+        if (cfg.use_rope) {
+            try self.encodeRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodeRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            enc.memoryBarrier();
+        }
 
         try self.encodeKvRingAppend(enc, scratch.k, scratch.v, ring_kv.k_cache, ring_kv.v_cache, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos, ring_cap);
         enc.memoryBarrier();
@@ -2302,9 +2339,11 @@ pub const PhotonKernelLib = struct {
             enc.memoryBarrier();
         }
 
-        try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-        try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
-        enc.memoryBarrier();
+        if (cfg.use_rope) {
+            try self.encodeRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodeRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            enc.memoryBarrier();
+        }
 
         try self.encodeKvRingAppend(enc, scratch.k, scratch.v, ring_kv.k_cache, ring_kv.v_cache, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos, ring_cap);
         enc.memoryBarrier();
@@ -2589,6 +2628,43 @@ pub const PhotonKernelLib = struct {
         ring_cap: usize,
         rope_theta: f32,
     ) MetalError!void {
+        return self.encodeRopeQkSwaRingAppendWithStride(
+            enc,
+            q,
+            k_in,
+            v_in,
+            k_ring,
+            v_ring,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_pos_offset,
+            start_tok_pos,
+            ring_cap,
+            rope_theta,
+            1.0,
+        );
+    }
+
+    pub fn encodeRopeQkSwaRingAppendWithStride(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_pos_offset: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        rope_theta: f32,
+        rope_stride: f32,
+    ) MetalError!void {
         if (seq_len == 0) return;
         if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0 or ring_cap == 0) {
             return error.InvalidThreadgroupSize;
@@ -2602,6 +2678,7 @@ pub const PhotonKernelLib = struct {
             .kv_pos_offset = try checkedU32(start_tok_pos),
             .kv_cap = try checkedU32(ring_cap),
             .rope_theta = rope_theta,
+            .rope_stride = rope_stride,
         };
         const half_dim: u64 = @intCast(head_dim / 2);
         const total_heads: u64 = @intCast(n_heads + n_kv_heads);
@@ -2634,6 +2711,43 @@ pub const PhotonKernelLib = struct {
         max_seq: usize,
         rope_theta: f32,
     ) MetalError!void {
+        return self.encodeRopeQkKvAppendWithStride(
+            enc,
+            q,
+            k_in,
+            v_in,
+            k_cache,
+            v_cache,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_pos_offset,
+            cache_offset,
+            max_seq,
+            rope_theta,
+            1.0,
+        );
+    }
+
+    pub fn encodeRopeQkKvAppendWithStride(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_pos_offset: usize,
+        cache_offset: usize,
+        max_seq: usize,
+        rope_theta: f32,
+        rope_stride: f32,
+    ) MetalError!void {
         if (seq_len == 0) return;
         if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
             return error.InvalidThreadgroupSize;
@@ -2647,6 +2761,7 @@ pub const PhotonKernelLib = struct {
             .kv_pos_offset = try checkedU32(cache_offset),
             .kv_cap = try checkedU32(max_seq),
             .rope_theta = rope_theta,
+            .rope_stride = rope_stride,
         };
         const half_dim: u64 = @intCast(head_dim / 2);
         const total_heads: u64 = @intCast(n_heads + n_kv_heads);
@@ -2681,6 +2796,47 @@ pub const PhotonKernelLib = struct {
         max_seq: usize,
         rope_theta: f32,
     ) MetalError!void {
+        return self.encodeRopeQkKvAppendI8WithStride(
+            enc,
+            q,
+            k_in,
+            v_in,
+            k_cache_i8,
+            v_cache_i8,
+            k_scales,
+            v_scales,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_pos_offset,
+            cache_offset,
+            max_seq,
+            rope_theta,
+            1.0,
+        );
+    }
+
+    pub fn encodeRopeQkKvAppendI8WithStride(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache_i8: BufferSlice,
+        v_cache_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_pos_offset: usize,
+        cache_offset: usize,
+        max_seq: usize,
+        rope_theta: f32,
+        rope_stride: f32,
+    ) MetalError!void {
         if (seq_len == 0) return;
         if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
             return error.InvalidThreadgroupSize;
@@ -2696,6 +2852,7 @@ pub const PhotonKernelLib = struct {
             .kv_pos_offset = try checkedU32(cache_offset),
             .kv_cap = try checkedU32(max_seq),
             .rope_theta = rope_theta,
+            .rope_stride = rope_stride,
         };
         const total_heads: u64 = @intCast(n_heads + n_kv_heads);
         try enc.dispatchThreadgroups(
@@ -2712,6 +2869,71 @@ pub const PhotonKernelLib = struct {
                 v_scales.binding(6),
             },
             &.{BytesBinding.fromValue(RopeQkKvParams, &params, 7)},
+        );
+    }
+
+    /// Batched in-place Nyquist-clamped stride RoPE (`dir = +1.0` forward, `-1.0` backward).
+    pub fn encodeBatchedRopeStride(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        batch_size: usize,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        rope_theta: f32,
+        rope_stride: f32,
+        dir: f32,
+    ) MetalError!void {
+        if (batch_size == 0 or seq_len == 0 or rope_stride <= 0.0) return;
+        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = BatchedRopeStrideParams{
+            .batch_size = try checkedU32(batch_size),
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .rope_theta = rope_theta,
+            .rope_stride = rope_stride,
+            .dir = dir,
+        };
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const total_rows: u64 = @intCast(batch_size * seq_len);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.batched_rope_stride_f32,
+            .{ half_dim, @intCast(n_heads), total_rows },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(BatchedRopeStrideParams, &params, 1)},
+        );
+    }
+
+    /// Encodes `dst[i] += alpha * src[i]` over `count` FP32 elements.
+    pub fn encodeAxpy(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        dst: BufferSlice,
+        src: BufferSlice,
+        count: usize,
+        alpha: f32,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = AxpyParams{
+            .count = try checkedU32(count),
+            .alpha = alpha,
+        };
+        const tg: u64 = @min(@as(u64, @intCast(count)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.axpy_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg, 1, 1 },
+            &.{ dst.binding(0), src.binding(1) },
+            &.{BytesBinding.fromValue(AxpyParams, &params, 2)},
         );
     }
 };

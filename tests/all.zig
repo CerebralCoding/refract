@@ -36,4 +36,5 @@ comptime {
     _ = @import("runtime_arch_test.zig");
     _ = @import("nax_turbo_test.zig");
     _ = @import("qwen38_test.zig");
+    _ = @import("wsp_compiler_test.zig");
 }
