@@ -208,6 +208,37 @@ pub fn build(b: *std.Build) void {
     const install_vision_metallib = b.addInstallFile(vision_ops_metallib, "share/refract/vision_ops.metallib");
     b.getInstallStep().dependOn(&install_vision_metallib.step);
 
+    // Compile kernels/qwen38_gdn.metal -> qwen38_gdn.air -> qwen38_gdn.metallib via Xcode Metal toolchain.
+    // Use -fno-fast-math so FP32 Gated DeltaNet recurrence & partial RoPE parity against CPU oracle is strict.
+    const compile_qwen38_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O2",
+        "-fno-fast-math",
+        "-c",
+    });
+    compile_qwen38_air.addFileArg(b.path("kernels/qwen38_gdn.metal"));
+    compile_qwen38_air.addArg("-o");
+    const qwen38_gdn_air = compile_qwen38_air.addOutputFileArg("qwen38_gdn.air");
+
+    const link_qwen38_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        metal_min_flag,
+    });
+    link_qwen38_metallib.addFileArg(qwen38_gdn_air);
+    link_qwen38_metallib.addArg("-o");
+    const qwen38_gdn_metallib = link_qwen38_metallib.addOutputFileArg("qwen38_gdn.metallib");
+
+    const install_qwen38_metallib = b.addInstallFile(qwen38_gdn_metallib, "share/refract/qwen38_gdn.metallib");
+    b.getInstallStep().dependOn(&install_qwen38_metallib.step);
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
@@ -306,6 +337,9 @@ pub fn build(b: *std.Build) void {
     });
     refract_mod.addAnonymousImport("vision_ops_metallib", .{
         .root_source_file = vision_ops_metallib,
+    });
+    refract_mod.addAnonymousImport("qwen38_gdn_metallib", .{
+        .root_source_file = qwen38_gdn_metallib,
     });
 
     // CLI executable (`refract`).

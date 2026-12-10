@@ -2166,7 +2166,8 @@ pub const RefractServer = struct {
                 };
             },
             .text => {
-                if (parse_tools_enabled) {
+                const xml_tool_template = if (self.config.chat_template) |ct| ct.usesXmlToolCalls() else false;
+                if (parse_tools_enabled and !xml_tool_template) {
                     switch (tool_choice) {
                         .required => {
                             maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
@@ -3254,10 +3255,12 @@ fn parseChatMessages(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]templ
 
         const tc_id: ?[]const u8 = if (mobj.get("tool_call_id")) |v| if (v == .string) v.string else null else null;
         const msg_name: ?[]const u8 = if (mobj.get("name")) |v| if (v == .string) v.string else null else null;
+        const reasoning_content: ?[]const u8 = if (mobj.get("reasoning_content")) |v| if (v == .string) v.string else null else null;
 
         out[i] = .{
             .role = role,
             .content = content,
+            .reasoning_content = reasoning_content,
             .parts = parts,
             .tool_calls = tcalls,
             .tool_call_id = tc_id,

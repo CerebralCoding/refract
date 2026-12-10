@@ -9,6 +9,7 @@ pub const reference = @import("reference/mod.zig");
 pub const training = @import("training/mod.zig");
 pub const conversion = @import("conversion/mod.zig");
 pub const vision = @import("vision/mod.zig");
+pub const qwen38 = @import("qwen38/mod.zig");
 pub const serve = @import("serve/mod.zig");
 pub const cli = @import("cli.zig");
 pub const build_options = @import("build_options");

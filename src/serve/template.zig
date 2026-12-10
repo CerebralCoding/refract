@@ -59,6 +59,7 @@ pub const ToolCall = struct {
 pub const ChatMessage = struct {
     role: Role,
     content: []const u8 = "",
+    reasoning_content: ?[]const u8 = null,
     parts: []const ContentPart = &.{},
     tool_calls: []const ToolCall = &.{},
     tool_call_id: ?[]const u8 = null,
@@ -179,6 +180,12 @@ pub const ChatTemplate = struct {
 
     pub fn facts(self: *const ChatTemplate) *const jinja.Facts {
         return &self.compiled.facts;
+    }
+
+    /// Walks the compiled Jinja AST (never raw source, so comments cannot trigger false positives)
+    /// to detect XML `<function=...>` tool-call templates such as Qwen3.8-27B / Qwen3.5.
+    pub fn usesXmlToolCalls(self: *const ChatTemplate) bool {
+        return astStmtsContainLiteral(self.compiled.stmts, "<function=");
     }
 
     /// Loads a chat template from an explicit `.jinja` file OR a JSON metadata file
@@ -566,6 +573,7 @@ fn renderWithFoldedSystem(
     adjusted[0] = .{
         .role = .user,
         .content = folded_text.items,
+        .reasoning_content = first_user.reasoning_content,
         .parts = &.{},
         .tool_calls = first_user.tool_calls,
         .tool_call_id = first_user.tool_call_id,
@@ -623,6 +631,9 @@ fn renderTemplateOnce(
         try appendMessageText(ca, &content_buf, msg);
         try md.putStr(ca, "content", .{ .string = jinja.JString.fromOrigin(content_buf.items, msg_origin) });
 
+        if (msg.reasoning_content) |rc| {
+            try md.putStr(ca, "reasoning_content", .{ .string = jinja.JString.fromOrigin(rc, msg_origin) });
+        }
         if (msg.name) |n| {
             try md.putStr(ca, "name", .{ .string = jinja.JString.fromOrigin(n, msg_origin) });
         }
@@ -1015,4 +1026,92 @@ pub fn decodeBase64DataUri(allocator: std.mem.Allocator, data_uri: []const u8) T
     errdefer allocator.free(decoded);
     decoder.decode(decoded, clean.items) catch return error.InvalidBase64Image;
     return decoded;
+}
+
+fn astStmtsContainLiteral(stmts: []const jinja.Stmt, needle: []const u8) bool {
+    for (stmts) |st| {
+        switch (st.node) {
+            .text => |txt| {
+                if (std.mem.indexOf(u8, txt, needle) != null) return true;
+            },
+            .output => |e| {
+                if (astExprContainsLiteral(e, needle)) return true;
+            },
+            .if_stmt => |ifs| {
+                for (ifs.branches) |br| {
+                    if (astExprContainsLiteral(br.cond, needle) or astStmtsContainLiteral(br.body, needle)) return true;
+                }
+                if (astStmtsContainLiteral(ifs.else_body, needle)) return true;
+            },
+            .for_stmt => |fs| {
+                if (astExprContainsLiteral(fs.iter, needle)) return true;
+                if (fs.filter_cond) |fc| if (astExprContainsLiteral(fc, needle)) return true;
+                if (astStmtsContainLiteral(fs.body, needle) or astStmtsContainLiteral(fs.else_body, needle)) return true;
+            },
+            .set_assign => |sa| {
+                if (astExprContainsLiteral(sa.value, needle)) return true;
+            },
+            .set_block => |sb| {
+                if (astStmtsContainLiteral(sb.body, needle)) return true;
+            },
+            .macro_stmt => |m| {
+                if (astStmtsContainLiteral(m.body, needle)) return true;
+            },
+            .call_stmt => |c| {
+                if (astExprContainsLiteral(c.callee, needle) or astStmtsContainLiteral(c.body, needle)) return true;
+            },
+            .filter_stmt => |f| {
+                if (astStmtsContainLiteral(f.body, needle)) return true;
+            },
+            .generation_stmt => |body| {
+                if (astStmtsContainLiteral(body, needle)) return true;
+            },
+            .break_stmt, .continue_stmt => {},
+        }
+    }
+    return false;
+}
+
+fn astExprContainsLiteral(expr: *const jinja.Expr, needle: []const u8) bool {
+    return switch (expr.node) {
+        .str_lit => |s| std.mem.indexOf(u8, s, needle) != null,
+        .list, .tuple => |items| blk: {
+            for (items) |it| if (astExprContainsLiteral(it, needle)) break :blk true;
+            break :blk false;
+        },
+        .dict => |pairs| blk: {
+            for (pairs) |p| {
+                if (astExprContainsLiteral(p.key, needle) or astExprContainsLiteral(p.value, needle)) break :blk true;
+            }
+            break :blk false;
+        },
+        .unary => |u| astExprContainsLiteral(u.operand, needle),
+        .binary => |b| astExprContainsLiteral(b.lhs, needle) or astExprContainsLiteral(b.rhs, needle),
+        .compare => |c| blk: {
+            if (astExprContainsLiteral(c.first, needle)) break :blk true;
+            for (c.terms) |t| if (astExprContainsLiteral(t.rhs, needle)) break :blk true;
+            break :blk false;
+        },
+        .ternary => |t| astExprContainsLiteral(t.true_expr, needle) or
+            astExprContainsLiteral(t.cond, needle) or
+            (if (t.false_expr) |fe| astExprContainsLiteral(fe, needle) else false),
+        .getattr => |g| astExprContainsLiteral(g.obj, needle),
+        .subscript => |s| astExprContainsLiteral(s.obj, needle) or astExprContainsLiteral(s.key, needle),
+        .slice => |s| astExprContainsLiteral(s.obj, needle),
+        .call => |c| blk: {
+            if (astExprContainsLiteral(c.callee, needle)) break :blk true;
+            for (c.args) |a| {
+                switch (a) {
+                    .positional => |e| if (astExprContainsLiteral(e, needle)) break :blk true,
+                    .star => |e| if (astExprContainsLiteral(e, needle)) break :blk true,
+                    .keyword => |kw| if (astExprContainsLiteral(kw.value, needle)) break :blk true,
+                    .double_star => |e| if (astExprContainsLiteral(e, needle)) break :blk true,
+                }
+            }
+            break :blk false;
+        },
+        .filter => |f| astExprContainsLiteral(f.value, needle),
+        .test_expr => |t| astExprContainsLiteral(t.value, needle),
+        .none_lit, .bool_lit, .int_lit, .bigint_lit, .float_lit, .ident => false,
+    };
 }
