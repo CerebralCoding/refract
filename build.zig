@@ -239,6 +239,37 @@ pub fn build(b: *std.Build) void {
     const install_qwen38_metallib = b.addInstallFile(qwen38_gdn_metallib, "share/refract/qwen38_gdn.metallib");
     b.getInstallStep().dependOn(&install_qwen38_metallib.step);
 
+    // Compile kernels/qwen38_dflash2.metal -> qwen38_dflash2.air -> qwen38_dflash2.metallib via Xcode Metal toolchain.
+    // Use -fno-fast-math for strict FP32 parity against the DFlash-2 FP64 CPU reference oracle.
+    const compile_dflash2_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O2",
+        "-fno-fast-math",
+        "-c",
+    });
+    compile_dflash2_air.addFileArg(b.path("kernels/qwen38_dflash2.metal"));
+    compile_dflash2_air.addArg("-o");
+    const qwen38_dflash2_air = compile_dflash2_air.addOutputFileArg("qwen38_dflash2.air");
+
+    const link_dflash2_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        metal_min_flag,
+    });
+    link_dflash2_metallib.addFileArg(qwen38_dflash2_air);
+    link_dflash2_metallib.addArg("-o");
+    const qwen38_dflash2_metallib = link_dflash2_metallib.addOutputFileArg("qwen38_dflash2.metallib");
+
+    const install_dflash2_metallib = b.addInstallFile(qwen38_dflash2_metallib, "share/refract/qwen38_dflash2.metallib");
+    b.getInstallStep().dependOn(&install_dflash2_metallib.step);
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
@@ -340,6 +371,9 @@ pub fn build(b: *std.Build) void {
     });
     refract_mod.addAnonymousImport("qwen38_gdn_metallib", .{
         .root_source_file = qwen38_gdn_metallib,
+    });
+    refract_mod.addAnonymousImport("qwen38_dflash2_metallib", .{
+        .root_source_file = qwen38_dflash2_metallib,
     });
 
     // CLI executable (`refract`).

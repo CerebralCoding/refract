@@ -5,6 +5,7 @@ pub const hiergen = @import("hiergen.zig");
 pub const recgen = @import("recgen.zig");
 pub const weights_io = @import("weights_io.zig");
 pub const speculative = @import("speculative.zig");
+pub const suffix_draft = @import("suffix_draft.zig");
 
 pub const SamplerError = sampler.SamplerError;
 pub const MAX_TOP_LOGPROBS = sampler.MAX_TOP_LOGPROBS;
@@ -60,3 +61,11 @@ pub const saveWeightsToFile = weights_io.saveWeightsToFile;
 pub const loadWeightsFromReader = weights_io.loadWeightsFromReader;
 pub const loadWeightsFromBytes = weights_io.loadWeightsFromBytes;
 pub const loadWeightsFromFile = weights_io.loadWeightsFromFile;
+
+pub const SuffixError = suffix_draft.SuffixError;
+pub const SuffixConfig = suffix_draft.SuffixConfig;
+pub const SuffixProposal = suffix_draft.SuffixProposal;
+pub const SuffixStats = suffix_draft.SuffixStats;
+pub const MatchSource = suffix_draft.MatchSource;
+pub const AdaptiveSuffixDrafter = suffix_draft.AdaptiveSuffixDrafter;
+pub const dflash2 = @import("../qwen38/dflash2.zig");

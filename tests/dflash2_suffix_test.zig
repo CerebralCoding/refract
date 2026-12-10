@@ -1,0 +1,706 @@
+const std = @import("std");
+const testing = std.testing;
+const Io = std.Io;
+const refract = @import("refract");
+
+const metal = refract.metal;
+const generation = refract.generation;
+const qwen38 = refract.qwen38;
+const dflash2 = generation.dflash2;
+
+const AdaptiveSuffixDrafter = generation.AdaptiveSuffixDrafter;
+const SplitMix64 = generation.SplitMix64;
+
+fn maxAbsDiff(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var worst: f64 = 0.0;
+    for (a, b) |x, y| {
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return std.math.inf(f64);
+        const d: f64 = @abs(@as(f64, x) - @as(f64, y));
+        if (d > worst) worst = d;
+    }
+    return worst;
+}
+
+// ============================================================================
+// DFLASH2-1: AdaptiveSuffixDrafter (Metal-free, 0 MB, < 0.2 ms CPU)
+// ============================================================================
+
+test "DFLASH2-1: AdaptiveSuffixDrafter prompt-lookup, code/JSON loops, gating fallback, < 0.2 ms latency, 0 leaks" {
+    const allocator = testing.allocator;
+
+    // 1. Exact prompt-lookup match & rollback verification
+    {
+        var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 12,
+            .min_confidence = 0.55,
+            .enable_cross_turn = true,
+        });
+        defer drafter.deinit();
+
+        const prompt = [_]u32{
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+            200, 201, 202, 203, 204, 205, 206, 207, 208, 209,
+        };
+        try drafter.appendTokens(&prompt);
+
+        // Model starts echoing the prompt span [100, 101, 102, 103]
+        try drafter.appendTokens(&.{ 100, 101, 102, 103 });
+
+        const prop = drafter.propose(null);
+        try testing.expect(prop.shouldUse());
+        try testing.expectEqual(@as(usize, 4), prop.match_len);
+        try testing.expectEqual(generation.MatchSource.current_turn, prop.source);
+        try testing.expect(prop.confidence >= 0.55);
+        try testing.expect(prop.len >= 4 and prop.len <= 12);
+        try testing.expectEqualSlices(u32, &.{ 104, 105, 106, 107 }, prop.slice()[0..4]);
+
+        // Truncate rollback restores index cleanly without leaking stale links
+        const saved_len = drafter.currentTurnLen();
+        try drafter.appendTokens(&.{ 901, 902, 903, 904, 905 });
+        drafter.truncateCurrentTurn(saved_len);
+        try testing.expectEqual(saved_len, drafter.currentTurnLen());
+
+        const prop_after = drafter.propose(null);
+        try testing.expect(prop_after.shouldUse());
+        try testing.expectEqualSlices(u32, prop.slice(), prop_after.slice());
+    }
+
+    // 2. Repeated code / JSON pattern match (periodic loop & cross-turn recall)
+    {
+        var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 12,
+            .min_confidence = 0.55,
+            .enable_cross_turn = true,
+        });
+        defer drafter.deinit();
+
+        const json_block = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+        try drafter.appendTokens(&json_block);
+        try drafter.appendTokens(&json_block);
+        try drafter.appendTokens(&.{ 10, 11, 12, 13 });
+
+        const prop = drafter.propose(10);
+        try testing.expect(prop.shouldUse());
+        try testing.expect(prop.match_len >= 4);
+        try testing.expect(prop.match_count >= 2);
+        try testing.expect(prop.len >= 4);
+        try testing.expectEqualSlices(u32, &.{ 14, 15, 16, 17 }, prop.slice()[0..4]);
+
+        // Cross-turn retention across `startNewTurn`: turn 2 recalls turn 1 JSON skeleton
+        try drafter.startNewTurn();
+        try testing.expectEqual(@as(usize, 0), drafter.currentTurnLen());
+        try drafter.appendTokens(&.{ 10, 11, 12, 13 });
+
+        const cross_prop = drafter.propose(null);
+        try testing.expect(cross_prop.shouldUse());
+        try testing.expectEqual(generation.MatchSource.cross_turn, cross_prop.source);
+        try testing.expectEqualSlices(u32, &.{ 14, 15, 16, 17 }, cross_prop.slice()[0..4]);
+    }
+
+    // 3. Confidence & hit-rate gating fallback on novel text
+    {
+        var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 12,
+            .min_confidence = 0.55,
+            .min_hit_rate = 0.25,
+            .enable_cross_turn = false,
+        });
+        defer drafter.deinit();
+
+        var novel: [128]u32 = undefined;
+        for (&novel, 0..) |*slot, i| slot.* = @intCast(1000 + i);
+        try drafter.appendTokens(&novel);
+
+        const defer_prop = drafter.propose(null);
+        try testing.expect(!defer_prop.shouldUse());
+        try testing.expectEqual(@as(usize, 0), defer_prop.len);
+
+        // Repeated failed short 3-gram collisions -> adaptive gating tightens min_match
+        drafter.recordOutcome(4, 0);
+        drafter.recordOutcome(4, 0);
+        drafter.recordOutcome(4, 0);
+        try testing.expect(drafter.stats.consecutive_zero_accepts == 3);
+
+        try drafter.appendTokens(&.{ 1000, 1001, 1002 });
+        const gated_short = drafter.propose(null);
+        try testing.expect(!gated_short.shouldUse());
+
+        // Genuine long 8-token exact copy breaks through gating cleanly
+        try drafter.appendTokens(&.{ 1003, 1004, 1005, 1006, 1007 });
+        const long_prop = drafter.propose(null);
+        try testing.expect(long_prop.shouldUse());
+        try testing.expect(long_prop.match_len >= 8);
+        try testing.expectEqualSlices(u32, &.{ 1008, 1009, 1010 }, long_prop.slice()[0..3]);
+    }
+
+    // 4. Latency bound on realistic 4096-token context (< 0.2 ms = 200 us per query)
+    {
+        var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 16,
+            .max_candidates = 64,
+        });
+        defer drafter.deinit();
+
+        var i: u32 = 0;
+        while (i < 4096) : (i += 1) {
+            const tok: u32 = if ((i & 63) < 16) (5000 + (i & 15)) else (10_000 + i);
+            try drafter.appendToken(tok);
+        }
+        try drafter.appendTokens(&.{ 5000, 5001, 5002, 5003, 5004 });
+
+        const iters: usize = 200;
+        var total_ns: u64 = 0;
+        for (0..iters) |_| {
+            const p = drafter.propose(12);
+            try testing.expect(p.shouldUse());
+            total_ns += p.query_ns;
+        }
+        const mean_us: f64 = (@as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(iters))) / 1_000.0;
+        try testing.expect(mean_us < 200.0);
+
+        // Regression guards: overflow-safe `truncateCurrentTurn` & huge `draft_length_multiplier` clamp
+        const len_before = drafter.currentTurnLen();
+        drafter.truncateCurrentTurn(std.math.maxInt(usize));
+        try testing.expectEqual(len_before, drafter.currentTurnLen());
+
+        var huge_mult = try AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 8,
+            .draft_length_multiplier = 1.0e20,
+        });
+        defer huge_mult.deinit();
+        try huge_mult.appendTokens(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3, 4 });
+        const clamped_prop = huge_mult.propose(null);
+        try testing.expect(clamped_prop.shouldUse());
+        try testing.expect(clamped_prop.len <= 8);
+    }
+}
+
+// ============================================================================
+// DFLASH2-2: Synthetic DFlash-2 Exact FP32 CPU-vs-Metal Parity (<= 1e-4, 0 leaks)
+//            (fc(5D->D)+hidden_norm, 5L SWA non-causal [ctx, noise], 2-tap grouped
+//             dynamic causal conv k=2 g=16, low-rank pairwise selector, KV ring
+//             wraparound commit/rollback, & SuffixThenDFlash2 cascade)
+// ============================================================================
+
+test "DFLASH2-2: Synthetic DFlash-2 FP32 CPU-vs-Metal parity (<= 1e-4), KV ring rollback, cascade, and 0 leaks" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const base_live = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var dflash2_kernels = try dflash2.DFlash2KernelLib.init(&device);
+    defer dflash2_kernels.deinit();
+
+    {
+
+        // Mirrors incoai/Qwen3.8-27B-DFlash2 exact structure (5L, 5 taps, B=8, k=2, g=16, top_k=16)
+        // with small sliding_window=8 (= block_size) to actively test KV ring wraparound,
+        // count > ring_cap ingestion, & exact rollback!
+        const cfg = dflash2.DFlash2Config{
+            .vocab_size = 64,
+            .hidden_size = 32,
+            .intermediate_size = 64,
+            .num_hidden_layers = 5,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 16,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 8,
+            .num_target_layers = 64,
+            .block_size = 8,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 63,
+            .selector_rank = 16,
+            .selector_top_k = 16,
+            .num_target_taps = 5,
+            .target_layer_ids = .{ 5, 19, 33, 47, 61, 0, 0, 0 },
+        };
+        try cfg.validate();
+
+        // Regression guards: sliding_window < block_size & mask_token_id > u32_max rejected cleanly
+        var bad_cfg = cfg;
+        bad_cfg.sliding_window = 6;
+        try testing.expectError(error.InvalidConfig, bad_cfg.validate());
+        try testing.expectError(
+            error.InvalidConfig,
+            dflash2.DFlash2Config.parseFromConfigJson(
+                allocator,
+                "{\"dflash_config\":{\"mask_token_id\":5000000000}}",
+            ),
+        );
+
+        var host = try dflash2.DFlash2HostWeights.initSynthetic(allocator, cfg, 0xDF12_0001);
+        defer host.deinit();
+
+        // Shared target embed_tokens [vocab, D] & lm_head [vocab, D]
+        var rng = SplitMix64.init(0xDF12_0002);
+        const target_embed = try allocator.alloc(f32, cfg.vocab_size * cfg.hidden_size);
+        defer allocator.free(target_embed);
+        const target_lm_head = try allocator.alloc(f32, cfg.vocab_size * cfg.hidden_size);
+        defer allocator.free(target_lm_head);
+        for (target_embed) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+        for (target_lm_head) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.20);
+
+        var target_embed_gpu = try qwen38.gdn_metal.uploadF32Buffer(&device, target_embed, .private);
+        defer target_embed_gpu.deinit();
+        var target_lm_head_gpu = try qwen38.gdn_metal.MetalLinearWeight.upload(
+            allocator,
+            &device,
+            target_lm_head,
+            cfg.vocab_size,
+            cfg.hidden_size,
+            .f32,
+            .private,
+        );
+        defer target_lm_head_gpu.deinit();
+        const target_shared = dflash2.TargetSharedRef{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_head_gpu,
+        };
+
+        var mw_f32 = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host, .f32, .private);
+        defer mw_f32.deinit();
+
+        // Reject ring_cap_override < block_size
+        try testing.expectError(
+            error.InvalidConfig,
+            dflash2.DFlash2MetalSession.init(
+                allocator,
+                &device,
+                &photon_kernels,
+                &qwen38_kernels,
+                &int8_kernels,
+                &dflash2_kernels,
+                &mw_f32,
+                .{ .ring_cap_override = 6 },
+            ),
+        );
+
+        var cpu_sess = try dflash2.DFlash2CpuSession.init(allocator, &host);
+        defer cpu_sess.deinit();
+        var gpu_sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &mw_f32,
+            .{},
+        );
+        defer gpu_sess.deinit();
+
+        // Generate deterministic target tap vectors [count, 5*D] across multiple steps
+        const fc_in = cfg.fcInDim();
+        const prefill_taps = try allocator.alloc(f32, 4 * fc_in);
+        defer allocator.free(prefill_taps);
+        for (prefill_taps) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.3);
+
+        const step1_taps = try allocator.alloc(f32, 6 * fc_in); // pushes ctx_len 4 -> 10 (wraps sliding_window=8!)
+        defer allocator.free(step1_taps);
+        for (step1_taps) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.3);
+
+        const step2_taps = try allocator.alloc(f32, 12 * fc_in); // count=12 > ring_cap=8 (tests race-free chunking!)
+        defer allocator.free(step2_taps);
+        for (step2_taps) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.3);
+
+        // Step 0: Prefill 4 context tokens -> draft B=8 -> verify <= 1e-4 FP32 parity!
+        try cpu_sess.ingestTargetContext(prefill_taps, 4, false);
+        try gpu_sess.ingestTargetContextHost(prefill_taps, 4, false);
+
+        const cpu_d0 = try cpu_sess.draftStep(5, target_embed, target_lm_head, null, null);
+        const gpu_d0 = try gpu_sess.draftStep(5, target_shared, null, null);
+
+        try testing.expect(maxAbsDiff(cpu_sess.final_hidden, try gpu_sess.finalHiddenConst()) <= 1e-4);
+        try testing.expect(maxAbsDiff(cpu_sess.unary_logits, (try gpu_sess.unaryLogitsConst()).?) <= 1e-4);
+        try testing.expect(maxAbsDiff(cpu_sess.sel_h, try gpu_sess.selectorHiddenConst()) <= 1e-4);
+        try testing.expect(maxAbsDiff(cpu_sess.topk_vals, try gpu_sess.topkValsConst()) <= 1e-4);
+        try testing.expectEqualSlices(u32, cpu_sess.topk_ids, try gpu_sess.topkIdsConst());
+        try testing.expectEqualSlices(u32, cpu_d0.slice(), gpu_d0.slice());
+
+        // Step 1: Speculative ingest of 6 tokens across ring wraparound (4 -> 10 > sliding_window=8),
+        // then rollback to keep_count=2 (committed ctx_len=6) and compare against a fresh reference
+        // that ONLY ever ingested [prefill_taps(4), step1_taps(2)]!
+        try cpu_sess.ingestTargetContext(step1_taps, 6, true);
+        try gpu_sess.ingestTargetContextHost(step1_taps, 6, true);
+        try testing.expectEqual(@as(usize, 10), cpu_sess.ctx_len);
+        try testing.expectEqual(@as(usize, 10), gpu_sess.ctx_len);
+
+        try cpu_sess.rollbackToAccepted(2);
+        try gpu_sess.rollbackToAccepted(2);
+        try testing.expectEqual(@as(usize, 6), cpu_sess.ctx_len);
+        try testing.expectEqual(@as(usize, 6), gpu_sess.ctx_len);
+
+        // Reference CPU session that never saw rejected tokens 2..5
+        var ref_cpu = try dflash2.DFlash2CpuSession.init(allocator, &host);
+        defer ref_cpu.deinit();
+        try ref_cpu.ingestTargetContext(prefill_taps, 4, false);
+        try ref_cpu.ingestTargetContext(step1_taps[0 .. 2 * fc_in], 2, false);
+
+        const ref_d1 = try ref_cpu.draftStep(17, target_embed, target_lm_head, null, null);
+        const cpu_d1 = try cpu_sess.draftStep(17, target_embed, target_lm_head, null, null);
+        const gpu_d1 = try gpu_sess.draftStep(17, target_shared, null, null);
+
+        // Rollback across wraparound MUST be bit-exact on CPU and <= 1e-4 on GPU!
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(ref_cpu.final_hidden, cpu_sess.final_hidden));
+        try testing.expectEqualSlices(u32, ref_d1.slice(), cpu_d1.slice());
+        try testing.expect(maxAbsDiff(ref_cpu.final_hidden, try gpu_sess.finalHiddenConst()) <= 1e-4);
+        try testing.expect(maxAbsDiff(ref_cpu.unary_logits, (try gpu_sess.unaryLogitsConst()).?) <= 1e-4);
+        try testing.expectEqualSlices(u32, ref_d1.slice(), gpu_d1.slice());
+
+        // Step 2: Ingest count=12 > ring_cap=8 (save_undo=false) & verify race-free CPU-vs-Metal parity,
+        // and verify save_undo=true rejects count > block_size/ring_cap cleanly!
+        try testing.expectError(error.InvalidBlockSize, cpu_sess.ingestTargetContext(step2_taps, 12, true));
+        try testing.expectError(error.InvalidBlockSize, gpu_sess.ingestTargetContextHost(step2_taps, 12, true));
+
+        try ref_cpu.ingestTargetContext(step2_taps, 12, false);
+        try gpu_sess.ingestTargetContextHost(step2_taps, 12, false);
+        try testing.expectEqual(@as(usize, 18), ref_cpu.ctx_len);
+        try testing.expectEqual(@as(usize, 18), gpu_sess.ctx_len);
+        const ref_d2 = try ref_cpu.draftStep(29, target_embed, target_lm_head, null, null);
+        const gpu_d2 = try gpu_sess.draftStep(29, target_shared, null, null);
+        try testing.expect(maxAbsDiff(ref_cpu.final_hidden, try gpu_sess.finalHiddenConst()) <= 1e-4);
+        try testing.expect(maxAbsDiff(ref_cpu.unary_logits, (try gpu_sess.unaryLogitsConst()).?) <= 1e-4);
+        try testing.expectEqualSlices(u32, ref_d2.slice(), gpu_d2.slice());
+
+        // Regression guards on `runPairwisePathSelector`: OOB tokens, NaN logits, bad temperature, bad codebook rank
+        {
+            var bad_ids = try allocator.dupe(u32, cpu_sess.topk_ids);
+            defer allocator.free(bad_ids);
+            bad_ids[0] = std.math.maxInt(u32);
+            try testing.expectError(
+                error.InvalidTokenId,
+                dflash2.runPairwisePathSelector(
+                    allocator,
+                    5,
+                    cfg.draftLen(),
+                    cfg.selector_top_k,
+                    cfg.selector_rank,
+                    bad_ids,
+                    cpu_sess.topk_vals,
+                    cpu_sess.sel_h,
+                    &mw_f32.predecessor_codebook,
+                    &mw_f32.successor_codebook,
+                    null,
+                    null,
+                ),
+            );
+            try testing.expectError(
+                error.InvalidTokenId,
+                dflash2.runPairwisePathSelector(
+                    allocator,
+                    @intCast(cfg.vocab_size),
+                    cfg.draftLen(),
+                    cfg.selector_top_k,
+                    cfg.selector_rank,
+                    cpu_sess.topk_ids,
+                    cpu_sess.topk_vals,
+                    cpu_sess.sel_h,
+                    &mw_f32.predecessor_codebook,
+                    &mw_f32.successor_codebook,
+                    null,
+                    null,
+                ),
+            );
+            var nan_vals = try allocator.dupe(f32, cpu_sess.topk_vals);
+            defer allocator.free(nan_vals);
+            nan_vals[0] = std.math.nan(f32);
+            try testing.expectError(
+                error.NonFiniteLogits,
+                dflash2.runPairwisePathSelector(
+                    allocator,
+                    5,
+                    cfg.draftLen(),
+                    cfg.selector_top_k,
+                    cfg.selector_rank,
+                    cpu_sess.topk_ids,
+                    nan_vals,
+                    cpu_sess.sel_h,
+                    &mw_f32.predecessor_codebook,
+                    &mw_f32.successor_codebook,
+                    null,
+                    null,
+                ),
+            );
+            var sel_rng = SplitMix64.init(1);
+            try testing.expectError(
+                error.InvalidTemperature,
+                dflash2.runPairwisePathSelector(
+                    allocator,
+                    5,
+                    cfg.draftLen(),
+                    cfg.selector_top_k,
+                    cfg.selector_rank,
+                    cpu_sess.topk_ids,
+                    cpu_sess.topk_vals,
+                    cpu_sess.sel_h,
+                    &mw_f32.predecessor_codebook,
+                    &mw_f32.successor_codebook,
+                    .{ .mode = .stochastic, .temperature = 0.0 },
+                    &sel_rng,
+                ),
+            );
+            const wrong_cb = dflash2.CodebookTable{ .f32 = .{
+                .data = host.predecessor_codebook,
+                .rows = cfg.vocab_size,
+                .cols = cfg.selector_rank - 1,
+            } };
+            try testing.expectError(
+                error.InvalidShape,
+                dflash2.runPairwisePathSelector(
+                    allocator,
+                    5,
+                    cfg.draftLen(),
+                    cfg.selector_top_k,
+                    cfg.selector_rank,
+                    cpu_sess.topk_ids,
+                    cpu_sess.topk_vals,
+                    cpu_sess.sel_h,
+                    &wrong_cb,
+                    &mw_f32.successor_codebook,
+                    null,
+                    null,
+                ),
+            );
+        }
+
+        // Verify SuffixThenDFlash2 cascade routing (fires suffix on match, defers to DFlash-2 on novel text)
+        {
+            var suffix = try AdaptiveSuffixDrafter.init(allocator, .{ .min_match = 3, .min_draft = 2, .max_draft = 8 });
+            defer suffix.deinit();
+            var cascade = dflash2.SuffixThenDFlash2{
+                .suffix = &suffix,
+                .dflash2 = &gpu_sess,
+                .min_suffix_draft = 2,
+                .max_suffix_draft = 8,
+            };
+
+            // Novel tokens -> defers to DFlash-2
+            try suffix.appendTokens(&.{ 1, 2, 3, 4, 5, 6, 7 });
+            const p_novel = try cascade.propose(29, target_shared, null, null);
+            try testing.expectEqual(dflash2.CascadeSource.dflash2, p_novel.source);
+            try testing.expectEqualSlices(u32, gpu_d2.slice(), p_novel.slice());
+
+            // Repeated pattern -> fires Suffix instantly without calling DFlash-2
+            try suffix.appendTokens(&.{ 1, 2, 3, 4 });
+            const p_hit = try cascade.propose(4, target_shared, null, null);
+            try testing.expectEqual(dflash2.CascadeSource.suffix, p_hit.source);
+            try testing.expectEqualSlices(u32, &.{ 5, 6, 7, 1, 2, 3, 4 }, p_hit.slice());
+            try testing.expectEqual(@as(usize, 1), cascade.stats.suffix_hits);
+            try testing.expectEqual(@as(usize, 1), cascade.stats.dflash2_calls);
+        }
+
+        // Verify i8-nax16 precision path also runs cleanly with finite outputs and 0 leaks
+        {
+            var mw_i8 = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+            defer mw_i8.deinit();
+            var target_lm_i8 = try qwen38.gdn_metal.MetalLinearWeight.upload(
+                allocator,
+                &device,
+                target_lm_head,
+                cfg.vocab_size,
+                cfg.hidden_size,
+                .i8,
+                .private,
+            );
+            defer target_lm_i8.deinit();
+
+            var i8_sess = try dflash2.DFlash2MetalSession.init(
+                allocator,
+                &device,
+                &photon_kernels,
+                &qwen38_kernels,
+                &int8_kernels,
+                &dflash2_kernels,
+                &mw_i8,
+                .{},
+            );
+            defer i8_sess.deinit();
+            try i8_sess.ingestTargetContextHost(prefill_taps, 4, false);
+            const i8_res = try i8_sess.draftStep(5, .{
+                .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+                .lm_head = &target_lm_i8,
+            }, null, null);
+            try testing.expectEqual(@as(usize, 7), i8_res.len);
+            for (try i8_sess.finalHiddenConst()) |v| try testing.expect(std.math.isFinite(v));
+        }
+    }
+
+    try testing.expectEqual(base_live, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}
+
+// ============================================================================
+// DFLASH2-3: Live Apache-2.0 `incoai/Qwen3.8-27B-DFlash2` Loader & Forward Smoke
+//            (skips gracefully if cache directory is absent; zero hardcoded paths!)
+// ============================================================================
+
+test "DFLASH2-3: Live Apache-2.0 incoai/Qwen3.8-27B-DFlash2 i8-nax16 loader, exact 81-tensor check, B=8 timing, 0 leaks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const dir_path: []const u8 = if (std.c.getenv("REFRACT_DFLASH2_DIR")) |p|
+        std.mem.span(p)
+    else
+        "zig-out/hf-cache/Qwen3.8-27B-DFlash2";
+
+    // Skip gracefully if the local HF cache directory is absent
+    var probe_dir = Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.SkipZigTest;
+    probe_dir.close(io);
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const base_buffers = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var dflash2_kernels = try dflash2.DFlash2KernelLib.init(&device);
+    defer dflash2_kernels.deinit();
+
+    {
+        const t0_load = metal.profiler.hostTimeNs();
+        var mw = try dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
+            allocator,
+            io,
+            &device,
+            dir_path,
+            .i8,
+            .private,
+        );
+        defer mw.deinit();
+        const t1_load = metal.profiler.hostTimeNs();
+        const load_s = @as(f64, @floatFromInt(t1_load - t0_load)) / 1_000_000_000.0;
+
+        // Verify exact incoai/Qwen3.8-27B-DFlash2 architecture & 81-tensor inventory
+        try testing.expectEqual(@as(usize, 81), mw.loaded_tensor_count);
+        try testing.expectEqual(@as(usize, 1_924_404_480), mw.total_params);
+        try testing.expectEqual(@as(usize, 248_320), mw.config.vocab_size);
+        try testing.expectEqual(@as(usize, 5120), mw.config.hidden_size);
+        try testing.expectEqual(@as(usize, 17_408), mw.config.intermediate_size);
+        try testing.expectEqual(@as(usize, 5), mw.config.num_hidden_layers);
+        try testing.expectEqual(@as(usize, 32), mw.config.num_attention_heads);
+        try testing.expectEqual(@as(usize, 8), mw.config.num_key_value_heads);
+        try testing.expectEqual(@as(usize, 128), mw.config.head_dim);
+        try testing.expectEqual(@as(usize, 2048), mw.config.sliding_window);
+        try testing.expectEqual(@as(usize, 8), mw.config.block_size);
+        try testing.expectEqual(@as(usize, 16), mw.config.conv_group_size);
+        try testing.expectEqual(@as(usize, 2), mw.config.conv_kernel_size);
+        try testing.expectEqual(@as(u32, 248_070), mw.config.mask_token_id);
+        try testing.expectEqual(@as(usize, 256), mw.config.selector_rank);
+        try testing.expectEqual(@as(usize, 16), mw.config.selector_top_k);
+        try testing.expectEqualSlices(usize, &.{ 5, 19, 33, 47, 61 }, mw.config.targetLayers());
+
+        // Verify compact i8-nax16 memory footprint (~1.92 GB total)
+        const total_gb = @as(f64, @floatFromInt(mw.totalMemoryBytes())) / (1024.0 * 1024.0 * 1024.0);
+        try testing.expect(total_gb > 1.70 and total_gb < 2.05);
+
+        var sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &mw,
+            .{
+                .max_ctx_chunk = 8,
+                .allocate_logits_buffer = false,
+            },
+        );
+        defer sess.deinit();
+
+        // 1. Live fc(25600->5120) + hidden_norm + 5-layer KV ring ingest (count=8)
+        const taps = try allocator.alloc(f32, 8 * mw.config.fcInDim());
+        defer allocator.free(taps);
+        for (taps, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.02;
+
+        const t0_ctx = metal.profiler.hostTimeNs();
+        try sess.ingestTargetContextHost(taps, 8, false);
+        const t1_ctx = metal.profiler.hostTimeNs();
+        const ctx_ms = @as(f64, @floatFromInt(t1_ctx - t0_ctx)) / 1_000_000.0;
+
+        // 2. Live B=8 single-pass forward (1 warmup + 5 timed iterations)
+        const block_emb = try allocator.alloc(f32, mw.config.block_size * mw.config.hidden_size);
+        defer allocator.free(block_emb);
+        for (block_emb, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.03;
+
+        _ = try sess.forwardBlockEmbeddingsOnly(block_emb); // warmup
+
+        var times_ms: [5]f64 = undefined;
+        for (&times_ms) |*slot| {
+            const ns = try sess.forwardBlockEmbeddingsOnly(block_emb);
+            slot.* = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+        }
+        std.mem.sort(f64, &times_ms, {}, std.sort.asc(f64));
+        const median_ms = times_ms[2];
+
+        // Confirm all output activations are finite
+        for (try sess.finalHiddenConst()) |v| try testing.expect(std.math.isFinite(v));
+        const sel_h = try sess.selectorHiddenConst();
+        for (sel_h) |v| try testing.expect(std.math.isFinite(v));
+
+        // 3. Live pairwise path selector walk over real 248,320 x 256 i8 codebooks
+        var synth_ids: [7 * 16]u32 = undefined;
+        var synth_vals: [7 * 16]f32 = undefined;
+        for (0..7) |j| {
+            for (0..16) |k| {
+                synth_ids[j * 16 + k] = @intCast((j * 1024 + k * 37 + 128) % mw.config.vocab_size);
+                synth_vals[j * 16 + k] = 5.0 - @as(f32, @floatFromInt(k)) * 0.25;
+            }
+        }
+        const t0_sel = metal.profiler.hostTimeNs();
+        const sel_res = try dflash2.runPairwisePathSelector(
+            allocator,
+            42,
+            7,
+            16,
+            mw.config.selector_rank,
+            &synth_ids,
+            &synth_vals,
+            sel_h,
+            &mw.predecessor_codebook,
+            &mw.successor_codebook,
+            null,
+            null,
+        );
+        const t1_sel = metal.profiler.hostTimeNs();
+        const sel_ms = @as(f64, @floatFromInt(t1_sel - t0_sel)) / 1_000_000.0;
+        try testing.expectEqual(@as(usize, 7), sel_res.len);
+        for (sel_res.scores[0..sel_res.len]) |s| try testing.expect(std.math.isFinite(s));
+
+        std.debug.print(
+            "\n[DFLASH2-3 LIVE] incoai/Qwen3.8-27B-DFlash2 i8-nax16: {d} tensors, {d:.3} GiB, load={d:.2}s, ctx8={d:.2}ms, B=8 core={d:.2}ms (min={d:.2}ms), selector7={d:.3}ms\n",
+            .{ mw.loaded_tensor_count, total_gb, load_s, ctx_ms, median_ms, times_ms[0], sel_ms },
+        );
+    }
+
+    // Zero GPU buffer leaks verified after weights & session deinit!
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}

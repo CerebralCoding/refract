@@ -1,0 +1,2929 @@
+const std = @import("std");
+const Io = std.Io;
+const core = @import("../core/mod.zig");
+const metal = @import("../metal/mod.zig");
+const generation = @import("../generation/mod.zig");
+const wsp = @import("../conversion/wsp.zig");
+const gdn_cpu = @import("gdn_cpu.zig");
+const gdn_metal = @import("gdn_metal.zig");
+
+const CoreError = core.CoreError;
+const MetalError = core.MetalError;
+const Device = metal.Device;
+const Buffer = metal.Buffer;
+const StorageMode = metal.StorageMode;
+const Library = metal.Library;
+const Pipeline = metal.Pipeline;
+const ComputeEncoder = metal.ComputeEncoder;
+const BytesBinding = metal.BytesBinding;
+const BufferSlice = metal.BufferSlice;
+const PhotonKernelLib = metal.PhotonKernelLib;
+const Int8KernelLib = metal.int8_kernels.Int8KernelLib;
+const StreamingSafetensors = wsp.StreamingSafetensors;
+
+const Qwen38KernelLib = gdn_metal.Qwen38KernelLib;
+const WeightPrecision = gdn_metal.WeightPrecision;
+const MetalLinearWeight = gdn_metal.MetalLinearWeight;
+const AdaptiveSuffixDrafter = generation.AdaptiveSuffixDrafter;
+const SuffixProposal = generation.SuffixProposal;
+const SamplingConfig = generation.SamplingConfig;
+const SplitMix64 = generation.SplitMix64;
+
+/// Precompiled Metal library bytes for `kernels/qwen38_dflash2.metal`, built by `build.zig`.
+pub const qwen38_dflash2_metallib_bytes: []const u8 = @embedFile("qwen38_dflash2_metallib");
+
+pub const MAX_DFLASH2_BLOCK: usize = 16;
+pub const MAX_DFLASH2_TAPS: usize = 8;
+pub const MAX_DFLASH2_TOP_K: usize = 32;
+
+pub const DFlash2Error = error{
+    InvalidConfig,
+    InvalidBlockSize,
+    InvalidTapCount,
+    InvalidTokenId,
+    InvalidShape,
+    InvalidRollback,
+    TensorCountMismatch,
+    TensorShapeMismatch,
+} || gdn_metal.MetalRuntimeError || wsp.Error || std.mem.Allocator.Error || generation.SamplerError;
+
+// ============================================================================
+// 1. Exact DFlash-2 Architecture Config (`incoai/Qwen3.8-27B-DFlash2`)
+// ============================================================================
+
+pub const DFlash2Config = struct {
+    vocab_size: usize = 248_320,
+    hidden_size: usize = 5120,
+    intermediate_size: usize = 17_408,
+    num_hidden_layers: usize = 5,
+    num_attention_heads: usize = 32,
+    num_key_value_heads: usize = 8,
+    head_dim: usize = 128,
+    rms_norm_eps: f32 = 1e-6,
+    rope_theta: f32 = 10_000_000.0,
+    sliding_window: usize = 2048,
+    num_target_layers: usize = 64,
+    block_size: usize = 8,
+    conv_group_size: usize = 16,
+    conv_kernel_size: usize = 2,
+    mask_token_id: u32 = 248_070,
+    selector_rank: usize = 256,
+    selector_top_k: usize = 16,
+    num_target_taps: usize = 5,
+    target_layer_ids: [MAX_DFLASH2_TAPS]usize = .{ 5, 19, 33, 47, 61, 0, 0, 0 },
+
+    pub fn qDim(self: DFlash2Config) usize {
+        return self.num_attention_heads * self.head_dim;
+    }
+
+    pub fn kvDim(self: DFlash2Config) usize {
+        return self.num_key_value_heads * self.head_dim;
+    }
+
+    pub fn fcInDim(self: DFlash2Config) usize {
+        return self.num_target_taps * self.hidden_size;
+    }
+
+    pub fn convNumGroups(self: DFlash2Config) usize {
+        return self.hidden_size / self.conv_group_size;
+    }
+
+    pub fn convProjOutDim(self: DFlash2Config) usize {
+        return 2 * self.conv_kernel_size * self.convNumGroups();
+    }
+
+    pub fn draftLen(self: DFlash2Config) usize {
+        return self.block_size - 1;
+    }
+
+    pub fn targetLayers(self: *const DFlash2Config) []const usize {
+        return self.target_layer_ids[0..self.num_target_taps];
+    }
+
+    pub fn expectedTensorCount(self: DFlash2Config) usize {
+        return 6 + 15 * self.num_hidden_layers;
+    }
+
+    pub fn validate(self: DFlash2Config) DFlash2Error!void {
+        if (self.vocab_size == 0 or self.hidden_size == 0 or self.intermediate_size == 0) return error.InvalidConfig;
+        if (self.num_hidden_layers == 0) return error.InvalidConfig;
+        if (self.num_attention_heads == 0 or self.num_key_value_heads == 0) return error.InvalidConfig;
+        if ((self.num_attention_heads % self.num_key_value_heads) != 0) return error.InvalidConfig;
+        if (self.head_dim == 0 or (self.head_dim % 2) != 0 or self.head_dim > 256) return error.InvalidConfig;
+        if (self.sliding_window == 0) return error.InvalidConfig;
+        if (self.block_size < 2 or self.block_size > MAX_DFLASH2_BLOCK) return error.InvalidBlockSize;
+        if (self.sliding_window < self.block_size) return error.InvalidConfig;
+        if (self.conv_kernel_size != 2) return error.InvalidConfig;
+        if (self.conv_group_size == 0 or (self.hidden_size % self.conv_group_size) != 0) return error.InvalidConfig;
+        if (self.selector_rank == 0) return error.InvalidConfig;
+        if (self.selector_top_k == 0 or self.selector_top_k > MAX_DFLASH2_TOP_K or self.selector_top_k > self.vocab_size) {
+            return error.InvalidConfig;
+        }
+        if (self.num_target_taps == 0 or self.num_target_taps > MAX_DFLASH2_TAPS) return error.InvalidTapCount;
+        if (self.mask_token_id >= self.vocab_size) return error.InvalidConfig;
+        if (!std.math.isFinite(self.rms_norm_eps) or self.rms_norm_eps <= 0.0) return error.InvalidConfig;
+        if (!std.math.isFinite(self.rope_theta) or self.rope_theta <= 0.0) return error.InvalidConfig;
+    }
+
+    pub fn parseFromConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) DFlash2Error!DFlash2Config {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return error.InvalidConfig;
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return error.InvalidConfig,
+        };
+
+        var cfg = DFlash2Config{};
+        if (jsonUsize(root, "vocab_size")) |v| cfg.vocab_size = v;
+        if (jsonUsize(root, "hidden_size")) |v| cfg.hidden_size = v;
+        if (jsonUsize(root, "intermediate_size")) |v| cfg.intermediate_size = v;
+        if (jsonUsize(root, "num_hidden_layers")) |v| cfg.num_hidden_layers = v;
+        if (jsonUsize(root, "num_attention_heads")) |v| cfg.num_attention_heads = v;
+        if (jsonUsize(root, "num_key_value_heads")) |v| cfg.num_key_value_heads = v;
+        if (jsonUsize(root, "head_dim")) |v| cfg.head_dim = v;
+        if (jsonF32(root, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
+        if (jsonF32(root, "rope_theta")) |v| cfg.rope_theta = v;
+        if (root.get("rope_parameters")) |rp| {
+            if (rp == .object) {
+                if (jsonF32(rp.object, "rope_theta")) |v| cfg.rope_theta = v;
+            }
+        }
+        if (jsonUsize(root, "sliding_window")) |v| cfg.sliding_window = v;
+        if (jsonUsize(root, "num_target_layers")) |v| cfg.num_target_layers = v;
+
+        if (root.get("dflash_config")) |dc_val| {
+            if (dc_val == .object) {
+                const dc = dc_val.object;
+                if (jsonUsize(dc, "block_size")) |v| cfg.block_size = v;
+                if (jsonUsize(dc, "conv_group_size")) |v| cfg.conv_group_size = v;
+                if (jsonUsize(dc, "conv_kernel_size")) |v| cfg.conv_kernel_size = v;
+                if (jsonUsize(dc, "mask_token_id")) |v| {
+                    cfg.mask_token_id = std.math.cast(u32, v) orelse return error.InvalidConfig;
+                }
+                if (jsonUsize(dc, "selector_rank")) |v| cfg.selector_rank = v;
+                if (jsonUsize(dc, "selector_top_k")) |v| cfg.selector_top_k = v;
+                if (dc.get("target_layer_ids")) |tids| {
+                    if (tids == .array) {
+                        if (tids.array.items.len == 0 or tids.array.items.len > MAX_DFLASH2_TAPS) {
+                            return error.InvalidTapCount;
+                        }
+                        cfg.num_target_taps = tids.array.items.len;
+                        cfg.target_layer_ids = @splat(0);
+                        for (tids.array.items, 0..) |item, i| {
+                            cfg.target_layer_ids[i] = switch (item) {
+                                .integer => |iv| if (iv >= 0) @intCast(iv) else return error.InvalidConfig,
+                                else => return error.InvalidConfig,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        try cfg.validate();
+        return cfg;
+    }
+};
+
+fn jsonUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |iv| if (iv >= 0) std.math.cast(usize, iv) else null,
+        else => null,
+    };
+}
+
+fn jsonF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .float => |fv| @floatCast(fv),
+        .integer => |iv| @floatFromInt(iv),
+        else => null,
+    };
+}
+
+// ============================================================================
+// 2. Metal 4 Kernel ABI & Library (`kernels/qwen38_dflash2.metal`)
+// ============================================================================
+
+pub const DFlash2DynConv2Params = extern struct {
+    seq_len: u32,
+    hidden_size: u32,
+    group_size: u32,
+    num_groups: u32,
+    stage: u32,
+    add_residual: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const DFlash2KvRingParams = extern struct {
+    count: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    start_pos: u32,
+    ring_cap: u32,
+    mode: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const DFlash2NonCausalSwaParams = extern struct {
+    q_len: u32,
+    ctx_len: u32,
+    ring_cap: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
+pub const DFlash2TopKParams = extern struct {
+    rows: u32,
+    vocab_size: u32,
+    top_k: u32,
+    _pad: u32 = 0,
+};
+
+pub const DFlash2ConcatTapsParams = extern struct {
+    count: u32,
+    num_taps: u32,
+    hidden_size: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(DFlash2DynConv2Params) == 32);
+    std.debug.assert(@sizeOf(DFlash2KvRingParams) == 32);
+    std.debug.assert(@sizeOf(DFlash2NonCausalSwaParams) == 32);
+    std.debug.assert(@sizeOf(DFlash2TopKParams) == 16);
+    std.debug.assert(@sizeOf(DFlash2ConcatTapsParams) == 16);
+}
+
+fn checkedU32(val: usize) MetalError!u32 {
+    return std.math.cast(u32, val) orelse error.InvalidThreadgroupSize;
+}
+
+pub const DFlash2KernelLib = struct {
+    library: Library,
+    dyn_conv2_f32: Pipeline,
+    kv_ring_op_f32: Pipeline,
+    noncausal_swa_sdpa_f32: Pipeline,
+    topk_f32: Pipeline,
+    concat_taps_f32: Pipeline,
+
+    pub fn init(device: *Device) MetalError!DFlash2KernelLib {
+        return initFromData(device, qwen38_dflash2_metallib_bytes);
+    }
+
+    pub fn initFromData(device: *Device, metallib_bytes: []const u8) MetalError!DFlash2KernelLib {
+        var library = try device.loadLibraryFromData(metallib_bytes);
+        errdefer library.deinit();
+
+        var dyn_conv2_f32 = try library.createPipeline("dflash2_dyn_conv2_f32");
+        errdefer dyn_conv2_f32.deinit();
+
+        var kv_ring_op_f32 = try library.createPipeline("dflash2_kv_ring_op_f32");
+        errdefer kv_ring_op_f32.deinit();
+
+        var noncausal_swa_sdpa_f32 = try library.createPipeline("dflash2_noncausal_swa_sdpa_f32");
+        errdefer noncausal_swa_sdpa_f32.deinit();
+
+        var topk_f32 = try library.createPipeline("dflash2_topk_f32");
+        errdefer topk_f32.deinit();
+
+        var concat_taps_f32 = try library.createPipeline("dflash2_concat_taps_f32");
+        errdefer concat_taps_f32.deinit();
+
+        return .{
+            .library = library,
+            .dyn_conv2_f32 = dyn_conv2_f32,
+            .kv_ring_op_f32 = kv_ring_op_f32,
+            .noncausal_swa_sdpa_f32 = noncausal_swa_sdpa_f32,
+            .topk_f32 = topk_f32,
+            .concat_taps_f32 = concat_taps_f32,
+        };
+    }
+
+    pub fn deinit(self: *DFlash2KernelLib) void {
+        self.concat_taps_f32.deinit();
+        self.topk_f32.deinit();
+        self.noncausal_swa_sdpa_f32.deinit();
+        self.kv_ring_op_f32.deinit();
+        self.dyn_conv2_f32.deinit();
+        self.library.deinit();
+    }
+
+    pub fn encodeDynConv2(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        base_kernel: BufferSlice,
+        delta: BufferSlice,
+        residual: ?BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        group_size: usize,
+        stage: u32,
+    ) MetalError!void {
+        if (seq_len == 0 or hidden_size == 0) return;
+        const params = DFlash2DynConv2Params{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .group_size = try checkedU32(group_size),
+            .num_groups = try checkedU32(hidden_size / group_size),
+            .stage = stage,
+            .add_residual = if (residual != null) 1 else 0,
+        };
+        const res_bind = residual orelse x;
+        const tg_x: u64 = @min(@as(u64, @intCast(hidden_size)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.dyn_conv2_f32,
+            .{ @intCast(hidden_size), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ x.binding(0), base_kernel.binding(1), delta.binding(2), res_bind.binding(3), out.binding(4) },
+            &.{BytesBinding.fromValue(DFlash2DynConv2Params, &params, 5)},
+        );
+    }
+
+    pub fn encodeKvRingOp(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_aux: BufferSlice,
+        v_aux: BufferSlice,
+        count: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        ring_cap: usize,
+        mode: u32,
+    ) MetalError!void {
+        if (count == 0) return;
+        const kv_dim = n_kv_heads * head_dim;
+        const params = DFlash2KvRingParams{
+            .count = try checkedU32(count),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .start_pos = try checkedU32(start_pos),
+            .ring_cap = try checkedU32(ring_cap),
+            .mode = mode,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.kv_ring_op_f32,
+            .{ @intCast(kv_dim), @intCast(count), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ k_ring.binding(0), v_ring.binding(1), k_aux.binding(2), v_aux.binding(3) },
+            &.{BytesBinding.fromValue(DFlash2KvRingParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeNonCausalSwaSdpa(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_noise: BufferSlice,
+        v_noise: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        ctx_len: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = DFlash2NonCausalSwaParams{
+            .q_len = try checkedU32(q_len),
+            .ctx_len = try checkedU32(ctx_len),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.noncausal_swa_sdpa_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_ring.binding(1), v_ring.binding(2), k_noise.binding(3), v_noise.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(DFlash2NonCausalSwaParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeTopK(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const params = DFlash2TopKParams{
+            .rows = try checkedU32(rows),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ logits.binding(0), out_ids.binding(1), out_vals.binding(2) },
+            &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeConcatTaps(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        taps: BufferSlice,
+        out: BufferSlice,
+        count: usize,
+        num_taps: usize,
+        hidden_size: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const total_d = num_taps * hidden_size;
+        const params = DFlash2ConcatTapsParams{
+            .count = try checkedU32(count),
+            .num_taps = try checkedU32(num_taps),
+            .hidden_size = try checkedU32(hidden_size),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(total_d)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.concat_taps_f32,
+            .{ @intCast(total_d), @intCast(count), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ taps.binding(0), out.binding(1) },
+            &.{BytesBinding.fromValue(DFlash2ConcatTapsParams, &params, 2)},
+        );
+    }
+};
+
+// ============================================================================
+// 3. Host Weights (FP32) & Compact Host Codebook Table (`f32` or `i8`)
+// ============================================================================
+
+pub const DFlash2LayerHostWeights = struct {
+    input_layernorm: []f32,
+    post_attention_layernorm: []f32,
+    attn_conv_base: []f32, // [2, 2, D]
+    attn_conv_proj: []f32, // [convProjOutDim, D]
+    q_proj: []f32, // [qDim, D]
+    k_proj: []f32, // [kvDim, D]
+    v_proj: []f32, // [kvDim, D]
+    o_proj: []f32, // [D, qDim]
+    q_norm: []f32, // [head_dim]
+    k_norm: []f32, // [head_dim]
+    mlp_conv_base: []f32, // [2, 2, D]
+    mlp_conv_proj: []f32, // [convProjOutDim, D]
+    gate_proj: []f32, // [FF, D]
+    up_proj: []f32, // [FF, D]
+    down_proj: []f32, // [D, FF]
+
+    pub fn deinit(self: *DFlash2LayerHostWeights, allocator: std.mem.Allocator) void {
+        allocator.free(self.down_proj);
+        allocator.free(self.up_proj);
+        allocator.free(self.gate_proj);
+        allocator.free(self.mlp_conv_proj);
+        allocator.free(self.mlp_conv_base);
+        allocator.free(self.k_norm);
+        allocator.free(self.q_norm);
+        allocator.free(self.o_proj);
+        allocator.free(self.v_proj);
+        allocator.free(self.k_proj);
+        allocator.free(self.q_proj);
+        allocator.free(self.attn_conv_proj);
+        allocator.free(self.attn_conv_base);
+        allocator.free(self.post_attention_layernorm);
+        allocator.free(self.input_layernorm);
+    }
+};
+
+pub const DFlash2HostWeights = struct {
+    allocator: std.mem.Allocator,
+    config: DFlash2Config,
+    fc: []f32, // [D, fcInDim]
+    hidden_norm: []f32, // [D]
+    norm: []f32, // [D]
+    selector_hidden_proj: []f32, // [selector_rank, D]
+    predecessor_codebook: []f32, // [vocab_size, selector_rank]
+    successor_codebook: []f32, // [vocab_size, selector_rank]
+    layers: []DFlash2LayerHostWeights,
+
+    pub fn initSynthetic(
+        allocator: std.mem.Allocator,
+        cfg: DFlash2Config,
+        seed: u64,
+    ) DFlash2Error!DFlash2HostWeights {
+        try cfg.validate();
+        var rng = SplitMix64.init(seed);
+
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const hd = cfg.head_dim;
+        const r = cfg.selector_rank;
+        const cproj = cfg.convProjOutDim();
+
+        const fc = try allocRandF32(allocator, d * cfg.fcInDim(), &rng, 0.08);
+        errdefer allocator.free(fc);
+        const hidden_norm = try allocNormF32(allocator, d, &rng, 0.9, 0.2);
+        errdefer allocator.free(hidden_norm);
+        const norm = try allocNormF32(allocator, d, &rng, 1.1, 0.2);
+        errdefer allocator.free(norm);
+        const selector_hidden_proj = try allocRandF32(allocator, r * d, &rng, 0.12);
+        errdefer allocator.free(selector_hidden_proj);
+        const predecessor_codebook = try allocRandF32(allocator, cfg.vocab_size * r, &rng, 0.25);
+        errdefer allocator.free(predecessor_codebook);
+        const successor_codebook = try allocRandF32(allocator, cfg.vocab_size * r, &rng, 0.25);
+        errdefer allocator.free(successor_codebook);
+
+        const layers = try allocator.alloc(DFlash2LayerHostWeights, cfg.num_hidden_layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*lw| lw.deinit(allocator);
+            allocator.free(layers);
+        }
+
+        for (0..cfg.num_hidden_layers) |li| {
+            const input_ln = try allocNormF32(allocator, d, &rng, 0.85, 0.15);
+            errdefer allocator.free(input_ln);
+            const post_ln = try allocNormF32(allocator, d, &rng, 0.85, 0.15);
+            errdefer allocator.free(post_ln);
+            const attn_cb = try allocConvBaseF32(allocator, d, &rng);
+            errdefer allocator.free(attn_cb);
+            const attn_cp = try allocRandF32(allocator, cproj * d, &rng, 0.08);
+            errdefer allocator.free(attn_cp);
+            const q_p = try allocRandF32(allocator, q_dim * d, &rng, 0.10);
+            errdefer allocator.free(q_p);
+            const k_p = try allocRandF32(allocator, kv_dim * d, &rng, 0.10);
+            errdefer allocator.free(k_p);
+            const v_p = try allocRandF32(allocator, kv_dim * d, &rng, 0.10);
+            errdefer allocator.free(v_p);
+            const o_p = try allocRandF32(allocator, d * q_dim, &rng, 0.10);
+            errdefer allocator.free(o_p);
+            const q_n = try allocNormF32(allocator, hd, &rng, 1.0, 0.2);
+            errdefer allocator.free(q_n);
+            const k_n = try allocNormF32(allocator, hd, &rng, 1.0, 0.2);
+            errdefer allocator.free(k_n);
+            const mlp_cb = try allocConvBaseF32(allocator, d, &rng);
+            errdefer allocator.free(mlp_cb);
+            const mlp_cp = try allocRandF32(allocator, cproj * d, &rng, 0.08);
+            errdefer allocator.free(mlp_cp);
+            const gate_p = try allocRandF32(allocator, ff * d, &rng, 0.09);
+            errdefer allocator.free(gate_p);
+            const up_p = try allocRandF32(allocator, ff * d, &rng, 0.09);
+            errdefer allocator.free(up_p);
+            const down_p = try allocRandF32(allocator, d * ff, &rng, 0.09);
+
+            layers[li] = .{
+                .input_layernorm = input_ln,
+                .post_attention_layernorm = post_ln,
+                .attn_conv_base = attn_cb,
+                .attn_conv_proj = attn_cp,
+                .q_proj = q_p,
+                .k_proj = k_p,
+                .v_proj = v_p,
+                .o_proj = o_p,
+                .q_norm = q_n,
+                .k_norm = k_n,
+                .mlp_conv_base = mlp_cb,
+                .mlp_conv_proj = mlp_cp,
+                .gate_proj = gate_p,
+                .up_proj = up_p,
+                .down_proj = down_p,
+            };
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .fc = fc,
+            .hidden_norm = hidden_norm,
+            .norm = norm,
+            .selector_hidden_proj = selector_hidden_proj,
+            .predecessor_codebook = predecessor_codebook,
+            .successor_codebook = successor_codebook,
+            .layers = layers,
+        };
+    }
+
+    pub fn deinit(self: *DFlash2HostWeights) void {
+        for (self.layers) |*lw| lw.deinit(self.allocator);
+        self.allocator.free(self.layers);
+        self.allocator.free(self.successor_codebook);
+        self.allocator.free(self.predecessor_codebook);
+        self.allocator.free(self.selector_hidden_proj);
+        self.allocator.free(self.norm);
+        self.allocator.free(self.hidden_norm);
+        self.allocator.free(self.fc);
+    }
+};
+
+fn allocRandF32(allocator: std.mem.Allocator, len: usize, rng: *SplitMix64, scale: f32) std.mem.Allocator.Error![]f32 {
+    const out = try allocator.alloc(f32, len);
+    for (out) |*v| {
+        const u: f32 = @floatCast(rng.nextUnitF64() * 2.0 - 1.0);
+        v.* = u * scale;
+    }
+    return out;
+}
+
+fn allocNormF32(allocator: std.mem.Allocator, len: usize, rng: *SplitMix64, center: f32, spread: f32) std.mem.Allocator.Error![]f32 {
+    const out = try allocator.alloc(f32, len);
+    for (out) |*v| {
+        const u: f32 = @floatCast(rng.nextUnitF64() * 2.0 - 1.0);
+        v.* = center + u * spread;
+    }
+    return out;
+}
+
+fn allocConvBaseF32(allocator: std.mem.Allocator, d: usize, rng: *SplitMix64) std.mem.Allocator.Error![]f32 {
+    const out = try allocator.alloc(f32, 4 * d);
+    // [stage 0 tap 0] ~ 1.0, [stage 0 tap 1] ~ 0.15, [stage 1 tap 0] ~ 1.0, [stage 1 tap 1] ~ 0.15
+    for (0..2) |stage| {
+        for (0..2) |tap| {
+            const base = (stage * 2 + tap) * d;
+            const center: f32 = if (tap == 0) 1.0 else 0.12;
+            const spread: f32 = 0.12;
+            for (0..d) |c| {
+                const u: f32 = @floatCast(rng.nextUnitF64() * 2.0 - 1.0);
+                out[base + c] = center + u * spread;
+            }
+        }
+    }
+    return out;
+}
+
+/// Host-accessible codebook (`[vocab_size, rank]`) in either exact FP32 or compact per-row INT8 (`~64 MB` at 248K x 256).
+pub const CodebookTable = union(WeightPrecision) {
+    f32: struct {
+        data: []f32,
+        rows: usize,
+        cols: usize,
+    },
+    i8: struct {
+        data: []i8,
+        scales: []f32,
+        rows: usize,
+        cols: usize,
+    },
+
+    pub fn fromF32(
+        allocator: std.mem.Allocator,
+        src: []const f32,
+        rows: usize,
+        cols: usize,
+        precision: WeightPrecision,
+    ) DFlash2Error!CodebookTable {
+        if (src.len != rows * cols) return error.InvalidShape;
+        switch (precision) {
+            .f32 => {
+                const dup = try allocator.dupe(f32, src);
+                return .{ .f32 = .{ .data = dup, .rows = rows, .cols = cols } };
+            },
+            .i8 => {
+                const q = try core.quant.quantizeRowWiseI8(allocator, src, rows, cols);
+                return .{ .i8 = .{ .data = q.data, .scales = q.scales, .rows = rows, .cols = cols } };
+            },
+        }
+    }
+
+    pub fn fromSafetensorsStreaming(
+        allocator: std.mem.Allocator,
+        st: *const StreamingSafetensors,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        precision: WeightPrecision,
+    ) DFlash2Error!CodebookTable {
+        const loc = st.findTensor(name) orelse return error.TensorNotFound;
+        if (loc.shape.len != 2 or loc.shape[0] != rows or loc.shape[1] != cols) {
+            return error.TensorShapeMismatch;
+        }
+        switch (precision) {
+            .f32 => {
+                const buf = try allocator.alloc(f32, rows * cols);
+                errdefer allocator.free(buf);
+                try st.readTensorAsF32(name, buf);
+                return .{ .f32 = .{ .data = buf, .rows = rows, .cols = cols } };
+            },
+            .i8 => {
+                const q_data = try allocator.alloc(i8, rows * cols);
+                errdefer allocator.free(q_data);
+                const scales = try allocator.alloc(f32, rows);
+                errdefer allocator.free(scales);
+
+                const chunk_rows: usize = @min(rows, @as(usize, 8192));
+                const tmp = try allocator.alloc(f32, chunk_rows * cols);
+                defer allocator.free(tmp);
+
+                var r0: usize = 0;
+                while (r0 < rows) {
+                    const take: usize = @min(chunk_rows, rows - r0);
+                    try st.readTensorSliceAsF32(name, r0 * cols, tmp[0 .. take * cols]);
+                    for (0..take) |ri| {
+                        const row_src = tmp[ri * cols ..][0..cols];
+                        const row_dst = q_data[(r0 + ri) * cols ..][0..cols];
+                        var amax: f32 = 0.0;
+                        for (row_src) |v| {
+                            const av = @abs(v);
+                            if (av > amax) amax = av;
+                        }
+                        const scale: f32 = amax / 127.0;
+                        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                        scales[r0 + ri] = scale;
+                        for (row_src, 0..) |v, ci| {
+                            const scaled = std.math.clamp(v * inv, -127.0, 127.0);
+                            row_dst[ci] = @intFromFloat(@round(scaled));
+                        }
+                    }
+                    r0 += take;
+                }
+                return .{ .i8 = .{ .data = q_data, .scales = scales, .rows = rows, .cols = cols } };
+            },
+        }
+    }
+
+    pub fn deinit(self: *CodebookTable, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .f32 => |t| allocator.free(t.data),
+            .i8 => |t| {
+                allocator.free(t.scales);
+                allocator.free(t.data);
+            },
+        }
+    }
+
+    pub fn byteLen(self: *const CodebookTable) usize {
+        return switch (self.*) {
+            .f32 => |t| t.data.len * @sizeOf(f32),
+            .i8 => |t| t.data.len * @sizeOf(i8) + t.scales.len * @sizeOf(f32),
+        };
+    }
+
+    pub fn rowCount(self: *const CodebookTable) usize {
+        return switch (self.*) {
+            .f32 => |t| t.rows,
+            .i8 => |t| t.rows,
+        };
+    }
+
+    pub fn colCount(self: *const CodebookTable) usize {
+        return switch (self.*) {
+            .f32 => |t| t.cols,
+            .i8 => |t| t.cols,
+        };
+    }
+
+    pub fn readRowF64(self: *const CodebookTable, row: usize, dst: []f64) void {
+        switch (self.*) {
+            .f32 => |t| {
+                const src = t.data[row * t.cols ..][0..t.cols];
+                for (src, 0..) |v, i| dst[i] = v;
+            },
+            .i8 => |t| {
+                const src = t.data[row * t.cols ..][0..t.cols];
+                const sc: f64 = t.scales[row];
+                for (src, 0..) |v, i| dst[i] = @as(f64, @floatFromInt(v)) * sc;
+            },
+        }
+    }
+
+    pub fn dotRowF64(self: *const CodebookTable, row: usize, vec: []const f64) f64 {
+        switch (self.*) {
+            .f32 => |t| {
+                const src = t.data[row * t.cols ..][0..t.cols];
+                var acc: f64 = 0.0;
+                for (src, 0..) |v, i| acc += @as(f64, v) * vec[i];
+                return acc;
+            },
+            .i8 => |t| {
+                const src = t.data[row * t.cols ..][0..t.cols];
+                const sc: f64 = t.scales[row];
+                var acc: f64 = 0.0;
+                for (src, 0..) |v, i| acc += @as(f64, @floatFromInt(v)) * vec[i];
+                return acc * sc;
+            },
+        }
+    }
+};
+
+// ============================================================================
+// 4. Device-Resident DFlash-2 Weights (`f32` parity OR `i8-nax16` ~1.92 GB)
+// ============================================================================
+
+pub const DFlash2LayerMetalWeights = struct {
+    input_layernorm: Buffer,
+    post_attention_layernorm: Buffer,
+    attn_conv_base: Buffer,
+    attn_conv_proj: MetalLinearWeight,
+    q_proj: MetalLinearWeight,
+    k_proj: MetalLinearWeight,
+    v_proj: MetalLinearWeight,
+    o_proj: MetalLinearWeight,
+    q_norm: Buffer,
+    k_norm: Buffer,
+    mlp_conv_base: Buffer,
+    mlp_conv_proj: MetalLinearWeight,
+    gate_proj: MetalLinearWeight,
+    up_proj: MetalLinearWeight,
+    down_proj: MetalLinearWeight,
+
+    pub fn deinit(self: *DFlash2LayerMetalWeights) void {
+        self.down_proj.deinit();
+        self.up_proj.deinit();
+        self.gate_proj.deinit();
+        self.mlp_conv_proj.deinit();
+        self.mlp_conv_base.deinit();
+        self.k_norm.deinit();
+        self.q_norm.deinit();
+        self.o_proj.deinit();
+        self.v_proj.deinit();
+        self.k_proj.deinit();
+        self.q_proj.deinit();
+        self.attn_conv_proj.deinit();
+        self.attn_conv_base.deinit();
+        self.post_attention_layernorm.deinit();
+        self.input_layernorm.deinit();
+    }
+
+    pub fn gpuByteLen(self: *const DFlash2LayerMetalWeights) usize {
+        return @as(usize, @intCast(self.input_layernorm.logical_bytes)) +
+            @as(usize, @intCast(self.post_attention_layernorm.logical_bytes)) +
+            @as(usize, @intCast(self.attn_conv_base.logical_bytes)) +
+            self.attn_conv_proj.byteLen() +
+            self.q_proj.byteLen() +
+            self.k_proj.byteLen() +
+            self.v_proj.byteLen() +
+            self.o_proj.byteLen() +
+            @as(usize, @intCast(self.q_norm.logical_bytes)) +
+            @as(usize, @intCast(self.k_norm.logical_bytes)) +
+            @as(usize, @intCast(self.mlp_conv_base.logical_bytes)) +
+            self.mlp_conv_proj.byteLen() +
+            self.gate_proj.byteLen() +
+            self.up_proj.byteLen() +
+            self.down_proj.byteLen();
+    }
+};
+
+pub const DFlash2MetalWeights = struct {
+    allocator: std.mem.Allocator,
+    config: DFlash2Config,
+    precision: WeightPrecision,
+    fc: MetalLinearWeight,
+    hidden_norm: Buffer,
+    norm: Buffer,
+    selector_hidden_proj: MetalLinearWeight,
+    predecessor_codebook: CodebookTable,
+    successor_codebook: CodebookTable,
+    layers: []DFlash2LayerMetalWeights,
+    loaded_tensor_count: usize = 0,
+    total_params: usize = 0,
+
+    pub fn deinit(self: *DFlash2MetalWeights) void {
+        for (self.layers) |*lw| lw.deinit();
+        self.allocator.free(self.layers);
+        self.successor_codebook.deinit(self.allocator);
+        self.predecessor_codebook.deinit(self.allocator);
+        self.selector_hidden_proj.deinit();
+        self.norm.deinit();
+        self.hidden_norm.deinit();
+        self.fc.deinit();
+    }
+
+    pub fn gpuByteLen(self: *const DFlash2MetalWeights) usize {
+        var total: usize = self.fc.byteLen() +
+            @as(usize, @intCast(self.hidden_norm.logical_bytes)) +
+            @as(usize, @intCast(self.norm.logical_bytes)) +
+            self.selector_hidden_proj.byteLen();
+        for (self.layers) |*lw| total += lw.gpuByteLen();
+        return total;
+    }
+
+    pub fn totalMemoryBytes(self: *const DFlash2MetalWeights) usize {
+        return self.gpuByteLen() + self.predecessor_codebook.byteLen() + self.successor_codebook.byteLen();
+    }
+
+    pub fn uploadFromHost(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        host: *const DFlash2HostWeights,
+        precision: WeightPrecision,
+        mode: StorageMode,
+    ) DFlash2Error!DFlash2MetalWeights {
+        const cfg = host.config;
+        try cfg.validate();
+
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const r = cfg.selector_rank;
+        const cproj = cfg.convProjOutDim();
+
+        var fc = try MetalLinearWeight.upload(allocator, device, host.fc, d, cfg.fcInDim(), precision, mode);
+        errdefer fc.deinit();
+        var hidden_norm = try gdn_metal.uploadF32Buffer(device, host.hidden_norm, mode);
+        errdefer hidden_norm.deinit();
+        var norm = try gdn_metal.uploadF32Buffer(device, host.norm, mode);
+        errdefer norm.deinit();
+        var selector_hidden_proj = try MetalLinearWeight.upload(allocator, device, host.selector_hidden_proj, r, d, precision, mode);
+        errdefer selector_hidden_proj.deinit();
+        var pred_cb = try CodebookTable.fromF32(allocator, host.predecessor_codebook, cfg.vocab_size, r, precision);
+        errdefer pred_cb.deinit(allocator);
+        var succ_cb = try CodebookTable.fromF32(allocator, host.successor_codebook, cfg.vocab_size, r, precision);
+        errdefer succ_cb.deinit(allocator);
+
+        const layers = try allocator.alloc(DFlash2LayerMetalWeights, cfg.num_hidden_layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*lw| lw.deinit();
+            allocator.free(layers);
+        }
+
+        for (host.layers, 0..) |*src, li| {
+            var input_ln = try gdn_metal.uploadF32Buffer(device, src.input_layernorm, mode);
+            errdefer input_ln.deinit();
+            var post_ln = try gdn_metal.uploadF32Buffer(device, src.post_attention_layernorm, mode);
+            errdefer post_ln.deinit();
+            var attn_cb = try gdn_metal.uploadF32Buffer(device, src.attn_conv_base, mode);
+            errdefer attn_cb.deinit();
+            var attn_cp = try MetalLinearWeight.upload(allocator, device, src.attn_conv_proj, cproj, d, precision, mode);
+            errdefer attn_cp.deinit();
+            var q_p = try MetalLinearWeight.upload(allocator, device, src.q_proj, q_dim, d, precision, mode);
+            errdefer q_p.deinit();
+            var k_p = try MetalLinearWeight.upload(allocator, device, src.k_proj, kv_dim, d, precision, mode);
+            errdefer k_p.deinit();
+            var v_p = try MetalLinearWeight.upload(allocator, device, src.v_proj, kv_dim, d, precision, mode);
+            errdefer v_p.deinit();
+            var o_p = try MetalLinearWeight.upload(allocator, device, src.o_proj, d, q_dim, precision, mode);
+            errdefer o_p.deinit();
+            var q_n = try gdn_metal.uploadF32Buffer(device, src.q_norm, mode);
+            errdefer q_n.deinit();
+            var k_n = try gdn_metal.uploadF32Buffer(device, src.k_norm, mode);
+            errdefer k_n.deinit();
+            var mlp_cb = try gdn_metal.uploadF32Buffer(device, src.mlp_conv_base, mode);
+            errdefer mlp_cb.deinit();
+            var mlp_cp = try MetalLinearWeight.upload(allocator, device, src.mlp_conv_proj, cproj, d, precision, mode);
+            errdefer mlp_cp.deinit();
+            var gate_p = try MetalLinearWeight.upload(allocator, device, src.gate_proj, ff, d, precision, mode);
+            errdefer gate_p.deinit();
+            var up_p = try MetalLinearWeight.upload(allocator, device, src.up_proj, ff, d, precision, mode);
+            errdefer up_p.deinit();
+            const down_p = try MetalLinearWeight.upload(allocator, device, src.down_proj, d, ff, precision, mode);
+
+            layers[li] = .{
+                .input_layernorm = input_ln,
+                .post_attention_layernorm = post_ln,
+                .attn_conv_base = attn_cb,
+                .attn_conv_proj = attn_cp,
+                .q_proj = q_p,
+                .k_proj = k_p,
+                .v_proj = v_p,
+                .o_proj = o_p,
+                .q_norm = q_n,
+                .k_norm = k_n,
+                .mlp_conv_base = mlp_cb,
+                .mlp_conv_proj = mlp_cp,
+                .gate_proj = gate_p,
+                .up_proj = up_p,
+                .down_proj = down_p,
+            };
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .precision = precision,
+            .fc = fc,
+            .hidden_norm = hidden_norm,
+            .norm = norm,
+            .selector_hidden_proj = selector_hidden_proj,
+            .predecessor_codebook = pred_cb,
+            .successor_codebook = succ_cb,
+            .layers = layers,
+            .loaded_tensor_count = cfg.expectedTensorCount(),
+        };
+    }
+
+    /// Streams Apache-2.0 `incoai/Qwen3.8-27B-DFlash2` directly from Hugging Face safetensors
+    /// (`config.json` + `model.safetensors`) into GPU `i8-nax16` (or `f32`) 1 tensor at a time!
+    /// Verifies exact tensor count (81) and exact shapes for every tensor.
+    pub fn loadFromSafetensorsDir(
+        allocator: std.mem.Allocator,
+        io: Io,
+        device: *Device,
+        dir_path: []const u8,
+        precision: WeightPrecision,
+        mode: StorageMode,
+    ) DFlash2Error!DFlash2MetalWeights {
+        var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+        defer dir.close(io);
+
+        const cfg_bytes = try dir.readFileAlloc(io, "config.json", allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(cfg_bytes);
+        const cfg = try DFlash2Config.parseFromConfigJson(allocator, cfg_bytes);
+
+        var st = try StreamingSafetensors.openDirPath(allocator, io, dir_path);
+        defer st.deinit();
+
+        const expected_tensors = cfg.expectedTensorCount();
+        if (st.locs.len != expected_tensors) return error.TensorCountMismatch;
+
+        var total_params: usize = 0;
+        for (st.locs) |loc| total_params += loc.num_elements;
+
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const hd = cfg.head_dim;
+        const r = cfg.selector_rank;
+        const cproj = cfg.convProjOutDim();
+
+        var fc = try streamLinear2d(allocator, device, &st, "fc.weight", d, cfg.fcInDim(), precision, mode);
+        errdefer fc.deinit();
+        var hidden_norm = try streamF321d(allocator, device, &st, "hidden_norm.weight", d, mode);
+        errdefer hidden_norm.deinit();
+        var norm = try streamF321d(allocator, device, &st, "norm.weight", d, mode);
+        errdefer norm.deinit();
+        var selector_hidden_proj = try streamLinear2d(
+            allocator,
+            device,
+            &st,
+            "candidate_selector.hidden_projection.weight",
+            r,
+            d,
+            precision,
+            mode,
+        );
+        errdefer selector_hidden_proj.deinit();
+        var pred_cb = try CodebookTable.fromSafetensorsStreaming(
+            allocator,
+            &st,
+            "candidate_selector.predecessor_codebook",
+            cfg.vocab_size,
+            r,
+            precision,
+        );
+        errdefer pred_cb.deinit(allocator);
+        var succ_cb = try CodebookTable.fromSafetensorsStreaming(
+            allocator,
+            &st,
+            "candidate_selector.successor_codebook",
+            cfg.vocab_size,
+            r,
+            precision,
+        );
+        errdefer succ_cb.deinit(allocator);
+
+        const layers = try allocator.alloc(DFlash2LayerMetalWeights, cfg.num_hidden_layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*lw| lw.deinit();
+            allocator.free(layers);
+        }
+
+        var name_buf: [128]u8 = undefined;
+        for (0..cfg.num_hidden_layers) |li| {
+            var input_ln = try streamF321d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.input_layernorm.weight", .{li}), d, mode);
+            errdefer input_ln.deinit();
+            var post_ln = try streamF321d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.post_attention_layernorm.weight", .{li}), d, mode);
+            errdefer post_ln.deinit();
+            var attn_cb = try streamConvBase3d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.attention_conv.base_kernel", .{li}), d, mode);
+            errdefer attn_cb.deinit();
+            var attn_cp = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.attention_conv.kernel_projection.weight", .{li}), cproj, d, precision, mode);
+            errdefer attn_cp.deinit();
+            var q_p = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.self_attn.q_proj.weight", .{li}), q_dim, d, precision, mode);
+            errdefer q_p.deinit();
+            var k_p = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.self_attn.k_proj.weight", .{li}), kv_dim, d, precision, mode);
+            errdefer k_p.deinit();
+            var v_p = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.self_attn.v_proj.weight", .{li}), kv_dim, d, precision, mode);
+            errdefer v_p.deinit();
+            var o_p = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.self_attn.o_proj.weight", .{li}), d, q_dim, precision, mode);
+            errdefer o_p.deinit();
+            var q_n = try streamF321d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.self_attn.q_norm.weight", .{li}), hd, mode);
+            errdefer q_n.deinit();
+            var k_n = try streamF321d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.self_attn.k_norm.weight", .{li}), hd, mode);
+            errdefer k_n.deinit();
+            var mlp_cb = try streamConvBase3d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.mlp_conv.base_kernel", .{li}), d, mode);
+            errdefer mlp_cb.deinit();
+            var mlp_cp = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}), cproj, d, precision, mode);
+            errdefer mlp_cp.deinit();
+            var gate_p = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.mlp.gate_proj.weight", .{li}), ff, d, precision, mode);
+            errdefer gate_p.deinit();
+            var up_p = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.mlp.up_proj.weight", .{li}), ff, d, precision, mode);
+            errdefer up_p.deinit();
+            const down_p = try streamLinear2d(allocator, device, &st, fmtName(&name_buf, "layers.{d}.mlp.down_proj.weight", .{li}), d, ff, precision, mode);
+
+            layers[li] = .{
+                .input_layernorm = input_ln,
+                .post_attention_layernorm = post_ln,
+                .attn_conv_base = attn_cb,
+                .attn_conv_proj = attn_cp,
+                .q_proj = q_p,
+                .k_proj = k_p,
+                .v_proj = v_p,
+                .o_proj = o_p,
+                .q_norm = q_n,
+                .k_norm = k_n,
+                .mlp_conv_base = mlp_cb,
+                .mlp_conv_proj = mlp_cp,
+                .gate_proj = gate_p,
+                .up_proj = up_p,
+                .down_proj = down_p,
+            };
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .precision = precision,
+            .fc = fc,
+            .hidden_norm = hidden_norm,
+            .norm = norm,
+            .selector_hidden_proj = selector_hidden_proj,
+            .predecessor_codebook = pred_cb,
+            .successor_codebook = succ_cb,
+            .layers = layers,
+            .loaded_tensor_count = st.locs.len,
+            .total_params = total_params,
+        };
+    }
+};
+
+fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch unreachable;
+}
+
+fn streamF321d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    st: *const StreamingSafetensors,
+    name: []const u8,
+    expected_len: usize,
+    mode: StorageMode,
+) DFlash2Error!Buffer {
+    const loc = st.findTensor(name) orelse return error.TensorNotFound;
+    if (loc.shape.len != 1 or loc.shape[0] != expected_len) return error.TensorShapeMismatch;
+    const data = try allocator.alloc(f32, expected_len);
+    defer allocator.free(data);
+    try st.readTensorAsF32(name, data);
+    return try gdn_metal.uploadF32Buffer(device, data, mode);
+}
+
+fn streamConvBase3d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    st: *const StreamingSafetensors,
+    name: []const u8,
+    d: usize,
+    mode: StorageMode,
+) DFlash2Error!Buffer {
+    const loc = st.findTensor(name) orelse return error.TensorNotFound;
+    if (loc.shape.len != 3 or loc.shape[0] != 2 or loc.shape[1] != 2 or loc.shape[2] != d) {
+        return error.TensorShapeMismatch;
+    }
+    const data = try allocator.alloc(f32, 4 * d);
+    defer allocator.free(data);
+    try st.readTensorAsF32(name, data);
+    return try gdn_metal.uploadF32Buffer(device, data, mode);
+}
+
+/// Streams a 2D weight `[rows, cols]` row-chunked from safetensors -> per-row `i8` (or `f32`)
+/// directly to Metal GPU, keeping peak host RAM small even for `fc.weight [5120, 25600]`!
+fn streamLinear2d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    st: *const StreamingSafetensors,
+    name: []const u8,
+    rows: usize,
+    cols: usize,
+    precision: WeightPrecision,
+    mode: StorageMode,
+) DFlash2Error!MetalLinearWeight {
+    const loc = st.findTensor(name) orelse return error.TensorNotFound;
+    if (loc.shape.len != 2 or loc.shape[0] != rows or loc.shape[1] != cols) {
+        return error.TensorShapeMismatch;
+    }
+
+    if (precision == .f32) {
+        const data = try allocator.alloc(f32, rows * cols);
+        defer allocator.free(data);
+        try st.readTensorAsF32(name, data);
+        return try MetalLinearWeight.upload(allocator, device, data, rows, cols, .f32, mode);
+    }
+
+    // Stream in chunks of <= 16M floats (~64 MiB temporary host scratch) directly into i8 + scales.
+    const q_data = try allocator.alloc(i8, rows * cols);
+    defer allocator.free(q_data);
+    const scales = try allocator.alloc(f32, rows);
+    defer allocator.free(scales);
+
+    const max_chunk_elems: usize = 16 * 1024 * 1024;
+    const chunk_rows: usize = @max(@as(usize, 1), @min(rows, max_chunk_elems / @max(cols, @as(usize, 1))));
+    const tmp = try allocator.alloc(f32, chunk_rows * cols);
+    defer allocator.free(tmp);
+
+    var r0: usize = 0;
+    while (r0 < rows) {
+        const take: usize = @min(chunk_rows, rows - r0);
+        try st.readTensorSliceAsF32(name, r0 * cols, tmp[0 .. take * cols]);
+        for (0..take) |ri| {
+            const row_src = tmp[ri * cols ..][0..cols];
+            const row_dst = q_data[(r0 + ri) * cols ..][0..cols];
+            var amax: f32 = 0.0;
+            for (row_src) |v| {
+                const av = @abs(v);
+                if (av > amax) amax = av;
+            }
+            const scale: f32 = amax / 127.0;
+            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            scales[r0 + ri] = scale;
+            for (row_src, 0..) |v, ci| {
+                const scaled = std.math.clamp(v * inv, -127.0, 127.0);
+                row_dst[ci] = @intFromFloat(@round(scaled));
+            }
+        }
+        r0 += take;
+    }
+
+    return try MetalLinearWeight.uploadRawI8(device, q_data, scales, rows, cols, mode);
+}
+
+// ============================================================================
+// 5. Shared Pairwise Candidate Selector Walk (Exact FP64)
+// ============================================================================
+
+pub const DFlash2DraftResult = struct {
+    tokens: [MAX_DFLASH2_BLOCK]u32 = @splat(0),
+    len: usize = 0,
+    scores: [MAX_DFLASH2_BLOCK]f32 = @splat(0.0),
+    gpu_ns: u64 = 0,
+    selector_ns: u64 = 0,
+
+    pub fn slice(self: *const DFlash2DraftResult) []const u32 {
+        return self.tokens[0..self.len];
+    }
+};
+
+/// Executes DFlash-2's sequential low-rank pairwise candidate path walk:
+/// `S_j(a, b) = U_j(b) + <A(a) ⊙ H(h_j), B(b)>` over the `top_k` candidates at each draft slot `j`,
+/// tracing 1 coherent linear chain of `draft_len = B - 1` tokens starting from `anchor_tok`.
+pub fn runPairwisePathSelector(
+    allocator: std.mem.Allocator,
+    anchor_tok: u32,
+    draft_len: usize,
+    top_k: usize,
+    rank: usize,
+    topk_ids: []const u32, // [draft_len, top_k]
+    topk_vals: []const f32, // [draft_len, top_k]
+    sel_h: []const f32, // [draft_len, rank]
+    pred_cb: *const CodebookTable,
+    succ_cb: *const CodebookTable,
+    sampling: ?SamplingConfig,
+    rng: ?*SplitMix64,
+) DFlash2Error!DFlash2DraftResult {
+    if (draft_len == 0 or draft_len > MAX_DFLASH2_BLOCK) return error.InvalidBlockSize;
+    if (top_k == 0 or top_k > MAX_DFLASH2_TOP_K) return error.InvalidConfig;
+    if (topk_ids.len != draft_len * top_k or topk_vals.len != draft_len * top_k or sel_h.len != draft_len * rank) {
+        return error.InvalidShape;
+    }
+    if (pred_cb.colCount() != rank or succ_cb.colCount() != rank) return error.InvalidShape;
+    if (anchor_tok >= pred_cb.rowCount()) return error.InvalidTokenId;
+    if (sampling) |sc| try sc.validate();
+
+    const a_vec = try allocator.alloc(f64, rank);
+    defer allocator.free(a_vec);
+
+    var out = DFlash2DraftResult{ .len = draft_len };
+    var prev_tok: u32 = anchor_tok;
+
+    const stochastic = if (sampling) |sc| (sc.mode == .stochastic and rng != null) else false;
+    const inv_temp: f64 = if (sampling) |sc| (if (sc.mode == .stochastic) 1.0 / @as(f64, sc.temperature) else 1.0) else 1.0;
+
+    var step_scores: [MAX_DFLASH2_TOP_K]f64 = undefined;
+
+    for (0..draft_len) |j| {
+        pred_cb.readRowF64(prev_tok, a_vec);
+        const h_row = sel_h[j * rank ..][0..rank];
+        for (0..rank) |d| {
+            a_vec[d] *= @as(f64, h_row[d]);
+        }
+
+        const ids_row = topk_ids[j * top_k ..][0..top_k];
+        const vals_row = topk_vals[j * top_k ..][0..top_k];
+
+        var best_idx: usize = 0;
+        var best_score: f64 = -std.math.inf(f64);
+        var best_tok: u32 = ids_row[0];
+
+        for (0..top_k) |k| {
+            const cand_tok = ids_row[k];
+            if (cand_tok >= succ_cb.rowCount() or cand_tok >= pred_cb.rowCount()) return error.InvalidTokenId;
+            if (!std.math.isFinite(vals_row[k])) return error.NonFiniteLogits;
+            const pair_dot = succ_cb.dotRowF64(cand_tok, a_vec);
+            const score = @as(f64, vals_row[k]) + pair_dot;
+            step_scores[k] = score;
+            if (score > best_score or (score == best_score and cand_tok < best_tok)) {
+                best_score = score;
+                best_idx = k;
+                best_tok = cand_tok;
+            }
+        }
+
+        if (!stochastic) {
+            out.tokens[j] = best_tok;
+            out.scores[j] = @floatCast(best_score);
+            prev_tok = best_tok;
+        } else {
+            var max_s: f64 = -std.math.inf(f64);
+            for (0..top_k) |k| {
+                const sv = step_scores[k] * inv_temp;
+                if (sv > max_s) max_s = sv;
+            }
+            var sum_e: f64 = 0.0;
+            var probs: [MAX_DFLASH2_TOP_K]f64 = undefined;
+            for (0..top_k) |k| {
+                const p = @exp(step_scores[k] * inv_temp - max_s);
+                probs[k] = p;
+                sum_e += p;
+            }
+            const u = rng.?.nextUnitF64() * sum_e;
+            var cum: f64 = 0.0;
+            var picked: usize = top_k - 1;
+            for (0..top_k) |k| {
+                cum += probs[k];
+                if (u < cum) {
+                    picked = k;
+                    break;
+                }
+            }
+            out.tokens[j] = ids_row[picked];
+            out.scores[j] = @floatCast(step_scores[picked]);
+            prev_tok = ids_row[picked];
+        }
+    }
+
+    return out;
+}
+
+// ============================================================================
+// 6. CPU FP64 Reference Oracle (`DFlash2CpuSession`)
+// ============================================================================
+
+const CpuKvRing = struct {
+    k_ring: []f32, // [ring_cap, kv_dim]
+    v_ring: []f32, // [ring_cap, kv_dim]
+    k_backup: []f32, // [max_undo, kv_dim]
+    v_backup: []f32, // [max_undo, kv_dim]
+
+    fn init(allocator: std.mem.Allocator, ring_cap: usize, kv_dim: usize, max_undo: usize) std.mem.Allocator.Error!CpuKvRing {
+        const k_ring = try allocator.alloc(f32, ring_cap * kv_dim);
+        errdefer allocator.free(k_ring);
+        @memset(k_ring, 0.0);
+        const v_ring = try allocator.alloc(f32, ring_cap * kv_dim);
+        errdefer allocator.free(v_ring);
+        @memset(v_ring, 0.0);
+        const k_backup = try allocator.alloc(f32, max_undo * kv_dim);
+        errdefer allocator.free(k_backup);
+        @memset(k_backup, 0.0);
+        const v_backup = try allocator.alloc(f32, max_undo * kv_dim);
+        @memset(v_backup, 0.0);
+        return .{
+            .k_ring = k_ring,
+            .v_ring = v_ring,
+            .k_backup = k_backup,
+            .v_backup = v_backup,
+        };
+    }
+
+    fn deinit(self: *CpuKvRing, allocator: std.mem.Allocator) void {
+        allocator.free(self.v_backup);
+        allocator.free(self.k_backup);
+        allocator.free(self.v_ring);
+        allocator.free(self.k_ring);
+    }
+
+    fn reset(self: *CpuKvRing) void {
+        @memset(self.k_ring, 0.0);
+        @memset(self.v_ring, 0.0);
+    }
+};
+
+pub const DFlash2CpuSession = struct {
+    allocator: std.mem.Allocator,
+    weights: *const DFlash2HostWeights,
+    ring_cap: usize,
+    ctx_len: usize = 0,
+    undo_base_ctx_len: ?usize = null,
+    undo_count: usize = 0,
+    kv_rings: []CpuKvRing,
+
+    // Reusable scratch for B = block_size forward
+    x_buf: []f32, // [B, D]
+    normed: []f32, // [B, D]
+    conv_delta: []f32, // [B, convProjOutDim]
+    conv_pre: []f32, // [B, D]
+    q_buf: []f32, // [B, qDim]
+    k_noise: []f32, // [B, kvDim]
+    v_noise: []f32, // [B, kvDim]
+    attn_out: []f32, // [B, qDim]
+    sub_out: []f32, // [B, D]
+    ffn_gate: []f32, // [B, FF]
+    ffn_up: []f32, // [B, FF]
+    final_hidden: []f32, // [B, D]
+    unary_logits: []f32, // [B - 1, vocab_size]
+    topk_ids: []u32, // [B - 1, top_k]
+    topk_vals: []f32, // [B - 1, top_k]
+    sel_h: []f32, // [B - 1, selector_rank]
+
+    pub fn init(allocator: std.mem.Allocator, weights: *const DFlash2HostWeights) DFlash2Error!DFlash2CpuSession {
+        const cfg = weights.config;
+        try cfg.validate();
+
+        const b = cfg.block_size;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const cproj = cfg.convProjOutDim();
+        const dl = cfg.draftLen();
+
+        const kv_rings = try allocator.alloc(CpuKvRing, cfg.num_hidden_layers);
+        var built: usize = 0;
+        errdefer {
+            for (kv_rings[0..built]) |*r| r.deinit(allocator);
+            allocator.free(kv_rings);
+        }
+        for (0..cfg.num_hidden_layers) |li| {
+            kv_rings[li] = try CpuKvRing.init(allocator, cfg.sliding_window, kv_dim, b);
+            built += 1;
+        }
+
+        const x_buf = try allocator.alloc(f32, b * d);
+        errdefer allocator.free(x_buf);
+        const normed = try allocator.alloc(f32, b * d);
+        errdefer allocator.free(normed);
+        const conv_delta = try allocator.alloc(f32, b * cproj);
+        errdefer allocator.free(conv_delta);
+        const conv_pre = try allocator.alloc(f32, b * d);
+        errdefer allocator.free(conv_pre);
+        const q_buf = try allocator.alloc(f32, b * q_dim);
+        errdefer allocator.free(q_buf);
+        const k_noise = try allocator.alloc(f32, b * kv_dim);
+        errdefer allocator.free(k_noise);
+        const v_noise = try allocator.alloc(f32, b * kv_dim);
+        errdefer allocator.free(v_noise);
+        const attn_out = try allocator.alloc(f32, b * q_dim);
+        errdefer allocator.free(attn_out);
+        const sub_out = try allocator.alloc(f32, b * d);
+        errdefer allocator.free(sub_out);
+        const ffn_gate = try allocator.alloc(f32, b * ff);
+        errdefer allocator.free(ffn_gate);
+        const ffn_up = try allocator.alloc(f32, b * ff);
+        errdefer allocator.free(ffn_up);
+        const final_hidden = try allocator.alloc(f32, b * d);
+        errdefer allocator.free(final_hidden);
+        const unary_logits = try allocator.alloc(f32, dl * cfg.vocab_size);
+        errdefer allocator.free(unary_logits);
+        const topk_ids = try allocator.alloc(u32, dl * cfg.selector_top_k);
+        errdefer allocator.free(topk_ids);
+        const topk_vals = try allocator.alloc(f32, dl * cfg.selector_top_k);
+        errdefer allocator.free(topk_vals);
+        const sel_h = try allocator.alloc(f32, dl * cfg.selector_rank);
+
+        return .{
+            .allocator = allocator,
+            .weights = weights,
+            .ring_cap = cfg.sliding_window,
+            .kv_rings = kv_rings,
+            .x_buf = x_buf,
+            .normed = normed,
+            .conv_delta = conv_delta,
+            .conv_pre = conv_pre,
+            .q_buf = q_buf,
+            .k_noise = k_noise,
+            .v_noise = v_noise,
+            .attn_out = attn_out,
+            .sub_out = sub_out,
+            .ffn_gate = ffn_gate,
+            .ffn_up = ffn_up,
+            .final_hidden = final_hidden,
+            .unary_logits = unary_logits,
+            .topk_ids = topk_ids,
+            .topk_vals = topk_vals,
+            .sel_h = sel_h,
+        };
+    }
+
+    pub fn deinit(self: *DFlash2CpuSession) void {
+        self.allocator.free(self.sel_h);
+        self.allocator.free(self.topk_vals);
+        self.allocator.free(self.topk_ids);
+        self.allocator.free(self.unary_logits);
+        self.allocator.free(self.final_hidden);
+        self.allocator.free(self.ffn_up);
+        self.allocator.free(self.ffn_gate);
+        self.allocator.free(self.sub_out);
+        self.allocator.free(self.attn_out);
+        self.allocator.free(self.v_noise);
+        self.allocator.free(self.k_noise);
+        self.allocator.free(self.q_buf);
+        self.allocator.free(self.conv_pre);
+        self.allocator.free(self.conv_delta);
+        self.allocator.free(self.normed);
+        self.allocator.free(self.x_buf);
+        for (self.kv_rings) |*r| r.deinit(self.allocator);
+        self.allocator.free(self.kv_rings);
+    }
+
+    pub fn reset(self: *DFlash2CpuSession) void {
+        self.ctx_len = 0;
+        self.undo_base_ctx_len = null;
+        self.undo_count = 0;
+        for (self.kv_rings) |*r| r.reset();
+    }
+
+    /// Ingests `count` newly committed target hidden-state taps `[count, num_taps * D]` into
+    /// all 5 draft KV ring buffers (`fc` -> `hidden_norm` -> per-layer `k_proj/v_proj` -> `k_norm` -> RoPE -> ring).
+    /// When `save_undo` is true (`count <= block_size`), backs up overwritten ring slots for exact rollback!
+    pub fn ingestTargetContext(
+        self: *DFlash2CpuSession,
+        tapped_hidden: []const f32,
+        count: usize,
+        save_undo: bool,
+    ) DFlash2Error!void {
+        if (count == 0) return;
+        const cfg = self.weights.config;
+        const d = cfg.hidden_size;
+        const fc_in = cfg.fcInDim();
+        const kv_dim = cfg.kvDim();
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+
+        if (tapped_hidden.len != count * fc_in) return error.InvalidShape;
+        if (save_undo and (count > cfg.block_size or count > self.ring_cap)) return error.InvalidBlockSize;
+
+        if (save_undo) {
+            self.undo_base_ctx_len = self.ctx_len;
+            self.undo_count = count;
+            for (0..cfg.num_hidden_layers) |li| {
+                const ring = &self.kv_rings[li];
+                for (0..count) |t| {
+                    const slot = (self.ctx_len + t) % self.ring_cap;
+                    @memcpy(ring.k_backup[t * kv_dim ..][0..kv_dim], ring.k_ring[slot * kv_dim ..][0..kv_dim]);
+                    @memcpy(ring.v_backup[t * kv_dim ..][0..kv_dim], ring.v_ring[slot * kv_dim ..][0..kv_dim]);
+                }
+            }
+        } else {
+            self.undo_base_ctx_len = null;
+            self.undo_count = 0;
+        }
+
+        const ctx_proj = try self.allocator.alloc(f32, d);
+        defer self.allocator.free(ctx_proj);
+        const ctx_norm = try self.allocator.alloc(f32, d);
+        defer self.allocator.free(ctx_norm);
+        const k_tmp = try self.allocator.alloc(f32, kv_dim);
+        defer self.allocator.free(k_tmp);
+        const v_tmp = try self.allocator.alloc(f32, kv_dim);
+        defer self.allocator.free(v_tmp);
+
+        for (0..count) |t| {
+            const tap_row = tapped_hidden[t * fc_in ..][0..fc_in];
+            gdn_cpu.matvecF64(tap_row, self.weights.fc, ctx_proj, d, fc_in);
+            gdn_cpu.rmsNormF64(ctx_proj, self.weights.hidden_norm, ctx_norm, cfg.rms_norm_eps);
+
+            const pos = self.ctx_len + t;
+            const slot = pos % self.ring_cap;
+
+            for (self.weights.layers, 0..) |*lw, li| {
+                gdn_cpu.matvecF64(ctx_norm, lw.k_proj, k_tmp, kv_dim, d);
+                gdn_cpu.matvecF64(ctx_norm, lw.v_proj, v_tmp, kv_dim, d);
+                for (0..n_kv) |h| {
+                    gdn_cpu.rmsNormF64(k_tmp[h * hd ..][0..hd], lw.k_norm, k_tmp[h * hd ..][0..hd], cfg.rms_norm_eps);
+                }
+                gdn_cpu.applyPartialRopeInPlace(k_tmp, n_kv, hd, hd, pos, cfg.rope_theta);
+
+                const ring = &self.kv_rings[li];
+                @memcpy(ring.k_ring[slot * kv_dim ..][0..kv_dim], k_tmp);
+                @memcpy(ring.v_ring[slot * kv_dim ..][0..kv_dim], v_tmp);
+            }
+        }
+
+        self.ctx_len += count;
+    }
+
+    /// Commits the first `keep_count` tokens (`keep_count in [0..undo_count]`) of the most recent
+    /// `save_undo=true` ingestion and restores any overwritten ring slots beyond `base + keep_count`!
+    pub fn rollbackToAccepted(self: *DFlash2CpuSession, keep_count: usize) DFlash2Error!void {
+        const base = self.undo_base_ctx_len orelse return error.InvalidRollback;
+        if (keep_count > self.undo_count) return error.InvalidRollback;
+
+        const kv_dim = self.weights.config.kvDim();
+        for (self.kv_rings) |*ring| {
+            var t: usize = keep_count;
+            while (t < self.undo_count) : (t += 1) {
+                const slot = (base + t) % self.ring_cap;
+                @memcpy(ring.k_ring[slot * kv_dim ..][0..kv_dim], ring.k_backup[t * kv_dim ..][0..kv_dim]);
+                @memcpy(ring.v_ring[slot * kv_dim ..][0..kv_dim], ring.v_backup[t * kv_dim ..][0..kv_dim]);
+            }
+        }
+        self.ctx_len = base + keep_count;
+        self.undo_base_ctx_len = null;
+        self.undo_count = 0;
+    }
+
+    pub fn draftStep(
+        self: *DFlash2CpuSession,
+        anchor_tok: u32,
+        target_embed_f32: []const f32,
+        target_lm_head_f32: []const f32,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+    ) DFlash2Error!DFlash2DraftResult {
+        const cfg = self.weights.config;
+        if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
+        const b = cfg.block_size;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const n_heads = cfg.num_attention_heads;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const cproj = cfg.convProjOutDim();
+        const dl = cfg.draftLen();
+
+        // 1. Embed block [anchor_tok, mask, ..., mask]
+        for (0..b) |t| {
+            const tok: u32 = if (t == 0) anchor_tok else cfg.mask_token_id;
+            @memcpy(self.x_buf[t * d ..][0..d], target_embed_f32[@as(usize, tok) * d ..][0..d]);
+        }
+
+        // 2. 5-layer Qwen3 non-causal sliding-window stack with 2-tap grouped dynamic causal conv
+        const gqa = n_heads / n_kv;
+        const scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(hd)));
+        const win_len: usize = @min(self.ctx_len, self.ring_cap);
+        const win_start = self.ctx_len - win_len;
+        const total_kv = win_len + b;
+
+        for (self.weights.layers, 0..) |*lw, li| {
+            // 2a. input_layernorm -> attention_conv pre
+            for (0..b) |t| {
+                gdn_cpu.rmsNormF64(self.x_buf[t * d ..][0..d], lw.input_layernorm, self.normed[t * d ..][0..d], cfg.rms_norm_eps);
+                gdn_cpu.matvecF64(self.normed[t * d ..][0..d], lw.attn_conv_proj, self.conv_delta[t * cproj ..][0..cproj], cproj, d);
+            }
+            applyDynConv2Cpu(self.normed, lw.attn_conv_base, self.conv_delta, null, self.conv_pre, b, d, cfg.conv_group_size, 0);
+
+            // 2b. Q/K/V proj + QK-RMSNorm + full-dim RoPE at [ctx_len .. ctx_len + B)
+            for (0..b) |t| {
+                const xp = self.conv_pre[t * d ..][0..d];
+                const q_row = self.q_buf[t * q_dim ..][0..q_dim];
+                const k_row = self.k_noise[t * kv_dim ..][0..kv_dim];
+                const v_row = self.v_noise[t * kv_dim ..][0..kv_dim];
+                gdn_cpu.matvecF64(xp, lw.q_proj, q_row, q_dim, d);
+                gdn_cpu.matvecF64(xp, lw.k_proj, k_row, kv_dim, d);
+                gdn_cpu.matvecF64(xp, lw.v_proj, v_row, kv_dim, d);
+                for (0..n_heads) |h| gdn_cpu.rmsNormF64(q_row[h * hd ..][0..hd], lw.q_norm, q_row[h * hd ..][0..hd], cfg.rms_norm_eps);
+                for (0..n_kv) |h| gdn_cpu.rmsNormF64(k_row[h * hd ..][0..hd], lw.k_norm, k_row[h * hd ..][0..hd], cfg.rms_norm_eps);
+                gdn_cpu.applyPartialRopeInPlace(q_row, n_heads, hd, hd, self.ctx_len + t, cfg.rope_theta);
+                gdn_cpu.applyPartialRopeInPlace(k_row, n_kv, hd, hd, self.ctx_len + t, cfg.rope_theta);
+            }
+
+            // 2c. Non-causal GQA SDPA over [ctx_kv_ring, noise_kv]
+            const ring = &self.kv_rings[li];
+            for (0..b) |q_pos| {
+                for (0..n_heads) |h_q| {
+                    const h_kv = h_q / gqa;
+                    const q_h = self.q_buf[(q_pos * n_heads + h_q) * hd ..][0..hd];
+                    const out_h = self.attn_out[(q_pos * n_heads + h_q) * hd ..][0..hd];
+
+                    var max_s: f64 = -std.math.inf(f64);
+                    var sum_e: f64 = 0.0;
+                    var acc: [256]f64 = undefined;
+                    @memset(acc[0..hd], 0.0);
+
+                    for (0..total_kv) |t| {
+                        const k_t = if (t < win_len) blk: {
+                            const slot = (win_start + t) % self.ring_cap;
+                            break :blk ring.k_ring[(slot * n_kv + h_kv) * hd ..][0..hd];
+                        } else self.k_noise[((t - win_len) * n_kv + h_kv) * hd ..][0..hd];
+
+                        const v_t = if (t < win_len) blk: {
+                            const slot = (win_start + t) % self.ring_cap;
+                            break :blk ring.v_ring[(slot * n_kv + h_kv) * hd ..][0..hd];
+                        } else self.v_noise[((t - win_len) * n_kv + h_kv) * hd ..][0..hd];
+
+                        var dot: f64 = 0.0;
+                        for (0..hd) |i| dot += @as(f64, q_h[i]) * @as(f64, k_t[i]);
+                        const s = dot * scale;
+                        if (s > max_s) {
+                            const corr = if (std.math.isFinite(max_s)) @exp(max_s - s) else 0.0;
+                            sum_e = sum_e * corr + 1.0;
+                            for (0..hd) |i| acc[i] = acc[i] * corr + @as(f64, v_t[i]);
+                            max_s = s;
+                        } else {
+                            const wt = @exp(s - max_s);
+                            sum_e += wt;
+                            for (0..hd) |i| acc[i] += wt * @as(f64, v_t[i]);
+                        }
+                    }
+                    const inv_s = 1.0 / sum_e;
+                    for (0..hd) |i| out_h[i] = @floatCast(acc[i] * inv_s);
+                }
+            }
+
+            // 2d. o_proj -> attention_conv post + residual
+            for (0..b) |t| {
+                gdn_cpu.matvecF64(self.attn_out[t * q_dim ..][0..q_dim], lw.o_proj, self.sub_out[t * d ..][0..d], d, q_dim);
+            }
+            applyDynConv2Cpu(self.sub_out, lw.attn_conv_base, self.conv_delta, self.x_buf, self.x_buf, b, d, cfg.conv_group_size, 1);
+
+            // 2e. post_attention_layernorm -> mlp_conv pre -> SwiGLU -> mlp_conv post + residual
+            for (0..b) |t| {
+                gdn_cpu.rmsNormF64(self.x_buf[t * d ..][0..d], lw.post_attention_layernorm, self.normed[t * d ..][0..d], cfg.rms_norm_eps);
+                gdn_cpu.matvecF64(self.normed[t * d ..][0..d], lw.mlp_conv_proj, self.conv_delta[t * cproj ..][0..cproj], cproj, d);
+            }
+            applyDynConv2Cpu(self.normed, lw.mlp_conv_base, self.conv_delta, null, self.conv_pre, b, d, cfg.conv_group_size, 0);
+
+            for (0..b) |t| {
+                const xp = self.conv_pre[t * d ..][0..d];
+                const fg = self.ffn_gate[t * ff ..][0..ff];
+                const fu = self.ffn_up[t * ff ..][0..ff];
+                gdn_cpu.matvecF64(xp, lw.gate_proj, fg, ff, d);
+                gdn_cpu.matvecF64(xp, lw.up_proj, fu, ff, d);
+                for (0..ff) |i| fg[i] = @floatCast(gdn_cpu.siluF64(@as(f64, fg[i])) * @as(f64, fu[i]));
+                gdn_cpu.matvecF64(fg, lw.down_proj, self.sub_out[t * d ..][0..d], d, ff);
+            }
+            applyDynConv2Cpu(self.sub_out, lw.mlp_conv_base, self.conv_delta, self.x_buf, self.x_buf, b, d, cfg.conv_group_size, 1);
+        }
+
+        // 3. Final RMSNorm
+        for (0..b) |t| {
+            gdn_cpu.rmsNormF64(self.x_buf[t * d ..][0..d], self.weights.norm, self.final_hidden[t * d ..][0..d], cfg.rms_norm_eps);
+        }
+
+        // 4. Shared lm_head + top_k + selector hidden_projection over noise positions [1..B-1]
+        for (0..dl) |j| {
+            const h_row = self.final_hidden[(j + 1) * d ..][0..d];
+            const log_row = self.unary_logits[j * cfg.vocab_size ..][0..cfg.vocab_size];
+            gdn_cpu.matvecF64(h_row, target_lm_head_f32, log_row, cfg.vocab_size, d);
+            extractTopKCpu(
+                log_row,
+                self.topk_ids[j * cfg.selector_top_k ..][0..cfg.selector_top_k],
+                self.topk_vals[j * cfg.selector_top_k ..][0..cfg.selector_top_k],
+                cfg.selector_top_k,
+            );
+            gdn_cpu.matvecF64(
+                h_row,
+                self.weights.selector_hidden_proj,
+                self.sel_h[j * cfg.selector_rank ..][0..cfg.selector_rank],
+                cfg.selector_rank,
+                d,
+            );
+        }
+
+        // 5. Pairwise path selector walk
+        const pred_cb = CodebookTable{ .f32 = .{
+            .data = self.weights.predecessor_codebook,
+            .rows = cfg.vocab_size,
+            .cols = cfg.selector_rank,
+        } };
+        const succ_cb = CodebookTable{ .f32 = .{
+            .data = self.weights.successor_codebook,
+            .rows = cfg.vocab_size,
+            .cols = cfg.selector_rank,
+        } };
+        return runPairwisePathSelector(
+            self.allocator,
+            anchor_tok,
+            dl,
+            cfg.selector_top_k,
+            cfg.selector_rank,
+            self.topk_ids,
+            self.topk_vals,
+            self.sel_h,
+            &pred_cb,
+            &succ_cb,
+            sampling,
+            rng,
+        );
+    }
+};
+
+fn applyDynConv2Cpu(
+    x: []const f32,
+    base_kernel: []const f32,
+    delta: []const f32,
+    residual: ?[]const f32,
+    out: []f32,
+    seq_len: usize,
+    hidden_size: usize,
+    group_size: usize,
+    stage: usize,
+) void {
+    const num_groups = hidden_size / group_size;
+    const base_s = stage * 2 * hidden_size;
+    // Iterate backwards over t if aliasing `out == residual` (safe since `x` never aliases `out`).
+    for (0..seq_len) |t| {
+        const delta_s = (t * 4 + stage * 2) * num_groups;
+        const row_off = t * hidden_size;
+        for (0..hidden_size) |c| {
+            const g = c / group_size;
+            const w0: f64 = @as(f64, base_kernel[base_s + c]) + @as(f64, delta[delta_s + g]);
+            const w1: f64 = @as(f64, base_kernel[base_s + hidden_size + c]) + @as(f64, delta[delta_s + num_groups + g]);
+            var acc: f64 = w0 * @as(f64, x[row_off + c]);
+            if (t > 0) {
+                acc += w1 * @as(f64, x[row_off - hidden_size + c]);
+            }
+            if (residual) |res| {
+                acc += @as(f64, res[row_off + c]);
+            }
+            out[row_off + c] = @floatCast(acc);
+        }
+    }
+}
+
+fn extractTopKCpu(logits: []const f32, out_ids: []u32, out_vals: []f32, top_k: usize) void {
+    for (0..top_k) |i| {
+        out_vals[i] = -std.math.inf(f32);
+        out_ids[i] = std.math.maxInt(u32);
+    }
+    for (logits, 0..) |lv, idx| {
+        const v: u32 = @intCast(idx);
+        const tail_v = out_vals[top_k - 1];
+        const tail_id = out_ids[top_k - 1];
+        if (lv < tail_v or (lv == tail_v and v >= tail_id)) continue;
+
+        var pos: usize = top_k - 1;
+        while (pos > 0) {
+            const pv = out_vals[pos - 1];
+            const pid = out_ids[pos - 1];
+            if (lv > pv or (lv == pv and v < pid)) {
+                out_vals[pos] = pv;
+                out_ids[pos] = pid;
+                pos -= 1;
+            } else {
+                break;
+            }
+        }
+        out_vals[pos] = lv;
+        out_ids[pos] = v;
+    }
+}
+
+// ============================================================================
+// 7. Metal 4 GPU Engine (`DFlash2MetalSession`) — Single-CommandBuffer B = 8
+// ============================================================================
+
+pub const TargetEmbedRef = union(enum) {
+    f32: BufferSlice,
+    f16: BufferSlice,
+};
+
+pub const TargetSharedRef = struct {
+    embed_tokens: TargetEmbedRef,
+    lm_head: *const MetalLinearWeight,
+};
+
+const MetalKvRing = struct {
+    k_ring: Buffer, // [ring_cap, kv_dim] f32
+    v_ring: Buffer, // [ring_cap, kv_dim] f32
+    k_backup: Buffer, // [block_size, kv_dim] f32
+    v_backup: Buffer, // [block_size, kv_dim] f32
+
+    fn init(device: *Device, ring_cap: usize, kv_dim: usize, max_undo: usize) MetalError!MetalKvRing {
+        const ring_bytes = ring_cap * kv_dim * @sizeOf(f32);
+        const undo_bytes = max_undo * kv_dim * @sizeOf(f32);
+        var k_ring = try device.allocPrivate(ring_bytes);
+        errdefer k_ring.deinit();
+        var v_ring = try device.allocPrivate(ring_bytes);
+        errdefer v_ring.deinit();
+        var k_backup = try device.allocPrivate(undo_bytes);
+        errdefer k_backup.deinit();
+        const v_backup = try device.allocPrivate(undo_bytes);
+        return .{
+            .k_ring = k_ring,
+            .v_ring = v_ring,
+            .k_backup = k_backup,
+            .v_backup = v_backup,
+        };
+    }
+
+    fn deinit(self: *MetalKvRing) void {
+        self.v_backup.deinit();
+        self.k_backup.deinit();
+        self.v_ring.deinit();
+        self.k_ring.deinit();
+    }
+};
+
+pub const DFlash2SessionOptions = struct {
+    /// Override KV ring capacity (defaults to `config.sliding_window`, e.g. `2048`).
+    ring_cap_override: ?usize = null,
+    /// Maximum context tokens processed per GPU chunk in `ingestTargetContext`.
+    max_ctx_chunk: usize = 32,
+    /// Allocate full `[B - 1, vocab_size]` logits buffer for `draftStep` with target `lm_head`.
+    allocate_logits_buffer: bool = true,
+};
+
+pub const DFlash2MetalSession = struct {
+    allocator: std.mem.Allocator,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    qwen38_kernels: *const Qwen38KernelLib,
+    int8_kernels: ?*const Int8KernelLib,
+    dflash2_kernels: *const DFlash2KernelLib,
+    weights: *const DFlash2MetalWeights,
+    ring_cap: usize,
+    max_ctx_chunk: usize,
+    ctx_len: usize = 0,
+    undo_base_ctx_len: ?usize = null,
+    undo_count: usize = 0,
+
+    kv_rings: []MetalKvRing,
+
+    // Context ingestion scratch (for up to `max_ctx_chunk` tokens)
+    ctx_taps_buf: Buffer, // shared [max_ctx_chunk, fcInDim] f32
+    ctx_proj_buf: Buffer, // private [max_ctx_chunk, D] f32
+    ctx_norm_buf: Buffer, // private [max_ctx_chunk, D] f32
+    ctx_k_buf: Buffer, // private [max_ctx_chunk, kvDim] f32
+    ctx_v_buf: Buffer, // private [max_ctx_chunk, kvDim] f32
+
+    // Draft block B = block_size scratch (shared for small I/O, private for intermediates)
+    tok_buf: Buffer, // shared [B] u32
+    x_buf: Buffer, // shared [B, D] f32 (also allows direct pre-embedded smoke forward)
+    normed_buf: Buffer, // shared [B, D] f32 (final_hidden readable after forward)
+    conv_delta_buf: Buffer, // private [B, convProjOutDim] f32
+    conv_pre_buf: Buffer, // private [B, D] f32
+    q_buf: Buffer, // private [B, qDim] f32
+    k_noise_buf: Buffer, // private [B, kvDim] f32
+    v_noise_buf: Buffer, // private [B, kvDim] f32
+    attn_out_buf: Buffer, // private [B, qDim] f32
+    sub_out_buf: Buffer, // private [B, D] f32
+    ffn_gate_buf: Buffer, // private [B, FF] f32
+    ffn_up_buf: Buffer, // private [B, FF] f32
+    logits_buf: ?Buffer, // shared [B - 1, vocab_size] f32 (optional)
+    topk_ids_buf: Buffer, // shared [B - 1, top_k] u32
+    topk_vals_buf: Buffer, // shared [B - 1, top_k] f32
+    sel_h_buf: Buffer, // shared [B - 1, selector_rank] f32
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        photon_kernels: *const PhotonKernelLib,
+        qwen38_kernels: *const Qwen38KernelLib,
+        int8_kernels: ?*const Int8KernelLib,
+        dflash2_kernels: *const DFlash2KernelLib,
+        weights: *const DFlash2MetalWeights,
+        opts: DFlash2SessionOptions,
+    ) DFlash2Error!DFlash2MetalSession {
+        const cfg = weights.config;
+        try cfg.validate();
+
+        const ring_cap = opts.ring_cap_override orelse cfg.sliding_window;
+        if (ring_cap < cfg.block_size) return error.InvalidConfig;
+        const max_ctx_chunk: usize = @min(@max(opts.max_ctx_chunk, cfg.block_size), ring_cap);
+
+        const b = cfg.block_size;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const cproj = cfg.convProjOutDim();
+        const dl = cfg.draftLen();
+
+        const kv_rings = try allocator.alloc(MetalKvRing, cfg.num_hidden_layers);
+        var built: usize = 0;
+        errdefer {
+            for (kv_rings[0..built]) |*r| r.deinit();
+            allocator.free(kv_rings);
+        }
+        for (0..cfg.num_hidden_layers) |li| {
+            kv_rings[li] = try MetalKvRing.init(device, ring_cap, kv_dim, b);
+            built += 1;
+        }
+
+        var ctx_taps_buf = try device.allocShared(max_ctx_chunk * cfg.fcInDim() * @sizeOf(f32));
+        errdefer ctx_taps_buf.deinit();
+        var ctx_proj_buf = try device.allocPrivate(max_ctx_chunk * d * @sizeOf(f32));
+        errdefer ctx_proj_buf.deinit();
+        var ctx_norm_buf = try device.allocPrivate(max_ctx_chunk * d * @sizeOf(f32));
+        errdefer ctx_norm_buf.deinit();
+        var ctx_k_buf = try device.allocPrivate(max_ctx_chunk * kv_dim * @sizeOf(f32));
+        errdefer ctx_k_buf.deinit();
+        var ctx_v_buf = try device.allocPrivate(max_ctx_chunk * kv_dim * @sizeOf(f32));
+        errdefer ctx_v_buf.deinit();
+
+        var tok_buf = try device.allocShared(b * @sizeOf(u32));
+        errdefer tok_buf.deinit();
+        var x_buf = try device.allocShared(b * d * @sizeOf(f32));
+        errdefer x_buf.deinit();
+        var normed_buf = try device.allocShared(b * d * @sizeOf(f32));
+        errdefer normed_buf.deinit();
+        var conv_delta_buf = try device.allocPrivate(b * cproj * @sizeOf(f32));
+        errdefer conv_delta_buf.deinit();
+        var conv_pre_buf = try device.allocPrivate(b * d * @sizeOf(f32));
+        errdefer conv_pre_buf.deinit();
+        var q_buf = try device.allocPrivate(b * q_dim * @sizeOf(f32));
+        errdefer q_buf.deinit();
+        var k_noise_buf = try device.allocPrivate(b * kv_dim * @sizeOf(f32));
+        errdefer k_noise_buf.deinit();
+        var v_noise_buf = try device.allocPrivate(b * kv_dim * @sizeOf(f32));
+        errdefer v_noise_buf.deinit();
+        var attn_out_buf = try device.allocPrivate(b * q_dim * @sizeOf(f32));
+        errdefer attn_out_buf.deinit();
+        var sub_out_buf = try device.allocPrivate(b * d * @sizeOf(f32));
+        errdefer sub_out_buf.deinit();
+        var ffn_gate_buf = try device.allocPrivate(b * ff * @sizeOf(f32));
+        errdefer ffn_gate_buf.deinit();
+        var ffn_up_buf = try device.allocPrivate(b * ff * @sizeOf(f32));
+        errdefer ffn_up_buf.deinit();
+
+        var logits_buf: ?Buffer = if (opts.allocate_logits_buffer)
+            try device.allocShared(dl * cfg.vocab_size * @sizeOf(f32))
+        else
+            null;
+        errdefer if (logits_buf) |*lb| lb.deinit();
+
+        var topk_ids_buf = try device.allocShared(dl * cfg.selector_top_k * @sizeOf(u32));
+        errdefer topk_ids_buf.deinit();
+        var topk_vals_buf = try device.allocShared(dl * cfg.selector_top_k * @sizeOf(f32));
+        errdefer topk_vals_buf.deinit();
+        const sel_h_buf = try device.allocShared(dl * cfg.selector_rank * @sizeOf(f32));
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .photon_kernels = photon_kernels,
+            .qwen38_kernels = qwen38_kernels,
+            .int8_kernels = int8_kernels,
+            .dflash2_kernels = dflash2_kernels,
+            .weights = weights,
+            .ring_cap = ring_cap,
+            .max_ctx_chunk = max_ctx_chunk,
+            .kv_rings = kv_rings,
+            .ctx_taps_buf = ctx_taps_buf,
+            .ctx_proj_buf = ctx_proj_buf,
+            .ctx_norm_buf = ctx_norm_buf,
+            .ctx_k_buf = ctx_k_buf,
+            .ctx_v_buf = ctx_v_buf,
+            .tok_buf = tok_buf,
+            .x_buf = x_buf,
+            .normed_buf = normed_buf,
+            .conv_delta_buf = conv_delta_buf,
+            .conv_pre_buf = conv_pre_buf,
+            .q_buf = q_buf,
+            .k_noise_buf = k_noise_buf,
+            .v_noise_buf = v_noise_buf,
+            .attn_out_buf = attn_out_buf,
+            .sub_out_buf = sub_out_buf,
+            .ffn_gate_buf = ffn_gate_buf,
+            .ffn_up_buf = ffn_up_buf,
+            .logits_buf = logits_buf,
+            .topk_ids_buf = topk_ids_buf,
+            .topk_vals_buf = topk_vals_buf,
+            .sel_h_buf = sel_h_buf,
+        };
+    }
+
+    pub fn deinit(self: *DFlash2MetalSession) void {
+        self.sel_h_buf.deinit();
+        self.topk_vals_buf.deinit();
+        self.topk_ids_buf.deinit();
+        if (self.logits_buf) |*lb| lb.deinit();
+        self.ffn_up_buf.deinit();
+        self.ffn_gate_buf.deinit();
+        self.sub_out_buf.deinit();
+        self.attn_out_buf.deinit();
+        self.v_noise_buf.deinit();
+        self.k_noise_buf.deinit();
+        self.q_buf.deinit();
+        self.conv_pre_buf.deinit();
+        self.conv_delta_buf.deinit();
+        self.normed_buf.deinit();
+        self.x_buf.deinit();
+        self.tok_buf.deinit();
+        self.ctx_v_buf.deinit();
+        self.ctx_k_buf.deinit();
+        self.ctx_norm_buf.deinit();
+        self.ctx_proj_buf.deinit();
+        self.ctx_taps_buf.deinit();
+        for (self.kv_rings) |*r| r.deinit();
+        self.allocator.free(self.kv_rings);
+    }
+
+    pub fn reset(self: *DFlash2MetalSession) void {
+        self.ctx_len = 0;
+        self.undo_base_ctx_len = null;
+        self.undo_count = 0;
+    }
+
+    /// Ingests host-side tapped target hidden states `[count, num_taps * D]` into the 5-layer GPU KV ring.
+    pub fn ingestTargetContextHost(
+        self: *DFlash2MetalSession,
+        tapped_hidden: []const f32,
+        count: usize,
+        save_undo: bool,
+    ) DFlash2Error!void {
+        if (count == 0) return;
+        const cfg = self.weights.config;
+        const fc_in = cfg.fcInDim();
+        if (tapped_hidden.len != count * fc_in) return error.InvalidShape;
+        if (save_undo and (count > cfg.block_size or count > self.ring_cap)) return error.InvalidBlockSize;
+
+        // When not saving undo and count > ring_cap, earlier tokens would be completely overwritten
+        // before the sliding window ends; advance ctx_len directly and ingest only the live tail.
+        var offset: usize = 0;
+        if (!save_undo and count > self.ring_cap) {
+            const skip = count - self.ring_cap;
+            self.ctx_len += skip;
+            self.undo_base_ctx_len = null;
+            self.undo_count = 0;
+            offset = skip;
+        }
+        const step_cap: usize = @min(self.max_ctx_chunk, self.ring_cap);
+        while (offset < count) {
+            const take: usize = @min(step_cap, count - offset);
+            const dst = try self.ctx_taps_buf.asSliceMut(f32);
+            @memcpy(dst[0 .. take * fc_in], tapped_hidden[offset * fc_in .. (offset + take) * fc_in]);
+            try self.ingestTargetContextGpu(BufferSlice.whole(&self.ctx_taps_buf), take, save_undo and offset == 0);
+            offset += take;
+        }
+    }
+
+    /// Ingests device-resident tapped target hidden states `[count, num_taps * D]` in ONE GPU CommandBuffer.
+    pub fn ingestTargetContextGpu(
+        self: *DFlash2MetalSession,
+        taps_slice: BufferSlice,
+        count: usize,
+        save_undo: bool,
+    ) DFlash2Error!void {
+        if (count == 0) return;
+        const cfg = self.weights.config;
+        if (count > self.max_ctx_chunk or count > self.ring_cap) return error.InvalidShape;
+        if (save_undo and (count > cfg.block_size or count > self.ring_cap)) return error.InvalidBlockSize;
+
+        const d = cfg.hidden_size;
+        const fc_in = cfg.fcInDim();
+        const kv_dim = cfg.kvDim();
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        errdefer enc.end();
+
+        // 1. fc(5D -> D) + hidden_norm
+        try gdn_metal.encodeLinearDispatch(
+            self.photon_kernels,
+            self.qwen38_kernels,
+            self.int8_kernels,
+            &enc,
+            taps_slice,
+            null,
+            &self.weights.fc,
+            BufferSlice.whole(&self.ctx_proj_buf),
+            count,
+            d,
+            fc_in,
+        );
+        enc.memoryBarrier();
+        try self.photon_kernels.encodeRmsNorm(
+            &enc,
+            BufferSlice.whole(&self.ctx_proj_buf),
+            BufferSlice.whole(&self.weights.hidden_norm),
+            BufferSlice.whole(&self.ctx_norm_buf),
+            count,
+            d,
+            cfg.rms_norm_eps,
+        );
+        enc.memoryBarrier();
+
+        // 2. Per-layer optional undo backup + K/V proj + k_norm + full-dim RoPE + ring append
+        for (self.weights.layers, 0..) |*lw, li| {
+            const ring = &self.kv_rings[li];
+            if (save_undo) {
+                try self.dflash2_kernels.encodeKvRingOp(
+                    &enc,
+                    BufferSlice.whole(&ring.k_ring),
+                    BufferSlice.whole(&ring.v_ring),
+                    BufferSlice.whole(&ring.k_backup),
+                    BufferSlice.whole(&ring.v_backup),
+                    count,
+                    n_kv,
+                    hd,
+                    self.ctx_len,
+                    self.ring_cap,
+                    1, // backup ring -> aux
+                );
+                enc.memoryBarrier();
+            }
+
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                &enc,
+                BufferSlice.whole(&self.ctx_norm_buf),
+                null,
+                &lw.k_proj,
+                BufferSlice.whole(&self.ctx_k_buf),
+                count,
+                kv_dim,
+                d,
+            );
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                &enc,
+                BufferSlice.whole(&self.ctx_norm_buf),
+                null,
+                &lw.v_proj,
+                BufferSlice.whole(&self.ctx_v_buf),
+                count,
+                kv_dim,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.photon_kernels.encodeRmsNorm(
+                &enc,
+                BufferSlice.whole(&self.ctx_k_buf),
+                BufferSlice.whole(&lw.k_norm),
+                BufferSlice.whole(&self.ctx_k_buf),
+                count * n_kv,
+                hd,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+
+            try self.photon_kernels.encodeRopeInPlace(
+                &enc,
+                BufferSlice.whole(&self.ctx_k_buf),
+                count,
+                n_kv,
+                hd,
+                self.ctx_len,
+                cfg.rope_theta,
+            );
+            enc.memoryBarrier();
+
+            try self.dflash2_kernels.encodeKvRingOp(
+                &enc,
+                BufferSlice.whole(&ring.k_ring),
+                BufferSlice.whole(&ring.v_ring),
+                BufferSlice.whole(&self.ctx_k_buf),
+                BufferSlice.whole(&self.ctx_v_buf),
+                count,
+                n_kv,
+                hd,
+                self.ctx_len,
+                self.ring_cap,
+                0, // append aux -> ring
+            );
+            enc.memoryBarrier();
+        }
+
+        enc.end();
+        _ = try cmd.commitAndWait(null, "dflash2_ingest_ctx");
+
+        if (save_undo) {
+            self.undo_base_ctx_len = self.ctx_len;
+            self.undo_count = count;
+        } else {
+            self.undo_base_ctx_len = null;
+            self.undo_count = 0;
+        }
+        self.ctx_len += count;
+    }
+
+    /// Restores KV ring slots beyond `base + keep_count` cleanly on GPU (bit-exact even across wraparound!).
+    pub fn rollbackToAccepted(self: *DFlash2MetalSession, keep_count: usize) DFlash2Error!void {
+        const base = self.undo_base_ctx_len orelse return error.InvalidRollback;
+        if (keep_count > self.undo_count) return error.InvalidRollback;
+
+        const restore_cnt = self.undo_count - keep_count;
+        if (restore_cnt > 0) {
+            const cfg = self.weights.config;
+            const n_kv = cfg.num_key_value_heads;
+            const hd = cfg.head_dim;
+            const kv_dim = cfg.kvDim();
+            const backup_byte_off: u64 = @intCast(keep_count * kv_dim * @sizeOf(f32));
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+
+            for (self.kv_rings) |*ring| {
+                try self.dflash2_kernels.encodeKvRingOp(
+                    &enc,
+                    BufferSlice.whole(&ring.k_ring),
+                    BufferSlice.whole(&ring.v_ring),
+                    BufferSlice.at(&ring.k_backup, backup_byte_off),
+                    BufferSlice.at(&ring.v_backup, backup_byte_off),
+                    restore_cnt,
+                    n_kv,
+                    hd,
+                    base + keep_count,
+                    self.ring_cap,
+                    2, // restore aux -> ring
+                );
+            }
+
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_kv_rollback");
+        }
+
+        self.ctx_len = base + keep_count;
+        self.undo_base_ctx_len = null;
+        self.undo_count = 0;
+    }
+
+    /// Encodes the 5-layer DFlash-2 stack + final `norm` + `candidate_selector.hidden_projection`
+    /// onto an active `ComputeEncoder` assuming `self.x_buf` holds `[B, D]` initial embeddings.
+    fn encodeCoreStack(self: *DFlash2MetalSession, enc: *ComputeEncoder) MetalError!void {
+        const cfg = self.weights.config;
+        const b = cfg.block_size;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const n_heads = cfg.num_attention_heads;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const cproj = cfg.convProjOutDim();
+
+        for (self.weights.layers, 0..) |*lw, li| {
+            const ring = &self.kv_rings[li];
+
+            // 1. input_layernorm -> attention_conv.kernel_projection -> pre-conv
+            try self.photon_kernels.encodeRmsNorm(
+                enc,
+                BufferSlice.whole(&self.x_buf),
+                BufferSlice.whole(&lw.input_layernorm),
+                BufferSlice.whole(&self.normed_buf),
+                b,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.normed_buf),
+                null,
+                &lw.attn_conv_proj,
+                BufferSlice.whole(&self.conv_delta_buf),
+                b,
+                cproj,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.dflash2_kernels.encodeDynConv2(
+                enc,
+                BufferSlice.whole(&self.normed_buf),
+                BufferSlice.whole(&lw.attn_conv_base),
+                BufferSlice.whole(&self.conv_delta_buf),
+                null,
+                BufferSlice.whole(&self.conv_pre_buf),
+                b,
+                d,
+                cfg.conv_group_size,
+                0,
+            );
+            enc.memoryBarrier();
+
+            // 2. Q/K/V proj + QK-RMSNorm + full-dim RoPE at [ctx_len .. ctx_len + B)
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.conv_pre_buf),
+                null,
+                &lw.q_proj,
+                BufferSlice.whole(&self.q_buf),
+                b,
+                q_dim,
+                d,
+            );
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.conv_pre_buf),
+                null,
+                &lw.k_proj,
+                BufferSlice.whole(&self.k_noise_buf),
+                b,
+                kv_dim,
+                d,
+            );
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.conv_pre_buf),
+                null,
+                &lw.v_proj,
+                BufferSlice.whole(&self.v_noise_buf),
+                b,
+                kv_dim,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.photon_kernels.encodeRmsNorm(
+                enc,
+                BufferSlice.whole(&self.q_buf),
+                BufferSlice.whole(&lw.q_norm),
+                BufferSlice.whole(&self.q_buf),
+                b * n_heads,
+                hd,
+                cfg.rms_norm_eps,
+            );
+            try self.photon_kernels.encodeRmsNorm(
+                enc,
+                BufferSlice.whole(&self.k_noise_buf),
+                BufferSlice.whole(&lw.k_norm),
+                BufferSlice.whole(&self.k_noise_buf),
+                b * n_kv,
+                hd,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+
+            try self.photon_kernels.encodeRopeInPlace(
+                enc,
+                BufferSlice.whole(&self.q_buf),
+                b,
+                n_heads,
+                hd,
+                self.ctx_len,
+                cfg.rope_theta,
+            );
+            try self.photon_kernels.encodeRopeInPlace(
+                enc,
+                BufferSlice.whole(&self.k_noise_buf),
+                b,
+                n_kv,
+                hd,
+                self.ctx_len,
+                cfg.rope_theta,
+            );
+            enc.memoryBarrier();
+
+            // 3. Non-causal sliding-window SDPA over [ctx_kv_ring, noise_kv]
+            try self.dflash2_kernels.encodeNonCausalSwaSdpa(
+                enc,
+                BufferSlice.whole(&self.q_buf),
+                BufferSlice.whole(&ring.k_ring),
+                BufferSlice.whole(&ring.v_ring),
+                BufferSlice.whole(&self.k_noise_buf),
+                BufferSlice.whole(&self.v_noise_buf),
+                BufferSlice.whole(&self.attn_out_buf),
+                b,
+                self.ctx_len,
+                self.ring_cap,
+                n_heads,
+                n_kv,
+                hd,
+            );
+            enc.memoryBarrier();
+
+            // 4. o_proj -> post-conv + residual into x_buf
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.attn_out_buf),
+                null,
+                &lw.o_proj,
+                BufferSlice.whole(&self.sub_out_buf),
+                b,
+                d,
+                q_dim,
+            );
+            enc.memoryBarrier();
+
+            try self.dflash2_kernels.encodeDynConv2(
+                enc,
+                BufferSlice.whole(&self.sub_out_buf),
+                BufferSlice.whole(&lw.attn_conv_base),
+                BufferSlice.whole(&self.conv_delta_buf),
+                BufferSlice.whole(&self.x_buf),
+                BufferSlice.whole(&self.x_buf),
+                b,
+                d,
+                cfg.conv_group_size,
+                1,
+            );
+            enc.memoryBarrier();
+
+            // 5. post_attention_layernorm -> mlp_conv pre -> SwiGLU -> mlp_conv post + residual
+            try self.photon_kernels.encodeRmsNorm(
+                enc,
+                BufferSlice.whole(&self.x_buf),
+                BufferSlice.whole(&lw.post_attention_layernorm),
+                BufferSlice.whole(&self.normed_buf),
+                b,
+                d,
+                cfg.rms_norm_eps,
+            );
+            enc.memoryBarrier();
+
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.normed_buf),
+                null,
+                &lw.mlp_conv_proj,
+                BufferSlice.whole(&self.conv_delta_buf),
+                b,
+                cproj,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.dflash2_kernels.encodeDynConv2(
+                enc,
+                BufferSlice.whole(&self.normed_buf),
+                BufferSlice.whole(&lw.mlp_conv_base),
+                BufferSlice.whole(&self.conv_delta_buf),
+                null,
+                BufferSlice.whole(&self.conv_pre_buf),
+                b,
+                d,
+                cfg.conv_group_size,
+                0,
+            );
+            enc.memoryBarrier();
+
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.conv_pre_buf),
+                null,
+                &lw.gate_proj,
+                BufferSlice.whole(&self.ffn_gate_buf),
+                b,
+                ff,
+                d,
+            );
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.conv_pre_buf),
+                null,
+                &lw.up_proj,
+                BufferSlice.whole(&self.ffn_up_buf),
+                b,
+                ff,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.photon_kernels.encodeSiluMul(
+                enc,
+                BufferSlice.whole(&self.ffn_gate_buf),
+                BufferSlice.whole(&self.ffn_up_buf),
+                BufferSlice.whole(&self.ffn_gate_buf),
+                b * ff,
+            );
+            enc.memoryBarrier();
+
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                enc,
+                BufferSlice.whole(&self.ffn_gate_buf),
+                null,
+                &lw.down_proj,
+                BufferSlice.whole(&self.sub_out_buf),
+                b,
+                d,
+                ff,
+            );
+            enc.memoryBarrier();
+
+            try self.dflash2_kernels.encodeDynConv2(
+                enc,
+                BufferSlice.whole(&self.sub_out_buf),
+                BufferSlice.whole(&lw.mlp_conv_base),
+                BufferSlice.whole(&self.conv_delta_buf),
+                BufferSlice.whole(&self.x_buf),
+                BufferSlice.whole(&self.x_buf),
+                b,
+                d,
+                cfg.conv_group_size,
+                1,
+            );
+            enc.memoryBarrier();
+        }
+
+        // Final RMSNorm -> normed_buf ([B, D])
+        try self.photon_kernels.encodeRmsNorm(
+            enc,
+            BufferSlice.whole(&self.x_buf),
+            BufferSlice.whole(&self.weights.norm),
+            BufferSlice.whole(&self.normed_buf),
+            b,
+            d,
+            cfg.rms_norm_eps,
+        );
+        enc.memoryBarrier();
+
+        // candidate_selector.hidden_projection over noise rows [1..B-1] -> sel_h_buf ([B - 1, r])
+        const noise_off: u64 = @intCast(d * @sizeOf(f32));
+        try gdn_metal.encodeLinearDispatch(
+            self.photon_kernels,
+            self.qwen38_kernels,
+            self.int8_kernels,
+            enc,
+            BufferSlice.at(&self.normed_buf, noise_off),
+            null,
+            &self.weights.selector_hidden_proj,
+            BufferSlice.whole(&self.sel_h_buf),
+            cfg.draftLen(),
+            cfg.selector_rank,
+            d,
+        );
+    }
+
+    /// Runs ONE single GPU CommandBuffer for the complete DFlash-2 `B = 8` forward pass:
+    /// embed -> 5-layer stack -> final norm -> batched `lm_head` (`M = B - 1`) -> GPU `top_k`
+    /// -> `candidate_selector.hidden_projection`, followed by the `< 0.05 ms` pairwise path walk!
+    pub fn draftStep(
+        self: *DFlash2MetalSession,
+        anchor_tok: u32,
+        target_shared: TargetSharedRef,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+    ) DFlash2Error!DFlash2DraftResult {
+        const cfg = self.weights.config;
+        if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
+        const logits_b = &(self.logits_buf orelse return error.InvalidConfig);
+
+        const b = cfg.block_size;
+        const d = cfg.hidden_size;
+        const dl = cfg.draftLen();
+
+        const tok_slice = try self.tok_buf.asSliceMut(u32);
+        tok_slice[0] = anchor_tok;
+        for (1..b) |t| tok_slice[t] = cfg.mask_token_id;
+
+        const t0_gpu = metal.profiler.hostTimeNs();
+        {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+
+            // 1. Target embed_tokens lookup [anchor, mask, ..., mask]
+            switch (target_shared.embed_tokens) {
+                .f32 => |emb| try self.photon_kernels.encodeEmbedLookup(
+                    &enc,
+                    BufferSlice.whole(&self.tok_buf),
+                    emb,
+                    BufferSlice.whole(&self.x_buf),
+                    b,
+                    cfg.vocab_size,
+                    d,
+                ),
+                .f16 => |emb| try self.qwen38_kernels.encodeEmbedLookupF16(
+                    &enc,
+                    BufferSlice.whole(&self.tok_buf),
+                    emb,
+                    BufferSlice.whole(&self.x_buf),
+                    b,
+                    cfg.vocab_size,
+                    d,
+                ),
+            }
+            enc.memoryBarrier();
+
+            // 2. 5-layer DFlash-2 core stack + final norm + selector hidden_projection
+            try self.encodeCoreStack(&enc);
+
+            // 3. Shared target lm_head batched over B - 1 noise positions + GPU top_k
+            const noise_off: u64 = @intCast(d * @sizeOf(f32));
+            try gdn_metal.encodeLinearDispatch(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                self.int8_kernels,
+                &enc,
+                BufferSlice.at(&self.normed_buf, noise_off),
+                null,
+                target_shared.lm_head,
+                BufferSlice.whole(logits_b),
+                dl,
+                cfg.vocab_size,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.dflash2_kernels.encodeTopK(
+                &enc,
+                BufferSlice.whole(logits_b),
+                BufferSlice.whole(&self.topk_ids_buf),
+                BufferSlice.whole(&self.topk_vals_buf),
+                dl,
+                cfg.vocab_size,
+                cfg.selector_top_k,
+            );
+
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_draft_step");
+        }
+        const t1_gpu = metal.profiler.hostTimeNs();
+
+        // 4. Pairwise path selector walk
+        const topk_ids = try self.topk_ids_buf.asSliceConst(u32);
+        const topk_vals = try self.topk_vals_buf.asSliceConst(f32);
+        const sel_h = try self.sel_h_buf.asSliceConst(f32);
+
+        const t0_sel = metal.profiler.hostTimeNs();
+        var res = try runPairwisePathSelector(
+            self.allocator,
+            anchor_tok,
+            dl,
+            cfg.selector_top_k,
+            cfg.selector_rank,
+            topk_ids,
+            topk_vals,
+            sel_h,
+            &self.weights.predecessor_codebook,
+            &self.weights.successor_codebook,
+            sampling,
+            rng,
+        );
+        const t1_sel = metal.profiler.hostTimeNs();
+        res.gpu_ns = if (t1_gpu >= t0_gpu) t1_gpu - t0_gpu else 0;
+        res.selector_ns = if (t1_sel >= t0_sel) t1_sel - t0_sel else 0;
+        return res;
+    }
+
+    /// Standalone single-pass `B = 8` forward from caller-provided `[B, D]` initial block embeddings
+    /// (5 layers + convs + SWA SDPA + final norm + `candidate_selector.hidden_projection`), returning GPU time in ns.
+    /// Useful for standalone live `incoai/Qwen3.8-27B-DFlash2` benchmarking without loading target's `lm_head`.
+    pub fn forwardBlockEmbeddingsOnly(self: *DFlash2MetalSession, block_embeds: []const f32) DFlash2Error!u64 {
+        const cfg = self.weights.config;
+        const need = cfg.block_size * cfg.hidden_size;
+        if (block_embeds.len != need) return error.InvalidShape;
+        @memcpy((try self.x_buf.asSliceMut(f32))[0..need], block_embeds);
+
+        const t0 = metal.profiler.hostTimeNs();
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        errdefer enc.end();
+
+        try self.encodeCoreStack(&enc);
+
+        enc.end();
+        _ = try cmd.commitAndWait(null, "dflash2_core_forward");
+        const t1 = metal.profiler.hostTimeNs();
+        return if (t1 >= t0) t1 - t0 else 0;
+    }
+
+    pub fn finalHiddenConst(self: *const DFlash2MetalSession) (MetalError || CoreError)![]const f32 {
+        return self.normed_buf.asSliceConst(f32);
+    }
+
+    pub fn unaryLogitsConst(self: *const DFlash2MetalSession) (MetalError || CoreError)!?[]const f32 {
+        if (self.logits_buf) |*lb| return try lb.asSliceConst(f32);
+        return null;
+    }
+
+    pub fn topkIdsConst(self: *const DFlash2MetalSession) (MetalError || CoreError)![]const u32 {
+        return self.topk_ids_buf.asSliceConst(u32);
+    }
+
+    pub fn topkValsConst(self: *const DFlash2MetalSession) (MetalError || CoreError)![]const f32 {
+        return self.topk_vals_buf.asSliceConst(f32);
+    }
+
+    pub fn selectorHiddenConst(self: *const DFlash2MetalSession) (MetalError || CoreError)![]const f32 {
+        return self.sel_h_buf.asSliceConst(f32);
+    }
+};
+
+// ============================================================================
+// 8. Cascade Drafter (`SuffixThenDFlash2`)
+// ============================================================================
+
+pub const CascadeSource = enum {
+    suffix,
+    dflash2,
+};
+
+pub const CascadeProposal = struct {
+    source: CascadeSource,
+    tokens: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = @splat(0),
+    len: usize = 0,
+    latency_ns: u64 = 0,
+
+    pub fn slice(self: *const CascadeProposal) []const u32 {
+        return self.tokens[0..self.len];
+    }
+};
+
+pub const CascadeStats = struct {
+    suffix_hits: usize = 0,
+    dflash2_calls: usize = 0,
+    suffix_proposed: usize = 0,
+    suffix_accepted: usize = 0,
+    dflash2_proposed: usize = 0,
+    dflash2_accepted: usize = 0,
+};
+
+/// Two-stage Pareto speculative cascade:
+/// 1. Try zero-weight `AdaptiveSuffixDrafter` (`< 0.2 ms` CPU); if it returns `>= min_suffix_draft`
+///    high-confidence tokens, emit them directly with zero GPU draft cost!
+/// 2. Otherwise fall back cleanly to single-pass `DFlash-2` (`B = 8` linear chain on Metal 4).
+pub const SuffixThenDFlash2 = struct {
+    suffix: *AdaptiveSuffixDrafter,
+    dflash2: *DFlash2MetalSession,
+    min_suffix_draft: usize = 2,
+    max_suffix_draft: usize = 12,
+    stats: CascadeStats = .{},
+
+    pub fn propose(
+        self: *SuffixThenDFlash2,
+        anchor_tok: u32,
+        target_shared: TargetSharedRef,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+    ) DFlash2Error!CascadeProposal {
+        const sp: SuffixProposal = self.suffix.propose(self.max_suffix_draft);
+        if (sp.shouldUse() and sp.len >= self.min_suffix_draft) {
+            var out = CascadeProposal{
+                .source = .suffix,
+                .len = sp.len,
+                .latency_ns = sp.query_ns,
+            };
+            @memcpy(out.tokens[0..sp.len], sp.slice());
+            self.stats.suffix_hits += 1;
+            self.stats.suffix_proposed += sp.len;
+            return out;
+        }
+
+        const df = try self.dflash2.draftStep(anchor_tok, target_shared, sampling, rng);
+        var out = CascadeProposal{
+            .source = .dflash2,
+            .len = df.len,
+            .latency_ns = df.gpu_ns + df.selector_ns,
+        };
+        @memcpy(out.tokens[0..df.len], df.slice());
+        self.stats.dflash2_calls += 1;
+        self.stats.dflash2_proposed += df.len;
+        return out;
+    }
+
+    pub fn recordOutcome(self: *SuffixThenDFlash2, source: CascadeSource, proposed: usize, accepted: usize) void {
+        switch (source) {
+            .suffix => {
+                self.suffix.recordOutcome(proposed, accepted);
+                self.stats.suffix_accepted += @min(accepted, proposed);
+            },
+            .dflash2 => {
+                self.stats.dflash2_accepted += @min(accepted, proposed);
+            },
+        }
+    }
+};
