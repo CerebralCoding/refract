@@ -908,6 +908,160 @@ pub const Qwen38HostWeights = struct {
     }
 };
 
+/// Native `Qwen3_5` / `Qwen3.8-27B` MTP-1 Drafter host FP32 weights (`15` tensors, shares
+/// `embed_tokens` + `lm_head` with the main model; all RMSNorms folded `1 + w`).
+pub const MtpHostWeights = struct {
+    allocator: std.mem.Allocator,
+    pre_fc_norm_embedding: []f32, // [D] (folded 1+w)
+    pre_fc_norm_hidden: []f32, // [D] (folded 1+w)
+    fc: []f32, // [D, 2*D]
+    norm: []f32, // [D] (folded 1+w)
+    layer0: FullAttnLayerWeights,
+
+    pub fn deinit(self: *MtpHostWeights) void {
+        self.layer0.deinit(self.allocator);
+        self.allocator.free(self.norm);
+        self.allocator.free(self.fc);
+        self.allocator.free(self.pre_fc_norm_hidden);
+        self.allocator.free(self.pre_fc_norm_embedding);
+    }
+
+    pub fn initSynthetic(
+        allocator: std.mem.Allocator,
+        cfg: *const Qwen38Config,
+        seed: u64,
+    ) Qwen38Error!MtpHostWeights {
+        try cfg.validate();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_proj_out = cfg.qProjOutDim();
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const hd = cfg.head_dim;
+
+        const pre_fc_emb = try allocNorm(allocator, rand, d, true);
+        errdefer allocator.free(pre_fc_emb);
+        const pre_fc_hid = try allocNorm(allocator, rand, d, true);
+        errdefer allocator.free(pre_fc_hid);
+        const fc = try allocRand(allocator, rand, d * (2 * d), 0.12);
+        errdefer allocator.free(fc);
+        const norm = try allocNorm(allocator, rand, d, true);
+        errdefer allocator.free(norm);
+
+        const in_norm = try allocNorm(allocator, rand, d, true);
+        errdefer allocator.free(in_norm);
+        const post_norm = try allocNorm(allocator, rand, d, true);
+        errdefer allocator.free(post_norm);
+        const q_proj = try allocRand(allocator, rand, q_proj_out * d, 0.15);
+        errdefer allocator.free(q_proj);
+        const k_proj = try allocRand(allocator, rand, kv_dim * d, 0.15);
+        errdefer allocator.free(k_proj);
+        const v_proj = try allocRand(allocator, rand, kv_dim * d, 0.15);
+        errdefer allocator.free(v_proj);
+        const o_proj = try allocRand(allocator, rand, d * q_dim, 0.15);
+        errdefer allocator.free(o_proj);
+        const q_norm = try allocNorm(allocator, rand, hd, true);
+        errdefer allocator.free(q_norm);
+        const k_norm = try allocNorm(allocator, rand, hd, true);
+        errdefer allocator.free(k_norm);
+        const mlp_gate = try allocRand(allocator, rand, ff * d, 0.15);
+        errdefer allocator.free(mlp_gate);
+        const mlp_up = try allocRand(allocator, rand, ff * d, 0.15);
+        errdefer allocator.free(mlp_up);
+        const mlp_down = try allocRand(allocator, rand, d * ff, 0.15);
+
+        return .{
+            .allocator = allocator,
+            .pre_fc_norm_embedding = pre_fc_emb,
+            .pre_fc_norm_hidden = pre_fc_hid,
+            .fc = fc,
+            .norm = norm,
+            .layer0 = .{
+                .input_layernorm = in_norm,
+                .post_attention_layernorm = post_norm,
+                .q_proj = q_proj,
+                .k_proj = k_proj,
+                .v_proj = v_proj,
+                .o_proj = o_proj,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
+                .mlp_gate = mlp_gate,
+                .mlp_up = mlp_up,
+                .mlp_down = mlp_down,
+            },
+        };
+    }
+
+    pub fn loadFromSharded(
+        allocator: std.mem.Allocator,
+        cfg: *const Qwen38Config,
+        st: *const model.ShardedSafetensors,
+    ) Qwen38Error!?MtpHostWeights {
+        if (st.findTensor("mtp.fc.weight") == null) return null;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_proj_out = cfg.qProjOutDim();
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const hd = cfg.head_dim;
+
+        const pre_fc_emb = try loadTensorF32(allocator, st, "mtp.pre_fc_norm_embedding.weight", d, true);
+        errdefer allocator.free(pre_fc_emb);
+        const pre_fc_hid = try loadTensorF32(allocator, st, "mtp.pre_fc_norm_hidden.weight", d, true);
+        errdefer allocator.free(pre_fc_hid);
+        const fc = try loadTensorF32(allocator, st, "mtp.fc.weight", d * 2 * d, false);
+        errdefer allocator.free(fc);
+        const norm = try loadTensorF32(allocator, st, "mtp.norm.weight", d, true);
+        errdefer allocator.free(norm);
+
+        const in_norm = try loadTensorF32(allocator, st, "mtp.layers.0.input_layernorm.weight", d, true);
+        errdefer allocator.free(in_norm);
+        const post_norm = try loadTensorF32(allocator, st, "mtp.layers.0.post_attention_layernorm.weight", d, true);
+        errdefer allocator.free(post_norm);
+        const q_proj = try loadTensorF32(allocator, st, "mtp.layers.0.self_attn.q_proj.weight", q_proj_out * d, false);
+        errdefer allocator.free(q_proj);
+        const k_proj = try loadTensorF32(allocator, st, "mtp.layers.0.self_attn.k_proj.weight", kv_dim * d, false);
+        errdefer allocator.free(k_proj);
+        const v_proj = try loadTensorF32(allocator, st, "mtp.layers.0.self_attn.v_proj.weight", kv_dim * d, false);
+        errdefer allocator.free(v_proj);
+        const o_proj = try loadTensorF32(allocator, st, "mtp.layers.0.self_attn.o_proj.weight", d * q_dim, false);
+        errdefer allocator.free(o_proj);
+        const q_norm = try loadTensorF32(allocator, st, "mtp.layers.0.self_attn.q_norm.weight", hd, true);
+        errdefer allocator.free(q_norm);
+        const k_norm = try loadTensorF32(allocator, st, "mtp.layers.0.self_attn.k_norm.weight", hd, true);
+        errdefer allocator.free(k_norm);
+        const mlp_gate = try loadTensorF32(allocator, st, "mtp.layers.0.mlp.gate_proj.weight", ff * d, false);
+        errdefer allocator.free(mlp_gate);
+        const mlp_up = try loadTensorF32(allocator, st, "mtp.layers.0.mlp.up_proj.weight", ff * d, false);
+        errdefer allocator.free(mlp_up);
+        const mlp_down = try loadTensorF32(allocator, st, "mtp.layers.0.mlp.down_proj.weight", d * ff, false);
+
+        return .{
+            .allocator = allocator,
+            .pre_fc_norm_embedding = pre_fc_emb,
+            .pre_fc_norm_hidden = pre_fc_hid,
+            .fc = fc,
+            .norm = norm,
+            .layer0 = .{
+                .input_layernorm = in_norm,
+                .post_attention_layernorm = post_norm,
+                .q_proj = q_proj,
+                .k_proj = k_proj,
+                .v_proj = v_proj,
+                .o_proj = o_proj,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
+                .mlp_gate = mlp_gate,
+                .mlp_up = mlp_up,
+                .mlp_down = mlp_down,
+            },
+        };
+    }
+};
+
 fn loadLayerTensor(
     allocator: std.mem.Allocator,
     st: *const model.ShardedSafetensors,

@@ -4,6 +4,7 @@ pub const prefill = @import("prefill.zig");
 pub const hiergen = @import("hiergen.zig");
 pub const recgen = @import("recgen.zig");
 pub const weights_io = @import("weights_io.zig");
+pub const speculative = @import("speculative.zig");
 
 pub const SamplerError = sampler.SamplerError;
 pub const MAX_TOP_LOGPROBS = sampler.MAX_TOP_LOGPROBS;

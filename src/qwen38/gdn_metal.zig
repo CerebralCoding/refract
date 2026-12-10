@@ -83,6 +83,34 @@ pub const GateElemParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const EmbedF16Params = extern struct {
+    seq_len: u32,
+    vocab_size: u32,
+    d_model: u32,
+    _pad: u32 = 0,
+};
+
+pub const Concat2dParams = extern struct {
+    seq_len: u32,
+    d_a: u32,
+    d_b: u32,
+    _pad: u32 = 0,
+};
+
+pub const ChunkAccumParams = extern struct {
+    seq_len: u32,
+    d_model: u32,
+    scale: f32 = 1.0,
+    clear_first: u32 = 0,
+};
+
+pub const SmallM8Params = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(GdnConvParams) == 16);
     std.debug.assert(@sizeOf(GdnStepParams) == 32);
@@ -90,6 +118,10 @@ comptime {
     std.debug.assert(@sizeOf(PartialRopeChunkedPrefixParams) == 32);
     std.debug.assert(@sizeOf(SplitQGateParams) == 16);
     std.debug.assert(@sizeOf(GateElemParams) == 8);
+    std.debug.assert(@sizeOf(EmbedF16Params) == 16);
+    std.debug.assert(@sizeOf(Concat2dParams) == 16);
+    std.debug.assert(@sizeOf(ChunkAccumParams) == 16);
+    std.debug.assert(@sizeOf(SmallM8Params) == 16);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -103,10 +135,16 @@ pub const Qwen38KernelLib = struct {
     gdn_step_f32: Pipeline,
     gdn_prefill_f32: Pipeline,
     gdn_prefill_wy_f32: Pipeline,
+    gdn_replay_state_f32: Pipeline,
     rope_partial_f32: Pipeline,
     rope_partial_chunked_prefix_f32: Pipeline,
     split_q_gate_f32: Pipeline,
     apply_sigmoid_gate_f32: Pipeline,
+    embed_lookup_f16_to_f32: Pipeline,
+    concat_2d_f32: Pipeline,
+    chunk_accum_add_f32: Pipeline,
+    scale_vec_f32: Pipeline,
+    matvec_i8_small_m8_f32: Pipeline,
 
     pub fn init(device: *Device) MetalError!Qwen38KernelLib {
         return initFromData(device, qwen38_gdn_metallib_bytes);
@@ -128,6 +166,9 @@ pub const Qwen38KernelLib = struct {
         var gdn_prefill_wy_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_f32");
         errdefer gdn_prefill_wy_f32.deinit();
 
+        var gdn_replay_state_f32 = try library.createPipeline("qwen38_gdn_replay_state_f32");
+        errdefer gdn_replay_state_f32.deinit();
+
         var rope_partial_f32 = try library.createPipeline("qwen38_rope_partial_f32");
         errdefer rope_partial_f32.deinit();
 
@@ -140,24 +181,51 @@ pub const Qwen38KernelLib = struct {
         var apply_sigmoid_gate_f32 = try library.createPipeline("qwen38_apply_sigmoid_gate_f32");
         errdefer apply_sigmoid_gate_f32.deinit();
 
+        var embed_lookup_f16_to_f32 = try library.createPipeline("qwen38_embed_lookup_f16_to_f32");
+        errdefer embed_lookup_f16_to_f32.deinit();
+
+        var concat_2d_f32 = try library.createPipeline("qwen38_concat_2d_f32");
+        errdefer concat_2d_f32.deinit();
+
+        var chunk_accum_add_f32 = try library.createPipeline("qwen38_chunk_accum_add_f32");
+        errdefer chunk_accum_add_f32.deinit();
+
+        var scale_vec_f32 = try library.createPipeline("qwen38_scale_vec_f32");
+        errdefer scale_vec_f32.deinit();
+
+        var matvec_i8_small_m8_f32 = try library.createPipeline("qwen38_matvec_i8_small_m8_f32");
+        errdefer matvec_i8_small_m8_f32.deinit();
+
         return .{
             .library = library,
             .gdn_conv1d_silu_f32 = gdn_conv1d_silu_f32,
             .gdn_step_f32 = gdn_step_f32,
             .gdn_prefill_f32 = gdn_prefill_f32,
             .gdn_prefill_wy_f32 = gdn_prefill_wy_f32,
+            .gdn_replay_state_f32 = gdn_replay_state_f32,
             .rope_partial_f32 = rope_partial_f32,
             .rope_partial_chunked_prefix_f32 = rope_partial_chunked_prefix_f32,
             .split_q_gate_f32 = split_q_gate_f32,
             .apply_sigmoid_gate_f32 = apply_sigmoid_gate_f32,
+            .embed_lookup_f16_to_f32 = embed_lookup_f16_to_f32,
+            .concat_2d_f32 = concat_2d_f32,
+            .chunk_accum_add_f32 = chunk_accum_add_f32,
+            .scale_vec_f32 = scale_vec_f32,
+            .matvec_i8_small_m8_f32 = matvec_i8_small_m8_f32,
         };
     }
 
     pub fn deinit(self: *Qwen38KernelLib) void {
+        self.matvec_i8_small_m8_f32.deinit();
+        self.scale_vec_f32.deinit();
+        self.chunk_accum_add_f32.deinit();
+        self.concat_2d_f32.deinit();
+        self.embed_lookup_f16_to_f32.deinit();
         self.apply_sigmoid_gate_f32.deinit();
         self.split_q_gate_f32.deinit();
         self.rope_partial_chunked_prefix_f32.deinit();
         self.rope_partial_f32.deinit();
+        self.gdn_replay_state_f32.deinit();
         self.gdn_prefill_wy_f32.deinit();
         self.gdn_prefill_f32.deinit();
         self.gdn_step_f32.deinit();
@@ -367,6 +435,187 @@ pub const Qwen38KernelLib = struct {
             &.{BytesBinding.fromValue(GateElemParams, &params, 2)},
         );
     }
+
+    pub fn encodeEmbedLookupF16(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        tokens: BufferSlice,
+        embed_f16: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        vocab_size: usize,
+        d_model: usize,
+    ) MetalError!void {
+        if (seq_len == 0 or d_model == 0) return;
+        const params = EmbedF16Params{
+            .seq_len = try checkedU32(seq_len),
+            .vocab_size = try checkedU32(vocab_size),
+            .d_model = try checkedU32(d_model),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d_model)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.embed_lookup_f16_to_f32,
+            .{ @intCast(d_model), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ tokens.binding(0), embed_f16.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(EmbedF16Params, &params, 3)},
+        );
+    }
+
+    pub fn encodeGdnReplayState(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        state: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+        norm_eps: f32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = GdnStepParams{
+            .seq_len = try checkedU32(seq_len),
+            .num_k_heads = try checkedU32(num_k_heads),
+            .num_v_heads = try checkedU32(num_v_heads),
+            .key_head_dim = try checkedU32(key_head_dim),
+            .val_head_dim = try checkedU32(val_head_dim),
+            .eps = 1e-6,
+            .norm_eps = norm_eps,
+            .q_scale = 1.0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.gdn_replay_state_f32,
+            .{ @intCast(num_v_heads), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                qkv_conv.binding(0),
+                a_in.binding(1),
+                b_in.binding(2),
+                a_log.binding(3),
+                dt_bias.binding(4),
+                state.binding(5),
+            },
+            &.{BytesBinding.fromValue(GdnStepParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeConcat2d(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        a: BufferSlice,
+        b: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        d_a: usize,
+        d_b: usize,
+    ) MetalError!void {
+        if (seq_len == 0 or (d_a + d_b) == 0) return;
+        const params = Concat2dParams{
+            .seq_len = try checkedU32(seq_len),
+            .d_a = try checkedU32(d_a),
+            .d_b = try checkedU32(d_b),
+        };
+        const total_d = d_a + d_b;
+        const tg_x: u64 = @min(@as(u64, @intCast(total_d)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.concat_2d_f32,
+            .{ @intCast(total_d), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ a.binding(0), b.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(Concat2dParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeChunkAccumAdd(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        emb: BufferSlice,
+        accum: BufferSlice,
+        seq_len: usize,
+        d_model: usize,
+        clear_first: bool,
+    ) MetalError!void {
+        if (d_model == 0) return;
+        const params = ChunkAccumParams{
+            .seq_len = try checkedU32(seq_len),
+            .d_model = try checkedU32(d_model),
+            .scale = 1.0,
+            .clear_first = if (clear_first) 1 else 0,
+        };
+        const max_tg: u64 = @min(@as(u64, 256), self.chunk_accum_add_f32.max_total_threads_per_threadgroup);
+        const tg_x: u64 = @min(@as(u64, @intCast(d_model)), max_tg);
+        try enc.dispatchThreads(
+            &self.chunk_accum_add_f32,
+            .{ @intCast(d_model), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ emb.binding(0), accum.binding(1) },
+            &.{BytesBinding.fromValue(ChunkAccumParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeScaleVec(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        src: BufferSlice,
+        dst: BufferSlice,
+        d_model: usize,
+        scale: f32,
+    ) MetalError!void {
+        if (d_model == 0) return;
+        const params = ChunkAccumParams{
+            .seq_len = 1,
+            .d_model = try checkedU32(d_model),
+            .scale = scale,
+            .clear_first = 0,
+        };
+        const max_tg: u64 = @min(@as(u64, 256), self.scale_vec_f32.max_total_threads_per_threadgroup);
+        const tg_x: u64 = @min(@as(u64, @intCast(d_model)), max_tg);
+        try enc.dispatchThreads(
+            &self.scale_vec_f32,
+            .{ @intCast(d_model), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ src.binding(0), dst.binding(1) },
+            &.{BytesBinding.fromValue(ChunkAccumParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeMatvecI8SmallM8(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w_i8: BufferSlice,
+        scales: BufferSlice,
+        out: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or m > 8) return error.InvalidThreadgroupSize;
+        const simd_w: u64 = self.matvec_i8_small_m8_f32.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const params = SmallM8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+        };
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = (@as(u64, @intCast(n)) + rows_per_tg - 1) / rows_per_tg;
+        try enc.dispatchThreadgroups(
+            &self.matvec_i8_small_m8_f32,
+            .{ tg_grid_x, 1, 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x.binding(0), w_i8.binding(1), scales.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(SmallM8Params, &params, 4)},
+        );
+    }
 };
 
 // ============================================================================
@@ -401,6 +650,30 @@ pub const MetalLinearWeight = union(WeightPrecision) {
         };
     }
 
+    pub fn uploadRawI8(
+        device: *Device,
+        q_data: []const i8,
+        scales: []const f32,
+        rows: usize,
+        cols: usize,
+        mode: StorageMode,
+    ) (MetalError || CoreError)!MetalLinearWeight {
+        const w_bytes = std.mem.sliceAsBytes(q_data);
+        const s_bytes = std.mem.sliceAsBytes(scales);
+        var w_buf = try uploadBytesChunked(device, w_bytes, mode);
+        errdefer w_buf.deinit();
+        const s_buf = try uploadBytesChunked(device, s_bytes, mode);
+        return .{ .i8 = .{
+            .weights = w_buf,
+            .scales = s_buf,
+            .rows = rows,
+            .cols = cols,
+            .scheme = .per_row,
+            .group_size = cols,
+            .num_groups_per_row = 1,
+        } };
+    }
+
     pub fn deinit(self: *MetalLinearWeight) void {
         switch (self.*) {
             .f32 => |*b| b.deinit(),
@@ -416,29 +689,45 @@ pub const MetalLinearWeight = union(WeightPrecision) {
     }
 };
 
-pub fn uploadF32Buffer(device: *Device, data: []const f32, mode: StorageMode) (MetalError || CoreError)!Buffer {
-    const bytes = data.len * @sizeOf(f32);
+pub fn uploadBytesChunked(device: *Device, data: []const u8, mode: StorageMode) (MetalError || CoreError)!Buffer {
+    if (data.len == 0) return error.BufferAllocationFailed;
     if (mode == .shared) {
-        var buf = try device.allocShared(bytes);
+        var buf = try device.allocShared(data.len);
         errdefer buf.deinit();
-        try buf.writeSlice(f32, data);
+        @memcpy(try buf.asBytesMut(), data);
         return buf;
     }
-    var stage = try device.allocShared(bytes);
-    defer stage.deinit();
-    try stage.writeSlice(f32, data);
-
-    var priv = try device.allocPrivate(bytes);
+    var priv = try device.allocPrivate(data.len);
     errdefer priv.deinit();
-    var cmd = try device.beginCommandBuffer();
-    defer cmd.deinit();
-    try cmd.encodeBlitCopy(&stage, 0, &priv, 0, @intCast(bytes));
-    _ = try cmd.commitAndWait(null, "qwen38_upload_f32");
+
+    const chunk_max: usize = @min(data.len, @as(usize, 64 * 1024 * 1024));
+    var stage = try device.allocShared(chunk_max);
+    defer stage.deinit();
+
+    var offset: usize = 0;
+    while (offset < data.len) {
+        const take: usize = @min(chunk_max, data.len - offset);
+        @memcpy((try stage.asBytesMut())[0..take], data[offset .. offset + take]);
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        try cmd.encodeBlitCopy(&stage, 0, &priv, @intCast(offset), @intCast(take));
+        _ = try cmd.commitAndWait(null, "qwen38_upload_chunk");
+        offset += take;
+    }
     return priv;
+}
+
+pub fn uploadF32Buffer(device: *Device, data: []const f32, mode: StorageMode) (MetalError || CoreError)!Buffer {
+    return uploadBytesChunked(device, std.mem.sliceAsBytes(data), mode);
+}
+
+pub fn uploadF16Buffer(device: *Device, data: []const u16, mode: StorageMode) (MetalError || CoreError)!Buffer {
+    return uploadBytesChunked(device, std.mem.sliceAsBytes(data), mode);
 }
 
 pub fn encodeLinearDispatch(
     photon_kernels: *const PhotonKernelLib,
+    qwen38_kernels: ?*const Qwen38KernelLib,
     int8_kernels: ?*const Int8KernelLib,
     enc: *ComputeEncoder,
     x: BufferSlice,
@@ -461,6 +750,12 @@ pub fn encodeLinearDispatch(
                     return;
                 }
             }
+            if (m >= 5 and m <= 8) {
+                if (qwen38_kernels) |qk| {
+                    try qk.encodeMatvecI8SmallM8(enc, x, qw.weightsSlice(), qw.scalesSlice(), out, m, n, k);
+                    return;
+                }
+            }
             try ik.encodeLinearPerRow(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k);
         },
     }
@@ -468,6 +763,7 @@ pub fn encodeLinearDispatch(
 
 pub fn encodeLinearAddResidualDispatch(
     photon_kernels: *const PhotonKernelLib,
+    qwen38_kernels: ?*const Qwen38KernelLib,
     int8_kernels: ?*const Int8KernelLib,
     enc: *ComputeEncoder,
     x: BufferSlice,
@@ -486,13 +782,14 @@ pub fn encodeLinearAddResidualDispatch(
         try ik.encodeMatvecPerRowAddResidual(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, residual, out, 1, n, k);
         return;
     }
-    try encodeLinearDispatch(photon_kernels, int8_kernels, enc, x, x_f16, w, tmp_sub_out, m, n, k);
+    try encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, x, x_f16, w, tmp_sub_out, m, n, k);
     enc.memoryBarrier();
     try photon_kernels.encodeResidualAdd(enc, residual, tmp_sub_out, out, m * n);
 }
 
 pub fn encodeSwiGluMlp(
     photon_kernels: *const PhotonKernelLib,
+    qwen38_kernels: ?*const Qwen38KernelLib,
     int8_kernels: ?*const Int8KernelLib,
     enc: *ComputeEncoder,
     normed: BufferSlice,
@@ -525,22 +822,22 @@ pub fn encodeSwiGluMlp(
             d,
         );
         enc.memoryBarrier();
-        try encodeLinearAddResidualDispatch(photon_kernels, int8_kernels, enc, ffn_gate, null, w_down, residual, sub_out, out, 1, d, ff);
+        try encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, ffn_gate, null, w_down, residual, sub_out, out, 1, d, ff);
         return;
     }
 
-    try encodeLinearDispatch(photon_kernels, int8_kernels, enc, normed, normed_f16, w_gate, ffn_gate, m, ff, d);
-    try encodeLinearDispatch(photon_kernels, int8_kernels, enc, normed, normed_f16, w_up, ffn_up, m, ff, d);
+    try encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, normed, normed_f16, w_gate, ffn_gate, m, ff, d);
+    try encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, normed, normed_f16, w_up, ffn_up, m, ff, d);
     enc.memoryBarrier();
 
     if (m >= 16 and w_down.* == .i8 and int8_kernels != null and int8_kernels.?.hasNaxF16() and ffn_f16 != null) {
         try photon_kernels.encodeSiluMulToF16(enc, ffn_gate, ffn_up, ffn_f16.?, m * ff);
         enc.memoryBarrier();
-        try encodeLinearAddResidualDispatch(photon_kernels, int8_kernels, enc, ffn_gate, ffn_f16, w_down, residual, sub_out, out, m, d, ff);
+        try encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, ffn_gate, ffn_f16, w_down, residual, sub_out, out, m, d, ff);
     } else {
         try photon_kernels.encodeSiluMul(enc, ffn_gate, ffn_up, ffn_gate, m * ff);
         enc.memoryBarrier();
-        try encodeLinearAddResidualDispatch(photon_kernels, int8_kernels, enc, ffn_gate, null, w_down, residual, sub_out, out, m, d, ff);
+        try encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, ffn_gate, null, w_down, residual, sub_out, out, m, d, ff);
     }
 }
 
@@ -660,7 +957,8 @@ pub const Qwen38MetalWeights = struct {
     allocator: std.mem.Allocator,
     config: Qwen38Config,
     precision: WeightPrecision,
-    embed_tokens: Buffer, // [vocab_size, D] FP32
+    embed_is_f16: bool = false,
+    embed_tokens: Buffer, // [vocab_size, D] FP32 or FP16 when `embed_is_f16 == true`
     final_norm: Buffer, // [D] FP32 (folded 1+w)
     lm_head: ?MetalLinearWeight, // null only when tied AND precision == .f32
     layers: []MetalLayerWeights,
@@ -827,6 +1125,99 @@ pub const Qwen38MetalWeights = struct {
     }
 };
 
+/// Device-resident native `Qwen3_5` / `Qwen3.8-27B` MTP-1 drafter weights (`15` tensors,
+/// shares `embed_tokens` + `lm_head` with `Qwen38MetalWeights`).
+pub const MtpMetalWeights = struct {
+    pre_fc_norm_embedding: Buffer, // [D] f32
+    pre_fc_norm_hidden: Buffer, // [D] f32
+    fc: MetalLinearWeight, // [D, 2*D]
+    norm: Buffer, // [D] f32
+    layer0: MetalFullAttnLayerWeights,
+
+    pub fn uploadFromHost(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        cfg: *const Qwen38Config,
+        host: *const config_mod.MtpHostWeights,
+        precision: WeightPrecision,
+        storage_mode: StorageMode,
+    ) MetalRuntimeError!MtpMetalWeights {
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_proj_out = cfg.qProjOutDim();
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+
+        var pre_fc_emb = try uploadF32Buffer(device, host.pre_fc_norm_embedding, storage_mode);
+        errdefer pre_fc_emb.deinit();
+        var pre_fc_hid = try uploadF32Buffer(device, host.pre_fc_norm_hidden, storage_mode);
+        errdefer pre_fc_hid.deinit();
+        var fc = try MetalLinearWeight.upload(allocator, device, host.fc, d, 2 * d, precision, storage_mode);
+        errdefer fc.deinit();
+        var norm = try uploadF32Buffer(device, host.norm, storage_mode);
+        errdefer norm.deinit();
+
+        const w = &host.layer0;
+        var in_norm = try uploadF32Buffer(device, w.input_layernorm, storage_mode);
+        errdefer in_norm.deinit();
+        var post_norm = try uploadF32Buffer(device, w.post_attention_layernorm, storage_mode);
+        errdefer post_norm.deinit();
+        var q_proj = try MetalLinearWeight.upload(allocator, device, w.q_proj, q_proj_out, d, precision, storage_mode);
+        errdefer q_proj.deinit();
+        var k_proj = try MetalLinearWeight.upload(allocator, device, w.k_proj, kv_dim, d, precision, storage_mode);
+        errdefer k_proj.deinit();
+        var v_proj = try MetalLinearWeight.upload(allocator, device, w.v_proj, kv_dim, d, precision, storage_mode);
+        errdefer v_proj.deinit();
+        var o_proj = try MetalLinearWeight.upload(allocator, device, w.o_proj, d, q_dim, precision, storage_mode);
+        errdefer o_proj.deinit();
+        var q_norm = try uploadF32Buffer(device, w.q_norm, storage_mode);
+        errdefer q_norm.deinit();
+        var k_norm = try uploadF32Buffer(device, w.k_norm, storage_mode);
+        errdefer k_norm.deinit();
+        var mlp_gate = try MetalLinearWeight.upload(allocator, device, w.mlp_gate, ff, d, precision, storage_mode);
+        errdefer mlp_gate.deinit();
+        var mlp_up = try MetalLinearWeight.upload(allocator, device, w.mlp_up, ff, d, precision, storage_mode);
+        errdefer mlp_up.deinit();
+        const mlp_down = try MetalLinearWeight.upload(allocator, device, w.mlp_down, d, ff, precision, storage_mode);
+
+        return .{
+            .pre_fc_norm_embedding = pre_fc_emb,
+            .pre_fc_norm_hidden = pre_fc_hid,
+            .fc = fc,
+            .norm = norm,
+            .layer0 = .{
+                .input_layernorm = in_norm,
+                .post_attention_layernorm = post_norm,
+                .q_proj = q_proj,
+                .k_proj = k_proj,
+                .v_proj = v_proj,
+                .o_proj = o_proj,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
+                .mlp_gate = mlp_gate,
+                .mlp_up = mlp_up,
+                .mlp_down = mlp_down,
+            },
+        };
+    }
+
+    pub fn deinit(self: *MtpMetalWeights) void {
+        self.layer0.deinit();
+        self.norm.deinit();
+        self.fc.deinit();
+        self.pre_fc_norm_hidden.deinit();
+        self.pre_fc_norm_embedding.deinit();
+    }
+
+    pub fn totalWeightBytes(self: *const MtpMetalWeights) usize {
+        return @as(usize, @intCast(self.pre_fc_norm_embedding.logical_bytes +
+            self.pre_fc_norm_hidden.logical_bytes +
+            self.norm.logical_bytes)) +
+            self.fc.byteLen() +
+            self.layer0.byteLen();
+    }
+};
+
 // ============================================================================
 // Vanilla Qwen3.5 / Qwen3.8 Metal Session (O(1) GDN + Full Growing KV Cache)
 // ============================================================================
@@ -928,11 +1319,251 @@ const MetalLayerState = union(config_mod.LayerType) {
     }
 };
 
+pub fn encodeEmbedLookupAny(
+    photon_kernels: *const PhotonKernelLib,
+    qwen38_kernels: *const Qwen38KernelLib,
+    enc: *ComputeEncoder,
+    tokens: BufferSlice,
+    weights: *const Qwen38MetalWeights,
+    out: BufferSlice,
+    seq_len: usize,
+) MetalError!void {
+    const cfg = &weights.config;
+    if (weights.embed_is_f16) {
+        try qwen38_kernels.encodeEmbedLookupF16(
+            enc,
+            tokens,
+            BufferSlice.whole(&weights.embed_tokens),
+            out,
+            seq_len,
+            cfg.vocab_size,
+            cfg.hidden_size,
+        );
+    } else {
+        try photon_kernels.encodeEmbedLookup(
+            enc,
+            tokens,
+            BufferSlice.whole(&weights.embed_tokens),
+            out,
+            seq_len,
+            cfg.vocab_size,
+            cfg.hidden_size,
+        );
+    }
+}
+
+/// Reusable GPU-private snapshot of all Gated DeltaNet recurrent states (`conv_state` + `ssm_state`)
+/// plus saved verify-step `(qkv, a, b)` projections for O(1) GPU blit + state-only replay rollback.
+pub const GdnVerifySnapshot = struct {
+    allocator: std.mem.Allocator,
+    num_lin_layers: usize,
+    max_verify_m: usize,
+    layer_to_lin_idx: []?usize,
+    conv_states: []Buffer,
+    ssm_states: []Buffer,
+    saved_qkv: []Buffer,
+    saved_a: []Buffer,
+    saved_b: []Buffer,
+    saved_pos: usize = 0,
+    last_verify_m: usize = 0,
+    valid: bool = false,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        cfg: *const Qwen38Config,
+        max_verify_m: usize,
+    ) MetalRuntimeError!GdnVerifySnapshot {
+        const m_cap = @max(@as(usize, 1), max_verify_m);
+        const layer_to_lin_idx = try allocator.alloc(?usize, cfg.num_hidden_layers);
+        errdefer allocator.free(layer_to_lin_idx);
+
+        var num_lin: usize = 0;
+        for (cfg.layer_types, 0..) |lt, li| {
+            if (lt == .linear_attention) {
+                layer_to_lin_idx[li] = num_lin;
+                num_lin += 1;
+            } else {
+                layer_to_lin_idx[li] = null;
+            }
+        }
+
+        const conv_states = try allocator.alloc(Buffer, num_lin);
+        errdefer allocator.free(conv_states);
+        const ssm_states = try allocator.alloc(Buffer, num_lin);
+        errdefer allocator.free(ssm_states);
+        const saved_qkv = try allocator.alloc(Buffer, num_lin);
+        errdefer allocator.free(saved_qkv);
+        const saved_a = try allocator.alloc(Buffer, num_lin);
+        errdefer allocator.free(saved_a);
+        const saved_b = try allocator.alloc(Buffer, num_lin);
+        errdefer allocator.free(saved_b);
+
+        const conv_bytes = cfg.convDim() * cfg.linear_conv_kernel_dim * @sizeOf(f32);
+        const ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32);
+        const qkv_bytes = m_cap * cfg.convDim() * @sizeOf(f32);
+        const ab_bytes = m_cap * cfg.linear_num_value_heads * @sizeOf(f32);
+
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |i| {
+                saved_b[i].deinit();
+                saved_a[i].deinit();
+                saved_qkv[i].deinit();
+                ssm_states[i].deinit();
+                conv_states[i].deinit();
+            }
+        }
+
+        for (0..num_lin) |i| {
+            conv_states[i] = try device.allocPrivate(conv_bytes);
+            errdefer conv_states[i].deinit();
+            ssm_states[i] = try device.allocPrivate(ssm_bytes);
+            errdefer ssm_states[i].deinit();
+            saved_qkv[i] = try device.allocPrivate(qkv_bytes);
+            errdefer saved_qkv[i].deinit();
+            saved_a[i] = try device.allocPrivate(ab_bytes);
+            errdefer saved_a[i].deinit();
+            saved_b[i] = try device.allocPrivate(ab_bytes);
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .num_lin_layers = num_lin,
+            .max_verify_m = m_cap,
+            .layer_to_lin_idx = layer_to_lin_idx,
+            .conv_states = conv_states,
+            .ssm_states = ssm_states,
+            .saved_qkv = saved_qkv,
+            .saved_a = saved_a,
+            .saved_b = saved_b,
+        };
+    }
+
+    pub fn deinit(self: *GdnVerifySnapshot) void {
+        for (0..self.num_lin_layers) |i| {
+            self.saved_b[i].deinit();
+            self.saved_a[i].deinit();
+            self.saved_qkv[i].deinit();
+            self.ssm_states[i].deinit();
+            self.conv_states[i].deinit();
+        }
+        self.allocator.free(self.saved_b);
+        self.allocator.free(self.saved_a);
+        self.allocator.free(self.saved_qkv);
+        self.allocator.free(self.ssm_states);
+        self.allocator.free(self.conv_states);
+        self.allocator.free(self.layer_to_lin_idx);
+    }
+
+    pub fn byteLen(self: *const GdnVerifySnapshot) usize {
+        var total: u64 = 0;
+        for (0..self.num_lin_layers) |i| {
+            total += self.conv_states[i].logical_bytes +
+                self.ssm_states[i].logical_bytes +
+                self.saved_qkv[i].logical_bytes +
+                self.saved_a[i].logical_bytes +
+                self.saved_b[i].logical_bytes;
+        }
+        return @intCast(total);
+    }
+
+    pub fn encodeCaptureBlits(
+        self: *const GdnVerifySnapshot,
+        cmd: *metal.CommandBuffer,
+        gdn_states: anytype,
+    ) MetalError!void {
+        for (gdn_states, 0..) |*ls, li| {
+            if (self.layer_to_lin_idx[li]) |k| {
+                const st = &ls.linear_attention;
+                try cmd.encodeBlitCopy(&st.conv_state, 0, &self.conv_states[k], 0, st.conv_state.logical_bytes);
+                try cmd.encodeBlitCopy(&st.ssm_state, 0, &self.ssm_states[k], 0, st.ssm_state.logical_bytes);
+            }
+        }
+    }
+
+    pub fn restoreAndReplay(
+        self: *const GdnVerifySnapshot,
+        device: *Device,
+        qwen38_kernels: *const Qwen38KernelLib,
+        weights: *const Qwen38MetalWeights,
+        gdn_states: anytype,
+        tmp_qkv_conv: *const Buffer,
+        accepted_count: usize,
+    ) MetalError!void {
+        const cfg = &weights.config;
+        if (self.num_lin_layers == 0) return;
+        if (accepted_count == self.last_verify_m and self.last_verify_m > 0) return;
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+
+        for (gdn_states, 0..) |*ls, li| {
+            if (self.layer_to_lin_idx[li]) |k| {
+                const st = &ls.linear_attention;
+                try cmd.encodeBlitCopy(&self.conv_states[k], 0, &st.conv_state, 0, st.conv_state.logical_bytes);
+                try cmd.encodeBlitCopy(&self.ssm_states[k], 0, &st.ssm_state, 0, st.ssm_state.logical_bytes);
+            }
+        }
+
+        if (accepted_count > 0) {
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+
+            const conv_dim = cfg.convDim();
+            const ck = cfg.linear_conv_kernel_dim;
+            const hk = cfg.linear_num_key_heads;
+            const hv = cfg.linear_num_value_heads;
+            const d_k = cfg.linear_key_head_dim;
+            const d_v = cfg.linear_value_head_dim;
+
+            for (gdn_states, 0..) |*ls, li| {
+                if (self.layer_to_lin_idx[li]) |k| {
+                    const st = &ls.linear_attention;
+                    const w = &weights.layers[li].linear_attention;
+                    try qwen38_kernels.encodeGdnConv1dSilu(
+                        &enc,
+                        BufferSlice.whole(&self.saved_qkv[k]),
+                        BufferSlice.whole(&w.conv1d),
+                        BufferSlice.whole(&st.conv_state),
+                        BufferSlice.whole(tmp_qkv_conv),
+                        accepted_count,
+                        conv_dim,
+                        ck,
+                    );
+                    enc.memoryBarrier();
+                    try qwen38_kernels.encodeGdnReplayState(
+                        &enc,
+                        BufferSlice.whole(tmp_qkv_conv),
+                        BufferSlice.whole(&self.saved_a[k]),
+                        BufferSlice.whole(&self.saved_b[k]),
+                        BufferSlice.whole(&w.a_log),
+                        BufferSlice.whole(&w.dt_bias),
+                        BufferSlice.whole(&st.ssm_state),
+                        accepted_count,
+                        hk,
+                        hv,
+                        d_k,
+                        d_v,
+                        cfg.rms_norm_eps,
+                    );
+                    enc.memoryBarrier();
+                }
+            }
+            enc.end();
+        }
+
+        _ = try cmd.commitAndWait(null, "qwen38_gdn_restore");
+    }
+};
+
 pub const SessionOptions = struct {
     max_seq: usize = 2048,
     max_prefill_chunk: usize = 256,
     kv_precision: KvPrecision = .f32,
     use_wy_prefill: bool = false,
+    max_verify_tokens: usize = 8,
 };
 
 pub const SessionMemoryReport = struct {
@@ -985,6 +1616,12 @@ pub const Qwen38MetalSession = struct {
     splitk_max: Buffer,
     splitk_sum: Buffer,
     splitk_out: Buffer,
+    // Lazy speculative-verification buffers (allocated on first `snapshotState` / `verifyDraftTokens`
+    // so non-speculative multi-session workloads pay zero snapshot overhead!)
+    gdn_snapshot: ?GdnVerifySnapshot = null,
+    verify_logits_buf: ?Buffer = null, // [max_verify_tokens, vocab_size] shared
+    last_chunk_len: usize = 0,
+    last_all_logits: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1128,6 +1765,8 @@ pub const Qwen38MetalSession = struct {
     }
 
     pub fn deinit(self: *Qwen38MetalSession) void {
+        if (self.verify_logits_buf) |*b| b.deinit();
+        if (self.gdn_snapshot) |*s| s.deinit();
         self.splitk_out.deinit();
         self.splitk_sum.deinit();
         self.splitk_max.deinit();
@@ -1164,12 +1803,102 @@ pub const Qwen38MetalSession = struct {
 
     pub fn reset(self: *Qwen38MetalSession) void {
         self.pos = 0;
+        self.last_chunk_len = 0;
+        self.last_all_logits = false;
+        if (self.gdn_snapshot) |*s| {
+            s.valid = false;
+            s.last_verify_m = 0;
+        }
         for (self.layer_states) |*s| {
             switch (s.*) {
                 .linear_attention => |*g| g.reset(),
                 .full_attention => {},
             }
         }
+    }
+
+    fn ensureSpeculativeBuffers(self: *Qwen38MetalSession) MetalRuntimeError!void {
+        const m_cap = @max(@as(usize, 1), @min(self.options.max_verify_tokens, self.options.max_prefill_chunk));
+        if (self.gdn_snapshot == null) {
+            self.gdn_snapshot = try GdnVerifySnapshot.init(self.allocator, self.device, &self.weights.config, m_cap);
+        }
+        if (self.verify_logits_buf == null) {
+            self.verify_logits_buf = try self.device.allocShared(m_cap * self.weights.config.vocab_size * @sizeOf(f32));
+        }
+    }
+
+    /// Captures a private GPU-to-GPU blit snapshot of all GDN recurrent states + current position
+    /// before speculative verification.
+    pub fn snapshotState(self: *Qwen38MetalSession) MetalRuntimeError!void {
+        try self.ensureSpeculativeBuffers();
+        const snap = &self.gdn_snapshot.?;
+        if (snap.num_lin_layers > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            try snap.encodeCaptureBlits(&cmd, self.layer_states);
+            _ = try cmd.commitAndWait(null, "qwen38_snapshot_gdn");
+        }
+        snap.saved_pos = self.pos;
+        snap.last_verify_m = 0;
+        snap.valid = true;
+    }
+
+    /// Runs ONE batched forward pass over `tokens` (`M = K + 1 <= max_verify_tokens`), returning
+    /// borrowed FP32 logits `[M * vocab_size]`. Automatically captures a pre-step GDN snapshot if
+    /// `snapshotState()` was not already called for this position, and saves per-layer GDN inputs
+    /// so `restoreStateTo(accepted_count)` rolls back bit-exactly in `< 0.5 ms`!
+    pub fn verifyDraftTokens(self: *Qwen38MetalSession, tokens: []const u32) MetalRuntimeError![]const f32 {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        const m_cap = @max(@as(usize, 1), @min(self.options.max_verify_tokens, self.options.max_prefill_chunk));
+        if (tokens.len > m_cap) return error.ContextLengthExceeded;
+        if (self.pos + tokens.len > self.options.max_seq) return error.ContextLengthExceeded;
+
+        try self.ensureSpeculativeBuffers();
+        const snap = &self.gdn_snapshot.?;
+        if (!snap.valid or snap.saved_pos != self.pos) {
+            try self.snapshotState();
+        }
+        try self.runForwardChunkInternal(tokens, true, false, true, snap);
+        snap.last_verify_m = tokens.len;
+        const total = tokens.len * self.weights.config.vocab_size;
+        return (try self.verify_logits_buf.?.asSliceConst(f32))[0..total];
+    }
+
+    /// Rolls back KV cache position AND GDN recurrent state to `saved_pos + accepted_count`
+    /// (`accepted_count` in `[0..M]`), bit-exact with stepping those tokens sequentially.
+    pub fn restoreStateTo(self: *Qwen38MetalSession, accepted_count: usize) MetalRuntimeError!void {
+        const snap = &(self.gdn_snapshot orelse return error.InvalidConfig);
+        if (!snap.valid) return error.InvalidConfig;
+        if (accepted_count > snap.last_verify_m) return error.ContextLengthExceeded;
+        try snap.restoreAndReplay(
+            self.device,
+            self.qwen38_kernels,
+            self.weights,
+            self.layer_states,
+            &self.qkv_conv_buf,
+            accepted_count,
+        );
+        self.pos = snap.saved_pos + accepted_count;
+        snap.valid = false;
+    }
+
+    /// Returns a GPU `BufferSlice` to the raw final-layer hidden state `[D]` for row `row`
+    /// from the most recent forward call (`prefill`, `decodeStep`, or `verifyDraftTokens`).
+    pub fn lastRawHiddenSlice(self: *const Qwen38MetalSession, row: usize) BufferSlice {
+        const d = self.weights.config.hidden_size;
+        const r = @min(row, if (self.last_chunk_len > 0) self.last_chunk_len - 1 else 0);
+        return BufferSlice.at(&self.hidden_a, @as(u64, @intCast(r * d * @sizeOf(f32))));
+    }
+
+    /// Returns a GPU `BufferSlice` to the post-`final_norm` hidden state `[D]` for row `row`
+    /// from the most recent forward call (`0` after `prefill`/`decodeStep`, `row` after `verifyDraftTokens`).
+    pub fn lastNormedHiddenSlice(self: *const Qwen38MetalSession, row: usize) BufferSlice {
+        const d = self.weights.config.hidden_size;
+        const r: usize = if (self.last_all_logits)
+            @min(row, if (self.last_chunk_len > 0) self.last_chunk_len - 1 else 0)
+        else
+            0;
+        return BufferSlice.at(&self.normed, @as(u64, @intCast(r * d * @sizeOf(f32))));
     }
 
     pub fn memoryReport(self: *const Qwen38MetalSession) SessionMemoryReport {
@@ -1253,6 +1982,17 @@ pub const Qwen38MetalSession = struct {
         compute_logits: bool,
         run_argmax: bool,
     ) MetalRuntimeError!void {
+        return self.runForwardChunkInternal(tokens, compute_logits, run_argmax, false, null);
+    }
+
+    fn runForwardChunkInternal(
+        self: *Qwen38MetalSession,
+        tokens: []const u32,
+        compute_logits: bool,
+        run_argmax: bool,
+        all_logits: bool,
+        save_gdn_inputs: ?*const GdnVerifySnapshot,
+    ) MetalRuntimeError!void {
         const cfg = &self.weights.config;
         const seq_len = tokens.len;
         for (tokens) |t| {
@@ -1276,22 +2016,23 @@ pub const Qwen38MetalSession = struct {
         const q_dim = cfg.qDim();
         const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.kvDim();
-        const use_nax_f16 = (seq_len >= 16 and self.weights.precision == .i8 and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16());
+        const use_nax_f16 = (!all_logits and seq_len >= 16 and self.weights.precision == .i8 and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16());
+        const use_wy = (!all_logits and self.options.use_wy_prefill);
 
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoder();
         errdefer enc.end();
 
-        // 1. Embedding lookup into hidden_a
-        try self.photon_kernels.encodeEmbedLookup(
+        // 1. Embedding lookup into hidden_a (supports both FP16 and FP32 embed tables)
+        try encodeEmbedLookupAny(
+            self.photon_kernels,
+            self.qwen38_kernels,
             &enc,
             BufferSlice.whole(&self.tok_buf),
-            BufferSlice.whole(&self.weights.embed_tokens),
+            self.weights,
             BufferSlice.whole(&self.hidden_a),
             seq_len,
-            cfg.vocab_size,
-            d,
         );
         enc.memoryBarrier();
 
@@ -1310,17 +2051,21 @@ pub const Qwen38MetalSession = struct {
                     }
                     enc.memoryBarrier();
 
+                    const qkv_dst = if (save_gdn_inputs) |sn| BufferSlice.whole(&sn.saved_qkv[sn.layer_to_lin_idx[li].?]) else BufferSlice.whole(&self.qkv_buf);
+                    const a_dst = if (save_gdn_inputs) |sn| BufferSlice.whole(&sn.saved_a[sn.layer_to_lin_idx[li].?]) else BufferSlice.whole(&self.a_buf);
+                    const b_dst = if (save_gdn_inputs) |sn| BufferSlice.whole(&sn.saved_b[sn.layer_to_lin_idx[li].?]) else BufferSlice.whole(&self.b_buf);
+
                     const nf16: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.normed_f16) else null;
-                    try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_qkv, BufferSlice.whole(&self.qkv_buf), seq_len, conv_dim, d);
-                    try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_z, BufferSlice.whole(&self.z_buf), seq_len, val_dim, d);
-                    try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_a, BufferSlice.whole(&self.a_buf), seq_len, hv, d);
-                    try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_b, BufferSlice.whole(&self.b_buf), seq_len, hv, d);
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_qkv, qkv_dst, seq_len, conv_dim, d);
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_z, BufferSlice.whole(&self.z_buf), seq_len, val_dim, d);
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_a, a_dst, seq_len, hv, d);
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_b, b_dst, seq_len, hv, d);
                     enc.memoryBarrier();
 
                     // Causal depthwise Conv1d + SiLU
                     try self.qwen38_kernels.encodeGdnConv1dSilu(
                         &enc,
-                        BufferSlice.whole(&self.qkv_buf),
+                        qkv_dst,
                         BufferSlice.whole(&w.conv1d),
                         BufferSlice.whole(&st.conv_state),
                         BufferSlice.whole(&self.qkv_conv_buf),
@@ -1335,8 +2080,8 @@ pub const Qwen38MetalSession = struct {
                         &enc,
                         BufferSlice.whole(&self.qkv_conv_buf),
                         BufferSlice.whole(&self.z_buf),
-                        BufferSlice.whole(&self.a_buf),
-                        BufferSlice.whole(&self.b_buf),
+                        a_dst,
+                        b_dst,
                         BufferSlice.whole(&w.a_log),
                         BufferSlice.whole(&w.dt_bias),
                         BufferSlice.whole(&w.norm_weight),
@@ -1348,7 +2093,7 @@ pub const Qwen38MetalSession = struct {
                         d_k,
                         d_v,
                         cfg.rms_norm_eps,
-                        self.options.use_wy_prefill,
+                        use_wy,
                     );
                     enc.memoryBarrier();
 
@@ -1361,6 +2106,7 @@ pub const Qwen38MetalSession = struct {
                     }
                     try encodeLinearAddResidualDispatch(
                         self.photon_kernels,
+                        self.qwen38_kernels,
                         self.int8_kernels,
                         &enc,
                         BufferSlice.whole(&self.gdn_out),
@@ -1385,6 +2131,7 @@ pub const Qwen38MetalSession = struct {
 
                     try encodeSwiGluMlp(
                         self.photon_kernels,
+                        self.qwen38_kernels,
                         self.int8_kernels,
                         &enc,
                         BufferSlice.whole(&self.normed),
@@ -1415,12 +2162,12 @@ pub const Qwen38MetalSession = struct {
 
                     const nf16: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.normed_f16) else null;
                     if (cfg.attn_output_gate) {
-                        try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.q_proj, BufferSlice.whole(&self.q_gate_buf), seq_len, q_proj_out, d);
+                        try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.q_proj, BufferSlice.whole(&self.q_gate_buf), seq_len, q_proj_out, d);
                     } else {
-                        try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.q_proj, BufferSlice.whole(&self.q_buf), seq_len, q_dim, d);
+                        try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.q_proj, BufferSlice.whole(&self.q_buf), seq_len, q_dim, d);
                     }
-                    try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.k_proj, BufferSlice.whole(&self.k_buf), seq_len, kv_dim, d);
-                    try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.v_proj, BufferSlice.whole(&self.v_buf), seq_len, kv_dim, d);
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.k_proj, BufferSlice.whole(&self.k_buf), seq_len, kv_dim, d);
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.v_proj, BufferSlice.whole(&self.v_buf), seq_len, kv_dim, d);
                     enc.memoryBarrier();
 
                     if (cfg.attn_output_gate) {
@@ -1563,6 +2310,7 @@ pub const Qwen38MetalSession = struct {
                     }
                     try encodeLinearAddResidualDispatch(
                         self.photon_kernels,
+                        self.qwen38_kernels,
                         self.int8_kernels,
                         &enc,
                         BufferSlice.whole(&self.attn_out),
@@ -1587,6 +2335,7 @@ pub const Qwen38MetalSession = struct {
 
                     try encodeSwiGluMlp(
                         self.photon_kernels,
+                        self.qwen38_kernels,
                         self.int8_kernels,
                         &enc,
                         BufferSlice.whole(&self.normed),
@@ -1610,32 +2359,46 @@ pub const Qwen38MetalSession = struct {
         }
 
         if (compute_logits) {
-            const last_row_off: u64 = @intCast((seq_len - 1) * d * @sizeOf(f32));
-            const last_hidden = BufferSlice.at(&self.hidden_a, last_row_off);
-            try self.photon_kernels.encodeRmsNorm(&enc, last_hidden, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
-            enc.memoryBarrier();
-
-            if (self.weights.lm_head) |*h| {
-                try encodeLinearDispatch(self.photon_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, h, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
-            } else {
-                try self.photon_kernels.encodeLinear(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.weights.embed_tokens), null, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
-            }
-
-            if (run_argmax) {
+            if (all_logits) {
+                try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.hidden_a), BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.normed), seq_len, d, cfg.rms_norm_eps);
                 enc.memoryBarrier();
-                try self.photon_kernels.encodeArgmax(
-                    &enc,
-                    BufferSlice.whole(&self.logits_buf),
-                    BufferSlice.whole(&self.argmax_vals),
-                    BufferSlice.whole(&self.argmax_idxs),
-                    BufferSlice.whole(&self.argmax_out),
-                    cfg.vocab_size,
-                );
+
+                const out_logits = BufferSlice.whole(&self.verify_logits_buf.?);
+                if (self.weights.lm_head) |*h| {
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, h, out_logits, seq_len, cfg.vocab_size, d);
+                } else {
+                    try self.photon_kernels.encodeLinear(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.weights.embed_tokens), null, out_logits, seq_len, cfg.vocab_size, d);
+                }
+            } else {
+                const last_row_off: u64 = @intCast((seq_len - 1) * d * @sizeOf(f32));
+                const last_hidden = BufferSlice.at(&self.hidden_a, last_row_off);
+                try self.photon_kernels.encodeRmsNorm(&enc, last_hidden, BufferSlice.whole(&self.weights.final_norm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
+                enc.memoryBarrier();
+
+                if (self.weights.lm_head) |*h| {
+                    try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, h, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
+                } else {
+                    try self.photon_kernels.encodeLinear(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.weights.embed_tokens), null, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
+                }
+
+                if (run_argmax) {
+                    enc.memoryBarrier();
+                    try self.photon_kernels.encodeArgmax(
+                        &enc,
+                        BufferSlice.whole(&self.logits_buf),
+                        BufferSlice.whole(&self.argmax_vals),
+                        BufferSlice.whole(&self.argmax_idxs),
+                        BufferSlice.whole(&self.argmax_out),
+                        cfg.vocab_size,
+                    );
+                }
             }
         }
 
         enc.end();
         _ = try cmd.commitAndWait(null, "qwen38_forward");
         self.pos += seq_len;
+        self.last_chunk_len = seq_len;
+        self.last_all_logits = all_logits;
     }
 };

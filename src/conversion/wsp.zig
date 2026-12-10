@@ -339,24 +339,31 @@ pub const StreamingSafetensors = struct {
         return &self.locs[idx];
     }
 
-    /// Streams a single tensor from disk and decodes BF16/F16/F32 into `out_f32` using at most
-    /// a small temporary byte buffer (`<= 8 MiB`).
-    pub fn readTensorAsF32(self: *const StreamingSafetensors, name: []const u8, out_f32: []f32) Error!void {
+    /// Streams a contiguous element sub-range `[start_elem .. start_elem + out_f32.len)` of a tensor
+    /// from disk and decodes BF16/F16/F32 into `out_f32` using at most `8 MiB` raw scratch RAM.
+    pub fn readTensorSliceAsF32(
+        self: *const StreamingSafetensors,
+        name: []const u8,
+        start_elem: usize,
+        out_f32: []f32,
+    ) Error!void {
         const loc = self.findTensor(name) orelse return error.TensorNotFound;
-        if (out_f32.len != loc.num_elements) return error.ShapeMismatch;
+        const end_elem = std.math.add(usize, start_elem, out_f32.len) catch return error.ShapeMismatch;
+        if (end_elem > loc.num_elements) return error.ShapeMismatch;
+        if (out_f32.len == 0) return;
 
         const file = self.shard_files[loc.shard_idx];
         const elem_bytes = loc.dtype.byteSize();
-        const max_chunk_elems: usize = (8 * 1024 * 1024) / elem_bytes; // 8 MiB raw read window
-        const scratch_len: usize = @min(loc.num_elements, max_chunk_elems) * elem_bytes;
+        const max_chunk_elems: usize = (8 * 1024 * 1024) / elem_bytes;
+        const scratch_len: usize = @min(out_f32.len, max_chunk_elems) * elem_bytes;
         const raw = try self.allocator.alloc(u8, scratch_len);
         defer self.allocator.free(raw);
 
         var done_elems: usize = 0;
-        while (done_elems < loc.num_elements) {
-            const take_elems: usize = @min(max_chunk_elems, loc.num_elements - done_elems);
+        while (done_elems < out_f32.len) {
+            const take_elems: usize = @min(max_chunk_elems, out_f32.len - done_elems);
             const take_bytes = take_elems * elem_bytes;
-            const file_off = loc.file_offset + @as(u64, @intCast(done_elems * elem_bytes));
+            const file_off = loc.file_offset + @as(u64, @intCast((start_elem + done_elems) * elem_bytes));
             try readExactPositional(file, self.io, file_off, raw[0..take_bytes]);
 
             const dst = out_f32[done_elems .. done_elems + take_elems];
@@ -383,6 +390,14 @@ pub const StreamingSafetensors = struct {
             }
             done_elems += take_elems;
         }
+    }
+
+    /// Streams a single tensor from disk and decodes BF16/F16/F32 into `out_f32` using at most
+    /// a small temporary byte buffer (`<= 8 MiB`).
+    pub fn readTensorAsF32(self: *const StreamingSafetensors, name: []const u8, out_f32: []f32) Error!void {
+        const loc = self.findTensor(name) orelse return error.TensorNotFound;
+        if (out_f32.len != loc.num_elements) return error.ShapeMismatch;
+        return self.readTensorSliceAsF32(name, 0, out_f32);
     }
 
     pub fn readCheckedHostTensor(self: *const StreamingSafetensors, name: []const u8, dst: *HostTensor) Error!void {
