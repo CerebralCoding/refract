@@ -54,6 +54,10 @@ pub const SchedulerConfig = struct {
     /// `runAll()` when `execution_mode == .batched_nax` (`1` = 1 CB/tick with exact single-step ITL;
     /// up to `4` = `C_1` fused burst when all active requests are greedy, EOS-disabled, non-capturing).
     fused_greedy_steps: usize = 1,
+    /// Maximum prompt tokens processed per `stepTick()` prefill chunk (`0` disables chunking and
+    /// runs monolithic prefill). When `> 0`, `stepTick()` interleaves one prefill chunk with
+    /// active `.decoding` ticks to eliminate head-of-line ITL spikes.
+    prefill_chunk_tokens: usize = 512,
 };
 
 pub const RequestSpec = struct {
@@ -152,7 +156,9 @@ const RequestEntry = struct {
     reserved_bytes: u64 = 0,
 
     session: ?metal.MetalSession = null,
+    prefill_in_progress: bool = false,
     emitted_tokens: std.ArrayList(u32) = .empty,
+    emitted_logprobs: std.ArrayList(?generation.TokenLogprob) = .empty,
     captured_logits: std.ArrayList(f32) = .empty,
     itl_samples_ns: std.ArrayList(u64) = .empty,
 
@@ -175,6 +181,7 @@ const RequestEntry = struct {
         }
         allocator.free(self.prompt);
         self.emitted_tokens.deinit(allocator);
+        self.emitted_logprobs.deinit(allocator);
         self.captured_logits.deinit(allocator);
         self.itl_samples_ns.deinit(allocator);
     }
@@ -429,6 +436,12 @@ pub const ConcurrentScheduler = struct {
         if (spec.session_config.eos_token_id) |eos| {
             if (eos >= cfg.vocab_size) return error.InvalidSessionConfig;
         }
+        if (spec.session_config.top_logprobs > generation.MAX_TOP_LOGPROBS) {
+            return error.InvalidSessionConfig;
+        }
+        if (spec.session_config.top_logprobs > 0 and !spec.session_config.return_logprobs) {
+            return error.InvalidSessionConfig;
+        }
         _ = try generation.Sampler.init(spec.session_config.sampling);
 
         const est_dtype: core.DType = if (self.config.kv_precision == .i8) .i8 else .f32;
@@ -473,6 +486,9 @@ pub const ConcurrentScheduler = struct {
             .submitted_ns = now,
         };
         try req.emitted_tokens.ensureTotalCapacity(self.allocator, spec.max_new_tokens);
+        if (spec.session_config.return_logprobs) {
+            try req.emitted_logprobs.ensureTotalCapacity(self.allocator, spec.max_new_tokens);
+        }
         if (spec.capture_pre_sample_logits) {
             try req.captured_logits.ensureTotalCapacity(self.allocator, spec.max_new_tokens * cfg.vocab_size);
         }
@@ -533,7 +549,9 @@ pub const ConcurrentScheduler = struct {
         self.allocator.free(req.prompt);
         req.prompt = prompt_copy;
         req.max_new_tokens = new_max_new_tokens;
+        req.prefill_in_progress = false;
         req.emitted_tokens.clearRetainingCapacity();
+        req.emitted_logprobs.clearRetainingCapacity();
         req.captured_logits.clearRetainingCapacity();
         req.itl_samples_ns.clearRetainingCapacity();
         req.stop_reason = null;
@@ -543,25 +561,57 @@ pub const ConcurrentScheduler = struct {
         req.finished_ns = 0;
     }
 
-    /// Prefills all admitted `.prefilling` requests and admits any newly unblocked queued work
-    /// (without advancing decode ticks). Returns the number of requests prefilled.
-    pub fn prefillAdmitted(self: *ConcurrentScheduler) Error!usize {
-        try self.admitQueued();
+    fn finalizePrefill(self: *ConcurrentScheduler, req: *RequestEntry, end_ns: u64) void {
+        const sess = &req.session.?;
+        req.prefill_in_progress = false;
+        req.prefill_end_ns = end_ns;
+        req.cached_prompt_tokens = sess.last_prefill_cached_tokens;
+        req.prefix_snapshot = null;
+        req.prefix_match_len = 0;
+        req.capture_prefix_out = null;
 
-        var prefilled_count: usize = 0;
-        for (self.requests.items) |req| {
-            if (req.status != .prefilling) continue;
-            const sess = &req.session.?;
-            const prev_cmds = sess.gpu_stats.prefill_command_buffers;
-            const prev_disp = sess.gpu_stats.total_dispatches;
-            const prev_gpu = sess.gpu_stats.total_gpu_ns;
-            const prev_enc = sess.gpu_stats.total_host_encode_ns;
-            const prev_sub = sess.gpu_stats.total_host_submit_to_complete_ns;
+        // Reclaim lower-encoder KV reservation immediately after RecGen post-prefill release!
+        if (req.session_config.mode == .rec_gen and !req.session_config.retain_encoder_for_multiturn) {
+            const new_res = req.estimate.steady_state_total_bytes;
+            self.budget.shrinkReservation(req.reserved_bytes, new_res);
+            req.reserved_bytes = new_res;
+        }
 
-            req.prefill_start_ns = metal.profiler.hostTimeNs();
-            if (req.multimodal_segments) |segs| {
-                _ = try sess.prefillMultimodal(segs, .{});
-                req.cached_prompt_tokens = 0;
+        if (req.max_new_tokens == 0) {
+            req.first_token_ns = end_ns;
+            self.completeRequest(req, .max_tokens, end_ns);
+        } else {
+            req.status = .decoding;
+        }
+    }
+
+    /// Advances one `.prefilling` request by either a monolithic prefill (`chunk_tokens == 0`
+    /// or multimodal/short prompt) or a single incremental chunk (`chunk_tokens > 0`).
+    /// Returns `true` if the request finished prefilling and transitioned to `.decoding`/`.completed`.
+    fn advancePrefillStep(
+        self: *ConcurrentScheduler,
+        req: *RequestEntry,
+        chunk_tokens: usize,
+    ) Error!bool {
+        const sess = &req.session.?;
+        const prev_cmds = sess.gpu_stats.prefill_command_buffers;
+        const prev_disp = sess.gpu_stats.total_dispatches;
+        const prev_gpu = sess.gpu_stats.total_gpu_ns;
+        const prev_enc = sess.gpu_stats.total_host_encode_ns;
+        const prev_sub = sess.gpu_stats.total_host_submit_to_complete_ns;
+
+        const t0 = metal.profiler.hostTimeNs();
+        if (!req.prefill_in_progress) {
+            req.prefill_start_ns = t0;
+        }
+
+        var done = false;
+        if (req.multimodal_segments) |segs| {
+            _ = try sess.prefillMultimodal(segs, .{});
+            done = true;
+        } else if (chunk_tokens == 0 or (!req.prefill_in_progress and req.prompt.len <= chunk_tokens)) {
+            if (req.prefill_in_progress) {
+                while (!(try sess.stepPrefillChunk(0))) {}
             } else if (req.prefix_snapshot != null or req.capture_prefix_out != null) {
                 try sess.prefillWithPrefixCache(
                     req.prompt,
@@ -569,39 +619,53 @@ pub const ConcurrentScheduler = struct {
                     req.prefix_match_len,
                     req.capture_prefix_out,
                 );
-                req.cached_prompt_tokens = sess.last_prefill_cached_tokens;
+            } else {
+                try sess.prefill(req.prompt);
+            }
+            done = true;
+        } else {
+            if (!req.prefill_in_progress) {
+                try sess.beginChunkedPrefill(
+                    req.prompt,
+                    req.prefix_snapshot,
+                    req.prefix_match_len,
+                    req.capture_prefix_out,
+                );
+                req.prefill_in_progress = true;
                 req.prefix_snapshot = null;
                 req.prefix_match_len = 0;
                 req.capture_prefix_out = null;
-            } else {
-                try sess.prefill(req.prompt);
-                req.cached_prompt_tokens = 0;
             }
-            req.prefill_end_ns = metal.profiler.hostTimeNs();
-            self.total_prefill_wall_ns += req.prefill_end_ns -| req.prefill_start_ns;
-            self.last_activity_ns = req.prefill_end_ns;
-            prefilled_count += 1;
+            done = try sess.stepPrefillChunk(chunk_tokens);
+        }
 
-            self.command_buffers_submitted += sess.gpu_stats.prefill_command_buffers - prev_cmds;
-            self.total_dispatches += sess.gpu_stats.total_dispatches - prev_disp;
-            self.total_gpu_ns += sess.gpu_stats.total_gpu_ns - prev_gpu;
-            self.total_host_encode_ns += sess.gpu_stats.total_host_encode_ns - prev_enc;
-            self.total_host_submit_to_complete_ns += sess.gpu_stats.total_host_submit_to_complete_ns - prev_sub;
-            self.sampleMemoryPeaks();
+        const t1 = metal.profiler.hostTimeNs();
+        self.total_prefill_wall_ns += t1 -| t0;
+        self.last_activity_ns = t1;
 
-            // Reclaim lower-encoder KV reservation immediately after RecGen post-prefill release!
-            if (req.session_config.mode == .rec_gen and !req.session_config.retain_encoder_for_multiturn) {
-                const new_res = req.estimate.steady_state_total_bytes;
-                self.budget.shrinkReservation(req.reserved_bytes, new_res);
-                req.reserved_bytes = new_res;
-            }
+        self.command_buffers_submitted += sess.gpu_stats.prefill_command_buffers - prev_cmds;
+        self.total_dispatches += sess.gpu_stats.total_dispatches - prev_disp;
+        self.total_gpu_ns += sess.gpu_stats.total_gpu_ns - prev_gpu;
+        self.total_host_encode_ns += sess.gpu_stats.total_host_encode_ns - prev_enc;
+        self.total_host_submit_to_complete_ns += sess.gpu_stats.total_host_submit_to_complete_ns - prev_sub;
+        self.sampleMemoryPeaks();
 
-            if (req.max_new_tokens == 0) {
-                req.first_token_ns = req.prefill_end_ns;
-                self.completeRequest(req, .max_tokens, req.prefill_end_ns);
-            } else {
-                req.status = .decoding;
-            }
+        if (done) {
+            self.finalizePrefill(req, t1);
+        }
+        return done;
+    }
+
+    /// Prefills all admitted `.prefilling` requests to completion and admits any newly unblocked
+    /// queued work (without advancing decode ticks). Returns the number of requests prefilled.
+    pub fn prefillAdmitted(self: *ConcurrentScheduler) Error!usize {
+        try self.admitQueued();
+
+        var prefilled_count: usize = 0;
+        for (self.requests.items) |req| {
+            if (req.status != .prefilling) continue;
+            const done = try self.advancePrefillStep(req, 0);
+            if (done) prefilled_count += 1;
         }
 
         if (prefilled_count > 0) {
@@ -637,7 +701,46 @@ pub const ConcurrentScheduler = struct {
     ///    in `.batched_command_buffer` mode or individual command buffers in `.serial_per_session`).
     /// Returns the number of requests still queued or active.
     pub fn stepTick(self: *ConcurrentScheduler) Error!usize {
-        _ = try self.prefillAdmitted();
+        if (self.config.prefill_chunk_tokens == 0) {
+            _ = try self.prefillAdmitted();
+        } else {
+            try self.admitQueued();
+            var has_decoding = false;
+            for (self.requests.items) |req| {
+                if (req.status == .decoding) {
+                    has_decoding = true;
+                    break;
+                }
+            }
+            const chunk_budget = self.config.prefill_chunk_tokens;
+            if (has_decoding) {
+                // Prefill-decode interleaving: advance at most ONE chunk of ONE `.prefilling`
+                // request before running the decode tick for all active `.decoding` requests.
+                for (self.requests.items) |req| {
+                    if (req.status != .prefilling) continue;
+                    const done = try self.advancePrefillStep(req, chunk_budget);
+                    if (done) try self.admitQueued();
+                    break;
+                }
+            } else {
+                var used_tokens: usize = 0;
+                var any_done = false;
+                for (self.requests.items) |req| {
+                    if (req.status != .prefilling) continue;
+                    const rem_budget = chunk_budget -| used_tokens;
+                    if (used_tokens > 0 and (req.prefill_in_progress or req.prompt.len > rem_budget)) break;
+                    const step_cost = if (req.prefill_in_progress or req.prompt.len > chunk_budget)
+                        chunk_budget
+                    else
+                        req.prompt.len;
+                    const done = try self.advancePrefillStep(req, chunk_budget);
+                    if (done) any_done = true;
+                    used_tokens += @max(step_cost, 1);
+                    if (!done or used_tokens >= chunk_budget) break;
+                }
+                if (any_done) try self.admitQueued();
+            }
+        }
 
         // Phase 2: Collect active `.decoding` requests for this tick.
         var active_reqs: std.ArrayList(*RequestEntry) = .empty;
@@ -686,6 +789,7 @@ pub const ConcurrentScheduler = struct {
                     self.total_host_submit_to_complete_ns += sess.gpu_stats.total_host_submit_to_complete_ns - prev_sub;
 
                     try req.emitted_tokens.append(self.allocator, step.token);
+                    try req.emitted_logprobs.append(self.allocator, step.logprob);
                     if (req.emitted_tokens.items.len == 1) {
                         req.first_token_ns = now;
                     } else {
@@ -773,6 +877,7 @@ pub const ConcurrentScheduler = struct {
                     }
 
                     try req.emitted_tokens.append(self.allocator, item.step.result.token);
+                    try req.emitted_logprobs.append(self.allocator, item.step.result.logprob);
                     if (req.emitted_tokens.items.len == 1) {
                         req.first_token_ns = now;
                     } else {
@@ -873,6 +978,7 @@ pub const ConcurrentScheduler = struct {
                     self.last_activity_ns = now;
 
                     try req.emitted_tokens.append(self.allocator, item.step.result.token);
+                    try req.emitted_logprobs.append(self.allocator, item.step.result.logprob);
                     if (req.emitted_tokens.items.len == 1) {
                         req.first_token_ns = now;
                     } else {
@@ -945,10 +1051,10 @@ pub const ConcurrentScheduler = struct {
                     if (eligible_recgen) {
                         try recgen_sessions.append(self.allocator, sess);
                         try recgen_tokens.append(self.allocator, prep.result.token);
-                        const need_logits = req.capture_pre_sample_logits or (sess.sampler.config.mode != .greedy) or (sess.logit_processor != null);
+                        const need_logits = req.capture_pre_sample_logits or !sess.canUseGpuArgmax();
                         try recgen_copy_logits.append(self.allocator, need_logits);
                         try recgen_item_idxs.append(self.allocator, item_idx);
-                        if (sess.config.sampling.mode == .greedy and sess.logit_processor == null) any_greedy_recgen = true;
+                        if (sess.canUseGpuArgmax()) any_greedy_recgen = true;
                     }
                 }
 
@@ -1029,6 +1135,7 @@ pub const ConcurrentScheduler = struct {
                     }
 
                     try req.emitted_tokens.append(self.allocator, item.step.result.token);
+                    try req.emitted_logprobs.append(self.allocator, item.step.result.logprob);
                     if (req.emitted_tokens.items.len == 1) {
                         req.first_token_ns = now;
                     } else {
@@ -1071,8 +1178,7 @@ pub const ConcurrentScheduler = struct {
             if (req.status != .decoding) continue;
             const sess = &req.session.?;
             if (sess.config.mode != .rec_gen) return false;
-            if (sess.config.sampling.mode != .greedy or sess.sampler.config.mode != .greedy) return false;
-            if (sess.logit_processor != null) return false;
+            if (!sess.canUseGpuArgmax()) return false;
             if (req.capture_pre_sample_logits) return false;
             const can_hit_eos = (!sess.config.ignore_eos) and (sess.config.eos_token_id != null);
             if (can_hit_eos) return false;
@@ -1120,6 +1226,7 @@ pub const ConcurrentScheduler = struct {
             for (0..burst.steps) |s| {
                 const tok = emitted_flat[s * c + b];
                 try req.emitted_tokens.append(self.allocator, tok);
+                try req.emitted_logprobs.append(self.allocator, null);
                 const approx_ts = burst_start + per_step_ns * @as(u64, @intCast(s + 1));
                 if (req.emitted_tokens.items.len == 1) {
                     req.first_token_ns = approx_ts;
@@ -1153,6 +1260,10 @@ pub const ConcurrentScheduler = struct {
 
     pub fn requestTokens(self: *const ConcurrentScheduler, request_id: u64) SchedulerError![]const u32 {
         return (try self.findRequest(request_id)).emitted_tokens.items;
+    }
+
+    pub fn requestLogprobs(self: *const ConcurrentScheduler, request_id: u64) SchedulerError![]const ?generation.TokenLogprob {
+        return (try self.findRequest(request_id)).emitted_logprobs.items;
     }
 
     pub fn requestCachedTokens(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!usize {

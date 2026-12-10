@@ -106,6 +106,7 @@ pub const ServeOpts = struct {
     kv_quant: ?metal.KvPrecision = null,
     max_concurrency: usize = 8,
     max_context_tokens: usize = 4096,
+    prefill_chunk_tokens: usize = 512,
     prefix_cache_entries: usize = 16,
     /// Default ON for `serve` so continuous prefill & multi-turn tool loops work indefinitely.
     keep_lower_encoders: bool = true,
@@ -385,6 +386,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
                 if (val == 0) return error.InvalidArgument;
                 opts.max_context_tokens = val;
+            } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
+                const raw = try nextValue(args, &i);
+                opts.prefill_chunk_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
                 const raw = try nextValue(args, &i);
                 opts.prefix_cache_entries = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -552,7 +556,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling):
         \\  --tokenizer <path> --chat-template <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
         \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
-        \\  --max-concurrency <N> --max-context <N> --prefix-cache-entries <N>
+        \\  --max-concurrency <N> --max-context <N> --prefill-chunk <tokens> (default: 512) --prefix-cache-entries <N>
         \\  --keep-lower-encoders (default ON) --sparse-recall-k <K>
         \\  --api-key <key> | --api-key-env <VAR> | --api-key-file <path> [--api-key-strict]
         \\  --timeout <secs> (stall timeout, default: 300) --metrics / --no-metrics
@@ -1694,6 +1698,7 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .model_id = model_id,
         .max_concurrency = opts.max_concurrency,
         .max_context_tokens = max_ctx,
+        .prefill_chunk_tokens = opts.prefill_chunk_tokens,
         .stall_timeout_ms = opts.timeout_secs *| 1_000,
         .kv_precision = effective_kv_quant,
         .sparse_recall_top_k_override = opts.sparse_recall_k,
@@ -1715,7 +1720,7 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     try srv.startBackground();
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (model={s}, quant={s}, kv_quant={s}, max_concurrency={d}, prefix_cache={d}, jinja_template={}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (model={s}, quant={s}, kv_quant={s}, max_concurrency={d}, prefill_chunk={d}, prefix_cache={d}, jinja_template={}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -1723,6 +1728,7 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             effective_quant.name(),
             effective_kv_quant.name(),
             opts.max_concurrency,
+            opts.prefill_chunk_tokens,
             opts.prefix_cache_entries,
             chat_tmpl != null,
             srv.auth.isEnabled(),

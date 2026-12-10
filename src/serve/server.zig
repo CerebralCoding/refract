@@ -35,6 +35,11 @@ pub const ServerConfig = struct {
     /// with `Retry-After: 1`.
     max_queued_requests: ?usize = null,
     max_context_tokens: usize = 4096,
+    /// Maximum prompt tokens processed per scheduler tick (`0` disables chunked prefill).
+    prefill_chunk_tokens: usize = 512,
+    /// Optional explicit GPU memory budget override for dynamic admission & prefix-cache eviction
+    /// (`null` uses the scheduler default of 80% of `recommendedMaxWorkingSetSize`).
+    max_gpu_budget_bytes: ?u64 = null,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     /// Stall timeout in milliseconds of token silence (NOT total wall clock; default 300s).
     stall_timeout_ms: u64 = DEFAULT_STALL_TIMEOUT_MS,
@@ -78,10 +83,11 @@ pub const HealthSnapshot = struct {
 
 const JobTokenEvent = struct {
     token: u32,
+    logprob: ?generation.TokenLogprob = null,
 };
 
 const TokenWaitResult = union(enum) {
-    token: u32,
+    token: JobTokenEvent,
     timeout,
     done,
 };
@@ -109,11 +115,13 @@ const GenerationJob = struct {
     sched_id: ?u64 = null,
     emitted_pushed: usize = 0,
     captured_snapshot: ?metal.MetalPrefixSnapshot = null,
+    pinned_prefix_id: ?u64 = null,
 
     // Shared completion / error / cancellation state.
     cancel_requested: std.atomic.Value(bool) = .init(false),
     done: bool = false,
     failed: bool = false,
+    error_status: http.Status = .internal_server_error,
     error_message: []const u8 = "",
     stop_reason: generation.StopReason = .max_tokens,
     cached_prompt_tokens: usize = 0,
@@ -130,10 +138,10 @@ const GenerationJob = struct {
         self.tokens.deinit(self.allocator);
     }
 
-    fn pushToken(self: *GenerationJob, tok: u32) !void {
+    fn pushToken(self: *GenerationJob, tok: u32, lp: ?generation.TokenLogprob) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.tokens.append(self.allocator, .{ .token = tok });
+        try self.tokens.append(self.allocator, .{ .token = tok, .logprob = lp });
         self.completion_tokens += 1;
         self.cond.signal(self.io);
     }
@@ -148,9 +156,14 @@ const GenerationJob = struct {
     }
 
     fn markFailed(self: *GenerationJob, msg: []const u8) void {
+        self.markFailedWithStatus(.internal_server_error, msg);
+    }
+
+    fn markFailedWithStatus(self: *GenerationJob, status: http.Status, msg: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.failed = true;
+        self.error_status = status;
         self.error_message = msg;
         self.done = true;
         self.cond.broadcast(self.io);
@@ -161,9 +174,9 @@ const GenerationJob = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.read_cursor < self.tokens.items.len) {
-            const tok = self.tokens.items[self.read_cursor].token;
+            const ev = self.tokens.items[self.read_cursor];
             self.read_cursor += 1;
-            return .{ .token = tok };
+            return .{ .token = ev };
         }
         if (self.done) return .done;
 
@@ -173,9 +186,9 @@ const GenerationJob = struct {
         }) catch |err| switch (err) {
             error.Timeout => {
                 if (self.read_cursor < self.tokens.items.len) {
-                    const tok = self.tokens.items[self.read_cursor].token;
+                    const ev = self.tokens.items[self.read_cursor];
                     self.read_cursor += 1;
-                    return .{ .token = tok };
+                    return .{ .token = ev };
                 }
                 if (self.done) return .done;
                 return .timeout;
@@ -184,9 +197,9 @@ const GenerationJob = struct {
         };
 
         if (self.read_cursor < self.tokens.items.len) {
-            const tok = self.tokens.items[self.read_cursor].token;
+            const ev = self.tokens.items[self.read_cursor];
             self.read_cursor += 1;
-            return .{ .token = tok };
+            return .{ .token = ev };
         }
         if (self.done) return .done;
         return .timeout;
@@ -1060,7 +1073,13 @@ pub const RefractServer = struct {
 
     fn parseSamplingParams(
         obj: std.json.ObjectMap,
-    ) !struct { sampling: generation.SamplingConfig, max_tokens: usize, stream: bool } {
+    ) !struct {
+        sampling: generation.SamplingConfig,
+        max_tokens: usize,
+        stream: bool,
+        logprobs: bool,
+        top_logprobs: u8,
+    } {
         var temp: f32 = 0.0;
         var temp_set = false;
         if (obj.get("temperature")) |tv| {
@@ -1104,6 +1123,72 @@ pub const RefractServer = struct {
             }
         }
 
+        var min_p: f32 = 0.0;
+        if (obj.get("min_p")) |mpv| {
+            switch (mpv) {
+                .null => {},
+                .float => |f| min_p = @floatCast(f),
+                .integer => |n| min_p = @floatFromInt(n),
+                else => return error.InvalidSamplingParam,
+            }
+            if (!std.math.isFinite(min_p) or min_p < 0.0 or min_p > 1.0) return error.InvalidSamplingParam;
+        }
+
+        var repetition_penalty: f32 = 1.0;
+        if (obj.get("repetition_penalty")) |rpv| {
+            switch (rpv) {
+                .null => {},
+                .float => |f| repetition_penalty = @floatCast(f),
+                .integer => |n| repetition_penalty = @floatFromInt(n),
+                else => return error.InvalidSamplingParam,
+            }
+            if (!std.math.isFinite(repetition_penalty) or repetition_penalty <= 0.0) return error.InvalidSamplingParam;
+        }
+
+        var presence_penalty: f32 = 0.0;
+        if (obj.get("presence_penalty")) |ppv| {
+            switch (ppv) {
+                .null => {},
+                .float => |f| presence_penalty = @floatCast(f),
+                .integer => |n| presence_penalty = @floatFromInt(n),
+                else => return error.InvalidSamplingParam,
+            }
+            if (!std.math.isFinite(presence_penalty) or presence_penalty < -2.0 or presence_penalty > 2.0) return error.InvalidSamplingParam;
+        }
+
+        var frequency_penalty: f32 = 0.0;
+        if (obj.get("frequency_penalty")) |fpv| {
+            switch (fpv) {
+                .null => {},
+                .float => |f| frequency_penalty = @floatCast(f),
+                .integer => |n| frequency_penalty = @floatFromInt(n),
+                else => return error.InvalidSamplingParam,
+            }
+            if (!std.math.isFinite(frequency_penalty) or frequency_penalty < -2.0 or frequency_penalty > 2.0) return error.InvalidSamplingParam;
+        }
+
+        var logprobs = false;
+        if (obj.get("logprobs")) |lpv| {
+            switch (lpv) {
+                .null => {},
+                .bool => |b| logprobs = b,
+                else => return error.InvalidSamplingParam,
+            }
+        }
+
+        var top_logprobs: u8 = 0;
+        if (obj.get("top_logprobs")) |tlpv| {
+            switch (tlpv) {
+                .null => {},
+                .integer => |n| {
+                    if (n < 0 or n > generation.MAX_TOP_LOGPROBS) return error.InvalidSamplingParam;
+                    if (!logprobs) return error.InvalidSamplingParam;
+                    top_logprobs = @intCast(n);
+                },
+                else => return error.InvalidSamplingParam,
+            }
+        }
+
         var seed: u64 = 0;
         if (obj.get("seed")) |sv| {
             switch (sv) {
@@ -1137,16 +1222,24 @@ pub const RefractServer = struct {
             }
         }
 
-        const use_stochastic = (temp_set and temp > 0.0) or (top_k != null) or (top_p != null and top_p.? < 1.0);
+        const use_stochastic = (temp_set and temp > 0.0) or (top_k != null) or (top_p != null and top_p.? < 1.0) or (min_p > 0.0);
         const sampling: generation.SamplingConfig = if (!use_stochastic) .{
             .mode = .greedy,
             .seed = seed,
+            .min_p = min_p,
+            .repetition_penalty = repetition_penalty,
+            .presence_penalty = presence_penalty,
+            .frequency_penalty = frequency_penalty,
         } else .{
             .mode = .stochastic,
             .seed = seed,
             .temperature = if (temp > 0.0) temp else 1.0,
             .top_k = top_k,
             .top_p = top_p orelse 1.0,
+            .min_p = min_p,
+            .repetition_penalty = repetition_penalty,
+            .presence_penalty = presence_penalty,
+            .frequency_penalty = frequency_penalty,
         };
         sampling.validate() catch return error.InvalidSamplingParam;
 
@@ -1154,6 +1247,8 @@ pub const RefractServer = struct {
             .sampling = sampling,
             .max_tokens = max_tokens,
             .stream = stream,
+            .logprobs = logprobs,
+            .top_logprobs = top_logprobs,
         };
     }
 
@@ -1296,6 +1391,8 @@ pub const RefractServer = struct {
                 .retain_encoder_for_multiturn = self.config.retain_encoder_for_multiturn,
                 .sparse_recall_top_k_override = self.config.sparse_recall_top_k_override,
                 .sampling = params.sampling,
+                .return_logprobs = params.logprobs,
+                .top_logprobs = params.top_logprobs,
             },
         };
         var submitted = false;
@@ -1340,11 +1437,15 @@ pub const RefractServer = struct {
         const resp_id = std.fmt.bufPrint(&id_buf, "cmpl-refract-{d}", .{resp_num}) catch "cmpl-refract";
 
         if (params.stream) {
-            return self.streamCompletionSse(request, stream, job, &parser, resp_id, include_usage, start_ns);
+            return self.streamCompletionSse(request, stream, job, &parser, resp_id, include_usage, params.logprobs, start_ns);
         }
 
         var full_text: std.ArrayList(u8) = .empty;
         defer full_text.deinit(self.allocator);
+        var content_logprobs: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer content_logprobs.deinit(self.allocator);
+        var pending_lps: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer pending_lps.deinit(self.allocator);
 
         var hit_stop_token = false;
         var timed_out = false;
@@ -1363,7 +1464,8 @@ pub const RefractServer = struct {
             switch (job.nextTokenTimeout(wait_ms)) {
                 .timeout => continue,
                 .done => break,
-                .token => |tok| {
+                .token => |ev| {
+                    const tok = ev.token;
                     last_token_ns = self.monotonicNs();
                     if (self.tokenizer.eosId()) |eos| {
                         if (tok == eos) {
@@ -1379,6 +1481,19 @@ pub const RefractServer = struct {
                     defer delta.deinit(self.allocator);
                     if (delta.content.len > 0) {
                         full_text.appendSlice(self.allocator, delta.content) catch break;
+                        if (params.logprobs) {
+                            if (pending_lps.items.len > 0) {
+                                content_logprobs.appendSlice(self.allocator, pending_lps.items) catch break;
+                                pending_lps.clearRetainingCapacity();
+                            }
+                            if (ev.logprob) |lp| {
+                                content_logprobs.append(self.allocator, lp) catch break;
+                            }
+                        }
+                    } else if (params.logprobs and !delta.stopped and raw.len > 0) {
+                        if (ev.logprob) |lp| {
+                            pending_lps.append(self.allocator, lp) catch break;
+                        }
                     }
                     if (delta.stopped) {
                         self.notifyCancel(job);
@@ -1393,13 +1508,17 @@ pub const RefractServer = struct {
             return self.sendErrorJson(request, .gateway_timeout, "server_error", "Generation stalled past timeout");
         }
         if (job.failed) {
-            return self.sendErrorJson(request, .internal_server_error, "server_error", job.error_message);
+            return self.sendErrorJson(request, job.error_status, "server_error", job.error_message);
         }
 
         var final_delta = parser.finish() catch return false;
         defer final_delta.deinit(self.allocator);
         if (final_delta.content.len > 0) {
             full_text.appendSlice(self.allocator, final_delta.content) catch return false;
+            if (params.logprobs and pending_lps.items.len > 0) {
+                content_logprobs.appendSlice(self.allocator, pending_lps.items) catch return false;
+                pending_lps.clearRetainingCapacity();
+            }
         }
         if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
@@ -1407,6 +1526,7 @@ pub const RefractServer = struct {
         const resp_json = self.buildCompletionJson(
             resp_id,
             full_text.items,
+            if (params.logprobs) content_logprobs.items else null,
             finish_reason,
             job.prompt_tokens,
             job.completion_tokens,
@@ -1433,6 +1553,7 @@ pub const RefractServer = struct {
         parser: *tool_parser.StreamParser,
         resp_id: []const u8,
         include_usage: bool,
+        return_logprobs: bool,
         start_ns: i96,
     ) bool {
         const headers = [_]http.Header{
@@ -1456,6 +1577,10 @@ pub const RefractServer = struct {
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
+        var pending_lps: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer pending_lps.deinit(self.allocator);
+        var chunk_lps: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer chunk_lps.deinit(self.allocator);
 
         var hit_stop_token = false;
         var last_write_ns = self.monotonicNs();
@@ -1499,7 +1624,8 @@ pub const RefractServer = struct {
             switch (job.nextTokenTimeout(wait_ms)) {
                 .timeout => continue,
                 .done => break,
-                .token => |tok| {
+                .token => |ev| {
+                    const tok = ev.token;
                     last_token_ns = self.monotonicNs();
                     if (self.tokenizer.eosId()) |eos| {
                         if (tok == eos) {
@@ -1514,8 +1640,19 @@ pub const RefractServer = struct {
                     var delta = parser.pushTokenBytes(raw) catch break;
                     defer delta.deinit(self.allocator);
                     if (delta.content.len > 0) {
+                        chunk_lps.clearRetainingCapacity();
+                        if (return_logprobs) {
+                            if (pending_lps.items.len > 0) {
+                                chunk_lps.appendSlice(self.allocator, pending_lps.items) catch break;
+                                pending_lps.clearRetainingCapacity();
+                            }
+                            if (ev.logprob) |lp| {
+                                chunk_lps.append(self.allocator, lp) catch break;
+                            }
+                        }
                         chunk_buf.clearRetainingCapacity();
-                        self.appendCompletionSseChunk(&chunk_buf, resp_id, delta.content, null, null) catch break;
+                        const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
+                        self.appendCompletionSseChunk(&chunk_buf, resp_id, delta.content, lp_slice, null, null) catch break;
                         bw.writer.writeAll(chunk_buf.items) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
@@ -1527,6 +1664,10 @@ pub const RefractServer = struct {
                             return false;
                         };
                         last_write_ns = self.monotonicNs();
+                    } else if (return_logprobs and !delta.stopped and raw.len > 0) {
+                        if (ev.logprob) |lp| {
+                            pending_lps.append(self.allocator, lp) catch break;
+                        }
                     }
                     if (delta.stopped) {
                         self.notifyCancel(job);
@@ -1541,7 +1682,8 @@ pub const RefractServer = struct {
         defer final_delta.deinit(self.allocator);
         if (final_delta.content.len > 0) {
             chunk_buf.clearRetainingCapacity();
-            self.appendCompletionSseChunk(&chunk_buf, resp_id, final_delta.content, null, null) catch return false;
+            const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
+            self.appendCompletionSseChunk(&chunk_buf, resp_id, final_delta.content, lp_slice, null, null) catch return false;
             bw.writer.writeAll(chunk_buf.items) catch return false;
             bw.flush() catch return false;
         }
@@ -1549,7 +1691,7 @@ pub const RefractServer = struct {
 
         const finish_reason: []const u8 = if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos) "stop" else "length";
         chunk_buf.clearRetainingCapacity();
-        self.appendCompletionSseChunk(&chunk_buf, resp_id, "", finish_reason, null) catch return false;
+        self.appendCompletionSseChunk(&chunk_buf, resp_id, "", null, finish_reason, null) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch return false;
 
         if (include_usage) {
@@ -1615,10 +1757,124 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "}\n\n");
     }
 
+    fn tokenRawBytes(self: *const RefractServer, token_id: u32) []const u8 {
+        if (token_id < self.vocab_table.vocab_size) {
+            return self.vocab_table.tokenBytes(token_id);
+        }
+        return "";
+    }
+
+    fn appendJsonSafeTokenString(
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+        raw: []const u8,
+    ) !void {
+        if (std.unicode.utf8ValidateSlice(raw)) {
+            return template.appendJsonQuotedString(out, allocator, raw);
+        }
+        try out.append(allocator, '"');
+        var i: usize = 0;
+        while (i < raw.len) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
+            if (seq_len > 0 and i + seq_len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len])) {
+                if (seq_len == 1) {
+                    const b = raw[i];
+                    switch (b) {
+                        '"' => try out.appendSlice(allocator, "\\\""),
+                        '\\' => try out.appendSlice(allocator, "\\\\"),
+                        '\x08' => try out.appendSlice(allocator, "\\b"),
+                        '\x0c' => try out.appendSlice(allocator, "\\f"),
+                        '\n' => try out.appendSlice(allocator, "\\n"),
+                        '\r' => try out.appendSlice(allocator, "\\r"),
+                        '\t' => try out.appendSlice(allocator, "\\t"),
+                        0x00...0x07, 0x0b, 0x0e...0x1f => {
+                            var esc: [6]u8 = undefined;
+                            const hex = "0123456789abcdef";
+                            esc[0] = '\\';
+                            esc[1] = 'u';
+                            esc[2] = '0';
+                            esc[3] = '0';
+                            esc[4] = hex[(b >> 4) & 0x0f];
+                            esc[5] = hex[b & 0x0f];
+                            try out.appendSlice(allocator, &esc);
+                        },
+                        else => try out.append(allocator, b),
+                    }
+                } else {
+                    try out.appendSlice(allocator, raw[i .. i + seq_len]);
+                }
+                i += seq_len;
+            } else {
+                try out.appendSlice(allocator, "\\ufffd");
+                i += 1;
+            }
+        }
+        try out.append(allocator, '"');
+    }
+
+    fn appendBytesArrayJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, raw: []const u8) !void {
+        try out.append(allocator, '[');
+        var buf: [8]u8 = undefined;
+        for (raw, 0..) |b, i| {
+            if (i > 0) try out.append(allocator, ',');
+            const s = std.fmt.bufPrint(&buf, "{d}", .{b}) catch unreachable;
+            try out.appendSlice(allocator, s);
+        }
+        try out.append(allocator, ']');
+    }
+
+    fn appendLogprobFloat(out: *std.ArrayList(u8), allocator: std.mem.Allocator, val: f32) !void {
+        const clean: f32 = if (!std.math.isFinite(val)) -9999.0 else if (val == 0.0) 0.0 else val;
+        var buf: [32]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{d:.6}", .{clean}) catch "-9999.000000";
+        try out.appendSlice(allocator, s);
+    }
+
+    fn appendTokenLogprobEntryJson(
+        self: *const RefractServer,
+        out: *std.ArrayList(u8),
+        lp: generation.TokenLogprob,
+    ) !void {
+        const raw = self.tokenRawBytes(lp.token);
+        try out.appendSlice(self.allocator, "{\"token\":");
+        try appendJsonSafeTokenString(out, self.allocator, raw);
+        try out.appendSlice(self.allocator, ",\"logprob\":");
+        try appendLogprobFloat(out, self.allocator, lp.logprob);
+        try out.appendSlice(self.allocator, ",\"bytes\":");
+        try appendBytesArrayJson(out, self.allocator, raw);
+        try out.appendSlice(self.allocator, ",\"top_logprobs\":[");
+        for (lp.topSlice(), 0..) |top_e, idx| {
+            if (idx > 0) try out.append(self.allocator, ',');
+            const top_raw = self.tokenRawBytes(top_e.token);
+            try out.appendSlice(self.allocator, "{\"token\":");
+            try appendJsonSafeTokenString(out, self.allocator, top_raw);
+            try out.appendSlice(self.allocator, ",\"logprob\":");
+            try appendLogprobFloat(out, self.allocator, top_e.logprob);
+            try out.appendSlice(self.allocator, ",\"bytes\":");
+            try appendBytesArrayJson(out, self.allocator, top_raw);
+            try out.append(self.allocator, '}');
+        }
+        try out.appendSlice(self.allocator, "]}");
+    }
+
+    fn appendLogprobsContentObjectJson(
+        self: *const RefractServer,
+        out: *std.ArrayList(u8),
+        entries: []const generation.TokenLogprob,
+    ) !void {
+        try out.appendSlice(self.allocator, "{\"content\":[");
+        for (entries, 0..) |lp, idx| {
+            if (idx > 0) try out.append(self.allocator, ',');
+            try self.appendTokenLogprobEntryJson(out, lp);
+        }
+        try out.appendSlice(self.allocator, "]}");
+    }
+
     fn buildCompletionJson(
         self: *RefractServer,
         resp_id: []const u8,
         text: []const u8,
+        logprobs_content: ?[]const generation.TokenLogprob,
         finish_reason: []const u8,
         prompt_tokens: usize,
         completion_tokens: usize,
@@ -1635,7 +1891,13 @@ pub const RefractServer = struct {
         try template.appendJsonQuotedString(&out, self.allocator, self.config.model_id);
         try out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"text\":");
         try template.appendJsonQuotedString(&out, self.allocator, text);
-        try out.appendSlice(self.allocator, ",\"logprobs\":null,\"finish_reason\":");
+        try out.appendSlice(self.allocator, ",\"logprobs\":");
+        if (logprobs_content) |lps| {
+            try self.appendLogprobsContentObjectJson(&out, lps);
+        } else {
+            try out.appendSlice(self.allocator, "null");
+        }
+        try out.appendSlice(self.allocator, ",\"finish_reason\":");
         try template.appendJsonQuotedString(&out, self.allocator, finish_reason);
         try out.appendSlice(self.allocator, "}],\"usage\":");
         try appendUsageJson(&out, self.allocator, .{
@@ -1652,6 +1914,7 @@ pub const RefractServer = struct {
         out: *std.ArrayList(u8),
         resp_id: []const u8,
         text: []const u8,
+        logprobs_content: ?[]const generation.TokenLogprob,
         finish_reason: ?[]const u8,
         usage: ?UsageInfo,
     ) !void {
@@ -1663,7 +1926,13 @@ pub const RefractServer = struct {
         try template.appendJsonQuotedString(out, self.allocator, self.config.model_id);
         try out.appendSlice(self.allocator, ",\"choices\":[{\"index\":0,\"text\":");
         try template.appendJsonQuotedString(out, self.allocator, text);
-        try out.appendSlice(self.allocator, ",\"logprobs\":null,\"finish_reason\":");
+        try out.appendSlice(self.allocator, ",\"logprobs\":");
+        if (logprobs_content) |lps| {
+            try self.appendLogprobsContentObjectJson(out, lps);
+        } else {
+            try out.appendSlice(self.allocator, "null");
+        }
+        try out.appendSlice(self.allocator, ",\"finish_reason\":");
         if (finish_reason) |fr| {
             try template.appendJsonQuotedString(out, self.allocator, fr);
         } else {
@@ -1984,6 +2253,8 @@ pub const RefractServer = struct {
                 .retain_encoder_for_multiturn = self.config.retain_encoder_for_multiturn,
                 .sparse_recall_top_k_override = self.config.sparse_recall_top_k_override,
                 .sampling = params.sampling,
+                .return_logprobs = params.logprobs,
+                .top_logprobs = params.top_logprobs,
             },
         };
         prompt_transferred = true;
@@ -2036,7 +2307,7 @@ pub const RefractServer = struct {
         const resp_id = std.fmt.bufPrint(&id_buf, "chatcmpl-refract-{d}", .{resp_num}) catch "chatcmpl-refract";
 
         if (params.stream) {
-            return self.streamChatSse(request, stream, job, &parser, resp_id, include_usage, start_ns);
+            return self.streamChatSse(request, stream, job, &parser, resp_id, include_usage, params.logprobs, start_ns);
         }
 
         var full_content: std.ArrayList(u8) = .empty;
@@ -2048,6 +2319,10 @@ pub const RefractServer = struct {
             for (all_calls.items) |*tc| tc.deinit(self.allocator);
             all_calls.deinit(self.allocator);
         }
+        var content_logprobs: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer content_logprobs.deinit(self.allocator);
+        var pending_lps: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer pending_lps.deinit(self.allocator);
 
         var hit_stop_token = false;
         var timed_out = false;
@@ -2066,7 +2341,8 @@ pub const RefractServer = struct {
             switch (job.nextTokenTimeout(wait_ms)) {
                 .timeout => continue,
                 .done => break,
-                .token => |tok| {
+                .token => |ev| {
+                    const tok = ev.token;
                     last_token_ns = self.monotonicNs();
                     if (self.specials.isStopTokenId(tok)) {
                         hit_stop_token = true;
@@ -2076,13 +2352,30 @@ pub const RefractServer = struct {
                     const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
                     defer self.allocator.free(raw);
 
+                    const started_in_think = parser.isInThinkBlock();
                     var delta = parser.pushTokenBytes(raw) catch break;
                     defer delta.deinit(self.allocator);
                     if (delta.reasoning_content.len > 0) {
                         full_reasoning.appendSlice(self.allocator, delta.reasoning_content) catch break;
+                        pending_lps.clearRetainingCapacity();
                     }
                     if (delta.content.len > 0) {
                         full_content.appendSlice(self.allocator, delta.content) catch break;
+                        if (params.logprobs) {
+                            if (pending_lps.items.len > 0) {
+                                content_logprobs.appendSlice(self.allocator, pending_lps.items) catch break;
+                                pending_lps.clearRetainingCapacity();
+                            }
+                            if (ev.logprob) |lp| {
+                                content_logprobs.append(self.allocator, lp) catch break;
+                            }
+                        }
+                    } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
+                        pending_lps.clearRetainingCapacity();
+                    } else if (params.logprobs and !delta.stopped and raw.len > 0) {
+                        if (ev.logprob) |lp| {
+                            pending_lps.append(self.allocator, lp) catch break;
+                        }
                     }
                     for (delta.tool_calls) |tc| {
                         const dup_tc = dupParsedToolCall(self.allocator, tc) catch break;
@@ -2101,7 +2394,7 @@ pub const RefractServer = struct {
             return self.sendErrorJson(request, .gateway_timeout, "server_error", "Generation stalled past timeout");
         }
         if (job.failed) {
-            return self.sendErrorJson(request, .internal_server_error, "server_error", job.error_message);
+            return self.sendErrorJson(request, job.error_status, "server_error", job.error_message);
         }
 
         var final_delta = parser.finish() catch return false;
@@ -2111,6 +2404,10 @@ pub const RefractServer = struct {
         }
         if (final_delta.content.len > 0) {
             full_content.appendSlice(self.allocator, final_delta.content) catch return false;
+            if (params.logprobs and pending_lps.items.len > 0) {
+                content_logprobs.appendSlice(self.allocator, pending_lps.items) catch return false;
+                pending_lps.clearRetainingCapacity();
+            }
         }
         for (final_delta.tool_calls) |tc| {
             const dup_tc = dupParsedToolCall(self.allocator, tc) catch return false;
@@ -2135,6 +2432,7 @@ pub const RefractServer = struct {
             full_content.items,
             full_reasoning.items,
             all_calls.items,
+            if (params.logprobs) content_logprobs.items else null,
             finish_reason,
             .{
                 .prompt = job.prompt_tokens,
@@ -2164,6 +2462,7 @@ pub const RefractServer = struct {
         parser: *tool_parser.StreamParser,
         resp_id: []const u8,
         include_usage: bool,
+        return_logprobs: bool,
         start_ns: i96,
     ) bool {
         const headers = [_]http.Header{
@@ -2187,6 +2486,10 @@ pub const RefractServer = struct {
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
+        var pending_lps: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer pending_lps.deinit(self.allocator);
+        var chunk_lps: std.ArrayList(generation.TokenLogprob) = .empty;
+        defer chunk_lps.deinit(self.allocator);
 
         // Initial assistant role delta chunk.
         self.appendChatSseRoleChunk(&chunk_buf, resp_id) catch return false;
@@ -2244,7 +2547,8 @@ pub const RefractServer = struct {
             switch (job.nextTokenTimeout(wait_ms)) {
                 .timeout => continue,
                 .done => break,
-                .token => |tok| {
+                .token => |ev| {
+                    const tok = ev.token;
                     last_token_ns = self.monotonicNs();
                     if (self.specials.isStopTokenId(tok)) {
                         hit_stop_token = true;
@@ -2254,10 +2558,12 @@ pub const RefractServer = struct {
                     const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
                     defer self.allocator.free(raw);
 
+                    const started_in_think = parser.isInThinkBlock();
                     var delta = parser.pushTokenBytes(raw) catch break;
                     defer delta.deinit(self.allocator);
 
                     if (delta.reasoning_content.len > 0) {
+                        pending_lps.clearRetainingCapacity();
                         chunk_buf.clearRetainingCapacity();
                         self.appendChatSseReasoningChunk(&chunk_buf, resp_id, delta.reasoning_content) catch break;
                         bw.writer.writeAll(chunk_buf.items) catch {
@@ -2273,8 +2579,19 @@ pub const RefractServer = struct {
                         last_write_ns = self.monotonicNs();
                     }
                     if (delta.content.len > 0) {
+                        chunk_lps.clearRetainingCapacity();
+                        if (return_logprobs) {
+                            if (pending_lps.items.len > 0) {
+                                chunk_lps.appendSlice(self.allocator, pending_lps.items) catch break;
+                                pending_lps.clearRetainingCapacity();
+                            }
+                            if (ev.logprob) |lp| {
+                                chunk_lps.append(self.allocator, lp) catch break;
+                            }
+                        }
                         chunk_buf.clearRetainingCapacity();
-                        self.appendChatSseContentChunk(&chunk_buf, resp_id, delta.content) catch break;
+                        const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
+                        self.appendChatSseContentChunk(&chunk_buf, resp_id, delta.content, lp_slice) catch break;
                         bw.writer.writeAll(chunk_buf.items) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
@@ -2286,6 +2603,12 @@ pub const RefractServer = struct {
                             return false;
                         };
                         last_write_ns = self.monotonicNs();
+                    } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
+                        pending_lps.clearRetainingCapacity();
+                    } else if (return_logprobs and !delta.stopped and raw.len > 0) {
+                        if (ev.logprob) |lp| {
+                            pending_lps.append(self.allocator, lp) catch break;
+                        }
                     }
                     for (delta.tool_calls) |tc| {
                         chunk_buf.clearRetainingCapacity();
@@ -2322,7 +2645,8 @@ pub const RefractServer = struct {
         }
         if (final_delta.content.len > 0) {
             chunk_buf.clearRetainingCapacity();
-            self.appendChatSseContentChunk(&chunk_buf, resp_id, final_delta.content) catch return false;
+            const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
+            self.appendChatSseContentChunk(&chunk_buf, resp_id, final_delta.content, lp_slice) catch return false;
             bw.writer.writeAll(chunk_buf.items) catch return false;
             bw.flush() catch return false;
         }
@@ -2383,6 +2707,7 @@ pub const RefractServer = struct {
         content: []const u8,
         reasoning_content: []const u8,
         tool_calls: []const tool_parser.ParsedToolCall,
+        logprobs_content: ?[]const generation.TokenLogprob,
         finish_reason: []const u8,
         usage: UsageInfo,
     ) ![]u8 {
@@ -2419,7 +2744,13 @@ pub const RefractServer = struct {
             }
             try out.append(self.allocator, ']');
         }
-        try out.appendSlice(self.allocator, "},\"finish_reason\":");
+        try out.appendSlice(self.allocator, "},\"logprobs\":");
+        if (logprobs_content) |lps| {
+            try self.appendLogprobsContentObjectJson(&out, lps);
+        } else {
+            try out.appendSlice(self.allocator, "null");
+        }
+        try out.appendSlice(self.allocator, ",\"finish_reason\":");
         try template.appendJsonQuotedString(&out, self.allocator, finish_reason);
         try out.appendSlice(self.allocator, "}],\"usage\":");
         try appendUsageJson(&out, self.allocator, usage);
@@ -2442,11 +2773,23 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
     }
 
-    fn appendChatSseContentChunk(self: *RefractServer, out: *std.ArrayList(u8), resp_id: []const u8, delta: []const u8) !void {
+    fn appendChatSseContentChunk(
+        self: *RefractServer,
+        out: *std.ArrayList(u8),
+        resp_id: []const u8,
+        delta: []const u8,
+        logprobs_content: ?[]const generation.TokenLogprob,
+    ) !void {
         try self.appendChatSsePrefix(out, resp_id);
         try out.appendSlice(self.allocator, "{\"content\":");
         try template.appendJsonQuotedString(out, self.allocator, delta);
-        try out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n");
+        if (logprobs_content) |lps| {
+            try out.appendSlice(self.allocator, "},\"logprobs\":");
+            try self.appendLogprobsContentObjectJson(out, lps);
+            try out.appendSlice(self.allocator, ",\"finish_reason\":null}]}\n\n");
+        } else {
+            try out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n");
+        }
     }
 
     fn appendChatSseReasoningChunk(self: *RefractServer, out: *std.ArrayList(u8), resp_id: []const u8, delta: []const u8) !void {
@@ -2503,11 +2846,13 @@ pub const RefractServer = struct {
             self.weights,
             .{
                 .max_concurrency = self.config.max_concurrency,
+                .max_budget_bytes = self.config.max_gpu_budget_bytes,
                 .execution_mode = exec_mode,
                 .queue_on_backpressure = false,
                 .kv_precision = self.config.kv_precision,
                 .borrowed_int8_kernels = self.config.borrowed_int8_kernels,
                 .fused_greedy_steps = 1,
+                .prefill_chunk_tokens = self.config.prefill_chunk_tokens,
             },
         ) catch {
             self.stopping.store(true, .release);
@@ -2580,6 +2925,20 @@ pub const RefractServer = struct {
                 else
                     null;
 
+                // Dynamic unified-memory LRU prefix-cache eviction (zero-alloc): reclaim GPU buffers
+                // from unused snapshots BEFORE memory-budget rejection. Active unstarted prefills are
+                // already refcount-pinned (`pin_count > 0`, always skipped by `evictOldestExcept`),
+                // and `exclude_prefix_id` protects the snapshot matched for this request.
+                const exclude_prefix_id: ?u64 = if (match_opt) |m| m.entry_id else null;
+
+                const est_dtype: core.DType = if (self.config.kv_precision == .i8) .i8 else .f32;
+                const req_est_opt = scheduler_mod.SessionMemoryEstimate.estimate(&self.weights.config, job.session_config, est_dtype) catch null;
+                if (req_est_opt) |est| {
+                    while (sched.budget.reserved_bytes + prefix_cache.total_gpu_bytes + est.admission_peak_bytes > sched.budget.max_budget_bytes) {
+                        if (!prefix_cache.evictOldestExcept(exclude_prefix_id)) break;
+                    }
+                }
+
                 const should_capture = !is_multimodal and job.prompt.len >= self.meta_stride and
                     (match_opt == null or (job.prompt.len / self.meta_stride) * self.meta_stride > match_opt.?.matched_tokens);
 
@@ -2594,51 +2953,50 @@ pub const RefractServer = struct {
                     .multimodal_segments = if (is_multimodal) job.multimodal_segments else null,
                 };
 
-                const sid = sched.submit(spec) catch |err| {
+                var submit_res = sched.submit(spec);
+                while (submit_res == error.MemoryBudgetExceeded and prefix_cache.evictOldestExcept(exclude_prefix_id)) {
+                    submit_res = sched.submit(spec);
+                }
+                const sid = submit_res catch |err| {
                     if (err == error.MemoryBudgetExceeded and active.items.len > 0) {
                         break;
                     }
                     _ = pending.orderedRemove(0);
                     self.worker_pending_count.store(pending.items.len, .release);
-                    job.markFailed("GPU memory budget or session admission failed");
+                    const fail_status: http.Status = if (err == error.MemoryBudgetExceeded) .service_unavailable else .internal_server_error;
+                    job.markFailedWithStatus(fail_status, "GPU memory budget or session admission failed");
                     continue;
                 };
 
                 _ = pending.orderedRemove(0);
                 self.worker_pending_count.store(pending.items.len, .release);
                 job.sched_id = sid;
-                _ = sched.prefillAdmitted() catch {
+                if (match_opt) |m| {
+                    prefix_cache.pin(m.entry_id);
+                    job.pinned_prefix_id = m.entry_id;
+                }
+
+                // Enqueue into `active` without blocking on monolithic prefill so `sched.stepTick()`
+                // interleaves chunked prefill cleanly with any active decoding streams!
+                active.append(self.allocator, job) catch {
+                    if (job.pinned_prefix_id) |pid| {
+                        prefix_cache.unpin(pid);
+                        job.pinned_prefix_id = null;
+                    }
                     sched.cancel(sid) catch {};
                     sched.removeFinished(sid);
-                    job.markFailed("GPU prefill failed");
-                    continue;
+                    job.markFailed("Out of memory tracking active job");
                 };
-                job.cached_prompt_tokens = sched.requestCachedTokens(sid) catch 0;
-
-                if (job.captured_snapshot) |snap| {
-                    job.captured_snapshot = null;
-                    prefix_cache.insert(snap) catch {};
-                }
-
-                const st = sched.requestStatus(sid) catch .completed;
-                if (st == .completed or st == .cancelled) {
-                    const reason = (sched.requestStopReason(sid) catch null) orelse .max_tokens;
-                    sched.removeFinished(sid);
-                    total_served += 1;
-                    job.markDone(reason, job.cached_prompt_tokens);
-                } else {
-                    active.append(self.allocator, job) catch {
-                        sched.cancel(sid) catch {};
-                        sched.removeFinished(sid);
-                        job.markFailed("Out of memory tracking active job");
-                    };
-                }
             }
 
             var a_idx: usize = 0;
             while (a_idx < active.items.len) {
                 const job = active.items[a_idx];
                 if (job.cancel_requested.load(.acquire)) {
+                    if (job.pinned_prefix_id) |pid| {
+                        prefix_cache.unpin(pid);
+                        job.pinned_prefix_id = null;
+                    }
                     if (job.sched_id) |sid| {
                         sched.cancel(sid) catch {};
                         sched.removeFinished(sid);
@@ -2657,11 +3015,15 @@ pub const RefractServer = struct {
                 }
                 _ = sched.stepTick() catch {
                     for (active.items) |job| {
+                        if (job.pinned_prefix_id) |pid| {
+                            prefix_cache.unpin(pid);
+                            job.pinned_prefix_id = null;
+                        }
                         if (job.sched_id) |sid| {
                             sched.cancel(sid) catch {};
                             sched.removeFinished(sid);
                         }
-                        job.markFailed("GPU decode step failed");
+                        job.markFailed("GPU prefill or decode step failed");
                     }
                     active.clearRetainingCapacity();
                 };
@@ -2670,12 +3032,26 @@ pub const RefractServer = struct {
                 while (j_idx < active.items.len) {
                     const job = active.items[j_idx];
                     const sid = job.sched_id.?;
+                    if (job.captured_snapshot) |snap| {
+                        job.captured_snapshot = null;
+                        prefix_cache.insert(snap) catch {};
+                    }
+                    job.cached_prompt_tokens = sched.requestCachedTokens(sid) catch job.cached_prompt_tokens;
+
                     const toks = sched.requestTokens(sid) catch &.{};
+                    const lps = sched.requestLogprobs(sid) catch &.{};
                     while (job.emitted_pushed < toks.len) : (job.emitted_pushed += 1) {
-                        job.pushToken(toks[job.emitted_pushed]) catch {};
+                        const lp = if (job.emitted_pushed < lps.len) lps[job.emitted_pushed] else null;
+                        job.pushToken(toks[job.emitted_pushed], lp) catch {};
                     }
 
                     const st = sched.requestStatus(sid) catch .completed;
+                    if (st != .prefilling) {
+                        if (job.pinned_prefix_id) |pid| {
+                            prefix_cache.unpin(pid);
+                            job.pinned_prefix_id = null;
+                        }
+                    }
                     if (st == .completed or st == .cancelled) {
                         const reason = (sched.requestStopReason(sid) catch null) orelse .max_tokens;
                         sched.removeFinished(sid);

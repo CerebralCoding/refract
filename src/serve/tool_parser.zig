@@ -213,6 +213,10 @@ pub const StreamParser = struct {
         return self.state == .in_think;
     }
 
+    pub fn isInToolCall(self: *const StreamParser) bool {
+        return self.state == .in_tool_call;
+    }
+
     pub fn hasEmittedToolCalls(self: *const StreamParser) bool {
         return self.total_tool_calls_emitted > 0;
     }

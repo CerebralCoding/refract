@@ -709,6 +709,9 @@ pub fn prefillCore(
     const active_prompt = prompt_copy orelse prompt;
 
     try session.reset();
+    if (active_prompt.len > 0) {
+        try session.penalty_state.recordPromptTokens(session.allocator, active_prompt);
+    }
     if (preserve_fallback_counters) {
         session.sampler.rng = saved_sampler_rng;
         session.counters.tokens_emitted = saved_counters.tokens_emitted;

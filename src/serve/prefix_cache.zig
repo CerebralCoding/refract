@@ -18,13 +18,16 @@ pub const PrefixCacheStats = struct {
 };
 
 pub const PrefixMatch = struct {
+    entry_id: u64,
     snapshot: *const metal.MetalPrefixSnapshot,
     matched_tokens: usize,
 };
 
 const CacheEntry = struct {
+    id: u64,
     snapshot: metal.MetalPrefixSnapshot,
     last_used_tick: u64,
+    pin_count: u32 = 0,
 };
 
 /// Bounded LRU cache of aligned `B = C_1 * ... * C_L`-token coarse prefix GPU snapshots
@@ -34,7 +37,8 @@ const CacheEntry = struct {
 pub const CoarsePrefixCache = struct {
     allocator: std.mem.Allocator,
     config: PrefixCacheConfig,
-    entries: std.ArrayList(CacheEntry) = .empty,
+    entries: std.ArrayList(*CacheEntry) = .empty,
+    next_entry_id: u64 = 1,
     total_gpu_bytes: u64 = 0,
     tick_counter: u64 = 0,
     hits: u64 = 0,
@@ -55,11 +59,30 @@ pub const CoarsePrefixCache = struct {
     }
 
     pub fn clear(self: *CoarsePrefixCache) void {
-        for (self.entries.items) |*entry| {
+        for (self.entries.items) |entry| {
             entry.snapshot.deinit();
+            self.allocator.destroy(entry);
         }
         self.entries.clearRetainingCapacity();
         self.total_gpu_bytes = 0;
+    }
+
+    pub fn pin(self: *CoarsePrefixCache, entry_id: u64) void {
+        for (self.entries.items) |entry| {
+            if (entry.id == entry_id) {
+                entry.pin_count +|= 1;
+                return;
+            }
+        }
+    }
+
+    pub fn unpin(self: *CoarsePrefixCache, entry_id: u64) void {
+        for (self.entries.items) |entry| {
+            if (entry.id == entry_id) {
+                entry.pin_count -|= 1;
+                return;
+            }
+        }
     }
 
     pub fn stats(self: *const CoarsePrefixCache) PrefixCacheStats {
@@ -93,7 +116,7 @@ pub const CoarsePrefixCache = struct {
         var best_aligned: usize = 0;
         var best_tick: u64 = 0;
 
-        for (self.entries.items, 0..) |*entry, idx| {
+        for (self.entries.items, 0..) |entry, idx| {
             const snap = &entry.snapshot;
             if (snap.meta_stride != meta_stride) continue;
             if (snap.kv_precision != kv_precision) continue;
@@ -112,11 +135,13 @@ pub const CoarsePrefixCache = struct {
 
         if (best_idx) |idx| {
             self.tick_counter += 1;
-            self.entries.items[idx].last_used_tick = self.tick_counter;
+            const hit_entry = self.entries.items[idx];
+            hit_entry.last_used_tick = self.tick_counter;
             self.hits += 1;
             self.cached_prompt_tokens += @intCast(best_aligned);
             return .{
-                .snapshot = &self.entries.items[idx].snapshot,
+                .entry_id = hit_entry.id,
+                .snapshot = &hit_entry.snapshot,
                 .matched_tokens = best_aligned,
             };
         }
@@ -126,7 +151,7 @@ pub const CoarsePrefixCache = struct {
     }
 
     /// Inserts `snapshot` into the bounded LRU cache, taking ownership of its GPU buffers.
-    /// Evicts least-recently-used entries as needed to respect `max_entries` and `max_gpu_bytes`.
+    /// Evicts least-recently-used unpinned entries as needed to respect `max_entries` and `max_gpu_bytes`.
     pub fn insert(self: *CoarsePrefixCache, snapshot: metal.MetalPrefixSnapshot) std.mem.Allocator.Error!void {
         var snap = snapshot;
         if (self.config.max_entries == 0 or snap.prefix_tokens.len == 0 or snap.total_gpu_bytes > self.config.max_gpu_bytes) {
@@ -137,9 +162,9 @@ pub const CoarsePrefixCache = struct {
         self.tick_counter += 1;
         const now_tick = self.tick_counter;
 
-        // Deduplicate exact prefix matches or upgrade a strictly shorter prefix of this conversation
-        // in-place (the longer snapshot subsumes all shorter aligned prefixes via partial restore!).
-        for (self.entries.items) |*entry| {
+        // Deduplicate exact prefix matches or upgrade a strictly shorter unpinned prefix in-place.
+        for (self.entries.items) |entry| {
+            if (entry.pin_count > 0) continue;
             if (entry.snapshot.kv_precision == snap.kv_precision and
                 entry.snapshot.meta_stride == snap.meta_stride)
             {
@@ -169,37 +194,73 @@ pub const CoarsePrefixCache = struct {
         while (self.entries.items.len >= self.config.max_entries or
             (self.entries.items.len > 0 and self.total_gpu_bytes + snap.total_gpu_bytes > self.config.max_gpu_bytes))
         {
-            self.evictLruOne();
+            if (!self.evictOldestExceptSlice(&.{})) break;
+        }
+        if (self.entries.items.len >= self.config.max_entries or
+            self.total_gpu_bytes + snap.total_gpu_bytes > self.config.max_gpu_bytes)
+        {
+            snap.deinit();
+            return;
         }
 
         errdefer snap.deinit();
-        try self.entries.append(self.allocator, .{
+        const entry_ptr = try self.allocator.create(CacheEntry);
+        errdefer self.allocator.destroy(entry_ptr);
+        const entry_id = self.next_entry_id;
+        self.next_entry_id += 1;
+        entry_ptr.* = .{
+            .id = entry_id,
             .snapshot = snap,
             .last_used_tick = now_tick,
-        });
-        self.total_gpu_bytes += snap.total_gpu_bytes;
+            .pin_count = 0,
+        };
+        try self.entries.append(self.allocator, entry_ptr);
+        self.total_gpu_bytes += entry_ptr.snapshot.total_gpu_bytes;
+    }
+
+    /// Dynamically evicts the least-recently-used unpinned entry whose `id != exclude_id`,
+    /// immediately freeing its private GPU buffers. Returns `true` if an entry was evicted.
+    pub fn evictOldestExcept(self: *CoarsePrefixCache, exclude_id: ?u64) bool {
+        if (exclude_id) |eid| {
+            const ids = [_]u64{eid};
+            return self.evictOldestExceptSlice(&ids);
+        }
+        return self.evictOldestExceptSlice(&.{});
+    }
+
+    /// Dynamically evicts the least-recently-used unpinned entry whose `id` is not in `exclude_ids`,
+    /// immediately freeing its private GPU buffers. Returns `true` if an entry was evicted.
+    pub fn evictOldestExceptSlice(self: *CoarsePrefixCache, exclude_ids: []const u64) bool {
+        var oldest_idx: ?usize = null;
+        var oldest_tick: u64 = 0;
+        for (self.entries.items, 0..) |entry, idx| {
+            if (entry.pin_count > 0) continue;
+            var excluded = false;
+            for (exclude_ids) |eid| {
+                if (entry.id == eid) {
+                    excluded = true;
+                    break;
+                }
+            }
+            if (excluded) continue;
+            if (oldest_idx == null or entry.last_used_tick < oldest_tick) {
+                oldest_idx = idx;
+                oldest_tick = entry.last_used_tick;
+            }
+        }
+        const idx = oldest_idx orelse return false;
+        const removed = self.entries.swapRemove(idx);
+        self.total_gpu_bytes -|= removed.snapshot.total_gpu_bytes;
+        removed.snapshot.deinit();
+        self.allocator.destroy(removed);
+        self.evictions += 1;
+        return true;
     }
 
     fn enforceByteBudget(self: *CoarsePrefixCache) void {
         while (self.entries.items.len > 1 and self.total_gpu_bytes > self.config.max_gpu_bytes) {
-            self.evictLruOne();
+            if (!self.evictOldestExceptSlice(&.{})) break;
         }
-    }
-
-    fn evictLruOne(self: *CoarsePrefixCache) void {
-        if (self.entries.items.len == 0) return;
-        var oldest_idx: usize = 0;
-        var oldest_tick: u64 = self.entries.items[0].last_used_tick;
-        for (self.entries.items[1..], 1..) |entry, idx| {
-            if (entry.last_used_tick < oldest_tick) {
-                oldest_tick = entry.last_used_tick;
-                oldest_idx = idx;
-            }
-        }
-        var removed = self.entries.swapRemove(oldest_idx);
-        self.total_gpu_bytes -|= removed.snapshot.total_gpu_bytes;
-        removed.snapshot.deinit();
-        self.evictions += 1;
     }
 };
 

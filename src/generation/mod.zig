@@ -6,6 +6,11 @@ pub const recgen = @import("recgen.zig");
 pub const weights_io = @import("weights_io.zig");
 
 pub const SamplerError = sampler.SamplerError;
+pub const MAX_TOP_LOGPROBS = sampler.MAX_TOP_LOGPROBS;
+pub const TopLogprobEntry = sampler.TopLogprobEntry;
+pub const TokenLogprob = sampler.TokenLogprob;
+pub const TokenPenaltyState = sampler.TokenPenaltyState;
+pub const computeTokenLogprobs = sampler.computeTokenLogprobs;
 pub const SplitMix64 = sampler.SplitMix64;
 pub const SamplingMode = sampler.SamplingMode;
 pub const SamplingConfig = sampler.SamplingConfig;

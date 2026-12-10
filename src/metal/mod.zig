@@ -68,6 +68,7 @@ pub const MetalPrefixSnapshot = photon_runtime.MetalPrefixSnapshot;
 pub const MetalSession = photon_runtime.MetalSession;
 pub const MetalBatchedRecGenExecutor = photon_runtime.MetalBatchedRecGenExecutor;
 pub const PreparedDecodeStep = photon_runtime.MetalSession.PreparedDecodeStep;
+pub const ChunkedPrefillState = photon_runtime.MetalSession.ChunkedPrefillState;
 pub const MetalLevelTrace = photon_runtime.MetalLevelTrace;
 pub const MetalForwardTrace = photon_runtime.MetalForwardTrace;
 pub const MetalForwardOptions = photon_runtime.MetalForwardOptions;

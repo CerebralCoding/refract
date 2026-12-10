@@ -33,4 +33,5 @@ comptime {
     _ = @import("jinja_test.zig");
     _ = @import("smollm3_test.zig");
     _ = @import("model_families_test.zig");
+    _ = @import("runtime_arch_test.zig");
 }

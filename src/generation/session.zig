@@ -118,6 +118,10 @@ pub const SessionConfig = struct {
     sparse_recall_top_k_override: ?u32 = null,
     /// Deterministic sampling configuration.
     sampling: sampler_mod.SamplingConfig = .{},
+    /// When `true`, computes raw pre-temperature/pre-penalty `TokenLogprob` on each decode step.
+    return_logprobs: bool = false,
+    /// Number of top logprob alternatives (`0..20`) to record when `return_logprobs == true`.
+    top_logprobs: u8 = 0,
 };
 
 pub const SessionReleaseReport = struct {
@@ -697,6 +701,7 @@ pub const GenerationSession = struct {
     weights_ref: WeightsRef,
     config: SessionConfig,
     sampler: sampler_mod.Sampler,
+    penalty_state: sampler_mod.TokenPenaltyState = .{},
     counters: GenerationCounters,
 
     /// Precomputed cumulative strides `C_{<=l}` for `l = 0..num_levels` (`cum_strides[0] = 1`).
@@ -808,6 +813,8 @@ pub const GenerationSession = struct {
         }
         const effective_recall_k: u32 = config.sparse_recall_top_k_override orelse cfg.sparse_recall_top_k;
         if (effective_recall_k > photon.MAX_SPARSE_RECALL_K) return error.InvalidSessionConfig;
+        if (config.top_logprobs > sampler_mod.MAX_TOP_LOGPROBS) return error.InvalidSessionConfig;
+        if (config.top_logprobs > 0 and !config.return_logprobs) return error.InvalidSessionConfig;
 
         const sampler = try sampler_mod.Sampler.init(config.sampling);
 
@@ -1019,6 +1026,7 @@ pub const GenerationSession = struct {
 
         self.allocator.free(self.last_logits);
         self.retained_tokens.deinit(self.allocator);
+        self.penalty_state.deinit(self.allocator);
     }
 
     /// Physically frees lower-level encoder KV caches `enc_kv[0..L-2]` and intermediate encoder
@@ -1136,6 +1144,7 @@ pub const GenerationSession = struct {
         self.lower_encoder_open_state_bytes_released = 0;
 
         self.sampler.reset();
+        self.penalty_state.clearRetainingCapacity();
         self.counters.reset();
         self.is_prefilled = false;
         self.cancelled = false;
@@ -1165,6 +1174,7 @@ pub const GenerationSession = struct {
         self.meta_pending_len = 0;
         self.open_bottleneck_len = 0;
         self.retained_tokens.clearAndFree(self.allocator);
+        self.penalty_state.clearAndFree(self.allocator);
     }
 
     pub fn modelConfig(self: *const GenerationSession) *const photon.PhotonConfig {

@@ -28,6 +28,8 @@ pub const StepResult = struct {
     is_eos: bool,
     /// 0-based global token position of the emitted token.
     position: usize,
+    /// Optional raw pre-temperature/pre-penalty logprobs when `SessionConfig.return_logprobs == true`.
+    logprob: ?sampler_mod.TokenLogprob = null,
 };
 
 pub const GenerateOptions = struct {
@@ -423,6 +425,7 @@ pub fn appendTokens(session: *GenerationSession, tokens: []const u32) Error!void
     }
 
     session.counters.eos_hit = false;
+    try session.penalty_state.recordPromptTokens(session.allocator, tokens);
     for (tokens) |tok| {
         try ingestTokenEager(session, tok, .prefill);
         session.counters.tokens_prefilled += 1;
@@ -451,7 +454,12 @@ pub fn stepToken(session: *GenerationSession) Error!StepResult {
         return error.ContextLengthExceeded;
     }
 
-    const tok = try session.sampler.sample(session.allocator, session.last_logits);
+    const tok = try session.sampler.sampleFull(session.allocator, session.last_logits, &session.penalty_state, null);
+    const tok_lp: ?sampler_mod.TokenLogprob = if (session.config.return_logprobs)
+        try sampler_mod.computeTokenLogprobs(session.last_logits, tok, session.config.top_logprobs)
+    else
+        null;
+    try session.penalty_state.recordGeneratedToken(session.allocator, tok);
     const pos: usize = @intCast(session.counters.tokens_ingested);
     session.counters.tokens_emitted += 1;
 
@@ -464,6 +472,7 @@ pub fn stepToken(session: *GenerationSession) Error!StepResult {
             .token = tok,
             .is_eos = true,
             .position = pos,
+            .logprob = tok_lp,
         };
     }
 
@@ -477,6 +486,7 @@ pub fn stepToken(session: *GenerationSession) Error!StepResult {
         .token = tok,
         .is_eos = false,
         .position = pos,
+        .logprob = tok_lp,
     };
 }
 
