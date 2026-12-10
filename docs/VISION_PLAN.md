@@ -6,7 +6,7 @@
 - **Normative Architecture Decision Record:** [`docs/adr/ADR-0001-vision-support.md`](adr/ADR-0001-vision-support.md)
 - **Prerequisite Baseline:** Gates `G0`–`G7` (`v0.1.0-prototype`, macOS `26.0+` arm64) + Track `C2-GPU-DISTILL` (`SmolPHOTON-135M` & `SmolPHOTON-360M`, Metal 4 M5+ NAX INT8/W8A16)
 
-> **Provenance & Epistemic Policy:** Every external model commit SHA, license, tensor architecture, and parameter total in §1 was verified live via read-only Hugging Face Hub API / `config.json` / `preprocessor_config.json` / `added_tokens.json` inspection on `2026-12-08` (**zero model weights downloaded**). Existing `SmolPHOTON-135M/360M` measurements come directly from [`research/SCALE_SMOL360.md`](../research/SCALE_SMOL360.md) and [`research/GPU_DISTILLATION.md`](../research/GPU_DISTILLATION.md); all unimplemented VLM memory & latency figures in §4 are explicitly tagged as **analytical projections** to be verified live in Gates `V2`–`V5`.
+> **Provenance & Epistemic Policy:** Every external model commit SHA, license, tensor architecture, and parameter total in §1 was verified live via read-only Hugging Face Hub API / `config.json` / `preprocessor_config.json` / `added_tokens.json` inspection on `2026-12-08` (**zero model weights downloaded**). Historical `SmolPHOTON-135M/360M` measurements anchor on the distillation progression summarized in [`research/HILLCLIMB.md`](../research/HILLCLIMB.md); all unimplemented VLM memory & latency figures in §4 are explicitly tagged as **analytical projections** verified live in Gates `V2`–`V5` ([`research/VISION_RESULTS.md`](../research/VISION_RESULTS.md)).
 
 ---
 
@@ -107,7 +107,7 @@ flowchart TD
 
 ## 4. Unified-Memory Budget & INT8 NAX Residency Projections (Apple M5 Max)
 
-> *Epistemic note (Mandate §2): LM weight figures below anchor on live Apple M5 Max measurements from [`research/GPU_DISTILLATION.md`](../research/GPU_DISTILLATION.md) (`SmolPHOTON-135M` post-release INT8 = `215.6 MiB`; `SmolPHOTON-360M` post-release INT8 = `458.3 MiB`). Vision tower INT8 sizes, multimodal KV cache math, and concurrent totals are exact analytical byte derivations to be verified against `[MTLDevice currentAllocatedSize]` in Gates `V3` and `V5`.*
+> *Epistemic note (Mandate §2): LM weight figures below anchor on early live Apple M5 Max measurements (`SmolPHOTON-135M` post-release INT8 = `215.6 MiB`; `SmolPHOTON-360M` post-release INT8 = `458.3 MiB`; see [`research/HILLCLIMB.md`](../research/HILLCLIMB.md) and [`research/VISION_RESULTS.md`](../research/VISION_RESULTS.md)). Vision tower INT8 sizes, multimodal KV cache math, and concurrent totals are exact analytical byte derivations verified against `[MTLDevice currentAllocatedSize]` in Gates `V3` and `V5`.*
 
 ### 4.1 Per-Session KV Cache Scaling (`BF16` KV; `8,192` Dense-Equivalent Total Context)
 

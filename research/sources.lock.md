@@ -2,13 +2,9 @@
 
 - **Lock Version:** Gate G0 Final (`2026-12-08`)
 - **Maintainer:** `gate-reviewer` (Task `G0-GATE`)
-- **Consolidated From:**
-  - [sources_paper.md](sources_paper.md) (`G0-SPEC`, `paper-spec`)
-  - [sources_mote.md](sources_mote.md) (`G0-MOTE`, `mote-ref`)
-  - [sources_verification.md](sources_verification.md) (`G0-VERIFY`, `photon-verify`)
-  - [sources_conversion.md](sources_conversion.md) (`C0-CONV`, `conv-research`)
+- **Scope:** Authoritative consolidated source provenance lock covering primary papers (`G0-SPEC`), engineering reference (`G0-MOTE`), quarantined verification audit (`G0-VERIFY`), and conversion research (`C0-CONV`), plus subsequent model/reference additions.
 - **Clean-Room & Exposure Register:** [EXPOSURE_LOG.md](EXPOSURE_LOG.md)
-- **Storage Policy:** All fetched PDFs, HTML snapshots, and read-only external repository clones were inspected strictly in isolated agent scratch storage outside `/Users/sebastian/Developer/refract`. Zero third-party code, shaders, scripts, or model weights were imported into the Refract repository.
+- **Storage Policy:** All fetched PDFs, HTML snapshots, and read-only external repository clones were inspected strictly in isolated scratch storage outside the repository root. Zero third-party code, shaders, scripts, or model weights were imported into the Refract repository.
 
 ---
 

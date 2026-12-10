@@ -4,4 +4,7 @@ zig-out/
 *.metallib
 *.o
 *.dSYM/
+*.rfrt
+*.safetensors
+*.gguf
 .DS_Store

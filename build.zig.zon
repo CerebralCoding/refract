@@ -1,12 +1,14 @@
 .{
     .name = .refract,
-    .version = "0.1.0",
+    .version = "0.1.0-experimental",
     .fingerprint = 0x394b4639886b9c41,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "LICENSE",
+        "NOTICE",
         "src",
         "kernels",
         "tests",

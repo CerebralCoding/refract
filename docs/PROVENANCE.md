@@ -1,7 +1,7 @@
 # Refract Provenance, Clean-Room Attestation & Licensing Status
 
-Version: `0.1.0-prototype` (Research Prototype)  
-Snapshot Date: `2026-12-08`
+Version: `0.1.0-experimental` (Experimental Pre-Release)  
+Snapshot Date: `2026-12-10`
 
 ## 1. Independent Authorship & Clean-Room Attestation
 
@@ -29,6 +29,6 @@ Complete URLs, access dates, pinned SHAs, SHA-256 digests, licenses, and negativ
 - Refract is an independent open engineering and research project. It has **no official affiliation with, endorsement by, or compatibility certification from Fujitsu Limited**.
 - No claim of patent clearance, freedom to operate, or compatibility with Fujitsu's unpublished conversion process or proprietary weights is made.
 
-## 4. Repository License Policy
+## 4. Repository License
 
-Per [PLAN.md](PLAN.md) (§3.3) and repository governance rules, **selecting and adding a repository `LICENSE` file is strictly reserved to the repository owner**. No `LICENSE` file has been generated automatically.
+Refract is licensed under the **Apache License, Version 2.0** (`Copyright 2026 Sebastian Christiansen`), per [LICENSE](../LICENSE) and [NOTICE](../NOTICE).

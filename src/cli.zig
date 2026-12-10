@@ -478,7 +478,7 @@ pub fn printVersion(out: *Io.Writer) !void {
 
 pub fn printUsage(out: *Io.Writer) !void {
     try out.print(
-        \\Refract ({s}) — Apple Silicon–Native PHOTON Hierarchical Inference Engine (Research Prototype)
+        \\Refract ({s}) — Experimental Apple Silicon–Native PHOTON Hierarchical Inference Engine (Pre-Release)
         \\
         \\Usage:
         \\  refract --version

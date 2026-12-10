@@ -63,7 +63,7 @@ Direct inspection of P1 (`https://aclanthology.org/2026.acl-long.1778.pdf`, ACL 
 
 ## 2. Comprehensive Search Log (Papers, Patents, Repositories, Checkpoints)
 
-All searches were executed on **2026-12-08**. Full URLs, endpoints, HTTP statuses, and artifact SHA-256 hashes are recorded in [research/sources_conversion.md](sources_conversion.md).
+All searches were executed on **2026-12-08**. Full URLs, endpoints, HTTP statuses, and artifact SHA-256 hashes are recorded in [research/sources.lock.md](sources.lock.md).
 
 ### 2.1 Summary of Search Results
 

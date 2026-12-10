@@ -212,7 +212,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
     build_options.addOption([]const u8, "metal_min_version", metal_min_ver);
-    build_options.addOption([]const u8, "refract_version", "0.1.0-prototype");
+    build_options.addOption([]const u8, "refract_version", "0.1.0-experimental");
     const build_options_mod = build_options.createModule();
 
     // Static library for the minimal Objective-C Metal ABI bridge.

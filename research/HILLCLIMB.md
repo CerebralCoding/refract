@@ -68,7 +68,7 @@ Resumed from `smolphoton-135m-swa128-l2-22m.rfrt` (`81.060` PPL) for `1,500` ste
 ## 3. Standalone `./zig-out/bin/refract` Verification & Live INT8 Global `KV` A/B (Apple M5 Max)
 
 Exported Rung 2 checkpoint:
-- **Path:** `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-135m-rung2.rfrt` (`RFRT v2`, `661,963,488 B`, `165,485,952` params, `local_swa_window = 128`, `is_synthetic_fixture = false`, `validation_status: VALID`)
+- **Path:** `zig-out/models/smolphoton-135m-rung2.rfrt` (`RFRT v2`, `661,963,488 B`, `165,485,952` params, `local_swa_window = 128`, `is_synthetic_fixture = false`, `validation_status: VALID`)
 - **SHA-256:** `d3ffa55b2fb6042c998d65d6b5f2727f807556668cf0873870a1196b402d9e7c`
 - **Standalone CLI FP32 CPU-vs-Metal Parity (`recgen --release-lower-encoders`, 16 tok):** **`PASS`** (`overall = 5.531e-5 <= 1.0e-4`, `prefill = 2.480e-5`, `decode = 5.531e-5`, `tokens match = true`, `counters_match = true`, `0` lower-encoder dispatches, `driver = 692.1 -> 542.6 MB`).
 
@@ -202,7 +202,7 @@ Both checkpoints pass `refract inspect` (`validation_status: VALID`, `RFRT v2`, 
 
 ### 8.2 Frozen-Backbone Training & Quality Verification
 
-- Exported gitignored `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-135m-rung4-mtp.rfrt` (`669,926,304 B`, `167,476,608` params, `mtp_num_heads = 3`, `is_synthetic_fixture = false`, `sha256 = 899ae27f854fde00e6b9bfd9e4e01277774711ebb1aeb119674bcd8821514458`).
+- Exported gitignored `zig-out/models/smolphoton-135m-rung4-mtp.rfrt` (`669,926,304 B`, `167,476,608` params, `mtp_num_heads = 3`, `is_synthetic_fixture = false`, `sha256 = 899ae27f854fde00e6b9bfd9e4e01277774711ebb1aeb119674bcd8821514458`).
 - **`frozen_max_delta = 0.00e0`** across 100% of base PHOTON tensors.
 - Base FP32 WikiText-2 validation PPL: **`val_ppl_64 = 69.225` (`delta = 0.000000`)**, **`val_ppl_512 = 41.325` (`delta = 0.000000`)**.
 - Held-out WikiText-2 (`T = 512`) MTP head progression (`step 0 -> step 1500`):
@@ -349,7 +349,7 @@ Across 6 strictly controlled rungs from Frozen Canonical ACL 2026 PHOTON (`W = 0
 ### 11.2 Live Apple M5 Max A/B & Same-Weights Causal Ablation (`+6.13M` Tokens at `T = 512`, `seed = 6042`)
 
 Resumed directly from Rung 5 Default Champion `smolphoton-135m-rung5-ctrl-k0.rfrt` (`67.532` / `39.955`, auto-initializing `indexer.{w_q,w_k,w_head}` with `Normal(0, 1/sqrt(D))` and `1/H_idx`), trained with identical corpus (`66,764` windows = `90%` WikiText-2/FineWeb-Edu + `10%` `6,676` disjoint synthetic copy windows), token budget (`750` steps × `B=16` × `T=512` = `6,132,000` tokens, bringing cumulative tokens to `53.09M`), optimizer (`phase2_lr = 0.0004`, `backbone_lr_scale = 0.35`, `vocab_lr_scale = 0.15`, `indexer_lr_scale = 5.0`, `--unfreeze-vocab`), and distillation settings (`--kl-mode full`, `--rec-loss-mode jepa-smooth-l1`, `ema = 0.996`, `p = 0.30`, `alpha = 0.25`):
-- **Exported Checkpoint:** `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-135m-rung6-indexer-k4.rfrt` (`662,553,504 B`, `165,633,412` params = `+147,460`, `is_synthetic_fixture = false`, SHA-256 `f62fbe32ec048ce492b458e2f7729e0600369bb2a29dc68f1f2c1d49027e1ef8`).
+- **Exported Checkpoint:** `zig-out/models/smolphoton-135m-rung6-indexer-k4.rfrt` (`662,553,504 B`, `165,633,412` params = `+147,460`, `is_synthetic_fixture = false`, SHA-256 `f62fbe32ec048ce492b458e2f7729e0600369bb2a29dc68f1f2c1d49027e1ef8`).
 - **Training Convergence:** `idx_hit` reached **`100%`** by step `50` and held `100%` through step `750`; prose teacher-attention KL `idx_p` fell **`1.6374 -> 0.0829`**; sustained BF16-NAX throughput **`14,221 tok/s`** (`431.2s`, only `-1.6%` vs Rung 5 Recall `14,448 tok/s`).
 
 | Metric (Exact FP32, Identical Held-Out Splits) | Rung 5 Control (`K=0`, `46.96M` tok) | Rung 5 Unguided Recall (`K=4`, `46.96M` tok) | **Rung 6 Lightning Indexer (`K=4`, `53.09M` tok)** | Rung 6 Same-Weights Ablation (`--sparse-recall-k 0`) | Exact Causal Recall Delta (Rung 6 `K=4` vs Own `K=0`) |
@@ -411,7 +411,7 @@ Scaled the proven winning **Refract-v2** stack (`L=2` U-Net + `W=128` Split-Regi
 - **Full M5 Max BF16-NAX Distillation (`12,264,000` tokens, `28m 26s` pure training / `29m 57s` total pipeline, `seed=7042`, `B=16, T=512`, `90%` `distill-corpus-25m` + `10%` disjoint verbatim copy windows, `ridge_init=false`):**
   - **Stage 0 (Direct Teacher Hidden-State Alignment, NO `lm_head`, `350` steps = `2,861,600` tok, `lr=0.0015`, `aux=0.05`):** **`8,042 tok/s`** (`355.83s`), `mse 3.2344 -> 0.6082`, `cos_d 0.4068 -> 0.0804`, FP32 `val_ppl_64` **`13,625.031 -> 364.281`** (`val_lrec = 0.0371`).
   - **Stage 1 / Phase 2 (Full 49K KL + JEPA/EMA Smooth-L1 `ema=0.996` + `RecGen p=0.30` + Lightning Indexer `w_n=1.0, w_p=0.25, lr=5x` + `--unfreeze-vocab`, `1,150` steps = `9,402,400` tok, `adapter_lr=0.0008`, `backbone_lr_scale=0.30`, `vocab_lr_scale=0.15`, `alpha=0.25`):** **`6,963 tok/s`** (`1,350.40s`), `idx_hit` reached **`100%`** by step `100`, `idx_p 1.7417 -> 0.1136`, `val_ppl_64` progressed `364.28 -> 102.40 (step 250) -> 80.38 (step 500) -> 69.37 (step 750) -> 66.69 (step 1000) ->` **`66.411` (final FP32)**.
-- **Exported Checkpoint:** `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-360m-v2.rfrt` (`RFRT v2`, `1,713,760,800 B`, `428,434,564` params, `306` tensors, `is_synthetic_fixture = false`, `validation_status: VALID`, SHA-256 `19549fa2b105af3809f345be78812694ce7f73ff7a86425c6ee50f096602f426`).
+- **Exported Checkpoint:** `zig-out/models/smolphoton-360m-v2.rfrt` (`RFRT v2`, `1,713,760,800 B`, `428,434,564` params, `306` tensors, `is_synthetic_fixture = false`, `validation_status: VALID`, SHA-256 `19549fa2b105af3809f345be78812694ce7f73ff7a86425c6ee50f096602f426`).
 
 ### 12.2 Quality, Coarse-Prefix, Drift & Needle-in-a-Haystack Comparison (Exact FP32, Identical Held-Out WikiText-2 Splits)
 
@@ -650,7 +650,7 @@ Downloaded Apache-2.0 `HuggingFaceTB/SmolLM2-1.7B` (pinned HF commit `effd688a12
   - **Stage 0 (Direct Teacher Hidden-State Alignment, NO `lm_head`, `200` steps = `817,600` tok, `lr=0.0010`, `aux=0.05`):** **`1,815 tok/s`** (`450.40s`, `peak_metal = 61.41 GB`), `mse 5.0244 -> 0.8537`, `cos_d 0.9601 -> 0.1352`, FP32 `val_ppl_64` **`11,772,717 -> 721.541`** (`val_lrec = 0.0245`).
   - **Stage 1 Pass 1 (`750` steps = `3,066,000` tok, `adapter_lr=0.0005`, `backbone_lr_scale=0.30`, `vocab_lr_scale=0.15`, `seed=10042`):** **`1,762 tok/s`** (`1,740.39s`, `peak_metal = 68.66 GB`), `val_ppl_64` `721.54 -> 135.39 (step 150) -> 110.53 (300) -> 91.98 (450) -> 82.63 (600) ->` **`80.889`**, `val_ppl_512 = 46.956` (`K=4`) / `54.429` (`K=0`), `needle_ppl = 21.061` (`30.09%` tok exact, `100%` hit).
   - **Stage 1 Pass 2 (`+750` steps = `+3,066,000` tok -> `6,949,600` total, `adapter_lr=0.0003`, `seed=10142`):** **`2,057 tok/s`** (`1,490.35s`, `peak_metal = 68.66 GB`), `val_ppl_64` `80.89 -> 71.42 (step 150) -> 70.81 (300) -> 64.97 (450) -> 61.07 (600) ->` **`60.976` (final FP32)**.
-- **Exported Checkpoint:** `/Users/sebastian/Developer/refract/zig-out/models/smolphoton-1.7b-v2.rfrt` (`RFRT v2`, `7,485,260,640 B`, `1,871,310,852` params, `234` tensors, `is_synthetic_fixture = false`, `validation_status: VALID`, SHA-256 `a86d4cf2e354076f5af4cef8dd27b2e7a4fbd16a541ae789695d6273228976c1`).
+- **Exported Checkpoint:** `zig-out/models/smolphoton-1.7b-v2.rfrt` (`RFRT v2`, `7,485,260,640 B`, `1,871,310,852` params, `234` tensors, `is_synthetic_fixture = false`, `validation_status: VALID`, SHA-256 `a86d4cf2e354076f5af4cef8dd27b2e7a4fbd16a541ae789695d6273228976c1`).
 
 ### 16.4 Quality, Retrieval & Drift Scaling Comparison (`135M -> 360M -> 1.7B`, Exact FP32)
 

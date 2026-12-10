@@ -1,6 +1,6 @@
 # Mote Engineering Reference (`E1`)
 
-> **Scope & Clean-Room Boundary:** This document is an architectural and engineering blueprint derived strictly from inspecting `ddalcu/mote` (`E1`) as an external reference. Zero code, shaders, scripts, tables, or fixtures from Mote are copied, ported, or imported into Refract. All Refract code is authored independently from scratch per [MANDATE.md](file:///Users/sebastian/Developer/refract/docs/MANDATE.md) Sections 2, 4, and 5.
+> **Scope & Clean-Room Boundary:** This document is an architectural and engineering blueprint derived strictly from inspecting `ddalcu/mote` (`E1`) as an external reference. Zero code, shaders, scripts, tables, or fixtures from Mote are copied, ported, or imported into Refract. All Refract code is authored independently from scratch per [MANDATE.md](MANDATE.md) Sections 2, 4, and 5.
 
 ## 1. Provenance & Pinned Revision
 
@@ -8,7 +8,7 @@
 |---|---|
 | Source ID | `E1` |
 | Repository URL | `https://github.com/ddalcu/mote` |
-| Inspection Method | Read-only SSH shallow clone (`git@github.com:ddalcu/mote.git`) into isolated scratch directory outside `/Users/sebastian/Developer/refract` |
+| Inspection Method | Read-only SSH shallow clone (`git@github.com:ddalcu/mote.git`) into isolated scratch directory outside the repository root |
 | Access Date | `2026-12-08` |
 | Pinned Commit SHA | `2495ed5729c65e553203e9fd2a26523a4d11a739` |
 | Branch / Ref | `main` (`HEAD`) |

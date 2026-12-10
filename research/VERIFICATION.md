@@ -9,7 +9,7 @@
 
 ## 1. License & Availability Audit Summary (V1–V4)
 
-Full metadata, URLs, and command logs are recorded in [sources_verification.md](sources_verification.md) and [EXPOSURE_LOG.md](EXPOSURE_LOG.md).
+Full metadata, URLs, and command logs are recorded in [sources.lock.md](sources.lock.md) and [EXPOSURE_LOG.md](EXPOSURE_LOG.md).
 
 | Source | Pinned SHA / Revision | Availability (2026-12-08) | Verified License | Audit Disposition |
 |---|---|---|---|---|

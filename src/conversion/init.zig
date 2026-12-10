@@ -472,7 +472,7 @@ pub const LayerMapping = struct {
     }
 };
 
-/// Canonical symmetric teacher-layer partition for `L=2` uniform-stack PHOTON (`CONVERSION_DESIGN.md` §1.2):
+/// Canonical symmetric teacher-layer partition for `L=2` uniform-stack PHOTON:
 /// - For `N=30, n=7`: `enc[1]=0..6`, `enc[2]=7..13`, drops middle `14..15`, `dec[2]=16..22`, `dec[1]=23..29`.
 /// - For `N=32, n=8`: `enc[1]=0..7`, `enc[2]=8..15`, zero dropped layers, `dec[2]=16..23`, `dec[1]=24..31`.
 pub fn computeLayerMapping(teacher_layers: usize, layers_per_stack: usize) InitError!LayerMapping {
@@ -734,7 +734,7 @@ fn orthonormalizeRows(basis: []f32, k: usize, d: usize, rng: *DeterministicRng) 
 
 /// Initializes `enc_embed` (`[V, D_0_enc]`) from teacher `embed_tokens` (`[V, D]`) using exact
 /// truncated SVD / PCA (`U_{:, :k} Sigma_{:k} = E_centered @ V_top^T`) rescaled so that
-/// `RMS(enc_embed) == RMS(E_teacher)` (CONVERSION_DESIGN.md §2.1 #2).
+/// `RMS(enc_embed) == RMS(E_teacher)`.
 fn initEncEmbedSvd(
     allocator: std.mem.Allocator,
     teacher_emb: []const f32,
@@ -816,7 +816,7 @@ fn initEncEmbedSvd(
 }
 
 /// Initializes a complete `L=1` or `L=2` PHOTON model from a dense `LlamaForCausalLM` teacher
-/// following `research/CONVERSION_DESIGN.md` §1.2 & §2.1 (supporting both `sequential` and `unet` maps):
+/// (supporting both `sequential` and `unet` layer maps):
 /// - Copies teacher layers into `enc[1..L]` and `dec[1..L]`.
 /// - Clones `dec[1].final_norm` from teacher `model.norm`, sets intermediate stack `final_norm = 1.0`.
 /// - Clones `dec_embed` and untied `lm_head` from teacher `embed_tokens`.

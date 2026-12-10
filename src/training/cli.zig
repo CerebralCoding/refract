@@ -20,7 +20,7 @@ const CliOptions = struct {
     scale_mode: bool = false,
     fetch_only: bool = false,
     bench_only: bool = false,
-    corpus_dir: []const u8 = "/Users/sebastian/Developer/refract/zig-out/hf-cache/wikitext2-full",
+    corpus_dir: []const u8 = "zig-out/hf-cache/wikitext2-full",
     out_dir: ?[]const u8 = null,
     train_pages: usize = 80,
     val_pages: usize = 10,
@@ -196,7 +196,7 @@ fn scaleLogCallback(
 }
 
 fn runScaleMode(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, opts: CliOptions) !void {
-    const out_dir = opts.out_dir orelse "/Users/sebastian/Developer/refract/zig-out/models";
+    const out_dir = opts.out_dir orelse "zig-out/models";
     const steps = opts.steps orelse 800;
     const batch_size = opts.batch_size orelse 32;
     const seq_len = opts.seq_len orelse 256;
