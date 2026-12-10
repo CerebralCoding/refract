@@ -36,6 +36,12 @@ Even where no source code is incorporated, we gratefully acknowledge the followi
 
 ---
 
+## Special Thanks
+
+- **Samuel Reed (`@STRML`, https://github.com/STRML):** Special thanks for extensive contributions and engineering work across the Apple Silicon inference ecosystem — including Mote, MLX-Serve, Sushi, and TurboNAX — that indirectly informed and inspired many of the ideas explored in Refract.
+
+---
+
 ## Clean-Room & Provenance Reference
 
 Full pinned commit SHAs, license verification digests, and clean-room boundary logs are maintained in [docs/PROVENANCE.md](docs/PROVENANCE.md), [research/sources.lock.md](research/sources.lock.md), and [research/EXPOSURE_LOG.md](research/EXPOSURE_LOG.md).
