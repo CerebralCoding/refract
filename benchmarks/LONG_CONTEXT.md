@@ -177,8 +177,8 @@ Both engines run `c` independent sessions sharing one read-only `i8-nax16` weigh
 
 # Part II: Tier 2 — Real `1K–8K` Long-Context Quality, NIAH Heatmaps, Multi-Needle & `T = 2,048` Continuation
 
-**Raw JSON:** [m5_max_longctx_niah.json](results/m5_max_longctx_niah.json) (`is_synthetic_fixture = false`, `live_buffers_at_teardown = 0`)  
-**Reproduce:** `zig build bench -Doptimize=ReleaseFast -- --longctx-eval --json benchmarks/results/m5_max_longctx_niah.json` (plus `--scale 135m|360m --skip-vanilla --photon-ckpt zig-out/models/smolphoton-{135m,360m}-longctx.rfrt`)
+**Raw JSON:** [m5_max_longctx_niah.json](results/m5_max_longctx_niah.json) (`135M`/`360M`/baselines) & [m5_max_17b_longctx_niah.json](results/m5_max_17b_longctx_niah.json) (`SmolPHOTON-1.7B` `T=2,048` continuation; `is_synthetic_fixture = false`, `live_buffers_at_teardown = 0`)  
+**Reproduce:** `zig build bench -Doptimize=ReleaseFast -- --longctx-eval --json benchmarks/results/m5_max_longctx_niah.json` and `zig build bench -Doptimize=ReleaseFast -- --longctx-eval --scale 1.7b --photon-ckpt zig-out/models/smolphoton-1.7b.rfrt --json benchmarks/results/m5_max_17b_longctx_niah.json`
 
 > **Eval Protocol & Anti-Leakage Guarantees:**
 > - **Identical FP32 Evaluation:** Both Vanilla `SmolLM2-{135M,360M,1.7B}` (`VanillaMetalSession` FP32) and `SmolPHOTON` (`MetalSession` FP32 `RecGen` + `--release-lower-encoders`, **`0` lower-encoder decode dispatches**) run exact FP32 on the identical deterministic held-out WikiText-2 validation haystack (`zig-out/hf-cache/wikitext2-full`, `59,505` tokens, `niah_seed_base = 0x71E22A0000000001`, `multi_seed_base = 0x71E22B0000000001`).
@@ -203,9 +203,29 @@ Each length aggregates `5` depths (`10%, 30%, 50%, 70%, 90%`) × `4` determinist
 | `360M` | **`SmolPHOTON-360M-longctx` `K=4`** | **`100%`** / **`5.93`** / **`64.2%`** / **`35.0%`** | **`100%`** / **`1.69`** / **`88.9%`** / **`65.0%`** | **`95%`** / **`7.65`** / **`60.6%`** / **`40.0%`** | **`80%`** / `31.77` / `36.9%` / **`15.0%`** |
 | `360M` | `SmolPHOTON-360M-longctx` `K=0` (abl.) | `0%` / `159.19` / `3.8%` / `0.0%` | `0%` / `198.72` / `10.1%` / `0.0%` | `0%` / `144.71` / `6.7%` / `0.0%` | `0%` / `151.15` / `7.8%` / `0.0%` |
 | `1.7B` | Vanilla `SmolLM2-1.7B` | `—` / `1.98` / `82.1%` / `5.0%` | `—` / `2.34` / `83.8%` / `20.0%` | `—` / `2.22` / `85.6%` / `25.0%` | `—` / `2.91` / `84.5%` / `20.0%` |
-| `1.7B` | `SmolPHOTON-1.7B` v2 (`T=512`) `K=4` | `75%` / `33.84` / `23.6%` / `0.0%` | `55%` / `64.58` / `17.2%` / `0.0%` | `40%` / `82.90` / `12.5%` / `0.0%` | `15%` / `108.48` / `8.7%` / `0.0%` |
+| `1.7B` | `SmolPHOTON-1.7B` (`T=512`, pre-longctx) `K=4` | `75%` / `33.84` / `23.6%` / `0.0%` | `55%` / `64.58` / `17.2%` / `0.0%` | `40%` / `82.90` / `12.5%` / `0.0%` | `15%` / `108.48` / `8.7%` / `0.0%` |
+| `1.7B` | **`SmolPHOTON-1.7B` (`T=2,048`) `K=4`** | **`100%`** / **`4.10`** / **`71.7%`** / **`25.0%`** | **`100%`** / **`1.28`** / **`94.9%`** / **`75.0%`** | **`95%`** / **`5.37`** / **`66.3%`** / **`20.0%`** | **`90%`** / **`7.81`** / **`60.2%`** / **`15.0%`** |
+| `1.7B` | `SmolPHOTON-1.7B` (`T=2,048`) `K=0` (abl.) | `0%` / `74.94` / `11.3%` / `0.0%` | `0%` / `109.14` / `5.1%` / `0.0%` | `0%` / `82.58` / `8.7%` / `0.0%` | `0%` / `80.14` / `8.7%` / `0.0%` |
 
 ### 5.2 `4 × 5` NIAH Depth Heatmaps (`full_exact %` / `tok_exact %` / `hit %`)
+
+**`SmolPHOTON-1.7B` (`K = 4`, trained at `T = 2,048`, `27.42M` cum. tok):**
+
+| Context | Depth `10%` | Depth `30%` | Depth `50%` | Depth `70%` | Depth `90%` |
+|---:|---|---|---|---|---|
+| **`1,024`** | **`50%`** (`82.6%`, `hit 100%`) | `0%` (`55.0%`, `hit 100%`) | `0%` (`73.9%`, `hit 100%`) | **`75%`** (`89.5%`, `hit 100%`) | `0%` (`57.1%`, `hit 100%`) |
+| **`2,048`** | **`75%`** (`95.5%`, `hit 100%`) | **`50%`** (`89.5%`, `hit 100%`) | **`75%`** (`94.7%`, `hit 100%`) | **`75%`** (`95.2%`, `hit 100%`) | **`100%`** (`100.0%`, `hit 100%`) |
+| **`4,096`** | `0%` (`52.4%`, `hit 100%`) | `0%` (`72.2%`, `hit 100%`) | `25%` (`63.2%`, `hit 100%`) | `0%` (`53.8%`, `hit 75%`) | **`75%`** (`95.0%`, `hit 100%`) |
+| **`8,192`** | `0%` (`15.8%`, `hit 50%`) | `0%` (`47.8%`, `hit 100%`) | `25%` (`70.0%`, `hit 100%`) | `0%` (`78.9%`, `hit 100%`) | **`50%`** (`86.4%`, `hit 100%`) |
+
+**Vanilla `SmolLM2-1.7B` (FP32 reference, full attention):**
+
+| Context | Depth `10%` | Depth `30%` | Depth `50%` | Depth `70%` | Depth `90%` |
+|---:|---|---|---|---|---|
+| **`1,024`** | `25%` (`87.0%`) | `0%` (`80.0%`) | `0%` (`82.6%`) | `0%` (`78.9%`) | `0%` (`81.0%`) |
+| **`2,048`** | `0%` (`81.8%`) | `50%` (`89.5%`) | `0%` (`78.9%`) | `25%` (`85.7%`) | `25%` (`83.3%`) |
+| **`4,096`** | `25%` (`85.7%`) | `0%` (`77.8%`) | `0%` (`78.9%`) | `75%` (`96.2%`) | `25%` (`85.0%`) |
+| **`8,192`** | `25%` (`84.2%`) | `25%` (`87.0%`) | `25%` (`85.0%`) | `0%` (`78.9%`) | `25%` (`86.4%`) |
 
 **`SmolPHOTON-360M-longctx` (`K = 4`, trained at `T = 2,048`):**
 
@@ -250,8 +270,10 @@ Two independent held-out key-value passcodes are planted at `~20%` (Fact 1) and 
 | `360M` | `SmolPHOTON-360M` v2 (`T=512`) `K=4` | `93.8%` / `0%` / `0%` | `271.27` / `3.1%` / `0.0%` | `68.8%` / `0%` / `0%` | `219.59` / `6.0%` / `0.0%` |
 | `360M` | **`SmolPHOTON-360M-longctx` `K=4`** | **`100%` / `100%` / `100%`** | **`1.47`** / **`96.3%`** / **`75.0%`** (`75.0%` / `93.8%`) | `37.5%` / `93.8%` / `31.3%` | `35.69` / `41.9%` / `0.0%` (`0%` / `50.0%`) |
 | `360M` | `SmolPHOTON-360M-longctx` `K=0` (abl.) | `0%` / `0%` / `0%` | `186.58` / `4.9%` / `0.0%` | `0%` / `0%` / `0%` | `144.11` / `4.8%` / `0.0%` |
-| `1.7B` | Vanilla `SmolLM2-1.7B` | `—` | `1.68` / `87.7%` / **`18.8%`** (`43.8%` / `31.3%`) | `—` | **`1.66`** / **`89.2%`** / **`18.8%`** (`43.8%` / `43.8%`) |
-| `1.7B` | `SmolPHOTON-1.7B` v2 (`T=512`) `K=4` | `93.8%` / `0%` / `0%` | `85.97` / `12.3%` / `0.0%` | `75.0%` / `6.3%` / `6.3%` | `119.79` / `10.2%` / `0.0%` |
+| `1.7B` | Vanilla `SmolLM2-1.7B` | `—` | `1.68` / `87.7%` / `18.8%` (`43.8%` / `31.3%`) | `—` | **`1.66`** / **`89.2%`** / **`18.8%`** (`43.8%` / `43.8%`) |
+| `1.7B` | `SmolPHOTON-1.7B` (`T=512`, pre-longctx) `K=4` | `93.8%` / `0%` / `0%` | `85.97` / `12.3%` / `0.0%` | `75.0%` / `6.3%` / `6.3%` | `119.79` / `10.2%` / `0.0%` |
+| `1.7B` | **`SmolPHOTON-1.7B` (`T=2,048`) `K=4`** | **`100%` / `100%` / `100%`** | **`1.22`** / **`96.9%`** / **`81.3%`** (`93.8%` / `87.5%`) | `62.5%` / `93.8%` / `56.3%` | `7.70` / `60.5%` / `0.0%` (`0%` / `87.5%`) |
+| `1.7B` | `SmolPHOTON-1.7B` (`T=2,048`) `K=0` (abl.) | `0%` / `0%` / `0%` | `92.99` / `6.2%` / `0.0%` | `0%` / `0%` / `0%` | `71.21` / `8.4%` / `0.0%` |
 
 ---
 
@@ -268,7 +290,8 @@ Exact FP32 token-only PPL evaluated over the identical `16,384`-token held-out W
 | `360M` | `SmolPHOTON-360M` v2 (`T=512`) `K=4` / `K=0` | `36.923` / `37.463` | `36.356` / `36.830` | `36.350` / `36.696` | Yes |
 | `360M` | **`SmolPHOTON-360M-longctx` `K=4` / `K=0`** | **`31.535`** / `32.346` | **`30.939`** / `31.736` | **`31.051`** / `31.582` | `1K→2K` (`K=0` mono.) |
 | `1.7B` | Vanilla `SmolLM2-1.7B` | `6.817` | `6.240` | **`5.897`** | Yes (`-0.920`) |
-| `1.7B` | `SmolPHOTON-1.7B` v2 (`T=512`) `K=4` / `K=0` | `34.987` / `42.748` | `34.506` / `42.980` | `34.615` / `42.923` | `1K→2K` (`K=4` `-8.3` vs `K=0`) |
+| `1.7B` | `SmolPHOTON-1.7B` (`T=512`, pre-longctx) `K=4` / `K=0` | `34.987` / `42.748` | `34.506` / `42.980` | `34.615` / `42.923` | `1K→2K` (`K=4` `-8.3` vs `K=0`) |
+| `1.7B` | **`SmolPHOTON-1.7B` (`T=2,048`) `K=4` / `K=0`** | **`23.598`** / `29.276` | **`23.101`** / `29.339` | **`22.952`** / `29.374` | **Yes (`-0.646`, `K=4` `-6.42` vs `K=0`)** |
 
 ---
 
@@ -283,16 +306,23 @@ To break the `full_exact = 0%` ceiling without degrading language modeling, we e
 | Checkpoint (`zig-out/models/`, `is_synthetic_fixture=false`) | Continuation Run (`T=2,048` BF16-NAX) | `val_ppl_64` | `val_ppl_512` `K=4` / `K=0` (`no_coarse`) | `T=512` 64-Trial Needle `full` / `tok` / `ppl` | `192`-tok `RecGen` Drift (`5`-tok / `160`-tok) | CLI `parity` `K=4` (`216`-tok, `0` lower) | SHA-256 Prefix |
 |---|---|---:|---|---|---|---|---|
 | **`smolphoton-135m-longctx.rfrt`** (`165.6M` params) | `+25.38M` tok (`84.60M` cum.), `3,100` steps `B=4`, `9,702 tok/s`, `43.6 min`, `20.23 GB` | **`59.171`** (was `62.971`) | **`35.379`** / `35.685` (`52.495`, `+48.4%`) | **`32.81%`** (`21/64`, vs `7.81%` Van. `135M`) / `46.81%` / `33.74` | **`100.0%`** (`KL=0.0000`) / **`100.0%`** (`KL=0.0000`) | **PASS `3.24e-5`** (`16/16`) | `b311a69c...` |
-| **`smolphoton-360m-longctx.rfrt`** (`428.4M` params) | `+11.26M` tok (`23.52M` cum.), `2,750` steps `B=2`, `4,751 tok/s`, `39.5 min`, `23.07 GB` | **`59.807`** (was `66.411`) | **`34.387`** (all-time record; was `39.776`) / `35.022` (`43.200`, `+25.6%`) | **`20.31%`** (`13/64`, vs `18.75%` Van. `360M`) / `62.31%` / `6.40` | **`100.0%`** (`KL=0.0000`) / **`100.0%`** (`KL=0.0002`) | **PASS `4.58e-5`** (`16/16`) | `7f908df7...` |
+| **`smolphoton-360m-longctx.rfrt`** (`428.4M` params) | `+11.26M` tok (`23.52M` cum.), `2,750` steps `B=2`, `4,751 tok/s`, `39.5 min`, `23.07 GB` | **`59.807`** (was `66.411`) | **`34.387`** (was `39.776`) / `35.022` (`43.200`, `+25.6%`) | **`20.31%`** (`13/64`, vs `18.75%` Van. `360M`) / `62.31%` / `6.40` | **`100.0%`** (`KL=0.0000`) / **`100.0%`** (`KL=0.0002`) | **PASS `4.58e-5`** (`16/16`) | `7f908df7...` |
+| **`smolphoton-1.7b.rfrt`** (`1,871.3M` params) | `+20.47M` tok (`27.42M` cum.), `5,000` steps `B=2`, `1,720 tok/s`, `198.4 min`, `66.86 GiB` | **`46.409`** (all-time record; was `60.976`) | **`25.533`** (all-time record; was `37.466`) / `30.363` (`30.066`, `+17.75%`) | **`35.94%`** (`23/64`, vs `39.06%` Van. `1.7B`) / **`78.72%`** / **`3.01`** | **`100.0%`** (`KL=0.0000`) / `76.6%` (`cos_d=0.0000`, `div=147`) | **PASS `4.77e-5`** (`179`-tok, `16/16`) | `bded7164...` |
 
-### 8.2 Live Standalone `./zig-out/bin/refract` `2K–4K` Verbatim Recall Demos (`i8-nax16` + `kv-i8`, `RecGen`, `--release-lower-encoders`)
+### 8.2 Live Standalone `./zig-out/bin/refract` `2K–7.5K` Verbatim Recall Demos (`i8-nax16` + `kv-i8`, `RecGen`, `--release-lower-encoders`)
 
-| Model | Prompt Length & Needle (`~50%` Depth) | Arm | Live Greedy Output (`--temp 0`) | Prefill (`tok/s` / TTFT) | Decode (`tok/s`) | Live GPU `driver` | Lower Disp. |
+| Model | Prompt Length & Needle | Arm | Live Greedy Output (`--temp 0`) | Prefill (`tok/s` / TTFT) | Decode (`tok/s`) | Live GPU `driver` | Lower Disp. |
 |---|---:|---|---|---:|---:|---:|---:|
-| **`SmolPHOTON-135M-longctx`** | `2,061` tok (`OrbitCode is H8R3N6.`) | **`K=4`** | **`H8R3N6`** (`H8R3N6N6N.`) | `19,574.7` (`105.3 ms`) | **`784.0`** | `229.5 MB` | `0` |
-| **`SmolPHOTON-360M-longctx`** | `2,064` tok (`VaultKey is K7M4Q9.`) | **`K=4`** | **`K7M4Q9.`** (exact) | `9,177.0` (`224.9 ms`) | **`629.6`** | `497.5 MB` (`-137.3 MB`) | `0` |
+| **`SmolPHOTON-135M-longctx`** | `2,061` tok (`OrbitCode is H8R3N6.`, `~50%`) | **`K=4`** | **`H8R3N6`** (`H8R3N6N6N.`) | `19,574.7` (`105.3 ms`) | **`784.0`** | `229.5 MB` | `0` |
+| **`SmolPHOTON-360M-longctx`** | `2,064` tok (`VaultKey is K7M4Q9.`, `~50%`) | **`K=4`** | **`K7M4Q9.`** (exact) | `9,177.0` (`224.9 ms`) | **`629.6`** | `497.5 MB` (`-137.3 MB`) | `0` |
 | **`SmolPHOTON-360M-longctx`** | `4,087` tok (`EchoSeal is M9D5T2.`, `2×` extrap.) | **`K=4`** | **`M9D5T2.`** (exact) | **`17,752.5`** (`230.2 ms`) | **`546.2`** | `497.5 MB` (`-137.3 MB`) | `0` |
 | **`SmolPHOTON-360M-longctx`** | `4,087` tok (`EchoSeal is M9D5T2.`, identical) | `K=0` (abl.) | `10000000000` (miss) | `18,415.7` (`221.9 ms`) | `652.1` | `489.0 MB` (`-137.3 MB`) | `0` |
+| **`SmolPHOTON-1.7B`** | `2,529` tok (`VaultKey is K7M4Q9.`, `~50%`, default CLI) | **`K=4`** | **`K7M4Q9.`** (exact) | **`16,362.9`** (`154.6 ms`) | **`535.1`** | `1,805.6 MB` (`-557.6 MB`) | `0` |
+| **`SmolPHOTON-1.7B`** | `2,529` tok (`VaultKey is K7M4Q9.`, identical) | `K=0` (abl.) | `VXKXX.` (miss) | `17,798.3` (`142.1 ms`) | `544.3` | `1,778.9 MB` (`-557.6 MB`) | `0` |
+| **`SmolPHOTON-1.7B`** | `3,883` tok (`EchoSeal is M9D5T2.`, `~2×` extrap., default CLI) | **`K=4`** | **`M9D5T2.`** (exact) | **`20,785.4`** (`186.8 ms`) | **`540.9`** | `1,805.6 MB` (`-557.6 MB`) | `0` |
+| **`SmolPHOTON-1.7B`** | `3,883` tok (`EchoSeal is M9D5T2.`, identical) | `K=0` (abl.) | `344XZG.` (miss) | `23,461.9` (`165.5 ms`) | `552.8` | `1,778.9 MB` (`-557.6 MB`) | `0` |
+| **`SmolPHOTON-1.7B`** | `7,499` tok (`OrbitCode is H8R3N6.`, `~3.7×` extrap., default CLI) | **`K=4`** | **`H8R3N6.`** (exact) | **`28,723.0`** (`261.1 ms`) | **`534.2`** | `1,805.6 MB` (`-557.6 MB`) | `0` |
+| **`SmolPHOTON-1.7B`** | `7,499` tok (`OrbitCode is H8R3N6.`, identical) | `K=0` (abl.) | `488888.` (miss) | `30,722.3` (`244.1 ms`) | `546.3` | `1,778.9 MB` (`-557.6 MB`) | `0` |
 
 ### 8.3 Tier 2 Inference & Training Bugs Found and Fixed
 
@@ -303,5 +333,5 @@ To break the `full_exact = 0%` ceiling without degrading language modeling, we e
 
 ### 8.4 Honest Scope & Remaining Limitations
 
-- **Extrapolation Beyond `T = 2,048`:** At `2×` extrapolation (`4K`), single-needle `full_exact` holds strong (`40.0%` on `360M-longctx`, beating Vanilla `360M`'s `30.0%` and `1.7B`'s `25.0%`), but on `4K` 2-Fact Multi-Needle, Fact 1 (`~20%` depth, `~3,200` tokens back) drops to `25%–37.5%` routing hit (`both_full = 0.0%`). At `4×` extrapolation (`8K`), `full_exact` drops to `5.0%` (`135M`) / `15.0%` (`360M`) with `0%` on early `10%–50%` depths. Extending training sequence length to `T = 4,096–8,192` is the natural next step for flat `8K` generalization.
-- **General Language-Modeling Gap:** While `T = 2,048` continuation cut `SmolPHOTON-360M` Long-Doc PPL from `36.36 -> 30.94` and set a new Refract `val_ppl_512` record (`34.387`), 2T–11T-token Vanilla `SmolLM2` still leads by `3–5×` on general WikiText-2 Long-Doc PPL (`5.90–10.84` vs `30.94–32.23`) under our `23.5M–84.6M` single-M5-Max token budget.
+- **Extrapolation Beyond `T = 2,048`:** At `2K` in-distribution, `SmolPHOTON-1.7B` hits **`75.0%` single-needle `full_exact`** (`94.9%` `tok`, `1.28` PPL, `100%` hit) and **`81.3%` 2-Fact Multi-Needle `both_full`** (`96.9%` `tok`, `1.22` PPL, `100%` `both_hit`), decisively beating Vanilla `SmolLM2-1.7B` (`20.0%` / `18.8%`). At `2×`–`4×` extrapolation (`4K`/`8K`), `1.7B` keeps `95%`/`90%` routing hit and slashes `8K` needle PPL `13.9×` (`108.48 -> 7.81`, `60.2%` `tok`, `15.0%` `full_exact`, `87.5%` Fact-2 exact at `4K`), though early `10%–30%` depths and `4K` Fact-1 (`~3,200` tok back, `both_full = 0.0%`) still drop off beyond the `T = 2,048` training horizon. Extending training sequence length to `T = 4,096–8,192` is the natural next step for flat `8K` generalization.
+- **General Language-Modeling Gap:** While `T = 2,048` continuation cut `SmolPHOTON-1.7B` Long-Doc PPL by **`-33.7%`** (`34.62 -> 22.95`, strictly monotonic `23.60 -> 23.10 -> 22.95`) and set new all-time Refract records (`val_ppl_64 = 46.409`, `val_ppl_512 = 25.533`), 2T–11T-token Vanilla `SmolLM2` still leads by `3–4×` on general WikiText-2 Long-Doc PPL (`5.90–10.84` vs `22.95–32.23`) under our `23.5M–84.6M` single-M5-Max token budget.
