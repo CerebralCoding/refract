@@ -52,6 +52,13 @@ pub const SMOLPHOTON_1_7B_L2_U6_ADAPTER_PARAMS: u64 = 59_273_220;
 /// Exact `SmolPHOTON-1.7B-L2-U6` lower-encoder parameter count released in RecGen (`enc_embed` + `enc[1]`).
 pub const SMOLPHOTON_1_7B_L2_U6_LOWER_ENCODER_PARAMS: u64 = 427_845_632;
 
+/// Exact zero-drop `SmolPHOTON-3B-L2-U9` parameter count (36 layers = 4 stacks x 9 layers + 128/4 Indexer = +524,292).
+pub const SMOLPHOTON_3B_L2_U9_EXACT_PARAMS: u64 = 3_437_539_332;
+/// Exact `SmolPHOTON-3B-L2-U9` Arm B frozen-backbone adapter trainable parameter count (including Lightning Indexer).
+pub const SMOLPHOTON_3B_L2_U9_ADAPTER_PARAMS: u64 = 99_774_468;
+/// Exact `SmolPHOTON-3B-L2-U9` lower-encoder parameter count released in RecGen (`enc_embed` + `enc[1]`).
+pub const SMOLPHOTON_3B_L2_U9_LOWER_ENCODER_PARAMS: u64 = 768_776_192;
+
 /// Canonical `SmolPHOTON-L2-U7` configuration (`L=2, C=[4,4], R=[2,2], D_0_enc=144, D=576, d_ff=1536, 9/3 GQA, n_layers=7`).
 pub fn smolPhotonL2U7Config() PhotonConfig {
     return PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
@@ -128,12 +135,37 @@ pub fn smolPhoton1_7BL2U6Config() PhotonConfig {
     }) catch unreachable;
 }
 
+/// Canonical zero-drop `SmolPHOTON-3B-L2-U9` configuration derived from `HuggingFaceTB/SmolLM3-3B`
+/// (`L=2, C=[4,4], R=[2,2], D_0_enc=512, D=2048, d_ff=11008, 16:4 GQA, head_dim=128, V=128256, n_layers=9/stack = 36L`).
+pub fn smolPhoton3BL2U9Config() PhotonConfig {
+    return PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
+        .vocab_size = 128256,
+        .d_0_enc = 512,
+        .d_model = 2048,
+        .d_ff = 11008,
+        .n_heads = 16,
+        .n_kv_heads = 4,
+        .head_dim = 128,
+        .n_layers = 9,
+        .rope_theta = 5000000.0,
+        .norm_eps = 1e-6,
+        .level1_chunker_type = .concat,
+        .chunker_type = .rmsnorm_linear,
+        .start_latent_mode = .learned,
+        .local_swa_window = 128,
+        .sparse_recall_top_k = 4,
+        .lightning_indexer_dim = 128,
+        .lightning_indexer_heads = 4,
+    }) catch unreachable;
+}
+
 pub const ConversionPreset = enum {
     auto,
     smol135m,
     smol135m_l1,
     smol360m,
     smol1_7b,
+    smol3b,
 
     pub fn parse(text: []const u8) ?ConversionPreset {
         if (std.mem.eql(u8, text, "auto")) return .auto;
@@ -141,6 +173,7 @@ pub const ConversionPreset = enum {
         if (std.mem.eql(u8, text, "smol135m-l1")) return .smol135m_l1;
         if (std.mem.eql(u8, text, "smol360m")) return .smol360m;
         if (std.mem.eql(u8, text, "smol1.7b") or std.mem.eql(u8, text, "smol1700m")) return .smol1_7b;
+        if (std.mem.eql(u8, text, "smol3b") or std.mem.eql(u8, text, "smol3000m")) return .smol3b;
         return null;
     }
 
@@ -151,6 +184,7 @@ pub const ConversionPreset = enum {
             .smol135m_l1 => "smol135m-l1",
             .smol360m => "smol360m",
             .smol1_7b => "smol1.7b",
+            .smol3b => "smol3b",
         };
     }
 };
@@ -263,6 +297,21 @@ pub fn resolveTargetSpecWithLayerMap(
                 .file_prefix = if (layer_map_mode == .unet) "smolphoton-1.7b-l2-u6-unet" else "smolphoton-1.7b-l2-u6",
             };
         },
+        .smol3b => {
+            if (!teacher_cfg.isSmolLm3_3B()) return error.IncompatibleDimensions;
+            const target_cfg = smolPhoton3BL2U9Config();
+            const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, target_cfg.n_layers, 2, layer_map_mode);
+            return .{
+                .resolved_preset = .smol3b,
+                .target_cfg = target_cfg,
+                .mapping = mapping,
+                .dropped_layers = mapping.droppedLayers(teacher_cfg.n_layers),
+                .top_enc_teacher_layer = mapping.topEncoderTeacherLayer(),
+                .teacher_label = "SmolLM3-3B",
+                .target_label = if (layer_map_mode == .unet) "SmolPHOTON-3B-L2-U9-UNet" else "SmolPHOTON-3B-L2-U9",
+                .file_prefix = if (layer_map_mode == .unet) "smolphoton-3b-l2-u9-unet" else "smolphoton-3b-l2-u9",
+            };
+        },
         .auto => {
             if (teacher_cfg.isSmolLm2_135M()) {
                 return resolveTargetSpecWithLayerMap(teacher_cfg, .smol135m, layer_map_mode);
@@ -272,6 +321,9 @@ pub fn resolveTargetSpecWithLayerMap(
             }
             if (teacher_cfg.isSmolLm2_1_7B()) {
                 return resolveTargetSpecWithLayerMap(teacher_cfg, .smol1_7b, layer_map_mode);
+            }
+            if (teacher_cfg.isSmolLm3_3B()) {
+                return resolveTargetSpecWithLayerMap(teacher_cfg, .smol3b, layer_map_mode);
             }
             const n_per_stack = teacher_cfg.n_layers / 4;
             const target_cfg = try buildL2TargetConfig(teacher_cfg, n_per_stack, 4, 4, 2, 2);

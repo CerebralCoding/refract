@@ -54,6 +54,7 @@ const CliOptions = struct {
     needle_eval_trials: usize = 64,
     needle_mix_ratio: f32 = 0.0,
     needle_answer_weight: f32 = 1.0,
+    chat_mix_ratio: f32 = 0.0,
     ridge_init: bool = false,
     ridge_windows: usize = 64,
     ridge_lambda: f64 = 0.01,
@@ -61,6 +62,7 @@ const CliOptions = struct {
     stage0_lr: f32 = 1.5e-3,
     stage0_aux_weight: f32 = 0.05,
     kl_mode: metal_distill.KlMode = .topk64,
+    kl_topk: usize = calibrate.DISTILL_TOP_K,
     seq_len: usize = 128,
     eval_seq_len: usize = 64,
     batch_size: usize = 16,
@@ -87,6 +89,8 @@ const CliOptions = struct {
     long_eval_seq_len: usize = 512,
     long_drift_tokens: usize = 192,
     eval_only: bool = false,
+    no_export: bool = false,
+    verify_teacher_parity: bool = false,
     log_every: usize = 0,
     eval_every: usize = 0,
     gen_tokens: usize = 48,
@@ -203,6 +207,11 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             if (i >= args.len) return error.InvalidArguments;
             opts.needle_answer_weight = try std.fmt.parseFloat(f32, args[i]);
             if (!std.math.isFinite(opts.needle_answer_weight) or opts.needle_answer_weight < 1.0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--chat-mix-ratio")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.chat_mix_ratio = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(opts.chat_mix_ratio) or opts.chat_mix_ratio < 0.0 or opts.chat_mix_ratio >= 1.0) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--ridge-init")) {
             opts.ridge_init = true;
         } else if (std.mem.eql(u8, arg, "--ridge-windows")) {
@@ -229,6 +238,11 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.kl_mode = metal_distill.KlMode.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--topk")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.kl_topk = try std.fmt.parseInt(usize, args[i], 10);
+            if (opts.kl_topk == 0 or opts.kl_topk > 64) return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--seq-len")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -328,6 +342,10 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.long_drift_tokens = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--eval-only")) {
             opts.eval_only = true;
+        } else if (std.mem.eql(u8, arg, "--no-export")) {
+            opts.no_export = true;
+        } else if (std.mem.eql(u8, arg, "--verify-teacher-parity")) {
+            opts.verify_teacher_parity = true;
         } else if (std.mem.eql(u8, arg, "--log-every")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -379,6 +397,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
     if (opts.eval_seq_len < 16 or opts.eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.long_eval_seq_len < 16 or opts.long_eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.batch_size == 0) return error.InvalidArguments;
+    if (opts.needle_mix_ratio + opts.chat_mix_ratio >= 1.0) return error.InvalidArguments;
     if ((opts.resume_path != null or opts.stage0_steps > 0) and !opts.phase1_steps_explicit) {
         opts.phase1_steps = 0;
     }
@@ -841,7 +860,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_fw.interface;
 
     const opts = parseArgs(args) catch {
-        try out.writeAll("Usage: refract-convert [--backend <metal|cpu>] [--preset <auto|smol135m|smol360m|smol1.7b>] [--hf-dir <dir>] [--corpus-dir <dir>] [--val-corpus-dir <dir>] [--out-dir <dir>] [--out-name <file>] [--seq-len <T>] [--batch-size <B>] [--phase1-steps <N>] [--phase2-steps <N>]\n");
+        try out.writeAll("Usage: refract-convert [--backend <metal|cpu>] [--preset <auto|smol135m|smol360m|smol1.7b|smol3b>] [--hf-dir <dir>] [--corpus-dir <dir>] [--val-corpus-dir <dir>] [--out-dir <dir>] [--out-name <file>] [--seq-len <T>] [--batch-size <B>] [--phase1-steps <N>] [--phase2-steps <N>]\n");
         try out.flush();
         std.process.exit(2);
     } orelse {
@@ -855,7 +874,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --backend <metal|cpu>          Execution backend (default: metal)
             \\  --train-precision <bf16-nax|f32>  Metal training precision (default: bf16-nax, auto-fallback to f32)
             \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT checkpoint
-            \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b>  Target PHOTON preset (default: auto)
+            \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b|smol3b>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet>  L=2 teacher layer map (default: sequential)
             \\  --swa-window <W>               dec[1] split-region SWA window (required > 0; default: 128)
             \\  --sparse-recall-k <K>          Lightning-Indexer-routed sparse fine-block recall top-K (1..64; default: 4; 0 allowed for eval ablation)
@@ -863,6 +882,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --needle-eval-trials <N>       Number of held-out needle trials (default: 64)
             \\  --needle-mix-ratio <F>         Mix fraction F in [0, 1) of synthetic long-range verbatim copy windows into training (default: 0.0)
             \\  --needle-answer-weight <F>     Per-token CE/KL loss multiplier on verbatim needle answer spans (default: 1.0)
+            \\  --chat-mix-ratio <F>           Mix fraction F in [0, 1) of multi-turn ChatML + XML tool-calling windows into training (default: 0.0)
             \\  --ridge-init                   Run closed-form FP64 Cholesky Ridge Regression adapter init before SGD
             \\  --ridge-windows <N>            Calibration windows for --ridge-init (default: 64)
             \\  --ridge-lambda <F>             Relative ridge regularization for --ridge-init (default: 0.01)
@@ -871,7 +891,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --stage0-aux-weight <F>        Stage-0 intermediate stack tap alignment weight (default: 0.05)
             \\  --stage1-steps <M>             Stage-1 end-to-end CE + KL steps (alias for --phase2-steps)
             \\  --stage1-lr <F>                Stage-1 peak adapter LR (alias for --phase2-lr)
-            \\  --kl-mode <topk64|full>        Online GPU KL mode (default: topk64)
+            \\  --kl-mode <topk|topk64|full>   Online GPU KL mode (default: topk64)
+            \\  --topk <K>                     Top-K count in 1..64 for --kl-mode topk/topk64 (default: 64)
             \\  --hf-dir <dir>                 HF teacher directory (config.json, tokenizer.json, model.safetensors)
             \\  --corpus-dir <dir>             Training corpus directory (train_*.json)
             \\  --val-corpus-dir <dir>         Held-out validation directory (val_*.json; default: --corpus-dir)
@@ -906,6 +927,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --long-eval-seq-len <T>        Long-context eval window length divisible by 16 (default: 512)
             \\  --long-drift-tokens <K>        Rollout steps for long RecGen drift audit (default: 192)
             \\  --eval-only                    Evaluate --resume checkpoint (including --long-eval) without training or exporting
+            \\  --no-export                    Skip writing final RFRT checkpoint to disk (smoke/benchmark runs)
+            \\  --verify-teacher-parity        Run exact FP32 CPU vs Metal teacher parity check (logits <= 1e-4, 16/16 greedy tokens) and exit
             \\  --log-every <N>                Log interval in steps (0 = auto)
             \\  --eval-every <N>               Mid-training held-out validation PPL eval interval (0 = end only)
             \\  --bench-speedup                Measure exact 1-step CPU vs Metal FP32 vs BF16-NAX speedup before training
@@ -973,10 +996,12 @@ pub fn main(init: std.process.Init) !void {
     var tok = try model.BpeTokenizer.openFile(gpa, hf_dir, io, "tokenizer.json");
     defer tok.deinit();
 
-    var t_weights = try teacher.TeacherWeights.loadFromDir(gpa, io, opts.hf_dir);
-    defer t_weights.deinit();
+    var t_weights_opt: ?teacher.TeacherWeights = try teacher.TeacherWeights.loadFromDir(gpa, io, opts.hf_dir);
+    defer if (t_weights_opt) |*tw| tw.deinit();
+    const t_cfg = t_weights_opt.?.config;
+    const t_total_params = t_weights_opt.?.totalParams();
 
-    const spec = try conv_init.resolveTargetSpecWithLayerMap(t_weights.config, opts.preset, opts.layer_map);
+    const spec = try conv_init.resolveTargetSpecWithLayerMap(t_cfg, opts.preset, opts.layer_map);
     var target_cfg = spec.target_cfg;
     target_cfg.local_swa_window = opts.swa_window;
     target_cfg.lightning_indexer_dim = opts.indexer_dim;
@@ -985,7 +1010,129 @@ pub fn main(init: std.process.Init) !void {
         target_cfg.sparse_recall_top_k = opts.sparse_recall_k;
     }
     try target_cfg.validate();
-    const max_seq_len_u32: u32 = @intCast(t_weights.config.max_position_embeddings);
+    const max_seq_len_u32: u32 = @intCast(t_cfg.max_position_embeddings);
+
+    if (opts.verify_teacher_parity) {
+        if (opts.backend != .metal) return error.InvalidArguments;
+        var dev_p = try metal.Device.initDefault();
+        defer dev_p.deinit();
+        var tk_p = try metal.TrainKernelLib.init(&dev_p);
+        defer tk_p.deinit();
+        var pk_p = try metal.PhotonKernelLib.init(&dev_p);
+        defer pk_p.deinit();
+
+        const p_ids = try tok.encode(gpa, opts.prompt);
+        defer gpa.free(p_ids);
+        const v_size = t_cfg.vocab_size;
+        const n_steps: usize = 16;
+
+        var max_diff: f32 = 0.0;
+        var max_diff_tok: usize = 0;
+        var max_diff_ref: f32 = 0.0;
+        var max_step_diff: f32 = 0.0;
+        var match_count: usize = 0;
+        var gpu_gen = try gpa.alloc(u32, n_steps);
+        defer gpa.free(gpu_gen);
+
+        {
+            var tr_f32 = try metal_distill.MetalTeacherRunner.initWithPrecision(
+                gpa,
+                &dev_p,
+                &tk_p,
+                &pk_p,
+                null,
+                &t_weights_opt.?,
+                .f32,
+            );
+            defer tr_f32.deinit();
+
+            const cpu_logits = try gpa.alloc(f32, p_ids.len * v_size);
+            defer gpa.free(cpu_logits);
+            try teacher.forwardLogits(gpa, &t_weights_opt.?, p_ids, cpu_logits, num_threads);
+
+            const gpu_logits_view = try tr_f32.forwardBatchLogits(&.{p_ids});
+            for (cpu_logits, gpu_logits_view.data, 0..) |c, g, idx| {
+                const d = @abs(c - g);
+                if (d > max_diff) {
+                    max_diff = d;
+                    max_diff_tok = idx / v_size;
+                    max_diff_ref = c;
+                }
+            }
+
+            const cpu_gen = try teacher.generateGreedy(gpa, &t_weights_opt.?, p_ids, n_steps, null, num_threads);
+            defer gpa.free(cpu_gen);
+
+            var cur_seq: std.ArrayList(u32) = .empty;
+            defer cur_seq.deinit(gpa);
+            try cur_seq.appendSlice(gpa, p_ids);
+            max_step_diff = max_diff;
+            for (0..n_steps) |si| {
+                const lv = try tr_f32.forwardBatchLogits(&.{cur_seq.items});
+                const last_row = lv.data[(cur_seq.items.len - 1) * v_size ..][0..v_size];
+                var best_idx: usize = 0;
+                var best_val: f32 = -std.math.inf(f32);
+                for (last_row, 0..) |val, vi| {
+                    if (val > best_val) {
+                        best_val = val;
+                        best_idx = vi;
+                    }
+                }
+                gpu_gen[si] = @intCast(best_idx);
+                try cur_seq.append(gpa, gpu_gen[si]);
+            }
+            const final_cpu = try gpa.alloc(f32, cur_seq.items.len * v_size);
+            defer gpa.free(final_cpu);
+            try teacher.forwardLogits(gpa, &t_weights_opt.?, cur_seq.items, final_cpu, num_threads);
+            const final_gpu = try tr_f32.forwardBatchLogits(&.{cur_seq.items});
+            for (final_cpu, final_gpu.data) |c, g| {
+                const d = @abs(c - g);
+                if (d > max_step_diff) max_step_diff = d;
+            }
+
+            for (cpu_gen, gpu_gen) |ct, gt| {
+                if (ct == gt) match_count += 1;
+            }
+        }
+        const gen_text = try tok.decode(gpa, gpu_gen);
+        defer gpa.free(gen_text);
+
+        try out.print("=== Real FP32 CPU-vs-Metal Teacher Parity ({s}) ===\n", .{spec.teacher_label});
+        try out.print("  params={d} layers={d} no_rope_layers={} head_dim={d} gqa={d}:{d} vocab={d} rope_theta={d:.0} norm_eps={e:.1}\n", .{
+            t_total_params,
+            t_cfg.n_layers,
+            t_cfg.hasNoRopeLayers(),
+            t_cfg.head_dim,
+            t_cfg.n_heads,
+            t_cfg.n_kv_heads,
+            t_cfg.vocab_size,
+            t_cfg.rope_theta,
+            t_cfg.norm_eps,
+        });
+        try out.print("  prompt_tokens={d} prompt_max_abs_diff={e:.3} (tok={d}, ref={d:.3}) rollout_max_abs_diff={e:.3} greedy_match={d}/{d}\n", .{
+            p_ids.len,
+            max_diff,
+            max_diff_tok,
+            max_diff_ref,
+            max_step_diff,
+            match_count,
+            n_steps,
+        });
+        try out.writeAll("  greedy_16_text: \"");
+        try printEscaped(out, opts.prompt);
+        try printEscaped(out, gen_text);
+        try out.writeAll("\"\n");
+        try out.print("  metal_accounting: live_buffers={d} peak_allocated={d} B ({d:.2} GiB)\n", .{
+            dev_p.accounting.live_buffer_count,
+            dev_p.accounting.peak_allocated_bytes,
+            @as(f64, @floatFromInt(dev_p.accounting.peak_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
+        });
+        try out.flush();
+        if (max_step_diff > 1e-4 or match_count != n_steps) {
+            return error.ParityMismatch;
+        }
+        return;
+    }
 
     // Initialize Metal Device & Kernels when backend == .metal
     var metal_dev: ?metal.Device = null;
@@ -1011,7 +1158,7 @@ pub fn main(init: std.process.Init) !void {
             &train_kernels.?,
             &photon_kernels.?,
             null,
-            &t_weights,
+            &t_weights_opt.?,
             effective_precision,
         );
     }
@@ -1045,7 +1192,7 @@ pub fn main(init: std.process.Init) !void {
         val_corpus_dir,
         opts.out_dir,
     });
-    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} sparse_recall_k={d} indexer={d}/{d}(w_n={d:.2},w_p={d:.2},lr={d:.1}x) needle_mix={d:.2}(ans_w={d:.1}x) ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s} rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
+    try out.print("seq_len={d} eval_seq_len={d} batch={d} layer_map={s} swa_window={d} sparse_recall_k={d} indexer={d}/{d}(w_n={d:.2},w_p={d:.2},lr={d:.1}x) needle_mix={d:.2}(ans_w={d:.1}x) chat_mix={d:.2} ridge_init={} stage0_steps={d} phase1_steps={d} stage1_steps={d} kl_mode={s}(topk={d}) rec_mode={s} rec_ema={d:.4} rec_sched_p={d:.2} unfreeze_vocab={} alpha={d:.2} ce={d:.2} kl={d:.2} tau={d:.1} seed={d}\n", .{
         opts.seq_len,
         opts.eval_seq_len,
         opts.batch_size,
@@ -1059,11 +1206,13 @@ pub fn main(init: std.process.Init) !void {
         opts.indexer_lr_scale,
         opts.needle_mix_ratio,
         opts.needle_answer_weight,
+        opts.chat_mix_ratio,
         opts.ridge_init,
         opts.stage0_steps,
         opts.phase1_steps,
         opts.phase2_steps,
         opts.kl_mode.name(),
+        opts.kl_topk,
         opts.rec_loss_mode.name(),
         opts.rec_ema_decay,
         opts.rec_scheduled_p,
@@ -1114,13 +1263,13 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.print("[1/5] Loaded {s} teacher ({d} params, {d} layers, D={d}, d_ff={d}, GQA={d}/{d}, V={d}) + BPE tokenizer ({d} vocab) in {d:.2}s\n", .{
         spec.teacher_label,
-        t_weights.totalParams(),
-        t_weights.config.n_layers,
-        t_weights.config.d_model,
-        t_weights.config.d_ff,
-        t_weights.config.n_heads,
-        t_weights.config.n_kv_heads,
-        t_weights.config.vocab_size,
+        t_total_params,
+        t_cfg.n_layers,
+        t_cfg.d_model,
+        t_cfg.d_ff,
+        t_cfg.n_heads,
+        t_cfg.n_kv_heads,
+        t_cfg.vocab_size,
         tok.vocabSize(),
         formatSec(nowNs() -| t_load_start),
     });
@@ -1155,139 +1304,172 @@ pub fn main(init: std.process.Init) !void {
     };
     var long_multi_set: ?metal_distill.MultiNeedleTrialSet = null;
     defer if (long_multi_set) |*ms| ms.deinit();
+    var chat_train_set: ?metal_distill.ChatDistillWindowSet = null;
+    defer if (chat_train_set) |*cs| cs.deinit();
     var total_needle_added: usize = 0;
     var total_multi_added: usize = 0;
+    var total_chat_added: usize = 0;
     var mixed_train_windows: ?[][]const u32 = null;
     defer if (mixed_train_windows) |mw| gpa.free(mw);
     var train_needle_targets_owned: ?[]?metal_distill.NeedleSupervisionTarget = null;
     defer if (train_needle_targets_owned) |nt| gpa.free(nt);
 
-    const train_windows: []const []const u32 = if (!opts.eval_only and opts.needle_mix_ratio > 0.0 and base_train_windows.len > 0) blk_mix: {
-        const ratio_f64: f64 = @floatCast(opts.needle_mix_ratio);
-        const raw_n: usize = @max(1, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(base_train_windows.len)) * ratio_f64 / (1.0 - ratio_f64)))));
-        const n_needle = @min(raw_n, 16384);
+    const train_windows: []const []const u32 = if (!opts.eval_only and (opts.needle_mix_ratio > 0.0 or opts.chat_mix_ratio > 0.0) and base_train_windows.len > 0) blk_mix: {
+        const r_needle: f64 = @floatCast(opts.needle_mix_ratio);
+        const r_chat: f64 = @floatCast(opts.chat_mix_ratio);
+        const total_est: f64 = @as(f64, @floatFromInt(base_train_windows.len)) / (1.0 - r_needle - r_chat);
+        const n_needle: usize = if (opts.needle_mix_ratio > 0.0)
+            @min(@max(1, @as(usize, @intFromFloat(@round(total_est * r_needle)))), 16384)
+        else
+            0;
+        const n_chat: usize = if (opts.chat_mix_ratio > 0.0)
+            @min(@max(1, @as(usize, @intFromFloat(@round(total_est * r_chat)))), 16384)
+        else
+            0;
         const meta_stride_train = try target_cfg.cumStride(target_cfg.num_levels);
 
-        if (opts.seq_len >= 1024) {
-            // Long-context Tier 2B mix: ~70% multi-depth single-needle (10/30/50/70/90%) + ~30% 2-fact Multi-Needle
-            const n_multi = (n_needle * 3) / 10;
-            const n_single = n_needle - n_multi;
-            const depths = [_]usize{ 10, 30, 50, 70, 90 };
-            const base_per_depth = n_single / depths.len;
-            const rem_depth = n_single % depths.len;
-            const swa_w = target_cfg.local_swa_window;
+        if (n_needle > 0) {
+            if (opts.seq_len >= 1024) {
+                // Long-context Tier 2B mix: ~70% multi-depth single-needle (10/30/50/70/90%) + ~30% 2-fact Multi-Needle
+                const n_multi = (n_needle * 3) / 10;
+                const n_single = n_needle - n_multi;
+                const depths = [_]usize{ 10, 30, 50, 70, 90 };
+                const base_per_depth = n_single / depths.len;
+                const rem_depth = n_single % depths.len;
+                const swa_w = target_cfg.local_swa_window;
 
-            for (depths, 0..) |d_pct, di| {
-                const cnt = base_per_depth + @as(usize, if (di < rem_depth) 1 else 0);
-                if (cnt == 0) continue;
-                long_niah_sets[di] = try metal_distill.buildNiahDepthTrials(
+                for (depths, 0..) |d_pct, di| {
+                    const cnt = base_per_depth + @as(usize, if (di < rem_depth) 1 else 0);
+                    if (cnt == 0) continue;
+                    long_niah_sets[di] = try metal_distill.buildNiahDepthTrials(
+                        gpa,
+                        &unified_tok,
+                        train_tokens,
+                        opts.seq_len,
+                        d_pct,
+                        cnt,
+                        swa_w,
+                        meta_stride_train,
+                        (0x74726169_6E200001 ^ opts.seed) + @as(u64, @intCast(d_pct)) * 97,
+                        false,
+                    );
+                    total_needle_added += cnt;
+                }
+                if (n_multi > 0) {
+                    long_multi_set = try metal_distill.buildMultiNeedleTrials(
+                        gpa,
+                        &unified_tok,
+                        train_tokens,
+                        opts.seq_len,
+                        n_multi,
+                        swa_w,
+                        meta_stride_train,
+                        0x74726169_6E300001 ^ opts.seed,
+                        false,
+                    );
+                    total_needle_added += n_multi;
+                    total_multi_added = n_multi;
+                }
+            } else {
+                needle_train_set = try metal_distill.buildNeedleTrials(
                     gpa,
                     &unified_tok,
                     train_tokens,
+                    n_needle,
                     opts.seq_len,
-                    d_pct,
-                    cnt,
-                    swa_w,
-                    meta_stride_train,
-                    (0x74726169_6E200001 ^ opts.seed) + @as(u64, @intCast(d_pct)) * 97,
+                    0x74726169_6E000001 ^ opts.seed,
                     false,
                 );
-                total_needle_added += cnt;
+                total_needle_added = needle_train_set.?.trials.len;
             }
-            if (n_multi > 0) {
-                long_multi_set = try metal_distill.buildMultiNeedleTrials(
-                    gpa,
-                    &unified_tok,
-                    train_tokens,
-                    opts.seq_len,
-                    n_multi,
-                    swa_w,
-                    meta_stride_train,
-                    0x74726169_6E300001 ^ opts.seed,
-                    false,
-                );
-                total_needle_added += n_multi;
-                total_multi_added = n_multi;
-            }
+        }
 
-            const combined = try gpa.alloc([]const u32, base_train_windows.len + total_needle_added);
-            @memcpy(combined[0..base_train_windows.len], base_train_windows);
-            const targets = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, base_train_windows.len + total_needle_added);
-            @memset(targets[0..base_train_windows.len], null);
+        if (n_chat > 0) {
+            chat_train_set = try metal_distill.buildChatToolWindows(
+                gpa,
+                &unified_tok,
+                n_chat,
+                opts.seq_len,
+                0x63686174_746F6F6C ^ opts.seed,
+            );
+            total_chat_added = chat_train_set.?.windows.len;
+        }
 
-            var cursor: usize = base_train_windows.len;
-            for (long_niah_sets) |opt_s| {
-                if (opt_s) |ns| {
-                    for (ns.trials) |tr| {
+        const total_combined = base_train_windows.len + total_needle_added + total_chat_added;
+        const combined = try gpa.alloc([]const u32, total_combined);
+        @memcpy(combined[0..base_train_windows.len], base_train_windows);
+        const targets: ?[]?metal_distill.NeedleSupervisionTarget = if (total_needle_added > 0) blk_t: {
+            const t = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, total_combined);
+            @memset(t, null);
+            break :blk_t t;
+        } else null;
+
+        var cursor: usize = base_train_windows.len;
+        if (total_needle_added > 0) {
+            if (opts.seq_len >= 1024) {
+                for (long_niah_sets) |opt_s| {
+                    if (opt_s) |ns| {
+                        for (ns.trials) |tr| {
+                            combined[cursor] = tr.tokens;
+                            targets.?[cursor] = .{
+                                .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
+                                .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
+                                .needle_block_start = tr.needle_code_start / meta_stride_train,
+                                .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
+                                .answer_tok_start = tr.answer_start,
+                                .answer_tok_end = tr.answer_start + tr.answer_len,
+                            };
+                            cursor += 1;
+                        }
+                    }
+                }
+                if (long_multi_set) |ms| {
+                    for (ms.trials) |tr| {
                         combined[cursor] = tr.tokens;
-                        targets[cursor] = .{
-                            .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
-                            .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
-                            .needle_block_start = tr.needle_code_start / meta_stride_train,
-                            .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
-                            .answer_tok_start = tr.answer_start,
-                            .answer_tok_end = tr.answer_start + tr.answer_len,
+                        targets.?[cursor] = .{
+                            .answer_meta_start = (tr.answer1_start - 1) / meta_stride_train,
+                            .answer_meta_end = (tr.answer1_start + tr.answer1_len - 1) / meta_stride_train,
+                            .needle_block_start = tr.needle1_code_start / meta_stride_train,
+                            .needle_block_end = (tr.needle1_code_start + tr.needle1_code_len - 1) / meta_stride_train,
+                            .answer_tok_start = tr.answer1_start,
+                            .answer_tok_end = tr.answer1_start + tr.answer1_len,
+                            .has_second_span = true,
+                            .second_span = .{
+                                .answer_meta_start = (tr.answer2_start - 1) / meta_stride_train,
+                                .answer_meta_end = (tr.answer2_start + tr.answer2_len - 1) / meta_stride_train,
+                                .needle_block_start = tr.needle2_code_start / meta_stride_train,
+                                .needle_block_end = (tr.needle2_code_start + tr.needle2_code_len - 1) / meta_stride_train,
+                                .answer_tok_start = tr.answer2_start,
+                                .answer_tok_end = tr.answer2_start + tr.answer2_len,
+                            },
                         };
                         cursor += 1;
                     }
                 }
-            }
-            if (long_multi_set) |ms| {
-                for (ms.trials) |tr| {
+            } else if (needle_train_set) |ns| {
+                for (ns.trials) |tr| {
                     combined[cursor] = tr.tokens;
-                    targets[cursor] = .{
-                        .answer_meta_start = (tr.answer1_start - 1) / meta_stride_train,
-                        .answer_meta_end = (tr.answer1_start + tr.answer1_len - 1) / meta_stride_train,
-                        .needle_block_start = tr.needle1_code_start / meta_stride_train,
-                        .needle_block_end = (tr.needle1_code_start + tr.needle1_code_len - 1) / meta_stride_train,
-                        .answer_tok_start = tr.answer1_start,
-                        .answer_tok_end = tr.answer1_start + tr.answer1_len,
-                        .has_second_span = true,
-                        .second_span = .{
-                            .answer_meta_start = (tr.answer2_start - 1) / meta_stride_train,
-                            .answer_meta_end = (tr.answer2_start + tr.answer2_len - 1) / meta_stride_train,
-                            .needle_block_start = tr.needle2_code_start / meta_stride_train,
-                            .needle_block_end = (tr.needle2_code_start + tr.needle2_code_len - 1) / meta_stride_train,
-                            .answer_tok_start = tr.answer2_start,
-                            .answer_tok_end = tr.answer2_start + tr.answer2_len,
-                        },
+                    targets.?[cursor] = .{
+                        .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
+                        .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
+                        .needle_block_start = tr.needle_code_start / meta_stride_train,
+                        .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
+                        .answer_tok_start = tr.answer_start,
+                        .answer_tok_end = tr.answer_start + tr.answer_len,
                     };
                     cursor += 1;
                 }
             }
-            mixed_train_windows = combined;
-            train_needle_targets_owned = targets;
-            break :blk_mix combined;
-        } else {
-            needle_train_set = try metal_distill.buildNeedleTrials(
-                gpa,
-                &unified_tok,
-                train_tokens,
-                n_needle,
-                opts.seq_len,
-                0x74726169_6E000001 ^ opts.seed,
-                false,
-            );
-            total_needle_added = needle_train_set.?.trials.len;
-            const combined = try gpa.alloc([]const u32, base_train_windows.len + n_needle);
-            @memcpy(combined[0..base_train_windows.len], base_train_windows);
-            const targets = try gpa.alloc(?metal_distill.NeedleSupervisionTarget, base_train_windows.len + n_needle);
-            @memset(targets[0..base_train_windows.len], null);
-            for (needle_train_set.?.trials, 0..) |tr, ni| {
-                combined[base_train_windows.len + ni] = tr.tokens;
-                targets[base_train_windows.len + ni] = .{
-                    .answer_meta_start = (tr.answer_start - 1) / meta_stride_train,
-                    .answer_meta_end = (tr.answer_start + tr.answer_len - 1) / meta_stride_train,
-                    .needle_block_start = tr.needle_code_start / meta_stride_train,
-                    .needle_block_end = (tr.needle_code_start + tr.needle_code_len - 1) / meta_stride_train,
-                    .answer_tok_start = tr.answer_start,
-                    .answer_tok_end = tr.answer_start + tr.answer_len,
-                };
-            }
-            mixed_train_windows = combined;
-            train_needle_targets_owned = targets;
-            break :blk_mix combined;
         }
+        if (chat_train_set) |cs| {
+            for (cs.windows) |cw| {
+                combined[cursor] = cw;
+                cursor += 1;
+            }
+        }
+        mixed_train_windows = combined;
+        train_needle_targets_owned = targets;
+        break :blk_mix combined;
     } else base_train_windows;
     const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
     defer gpa.free(val_windows);
@@ -1299,6 +1481,13 @@ pub fn main(init: std.process.Init) !void {
             100.0 * @as(f64, @floatFromInt(total_needle_added)) / @as(f64, @floatFromInt(train_windows.len)),
             train_windows.len,
             opts.needle_answer_weight,
+        });
+    }
+    if (total_chat_added > 0) {
+        try out.print("  [ChatML+Tool Mix] Added {d} multi-turn ChatML/XML tool-calling windows ({d:.1}% of {d} total train windows; disjoint train tools)\n", .{
+            total_chat_added,
+            100.0 * @as(f64, @floatFromInt(total_chat_added)) / @as(f64, @floatFromInt(train_windows.len)),
+            train_windows.len,
         });
     }
 
@@ -1320,11 +1509,14 @@ pub fn main(init: std.process.Init) !void {
     const arm0_eval = if (teacher_runner) |*tr|
         try tr.evalTeacherTokenNllMetal(val_windows, 8)
     else
-        try teacher.evalTeacherTokenNll(gpa, &t_weights, val_windows, num_threads);
+        try teacher.evalTeacherTokenNll(gpa, &t_weights_opt.?, val_windows, num_threads);
 
     const prompt_ids = try tok.encode(gpa, opts.prompt);
     defer gpa.free(prompt_ids);
-    const arm0_gen_ids = try teacher.generateGreedy(gpa, &t_weights, prompt_ids, opts.gen_tokens, tok.eosId(), num_threads);
+    const arm0_gen_ids: []u32 = if (opts.gen_tokens > 0)
+        try teacher.generateGreedy(gpa, &t_weights_opt.?, prompt_ids, opts.gen_tokens, tok.eosId(), num_threads)
+    else
+        try gpa.alloc(u32, 0);
     defer gpa.free(arm0_gen_ids);
     const arm0_gen_text = try tok.decode(gpa, arm0_gen_ids);
     defer gpa.free(arm0_gen_text);
@@ -1332,7 +1524,10 @@ pub fn main(init: std.process.Init) !void {
     const prompt2 = "In the early twentieth century,";
     const prompt2_ids = try tok.encode(gpa, prompt2);
     defer gpa.free(prompt2_ids);
-    const arm0_p2_ids = try teacher.generateGreedy(gpa, &t_weights, prompt2_ids, opts.gen_tokens, tok.eosId(), num_threads);
+    const arm0_p2_ids: []u32 = if (opts.gen_tokens > 0)
+        try teacher.generateGreedy(gpa, &t_weights_opt.?, prompt2_ids, opts.gen_tokens, tok.eosId(), num_threads)
+    else
+        try gpa.alloc(u32, 0);
     defer gpa.free(arm0_p2_ids);
     const arm0_p2_text = try tok.decode(gpa, arm0_p2_ids);
     defer gpa.free(arm0_p2_text);
@@ -1400,10 +1595,10 @@ pub fn main(init: std.process.Init) !void {
         const start_latent_mean = if (teacher_runner) |*tr|
             try tr.computeEmpiricalLayerMeanMetal(mean_wins, spec.top_enc_teacher_layer)
         else
-            try teacher.computeEmpiricalLayerMean(gpa, &t_weights, mean_wins, spec.top_enc_teacher_layer, num_threads);
+            try teacher.computeEmpiricalLayerMean(gpa, &t_weights_opt.?, mean_wins, spec.top_enc_teacher_layer, num_threads);
         defer gpa.free(start_latent_mean);
 
-        arm_a_w = try conv_init.initPhotonFromTeacher(gpa, &t_weights, target_cfg, .{
+        arm_a_w = try conv_init.initPhotonFromTeacher(gpa, &t_weights_opt.?, target_cfg, .{
             .seed = opts.seed,
             .use_svd_enc_embed = true,
             .start_latent_mean = start_latent_mean,
@@ -1412,6 +1607,15 @@ pub fn main(init: std.process.Init) !void {
         });
     }
     defer arm_a_w.deinit();
+
+    // Reclaim host CPU FP32 teacher weights (12.3 GB on SmolLM3-3B) once uploaded to MetalTeacherRunner
+    // and copied into student weights, unless needed by CPU backend or --bench-speedup.
+    if (opts.backend == .metal and !opts.bench_speedup) {
+        if (t_weights_opt) |*tw| {
+            tw.deinit();
+            t_weights_opt = null;
+        }
+    }
 
     // Always evaluate starting checkpoint in exact FP32 for strict apples-to-apples WikiText-2 PPL comparison!
     var arm_a_eval = if (opts.backend == .metal) blk: {
@@ -1530,7 +1734,7 @@ pub fn main(init: std.process.Init) !void {
             &metal_dev.?,
             &train_kernels.?,
             &photon_kernels.?,
-            &t_weights,
+            &t_weights_opt.?,
             &arm_a_w,
             &phase2_mask,
             spec.mapping,
@@ -1549,6 +1753,10 @@ pub fn main(init: std.process.Init) !void {
             try out.flush();
             return;
         }
+        if (t_weights_opt) |*tw| {
+            tw.deinit();
+            t_weights_opt = null;
+        }
     }
 
     // Precompute teacher top-K cache ONLY on CPU backend (Metal uses exact full-vocab online GPU teacher!)
@@ -1557,16 +1765,16 @@ pub fn main(init: std.process.Init) !void {
     if (opts.backend == .cpu and opts.lambda_kl > 0.0) {
         const t_dc = nowNs();
         try out.print("\n[Precompute CPU] Caching teacher top-{d} targets for {d} train windows...\n", .{
-            calibrate.DISTILL_TOP_K,
+            opts.kl_topk,
             train_windows.len,
         });
         try out.flush();
         cpu_distill_cache = try calibrate.precomputeTeacherDistillCache(
             gpa,
-            &t_weights,
+            &t_weights_opt.?,
             train_windows,
             opts.distill_temp,
-            calibrate.DISTILL_TOP_K,
+            opts.kl_topk,
             num_threads,
         );
         try out.print("  Done in {d:.2}s.\n\n", .{formatSec(nowNs() -| t_dc)});
@@ -1733,6 +1941,7 @@ pub fn main(init: std.process.Init) !void {
             .eval_batch_size = 8,
             .precision = effective_precision,
             .kl_mode = opts.kl_mode,
+            .kl_topk = opts.kl_topk,
         },
         out,
     ) else try calibrate.calibratePhoton(
@@ -1835,6 +2044,7 @@ pub fn main(init: std.process.Init) !void {
                 .eval_batch_size = 8,
                 .precision = effective_precision,
                 .kl_mode = opts.kl_mode,
+                .kl_topk = opts.kl_topk,
                 .rec_scheduled_p = opts.rec_scheduled_p,
             },
             out,
@@ -1882,15 +2092,18 @@ pub fn main(init: std.process.Init) !void {
     // Export final validated RFRT checkpoint (`is_synthetic_fixture = false`)
     var fname_buf: [160]u8 = undefined;
     const out_fname = opts.out_name orelse (std.fmt.bufPrint(&fname_buf, "{s}-gpu-distilled.rfrt", .{spec.file_prefix}) catch unreachable);
-    const final_export = try conv_init.exportConvertedCheckpointFile(
-        gpa,
-        io,
-        final_w,
-        opts.out_dir,
-        out_fname,
-        opts.seed + 201,
-        max_seq_len_u32,
-    );
+    const final_export_opt: ?conv_init.ExportSummary = if (!opts.no_export)
+        try conv_init.exportConvertedCheckpointFile(
+            gpa,
+            io,
+            final_w,
+            opts.out_dir,
+            out_fname,
+            opts.seed + 201,
+            max_seq_len_u32,
+        )
+    else
+        null;
 
     // Rollout drift & verbatim BPE completions on final distilled model (Metal GPU when available!)
     const supports_recgen = !(target_cfg.num_levels == 1 and target_cfg.d_0_enc != target_cfg.d0Dec());
@@ -1955,15 +2168,19 @@ pub fn main(init: std.process.Init) !void {
     } else if (phase2_summary) |p2| p2.val_eval else phase1_summary.val_eval;
     const total_toks = stage0_tokens + phase1_summary.tokens_processed + (if (phase2_summary) |p2| p2.tokens_processed else 0);
 
-    try out.print("\n=== Exported Final Checkpoint ===\n", .{});
-    try out.print("file={s}/{s}\nbytes={d} params={d} is_synthetic_fixture={} sha256={s}\n", .{
-        opts.out_dir,
-        out_fname,
-        final_export.byte_size,
-        final_export.total_params,
-        final_export.is_synthetic_fixture,
-        final_export.formatHex(),
-    });
+    if (final_export_opt) |final_export| {
+        try out.print("\n=== Exported Final Checkpoint ===\n", .{});
+        try out.print("file={s}/{s}\nbytes={d} params={d} is_synthetic_fixture={} sha256={s}\n", .{
+            opts.out_dir,
+            out_fname,
+            final_export.byte_size,
+            final_export.total_params,
+            final_export.is_synthetic_fixture,
+            final_export.formatHex(),
+        });
+    } else {
+        try out.print("\n=== Smoke Run Complete (--no-export) ===\n", .{});
+    }
     try out.print("total_distill_tokens={d} (stage0={d}, stage1={d}) final_val_nll={d:.4} final_val_ppl={d:.3} final_val_lrec={d:.4}\n", .{
         total_toks,
         stage0_tokens,

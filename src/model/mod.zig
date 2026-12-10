@@ -75,3 +75,4 @@ pub const SafetensorsError = safetensors.SafetensorsError;
 pub const SafetensorsDType = safetensors.DType;
 pub const SafetensorsTensorInfo = safetensors.TensorInfo;
 pub const SafetensorsFile = safetensors.SafetensorsFile;
+pub const ShardedSafetensors = safetensors.ShardedSafetensors;

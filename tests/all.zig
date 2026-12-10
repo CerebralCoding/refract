@@ -29,4 +29,5 @@ comptime {
     _ = @import("perf_opt_test.zig");
     _ = @import("perf_batch_test.zig");
     _ = @import("serve_test.zig");
+    _ = @import("smollm3_test.zig");
 }

@@ -70,7 +70,7 @@ pub const KlMode = enum {
     full,
 
     pub fn parse(text: []const u8) ?KlMode {
-        if (std.mem.eql(u8, text, "topk64")) return .topk64;
+        if (std.mem.eql(u8, text, "topk64") or std.mem.eql(u8, text, "topk")) return .topk64;
         if (std.mem.eql(u8, text, "full")) return .full;
         return null;
     }
@@ -326,22 +326,27 @@ pub const MetalTeacherRunner = struct {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const use_bf16_only_2d = (precision == .bf16_nax);
 
         var total_bytes: usize = 0;
         SharedArena.sizeFloats(&total_bytes, cfg.vocab_size * d); // embed_tokens
-        if (!cfg.tie_word_embeddings) {
+        if (!use_bf16_only_2d and !cfg.tie_word_embeddings) {
             SharedArena.sizeFloats(&total_bytes, cfg.vocab_size * d); // untied lm_head
         }
         for (0..cfg.n_layers) |_| {
-            SharedArena.sizeFloats(&total_bytes, d);
-            SharedArena.sizeFloats(&total_bytes, q_dim * d);
-            SharedArena.sizeFloats(&total_bytes, kv_dim * d);
-            SharedArena.sizeFloats(&total_bytes, kv_dim * d);
-            SharedArena.sizeFloats(&total_bytes, d * q_dim);
-            SharedArena.sizeFloats(&total_bytes, d);
-            SharedArena.sizeFloats(&total_bytes, cfg.d_ff * d);
-            SharedArena.sizeFloats(&total_bytes, cfg.d_ff * d);
-            SharedArena.sizeFloats(&total_bytes, d * cfg.d_ff);
+            SharedArena.sizeFloats(&total_bytes, d); // attn_norm
+            if (!use_bf16_only_2d) {
+                SharedArena.sizeFloats(&total_bytes, q_dim * d);
+                SharedArena.sizeFloats(&total_bytes, kv_dim * d);
+                SharedArena.sizeFloats(&total_bytes, kv_dim * d);
+                SharedArena.sizeFloats(&total_bytes, d * q_dim);
+            }
+            SharedArena.sizeFloats(&total_bytes, d); // ffn_norm
+            if (!use_bf16_only_2d) {
+                SharedArena.sizeFloats(&total_bytes, cfg.d_ff * d);
+                SharedArena.sizeFloats(&total_bytes, cfg.d_ff * d);
+                SharedArena.sizeFloats(&total_bytes, d * cfg.d_ff);
+            }
         }
         SharedArena.sizeFloats(&total_bytes, d); // final_norm
         SharedArena.sizeFloats(&total_bytes, d); // ones_norm (unit RMSNorm for intermediate taps)
@@ -353,7 +358,7 @@ pub const MetalTeacherRunner = struct {
         const embed_tokens = weight_arena.allocFloats(cfg.vocab_size * d);
         @memcpy(embed_tokens.data, try weights.embed_tokens.asSliceConst(f32));
 
-        const lm_head = if (!cfg.tie_word_embeddings) blk: {
+        const lm_head = if (!use_bf16_only_2d and !cfg.tie_word_embeddings) blk: {
             const v = weight_arena.allocFloats(cfg.vocab_size * d);
             @memcpy(v.data, try weights.lmHeadTensor().asSliceConst(f32));
             break :blk v;
@@ -362,33 +367,49 @@ pub const MetalTeacherRunner = struct {
         const layers = try allocator.alloc(MetalLayerViews, cfg.n_layers);
         errdefer allocator.free(layers);
 
-        for (layers, weights.layers) |*dl, *sl| {
-            dl.* = .{
-                .attn_norm = weight_arena.allocFloats(d),
-                .w_q = weight_arena.allocFloats(q_dim * d),
-                .w_k = weight_arena.allocFloats(kv_dim * d),
-                .w_v = weight_arena.allocFloats(kv_dim * d),
-                .w_o = weight_arena.allocFloats(d * q_dim),
-                .ffn_norm = weight_arena.allocFloats(d),
-                .w_gate = weight_arena.allocFloats(cfg.d_ff * d),
-                .w_up = weight_arena.allocFloats(cfg.d_ff * d),
-                .w_down = weight_arena.allocFloats(d * cfg.d_ff),
-            };
-            @memcpy(dl.attn_norm.data, try sl.attn_norm.asSliceConst(f32));
-            @memcpy(dl.w_q.data, try sl.w_q.asSliceConst(f32));
-            @memcpy(dl.w_k.data, try sl.w_k.asSliceConst(f32));
-            @memcpy(dl.w_v.data, try sl.w_v.asSliceConst(f32));
-            @memcpy(dl.w_o.data, try sl.w_o.asSliceConst(f32));
-            @memcpy(dl.ffn_norm.data, try sl.ffn_norm.asSliceConst(f32));
-            @memcpy(dl.w_gate.data, try sl.w_gate.asSliceConst(f32));
-            @memcpy(dl.w_up.data, try sl.w_up.asSliceConst(f32));
-            @memcpy(dl.w_down.data, try sl.w_down.asSliceConst(f32));
-        }
-
         const final_norm = weight_arena.allocFloats(d);
         @memcpy(final_norm.data, try weights.final_norm.asSliceConst(f32));
         const ones_norm = weight_arena.allocFloats(d);
         @memset(ones_norm.data, 1.0);
+
+        for (layers, weights.layers) |*dl, *sl| {
+            if (use_bf16_only_2d) {
+                dl.* = .{
+                    .attn_norm = weight_arena.allocFloats(d),
+                    .w_q = ones_norm,
+                    .w_k = ones_norm,
+                    .w_v = ones_norm,
+                    .w_o = ones_norm,
+                    .ffn_norm = weight_arena.allocFloats(d),
+                    .w_gate = ones_norm,
+                    .w_up = ones_norm,
+                    .w_down = ones_norm,
+                };
+                @memcpy(dl.attn_norm.data, try sl.attn_norm.asSliceConst(f32));
+                @memcpy(dl.ffn_norm.data, try sl.ffn_norm.asSliceConst(f32));
+            } else {
+                dl.* = .{
+                    .attn_norm = weight_arena.allocFloats(d),
+                    .w_q = weight_arena.allocFloats(q_dim * d),
+                    .w_k = weight_arena.allocFloats(kv_dim * d),
+                    .w_v = weight_arena.allocFloats(kv_dim * d),
+                    .w_o = weight_arena.allocFloats(d * q_dim),
+                    .ffn_norm = weight_arena.allocFloats(d),
+                    .w_gate = weight_arena.allocFloats(cfg.d_ff * d),
+                    .w_up = weight_arena.allocFloats(cfg.d_ff * d),
+                    .w_down = weight_arena.allocFloats(d * cfg.d_ff),
+                };
+                @memcpy(dl.attn_norm.data, try sl.attn_norm.asSliceConst(f32));
+                @memcpy(dl.w_q.data, try sl.w_q.asSliceConst(f32));
+                @memcpy(dl.w_k.data, try sl.w_k.asSliceConst(f32));
+                @memcpy(dl.w_v.data, try sl.w_v.asSliceConst(f32));
+                @memcpy(dl.w_o.data, try sl.w_o.asSliceConst(f32));
+                @memcpy(dl.ffn_norm.data, try sl.ffn_norm.asSliceConst(f32));
+                @memcpy(dl.w_gate.data, try sl.w_gate.asSliceConst(f32));
+                @memcpy(dl.w_up.data, try sl.w_up.asSliceConst(f32));
+                @memcpy(dl.w_down.data, try sl.w_down.asSliceConst(f32));
+            }
+        }
 
         var bf16_weight_arena = SharedArena.init(allocator);
         errdefer bf16_weight_arena.deinit();
@@ -414,12 +435,42 @@ pub const MetalTeacherRunner = struct {
             const lb = try allocator.alloc(MetalLayerBf16Views, cfg.n_layers);
             layers_bf16 = lb;
 
-            var cmd = try device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoderConcurrent();
+            // Stream FP32 -> BF16 through a transient staging arena (freed on return)
+            // so steady-state MetalTeacherRunner holds zero redundant FP32 2D weight copies.
+            var layer_stage_bytes: usize = 0;
+            SharedArena.sizeFloats(&layer_stage_bytes, q_dim * d);
+            SharedArena.sizeFloats(&layer_stage_bytes, kv_dim * d);
+            SharedArena.sizeFloats(&layer_stage_bytes, kv_dim * d);
+            SharedArena.sizeFloats(&layer_stage_bytes, d * q_dim);
+            SharedArena.sizeFloats(&layer_stage_bytes, cfg.d_ff * d);
+            SharedArena.sizeFloats(&layer_stage_bytes, cfg.d_ff * d);
+            SharedArena.sizeFloats(&layer_stage_bytes, d * cfg.d_ff);
+            var lm_stage_bytes: usize = 0;
+            SharedArena.sizeFloats(&lm_stage_bytes, cfg.vocab_size * d);
 
-            try train_kernels.encodeCastF32ToBf16(&enc, lm_head.slice, lm_head_bf16.?.slice, lm_head.data.len);
-            for (lb, layers) |*dl_bf16, *dl| {
+            var staging = SharedArena.init(allocator);
+            defer staging.deinit();
+            try staging.ensureCapacity(device, @max(layer_stage_bytes, lm_stage_bytes));
+
+            // 1. Cast lm_head directly (reuse embed_tokens when tied to skip extra copy).
+            {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                if (cfg.tie_word_embeddings) {
+                    try train_kernels.encodeCastF32ToBf16(&enc, embed_tokens.slice, lm_head_bf16.?.slice, cfg.vocab_size * d);
+                } else {
+                    staging.reset();
+                    const s_lm = staging.allocFloats(cfg.vocab_size * d);
+                    @memcpy(s_lm.data, try weights.lmHeadTensor().asSliceConst(f32));
+                    try train_kernels.encodeCastF32ToBf16(&enc, s_lm.slice, lm_head_bf16.?.slice, cfg.vocab_size * d);
+                }
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "teacher_bf16_lm_head_init");
+            }
+
+            // 2. Cast each layer's 7 matrices in one staging pass per layer.
+            for (lb, weights.layers) |*dl_bf16, *sl| {
                 dl_bf16.* = .{
                     .w_q = bf16_weight_arena.allocU16s(q_dim * d),
                     .w_k = bf16_weight_arena.allocU16s(kv_dim * d),
@@ -429,16 +480,35 @@ pub const MetalTeacherRunner = struct {
                     .w_up = bf16_weight_arena.allocU16s(cfg.d_ff * d),
                     .w_down = bf16_weight_arena.allocU16s(d * cfg.d_ff),
                 };
-                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_q.slice, dl_bf16.w_q.slice, dl.w_q.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_k.slice, dl_bf16.w_k.slice, dl.w_k.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_v.slice, dl_bf16.w_v.slice, dl.w_v.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_o.slice, dl_bf16.w_o.slice, dl.w_o.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_gate.slice, dl_bf16.w_gate.slice, dl.w_gate.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_up.slice, dl_bf16.w_up.slice, dl.w_up.data.len);
-                try train_kernels.encodeCastF32ToBf16(&enc, dl.w_down.slice, dl_bf16.w_down.slice, dl.w_down.data.len);
+                staging.reset();
+                const sq = staging.allocFloats(q_dim * d);
+                const sk = staging.allocFloats(kv_dim * d);
+                const sv = staging.allocFloats(kv_dim * d);
+                const so = staging.allocFloats(d * q_dim);
+                const sg = staging.allocFloats(cfg.d_ff * d);
+                const su = staging.allocFloats(cfg.d_ff * d);
+                const sd = staging.allocFloats(d * cfg.d_ff);
+                @memcpy(sq.data, try sl.w_q.asSliceConst(f32));
+                @memcpy(sk.data, try sl.w_k.asSliceConst(f32));
+                @memcpy(sv.data, try sl.w_v.asSliceConst(f32));
+                @memcpy(so.data, try sl.w_o.asSliceConst(f32));
+                @memcpy(sg.data, try sl.w_gate.asSliceConst(f32));
+                @memcpy(su.data, try sl.w_up.asSliceConst(f32));
+                @memcpy(sd.data, try sl.w_down.asSliceConst(f32));
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                try train_kernels.encodeCastF32ToBf16(&enc, sq.slice, dl_bf16.w_q.slice, sq.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, sk.slice, dl_bf16.w_k.slice, sk.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, sv.slice, dl_bf16.w_v.slice, sv.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, so.slice, dl_bf16.w_o.slice, so.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, sg.slice, dl_bf16.w_gate.slice, sg.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, su.slice, dl_bf16.w_up.slice, su.data.len);
+                try train_kernels.encodeCastF32ToBf16(&enc, sd.slice, dl_bf16.w_down.slice, sd.data.len);
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "teacher_bf16_layer_init");
             }
-            enc.end();
-            _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "teacher_bf16_shadow_init");
         }
 
         return .{
@@ -508,8 +578,13 @@ pub const MetalTeacherRunner = struct {
         SharedArena.sizeFloats(&bytes, total_rows * cfg.d_ff); // gate
         SharedArena.sizeFloats(&bytes, total_rows * cfg.d_ff); // up
         SharedArena.sizeFloats(&bytes, total_rows * cfg.d_ff); // ffn_hidden
+        const TEACHER_TOPK_CHUNK_ROWS: usize = 512;
         if (need_logits) {
-            SharedArena.sizeFloats(&bytes, total_rows * cfg.vocab_size); // logits
+            const logit_rows = if (topk_extract > 0 and total_rows > TEACHER_TOPK_CHUNK_ROWS)
+                TEACHER_TOPK_CHUNK_ROWS
+            else
+                total_rows;
+            SharedArena.sizeFloats(&bytes, logit_rows * cfg.vocab_size); // logits
         }
         for (0..num_hidden_taps) |_| {
             SharedArena.sizeFloats(&bytes, total_rows * d);
@@ -645,9 +720,11 @@ pub const MetalTeacherRunner = struct {
                 try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
-            try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            enc.memoryBarrier();
+            if (cfg.layerUsesRope(li)) {
+                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                enc.memoryBarrier();
+            }
             const sample_this_layer = capture_ba and isBlockAttnSampledLayer(li, self.layers.len);
             try self.train_kernels.encodeBatchedCausalAttnFwd(
                 &enc,
@@ -790,7 +867,10 @@ pub const MetalTeacherRunner = struct {
         const gate = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const up = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const ffn_hidden = self.act_arena.allocFloats(total_rows * cfg.d_ff);
-        const logits = self.act_arena.allocFloats(total_rows * cfg.vocab_size);
+        const TEACHER_TOPK_CHUNK_ROWS: usize = 512;
+        const use_chunked_topk = (total_rows > TEACHER_TOPK_CHUNK_ROWS);
+        const logits_rows = if (use_chunked_topk) TEACHER_TOPK_CHUNK_ROWS else total_rows;
+        const logits = self.act_arena.allocFloats(logits_rows * cfg.vocab_size);
         const topk_elems = batch_size * (seq_len - 1) * top_k;
         const out_ids = self.act_arena.allocU32s(topk_elems);
         const out_probs = self.act_arena.allocFloats(topk_elems);
@@ -842,9 +922,11 @@ pub const MetalTeacherRunner = struct {
                 try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
-            try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            enc.memoryBarrier();
+            if (cfg.layerUsesRope(li)) {
+                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                enc.memoryBarrier();
+            }
             const sample_this_layer = capture_ba and isBlockAttnSampledLayer(li, self.layers.len);
             try self.train_kernels.encodeBatchedCausalAttnFwd(
                 &enc,
@@ -920,29 +1002,73 @@ pub const MetalTeacherRunner = struct {
 
         try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, self.final_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
         enc.memoryBarrier();
-        if (self.precision == .bf16_nax) {
-            const ab = act_bf16.?.slice;
-            try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+        if (!use_chunked_topk) {
+            if (self.precision == .bf16_nax) {
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.lm_head_bf16.?.slice, null, logits.slice, total_rows, cfg.vocab_size, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, self.lm_head.slice, null, logits.slice, total_rows, cfg.vocab_size, d);
+            }
             enc.memoryBarrier();
-            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.lm_head_bf16.?.slice, null, logits.slice, total_rows, cfg.vocab_size, d);
-        } else {
-            try self.train_kernels.encodeMatmul(&enc, normed.slice, self.lm_head.slice, null, logits.slice, total_rows, cfg.vocab_size, d);
-        }
-        enc.memoryBarrier();
 
-        try self.train_kernels.encodeTopKExtract(
-            &enc,
-            logits.slice,
-            out_ids.slice,
-            out_probs.slice,
-            batch_size,
-            seq_len,
-            cfg.vocab_size,
-            top_k,
-            true,
-            true,
-            1.0 / temperature,
-        );
+            try self.train_kernels.encodeTopKExtract(
+                &enc,
+                logits.slice,
+                out_ids.slice,
+                out_probs.slice,
+                batch_size,
+                seq_len,
+                cfg.vocab_size,
+                top_k,
+                true,
+                true,
+                1.0 / temperature,
+            );
+        } else {
+            if (self.precision == .bf16_nax) {
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+            }
+            const valid_pos = seq_len - 1;
+            for (0..batch_size) |bi| {
+                var pos_start: usize = 0;
+                while (pos_start < valid_pos) {
+                    const chunk = @min(TEACHER_TOPK_CHUNK_ROWS, valid_pos - pos_start);
+                    const src_row = bi * seq_len + pos_start;
+                    if (self.precision == .bf16_nax) {
+                        const ab = act_bf16.?.slice;
+                        const ab_sub = BufferSlice.at(ab.buffer, ab.offset + @as(u64, @intCast(src_row * d * @sizeOf(u16))));
+                        try self.train_kernels.encodeMatmulBf16Nax(&enc, ab_sub, self.lm_head_bf16.?.slice, null, logits.slice, chunk, cfg.vocab_size, d);
+                    } else {
+                        const norm_sub = BufferSlice.at(normed.slice.buffer, normed.slice.offset + @as(u64, @intCast(src_row * d * @sizeOf(f32))));
+                        try self.train_kernels.encodeMatmul(&enc, norm_sub, self.lm_head.slice, null, logits.slice, chunk, cfg.vocab_size, d);
+                    }
+                    enc.memoryBarrier();
+
+                    const out_elem_off = (bi * valid_pos + pos_start) * top_k;
+                    const ids_sub = BufferSlice.at(out_ids.slice.buffer, out_ids.slice.offset + @as(u64, @intCast(out_elem_off * @sizeOf(u32))));
+                    const probs_sub = BufferSlice.at(out_probs.slice.buffer, out_probs.slice.offset + @as(u64, @intCast(out_elem_off * @sizeOf(f32))));
+                    try self.train_kernels.encodeTopKExtract(
+                        &enc,
+                        logits.slice,
+                        ids_sub,
+                        probs_sub,
+                        1,
+                        chunk,
+                        cfg.vocab_size,
+                        top_k,
+                        false,
+                        true,
+                        1.0 / temperature,
+                    );
+                    enc.memoryBarrier();
+                    pos_start += chunk;
+                }
+            }
+        }
 
         enc.end();
         _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "teacher_fwd_topk");
@@ -1034,9 +1160,11 @@ pub const MetalTeacherRunner = struct {
                 try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
-            try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            enc.memoryBarrier();
+            if (cfg.layerUsesRope(li)) {
+                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                enc.memoryBarrier();
+            }
             try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
             enc.memoryBarrier();
             if (self.precision == .bf16_nax) {
@@ -1202,9 +1330,11 @@ pub const MetalTeacherRunner = struct {
                 try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
-            try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-            enc.memoryBarrier();
+            if (cfg.layerUsesRope(li)) {
+                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                enc.memoryBarrier();
+            }
             try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
             enc.memoryBarrier();
             if (self.precision == .bf16_nax) {
@@ -8504,6 +8634,8 @@ pub const MetalDistillConfig = struct {
     eval_batch_size: usize = 8,
     precision: TrainPrecision = .f32,
     kl_mode: KlMode = .full,
+    /// Top-K size (`1..64`) when `kl_mode == .topk64` (default: `calibrate.DISTILL_TOP_K = 64`).
+    kl_topk: usize = calibrate.DISTILL_TOP_K,
     /// Probability `p in [0, 1]` of 1-step RecGen scheduled latent rollout (`X_hat^(L-1) -> chunker[L]`, ADR-0003).
     rec_scheduled_p: f32 = 0.0,
 };
@@ -8619,7 +8751,7 @@ pub fn calibratePhotonMetal(
 
         const distill_src: DistillTargetSource = if (teacher_runner != null and (cfg.distill.lambda_kl > 0.0 or want_teacher_block_attn)) blk: {
             if (cfg.kl_mode == .topk64) {
-                const tk = try teacher_runner.?.forwardBatchTopKWithBlockAttn(batch_windows, calibrate.DISTILL_TOP_K, cfg.distill.temperature, ba_stride);
+                const tk = try teacher_runner.?.forwardBatchTopKWithBlockAttn(batch_windows, cfg.kl_topk, cfg.distill.temperature, ba_stride);
                 if (tk.block_attn) |ba| {
                     teacher_ba_slice = ba.data;
                     teacher_ba_metas = tk.block_attn_metas;
@@ -10234,5 +10366,424 @@ pub fn buildMultiNeedleTrials(
     return .{
         .allocator = allocator,
         .trials = trials,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Turn ChatML + XML Tool-Calling Distillation Mix (Strictly Disjoint from Eval)
+// ---------------------------------------------------------------------------
+
+pub const CHAT_TRAIN_TOOLS = [_][]const u8{
+    "query_inventory",
+    "convert_units",
+    "schedule_meeting",
+    "lookup_flight",
+    "search_catalog",
+    "calculate_tax",
+    "fetch_metrics",
+    "summarize_ticket",
+};
+
+/// Held-out eval tool names strictly disjoint from `CHAT_TRAIN_TOOLS` and `NEEDLE_EVAL_TAGS`.
+pub const CHAT_EVAL_TOOLS = [_][]const u8{
+    "get_weather",
+    "run_sql_query",
+    "check_stock_price",
+    "send_email",
+    "translate_text",
+    "book_hotel",
+    "get_exchange_rate",
+    "read_sensor",
+};
+
+pub const ChatDistillWindowSet = struct {
+    allocator: std.mem.Allocator,
+    windows: [][]u32,
+
+    pub fn deinit(self: *ChatDistillWindowSet) void {
+        for (self.windows) |w| self.allocator.free(w);
+        self.allocator.free(self.windows);
+    }
+};
+
+const CHAT_CITIES = [_][]const u8{
+    "Denver",
+    "Seattle",
+    "Austin",
+    "Boston",
+    "Chicago",
+    "Portland",
+    "Zurich",
+    "Toronto",
+    "Osaka",
+    "Lisbon",
+};
+
+const CHAT_ITEMS = [_][]const u8{
+    "optical_switch",
+    "copper_cable",
+    "thermal_paste",
+    "rack_mount_kit",
+    "power_supply",
+    "nvme_enclosure",
+    "fiber_transceiver",
+    "cooling_fan",
+};
+
+const CHAT_SERVICES = [_][]const u8{
+    "billing_api",
+    "ingest_worker",
+    "cache_proxy",
+    "search_index",
+    "auth_gateway",
+    "queue_broker",
+};
+
+const CHAT_QA_TOPICS = [_]struct { q: []const u8, a: []const u8 }{
+    .{
+        .q = "Summarize why sliding-window attention reduces KV cache memory in one sentence.",
+        .a = "Sliding-window attention bounds the active key-value cache to a fixed local horizon W rather than growing linearly with sequence length.",
+    },
+    .{
+        .q = "Explain the difference between throughput and latency for token generation.",
+        .a = "Latency measures the time to produce a single response or first token, whereas throughput measures total tokens generated per second across all active requests.",
+    },
+    .{
+        .q = "Give three practical tips for writing deterministic unit tests in systems code.",
+        .a = "1. Seed all pseudorandom generators explicitly. 2. Avoid wall-clock timing assertions in correctness checks. 3. Isolate filesystem state inside temporary directories.",
+    },
+    .{
+        .q = "Why is grouped-query attention used in modern language models?",
+        .a = "Grouped-query attention shares each key-value head across multiple query heads, cutting KV cache bandwidth and memory footprint while preserving attention quality.",
+    },
+    .{
+        .q = "What is the role of RMSNorm compared to LayerNorm?",
+        .a = "RMSNorm normalizes activations by their root-mean-square without subtracting the mean, achieving comparable training stability with less compute and memory traffic.",
+    },
+    .{
+        .q = "List two advantages of BF16 over FP16 during neural network training.",
+        .a = "BF16 keeps the full 8-bit dynamic range of FP32 so it avoids gradient underflow and loss scaling, while still halving tensor memory bandwidth.",
+    },
+    .{
+        .q = "How does temperature affect softmax sampling?",
+        .a = "Lower temperatures sharpen the probability distribution toward high-logit tokens, while higher temperatures flatten it and increase output diversity.",
+    },
+    .{
+        .q = "Why do sharded safetensors checkpoints include an index JSON file?",
+        .a = "The index file maps every tensor name to its shard filename so loaders can validate completeness and locate tensors without scanning every shard blindly.",
+    },
+};
+
+fn appendChatConversation(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    rng: *DeterministicRng,
+    family: usize,
+) std.mem.Allocator.Error!void {
+    const city_a = CHAT_CITIES[@intCast(rng.nextU64() % CHAT_CITIES.len)];
+    const city_b = CHAT_CITIES[@intCast(rng.nextU64() % CHAT_CITIES.len)];
+    const item = CHAT_ITEMS[@intCast(rng.nextU64() % CHAT_ITEMS.len)];
+    const svc = CHAT_SERVICES[@intCast(rng.nextU64() % CHAT_SERVICES.len)];
+    const n1: u32 = @intCast(10 + (rng.nextU64() % 90));
+    const n2: u32 = @intCast(2 + (rng.nextU64() % 19));
+    const ticket_id: u32 = @intCast(1000 + (rng.nextU64() % 9000));
+
+    switch (family % 4) {
+        0 => {
+            // Direct concise ChatML Q&A (/no_think)
+            const qa1 = CHAT_QA_TOPICS[@intCast(rng.nextU64() % CHAT_QA_TOPICS.len)];
+            const qa2 = CHAT_QA_TOPICS[@intCast(rng.nextU64() % CHAT_QA_TOPICS.len)];
+            try out.print(allocator,
+                \\<|im_start|>system
+                \\Reasoning Mode: /no_think
+                \\You are a concise, accurate AI assistant.<|im_end|>
+                \\<|im_start|>user
+                \\{s}<|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\
+                \\</think>
+                \\{s}<|im_end|>
+                \\<|im_start|>user
+                \\{s}<|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\
+                \\</think>
+                \\{s}<|im_end|>
+                \\
+            , .{ qa1.q, qa1.a, qa2.q, qa2.a });
+        },
+        1 => {
+            // Single XML tool call + tool_response + grounded final answer
+            const tool_pick = rng.nextU64() % 4;
+            if (tool_pick == 0) {
+                try out.print(allocator,
+                    \\<|im_start|>system
+                    \\Reasoning Mode: /no_think
+                    \\You may call one or more functions to assist with the user query.
+                    \\<tools>
+                    \\{{"name": "query_inventory", "description": "Check warehouse stock for a part SKU", "parameters": {{"sku": "string", "warehouse": "string"}}}}
+                    \\</tools>
+                    \\For each function call, return a json object within <tool_call></tool_call> XML tags.<|im_end|>
+                    \\<|im_start|>user
+                    \\How many units of {s} are currently available in {s}?<|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\<tool_call>
+                    \\{{"name": "query_inventory", "arguments": {{"sku": "{s}", "warehouse": "{s}"}}}}
+                    \\</tool_call><|im_end|>
+                    \\<|im_start|>user
+                    \\<tool_response>
+                    \\{{"sku": "{s}", "warehouse": "{s}", "in_stock": {d}, "reserved": {d}}}
+                    \\</tool_response><|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\There are {d} units of {s} in stock in {s} ({d} currently reserved).<|im_end|>
+                    \\
+                , .{ item, city_a, item, city_a, item, city_a, n1, n2, n1, item, city_a, n2 });
+            } else if (tool_pick == 1) {
+                const km: u32 = n1 * 5;
+                const miles: u32 = (km * 621) / 1000;
+                try out.print(allocator,
+                    \\<|im_start|>system
+                    \\Reasoning Mode: /no_think
+                    \\<tools>
+                    \\{{"name": "convert_units", "description": "Convert numeric value between physical units", "parameters": {{"value": "number", "from": "string", "to": "string"}}}}
+                    \\</tools><|im_end|>
+                    \\<|im_start|>user
+                    \\Convert {d} kilometers to miles.<|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\<tool_call>
+                    \\{{"name": "convert_units", "arguments": {{"value": {d}, "from": "km", "to": "mi"}}}}
+                    \\</tool_call><|im_end|>
+                    \\<|im_start|>user
+                    \\<tool_response>
+                    \\{{"value": {d}, "unit": "mi"}}
+                    \\</tool_response><|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\{d} kilometers is approximately {d} miles.<|im_end|>
+                    \\
+                , .{ km, km, miles, km, miles });
+            } else if (tool_pick == 2) {
+                const tax = (n1 * n2) / 10;
+                const total = n1 * 10 + tax;
+                try out.print(allocator,
+                    \\<|im_start|>system
+                    \\Reasoning Mode: /no_think
+                    \\<tools>
+                    \\{{"name": "calculate_tax", "description": "Compute regional sales tax for an invoice subtotal", "parameters": {{"subtotal": "number", "region": "string"}}}}
+                    \\</tools><|im_end|>
+                    \\<|im_start|>user
+                    \\Calculate the tax on a subtotal of {d} in {s}.<|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\<tool_call>
+                    \\{{"name": "calculate_tax", "arguments": {{"subtotal": {d}, "region": "{s}"}}}}
+                    \\</tool_call><|im_end|>
+                    \\<|im_start|>user
+                    \\<tool_response>
+                    \\{{"tax": {d}, "total": {d}}}
+                    \\</tool_response><|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\For a subtotal of {d} in {s}, the tax is {d} and the total is {d}.<|im_end|>
+                    \\
+                , .{ n1 * 10, city_a, n1 * 10, city_a, tax, total, n1 * 10, city_a, tax, total });
+            } else {
+                try out.print(allocator,
+                    \\<|im_start|>system
+                    \\Reasoning Mode: /no_think
+                    \\<tools>
+                    \\{{"name": "fetch_metrics", "description": "Fetch p99 latency and error rate for an internal service", "parameters": {{"service": "string", "window_min": "integer"}}}}
+                    \\</tools><|im_end|>
+                    \\<|im_start|>user
+                    \\Check the latency metrics for {s} over the last {d} minutes.<|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\<tool_call>
+                    \\{{"name": "fetch_metrics", "arguments": {{"service": "{s}", "window_min": {d}}}}}
+                    \\</tool_call><|im_end|>
+                    \\<|im_start|>user
+                    \\<tool_response>
+                    \\{{"service": "{s}", "p99_ms": {d}, "error_pct": 0.02}}
+                    \\</tool_response><|im_end|>
+                    \\<|im_start|>assistant
+                    \\<think>
+                    \\
+                    \\</think>
+                    \\Over the last {d} minutes, {s} reported a p99 latency of {d} ms with a 0.02% error rate.<|im_end|>
+                    \\
+                , .{ svc, n2 * 5, svc, n2 * 5, svc, n1, n2 * 5, svc, n1 });
+            }
+        },
+        2 => {
+            // Multi-turn chained tool-calling session (2 distinct tools + follow-up synthesis)
+            try out.print(allocator,
+                \\<|im_start|>system
+                \\Reasoning Mode: /no_think
+                \\<tools>
+                \\{{"name": "lookup_flight", "description": "Look up direct flight status", "parameters": {{"origin": "string", "destination": "string"}}}}
+                \\{{"name": "schedule_meeting", "description": "Book a calendar slot", "parameters": {{"title": "string", "duration_min": "integer"}}}}
+                \\{{"name": "search_catalog", "description": "Search equipment catalog", "parameters": {{"query": "string"}}}}
+                \\{{"name": "summarize_ticket", "description": "Load support ticket summary", "parameters": {{"ticket_id": "integer"}}}}
+                \\</tools><|im_end|>
+                \\<|im_start|>user
+                \\Check flight status from {s} to {s} and look up support ticket {d}.<|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\
+                \\</think>
+                \\<tool_call>
+                \\{{"name": "lookup_flight", "arguments": {{"origin": "{s}", "destination": "{s}"}}}}
+                \\</tool_call><|im_end|>
+                \\<|im_start|>user
+                \\<tool_response>
+                \\{{"flight": "RF-{d}", "status": "on_time", "gate": "B{d}"}}
+                \\</tool_response><|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\
+                \\</think>
+                \\<tool_call>
+                \\{{"name": "summarize_ticket", "arguments": {{"ticket_id": {d}}}}}
+                \\</tool_call><|im_end|>
+                \\<|im_start|>user
+                \\<tool_response>
+                \\{{"ticket_id": {d}, "priority": "high", "component": "{s}"}}
+                \\</tool_response><|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\
+                \\</think>
+                \\Flight RF-{d} from {s} to {s} is on time at gate B{d}. Ticket {d} is high priority for component {s}.<|im_end|>
+                \\<|im_start|>user
+                \\Great, schedule a {d}-minute triage review for it.<|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\
+                \\</think>
+                \\<tool_call>
+                \\{{"name": "schedule_meeting", "arguments": {{"title": "Ticket {d} Triage", "duration_min": {d}}}}}
+                \\</tool_call><|im_end|>
+                \\<|im_start|>user
+                \\<tool_response>
+                \\{{"booked": true, "slot": "14:00 UTC"}}
+                \\</tool_response><|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\
+                \\</think>
+                \\Scheduled the {d}-minute Ticket {d} Triage review for 14:00 UTC.<|im_end|>
+                \\
+            , .{
+                city_a,
+                city_b,
+                ticket_id,
+                city_a,
+                city_b,
+                n1 + 200,
+                n2,
+                ticket_id,
+                ticket_id,
+                svc,
+                n1 + 200,
+                city_a,
+                city_b,
+                n2,
+                ticket_id,
+                svc,
+                n2 * 5,
+                ticket_id,
+                n2 * 5,
+                n2 * 5,
+                ticket_id,
+            });
+        },
+        else => {
+            // /think step-by-step arithmetic reasoning + concise solution + <|im_end|>
+            const prod = n1 * n2;
+            const total = prod + n2;
+            try out.print(allocator,
+                \\<|im_start|>system
+                \\Reasoning Mode: /think
+                \\Solve the problem step by step inside <think> tags, then give the final answer.<|im_end|>
+                \\<|im_start|>user
+                \\A rack holds {d} servers per cabinet across {d} full cabinets, plus {d} spare servers in staging. How many servers are there in total?<|im_end|>
+                \\<|im_start|>assistant
+                \\<think>
+                \\Each cabinet holds {d} servers and there are {d} cabinets, so {d} * {d} = {d} servers in cabinets.
+                \\Adding {d} spare servers gives {d} + {d} = {d} servers in total.
+                \\</think>
+                \\There are {d} servers in total.<|im_end|>
+                \\
+            , .{ n1, n2, n2, n1, n2, n1, n2, prod, n2, prod, n2, total, total });
+        },
+    }
+}
+
+/// Generates `num_windows` deterministic packed multi-turn ChatML + XML tool-calling training
+/// windows of exact length `seq_len` (strictly disjoint from `CHAT_EVAL_TOOLS` and `NEEDLE_EVAL_TAGS`)
+/// so the frozen `SmolLM3-3B` teacher distills exact `<|im_end|>` stopping, assistant formatting,
+/// and `<tool_call>` JSON generation.
+pub fn buildChatToolWindows(
+    allocator: std.mem.Allocator,
+    tok: *const model.Tokenizer,
+    num_windows: usize,
+    seq_len: usize,
+    seed: u64,
+) !ChatDistillWindowSet {
+    if (seq_len < 16) return error.InsufficientTokens;
+
+    const windows = try allocator.alloc([]u32, num_windows);
+    var init_count: usize = 0;
+    errdefer {
+        for (windows[0..init_count]) |w| allocator.free(w);
+        allocator.free(windows);
+    }
+
+    var rng = DeterministicRng.init(seed);
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(allocator);
+    var tok_accum: std.ArrayList(u32) = .empty;
+    defer tok_accum.deinit(allocator);
+
+    for (0..num_windows) |wi| {
+        tok_accum.clearRetainingCapacity();
+        var turn_idx: usize = wi;
+        while (tok_accum.items.len < seq_len) : (turn_idx += 1) {
+            text_buf.clearRetainingCapacity();
+            try appendChatConversation(allocator, &text_buf, &rng, turn_idx);
+            const encoded = try tok.encode(allocator, text_buf.items);
+            defer allocator.free(encoded);
+            if (encoded.len == 0) return error.InsufficientTokens;
+            try tok_accum.appendSlice(allocator, encoded);
+        }
+
+        const win = try allocator.alloc(u32, seq_len);
+        @memcpy(win, tok_accum.items[0..seq_len]);
+        windows[wi] = win;
+        init_count += 1;
+    }
+
+    return .{
+        .allocator = allocator,
+        .windows = windows,
     };
 }
