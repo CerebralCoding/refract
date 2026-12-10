@@ -202,6 +202,11 @@ pub const VanillaMetalWeights = struct {
                     .w_k = try b.reserveLinear(kv_dim, d),
                     .w_v = try b.reserveLinear(kv_dim, d),
                     .w_o = try b.reserveLinear(d, q_dim),
+                    .q_bias = if (cfg.has_qkv_bias) try b.reserveF32(q_dim) else null,
+                    .k_bias = if (cfg.has_qkv_bias) try b.reserveF32(kv_dim) else null,
+                    .v_bias = if (cfg.has_qkv_bias) try b.reserveF32(kv_dim) else null,
+                    .q_norm = if (cfg.has_qk_norm) try b.reserveF32(cfg.head_dim) else null,
+                    .k_norm = if (cfg.has_qk_norm) try b.reserveF32(cfg.head_dim) else null,
                     .ffn_norm = try b.reserveF32(d),
                     .w_gate = try b.reserveLinear(ff, d),
                     .w_up = try b.reserveLinear(ff, d),
@@ -270,9 +275,11 @@ pub const VanillaMetalWeights = struct {
         allocator: std.mem.Allocator,
         device: *Device,
         sf: anytype,
-        cfg: TeacherConfig,
+        raw_cfg: TeacherConfig,
         precision: WeightPrecision,
     ) !VanillaMetalWeights {
+        var cfg = raw_cfg;
+        cfg.resolveOptionalAttentionFromStore(sf);
         try cfg.validate();
         const plan = try Plan.init(allocator, &cfg, precision);
         errdefer allocator.free(plan.layers);
@@ -324,6 +331,27 @@ pub const VanillaMetalWeights = struct {
 
             const wo = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", i), &.{ d, q_dim }, tmp_f32);
             try writeLinearF32At(allocator, dst_bytes, lo.w_o, precision, wo, d, q_dim);
+
+            if (lo.q_bias) |off| {
+                const bq = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.q_proj.bias", i), &.{q_dim}, tmp_f32);
+                try writeF32SliceAt(dst_bytes, off, bq);
+            }
+            if (lo.k_bias) |off| {
+                const bk = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.k_proj.bias", i), &.{kv_dim}, tmp_f32);
+                try writeF32SliceAt(dst_bytes, off, bk);
+            }
+            if (lo.v_bias) |off| {
+                const bv = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.v_proj.bias", i), &.{kv_dim}, tmp_f32);
+                try writeF32SliceAt(dst_bytes, off, bv);
+            }
+            if (lo.q_norm) |off| {
+                const qn = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.q_norm.weight", i), &.{cfg.head_dim}, tmp_f32);
+                try writeF32SliceAt(dst_bytes, off, qn);
+            }
+            if (lo.k_norm) |off| {
+                const kn = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.self_attn.k_norm.weight", i), &.{cfg.head_dim}, tmp_f32);
+                try writeF32SliceAt(dst_bytes, off, kn);
+            }
 
             const fn_w = try loadSafetensorsCheckedF32(sf, fmtLayerName(&name_buf, "model.layers.{d}.post_attention_layernorm.weight", i), &.{d}, tmp_f32);
             try writeF32SliceAt(dst_bytes, lo.ffn_norm, fn_w);
@@ -403,6 +431,11 @@ pub const VanillaMetalWeights = struct {
             try writeLinearF32At(allocator, dst_bytes, lo.w_k, precision, try layer.w_k.asSliceConst(f32), kv_dim, d);
             try writeLinearF32At(allocator, dst_bytes, lo.w_v, precision, try layer.w_v.asSliceConst(f32), kv_dim, d);
             try writeLinearF32At(allocator, dst_bytes, lo.w_o, precision, try layer.w_o.asSliceConst(f32), d, q_dim);
+            if (lo.q_bias) |off| try writeF32SliceAt(dst_bytes, off, try layer.q_bias.?.asSliceConst(f32));
+            if (lo.k_bias) |off| try writeF32SliceAt(dst_bytes, off, try layer.k_bias.?.asSliceConst(f32));
+            if (lo.v_bias) |off| try writeF32SliceAt(dst_bytes, off, try layer.v_bias.?.asSliceConst(f32));
+            if (lo.q_norm) |off| try writeF32SliceAt(dst_bytes, off, try layer.q_norm.?.asSliceConst(f32));
+            if (lo.k_norm) |off| try writeF32SliceAt(dst_bytes, off, try layer.k_norm.?.asSliceConst(f32));
             try writeF32SliceAt(dst_bytes, lo.ffn_norm, try layer.ffn_norm.asSliceConst(f32));
             try writeLinearF32At(allocator, dst_bytes, lo.w_gate, precision, try layer.w_gate.asSliceConst(f32), ff, d);
             try writeLinearF32At(allocator, dst_bytes, lo.w_up, precision, try layer.w_up.asSliceConst(f32), ff, d);
@@ -458,6 +491,11 @@ pub const VanillaMetalWeights = struct {
             .w_k = lo.w_k.linearWeight(&self.buf, self.precision),
             .w_v = lo.w_v.linearWeight(&self.buf, self.precision),
             .w_o = lo.w_o.linearWeight(&self.buf, self.precision),
+            .q_bias = if (lo.q_bias) |o| BufferSlice.at(&self.buf, o) else null,
+            .k_bias = if (lo.k_bias) |o| BufferSlice.at(&self.buf, o) else null,
+            .v_bias = if (lo.v_bias) |o| BufferSlice.at(&self.buf, o) else null,
+            .q_norm = if (lo.q_norm) |o| BufferSlice.at(&self.buf, o) else null,
+            .k_norm = if (lo.k_norm) |o| BufferSlice.at(&self.buf, o) else null,
             .ffn_norm = BufferSlice.at(&self.buf, lo.ffn_norm),
             .w_gate = lo.w_gate.linearWeight(&self.buf, self.precision),
             .w_up = lo.w_up.linearWeight(&self.buf, self.precision),
@@ -691,7 +729,7 @@ fn encodeVanillaLayer(
         const ik = lin.int8.?;
         try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
-        try ik.encodeMatvecQkv(
+        try ik.encodeMatvecQkvWithBias(
             enc,
             scratch.normed,
             weights.w_q.i8_row.weights,
@@ -700,6 +738,9 @@ fn encodeVanillaLayer(
             weights.w_k.i8_row.scales,
             weights.w_v.i8_row.weights,
             weights.w_v.i8_row.scales,
+            weights.q_bias,
+            weights.k_bias,
+            weights.v_bias,
             scratch.q,
             scratch.k,
             scratch.v,
@@ -714,18 +755,24 @@ fn encodeVanillaLayer(
         const x_f16 = lin.f16_scratch.?;
         try kernels.encodeRmsNormToF16(enc, input, weights.attn_norm, x_f16, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
         lin.stats.int8_nax_f16_dispatches += 3;
     } else {
         try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
-        try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_q, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_k, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_v, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
     }
     enc.memoryBarrier();
+
+    if (weights.q_norm != null or weights.k_norm != null) {
+        if (weights.q_norm) |qn| try kernels.encodeRmsNorm(enc, scratch.q, qn, scratch.q, seq_len * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+        if (weights.k_norm) |kn| try kernels.encodeRmsNorm(enc, scratch.k, kn, scratch.k, seq_len * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+        enc.memoryBarrier();
+    }
 
     // 5-8. Fused Q/K RoPE + KV cache append + Causal GQA/MHA SDPA (shared Split-K FlashDecoding when q_len == 1, kv_len >= 512)
     const splitk_splits: usize = if (seq_len == 1)
@@ -733,10 +780,17 @@ fn encodeVanillaLayer(
     else
         1;
 
+    if (apply_rope and cfg.rope_scaling.isScaled()) {
+        try kernels.encodeRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
+        try kernels.encodeRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
+        enc.memoryBarrier();
+    }
+    const fused_unscaled_rope = apply_rope and !cfg.rope_scaling.isScaled();
+
     if (kv_cache.precision == .i8) {
         const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
         const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-        if (apply_rope) {
+        if (fused_unscaled_rope) {
             try kernels.encodeRopeQkKvAppendI8(
                 enc,
                 scratch.q,
@@ -809,7 +863,7 @@ fn encodeVanillaLayer(
         }
         enc.memoryBarrier();
     } else {
-        if (apply_rope) {
+        if (fused_unscaled_rope) {
             try kernels.encodeRopeQkKvAppend(
                 enc,
                 scratch.q,
@@ -1083,6 +1137,7 @@ pub const VanillaMetalSession = struct {
             .head_dim = cfg.head_dim,
             .norm_eps = cfg.norm_eps,
             .rope_theta = cfg.rope_theta,
+            .rope_scaling = cfg.rope_scaling,
         };
         const scratch = pre_layout.layerScratch(&pre_arena);
         const h_in = BufferSlice.at(&pre_arena, pre_layout.h_in);
@@ -1216,6 +1271,7 @@ pub const VanillaMetalSession = struct {
             .head_dim = cfg.head_dim,
             .norm_eps = cfg.norm_eps,
             .rope_theta = cfg.rope_theta,
+            .rope_scaling = cfg.rope_scaling,
         };
         const scratch = self.decode_layout.layerScratch(&self.decode_arena);
         const h_in = BufferSlice.at(&self.decode_arena, self.decode_layout.h_in);
@@ -1330,6 +1386,7 @@ pub const VanillaMetalSession = struct {
             .head_dim = cfg.head_dim,
             .norm_eps = cfg.norm_eps,
             .rope_theta = cfg.rope_theta,
+            .rope_scaling = cfg.rope_scaling,
         };
         const scratch = eval_layout.layerScratch(&eval_arena);
         const h_in = BufferSlice.at(&eval_arena, eval_layout.h_in);
@@ -1466,6 +1523,7 @@ pub const VanillaMetalSession = struct {
             .head_dim = cfg.head_dim,
             .norm_eps = cfg.norm_eps,
             .rope_theta = cfg.rope_theta,
+            .rope_scaling = cfg.rope_scaling,
         };
         const scratch = eval_layout.layerScratch(&eval_arena);
         const h_in = BufferSlice.at(&eval_arena, eval_layout.h_in);
@@ -1865,23 +1923,41 @@ pub const VanillaMetalBatch = struct {
                     try self.kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, c, d, cfg.norm_eps);
                     enc.memoryBarrier();
                 }
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, q_all, c, q_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, k_all, c, kv_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, v_all, c, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, lw.q_bias, q_all, c, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, lw.k_bias, k_all, c, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, lw.v_bias, v_all, c, kv_dim, d);
                 self.gpu_stats.int8_nax_f16_dispatches += 3;
             } else {
                 if (li == 0) {
                     try self.kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, normed, c, d, cfg.norm_eps);
                     enc.memoryBarrier();
                 }
-                try lin.encodeLinear(enc, normed, lw.w_q, null, q_all, c, q_dim, d);
-                try lin.encodeLinear(enc, normed, lw.w_k, null, k_all, c, kv_dim, d);
-                try lin.encodeLinear(enc, normed, lw.w_v, null, v_all, c, kv_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_q, lw.q_bias, q_all, c, q_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_k, lw.k_bias, k_all, c, kv_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_v, lw.v_bias, v_all, c, kv_dim, d);
             }
             enc.memoryBarrier();
 
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| try self.kernels.encodeRmsNorm(enc, q_all, qn, q_all, c * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+                if (lw.k_norm) |kn| try self.kernels.encodeRmsNorm(enc, k_all, kn, k_all, c * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+                enc.memoryBarrier();
+            }
+
             // 2. Concurrent per-session RoPE (skipped on NoPE layers) + KV cache append
             const apply_rope = cfg.layerUsesRope(li);
+            const scaled_rope = apply_rope and cfg.rope_scaling.isScaled();
+            if (scaled_rope) {
+                for (sessions, 0..) |sess, b| {
+                    const pos = sess.kv_cache.len;
+                    const q_b = BufferSlice.at(&self.arena, self.layout.q + @as(u64, @intCast(b * q_dim)) * @sizeOf(f32));
+                    const k_b = BufferSlice.at(&self.arena, self.layout.k + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
+                    try self.kernels.encodeRopeScaledInPlace(enc, q_b, 1, cfg.n_heads, cfg.head_dim, pos, cfg.rope_theta, cfg.rope_scaling);
+                    try self.kernels.encodeRopeScaledInPlace(enc, k_b, 1, cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta, cfg.rope_scaling);
+                }
+                enc.memoryBarrier();
+            }
+            const fused_unscaled_rope = apply_rope and !scaled_rope;
             for (sessions, 0..) |sess, b| {
                 const pos = sess.kv_cache.len;
                 const kv_bufs = try sess.kv_cache.layerBuffers(li);
@@ -1890,7 +1966,7 @@ pub const VanillaMetalBatch = struct {
                 const v_b = BufferSlice.at(&self.arena, self.layout.v + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
 
                 if (kv_bufs.precision == .i8) {
-                    if (apply_rope) {
+                    if (fused_unscaled_rope) {
                         try self.kernels.encodeRopeQkKvAppendI8(
                             enc,
                             q_b,
@@ -1926,7 +2002,7 @@ pub const VanillaMetalBatch = struct {
                         );
                     }
                 } else {
-                    if (apply_rope) {
+                    if (fused_unscaled_rope) {
                         try self.kernels.encodeRopeQkKvAppend(
                             enc,
                             q_b,

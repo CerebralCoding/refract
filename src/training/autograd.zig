@@ -25,6 +25,8 @@ pub const StackConfig = struct {
     n_layers: usize,
     rope_theta: f32 = 10000.0,
     norm_eps: f32 = 1e-5,
+    has_qkv_bias: bool = false,
+    has_qk_norm: bool = false,
 
     pub fn fromPhoton(cfg: *const PhotonConfig) StackConfig {
         return .{
@@ -36,6 +38,8 @@ pub const StackConfig = struct {
             .n_layers = cfg.n_layers,
             .rope_theta = cfg.rope_theta,
             .norm_eps = cfg.norm_eps,
+            .has_qkv_bias = cfg.has_qkv_bias,
+            .has_qk_norm = cfg.has_qk_norm,
         };
     }
 };
@@ -444,6 +448,10 @@ pub const LayerActivationCache = struct {
     q_rot: []f32, // [S, q_dim]
     k_rot: []f32, // [S, kv_dim]
     v_buf: []f32, // [S, kv_dim]
+    q_pre_norm: ?[]f32 = null, // [S, q_dim] when has_qk_norm
+    q_inv_rms: ?[]f32 = null, // [S * n_heads] when has_qk_norm
+    k_pre_norm: ?[]f32 = null, // [S, kv_dim] when has_qk_norm
+    k_inv_rms: ?[]f32 = null, // [S * n_kv_heads] when has_qk_norm
     attn_probs: []f32, // [n_heads, S*(S+1)/2]
     ctx_buf: []f32, // [S, q_dim]
     h_mid: []f32, // [S, D]
@@ -460,6 +468,10 @@ pub const LayerActivationCache = struct {
         self.allocator.free(self.q_rot);
         self.allocator.free(self.k_rot);
         self.allocator.free(self.v_buf);
+        if (self.q_pre_norm) |s| self.allocator.free(s);
+        if (self.q_inv_rms) |s| self.allocator.free(s);
+        if (self.k_pre_norm) |s| self.allocator.free(s);
+        if (self.k_inv_rms) |s| self.allocator.free(s);
         self.allocator.free(self.attn_probs);
         self.allocator.free(self.ctx_buf);
         self.allocator.free(self.h_mid);

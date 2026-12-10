@@ -69,6 +69,11 @@ fn initStackRandom(stack: *TransformerStackWeights, cfg: *const PhotonConfig, rn
         fillNormal(try layer.w_k.asSliceMut(f32), rng, scale_d);
         fillNormal(try layer.w_v.asSliceMut(f32), rng, scale_d);
         fillNormal(try layer.w_o.asSliceMut(f32), rng, scale_q);
+        if (layer.q_bias) |*t| fillNormal(try t.asSliceMut(f32), rng, 0.05);
+        if (layer.k_bias) |*t| fillNormal(try t.asSliceMut(f32), rng, 0.05);
+        if (layer.v_bias) |*t| fillNormal(try t.asSliceMut(f32), rng, 0.05);
+        if (layer.q_norm) |*t| fillUniform(try t.asSliceMut(f32), rng, 0.85, 1.15);
+        if (layer.k_norm) |*t| fillUniform(try t.asSliceMut(f32), rng, 0.85, 1.15);
         fillUniform(try layer.ffn_norm.asSliceMut(f32), rng, 0.85, 1.15);
         fillNormal(try layer.w_gate.asSliceMut(f32), rng, scale_d);
         fillNormal(try layer.w_up.asSliceMut(f32), rng, scale_d);

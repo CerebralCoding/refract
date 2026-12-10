@@ -725,6 +725,11 @@ const LayerGradBuf = struct {
     w_k: []f32,
     w_v: []f32,
     w_o: []f32,
+    q_bias: ?[]f32 = null,
+    k_bias: ?[]f32 = null,
+    v_bias: ?[]f32 = null,
+    q_norm: ?[]f32 = null,
+    k_norm: ?[]f32 = null,
     ffn_norm: []f32,
     w_gate: []f32,
     w_up: []f32,
@@ -746,6 +751,16 @@ const LayerGradBuf = struct {
         errdefer allocator.free(w_v);
         const w_o = try allocator.alloc(f32, d * q_dim);
         errdefer allocator.free(w_o);
+        const q_bias: ?[]f32 = if (cfg.has_qkv_bias) try allocator.alloc(f32, q_dim) else null;
+        errdefer if (q_bias) |s| allocator.free(s);
+        const k_bias: ?[]f32 = if (cfg.has_qkv_bias) try allocator.alloc(f32, kv_dim) else null;
+        errdefer if (k_bias) |s| allocator.free(s);
+        const v_bias: ?[]f32 = if (cfg.has_qkv_bias) try allocator.alloc(f32, kv_dim) else null;
+        errdefer if (v_bias) |s| allocator.free(s);
+        const q_norm: ?[]f32 = if (cfg.has_qk_norm) try allocator.alloc(f32, cfg.head_dim) else null;
+        errdefer if (q_norm) |s| allocator.free(s);
+        const k_norm: ?[]f32 = if (cfg.has_qk_norm) try allocator.alloc(f32, cfg.head_dim) else null;
+        errdefer if (k_norm) |s| allocator.free(s);
         const ffn_norm = try allocator.alloc(f32, d);
         errdefer allocator.free(ffn_norm);
         const w_gate = try allocator.alloc(f32, ff * d);
@@ -760,6 +775,11 @@ const LayerGradBuf = struct {
         @memset(w_k, 0.0);
         @memset(w_v, 0.0);
         @memset(w_o, 0.0);
+        if (q_bias) |s| @memset(s, 0.0);
+        if (k_bias) |s| @memset(s, 0.0);
+        if (v_bias) |s| @memset(s, 0.0);
+        if (q_norm) |s| @memset(s, 0.0);
+        if (k_norm) |s| @memset(s, 0.0);
         @memset(ffn_norm, 0.0);
         @memset(w_gate, 0.0);
         @memset(w_up, 0.0);
@@ -772,6 +792,11 @@ const LayerGradBuf = struct {
             .w_k = w_k,
             .w_v = w_v,
             .w_o = w_o,
+            .q_bias = q_bias,
+            .k_bias = k_bias,
+            .v_bias = v_bias,
+            .q_norm = q_norm,
+            .k_norm = k_norm,
             .ffn_norm = ffn_norm,
             .w_gate = w_gate,
             .w_up = w_up,
@@ -785,6 +810,11 @@ const LayerGradBuf = struct {
         self.allocator.free(self.w_k);
         self.allocator.free(self.w_v);
         self.allocator.free(self.w_o);
+        if (self.q_bias) |s| self.allocator.free(s);
+        if (self.k_bias) |s| self.allocator.free(s);
+        if (self.v_bias) |s| self.allocator.free(s);
+        if (self.q_norm) |s| self.allocator.free(s);
+        if (self.k_norm) |s| self.allocator.free(s);
         self.allocator.free(self.ffn_norm);
         self.allocator.free(self.w_gate);
         self.allocator.free(self.w_up);
@@ -797,6 +827,11 @@ const LayerGradBuf = struct {
         @memset(self.w_k, 0.0);
         @memset(self.w_v, 0.0);
         @memset(self.w_o, 0.0);
+        if (self.q_bias) |s| @memset(s, 0.0);
+        if (self.k_bias) |s| @memset(s, 0.0);
+        if (self.v_bias) |s| @memset(s, 0.0);
+        if (self.q_norm) |s| @memset(s, 0.0);
+        if (self.k_norm) |s| @memset(s, 0.0);
         @memset(self.ffn_norm, 0.0);
         @memset(self.w_gate, 0.0);
         @memset(self.w_up, 0.0);
@@ -809,6 +844,11 @@ const LayerGradBuf = struct {
         addSlice(self.w_k, other.w_k);
         addSlice(self.w_v, other.w_v);
         addSlice(self.w_o, other.w_o);
+        if (self.q_bias) |s| addSlice(s, other.q_bias.?);
+        if (self.k_bias) |s| addSlice(s, other.k_bias.?);
+        if (self.v_bias) |s| addSlice(s, other.v_bias.?);
+        if (self.q_norm) |s| addSlice(s, other.q_norm.?);
+        if (self.k_norm) |s| addSlice(s, other.k_norm.?);
         addSlice(self.ffn_norm, other.ffn_norm);
         addSlice(self.w_gate, other.w_gate);
         addSlice(self.w_up, other.w_up);
@@ -1142,6 +1182,11 @@ fn appendLayerDiffSlices(
     try list.append(allocator, .{ .param = try wl.w_k.asSliceMut(f32), .grad = gl.w_k, .decay = true, .lr_scale = lr_scale });
     try list.append(allocator, .{ .param = try wl.w_v.asSliceMut(f32), .grad = gl.w_v, .decay = true, .lr_scale = lr_scale });
     try list.append(allocator, .{ .param = try wl.w_o.asSliceMut(f32), .grad = gl.w_o, .decay = true, .lr_scale = lr_scale });
+    if (gl.q_bias) |g| try list.append(allocator, .{ .param = try wl.q_bias.?.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = lr_scale });
+    if (gl.k_bias) |g| try list.append(allocator, .{ .param = try wl.k_bias.?.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = lr_scale });
+    if (gl.v_bias) |g| try list.append(allocator, .{ .param = try wl.v_bias.?.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = lr_scale });
+    if (gl.q_norm) |g| try list.append(allocator, .{ .param = try wl.q_norm.?.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = lr_scale });
+    if (gl.k_norm) |g| try list.append(allocator, .{ .param = try wl.k_norm.?.asSliceMut(f32), .grad = g, .decay = false, .lr_scale = lr_scale });
     try list.append(allocator, .{ .param = try wl.ffn_norm.asSliceMut(f32), .grad = gl.ffn_norm, .decay = false, .lr_scale = lr_scale });
     try list.append(allocator, .{ .param = try wl.w_gate.asSliceMut(f32), .grad = gl.w_gate, .decay = true, .lr_scale = lr_scale });
     try list.append(allocator, .{ .param = try wl.w_up.asSliceMut(f32), .grad = gl.w_up, .decay = true, .lr_scale = lr_scale });
@@ -1331,6 +1376,14 @@ fn stackForwardCachedSimdEx(
         errdefer allocator.free(k_rot);
         const v_buf = try allocator.alloc(f32, seq_len * kv_dim);
         errdefer allocator.free(v_buf);
+        const q_pre_norm: ?[]f32 = if (layer.q_norm != null) try allocator.alloc(f32, seq_len * q_dim) else null;
+        errdefer if (q_pre_norm) |s| allocator.free(s);
+        const q_inv_rms: ?[]f32 = if (layer.q_norm != null) try allocator.alloc(f32, seq_len * cfg.n_heads) else null;
+        errdefer if (q_inv_rms) |s| allocator.free(s);
+        const k_pre_norm: ?[]f32 = if (layer.k_norm != null) try allocator.alloc(f32, seq_len * kv_dim) else null;
+        errdefer if (k_pre_norm) |s| allocator.free(s);
+        const k_inv_rms: ?[]f32 = if (layer.k_norm != null) try allocator.alloc(f32, seq_len * cfg.n_kv_heads) else null;
+        errdefer if (k_inv_rms) |s| allocator.free(s);
         const attn_probs = try allocator.alloc(f32, probs_len);
         errdefer allocator.free(attn_probs);
         const ctx_buf = try allocator.alloc(f32, seq_len * q_dim);
@@ -1348,10 +1401,24 @@ fn stackForwardCachedSimdEx(
         const ffn_hidden = try allocator.alloc(f32, seq_len * cfg.d_ff);
         errdefer allocator.free(ffn_hidden);
 
+        const qb: ?[]const f32 = if (layer.q_bias) |*b| try b.asSliceConst(f32) else null;
+        const kb: ?[]const f32 = if (layer.k_bias) |*b| try b.asSliceConst(f32) else null;
+        const vb: ?[]const f32 = if (layer.v_bias) |*b| try b.asSliceConst(f32) else null;
+
         training.autograd.rmsNormRowsForward(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, attn_normed, attn_inv_rms);
-        teacher.linearForwardSimd(attn_normed, try layer.w_q.asSliceConst(f32), null, seq_len, d, q_dim, q_rot);
-        teacher.linearForwardSimd(attn_normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_rot);
-        teacher.linearForwardSimd(attn_normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf);
+        if (layer.q_norm) |*qn| {
+            teacher.linearForwardSimd(attn_normed, try layer.w_q.asSliceConst(f32), qb, seq_len, d, q_dim, q_pre_norm.?);
+            training.autograd.rmsNormRowsForward(q_pre_norm.?, try qn.asSliceConst(f32), cfg.norm_eps, seq_len * cfg.n_heads, cfg.head_dim, q_rot, q_inv_rms.?);
+        } else {
+            teacher.linearForwardSimd(attn_normed, try layer.w_q.asSliceConst(f32), qb, seq_len, d, q_dim, q_rot);
+        }
+        if (layer.k_norm) |*kn| {
+            teacher.linearForwardSimd(attn_normed, try layer.w_k.asSliceConst(f32), kb, seq_len, d, kv_dim, k_pre_norm.?);
+            training.autograd.rmsNormRowsForward(k_pre_norm.?, try kn.asSliceConst(f32), cfg.norm_eps, seq_len * cfg.n_kv_heads, cfg.head_dim, k_rot, k_inv_rms.?);
+        } else {
+            teacher.linearForwardSimd(attn_normed, try layer.w_k.asSliceConst(f32), kb, seq_len, d, kv_dim, k_rot);
+        }
+        teacher.linearForwardSimd(attn_normed, try layer.w_v.asSliceConst(f32), vb, seq_len, d, kv_dim, v_buf);
 
         if (swa_opt) |sw| {
             training.autograd.applySwaRopeForwardInPlace(q_rot, sw, cfg.n_heads, cfg.head_dim, cfg.rope_theta);
@@ -1425,6 +1492,10 @@ fn stackForwardCachedSimdEx(
             .q_rot = q_rot,
             .k_rot = k_rot,
             .v_buf = v_buf,
+            .q_pre_norm = q_pre_norm,
+            .q_inv_rms = q_inv_rms,
+            .k_pre_norm = k_pre_norm,
+            .k_inv_rms = k_inv_rms,
             .attn_probs = attn_probs,
             .ctx_buf = ctx_buf,
             .h_mid = h_mid,
@@ -1640,29 +1711,63 @@ fn stackBackwardMaskedSimd(
             training.autograd.applyRopeBackwardInPlace(dk, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
         }
 
+        const dq_pre: ?[]f32 = if (layer.q_norm != null) try allocator.alloc(f32, seq_len * q_dim) else null;
+        defer if (dq_pre) |s| allocator.free(s);
+        const dk_pre: ?[]f32 = if (layer.k_norm != null) try allocator.alloc(f32, seq_len * kv_dim) else null;
+        defer if (dk_pre) |s| allocator.free(s);
+
+        const dq_proj: []const f32 = if (layer.q_norm) |*qn| blk: {
+            @memset(dq_pre.?, 0.0);
+            rmsNormRowsBackwardOptionalWeight(
+                lc.q_pre_norm.?,
+                try qn.asSliceConst(f32),
+                lc.q_inv_rms.?,
+                dq,
+                seq_len * cfg.n_heads,
+                cfg.head_dim,
+                dq_pre.?,
+                if (maybe_gl) |gl| gl.q_norm else null,
+            );
+            break :blk dq_pre.?;
+        } else dq;
+        const dk_proj: []const f32 = if (layer.k_norm) |*kn| blk: {
+            @memset(dk_pre.?, 0.0);
+            rmsNormRowsBackwardOptionalWeight(
+                lc.k_pre_norm.?,
+                try kn.asSliceConst(f32),
+                lc.k_inv_rms.?,
+                dk,
+                seq_len * cfg.n_kv_heads,
+                cfg.head_dim,
+                dk_pre.?,
+                if (maybe_gl) |gl| gl.k_norm else null,
+            );
+            break :blk dk_pre.?;
+        } else dk;
+
         @memset(d_normed, 0.0);
         teacher.linearBackwardSimd(
             lc.attn_normed,
             try layer.w_q.asSliceConst(f32),
-            dq,
+            dq_proj,
             seq_len,
             d,
             q_dim,
             d_normed,
             if (maybe_gl) |gl| gl.w_q else null,
-            null,
+            if (maybe_gl) |gl| gl.q_bias else null,
         );
 
         teacher.linearBackwardSimd(
             lc.attn_normed,
             try layer.w_k.asSliceConst(f32),
-            dk,
+            dk_proj,
             seq_len,
             d,
             kv_dim,
             d_normed,
             if (maybe_gl) |gl| gl.w_k else null,
-            null,
+            if (maybe_gl) |gl| gl.k_bias else null,
         );
         teacher.linearBackwardSimd(
             lc.attn_normed,
@@ -1673,7 +1778,7 @@ fn stackBackwardMaskedSimd(
             kv_dim,
             d_normed,
             if (maybe_gl) |gl| gl.w_v else null,
-            null,
+            if (maybe_gl) |gl| gl.v_bias else null,
         );
 
         rmsNormRowsBackwardOptionalWeight(

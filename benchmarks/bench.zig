@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const refract = @import("refract");
 const vs_vanilla = @import("vs_vanilla.zig");
+const vanilla_metal = @import("vanilla_metal.zig");
 const longctx_eval = @import("longctx_eval.zig");
 const perf_pass = @import("perf_pass.zig");
 
@@ -431,6 +432,7 @@ pub fn main(init: std.process.Init) !void {
     var run_longctx_eval = false;
     var run_perf_pass = false;
     var run_perf_batch = false;
+    var vanilla_parity_dir: ?[]const u8 = null;
     var perf_tag: []const u8 = "run";
     var perf_skip_vlm = false;
     var perf_skip_kernels = false;
@@ -474,6 +476,8 @@ pub fn main(init: std.process.Init) !void {
             run_perf_pass = true;
         } else if (std.mem.eql(u8, arg, "--perf-batch")) {
             run_perf_batch = true;
+        } else if (std.mem.eql(u8, arg, "--vanilla-parity")) {
+            vanilla_parity_dir = args_it.next() orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--tag")) {
             perf_tag = args_it.next() orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--skip-vlm")) {
@@ -525,6 +529,49 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--skip-concurrency")) {
             longctx_skip_concurrency = true;
         }
+    }
+
+    if (vanilla_parity_dir) |hf_dir| {
+        var device = try metal.Device.initDefault();
+        defer device.deinit();
+        var kernels = try PhotonKernelLib.init(&device);
+        defer kernels.deinit();
+
+        const tok_path = try std.fs.path.join(allocator, &.{ hf_dir, "tokenizer.json" });
+        defer allocator.free(tok_path);
+        var tok = try refract.model.Tokenizer.bpeFromFile(allocator, std.Io.Dir.cwd(), io, tok_path);
+        defer tok.deinit();
+        const prompt_ids = try tok.encode(allocator, "The history of science is");
+        defer allocator.free(prompt_ids);
+
+        const res = try vanilla_metal.verifyCpuVsMetalParity(
+            allocator,
+            io,
+            &device,
+            &kernels,
+            hf_dir,
+            hf_dir,
+            prompt_ids,
+            16,
+            1e-4,
+        );
+        std.debug.print(
+            "vanilla_metal parity ({s}): prompt_toks={d} decode_steps={d} prefill_max_abs={e:.3} decode_max_abs={e:.3} overall={e:.3} matched={d}/{d} live_buffers_leaked={d} status={s}\n",
+            .{
+                res.model_name,
+                res.prompt_tokens,
+                res.decode_tokens,
+                res.prefill_max_abs_diff,
+                res.decode_max_abs_diff,
+                res.overall_max_abs_diff,
+                res.tokens_matched,
+                res.decode_tokens,
+                res.live_buffers_after_teardown,
+                if (res.passed) "PASS" else "FAIL",
+            },
+        );
+        if (!res.passed) return error.ParityMismatch;
+        return;
     }
 
     if (run_perf_pass) {

@@ -162,6 +162,11 @@ pub const MetalTransformerLayerWeights = struct {
     w_k: MetalLinearWeight,
     w_v: MetalLinearWeight,
     w_o: MetalLinearWeight,
+    q_bias: ?BufferSlice = null,
+    k_bias: ?BufferSlice = null,
+    v_bias: ?BufferSlice = null,
+    q_norm: ?BufferSlice = null,
+    k_norm: ?BufferSlice = null,
     ffn_norm: BufferSlice,
     w_gate: MetalLinearWeight,
     w_up: MetalLinearWeight,
@@ -206,6 +211,11 @@ pub const MetalStackSlices = struct {
             .w_k = BufferSlice.at(self.buffer, off.w_k.data),
             .w_v = BufferSlice.at(self.buffer, off.w_v.data),
             .w_o = BufferSlice.at(self.buffer, off.w_o.data),
+            .q_bias = if (off.q_bias) |o| BufferSlice.at(self.buffer, o) else null,
+            .k_bias = if (off.k_bias) |o| BufferSlice.at(self.buffer, o) else null,
+            .v_bias = if (off.v_bias) |o| BufferSlice.at(self.buffer, o) else null,
+            .q_norm = if (off.q_norm) |o| BufferSlice.at(self.buffer, o) else null,
+            .k_norm = if (off.k_norm) |o| BufferSlice.at(self.buffer, o) else null,
             .ffn_norm = BufferSlice.at(self.buffer, off.ffn_norm),
             .w_gate = BufferSlice.at(self.buffer, off.w_gate.data),
             .w_up = BufferSlice.at(self.buffer, off.w_up.data),
@@ -221,6 +231,11 @@ pub const MetalStackSlices = struct {
             .w_k = off.w_k.linearWeight(self.buffer, self.precision),
             .w_v = off.w_v.linearWeight(self.buffer, self.precision),
             .w_o = off.w_o.linearWeight(self.buffer, self.precision),
+            .q_bias = if (off.q_bias) |o| BufferSlice.at(self.buffer, o) else null,
+            .k_bias = if (off.k_bias) |o| BufferSlice.at(self.buffer, o) else null,
+            .v_bias = if (off.v_bias) |o| BufferSlice.at(self.buffer, o) else null,
+            .q_norm = if (off.q_norm) |o| BufferSlice.at(self.buffer, o) else null,
+            .k_norm = if (off.k_norm) |o| BufferSlice.at(self.buffer, o) else null,
             .ffn_norm = BufferSlice.at(self.buffer, off.ffn_norm),
             .w_gate = off.w_gate.linearWeight(self.buffer, self.precision),
             .w_up = off.w_up.linearWeight(self.buffer, self.precision),
@@ -239,6 +254,11 @@ pub const LayerOffsets = struct {
     w_k: MatrixOffset,
     w_v: MatrixOffset,
     w_o: MatrixOffset,
+    q_bias: ?u64 = null,
+    k_bias: ?u64 = null,
+    v_bias: ?u64 = null,
+    q_norm: ?u64 = null,
+    k_norm: ?u64 = null,
     ffn_norm: u64,
     w_gate: MatrixOffset,
     w_up: MatrixOffset,
@@ -373,6 +393,11 @@ const GroupBuilder = struct {
                 .w_k = try self.reserveLinear(kv_dim, d),
                 .w_v = try self.reserveLinear(kv_dim, d),
                 .w_o = try self.reserveLinear(d, q_dim),
+                .q_bias = if (cfg.has_qkv_bias) try self.reserveF32(q_dim) else null,
+                .k_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null,
+                .v_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null,
+                .q_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null,
+                .k_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null,
                 .ffn_norm = try self.reserveF32(d),
                 .w_gate = try self.reserveLinear(ff, d),
                 .w_up = try self.reserveLinear(ff, d),
@@ -497,6 +522,11 @@ fn writeStackFromPhoton(
         try writeHostLinearAt(allocator, dst_bytes, lo.w_k, precision, &layer.w_k, kv_dim, d);
         try writeHostLinearAt(allocator, dst_bytes, lo.w_v, precision, &layer.w_v, kv_dim, d);
         try writeHostLinearAt(allocator, dst_bytes, lo.w_o, precision, &layer.w_o, d, q_dim);
+        if (lo.q_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.q_bias.?);
+        if (lo.k_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.k_bias.?);
+        if (lo.v_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.v_bias.?);
+        if (lo.q_norm) |off| try writeHostTensorAt(dst_bytes, off, &layer.q_norm.?);
+        if (lo.k_norm) |off| try writeHostTensorAt(dst_bytes, off, &layer.k_norm.?);
         try writeHostTensorAt(dst_bytes, lo.ffn_norm, &layer.ffn_norm);
         try writeHostLinearAt(allocator, dst_bytes, lo.w_gate, precision, &layer.w_gate, ff, d);
         try writeHostLinearAt(allocator, dst_bytes, lo.w_up, precision, &layer.w_up, ff, d);
@@ -621,6 +651,11 @@ fn writeStackFromReader(
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_k, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, kv_dim, d);
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_v, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_o, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
+        if (lo.q_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_bias", .{ l1, i }, &.{q_dim});
+        if (lo.k_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_bias", .{ l1, i }, &.{kv_dim});
+        if (lo.v_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.v_bias", .{ l1, i }, &.{kv_dim});
+        if (lo.q_norm) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_norm", .{ l1, i }, &.{cfg.head_dim});
+        if (lo.k_norm) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_norm", .{ l1, i }, &.{cfg.head_dim});
         try writeReaderTensorAt(dst_bytes, lo.ffn_norm, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &.{d});
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_gate, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_up, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);

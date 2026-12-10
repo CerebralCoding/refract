@@ -107,6 +107,8 @@ pub fn configToMeta(cfg: *const photon.PhotonConfig, max_seq_len: u32) Error!mod
         .sparse_recall_top_k = cfg.sparse_recall_top_k,
         .lightning_indexer_dim = cfg.lightning_indexer_dim,
         .lightning_indexer_heads = cfg.lightning_indexer_heads,
+        .has_qkv_bias = cfg.has_qkv_bias,
+        .has_qk_norm = cfg.has_qk_norm,
     });
 }
 
@@ -173,6 +175,8 @@ pub fn metaToConfig(meta: *const model.HierarchyMeta) Error!photon.PhotonConfig 
             .sparse_recall_top_k = meta.sparse_recall_top_k,
             .lightning_indexer_dim = meta.lightning_indexer_dim,
             .lightning_indexer_heads = meta.lightning_indexer_heads,
+            .has_qkv_bias = meta.has_qkv_bias,
+            .has_qk_norm = meta.has_qk_norm,
         },
     );
 }
@@ -203,6 +207,11 @@ fn stageStack(
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, &layer.w_k);
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, &layer.w_v);
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, &layer.w_o);
+        if (layer.q_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.q_bias", .{ l1, i }, t);
+        if (layer.k_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.k_bias", .{ l1, i }, t);
+        if (layer.v_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.v_bias", .{ l1, i }, t);
+        if (layer.q_norm) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.q_norm", .{ l1, i }, t);
+        if (layer.k_norm) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.k_norm", .{ l1, i }, t);
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &layer.ffn_norm);
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate);
         try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up);
@@ -319,6 +328,11 @@ fn loadStack(
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, &layer.w_k);
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, &layer.w_v);
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, &layer.w_o);
+        if (layer.q_bias) |*t| try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_bias", .{ l1, i }, t);
+        if (layer.k_bias) |*t| try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_bias", .{ l1, i }, t);
+        if (layer.v_bias) |*t| try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.v_bias", .{ l1, i }, t);
+        if (layer.q_norm) |*t| try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_norm", .{ l1, i }, t);
+        if (layer.k_norm) |*t| try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_norm", .{ l1, i }, t);
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &layer.ffn_norm);
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate);
         try copyNamedTensor(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up);

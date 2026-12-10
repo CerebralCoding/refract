@@ -366,6 +366,8 @@ pub fn buildL1TargetConfig(
         .n_layers = n_layers_per_stack,
         .rope_theta = teacher_cfg.rope_theta,
         .norm_eps = teacher_cfg.norm_eps,
+        .has_qkv_bias = teacher_cfg.has_qkv_bias,
+        .has_qk_norm = teacher_cfg.has_qk_norm,
         .level1_chunker_type = .concat,
         .chunker_type = .rmsnorm_linear,
         .start_latent_mode = .learned,
@@ -398,6 +400,8 @@ pub fn buildL2TargetConfig(
         .n_layers = n_layers_per_stack,
         .rope_theta = teacher_cfg.rope_theta,
         .norm_eps = teacher_cfg.norm_eps,
+        .has_qkv_bias = teacher_cfg.has_qkv_bias,
+        .has_qk_norm = teacher_cfg.has_qk_norm,
         .level1_chunker_type = .concat,
         .chunker_type = .rmsnorm_linear,
         .start_latent_mode = .learned,
@@ -561,6 +565,31 @@ fn copyTransformerLayer(src: *const TransformerLayerWeights, dst: *TransformerLa
     try copyHostTensor(&src.w_k, &dst.w_k);
     try copyHostTensor(&src.w_v, &dst.w_v);
     try copyHostTensor(&src.w_o, &dst.w_o);
+    if (src.q_bias) |*sb| {
+        if (dst.q_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
+    } else if (dst.q_bias != null) {
+        return error.IncompatibleDimensions;
+    }
+    if (src.k_bias) |*sb| {
+        if (dst.k_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
+    } else if (dst.k_bias != null) {
+        return error.IncompatibleDimensions;
+    }
+    if (src.v_bias) |*sb| {
+        if (dst.v_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
+    } else if (dst.v_bias != null) {
+        return error.IncompatibleDimensions;
+    }
+    if (src.q_norm) |*sn| {
+        if (dst.q_norm) |*dn| try copyHostTensor(sn, dn) else return error.IncompatibleDimensions;
+    } else if (dst.q_norm != null) {
+        return error.IncompatibleDimensions;
+    }
+    if (src.k_norm) |*sn| {
+        if (dst.k_norm) |*dn| try copyHostTensor(sn, dn) else return error.IncompatibleDimensions;
+    } else if (dst.k_norm != null) {
+        return error.IncompatibleDimensions;
+    }
     try copyHostTensor(&src.ffn_norm, &dst.ffn_norm);
     try copyHostTensor(&src.w_gate, &dst.w_gate);
     try copyHostTensor(&src.w_up, &dst.w_up);
@@ -604,7 +633,7 @@ fn computeCenteredCovariance(
             const dim = ctx.d;
             const vec_end = dim - (dim % VEC);
 
-            var row_buf: [2048]f32 = undefined;
+            var row_buf: [4096]f32 = undefined;
             const use_stack = dim <= row_buf.len;
 
             for (ctx.v_start..ctx.v_end) |v| {
@@ -838,7 +867,9 @@ pub fn initPhotonFromTeacher(
         target_cfg.d_ff != t_cfg.d_ff or
         target_cfg.n_heads != t_cfg.n_heads or
         target_cfg.n_kv_heads != t_cfg.n_kv_heads or
-        target_cfg.head_dim != t_cfg.head_dim)
+        target_cfg.head_dim != t_cfg.head_dim or
+        target_cfg.has_qkv_bias != t_cfg.has_qkv_bias or
+        target_cfg.has_qk_norm != t_cfg.has_qk_norm)
     {
         return error.IncompatibleDimensions;
     }

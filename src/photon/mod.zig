@@ -17,6 +17,8 @@ pub const PhotonError = config.PhotonError;
 pub const Error = config.Error;
 pub const ChunkerType = config.ChunkerType;
 pub const StartLatentMode = config.StartLatentMode;
+pub const RopeScalingKind = config.RopeScalingKind;
+pub const RopeScaling = config.RopeScaling;
 pub const PhotonConfig = config.PhotonConfig;
 
 pub const LevelParamCounts = param_count.LevelParamCounts;

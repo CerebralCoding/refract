@@ -892,7 +892,7 @@ fn encodeTransformerLayerQuantized(
     if (seq_len == 1) {
         try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
-        try ik.encodeMatvecQkv(
+        try ik.encodeMatvecQkvWithBias(
             enc,
             scratch.normed,
             weights.w_q.i8_row.weights,
@@ -901,6 +901,9 @@ fn encodeTransformerLayerQuantized(
             weights.w_k.i8_row.scales,
             weights.w_v.i8_row.weights,
             weights.w_v.i8_row.scales,
+            weights.q_bias,
+            weights.k_bias,
+            weights.v_bias,
             scratch.q,
             scratch.k,
             scratch.v,
@@ -914,18 +917,24 @@ fn encodeTransformerLayerQuantized(
         const x_f16 = lin.f16_scratch.?;
         try kernels.encodeRmsNormToF16(enc, input, weights.attn_norm, x_f16, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_q.i8_row.weights, weights.w_q.i8_row.scales, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_k.i8_row.weights, weights.w_k.i8_row.scales, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try ik.encodeMatmulNaxPerRowF16(enc, x_f16, weights.w_v.i8_row.weights, weights.w_v.i8_row.scales, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
         if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 3;
     } else {
         try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
-        try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_q, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_k, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_v, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
     }
     enc.memoryBarrier();
+
+    if (weights.q_norm != null or weights.k_norm != null) {
+        if (weights.q_norm) |qn| try kernels.encodeRmsNorm(enc, scratch.q, qn, scratch.q, seq_len * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+        if (weights.k_norm) |kn| try kernels.encodeRmsNorm(enc, scratch.k, kn, scratch.k, seq_len * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+        enc.memoryBarrier();
+    }
 
     // 5-7. Fused Q/K RoPE + GPU-side KV cache append + Causal multi-head / GQA SDPA
     const splitk_splits: usize = if (seq_len == 1)
@@ -1356,22 +1365,30 @@ fn encodeMaterializeRecallBlocksTailWithSlots(
             try kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
             if (!is_last) {
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, scratch.q, total_rows, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, lw.q_bias, scratch.q, total_rows, q_dim, d);
             }
-            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, scratch.k, total_rows, kv_dim, d);
-            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, scratch.v, total_rows, kv_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, lw.k_bias, scratch.k, total_rows, kv_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, lw.v_bias, scratch.v, total_rows, kv_dim, d);
             if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += if (is_last) 2 else 3;
         } else {
             try kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, scratch.normed, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
 
             if (!is_last) {
-                try lin.encodeLinear(enc, scratch.normed, lw.w_q, null, scratch.q, total_rows, q_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_q, lw.q_bias, scratch.q, total_rows, q_dim, d);
             }
-            try lin.encodeLinear(enc, scratch.normed, lw.w_k, null, scratch.k, total_rows, kv_dim, d);
-            try lin.encodeLinear(enc, scratch.normed, lw.w_v, null, scratch.v, total_rows, kv_dim, d);
+            try lin.encodeLinear(enc, scratch.normed, lw.w_k, lw.k_bias, scratch.k, total_rows, kv_dim, d);
+            try lin.encodeLinear(enc, scratch.normed, lw.w_v, lw.v_bias, scratch.v, total_rows, kv_dim, d);
         }
         enc.memoryBarrier();
+
+        if (lw.q_norm != null or lw.k_norm != null) {
+            if (!is_last) {
+                if (lw.q_norm) |qn| try kernels.encodeRmsNorm(enc, scratch.q, qn, scratch.q, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+            }
+            if (lw.k_norm) |kn| try kernels.encodeRmsNorm(enc, scratch.k, kn, scratch.k, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            enc.memoryBarrier();
+        }
 
         if (!is_last) {
             try kernels.encodeRopeBlocksIndexedInPlace(
@@ -1593,7 +1610,7 @@ fn encodeTransformerLayerSwaRecallQuantized(
     enc.memoryBarrier();
 
     if (seq_len == 1) {
-        try ik.encodeMatvecQkv(
+        try ik.encodeMatvecQkvWithBias(
             enc,
             scratch.normed,
             weights.w_q.i8_row.weights,
@@ -1602,6 +1619,9 @@ fn encodeTransformerLayerSwaRecallQuantized(
             weights.w_k.i8_row.scales,
             weights.w_v.i8_row.weights,
             weights.w_v.i8_row.scales,
+            weights.q_bias,
+            weights.k_bias,
+            weights.v_bias,
             scratch.q,
             scratch.k,
             scratch.v,
@@ -1612,11 +1632,17 @@ fn encodeTransformerLayerSwaRecallQuantized(
         );
         if (lin.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
     } else {
-        try lin.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try lin.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try lin.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_q, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_k, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try lin.encodeLinear(enc, scratch.normed, weights.w_v, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
     }
     enc.memoryBarrier();
+
+    if (weights.q_norm != null or weights.k_norm != null) {
+        if (weights.q_norm) |qn| try kernels.encodeRmsNorm(enc, scratch.q, qn, scratch.q, seq_len * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+        if (weights.k_norm) |kn| try kernels.encodeRmsNorm(enc, scratch.k, kn, scratch.k, seq_len * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+        enc.memoryBarrier();
+    }
 
     try kernels.encodeRopeQkSwaRingAppend(
         enc,
@@ -1958,18 +1984,24 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
             const x_f16 = lin.f16_scratch.?;
             try kernels.encodeRmsNormToF16(enc, pref_in, lw.attn_norm, x_f16, total_pref_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, q_pref, total_pref_rows, q_dim, d);
-            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, k_pref, total_pref_rows, kv_dim, d);
-            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, v_pref, total_pref_rows, kv_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, lw.q_bias, q_pref, total_pref_rows, q_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, lw.k_bias, k_pref, total_pref_rows, kv_dim, d);
+            try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, lw.v_bias, v_pref, total_pref_rows, kv_dim, d);
             if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 3;
         } else {
             try kernels.encodeRmsNorm(enc, pref_in, lw.attn_norm, normed, total_pref_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            try lin.encodeLinear(enc, normed, lw.w_q, null, q_pref, total_pref_rows, q_dim, d);
-            try lin.encodeLinear(enc, normed, lw.w_k, null, k_pref, total_pref_rows, kv_dim, d);
-            try lin.encodeLinear(enc, normed, lw.w_v, null, v_pref, total_pref_rows, kv_dim, d);
+            try lin.encodeLinear(enc, normed, lw.w_q, lw.q_bias, q_pref, total_pref_rows, q_dim, d);
+            try lin.encodeLinear(enc, normed, lw.w_k, lw.k_bias, k_pref, total_pref_rows, kv_dim, d);
+            try lin.encodeLinear(enc, normed, lw.w_v, lw.v_bias, v_pref, total_pref_rows, kv_dim, d);
         }
         enc.memoryBarrier();
+
+        if (lw.q_norm != null or lw.k_norm != null) {
+            if (lw.q_norm) |qn| try kernels.encodeRmsNorm(enc, q_pref, qn, q_pref, total_pref_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+            if (lw.k_norm) |kn| try kernels.encodeRmsNorm(enc, k_pref, kn, k_pref, total_pref_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            enc.memoryBarrier();
+        }
 
         try kernels.encodeRopeChunkedPrefixInPlaceAtChunk(enc, q_pref, num_chunks, r_1, c_1, cfg.n_heads, cfg.head_dim, cfg.rope_theta, start_chunk_idx);
         try kernels.encodeRopeChunkedPrefixInPlaceAtChunk(enc, k_pref, num_chunks, r_1, c_1, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, start_chunk_idx);
@@ -2034,18 +2066,24 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
                 const x_f16 = lin.f16_scratch.?;
                 try kernels.encodeRmsNormToF16(enc, tok_in, lw.attn_norm, x_f16, num_tokens, d, cfg.norm_eps);
                 enc.memoryBarrier();
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, q_tok, num_tokens, q_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, k_tok, num_tokens, kv_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, v_tok, num_tokens, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, lw.q_bias, q_tok, num_tokens, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, lw.k_bias, k_tok, num_tokens, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, lw.v_bias, v_tok, num_tokens, kv_dim, d);
                 if (lin.gpu_stats) |gs| gs.int8_nax_f16_dispatches += 3;
             } else {
                 try kernels.encodeRmsNorm(enc, tok_in, lw.attn_norm, normed, num_tokens, d, cfg.norm_eps);
                 enc.memoryBarrier();
-                try lin.encodeLinear(enc, normed, lw.w_q, null, q_tok, num_tokens, q_dim, d);
-                try lin.encodeLinear(enc, normed, lw.w_k, null, k_tok, num_tokens, kv_dim, d);
-                try lin.encodeLinear(enc, normed, lw.w_v, null, v_tok, num_tokens, kv_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_q, lw.q_bias, q_tok, num_tokens, q_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_k, lw.k_bias, k_tok, num_tokens, kv_dim, d);
+                try lin.encodeLinear(enc, normed, lw.w_v, lw.v_bias, v_tok, num_tokens, kv_dim, d);
             }
             enc.memoryBarrier();
+
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| try kernels.encodeRmsNorm(enc, q_tok, qn, q_tok, num_tokens * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+                if (lw.k_norm) |kn| try kernels.encodeRmsNorm(enc, k_tok, kn, k_tok, num_tokens * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+                enc.memoryBarrier();
+            }
 
             try kernels.encodeRopeInPlace(enc, q_tok, num_tokens, cfg.n_heads, cfg.head_dim, start_tok_pos + r_1, cfg.rope_theta);
             try kernels.encodeRopeInPlace(enc, k_tok, num_tokens, cfg.n_kv_heads, cfg.head_dim, start_tok_pos + r_1, cfg.rope_theta);
@@ -8162,20 +8200,26 @@ pub const MetalBatchedRecGenExecutor = struct {
                     try self.kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, c, d, cfg.norm_eps);
                     enc.memoryBarrier();
                 }
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, scratch.q, c, q_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, scratch.k, c, kv_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, scratch.v, c, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, lw.q_bias, scratch.q, c, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, lw.k_bias, scratch.k, c, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, lw.v_bias, scratch.v, c, kv_dim, d);
                 self.gpu_stats.int8_nax_f16_dispatches += 3;
             } else {
                 if (layer_idx == 0) {
                     try self.kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, scratch.normed, c, d, cfg.norm_eps);
                     enc.memoryBarrier();
                 }
-                try lin.encodeLinear(enc, scratch.normed, lw.w_q, null, scratch.q, c, q_dim, d);
-                try lin.encodeLinear(enc, scratch.normed, lw.w_k, null, scratch.k, c, kv_dim, d);
-                try lin.encodeLinear(enc, scratch.normed, lw.w_v, null, scratch.v, c, kv_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_q, lw.q_bias, scratch.q, c, q_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_k, lw.k_bias, scratch.k, c, kv_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_v, lw.v_bias, scratch.v, c, kv_dim, d);
             }
             enc.memoryBarrier();
+
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| try self.kernels.encodeRmsNorm(enc, scratch.q, qn, scratch.q, c * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+                if (lw.k_norm) |kn| try self.kernels.encodeRmsNorm(enc, scratch.k, kn, scratch.k, c * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+                enc.memoryBarrier();
+            }
 
             // 2. Concurrent per-session RoPE + SWA ring append (disjoint per-session caches -> 1 barrier!)
             for (sessions, 0..) |sess, b| {
@@ -8378,20 +8422,26 @@ pub const MetalBatchedRecGenExecutor = struct {
                     try self.kernels.encodeRmsNormToF16(enc, layer_in, lw.attn_norm, x_f16, total_rows, d, cfg.norm_eps);
                     enc.memoryBarrier();
                 }
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, null, scratch.q, total_rows, q_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, null, scratch.k, total_rows, kv_dim, d);
-                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, null, scratch.v, total_rows, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_q.i8_row.weights, lw.w_q.i8_row.scales, lw.q_bias, scratch.q, total_rows, q_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_k.i8_row.weights, lw.w_k.i8_row.scales, lw.k_bias, scratch.k, total_rows, kv_dim, d);
+                try ik.encodeMatmulNaxPerRowF16(enc, x_f16, lw.w_v.i8_row.weights, lw.w_v.i8_row.scales, lw.v_bias, scratch.v, total_rows, kv_dim, d);
                 self.gpu_stats.int8_nax_f16_dispatches += 3;
             } else {
                 if (layer_idx == 0) {
                     try self.kernels.encodeRmsNorm(enc, layer_in, lw.attn_norm, scratch.normed, total_rows, d, cfg.norm_eps);
                     enc.memoryBarrier();
                 }
-                try lin.encodeLinear(enc, scratch.normed, lw.w_q, null, scratch.q, total_rows, q_dim, d);
-                try lin.encodeLinear(enc, scratch.normed, lw.w_k, null, scratch.k, total_rows, kv_dim, d);
-                try lin.encodeLinear(enc, scratch.normed, lw.w_v, null, scratch.v, total_rows, kv_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_q, lw.q_bias, scratch.q, total_rows, q_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_k, lw.k_bias, scratch.k, total_rows, kv_dim, d);
+                try lin.encodeLinear(enc, scratch.normed, lw.w_v, lw.v_bias, scratch.v, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
+
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| try self.kernels.encodeRmsNorm(enc, scratch.q, qn, scratch.q, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+                if (lw.k_norm) |kn| try self.kernels.encodeRmsNorm(enc, scratch.k, kn, scratch.k, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+                enc.memoryBarrier();
+            }
 
             // Per-session RoPE + KV cache append (all k_sess launched concurrently -> 1 barrier!)
             for (sessions, 0..) |sess, j| {

@@ -232,6 +232,8 @@ const ParsedMeta = struct {
 fn parseHierarchyMeta(
     meta_bytes: []const u8,
     has_vision: bool,
+    has_qkv_bias: bool,
+    has_qk_norm: bool,
 ) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
@@ -281,6 +283,8 @@ fn parseHierarchyMeta(
         .sparse_recall_top_k = sparse_recall_top_k,
         .lightning_indexer_dim = lightning_indexer_dim,
         .lightning_indexer_heads = lightning_indexer_heads,
+        .has_qkv_bias = has_qkv_bias,
+        .has_qk_norm = has_qk_norm,
         .levels = @splat(HierarchyMeta.zeroLevel()),
     };
 
@@ -341,10 +345,12 @@ fn validateTensorName(name: []const u8) ModelIoError!void {
 pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateError!ValidatedCheckpoint {
     var header = try parseFixedHeader(bytes);
     const has_vision = (header.flags & schema.FLAG_HAS_VISION_TOWER) != 0;
+    const has_qkv_bias = (header.flags & schema.FLAG_HAS_QKV_BIAS) != 0;
+    const has_qk_norm = (header.flags & schema.FLAG_HAS_QK_NORM) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
-    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision);
+    const parsed_meta = try parseHierarchyMeta(bytes[meta_start..meta_end], has_vision, has_qkv_bias, has_qk_norm);
     header.provenance.is_synthetic_fixture = parsed_meta.is_synthetic_fixture;
     const meta = parsed_meta.meta;
     const vision = parsed_meta.vision;

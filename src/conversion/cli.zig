@@ -71,6 +71,8 @@ const CliOptions = struct {
     phase1_steps: usize = 200,
     phase1_steps_explicit: bool = false,
     phase2_steps: usize = 800,
+    steps_override: ?usize = null,
+    freeze_backbone: bool = false,
     phase2_full: bool = true,
     unfreeze_vocab: bool = false,
     run_alpha0: bool = false,
@@ -272,6 +274,13 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase2_steps = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--steps")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.steps_override = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--freeze-backbone")) {
+            opts.freeze_backbone = true;
+            opts.phase2_full = false;
         } else if (std.mem.eql(u8, arg, "--phase2-selective")) {
             opts.phase2_full = false;
         } else if (std.mem.eql(u8, arg, "--phase2-full")) {
@@ -398,6 +407,19 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
     if (opts.long_eval_seq_len < 16 or opts.long_eval_seq_len % 16 != 0) return error.InvalidArguments;
     if (opts.batch_size == 0) return error.InvalidArguments;
     if (opts.needle_mix_ratio + opts.chat_mix_ratio >= 1.0) return error.InvalidArguments;
+    if (opts.steps_override) |n| {
+        if (opts.freeze_backbone) {
+            opts.phase1_steps = n;
+            opts.phase1_steps_explicit = true;
+            opts.phase2_steps = 0;
+        } else {
+            opts.phase1_steps = 0;
+            opts.phase1_steps_explicit = true;
+            opts.phase2_steps = n;
+        }
+    } else if (opts.freeze_backbone) {
+        opts.phase2_steps = 0;
+    }
     if ((opts.resume_path != null or opts.stage0_steps > 0) and !opts.phase1_steps_explicit) {
         opts.phase1_steps = 0;
     }
@@ -455,6 +477,11 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_k.asSliceConst(f32), try a_lay.w_k.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_v.asSliceConst(f32), try a_lay.w_v.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_o.asSliceConst(f32), try a_lay.w_o.asSliceConst(f32)));
+            if (b_lay.q_bias) |*bb| max_diff = @max(max_diff, sliceDiff(try bb.asSliceConst(f32), try a_lay.q_bias.?.asSliceConst(f32)));
+            if (b_lay.k_bias) |*bb| max_diff = @max(max_diff, sliceDiff(try bb.asSliceConst(f32), try a_lay.k_bias.?.asSliceConst(f32)));
+            if (b_lay.v_bias) |*bb| max_diff = @max(max_diff, sliceDiff(try bb.asSliceConst(f32), try a_lay.v_bias.?.asSliceConst(f32)));
+            if (b_lay.q_norm) |*bn| max_diff = @max(max_diff, sliceDiff(try bn.asSliceConst(f32), try a_lay.q_norm.?.asSliceConst(f32)));
+            if (b_lay.k_norm) |*bn| max_diff = @max(max_diff, sliceDiff(try bn.asSliceConst(f32), try a_lay.k_norm.?.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.ffn_norm.asSliceConst(f32), try a_lay.ffn_norm.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_gate.asSliceConst(f32), try a_lay.w_gate.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_up.asSliceConst(f32), try a_lay.w_up.asSliceConst(f32)));
@@ -466,6 +493,11 @@ fn maxFrozenDelta(before: *const photon.PhotonWeights, after: *const photon.Phot
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_k.asSliceConst(f32), try a_lay.w_k.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_v.asSliceConst(f32), try a_lay.w_v.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_o.asSliceConst(f32), try a_lay.w_o.asSliceConst(f32)));
+            if (b_lay.q_bias) |*bb| max_diff = @max(max_diff, sliceDiff(try bb.asSliceConst(f32), try a_lay.q_bias.?.asSliceConst(f32)));
+            if (b_lay.k_bias) |*bb| max_diff = @max(max_diff, sliceDiff(try bb.asSliceConst(f32), try a_lay.k_bias.?.asSliceConst(f32)));
+            if (b_lay.v_bias) |*bb| max_diff = @max(max_diff, sliceDiff(try bb.asSliceConst(f32), try a_lay.v_bias.?.asSliceConst(f32)));
+            if (b_lay.q_norm) |*bn| max_diff = @max(max_diff, sliceDiff(try bn.asSliceConst(f32), try a_lay.q_norm.?.asSliceConst(f32)));
+            if (b_lay.k_norm) |*bn| max_diff = @max(max_diff, sliceDiff(try bn.asSliceConst(f32), try a_lay.k_norm.?.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.ffn_norm.asSliceConst(f32), try a_lay.ffn_norm.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_gate.asSliceConst(f32), try a_lay.w_gate.asSliceConst(f32)));
             max_diff = @max(max_diff, sliceDiff(try b_lay.w_up.asSliceConst(f32), try a_lay.w_up.asSliceConst(f32)));
@@ -492,7 +524,9 @@ fn configsCompatible(loaded: photon.PhotonConfig, target: photon.PhotonConfig) b
         return false;
     }
     if (loaded.lightning_indexer_dim != target.lightning_indexer_dim or
-        loaded.lightning_indexer_heads != target.lightning_indexer_heads)
+        loaded.lightning_indexer_heads != target.lightning_indexer_heads or
+        loaded.has_qkv_bias != target.has_qkv_bias or
+        loaded.has_qk_norm != target.has_qk_norm)
     {
         return false;
     }
@@ -929,6 +963,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --eval-only                    Evaluate --resume checkpoint (including --long-eval) without training or exporting
             \\  --no-export                    Skip writing final RFRT checkpoint to disk (smoke/benchmark runs)
             \\  --verify-teacher-parity        Run exact FP32 CPU vs Metal teacher parity check (logits <= 1e-4, 16/16 greedy tokens) and exit
+            \\  --freeze-backbone              Freeze all transferred backbone layers (train only chunker/converters/enc_embed/indexer/final_norms; prunes GPU grads & FP32 2D masters for 7B+ teachers)
+            \\  --steps <N>                    Shorthand total distillation steps (sets phase1_steps=N with --freeze-backbone, else phase2_steps=N)
             \\  --log-every <N>                Log interval in steps (0 = auto)
             \\  --eval-every <N>               Mid-training held-out validation PPL eval interval (0 = end only)
             \\  --bench-speedup                Measure exact 1-step CPU vs Metal FP32 vs BF16-NAX speedup before training
@@ -1098,10 +1134,12 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(gen_text);
 
         try out.print("=== Real FP32 CPU-vs-Metal Teacher Parity ({s}) ===\n", .{spec.teacher_label});
-        try out.print("  params={d} layers={d} no_rope_layers={} head_dim={d} gqa={d}:{d} vocab={d} rope_theta={d:.0} norm_eps={e:.1}\n", .{
+        try out.print("  params={d} layers={d} no_rope_layers={} qkv_bias={} qk_norm={} head_dim={d} gqa={d}:{d} vocab={d} rope_theta={d:.0} norm_eps={e:.1}\n", .{
             t_total_params,
             t_cfg.n_layers,
             t_cfg.hasNoRopeLayers(),
+            t_cfg.has_qkv_bias,
+            t_cfg.has_qk_norm,
             t_cfg.head_dim,
             t_cfg.n_heads,
             t_cfg.n_kv_heads,
@@ -1785,7 +1823,10 @@ pub fn main(init: std.process.Init) !void {
     // Train `arm_a_w` in-place to avoid holding 3-4 redundant 7.5 GB host copies on 1.7B+ models.
     var stage0_tokens: u64 = 0;
     if (opts.stage0_steps > 0 and opts.backend == .metal) {
-        const s0_mask = calibrate.TrainableMask.phase2FullBackbone(&target_cfg, false);
+        const s0_mask = if (opts.freeze_backbone)
+            phase1_mask
+        else
+            calibrate.TrainableMask.phase2FullBackbone(&target_cfg, false);
         const s0_log_every = if (opts.log_every > 0) opts.log_every else @max(opts.stage0_steps / 8, 1);
         const s0_eval_every = if (opts.eval_every > 0) opts.eval_every else @max(opts.stage0_steps / 4, 1);
         const tap_spec = metal_distill.TeacherTapSpec{

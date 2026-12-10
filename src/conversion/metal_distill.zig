@@ -264,6 +264,11 @@ const MetalLayerViews = struct {
     w_k: SharedView,
     w_v: SharedView,
     w_o: SharedView,
+    q_bias: ?SharedView = null,
+    k_bias: ?SharedView = null,
+    v_bias: ?SharedView = null,
+    q_norm: ?SharedView = null,
+    k_norm: ?SharedView = null,
     ffn_norm: SharedView,
     w_gate: SharedView,
     w_up: SharedView,
@@ -341,6 +346,15 @@ pub const MetalTeacherRunner = struct {
                 SharedArena.sizeFloats(&total_bytes, kv_dim * d);
                 SharedArena.sizeFloats(&total_bytes, d * q_dim);
             }
+            if (cfg.has_qkv_bias) {
+                SharedArena.sizeFloats(&total_bytes, q_dim);
+                SharedArena.sizeFloats(&total_bytes, kv_dim);
+                SharedArena.sizeFloats(&total_bytes, kv_dim);
+            }
+            if (cfg.has_qk_norm) {
+                SharedArena.sizeFloats(&total_bytes, cfg.head_dim);
+                SharedArena.sizeFloats(&total_bytes, cfg.head_dim);
+            }
             SharedArena.sizeFloats(&total_bytes, d); // ffn_norm
             if (!use_bf16_only_2d) {
                 SharedArena.sizeFloats(&total_bytes, cfg.d_ff * d);
@@ -373,6 +387,17 @@ pub const MetalTeacherRunner = struct {
         @memset(ones_norm.data, 1.0);
 
         for (layers, weights.layers) |*dl, *sl| {
+            const qb: ?SharedView = if (cfg.has_qkv_bias) weight_arena.allocFloats(q_dim) else null;
+            const kb: ?SharedView = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null;
+            const vb: ?SharedView = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null;
+            const qn: ?SharedView = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null;
+            const kn: ?SharedView = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null;
+            if (qb) |v| @memcpy(v.data, try sl.q_bias.?.asSliceConst(f32));
+            if (kb) |v| @memcpy(v.data, try sl.k_bias.?.asSliceConst(f32));
+            if (vb) |v| @memcpy(v.data, try sl.v_bias.?.asSliceConst(f32));
+            if (qn) |v| @memcpy(v.data, try sl.q_norm.?.asSliceConst(f32));
+            if (kn) |v| @memcpy(v.data, try sl.k_norm.?.asSliceConst(f32));
+
             if (use_bf16_only_2d) {
                 dl.* = .{
                     .attn_norm = weight_arena.allocFloats(d),
@@ -380,6 +405,11 @@ pub const MetalTeacherRunner = struct {
                     .w_k = ones_norm,
                     .w_v = ones_norm,
                     .w_o = ones_norm,
+                    .q_bias = qb,
+                    .k_bias = kb,
+                    .v_bias = vb,
+                    .q_norm = qn,
+                    .k_norm = kn,
                     .ffn_norm = weight_arena.allocFloats(d),
                     .w_gate = ones_norm,
                     .w_up = ones_norm,
@@ -394,6 +424,11 @@ pub const MetalTeacherRunner = struct {
                     .w_k = weight_arena.allocFloats(kv_dim * d),
                     .w_v = weight_arena.allocFloats(kv_dim * d),
                     .w_o = weight_arena.allocFloats(d * q_dim),
+                    .q_bias = qb,
+                    .k_bias = kb,
+                    .v_bias = vb,
+                    .q_norm = qn,
+                    .k_norm = kn,
                     .ffn_norm = weight_arena.allocFloats(d),
                     .w_gate = weight_arena.allocFloats(cfg.d_ff * d),
                     .w_up = weight_arena.allocFloats(cfg.d_ff * d),
@@ -622,6 +657,65 @@ pub const MetalTeacherRunner = struct {
         return @max(c, 1);
     }
 
+    fn encodeTeacherQkvAndRope(
+        self: *const MetalTeacherRunner,
+        enc: *metal.ComputeEncoder,
+        lw: *const MetalLayerViews,
+        li: usize,
+        normed: SharedView,
+        q_buf: SharedView,
+        k_buf: SharedView,
+        v_buf: SharedView,
+        act_bf16: ?SharedU16View,
+        batch_size: usize,
+        seq_len: usize,
+    ) MetalError!void {
+        const cfg = &self.config;
+        const total_rows = batch_size * seq_len;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
+        const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
+        const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
+
+        if (self.precision == .bf16_nax) {
+            const lb = &self.layers_bf16.?[li];
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(enc, normed.slice, ab, total_rows * d);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_q.slice, qb, q_buf.slice, total_rows, q_dim, d);
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_k.slice, kb, k_buf.slice, total_rows, kv_dim, d);
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_v.slice, vb, v_buf.slice, total_rows, kv_dim, d);
+        } else {
+            try self.train_kernels.encodeMatmul(enc, normed.slice, lw.w_q.slice, qb, q_buf.slice, total_rows, q_dim, d);
+            try self.train_kernels.encodeMatmul(enc, normed.slice, lw.w_k.slice, kb, k_buf.slice, total_rows, kv_dim, d);
+            try self.train_kernels.encodeMatmul(enc, normed.slice, lw.w_v.slice, vb, v_buf.slice, total_rows, kv_dim, d);
+        }
+        enc.memoryBarrier();
+
+        if (lw.q_norm != null or lw.k_norm != null) {
+            if (lw.q_norm) |qn| try self.photon_kernels.encodeRmsNorm(enc, q_buf.slice, qn.slice, q_buf.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+            if (lw.k_norm) |kn| try self.photon_kernels.encodeRmsNorm(enc, k_buf.slice, kn.slice, k_buf.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            enc.memoryBarrier();
+        }
+
+        if (cfg.layerUsesRope(li)) {
+            if (cfg.rope_scaling.isScaled()) {
+                for (0..batch_size) |b| {
+                    const q_b = BufferSlice.at(q_buf.slice.buffer, q_buf.slice.offset + @as(u64, @intCast(b * seq_len * q_dim * @sizeOf(f32))));
+                    const k_b = BufferSlice.at(k_buf.slice.buffer, k_buf.slice.offset + @as(u64, @intCast(b * seq_len * kv_dim * @sizeOf(f32))));
+                    try self.photon_kernels.encodeRopeScaledInPlace(enc, q_b, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_scaling);
+                    try self.photon_kernels.encodeRopeScaledInPlace(enc, k_b, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_scaling);
+                }
+            } else {
+                try self.train_kernels.encodeBatchedRope(enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+                try self.train_kernels.encodeBatchedRope(enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
+            }
+            enc.memoryBarrier();
+        }
+    }
+
     fn ensureActArena(self: *MetalTeacherRunner, batch_size: usize, seq_len: usize, need_logits: bool) Error!void {
         return self.ensureActArenaEx(batch_size, seq_len, need_logits, 0, 0);
     }
@@ -706,25 +800,7 @@ pub const MetalTeacherRunner = struct {
         for (self.layers, 0..) |*lw, li| {
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.attn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            if (self.precision == .bf16_nax) {
-                const lb = &self.layers_bf16.?[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            }
-            enc.memoryBarrier();
-            if (cfg.layerUsesRope(li)) {
-                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                enc.memoryBarrier();
-            }
+            try self.encodeTeacherQkvAndRope(&enc, lw, li, normed, q_buf, k_buf, v_buf, act_bf16, batch_size, seq_len);
             const sample_this_layer = capture_ba and isBlockAttnSampledLayer(li, self.layers.len);
             try self.train_kernels.encodeBatchedCausalAttnFwd(
                 &enc,
@@ -908,25 +984,7 @@ pub const MetalTeacherRunner = struct {
         for (self.layers, 0..) |*lw, li| {
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.attn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            if (self.precision == .bf16_nax) {
-                const lb = &self.layers_bf16.?[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            }
-            enc.memoryBarrier();
-            if (cfg.layerUsesRope(li)) {
-                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                enc.memoryBarrier();
-            }
+            try self.encodeTeacherQkvAndRope(&enc, lw, li, normed, q_buf, k_buf, v_buf, act_bf16, batch_size, seq_len);
             const sample_this_layer = capture_ba and isBlockAttnSampledLayer(li, self.layers.len);
             try self.train_kernels.encodeBatchedCausalAttnFwd(
                 &enc,
@@ -1146,25 +1204,7 @@ pub const MetalTeacherRunner = struct {
         for (self.layers, 0..) |*lw, li| {
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.attn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            if (self.precision == .bf16_nax) {
-                const lb = &self.layers_bf16.?[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            }
-            enc.memoryBarrier();
-            if (cfg.layerUsesRope(li)) {
-                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                enc.memoryBarrier();
-            }
+            try self.encodeTeacherQkvAndRope(&enc, lw, li, normed, q_buf, k_buf, v_buf, act_bf16, batch_size, seq_len);
             try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
             enc.memoryBarrier();
             if (self.precision == .bf16_nax) {
@@ -1316,25 +1356,7 @@ pub const MetalTeacherRunner = struct {
         for (self.layers[0..n_run], 0..) |*lw, li| {
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h.slice, lw.attn_norm.slice, normed.slice, dummy_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
-            if (self.precision == .bf16_nax) {
-                const lb = &self.layers_bf16.?[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
-            }
-            enc.memoryBarrier();
-            if (cfg.layerUsesRope(li)) {
-                try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, batch_size, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, batch_size, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, true);
-                enc.memoryBarrier();
-            }
+            try self.encodeTeacherQkvAndRope(&enc, lw, li, normed, q_buf, k_buf, v_buf, act_bf16, batch_size, seq_len);
             try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_buf.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
             enc.memoryBarrier();
             if (self.precision == .bf16_nax) {
@@ -1520,9 +1542,28 @@ const MetalDiffParamEntry = struct {
     lr_scale: f32,
 };
 
+pub const ParamArenaMemoryStats = struct {
+    param_bytes: usize,
+    grad_bytes: usize,
+    bf16_bytes: usize,
+    full_param_bytes: usize,
+    full_grad_bytes: usize,
+
+    pub fn totalBytes(self: ParamArenaMemoryStats) usize {
+        return self.param_bytes + self.grad_bytes + self.bf16_bytes;
+    }
+
+    pub fn fullTotalBytes(self: ParamArenaMemoryStats) usize {
+        return self.full_param_bytes + self.full_grad_bytes + self.bf16_bytes;
+    }
+};
+
 const MetalParamArena = struct {
     allocator: std.mem.Allocator,
     config: PhotonConfig,
+    trainable_mask: ?TrainableMask = null,
+    omit_frozen_f32_2d: bool = false,
+    full_param_bytes: usize = 0,
     param_arena: SharedArena,
     grad_arena: SharedArena,
     bf16_arena: SharedArena,
@@ -1531,19 +1572,37 @@ const MetalParamArena = struct {
     w_bf16: ?MetalModelBf16Views,
 
     fn calcTotalBytes(cfg: *const PhotonConfig) usize {
+        return calcMaskedBytes(cfg, null, false);
+    }
+
+    fn calcMaskedBytes(cfg: *const PhotonConfig, mask_opt: ?*const TrainableMask, only_trainable: bool) usize {
         var cursor: usize = 0;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const d = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
 
-        SharedArena.sizeFloats(&cursor, cfg.vocab_size * cfg.d_0_enc);
-        SharedArena.sizeFloats(&cursor, cfg.vocab_size * d_0_dec);
-        SharedArena.sizeFloats(&cursor, cfg.vocab_size * d_0_dec);
-        if (cfg.start_latent_mode == .learned) {
-            SharedArena.sizeFloats(&cursor, d);
+        SharedArena.sizeFloats(&cursor, 1); // shared 1-float sentinel for omitted frozen views
+
+        if (!only_trainable or mask_opt == null or mask_opt.?.enc_embed) {
+            SharedArena.sizeFloats(&cursor, cfg.vocab_size * cfg.d_0_enc);
         }
-        {
+        if (!only_trainable or mask_opt == null or mask_opt.?.dec_embed) {
+            SharedArena.sizeFloats(&cursor, cfg.vocab_size * d_0_dec);
+        }
+        const lm_head_alloc = if (only_trainable)
+            (mask_opt == null or mask_opt.?.lm_head)
+        else
+            (mask_opt == null or mask_opt.?.lm_head);
+        if (lm_head_alloc) {
+            SharedArena.sizeFloats(&cursor, cfg.vocab_size * d_0_dec);
+        }
+        if (cfg.start_latent_mode == .learned) {
+            if (!only_trainable or mask_opt == null or mask_opt.?.start_latent) {
+                SharedArena.sizeFloats(&cursor, d);
+            }
+        }
+        if (!only_trainable or mask_opt == null or mask_opt.?.lightning_indexer) {
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
             const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
             SharedArena.sizeFloats(&cursor, d_idx * d);
@@ -1553,66 +1612,104 @@ const MetalParamArena = struct {
 
         for (0..cfg.num_levels) |lvl| {
             const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            const ch_train = (mask_opt == null or mask_opt.?.chunker[lvl]);
             switch (cfg.chunkerTypeAt(lvl)) {
                 .concat => {},
                 .rmsnorm_linear => {
-                    SharedArena.sizeFloats(&cursor, flat_in);
-                    SharedArena.sizeFloats(&cursor, d * flat_in);
-                    SharedArena.sizeFloats(&cursor, d);
+                    if (!only_trainable or ch_train) SharedArena.sizeFloats(&cursor, flat_in);
+                    if (ch_train) SharedArena.sizeFloats(&cursor, d * flat_in);
+                    if (!only_trainable or ch_train) SharedArena.sizeFloats(&cursor, d);
                 },
                 .pos_linear => {
-                    SharedArena.sizeFloats(&cursor, flat_in);
-                    SharedArena.sizeFloats(&cursor, d * flat_in);
-                    SharedArena.sizeFloats(&cursor, d);
+                    if (!only_trainable or ch_train) SharedArena.sizeFloats(&cursor, flat_in);
+                    if (ch_train) SharedArena.sizeFloats(&cursor, d * flat_in);
+                    if (!only_trainable or ch_train) SharedArena.sizeFloats(&cursor, d);
                 },
                 .linear => {
-                    SharedArena.sizeFloats(&cursor, d * flat_in);
-                    SharedArena.sizeFloats(&cursor, d);
+                    if (ch_train) SharedArena.sizeFloats(&cursor, d * flat_in);
+                    if (!only_trainable or ch_train) SharedArena.sizeFloats(&cursor, d);
                 },
             }
 
-            for (0..2) |_| {
-                for (0..cfg.n_layers) |_| {
-                    SharedArena.sizeFloats(&cursor, d);
-                    SharedArena.sizeFloats(&cursor, q_dim * d);
-                    SharedArena.sizeFloats(&cursor, kv_dim * d);
-                    SharedArena.sizeFloats(&cursor, kv_dim * d);
-                    SharedArena.sizeFloats(&cursor, d * q_dim);
-                    SharedArena.sizeFloats(&cursor, d);
-                    SharedArena.sizeFloats(&cursor, cfg.d_ff * d);
-                    SharedArena.sizeFloats(&cursor, cfg.d_ff * d);
-                    SharedArena.sizeFloats(&cursor, d * cfg.d_ff);
+            for (0..2) |stack_idx| {
+                for (0..cfg.n_layers) |li| {
+                    const lay_train = if (mask_opt) |m|
+                        (if (stack_idx == 0) m.isEncLayerTrainable(lvl, li) else m.isDecLayerTrainable(lvl, li))
+                    else
+                        true;
+                    if (!only_trainable or lay_train) SharedArena.sizeFloats(&cursor, d); // attn_norm
+                    if (lay_train) {
+                        SharedArena.sizeFloats(&cursor, q_dim * d);
+                        SharedArena.sizeFloats(&cursor, kv_dim * d);
+                        SharedArena.sizeFloats(&cursor, kv_dim * d);
+                        SharedArena.sizeFloats(&cursor, d * q_dim);
+                    }
+                    if (cfg.has_qkv_bias and (!only_trainable or lay_train)) {
+                        SharedArena.sizeFloats(&cursor, q_dim);
+                        SharedArena.sizeFloats(&cursor, kv_dim);
+                        SharedArena.sizeFloats(&cursor, kv_dim);
+                    }
+                    if (cfg.has_qk_norm and (!only_trainable or lay_train)) {
+                        SharedArena.sizeFloats(&cursor, cfg.head_dim);
+                        SharedArena.sizeFloats(&cursor, cfg.head_dim);
+                    }
+                    if (!only_trainable or lay_train) SharedArena.sizeFloats(&cursor, d); // ffn_norm
+                    if (lay_train) {
+                        SharedArena.sizeFloats(&cursor, cfg.d_ff * d);
+                        SharedArena.sizeFloats(&cursor, cfg.d_ff * d);
+                        SharedArena.sizeFloats(&cursor, d * cfg.d_ff);
+                    }
                 }
-                SharedArena.sizeFloats(&cursor, d);
+                const fn_train = if (mask_opt) |m|
+                    (if (stack_idx == 0) m.enc_final_norm[lvl] else m.dec_final_norm[lvl])
+                else
+                    true;
+                if (!only_trainable or fn_train) SharedArena.sizeFloats(&cursor, d);
             }
 
             const conv_out = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
-            SharedArena.sizeFloats(&cursor, conv_out * d);
-            SharedArena.sizeFloats(&cursor, conv_out);
+            const conv_train = (mask_opt == null or mask_opt.?.converter[lvl]);
+            if (conv_train) SharedArena.sizeFloats(&cursor, conv_out * d);
+            if (!only_trainable or conv_train) SharedArena.sizeFloats(&cursor, conv_out);
         }
         return cursor;
     }
 
-    fn allocViews(
+    fn allocViewsMasked(
         allocator: std.mem.Allocator,
         cfg: *const PhotonConfig,
         arena: *SharedArena,
+        mask_opt: ?*const TrainableMask,
+        only_trainable: bool,
     ) std.mem.Allocator.Error!MetalModelViews {
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const d = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
 
-        const enc_embed = arena.allocFloats(cfg.vocab_size * cfg.d_0_enc);
-        const dec_embed = arena.allocFloats(cfg.vocab_size * d_0_dec);
-        const lm_head = arena.allocFloats(cfg.vocab_size * d_0_dec);
+        const sentinel = arena.allocFloats(1);
+        sentinel.data[0] = 0.0;
+
+        const enc_embed = if (!only_trainable or mask_opt == null or mask_opt.?.enc_embed)
+            arena.allocFloats(cfg.vocab_size * cfg.d_0_enc)
+        else
+            sentinel;
+        const dec_embed = if (!only_trainable or mask_opt == null or mask_opt.?.dec_embed)
+            arena.allocFloats(cfg.vocab_size * d_0_dec)
+        else
+            sentinel;
+        const lm_head = if (mask_opt == null or mask_opt.?.lm_head)
+            arena.allocFloats(cfg.vocab_size * d_0_dec)
+        else
+            sentinel;
         const start_latent: ?SharedView = if (cfg.start_latent_mode == .learned)
-            arena.allocFloats(d)
+            (if (!only_trainable or mask_opt == null or mask_opt.?.start_latent) arena.allocFloats(d) else sentinel)
         else
             null;
-        const indexer_w_q = arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d);
-        const indexer_w_k = arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d);
-        const indexer_w_head = arena.allocFloats(@intCast(cfg.lightning_indexer_heads));
+        const idx_alloc = (!only_trainable or mask_opt == null or mask_opt.?.lightning_indexer);
+        const indexer_w_q = if (idx_alloc) arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d) else sentinel;
+        const indexer_w_k = if (idx_alloc) arena.allocFloats(@as(usize, @intCast(cfg.lightning_indexer_dim)) * d) else sentinel;
+        const indexer_w_head = if (idx_alloc) arena.allocFloats(@intCast(cfg.lightning_indexer_heads)) else sentinel;
 
         const levels = try allocator.alloc(MetalLevelViews, cfg.num_levels);
         var init_lvls: usize = 0;
@@ -1626,63 +1723,85 @@ const MetalParamArena = struct {
 
         for (0..cfg.num_levels) |lvl| {
             const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            const ch_train = (mask_opt == null or mask_opt.?.chunker[lvl]);
             const chunker: MetalChunkerViews = switch (cfg.chunkerTypeAt(lvl)) {
                 .concat => .concat,
                 .rmsnorm_linear => .{ .rmsnorm_linear = .{
-                    .norm_weight = arena.allocFloats(flat_in),
-                    .proj_weight = arena.allocFloats(d * flat_in),
-                    .proj_bias = arena.allocFloats(d),
+                    .norm_weight = if (!only_trainable or ch_train) arena.allocFloats(flat_in) else sentinel,
+                    .proj_weight = if (ch_train) arena.allocFloats(d * flat_in) else sentinel,
+                    .proj_bias = if (!only_trainable or ch_train) arena.allocFloats(d) else sentinel,
                 } },
                 .pos_linear => .{ .pos_linear = .{
-                    .pos_emb = arena.allocFloats(flat_in),
-                    .proj_weight = arena.allocFloats(d * flat_in),
-                    .proj_bias = arena.allocFloats(d),
+                    .pos_emb = if (!only_trainable or ch_train) arena.allocFloats(flat_in) else sentinel,
+                    .proj_weight = if (ch_train) arena.allocFloats(d * flat_in) else sentinel,
+                    .proj_bias = if (!only_trainable or ch_train) arena.allocFloats(d) else sentinel,
                 } },
                 .linear => .{ .linear = .{
-                    .proj_weight = arena.allocFloats(d * flat_in),
-                    .proj_bias = arena.allocFloats(d),
+                    .proj_weight = if (ch_train) arena.allocFloats(d * flat_in) else sentinel,
+                    .proj_bias = if (!only_trainable or ch_train) arena.allocFloats(d) else sentinel,
                 } },
             };
 
             const enc_layers = try allocator.alloc(MetalLayerViews, cfg.n_layers);
             errdefer allocator.free(enc_layers);
-            for (enc_layers) |*l| {
+            for (enc_layers, 0..) |*l, li| {
+                const lay_train = (mask_opt == null or mask_opt.?.isEncLayerTrainable(lvl, li));
+                const alloc_1d = (!only_trainable or lay_train);
                 l.* = .{
-                    .attn_norm = arena.allocFloats(d),
-                    .w_q = arena.allocFloats(q_dim * d),
-                    .w_k = arena.allocFloats(kv_dim * d),
-                    .w_v = arena.allocFloats(kv_dim * d),
-                    .w_o = arena.allocFloats(d * q_dim),
-                    .ffn_norm = arena.allocFloats(d),
-                    .w_gate = arena.allocFloats(cfg.d_ff * d),
-                    .w_up = arena.allocFloats(cfg.d_ff * d),
-                    .w_down = arena.allocFloats(d * cfg.d_ff),
+                    .attn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+                    .w_q = if (lay_train) arena.allocFloats(q_dim * d) else sentinel,
+                    .w_k = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
+                    .w_v = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
+                    .w_o = if (lay_train) arena.allocFloats(d * q_dim) else sentinel,
+                    .q_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(q_dim) else sentinel) else null,
+                    .k_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
+                    .v_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
+                    .q_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
+                    .k_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
+                    .ffn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+                    .w_gate = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+                    .w_up = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+                    .w_down = if (lay_train) arena.allocFloats(d * cfg.d_ff) else sentinel,
                 };
             }
-            const enc_final_norm = arena.allocFloats(d);
+            const enc_final_norm = if (!only_trainable or mask_opt == null or mask_opt.?.enc_final_norm[lvl])
+                arena.allocFloats(d)
+            else
+                sentinel;
 
             const conv_out = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
+            const conv_train = (mask_opt == null or mask_opt.?.converter[lvl]);
             const converter = MetalConverterViews{
-                .weight = arena.allocFloats(conv_out * d),
-                .bias = arena.allocFloats(conv_out),
+                .weight = if (conv_train) arena.allocFloats(conv_out * d) else sentinel,
+                .bias = if (!only_trainable or conv_train) arena.allocFloats(conv_out) else sentinel,
             };
 
             const dec_layers = try allocator.alloc(MetalLayerViews, cfg.n_layers);
             errdefer allocator.free(dec_layers);
-            for (dec_layers) |*l| {
+            for (dec_layers, 0..) |*l, li| {
+                const lay_train = (mask_opt == null or mask_opt.?.isDecLayerTrainable(lvl, li));
+                const alloc_1d = (!only_trainable or lay_train);
                 l.* = .{
-                    .attn_norm = arena.allocFloats(d),
-                    .w_q = arena.allocFloats(q_dim * d),
-                    .w_k = arena.allocFloats(kv_dim * d),
-                    .w_v = arena.allocFloats(kv_dim * d),
-                    .w_o = arena.allocFloats(d * q_dim),
-                    .ffn_norm = arena.allocFloats(d),
-                    .w_gate = arena.allocFloats(cfg.d_ff * d),
-                    .w_up = arena.allocFloats(cfg.d_ff * d),
-                    .w_down = arena.allocFloats(d * cfg.d_ff),
+                    .attn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+                    .w_q = if (lay_train) arena.allocFloats(q_dim * d) else sentinel,
+                    .w_k = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
+                    .w_v = if (lay_train) arena.allocFloats(kv_dim * d) else sentinel,
+                    .w_o = if (lay_train) arena.allocFloats(d * q_dim) else sentinel,
+                    .q_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(q_dim) else sentinel) else null,
+                    .k_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
+                    .v_bias = if (cfg.has_qkv_bias) (if (alloc_1d) arena.allocFloats(kv_dim) else sentinel) else null,
+                    .q_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
+                    .k_norm = if (cfg.has_qk_norm) (if (alloc_1d) arena.allocFloats(cfg.head_dim) else sentinel) else null,
+                    .ffn_norm = if (alloc_1d) arena.allocFloats(d) else sentinel,
+                    .w_gate = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+                    .w_up = if (lay_train) arena.allocFloats(cfg.d_ff * d) else sentinel,
+                    .w_down = if (lay_train) arena.allocFloats(d * cfg.d_ff) else sentinel,
                 };
             }
-            const dec_final_norm = arena.allocFloats(d);
+            const dec_final_norm = if (!only_trainable or mask_opt == null or mask_opt.?.dec_final_norm[lvl])
+                arena.allocFloats(d)
+            else
+                sentinel;
 
             levels[lvl] = .{
                 .chunker = chunker,
@@ -1827,15 +1946,28 @@ const MetalParamArena = struct {
     }
 
     fn init(allocator: std.mem.Allocator, device: *Device, cfg: PhotonConfig, enable_bf16: bool) Error!MetalParamArena {
-        const total_bytes = calcTotalBytes(&cfg);
+        return initWithMask(allocator, device, cfg, enable_bf16, null);
+    }
+
+    fn initWithMask(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        cfg: PhotonConfig,
+        enable_bf16: bool,
+        trainable_mask: ?*const TrainableMask,
+    ) Error!MetalParamArena {
+        const full_bytes = calcTotalBytes(&cfg);
+        const omit_frozen_f32_2d = enable_bf16 and (trainable_mask != null);
+        const param_bytes = calcMaskedBytes(&cfg, if (omit_frozen_f32_2d) trainable_mask else null, false);
+        const grad_bytes = calcMaskedBytes(&cfg, trainable_mask, true);
 
         var param_arena = SharedArena.init(allocator);
         errdefer param_arena.deinit();
-        try param_arena.ensureCapacity(device, total_bytes);
+        try param_arena.ensureCapacity(device, param_bytes);
 
         var grad_arena = SharedArena.init(allocator);
         errdefer grad_arena.deinit();
-        try grad_arena.ensureCapacity(device, total_bytes);
+        try grad_arena.ensureCapacity(device, grad_bytes);
         @memset(grad_arena.base_bytes, 0);
 
         var bf16_arena = SharedArena.init(allocator);
@@ -1844,9 +1976,9 @@ const MetalParamArena = struct {
             try bf16_arena.ensureCapacity(device, calcTotalBf16Bytes(&cfg));
         }
 
-        var w = try allocViews(allocator, &cfg, &param_arena);
+        var w = try allocViewsMasked(allocator, &cfg, &param_arena, if (omit_frozen_f32_2d) trainable_mask else null, false);
         errdefer freeViews(allocator, &w);
-        var g = try allocViews(allocator, &cfg, &grad_arena);
+        var g = try allocViewsMasked(allocator, &cfg, &grad_arena, trainable_mask, true);
         errdefer freeViews(allocator, &g);
         var w_bf16: ?MetalModelBf16Views = if (enable_bf16)
             try allocBf16Views(allocator, &cfg, &bf16_arena)
@@ -1857,12 +1989,25 @@ const MetalParamArena = struct {
         return .{
             .allocator = allocator,
             .config = cfg,
+            .trainable_mask = if (trainable_mask) |m| m.* else null,
+            .omit_frozen_f32_2d = omit_frozen_f32_2d,
+            .full_param_bytes = full_bytes,
             .param_arena = param_arena,
             .grad_arena = grad_arena,
             .bf16_arena = bf16_arena,
             .w = w,
             .g = g,
             .w_bf16 = w_bf16,
+        };
+    }
+
+    pub fn memoryStats(self: *const MetalParamArena) ParamArenaMemoryStats {
+        return .{
+            .param_bytes = self.param_arena.capacity,
+            .grad_bytes = self.grad_arena.capacity,
+            .bf16_bytes = self.bf16_arena.capacity,
+            .full_param_bytes = self.full_param_bytes,
+            .full_grad_bytes = self.full_param_bytes,
         };
     }
 
@@ -1873,6 +2018,162 @@ const MetalParamArena = struct {
         self.bf16_arena.deinit();
         self.grad_arena.deinit();
         self.param_arena.deinit();
+    }
+
+    fn copyIfAllocated(dst: SharedView, src: []const f32) void {
+        if (dst.data.len == src.len) {
+            @memcpy(dst.data, src);
+        }
+    }
+
+    fn downloadIfAllocated(dst: []f32, src: SharedView) void {
+        if (src.data.len == dst.len) {
+            @memcpy(dst, src.data);
+        }
+    }
+
+    fn downloadGradOrZero(dst: []f32, src: SharedView) void {
+        if (src.data.len == dst.len) {
+            @memcpy(dst, src.data);
+        } else {
+            @memset(dst, 0.0);
+        }
+    }
+
+    fn castHostTensorToBf16(
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        profiler: ?*Profiler,
+        staging: *SharedArena,
+        src: *const core.HostTensor,
+        dst_bf16: SharedU16View,
+    ) Error!void {
+        const vals = try src.asSliceConst(f32);
+        try staging.ensureCapacity(device, vals.len * @sizeOf(f32) + ALIGN_BYTES);
+        staging.reset();
+        const s_view = staging.allocFloats(vals.len);
+        @memcpy(s_view.data, vals);
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        try train_kernels.encodeCastF32ToBf16(&enc, s_view.slice, dst_bf16.slice, vals.len);
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_stream_frozen_bf16");
+    }
+
+    pub fn uploadWeightsAndSyncBf16(
+        self: *MetalParamArena,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        profiler: ?*Profiler,
+        weights: *const PhotonWeights,
+    ) Error!void {
+        try self.uploadWeights(weights);
+        const wb = self.w_bf16 orelse return;
+        if (!self.omit_frozen_f32_2d) {
+            try self.syncAllBf16Shadows(device, train_kernels, profiler);
+            return;
+        }
+
+        // Sync trainable 2D weights from param_arena in 1 CB, and stream frozen 2D weights
+        // directly from host PhotonWeights into bf16_arena via a transient staging arena!
+        var staging = SharedArena.init(self.allocator);
+        defer staging.deinit();
+
+        if (self.w.lm_head.data.len == wb.lm_head.data.len) {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            try train_kernels.encodeCastF32ToBf16(&enc, self.w.lm_head.slice, wb.lm_head.slice, wb.lm_head.data.len);
+            enc.end();
+            _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
+        } else {
+            try castHostTensorToBf16(device, train_kernels, profiler, &staging, &weights.lm_head, wb.lm_head);
+        }
+
+        for (self.w.levels, wb.levels, weights.levels) |*wl, *bl, *src_l| {
+            switch (wl.chunker) {
+                .concat => {},
+                .rmsnorm_linear => |wc| {
+                    if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoderConcurrent();
+                        try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len);
+                        enc.end();
+                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
+                    } else {
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.chunker.rmsnorm_linear.proj_weight, bl.chunker_proj_weight.?);
+                    }
+                },
+                .pos_linear => |wc| {
+                    if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoderConcurrent();
+                        try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len);
+                        enc.end();
+                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
+                    } else {
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.chunker.pos_linear.proj_weight, bl.chunker_proj_weight.?);
+                    }
+                },
+                .linear => |wc| {
+                    if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoderConcurrent();
+                        try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len);
+                        enc.end();
+                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
+                    } else {
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.chunker.linear.proj_weight, bl.chunker_proj_weight.?);
+                    }
+                },
+            }
+
+            if (wl.converter.weight.data.len == bl.converter_weight.data.len) {
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                try train_kernels.encodeCastF32ToBf16(&enc, wl.converter.weight.slice, bl.converter_weight.slice, wl.converter.weight.data.len);
+                enc.end();
+                _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
+            } else {
+                try castHostTensorToBf16(device, train_kernels, profiler, &staging, &src_l.converter.weight, bl.converter_weight);
+            }
+
+            const stack_pairs = .{
+                .{ wl.encoder.layers, bl.encoder.layers, src_l.encoder.layers },
+                .{ wl.decoder.layers, bl.decoder.layers, src_l.decoder.layers },
+            };
+            inline for (stack_pairs) |sp| {
+                for (sp[0], sp[1], sp[2]) |*lay, *blay, *slay| {
+                    if (lay.w_q.data.len == blay.w_q.data.len) {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoderConcurrent();
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_o.slice, blay.w_o.slice, lay.w_o.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_gate.slice, blay.w_gate.slice, lay.w_gate.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
+                        try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
+                        enc.end();
+                        _ = try TrainKernelLib.submitAndProfile(&cmd, profiler, "distill_sync_bf16_shadows");
+                    } else {
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_q, blay.w_q);
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_k, blay.w_k);
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_v, blay.w_v);
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_o, blay.w_o);
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_gate, blay.w_gate);
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_up, blay.w_up);
+                        try castHostTensorToBf16(device, train_kernels, profiler, &staging, &slay.w_down, blay.w_down);
+                    }
+                }
+            }
+        }
     }
 
     pub fn syncAllBf16Shadows(
@@ -1886,15 +2187,18 @@ const MetalParamArena = struct {
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
 
-        try train_kernels.encodeCastF32ToBf16(&enc, self.w.lm_head.slice, wb.lm_head.slice, self.w.lm_head.data.len);
+        if (self.w.lm_head.data.len == wb.lm_head.data.len) {
+            try train_kernels.encodeCastF32ToBf16(&enc, self.w.lm_head.slice, wb.lm_head.slice, self.w.lm_head.data.len);
+        }
         for (self.w.levels, wb.levels) |*wl, *bl| {
             switch (wl.chunker) {
                 .concat => {},
-                .rmsnorm_linear => |wc| try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
-                .pos_linear => |wc| try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
-                .linear => |wc| try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
+                .rmsnorm_linear => |wc| if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
+                .pos_linear => |wc| if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
+                .linear => |wc| if (wc.proj_weight.data.len == bl.chunker_proj_weight.?.data.len) try train_kernels.encodeCastF32ToBf16(&enc, wc.proj_weight.slice, bl.chunker_proj_weight.?.slice, wc.proj_weight.data.len),
             }
             for (wl.encoder.layers, bl.encoder.layers) |*lay, *blay| {
+                if (lay.w_q.data.len != blay.w_q.data.len) continue;
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
@@ -1903,8 +2207,11 @@ const MetalParamArena = struct {
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_up.slice, blay.w_up.slice, lay.w_up.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_down.slice, blay.w_down.slice, lay.w_down.data.len);
             }
-            try train_kernels.encodeCastF32ToBf16(&enc, wl.converter.weight.slice, bl.converter_weight.slice, wl.converter.weight.data.len);
+            if (wl.converter.weight.data.len == bl.converter_weight.data.len) {
+                try train_kernels.encodeCastF32ToBf16(&enc, wl.converter.weight.slice, bl.converter_weight.slice, wl.converter.weight.data.len);
+            }
             for (wl.decoder.layers, bl.decoder.layers) |*lay, *blay| {
+                if (lay.w_q.data.len != blay.w_q.data.len) continue;
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
                 try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
@@ -1923,184 +2230,214 @@ const MetalParamArena = struct {
     }
 
     pub fn uploadWeights(self: *MetalParamArena, weights: *const PhotonWeights) photon.Error!void {
-        @memcpy(self.w.enc_embed.data, try weights.enc_embed.asSliceConst(f32));
-        @memcpy(self.w.dec_embed.data, try weights.dec_embed.asSliceConst(f32));
-        @memcpy(self.w.lm_head.data, try weights.lm_head.asSliceConst(f32));
+        copyIfAllocated(self.w.enc_embed, try weights.enc_embed.asSliceConst(f32));
+        copyIfAllocated(self.w.dec_embed, try weights.dec_embed.asSliceConst(f32));
+        copyIfAllocated(self.w.lm_head, try weights.lm_head.asSliceConst(f32));
         if (self.w.start_latent) |sl| {
-            @memcpy(sl.data, try weights.start_latent.?.asSliceConst(f32));
+            copyIfAllocated(sl, try weights.start_latent.?.asSliceConst(f32));
         }
-        @memcpy(self.w.indexer_w_q.data, try weights.indexer_w_q.asSliceConst(f32));
-        @memcpy(self.w.indexer_w_k.data, try weights.indexer_w_k.asSliceConst(f32));
-        @memcpy(self.w.indexer_w_head.data, try weights.indexer_w_head.asSliceConst(f32));
+        copyIfAllocated(self.w.indexer_w_q, try weights.indexer_w_q.asSliceConst(f32));
+        copyIfAllocated(self.w.indexer_w_k, try weights.indexer_w_k.asSliceConst(f32));
+        copyIfAllocated(self.w.indexer_w_head, try weights.indexer_w_head.asSliceConst(f32));
         for (self.w.levels, weights.levels) |*dst_l, *src_l| {
             switch (dst_l.chunker) {
                 .concat => {},
                 .rmsnorm_linear => |dc| {
                     const sc = &src_l.chunker.rmsnorm_linear;
-                    @memcpy(dc.norm_weight.data, try sc.norm_weight.asSliceConst(f32));
-                    @memcpy(dc.proj_weight.data, try sc.proj_weight.asSliceConst(f32));
-                    @memcpy(dc.proj_bias.data, try sc.proj_bias.asSliceConst(f32));
+                    copyIfAllocated(dc.norm_weight, try sc.norm_weight.asSliceConst(f32));
+                    copyIfAllocated(dc.proj_weight, try sc.proj_weight.asSliceConst(f32));
+                    copyIfAllocated(dc.proj_bias, try sc.proj_bias.asSliceConst(f32));
                 },
                 .pos_linear => |dc| {
                     const sc = &src_l.chunker.pos_linear;
-                    @memcpy(dc.pos_emb.data, try sc.pos_emb.asSliceConst(f32));
-                    @memcpy(dc.proj_weight.data, try sc.proj_weight.asSliceConst(f32));
-                    @memcpy(dc.proj_bias.data, try sc.proj_bias.asSliceConst(f32));
+                    copyIfAllocated(dc.pos_emb, try sc.pos_emb.asSliceConst(f32));
+                    copyIfAllocated(dc.proj_weight, try sc.proj_weight.asSliceConst(f32));
+                    copyIfAllocated(dc.proj_bias, try sc.proj_bias.asSliceConst(f32));
                 },
                 .linear => |dc| {
                     const sc = &src_l.chunker.linear;
-                    @memcpy(dc.proj_weight.data, try sc.proj_weight.asSliceConst(f32));
-                    @memcpy(dc.proj_bias.data, try sc.proj_bias.asSliceConst(f32));
+                    copyIfAllocated(dc.proj_weight, try sc.proj_weight.asSliceConst(f32));
+                    copyIfAllocated(dc.proj_bias, try sc.proj_bias.asSliceConst(f32));
                 },
             }
             for (dst_l.encoder.layers, src_l.encoder.layers) |dl, *sl| {
-                @memcpy(dl.attn_norm.data, try sl.attn_norm.asSliceConst(f32));
-                @memcpy(dl.w_q.data, try sl.w_q.asSliceConst(f32));
-                @memcpy(dl.w_k.data, try sl.w_k.asSliceConst(f32));
-                @memcpy(dl.w_v.data, try sl.w_v.asSliceConst(f32));
-                @memcpy(dl.w_o.data, try sl.w_o.asSliceConst(f32));
-                @memcpy(dl.ffn_norm.data, try sl.ffn_norm.asSliceConst(f32));
-                @memcpy(dl.w_gate.data, try sl.w_gate.asSliceConst(f32));
-                @memcpy(dl.w_up.data, try sl.w_up.asSliceConst(f32));
-                @memcpy(dl.w_down.data, try sl.w_down.asSliceConst(f32));
+                copyIfAllocated(dl.attn_norm, try sl.attn_norm.asSliceConst(f32));
+                copyIfAllocated(dl.w_q, try sl.w_q.asSliceConst(f32));
+                copyIfAllocated(dl.w_k, try sl.w_k.asSliceConst(f32));
+                copyIfAllocated(dl.w_v, try sl.w_v.asSliceConst(f32));
+                copyIfAllocated(dl.w_o, try sl.w_o.asSliceConst(f32));
+                if (dl.q_bias) |v| copyIfAllocated(v, try sl.q_bias.?.asSliceConst(f32));
+                if (dl.k_bias) |v| copyIfAllocated(v, try sl.k_bias.?.asSliceConst(f32));
+                if (dl.v_bias) |v| copyIfAllocated(v, try sl.v_bias.?.asSliceConst(f32));
+                if (dl.q_norm) |v| copyIfAllocated(v, try sl.q_norm.?.asSliceConst(f32));
+                if (dl.k_norm) |v| copyIfAllocated(v, try sl.k_norm.?.asSliceConst(f32));
+                copyIfAllocated(dl.ffn_norm, try sl.ffn_norm.asSliceConst(f32));
+                copyIfAllocated(dl.w_gate, try sl.w_gate.asSliceConst(f32));
+                copyIfAllocated(dl.w_up, try sl.w_up.asSliceConst(f32));
+                copyIfAllocated(dl.w_down, try sl.w_down.asSliceConst(f32));
             }
-            @memcpy(dst_l.encoder.final_norm.data, try src_l.encoder.final_norm.asSliceConst(f32));
-            @memcpy(dst_l.converter.weight.data, try src_l.converter.weight.asSliceConst(f32));
-            @memcpy(dst_l.converter.bias.data, try src_l.converter.bias.asSliceConst(f32));
+            copyIfAllocated(dst_l.encoder.final_norm, try src_l.encoder.final_norm.asSliceConst(f32));
+            copyIfAllocated(dst_l.converter.weight, try src_l.converter.weight.asSliceConst(f32));
+            copyIfAllocated(dst_l.converter.bias, try src_l.converter.bias.asSliceConst(f32));
             for (dst_l.decoder.layers, src_l.decoder.layers) |dl, *sl| {
-                @memcpy(dl.attn_norm.data, try sl.attn_norm.asSliceConst(f32));
-                @memcpy(dl.w_q.data, try sl.w_q.asSliceConst(f32));
-                @memcpy(dl.w_k.data, try sl.w_k.asSliceConst(f32));
-                @memcpy(dl.w_v.data, try sl.w_v.asSliceConst(f32));
-                @memcpy(dl.w_o.data, try sl.w_o.asSliceConst(f32));
-                @memcpy(dl.ffn_norm.data, try sl.ffn_norm.asSliceConst(f32));
-                @memcpy(dl.w_gate.data, try sl.w_gate.asSliceConst(f32));
-                @memcpy(dl.w_up.data, try sl.w_up.asSliceConst(f32));
-                @memcpy(dl.w_down.data, try sl.w_down.asSliceConst(f32));
+                copyIfAllocated(dl.attn_norm, try sl.attn_norm.asSliceConst(f32));
+                copyIfAllocated(dl.w_q, try sl.w_q.asSliceConst(f32));
+                copyIfAllocated(dl.w_k, try sl.w_k.asSliceConst(f32));
+                copyIfAllocated(dl.w_v, try sl.w_v.asSliceConst(f32));
+                copyIfAllocated(dl.w_o, try sl.w_o.asSliceConst(f32));
+                if (dl.q_bias) |v| copyIfAllocated(v, try sl.q_bias.?.asSliceConst(f32));
+                if (dl.k_bias) |v| copyIfAllocated(v, try sl.k_bias.?.asSliceConst(f32));
+                if (dl.v_bias) |v| copyIfAllocated(v, try sl.v_bias.?.asSliceConst(f32));
+                if (dl.q_norm) |v| copyIfAllocated(v, try sl.q_norm.?.asSliceConst(f32));
+                if (dl.k_norm) |v| copyIfAllocated(v, try sl.k_norm.?.asSliceConst(f32));
+                copyIfAllocated(dl.ffn_norm, try sl.ffn_norm.asSliceConst(f32));
+                copyIfAllocated(dl.w_gate, try sl.w_gate.asSliceConst(f32));
+                copyIfAllocated(dl.w_up, try sl.w_up.asSliceConst(f32));
+                copyIfAllocated(dl.w_down, try sl.w_down.asSliceConst(f32));
             }
-            @memcpy(dst_l.decoder.final_norm.data, try src_l.decoder.final_norm.asSliceConst(f32));
+            copyIfAllocated(dst_l.decoder.final_norm, try src_l.decoder.final_norm.asSliceConst(f32));
         }
     }
 
     pub fn downloadWeights(self: *const MetalParamArena, dst: *PhotonWeights) photon.Error!void {
-        @memcpy(try dst.enc_embed.asSliceMut(f32), self.w.enc_embed.data);
-        @memcpy(try dst.dec_embed.asSliceMut(f32), self.w.dec_embed.data);
-        @memcpy(try dst.lm_head.asSliceMut(f32), self.w.lm_head.data);
+        downloadIfAllocated(try dst.enc_embed.asSliceMut(f32), self.w.enc_embed);
+        downloadIfAllocated(try dst.dec_embed.asSliceMut(f32), self.w.dec_embed);
+        downloadIfAllocated(try dst.lm_head.asSliceMut(f32), self.w.lm_head);
         if (self.w.start_latent) |sl| {
-            @memcpy(try dst.start_latent.?.asSliceMut(f32), sl.data);
+            downloadIfAllocated(try dst.start_latent.?.asSliceMut(f32), sl);
         }
-        @memcpy(try dst.indexer_w_q.asSliceMut(f32), self.w.indexer_w_q.data);
-        @memcpy(try dst.indexer_w_k.asSliceMut(f32), self.w.indexer_w_k.data);
-        @memcpy(try dst.indexer_w_head.asSliceMut(f32), self.w.indexer_w_head.data);
+        downloadIfAllocated(try dst.indexer_w_q.asSliceMut(f32), self.w.indexer_w_q);
+        downloadIfAllocated(try dst.indexer_w_k.asSliceMut(f32), self.w.indexer_w_k);
+        downloadIfAllocated(try dst.indexer_w_head.asSliceMut(f32), self.w.indexer_w_head);
         for (self.w.levels, dst.levels) |*src_l, *dst_l| {
             switch (src_l.chunker) {
                 .concat => {},
                 .rmsnorm_linear => |sc| {
                     const dc = &dst_l.chunker.rmsnorm_linear;
-                    @memcpy(try dc.norm_weight.asSliceMut(f32), sc.norm_weight.data);
-                    @memcpy(try dc.proj_weight.asSliceMut(f32), sc.proj_weight.data);
-                    @memcpy(try dc.proj_bias.asSliceMut(f32), sc.proj_bias.data);
+                    downloadIfAllocated(try dc.norm_weight.asSliceMut(f32), sc.norm_weight);
+                    downloadIfAllocated(try dc.proj_weight.asSliceMut(f32), sc.proj_weight);
+                    downloadIfAllocated(try dc.proj_bias.asSliceMut(f32), sc.proj_bias);
                 },
                 .pos_linear => |sc| {
                     const dc = &dst_l.chunker.pos_linear;
-                    @memcpy(try dc.pos_emb.asSliceMut(f32), sc.pos_emb.data);
-                    @memcpy(try dc.proj_weight.asSliceMut(f32), sc.proj_weight.data);
-                    @memcpy(try dc.proj_bias.asSliceMut(f32), sc.proj_bias.data);
+                    downloadIfAllocated(try dc.pos_emb.asSliceMut(f32), sc.pos_emb);
+                    downloadIfAllocated(try dc.proj_weight.asSliceMut(f32), sc.proj_weight);
+                    downloadIfAllocated(try dc.proj_bias.asSliceMut(f32), sc.proj_bias);
                 },
                 .linear => |sc| {
                     const dc = &dst_l.chunker.linear;
-                    @memcpy(try dc.proj_weight.asSliceMut(f32), sc.proj_weight.data);
-                    @memcpy(try dc.proj_bias.asSliceMut(f32), sc.proj_bias.data);
+                    downloadIfAllocated(try dc.proj_weight.asSliceMut(f32), sc.proj_weight);
+                    downloadIfAllocated(try dc.proj_bias.asSliceMut(f32), sc.proj_bias);
                 },
             }
             for (src_l.encoder.layers, dst_l.encoder.layers) |sl, *dl| {
-                @memcpy(try dl.attn_norm.asSliceMut(f32), sl.attn_norm.data);
-                @memcpy(try dl.w_q.asSliceMut(f32), sl.w_q.data);
-                @memcpy(try dl.w_k.asSliceMut(f32), sl.w_k.data);
-                @memcpy(try dl.w_v.asSliceMut(f32), sl.w_v.data);
-                @memcpy(try dl.w_o.asSliceMut(f32), sl.w_o.data);
-                @memcpy(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm.data);
-                @memcpy(try dl.w_gate.asSliceMut(f32), sl.w_gate.data);
-                @memcpy(try dl.w_up.asSliceMut(f32), sl.w_up.data);
-                @memcpy(try dl.w_down.asSliceMut(f32), sl.w_down.data);
+                downloadIfAllocated(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
+                downloadIfAllocated(try dl.w_q.asSliceMut(f32), sl.w_q);
+                downloadIfAllocated(try dl.w_k.asSliceMut(f32), sl.w_k);
+                downloadIfAllocated(try dl.w_v.asSliceMut(f32), sl.w_v);
+                downloadIfAllocated(try dl.w_o.asSliceMut(f32), sl.w_o);
+                if (sl.q_bias) |v| downloadIfAllocated(try dl.q_bias.?.asSliceMut(f32), v);
+                if (sl.k_bias) |v| downloadIfAllocated(try dl.k_bias.?.asSliceMut(f32), v);
+                if (sl.v_bias) |v| downloadIfAllocated(try dl.v_bias.?.asSliceMut(f32), v);
+                if (sl.q_norm) |v| downloadIfAllocated(try dl.q_norm.?.asSliceMut(f32), v);
+                if (sl.k_norm) |v| downloadIfAllocated(try dl.k_norm.?.asSliceMut(f32), v);
+                downloadIfAllocated(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
+                downloadIfAllocated(try dl.w_gate.asSliceMut(f32), sl.w_gate);
+                downloadIfAllocated(try dl.w_up.asSliceMut(f32), sl.w_up);
+                downloadIfAllocated(try dl.w_down.asSliceMut(f32), sl.w_down);
             }
-            @memcpy(try dst_l.encoder.final_norm.asSliceMut(f32), src_l.encoder.final_norm.data);
-            @memcpy(try dst_l.converter.weight.asSliceMut(f32), src_l.converter.weight.data);
-            @memcpy(try dst_l.converter.bias.asSliceMut(f32), src_l.converter.bias.data);
+            downloadIfAllocated(try dst_l.encoder.final_norm.asSliceMut(f32), src_l.encoder.final_norm);
+            downloadIfAllocated(try dst_l.converter.weight.asSliceMut(f32), src_l.converter.weight);
+            downloadIfAllocated(try dst_l.converter.bias.asSliceMut(f32), src_l.converter.bias);
             for (src_l.decoder.layers, dst_l.decoder.layers) |sl, *dl| {
-                @memcpy(try dl.attn_norm.asSliceMut(f32), sl.attn_norm.data);
-                @memcpy(try dl.w_q.asSliceMut(f32), sl.w_q.data);
-                @memcpy(try dl.w_k.asSliceMut(f32), sl.w_k.data);
-                @memcpy(try dl.w_v.asSliceMut(f32), sl.w_v.data);
-                @memcpy(try dl.w_o.asSliceMut(f32), sl.w_o.data);
-                @memcpy(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm.data);
-                @memcpy(try dl.w_gate.asSliceMut(f32), sl.w_gate.data);
-                @memcpy(try dl.w_up.asSliceMut(f32), sl.w_up.data);
-                @memcpy(try dl.w_down.asSliceMut(f32), sl.w_down.data);
+                downloadIfAllocated(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
+                downloadIfAllocated(try dl.w_q.asSliceMut(f32), sl.w_q);
+                downloadIfAllocated(try dl.w_k.asSliceMut(f32), sl.w_k);
+                downloadIfAllocated(try dl.w_v.asSliceMut(f32), sl.w_v);
+                downloadIfAllocated(try dl.w_o.asSliceMut(f32), sl.w_o);
+                if (sl.q_bias) |v| downloadIfAllocated(try dl.q_bias.?.asSliceMut(f32), v);
+                if (sl.k_bias) |v| downloadIfAllocated(try dl.k_bias.?.asSliceMut(f32), v);
+                if (sl.v_bias) |v| downloadIfAllocated(try dl.v_bias.?.asSliceMut(f32), v);
+                if (sl.q_norm) |v| downloadIfAllocated(try dl.q_norm.?.asSliceMut(f32), v);
+                if (sl.k_norm) |v| downloadIfAllocated(try dl.k_norm.?.asSliceMut(f32), v);
+                downloadIfAllocated(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
+                downloadIfAllocated(try dl.w_gate.asSliceMut(f32), sl.w_gate);
+                downloadIfAllocated(try dl.w_up.asSliceMut(f32), sl.w_up);
+                downloadIfAllocated(try dl.w_down.asSliceMut(f32), sl.w_down);
             }
-            @memcpy(try dst_l.decoder.final_norm.asSliceMut(f32), src_l.decoder.final_norm.data);
+            downloadIfAllocated(try dst_l.decoder.final_norm.asSliceMut(f32), src_l.decoder.final_norm);
         }
     }
 
     /// Downloads all gradient tensors into a full `PhotonWeights` container (for exact parity testing,
     /// including verifying that frozen layers have exact `0.0` gradients).
     pub fn downloadAllGrads(self: *const MetalParamArena, dst: *PhotonWeights) photon.Error!void {
-        @memcpy(try dst.enc_embed.asSliceMut(f32), self.g.enc_embed.data);
-        @memcpy(try dst.dec_embed.asSliceMut(f32), self.g.dec_embed.data);
-        @memcpy(try dst.lm_head.asSliceMut(f32), self.g.lm_head.data);
+        downloadGradOrZero(try dst.enc_embed.asSliceMut(f32), self.g.enc_embed);
+        downloadGradOrZero(try dst.dec_embed.asSliceMut(f32), self.g.dec_embed);
+        downloadGradOrZero(try dst.lm_head.asSliceMut(f32), self.g.lm_head);
         if (self.g.start_latent) |sl| {
-            @memcpy(try dst.start_latent.?.asSliceMut(f32), sl.data);
+            downloadGradOrZero(try dst.start_latent.?.asSliceMut(f32), sl);
         }
-        @memcpy(try dst.indexer_w_q.asSliceMut(f32), self.g.indexer_w_q.data);
-        @memcpy(try dst.indexer_w_k.asSliceMut(f32), self.g.indexer_w_k.data);
-        @memcpy(try dst.indexer_w_head.asSliceMut(f32), self.g.indexer_w_head.data);
+        downloadGradOrZero(try dst.indexer_w_q.asSliceMut(f32), self.g.indexer_w_q);
+        downloadGradOrZero(try dst.indexer_w_k.asSliceMut(f32), self.g.indexer_w_k);
+        downloadGradOrZero(try dst.indexer_w_head.asSliceMut(f32), self.g.indexer_w_head);
         for (self.g.levels, dst.levels) |*src_l, *dst_l| {
             switch (src_l.chunker) {
                 .concat => {},
                 .rmsnorm_linear => |sc| {
                     const dc = &dst_l.chunker.rmsnorm_linear;
-                    @memcpy(try dc.norm_weight.asSliceMut(f32), sc.norm_weight.data);
-                    @memcpy(try dc.proj_weight.asSliceMut(f32), sc.proj_weight.data);
-                    @memcpy(try dc.proj_bias.asSliceMut(f32), sc.proj_bias.data);
+                    downloadGradOrZero(try dc.norm_weight.asSliceMut(f32), sc.norm_weight);
+                    downloadGradOrZero(try dc.proj_weight.asSliceMut(f32), sc.proj_weight);
+                    downloadGradOrZero(try dc.proj_bias.asSliceMut(f32), sc.proj_bias);
                 },
                 .pos_linear => |sc| {
                     const dc = &dst_l.chunker.pos_linear;
-                    @memcpy(try dc.pos_emb.asSliceMut(f32), sc.pos_emb.data);
-                    @memcpy(try dc.proj_weight.asSliceMut(f32), sc.proj_weight.data);
-                    @memcpy(try dc.proj_bias.asSliceMut(f32), sc.proj_bias.data);
+                    downloadGradOrZero(try dc.pos_emb.asSliceMut(f32), sc.pos_emb);
+                    downloadGradOrZero(try dc.proj_weight.asSliceMut(f32), sc.proj_weight);
+                    downloadGradOrZero(try dc.proj_bias.asSliceMut(f32), sc.proj_bias);
                 },
                 .linear => |sc| {
                     const dc = &dst_l.chunker.linear;
-                    @memcpy(try dc.proj_weight.asSliceMut(f32), sc.proj_weight.data);
-                    @memcpy(try dc.proj_bias.asSliceMut(f32), sc.proj_bias.data);
+                    downloadGradOrZero(try dc.proj_weight.asSliceMut(f32), sc.proj_weight);
+                    downloadGradOrZero(try dc.proj_bias.asSliceMut(f32), sc.proj_bias);
                 },
             }
             for (src_l.encoder.layers, dst_l.encoder.layers) |sl, *dl| {
-                @memcpy(try dl.attn_norm.asSliceMut(f32), sl.attn_norm.data);
-                @memcpy(try dl.w_q.asSliceMut(f32), sl.w_q.data);
-                @memcpy(try dl.w_k.asSliceMut(f32), sl.w_k.data);
-                @memcpy(try dl.w_v.asSliceMut(f32), sl.w_v.data);
-                @memcpy(try dl.w_o.asSliceMut(f32), sl.w_o.data);
-                @memcpy(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm.data);
-                @memcpy(try dl.w_gate.asSliceMut(f32), sl.w_gate.data);
-                @memcpy(try dl.w_up.asSliceMut(f32), sl.w_up.data);
-                @memcpy(try dl.w_down.asSliceMut(f32), sl.w_down.data);
+                downloadGradOrZero(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
+                downloadGradOrZero(try dl.w_q.asSliceMut(f32), sl.w_q);
+                downloadGradOrZero(try dl.w_k.asSliceMut(f32), sl.w_k);
+                downloadGradOrZero(try dl.w_v.asSliceMut(f32), sl.w_v);
+                downloadGradOrZero(try dl.w_o.asSliceMut(f32), sl.w_o);
+                if (sl.q_bias) |v| downloadGradOrZero(try dl.q_bias.?.asSliceMut(f32), v);
+                if (sl.k_bias) |v| downloadGradOrZero(try dl.k_bias.?.asSliceMut(f32), v);
+                if (sl.v_bias) |v| downloadGradOrZero(try dl.v_bias.?.asSliceMut(f32), v);
+                if (sl.q_norm) |v| downloadGradOrZero(try dl.q_norm.?.asSliceMut(f32), v);
+                if (sl.k_norm) |v| downloadGradOrZero(try dl.k_norm.?.asSliceMut(f32), v);
+                downloadGradOrZero(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
+                downloadGradOrZero(try dl.w_gate.asSliceMut(f32), sl.w_gate);
+                downloadGradOrZero(try dl.w_up.asSliceMut(f32), sl.w_up);
+                downloadGradOrZero(try dl.w_down.asSliceMut(f32), sl.w_down);
             }
-            @memcpy(try dst_l.encoder.final_norm.asSliceMut(f32), src_l.encoder.final_norm.data);
-            @memcpy(try dst_l.converter.weight.asSliceMut(f32), src_l.converter.weight.data);
-            @memcpy(try dst_l.converter.bias.asSliceMut(f32), src_l.converter.bias.data);
+            downloadGradOrZero(try dst_l.encoder.final_norm.asSliceMut(f32), src_l.encoder.final_norm);
+            downloadGradOrZero(try dst_l.converter.weight.asSliceMut(f32), src_l.converter.weight);
+            downloadGradOrZero(try dst_l.converter.bias.asSliceMut(f32), src_l.converter.bias);
             for (src_l.decoder.layers, dst_l.decoder.layers) |sl, *dl| {
-                @memcpy(try dl.attn_norm.asSliceMut(f32), sl.attn_norm.data);
-                @memcpy(try dl.w_q.asSliceMut(f32), sl.w_q.data);
-                @memcpy(try dl.w_k.asSliceMut(f32), sl.w_k.data);
-                @memcpy(try dl.w_v.asSliceMut(f32), sl.w_v.data);
-                @memcpy(try dl.w_o.asSliceMut(f32), sl.w_o.data);
-                @memcpy(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm.data);
-                @memcpy(try dl.w_gate.asSliceMut(f32), sl.w_gate.data);
-                @memcpy(try dl.w_up.asSliceMut(f32), sl.w_up.data);
-                @memcpy(try dl.w_down.asSliceMut(f32), sl.w_down.data);
+                downloadGradOrZero(try dl.attn_norm.asSliceMut(f32), sl.attn_norm);
+                downloadGradOrZero(try dl.w_q.asSliceMut(f32), sl.w_q);
+                downloadGradOrZero(try dl.w_k.asSliceMut(f32), sl.w_k);
+                downloadGradOrZero(try dl.w_v.asSliceMut(f32), sl.w_v);
+                downloadGradOrZero(try dl.w_o.asSliceMut(f32), sl.w_o);
+                if (sl.q_bias) |v| downloadGradOrZero(try dl.q_bias.?.asSliceMut(f32), v);
+                if (sl.k_bias) |v| downloadGradOrZero(try dl.k_bias.?.asSliceMut(f32), v);
+                if (sl.v_bias) |v| downloadGradOrZero(try dl.v_bias.?.asSliceMut(f32), v);
+                if (sl.q_norm) |v| downloadGradOrZero(try dl.q_norm.?.asSliceMut(f32), v);
+                if (sl.k_norm) |v| downloadGradOrZero(try dl.k_norm.?.asSliceMut(f32), v);
+                downloadGradOrZero(try dl.ffn_norm.asSliceMut(f32), sl.ffn_norm);
+                downloadGradOrZero(try dl.w_gate.asSliceMut(f32), sl.w_gate);
+                downloadGradOrZero(try dl.w_up.asSliceMut(f32), sl.w_up);
+                downloadGradOrZero(try dl.w_down.asSliceMut(f32), sl.w_down);
             }
-            @memcpy(try dst_l.decoder.final_norm.asSliceMut(f32), src_l.decoder.final_norm.data);
+            downloadGradOrZero(try dst_l.decoder.final_norm.asSliceMut(f32), src_l.decoder.final_norm);
         }
     }
 };
@@ -2150,6 +2487,11 @@ const MetalDiffAdamW = struct {
         SharedArena.sizeFloats(cursor, wl.w_k.data.len);
         SharedArena.sizeFloats(cursor, wl.w_v.data.len);
         SharedArena.sizeFloats(cursor, wl.w_o.data.len);
+        if (wl.q_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
+        if (wl.k_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
+        if (wl.v_bias) |v| SharedArena.sizeFloats(cursor, v.data.len);
+        if (wl.q_norm) |v| SharedArena.sizeFloats(cursor, v.data.len);
+        if (wl.k_norm) |v| SharedArena.sizeFloats(cursor, v.data.len);
         SharedArena.sizeFloats(cursor, wl.ffn_norm.data.len);
         SharedArena.sizeFloats(cursor, wl.w_gate.data.len);
         SharedArena.sizeFloats(cursor, wl.w_up.data.len);
@@ -2171,6 +2513,11 @@ const MetalDiffAdamW = struct {
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_k, gl.w_k, if (bl) |b| b.w_k else null, true, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_v, gl.w_v, if (bl) |b| b.w_v else null, true, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_o, gl.w_o, if (bl) |b| b.w_o else null, true, lr_scale);
+        if (wl.q_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.q_bias.?, null, false, lr_scale);
+        if (wl.k_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.k_bias.?, null, false, lr_scale);
+        if (wl.v_bias) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.v_bias.?, null, false, lr_scale);
+        if (wl.q_norm) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.q_norm.?, null, false, lr_scale);
+        if (wl.k_norm) |v| try appendEntry(allocator, list, m_arena, v_arena, v, gl.k_norm.?, null, false, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.ffn_norm, gl.ffn_norm, null, false, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_gate, gl.w_gate, if (bl) |b| b.w_gate else null, true, lr_scale);
         try appendEntry(allocator, list, m_arena, v_arena, wl.w_up, gl.w_up, if (bl) |b| b.w_up else null, true, lr_scale);
@@ -2440,6 +2787,10 @@ const BatchedLayerCache = struct {
     q_rot: SharedView,
     k_rot: SharedView,
     v_buf: SharedView,
+    q_pre_norm: ?SharedView = null,
+    q_inv_rms: ?SharedView = null,
+    k_pre_norm: ?SharedView = null,
+    k_inv_rms: ?SharedView = null,
     attn_probs: SharedView,
     ctx_buf: SharedView,
     h_mid: SharedView,
@@ -2554,6 +2905,12 @@ fn sizeStackCacheWithSwa(
         SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_rot
         SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_rot
         SharedArena.sizeFloats(cursor, total_rows * kv_dim); // v_buf
+        if (cfg.has_qk_norm) {
+            SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_pre_norm
+            SharedArena.sizeFloats(cursor, total_rows * cfg.n_heads); // q_inv_rms
+            SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_pre_norm
+            SharedArena.sizeFloats(cursor, total_rows * cfg.n_kv_heads); // k_inv_rms
+        }
         SharedArena.sizeFloats(cursor, num_seqs * cfg.n_heads * probs_per_head); // attn_probs
         SharedArena.sizeFloats(cursor, total_rows * q_dim); // ctx_buf
         SharedArena.sizeFloats(cursor, total_rows * d); // h_mid
@@ -2629,13 +2986,22 @@ pub const DistillStepOptions = struct {
     indexer_tau: f32 = 1.0,
     /// Gradient scale applied to `dX^(L)` flowing back from Lightning Indexer into `enc[L]` (default `1.0`).
     indexer_enc_grad_scale: f32 = 1.0,
+    /// Maximum token rows per LM-head + CE/KL vocabulary chunk (`0` = unchunked).
+    /// Bounds peak logit / d_logits UMA memory to `O(logit_chunk_rows * vocab_size)` even at `T=4096, V=152K`.
+    logit_chunk_rows: usize = DEFAULT_LOGIT_CHUNK_ROWS,
+    /// When true, materializes the full `[B*T, V]` `last_logits_view` (used by `evalNeedleRecall`).
+    retain_full_logits: bool = false,
 };
+
+pub const DEFAULT_LOGIT_CHUNK_ROWS: usize = 256;
 
 const EmaLowerLevelViews = struct {
     chunker: MetalChunkerViews,
     encoder: MetalStackViews,
     chunker_proj_bf16: ?SharedU16View = null,
     encoder_bf16: ?MetalStackBf16Views = null,
+    chunker_proj_has_f32: bool = false,
+    enc_layer_has_f32: []bool = &.{},
 };
 
 const EmaLowerEncoder = struct {
@@ -2645,6 +3011,15 @@ const EmaLowerEncoder = struct {
     enc_embed: SharedView,
     levels: []EmaLowerLevelViews,
     has_bf16: bool,
+
+    fn chunkerHasFullF32(src_chunker: MetalChunkerViews, full_len: usize) bool {
+        return switch (src_chunker) {
+            .concat => false,
+            .rmsnorm_linear => |sc| sc.proj_weight.data.len == full_len,
+            .pos_linear => |sc| sc.proj_weight.data.len == full_len,
+            .linear => |sc| sc.proj_weight.data.len == full_len,
+        };
+    }
 
     fn initFromParams(
         allocator: std.mem.Allocator,
@@ -2661,36 +3036,53 @@ const EmaLowerEncoder = struct {
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
         var f32_bytes: usize = 0;
+        SharedArena.sizeFloats(&f32_bytes, 1); // sentinel for omitted frozen 2D weights
         SharedArena.sizeFloats(&f32_bytes, cfg.vocab_size * cfg.d_0_enc);
         for (0..lower_levels) |lvl| {
             const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
+            const src_l = &params.w.levels[lvl];
+            const ch_has_f32 = chunkerHasFullF32(src_l.chunker, d * flat_in);
             switch (cfg.chunkerTypeAt(lvl)) {
                 .concat => {},
                 .rmsnorm_linear => {
                     SharedArena.sizeFloats(&f32_bytes, flat_in);
-                    SharedArena.sizeFloats(&f32_bytes, d * flat_in);
+                    if (ch_has_f32) SharedArena.sizeFloats(&f32_bytes, d * flat_in);
                     SharedArena.sizeFloats(&f32_bytes, d);
                 },
                 .pos_linear => {
                     SharedArena.sizeFloats(&f32_bytes, flat_in);
-                    SharedArena.sizeFloats(&f32_bytes, d * flat_in);
+                    if (ch_has_f32) SharedArena.sizeFloats(&f32_bytes, d * flat_in);
                     SharedArena.sizeFloats(&f32_bytes, d);
                 },
                 .linear => {
-                    SharedArena.sizeFloats(&f32_bytes, d * flat_in);
+                    if (ch_has_f32) SharedArena.sizeFloats(&f32_bytes, d * flat_in);
                     SharedArena.sizeFloats(&f32_bytes, d);
                 },
             }
-            for (0..cfg.n_layers) |_| {
+            for (src_l.encoder.layers) |sl| {
+                const lay_has_f32 = (sl.w_q.data.len == q_dim * d);
                 SharedArena.sizeFloats(&f32_bytes, d);
-                SharedArena.sizeFloats(&f32_bytes, q_dim * d);
-                SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
-                SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
-                SharedArena.sizeFloats(&f32_bytes, d * q_dim);
+                if (lay_has_f32) {
+                    SharedArena.sizeFloats(&f32_bytes, q_dim * d);
+                    SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
+                    SharedArena.sizeFloats(&f32_bytes, kv_dim * d);
+                    SharedArena.sizeFloats(&f32_bytes, d * q_dim);
+                }
+                if (cfg.has_qkv_bias) {
+                    SharedArena.sizeFloats(&f32_bytes, q_dim);
+                    SharedArena.sizeFloats(&f32_bytes, kv_dim);
+                    SharedArena.sizeFloats(&f32_bytes, kv_dim);
+                }
+                if (cfg.has_qk_norm) {
+                    SharedArena.sizeFloats(&f32_bytes, cfg.head_dim);
+                    SharedArena.sizeFloats(&f32_bytes, cfg.head_dim);
+                }
                 SharedArena.sizeFloats(&f32_bytes, d);
-                SharedArena.sizeFloats(&f32_bytes, cfg.d_ff * d);
-                SharedArena.sizeFloats(&f32_bytes, cfg.d_ff * d);
-                SharedArena.sizeFloats(&f32_bytes, d * cfg.d_ff);
+                if (lay_has_f32) {
+                    SharedArena.sizeFloats(&f32_bytes, cfg.d_ff * d);
+                    SharedArena.sizeFloats(&f32_bytes, cfg.d_ff * d);
+                    SharedArena.sizeFloats(&f32_bytes, d * cfg.d_ff);
+                }
             }
             SharedArena.sizeFloats(&f32_bytes, d);
         }
@@ -2721,6 +3113,9 @@ const EmaLowerEncoder = struct {
             try bf16_arena.ensureCapacity(device, bf16_bytes + 4096);
         }
 
+        const sentinel = weight_arena.allocFloats(1);
+        sentinel.data[0] = 0.0;
+
         const enc_embed = weight_arena.allocFloats(cfg.vocab_size * cfg.d_0_enc);
         @memcpy(enc_embed.data, params.w.enc_embed.data);
 
@@ -2729,6 +3124,7 @@ const EmaLowerEncoder = struct {
         errdefer {
             for (levels[0..init_lvls]) |*lv| {
                 allocator.free(lv.encoder.layers);
+                allocator.free(lv.enc_layer_has_f32);
                 if (lv.encoder_bf16) |eb| allocator.free(eb.layers);
             }
             allocator.free(levels);
@@ -2737,36 +3133,37 @@ const EmaLowerEncoder = struct {
         for (0..lower_levels) |lvl| {
             const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
             const src_l = &params.w.levels[lvl];
+            const ch_has_f32 = chunkerHasFullF32(src_l.chunker, d * flat_in);
             const chunker: MetalChunkerViews = switch (cfg.chunkerTypeAt(lvl)) {
                 .concat => .concat,
                 .rmsnorm_linear => blk: {
                     const dst = MetalChunkerViews{ .rmsnorm_linear = .{
                         .norm_weight = weight_arena.allocFloats(flat_in),
-                        .proj_weight = weight_arena.allocFloats(d * flat_in),
+                        .proj_weight = if (ch_has_f32) weight_arena.allocFloats(d * flat_in) else sentinel,
                         .proj_bias = weight_arena.allocFloats(d),
                     } };
                     @memcpy(dst.rmsnorm_linear.norm_weight.data, src_l.chunker.rmsnorm_linear.norm_weight.data);
-                    @memcpy(dst.rmsnorm_linear.proj_weight.data, src_l.chunker.rmsnorm_linear.proj_weight.data);
+                    if (ch_has_f32) @memcpy(dst.rmsnorm_linear.proj_weight.data, src_l.chunker.rmsnorm_linear.proj_weight.data);
                     @memcpy(dst.rmsnorm_linear.proj_bias.data, src_l.chunker.rmsnorm_linear.proj_bias.data);
                     break :blk dst;
                 },
                 .pos_linear => blk: {
                     const dst = MetalChunkerViews{ .pos_linear = .{
                         .pos_emb = weight_arena.allocFloats(flat_in),
-                        .proj_weight = weight_arena.allocFloats(d * flat_in),
+                        .proj_weight = if (ch_has_f32) weight_arena.allocFloats(d * flat_in) else sentinel,
                         .proj_bias = weight_arena.allocFloats(d),
                     } };
                     @memcpy(dst.pos_linear.pos_emb.data, src_l.chunker.pos_linear.pos_emb.data);
-                    @memcpy(dst.pos_linear.proj_weight.data, src_l.chunker.pos_linear.proj_weight.data);
+                    if (ch_has_f32) @memcpy(dst.pos_linear.proj_weight.data, src_l.chunker.pos_linear.proj_weight.data);
                     @memcpy(dst.pos_linear.proj_bias.data, src_l.chunker.pos_linear.proj_bias.data);
                     break :blk dst;
                 },
                 .linear => blk: {
                     const dst = MetalChunkerViews{ .linear = .{
-                        .proj_weight = weight_arena.allocFloats(d * flat_in),
+                        .proj_weight = if (ch_has_f32) weight_arena.allocFloats(d * flat_in) else sentinel,
                         .proj_bias = weight_arena.allocFloats(d),
                     } };
-                    @memcpy(dst.linear.proj_weight.data, src_l.chunker.linear.proj_weight.data);
+                    if (ch_has_f32) @memcpy(dst.linear.proj_weight.data, src_l.chunker.linear.proj_weight.data);
                     @memcpy(dst.linear.proj_bias.data, src_l.chunker.linear.proj_bias.data);
                     break :blk dst;
                 },
@@ -2774,27 +3171,46 @@ const EmaLowerEncoder = struct {
 
             const enc_layers = try allocator.alloc(MetalLayerViews, cfg.n_layers);
             errdefer allocator.free(enc_layers);
-            for (enc_layers, src_l.encoder.layers) |*dl, sl| {
+            const enc_layer_has_f32 = try allocator.alloc(bool, cfg.n_layers);
+            errdefer allocator.free(enc_layer_has_f32);
+
+            for (enc_layers, src_l.encoder.layers, 0..) |*dl, sl, li| {
+                const lay_has_f32 = (sl.w_q.data.len == q_dim * d);
+                enc_layer_has_f32[li] = lay_has_f32;
                 dl.* = .{
                     .attn_norm = weight_arena.allocFloats(d),
-                    .w_q = weight_arena.allocFloats(q_dim * d),
-                    .w_k = weight_arena.allocFloats(kv_dim * d),
-                    .w_v = weight_arena.allocFloats(kv_dim * d),
-                    .w_o = weight_arena.allocFloats(d * q_dim),
+                    .w_q = if (lay_has_f32) weight_arena.allocFloats(q_dim * d) else sentinel,
+                    .w_k = if (lay_has_f32) weight_arena.allocFloats(kv_dim * d) else sentinel,
+                    .w_v = if (lay_has_f32) weight_arena.allocFloats(kv_dim * d) else sentinel,
+                    .w_o = if (lay_has_f32) weight_arena.allocFloats(d * q_dim) else sentinel,
+                    .q_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(q_dim) else null,
+                    .k_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null,
+                    .v_bias = if (cfg.has_qkv_bias) weight_arena.allocFloats(kv_dim) else null,
+                    .q_norm = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null,
+                    .k_norm = if (cfg.has_qk_norm) weight_arena.allocFloats(cfg.head_dim) else null,
                     .ffn_norm = weight_arena.allocFloats(d),
-                    .w_gate = weight_arena.allocFloats(cfg.d_ff * d),
-                    .w_up = weight_arena.allocFloats(cfg.d_ff * d),
-                    .w_down = weight_arena.allocFloats(d * cfg.d_ff),
+                    .w_gate = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
+                    .w_up = if (lay_has_f32) weight_arena.allocFloats(cfg.d_ff * d) else sentinel,
+                    .w_down = if (lay_has_f32) weight_arena.allocFloats(d * cfg.d_ff) else sentinel,
                 };
                 @memcpy(dl.attn_norm.data, sl.attn_norm.data);
-                @memcpy(dl.w_q.data, sl.w_q.data);
-                @memcpy(dl.w_k.data, sl.w_k.data);
-                @memcpy(dl.w_v.data, sl.w_v.data);
-                @memcpy(dl.w_o.data, sl.w_o.data);
+                if (lay_has_f32) {
+                    @memcpy(dl.w_q.data, sl.w_q.data);
+                    @memcpy(dl.w_k.data, sl.w_k.data);
+                    @memcpy(dl.w_v.data, sl.w_v.data);
+                    @memcpy(dl.w_o.data, sl.w_o.data);
+                }
+                if (dl.q_bias) |v| @memcpy(v.data, sl.q_bias.?.data);
+                if (dl.k_bias) |v| @memcpy(v.data, sl.k_bias.?.data);
+                if (dl.v_bias) |v| @memcpy(v.data, sl.v_bias.?.data);
+                if (dl.q_norm) |v| @memcpy(v.data, sl.q_norm.?.data);
+                if (dl.k_norm) |v| @memcpy(v.data, sl.k_norm.?.data);
                 @memcpy(dl.ffn_norm.data, sl.ffn_norm.data);
-                @memcpy(dl.w_gate.data, sl.w_gate.data);
-                @memcpy(dl.w_up.data, sl.w_up.data);
-                @memcpy(dl.w_down.data, sl.w_down.data);
+                if (lay_has_f32) {
+                    @memcpy(dl.w_gate.data, sl.w_gate.data);
+                    @memcpy(dl.w_up.data, sl.w_up.data);
+                    @memcpy(dl.w_down.data, sl.w_down.data);
+                }
             }
             const enc_final = weight_arena.allocFloats(d);
             @memcpy(enc_final.data, src_l.encoder.final_norm.data);
@@ -2802,11 +3218,16 @@ const EmaLowerEncoder = struct {
             var c_bf16: ?SharedU16View = null;
             var e_bf16: ?MetalStackBf16Views = null;
             if (enable_bf16) {
+                const src_bl = if (params.w_bf16) |*wb| &wb.levels[lvl] else null;
                 if (cfg.chunkerTypeAt(lvl) != .concat) {
-                    c_bf16 = bf16_arena.allocU16s(d * flat_in);
+                    const cb = bf16_arena.allocU16s(d * flat_in);
+                    if (!ch_has_f32) {
+                        @memcpy(cb.data, src_bl.?.chunker_proj_weight.?.data);
+                    }
+                    c_bf16 = cb;
                 }
                 const bl = try allocator.alloc(MetalLayerBf16Views, cfg.n_layers);
-                for (bl) |*b| {
+                for (bl, 0..) |*b, li| {
                     b.* = .{
                         .w_q = bf16_arena.allocU16s(q_dim * d),
                         .w_k = bf16_arena.allocU16s(kv_dim * d),
@@ -2816,6 +3237,16 @@ const EmaLowerEncoder = struct {
                         .w_up = bf16_arena.allocU16s(cfg.d_ff * d),
                         .w_down = bf16_arena.allocU16s(d * cfg.d_ff),
                     };
+                    if (!enc_layer_has_f32[li]) {
+                        const sb = &src_bl.?.encoder.layers[li];
+                        @memcpy(b.w_q.data, sb.w_q.data);
+                        @memcpy(b.w_k.data, sb.w_k.data);
+                        @memcpy(b.w_v.data, sb.w_v.data);
+                        @memcpy(b.w_o.data, sb.w_o.data);
+                        @memcpy(b.w_gate.data, sb.w_gate.data);
+                        @memcpy(b.w_up.data, sb.w_up.data);
+                        @memcpy(b.w_down.data, sb.w_down.data);
+                    }
                 }
                 e_bf16 = .{ .layers = bl };
             }
@@ -2825,6 +3256,8 @@ const EmaLowerEncoder = struct {
                 .encoder = .{ .layers = enc_layers, .final_norm = enc_final },
                 .chunker_proj_bf16 = c_bf16,
                 .encoder_bf16 = e_bf16,
+                .chunker_proj_has_f32 = ch_has_f32,
+                .enc_layer_has_f32 = enc_layer_has_f32,
             };
             init_lvls += 1;
         }
@@ -2846,6 +3279,7 @@ const EmaLowerEncoder = struct {
     fn deinit(self: *EmaLowerEncoder) void {
         for (self.levels) |*lv| {
             self.allocator.free(lv.encoder.layers);
+            self.allocator.free(lv.enc_layer_has_f32);
             if (lv.encoder_bf16) |eb| self.allocator.free(eb.layers);
         }
         self.allocator.free(self.levels);
@@ -2877,21 +3311,42 @@ const EmaLowerEncoder = struct {
         profiler: ?*Profiler,
     ) MetalError!void {
         if (!self.has_bf16 or self.levels.len == 0) return;
+        var any_cast = false;
+        for (self.levels) |*lv| {
+            if (lv.chunker_proj_bf16 != null and lv.chunker_proj_has_f32) {
+                any_cast = true;
+                break;
+            }
+            if (lv.encoder_bf16 != null) {
+                for (lv.enc_layer_has_f32) |has_f32| {
+                    if (has_f32) {
+                        any_cast = true;
+                        break;
+                    }
+                }
+                if (any_cast) break;
+            }
+        }
+        if (!any_cast) return;
+
         var cmd = try device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
         for (self.levels) |*lv| {
             if (lv.chunker_proj_bf16) |cb| {
-                const w_slice = switch (lv.chunker) {
-                    .concat => unreachable,
-                    .rmsnorm_linear => |c| c.proj_weight,
-                    .pos_linear => |c| c.proj_weight,
-                    .linear => |c| c.proj_weight,
-                };
-                try train_kernels.encodeCastF32ToBf16(&enc, w_slice.slice, cb.slice, w_slice.data.len);
+                if (lv.chunker_proj_has_f32) {
+                    const w_slice = switch (lv.chunker) {
+                        .concat => unreachable,
+                        .rmsnorm_linear => |c| c.proj_weight,
+                        .pos_linear => |c| c.proj_weight,
+                        .linear => |c| c.proj_weight,
+                    };
+                    try train_kernels.encodeCastF32ToBf16(&enc, w_slice.slice, cb.slice, w_slice.data.len);
+                }
             }
             if (lv.encoder_bf16) |eb| {
-                for (lv.encoder.layers, eb.layers) |lay, blay| {
+                for (lv.encoder.layers, eb.layers, lv.enc_layer_has_f32) |lay, blay, has_f32| {
+                    if (!has_f32) continue;
                     try train_kernels.encodeCastF32ToBf16(&enc, lay.w_q.slice, blay.w_q.slice, lay.w_q.data.len);
                     try train_kernels.encodeCastF32ToBf16(&enc, lay.w_k.slice, blay.w_k.slice, lay.w_k.data.len);
                     try train_kernels.encodeCastF32ToBf16(&enc, lay.w_v.slice, blay.w_v.slice, lay.w_v.data.len);
@@ -2922,31 +3377,40 @@ const EmaLowerEncoder = struct {
                 .rmsnorm_linear => |dc| {
                     const sc = sl.chunker.rmsnorm_linear;
                     blendSlice(dc.norm_weight.data, sc.norm_weight.data, decay);
-                    blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
+                    if (dl.chunker_proj_has_f32) blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
                     blendSlice(dc.proj_bias.data, sc.proj_bias.data, decay);
                 },
                 .pos_linear => |dc| {
                     const sc = sl.chunker.pos_linear;
                     blendSlice(dc.pos_emb.data, sc.pos_emb.data, decay);
-                    blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
+                    if (dl.chunker_proj_has_f32) blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
                     blendSlice(dc.proj_bias.data, sc.proj_bias.data, decay);
                 },
                 .linear => |dc| {
                     const sc = sl.chunker.linear;
-                    blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
+                    if (dl.chunker_proj_has_f32) blendSlice(dc.proj_weight.data, sc.proj_weight.data, decay);
                     blendSlice(dc.proj_bias.data, sc.proj_bias.data, decay);
                 },
             }
-            for (dl.encoder.layers, sl.encoder.layers) |dlay, slay| {
+            for (dl.encoder.layers, sl.encoder.layers, dl.enc_layer_has_f32) |dlay, slay, has_f32| {
                 blendSlice(dlay.attn_norm.data, slay.attn_norm.data, decay);
-                blendSlice(dlay.w_q.data, slay.w_q.data, decay);
-                blendSlice(dlay.w_k.data, slay.w_k.data, decay);
-                blendSlice(dlay.w_v.data, slay.w_v.data, decay);
-                blendSlice(dlay.w_o.data, slay.w_o.data, decay);
+                if (has_f32) {
+                    blendSlice(dlay.w_q.data, slay.w_q.data, decay);
+                    blendSlice(dlay.w_k.data, slay.w_k.data, decay);
+                    blendSlice(dlay.w_v.data, slay.w_v.data, decay);
+                    blendSlice(dlay.w_o.data, slay.w_o.data, decay);
+                }
+                if (dlay.q_bias) |v| blendSlice(v.data, slay.q_bias.?.data, decay);
+                if (dlay.k_bias) |v| blendSlice(v.data, slay.k_bias.?.data, decay);
+                if (dlay.v_bias) |v| blendSlice(v.data, slay.v_bias.?.data, decay);
+                if (dlay.q_norm) |v| blendSlice(v.data, slay.q_norm.?.data, decay);
+                if (dlay.k_norm) |v| blendSlice(v.data, slay.k_norm.?.data, decay);
                 blendSlice(dlay.ffn_norm.data, slay.ffn_norm.data, decay);
-                blendSlice(dlay.w_gate.data, slay.w_gate.data, decay);
-                blendSlice(dlay.w_up.data, slay.w_up.data, decay);
-                blendSlice(dlay.w_down.data, slay.w_down.data, decay);
+                if (has_f32) {
+                    blendSlice(dlay.w_gate.data, slay.w_gate.data, decay);
+                    blendSlice(dlay.w_up.data, slay.w_up.data, decay);
+                    blendSlice(dlay.w_down.data, slay.w_down.data, decay);
+                }
             }
             blendSlice(dl.encoder.final_norm.data, sl.encoder.final_norm.data, decay);
         }
@@ -2975,6 +3439,8 @@ pub const MetalDistillEngine = struct {
     ema_lower: ?EmaLowerEncoder,
     layer_cache_pool: std.ArrayList(BatchedLayerCache),
     last_logits_view: ?SharedView = null,
+    last_logit_alloc_rows: usize = 0,
+    dk_pre_scratch: ?SharedView = null,
     last_recall_sel_counts: ?SharedU32View = null,
     last_recall_sel_blocks: ?SharedU32View = null,
     last_recall_num_metas: usize = 0,
@@ -3000,9 +3466,24 @@ pub const MetalDistillEngine = struct {
         cfg: PhotonConfig,
         requested_precision: TrainPrecision,
     ) Error!MetalDistillEngine {
+        return initWithPrecisionAndMask(allocator, device, train_kernels, photon_kernels, profiler, cfg, requested_precision, null);
+    }
+
+    /// Initializes a `MetalDistillEngine` with optional `trainable_mask` memory pruning:
+    /// frozen tensors skip gradient arena allocation and (in `bf16_nax`) skip FP32 master copies of 2D weights.
+    pub fn initWithPrecisionAndMask(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        photon_kernels: *const PhotonKernelLib,
+        profiler: ?*Profiler,
+        cfg: PhotonConfig,
+        requested_precision: TrainPrecision,
+        trainable_mask: ?*const TrainableMask,
+    ) Error!MetalDistillEngine {
         try cfg.validate();
         const precision = TrainPrecision.resolve(requested_precision, train_kernels);
-        var params = try MetalParamArena.init(allocator, device, cfg, precision == .bf16_nax);
+        var params = try MetalParamArena.initWithMask(allocator, device, cfg, precision == .bf16_nax, trainable_mask);
         errdefer params.deinit();
 
         return .{
@@ -3020,6 +3501,10 @@ pub const MetalDistillEngine = struct {
             .ema_lower = null,
             .layer_cache_pool = .empty,
         };
+    }
+
+    pub fn paramMemoryStats(self: *const MetalDistillEngine) ParamArenaMemoryStats {
+        return self.params.memoryStats();
     }
 
     pub fn initEmaLowerEncoder(self: *MetalDistillEngine) Error!void {
@@ -3046,9 +3531,10 @@ pub const MetalDistillEngine = struct {
     }
 
     pub fn uploadWeights(self: *MetalDistillEngine, weights: *const PhotonWeights) Error!void {
-        try self.params.uploadWeights(weights);
         if (self.precision == .bf16_nax) {
-            try self.params.syncAllBf16Shadows(self.device, self.train_kernels, self.profiler);
+            try self.params.uploadWeightsAndSyncBf16(self.device, self.train_kernels, self.profiler, weights);
+        } else {
+            try self.params.uploadWeights(weights);
         }
     }
 
@@ -3100,6 +3586,9 @@ pub const MetalDistillEngine = struct {
 
         for (0..cfg.n_layers) |li| {
             const lw = &stack_w.layers[li];
+            const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
+            const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
+            const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, lw.attn_norm.slice, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
             if (use_bf16) {
@@ -3107,15 +3596,20 @@ pub const MetalDistillEngine = struct {
                 const ab = act_bf16.?.slice;
                 try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
                 enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, qb, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, kb, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, vb, v_buf.slice, total_rows, kv_dim, d);
             } else {
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, null, q_buf.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, null, k_buf.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, null, v_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_q.slice, qb, q_buf.slice, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_k.slice, kb, k_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, lw.w_v.slice, vb, v_buf.slice, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| try self.photon_kernels.encodeRmsNorm(&enc, q_buf.slice, qn.slice, q_buf.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+                if (lw.k_norm) |kn| try self.photon_kernels.encodeRmsNorm(&enc, k_buf.slice, kn.slice, k_buf.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+                enc.memoryBarrier();
+            }
             try self.train_kernels.encodeBatchedRope(&enc, q_buf.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
             try self.train_kernels.encodeBatchedRope(&enc, k_buf.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
             enc.memoryBarrier();
@@ -3314,6 +3808,10 @@ pub const MetalDistillEngine = struct {
                 .q_rot = self.act_arena.allocFloats(total_rows * q_dim),
                 .k_rot = self.act_arena.allocFloats(total_rows * kv_dim),
                 .v_buf = self.act_arena.allocFloats(total_rows * kv_dim),
+                .q_pre_norm = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * q_dim) else null,
+                .q_inv_rms = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * cfg.n_heads) else null,
+                .k_pre_norm = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * kv_dim) else null,
+                .k_inv_rms = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * cfg.n_kv_heads) else null,
                 .attn_probs = self.act_arena.allocFloats(if (save_probs) num_seqs * cfg.n_heads * probs_per_head else 1),
                 .ctx_buf = self.act_arena.allocFloats(total_rows * q_dim),
                 .h_mid = self.act_arena.allocFloats(total_rows * d),
@@ -3340,6 +3838,12 @@ pub const MetalDistillEngine = struct {
             const lw = &stack_w.layers[li];
             const lc = &layers[li];
 
+            const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
+            const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
+            const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
+            const q_proj_out = if (lw.q_norm != null) lc.q_pre_norm.?.slice else lc.q_rot.slice;
+            const k_proj_out = if (lw.k_norm != null) lc.k_pre_norm.?.slice else lc.k_rot.slice;
+
             try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, lw.attn_norm.slice, lc.attn_normed.slice, lc.attn_inv_rms.slice, total_rows, d, cfg.norm_eps);
             enc.memoryBarrier();
             if (use_bf16) {
@@ -3347,15 +3851,24 @@ pub const MetalDistillEngine = struct {
                 const ab = act_bf16.?.slice;
                 try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, ab, total_rows * d);
                 enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, null, lc.q_rot.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, null, lc.k_rot.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, null, lc.v_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
             } else {
-                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_q.slice, null, lc.q_rot.slice, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_k.slice, null, lc.k_rot.slice, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_v.slice, null, lc.v_buf.slice, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
             }
             enc.memoryBarrier();
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| {
+                    try self.train_kernels.encodeRmsNormFwdTrain(&enc, lc.q_pre_norm.?.slice, qn.slice, lc.q_rot.slice, lc.q_inv_rms.?.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+                }
+                if (lw.k_norm) |kn| {
+                    try self.train_kernels.encodeRmsNormFwdTrain(&enc, lc.k_pre_norm.?.slice, kn.slice, lc.k_rot.slice, lc.k_inv_rms.?.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+                }
+                enc.memoryBarrier();
+            }
             if (swa_shape) |sw| {
                 try self.train_kernels.encodeBatchedSwaRope(&enc, lc.q_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
                 try self.train_kernels.encodeBatchedSwaRope(&enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
@@ -3811,14 +4324,58 @@ pub const MetalDistillEngine = struct {
             }
             enc.memoryBarrier();
 
+            // Optional per-head QK-RMSNorm backward (right after inverse RoPE, before Q/K linear backward).
+            // `d_ctx` is dead here (`total_rows * q_dim`), so reuse it for `dq_pre`; use `dk_pre_scratch` for `dk_pre`.
+            const dq_proj = if (lw.q_norm != null) d_ctx else dq;
+            const dk_proj = if (lw.k_norm != null) self.dk_pre_scratch.? else dk;
+            if (lw.q_norm != null or lw.k_norm != null) {
+                if (lw.q_norm) |qn| {
+                    try self.train_kernels.encodeRmsNormBwdOptionalWeight(
+                        &enc,
+                        lc.q_pre_norm.?.slice,
+                        qn.slice,
+                        lc.q_inv_rms.?.slice,
+                        dq.slice,
+                        dq_proj.slice,
+                        if (trainable) lg.q_norm.?.slice else null,
+                        total_rows * cfg.n_heads,
+                        cfg.head_dim,
+                        false,
+                        true,
+                    );
+                }
+                if (lw.k_norm) |kn| {
+                    try self.train_kernels.encodeRmsNormBwdOptionalWeight(
+                        &enc,
+                        lc.k_pre_norm.?.slice,
+                        kn.slice,
+                        lc.k_inv_rms.?.slice,
+                        dk.slice,
+                        dk_proj.slice,
+                        if (trainable) lg.k_norm.?.slice else null,
+                        total_rows * cfg.n_kv_heads,
+                        cfg.head_dim,
+                        false,
+                        true,
+                    );
+                }
+                enc.memoryBarrier();
+            }
+
+            if (trainable and lw.q_bias != null) {
+                try self.train_kernels.encodeBiasGrad(&enc, dq_proj.slice, lg.q_bias.?.slice, total_rows, q_dim, true);
+                try self.train_kernels.encodeBiasGrad(&enc, dk_proj.slice, lg.k_bias.?.slice, total_rows, kv_dim, true);
+                try self.train_kernels.encodeBiasGrad(&enc, dv.slice, lg.v_bias.?.slice, total_rows, kv_dim, true);
+            }
+
             if (use_bf16) {
                 const lb = &stack_bf16.?.layers[li];
                 const ba = bf16_a.?.slice;
                 const bb = bf16_b.?.slice;
                 const bc = bf16_c.?.slice;
                 const bx = bf16_x.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, dq.slice, ba, total_rows * q_dim);
-                try self.train_kernels.encodeCastF32ToBf16(&enc, dk.slice, bb, total_rows * kv_dim);
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dq_proj.slice, ba, total_rows * q_dim);
+                try self.train_kernels.encodeCastF32ToBf16(&enc, dk_proj.slice, bb, total_rows * kv_dim);
                 try self.train_kernels.encodeCastF32ToBf16(&enc, dv.slice, bc, total_rows * kv_dim);
                 if (trainable) {
                     try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, bx, total_rows * d);
@@ -3835,14 +4392,14 @@ pub const MetalDistillEngine = struct {
                 enc.memoryBarrier();
                 try self.train_kernels.encodeMatmulGradXBf16Nax(&enc, bc, lb.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
             } else {
-                try self.train_kernels.encodeMatmulGradX(&enc, dq.slice, lw.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
+                try self.train_kernels.encodeMatmulGradX(&enc, dq_proj.slice, lw.w_q.slice, d_normed.slice, total_rows, q_dim, d, false);
                 if (trainable) {
-                    try self.train_kernels.encodeMatmulGradW(&enc, dq.slice, lc.attn_normed.slice, lg.w_q.slice, total_rows, q_dim, d, true);
-                    try self.train_kernels.encodeMatmulGradW(&enc, dk.slice, lc.attn_normed.slice, lg.w_k.slice, total_rows, kv_dim, d, true);
+                    try self.train_kernels.encodeMatmulGradW(&enc, dq_proj.slice, lc.attn_normed.slice, lg.w_q.slice, total_rows, q_dim, d, true);
+                    try self.train_kernels.encodeMatmulGradW(&enc, dk_proj.slice, lc.attn_normed.slice, lg.w_k.slice, total_rows, kv_dim, d, true);
                     try self.train_kernels.encodeMatmulGradW(&enc, dv.slice, lc.attn_normed.slice, lg.w_v.slice, total_rows, kv_dim, d, true);
                 }
                 enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradX(&enc, dk.slice, lw.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
+                try self.train_kernels.encodeMatmulGradX(&enc, dk_proj.slice, lw.w_k.slice, d_normed.slice, total_rows, kv_dim, d, true);
                 enc.memoryBarrier();
                 try self.train_kernels.encodeMatmulGradX(&enc, dv.slice, lw.w_v.slice, d_normed.slice, total_rows, kv_dim, d, true);
             }
@@ -3879,7 +4436,7 @@ pub const MetalDistillEngine = struct {
         enable_bf16: bool,
         include_lm_head: bool,
     ) photon.Error!ArenaByteSizes {
-        return computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k, enable_bf16, include_lm_head, cfg.sparse_recall_top_k);
+        return computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k, enable_bf16, include_lm_head, cfg.sparse_recall_top_k, batch_size * seq_len);
     }
 
     fn computeRequiredArenaBytesWithRecall(
@@ -3890,12 +4447,15 @@ pub const MetalDistillEngine = struct {
         enable_bf16: bool,
         include_lm_head: bool,
         effective_recall_k: u32,
+        logit_chunk_rows: usize,
     ) photon.Error!ArenaByteSizes {
         const num_levels = cfg.num_levels;
         const d_model = cfg.d_model;
         const d_0_dec = cfg.d0Dec();
         const vocab_size = cfg.vocab_size;
         const stack_cfg = StackConfig.fromPhoton(cfg);
+        const total_tok_rows = batch_size * seq_len;
+        const eff_logit_rows = if (logit_chunk_rows == 0 or logit_chunk_rows >= total_tok_rows) total_tok_rows else logit_chunk_rows;
 
         var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
         var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -3912,8 +4472,8 @@ pub const MetalDistillEngine = struct {
         SharedArena.sizeFloats(&act, batch_size * seq_len * d_0_dec); // dec_token_inputs
         SharedArena.sizeFloats(&act, batch_size * n_counts[num_levels] * d_model); // top_shifted_latents
         if (include_lm_head) {
-            SharedArena.sizeFloats(&act, batch_size * seq_len * vocab_size); // logits
-            SharedArena.sizeFloats(&act, batch_size * seq_len * vocab_size); // d_logits
+            SharedArena.sizeFloats(&act, eff_logit_rows * vocab_size); // logits (chunked)
+            SharedArena.sizeFloats(&act, eff_logit_rows * vocab_size); // d_logits (chunked)
         }
         SharedArena.sizeU32s(&act, batch_size * seq_len); // flat_tokens
         SharedArena.sizeFloats(&act, batch_size * seq_len); // row_nll / row_mse
@@ -4069,6 +4629,9 @@ pub const MetalDistillEngine = struct {
         SharedArena.sizeFloats(&scr, max_stack_rows * q_dim); // dq
         SharedArena.sizeFloats(&scr, max_stack_rows * kv_dim); // dk
         SharedArena.sizeFloats(&scr, max_stack_rows * kv_dim); // dv
+        if (cfg.has_qk_norm) {
+            SharedArena.sizeFloats(&scr, max_stack_rows * kv_dim); // dk_pre_scratch
+        }
         SharedArena.sizeFloats(&scr, max_stack_rows * d_model); // d_local_out
         SharedArena.sizeFloats(&scr, max_stack_rows * d_model); // d_local_in
         SharedArena.sizeFloats(&scr, @max(max_conv_u, max_chunk_flat)); // d_u / d_chunk_aux
@@ -4083,7 +4646,7 @@ pub const MetalDistillEngine = struct {
             SharedArena.sizeU16s(&scr, max_act_c); // bf16_c
             SharedArena.sizeU16s(&scr, max_act_x); // bf16_x
             if (include_lm_head) {
-                SharedArena.sizeU16s(&scr, batch_size * seq_len * vocab_size); // bf16_d_logits
+                SharedArena.sizeU16s(&scr, eff_logit_rows * vocab_size); // bf16_d_logits (chunked)
             }
         }
 
@@ -4162,14 +4725,21 @@ pub const MetalDistillEngine = struct {
             .topk_cache => |tc| tc.top_k,
             else => 0,
         };
+        const total_tok_rows = batch_size * seq_len;
+        const logit_chunk_rows: usize = if (step_opts.retain_full_logits or step_opts.logit_chunk_rows == 0 or step_opts.logit_chunk_rows >= total_tok_rows)
+            total_tok_rows
+        else
+            step_opts.logit_chunk_rows;
         const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
-        const sizes = try computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k_alloc, use_bf16, true, effective_recall_k);
+        const sizes = try computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k_alloc, use_bf16, true, effective_recall_k, logit_chunk_rows);
         try self.act_arena.ensureCapacity(self.device, sizes.act_bytes);
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
         self.layer_cache_pool.clearRetainingCapacity();
         try self.layer_cache_pool.ensureTotalCapacity(self.allocator, (num_levels * 3 + 2) * cfg.n_layers);
         self.last_logits_view = null;
+        self.last_logit_alloc_rows = logit_chunk_rows;
+        self.dk_pre_scratch = null;
         self.last_recall_sel_counts = null;
         self.last_recall_sel_blocks = null;
         self.last_recall_num_metas = 0;
@@ -5403,13 +5973,19 @@ pub const MetalDistillEngine = struct {
             }
         }
 
-        // 5. Fused GPU LM Head + Softmax + CE + KL Loss & d_logits in ONE CommandBuffer!
-        const logits = self.act_arena.allocFloats(batch_size * seq_len * vocab_size);
-        self.last_logits_view = logits;
-        const d_logits = self.act_arena.allocFloats(if (do_backward) batch_size * seq_len * vocab_size else 1);
-        const row_nll = self.act_arena.allocFloats(batch_size * seq_len);
-        const row_kl = self.act_arena.allocFloats(batch_size * seq_len);
-        const row_weights_view = self.act_arena.allocFloats(batch_size * seq_len);
+        // 5. Chunked GPU LM Head + Softmax + CE + KL Loss & LM Head Backward!
+        //    Bounds peak logit / d_logits UMA memory to `O(logit_chunk_rows * vocab_size)` even at `T=4096, V=152K`.
+        const logits = self.act_arena.allocFloats(logit_chunk_rows * vocab_size);
+        self.last_logits_view = if (logit_chunk_rows == total_tok_rows) logits else null;
+        const d_logits = self.act_arena.allocFloats(if (do_backward) logit_chunk_rows * vocab_size else 1);
+        const row_nll = self.act_arena.allocFloats(total_tok_rows);
+        const row_kl = self.act_arena.allocFloats(total_tok_rows);
+        const row_weights_view = self.act_arena.allocFloats(total_tok_rows);
+        var d_dec_recs: [MAX_LEVELS]SharedView = undefined;
+        if (do_backward) {
+            d_dec_recs[0] = self.act_arena.allocFloats(total_tok_rows * d_0_dec);
+            @memset(d_dec_recs[0].data, 0.0);
+        }
         var use_row_weights = false;
         if (step_opts.needle_answer_weight != 1.0 and step_opts.needle_targets != null) {
             @memset(row_weights_view.data, 1.0);
@@ -5475,81 +6051,161 @@ pub const MetalDistillEngine = struct {
         }
 
         {
+            self.scratch_arena.reset();
+            const lm_bf16_x: ?SharedU16View = if (use_bf16) self.scratch_arena.allocU16s(logit_chunk_rows * d_0_dec) else null;
+            const lm_bf16_dl: ?SharedU16View = if (use_bf16 and do_backward) self.scratch_arena.allocU16s(logit_chunk_rows * vocab_size) else null;
+
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoderConcurrent();
 
-            if (use_bf16) {
-                const ab = fwd_act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, level_caches[0].dec_reconstructions.slice, ab, batch_size * seq_len * d_0_dec);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(
-                    &enc,
-                    ab,
-                    self.params.w_bf16.?.lm_head.slice,
-                    null,
-                    logits.slice,
-                    batch_size * seq_len,
-                    vocab_size,
-                    d_0_dec,
+            var c_start: usize = 0;
+            while (c_start < total_tok_rows) {
+                const c_len = @min(logit_chunk_rows, total_tok_rows - c_start);
+                const x_sub = BufferSlice.at(
+                    level_caches[0].dec_reconstructions.slice.buffer,
+                    level_caches[0].dec_reconstructions.slice.offset + @as(u64, @intCast(c_start * d_0_dec * @sizeOf(f32))),
                 );
-            } else {
-                try self.train_kernels.encodeMatmul(
-                    &enc,
-                    level_caches[0].dec_reconstructions.slice,
-                    self.params.w.lm_head.slice,
-                    null,
-                    logits.slice,
-                    batch_size * seq_len,
-                    vocab_size,
-                    d_0_dec,
-                );
-            }
-            enc.memoryBarrier();
 
-            switch (distill_src) {
-                .online_teacher_logits => |t_logits_slice| {
-                    try self.train_kernels.encodeCrossEntropyFullKlWeighted(
+                if (use_bf16) {
+                    const bx = lm_bf16_x.?.slice;
+                    try self.train_kernels.encodeCastF32ToBf16(&enc, x_sub, bx, c_len * d_0_dec);
+                    enc.memoryBarrier();
+                    try self.train_kernels.encodeMatmulBf16Nax(
                         &enc,
+                        bx,
+                        self.params.w_bf16.?.lm_head.slice,
+                        null,
                         logits.slice,
-                        flat_tokens.slice,
-                        t_logits_slice,
-                        d_logits.slice,
-                        row_nll.slice,
-                        row_kl.slice,
-                        row_weights_slice,
-                        batch_size,
-                        seq_len,
-                        seq_len,
+                        c_len,
                         vocab_size,
-                        do_backward,
-                        scale_ce,
-                        scale_kl,
-                        inv_tau,
+                        d_0_dec,
                     );
-                },
-                else => {
-                    try self.train_kernels.encodeCrossEntropyTopKKlWeighted(
+                } else {
+                    try self.train_kernels.encodeMatmul(
                         &enc,
+                        x_sub,
+                        self.params.w.lm_head.slice,
+                        null,
                         logits.slice,
-                        flat_tokens.slice,
-                        gpu_ids_slice,
-                        gpu_probs_slice,
-                        d_logits.slice,
-                        row_nll.slice,
-                        row_kl.slice,
-                        row_weights_slice,
-                        batch_size,
-                        seq_len,
-                        seq_len,
+                        c_len,
                         vocab_size,
-                        effective_top_k,
-                        do_backward,
-                        scale_ce,
-                        scale_kl,
-                        inv_tau,
+                        d_0_dec,
                     );
-                },
+                }
+                enc.memoryBarrier();
+
+                switch (distill_src) {
+                    .online_teacher_logits => |t_logits_slice| {
+                        try self.train_kernels.encodeCrossEntropyFullKlChunked(
+                            &enc,
+                            logits.slice,
+                            flat_tokens.slice,
+                            t_logits_slice,
+                            d_logits.slice,
+                            row_nll.slice,
+                            row_kl.slice,
+                            row_weights_slice,
+                            batch_size,
+                            seq_len,
+                            seq_len,
+                            vocab_size,
+                            do_backward,
+                            scale_ce,
+                            scale_kl,
+                            inv_tau,
+                            c_start,
+                            c_len,
+                        );
+                    },
+                    else => {
+                        try self.train_kernels.encodeCrossEntropyTopKKlChunked(
+                            &enc,
+                            logits.slice,
+                            flat_tokens.slice,
+                            gpu_ids_slice,
+                            gpu_probs_slice,
+                            d_logits.slice,
+                            row_nll.slice,
+                            row_kl.slice,
+                            row_weights_slice,
+                            batch_size,
+                            seq_len,
+                            seq_len,
+                            vocab_size,
+                            effective_top_k,
+                            do_backward,
+                            scale_ce,
+                            scale_kl,
+                            inv_tau,
+                            c_start,
+                            c_len,
+                        );
+                    },
+                }
+
+                if (do_backward) {
+                    enc.memoryBarrier();
+                    const dx_sub = BufferSlice.at(
+                        d_dec_recs[0].slice.buffer,
+                        d_dec_recs[0].slice.offset + @as(u64, @intCast(c_start * d_0_dec * @sizeOf(f32))),
+                    );
+                    if (use_bf16) {
+                        const b_dl = lm_bf16_dl.?.slice;
+                        const bx = lm_bf16_x.?.slice;
+                        try self.train_kernels.encodeCastF32ToBf16(&enc, d_logits.slice, b_dl, c_len * vocab_size);
+                        enc.memoryBarrier();
+                        try self.train_kernels.encodeMatmulGradXBf16Nax(
+                            &enc,
+                            b_dl,
+                            self.params.w_bf16.?.lm_head.slice,
+                            dx_sub,
+                            c_len,
+                            vocab_size,
+                            d_0_dec,
+                            true,
+                        );
+                        if (mask.lm_head) {
+                            try self.train_kernels.encodeMatmulGradWBf16Nax(
+                                &enc,
+                                b_dl,
+                                bx,
+                                self.params.g.lm_head.slice,
+                                c_len,
+                                vocab_size,
+                                d_0_dec,
+                                true,
+                            );
+                        }
+                    } else {
+                        try self.train_kernels.encodeMatmulGradX(
+                            &enc,
+                            d_logits.slice,
+                            self.params.w.lm_head.slice,
+                            dx_sub,
+                            c_len,
+                            vocab_size,
+                            d_0_dec,
+                            true,
+                        );
+                        if (mask.lm_head) {
+                            try self.train_kernels.encodeMatmulGradW(
+                                &enc,
+                                d_logits.slice,
+                                x_sub,
+                                self.params.g.lm_head.slice,
+                                c_len,
+                                vocab_size,
+                                d_0_dec,
+                                true,
+                            );
+                        }
+                    }
+                }
+                if (c_start + c_len < total_tok_rows) {
+                    enc.memoryBarrier();
+                }
+                c_start += c_len;
             }
 
             enc.end();
@@ -5637,14 +6293,15 @@ pub const MetalDistillEngine = struct {
         @memset(d_dec_token_inputs.data, 0.0);
         @memset(d_top_shifted_latents.data, 0.0);
 
-        var d_dec_recs: [MAX_LEVELS]SharedView = undefined;
         var d_enc_states: [MAX_LEVELS]SharedView = undefined;
         for (0..num_levels) |lvl| {
             const l = lvl + 1;
             const d_dec = cfg.decoderDimAt(lvl);
-            d_dec_recs[lvl] = self.act_arena.allocFloats(batch_size * n_counts[l - 1] * d_dec);
+            if (lvl > 0) {
+                d_dec_recs[lvl] = self.act_arena.allocFloats(batch_size * n_counts[l - 1] * d_dec);
+                @memset(d_dec_recs[lvl].data, 0.0);
+            }
             d_enc_states[lvl] = self.act_arena.allocFloats(batch_size * q_counts[l] * d_model);
-            @memset(d_dec_recs[lvl].data, 0.0);
             @memset(d_enc_states[lvl].data, 0.0);
         }
 
@@ -5661,6 +6318,7 @@ pub const MetalDistillEngine = struct {
         const dq = self.scratch_arena.allocFloats(max_stack_rows * q_dim);
         const dk = self.scratch_arena.allocFloats(max_stack_rows * kv_dim);
         const dv = self.scratch_arena.allocFloats(max_stack_rows * kv_dim);
+        self.dk_pre_scratch = if (cfg.has_qk_norm) self.scratch_arena.allocFloats(max_stack_rows * kv_dim) else null;
         const d_local_out = self.scratch_arena.allocFloats(max_stack_rows * d_model);
         const d_local_in = self.scratch_arena.allocFloats(max_stack_rows * d_model);
 
@@ -5691,75 +6349,8 @@ pub const MetalDistillEngine = struct {
             self.scratch_arena.allocU16s(@max(@max(max_stack_rows * @max(d_model, @max(q_dim, cfg.d_ff)), @max(max_conv_u, max_chunk_flat)), batch_size * seq_len * d_0_dec))
         else
             null;
-        const bf16_d_logits: ?SharedU16View = if (use_bf16)
-            self.scratch_arena.allocU16s(batch_size * seq_len * vocab_size)
-        else
-            null;
 
-        // B1. LM head backward (skips massive [49152, D] dW GEMM when mask.lm_head == false!)
-        {
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoderConcurrent();
-            if (use_bf16) {
-                const b_dl = bf16_d_logits.?.slice;
-                const b_x = bf16_x.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, d_logits.slice, b_dl, batch_size * seq_len * vocab_size);
-                if (mask.lm_head) {
-                    try self.train_kernels.encodeCastF32ToBf16(&enc, level_caches[0].dec_reconstructions.slice, b_x, batch_size * seq_len * d_0_dec);
-                }
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulGradXBf16Nax(
-                    &enc,
-                    b_dl,
-                    self.params.w_bf16.?.lm_head.slice,
-                    d_dec_recs[0].slice,
-                    batch_size * seq_len,
-                    vocab_size,
-                    d_0_dec,
-                    true,
-                );
-                if (mask.lm_head) {
-                    try self.train_kernels.encodeMatmulGradWBf16Nax(
-                        &enc,
-                        b_dl,
-                        b_x,
-                        self.params.g.lm_head.slice,
-                        batch_size * seq_len,
-                        vocab_size,
-                        d_0_dec,
-                        true,
-                    );
-                }
-            } else {
-                try self.train_kernels.encodeMatmulGradX(
-                    &enc,
-                    d_logits.slice,
-                    self.params.w.lm_head.slice,
-                    d_dec_recs[0].slice,
-                    batch_size * seq_len,
-                    vocab_size,
-                    d_0_dec,
-                    true,
-                );
-                if (mask.lm_head) {
-                    try self.train_kernels.encodeMatmulGradW(
-                        &enc,
-                        d_logits.slice,
-                        level_caches[0].dec_reconstructions.slice,
-                        self.params.g.lm_head.slice,
-                        batch_size * seq_len,
-                        vocab_size,
-                        d_0_dec,
-                        true,
-                    );
-                }
-            }
-            enc.end();
-            _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_bwd_lm_head");
-        }
-
-        // B2. Recursive consistency loss L_rec backward
+        // B2. Recursive consistency loss L_rec backward (B1 LM head backward already fused into chunked Section 5!)
         if (cfg_loss.loss_cfg.alpha > 0.0 and active_levels > 0) {
             const inv_active = 1.0 / @as(f32, @floatFromInt(active_levels));
             for (start_lvl..num_levels) |lvl| {
@@ -7548,6 +8139,7 @@ pub const MetalDistillEngine = struct {
         const dq = self.scratch_arena.allocFloats(max_stack_rows * q_dim);
         const dk = self.scratch_arena.allocFloats(max_stack_rows * kv_dim);
         const dv = self.scratch_arena.allocFloats(max_stack_rows * kv_dim);
+        self.dk_pre_scratch = if (cfg.has_qk_norm) self.scratch_arena.allocFloats(max_stack_rows * kv_dim) else null;
         const d_local_out = self.scratch_arena.allocFloats(max_stack_rows * d_model);
         const d_local_in = self.scratch_arena.allocFloats(max_stack_rows * d_model);
 
@@ -8662,8 +9254,19 @@ pub fn calibratePhotonMetal(
     const trainable_params = mask.countTrainableParams(weights);
     if (trainable_params == 0) return error.NoTrainableParameters;
 
-    var engine = try MetalDistillEngine.initWithPrecision(allocator, device, train_kernels, photon_kernels, profiler, weights.config, cfg.precision);
+    var engine = try MetalDistillEngine.initWithPrecisionAndMask(allocator, device, train_kernels, photon_kernels, profiler, weights.config, cfg.precision, &mask);
     defer engine.deinit();
+    if (log_writer) |lw| {
+        const ms = engine.paramMemoryStats();
+        if (ms.totalBytes() < ms.fullTotalBytes()) {
+            lw.print("  GPU param/grad/bf16 memory: {d:.1} MiB (saved {d:.1} MiB vs full {d:.1} MiB via masked frozen backbone)\n", .{
+                @as(f64, @floatFromInt(ms.totalBytes())) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(ms.fullTotalBytes() - ms.totalBytes())) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(ms.fullTotalBytes())) / (1024.0 * 1024.0),
+            }) catch {};
+            lw.flush() catch {};
+        }
+    }
     try engine.uploadWeights(weights);
     engine.params.zeroAllGrads();
     const use_ema = cfg.distill.loss_cfg.rec_loss_mode == .jepa_smooth_l1 and
@@ -9051,8 +9654,19 @@ pub fn calibrateStage0HiddenMetal(
     const trainable_params = mask.countTrainableParams(weights);
     if (trainable_params == 0) return error.NoTrainableParameters;
 
-    var engine = try MetalDistillEngine.initWithPrecision(allocator, device, train_kernels, photon_kernels, profiler, weights.config, cfg.precision);
+    var engine = try MetalDistillEngine.initWithPrecisionAndMask(allocator, device, train_kernels, photon_kernels, profiler, weights.config, cfg.precision, &mask);
     defer engine.deinit();
+    if (log_writer) |lw| {
+        const ms = engine.paramMemoryStats();
+        if (ms.totalBytes() < ms.fullTotalBytes()) {
+            lw.print("  GPU param/grad/bf16 memory: {d:.1} MiB (saved {d:.1} MiB vs full {d:.1} MiB via masked frozen backbone)\n", .{
+                @as(f64, @floatFromInt(ms.totalBytes())) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(ms.fullTotalBytes() - ms.totalBytes())) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(ms.fullTotalBytes())) / (1024.0 * 1024.0),
+            }) catch {};
+            lw.flush() catch {};
+        }
+    }
     try engine.uploadWeights(weights);
     engine.params.zeroAllGrads();
 
@@ -9900,7 +10514,7 @@ pub fn evalNeedleTrialsMetal(
             d_cfg,
             0.0,
             false,
-            .{ .sparse_recall_top_k_override = sparse_recall_k_override },
+            .{ .sparse_recall_top_k_override = sparse_recall_k_override, .retain_full_logits = true },
         );
 
         const logits_all = engine.last_logits_view.?.data;

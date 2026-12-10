@@ -81,8 +81,8 @@ pub const CrossEntropyKlParams = extern struct {
     scale_kl: f32,
     inv_tau: f32,
     use_row_weights: u32 = 0,
-    _pad1: u32 = 0,
-    _pad2: u32 = 0,
+    row_offset: u32 = 0,
+    chunk_rows: u32 = 0,
 };
 
 pub const GradNormParams = extern struct {
@@ -1043,7 +1043,56 @@ pub const TrainKernelLib = struct {
         inv_tau: f32,
     ) MetalError!void {
         const total_rows = std.math.mul(usize, num_seqs, seq_len) catch return error.InvalidThreadgroupSize;
-        if (total_rows == 0 or vocab_size == 0) return;
+        return self.encodeCrossEntropyTopKKlChunked(
+            enc,
+            logits,
+            tokens,
+            distill_ids,
+            distill_probs,
+            d_logits,
+            row_nll_out,
+            row_kl_out,
+            row_weights,
+            num_seqs,
+            seq_len,
+            valid_len,
+            vocab_size,
+            top_k,
+            do_backward,
+            scale_ce,
+            scale_kl,
+            inv_tau,
+            0,
+            total_rows,
+        );
+    }
+
+    /// Chunked variant of `encodeCrossEntropyTopKKlWeighted` operating on global rows
+    /// `[row_offset .. row_offset + chunk_rows)` with local `logits` / `d_logits` of shape `[chunk_rows, vocab_size]`.
+    pub fn encodeCrossEntropyTopKKlChunked(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        tokens: BufferSlice,
+        distill_ids: ?BufferSlice,
+        distill_probs: ?BufferSlice,
+        d_logits: BufferSlice,
+        row_nll_out: BufferSlice,
+        row_kl_out: BufferSlice,
+        row_weights: ?BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        valid_len: usize,
+        vocab_size: usize,
+        top_k: usize,
+        do_backward: bool,
+        scale_ce: f32,
+        scale_kl: f32,
+        inv_tau: f32,
+        row_offset: usize,
+        chunk_rows: usize,
+    ) MetalError!void {
+        if (chunk_rows == 0 or vocab_size == 0) return;
 
         const params = CrossEntropyKlParams{
             .num_seqs = try checkedU32(num_seqs),
@@ -1056,6 +1105,8 @@ pub const TrainKernelLib = struct {
             .scale_kl = scale_kl,
             .inv_tau = inv_tau,
             .use_row_weights = if (row_weights != null) 1 else 0,
+            .row_offset = try checkedU32(row_offset),
+            .chunk_rows = try checkedU32(chunk_rows),
         };
 
         const simd_w: u64 = @max(@as(u64, 1), self.cross_entropy_topk_kl_f32.thread_execution_width);
@@ -1069,7 +1120,7 @@ pub const TrainKernelLib = struct {
 
         try enc.dispatchThreadgroups(
             &self.cross_entropy_topk_kl_f32,
-            .{ @intCast(total_rows), 1, 1 },
+            .{ @intCast(chunk_rows), 1, 1 },
             .{ tg_x, 1, 1 },
             &.{
                 logits.binding(0),
@@ -1146,7 +1197,52 @@ pub const TrainKernelLib = struct {
         inv_tau: f32,
     ) MetalError!void {
         const total_rows = std.math.mul(usize, num_seqs, seq_len) catch return error.InvalidThreadgroupSize;
-        if (total_rows == 0 or vocab_size == 0) return;
+        return self.encodeCrossEntropyFullKlChunked(
+            enc,
+            student_logits,
+            tokens,
+            teacher_logits,
+            d_logits,
+            row_nll_out,
+            row_kl_out,
+            row_weights,
+            num_seqs,
+            seq_len,
+            valid_len,
+            vocab_size,
+            do_backward,
+            scale_ce,
+            scale_kl,
+            inv_tau,
+            0,
+            total_rows,
+        );
+    }
+
+    /// Chunked variant of `encodeCrossEntropyFullKlWeighted` operating on global rows
+    /// `[row_offset .. row_offset + chunk_rows)` with local `student_logits` / `d_logits` of shape `[chunk_rows, vocab_size]`.
+    pub fn encodeCrossEntropyFullKlChunked(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        student_logits: BufferSlice,
+        tokens: BufferSlice,
+        teacher_logits: BufferSlice,
+        d_logits: BufferSlice,
+        row_nll_out: BufferSlice,
+        row_kl_out: BufferSlice,
+        row_weights: ?BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        valid_len: usize,
+        vocab_size: usize,
+        do_backward: bool,
+        scale_ce: f32,
+        scale_kl: f32,
+        inv_tau: f32,
+        row_offset: usize,
+        chunk_rows: usize,
+    ) MetalError!void {
+        if (chunk_rows == 0 or vocab_size == 0) return;
 
         const params = CrossEntropyKlParams{
             .num_seqs = try checkedU32(num_seqs),
@@ -1159,6 +1255,8 @@ pub const TrainKernelLib = struct {
             .scale_kl = scale_kl,
             .inv_tau = inv_tau,
             .use_row_weights = if (row_weights != null) 1 else 0,
+            .row_offset = try checkedU32(row_offset),
+            .chunk_rows = try checkedU32(chunk_rows),
         };
 
         const simd_w: u64 = @max(@as(u64, 1), self.cross_entropy_full_kl_f32.thread_execution_width);
@@ -1169,7 +1267,7 @@ pub const TrainKernelLib = struct {
 
         try enc.dispatchThreadgroups(
             &self.cross_entropy_full_kl_f32,
-            .{ @intCast(total_rows), 1, 1 },
+            .{ @intCast(chunk_rows), 1, 1 },
             .{ tg_x, 1, 1 },
             &.{
                 student_logits.binding(0),

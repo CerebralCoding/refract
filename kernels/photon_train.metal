@@ -73,9 +73,9 @@ struct CrossEntropyKlParams {
     float scale_ce;
     float scale_kl;
     float inv_tau;
-    uint use_row_weights; // 1 = multiply per-row CE/KL scales by row_weights[tg_id]
-    uint _pad1;
-    uint _pad2;
+    uint use_row_weights; // 1 = multiply per-row CE/KL scales by row_weights[global_row]
+    uint row_offset;      // starting global row index for chunked vocab CE/KL (0 = full batch)
+    uint chunk_rows;      // number of rows in this chunk (0 = num_seqs * seq_len)
 };
 
 struct GradNormParams {
@@ -1750,12 +1750,17 @@ kernel void cross_entropy_topk_kl_f32(
     uint simd_groups [[simdgroups_per_threadgroup]]
 ) {
     const uint total_rows = params.num_seqs * params.seq_len;
-    if (tg_id >= total_rows) {
+    const uint n_chunk = (params.chunk_rows > 0u) ? params.chunk_rows : total_rows;
+    if (tg_id >= n_chunk) {
+        return;
+    }
+    const uint global_row = params.row_offset + tg_id;
+    if (global_row >= total_rows) {
         return;
     }
 
-    const uint b = tg_id / params.seq_len;
-    const uint p = tg_id % params.seq_len;
+    const uint b = global_row / params.seq_len;
+    const uint p = global_row % params.seq_len;
     const size_t row_off = (size_t)tg_id * (size_t)params.vocab_size;
 
     if (p == 0u || p >= params.valid_len) {
@@ -1766,8 +1771,8 @@ kernel void cross_entropy_topk_kl_f32(
             }
         }
         if (tid == 0u) {
-            row_nll_out[tg_id] = 0.0f;
-            row_kl_out[tg_id] = 0.0f;
+            row_nll_out[global_row] = 0.0f;
+            row_kl_out[global_row] = 0.0f;
         }
         return;
     }
@@ -1841,7 +1846,7 @@ kernel void cross_entropy_topk_kl_f32(
     const float inv_sum1 = 1.0f / total_sum1;
     const float total_sumt = use_kl ? sg_buf2[0] : 1.0f;
     const float inv_sumt = use_kl ? (1.0f / total_sumt) : 0.0f;
-    const float rw = (params.use_row_weights != 0u) ? row_weights[tg_id] : 1.0f;
+    const float rw = (params.use_row_weights != 0u) ? row_weights[global_row] : 1.0f;
     const float eff_scale_ce = params.scale_ce * rw;
     const float eff_scale_kl = params.scale_kl * rw;
 
@@ -1863,9 +1868,9 @@ kernel void cross_entropy_topk_kl_f32(
 
     // Sparse target & top-K teacher subtractions + exact scalar losses (thread 0, race-free)
     if (tid == 0u) {
-        const uint target = tokens[tg_id];
+        const uint target = tokens[global_row];
         const float lse1 = max_val + log(total_sum1);
-        row_nll_out[tg_id] = lse1 - row[target];
+        row_nll_out[global_row] = lse1 - row[target];
         if (params.do_backward != 0u) {
             d_logits[row_off + target] -= eff_scale_ce;
         }
@@ -1886,7 +1891,7 @@ kernel void cross_entropy_topk_kl_f32(
                 }
             }
         }
-        row_kl_out[tg_id] = max(0.0f, kl_acc);
+        row_kl_out[global_row] = max(0.0f, kl_acc);
     }
 }
 
@@ -1914,12 +1919,17 @@ kernel void cross_entropy_full_kl_f32(
     uint simd_groups [[simdgroups_per_threadgroup]]
 ) {
     const uint total_rows = params.num_seqs * params.seq_len;
-    if (tg_id >= total_rows) {
+    const uint n_chunk = (params.chunk_rows > 0u) ? params.chunk_rows : total_rows;
+    if (tg_id >= n_chunk) {
+        return;
+    }
+    const uint global_row = params.row_offset + tg_id;
+    if (global_row >= total_rows) {
         return;
     }
 
-    const uint b = tg_id / params.seq_len;
-    const uint p = tg_id % params.seq_len;
+    const uint b = global_row / params.seq_len;
+    const uint p = global_row % params.seq_len;
     const size_t s_row_off = (size_t)tg_id * (size_t)params.vocab_size;
 
     if (p == 0u || p >= params.valid_len) {
@@ -1930,8 +1940,8 @@ kernel void cross_entropy_full_kl_f32(
             }
         }
         if (tid == 0u) {
-            row_nll_out[tg_id] = 0.0f;
-            row_kl_out[tg_id] = 0.0f;
+            row_nll_out[global_row] = 0.0f;
+            row_kl_out[global_row] = 0.0f;
         }
         return;
     }
@@ -2041,7 +2051,7 @@ kernel void cross_entropy_full_kl_f32(
     const float inv_tt = use_kl ? (1.0f / tot_tt) : 0.0f;
     const float log_st = use_kl ? log(tot_st) : 0.0f;
     const float log_tt = use_kl ? log(tot_tt) : 0.0f;
-    const float rw = (params.use_row_weights != 0u) ? row_weights[tg_id] : 1.0f;
+    const float rw = (params.use_row_weights != 0u) ? row_weights[global_row] : 1.0f;
     const float eff_scale_ce = params.scale_ce * rw;
     const float eff_scale_kl = params.scale_kl * rw;
 
@@ -2091,9 +2101,9 @@ kernel void cross_entropy_full_kl_f32(
     }
 
     if (tid == 0u) {
-        const uint target = tokens[tg_id];
-        row_nll_out[tg_id] = (s_max + log(tot_s1)) - s_row[target];
-        row_kl_out[tg_id] = use_kl ? max(0.0f, sg_buf1[0]) : 0.0f;
+        const uint target = tokens[global_row];
+        row_nll_out[global_row] = (s_max + log(tot_s1)) - s_row[target];
+        row_kl_out[global_row] = use_kl ? max(0.0f, sg_buf1[0]) : 0.0f;
         if (params.do_backward != 0u) {
             d_row[target] -= eff_scale_ce;
         }

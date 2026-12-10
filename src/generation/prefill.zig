@@ -21,6 +21,7 @@ fn cachedCausalAttention(
     w_k: []const f32,
     w_v: []const f32,
     w_o: []const f32,
+    extras: ops.AttentionExtras,
     cache: *KvCache,
     layer_idx: usize,
     new_len: usize,
@@ -55,9 +56,12 @@ fn cachedCausalAttention(
     const scores = try allocator.alloc(f32, total_len);
     defer allocator.free(scores);
 
-    ops.linear(x, w_q, null, new_len, d_model, q_dim, q_buf);
-    ops.linear(x, w_k, null, new_len, d_model, kv_dim, k_new);
-    ops.linear(x, w_v, null, new_len, d_model, kv_dim, v_new);
+    ops.linear(x, w_q, extras.q_bias, new_len, d_model, q_dim, q_buf);
+    ops.linear(x, w_k, extras.k_bias, new_len, d_model, kv_dim, k_new);
+    ops.linear(x, w_v, extras.v_bias, new_len, d_model, kv_dim, v_new);
+
+    if (extras.q_norm) |qn| ops.applyPerHeadRmsNormInPlace(q_buf, qn, extras.norm_eps, new_len, n_heads, head_dim);
+    if (extras.k_norm) |kn| ops.applyPerHeadRmsNormInPlace(k_new, kn, extras.norm_eps, new_len, n_kv_heads, head_dim);
 
     ops.applyRopeInPlace(q_buf, new_len, n_heads, head_dim, rope_pos_offset, rope_theta);
     ops.applyRopeInPlace(k_new, new_len, n_kv_heads, head_dim, rope_pos_offset, rope_theta);
@@ -160,6 +164,15 @@ pub fn cachedTransformerStackForwardAtPos(
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
 
+        const extras = ops.AttentionExtras{
+            .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
+            .k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null,
+            .v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null,
+            .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
+            .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
+            .norm_eps = cfg.norm_eps,
+        };
+
         ops.rmsNormRows(h, attn_norm, cfg.norm_eps, new_len, d, normed);
         try cachedCausalAttention(
             allocator,
@@ -168,6 +181,7 @@ pub fn cachedTransformerStackForwardAtPos(
             w_k,
             w_v,
             w_o,
+            extras,
             cache,
             layer_idx,
             new_len,
@@ -425,10 +439,19 @@ pub fn stepSwaDec0Token(
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
 
+        const q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null;
+        const k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null;
+        const v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null;
+        const q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null;
+        const k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null;
+
         ops.rmsNormVec(h, attn_norm, cfg.norm_eps, normed);
-        ops.linear(normed, w_q, null, 1, d, q_dim, q_buf);
-        ops.linear(normed, w_k, null, 1, d, kv_dim, k_buf);
-        ops.linear(normed, w_v, null, 1, d, kv_dim, v_buf);
+        ops.linear(normed, w_q, q_bias, 1, d, q_dim, q_buf);
+        ops.linear(normed, w_k, k_bias, 1, d, kv_dim, k_buf);
+        ops.linear(normed, w_v, v_bias, 1, d, kv_dim, v_buf);
+
+        if (q_norm) |qn| ops.applyPerHeadRmsNormInPlace(q_buf, qn, cfg.norm_eps, 1, n_heads, head_dim);
+        if (k_norm) |kn| ops.applyPerHeadRmsNormInPlace(k_buf, kn, cfg.norm_eps, 1, n_kv_heads, head_dim);
 
         ops.applyRopeInPlace(q_buf, 1, n_heads, head_dim, p + r_1, cfg.rope_theta);
         ops.applyRopeInPlace(k_buf, 1, n_kv_heads, head_dim, p + r_1, cfg.rope_theta);

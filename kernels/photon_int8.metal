@@ -31,6 +31,10 @@ struct LinearI8QkvParams {
     uint n_q;
     uint n_kv;
     uint k;
+    uint has_bias;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 static inline void dot_i8_2rows(
@@ -207,10 +211,13 @@ kernel void matvec_i8_qkv_f32(
     device const float* s_k [[buffer(4)]],
     device const char* w_v [[buffer(5)]],
     device const float* s_v [[buffer(6)]],
-    device float* out_q [[buffer(7)]],
-    device float* out_k [[buffer(8)]],
-    device float* out_v [[buffer(9)]],
-    constant LinearI8QkvParams& params [[buffer(10)]],
+    device const float* b_q [[buffer(7)]],
+    device const float* b_k [[buffer(8)]],
+    device const float* b_v [[buffer(9)]],
+    device float* out_q [[buffer(10)]],
+    device float* out_k [[buffer(11)]],
+    device float* out_v [[buffer(12)]],
+    constant LinearI8QkvParams& params [[buffer(13)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
@@ -225,45 +232,54 @@ kernel void matvec_i8_qkv_f32(
         return;
     }
     const bool has_r1 = (r1 < total_n);
+    const bool use_bias = (params.has_bias != 0u);
 
     device const float* x_row = x + (size_t)m * (size_t)params.k;
 
     device const char* w_row0;
     float scale0;
+    float bias0 = 0.0f;
     device float* dst0;
     if (r0 < params.n_q) {
         w_row0 = w_q + (size_t)r0 * (size_t)params.k;
         scale0 = s_q[r0];
+        if (use_bias) bias0 = b_q[r0];
         dst0 = out_q + (size_t)m * (size_t)params.n_q + (size_t)r0;
     } else if (r0 < n_qk) {
         const uint rk = r0 - params.n_q;
         w_row0 = w_k + (size_t)rk * (size_t)params.k;
         scale0 = s_k[rk];
+        if (use_bias) bias0 = b_k[rk];
         dst0 = out_k + (size_t)m * (size_t)params.n_kv + (size_t)rk;
     } else {
         const uint rv = r0 - n_qk;
         w_row0 = w_v + (size_t)rv * (size_t)params.k;
         scale0 = s_v[rv];
+        if (use_bias) bias0 = b_v[rv];
         dst0 = out_v + (size_t)m * (size_t)params.n_kv + (size_t)rv;
     }
 
     device const char* w_row1 = w_row0;
     float scale1 = 0.0f;
+    float bias1 = 0.0f;
     device float* dst1 = dst0;
     if (has_r1) {
         if (r1 < params.n_q) {
             w_row1 = w_q + (size_t)r1 * (size_t)params.k;
             scale1 = s_q[r1];
+            if (use_bias) bias1 = b_q[r1];
             dst1 = out_q + (size_t)m * (size_t)params.n_q + (size_t)r1;
         } else if (r1 < n_qk) {
             const uint rk = r1 - params.n_q;
             w_row1 = w_k + (size_t)rk * (size_t)params.k;
             scale1 = s_k[rk];
+            if (use_bias) bias1 = b_k[rk];
             dst1 = out_k + (size_t)m * (size_t)params.n_kv + (size_t)rk;
         } else {
             const uint rv = r1 - n_qk;
             w_row1 = w_v + (size_t)rv * (size_t)params.k;
             scale1 = s_v[rv];
+            if (use_bias) bias1 = b_v[rv];
             dst1 = out_v + (size_t)m * (size_t)params.n_kv + (size_t)rv;
         }
     }
@@ -272,12 +288,12 @@ kernel void matvec_i8_qkv_f32(
     float acc1 = 0.0f;
     dot_i8_2rows(x_row, w_row0, w_row1, has_r1, params.k, simd_lane, acc0, acc1);
 
-    const float total0 = simd_sum(acc0) * scale0;
+    const float total0 = simd_sum(acc0) * scale0 + bias0;
     if (simd_lane == 0u) {
         *dst0 = total0;
     }
     if (has_r1) {
-        const float total1 = simd_sum(acc1) * scale1;
+        const float total1 = simd_sum(acc1) * scale1 + bias1;
         if (simd_lane == 0u) {
             *dst1 = total1;
         }

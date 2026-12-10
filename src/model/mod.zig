@@ -23,6 +23,8 @@ pub const MAX_LIGHTNING_INDEXER_HEADS = schema.MAX_LIGHTNING_INDEXER_HEADS;
 pub const MAX_TENSOR_NAME_LEN = schema.MAX_TENSOR_NAME_LEN;
 pub const UNUSED_VISION_TOKEN_ID = schema.UNUSED_VISION_TOKEN_ID;
 pub const FLAG_HAS_VISION_TOWER = schema.FLAG_HAS_VISION_TOWER;
+pub const FLAG_HAS_QKV_BIAS = schema.FLAG_HAS_QKV_BIAS;
+pub const FLAG_HAS_QK_NORM = schema.FLAG_HAS_QK_NORM;
 pub const KNOWN_FLAGS_MASK = schema.KNOWN_FLAGS_MASK;
 
 pub const ModelIoError = schema.ModelIoError;

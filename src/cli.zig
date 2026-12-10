@@ -243,7 +243,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.mode = try parseMode(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--backend")) {
                 opts.backend = try parseBackend(try nextValue(args, &i));
-            } else if (std.mem.eql(u8, flag, "--quant")) {
+            } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
                 opts.quant = try parseQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
                 opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
@@ -371,7 +371,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const mid = try nextValue(args, &i);
                 if (mid.len == 0) return error.InvalidArgument;
                 opts.model_id = mid;
-            } else if (std.mem.eql(u8, flag, "--quant")) {
+            } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
                 opts.quant = try parseQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
                 opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
@@ -452,7 +452,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--demo-tools")) {
                 opts.demo_tools = true;
                 opts.enable_tools = true;
-            } else if (std.mem.eql(u8, flag, "--quant")) {
+            } else if (std.mem.eql(u8, flag, "--quant") or std.mem.eql(u8, flag, "--weight-quant")) {
                 opts.quant = try parseQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
                 opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
@@ -587,6 +587,13 @@ fn formatSha256Hex(digest: [model.SHA256_SIZE]u8) [model.SHA256_SIZE * 2]u8 {
     return out;
 }
 
+fn tokenizerVocabCompatible(tok: *const model.Tokenizer, checkpoint_vocab_size: u32) bool {
+    const tv = tok.vocabSize();
+    if (tv == checkpoint_vocab_size) return true;
+    // Allow standard GPU-aligned model embedding padding (e.g. Qwen2.5 151665 -> 151936, Qwen3 151669 -> 151936).
+    return tok.* == .bpe and tv >= 1024 and tv < checkpoint_vocab_size and (checkpoint_vocab_size - tv) <= 1024;
+}
+
 pub fn resolveTokenizerInDir(
     allocator: std.mem.Allocator,
     dir: Io.Dir,
@@ -598,7 +605,7 @@ pub fn resolveTokenizerInDir(
     if (tokenizer_path) |path| {
         var tok = try model.Tokenizer.bpeFromFile(allocator, dir, io, path);
         errdefer tok.deinit();
-        if (tok.vocabSize() != checkpoint_vocab_size) {
+        if (!tokenizerVocabCompatible(&tok, checkpoint_vocab_size)) {
             try out.print(
                 "error: tokenizer vocab_size={d} ({s}) does not match checkpoint vocab_size={d}\n",
                 .{ tok.vocabSize(), path, checkpoint_vocab_size },
@@ -634,7 +641,7 @@ fn encodePromptWithTokenizer(
     vocab_size: u32,
     out: *Io.Writer,
 ) ![]u32 {
-    if (tok.vocabSize() != vocab_size) {
+    if (!tokenizerVocabCompatible(tok, vocab_size)) {
         try out.print(
             "error: tokenizer vocab_size={d} does not match checkpoint vocab_size={d}\n",
             .{ tok.vocabSize(), vocab_size },
@@ -909,6 +916,12 @@ pub fn inspectReader(
     try out.print("start_latent_mode              : {s}\n", .{@tagName(meta.start_latent_mode)});
     try out.print("rope_theta                     : {d:.1}\n", .{meta.rope_theta});
     try out.print("norm_eps                       : {e:.2}\n", .{meta.norm_eps});
+    try out.print("flags                          : 0x{x} (vision={} qkv_bias={} qk_norm={})\n", .{
+        reader.flags(),
+        reader.hasVision(),
+        meta.has_qkv_bias,
+        meta.has_qk_norm,
+    });
     try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
         meta.local_swa_window,
         @as(u64, meta.local_swa_window) + 1,

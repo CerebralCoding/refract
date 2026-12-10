@@ -169,6 +169,11 @@ fn stackWeightBytes(s: *const photon.TransformerStackWeights) u64 {
         total += hostTensorBytes(&layer.w_k);
         total += hostTensorBytes(&layer.w_v);
         total += hostTensorBytes(&layer.w_o);
+        if (layer.q_bias) |*t| total += hostTensorBytes(t);
+        if (layer.k_bias) |*t| total += hostTensorBytes(t);
+        if (layer.v_bias) |*t| total += hostTensorBytes(t);
+        if (layer.q_norm) |*t| total += hostTensorBytes(t);
+        if (layer.k_norm) |*t| total += hostTensorBytes(t);
         total += hostTensorBytes(&layer.ffn_norm);
         total += hostTensorBytes(&layer.w_gate);
         total += hostTensorBytes(&layer.w_up);

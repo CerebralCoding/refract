@@ -24,10 +24,15 @@ pub const MAX_LIGHTNING_INDEXER_HEADS: u32 = 64;
 pub const MAX_TENSOR_NAME_LEN: usize = 128;
 pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 
-/// Sole optional feature flag bit in the unified `RFRT` header: multimodal vision tower present.
-/// All other flag bits (`1..31`) MUST be zero (`error.UnsupportedFlags`).
+/// Optional feature flag bits in the unified `RFRT` v1 header:
+/// - bit 0: multimodal vision tower present (`VisionHeader` + `vision.*` tensors)
+/// - bit 1: QKV attention projection biases present (`attn.{q,k,v}_bias` per layer)
+/// - bit 2: per-head QK-RMSNorm weights present (`attn.{q,k}_norm` of shape `[head_dim]` per layer)
+/// All unknown flag bits (`3..31`) MUST be zero (`error.UnsupportedFlags`).
 pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 0;
-pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER;
+pub const FLAG_HAS_QKV_BIAS: u32 = 1 << 1;
+pub const FLAG_HAS_QK_NORM: u32 = 1 << 2;
+pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER | FLAG_HAS_QKV_BIAS | FLAG_HAS_QK_NORM;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -451,6 +456,8 @@ pub const UniformOptions = struct {
     sparse_recall_top_k: u32 = 4,
     lightning_indexer_dim: u32 = 128,
     lightning_indexer_heads: u32 = 4,
+    has_qkv_bias: bool = false,
+    has_qk_norm: bool = false,
 };
 
 pub const HierarchyMeta = struct {
@@ -467,6 +474,8 @@ pub const HierarchyMeta = struct {
     sparse_recall_top_k: u32 = 4,
     lightning_indexer_dim: u32 = 128,
     lightning_indexer_heads: u32 = 4,
+    has_qkv_bias: bool = false,
+    has_qk_norm: bool = false,
     levels: [MAX_LEVELS]LevelMeta = @splat(zeroLevel()),
 
     pub fn zeroLevel() LevelMeta {
@@ -509,6 +518,8 @@ pub const HierarchyMeta = struct {
             .sparse_recall_top_k = opts.sparse_recall_top_k,
             .lightning_indexer_dim = opts.lightning_indexer_dim,
             .lightning_indexer_heads = opts.lightning_indexer_heads,
+            .has_qkv_bias = opts.has_qkv_bias,
+            .has_qk_norm = opts.has_qk_norm,
             .levels = @splat(zeroLevel()),
         };
 
@@ -642,6 +653,10 @@ pub const HierarchyMeta = struct {
         var count: usize = 6;
         if (self.start_latent_mode == .learned) count += 1;
 
+        const per_layer_tensors: usize = 9 +
+            (if (self.has_qkv_bias) @as(usize, 3) else @as(usize, 0)) +
+            (if (self.has_qk_norm) @as(usize, 2) else @as(usize, 0));
+
         for (0..self.num_levels) |lvl| {
             const lm = self.levels[lvl];
             const chunker_tensors: usize = switch (lm.chunker_type) {
@@ -650,8 +665,8 @@ pub const HierarchyMeta = struct {
                 .pos_linear => 3,
                 .linear => 2,
             };
-            const enc_layer_tensors = std.math.mul(usize, lm.enc_layers, 9) catch return error.IntegerOverflow;
-            const dec_layer_tensors = std.math.mul(usize, lm.dec_layers, 9) catch return error.IntegerOverflow;
+            const enc_layer_tensors = std.math.mul(usize, lm.enc_layers, per_layer_tensors) catch return error.IntegerOverflow;
+            const dec_layer_tensors = std.math.mul(usize, lm.dec_layers, per_layer_tensors) catch return error.IntegerOverflow;
             // +1 enc final_norm, +2 converter (weight+bias), +1 dec final_norm
             const level_total = blk: {
                 var s = std.math.add(usize, chunker_tensors, enc_layer_tensors) catch return error.IntegerOverflow;
@@ -713,7 +728,7 @@ pub const HierarchyMeta = struct {
             total = try addChecked(total, chunker_params);
 
             // Encoder F^(l)
-            const enc_params = try stackParameters(d_l, lm.d_ff, q_dim, kv_dim, lm.enc_layers);
+            const enc_params = try stackParameters(d_l, lm.d_ff, q_dim, kv_dim, lm.head_dim, lm.enc_layers, self.has_qkv_bias, self.has_qk_norm);
             total = try addChecked(total, enc_params);
 
             // Converter U^(l)
@@ -723,7 +738,7 @@ pub const HierarchyMeta = struct {
             total = try addChecked(total, conv_params);
 
             // Decoder G^(l)
-            const dec_params = try stackParameters(dec_dim, lm.d_ff, q_dim, kv_dim, lm.dec_layers);
+            const dec_params = try stackParameters(dec_dim, lm.d_ff, q_dim, kv_dim, lm.head_dim, lm.dec_layers, self.has_qkv_bias, self.has_qk_norm);
             total = try addChecked(total, dec_params);
         }
 
@@ -743,7 +758,9 @@ pub const HierarchyMeta = struct {
             self.local_swa_window != other.local_swa_window or
             self.sparse_recall_top_k != other.sparse_recall_top_k or
             self.lightning_indexer_dim != other.lightning_indexer_dim or
-            self.lightning_indexer_heads != other.lightning_indexer_heads)
+            self.lightning_indexer_heads != other.lightning_indexer_heads or
+            self.has_qkv_bias != other.has_qkv_bias or
+            self.has_qk_norm != other.has_qk_norm)
         {
             return false;
         }
@@ -963,12 +980,29 @@ fn mulChecked(a: u64, b: u64) ModelIoError!u64 {
     return std.math.mul(u64, a, b) catch error.IntegerOverflow;
 }
 
-fn stackParameters(hidden: u64, d_ff: u64, q_dim: u64, kv_dim: u64, n_layers: u64) ModelIoError!u64 {
+fn stackParameters(
+    hidden: u64,
+    d_ff: u64,
+    q_dim: u64,
+    kv_dim: u64,
+    head_dim: u64,
+    n_layers: u64,
+    has_qkv_bias: bool,
+    has_qk_norm: bool,
+) ModelIoError!u64 {
     const q_o = try mulChecked(2, try mulChecked(hidden, q_dim));
     const k_v = try mulChecked(2, try mulChecked(hidden, kv_dim));
     const ffn = try mulChecked(3, try mulChecked(hidden, d_ff));
     const norms = try mulChecked(2, hidden);
-    const per_layer = try addChecked(try addChecked(q_o, k_v), try addChecked(ffn, norms));
+    var per_layer = try addChecked(try addChecked(q_o, k_v), try addChecked(ffn, norms));
+    if (has_qkv_bias) {
+        const qkv_bias = try addChecked(q_dim, try mulChecked(2, kv_dim));
+        per_layer = try addChecked(per_layer, qkv_bias);
+    }
+    if (has_qk_norm) {
+        const qk_norm = try mulChecked(2, head_dim);
+        per_layer = try addChecked(per_layer, qk_norm);
+    }
     const layers_total = try mulChecked(n_layers, per_layer);
     return addChecked(layers_total, hidden);
 }
@@ -1096,6 +1130,7 @@ pub fn generateExpectedManifestWithVision(
         }
 
         // 2. Context Encoder F^(l)
+        const head_dim: usize = lm.head_dim;
         for (0..lm.enc_layers) |layer_i| {
             out[idx] = try makeExpected(dt, &.{d_l}, enc_group, "level.{d}.encoder.layers.{d}.attn_norm.weight", .{ l1, layer_i });
             idx += 1;
@@ -1107,6 +1142,20 @@ pub fn generateExpectedManifestWithVision(
             idx += 1;
             out[idx] = try makeExpected(dt, &.{ d_l, q_dim }, enc_group, "level.{d}.encoder.layers.{d}.attn.w_o", .{ l1, layer_i });
             idx += 1;
+            if (meta.has_qkv_bias) {
+                out[idx] = try makeExpected(dt, &.{q_dim}, enc_group, "level.{d}.encoder.layers.{d}.attn.q_bias", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{kv_dim}, enc_group, "level.{d}.encoder.layers.{d}.attn.k_bias", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{kv_dim}, enc_group, "level.{d}.encoder.layers.{d}.attn.v_bias", .{ l1, layer_i });
+                idx += 1;
+            }
+            if (meta.has_qk_norm) {
+                out[idx] = try makeExpected(dt, &.{head_dim}, enc_group, "level.{d}.encoder.layers.{d}.attn.q_norm", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{head_dim}, enc_group, "level.{d}.encoder.layers.{d}.attn.k_norm", .{ l1, layer_i });
+                idx += 1;
+            }
             out[idx] = try makeExpected(dt, &.{d_l}, enc_group, "level.{d}.encoder.layers.{d}.ffn_norm.weight", .{ l1, layer_i });
             idx += 1;
             out[idx] = try makeExpected(dt, &.{ d_ff, d_l }, enc_group, "level.{d}.encoder.layers.{d}.ffn.w_gate", .{ l1, layer_i });
@@ -1137,6 +1186,20 @@ pub fn generateExpectedManifestWithVision(
             idx += 1;
             out[idx] = try makeExpected(dt, &.{ dec_dim, q_dim }, .decoder_and_head, "level.{d}.decoder.layers.{d}.attn.w_o", .{ l1, layer_i });
             idx += 1;
+            if (meta.has_qkv_bias) {
+                out[idx] = try makeExpected(dt, &.{q_dim}, .decoder_and_head, "level.{d}.decoder.layers.{d}.attn.q_bias", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{kv_dim}, .decoder_and_head, "level.{d}.decoder.layers.{d}.attn.k_bias", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{kv_dim}, .decoder_and_head, "level.{d}.decoder.layers.{d}.attn.v_bias", .{ l1, layer_i });
+                idx += 1;
+            }
+            if (meta.has_qk_norm) {
+                out[idx] = try makeExpected(dt, &.{head_dim}, .decoder_and_head, "level.{d}.decoder.layers.{d}.attn.q_norm", .{ l1, layer_i });
+                idx += 1;
+                out[idx] = try makeExpected(dt, &.{head_dim}, .decoder_and_head, "level.{d}.decoder.layers.{d}.attn.k_norm", .{ l1, layer_i });
+                idx += 1;
+            }
             out[idx] = try makeExpected(dt, &.{dec_dim}, .decoder_and_head, "level.{d}.decoder.layers.{d}.ffn_norm.weight", .{ l1, layer_i });
             idx += 1;
             out[idx] = try makeExpected(dt, &.{ d_ff, dec_dim }, .decoder_and_head, "level.{d}.decoder.layers.{d}.ffn.w_gate", .{ l1, layer_i });

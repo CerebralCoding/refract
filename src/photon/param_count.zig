@@ -50,10 +50,24 @@ pub fn stackParamCount(
     head_dim: usize,
     n_layers: usize,
 ) PhotonError!u64 {
+    return stackParamCountEx(d_model, d_ff, n_heads, n_kv_heads, head_dim, n_layers, false, false);
+}
+
+pub fn stackParamCountEx(
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    n_layers: usize,
+    has_qkv_bias: bool,
+    has_qk_norm: bool,
+) PhotonError!u64 {
     const d: u64 = @intCast(d_model);
     const ff: u64 = @intCast(d_ff);
     const q_dim = try mulChecked(@intCast(n_heads), @intCast(head_dim));
     const kv_dim = try mulChecked(@intCast(n_kv_heads), @intCast(head_dim));
+    const hd: u64 = @intCast(head_dim);
     const n: u64 = @intCast(n_layers);
 
     // Attention: W_q [q_dim, D] + W_o [D, q_dim] + W_k [kv_dim, D] + W_v [kv_dim, D]
@@ -67,6 +81,12 @@ pub fn stackParamCount(
     var per_layer = try addChecked(w_qo, w_kv);
     per_layer = try addChecked(per_layer, w_ffn);
     per_layer = try addChecked(per_layer, norms);
+    if (has_qkv_bias) {
+        per_layer = try addChecked(per_layer, try addChecked(q_dim, try mulChecked(2, kv_dim)));
+    }
+    if (has_qk_norm) {
+        per_layer = try addChecked(per_layer, try mulChecked(2, hd));
+    }
 
     const all_layers = try mulChecked(n, per_layer);
     // Final stack RMSNorm [D]
@@ -125,13 +145,15 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
         .zeros => 0,
     };
 
-    const stack_params = try stackParamCount(
+    const stack_params = try stackParamCountEx(
         cfg.d_model,
         cfg.d_ff,
         cfg.n_heads,
         cfg.n_kv_heads,
         cfg.head_dim,
         cfg.n_layers,
+        cfg.has_qkv_bias,
+        cfg.has_qk_norm,
     );
 
     var levels: [MAX_LEVELS]LevelParamCounts = @splat(.{});

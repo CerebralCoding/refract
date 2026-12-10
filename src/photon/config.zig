@@ -66,6 +66,51 @@ pub const StartLatentMode = enum(u8) {
     zeros = 1,
 };
 
+/// Optional Rotary Position Embedding (RoPE) frequency scaling mode matching Hugging Face Transformers.
+pub const RopeScalingKind = enum(u32) {
+    none = 0,
+    linear = 1,
+    llama3 = 2,
+    yarn = 3,
+};
+
+/// RoPE frequency scaling parameters supporting standard (`none`), `linear`, `llama3` smooth-step,
+/// and `yarn` NTK-by-parts scaling with optional `attention_factor` (mscale).
+pub const RopeScaling = struct {
+    kind: RopeScalingKind = .none,
+    factor: f32 = 1.0,
+    low_freq_factor: f32 = 1.0,
+    high_freq_factor: f32 = 4.0,
+    original_max_position_embeddings: usize = 8192,
+    beta_fast: f32 = 32.0,
+    beta_slow: f32 = 1.0,
+    attention_factor: f32 = 1.0,
+
+    pub fn isScaled(self: RopeScaling) bool {
+        return self.kind != .none;
+    }
+
+    pub fn computeYarnMscale(scale: f32, mscale: f32) f32 {
+        if (scale <= 1.0) return 1.0;
+        return 0.1 * mscale * @log(scale) + 1.0;
+    }
+
+    pub fn yarnCorrectionBounds(self: RopeScaling, head_dim: usize, rope_theta: f32) struct { low: f32, high: f32 } {
+        const d_f: f64 = @floatFromInt(head_dim);
+        const orig_f: f64 = @floatFromInt(@max(self.original_max_position_embeddings, 1));
+        const ln_theta: f64 = @log(@as(f64, @floatCast(rope_theta)));
+        const two_pi: f64 = 2.0 * std.math.pi;
+
+        const dim_fast = (d_f * @log(orig_f / (@as(f64, @floatCast(self.beta_fast)) * two_pi))) / (2.0 * ln_theta);
+        const dim_slow = (d_f * @log(orig_f / (@as(f64, @floatCast(self.beta_slow)) * two_pi))) / (2.0 * ln_theta);
+
+        const low_f = @max(@floor(dim_fast), 0.0);
+        var high_f = @min(@ceil(dim_slow), d_f - 1.0);
+        if (low_f == high_f) high_f += 0.001;
+        return .{ .low = @floatCast(low_f), .high = @floatCast(high_f) };
+    }
+};
+
 /// Complete PHOTON model configuration supporting arbitrary hierarchy depth `L >= 1`,
 /// uniform or nonuniform chunk sizes `C_1..C_L`, and converter prefix lengths `R_1..R_L`.
 pub const PhotonConfig = struct {
@@ -100,6 +145,8 @@ pub const PhotonConfig = struct {
 
     /// Rotary positional embedding base frequency `rope_theta`.
     rope_theta: f32 = 10000.0,
+    /// Optional RoPE frequency scaling (`.none` by default).
+    rope_scaling: RopeScaling = .{},
     /// RMSNorm epsilon `norm_eps`.
     norm_eps: f32 = 1e-5,
 
@@ -124,6 +171,10 @@ pub const PhotonConfig = struct {
     lightning_indexer_dim: u32 = 128,
     /// Number of Lightning Indexer heads `H_idx` (REQUIRED `1..=64`, dividing `D_idx`; default `4`).
     lightning_indexer_heads: u32 = 4,
+    /// Optional QKV attention projection biases (`q_bias`, `k_bias`, `v_bias`; e.g. Qwen2.5).
+    has_qkv_bias: bool = false,
+    /// Optional per-head QK-RMSNorm applied right before RoPE (`q_norm`, `k_norm` of shape `[head_dim]`; e.g. Qwen3).
+    has_qk_norm: bool = false,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -150,6 +201,8 @@ pub const PhotonConfig = struct {
             sparse_recall_top_k: u32 = 4,
             lightning_indexer_dim: u32 = 128,
             lightning_indexer_heads: u32 = 4,
+            has_qkv_bias: bool = false,
+            has_qk_norm: bool = false,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -182,6 +235,8 @@ pub const PhotonConfig = struct {
             .sparse_recall_top_k = base.sparse_recall_top_k,
             .lightning_indexer_dim = base.lightning_indexer_dim,
             .lightning_indexer_heads = base.lightning_indexer_heads,
+            .has_qkv_bias = base.has_qkv_bias,
+            .has_qk_norm = base.has_qk_norm,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
@@ -259,15 +314,15 @@ pub const PhotonConfig = struct {
 
         if (self.n_layers == 0) return error.InvalidLayerCount;
 
-        // Validate attention head configuration on stack hidden dim `D`.
+        // Validate attention head configuration (explicit `head_dim` allowed with `n_heads * head_dim != d_model`, e.g. Qwen3).
         // Explicitly exempt `d_0_enc` per PHOTON_SPEC §3.2 (no self-attention at level 0).
         if (self.n_heads == 0 or self.n_kv_heads == 0 or self.head_dim < 2) {
             return error.InvalidHeadConfig;
         }
         if (self.head_dim % 2 != 0) return error.InvalidHeadConfig;
         if (self.n_heads % self.n_kv_heads != 0) return error.InvalidHeadConfig;
-        const attn_dim = std.math.mul(usize, self.n_heads, self.head_dim) catch return error.InvalidHeadConfig;
-        if (attn_dim != self.d_model) return error.InvalidHeadConfig;
+        _ = std.math.mul(usize, self.n_heads, self.head_dim) catch return error.InvalidHeadConfig;
+        _ = std.math.mul(usize, self.n_kv_heads, self.head_dim) catch return error.InvalidHeadConfig;
 
         if (!std.math.isFinite(self.rope_theta) or self.rope_theta <= 0.0) {
             return error.InvalidHyperparameter;

@@ -40,11 +40,15 @@ pub const LinearI8QkvParams = extern struct {
     n_q: u32,
     n_kv: u32,
     k: u32,
+    has_bias: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
 };
 
 comptime {
     std.debug.assert(@sizeOf(LinearI8Params) == 32);
-    std.debug.assert(@sizeOf(LinearI8QkvParams) == 16);
+    std.debug.assert(@sizeOf(LinearI8QkvParams) == 32);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -379,7 +383,7 @@ pub const Int8KernelLib = struct {
         );
     }
 
-    /// Encodes fused Q, K, V per-row INT8 matvec reading `x` once in ONE dispatch.
+    /// Encodes fused Q, K, V per-row INT8 matvec reading `x` once in ONE dispatch (with optional biases).
     pub fn encodeMatvecQkv(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -398,22 +402,70 @@ pub const Int8KernelLib = struct {
         n_kv: usize,
         k: usize,
     ) MetalError!void {
+        return self.encodeMatvecQkvWithBias(
+            enc,
+            x,
+            w_q,
+            s_q,
+            w_k,
+            s_k,
+            w_v,
+            s_v,
+            null,
+            null,
+            null,
+            out_q,
+            out_k,
+            out_v,
+            m,
+            n_q,
+            n_kv,
+            k,
+        );
+    }
+
+    pub fn encodeMatvecQkvWithBias(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w_q: BufferSlice,
+        s_q: BufferSlice,
+        w_k: BufferSlice,
+        s_k: BufferSlice,
+        w_v: BufferSlice,
+        s_v: BufferSlice,
+        b_q: ?BufferSlice,
+        b_k: ?BufferSlice,
+        b_v: ?BufferSlice,
+        out_q: BufferSlice,
+        out_k: BufferSlice,
+        out_v: BufferSlice,
+        m: usize,
+        n_q: usize,
+        n_kv: usize,
+        k: usize,
+    ) MetalError!void {
         const total_n = n_q + 2 * n_kv;
         if (m == 0 or total_n == 0) return;
         if (k == 0) return error.InvalidThreadgroupSize;
         const simd_w: u64 = self.matvec_i8_qkv_f32.thread_execution_width;
         if (simd_w != 32) return error.InvalidThreadgroupSize;
 
+        const has_bias = (b_q != null and b_k != null and b_v != null);
         const params = LinearI8QkvParams{
             .m = try checkedU32(m),
             .n_q = try checkedU32(n_q),
             .n_kv = try checkedU32(n_kv),
             .k = try checkedU32(k),
+            .has_bias = if (has_bias) 1 else 0,
         };
 
         const simd_groups: u64 = 4;
         const rows_per_tg: u64 = simd_groups * 2;
         const tg_grid_x: u64 = divCeilU64(@intCast(total_n), rows_per_tg);
+        const bq_slice = b_q orelse x;
+        const bk_slice = b_k orelse x;
+        const bv_slice = b_v orelse x;
 
         try enc.dispatchThreadgroups(
             &self.matvec_i8_qkv_f32,
@@ -427,11 +479,14 @@ pub const Int8KernelLib = struct {
                 s_k.binding(4),
                 w_v.binding(5),
                 s_v.binding(6),
-                out_q.binding(7),
-                out_k.binding(8),
-                out_v.binding(9),
+                bq_slice.binding(7),
+                bk_slice.binding(8),
+                bv_slice.binding(9),
+                out_q.binding(10),
+                out_k.binding(11),
+                out_v.binding(12),
             },
-            &.{BytesBinding.fromValue(LinearI8QkvParams, &params, 10)},
+            &.{BytesBinding.fromValue(LinearI8QkvParams, &params, 13)},
         );
     }
 

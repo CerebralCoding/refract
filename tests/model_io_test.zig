@@ -856,10 +856,10 @@ test "negative tests: unsupported flags, mismatched tensor byte_size, and refAll
     const base_entries = try manifestToRawEntries(testing.allocator, &manifest, &dims_storage);
     defer testing.allocator.free(base_entries);
 
-    // Unsupported reserved header flag bits
+    // Unsupported reserved header flag bits (bits 3..31)
     {
         const buf = try buildRawCheckpoint(testing.allocator, meta, .{
-            .flags = 0x0000_0002,
+            .flags = 0x0000_0008,
             .entries = base_entries,
         });
         defer testing.allocator.free(buf);

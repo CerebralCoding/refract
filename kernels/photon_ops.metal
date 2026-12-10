@@ -22,6 +22,21 @@ struct RopeParams {
     uint _pad;
 };
 
+struct RopeScaledParams {
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    uint pos_offset;
+    float rope_theta;
+    uint rope_type; // 0 = none, 1 = linear, 2 = llama3, 3 = yarn
+    float factor;
+    float param_a; // llama3: low_freq_factor, yarn: low
+    float param_b; // llama3: high_freq_factor, yarn: high
+    float orig_max_pos; // llama3: original_max_position_embeddings
+    float attention_factor; // yarn mscale, 1.0 otherwise
+    uint _pad;
+};
+
 struct ElementwiseParams {
     uint count;
     uint _pad;
@@ -290,6 +305,58 @@ kernel void rope_f32(
     const float angle = pos * inv_freq;
     const float cos_a = cos(angle);
     const float sin_a = sin(angle);
+
+    const size_t base = ((size_t)seq_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
+    const float x0 = data[base + pair_idx];
+    const float x1 = data[base + pair_idx + half_dim];
+
+    data[base + pair_idx] = x0 * cos_a - x1 * sin_a;
+    data[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+}
+
+kernel void rope_scaled_f32(
+    device float* data [[buffer(0)]],
+    constant RopeScaledParams& params [[buffer(1)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint half_dim = params.head_dim >> 1;
+    const uint pair_idx = gid.x;
+    const uint head_idx = gid.y;
+    const uint seq_idx = gid.z;
+
+    if (pair_idx >= half_dim || head_idx >= params.n_heads || seq_idx >= params.seq_len) {
+        return;
+    }
+
+    const float pos = float(params.pos_offset + seq_idx);
+    const float exponent = float(2u * pair_idx) / float(params.head_dim);
+    const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
+    float inv_freq = base_inv_freq;
+
+    if (params.rope_type == 1u) {
+        inv_freq = base_inv_freq / params.factor;
+    } else if (params.rope_type == 2u) {
+        // Llama-3 smooth-step frequency scaling
+        const float old_ctx = params.orig_max_pos;
+        const float low_freq_wavelen = old_ctx / params.param_a;
+        const float high_freq_wavelen = old_ctx / params.param_b;
+        const float wavelen = (2.0f * 3.14159265358979323846f) / base_inv_freq;
+        if (wavelen > low_freq_wavelen) {
+            inv_freq = base_inv_freq / params.factor;
+        } else if (wavelen >= high_freq_wavelen) {
+            const float smooth = (old_ctx / wavelen - params.param_a) / (params.param_b - params.param_a);
+            inv_freq = (1.0f - smooth) * (base_inv_freq / params.factor) + smooth * base_inv_freq;
+        }
+    } else if (params.rope_type == 3u) {
+        // YaRN NTK-by-parts ramp interpolation
+        const float ramp = clamp((float(pair_idx) - params.param_a) / (params.param_b - params.param_a), 0.0f, 1.0f);
+        inv_freq = (base_inv_freq / params.factor) * ramp + base_inv_freq * (1.0f - ramp);
+    }
+
+    const float angle = pos * inv_freq;
+    const float attn_f = params.attention_factor;
+    const float cos_a = cos(angle) * attn_f;
+    const float sin_a = sin(angle) * attn_f;
 
     const size_t base = ((size_t)seq_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
     const float x0 = data[base + pair_idx];

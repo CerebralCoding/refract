@@ -35,6 +35,84 @@ pub fn rmsNormRows(x: []const f32, weight: []const f32, eps: f32, rows: usize, d
     }
 }
 
+/// Computes the RoPE inverse frequency for pair index `pair_idx` (`0 .. head_dim / 2 - 1`)
+/// under optional `RopeScaling` (`none`, `linear`, `llama3` smooth-step, or `yarn`).
+pub fn ropeInvFreqAt(
+    pair_idx: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    scaling: config_mod.RopeScaling,
+) f32 {
+    const exponent: f32 = @as(f32, @floatFromInt(2 * pair_idx)) / @as(f32, @floatFromInt(head_dim));
+    const base_inv_freq: f32 = 1.0 / std.math.pow(f32, rope_theta, exponent);
+    return switch (scaling.kind) {
+        .none => base_inv_freq,
+        .linear => base_inv_freq / scaling.factor,
+        .llama3 => blk: {
+            const old_ctx: f32 = @floatFromInt(scaling.original_max_position_embeddings);
+            const low_freq_wavelen = old_ctx / scaling.low_freq_factor;
+            const high_freq_wavelen = old_ctx / scaling.high_freq_factor;
+            const wavelen: f32 = (2.0 * std.math.pi) / base_inv_freq;
+            if (wavelen < high_freq_wavelen) {
+                break :blk base_inv_freq;
+            } else if (wavelen > low_freq_wavelen) {
+                break :blk base_inv_freq / scaling.factor;
+            } else {
+                const smooth = (old_ctx / wavelen - scaling.low_freq_factor) /
+                    (scaling.high_freq_factor - scaling.low_freq_factor);
+                break :blk (1.0 - smooth) * (base_inv_freq / scaling.factor) + smooth * base_inv_freq;
+            }
+        },
+        .yarn => blk: {
+            const bounds = scaling.yarnCorrectionBounds(head_dim, rope_theta);
+            const idx_f: f32 = @floatFromInt(pair_idx);
+            const ramp = std.math.clamp((idx_f - bounds.low) / (bounds.high - bounds.low), 0.0, 1.0);
+            break :blk (base_inv_freq / scaling.factor) * ramp + base_inv_freq * (1.0 - ramp);
+        },
+    };
+}
+
+/// Applies canonical half-split LLaMA RoPE with optional `RopeScaling` (`none`, `linear`, `llama3`, `yarn`)
+/// in-place to `[seq_len, n_heads, head_dim]` at positions `pos_offset + 0 .. pos_offset + seq_len - 1`.
+pub fn applyRopeScaledInPlace(
+    buf: []f32,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    rope_theta: f32,
+    scaling: config_mod.RopeScaling,
+) void {
+    if (!scaling.isScaled()) {
+        applyRopeInPlace(buf, seq_len, n_heads, head_dim, pos_offset, rope_theta);
+        return;
+    }
+    std.debug.assert(head_dim % 2 == 0);
+    std.debug.assert(buf.len == seq_len * n_heads * head_dim);
+    if (seq_len == 0) return;
+
+    const half = head_dim / 2;
+    const attn_factor: f32 = if (scaling.kind == .yarn) scaling.attention_factor else 1.0;
+
+    for (0..seq_len) |s| {
+        const pos_f: f32 = @floatFromInt(pos_offset + s);
+        for (0..n_heads) |h| {
+            const base = (s * n_heads + h) * head_dim;
+            for (0..half) |i| {
+                const inv_freq = ropeInvFreqAt(i, head_dim, rope_theta, scaling);
+                const angle = pos_f * inv_freq;
+                const cos_a = @cos(angle) * attn_factor;
+                const sin_a = @sin(angle) * attn_factor;
+
+                const x0 = buf[base + i];
+                const x1 = buf[base + i + half];
+                buf[base + i] = x0 * cos_a - x1 * sin_a;
+                buf[base + i + half] = x0 * sin_a + x1 * cos_a;
+            }
+        }
+    }
+}
+
 /// Applies canonical half-split LLaMA RoPE in-place to `[seq_len, n_heads, head_dim]`
 /// at positions `pos_offset + 0 .. pos_offset + seq_len - 1`.
 /// `head_dim` must be even.
@@ -289,6 +367,31 @@ pub fn lightningIndexerScoresFromStates(
     }
 }
 
+/// Optional per-layer attention projection biases (Qwen2.5) and per-head QK-RMSNorm (Qwen3).
+pub const AttentionExtras = struct {
+    q_bias: ?[]const f32 = null,
+    k_bias: ?[]const f32 = null,
+    v_bias: ?[]const f32 = null,
+    q_norm: ?[]const f32 = null,
+    k_norm: ?[]const f32 = null,
+    norm_eps: f32 = 1e-5,
+};
+
+/// Applies per-head RMSNorm in-place on `[rows, n_heads, head_dim]` with weight `[head_dim]`.
+pub fn applyPerHeadRmsNormInPlace(
+    buf: []f32,
+    weight: []const f32,
+    eps: f32,
+    rows: usize,
+    n_heads: usize,
+    head_dim: usize,
+) void {
+    std.debug.assert(weight.len == head_dim);
+    std.debug.assert(buf.len == rows * n_heads * head_dim);
+    if (rows == 0) return;
+    rmsNormRows(buf, weight, eps, rows * n_heads, head_dim, buf);
+}
+
 /// Deterministic FP32 causal multi-head / GQA scaled dot-product attention with RoPE
 /// and output projection `W_o`.
 /// Causal mask strictly restricts query position `q` to key positions `k <= q`
@@ -300,6 +403,42 @@ pub fn causalAttention(
     w_k: []const f32,
     w_v: []const f32,
     w_o: []const f32,
+    seq_len: usize,
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos_offset: usize,
+    rope_theta: f32,
+    out: []f32,
+) Error!void {
+    return causalAttentionEx(
+        allocator,
+        x,
+        w_q,
+        w_k,
+        w_v,
+        w_o,
+        .{},
+        seq_len,
+        d_model,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        pos_offset,
+        rope_theta,
+        out,
+    );
+}
+
+pub fn causalAttentionEx(
+    allocator: std.mem.Allocator,
+    x: []const f32,
+    w_q: []const f32,
+    w_k: []const f32,
+    w_v: []const f32,
+    w_o: []const f32,
+    extras: AttentionExtras,
     seq_len: usize,
     d_model: usize,
     n_heads: usize,
@@ -328,9 +467,12 @@ pub fn causalAttention(
     const scores = try allocator.alloc(f32, seq_len);
     defer allocator.free(scores);
 
-    linear(x, w_q, null, seq_len, d_model, q_dim, q_buf);
-    linear(x, w_k, null, seq_len, d_model, kv_dim, k_buf);
-    linear(x, w_v, null, seq_len, d_model, kv_dim, v_buf);
+    linear(x, w_q, extras.q_bias, seq_len, d_model, q_dim, q_buf);
+    linear(x, w_k, extras.k_bias, seq_len, d_model, kv_dim, k_buf);
+    linear(x, w_v, extras.v_bias, seq_len, d_model, kv_dim, v_buf);
+
+    if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_buf, qn, extras.norm_eps, seq_len, n_heads, head_dim);
+    if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_buf, kn, extras.norm_eps, seq_len, n_kv_heads, head_dim);
 
     applyRopeInPlace(q_buf, seq_len, n_heads, head_dim, pos_offset, rope_theta);
     applyRopeInPlace(k_buf, seq_len, n_kv_heads, head_dim, pos_offset, rope_theta);
@@ -407,14 +549,24 @@ pub fn transformerStackForward(
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
 
+        const extras = AttentionExtras{
+            .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
+            .k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null,
+            .v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null,
+            .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
+            .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
+            .norm_eps = cfg.norm_eps,
+        };
+
         rmsNormRows(h, attn_norm, cfg.norm_eps, seq_len, d, normed);
-        try causalAttention(
+        try causalAttentionEx(
             allocator,
             normed,
             w_q,
             w_k,
             w_v,
             w_o,
+            extras,
             seq_len,
             d,
             cfg.n_heads,
@@ -560,9 +712,14 @@ pub fn materializeRecallBlocksKvTail(
         const w_v = try layer.w_v.asSliceConst(f32);
         const is_last = (li + 1 == dec0_stack.layers.len);
 
+        const k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null;
+        const v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null;
+        const k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null;
+
         rmsNormRows(h, attn_norm, cfg.norm_eps, total_rows, d, normed);
-        linear(normed, w_k, null, total_rows, d, kv_dim, k_buf);
-        linear(normed, w_v, null, total_rows, d, kv_dim, v_buf);
+        linear(normed, w_k, k_bias, total_rows, d, kv_dim, k_buf);
+        linear(normed, w_v, v_bias, total_rows, d, kv_dim, v_buf);
+        if (k_norm) |kn| applyPerHeadRmsNormInPlace(k_buf, kn, cfg.norm_eps, total_rows, cfg.n_kv_heads, cfg.head_dim);
 
         for (0..n_blocks) |bi| {
             const kv_off = bi * span_len * kv_dim;
@@ -581,7 +738,10 @@ pub fn materializeRecallBlocksKvTail(
 
         const w_q = try layer.w_q.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
-        linear(normed, w_q, null, total_rows, d, q_dim, q_buf);
+        const q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null;
+        const q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null;
+        linear(normed, w_q, q_bias, total_rows, d, q_dim, q_buf);
+        if (q_norm) |qn| applyPerHeadRmsNormInPlace(q_buf, qn, cfg.norm_eps, total_rows, cfg.n_heads, cfg.head_dim);
         for (0..n_blocks) |bi| {
             const q_off = bi * span_len * q_dim;
             applyRopeInPlace(q_buf[q_off .. q_off + span_len * q_dim], span_len, cfg.n_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
@@ -781,6 +941,58 @@ pub fn swaSplitRegionAttentionLayerWithRecall(
     recall: ?SwaRecallContext,
     layer_idx: usize,
 ) Error!void {
+    return swaSplitRegionAttentionLayerWithRecallEx(
+        allocator,
+        norm_pref,
+        norm_tok,
+        w_q,
+        w_k,
+        w_v,
+        w_o,
+        .{},
+        num_chunks,
+        r_1,
+        c_1,
+        num_tokens,
+        swa_window,
+        d_model,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_theta,
+        out_pref,
+        out_tok,
+        capture,
+        recall,
+        layer_idx,
+    );
+}
+
+pub fn swaSplitRegionAttentionLayerWithRecallEx(
+    allocator: std.mem.Allocator,
+    norm_pref: []const f32,
+    norm_tok: []const f32,
+    w_q: []const f32,
+    w_k: []const f32,
+    w_v: []const f32,
+    w_o: []const f32,
+    extras: AttentionExtras,
+    num_chunks: usize,
+    r_1: usize,
+    c_1: usize,
+    num_tokens: usize,
+    swa_window: usize,
+    d_model: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    out_pref: []f32,
+    out_tok: []f32,
+    capture: ?SwaKvCapture,
+    recall: ?SwaRecallContext,
+    layer_idx: usize,
+) Error!void {
     std.debug.assert(num_chunks >= 1 and r_1 >= 1 and c_1 >= 1 and swa_window >= 1);
     const total_pref_rows = num_chunks * r_1;
     std.debug.assert(norm_pref.len == total_pref_rows * d_model and out_pref.len == total_pref_rows * d_model);
@@ -801,9 +1013,12 @@ pub fn swaSplitRegionAttentionLayerWithRecall(
     const ctx_pref = try allocator.alloc(f32, total_pref_rows * q_dim);
     defer allocator.free(ctx_pref);
 
-    linear(norm_pref, w_q, null, total_pref_rows, d_model, q_dim, q_pref);
-    linear(norm_pref, w_k, null, total_pref_rows, d_model, kv_dim, k_pref);
-    linear(norm_pref, w_v, null, total_pref_rows, d_model, kv_dim, v_pref);
+    linear(norm_pref, w_q, extras.q_bias, total_pref_rows, d_model, q_dim, q_pref);
+    linear(norm_pref, w_k, extras.k_bias, total_pref_rows, d_model, kv_dim, k_pref);
+    linear(norm_pref, w_v, extras.v_bias, total_pref_rows, d_model, kv_dim, v_pref);
+
+    if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_pref, qn, extras.norm_eps, total_pref_rows, n_heads, head_dim);
+    if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_pref, kn, extras.norm_eps, total_pref_rows, n_kv_heads, head_dim);
 
     for (0..num_chunks) |k| {
         const q_off = k * r_1 * q_dim;
@@ -822,9 +1037,11 @@ pub fn swaSplitRegionAttentionLayerWithRecall(
     defer allocator.free(ctx_tok);
 
     if (num_tokens > 0) {
-        linear(norm_tok, w_q, null, num_tokens, d_model, q_dim, q_tok);
-        linear(norm_tok, w_k, null, num_tokens, d_model, kv_dim, k_tok);
-        linear(norm_tok, w_v, null, num_tokens, d_model, kv_dim, v_tok);
+        linear(norm_tok, w_q, extras.q_bias, num_tokens, d_model, q_dim, q_tok);
+        linear(norm_tok, w_k, extras.k_bias, num_tokens, d_model, kv_dim, k_tok);
+        linear(norm_tok, w_v, extras.v_bias, num_tokens, d_model, kv_dim, v_tok);
+        if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_tok, qn, extras.norm_eps, num_tokens, n_heads, head_dim);
+        if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_tok, kn, extras.norm_eps, num_tokens, n_kv_heads, head_dim);
         applyRopeInPlace(q_tok, num_tokens, n_heads, head_dim, r_1, rope_theta);
         applyRopeInPlace(k_tok, num_tokens, n_kv_heads, head_dim, r_1, rope_theta);
     }
@@ -1083,10 +1300,19 @@ pub fn swaDecoderStackForwardWithRecall(
         const w_v = try layer.w_v.asSliceConst(f32);
         const w_o = try layer.w_o.asSliceConst(f32);
 
+        const extras = AttentionExtras{
+            .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
+            .k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null,
+            .v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null,
+            .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
+            .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
+            .norm_eps = cfg.norm_eps,
+        };
+
         rmsNormRows(h_pref, attn_norm, cfg.norm_eps, total_pref_rows, d, norm_pref);
         if (num_tokens > 0) rmsNormRows(h_tok, attn_norm, cfg.norm_eps, num_tokens, d, norm_tok);
 
-        try swaSplitRegionAttentionLayerWithRecall(
+        try swaSplitRegionAttentionLayerWithRecallEx(
             allocator,
             norm_pref,
             norm_tok,
@@ -1094,6 +1320,7 @@ pub fn swaDecoderStackForwardWithRecall(
             w_k,
             w_v,
             w_o,
+            extras,
             num_chunks,
             r_1,
             c_1,

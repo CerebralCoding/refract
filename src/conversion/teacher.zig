@@ -42,9 +42,12 @@ pub const TeacherConfig = struct {
     head_dim: usize,
     n_layers: usize,
     rope_theta: f32 = 100000.0,
+    rope_scaling: photon.RopeScaling = .{},
     norm_eps: f32 = 1e-5,
     max_position_embeddings: usize = 8192,
     tie_word_embeddings: bool = true,
+    has_qkv_bias: bool = false,
+    has_qk_norm: bool = false,
     bos_token_id: u32 = 0,
     eos_token_id: u32 = 0,
     /// Optional periodic NoPE interval (e.g. `4` for SmolLM3 where every 4th layer skips RoPE; `0` = all RoPE).
@@ -192,15 +195,49 @@ pub const TeacherConfig = struct {
         if (self.head_dim % 2 != 0 or self.n_heads % self.n_kv_heads != 0) {
             return error.InvalidHeadConfig;
         }
-        if (self.n_heads * self.head_dim != self.d_model) {
-            return error.InvalidHeadConfig;
-        }
+        _ = std.math.mul(usize, self.n_heads, self.head_dim) catch return error.InvalidHeadConfig;
+        _ = std.math.mul(usize, self.n_kv_heads, self.head_dim) catch return error.InvalidHeadConfig;
         if (!std.math.isFinite(self.rope_theta) or self.rope_theta <= 0.0) {
             return error.InvalidDimension;
         }
         if (!std.math.isFinite(self.norm_eps) or self.norm_eps <= 0.0) {
             return error.InvalidDimension;
         }
+        switch (self.rope_scaling.kind) {
+            .none => {},
+            .linear => {
+                if (!std.math.isFinite(self.rope_scaling.factor) or self.rope_scaling.factor <= 0.0) {
+                    return error.UnsupportedRopeConfig;
+                }
+            },
+            .llama3 => {
+                if (!std.math.isFinite(self.rope_scaling.factor) or self.rope_scaling.factor <= 0.0 or
+                    !std.math.isFinite(self.rope_scaling.low_freq_factor) or self.rope_scaling.low_freq_factor <= 0.0 or
+                    !std.math.isFinite(self.rope_scaling.high_freq_factor) or self.rope_scaling.high_freq_factor <= self.rope_scaling.low_freq_factor or
+                    self.rope_scaling.original_max_position_embeddings == 0)
+                {
+                    return error.UnsupportedRopeConfig;
+                }
+            },
+            .yarn => {
+                if (!std.math.isFinite(self.rope_scaling.factor) or self.rope_scaling.factor <= 0.0 or
+                    !std.math.isFinite(self.rope_scaling.beta_fast) or !std.math.isFinite(self.rope_scaling.beta_slow) or
+                    self.rope_scaling.beta_fast <= self.rope_scaling.beta_slow or
+                    self.rope_scaling.original_max_position_embeddings == 0 or
+                    !std.math.isFinite(self.rope_scaling.attention_factor) or self.rope_scaling.attention_factor <= 0.0)
+                {
+                    return error.UnsupportedRopeConfig;
+                }
+            },
+        }
+    }
+
+    /// Detects optional QKV biases (`self_attn.q_proj.bias`) and per-head QK-RMSNorm (`self_attn.q_norm.weight`)
+    /// directly from a safetensors store so configs that omit `attention_bias` are resolved accurately.
+    pub fn resolveOptionalAttentionFromStore(self: *TeacherConfig, store: anytype) void {
+        if (self.n_layers == 0) return;
+        self.has_qkv_bias = store.findTensor("model.layers.0.self_attn.q_proj.bias") != null;
+        self.has_qk_norm = store.findTensor("model.layers.0.self_attn.q_norm.weight") != null;
     }
 
     /// Exact parameter count matching HF `safetensors.total` (`134,515,008` for SmolLM2-135M).
@@ -209,13 +246,17 @@ pub const TeacherConfig = struct {
         const ff: u64 = @intCast(self.d_ff);
         const q_dim: u64 = @intCast(self.n_heads * self.head_dim);
         const kv_dim: u64 = @intCast(self.n_kv_heads * self.head_dim);
+        const hd: u64 = @intCast(self.head_dim);
         const v: u64 = @intCast(self.vocab_size);
-        const per_layer: u64 = 2 * d * q_dim + 2 * d * kv_dim + 3 * d * ff + 2 * d;
+        const bias_params: u64 = if (self.has_qkv_bias) q_dim + 2 * kv_dim else 0;
+        const qk_norm_params: u64 = if (self.has_qk_norm) 2 * hd else 0;
+        const per_layer: u64 = 2 * d * q_dim + 2 * d * kv_dim + bias_params + qk_norm_params + 3 * d * ff + 2 * d;
         const emb_params: u64 = if (self.tie_word_embeddings) v * d else 2 * v * d;
         return @as(u64, @intCast(self.n_layers)) * per_layer + d + emb_params;
     }
 
-    /// Parses a Hugging Face `config.json` for `LlamaForCausalLM`.
+    /// Parses a Hugging Face `config.json` for `LlamaForCausalLM`, `SmolLM3ForCausalLM`,
+    /// `Qwen2ForCausalLM`, `Qwen3ForCausalLM`, and `MistralForCausalLM`.
     pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) (TeacherError || std.mem.Allocator.Error)!TeacherConfig {
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -228,10 +269,19 @@ pub const TeacherConfig = struct {
             else => return error.InvalidConfigJson,
         };
 
+        var model_type: []const u8 = "llama";
         if (root.get("model_type")) |mt| {
             switch (mt) {
-                .string => |s| if (!std.mem.eql(u8, s, "llama") and !std.mem.eql(u8, s, "smollm3")) {
-                    return error.UnsupportedArchitecture;
+                .string => |s| {
+                    if (!std.mem.eql(u8, s, "llama") and
+                        !std.mem.eql(u8, s, "smollm3") and
+                        !std.mem.eql(u8, s, "qwen2") and
+                        !std.mem.eql(u8, s, "qwen3") and
+                        !std.mem.eql(u8, s, "mistral"))
+                    {
+                        return error.UnsupportedArchitecture;
+                    }
+                    model_type = s;
                 },
                 else => return error.InvalidConfigJson,
             }
@@ -242,13 +292,15 @@ pub const TeacherConfig = struct {
                 else => return error.InvalidConfigJson,
             }
         }
+        var has_qkv_bias: bool = std.mem.eql(u8, model_type, "qwen2");
         if (root.get("attention_bias")) |ab| {
             switch (ab) {
-                .bool => |b| if (b) return error.UnsupportedBiasConfig,
+                .bool => |b| has_qkv_bias = b,
                 .null => {},
                 else => return error.InvalidConfigJson,
             }
         }
+        const has_qk_norm: bool = std.mem.eql(u8, model_type, "qwen3");
         if (root.get("mlp_bias")) |mb| {
             switch (mb) {
                 .bool => |b| if (b) return error.UnsupportedBiasConfig,
@@ -274,11 +326,17 @@ pub const TeacherConfig = struct {
             n_heads;
         const n_layers = jsonUsize(root.get("num_hidden_layers") orelse return error.InvalidConfigJson) orelse return error.InvalidConfigJson;
 
-        if (n_heads == 0 or d_model % n_heads != 0) return error.InvalidHeadConfig;
-        const head_dim = if (root.get("head_dim")) |hd|
-            jsonUsize(hd) orelse return error.InvalidConfigJson
-        else
-            d_model / n_heads;
+        if (n_heads == 0) return error.InvalidHeadConfig;
+        const head_dim = if (root.get("head_dim")) |hd| switch (hd) {
+            .null => blk: {
+                if (d_model % n_heads != 0) return error.InvalidHeadConfig;
+                break :blk d_model / n_heads;
+            },
+            else => jsonUsize(hd) orelse return error.InvalidConfigJson,
+        } else blk: {
+            if (d_model % n_heads != 0) return error.InvalidHeadConfig;
+            break :blk d_model / n_heads;
+        };
 
         const rope_theta: f32 = if (root.get("rope_theta")) |rt|
             jsonF32(rt) orelse return error.InvalidConfigJson
@@ -291,15 +349,27 @@ pub const TeacherConfig = struct {
             else => return error.InvalidConfigJson,
         } else 10000.0;
 
-        const norm_eps: f32 = if (root.get("rms_norm_eps")) |ne|
-            jsonF32(ne) orelse return error.InvalidConfigJson
-        else
-            1e-5;
-
         const max_pos: usize = if (root.get("max_position_embeddings")) |mp|
             jsonUsize(mp) orelse return error.InvalidConfigJson
         else
             8192;
+
+        const rope_scaling: photon.RopeScaling = blk: {
+            const rs_val = root.get("rope_scaling") orelse root.get("rope_parameters");
+            if (rs_val) |rv| {
+                switch (rv) {
+                    .null => break :blk .{},
+                    .object => |rs_obj| break :blk try parseRopeScalingObj(rs_obj, max_pos),
+                    else => return error.InvalidConfigJson,
+                }
+            }
+            break :blk .{};
+        };
+
+        const norm_eps: f32 = if (root.get("rms_norm_eps")) |ne|
+            jsonF32(ne) orelse return error.InvalidConfigJson
+        else
+            1e-5;
 
         const tie_emb: bool = if (root.get("tie_word_embeddings")) |te| switch (te) {
             .bool => |b| b,
@@ -357,9 +427,12 @@ pub const TeacherConfig = struct {
             .head_dim = head_dim,
             .n_layers = n_layers,
             .rope_theta = rope_theta,
+            .rope_scaling = rope_scaling,
             .norm_eps = norm_eps,
             .max_position_embeddings = max_pos,
             .tie_word_embeddings = tie_emb,
+            .has_qkv_bias = has_qkv_bias,
+            .has_qk_norm = has_qk_norm,
             .bos_token_id = bos_id,
             .eos_token_id = eos_id,
             .no_rope_layer_interval = no_rope_interval,
@@ -369,6 +442,98 @@ pub const TeacherConfig = struct {
         return cfg;
     }
 };
+
+fn parseRopeScalingObj(rs_obj: std.json.ObjectMap, default_max_pos: usize) TeacherError!photon.RopeScaling {
+    const rt_val = rs_obj.get("rope_type") orelse rs_obj.get("type") orelse return .{};
+    const rt_str = switch (rt_val) {
+        .string => |s| s,
+        .null => return .{},
+        else => return error.InvalidConfigJson,
+    };
+
+    if (std.mem.eql(u8, rt_str, "default")) {
+        return .{};
+    } else if (std.mem.eql(u8, rt_str, "linear")) {
+        const factor = if (rs_obj.get("factor")) |v|
+            jsonF32(v) orelse return error.InvalidConfigJson
+        else
+            return error.InvalidConfigJson;
+        return .{
+            .kind = .linear,
+            .factor = factor,
+        };
+    } else if (std.mem.eql(u8, rt_str, "llama3")) {
+        const factor = if (rs_obj.get("factor")) |v|
+            jsonF32(v) orelse return error.InvalidConfigJson
+        else
+            return error.InvalidConfigJson;
+        const low_f = if (rs_obj.get("low_freq_factor")) |v|
+            jsonF32(v) orelse return error.InvalidConfigJson
+        else
+            1.0;
+        const high_f = if (rs_obj.get("high_freq_factor")) |v|
+            jsonF32(v) orelse return error.InvalidConfigJson
+        else
+            4.0;
+        const orig_max = if (rs_obj.get("original_max_position_embeddings")) |v|
+            jsonUsize(v) orelse return error.InvalidConfigJson
+        else
+            8192;
+        return .{
+            .kind = .llama3,
+            .factor = factor,
+            .low_freq_factor = low_f,
+            .high_freq_factor = high_f,
+            .original_max_position_embeddings = orig_max,
+        };
+    } else if (std.mem.eql(u8, rt_str, "yarn")) {
+        const factor = if (rs_obj.get("factor")) |v|
+            jsonF32(v) orelse return error.InvalidConfigJson
+        else
+            return error.InvalidConfigJson;
+        const orig_max = if (rs_obj.get("original_max_position_embeddings")) |v|
+            jsonUsize(v) orelse return error.InvalidConfigJson
+        else
+            default_max_pos;
+        const beta_fast = if (rs_obj.get("beta_fast")) |v|
+            jsonF32(v) orelse return error.InvalidConfigJson
+        else
+            32.0;
+        const beta_slow = if (rs_obj.get("beta_slow")) |v|
+            jsonF32(v) orelse return error.InvalidConfigJson
+        else
+            1.0;
+        const mscale_opt: ?f32 = if (rs_obj.get("mscale")) |v| switch (v) {
+            .null => null,
+            else => jsonF32(v) orelse return error.InvalidConfigJson,
+        } else null;
+        const mscale_all_opt: ?f32 = if (rs_obj.get("mscale_all_dim")) |v| switch (v) {
+            .null => null,
+            else => jsonF32(v) orelse return error.InvalidConfigJson,
+        } else null;
+        const attn_factor: f32 = if (rs_obj.get("attention_factor")) |v| switch (v) {
+            .null => computeYarnAttnFactor(factor, mscale_opt, mscale_all_opt),
+            else => jsonF32(v) orelse return error.InvalidConfigJson,
+        } else computeYarnAttnFactor(factor, mscale_opt, mscale_all_opt);
+        return .{
+            .kind = .yarn,
+            .factor = factor,
+            .original_max_position_embeddings = orig_max,
+            .beta_fast = beta_fast,
+            .beta_slow = beta_slow,
+            .attention_factor = attn_factor,
+        };
+    }
+    return error.UnsupportedRopeConfig;
+}
+
+fn computeYarnAttnFactor(factor: f32, mscale: ?f32, mscale_all_dim: ?f32) f32 {
+    if (mscale != null and mscale_all_dim != null and mscale.? != 0.0 and mscale_all_dim.? != 0.0) {
+        return photon.RopeScaling.computeYarnMscale(factor, mscale.?) /
+            photon.RopeScaling.computeYarnMscale(factor, mscale_all_dim.?);
+    }
+    return photon.RopeScaling.computeYarnMscale(factor, mscale orelse 1.0);
+}
 
 fn jsonUsize(val: std.json.Value) ?usize {
     return switch (val) {
@@ -731,6 +896,16 @@ pub const TeacherWeights = struct {
             errdefer w_v.deinit();
             var w_o = try HostTensor.allocZeroed(allocator, .f32, &.{ cfg.d_model, q_dim });
             errdefer w_o.deinit();
+            var q_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{q_dim}) else null;
+            errdefer if (q_bias) |*b| b.deinit();
+            var k_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim}) else null;
+            errdefer if (k_bias) |*b| b.deinit();
+            var v_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim}) else null;
+            errdefer if (v_bias) |*b| b.deinit();
+            var q_norm: ?HostTensor = if (cfg.has_qk_norm) try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim}) else null;
+            errdefer if (q_norm) |*n| n.deinit();
+            var k_norm: ?HostTensor = if (cfg.has_qk_norm) try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim}) else null;
+            errdefer if (k_norm) |*n| n.deinit();
             var ffn_norm = try HostTensor.allocZeroed(allocator, .f32, &.{cfg.d_model});
             errdefer ffn_norm.deinit();
             var w_gate = try HostTensor.allocZeroed(allocator, .f32, &.{ cfg.d_ff, cfg.d_model });
@@ -746,6 +921,11 @@ pub const TeacherWeights = struct {
                 .w_k = w_k,
                 .w_v = w_v,
                 .w_o = w_o,
+                .q_bias = q_bias,
+                .k_bias = k_bias,
+                .v_bias = v_bias,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
                 .ffn_norm = ffn_norm,
                 .w_gate = w_gate,
                 .w_up = w_up,
@@ -815,7 +995,10 @@ pub const TeacherWeights = struct {
         store: anytype,
         cfg: TeacherConfig,
     ) Error!TeacherWeights {
-        var w = try allocZeroed(allocator, cfg);
+        var resolved_cfg = cfg;
+        resolved_cfg.resolveOptionalAttentionFromStore(store);
+
+        var w = try allocZeroed(allocator, resolved_cfg);
         errdefer w.deinit();
 
         try loadCheckedTensor(store, "model.embed_tokens.weight", &w.embed_tokens);
@@ -838,6 +1021,21 @@ pub const TeacherWeights = struct {
             try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.k_proj.weight", i), &layer.w_k);
             try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.v_proj.weight", i), &layer.w_v);
             try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", i), &layer.w_o);
+            if (layer.q_bias) |*qb| {
+                try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.q_proj.bias", i), qb);
+            }
+            if (layer.k_bias) |*kb| {
+                try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.k_proj.bias", i), kb);
+            }
+            if (layer.v_bias) |*vb| {
+                try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.v_proj.bias", i), vb);
+            }
+            if (layer.q_norm) |*qn| {
+                try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.q_norm.weight", i), qn);
+            }
+            if (layer.k_norm) |*kn| {
+                try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.k_norm.weight", i), kn);
+            }
             try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.post_attention_layernorm.weight", i), &layer.ffn_norm);
             try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.mlp.gate_proj.weight", i), &layer.w_gate);
             try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.mlp.up_proj.weight", i), &layer.w_up);
@@ -912,13 +1110,23 @@ fn teacherLayerForward(
 
     // 1. Attention sublayer
     photon.ops.rmsNormRows(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed);
-    linearForwardParallel(normed, try layer.w_q.asSliceConst(f32), null, seq_len, d, q_dim, q_buf, num_threads);
-    linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_buf, num_threads);
-    linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf, num_threads);
+    const qb: ?[]const f32 = if (layer.q_bias) |*b| try b.asSliceConst(f32) else null;
+    const kb: ?[]const f32 = if (layer.k_bias) |*b| try b.asSliceConst(f32) else null;
+    const vb: ?[]const f32 = if (layer.v_bias) |*b| try b.asSliceConst(f32) else null;
+    linearForwardParallel(normed, try layer.w_q.asSliceConst(f32), qb, seq_len, d, q_dim, q_buf, num_threads);
+    linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), kb, seq_len, d, kv_dim, k_buf, num_threads);
+    linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), vb, seq_len, d, kv_dim, v_buf, num_threads);
+
+    if (layer.q_norm) |*qn| {
+        photon.ops.applyPerHeadRmsNormInPlace(q_buf, try qn.asSliceConst(f32), cfg.norm_eps, seq_len, cfg.n_heads, cfg.head_dim);
+    }
+    if (layer.k_norm) |*kn| {
+        photon.ops.applyPerHeadRmsNormInPlace(k_buf, try kn.asSliceConst(f32), cfg.norm_eps, seq_len, cfg.n_kv_heads, cfg.head_dim);
+    }
 
     if (apply_rope) {
-        training.autograd.applyRopeForwardInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
-        training.autograd.applyRopeForwardInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+        photon.ops.applyRopeScaledInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_scaling);
+        photon.ops.applyRopeScaledInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta, cfg.rope_scaling);
     }
 
     for (0..seq_len) |q_pos| {
@@ -1248,13 +1456,23 @@ pub fn teacherCachedStep(
 
     for (weights.layers, 0..) |*layer, li| {
         photon.ops.rmsNormRows(h, try layer.attn_norm.asSliceConst(f32), cfg.norm_eps, seq_len, d, normed);
-        linearForwardParallel(normed, try layer.w_q.asSliceConst(f32), null, seq_len, d, q_dim, q_buf, num_threads);
-        linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_buf, num_threads);
-        linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf, num_threads);
+        const qb: ?[]const f32 = if (layer.q_bias) |*b| try b.asSliceConst(f32) else null;
+        const kb: ?[]const f32 = if (layer.k_bias) |*b| try b.asSliceConst(f32) else null;
+        const vb: ?[]const f32 = if (layer.v_bias) |*b| try b.asSliceConst(f32) else null;
+        linearForwardParallel(normed, try layer.w_q.asSliceConst(f32), qb, seq_len, d, q_dim, q_buf, num_threads);
+        linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), kb, seq_len, d, kv_dim, k_buf, num_threads);
+        linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), vb, seq_len, d, kv_dim, v_buf, num_threads);
+
+        if (layer.q_norm) |*qn| {
+            photon.ops.applyPerHeadRmsNormInPlace(q_buf, try qn.asSliceConst(f32), cfg.norm_eps, seq_len, cfg.n_heads, cfg.head_dim);
+        }
+        if (layer.k_norm) |*kn| {
+            photon.ops.applyPerHeadRmsNormInPlace(k_buf, try kn.asSliceConst(f32), cfg.norm_eps, seq_len, cfg.n_kv_heads, cfg.head_dim);
+        }
 
         if (cfg.layerUsesRope(li)) {
-            training.autograd.applyRopeForwardInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-            training.autograd.applyRopeForwardInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+            photon.ops.applyRopeScaledInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
+            photon.ops.applyRopeScaledInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
         }
 
         const lk = kv_cache.layerK(li);

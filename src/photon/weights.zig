@@ -21,6 +21,11 @@ pub const TransformerLayerWeights = struct {
     w_k: HostTensor, // [n_kv_heads * head_dim, D]
     w_v: HostTensor, // [n_kv_heads * head_dim, D]
     w_o: HostTensor, // [D, n_heads * head_dim]
+    q_bias: ?HostTensor = null, // [n_heads * head_dim] when has_qkv_bias
+    k_bias: ?HostTensor = null, // [n_kv_heads * head_dim] when has_qkv_bias
+    v_bias: ?HostTensor = null, // [n_kv_heads * head_dim] when has_qkv_bias
+    q_norm: ?HostTensor = null, // [head_dim] when has_qk_norm
+    k_norm: ?HostTensor = null, // [head_dim] when has_qk_norm
     ffn_norm: HostTensor, // [D]
     w_gate: HostTensor, // [d_ff, D]
     w_up: HostTensor, // [d_ff, D]
@@ -42,6 +47,16 @@ pub const TransformerLayerWeights = struct {
         errdefer w_v.deinit();
         var w_o = try HostTensor.allocZeroed(allocator, .f32, &.{ d, q_dim });
         errdefer w_o.deinit();
+        var q_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{q_dim}) else null;
+        errdefer if (q_bias) |*t| t.deinit();
+        var k_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim}) else null;
+        errdefer if (k_bias) |*t| t.deinit();
+        var v_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim}) else null;
+        errdefer if (v_bias) |*t| t.deinit();
+        var q_norm: ?HostTensor = if (cfg.has_qk_norm) try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim}) else null;
+        errdefer if (q_norm) |*t| t.deinit();
+        var k_norm: ?HostTensor = if (cfg.has_qk_norm) try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim}) else null;
+        errdefer if (k_norm) |*t| t.deinit();
         var ffn_norm = try HostTensor.allocZeroed(allocator, .f32, &.{d});
         errdefer ffn_norm.deinit();
         var w_gate = try HostTensor.allocZeroed(allocator, .f32, &.{ ff, d });
@@ -57,6 +72,11 @@ pub const TransformerLayerWeights = struct {
             .w_k = w_k,
             .w_v = w_v,
             .w_o = w_o,
+            .q_bias = q_bias,
+            .k_bias = k_bias,
+            .v_bias = v_bias,
+            .q_norm = q_norm,
+            .k_norm = k_norm,
             .ffn_norm = ffn_norm,
             .w_gate = w_gate,
             .w_up = w_up,
@@ -75,6 +95,16 @@ pub const TransformerLayerWeights = struct {
         errdefer w_v.deinit();
         var w_o = try cloneHostTensor(allocator, &self.w_o);
         errdefer w_o.deinit();
+        var q_bias: ?HostTensor = if (self.q_bias) |*t| try cloneHostTensor(allocator, t) else null;
+        errdefer if (q_bias) |*t| t.deinit();
+        var k_bias: ?HostTensor = if (self.k_bias) |*t| try cloneHostTensor(allocator, t) else null;
+        errdefer if (k_bias) |*t| t.deinit();
+        var v_bias: ?HostTensor = if (self.v_bias) |*t| try cloneHostTensor(allocator, t) else null;
+        errdefer if (v_bias) |*t| t.deinit();
+        var q_norm: ?HostTensor = if (self.q_norm) |*t| try cloneHostTensor(allocator, t) else null;
+        errdefer if (q_norm) |*t| t.deinit();
+        var k_norm: ?HostTensor = if (self.k_norm) |*t| try cloneHostTensor(allocator, t) else null;
+        errdefer if (k_norm) |*t| t.deinit();
         var ffn_norm = try cloneHostTensor(allocator, &self.ffn_norm);
         errdefer ffn_norm.deinit();
         var w_gate = try cloneHostTensor(allocator, &self.w_gate);
@@ -90,6 +120,11 @@ pub const TransformerLayerWeights = struct {
             .w_k = w_k,
             .w_v = w_v,
             .w_o = w_o,
+            .q_bias = q_bias,
+            .k_bias = k_bias,
+            .v_bias = v_bias,
+            .q_norm = q_norm,
+            .k_norm = k_norm,
             .ffn_norm = ffn_norm,
             .w_gate = w_gate,
             .w_up = w_up,
@@ -103,6 +138,11 @@ pub const TransformerLayerWeights = struct {
         self.w_k.deinit();
         self.w_v.deinit();
         self.w_o.deinit();
+        if (self.q_bias) |*t| t.deinit();
+        if (self.k_bias) |*t| t.deinit();
+        if (self.v_bias) |*t| t.deinit();
+        if (self.q_norm) |*t| t.deinit();
+        if (self.k_norm) |*t| t.deinit();
         self.ffn_norm.deinit();
         self.w_gate.deinit();
         self.w_up.deinit();
@@ -125,6 +165,11 @@ pub const TransformerLayerWeights = struct {
         for (tensors) |t| {
             sum += @intCast(t.desc.numel() catch unreachable);
         }
+        if (self.q_bias) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+        if (self.k_bias) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+        if (self.v_bias) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+        if (self.q_norm) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+        if (self.k_norm) |*t| sum += @intCast(t.desc.numel() catch unreachable);
         return sum;
     }
 };

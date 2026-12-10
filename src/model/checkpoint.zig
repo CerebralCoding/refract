@@ -252,7 +252,10 @@ pub const CheckpointWriter = struct {
         // Section A: Fixed File Header (128 bytes)
         @memcpy(out[0..4], &schema.MAGIC);
         writeU32Le(out, 4, schema.FORMAT_VERSION);
-        const flags: u32 = if (has_vision) schema.FLAG_HAS_VISION_TOWER else 0;
+        var flags: u32 = 0;
+        if (has_vision) flags |= schema.FLAG_HAS_VISION_TOWER;
+        if (self.meta.has_qkv_bias) flags |= schema.FLAG_HAS_QKV_BIAS;
+        if (self.meta.has_qk_norm) flags |= schema.FLAG_HAS_QK_NORM;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -396,6 +399,8 @@ fn writeDeterministicElement(dst: []u8, dt: core.DType, val: f32) void {
 
 fn isNormTensorName(name: []const u8) bool {
     return std.mem.endsWith(u8, name, "norm.weight") or
+        std.mem.endsWith(u8, name, ".attn.q_norm") or
+        std.mem.endsWith(u8, name, ".attn.k_norm") or
         std.mem.endsWith(u8, name, ".ln1.weight") or
         std.mem.endsWith(u8, name, ".ln2.weight") or
         std.mem.eql(u8, name, "vision.post_ln.weight");
@@ -565,6 +570,18 @@ pub const CheckpointReader = struct {
 
     pub fn formatVersion(self: *const CheckpointReader) u32 {
         return self.validated.header.format_version;
+    }
+
+    pub fn flags(self: *const CheckpointReader) u32 {
+        return self.validated.header.flags;
+    }
+
+    pub fn hasQkvBias(self: *const CheckpointReader) bool {
+        return self.validated.meta.has_qkv_bias;
+    }
+
+    pub fn hasQkNorm(self: *const CheckpointReader) bool {
+        return self.validated.meta.has_qk_norm;
     }
 
     pub fn hasVision(self: *const CheckpointReader) bool {

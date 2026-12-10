@@ -1,5 +1,6 @@
 const std = @import("std");
 const core = @import("../core/mod.zig");
+const photon = @import("../photon/mod.zig");
 const Device = @import("device.zig").Device;
 const Buffer = @import("buffer.zig").Buffer;
 const pipeline_mod = @import("pipeline.zig");
@@ -57,6 +58,21 @@ pub const RopeParams = extern struct {
     head_dim: u32,
     pos_offset: u32,
     rope_theta: f32,
+    _pad: u32 = 0,
+};
+
+pub const RopeScaledParams = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    pos_offset: u32,
+    rope_theta: f32,
+    rope_type: u32,
+    factor: f32,
+    param_a: f32,
+    param_b: f32,
+    orig_max_pos: f32,
+    attention_factor: f32,
     _pad: u32 = 0,
 };
 
@@ -256,6 +272,7 @@ pub const ARGMAX_NON_FINITE_SENTINEL: u32 = 0xFFFFFFFF;
 comptime {
     std.debug.assert(@sizeOf(RmsNormParams) == 16);
     std.debug.assert(@sizeOf(RopeParams) == 24);
+    std.debug.assert(@sizeOf(RopeScaledParams) == 48);
     std.debug.assert(@sizeOf(ElementwiseParams) == 8);
     std.debug.assert(@sizeOf(RowBroadcastParams) == 8);
     std.debug.assert(@sizeOf(EmbedParams) == 16);
@@ -289,6 +306,7 @@ pub const TransformerLayerConfig = struct {
     head_dim: usize,
     norm_eps: f32,
     rope_theta: f32,
+    rope_scaling: photon.RopeScaling = .{},
 };
 
 pub const TransformerLayerBuffers = struct {
@@ -297,6 +315,11 @@ pub const TransformerLayerBuffers = struct {
     w_k: BufferSlice, // [n_kv_heads * head_dim, d_model]
     w_v: BufferSlice, // [n_kv_heads * head_dim, d_model]
     w_o: BufferSlice, // [d_model, n_heads * head_dim]
+    q_bias: ?BufferSlice = null, // [n_heads * head_dim]
+    k_bias: ?BufferSlice = null, // [n_kv_heads * head_dim]
+    v_bias: ?BufferSlice = null, // [n_kv_heads * head_dim]
+    q_norm: ?BufferSlice = null, // [head_dim]
+    k_norm: ?BufferSlice = null, // [head_dim]
     ffn_norm: BufferSlice, // [d_model]
     w_gate: BufferSlice, // [d_ff, d_model]
     w_up: BufferSlice, // [d_ff, d_model]
@@ -364,6 +387,7 @@ pub const PhotonKernelLib = struct {
     library: Library,
     rmsnorm_f32: Pipeline,
     rope_f32: Pipeline,
+    rope_scaled_f32: Pipeline,
     silu_mul_f32: Pipeline,
     residual_add_f32: Pipeline,
     add_row_broadcast_f32: Pipeline,
@@ -416,6 +440,9 @@ pub const PhotonKernelLib = struct {
 
         var rope_f32 = try library.createPipeline("rope_f32");
         errdefer rope_f32.deinit();
+
+        var rope_scaled_f32 = try library.createPipeline("rope_scaled_f32");
+        errdefer rope_scaled_f32.deinit();
 
         var silu_mul_f32 = try library.createPipeline("silu_mul_f32");
         errdefer silu_mul_f32.deinit();
@@ -530,6 +557,7 @@ pub const PhotonKernelLib = struct {
             .library = library,
             .rmsnorm_f32 = rmsnorm_f32,
             .rope_f32 = rope_f32,
+            .rope_scaled_f32 = rope_scaled_f32,
             .silu_mul_f32 = silu_mul_f32,
             .residual_add_f32 = residual_add_f32,
             .add_row_broadcast_f32 = add_row_broadcast_f32,
@@ -610,6 +638,7 @@ pub const PhotonKernelLib = struct {
         self.add_row_broadcast_f32.deinit();
         self.residual_add_f32.deinit();
         self.silu_mul_f32.deinit();
+        self.rope_scaled_f32.deinit();
         self.rope_f32.deinit();
         self.rmsnorm_f32.deinit();
         self.library.deinit();
@@ -692,6 +721,60 @@ pub const PhotonKernelLib = struct {
             .{ tg_x, tg_y, 1 },
             &.{data.binding(0)},
             &.{BytesBinding.fromValue(RopeParams, &params, 1)},
+        );
+    }
+
+    /// Encodes in-place half-split RoPE with optional `RopeScaling` (`none`, `linear`, `llama3`, `yarn`).
+    pub fn encodeRopeScaledInPlace(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        rope_theta: f32,
+        scaling: photon.RopeScaling,
+    ) MetalError!void {
+        if (!scaling.isScaled()) {
+            return self.encodeRopeInPlace(enc, data, seq_len, n_heads, head_dim, pos_offset, rope_theta);
+        }
+        if (seq_len == 0) return;
+        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const param_ab = switch (scaling.kind) {
+            .yarn => blk: {
+                const b = scaling.yarnCorrectionBounds(head_dim, rope_theta);
+                break :blk .{ b.low, b.high };
+            },
+            else => .{ scaling.low_freq_factor, scaling.high_freq_factor },
+        };
+        const params = RopeScaledParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .rope_theta = rope_theta,
+            .rope_type = @backingInt(scaling.kind),
+            .factor = scaling.factor,
+            .param_a = param_ab[0],
+            .param_b = param_ab[1],
+            .orig_max_pos = @floatFromInt(scaling.original_max_position_embeddings),
+            .attention_factor = if (scaling.kind == .yarn) scaling.attention_factor else 1.0,
+        };
+
+        const half_dim: u64 = @intCast(head_dim / 2);
+        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+
+        try enc.dispatchThreads(
+            &self.rope_scaled_f32,
+            .{ half_dim, @intCast(n_heads), @intCast(seq_len) },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(RopeScaledParams, &params, 1)},
         );
     }
 
@@ -1532,10 +1615,17 @@ pub const PhotonKernelLib = struct {
         enc.memoryBarrier();
 
         // 2-4. Q, K, V linear projections (independent; execute in parallel under concurrent encoder)
-        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_q, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_k, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_v, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
         enc.memoryBarrier();
+
+        // Optional per-head QK-RMSNorm (Qwen3) applied right before RoPE
+        if (weights.q_norm != null or weights.k_norm != null) {
+            if (weights.q_norm) |qn| try self.encodeRmsNorm(enc, scratch.q, qn, scratch.q, seq_len * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+            if (weights.k_norm) |kn| try self.encodeRmsNorm(enc, scratch.k, kn, scratch.k, seq_len * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            enc.memoryBarrier();
+        }
 
         // 5-6. In-place RoPE on Q and K (independent; execute in parallel under concurrent encoder)
         try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
@@ -1920,10 +2010,16 @@ pub const PhotonKernelLib = struct {
         try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
 
-        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_q, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_k, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_v, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
         enc.memoryBarrier();
+
+        if (weights.q_norm != null or weights.k_norm != null) {
+            if (weights.q_norm) |qn| try self.encodeRmsNorm(enc, scratch.q, qn, scratch.q, seq_len * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+            if (weights.k_norm) |kn| try self.encodeRmsNorm(enc, scratch.k, kn, scratch.k, seq_len * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            enc.memoryBarrier();
+        }
 
         try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
         try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
@@ -2195,10 +2291,16 @@ pub const PhotonKernelLib = struct {
         try self.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
 
-        try self.encodeLinear(enc, scratch.normed, weights.w_q, null, scratch.q, seq_len, q_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_k, null, scratch.k, seq_len, kv_dim, cfg.d_model);
-        try self.encodeLinear(enc, scratch.normed, weights.w_v, null, scratch.v, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_q, weights.q_bias, scratch.q, seq_len, q_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_k, weights.k_bias, scratch.k, seq_len, kv_dim, cfg.d_model);
+        try self.encodeLinear(enc, scratch.normed, weights.w_v, weights.v_bias, scratch.v, seq_len, kv_dim, cfg.d_model);
         enc.memoryBarrier();
+
+        if (weights.q_norm != null or weights.k_norm != null) {
+            if (weights.q_norm) |qn| try self.encodeRmsNorm(enc, scratch.q, qn, scratch.q, seq_len * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+            if (weights.k_norm) |kn| try self.encodeRmsNorm(enc, scratch.k, kn, scratch.k, seq_len * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            enc.memoryBarrier();
+        }
 
         try self.encodeRopeInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);
         try self.encodeRopeInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta);

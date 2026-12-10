@@ -32,4 +32,5 @@ comptime {
     _ = @import("serve_harden_test.zig");
     _ = @import("jinja_test.zig");
     _ = @import("smollm3_test.zig");
+    _ = @import("model_families_test.zig");
 }
