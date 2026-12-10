@@ -26,6 +26,7 @@ const TransformerLayerConfig = metal.TransformerLayerConfig;
 const SplitKScratchBuffers = metal.SplitKScratchBuffers;
 const SPLITK_MAX_SPLITS = metal.SPLITK_MAX_SPLITS;
 const SafetensorsFile = model.SafetensorsFile;
+const ShardedSafetensors = model.ShardedSafetensors;
 const TeacherConfig = conversion.TeacherConfig;
 const TeacherWeights = conversion.TeacherWeights;
 const TeacherKvCache = conversion.TeacherKvCache;
@@ -136,7 +137,7 @@ fn writeLinearF32At(
 }
 
 fn loadSafetensorsCheckedF32(
-    sf: *const SafetensorsFile,
+    sf: anytype,
     name: []const u8,
     expected_shape: []const usize,
     scratch_f32: []f32,
@@ -239,16 +240,36 @@ pub const VanillaMetalWeights = struct {
         defer allocator.free(cfg_bytes);
         const cfg = try TeacherConfig.parseConfigJson(allocator, cfg_bytes);
 
-        var sf = try SafetensorsFile.openFile(allocator, dir, io, "model.safetensors");
-        defer sf.deinit();
+        var ssf = try ShardedSafetensors.openDir(allocator, dir, io);
+        defer ssf.deinit();
 
-        return uploadFromSafetensors(allocator, device, &sf, cfg, precision);
+        return uploadFromShardedSafetensors(allocator, device, &ssf, cfg, precision);
     }
 
     pub fn uploadFromSafetensors(
         allocator: std.mem.Allocator,
         device: *Device,
         sf: *const SafetensorsFile,
+        cfg: TeacherConfig,
+        precision: WeightPrecision,
+    ) !VanillaMetalWeights {
+        return uploadFromStore(allocator, device, sf, cfg, precision);
+    }
+
+    pub fn uploadFromShardedSafetensors(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        ssf: *const ShardedSafetensors,
+        cfg: TeacherConfig,
+        precision: WeightPrecision,
+    ) !VanillaMetalWeights {
+        return uploadFromStore(allocator, device, ssf, cfg, precision);
+    }
+
+    fn uploadFromStore(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        sf: anytype,
         cfg: TeacherConfig,
         precision: WeightPrecision,
     ) !VanillaMetalWeights {
@@ -645,6 +666,7 @@ fn encodeVanillaLayer(
     lin: LinearCtx,
     enc: *ComputeEncoder,
     cfg: TransformerLayerConfig,
+    apply_rope: bool,
     weights: MetalTransformerLayerWeights,
     scratch: TransformerScratchBuffers,
     kv_cache: KvCacheBuffers,
@@ -714,24 +736,41 @@ fn encodeVanillaLayer(
     if (kv_cache.precision == .i8) {
         const ks = kv_cache.k_scales orelse return error.InvalidTransferRange;
         const vs = kv_cache.v_scales orelse return error.InvalidTransferRange;
-        try kernels.encodeRopeQkKvAppendI8(
-            enc,
-            scratch.q,
-            scratch.k,
-            scratch.v,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            ks,
-            vs,
-            seq_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            pos_offset,
-            cache_offset,
-            kv_cache.max_seq,
-            cfg.rope_theta,
-        );
+        if (apply_rope) {
+            try kernels.encodeRopeQkKvAppendI8(
+                enc,
+                scratch.q,
+                scratch.k,
+                scratch.v,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                ks,
+                vs,
+                seq_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                pos_offset,
+                cache_offset,
+                kv_cache.max_seq,
+                cfg.rope_theta,
+            );
+        } else {
+            try kernels.encodeKvCacheAppendI8(
+                enc,
+                scratch.k,
+                scratch.v,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                ks,
+                vs,
+                seq_len,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+                kv_cache.max_seq,
+            );
+        }
         enc.memoryBarrier();
         if (splitk_splits > 1) {
             try kernels.encodeCausalSdpaSplitKKvI8(
@@ -770,22 +809,37 @@ fn encodeVanillaLayer(
         }
         enc.memoryBarrier();
     } else {
-        try kernels.encodeRopeQkKvAppend(
-            enc,
-            scratch.q,
-            scratch.k,
-            scratch.v,
-            kv_cache.k_cache,
-            kv_cache.v_cache,
-            seq_len,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            pos_offset,
-            cache_offset,
-            kv_cache.max_seq,
-            cfg.rope_theta,
-        );
+        if (apply_rope) {
+            try kernels.encodeRopeQkKvAppend(
+                enc,
+                scratch.q,
+                scratch.k,
+                scratch.v,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                seq_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                pos_offset,
+                cache_offset,
+                kv_cache.max_seq,
+                cfg.rope_theta,
+            );
+        } else {
+            try kernels.encodeKvCacheAppend(
+                enc,
+                scratch.k,
+                scratch.v,
+                kv_cache.k_cache,
+                kv_cache.v_cache,
+                seq_len,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cache_offset,
+                kv_cache.max_seq,
+            );
+        }
         enc.memoryBarrier();
         if (splitk_splits > 1) {
             try kernels.encodeCausalSdpaSplitK(
@@ -1078,6 +1132,7 @@ pub const VanillaMetalSession = struct {
                         lin,
                         &enc,
                         layer_cfg,
+                        cfg.layerUsesRope(li),
                         self.weights.layerWeights(li),
                         scratch,
                         kv_bufs,
@@ -1193,6 +1248,7 @@ pub const VanillaMetalSession = struct {
                 lin,
                 enc,
                 layer_cfg,
+                cfg.layerUsesRope(li),
                 self.weights.layerWeights(li),
                 scratch,
                 kv_bufs,
@@ -1313,7 +1369,7 @@ pub const VanillaMetalSession = struct {
                         const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
                         const layer_out = if (li % 2 == 0) h_a else h_b;
                         const kv_bufs = try self.kv_cache.layerBuffers(li);
-                        try encodeVanillaLayer(lin, &enc, layer_cfg, self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, chunk_len, offset, offset);
+                        try encodeVanillaLayer(lin, &enc, layer_cfg, cfg.layerUsesRope(li), self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, chunk_len, offset, offset);
                     }
 
                     const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;
@@ -1451,7 +1507,7 @@ pub const VanillaMetalSession = struct {
                     const layer_in = if (li == 0) h_in else if (li % 2 == 1) h_a else h_b;
                     const layer_out = if (li % 2 == 0) h_a else h_b;
                     const kv_bufs = try self.kv_cache.layerBuffers(li);
-                    try encodeVanillaLayer(lin, &enc, layer_cfg, self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, seq_len, 0, 0);
+                    try encodeVanillaLayer(lin, &enc, layer_cfg, cfg.layerUsesRope(li), self.weights.layerWeights(li), scratch, kv_bufs, layer_in, layer_out, seq_len, 0, 0);
                 }
 
                 const last_h = if (cfg.n_layers % 2 == 1) h_a else h_b;

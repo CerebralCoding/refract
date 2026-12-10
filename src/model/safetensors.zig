@@ -23,6 +23,10 @@ pub const SafetensorsError = error{
     TensorNotFound,
     OutputLengthMismatch,
     UnsupportedConversion,
+    InvalidIndexJson,
+    MissingShard,
+    InvalidShardPath,
+    ShardTensorMismatch,
 };
 
 pub const DType = enum {
@@ -373,5 +377,212 @@ pub const SafetensorsFile = struct {
             },
             .i8, .u8, .i32, .i64 => return error.UnsupportedConversion,
         }
+    }
+};
+
+fn isSafeShardFilename(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return false;
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Unified pure-Zig reader for single-file (`model.safetensors`) OR multi-shard
+/// Hugging Face safetensors directories (`model.safetensors.index.json` +
+/// `model-00001-of-0000N.safetensors`), preserving chunked `>2 GiB` macOS file I/O.
+pub const ShardedSafetensors = struct {
+    pub const OpenDirError = SafetensorsFile.OpenError ||
+        checkpoint.ReadFileChunkedError ||
+        std.Io.Dir.ReadFileAllocError;
+
+    allocator: std.mem.Allocator,
+    shards: []SafetensorsFile,
+    tensor_to_shard: std.StringHashMap(usize),
+
+    /// Wraps a single already-opened `SafetensorsFile`, taking ownership on success.
+    pub fn fromSingleOwned(allocator: std.mem.Allocator, sf: SafetensorsFile) SafetensorsFile.OpenError!ShardedSafetensors {
+        const shards = try allocator.alloc(SafetensorsFile, 1);
+        errdefer allocator.free(shards);
+        shards[0] = sf;
+
+        var tensor_to_shard = std.StringHashMap(usize).init(allocator);
+        errdefer tensor_to_shard.deinit();
+        try tensor_to_shard.ensureTotalCapacity(@intCast(shards[0].entries.len));
+
+        for (shards[0].entries) |entry| {
+            const gop = try tensor_to_shard.getOrPut(entry.name);
+            if (gop.found_existing) return error.DuplicateTensor;
+            gop.value_ptr.* = 0;
+        }
+
+        return .{
+            .allocator = allocator,
+            .shards = shards,
+            .tensor_to_shard = tensor_to_shard,
+        };
+    }
+
+    /// Opens a single `.safetensors` file as a 1-shard `ShardedSafetensors`.
+    pub fn openSingleFile(
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+        io: std.Io,
+        sub_path: []const u8,
+    ) OpenDirError!ShardedSafetensors {
+        var sf = try SafetensorsFile.openFile(allocator, dir, io, sub_path);
+        errdefer sf.deinit();
+        return fromSingleOwned(allocator, sf);
+    }
+
+    /// Opens a multi-shard Hugging Face directory via `index_sub_path` (e.g. `model.safetensors.index.json`).
+    /// Strictly validates index JSON, shard filenames (no path traversal), shard existence,
+    /// non-duplicate tensor names, and exact tensor presence in its declared shard.
+    pub fn openIndexFile(
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+        io: std.Io,
+        index_sub_path: []const u8,
+    ) OpenDirError!ShardedSafetensors {
+        const index_bytes = try dir.readFileAlloc(io, index_sub_path, allocator, .unlimited);
+        defer allocator.free(index_bytes);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, index_bytes, .{
+            .duplicate_field_behavior = .@"error",
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.DuplicateField => return error.DuplicateTensor,
+            else => return error.InvalidIndexJson,
+        };
+        defer parsed.deinit();
+
+        const root = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return error.InvalidIndexJson,
+        };
+        const weight_map_val = root.get("weight_map") orelse return error.InvalidIndexJson;
+        const weight_map = switch (weight_map_val) {
+            .object => |obj| obj,
+            else => return error.InvalidIndexJson,
+        };
+        if (weight_map.count() == 0) return error.InvalidIndexJson;
+
+        // Collect unique shard filenames deterministically.
+        var shard_name_set = std.StringHashMap(void).init(allocator);
+        defer shard_name_set.deinit();
+        var shard_names: std.ArrayList([]const u8) = .empty;
+        defer shard_names.deinit(allocator);
+
+        var map_it = weight_map.iterator();
+        while (map_it.next()) |kv| {
+            const tensor_name = kv.key_ptr.*;
+            if (tensor_name.len == 0) return error.InvalidIndexJson;
+            const shard_file = switch (kv.value_ptr.*) {
+                .string => |s| s,
+                else => return error.InvalidIndexJson,
+            };
+            if (!isSafeShardFilename(shard_file)) return error.InvalidShardPath;
+            const gop = try shard_name_set.getOrPut(shard_file);
+            if (!gop.found_existing) {
+                try shard_names.append(allocator, shard_file);
+            }
+        }
+        std.mem.sort([]const u8, shard_names.items, {}, strLessThan);
+
+        var shard_idx_by_name = std.StringHashMap(usize).init(allocator);
+        defer shard_idx_by_name.deinit();
+        try shard_idx_by_name.ensureTotalCapacity(@intCast(shard_names.items.len));
+        for (shard_names.items, 0..) |sname, si| {
+            try shard_idx_by_name.put(sname, si);
+        }
+
+        const shards = try allocator.alloc(SafetensorsFile, shard_names.items.len);
+        var loaded_shards: usize = 0;
+        errdefer {
+            for (shards[0..loaded_shards]) |*s| s.deinit();
+            allocator.free(shards);
+        }
+
+        for (shard_names.items, 0..) |sname, si| {
+            shards[si] = SafetensorsFile.openFile(allocator, dir, io, sname) catch |err| switch (err) {
+                error.FileNotFound => return error.MissingShard,
+                else => return err,
+            };
+            loaded_shards += 1;
+        }
+
+        var tensor_to_shard = std.StringHashMap(usize).init(allocator);
+        errdefer tensor_to_shard.deinit();
+        try tensor_to_shard.ensureTotalCapacity(@intCast(weight_map.count()));
+
+        var verify_it = weight_map.iterator();
+        while (verify_it.next()) |kv| {
+            const tensor_name = kv.key_ptr.*;
+            const shard_file = kv.value_ptr.*.string;
+            const si = shard_idx_by_name.get(shard_file) orelse return error.InvalidIndexJson;
+            const info = shards[si].findTensor(tensor_name) orelse return error.ShardTensorMismatch;
+            const gop = try tensor_to_shard.getOrPut(info.name);
+            if (gop.found_existing) return error.DuplicateTensor;
+            gop.value_ptr.* = si;
+        }
+
+        return .{
+            .allocator = allocator,
+            .shards = shards,
+            .tensor_to_shard = tensor_to_shard,
+        };
+    }
+
+    /// Opens EITHER a multi-shard directory (`model.safetensors.index.json`) OR a single-file
+    /// directory (`model.safetensors`).
+    pub fn openDir(
+        allocator: std.mem.Allocator,
+        dir: std.Io.Dir,
+        io: std.Io,
+    ) OpenDirError!ShardedSafetensors {
+        return openIndexFile(allocator, dir, io, "model.safetensors.index.json") catch |err| switch (err) {
+            error.FileNotFound => return openSingleFile(allocator, dir, io, "model.safetensors"),
+            else => return err,
+        };
+    }
+
+    pub fn deinit(self: *ShardedSafetensors) void {
+        self.tensor_to_shard.deinit();
+        for (self.shards) |*s| s.deinit();
+        self.allocator.free(self.shards);
+        self.shards = &.{};
+    }
+
+    pub fn shardCount(self: *const ShardedSafetensors) usize {
+        return self.shards.len;
+    }
+
+    pub fn tensorCount(self: *const ShardedSafetensors) usize {
+        return self.tensor_to_shard.count();
+    }
+
+    pub fn findTensor(self: *const ShardedSafetensors, name: []const u8) ?*const TensorInfo {
+        const si = self.tensor_to_shard.get(name) orelse return null;
+        return self.shards[si].findTensor(name);
+    }
+
+    /// Returns a zero-copy byte slice directly into the owning shard's payload section.
+    pub fn tensorBytes(self: *const ShardedSafetensors, name: []const u8) SafetensorsError![]const u8 {
+        const si = self.tensor_to_shard.get(name) orelse return error.TensorNotFound;
+        return self.shards[si].tensorBytes(name);
+    }
+
+    /// Decodes a floating-point tensor (`F32`, `BF16`, or `F16`) into caller-provided `out_f32`.
+    pub fn copyTensorAsF32(self: *const ShardedSafetensors, name: []const u8, out_f32: []f32) SafetensorsError!void {
+        const si = self.tensor_to_shard.get(name) orelse return error.TensorNotFound;
+        return self.shards[si].copyTensorAsF32(name, out_f32);
     }
 };

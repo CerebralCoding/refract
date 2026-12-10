@@ -7,6 +7,9 @@ const training = @import("../training/mod.zig");
 const HostTensor = core.HostTensor;
 const TransformerLayerWeights = photon.TransformerLayerWeights;
 const SafetensorsFile = model.SafetensorsFile;
+const ShardedSafetensors = model.ShardedSafetensors;
+
+pub const MAX_TEACHER_LAYERS: usize = 128;
 
 pub const TeacherError = error{
     InvalidConfigJson,
@@ -44,6 +47,29 @@ pub const TeacherConfig = struct {
     tie_word_embeddings: bool = true,
     bos_token_id: u32 = 0,
     eos_token_id: u32 = 0,
+    /// Optional periodic NoPE interval (e.g. `4` for SmolLM3 where every 4th layer skips RoPE; `0` = all RoPE).
+    no_rope_layer_interval: usize = 0,
+    /// Per-layer RoPE mask (`true` = apply RoPE, `false` = NoPE / skip RoPE), matching HuggingFace `SmolLM3Config.no_rope_layers`.
+    use_rope_layer: [MAX_TEACHER_LAYERS]bool = @splat(true),
+
+    /// Returns whether teacher layer `layer_idx` applies RoPE (`true`) or NoPE (`false`).
+    pub fn layerUsesRope(self: *const TeacherConfig, layer_idx: usize) bool {
+        if (layer_idx < MAX_TEACHER_LAYERS) {
+            return self.use_rope_layer[layer_idx];
+        }
+        if (self.no_rope_layer_interval > 0) {
+            return ((layer_idx + 1) % self.no_rope_layer_interval) != 0;
+        }
+        return true;
+    }
+
+    /// Returns true if any layer in `0..self.n_layers` disables RoPE (NoPE).
+    pub fn hasNoRopeLayers(self: *const TeacherConfig) bool {
+        for (0..self.n_layers) |li| {
+            if (!self.layerUsesRope(li)) return true;
+        }
+        return false;
+    }
 
     /// Canonical `HuggingFaceTB/SmolLM2-135M` configuration (`93efa2f097d58c2a74874c7e644dbc9b0cee75a2`).
     pub fn smolLm2_135M() TeacherConfig {
@@ -102,6 +128,33 @@ pub const TeacherConfig = struct {
         };
     }
 
+    /// Canonical `HuggingFaceTB/SmolLM3-3B` configuration (`a07cc9a04f16550a088caea529712d1d335b0ac1`).
+    /// 36 layers with 3:1 RoPE/NoPE (`no_rope_layer_interval = 4`, NoPE at layers 3, 7, ..., 35),
+    /// `16:4` GQA, `head_dim = 128`, `V = 128,256`, `rope_theta = 5,000,000`, `rms_norm_eps = 1e-6`.
+    pub fn smolLm3_3B() TeacherConfig {
+        var mask: [MAX_TEACHER_LAYERS]bool = @splat(true);
+        for (0..36) |li| {
+            mask[li] = ((li + 1) % 4) != 0;
+        }
+        return .{
+            .vocab_size = 128256,
+            .d_model = 2048,
+            .d_ff = 11008,
+            .n_heads = 16,
+            .n_kv_heads = 4,
+            .head_dim = 128,
+            .n_layers = 36,
+            .rope_theta = 5000000.0,
+            .norm_eps = 1e-6,
+            .max_position_embeddings = 65536,
+            .tie_word_embeddings = true,
+            .bos_token_id = 128000,
+            .eos_token_id = 128012,
+            .no_rope_layer_interval = 4,
+            .use_rope_layer = mask,
+        };
+    }
+
     pub fn matchesGeometry(self: *const TeacherConfig, other: TeacherConfig) bool {
         return self.vocab_size == other.vocab_size and
             self.d_model == other.d_model and
@@ -122,6 +175,10 @@ pub const TeacherConfig = struct {
 
     pub fn isSmolLm2_1_7B(self: *const TeacherConfig) bool {
         return self.matchesGeometry(smolLm2_1_7B());
+    }
+
+    pub fn isSmolLm3_3B(self: *const TeacherConfig) bool {
+        return self.matchesGeometry(smolLm3_3B());
     }
 
     pub fn validate(self: *const TeacherConfig) TeacherError!void {
@@ -173,7 +230,9 @@ pub const TeacherConfig = struct {
 
         if (root.get("model_type")) |mt| {
             switch (mt) {
-                .string => |s| if (!std.mem.eql(u8, s, "llama")) return error.UnsupportedArchitecture,
+                .string => |s| if (!std.mem.eql(u8, s, "llama") and !std.mem.eql(u8, s, "smollm3")) {
+                    return error.UnsupportedArchitecture;
+                },
                 else => return error.InvalidConfigJson,
             }
         }
@@ -251,10 +310,43 @@ pub const TeacherConfig = struct {
             @intCast(jsonUsize(v) orelse 0)
         else
             0;
-        const eos_id: u32 = if (root.get("eos_token_id")) |v|
-            @intCast(jsonUsize(v) orelse 0)
-        else
-            0;
+        const eos_id: u32 = if (root.get("eos_token_id")) |v| switch (v) {
+            .array => |arr| if (arr.items.len > 0) @intCast(jsonUsize(arr.items[0]) orelse 0) else 0,
+            else => @intCast(jsonUsize(v) orelse 0),
+        } else 0;
+
+        const no_rope_interval: usize = if (root.get("no_rope_layer_interval")) |nri| switch (nri) {
+            .null => 0,
+            else => jsonUsize(nri) orelse return error.InvalidConfigJson,
+        } else 0;
+
+        var use_rope_layer: [MAX_TEACHER_LAYERS]bool = @splat(true);
+        if (root.get("no_rope_layers")) |nrl| {
+            switch (nrl) {
+                .null => {
+                    if (no_rope_interval > 0) {
+                        for (0..@min(n_layers, MAX_TEACHER_LAYERS)) |li| {
+                            use_rope_layer[li] = ((li + 1) % no_rope_interval) != 0;
+                        }
+                    }
+                },
+                .array => |arr| {
+                    if (arr.items.len != n_layers or n_layers > MAX_TEACHER_LAYERS) {
+                        return error.InvalidConfigJson;
+                    }
+                    for (arr.items, 0..) |item, li| {
+                        const flag = jsonUsize(item) orelse return error.InvalidConfigJson;
+                        if (flag > 1) return error.InvalidConfigJson;
+                        use_rope_layer[li] = (flag != 0);
+                    }
+                },
+                else => return error.InvalidConfigJson,
+            }
+        } else if (no_rope_interval > 0) {
+            for (0..@min(n_layers, MAX_TEACHER_LAYERS)) |li| {
+                use_rope_layer[li] = ((li + 1) % no_rope_interval) != 0;
+            }
+        }
 
         const cfg = TeacherConfig{
             .vocab_size = vocab_size,
@@ -270,6 +362,8 @@ pub const TeacherConfig = struct {
             .tie_word_embeddings = tie_emb,
             .bos_token_id = bos_id,
             .eos_token_id = eos_id,
+            .no_rope_layer_interval = no_rope_interval,
+            .use_rope_layer = use_rope_layer,
         };
         try cfg.validate();
         return cfg;
@@ -703,15 +797,33 @@ pub const TeacherWeights = struct {
         sf: *const SafetensorsFile,
         cfg: TeacherConfig,
     ) Error!TeacherWeights {
+        return loadFromStore(allocator, sf, cfg);
+    }
+
+    /// Loads exact FP32 weights (converting `BF16`/`F16`/`F32`) from a single-file or multi-shard
+    /// Hugging Face `ShardedSafetensors` bundle.
+    pub fn loadFromShardedSafetensors(
+        allocator: std.mem.Allocator,
+        ssf: *const ShardedSafetensors,
+        cfg: TeacherConfig,
+    ) Error!TeacherWeights {
+        return loadFromStore(allocator, ssf, cfg);
+    }
+
+    fn loadFromStore(
+        allocator: std.mem.Allocator,
+        store: anytype,
+        cfg: TeacherConfig,
+    ) Error!TeacherWeights {
         var w = try allocZeroed(allocator, cfg);
         errdefer w.deinit();
 
-        try loadCheckedTensor(sf, "model.embed_tokens.weight", &w.embed_tokens);
-        try loadCheckedTensor(sf, "model.norm.weight", &w.final_norm);
+        try loadCheckedTensor(store, "model.embed_tokens.weight", &w.embed_tokens);
+        try loadCheckedTensor(store, "model.norm.weight", &w.final_norm);
 
         if (w.lm_head) |*h| {
-            if (sf.findTensor("lm_head.weight") != null) {
-                try loadCheckedTensor(sf, "lm_head.weight", h);
+            if (store.findTensor("lm_head.weight") != null) {
+                try loadCheckedTensor(store, "lm_head.weight", h);
             } else {
                 const src = try w.embed_tokens.asSliceConst(f32);
                 const dst = try h.asSliceMut(f32);
@@ -721,26 +833,26 @@ pub const TeacherWeights = struct {
 
         var name_buf: [128]u8 = undefined;
         for (w.layers, 0..) |*layer, i| {
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.input_layernorm.weight", i), &layer.attn_norm);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", i), &layer.w_q);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.self_attn.k_proj.weight", i), &layer.w_k);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.self_attn.v_proj.weight", i), &layer.w_v);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", i), &layer.w_o);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.post_attention_layernorm.weight", i), &layer.ffn_norm);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.mlp.gate_proj.weight", i), &layer.w_gate);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.mlp.up_proj.weight", i), &layer.w_up);
-            try loadCheckedTensor(sf, fmtName(&name_buf, "model.layers.{d}.mlp.down_proj.weight", i), &layer.w_down);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.input_layernorm.weight", i), &layer.attn_norm);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", i), &layer.w_q);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.k_proj.weight", i), &layer.w_k);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.v_proj.weight", i), &layer.w_v);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.self_attn.o_proj.weight", i), &layer.w_o);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.post_attention_layernorm.weight", i), &layer.ffn_norm);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.mlp.gate_proj.weight", i), &layer.w_gate);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.mlp.up_proj.weight", i), &layer.w_up);
+            try loadCheckedTensor(store, fmtName(&name_buf, "model.layers.{d}.mlp.down_proj.weight", i), &layer.w_down);
         }
 
         return w;
     }
 
-    /// Loads `config.json` and `model.safetensors` from a Hugging Face cache directory.
+    /// Loads `config.json` and single or sharded `.safetensors` weights from a Hugging Face cache directory.
     pub fn loadFromDir(
         allocator: std.mem.Allocator,
         io: std.Io,
         dir_path: []const u8,
-    ) (Error || std.Io.Dir.OpenError || std.Io.Dir.ReadFileAllocError || model.ReadFileChunkedError)!TeacherWeights {
+    ) (Error || std.Io.Dir.OpenError || ShardedSafetensors.OpenDirError)!TeacherWeights {
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
         defer dir.close(io);
 
@@ -748,10 +860,10 @@ pub const TeacherWeights = struct {
         defer allocator.free(cfg_bytes);
         const cfg = try TeacherConfig.parseConfigJson(allocator, cfg_bytes);
 
-        var sf = try SafetensorsFile.openFile(allocator, dir, io, "model.safetensors");
-        defer sf.deinit();
+        var ssf = try ShardedSafetensors.openDir(allocator, dir, io);
+        defer ssf.deinit();
 
-        return loadFromSafetensors(allocator, &sf, cfg);
+        return loadFromShardedSafetensors(allocator, &ssf, cfg);
     }
 };
 
@@ -759,7 +871,7 @@ fn fmtName(buf: *[128]u8, comptime fmt: []const u8, layer_idx: usize) []const u8
     return std.fmt.bufPrint(buf, fmt, .{layer_idx}) catch unreachable;
 }
 
-fn loadCheckedTensor(sf: *const SafetensorsFile, name: []const u8, dst: *HostTensor) Error!void {
+fn loadCheckedTensor(sf: anytype, name: []const u8, dst: *HostTensor) Error!void {
     const info = sf.findTensor(name) orelse return error.TensorNotFound;
     const expected_dims = dst.desc.shape.slice();
     if (info.shape.len != expected_dims.len) return error.ShapeMismatch;
@@ -778,6 +890,7 @@ fn loadCheckedTensor(sf: *const SafetensorsFile, name: []const u8, dst: *HostTen
 fn teacherLayerForward(
     cfg: *const TeacherConfig,
     layer: *const TransformerLayerWeights,
+    apply_rope: bool,
     h: []f32,
     normed: []f32,
     q_buf: []f32,
@@ -803,8 +916,10 @@ fn teacherLayerForward(
     linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_buf, num_threads);
     linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf, num_threads);
 
-    training.autograd.applyRopeForwardInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
-    training.autograd.applyRopeForwardInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+    if (apply_rope) {
+        training.autograd.applyRopeForwardInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, 0, cfg.rope_theta);
+        training.autograd.applyRopeForwardInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, 0, cfg.rope_theta);
+    }
 
     for (0..seq_len) |q_pos| {
         for (0..cfg.n_heads) |head| {
@@ -904,6 +1019,7 @@ pub fn forwardLogitsWithCapture(
         try teacherLayerForward(
             cfg,
             layer,
+            cfg.layerUsesRope(li),
             h,
             normed,
             q_buf,
@@ -1136,8 +1252,10 @@ pub fn teacherCachedStep(
         linearForwardParallel(normed, try layer.w_k.asSliceConst(f32), null, seq_len, d, kv_dim, k_buf, num_threads);
         linearForwardParallel(normed, try layer.w_v.asSliceConst(f32), null, seq_len, d, kv_dim, v_buf, num_threads);
 
-        training.autograd.applyRopeForwardInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
-        training.autograd.applyRopeForwardInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+        if (cfg.layerUsesRope(li)) {
+            training.autograd.applyRopeForwardInPlace(q_buf, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+            training.autograd.applyRopeForwardInPlace(k_buf, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta);
+        }
 
         const lk = kv_cache.layerK(li);
         const lv = kv_cache.layerV(li);

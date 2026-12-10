@@ -255,6 +255,7 @@ pub const TrainKernelLib = struct {
     batched_rope_f32: Pipeline,
     residual_add_save_f32: Pipeline,
     batched_causal_attn_fwd_f32: Pipeline,
+    batched_causal_attn_fwd_d128_f32: Pipeline,
     batched_causal_attn_bwd_dq_f32: Pipeline,
     batched_causal_attn_bwd_dkv_f32: Pipeline,
     cross_entropy_topk_kl_f32: Pipeline,
@@ -320,6 +321,9 @@ pub const TrainKernelLib = struct {
 
         var batched_causal_attn_fwd_f32 = try library.createPipeline("batched_causal_attn_fwd_f32");
         errdefer batched_causal_attn_fwd_f32.deinit();
+
+        var batched_causal_attn_fwd_d128_f32 = try library.createPipeline("batched_causal_attn_fwd_d128_f32");
+        errdefer batched_causal_attn_fwd_d128_f32.deinit();
 
         var batched_causal_attn_bwd_dq_f32 = try library.createPipeline("batched_causal_attn_bwd_dq_f32");
         errdefer batched_causal_attn_bwd_dq_f32.deinit();
@@ -420,6 +424,7 @@ pub const TrainKernelLib = struct {
             .batched_rope_f32 = batched_rope_f32,
             .residual_add_save_f32 = residual_add_save_f32,
             .batched_causal_attn_fwd_f32 = batched_causal_attn_fwd_f32,
+            .batched_causal_attn_fwd_d128_f32 = batched_causal_attn_fwd_d128_f32,
             .batched_causal_attn_bwd_dq_f32 = batched_causal_attn_bwd_dq_f32,
             .batched_causal_attn_bwd_dkv_f32 = batched_causal_attn_bwd_dkv_f32,
             .cross_entropy_topk_kl_f32 = cross_entropy_topk_kl_f32,
@@ -471,6 +476,7 @@ pub const TrainKernelLib = struct {
         self.cross_entropy_topk_kl_f32.deinit();
         self.batched_causal_attn_bwd_dkv_f32.deinit();
         self.batched_causal_attn_bwd_dq_f32.deinit();
+        self.batched_causal_attn_fwd_d128_f32.deinit();
         self.batched_causal_attn_fwd_f32.deinit();
         self.residual_add_save_f32.deinit();
         self.batched_rope_f32.deinit();
@@ -878,6 +884,15 @@ pub const TrainKernelLib = struct {
             const grid_x = divCeilU64(@intCast(seq_len), 32);
             try enc.dispatchThreadgroups(
                 &self.batched_causal_attn_fwd_f32,
+                .{ grid_x, @intCast(n_heads), @intCast(num_seqs) },
+                .{ 128, 1, 1 },
+                &.{ q_rot.binding(0), k_rot.binding(1), v_buf.binding(2), ctx_buf.binding(3), probs_slice.binding(4) },
+                &.{BytesBinding.fromValue(BatchedAttnParams, &params, 5)},
+            );
+        } else if (head_dim <= 128) {
+            const grid_x = divCeilU64(@intCast(seq_len), 32);
+            try enc.dispatchThreadgroups(
+                &self.batched_causal_attn_fwd_d128_f32,
                 .{ grid_x, @intCast(n_heads), @intCast(num_seqs) },
                 .{ 128, 1, 1 },
                 &.{ q_rot.binding(0), k_rot.binding(1), v_buf.binding(2), ctx_buf.binding(3), probs_slice.binding(4) },
