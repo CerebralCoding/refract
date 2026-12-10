@@ -98,6 +98,7 @@ pub const ParityOpts = struct {
 pub const ServeOpts = struct {
     model_path: []const u8,
     tokenizer_path: ?[]const u8 = null,
+    chat_template_path: ?[]const u8 = null,
     host: []const u8 = serve.server.DEFAULT_HOST,
     port: u16 = serve.server.DEFAULT_PORT,
     model_id: ?[]const u8 = null,
@@ -109,6 +110,13 @@ pub const ServeOpts = struct {
     /// Default ON for `serve` so continuous prefill & multi-turn tool loops work indefinitely.
     keep_lower_encoders: bool = true,
     sparse_recall_k: ?u32 = null,
+    api_key: ?[]const u8 = null,
+    api_key_env: ?[]const u8 = null,
+    api_key_file: ?[]const u8 = null,
+    api_key_strict: bool = false,
+    /// Stall timeout in seconds of token silence (default: 300s).
+    timeout_secs: u64 = 300,
+    enable_metrics: bool = true,
 };
 
 pub const ChatOpts = serve.ChatOpts;
@@ -348,6 +356,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const tok_path = try nextValue(args, &i);
                 if (tok_path.len == 0) return error.InvalidArgument;
                 opts.tokenizer_path = tok_path;
+            } else if (std.mem.eql(u8, flag, "--chat-template")) {
+                const ct_path = try nextValue(args, &i);
+                if (ct_path.len == 0) return error.InvalidArgument;
+                opts.chat_template_path = ct_path;
             } else if (std.mem.eql(u8, flag, "--host")) {
                 const h = try nextValue(args, &i);
                 if (h.len == 0) return error.InvalidArgument;
@@ -383,10 +395,36 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
                 if (val > photon.MAX_SPARSE_RECALL_K) return error.InvalidArgument;
                 opts.sparse_recall_k = val;
+            } else if (std.mem.eql(u8, flag, "--api-key")) {
+                const k = try nextValue(args, &i);
+                if (k.len == 0) return error.InvalidArgument;
+                opts.api_key = k;
+            } else if (std.mem.eql(u8, flag, "--api-key-env")) {
+                const env_name = try nextValue(args, &i);
+                if (env_name.len == 0) return error.InvalidArgument;
+                opts.api_key_env = env_name;
+            } else if (std.mem.eql(u8, flag, "--api-key-file")) {
+                const fpath = try nextValue(args, &i);
+                if (fpath.len == 0) return error.InvalidArgument;
+                opts.api_key_file = fpath;
+            } else if (std.mem.eql(u8, flag, "--api-key-strict")) {
+                opts.api_key_strict = true;
+            } else if (std.mem.eql(u8, flag, "--timeout")) {
+                const raw = try nextValue(args, &i);
+                opts.timeout_secs = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--metrics")) {
+                opts.enable_metrics = true;
+            } else if (std.mem.eql(u8, flag, "--no-metrics")) {
+                opts.enable_metrics = false;
             } else {
                 return error.InvalidArgument;
             }
         }
+        var key_sources: usize = 0;
+        if (opts.api_key != null) key_sources += 1;
+        if (opts.api_key_env != null) key_sources += 1;
+        if (opts.api_key_file != null) key_sources += 1;
+        if (key_sources > 1) return error.InvalidArgument;
         opts.model_path = model_path orelse return error.MissingArgument;
         return .{ .serve = opts };
     }
@@ -403,6 +441,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const tok_path = try nextValue(args, &i);
                 if (tok_path.len == 0) return error.InvalidArgument;
                 opts.tokenizer_path = tok_path;
+            } else if (std.mem.eql(u8, flag, "--chat-template")) {
+                const ct_path = try nextValue(args, &i);
+                if (ct_path.len == 0) return error.InvalidArgument;
+                opts.chat_template_path = ct_path;
             } else if (std.mem.eql(u8, flag, "--system")) {
                 opts.system_prompt = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--tools")) {
@@ -508,13 +550,15 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --release-lower-encoders --sparse-recall-k <K>
         \\
         \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling):
-        \\  --tokenizer <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
+        \\  --tokenizer <path> --chat-template <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
         \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
         \\  --max-concurrency <N> --max-context <N> --prefix-cache-entries <N>
         \\  --keep-lower-encoders (default ON) --sparse-recall-k <K>
+        \\  --api-key <key> | --api-key-env <VAR> | --api-key-file <path> [--api-key-strict]
+        \\  --timeout <secs> (stall timeout, default: 300) --metrics / --no-metrics
         \\
         \\Chat options (Interactive REPL & --demo-tools):
-        \\  --tokenizer <path> --system <text> --tools --demo-tools
+        \\  --tokenizer <path> --chat-template <path> --system <text> --tools --demo-tools
         \\  --quant <f32|i8|i8-nax16> --kv-quant <f32|i8> --max-tokens <N> --max-context <N>
         \\  --seed <S> --temp <T> --top-k <K> --top-p <P>
         \\
@@ -1566,6 +1610,34 @@ fn defaultModelIdFromPath(path: []const u8) []const u8 {
     return if (base.len > 0) base else "refract-local";
 }
 
+pub fn resolveChatTemplate(
+    allocator: std.mem.Allocator,
+    dir: Io.Dir,
+    io: Io,
+    explicit_path: ?[]const u8,
+    tokenizer_path: ?[]const u8,
+) !?serve.ChatTemplate {
+    if (explicit_path) |path| {
+        return try serve.ChatTemplate.loadFromFile(allocator, dir, io, path);
+    }
+    if (tokenizer_path) |tok_path| {
+        if (try serve.ChatTemplate.autoDiscoverForTokenizer(allocator, dir, io, tok_path)) |tmpl| {
+            return tmpl;
+        }
+        // Fallback: check sibling `hf_model_api.json` (used by local HF cache snapshots).
+        const parent = std.fs.path.dirname(tok_path);
+        const api_path = if (parent) |p|
+            if (p.len > 0) try std.fmt.allocPrint(allocator, "{s}/hf_model_api.json", .{p}) else try allocator.dupe(u8, "hf_model_api.json")
+        else
+            try allocator.dupe(u8, "hf_model_api.json");
+        defer allocator.free(api_path);
+        if (serve.ChatTemplate.loadFromFile(allocator, dir, io, api_path)) |tmpl| {
+            return tmpl;
+        } else |_| {}
+    }
+    return null;
+}
+
 pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     // Use thread-safe malloc-backed allocator so per-request memory is reclaimed immediately.
     const alloc = std.heap.c_allocator;
@@ -1575,6 +1647,9 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
     var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, reader.meta().vocab_size, out);
     defer tok.deinit();
+
+    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
+    defer if (chat_tmpl) |*ct| ct.deinit();
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -1606,10 +1681,19 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .model_id = model_id,
         .max_concurrency = opts.max_concurrency,
         .max_context_tokens = max_ctx,
+        .stall_timeout_ms = opts.timeout_secs *| 1_000,
         .kv_precision = effective_kv_quant,
         .sparse_recall_top_k_override = opts.sparse_recall_k,
         .retain_encoder_for_multiturn = opts.keep_lower_encoders,
         .prefix_cache = .{ .max_entries = opts.prefix_cache_entries },
+        .chat_template = if (chat_tmpl) |*ct| ct else null,
+        .auth = .{
+            .api_key = opts.api_key,
+            .api_key_env = opts.api_key_env,
+            .api_key_file = opts.api_key_file,
+            .strict = opts.api_key_strict,
+        },
+        .enable_metrics = opts.enable_metrics,
         .borrowed_int8_kernels = if (int8_lib) |*ik| ik else null,
     });
     defer srv.deinit();
@@ -1618,7 +1702,7 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     try srv.startBackground();
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (model={s}, quant={s}, kv_quant={s}, max_concurrency={d}, prefix_cache={d}, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (model={s}, quant={s}, kv_quant={s}, max_concurrency={d}, prefix_cache={d}, jinja_template={}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -1627,6 +1711,10 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             effective_kv_quant.name(),
             opts.max_concurrency,
             opts.prefix_cache_entries,
+            chat_tmpl != null,
+            srv.auth.isEnabled(),
+            opts.enable_metrics,
+            opts.timeout_secs,
             device.info.name(),
         },
     );
@@ -1649,6 +1737,9 @@ pub fn runChat(io: Io, opts: ChatOpts, out: *Io.Writer) !void {
 
     var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, reader.meta().vocab_size, out);
     defer tok.deinit();
+
+    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
+    defer if (chat_tmpl) |*ct| ct.deinit();
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
@@ -1704,19 +1795,30 @@ pub fn runChat(io: Io, opts: ChatOpts, out: *Io.Writer) !void {
     defer session.deinit();
 
     if (opts.demo_tools) {
-        _ = try serve.runDemoToolsWorkflow(
+        _ = try serve.runDemoToolsWorkflowWithTemplate(
             alloc,
             io,
             &session,
             &tok,
             &vocab_table,
             &prefix_cache,
+            if (chat_tmpl) |*ct| ct else null,
             opts.system_prompt,
             opts.max_tokens,
             out,
         );
     } else {
-        try serve.runInteractiveRepl(alloc, io, &session, &tok, &vocab_table, &prefix_cache, opts, out);
+        try serve.runInteractiveReplWithTemplate(
+            alloc,
+            io,
+            &session,
+            &tok,
+            &vocab_table,
+            &prefix_cache,
+            if (chat_tmpl) |*ct| ct else null,
+            opts,
+            out,
+        );
     }
 }
 

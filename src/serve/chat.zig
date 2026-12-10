@@ -24,6 +24,7 @@ pub const BUILTIN_DEMO_TOOLS = [_]template.ToolDefinition{
 pub const ChatOpts = struct {
     model_path: []const u8,
     tokenizer_path: ?[]const u8 = null,
+    chat_template_path: ?[]const u8 = null,
     system_prompt: []const u8 = "You are Refract, a concise and helpful local AI assistant running on Apple Silicon.",
     enable_tools: bool = false,
     demo_tools: bool = false,
@@ -309,6 +310,7 @@ fn runSingleTurn(
     tokenizer: *const model.Tokenizer,
     vocab_table: *const json_mask.VocabByteTable,
     prefix_cache: *prefix_cache_mod.CoarsePrefixCache,
+    chat_template: ?*const template.ChatTemplate,
     history: []const OwnedMessage,
     tools: []const template.ToolDefinition,
     tool_choice: template.ToolChoice,
@@ -341,10 +343,13 @@ fn runSingleTurn(
         };
     }
 
-    var formatted = try template.formatChatPrompt(allocator, view_msgs, tools, tool_choice, true);
+    var formatted = try template.renderChatPrompt(allocator, view_msgs, tools, tool_choice, .{
+        .chat_template = chat_template,
+        .add_generation_prompt = true,
+    });
     defer formatted.deinit(allocator);
 
-    const prompt_ids = try tokenizer.encode(allocator, formatted.text);
+    const prompt_ids = try tokenizer.encodeWithSpans(allocator, formatted.text, formatted.spans, .{});
     defer allocator.free(prompt_ids);
 
     const cfg = &session.weights.config;
@@ -356,22 +361,41 @@ fn runSingleTurn(
     defer if (maybe_mask) |*m| m.deinit();
 
     const parse_tools = tools.len > 0 and tool_choice != .none;
+    const declared_names = try allocator.alloc([]const u8, tools.len);
+    defer allocator.free(declared_names);
+    const tool_specs = try allocator.alloc(json_mask.ToolConstraintSpec, tools.len);
+    defer allocator.free(tool_specs);
+    for (tools, 0..) |t, i| {
+        declared_names[i] = t.name;
+        tool_specs[i] = .{ .name = t.name, .parameters_json = t.parameters_json };
+    }
+
     if (parse_tools) {
         switch (tool_choice) {
             .required => {
-                const names = try allocator.alloc([]const u8, tools.len);
-                defer allocator.free(names);
-                for (tools, 0..) |t, i| names[i] = t.name;
-                maybe_mask = try json_mask.ConstrainedJsonMask.init(allocator, vocab_table, .tool_call_required, names, max_tokens);
+                maybe_mask = try json_mask.ConstrainedJsonMask.initWithOptions(allocator, vocab_table, .tool_call_required, .{
+                    .tools = tool_specs,
+                    .prompt_opened_think = formatted.prompt_opened_think,
+                }, max_tokens);
             },
             .function => |fn_name| {
-                maybe_mask = try json_mask.ConstrainedJsonMask.init(allocator, vocab_table, .tool_call_required, &.{fn_name}, max_tokens);
+                var single = [1]json_mask.ToolConstraintSpec{.{ .name = fn_name, .parameters_json = null }};
+                for (tools) |t| {
+                    if (std.mem.eql(u8, t.name, fn_name)) {
+                        single[0].parameters_json = t.parameters_json;
+                        break;
+                    }
+                }
+                maybe_mask = try json_mask.ConstrainedJsonMask.initWithOptions(allocator, vocab_table, .tool_call_required, .{
+                    .tools = &single,
+                    .prompt_opened_think = formatted.prompt_opened_think,
+                }, max_tokens);
             },
             .auto => {
-                const names = try allocator.alloc([]const u8, tools.len);
-                defer allocator.free(names);
-                for (tools, 0..) |t, i| names[i] = t.name;
-                maybe_mask = try json_mask.ConstrainedJsonMask.init(allocator, vocab_table, .tool_call_auto, names, max_tokens);
+                maybe_mask = try json_mask.ConstrainedJsonMask.initWithOptions(allocator, vocab_table, .tool_call_auto, .{
+                    .tools = tool_specs,
+                    .prompt_opened_think = formatted.prompt_opened_think,
+                }, max_tokens);
             },
             .none => {},
         }
@@ -398,7 +422,14 @@ fn runSingleTurn(
         try prefix_cache.insert(snap);
     }
 
-    var parser = try tool_parser.StreamParser.init(allocator, &.{}, true, parse_tools);
+    var parser = try tool_parser.StreamParser.initWithOptions(allocator, .{
+        .include_chat_stops = true,
+        .parse_tool_calls = parse_tools,
+        .declared_tools = if (parse_tools) declared_names else &.{},
+        .prompt_opened_think = formatted.prompt_opened_think,
+        .parse_reasoning = true,
+        .enable_repetition_guard = true,
+    });
     defer parser.deinit();
 
     var content_buf: std.ArrayList(u8) = .empty;
@@ -480,6 +511,32 @@ pub fn runDemoToolsWorkflow(
     max_tokens: usize,
     out: *Io.Writer,
 ) !DemoToolsSummary {
+    return runDemoToolsWorkflowWithTemplate(
+        allocator,
+        io,
+        session,
+        tokenizer,
+        vocab_table,
+        prefix_cache,
+        null,
+        system_prompt,
+        max_tokens,
+        out,
+    );
+}
+
+pub fn runDemoToolsWorkflowWithTemplate(
+    allocator: std.mem.Allocator,
+    io: Io,
+    session: *metal.MetalSession,
+    tokenizer: *const model.Tokenizer,
+    vocab_table: *const json_mask.VocabByteTable,
+    prefix_cache: *prefix_cache_mod.CoarsePrefixCache,
+    chat_template: ?*const template.ChatTemplate,
+    system_prompt: []const u8,
+    max_tokens: usize,
+    out: *Io.Writer,
+) !DemoToolsSummary {
     var history: std.ArrayList(OwnedMessage) = .empty;
     defer {
         for (history.items) |*m| m.deinit(allocator);
@@ -507,6 +564,7 @@ pub fn runDemoToolsWorkflow(
         tokenizer,
         vocab_table,
         prefix_cache,
+        chat_template,
         history.items,
         &BUILTIN_DEMO_TOOLS,
         .{ .function = "calculate" },
@@ -582,6 +640,7 @@ pub fn runDemoToolsWorkflow(
         tokenizer,
         vocab_table,
         prefix_cache,
+        chat_template,
         history.items,
         &BUILTIN_DEMO_TOOLS,
         .none,
@@ -613,6 +672,30 @@ pub fn runInteractiveRepl(
     tokenizer: *const model.Tokenizer,
     vocab_table: *const json_mask.VocabByteTable,
     prefix_cache: *prefix_cache_mod.CoarsePrefixCache,
+    opts: ChatOpts,
+    out: *Io.Writer,
+) !void {
+    return runInteractiveReplWithTemplate(
+        allocator,
+        io,
+        session,
+        tokenizer,
+        vocab_table,
+        prefix_cache,
+        null,
+        opts,
+        out,
+    );
+}
+
+pub fn runInteractiveReplWithTemplate(
+    allocator: std.mem.Allocator,
+    io: Io,
+    session: *metal.MetalSession,
+    tokenizer: *const model.Tokenizer,
+    vocab_table: *const json_mask.VocabByteTable,
+    prefix_cache: *prefix_cache_mod.CoarsePrefixCache,
+    chat_template: ?*const template.ChatTemplate,
     opts: ChatOpts,
     out: *Io.Writer,
 ) !void {
@@ -688,6 +771,7 @@ pub fn runInteractiveRepl(
                 tokenizer,
                 vocab_table,
                 prefix_cache,
+                chat_template,
                 history.items,
                 active_tools,
                 if (opts.enable_tools) .auto else .none,

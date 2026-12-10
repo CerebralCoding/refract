@@ -3,6 +3,8 @@ pub const template = @import("template.zig");
 pub const tool_parser = @import("tool_parser.zig");
 pub const json_mask = @import("json_mask.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
+pub const auth = @import("auth.zig");
+pub const metrics = @import("metrics.zig");
 pub const server = @import("server.zig");
 pub const chat = @import("chat.zig");
 
@@ -28,17 +30,27 @@ pub const decodeBase64DataUri = template.decodeBase64DataUri;
 
 pub const ParsedToolCall = tool_parser.ParsedToolCall;
 pub const StreamDelta = tool_parser.StreamDelta;
+pub const StreamParserOptions = tool_parser.StreamParserOptions;
 pub const StreamParser = tool_parser.StreamParser;
 
 pub const VocabByteTable = json_mask.VocabByteTable;
+pub const CompiledSchema = json_mask.CompiledSchema;
 pub const JsonState = json_mask.JsonState;
 pub const ConstraintMode = json_mask.ConstraintMode;
+pub const ToolConstraintSpec = json_mask.ToolConstraintSpec;
+pub const MaskOptions = json_mask.MaskOptions;
 pub const ConstrainedJsonMask = json_mask.ConstrainedJsonMask;
 
 pub const PrefixCacheConfig = prefix_cache.PrefixCacheConfig;
 pub const PrefixCacheStats = prefix_cache.PrefixCacheStats;
 pub const PrefixMatch = prefix_cache.PrefixMatch;
 pub const CoarsePrefixCache = prefix_cache.CoarsePrefixCache;
+
+pub const AuthConfig = auth.AuthConfig;
+pub const AuthState = auth.AuthState;
+
+pub const MetricsRegistry = metrics.MetricsRegistry;
+pub const RuntimeSnapshot = metrics.RuntimeSnapshot;
 
 pub const ServerConfig = server.ServerConfig;
 pub const HealthSnapshot = server.HealthSnapshot;
@@ -50,4 +62,6 @@ pub const BUILTIN_DEMO_TOOLS = chat.BUILTIN_DEMO_TOOLS;
 pub const evalSafeArithmetic = chat.evalSafeArithmetic;
 pub const executeBuiltinTool = chat.executeBuiltinTool;
 pub const runDemoToolsWorkflow = chat.runDemoToolsWorkflow;
+pub const runDemoToolsWorkflowWithTemplate = chat.runDemoToolsWorkflowWithTemplate;
 pub const runInteractiveRepl = chat.runInteractiveRepl;
+pub const runInteractiveReplWithTemplate = chat.runInteractiveReplWithTemplate;

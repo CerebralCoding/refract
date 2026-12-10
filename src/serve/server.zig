@@ -11,28 +11,57 @@ const template = @import("template.zig");
 const tool_parser = @import("tool_parser.zig");
 const json_mask = @import("json_mask.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
+const auth_mod = @import("auth.zig");
+const metrics_mod = @import("metrics.zig");
 
 pub const DEFAULT_HOST = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_TOKENS: usize = 256;
 pub const MAX_ALLOWED_MAX_TOKENS: usize = 8192;
+pub const MAX_JSON_BODY_DEPTH: usize = 4096;
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 512;
+pub const DEFAULT_STALL_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 5_000;
+pub const DEFAULT_EOF_DRAIN_TIMEOUT_MS: u64 = 50;
 
 pub const ServerConfig = struct {
     host: []const u8 = DEFAULT_HOST,
     port: u16 = DEFAULT_PORT,
     model_id: []const u8 = "refract-local",
     max_concurrency: usize = 8,
+    /// Bounded admission queue cap (`null` defaults to `max_concurrency + 32`).
+    /// When saturated, incoming generation requests immediately receive `503 Service Unavailable`
+    /// with `Retry-After: 1`.
+    max_queued_requests: ?usize = null,
     max_context_tokens: usize = 4096,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
+    /// Stall timeout in milliseconds of token silence (NOT total wall clock; default 300s).
+    stall_timeout_ms: u64 = DEFAULT_STALL_TIMEOUT_MS,
+    /// SSE socket-level keepalive interval (`: keepalive\n\n`) during silent intervals (default 5s).
+    keepalive_interval_ms: u64 = DEFAULT_KEEPALIVE_INTERVAL_MS,
+    /// Brief bounded drain wait after TCP FIN (`shutdown(.send)`) on SSE sockets.
+    eof_drain_timeout_ms: u64 = DEFAULT_EOF_DRAIN_TIMEOUT_MS,
     kv_precision: metal.KvPrecision = .i8,
     sparse_recall_top_k_override: ?u32 = null,
     /// Keeps lower encoders resident in server mode so continuous prefill & multi-turn
     /// tool loops work indefinitely without reloading weights (default: true).
     retain_encoder_for_multiturn: bool = true,
     prefix_cache: prefix_cache_mod.PrefixCacheConfig = .{},
+    /// Optional borrowed compiled Jinja2 chat template (falls back to ChatML when null).
+    chat_template: ?*const template.ChatTemplate = null,
+    /// Optional Bearer authentication configuration.
+    auth: auth_mod.AuthConfig = .{},
+    /// Enables Prometheus `/metrics` endpoint and atomic counters (default: true).
+    enable_metrics: bool = true,
     /// Optional borrowed `Int8KernelLib` shared with the scheduler.
     borrowed_int8_kernels: ?*const metal.int8_kernels.Int8KernelLib = null,
+    /// Optional artificial per-tick delay in ms for deterministic keepalive / queue tests (0 = off).
+    test_tick_delay_ms: u64 = 0,
+
+    pub fn effectiveMaxQueuedRequests(self: ServerConfig) usize {
+        return self.max_queued_requests orelse (self.max_concurrency + 32);
+    }
 };
 
 pub const HealthSnapshot = struct {
@@ -41,12 +70,20 @@ pub const HealthSnapshot = struct {
     prefix_cache_entries: usize = 0,
     prefix_cache_hits: u64 = 0,
     prefix_cache_misses: u64 = 0,
+    prefix_cache_evictions: u64 = 0,
+    prefix_cache_gpu_bytes: u64 = 0,
     cached_prompt_tokens: u64 = 0,
     total_requests_served: u64 = 0,
 };
 
 const JobTokenEvent = struct {
     token: u32,
+};
+
+const TokenWaitResult = union(enum) {
+    token: u32,
+    timeout,
+    done,
 };
 
 const GenerationJob = struct {
@@ -119,19 +156,40 @@ const GenerationJob = struct {
         self.cond.broadcast(self.io);
     }
 
-    /// Blocks until the next token arrives or the job completes.
-    fn nextToken(self: *GenerationJob) ?u32 {
+    /// Waits up to `timeout_ms` for the next token or job completion.
+    fn nextTokenTimeout(self: *GenerationJob, timeout_ms: u64) TokenWaitResult {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.read_cursor >= self.tokens.items.len and !self.done) {
-            self.cond.waitUncancelable(self.io, &self.mutex);
-        }
         if (self.read_cursor < self.tokens.items.len) {
             const tok = self.tokens.items[self.read_cursor].token;
             self.read_cursor += 1;
-            return tok;
+            return .{ .token = tok };
         }
-        return null;
+        if (self.done) return .done;
+
+        const wait_ms: i64 = @intCast(@max(@as(u64, 1), @min(timeout_ms, 60_000)));
+        self.cond.waitTimeout(self.io, &self.mutex, .{
+            .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake },
+        }) catch |err| switch (err) {
+            error.Timeout => {
+                if (self.read_cursor < self.tokens.items.len) {
+                    const tok = self.tokens.items[self.read_cursor].token;
+                    self.read_cursor += 1;
+                    return .{ .token = tok };
+                }
+                if (self.done) return .done;
+                return .timeout;
+            },
+            error.Canceled => return .done,
+        };
+
+        if (self.read_cursor < self.tokens.items.len) {
+            const tok = self.tokens.items[self.read_cursor].token;
+            self.read_cursor += 1;
+            return .{ .token = tok };
+        }
+        if (self.done) return .done;
+        return .timeout;
     }
 
     fn waitUntilDone(self: *GenerationJob) void {
@@ -167,7 +225,9 @@ pub fn signalStopRequested() bool {
 
 /// Pure-Zig OpenAI-compatible HTTP/1.1 serving engine running a dedicated single GPU
 /// continuous-batching worker (`ConcurrentScheduler` in `.batched_nax` mode) with
-/// coarse prefix caching, constrained JSON tool calling, and multimodal vision support.
+/// Jinja2 chat templates, span-provenance tokenization, full JSON Schema constrained
+/// decoding, O(N) `<think>` separation, multi-family tool calling, Bearer auth,
+/// Prometheus `/metrics`, bounded backpressure (`503`), and stall timeouts.
 pub const RefractServer = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -180,6 +240,8 @@ pub const RefractServer = struct {
     specials: template.SpecialTokenIds,
     meta_stride: usize,
     created_ts: i64,
+    auth: auth_mod.AuthState,
+    metrics: metrics_mod.MetricsRegistry,
 
     // Bound TCP listener (valid after `start()`).
     net_server: ?Io.net.Server = null,
@@ -191,6 +253,7 @@ pub const RefractServer = struct {
     worker_mutex: Io.Mutex = .init,
     worker_cond: Io.Condition = .init,
     inbox: std.ArrayList(*GenerationJob) = .empty,
+    worker_pending_count: std.atomic.Value(usize) = .init(0),
     next_job_id: u64 = 1,
     next_resp_id: std.atomic.Value(u64) = .init(1),
 
@@ -221,6 +284,9 @@ pub const RefractServer = struct {
         const cfg = &weights.config;
         const meta_stride = try cfg.cumStride(cfg.num_levels);
 
+        var auth_state = try auth_mod.AuthState.initFromConfig(allocator, Io.Dir.cwd(), io, config.auth);
+        errdefer auth_state.deinit();
+
         var vocab_table = try json_mask.VocabByteTable.init(allocator, tokenizer);
         errdefer vocab_table.deinit();
 
@@ -239,12 +305,15 @@ pub const RefractServer = struct {
             .specials = template.SpecialTokenIds.detect(tokenizer),
             .meta_stride = meta_stride,
             .created_ts = created_sec,
+            .auth = auth_state,
+            .metrics = metrics_mod.MetricsRegistry.init(config.enable_metrics),
         };
         return self;
     }
 
     pub fn deinit(self: *RefractServer) void {
         self.stop();
+        self.auth.deinit();
         self.vocab_table.deinit();
         self.inbox.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -261,7 +330,6 @@ pub const RefractServer = struct {
     }
 
     /// Binds the TCP listening socket and spawns the dedicated GPU worker thread.
-    /// Does not block; call `runAcceptLoop()` (blocking) or `startBackground()` (non-blocking).
     pub fn bindAndStartWorker(self: *RefractServer) !void {
         const addr = try Io.net.IpAddress.parse(self.config.host, self.config.port);
         var srv = try addr.listen(self.io, .{
@@ -298,7 +366,6 @@ pub const RefractServer = struct {
     pub fn stop(self: *RefractServer) void {
         const was_stopping = self.stopping.swap(true, .acq_rel);
         if (!was_stopping and self.listening.load(.acquire)) {
-            // Wake blocking `accept()` cleanly via a local loopback poke on macOS.
             self.pokeAcceptSocket();
         }
 
@@ -313,7 +380,6 @@ pub const RefractServer = struct {
         }
         self.listening.store(false, .release);
 
-        // Wake the GPU worker so it exits cleanly and cancels any remaining jobs.
         self.worker_mutex.lockUncancelable(self.io);
         self.worker_cond.broadcast(self.io);
         self.worker_mutex.unlock(self.io);
@@ -323,7 +389,6 @@ pub const RefractServer = struct {
             self.worker_thread = null;
         }
 
-        // Wait for all active detached HTTP connection handler threads to exit cleanly.
         self.conn_mutex.lockUncancelable(self.io);
         while (self.active_conns > 0) {
             self.conn_cond.waitUncancelable(self.io, &self.conn_mutex);
@@ -398,6 +463,8 @@ pub const RefractServer = struct {
             self.conn_mutex.unlock(self.io);
         }
 
+        const is_loopback = auth_mod.isLoopbackAddress(stream.socket.address);
+
         var read_buf: [16384]u8 = undefined;
         var write_buf: [16384]u8 = undefined;
         var stream_reader = stream.reader(self.io, &read_buf);
@@ -409,27 +476,50 @@ pub const RefractServer = struct {
             var request = http_server.receiveHead() catch |err| switch (err) {
                 error.HttpConnectionClosing => break,
                 error.HttpHeadersOversize => {
+                    self.metrics.recordHttpStatus(431);
                     writeRawHttpError(&stream_writer.interface, .request_header_fields_too_large, "HTTP headers too large") catch {};
                     break;
                 },
                 error.HttpHeadersInvalid, error.HttpRequestTruncated => {
+                    self.metrics.recordHttpStatus(400);
                     writeRawHttpError(&stream_writer.interface, .bad_request, "Malformed HTTP request") catch {};
                     break;
                 },
                 else => break,
             };
 
-            const keep_alive = self.handleHttpRequest(&request) catch false;
+            const keep_alive = self.handleHttpRequest(&request, stream, is_loopback) catch false;
             if (!keep_alive) break;
         }
     }
 
+    /// Graceful close-delimited TCP FIN EOF drain: signals write-side EOF (`SHUT_WR`)
+    /// and waits briefly for peer close so macOS clients do not hit `ECONNRESET`.
+    fn gracefulSseEofDrain(self: *const RefractServer, stream: Io.net.Stream) void {
+        stream.shutdown(self.io, .send) catch return;
+        const timeout_ms: i32 = @intCast(@min(self.config.eof_drain_timeout_ms, 500));
+        if (timeout_ms <= 0) return;
+
+        var pfds = [_]std.posix.pollfd{.{
+            .fd = stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&pfds, timeout_ms) catch return;
+        if (ready > 0 and (pfds[0].revents & std.posix.POLL.IN) != 0) {
+            var drain_buf: [64]u8 = undefined;
+            var bufs = [_][]u8{&drain_buf};
+            _ = stream.readWithControl(self.io, &bufs, &.{}) catch {};
+        }
+    }
+
     fn writeRawHttpError(out: *Io.Writer, status: http.Status, msg: []const u8) !void {
-        var body_buf: [256]u8 = undefined;
+        const safe_msg = truncateUtf8Boundary(msg, MAX_ERROR_MESSAGE_BYTES);
+        var body_buf: [1024]u8 = undefined;
         const body = std.fmt.bufPrint(
             &body_buf,
             "{{\"error\":{{\"message\":\"{s}\",\"type\":\"invalid_request_error\",\"code\":null}}}}",
-            .{msg},
+            .{safe_msg},
         ) catch "{\"error\":{\"message\":\"Bad request\",\"type\":\"invalid_request_error\",\"code\":null}}";
         const phrase = status.phrase() orelse "Error";
         try out.print(
@@ -440,23 +530,60 @@ pub const RefractServer = struct {
     }
 
     fn sendJsonResponse(
+        self: *RefractServer,
         request: *http.Server.Request,
         status: http.Status,
         body: []const u8,
         keep_alive: bool,
+        extra: []const http.Header,
     ) bool {
-        const headers = [_]http.Header{
+        self.metrics.recordHttpStatus(@backingInt(status));
+        var header_storage: [8]http.Header = undefined;
+        const base = [_]http.Header{
             .{ .name = "content-type", .value = "application/json" },
             .{ .name = "access-control-allow-origin", .value = "*" },
             .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
             .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
         };
+        var count: usize = base.len;
+        @memcpy(header_storage[0..base.len], &base);
+        for (extra) |h| {
+            if (count >= header_storage.len) break;
+            header_storage[count] = h;
+            count += 1;
+        }
         request.respond(body, .{
             .status = status,
             .keep_alive = keep_alive,
-            .extra_headers = &headers,
+            .extra_headers = header_storage[0..count],
         }) catch return false;
         return keep_alive and request.head.keep_alive;
+    }
+
+    fn sendErrorJsonWithCode(
+        self: *RefractServer,
+        request: *http.Server.Request,
+        status: http.Status,
+        err_type: []const u8,
+        code: ?[]const u8,
+        message: []const u8,
+        extra_headers: []const http.Header,
+    ) bool {
+        const safe_msg = truncateUtf8Boundary(message, MAX_ERROR_MESSAGE_BYTES);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        out.appendSlice(self.allocator, "{\"error\":{\"message\":") catch return false;
+        template.appendJsonQuotedString(&out, self.allocator, safe_msg) catch return false;
+        out.appendSlice(self.allocator, ",\"type\":") catch return false;
+        template.appendJsonQuotedString(&out, self.allocator, err_type) catch return false;
+        out.appendSlice(self.allocator, ",\"code\":") catch return false;
+        if (code) |c| {
+            template.appendJsonQuotedString(&out, self.allocator, c) catch return false;
+        } else {
+            out.appendSlice(self.allocator, "null") catch return false;
+        }
+        out.appendSlice(self.allocator, "}}") catch return false;
+        return self.sendJsonResponse(request, status, out.items, status != .payload_too_large, extra_headers);
     }
 
     fn sendErrorJson(
@@ -466,14 +593,17 @@ pub const RefractServer = struct {
         err_type: []const u8,
         message: []const u8,
     ) bool {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
-        out.appendSlice(self.allocator, "{\"error\":{\"message\":") catch return false;
-        template.appendJsonQuotedString(&out, self.allocator, message) catch return false;
-        out.appendSlice(self.allocator, ",\"type\":") catch return false;
-        template.appendJsonQuotedString(&out, self.allocator, err_type) catch return false;
-        out.appendSlice(self.allocator, ",\"code\":null}}") catch return false;
-        return sendJsonResponse(request, status, out.items, status != .payload_too_large);
+        return self.sendErrorJsonWithCode(request, status, err_type, null, message, &.{});
+    }
+
+    fn findAuthHeader(request: *const http.Server.Request) ?[]const u8 {
+        var it = request.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                return h.value;
+            }
+        }
+        return null;
     }
 
     fn readRequestBodyBounded(self: *RefractServer, request: *http.Server.Request) ![]u8 {
@@ -490,19 +620,20 @@ pub const RefractServer = struct {
         while (true) {
             const n = body_reader.readSliceShort(&chunk) catch return error.ReadBodyFailed;
             if (n == 0) break;
-            if (body.items.len + n > self.config.max_body_bytes) {
+            if (body.items.len > self.config.max_body_bytes or n > self.config.max_body_bytes - body.items.len) {
                 return error.PayloadTooLarge;
             }
             try body.appendSlice(self.allocator, chunk[0..n]);
-            if (n < chunk.len) {
-                // Continue until EOF (`readSliceShort` returns 0 on EOF).
-                continue;
-            }
         }
         return body.toOwnedSlice(self.allocator);
     }
 
-    fn handleHttpRequest(self: *RefractServer, request: *http.Server.Request) !bool {
+    fn handleHttpRequest(
+        self: *RefractServer,
+        request: *http.Server.Request,
+        stream: Io.net.Stream,
+        is_loopback: bool,
+    ) !bool {
         const method = request.head.method;
         const raw_target = request.head.target;
         const path = std.mem.sliceTo(raw_target, '?');
@@ -521,11 +652,34 @@ pub const RefractServer = struct {
             return request.head.keep_alive;
         }
 
+        // Validate route existence BEFORE auth/body reads on unknown endpoints?
+        // Auth first for known protected endpoints; `/health` and `OPTIONS` are always open.
         if (std.mem.eql(u8, path, "/health")) {
             if (method != .GET) {
                 return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use GET /health");
             }
             return self.handleHealth(request);
+        }
+
+        // Enforce Bearer auth on all other endpoints (loopback exempt unless `--api-key-strict`).
+        const auth_hdr = findAuthHeader(request);
+        if (!self.auth.authorize(method, path, is_loopback, auth_hdr)) {
+            const hdrs = [_]http.Header{.{ .name = "www-authenticate", .value = "Bearer" }};
+            return self.sendErrorJsonWithCode(
+                request,
+                .unauthorized,
+                "authentication_error",
+                "invalid_api_key",
+                "Invalid or missing API key",
+                &hdrs,
+            );
+        }
+
+        if (std.mem.eql(u8, path, "/metrics")) {
+            if (method != .GET) {
+                return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use GET /metrics");
+            }
+            return self.handleMetrics(request);
         }
 
         if (std.mem.eql(u8, path, "/v1/models")) {
@@ -535,18 +689,32 @@ pub const RefractServer = struct {
             return self.handleModels(request);
         }
 
+        if (std.mem.eql(u8, path, "/v1/tokenize") or std.mem.eql(u8, path, "/tokenize")) {
+            if (method != .POST) {
+                return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/tokenize");
+            }
+            return self.handleTokenize(request);
+        }
+
+        if (std.mem.eql(u8, path, "/v1/detokenize") or std.mem.eql(u8, path, "/detokenize")) {
+            if (method != .POST) {
+                return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/detokenize");
+            }
+            return self.handleDetokenize(request);
+        }
+
         if (std.mem.eql(u8, path, "/v1/completions")) {
             if (method != .POST) {
                 return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/completions");
             }
-            return self.handleCompletions(request);
+            return self.handleCompletions(request, stream);
         }
 
         if (std.mem.eql(u8, path, "/v1/chat/completions")) {
             if (method != .POST) {
                 return self.sendErrorJson(request, .method_not_allowed, "invalid_request_error", "Method not allowed; use POST /v1/chat/completions");
             }
-            return self.handleChatCompletions(request);
+            return self.handleChatCompletions(request, stream);
         }
 
         return self.sendErrorJson(request, .not_found, "invalid_request_error", "Unknown endpoint");
@@ -576,7 +744,42 @@ pub const RefractServer = struct {
             },
         ) catch return false;
         out.appendSlice(self.allocator, tail) catch return false;
-        return sendJsonResponse(request, .ok, out.items, true);
+        return self.sendJsonResponse(request, .ok, out.items, true, &.{});
+    }
+
+    fn handleMetrics(self: *RefractServer, request: *http.Server.Request) bool {
+        if (!self.metrics.enabled) {
+            return self.sendErrorJson(request, .not_found, "invalid_request_error", "Metrics endpoint is disabled");
+        }
+        const h = self.healthSnapshot();
+        const snap = metrics_mod.RuntimeSnapshot{
+            .active_requests = h.active_requests,
+            .queued_requests = h.queued_requests,
+            .prefix_cache_entries = h.prefix_cache_entries,
+            .prefix_cache_hits = h.prefix_cache_hits,
+            .prefix_cache_misses = h.prefix_cache_misses,
+            .prefix_cache_evictions = h.prefix_cache_evictions,
+            .prefix_cache_gpu_bytes = h.prefix_cache_gpu_bytes,
+            .gpu_driver_allocated_bytes = self.device.driverCurrentAllocatedBytes(),
+            .gpu_tracked_allocated_bytes = self.device.accounting.totalAllocatedBytes(),
+            .gpu_live_buffers = self.device.accounting.live_buffer_count,
+        };
+        const prom_text = self.metrics.renderPrometheus(self.allocator, self.config.model_id, snap) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to render metrics");
+        };
+        defer self.allocator.free(prom_text);
+
+        const headers = [_]http.Header{
+            .{ .name = "content-type", .value = "text/plain; version=0.0.4; charset=utf-8" },
+            .{ .name = "cache-control", .value = "no-cache" },
+            .{ .name = "access-control-allow-origin", .value = "*" },
+        };
+        request.respond(prom_text, .{
+            .status = .ok,
+            .keep_alive = true,
+            .extra_headers = &headers,
+        }) catch return false;
+        return request.head.keep_alive;
     }
 
     fn handleModels(self: *RefractServer, request: *http.Server.Request) bool {
@@ -588,7 +791,271 @@ pub const RefractServer = struct {
         var num_buf: [96]u8 = undefined;
         const tail = std.fmt.bufPrint(&num_buf, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"refract\"}}]}}", .{self.created_ts}) catch return false;
         out.appendSlice(self.allocator, tail) catch return false;
-        return sendJsonResponse(request, .ok, out.items, true);
+        return self.sendJsonResponse(request, .ok, out.items, true, &.{});
+    }
+
+    fn handleTokenize(self: *RefractServer, request: *http.Server.Request) bool {
+        const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
+            error.PayloadTooLarge => return self.sendErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit"),
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to read request body"),
+        };
+        defer self.allocator.free(body);
+
+        if (!validateJsonDepth(body, MAX_JSON_BODY_DEPTH)) {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "JSON nesting depth exceeds maximum allowed limit");
+        }
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON request body");
+        };
+        defer parsed.deinit();
+
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Request body must be a JSON object"),
+        };
+
+        var token_ids: []u32 = &.{};
+        defer if (token_ids.len > 0) self.allocator.free(token_ids);
+
+        if (obj.get("text")) |tv| {
+            const text = switch (tv) {
+                .string => |s| s,
+                else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Field 'text' must be a string"),
+            };
+            token_ids = self.tokenizer.encode(self.allocator, text) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize text");
+            };
+        } else if (obj.get("messages") != null) {
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            const req_arena = arena_state.allocator();
+
+            const messages = parseChatMessages(req_arena, obj) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'messages' array");
+            };
+            const tools = parseTools(req_arena, obj) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tools' definition");
+            };
+            const tool_choice = parseToolChoice(obj) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tool_choice' parameter");
+            };
+            const tmpl_opts = parseTemplateOptions(obj) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid template options");
+            };
+            var add_gen_prompt = true;
+            if (obj.get("add_generation_prompt")) |agp| {
+                if (agp == .bool) add_gen_prompt = agp.bool;
+            }
+
+            var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
+                .chat_template = self.config.chat_template,
+                .enable_thinking = tmpl_opts.enable_thinking,
+                .reasoning_effort = tmpl_opts.reasoning_effort,
+                .preserve_thinking = tmpl_opts.preserve_thinking,
+                .add_generation_prompt = add_gen_prompt,
+            }) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to render chat prompt");
+            };
+            defer formatted.deinit(self.allocator);
+
+            token_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize rendered prompt");
+            };
+        } else {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Provide either 'text' or 'messages'");
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        out.appendSlice(self.allocator, "{\"tokens\":[") catch return false;
+        var nbuf: [24]u8 = undefined;
+        for (token_ids, 0..) |tid, i| {
+            if (i > 0) out.append(self.allocator, ',') catch return false;
+            const s = std.fmt.bufPrint(&nbuf, "{d}", .{tid}) catch return false;
+            out.appendSlice(self.allocator, s) catch return false;
+        }
+        const tail = std.fmt.bufPrint(&nbuf, "],\"count\":{d}}}", .{token_ids.len}) catch return false;
+        out.appendSlice(self.allocator, tail) catch return false;
+        return self.sendJsonResponse(request, .ok, out.items, true, &.{});
+    }
+
+    fn handleDetokenize(self: *RefractServer, request: *http.Server.Request) bool {
+        const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
+            error.PayloadTooLarge => return self.sendErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit"),
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to read request body"),
+        };
+        defer self.allocator.free(body);
+
+        if (!validateJsonDepth(body, MAX_JSON_BODY_DEPTH)) {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "JSON nesting depth exceeds maximum allowed limit");
+        }
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON request body");
+        };
+        defer parsed.deinit();
+
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Request body must be a JSON object"),
+        };
+
+        const tv = obj.get("tokens") orelse {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Missing required field 'tokens'");
+        };
+        const arr = switch (tv) {
+            .array => |a| a,
+            else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Field 'tokens' must be an array of integers"),
+        };
+
+        var skip_special = false;
+        if (obj.get("skip_special_tokens")) |sv| {
+            switch (sv) {
+                .null => {},
+                .bool => |b| skip_special = b,
+                else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Field 'skip_special_tokens' must be a boolean"),
+            }
+        }
+
+        const vocab_size = self.tokenizer.vocabSize();
+        const ids = self.allocator.alloc(u32, arr.items.len) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        defer self.allocator.free(ids);
+
+        for (arr.items, 0..) |item, i| {
+            const val = switch (item) {
+                .integer => |n| n,
+                else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Token IDs must be integers"),
+            };
+            if (val < 0 or val >= vocab_size) {
+                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Token ID out of tokenizer vocabulary range");
+            }
+            ids[i] = @intCast(val);
+        }
+
+        const text = self.tokenizer.decodeWithOptions(self.allocator, ids, .{ .skip_special_tokens = skip_special }) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to detokenize token IDs");
+        };
+        defer self.allocator.free(text);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        out.appendSlice(self.allocator, "{\"text\":") catch return false;
+        template.appendJsonQuotedString(&out, self.allocator, text) catch return false;
+        out.append(self.allocator, '}') catch return false;
+        return self.sendJsonResponse(request, .ok, out.items, true, &.{});
+    }
+
+    fn validateSupportedRequestFields(obj: std.json.ObjectMap) ?[]const u8 {
+        if (obj.get("n")) |nv| {
+            switch (nv) {
+                .null => {},
+                .integer => |n| {
+                    if (n != 1) return "Unsupported field value: 'n' only supports n=1";
+                },
+                else => return "Invalid field 'n': expected integer 1",
+            }
+        }
+        if (obj.get("best_of")) |bv| {
+            switch (bv) {
+                .null => {},
+                .integer => |n| {
+                    if (n != 1) return "Unsupported field value: 'best_of' only supports best_of=1";
+                },
+                else => return "Invalid field 'best_of': expected integer 1",
+            }
+        }
+        if (obj.get("logit_bias")) |lb| {
+            if (lb != .null) {
+                return "Unsupported field: 'logit_bias' is not supported";
+            }
+        }
+        return null;
+    }
+
+    fn parseStreamOptions(obj: std.json.ObjectMap) !bool {
+        const sv = obj.get("stream_options") orelse return false;
+        switch (sv) {
+            .null => return false,
+            .object => |so| {
+                const iv = so.get("include_usage") orelse return false;
+                return switch (iv) {
+                    .null => false,
+                    .bool => |b| b,
+                    else => return error.InvalidStreamOptions,
+                };
+            },
+            else => return error.InvalidStreamOptions,
+        }
+    }
+
+    const ParsedTemplateOpts = struct {
+        enable_thinking: ?bool = null,
+        reasoning_effort: ?[]const u8 = null,
+        preserve_thinking: ?bool = null,
+    };
+
+    fn parseTemplateOptions(obj: std.json.ObjectMap) !ParsedTemplateOpts {
+        var opts = ParsedTemplateOpts{};
+        if (obj.get("enable_thinking")) |v| {
+            switch (v) {
+                .null => {},
+                .bool => |b| opts.enable_thinking = b,
+                else => return error.InvalidTemplateOption,
+            }
+        }
+        if (obj.get("reasoning_effort")) |v| {
+            switch (v) {
+                .null => {},
+                .string => |s| opts.reasoning_effort = s,
+                else => return error.InvalidTemplateOption,
+            }
+        }
+        if (obj.get("preserve_thinking")) |v| {
+            switch (v) {
+                .null => {},
+                .bool => |b| opts.preserve_thinking = b,
+                else => return error.InvalidTemplateOption,
+            }
+        }
+        if (obj.get("chat_template_kwargs")) |kv| {
+            switch (kv) {
+                .null => {},
+                .object => |ko| {
+                    if (opts.enable_thinking == null) {
+                        if (ko.get("enable_thinking")) |v| {
+                            switch (v) {
+                                .null => {},
+                                .bool => |b| opts.enable_thinking = b,
+                                else => return error.InvalidTemplateOption,
+                            }
+                        }
+                    }
+                    if (opts.reasoning_effort == null) {
+                        if (ko.get("reasoning_effort")) |v| {
+                            switch (v) {
+                                .null => {},
+                                .string => |s| opts.reasoning_effort = s,
+                                else => return error.InvalidTemplateOption,
+                            }
+                        }
+                    }
+                    if (opts.preserve_thinking == null) {
+                        if (ko.get("preserve_thinking")) |v| {
+                            switch (v) {
+                                .null => {},
+                                .bool => |b| opts.preserve_thinking = b,
+                                else => return error.InvalidTemplateOption,
+                            }
+                        }
+                    }
+                },
+                else => return error.InvalidTemplateOption,
+            }
+        }
+        return opts;
     }
 
     fn parseSamplingParams(
@@ -719,6 +1186,12 @@ pub const RefractServer = struct {
         self.worker_mutex.lockUncancelable(self.io);
         defer self.worker_mutex.unlock(self.io);
         if (self.stopping.load(.acquire)) return error.ServerShuttingDown;
+
+        const queued_now = self.inbox.items.len + self.worker_pending_count.load(.acquire);
+        if (queued_now >= self.config.effectiveMaxQueuedRequests()) {
+            return error.QueueFull;
+        }
+
         job.job_id = self.next_job_id;
         self.next_job_id += 1;
         try self.inbox.append(self.allocator, job);
@@ -732,12 +1205,27 @@ pub const RefractServer = struct {
         self.worker_mutex.unlock(self.io);
     }
 
-    fn handleCompletions(self: *RefractServer, request: *http.Server.Request) bool {
+    fn monotonicNs(self: *const RefractServer) i96 {
+        return Io.Timestamp.now(self.io, .awake).nanoseconds;
+    }
+
+    fn elapsedMsSince(self: *const RefractServer, start_ns: i96) u64 {
+        const now = self.monotonicNs();
+        if (now <= start_ns) return 0;
+        return @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms));
+    }
+
+    fn handleCompletions(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
+        const start_ns = self.monotonicNs();
         const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
             error.PayloadTooLarge => return self.sendErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit"),
             else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to read request body"),
         };
         defer self.allocator.free(body);
+
+        if (!validateJsonDepth(body, MAX_JSON_BODY_DEPTH)) {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "JSON nesting depth exceeds maximum allowed limit");
+        }
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON request body");
@@ -748,6 +1236,10 @@ pub const RefractServer = struct {
             .object => |o| o,
             else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Request body must be a JSON object"),
         };
+
+        if (validateSupportedRequestFields(obj)) |err_msg| {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", err_msg);
+        }
 
         const prompt_val = obj.get("prompt") orelse {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Missing required field 'prompt'");
@@ -762,6 +1254,9 @@ pub const RefractServer = struct {
 
         const params = parseSamplingParams(obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid sampling or generation parameters");
+        };
+        const include_usage = parseStreamOptions(obj) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stream_options' parameter");
         };
         const user_stops = parseStopSequences(self.allocator, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stop' parameter");
@@ -813,12 +1308,29 @@ pub const RefractServer = struct {
             self.allocator.destroy(job);
         }
 
-        self.submitJob(job) catch {
-            return self.sendErrorJson(request, .service_unavailable, "server_error", "Server is shutting down");
+        self.submitJob(job) catch |err| switch (err) {
+            error.QueueFull => {
+                const hdrs = [_]http.Header{.{ .name = "retry-after", .value = "1" }};
+                return self.sendErrorJsonWithCode(
+                    request,
+                    .service_unavailable,
+                    "server_error",
+                    "server_overloaded",
+                    "Server request queue is saturated; please retry shortly",
+                    &hdrs,
+                );
+            },
+            else => return self.sendErrorJson(request, .service_unavailable, "server_error", "Server is shutting down"),
         };
         submitted = true;
 
-        var parser = tool_parser.StreamParser.init(self.allocator, user_stops, false, false) catch {
+        var parser = tool_parser.StreamParser.initWithOptions(self.allocator, .{
+            .user_stops = user_stops,
+            .include_chat_stops = false,
+            .parse_tool_calls = false,
+            .parse_reasoning = false,
+            .enable_repetition_guard = true,
+        }) catch {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
         };
         defer parser.deinit();
@@ -828,36 +1340,58 @@ pub const RefractServer = struct {
         const resp_id = std.fmt.bufPrint(&id_buf, "cmpl-refract-{d}", .{resp_num}) catch "cmpl-refract";
 
         if (params.stream) {
-            return self.streamCompletionSse(request, job, &parser, resp_id);
+            return self.streamCompletionSse(request, stream, job, &parser, resp_id, include_usage, start_ns);
         }
 
         var full_text: std.ArrayList(u8) = .empty;
         defer full_text.deinit(self.allocator);
 
         var hit_stop_token = false;
-        while (job.nextToken()) |tok| {
-            if (self.tokenizer.eosId()) |eos| {
-                if (tok == eos) {
-                    hit_stop_token = true;
-                    self.notifyCancel(job);
-                    break;
-                }
-            }
-            const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = true }) catch continue;
-            defer self.allocator.free(raw);
+        var timed_out = false;
+        var last_token_ns = self.monotonicNs();
+        const stall_limit_ms = self.config.stall_timeout_ms;
 
-            var delta = parser.pushBytes(raw) catch break;
-            defer delta.deinit(self.allocator);
-            if (delta.content.len > 0) {
-                full_text.appendSlice(self.allocator, delta.content) catch break;
-            }
-            if (delta.stopped) {
+        while (true) {
+            const elapsed_since_tok = self.elapsedMsSince(last_token_ns);
+            if (stall_limit_ms > 0 and elapsed_since_tok >= stall_limit_ms) {
+                timed_out = true;
+                self.metrics.recordTimedOut();
                 self.notifyCancel(job);
                 break;
+            }
+            const wait_ms: u64 = if (stall_limit_ms > 0) @min(stall_limit_ms - elapsed_since_tok, 1_000) else 1_000;
+            switch (job.nextTokenTimeout(wait_ms)) {
+                .timeout => continue,
+                .done => break,
+                .token => |tok| {
+                    last_token_ns = self.monotonicNs();
+                    if (self.tokenizer.eosId()) |eos| {
+                        if (tok == eos) {
+                            hit_stop_token = true;
+                            self.notifyCancel(job);
+                            break;
+                        }
+                    }
+                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = true }) catch continue;
+                    defer self.allocator.free(raw);
+
+                    var delta = parser.pushTokenBytes(raw) catch break;
+                    defer delta.deinit(self.allocator);
+                    if (delta.content.len > 0) {
+                        full_text.appendSlice(self.allocator, delta.content) catch break;
+                    }
+                    if (delta.stopped) {
+                        self.notifyCancel(job);
+                        break;
+                    }
+                },
             }
         }
         job.waitUntilDone();
 
+        if (timed_out) {
+            return self.sendErrorJson(request, .gateway_timeout, "server_error", "Generation stalled past timeout");
+        }
         if (job.failed) {
             return self.sendErrorJson(request, .internal_server_error, "server_error", job.error_message);
         }
@@ -867,6 +1401,7 @@ pub const RefractServer = struct {
         if (final_delta.content.len > 0) {
             full_text.appendSlice(self.allocator, final_delta.content) catch return false;
         }
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
         const finish_reason: []const u8 = if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos) "stop" else "length";
         const resp_json = self.buildCompletionJson(
@@ -878,15 +1413,27 @@ pub const RefractServer = struct {
             job.cached_prompt_tokens,
         ) catch return false;
         defer self.allocator.free(resp_json);
-        return sendJsonResponse(request, .ok, resp_json, true);
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            0,
+            0,
+        );
+        return self.sendJsonResponse(request, .ok, resp_json, true, &.{});
     }
 
     fn streamCompletionSse(
         self: *RefractServer,
         request: *http.Server.Request,
+        stream: Io.net.Stream,
         job: *GenerationJob,
         parser: *tool_parser.StreamParser,
         resp_id: []const u8,
+        include_usage: bool,
+        start_ns: i96,
     ) bool {
         const headers = [_]http.Header{
             .{ .name = "content-type", .value = "text/event-stream" },
@@ -905,39 +1452,87 @@ pub const RefractServer = struct {
             self.notifyCancel(job);
             return false;
         };
+        self.metrics.recordHttpStatus(200);
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
 
         var hit_stop_token = false;
-        while (job.nextToken()) |tok| {
-            if (self.tokenizer.eosId()) |eos| {
-                if (tok == eos) {
-                    hit_stop_token = true;
-                    self.notifyCancel(job);
-                    break;
-                }
-            }
-            const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = true }) catch continue;
-            defer self.allocator.free(raw);
+        var last_write_ns = self.monotonicNs();
+        var last_token_ns = last_write_ns;
+        const keepalive_ms = self.config.keepalive_interval_ms;
+        const stall_limit_ms = self.config.stall_timeout_ms;
 
-            var delta = parser.pushBytes(raw) catch break;
-            defer delta.deinit(self.allocator);
-            if (delta.content.len > 0) {
-                chunk_buf.clearRetainingCapacity();
-                self.appendCompletionSseChunk(&chunk_buf, resp_id, delta.content, null, null) catch break;
-                bw.writer.writeAll(chunk_buf.items) catch {
+        while (true) {
+            const since_tok = self.elapsedMsSince(last_token_ns);
+            if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
+                self.metrics.recordTimedOut();
+                self.notifyCancel(job);
+                break;
+            }
+            const since_write = self.elapsedMsSince(last_write_ns);
+            if (keepalive_ms > 0 and since_write >= keepalive_ms) {
+                bw.writer.writeAll(": keepalive\n\n") catch {
+                    self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
                 };
                 bw.flush() catch {
+                    self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
                 };
+                self.metrics.recordSseKeepalive();
+                last_write_ns = self.monotonicNs();
             }
-            if (delta.stopped) {
-                self.notifyCancel(job);
-                break;
+
+            var wait_ms: u64 = 1_000;
+            if (keepalive_ms > 0) {
+                const rem_ka = keepalive_ms -| self.elapsedMsSince(last_write_ns);
+                wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_ka));
+            }
+            if (stall_limit_ms > 0) {
+                const rem_st = stall_limit_ms -| self.elapsedMsSince(last_token_ns);
+                wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_st));
+            }
+
+            switch (job.nextTokenTimeout(wait_ms)) {
+                .timeout => continue,
+                .done => break,
+                .token => |tok| {
+                    last_token_ns = self.monotonicNs();
+                    if (self.tokenizer.eosId()) |eos| {
+                        if (tok == eos) {
+                            hit_stop_token = true;
+                            self.notifyCancel(job);
+                            break;
+                        }
+                    }
+                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = true }) catch continue;
+                    defer self.allocator.free(raw);
+
+                    var delta = parser.pushTokenBytes(raw) catch break;
+                    defer delta.deinit(self.allocator);
+                    if (delta.content.len > 0) {
+                        chunk_buf.clearRetainingCapacity();
+                        self.appendCompletionSseChunk(&chunk_buf, resp_id, delta.content, null, null) catch break;
+                        bw.writer.writeAll(chunk_buf.items) catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        bw.flush() catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        last_write_ns = self.monotonicNs();
+                    }
+                    if (delta.stopped) {
+                        self.notifyCancel(job);
+                        break;
+                    }
+                },
             }
         }
         job.waitUntilDone();
@@ -950,17 +1545,36 @@ pub const RefractServer = struct {
             bw.writer.writeAll(chunk_buf.items) catch return false;
             bw.flush() catch return false;
         }
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
         const finish_reason: []const u8 = if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos) "stop" else "length";
         chunk_buf.clearRetainingCapacity();
-        self.appendCompletionSseChunk(&chunk_buf, resp_id, "", finish_reason, .{
-            .prompt = job.prompt_tokens,
-            .completion = job.completion_tokens,
-            .cached = job.cached_prompt_tokens,
-        }) catch return false;
+        self.appendCompletionSseChunk(&chunk_buf, resp_id, "", finish_reason, null) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch return false;
+
+        if (include_usage) {
+            chunk_buf.clearRetainingCapacity();
+            self.appendSseUsageChunk(&chunk_buf, "text_completion", resp_id, .{
+                .prompt = job.prompt_tokens,
+                .completion = job.completion_tokens,
+                .cached = job.cached_prompt_tokens,
+                .reasoning = 0,
+            }) catch return false;
+            bw.writer.writeAll(chunk_buf.items) catch return false;
+        }
+
         bw.writer.writeAll("data: [DONE]\n\n") catch return false;
         bw.end() catch return false;
+        self.gracefulSseEofDrain(stream);
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            0,
+            0,
+        );
         return false;
     }
 
@@ -968,16 +1582,37 @@ pub const RefractServer = struct {
         prompt: usize,
         completion: usize,
         cached: usize,
+        reasoning: usize = 0,
     };
 
     fn appendUsageJson(out: *std.ArrayList(u8), allocator: std.mem.Allocator, u: UsageInfo) !void {
-        var buf: [256]u8 = undefined;
+        var buf: [320]u8 = undefined;
         const s = std.fmt.bufPrint(
             &buf,
-            "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}",
-            .{ u.prompt, u.completion, u.prompt + u.completion, u.cached },
+            "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}}}",
+            .{ u.prompt, u.completion, u.prompt + u.completion, u.cached, u.reasoning },
         ) catch unreachable;
         try out.appendSlice(allocator, s);
+    }
+
+    fn appendSseUsageChunk(
+        self: *RefractServer,
+        out: *std.ArrayList(u8),
+        object_kind: []const u8,
+        resp_id: []const u8,
+        usage: UsageInfo,
+    ) !void {
+        try out.appendSlice(self.allocator, "data: {\"id\":");
+        try template.appendJsonQuotedString(out, self.allocator, resp_id);
+        try out.appendSlice(self.allocator, ",\"object\":");
+        try template.appendJsonQuotedString(out, self.allocator, object_kind);
+        var hdr: [64]u8 = undefined;
+        const h = std.fmt.bufPrint(&hdr, ",\"created\":{d},\"model\":", .{self.created_ts}) catch unreachable;
+        try out.appendSlice(self.allocator, h);
+        try template.appendJsonQuotedString(out, self.allocator, self.config.model_id);
+        try out.appendSlice(self.allocator, ",\"choices\":[],\"usage\":");
+        try appendUsageJson(out, self.allocator, usage);
+        try out.appendSlice(self.allocator, "}\n\n");
     }
 
     fn buildCompletionJson(
@@ -1042,12 +1677,23 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "}\n\n");
     }
 
-    fn handleChatCompletions(self: *RefractServer, request: *http.Server.Request) bool {
+    const ParsedResponseFormat = union(enum) {
+        text,
+        json_object,
+        json_schema: []const u8,
+    };
+
+    fn handleChatCompletions(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
+        const start_ns = self.monotonicNs();
         const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
             error.PayloadTooLarge => return self.sendErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit"),
             else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to read request body"),
         };
         defer self.allocator.free(body);
+
+        if (!validateJsonDepth(body, MAX_JSON_BODY_DEPTH)) {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "JSON nesting depth exceeds maximum allowed limit");
+        }
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body, .{}) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON request body");
@@ -1058,6 +1704,10 @@ pub const RefractServer = struct {
             .object => |o| o,
             else => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Request body must be a JSON object"),
         };
+
+        if (validateSupportedRequestFields(obj)) |err_msg| {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", err_msg);
+        }
 
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -1076,22 +1726,36 @@ pub const RefractServer = struct {
         const tool_choice = parseToolChoice(obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'tool_choice' parameter");
         };
-        const response_format = parseResponseFormat(obj) catch {
+        const response_format = parseResponseFormatExtended(req_arena, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'response_format' parameter");
         };
         const params = parseSamplingParams(obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid sampling or generation parameters");
         };
+        const include_usage = parseStreamOptions(obj) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stream_options' parameter");
+        };
+        const tmpl_opts = parseTemplateOptions(obj) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid thinking or template parameters");
+        };
         const user_stops = parseStopSequences(req_arena, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stop' parameter");
         };
 
-        var formatted = template.formatChatPrompt(self.allocator, messages, tools, tool_choice, true) catch {
+        // Render via real Jinja2 ChatTemplate when available (fallback cleanly to ChatML).
+        var formatted = template.renderChatPrompt(self.allocator, messages, tools, tool_choice, .{
+            .chat_template = self.config.chat_template,
+            .enable_thinking = tmpl_opts.enable_thinking,
+            .reasoning_effort = tmpl_opts.reasoning_effort,
+            .preserve_thinking = tmpl_opts.preserve_thinking,
+            .add_generation_prompt = true,
+        }) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to format chat prompt");
         };
         defer formatted.deinit(self.allocator);
 
-        const prompt_ids = self.tokenizer.encode(self.allocator, formatted.text) catch {
+        // Span-provenance tokenization: untrusted user/tool content can NEVER inject special control tokens!
+        const prompt_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize formatted chat prompt");
         };
         var prompt_transferred = false;
@@ -1180,69 +1844,117 @@ pub const RefractServer = struct {
         var segs_transferred = false;
         defer if (!segs_transferred and owned_segments.len > 0) self.allocator.free(owned_segments);
 
-        // Configure optional constrained JSON / tool-call logit mask.
+        // Configure optional constrained JSON / JSON Schema / tool-call logit mask.
         const parse_tools_enabled = tools.len > 0 and tool_choice != .none;
+        const allow_think_prefix = tmpl_opts.enable_thinking == true;
+
         var maybe_mask: ?json_mask.ConstrainedJsonMask = null;
         var mask_transferred = false;
         defer if (!mask_transferred) {
             if (maybe_mask) |*m| m.deinit();
         };
 
-        if (response_format == .json_object) {
-            maybe_mask = json_mask.ConstrainedJsonMask.init(
-                self.allocator,
-                &self.vocab_table,
-                .json_object,
-                &.{},
-                params.max_tokens,
-            ) catch {
-                return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-            };
-        } else if (parse_tools_enabled) {
-            switch (tool_choice) {
-                .required => {
-                    var names = req_arena.alloc([]const u8, tools.len) catch {
-                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-                    };
-                    for (tools, 0..) |t, i| names[i] = t.name;
-                    maybe_mask = json_mask.ConstrainedJsonMask.init(
-                        self.allocator,
-                        &self.vocab_table,
-                        .tool_call_required,
-                        names,
-                        params.max_tokens,
-                    ) catch {
-                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-                    };
-                },
-                .function => |fn_name| {
-                    maybe_mask = json_mask.ConstrainedJsonMask.init(
-                        self.allocator,
-                        &self.vocab_table,
-                        .tool_call_required,
-                        &.{fn_name},
-                        params.max_tokens,
-                    ) catch {
-                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-                    };
-                },
-                .auto => {
-                    var names = req_arena.alloc([]const u8, tools.len) catch {
-                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-                    };
-                    for (tools, 0..) |t, i| names[i] = t.name;
-                    maybe_mask = json_mask.ConstrainedJsonMask.init(
-                        self.allocator,
-                        &self.vocab_table,
-                        .tool_call_auto,
-                        names,
-                        params.max_tokens,
-                    ) catch {
-                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-                    };
-                },
-                .none => {},
-            }
+        const tool_specs = req_arena.alloc(json_mask.ToolConstraintSpec, tools.len) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        const declared_tool_names = req_arena.alloc([]const u8, tools.len) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        for (tools, 0..) |t, i| {
+            tool_specs[i] = .{ .name = t.name, .parameters_json = t.parameters_json };
+            declared_tool_names[i] = t.name;
+        }
+
+        switch (response_format) {
+            .json_object => {
+                maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
+                    self.allocator,
+                    &self.vocab_table,
+                    .json_object,
+                    .{
+                        .prompt_opened_think = formatted.prompt_opened_think,
+                        .allow_think_prefix = allow_think_prefix,
+                    },
+                    params.max_tokens,
+                ) catch {
+                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to initialize JSON mask");
+                };
+            },
+            .json_schema => |schema_json| {
+                maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
+                    self.allocator,
+                    &self.vocab_table,
+                    .json_schema,
+                    .{
+                        .root_schema_json = schema_json,
+                        .prompt_opened_think = formatted.prompt_opened_think,
+                        .allow_think_prefix = allow_think_prefix,
+                    },
+                    params.max_tokens,
+                ) catch |err| switch (err) {
+                    error.InvalidSchemaJson => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid JSON Schema in response_format"),
+                    else => return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to compile JSON Schema"),
+                };
+            },
+            .text => {
+                if (parse_tools_enabled) {
+                    switch (tool_choice) {
+                        .required => {
+                            maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
+                                self.allocator,
+                                &self.vocab_table,
+                                .tool_call_required,
+                                .{
+                                    .tools = tool_specs,
+                                    .prompt_opened_think = formatted.prompt_opened_think,
+                                    .allow_think_prefix = allow_think_prefix,
+                                },
+                                params.max_tokens,
+                            ) catch {
+                                return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to initialize tool constraint mask");
+                            };
+                        },
+                        .function => |fn_name| {
+                            var single_spec = [1]json_mask.ToolConstraintSpec{.{ .name = fn_name, .parameters_json = null }};
+                            for (tools) |t| {
+                                if (std.mem.eql(u8, t.name, fn_name)) {
+                                    single_spec[0].parameters_json = t.parameters_json;
+                                    break;
+                                }
+                            }
+                            maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
+                                self.allocator,
+                                &self.vocab_table,
+                                .tool_call_required,
+                                .{
+                                    .tools = &single_spec,
+                                    .prompt_opened_think = formatted.prompt_opened_think,
+                                    .allow_think_prefix = allow_think_prefix,
+                                },
+                                params.max_tokens,
+                            ) catch {
+                                return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to initialize named tool constraint mask");
+                            };
+                        },
+                        .auto => {
+                            maybe_mask = json_mask.ConstrainedJsonMask.initWithOptions(
+                                self.allocator,
+                                &self.vocab_table,
+                                .tool_call_auto,
+                                .{
+                                    .tools = tool_specs,
+                                    .prompt_opened_think = formatted.prompt_opened_think,
+                                    .allow_think_prefix = allow_think_prefix,
+                                },
+                                params.max_tokens,
+                            ) catch {
+                                return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to initialize auto tool constraint mask");
+                            };
+                        },
+                        .none => {},
+                    }
+                }
+            },
         }
 
         const req_ctx = @max(total_prompt_len + params.max_tokens + 16, self.config.max_context_tokens);
@@ -1289,12 +2001,32 @@ pub const RefractServer = struct {
             self.allocator.destroy(job);
         }
 
-        self.submitJob(job) catch {
-            return self.sendErrorJson(request, .service_unavailable, "server_error", "Server is shutting down");
+        self.submitJob(job) catch |err| switch (err) {
+            error.QueueFull => {
+                const hdrs = [_]http.Header{.{ .name = "retry-after", .value = "1" }};
+                return self.sendErrorJsonWithCode(
+                    request,
+                    .service_unavailable,
+                    "server_error",
+                    "server_overloaded",
+                    "Server request queue is saturated; please retry shortly",
+                    &hdrs,
+                );
+            },
+            else => return self.sendErrorJson(request, .service_unavailable, "server_error", "Server is shutting down"),
         };
         submitted = true;
 
-        var parser = tool_parser.StreamParser.init(self.allocator, user_stops, true, parse_tools_enabled) catch {
+        // Seed `in_think_block` strictly from `formatted.prompt_opened_think` (NEVER from request `enable_thinking`).
+        var parser = tool_parser.StreamParser.initWithOptions(self.allocator, .{
+            .user_stops = user_stops,
+            .include_chat_stops = true,
+            .parse_tool_calls = parse_tools_enabled,
+            .declared_tools = if (parse_tools_enabled) declared_tool_names else &.{},
+            .prompt_opened_think = formatted.prompt_opened_think,
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        }) catch {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
         };
         defer parser.deinit();
@@ -1304,11 +2036,13 @@ pub const RefractServer = struct {
         const resp_id = std.fmt.bufPrint(&id_buf, "chatcmpl-refract-{d}", .{resp_num}) catch "chatcmpl-refract";
 
         if (params.stream) {
-            return self.streamChatSse(request, job, &parser, resp_id);
+            return self.streamChatSse(request, stream, job, &parser, resp_id, include_usage, start_ns);
         }
 
         var full_content: std.ArrayList(u8) = .empty;
         defer full_content.deinit(self.allocator);
+        var full_reasoning: std.ArrayList(u8) = .empty;
+        defer full_reasoning.deinit(self.allocator);
         var all_calls: std.ArrayList(tool_parser.ParsedToolCall) = .empty;
         defer {
             for (all_calls.items) |*tc| tc.deinit(self.allocator);
@@ -1316,37 +2050,65 @@ pub const RefractServer = struct {
         }
 
         var hit_stop_token = false;
-        while (job.nextToken()) |tok| {
-            if (self.specials.isStopTokenId(tok)) {
-                hit_stop_token = true;
-                self.notifyCancel(job);
-                break;
-            }
-            const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
-            defer self.allocator.free(raw);
+        var timed_out = false;
+        var last_token_ns = self.monotonicNs();
+        const stall_limit_ms = self.config.stall_timeout_ms;
 
-            var delta = parser.pushBytes(raw) catch break;
-            defer delta.deinit(self.allocator);
-            if (delta.content.len > 0) {
-                full_content.appendSlice(self.allocator, delta.content) catch break;
-            }
-            for (delta.tool_calls) |tc| {
-                const dup_tc = dupParsedToolCall(self.allocator, tc) catch break;
-                all_calls.append(self.allocator, dup_tc) catch break;
-            }
-            if (delta.stopped) {
+        while (true) {
+            const elapsed_since_tok = self.elapsedMsSince(last_token_ns);
+            if (stall_limit_ms > 0 and elapsed_since_tok >= stall_limit_ms) {
+                timed_out = true;
+                self.metrics.recordTimedOut();
                 self.notifyCancel(job);
                 break;
+            }
+            const wait_ms: u64 = if (stall_limit_ms > 0) @min(stall_limit_ms - elapsed_since_tok, 1_000) else 1_000;
+            switch (job.nextTokenTimeout(wait_ms)) {
+                .timeout => continue,
+                .done => break,
+                .token => |tok| {
+                    last_token_ns = self.monotonicNs();
+                    if (self.specials.isStopTokenId(tok)) {
+                        hit_stop_token = true;
+                        self.notifyCancel(job);
+                        break;
+                    }
+                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
+                    defer self.allocator.free(raw);
+
+                    var delta = parser.pushTokenBytes(raw) catch break;
+                    defer delta.deinit(self.allocator);
+                    if (delta.reasoning_content.len > 0) {
+                        full_reasoning.appendSlice(self.allocator, delta.reasoning_content) catch break;
+                    }
+                    if (delta.content.len > 0) {
+                        full_content.appendSlice(self.allocator, delta.content) catch break;
+                    }
+                    for (delta.tool_calls) |tc| {
+                        const dup_tc = dupParsedToolCall(self.allocator, tc) catch break;
+                        all_calls.append(self.allocator, dup_tc) catch break;
+                    }
+                    if (delta.stopped) {
+                        self.notifyCancel(job);
+                        break;
+                    }
+                },
             }
         }
         job.waitUntilDone();
 
+        if (timed_out) {
+            return self.sendErrorJson(request, .gateway_timeout, "server_error", "Generation stalled past timeout");
+        }
         if (job.failed) {
             return self.sendErrorJson(request, .internal_server_error, "server_error", job.error_message);
         }
 
         var final_delta = parser.finish() catch return false;
         defer final_delta.deinit(self.allocator);
+        if (final_delta.reasoning_content.len > 0) {
+            full_reasoning.appendSlice(self.allocator, final_delta.reasoning_content) catch return false;
+        }
         if (final_delta.content.len > 0) {
             full_content.appendSlice(self.allocator, final_delta.content) catch return false;
         }
@@ -1354,35 +2116,55 @@ pub const RefractServer = struct {
             const dup_tc = dupParsedToolCall(self.allocator, tc) catch return false;
             all_calls.append(self.allocator, dup_tc) catch return false;
         }
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
-        const finish_reason: []const u8 = if (all_calls.items.len > 0)
+        const finish_reason: []const u8 = if (parser.wasRepetitionStopped())
+            "stop"
+        else if (parser.hadTruncatedToolCall())
+            "length"
+        else if (all_calls.items.len > 0)
             "tool_calls"
         else if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos)
             "stop"
         else
             "length";
 
+        const reasoning_toks = parser.reasoningTokenCount();
         const resp_json = self.buildChatCompletionJson(
             resp_id,
             full_content.items,
+            full_reasoning.items,
             all_calls.items,
             finish_reason,
             .{
                 .prompt = job.prompt_tokens,
                 .completion = job.completion_tokens,
                 .cached = job.cached_prompt_tokens,
+                .reasoning = reasoning_toks,
             },
         ) catch return false;
         defer self.allocator.free(resp_json);
-        return sendJsonResponse(request, .ok, resp_json, true);
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            reasoning_toks,
+            all_calls.items.len,
+        );
+        return self.sendJsonResponse(request, .ok, resp_json, true, &.{});
     }
 
     fn streamChatSse(
         self: *RefractServer,
         request: *http.Server.Request,
+        stream: Io.net.Stream,
         job: *GenerationJob,
         parser: *tool_parser.StreamParser,
         resp_id: []const u8,
+        include_usage: bool,
+        start_ns: i96,
     ) bool {
         const headers = [_]http.Header{
             .{ .name = "content-type", .value = "text/event-stream" },
@@ -1401,6 +2183,7 @@ pub const RefractServer = struct {
             self.notifyCancel(job);
             return false;
         };
+        self.metrics.recordHttpStatus(200);
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
@@ -1408,63 +2191,135 @@ pub const RefractServer = struct {
         // Initial assistant role delta chunk.
         self.appendChatSseRoleChunk(&chunk_buf, resp_id) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch {
+            self.metrics.recordCancelled();
             self.notifyCancel(job);
             return false;
         };
         bw.flush() catch {
+            self.metrics.recordCancelled();
             self.notifyCancel(job);
             return false;
         };
 
         var emitted_tool_idx: usize = 0;
         var hit_stop_token = false;
+        var last_write_ns = self.monotonicNs();
+        var last_token_ns = last_write_ns;
+        const keepalive_ms = self.config.keepalive_interval_ms;
+        const stall_limit_ms = self.config.stall_timeout_ms;
 
-        while (job.nextToken()) |tok| {
-            if (self.specials.isStopTokenId(tok)) {
-                hit_stop_token = true;
+        while (true) {
+            const since_tok = self.elapsedMsSince(last_token_ns);
+            if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
+                self.metrics.recordTimedOut();
                 self.notifyCancel(job);
                 break;
             }
-            const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
-            defer self.allocator.free(raw);
-
-            var delta = parser.pushBytes(raw) catch break;
-            defer delta.deinit(self.allocator);
-
-            if (delta.content.len > 0) {
-                chunk_buf.clearRetainingCapacity();
-                self.appendChatSseContentChunk(&chunk_buf, resp_id, delta.content) catch break;
-                bw.writer.writeAll(chunk_buf.items) catch {
+            const since_write = self.elapsedMsSince(last_write_ns);
+            if (keepalive_ms > 0 and since_write >= keepalive_ms) {
+                bw.writer.writeAll(": keepalive\n\n") catch {
+                    self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
                 };
                 bw.flush() catch {
+                    self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
                 };
+                self.metrics.recordSseKeepalive();
+                last_write_ns = self.monotonicNs();
             }
-            for (delta.tool_calls) |tc| {
-                chunk_buf.clearRetainingCapacity();
-                self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch break;
-                emitted_tool_idx += 1;
-                bw.writer.writeAll(chunk_buf.items) catch {
-                    self.notifyCancel(job);
-                    return false;
-                };
-                bw.flush() catch {
-                    self.notifyCancel(job);
-                    return false;
-                };
+
+            var wait_ms: u64 = 1_000;
+            if (keepalive_ms > 0) {
+                const rem_ka = keepalive_ms -| self.elapsedMsSince(last_write_ns);
+                wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_ka));
             }
-            if (delta.stopped) {
-                self.notifyCancel(job);
-                break;
+            if (stall_limit_ms > 0) {
+                const rem_st = stall_limit_ms -| self.elapsedMsSince(last_token_ns);
+                wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_st));
+            }
+
+            switch (job.nextTokenTimeout(wait_ms)) {
+                .timeout => continue,
+                .done => break,
+                .token => |tok| {
+                    last_token_ns = self.monotonicNs();
+                    if (self.specials.isStopTokenId(tok)) {
+                        hit_stop_token = true;
+                        self.notifyCancel(job);
+                        break;
+                    }
+                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
+                    defer self.allocator.free(raw);
+
+                    var delta = parser.pushTokenBytes(raw) catch break;
+                    defer delta.deinit(self.allocator);
+
+                    if (delta.reasoning_content.len > 0) {
+                        chunk_buf.clearRetainingCapacity();
+                        self.appendChatSseReasoningChunk(&chunk_buf, resp_id, delta.reasoning_content) catch break;
+                        bw.writer.writeAll(chunk_buf.items) catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        bw.flush() catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        last_write_ns = self.monotonicNs();
+                    }
+                    if (delta.content.len > 0) {
+                        chunk_buf.clearRetainingCapacity();
+                        self.appendChatSseContentChunk(&chunk_buf, resp_id, delta.content) catch break;
+                        bw.writer.writeAll(chunk_buf.items) catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        bw.flush() catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        last_write_ns = self.monotonicNs();
+                    }
+                    for (delta.tool_calls) |tc| {
+                        chunk_buf.clearRetainingCapacity();
+                        self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch break;
+                        emitted_tool_idx += 1;
+                        bw.writer.writeAll(chunk_buf.items) catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        bw.flush() catch {
+                            self.metrics.recordCancelled();
+                            self.notifyCancel(job);
+                            return false;
+                        };
+                        last_write_ns = self.monotonicNs();
+                    }
+                    if (delta.stopped) {
+                        self.notifyCancel(job);
+                        break;
+                    }
+                },
             }
         }
         job.waitUntilDone();
 
         var final_delta = parser.finish() catch return false;
         defer final_delta.deinit(self.allocator);
+        if (final_delta.reasoning_content.len > 0) {
+            chunk_buf.clearRetainingCapacity();
+            self.appendChatSseReasoningChunk(&chunk_buf, resp_id, final_delta.reasoning_content) catch return false;
+            bw.writer.writeAll(chunk_buf.items) catch return false;
+            bw.flush() catch return false;
+        }
         if (final_delta.content.len > 0) {
             chunk_buf.clearRetainingCapacity();
             self.appendChatSseContentChunk(&chunk_buf, resp_id, final_delta.content) catch return false;
@@ -1478,8 +2333,13 @@ pub const RefractServer = struct {
             bw.writer.writeAll(chunk_buf.items) catch return false;
             bw.flush() catch return false;
         }
+        if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
-        const finish_reason: []const u8 = if (emitted_tool_idx > 0 or parser.hasEmittedToolCalls())
+        const finish_reason: []const u8 = if (parser.wasRepetitionStopped())
+            "stop"
+        else if (parser.hadTruncatedToolCall())
+            "length"
+        else if (emitted_tool_idx > 0 or parser.hasEmittedToolCalls())
             "tool_calls"
         else if (hit_stop_token or parser.isStopped() or job.stop_reason == .eos)
             "stop"
@@ -1487,14 +2347,33 @@ pub const RefractServer = struct {
             "length";
 
         chunk_buf.clearRetainingCapacity();
-        self.appendChatSseFinishChunk(&chunk_buf, resp_id, finish_reason, .{
-            .prompt = job.prompt_tokens,
-            .completion = job.completion_tokens,
-            .cached = job.cached_prompt_tokens,
-        }) catch return false;
+        self.appendChatSseFinishChunk(&chunk_buf, resp_id, finish_reason) catch return false;
         bw.writer.writeAll(chunk_buf.items) catch return false;
+
+        const reasoning_toks = parser.reasoningTokenCount();
+        if (include_usage) {
+            chunk_buf.clearRetainingCapacity();
+            self.appendSseUsageChunk(&chunk_buf, "chat.completion.chunk", resp_id, .{
+                .prompt = job.prompt_tokens,
+                .completion = job.completion_tokens,
+                .cached = job.cached_prompt_tokens,
+                .reasoning = reasoning_toks,
+            }) catch return false;
+            bw.writer.writeAll(chunk_buf.items) catch return false;
+        }
+
         bw.writer.writeAll("data: [DONE]\n\n") catch return false;
         bw.end() catch return false;
+        self.gracefulSseEofDrain(stream);
+
+        self.metrics.recordGenerationComplete(
+            self.elapsedMsSince(start_ns),
+            job.prompt_tokens,
+            job.cached_prompt_tokens,
+            job.completion_tokens,
+            reasoning_toks,
+            emitted_tool_idx,
+        );
         return false;
     }
 
@@ -1502,6 +2381,7 @@ pub const RefractServer = struct {
         self: *RefractServer,
         resp_id: []const u8,
         content: []const u8,
+        reasoning_content: []const u8,
         tool_calls: []const tool_parser.ParsedToolCall,
         finish_reason: []const u8,
         usage: UsageInfo,
@@ -1520,6 +2400,10 @@ pub const RefractServer = struct {
             try out.appendSlice(self.allocator, "null");
         } else {
             try template.appendJsonQuotedString(&out, self.allocator, content);
+        }
+        if (reasoning_content.len > 0) {
+            try out.appendSlice(self.allocator, ",\"reasoning_content\":");
+            try template.appendJsonQuotedString(&out, self.allocator, reasoning_content);
         }
         if (tool_calls.len > 0) {
             try out.appendSlice(self.allocator, ",\"tool_calls\":[");
@@ -1565,6 +2449,13 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n");
     }
 
+    fn appendChatSseReasoningChunk(self: *RefractServer, out: *std.ArrayList(u8), resp_id: []const u8, delta: []const u8) !void {
+        try self.appendChatSsePrefix(out, resp_id);
+        try out.appendSlice(self.allocator, "{\"reasoning_content\":");
+        try template.appendJsonQuotedString(out, self.allocator, delta);
+        try out.appendSlice(self.allocator, "},\"finish_reason\":null}]}\n\n");
+    }
+
     fn appendChatSseToolCallChunk(
         self: *RefractServer,
         out: *std.ArrayList(u8),
@@ -1589,14 +2480,11 @@ pub const RefractServer = struct {
         out: *std.ArrayList(u8),
         resp_id: []const u8,
         finish_reason: []const u8,
-        usage: UsageInfo,
     ) !void {
         try self.appendChatSsePrefix(out, resp_id);
         try out.appendSlice(self.allocator, "{},\"finish_reason\":");
         try template.appendJsonQuotedString(out, self.allocator, finish_reason);
-        try out.appendSlice(self.allocator, "}],\"usage\":");
-        try appendUsageJson(out, self.allocator, usage);
-        try out.appendSlice(self.allocator, "}\n\n");
+        try out.appendSlice(self.allocator, "}]}\n\n");
     }
 
     /// Dedicated single GPU worker thread running continuous batching over
@@ -1622,7 +2510,7 @@ pub const RefractServer = struct {
                 .fused_greedy_steps = 1,
             },
         ) catch {
-            // Drain and fail any waiting jobs if scheduler failed to initialize.
+            self.stopping.store(true, .release);
             self.failAllPending("Failed to initialize Metal GPU scheduler");
             return;
         };
@@ -1640,7 +2528,6 @@ pub const RefractServer = struct {
         var total_served: u64 = 0;
 
         while (true) {
-            // 1. Pull newly submitted jobs from inbox (or wait when idle).
             self.worker_mutex.lockUncancelable(self.io);
             while (self.inbox.items.len == 0 and pending.items.len == 0 and active.items.len == 0 and !self.stopping.load(.acquire)) {
                 self.worker_cond.waitUncancelable(self.io, &self.worker_mutex);
@@ -1652,6 +2539,7 @@ pub const RefractServer = struct {
                     };
                 }
                 self.inbox.clearRetainingCapacity();
+                self.worker_pending_count.store(pending.items.len, .release);
             }
             const is_stopping = self.stopping.load(.acquire);
             self.worker_mutex.unlock(self.io);
@@ -1659,6 +2547,7 @@ pub const RefractServer = struct {
             if (is_stopping) {
                 for (pending.items) |job| job.markFailed("Server shutting down");
                 pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
                 for (active.items) |job| {
                     if (job.sched_id) |sid| {
                         sched.cancel(sid) catch {};
@@ -1671,14 +2560,12 @@ pub const RefractServer = struct {
                 break;
             }
 
-            // 2. Admit pending jobs one-by-one while concurrency headroom allows,
-            //    performing coarse prefix cache lookup -> prefill -> snapshot insert
-            //    atomically so borrowed prefix pointers never alias an eviction.
             while (pending.items.len > 0) {
                 if (sched.activeCount() >= self.config.max_concurrency) break;
                 const job = pending.items[0];
                 if (job.cancel_requested.load(.acquire)) {
                     _ = pending.orderedRemove(0);
+                    self.worker_pending_count.store(pending.items.len, .release);
                     job.markDone(.cancelled, 0);
                     continue;
                 }
@@ -1709,17 +2596,16 @@ pub const RefractServer = struct {
 
                 const sid = sched.submit(spec) catch |err| {
                     if (err == error.MemoryBudgetExceeded and active.items.len > 0) {
-                        // Wait for an active request to finish and release unified memory.
                         break;
                     }
                     _ = pending.orderedRemove(0);
+                    self.worker_pending_count.store(pending.items.len, .release);
                     job.markFailed("GPU memory budget or session admission failed");
                     continue;
                 };
 
-                // Only remove from pending once submitted; immediately run prefill so
-                // `match_opt.snapshot` is consumed before any subsequent cache insertion.
                 _ = pending.orderedRemove(0);
+                self.worker_pending_count.store(pending.items.len, .release);
                 job.sched_id = sid;
                 _ = sched.prefillAdmitted() catch {
                     sched.cancel(sid) catch {};
@@ -1734,7 +2620,6 @@ pub const RefractServer = struct {
                     prefix_cache.insert(snap) catch {};
                 }
 
-                // Check if max_new_tokens == 0 completed immediately during prefill.
                 const st = sched.requestStatus(sid) catch .completed;
                 if (st == .completed or st == .cancelled) {
                     const reason = (sched.requestStopReason(sid) catch null) orelse .max_tokens;
@@ -1750,7 +2635,6 @@ pub const RefractServer = struct {
                 }
             }
 
-            // 3. Cancel any active jobs whose HTTP clients disconnected or hit a stop sequence.
             var a_idx: usize = 0;
             while (a_idx < active.items.len) {
                 const job = active.items[a_idx];
@@ -1767,8 +2651,10 @@ pub const RefractServer = struct {
                 }
             }
 
-            // 4. Advance all active decoding jobs by ONE batched NAX tick!
             if (active.items.len > 0) {
+                if (self.config.test_tick_delay_ms > 0) {
+                    self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
+                }
                 _ = sched.stepTick() catch {
                     for (active.items) |job| {
                         if (job.sched_id) |sid| {
@@ -1780,7 +2666,6 @@ pub const RefractServer = struct {
                     active.clearRetainingCapacity();
                 };
 
-                // Stream newly generated tokens to each client channel & retire finished jobs.
                 var j_idx: usize = 0;
                 while (j_idx < active.items.len) {
                     const job = active.items[j_idx];
@@ -1812,6 +2697,7 @@ pub const RefractServer = struct {
         defer self.worker_mutex.unlock(self.io);
         for (self.inbox.items) |job| job.markFailed(msg);
         self.inbox.clearRetainingCapacity();
+        self.worker_pending_count.store(0, .release);
     }
 
     fn updateHealth(
@@ -1830,11 +2716,53 @@ pub const RefractServer = struct {
             .prefix_cache_entries = cs.entries,
             .prefix_cache_hits = cs.hits,
             .prefix_cache_misses = cs.misses,
+            .prefix_cache_evictions = cs.evictions,
+            .prefix_cache_gpu_bytes = cs.gpu_bytes,
             .cached_prompt_tokens = cs.cached_prompt_tokens,
             .total_requests_served = total_served,
         };
     }
 };
+
+/// Fast O(N) pre-scanner that enforces `max_depth` on JSON container nesting (`{`, `[`)
+/// before invoking recursive JSON parsing.
+pub fn validateJsonDepth(bytes: []const u8, max_depth: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (bytes) |b| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == '\\') {
+                escaped = true;
+            } else if (b == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (b) {
+            '"' => in_string = true,
+            '{', '[' => {
+                depth += 1;
+                if (depth > max_depth) return false;
+            },
+            '}', ']' => {
+                if (depth > 0) depth -= 1;
+            },
+            else => {},
+        }
+    }
+    return true;
+}
+
+/// Truncates `s` to at most `max_bytes` strictly on a valid UTF-8 codepoint boundary.
+pub fn truncateUtf8Boundary(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
 
 fn dupParsedToolCall(allocator: std.mem.Allocator, tc: tool_parser.ParsedToolCall) !tool_parser.ParsedToolCall {
     const id = try allocator.dupe(u8, tc.id);
@@ -2031,7 +2959,10 @@ fn parseToolChoice(obj: std.json.ObjectMap) !template.ToolChoice {
     }
 }
 
-fn parseResponseFormat(obj: std.json.ObjectMap) !template.ResponseFormat {
+fn parseResponseFormatExtended(
+    arena: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+) !RefractServer.ParsedResponseFormat {
     const rv = obj.get("response_format") orelse return .text;
     switch (rv) {
         .null => return .text,
@@ -2043,6 +2974,18 @@ fn parseResponseFormat(obj: std.json.ObjectMap) !template.ResponseFormat {
             };
             if (std.mem.eql(u8, tstr, "text")) return .text;
             if (std.mem.eql(u8, tstr, "json_object")) return .json_object;
+            if (std.mem.eql(u8, tstr, "json_schema")) {
+                const jsv = ro.get("json_schema") orelse return error.InvalidResponseFormat;
+                const jso = switch (jsv) {
+                    .object => |o| o,
+                    else => return error.InvalidResponseFormat,
+                };
+                const schema_v = jso.get("schema") orelse return error.InvalidResponseFormat;
+                if (schema_v != .object) return error.InvalidResponseFormat;
+                var sbuf: std.ArrayList(u8) = .empty;
+                try tool_parser.serializeJsonValue(&sbuf, arena, schema_v);
+                return .{ .json_schema = try sbuf.toOwnedSlice(arena) };
+            }
             return error.InvalidResponseFormat;
         },
         else => return error.InvalidResponseFormat,

@@ -3,12 +3,23 @@ const template = @import("template.zig");
 
 pub const TOOL_OPEN_TAG = "<tool_call>";
 pub const TOOL_CLOSE_TAG = "</tool_call>";
+pub const LLAMA_PYTHON_TAG = "<|python_tag|>";
+pub const LLAMA_EOM_TAG = "<|eom_id|>";
+pub const MISTRAL_TOOL_TAG = "[TOOL_CALLS]";
+
+pub const THINK_OPEN_TAG = "<think>";
+pub const THINK_PREFIX_SUFFIXED = "<think:";
+pub const THINK_CLOSE_TAG = "</think>";
+pub const GEMMA_THOUGHT_OPEN = "<|channel>thought";
+pub const GEMMA_THOUGHT_CLOSE = "<channel|>";
 
 pub const DEFAULT_CHAT_STOP_SEQUENCES = [_][]const u8{
     "<|im_end|>",
     "<|endoftext|>",
     "<|eot_id|>",
 };
+
+const REP_WINDOW_BYTES: usize = 2048;
 
 pub const ParsedToolCall = struct {
     id: []u8,
@@ -27,83 +38,170 @@ pub const ParsedToolCall = struct {
 
 pub const StreamDelta = struct {
     content: []u8,
+    reasoning_content: []u8 = &.{},
     tool_calls: []ParsedToolCall,
     stopped: bool,
+    repetition_loop_detected: bool = false,
+    think_loop_recovered: bool = false,
+    truncated_tool_call: bool = false,
 
     pub fn deinit(self: *StreamDelta, allocator: std.mem.Allocator) void {
         if (self.content.len > 0) allocator.free(self.content);
+        if (self.reasoning_content.len > 0) allocator.free(self.reasoning_content);
         for (self.tool_calls) |*tc| tc.deinit(allocator);
         if (self.tool_calls.len > 0) allocator.free(self.tool_calls);
         self.content = &.{};
+        self.reasoning_content = &.{};
         self.tool_calls = &.{};
     }
 };
 
+pub const StreamParserOptions = struct {
+    user_stops: []const []const u8 = &.{},
+    include_chat_stops: bool = true,
+    parse_tool_calls: bool = false,
+    /// Declared tool names for validation when `parse_tool_calls == true` (empty = accept any valid name).
+    declared_tools: []const []const u8 = &.{},
+    /// Seed `in_think_block` strictly from `formatted.prompt_opened_think` (NEVER from request `enable_thinking`).
+    prompt_opened_think: bool = false,
+    /// Enables O(N) `<think>` / `<think:...>` / `<|channel>thought` reasoning separation.
+    parse_reasoning: bool = true,
+    /// Enables span-gated cyclic repetition-loop detection & recovery.
+    enable_repetition_guard: bool = true,
+};
+
 const ParserState = enum {
     normal,
+    in_think,
     in_tool_call,
     stopped,
 };
 
-/// Incremental UTF-8, exact stop-sequence holdback, and `<tool_call>...</tool_call>` parser.
-/// Guarantees:
-/// - Never emits split/broken multi-byte UTF-8 fragments across SSE deltas.
-/// - Holds back trailing prefixes matching any stop sequence or `<tool_call>` so tags never
-///   leak into `delta.content`.
-/// - Parses one or more JSON tool calls (`{"name":"...","arguments":{...}}`) with deterministic
-///   `call_<n>` IDs, and falls back safely to plain `content` if malformed JSON is emitted.
+const ToolDialect = enum {
+    hermes_xml_or_json, // <tool_call> ... </tool_call>
+    llama_python, // <|python_tag|> ... (<|eom_id|> / stop / EOS)
+    mistral_json, // [TOOL_CALLS] [...] or {...}
+};
+
+const ThinkStyle = enum {
+    xml_think, // <think> / <think:...> ... </think>
+    gemma_channel, // <|channel>thought ... <channel|>
+    prompt_opened, // seeded from `prompt_opened_think`: accept either `</think>` or `<channel|>`
+};
+
+/// O(N) cursor-based streaming parser with:
+/// - UTF-8 split-byte safety
+/// - `<think>`, `<think:...>`, and Gemma `<|channel>thought` reasoning separation
+/// - Unified multi-family tool-call hold gate & parser (Hermes XML `<function=...>` before JSON,
+///   Hermes JSON, Llama-3 `<|python_tag|>`, Mistral `[TOOL_CALLS]`)
+/// - Tolerant JSON repair + strict JSON re-validation + truncation salvage
+/// - Span-gated repetition-loop guard with single think-block recovery
+/// Platform-independent (zero Metal/GPU imports).
 pub const StreamParser = struct {
     allocator: std.mem.Allocator,
-    stop_sequences: [][]u8,
+    chat_stops: [][]u8,
+    user_stops: [][]u8,
+    declared_tools: [][]u8,
     parse_tool_calls: bool,
+    parse_reasoning: bool,
+    enable_repetition_guard: bool,
 
     state: ParserState = .normal,
+    think_style: ThinkStyle = .xml_think,
+    tool_dialect: ToolDialect = .hermes_xml_or_json,
     utf8_pending: [4]u8 = @splat(0),
     utf8_pending_len: usize = 0,
 
     holdback: std.ArrayList(u8) = .empty,
+    think_holdback: std.ArrayList(u8) = .empty,
     tool_buf: std.ArrayList(u8) = .empty,
+    rep_buf: std.ArrayList(u8) = .empty,
+
     next_call_index: usize = 1,
     total_tool_calls_emitted: usize = 0,
+    reasoning_tokens: usize = 0,
+    think_loop_recovered_once: bool = false,
+    repetition_loop_stopped: bool = false,
+    truncated_tool_call: bool = false,
     matched_stop: ?[]u8 = null,
 
+    /// Backward-compatible initializer.
     pub fn init(
         allocator: std.mem.Allocator,
         user_stops: []const []const u8,
         include_chat_stops: bool,
         parse_tool_calls: bool,
     ) std.mem.Allocator.Error!StreamParser {
-        var stops: std.ArrayList([]u8) = .empty;
+        return initWithOptions(allocator, .{
+            .user_stops = user_stops,
+            .include_chat_stops = include_chat_stops,
+            .parse_tool_calls = parse_tool_calls,
+            .parse_reasoning = include_chat_stops,
+            .enable_repetition_guard = true,
+        });
+    }
+
+    pub fn initWithOptions(
+        allocator: std.mem.Allocator,
+        opts: StreamParserOptions,
+    ) std.mem.Allocator.Error!StreamParser {
+        var cstops: std.ArrayList([]u8) = .empty;
         errdefer {
-            for (stops.items) |s| allocator.free(s);
-            stops.deinit(allocator);
+            for (cstops.items) |s| allocator.free(s);
+            cstops.deinit(allocator);
+        }
+        if (opts.include_chat_stops) {
+            for (DEFAULT_CHAT_STOP_SEQUENCES) |s| {
+                try appendUniqueString(allocator, &cstops, s);
+            }
         }
 
-        if (include_chat_stops) {
-            for (DEFAULT_CHAT_STOP_SEQUENCES) |s| {
-                try appendUniqueStop(allocator, &stops, s);
-            }
+        var ustops: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (ustops.items) |s| allocator.free(s);
+            ustops.deinit(allocator);
         }
-        for (user_stops) |s| {
-            if (s.len > 0) {
-                try appendUniqueStop(allocator, &stops, s);
-            }
+        for (opts.user_stops) |s| {
+            if (s.len > 0) try appendUniqueString(allocator, &ustops, s);
+        }
+
+        var dtools: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (dtools.items) |s| allocator.free(s);
+            dtools.deinit(allocator);
+        }
+        for (opts.declared_tools) |t| {
+            if (t.len > 0) try appendUniqueString(allocator, &dtools, t);
         }
 
         return .{
             .allocator = allocator,
-            .stop_sequences = try stops.toOwnedSlice(allocator),
-            .parse_tool_calls = parse_tool_calls,
+            .chat_stops = try cstops.toOwnedSlice(allocator),
+            .user_stops = try ustops.toOwnedSlice(allocator),
+            .declared_tools = try dtools.toOwnedSlice(allocator),
+            .parse_tool_calls = opts.parse_tool_calls,
+            .parse_reasoning = opts.parse_reasoning,
+            .enable_repetition_guard = opts.enable_repetition_guard,
+            .state = if (opts.prompt_opened_think and opts.parse_reasoning) .in_think else .normal,
+            .think_style = if (opts.prompt_opened_think and opts.parse_reasoning) .prompt_opened else .xml_think,
         };
     }
 
     pub fn deinit(self: *StreamParser) void {
-        for (self.stop_sequences) |s| self.allocator.free(s);
-        self.allocator.free(self.stop_sequences);
+        for (self.chat_stops) |s| self.allocator.free(s);
+        self.allocator.free(self.chat_stops);
+        for (self.user_stops) |s| self.allocator.free(s);
+        self.allocator.free(self.user_stops);
+        for (self.declared_tools) |s| self.allocator.free(s);
+        self.allocator.free(self.declared_tools);
         self.holdback.deinit(self.allocator);
+        self.think_holdback.deinit(self.allocator);
         self.tool_buf.deinit(self.allocator);
+        self.rep_buf.deinit(self.allocator);
         if (self.matched_stop) |ms| self.allocator.free(ms);
-        self.stop_sequences = &.{};
+        self.chat_stops = &.{};
+        self.user_stops = &.{};
+        self.declared_tools = &.{};
         self.matched_stop = null;
     }
 
@@ -111,8 +209,35 @@ pub const StreamParser = struct {
         return self.state == .stopped;
     }
 
+    pub fn isInThinkBlock(self: *const StreamParser) bool {
+        return self.state == .in_think;
+    }
+
     pub fn hasEmittedToolCalls(self: *const StreamParser) bool {
         return self.total_tool_calls_emitted > 0;
+    }
+
+    pub fn reasoningTokenCount(self: *const StreamParser) usize {
+        return self.reasoning_tokens;
+    }
+
+    pub fn wasRepetitionStopped(self: *const StreamParser) bool {
+        return self.repetition_loop_stopped;
+    }
+
+    pub fn hadTruncatedToolCall(self: *const StreamParser) bool {
+        return self.truncated_tool_call;
+    }
+
+    /// Feeds one decoded token's bytes and accurately accounts `reasoning_tokens`
+    /// whenever the token belongs to or emits reasoning content.
+    pub fn pushTokenBytes(self: *StreamParser, raw_bytes: []const u8) std.mem.Allocator.Error!StreamDelta {
+        const started_in_think = self.state == .in_think;
+        const delta = try self.pushBytes(raw_bytes);
+        if (started_in_think or delta.reasoning_content.len > 0 or self.state == .in_think) {
+            if (raw_bytes.len > 0) self.reasoning_tokens += 1;
+        }
+        return delta;
     }
 
     /// Feeds raw decoded token bytes (may split multi-byte UTF-8 or tags at arbitrary boundaries).
@@ -120,38 +245,63 @@ pub const StreamParser = struct {
         var out_content: std.ArrayList(u8) = .empty;
         errdefer out_content.deinit(self.allocator);
 
+        var out_reasoning: std.ArrayList(u8) = .empty;
+        errdefer out_reasoning.deinit(self.allocator);
+
         var out_calls: std.ArrayList(ParsedToolCall) = .empty;
         errdefer {
             for (out_calls.items) |*tc| tc.deinit(self.allocator);
             out_calls.deinit(self.allocator);
         }
+
+        var rep_detected = false;
+        var think_recovered = false;
 
         if (self.state != .stopped and raw_bytes.len > 0) {
             var valid_utf8: std.ArrayList(u8) = .empty;
             defer valid_utf8.deinit(self.allocator);
             try self.consumeUtf8Bytes(raw_bytes, false, &valid_utf8);
             if (valid_utf8.items.len > 0) {
-                try self.processValidText(valid_utf8.items, &out_content, &out_calls);
+                try self.processValidText(
+                    valid_utf8.items,
+                    &out_content,
+                    &out_reasoning,
+                    &out_calls,
+                    &rep_detected,
+                    &think_recovered,
+                );
             }
         }
 
         return .{
             .content = if (out_content.items.len > 0) try out_content.toOwnedSlice(self.allocator) else &.{},
+            .reasoning_content = if (out_reasoning.items.len > 0) try out_reasoning.toOwnedSlice(self.allocator) else &.{},
             .tool_calls = if (out_calls.items.len > 0) try out_calls.toOwnedSlice(self.allocator) else &.{},
             .stopped = self.state == .stopped,
+            .repetition_loop_detected = rep_detected,
+            .think_loop_recovered = think_recovered,
+            .truncated_tool_call = false,
         };
     }
 
-    /// Flushes any held-back UTF-8 bytes, stop prefixes, or unclosed `<tool_call>` buffers at end of generation.
+    /// Flushes any held-back UTF-8 bytes, stop prefixes, unclosed think blocks, or unclosed
+    /// tool-call buffers at end of generation.
     pub fn finish(self: *StreamParser) std.mem.Allocator.Error!StreamDelta {
         var out_content: std.ArrayList(u8) = .empty;
         errdefer out_content.deinit(self.allocator);
+
+        var out_reasoning: std.ArrayList(u8) = .empty;
+        errdefer out_reasoning.deinit(self.allocator);
 
         var out_calls: std.ArrayList(ParsedToolCall) = .empty;
         errdefer {
             for (out_calls.items) |*tc| tc.deinit(self.allocator);
             out_calls.deinit(self.allocator);
         }
+
+        var rep_detected = false;
+        var think_recovered = false;
+        var did_truncate_salvage = false;
 
         if (self.state != .stopped) {
             if (self.utf8_pending_len > 0) {
@@ -159,7 +309,14 @@ pub const StreamParser = struct {
                 defer valid_utf8.deinit(self.allocator);
                 try self.consumeUtf8Bytes(&.{}, true, &valid_utf8);
                 if (valid_utf8.items.len > 0) {
-                    try self.processValidText(valid_utf8.items, &out_content, &out_calls);
+                    try self.processValidText(
+                        valid_utf8.items,
+                        &out_content,
+                        &out_reasoning,
+                        &out_calls,
+                        &rep_detected,
+                        &think_recovered,
+                    );
                 }
             }
         }
@@ -168,20 +325,34 @@ pub const StreamParser = struct {
             .stopped => {},
             .normal => {
                 if (self.holdback.items.len > 0) {
-                    try out_content.appendSlice(self.allocator, self.holdback.items);
+                    try self.appendVisibleContent(&out_content, self.holdback.items);
                     self.holdback.clearRetainingCapacity();
                 }
             },
+            .in_think => {
+                if (self.think_holdback.items.len > 0) {
+                    try out_reasoning.appendSlice(self.allocator, self.think_holdback.items);
+                    self.think_holdback.clearRetainingCapacity();
+                }
+            },
             .in_tool_call => {
-                // Unclosed `<tool_call>` block at EOS / max_tokens: if it already contains a
-                // complete valid JSON tool object, accept it; otherwise safely fall back to content.
-                const trimmed = std.mem.trim(u8, self.tool_buf.items, " \t\r\n");
-                if (try self.tryParseToolCallJson(trimmed)) |tc| {
-                    try out_calls.append(self.allocator, tc);
-                    self.total_tool_calls_emitted += 1;
-                } else {
-                    try out_content.appendSlice(self.allocator, TOOL_OPEN_TAG);
-                    try out_content.appendSlice(self.allocator, self.tool_buf.items);
+                // Suppress corrupted tool parsing if halted by repetition loop.
+                if (!self.repetition_loop_stopped) {
+                    const trimmed = std.mem.trim(u8, self.tool_buf.items, " \t\r\n");
+                    const parsed_count = try self.tryParseToolPayload(self.tool_dialect, trimmed, &out_calls);
+                    if (parsed_count == 0) {
+                        // Truncation salvage: emit `NAME + "{}"` ONLY if name is complete & valid.
+                        if (try self.trySalvageTruncatedTool(self.tool_dialect, trimmed)) |tc| {
+                            try out_calls.append(self.allocator, tc);
+                            self.total_tool_calls_emitted += 1;
+                            self.truncated_tool_call = true;
+                            did_truncate_salvage = true;
+                        } else {
+                            // Safely fall back to plain content preserving raw opener + buffer.
+                            try out_content.appendSlice(self.allocator, dialectOpener(self.tool_dialect));
+                            try out_content.appendSlice(self.allocator, self.tool_buf.items);
+                        }
+                    }
                 }
                 self.tool_buf.clearRetainingCapacity();
                 self.state = .normal;
@@ -190,9 +361,46 @@ pub const StreamParser = struct {
 
         return .{
             .content = if (out_content.items.len > 0) try out_content.toOwnedSlice(self.allocator) else &.{},
+            .reasoning_content = if (out_reasoning.items.len > 0) try out_reasoning.toOwnedSlice(self.allocator) else &.{},
             .tool_calls = if (out_calls.items.len > 0) try out_calls.toOwnedSlice(self.allocator) else &.{},
             .stopped = self.state == .stopped,
+            .repetition_loop_detected = rep_detected or self.repetition_loop_stopped,
+            .think_loop_recovered = think_recovered,
+            .truncated_tool_call = did_truncate_salvage,
         };
+    }
+
+    fn appendVisibleContent(self: *StreamParser, out_content: *std.ArrayList(u8), text: []const u8) std.mem.Allocator.Error!void {
+        if (text.len == 0) return;
+        if (!self.parse_tool_calls) {
+            try out_content.appendSlice(self.allocator, text);
+            return;
+        }
+        // Scrub leaked tool closer tags ONLY on `tools` requests.
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const p1 = std.mem.indexOfPos(u8, text, pos, TOOL_CLOSE_TAG);
+            const p2 = std.mem.indexOfPos(u8, text, pos, LLAMA_EOM_TAG);
+            var hit_pos: ?usize = null;
+            var hit_len: usize = 0;
+            if (p1) |a| {
+                hit_pos = a;
+                hit_len = TOOL_CLOSE_TAG.len;
+            }
+            if (p2) |b| {
+                if (hit_pos == null or b < hit_pos.?) {
+                    hit_pos = b;
+                    hit_len = LLAMA_EOM_TAG.len;
+                }
+            }
+            if (hit_pos) |hp| {
+                if (hp > pos) try out_content.appendSlice(self.allocator, text[pos..hp]);
+                pos = hp + hit_len;
+            } else {
+                try out_content.appendSlice(self.allocator, text[pos..]);
+                break;
+            }
+        }
     }
 
     fn consumeUtf8Bytes(
@@ -228,8 +436,6 @@ pub const StreamParser = struct {
                     try out.appendSlice(self.allocator, replacement);
                     pos = data.len;
                 } else {
-                    // Check if the bytes received so far are valid continuation bytes; if not,
-                    // emit replacement immediately instead of holding invalid bytes.
                     var partial_valid = true;
                     for (data[pos + 1 ..]) |cb| {
                         if ((cb & 0xC0) != 0x80) {
@@ -259,48 +465,276 @@ pub const StreamParser = struct {
         }
     }
 
+    fn pushRepWindow(self: *StreamParser, bytes: []const u8) std.mem.Allocator.Error!bool {
+        if (!self.enable_repetition_guard or bytes.len == 0) return false;
+        try self.rep_buf.appendSlice(self.allocator, bytes);
+        if (self.rep_buf.items.len > REP_WINDOW_BYTES) {
+            const excess = self.rep_buf.items.len - REP_WINDOW_BYTES;
+            std.mem.copyForwards(u8, self.rep_buf.items[0..REP_WINDOW_BYTES], self.rep_buf.items[excess..]);
+            self.rep_buf.items.len = REP_WINDOW_BYTES;
+        }
+        return detectCyclicRepetition(self.rep_buf.items);
+    }
+
     fn processValidText(
         self: *StreamParser,
         text: []const u8,
         out_content: *std.ArrayList(u8),
+        out_reasoning: *std.ArrayList(u8),
         out_calls: *std.ArrayList(ParsedToolCall),
+        rep_detected: *bool,
+        think_recovered: *bool,
     ) std.mem.Allocator.Error!void {
         var remaining = text;
         while (remaining.len > 0 and self.state != .stopped) {
             switch (self.state) {
                 .stopped => break,
+                .in_think => {
+                    try self.think_holdback.appendSlice(self.allocator, remaining);
+                    remaining = &.{};
+                    try self.drainThink(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
+                },
                 .normal => {
                     try self.holdback.appendSlice(self.allocator, remaining);
                     remaining = &.{};
-                    try self.drainNormal(out_content, out_calls);
+                    try self.drainNormal(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
                 },
                 .in_tool_call => {
                     try self.tool_buf.appendSlice(self.allocator, remaining);
                     remaining = &.{};
-                    try self.drainToolCall(out_content, out_calls);
+                    try self.drainToolCall(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
                 },
             }
         }
     }
 
+    fn drainThink(
+        self: *StreamParser,
+        out_content: *std.ArrayList(u8),
+        out_reasoning: *std.ArrayList(u8),
+        out_calls: *std.ArrayList(ParsedToolCall),
+        rep_detected: *bool,
+        think_recovered: *bool,
+    ) std.mem.Allocator.Error!void {
+        while (self.state == .in_think and self.think_holdback.items.len > 0) {
+            const buf = self.think_holdback.items;
+
+            var earliest_pos: ?usize = null;
+            var earliest_closer_len: usize = 0;
+            var earliest_is_closer = false;
+            var earliest_stop_idx: usize = 0;
+
+            switch (self.think_style) {
+                .xml_think => {
+                    if (std.mem.indexOf(u8, buf, THINK_CLOSE_TAG)) |pos| {
+                        earliest_pos = pos;
+                        earliest_closer_len = THINK_CLOSE_TAG.len;
+                        earliest_is_closer = true;
+                    }
+                },
+                .gemma_channel => {
+                    if (std.mem.indexOf(u8, buf, GEMMA_THOUGHT_CLOSE)) |pos| {
+                        earliest_pos = pos;
+                        earliest_closer_len = GEMMA_THOUGHT_CLOSE.len;
+                        earliest_is_closer = true;
+                    }
+                },
+                .prompt_opened => {
+                    if (std.mem.indexOf(u8, buf, THINK_CLOSE_TAG)) |pos| {
+                        earliest_pos = pos;
+                        earliest_closer_len = THINK_CLOSE_TAG.len;
+                        earliest_is_closer = true;
+                    }
+                    if (std.mem.indexOf(u8, buf, GEMMA_THOUGHT_CLOSE)) |pos| {
+                        if (earliest_pos == null or pos < earliest_pos.?) {
+                            earliest_pos = pos;
+                            earliest_closer_len = GEMMA_THOUGHT_CLOSE.len;
+                            earliest_is_closer = true;
+                        }
+                    }
+                },
+            }
+            for (self.chat_stops, 0..) |stop, idx| {
+                if (std.mem.indexOf(u8, buf, stop)) |pos| {
+                    if (earliest_pos == null or pos < earliest_pos.?) {
+                        earliest_pos = pos;
+                        earliest_is_closer = false;
+                        earliest_stop_idx = idx;
+                    }
+                }
+            }
+
+            if (earliest_pos) |pos| {
+                if (pos > 0) {
+                    try out_reasoning.appendSlice(self.allocator, buf[0..pos]);
+                }
+                if (earliest_is_closer) {
+                    const after = pos + earliest_closer_len;
+                    const tail = try self.allocator.dupe(u8, buf[after..]);
+                    defer self.allocator.free(tail);
+                    self.think_holdback.clearRetainingCapacity();
+                    self.rep_buf.clearRetainingCapacity();
+                    self.state = .normal;
+                    if (tail.len > 0) {
+                        try self.holdback.appendSlice(self.allocator, tail);
+                        try self.drainNormal(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
+                    }
+                } else {
+                    if (self.matched_stop) |old| self.allocator.free(old);
+                    self.matched_stop = try self.allocator.dupe(u8, self.chat_stops[earliest_stop_idx]);
+                    self.think_holdback.clearRetainingCapacity();
+                    self.state = .stopped;
+                }
+                return;
+            }
+
+            // O(N) cursor holdback: keep only longest proper suffix matching active closer(s) or chat stop.
+            var keep: usize = switch (self.think_style) {
+                .xml_think => suffixPrefixOverlap(buf, THINK_CLOSE_TAG),
+                .gemma_channel => suffixPrefixOverlap(buf, GEMMA_THOUGHT_CLOSE),
+                .prompt_opened => @max(suffixPrefixOverlap(buf, THINK_CLOSE_TAG), suffixPrefixOverlap(buf, GEMMA_THOUGHT_CLOSE)),
+            };
+            for (self.chat_stops) |stop| {
+                keep = @max(keep, suffixPrefixOverlap(buf, stop));
+            }
+            const emit_len = buf.len - keep;
+            if (emit_len > 0) {
+                const emitted = buf[0..emit_len];
+                try out_reasoning.appendSlice(self.allocator, emitted);
+                const loop_hit = try self.pushRepWindow(emitted);
+                if (keep > 0) {
+                    std.mem.copyForwards(u8, self.think_holdback.items[0..keep], buf[emit_len..]);
+                }
+                self.think_holdback.items.len = keep;
+
+                if (loop_hit) {
+                    rep_detected.* = true;
+                    if (!self.think_loop_recovered_once) {
+                        // Recover ONCE by cleanly closing the think block into normal answer mode.
+                        self.think_loop_recovered_once = true;
+                        think_recovered.* = true;
+                        self.think_holdback.clearRetainingCapacity();
+                        self.rep_buf.clearRetainingCapacity();
+                        self.state = .normal;
+                    } else {
+                        self.repetition_loop_stopped = true;
+                        self.think_holdback.clearRetainingCapacity();
+                        self.state = .stopped;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    const NormalHitKind = enum {
+        stop_chat,
+        stop_user,
+        think_xml,
+        think_suffixed,
+        think_gemma,
+        tool_hermes,
+        tool_llama,
+        tool_mistral,
+    };
+
+    fn findSuffixedThinkOpener(buf: []const u8) ?struct { pos: usize, len: usize } {
+        var search_from: usize = 0;
+        while (std.mem.indexOfPos(u8, buf, search_from, THINK_PREFIX_SUFFIXED)) |pos| {
+            const after_colon = pos + THINK_PREFIX_SUFFIXED.len;
+            const max_end: usize = @min(buf.len, after_colon + 33);
+            var end_idx: ?usize = null;
+            var valid = true;
+            for (after_colon..max_end) |k| {
+                const c = buf[k];
+                if (c == '>') {
+                    end_idx = k;
+                    break;
+                }
+                if (c == '\r' or c == '\n' or c == '<') {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid and end_idx != null and end_idx.? > after_colon) {
+                return .{ .pos = pos, .len = (end_idx.? + 1) - pos };
+            }
+            search_from = pos + 1;
+        }
+        return null;
+    }
+
+    fn partialSuffixedThinkTailLen(buf: []const u8) usize {
+        // Hold back incomplete `<think:abc` (no `>` yet, <= 32 suffix chars, no newline/`<`).
+        if (std.mem.lastIndexOf(u8, buf, THINK_PREFIX_SUFFIXED)) |pos| {
+            const tail = buf[pos..];
+            if (tail.len <= THINK_PREFIX_SUFFIXED.len + 32) {
+                const suffix = tail[THINK_PREFIX_SUFFIXED.len..];
+                if (std.mem.indexOfAny(u8, suffix, "\r\n<>") == null) {
+                    return tail.len;
+                }
+            }
+        }
+        return suffixPrefixOverlap(buf, THINK_PREFIX_SUFFIXED);
+    }
+
     fn drainNormal(
         self: *StreamParser,
         out_content: *std.ArrayList(u8),
+        out_reasoning: *std.ArrayList(u8),
         out_calls: *std.ArrayList(ParsedToolCall),
+        rep_detected: *bool,
+        think_recovered: *bool,
     ) std.mem.Allocator.Error!void {
         while (self.state == .normal and self.holdback.items.len > 0) {
             const buf = self.holdback.items;
 
             var earliest_pos: ?usize = null;
-            var earliest_is_tool = false;
+            var earliest_len: usize = 0;
+            var earliest_kind: NormalHitKind = .stop_chat;
             var earliest_stop_idx: usize = 0;
 
-            for (self.stop_sequences, 0..) |stop, idx| {
+            for (self.chat_stops, 0..) |stop, idx| {
                 if (std.mem.indexOf(u8, buf, stop)) |pos| {
                     if (earliest_pos == null or pos < earliest_pos.?) {
                         earliest_pos = pos;
-                        earliest_is_tool = false;
+                        earliest_len = stop.len;
+                        earliest_kind = .stop_chat;
                         earliest_stop_idx = idx;
+                    }
+                }
+            }
+            for (self.user_stops, 0..) |stop, idx| {
+                if (std.mem.indexOf(u8, buf, stop)) |pos| {
+                    if (earliest_pos == null or pos < earliest_pos.?) {
+                        earliest_pos = pos;
+                        earliest_len = stop.len;
+                        earliest_kind = .stop_user;
+                        earliest_stop_idx = idx;
+                    }
+                }
+            }
+
+            if (self.parse_reasoning) {
+                if (std.mem.indexOf(u8, buf, THINK_OPEN_TAG)) |pos| {
+                    if (earliest_pos == null or pos < earliest_pos.?) {
+                        earliest_pos = pos;
+                        earliest_len = THINK_OPEN_TAG.len;
+                        earliest_kind = .think_xml;
+                    }
+                }
+                if (findSuffixedThinkOpener(buf)) |hit| {
+                    if (earliest_pos == null or hit.pos < earliest_pos.?) {
+                        earliest_pos = hit.pos;
+                        earliest_len = hit.len;
+                        earliest_kind = .think_suffixed;
+                    }
+                }
+                if (std.mem.indexOf(u8, buf, GEMMA_THOUGHT_OPEN)) |pos| {
+                    if (earliest_pos == null or pos < earliest_pos.?) {
+                        earliest_pos = pos;
+                        earliest_len = GEMMA_THOUGHT_OPEN.len;
+                        earliest_kind = .think_gemma;
                     }
                 }
             }
@@ -309,41 +743,88 @@ pub const StreamParser = struct {
                 if (std.mem.indexOf(u8, buf, TOOL_OPEN_TAG)) |pos| {
                     if (earliest_pos == null or pos < earliest_pos.?) {
                         earliest_pos = pos;
-                        earliest_is_tool = true;
+                        earliest_len = TOOL_OPEN_TAG.len;
+                        earliest_kind = .tool_hermes;
+                    }
+                }
+                if (std.mem.indexOf(u8, buf, LLAMA_PYTHON_TAG)) |pos| {
+                    if (earliest_pos == null or pos < earliest_pos.?) {
+                        earliest_pos = pos;
+                        earliest_len = LLAMA_PYTHON_TAG.len;
+                        earliest_kind = .tool_llama;
+                    }
+                }
+                if (std.mem.indexOf(u8, buf, MISTRAL_TOOL_TAG)) |pos| {
+                    if (earliest_pos == null or pos < earliest_pos.?) {
+                        earliest_pos = pos;
+                        earliest_len = MISTRAL_TOOL_TAG.len;
+                        earliest_kind = .tool_mistral;
                     }
                 }
             }
 
             if (earliest_pos) |pos| {
                 if (pos > 0) {
-                    try out_content.appendSlice(self.allocator, buf[0..pos]);
+                    try self.appendVisibleContent(out_content, buf[0..pos]);
                 }
-                if (earliest_is_tool) {
-                    const after_tag = pos + TOOL_OPEN_TAG.len;
-                    self.tool_buf.clearRetainingCapacity();
-                    try self.tool_buf.appendSlice(self.allocator, buf[after_tag..]);
-                    self.holdback.clearRetainingCapacity();
-                    self.state = .in_tool_call;
-                    try self.drainToolCall(out_content, out_calls);
-                } else {
-                    if (self.matched_stop) |old| self.allocator.free(old);
-                    self.matched_stop = try self.allocator.dupe(u8, self.stop_sequences[earliest_stop_idx]);
-                    self.holdback.clearRetainingCapacity();
-                    self.state = .stopped;
+                const after = pos + earliest_len;
+                switch (earliest_kind) {
+                    .stop_chat => {
+                        if (self.matched_stop) |old| self.allocator.free(old);
+                        self.matched_stop = try self.allocator.dupe(u8, self.chat_stops[earliest_stop_idx]);
+                        self.holdback.clearRetainingCapacity();
+                        self.state = .stopped;
+                    },
+                    .stop_user => {
+                        if (self.matched_stop) |old| self.allocator.free(old);
+                        self.matched_stop = try self.allocator.dupe(u8, self.user_stops[earliest_stop_idx]);
+                        self.holdback.clearRetainingCapacity();
+                        self.state = .stopped;
+                    },
+                    .think_xml, .think_suffixed, .think_gemma => {
+                        self.think_style = if (earliest_kind == .think_gemma) .gemma_channel else .xml_think;
+                        self.think_holdback.clearRetainingCapacity();
+                        try self.think_holdback.appendSlice(self.allocator, buf[after..]);
+                        self.holdback.clearRetainingCapacity();
+                        self.rep_buf.clearRetainingCapacity();
+                        self.state = .in_think;
+                        try self.drainThink(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
+                    },
+                    .tool_hermes, .tool_llama, .tool_mistral => {
+                        self.tool_dialect = switch (earliest_kind) {
+                            .tool_hermes => .hermes_xml_or_json,
+                            .tool_llama => .llama_python,
+                            .tool_mistral => .mistral_json,
+                            else => unreachable,
+                        };
+                        self.tool_buf.clearRetainingCapacity();
+                        try self.tool_buf.appendSlice(self.allocator, buf[after..]);
+                        self.holdback.clearRetainingCapacity();
+                        self.state = .in_tool_call;
+                        try self.drainToolCall(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
+                    },
                 }
                 return;
             }
 
-            // No full match yet: hold back only the longest suffix matching a proper prefix
-            // of any stop sequence or `<tool_call>`.
+            // Unified hold gate: hold back longest trailing proper prefix of ANY stop,
+            // reasoning opener, or tool-call dialect opener (or leaked closer on tool requests).
             const keep = self.longestHeldPrefixLen(buf);
             const emit_len = buf.len - keep;
             if (emit_len > 0) {
-                try out_content.appendSlice(self.allocator, buf[0..emit_len]);
+                const emitted = buf[0..emit_len];
+                try self.appendVisibleContent(out_content, emitted);
+                const loop_hit = try self.pushRepWindow(emitted);
                 if (keep > 0) {
                     std.mem.copyForwards(u8, self.holdback.items[0..keep], buf[emit_len..]);
                 }
                 self.holdback.items.len = keep;
+                if (loop_hit) {
+                    rep_detected.* = true;
+                    self.repetition_loop_stopped = true;
+                    self.holdback.clearRetainingCapacity();
+                    self.state = .stopped;
+                }
             }
             return;
         }
@@ -352,37 +833,82 @@ pub const StreamParser = struct {
     fn drainToolCall(
         self: *StreamParser,
         out_content: *std.ArrayList(u8),
+        out_reasoning: *std.ArrayList(u8),
         out_calls: *std.ArrayList(ParsedToolCall),
+        rep_detected: *bool,
+        think_recovered: *bool,
     ) std.mem.Allocator.Error!void {
         while (self.state == .in_tool_call) {
             const buf = self.tool_buf.items;
 
-            // Check earliest `</tool_call>` or stop sequence inside an unclosed tool block.
-            const close_pos = std.mem.indexOf(u8, buf, TOOL_CLOSE_TAG);
+            // Guard against runaway repetition inside a corrupted tool-call block.
+            if (self.enable_repetition_guard and buf.len >= 128 and detectCyclicRepetition(buf[@min(buf.len, buf.len -| REP_WINDOW_BYTES)..])) {
+                rep_detected.* = true;
+                self.repetition_loop_stopped = true;
+                self.tool_buf.clearRetainingCapacity();
+                self.state = .stopped;
+                return;
+            }
+
             var earliest_stop_pos: ?usize = null;
+            var earliest_stop_is_chat = true;
             var earliest_stop_idx: usize = 0;
-            for (self.stop_sequences, 0..) |stop, idx| {
+
+            for (self.chat_stops, 0..) |stop, idx| {
                 if (std.mem.indexOf(u8, buf, stop)) |pos| {
                     if (earliest_stop_pos == null or pos < earliest_stop_pos.?) {
                         earliest_stop_pos = pos;
+                        earliest_stop_is_chat = true;
+                        earliest_stop_idx = idx;
+                    }
+                }
+            }
+            for (self.user_stops, 0..) |stop, idx| {
+                if (std.mem.indexOf(u8, buf, stop)) |pos| {
+                    if (earliest_stop_pos == null or pos < earliest_stop_pos.?) {
+                        earliest_stop_pos = pos;
+                        earliest_stop_is_chat = false;
                         earliest_stop_idx = idx;
                     }
                 }
             }
 
+            // Determine dialect-specific completion boundary.
+            var close_pos: ?usize = null;
+            var close_tag_len: usize = 0;
+
+            switch (self.tool_dialect) {
+                .hermes_xml_or_json => {
+                    if (std.mem.indexOf(u8, buf, TOOL_CLOSE_TAG)) |cp| {
+                        close_pos = cp;
+                        close_tag_len = TOOL_CLOSE_TAG.len;
+                    }
+                },
+                .llama_python => {
+                    if (std.mem.indexOf(u8, buf, LLAMA_EOM_TAG)) |cp| {
+                        close_pos = cp;
+                        close_tag_len = LLAMA_EOM_TAG.len;
+                    }
+                },
+                .mistral_json => {
+                    if (findBalancedJsonEnd(buf)) |end_idx| {
+                        close_pos = end_idx;
+                        close_tag_len = 0;
+                    }
+                },
+            }
+
             if (close_pos) |cpos| {
                 if (earliest_stop_pos == null or cpos <= earliest_stop_pos.?) {
                     const payload = std.mem.trim(u8, buf[0..cpos], " \t\r\n");
-                    if (try self.tryParseToolCallJson(payload)) |tc| {
-                        try out_calls.append(self.allocator, tc);
-                        self.total_tool_calls_emitted += 1;
-                    } else {
-                        // Malformed JSON fallback: preserve raw text in content.
-                        try out_content.appendSlice(self.allocator, TOOL_OPEN_TAG);
-                        try out_content.appendSlice(self.allocator, buf[0 .. cpos + TOOL_CLOSE_TAG.len]);
+                    const parsed_count = try self.tryParseToolPayload(self.tool_dialect, payload, out_calls);
+                    if (parsed_count == 0) {
+                        // Malformed payload fallback: preserve raw text in content.
+                        try out_content.appendSlice(self.allocator, dialectOpener(self.tool_dialect));
+                        try out_content.appendSlice(self.allocator, buf[0 .. cpos + close_tag_len]);
                     }
 
-                    const after_close = cpos + TOOL_CLOSE_TAG.len;
+                    const after_close = cpos + close_tag_len;
                     const tail = try self.allocator.dupe(u8, buf[after_close..]);
                     defer self.allocator.free(tail);
 
@@ -390,7 +916,7 @@ pub const StreamParser = struct {
                     self.state = .normal;
                     if (tail.len > 0) {
                         try self.holdback.appendSlice(self.allocator, tail);
-                        try self.drainNormal(out_content, out_calls);
+                        try self.drainNormal(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
                     }
                     return;
                 }
@@ -398,15 +924,14 @@ pub const StreamParser = struct {
 
             if (earliest_stop_pos) |spos| {
                 const payload = std.mem.trim(u8, buf[0..spos], " \t\r\n");
-                if (try self.tryParseToolCallJson(payload)) |tc| {
-                    try out_calls.append(self.allocator, tc);
-                    self.total_tool_calls_emitted += 1;
-                } else {
-                    try out_content.appendSlice(self.allocator, TOOL_OPEN_TAG);
+                const parsed_count = try self.tryParseToolPayload(self.tool_dialect, payload, out_calls);
+                if (parsed_count == 0) {
+                    try out_content.appendSlice(self.allocator, dialectOpener(self.tool_dialect));
                     try out_content.appendSlice(self.allocator, buf[0..spos]);
                 }
                 if (self.matched_stop) |old| self.allocator.free(old);
-                self.matched_stop = try self.allocator.dupe(u8, self.stop_sequences[earliest_stop_idx]);
+                const stop_slice = if (earliest_stop_is_chat) self.chat_stops[earliest_stop_idx] else self.user_stops[earliest_stop_idx];
+                self.matched_stop = try self.allocator.dupe(u8, stop_slice);
                 self.tool_buf.clearRetainingCapacity();
                 self.state = .stopped;
                 return;
@@ -418,45 +943,261 @@ pub const StreamParser = struct {
 
     fn longestHeldPrefixLen(self: *const StreamParser, buf: []const u8) usize {
         var best: usize = 0;
-        for (self.stop_sequences) |stop| {
+        for (self.chat_stops) |stop| {
             best = @max(best, suffixPrefixOverlap(buf, stop));
+        }
+        for (self.user_stops) |stop| {
+            best = @max(best, suffixPrefixOverlap(buf, stop));
+        }
+        if (self.parse_reasoning) {
+            best = @max(best, suffixPrefixOverlap(buf, THINK_OPEN_TAG));
+            best = @max(best, partialSuffixedThinkTailLen(buf));
+            best = @max(best, suffixPrefixOverlap(buf, GEMMA_THOUGHT_OPEN));
         }
         if (self.parse_tool_calls) {
             best = @max(best, suffixPrefixOverlap(buf, TOOL_OPEN_TAG));
+            best = @max(best, suffixPrefixOverlap(buf, LLAMA_PYTHON_TAG));
+            best = @max(best, suffixPrefixOverlap(buf, MISTRAL_TOOL_TAG));
+            best = @max(best, suffixPrefixOverlap(buf, TOOL_CLOSE_TAG));
+            best = @max(best, suffixPrefixOverlap(buf, LLAMA_EOM_TAG));
         }
         return best;
     }
 
-    fn tryParseToolCallJson(self: *StreamParser, payload: []const u8) std.mem.Allocator.Error!?ParsedToolCall {
-        if (payload.len < 2 or payload[0] != '{') return null;
+    fn isAllowedToolName(self: *const StreamParser, name: []const u8) bool {
+        if (name.len == 0) return false;
+        if (self.declared_tools.len == 0) return true;
+        for (self.declared_tools) |dt| {
+            if (std.mem.eql(u8, dt, name)) return true;
+        }
+        return false;
+    }
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch |err| switch (err) {
+    fn emitValidatedCall(
+        self: *StreamParser,
+        out_calls: *std.ArrayList(ParsedToolCall),
+        fn_name: []const u8,
+        args_json: []const u8,
+    ) std.mem.Allocator.Error!bool {
+        if (!self.isAllowedToolName(fn_name)) return false;
+
+        // Strict JSON re-validation gate: NEVER emit invalid JSON arguments!
+        var validated = std.json.parseFromSlice(std.json.Value, self.allocator, args_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
+            else => return false,
         };
+        defer validated.deinit();
+
+        var canonical_args: std.ArrayList(u8) = .empty;
+        errdefer canonical_args.deinit(self.allocator);
+        try serializeJsonValue(&canonical_args, self.allocator, validated.value);
+
+        const call_id = try std.fmt.allocPrint(self.allocator, "call_{d}", .{self.next_call_index});
+        errdefer self.allocator.free(call_id);
+        const owned_name = try self.allocator.dupe(u8, fn_name);
+        errdefer self.allocator.free(owned_name);
+        const owned_args = try canonical_args.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_args);
+
+        try out_calls.append(self.allocator, .{
+            .id = call_id,
+            .name = owned_name,
+            .arguments = owned_args,
+        });
+        self.next_call_index += 1;
+        self.total_tool_calls_emitted += 1;
+        return true;
+    }
+
+    /// Strict dialect priority:
+    /// 1. Hermes `<tool_call>`: XML `<function=NAME><parameter=K>V</parameter></function>` BEFORE JSON!
+    /// 2. Llama-3 `<|python_tag|>`: JSON or `func(k=v)` Python call syntax.
+    /// 3. Mistral `[TOOL_CALLS]`: JSON array/object.
+    fn tryParseToolPayload(
+        self: *StreamParser,
+        dialect: ToolDialect,
+        payload: []const u8,
+        out_calls: *std.ArrayList(ParsedToolCall),
+    ) std.mem.Allocator.Error!usize {
+        if (payload.len == 0) return 0;
+
+        switch (dialect) {
+            .hermes_xml_or_json => {
+                // Priority 1a: XML `<function=NAME>...</function>` BEFORE JSON so JSON inside a parameter
+                // value never hijacks parsing.
+                if (std.mem.indexOf(u8, payload, "<function=") != null) {
+                    const xml_n = try self.tryParseXmlFunctionCalls(payload, out_calls);
+                    if (xml_n > 0) return xml_n;
+                }
+                // Priority 1b: JSON object or array (strict -> tolerant repair -> strict re-validate).
+                return self.tryParseJsonToolCalls(payload, out_calls);
+            },
+            .llama_python => {
+                // Support both JSON (`{"name":...,"parameters":...}` / `"arguments"`) and `func(k=v)`.
+                if (payload[0] == '{' or payload[0] == '[') {
+                    const n = try self.tryParseJsonToolCalls(payload, out_calls);
+                    if (n > 0) return n;
+                }
+                return self.tryParsePythonStyleCalls(payload, out_calls);
+            },
+            .mistral_json => {
+                return self.tryParseJsonToolCalls(payload, out_calls);
+            },
+        }
+    }
+
+    /// Parses XML `<function=NAME><parameter=K>V</parameter></function>` blocks.
+    /// Scans for the LAST `</parameter>` before the next `<parameter=` or `</function>`
+    /// so `</parameter>` inside file payloads never truncates the parameter!
+    fn tryParseXmlFunctionCalls(
+        self: *StreamParser,
+        payload: []const u8,
+        out_calls: *std.ArrayList(ParsedToolCall),
+    ) std.mem.Allocator.Error!usize {
+        var count: usize = 0;
+        var pos: usize = 0;
+
+        while (std.mem.indexOfPos(u8, payload, pos, "<function=")) |fn_start| {
+            const name_start = fn_start + "<function=".len;
+            const gt_pos = std.mem.indexOfScalarPos(u8, payload, name_start, '>') orelse break;
+            const fn_name = std.mem.trim(u8, payload[name_start..gt_pos], " \t\r\n\"'");
+            if (fn_name.len == 0) {
+                pos = gt_pos + 1;
+                continue;
+            }
+
+            const body_start = gt_pos + 1;
+            const next_fn = std.mem.indexOfPos(u8, payload, body_start, "<function=");
+            const search_limit = next_fn orelse payload.len;
+            // Scan for the last `</function>` before the next `<function=` (or end of payload).
+            const body_end = std.mem.lastIndexOf(u8, payload[body_start..search_limit], "</function>") orelse
+                (search_limit - body_start);
+            const fn_body = payload[body_start .. body_start + body_end];
+
+            var args_json: std.ArrayList(u8) = .empty;
+            defer args_json.deinit(self.allocator);
+            try args_json.append(self.allocator, '{');
+
+            var p_cursor: usize = 0;
+            var param_idx: usize = 0;
+            while (std.mem.indexOfPos(u8, fn_body, p_cursor, "<parameter=")) |p_start| {
+                const k_start = p_start + "<parameter=".len;
+                const k_gt = std.mem.indexOfScalarPos(u8, fn_body, k_start, '>') orelse break;
+                const key = std.mem.trim(u8, fn_body[k_start..k_gt], " \t\r\n\"'");
+                const val_start = k_gt + 1;
+
+                // Boundary before next `<parameter=` (or end of function body).
+                const next_param = std.mem.indexOfPos(u8, fn_body, val_start, "<parameter=") orelse fn_body.len;
+                const region = fn_body[val_start..next_param];
+
+                // Scan for LAST `</parameter>` before next opener so closing tags inside file payloads don't truncate!
+                const close_rel = std.mem.lastIndexOf(u8, region, "</parameter>") orelse region.len;
+                const raw_val = stripSingleFramingNewlines(region[0..close_rel]);
+
+                if (key.len > 0) {
+                    if (param_idx > 0) try args_json.append(self.allocator, ',');
+                    try template.appendJsonQuotedString(&args_json, self.allocator, key);
+                    try args_json.append(self.allocator, ':');
+                    try appendXmlParamValueAsJson(self.allocator, &args_json, raw_val);
+                    param_idx += 1;
+                }
+
+                p_cursor = if (next_param < fn_body.len) next_param else fn_body.len;
+            }
+            try args_json.append(self.allocator, '}');
+
+            if (try self.emitValidatedCall(out_calls, fn_name, args_json.items)) {
+                count += 1;
+            }
+
+            pos = if (next_fn) |nf| nf else payload.len;
+        }
+        return count;
+    }
+
+    fn tryParseJsonToolCalls(
+        self: *StreamParser,
+        payload: []const u8,
+        out_calls: *std.ArrayList(ParsedToolCall),
+    ) std.mem.Allocator.Error!usize {
+        if (payload.len < 2 or (payload[0] != '{' and payload[0] != '[')) return 0;
+
+        var parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+
+        var repaired_buf: ?[]u8 = null;
+        defer if (repaired_buf) |rb| self.allocator.free(rb);
+
+        if (parsed_opt == null) {
+            repaired_buf = try repairJsonTolerant(self.allocator, payload);
+            parsed_opt = std.json.parseFromSlice(std.json.Value, self.allocator, repaired_buf.?, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+        }
+
+        if (parsed_opt == null) return 0;
+        var parsed = parsed_opt.?;
         defer parsed.deinit();
 
-        const obj = switch (parsed.value) {
-            .object => |o| o,
-            else => return null,
-        };
-        const name_val = obj.get("name") orelse return null;
+        var count: usize = 0;
+        switch (parsed.value) {
+            .object => |obj| {
+                if (try self.extractCallFromJsonObject(obj, out_calls)) count += 1;
+            },
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item == .object) {
+                        if (try self.extractCallFromJsonObject(item.object, out_calls)) count += 1;
+                    }
+                }
+            },
+            else => {},
+        }
+        return count;
+    }
+
+    fn extractCallFromJsonObject(
+        self: *StreamParser,
+        obj: std.json.ObjectMap,
+        out_calls: *std.ArrayList(ParsedToolCall),
+    ) std.mem.Allocator.Error!bool {
+        // Support both `{"name":..., "arguments":...}` and nested `{"function":{"name":..., "arguments":...}}`.
+        const target = if (obj.get("function")) |fv|
+            if (fv == .object) fv.object else obj
+        else
+            obj;
+
+        const name_val = target.get("name") orelse return false;
         const fn_name = switch (name_val) {
-            .string => |s| if (s.len > 0) s else return null,
-            else => return null,
+            .string => |s| if (s.len > 0) s else return false,
+            else => return false,
         };
 
         var args_buf: std.ArrayList(u8) = .empty;
-        errdefer args_buf.deinit(self.allocator);
+        defer args_buf.deinit(self.allocator);
 
-        if (obj.get("arguments")) |args_val| {
+        const raw_args = target.get("arguments") orelse target.get("parameters");
+        if (raw_args) |args_val| {
             switch (args_val) {
                 .string => |s| {
                     const trimmed = std.mem.trim(u8, s, " \t\r\n");
-                    if (trimmed.len > 0) {
-                        try args_buf.appendSlice(self.allocator, trimmed);
-                    } else {
+                    if (trimmed.len == 0) {
                         try args_buf.appendSlice(self.allocator, "{}");
+                    } else {
+                        // Validate stringified arguments (and apply tolerant repair if needed).
+                        if (std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{})) |p| {
+                            var mp = p;
+                            defer mp.deinit();
+                            try serializeJsonValue(&args_buf, self.allocator, mp.value);
+                        } else |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            const rep = try repairJsonTolerant(self.allocator, trimmed);
+                            defer self.allocator.free(rep);
+                            try args_buf.appendSlice(self.allocator, rep);
+                        }
                     }
                 },
                 else => {
@@ -467,12 +1208,103 @@ pub const StreamParser = struct {
             try args_buf.appendSlice(self.allocator, "{}");
         }
 
+        return self.emitValidatedCall(out_calls, fn_name, args_buf.items);
+    }
+
+    /// Parses Llama-3 Python-style function calls: `func(k1="v1", k2=42, flag=True)`.
+    fn tryParsePythonStyleCalls(
+        self: *StreamParser,
+        payload: []const u8,
+        out_calls: *std.ArrayList(ParsedToolCall),
+    ) std.mem.Allocator.Error!usize {
+        var count: usize = 0;
+        var pos: usize = 0;
+
+        while (pos < payload.len) {
+            while (pos < payload.len and (payload[pos] == ' ' or payload[pos] == '\t' or payload[pos] == '\r' or payload[pos] == '\n' or payload[pos] == ';')) : (pos += 1) {}
+            if (pos >= payload.len) break;
+
+            const name_start = pos;
+            while (pos < payload.len and isIdentChar(payload[pos])) : (pos += 1) {}
+            const fn_name = payload[name_start..pos];
+            if (fn_name.len == 0) break;
+
+            while (pos < payload.len and (payload[pos] == ' ' or payload[pos] == '\t')) : (pos += 1) {}
+            if (pos >= payload.len or payload[pos] != '(') break;
+            pos += 1;
+
+            const args_start = pos;
+            const close_paren = findMatchingCloseParen(payload, args_start) orelse break;
+            const args_slice = std.mem.trim(u8, payload[args_start..close_paren], " \t\r\n");
+            pos = close_paren + 1;
+
+            var args_json: std.ArrayList(u8) = .empty;
+            defer args_json.deinit(self.allocator);
+            try args_json.append(self.allocator, '{');
+
+            if (args_slice.len > 0) {
+                var a_pos: usize = 0;
+                var arg_idx: usize = 0;
+                var ok = true;
+                while (a_pos < args_slice.len) {
+                    while (a_pos < args_slice.len and (args_slice[a_pos] == ' ' or args_slice[a_pos] == '\t' or args_slice[a_pos] == '\r' or args_slice[a_pos] == '\n' or args_slice[a_pos] == ',')) : (a_pos += 1) {}
+                    if (a_pos >= args_slice.len) break;
+
+                    const k_start = a_pos;
+                    while (a_pos < args_slice.len and isIdentChar(args_slice[a_pos])) : (a_pos += 1) {}
+                    const key = args_slice[k_start..a_pos];
+                    while (a_pos < args_slice.len and (args_slice[a_pos] == ' ' or args_slice[a_pos] == '\t')) : (a_pos += 1) {}
+                    if (key.len == 0 or a_pos >= args_slice.len or args_slice[a_pos] != '=') {
+                        ok = false;
+                        break;
+                    }
+                    a_pos += 1;
+                    while (a_pos < args_slice.len and (args_slice[a_pos] == ' ' or args_slice[a_pos] == '\t')) : (a_pos += 1) {}
+                    const v_start = a_pos;
+                    const v_end = findPythonArgValueEnd(args_slice, v_start);
+                    const raw_v = std.mem.trim(u8, args_slice[v_start..v_end], " \t\r\n");
+                    a_pos = v_end;
+
+                    if (arg_idx > 0) try args_json.append(self.allocator, ',');
+                    try template.appendJsonQuotedString(&args_json, self.allocator, key);
+                    try args_json.append(self.allocator, ':');
+                    if (!try appendPythonLiteralAsJson(self.allocator, &args_json, raw_v)) {
+                        ok = false;
+                        break;
+                    }
+                    arg_idx += 1;
+                }
+                if (!ok) continue;
+            }
+            try args_json.append(self.allocator, '}');
+
+            if (try self.emitValidatedCall(out_calls, fn_name, args_json.items)) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Truncation salvage: emits `NAME + "{}"` ONLY if the tool name is complete and valid
+    /// (and declared when `declared_tools` is provided). Never emits partial argument values.
+    fn trySalvageTruncatedTool(
+        self: *StreamParser,
+        dialect: ToolDialect,
+        payload: []const u8,
+    ) std.mem.Allocator.Error!?ParsedToolCall {
+        const maybe_name: ?[]const u8 = switch (dialect) {
+            .hermes_xml_or_json => extractCompleteXmlFunctionName(payload) orelse extractCompleteJsonToolName(payload),
+            .llama_python => extractCompleteJsonToolName(payload) orelse extractCompletePythonCallName(payload),
+            .mistral_json => extractCompleteJsonToolName(payload),
+        };
+        const fn_name = maybe_name orelse return null;
+        if (!self.isAllowedToolName(fn_name)) return null;
+
         const call_id = try std.fmt.allocPrint(self.allocator, "call_{d}", .{self.next_call_index});
         errdefer self.allocator.free(call_id);
         const owned_name = try self.allocator.dupe(u8, fn_name);
         errdefer self.allocator.free(owned_name);
-        const owned_args = try args_buf.toOwnedSlice(self.allocator);
-
+        const owned_args = try self.allocator.dupe(u8, "{}");
         self.next_call_index += 1;
         return .{
             .id = call_id,
@@ -482,22 +1314,438 @@ pub const StreamParser = struct {
     }
 };
 
-fn appendUniqueStop(
+fn dialectOpener(dialect: ToolDialect) []const u8 {
+    return switch (dialect) {
+        .hermes_xml_or_json => TOOL_OPEN_TAG,
+        .llama_python => LLAMA_PYTHON_TAG,
+        .mistral_json => MISTRAL_TOOL_TAG,
+    };
+}
+
+fn stripSingleFramingNewlines(raw: []const u8) []const u8 {
+    var s = raw;
+    if (std.mem.startsWith(u8, s, "\r\n")) {
+        s = s[2..];
+    } else if (s.len > 0 and s[0] == '\n') {
+        s = s[1..];
+    }
+    if (std.mem.endsWith(u8, s, "\r\n")) {
+        s = s[0 .. s.len - 2];
+    } else if (s.len > 0 and s[s.len - 1] == '\n') {
+        s = s[0 .. s.len - 1];
+    }
+    return s;
+}
+
+fn appendXmlParamValueAsJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw_val: []const u8,
+) std.mem.Allocator.Error!void {
+    const trimmed = std.mem.trim(u8, raw_val, " \t\r\n");
+    // Only parse structured/primitive JSON if there is no leading/trailing whitespace significance
+    // and the entire value is a clean JSON object, array, boolean, null, or finite number.
+    if (trimmed.len > 0 and trimmed.len == raw_val.len and
+        (trimmed[0] == '{' or trimmed[0] == '[' or
+            std.mem.eql(u8, trimmed, "true") or
+            std.mem.eql(u8, trimmed, "false") or
+            std.mem.eql(u8, trimmed, "null")))
+    {
+        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |p| {
+            var mp = p;
+            defer mp.deinit();
+            try serializeJsonValue(out, allocator, mp.value);
+            return;
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+        }
+    }
+    try template.appendJsonQuotedString(out, allocator, raw_val);
+}
+
+/// Tolerant JSON repair pass (always followed by strict `std.json.parseFromSlice` re-validation):
+/// 1. Escapes raw control bytes `< 0x20` inside string literals.
+/// 2. Fixes invalid backslash escapes (`\x` -> `\\x`).
+/// 3. Escapes unescaped inner double quotes inside string values when not followed by JSON delimiters.
+/// 4. Strips trailing commas before `}` or `]` outside strings.
+pub fn repairJsonTolerant(allocator: std.mem.Allocator, input: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, input.len + 16);
+
+    var in_string = false;
+    var i: usize = 0;
+    while (i < input.len) {
+        const b = input[i];
+        if (!in_string) {
+            if (b == '"') {
+                in_string = true;
+                try out.append(allocator, b);
+                i += 1;
+                continue;
+            }
+            // Strip trailing commas before `}` or `]`.
+            if (b == ',') {
+                var j = i + 1;
+                while (j < input.len and (input[j] == ' ' or input[j] == '\t' or input[j] == '\r' or input[j] == '\n')) : (j += 1) {}
+                if (j < input.len and (input[j] == '}' or input[j] == ']')) {
+                    i += 1;
+                    continue;
+                }
+            }
+            try out.append(allocator, b);
+            i += 1;
+        } else {
+            if (b == '\\') {
+                if (i + 1 < input.len) {
+                    const nxt = input[i + 1];
+                    switch (nxt) {
+                        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
+                            try out.append(allocator, '\\');
+                            try out.append(allocator, nxt);
+                            i += 2;
+                            continue;
+                        },
+                        'u' => {
+                            if (i + 5 < input.len and
+                                isHexDigit(input[i + 2]) and isHexDigit(input[i + 3]) and
+                                isHexDigit(input[i + 4]) and isHexDigit(input[i + 5]))
+                            {
+                                try out.appendSlice(allocator, input[i .. i + 6]);
+                                i += 6;
+                                continue;
+                            }
+                            try out.appendSlice(allocator, "\\\\u");
+                            i += 2;
+                            continue;
+                        },
+                        else => {
+                            try out.appendSlice(allocator, "\\\\");
+                            i += 1;
+                            continue;
+                        },
+                    }
+                } else {
+                    try out.appendSlice(allocator, "\\\\");
+                    i += 1;
+                    continue;
+                }
+            }
+            if (b == '"') {
+                // Heuristic: check if this quote genuinely closes the string by peeking at the
+                // next non-whitespace byte (`:` / `,` / `}` / `]` / EOF).
+                var j = i + 1;
+                while (j < input.len and (input[j] == ' ' or input[j] == '\t' or input[j] == '\r' or input[j] == '\n')) : (j += 1) {}
+                if (j >= input.len or input[j] == ':' or input[j] == ',' or input[j] == '}' or input[j] == ']') {
+                    in_string = false;
+                    try out.append(allocator, '"');
+                } else {
+                    try out.appendSlice(allocator, "\\\"");
+                }
+                i += 1;
+                continue;
+            }
+            if (b < 0x20) {
+                switch (b) {
+                    '\n' => try out.appendSlice(allocator, "\\n"),
+                    '\r' => try out.appendSlice(allocator, "\\r"),
+                    '\t' => try out.appendSlice(allocator, "\\t"),
+                    '\x08' => try out.appendSlice(allocator, "\\b"),
+                    '\x0c' => try out.appendSlice(allocator, "\\f"),
+                    else => {
+                        const hex = "0123456789abcdef";
+                        const esc = [6]u8{ '\\', 'u', '0', '0', hex[(b >> 4) & 0x0f], hex[b & 0x0f] };
+                        try out.appendSlice(allocator, &esc);
+                    },
+                }
+                i += 1;
+                continue;
+            }
+            try out.append(allocator, b);
+            i += 1;
+        }
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn isHexDigit(b: u8) bool {
+    return (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F');
+}
+
+fn isIdentChar(b: u8) bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' or b == '-' or b == '.';
+}
+
+fn findBalancedJsonEnd(buf: []const u8) ?usize {
+    var pos: usize = 0;
+    while (pos < buf.len and (buf[pos] == ' ' or buf[pos] == '\t' or buf[pos] == '\r' or buf[pos] == '\n')) : (pos += 1) {}
+    if (pos >= buf.len) return null;
+    if (buf[pos] != '[' and buf[pos] != '{') return null;
+
+    var depth: usize = 0;
+    var in_str = false;
+    var esc = false;
+    var i = pos;
+    while (i < buf.len) : (i += 1) {
+        const c = buf[i];
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+        } else {
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '{' or c == '[') {
+                depth += 1;
+            } else if (c == '}' or c == ']') {
+                if (depth == 0) return null;
+                depth -= 1;
+                if (depth == 0) return i + 1;
+            }
+        }
+    }
+    return null;
+}
+
+fn findMatchingCloseParen(s: []const u8, start: usize) ?usize {
+    var depth: usize = 1;
+    var quote: u8 = 0;
+    var esc = false;
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (quote != 0) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else {
+            if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                depth -= 1;
+                if (depth == 0) return i;
+            }
+        }
+    }
+    return null;
+}
+
+fn findPythonArgValueEnd(s: []const u8, start: usize) usize {
+    var depth: usize = 0;
+    var quote: u8 = 0;
+    var esc = false;
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (quote != 0) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else {
+            if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '[' or c == '{' or c == '(') {
+                depth += 1;
+            } else if (c == ']' or c == '}' or c == ')') {
+                if (depth > 0) depth -= 1;
+            } else if (c == ',' and depth == 0) {
+                return i;
+            }
+        }
+    }
+    return s.len;
+}
+
+fn appendPythonLiteralAsJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw: []const u8,
+) std.mem.Allocator.Error!bool {
+    if (raw.len == 0) return false;
+    if (std.mem.eql(u8, raw, "True") or std.mem.eql(u8, raw, "true")) {
+        try out.appendSlice(allocator, "true");
+        return true;
+    }
+    if (std.mem.eql(u8, raw, "False") or std.mem.eql(u8, raw, "false")) {
+        try out.appendSlice(allocator, "false");
+        return true;
+    }
+    if (std.mem.eql(u8, raw, "None") or std.mem.eql(u8, raw, "null")) {
+        try out.appendSlice(allocator, "null");
+        return true;
+    }
+    // Single-quoted Python string `'...'` -> JSON double-quoted string.
+    if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
+        var unesc: std.ArrayList(u8) = .empty;
+        defer unesc.deinit(allocator);
+        var i: usize = 1;
+        while (i + 1 < raw.len) : (i += 1) {
+            if (raw[i] == '\\' and i + 2 < raw.len) {
+                i += 1;
+                switch (raw[i]) {
+                    'n' => try unesc.append(allocator, '\n'),
+                    'r' => try unesc.append(allocator, '\r'),
+                    't' => try unesc.append(allocator, '\t'),
+                    '\'' => try unesc.append(allocator, '\''),
+                    '"' => try unesc.append(allocator, '"'),
+                    '\\' => try unesc.append(allocator, '\\'),
+                    else => {
+                        try unesc.append(allocator, '\\');
+                        try unesc.append(allocator, raw[i]);
+                    },
+                }
+            } else {
+                try unesc.append(allocator, raw[i]);
+            }
+        }
+        try template.appendJsonQuotedString(out, allocator, unesc.items);
+        return true;
+    }
+    // Valid JSON literal (double-quoted string, number, array, object).
+    if (std.json.parseFromSlice(std.json.Value, allocator, raw, .{})) |p| {
+        var mp = p;
+        defer mp.deinit();
+        try serializeJsonValue(out, allocator, mp.value);
+        return true;
+    } else |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return false;
+    }
+}
+
+fn extractCompleteXmlFunctionName(payload: []const u8) ?[]const u8 {
+    const idx = std.mem.indexOf(u8, payload, "<function=") orelse return null;
+    const start = idx + "<function=".len;
+    const gt = std.mem.indexOfScalarPos(u8, payload, start, '>') orelse return null;
+    const name = std.mem.trim(u8, payload[start..gt], " \t\r\n\"'");
+    return if (name.len > 0) name else null;
+}
+
+fn extractCompleteJsonToolName(payload: []const u8) ?[]const u8 {
+    const key = "\"name\"";
+    const kpos = std.mem.indexOf(u8, payload, key) orelse return null;
+    var p = kpos + key.len;
+    while (p < payload.len and (payload[p] == ' ' or payload[p] == '\t' or payload[p] == '\r' or payload[p] == '\n')) : (p += 1) {}
+    if (p >= payload.len or payload[p] != ':') return null;
+    p += 1;
+    while (p < payload.len and (payload[p] == ' ' or payload[p] == '\t' or payload[p] == '\r' or payload[p] == '\n')) : (p += 1) {}
+    if (p >= payload.len or payload[p] != '"') return null;
+    p += 1;
+    const start = p;
+    while (p < payload.len) : (p += 1) {
+        if (payload[p] == '\\') {
+            p += 1;
+            continue;
+        }
+        if (payload[p] == '"') {
+            const name = payload[start..p];
+            return if (name.len > 0) name else null;
+        }
+    }
+    return null;
+}
+
+fn extractCompletePythonCallName(payload: []const u8) ?[]const u8 {
+    var p: usize = 0;
+    while (p < payload.len and (payload[p] == ' ' or payload[p] == '\t' or payload[p] == '\r' or payload[p] == '\n')) : (p += 1) {}
+    const start = p;
+    while (p < payload.len and isIdentChar(payload[p])) : (p += 1) {}
+    const name = payload[start..p];
+    if (name.len == 0) return null;
+    while (p < payload.len and (payload[p] == ' ' or payload[p] == '\t')) : (p += 1) {}
+    if (p < payload.len and payload[p] == '(') return name;
+    return null;
+}
+
+/// Span-gated exact short/long cyclic repetition-loop detector:
+/// - Short cycle: period `p` in `4..64` repeating `>= 6` times (`span >= max(64, 6*p)`).
+/// - Long cycle: period `p` in `65..256` repeating `>= 3` times (`span >= 3*p`, `>= 195` bytes).
+/// Avoids false positives on normal structured JSON/code indentation by requiring
+/// non-whitespace content and full multi-repeat spans.
+pub fn detectCyclicRepetition(buf: []const u8) bool {
+    if (buf.len < 64) return false;
+
+    // 1. Short cycles (4..64 bytes, >= 6 consecutive repeats, >= 64 bytes total).
+    const max_short: usize = @min(@as(usize, 64), buf.len / 6);
+    var p: usize = 4;
+    while (p <= max_short) : (p += 1) {
+        const reps: usize = @max(@as(usize, 6), (64 + p - 1) / p);
+        const span = p * reps;
+        if (span > buf.len) continue;
+        const unit = buf[buf.len - p ..];
+        if (!hasAlphanumericByte(unit)) continue;
+        var matched = true;
+        var r: usize = 2;
+        while (r <= reps) : (r += 1) {
+            const start = buf.len - r * p;
+            if (!std.mem.eql(u8, buf[start .. start + p], unit)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+
+    // 2. Long cycles (65..256 bytes, >= 3 consecutive repeats).
+    const max_long: usize = @min(@as(usize, 256), buf.len / 3);
+    p = 65;
+    while (p <= max_long) : (p += 1) {
+        const span = p * 3;
+        if (span > buf.len) break;
+        const unit = buf[buf.len - p ..];
+        if (!hasAlphanumericByte(unit)) continue;
+        const s1 = buf.len - 2 * p;
+        const s2 = buf.len - 3 * p;
+        if (std.mem.eql(u8, buf[s1 .. s1 + p], unit) and std.mem.eql(u8, buf[s2 .. s2 + p], unit)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/// Requires at least one alphanumeric (or non-ASCII UTF-8) byte so Markdown/code divider
+/// rules (`--------`, `========`, `|---|---|`) and whitespace runs do not false-positive.
+fn hasAlphanumericByte(s: []const u8) bool {
+    for (s) |b| {
+        if ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b >= 0x80) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn appendUniqueString(
     allocator: std.mem.Allocator,
     list: *std.ArrayList([]u8),
-    stop: []const u8,
+    val: []const u8,
 ) std.mem.Allocator.Error!void {
     for (list.items) |existing| {
-        if (std.mem.eql(u8, existing, stop)) return;
+        if (std.mem.eql(u8, existing, val)) return;
     }
-    const dup = try allocator.dupe(u8, stop);
+    const dup = try allocator.dupe(u8, val);
     errdefer allocator.free(dup);
     try list.append(allocator, dup);
 }
 
 fn suffixPrefixOverlap(haystack: []const u8, needle: []const u8) usize {
     if (haystack.len == 0 or needle.len <= 1) return 0;
-    const max_len = @min(haystack.len, needle.len - 1);
+    const max_len: usize = @min(haystack.len, needle.len - 1);
     var len = max_len;
     while (len > 0) : (len -= 1) {
         if (std.mem.eql(u8, haystack[haystack.len - len ..], needle[0..len])) {
