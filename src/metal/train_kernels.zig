@@ -29,6 +29,28 @@ pub const TrainMatmulParams = extern struct {
     flags: u32,
 };
 
+pub const TrainSplitKMatmulParams = extern struct {
+    m: u32,
+    n: u32,
+    k: u32,
+    flags: u32,
+    split_k: u32,
+    k_chunk: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const TrainSplitKReduceParams = extern struct {
+    rows: u32,
+    cols: u32,
+    split_k: u32,
+    flags: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+    _pad3: u32 = 0,
+};
+
 pub const BiasGradParams = extern struct {
     m: u32,
     n: u32,
@@ -212,6 +234,8 @@ pub const TeacherBlockAttnParams = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
+    std.debug.assert(@sizeOf(TrainSplitKMatmulParams) == 32);
+    std.debug.assert(@sizeOf(TrainSplitKReduceParams) == 32);
     std.debug.assert(@sizeOf(BiasGradParams) == 16);
     std.debug.assert(@sizeOf(TrainRmsNormParams) == 16);
     std.debug.assert(@sizeOf(TrainElemParams) == 8);
@@ -279,6 +303,10 @@ pub const TrainKernelLib = struct {
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
     matmul_grad_w_bf16_nax_f32: ?Pipeline,
+    matmul_bf16_nax_splitk_f32: ?Pipeline,
+    matmul_grad_x_bf16_nax_splitk_f32: ?Pipeline,
+    matmul_grad_w_bf16_nax_splitk_f32: ?Pipeline,
+    splitk_reduce_f32: ?Pipeline,
     device_supports_bf16_nax: bool,
 
     pub fn init(device: *Device) MetalError!TrainKernelLib {
@@ -391,6 +419,14 @@ pub const TrainKernelLib = struct {
         errdefer if (matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         var matmul_grad_w_bf16_nax_f32: ?Pipeline = null;
         errdefer if (matmul_grad_w_bf16_nax_f32) |*p| p.deinit();
+        var matmul_bf16_nax_splitk_f32: ?Pipeline = null;
+        errdefer if (matmul_bf16_nax_splitk_f32) |*p| p.deinit();
+        var matmul_grad_x_bf16_nax_splitk_f32: ?Pipeline = null;
+        errdefer if (matmul_grad_x_bf16_nax_splitk_f32) |*p| p.deinit();
+        var matmul_grad_w_bf16_nax_splitk_f32: ?Pipeline = null;
+        errdefer if (matmul_grad_w_bf16_nax_splitk_f32) |*p| p.deinit();
+        var splitk_reduce_f32: ?Pipeline = null;
+        errdefer if (splitk_reduce_f32) |*p| p.deinit();
 
         if (hw_bf16_nax) {
             cast_f32_to_bf16 = library.createPipeline("cast_f32_to_bf16") catch |err| switch (err) {
@@ -406,6 +442,22 @@ pub const TrainKernelLib = struct {
                 else => return err,
             };
             matmul_grad_w_bf16_nax_f32 = library.createPipeline("matmul_grad_w_bf16_nax_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_bf16_nax_splitk_f32 = library.createPipeline("matmul_bf16_nax_splitk_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_grad_x_bf16_nax_splitk_f32 = library.createPipeline("matmul_grad_x_bf16_nax_splitk_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            matmul_grad_w_bf16_nax_splitk_f32 = library.createPipeline("matmul_grad_w_bf16_nax_splitk_f32") catch |err| switch (err) {
+                error.FunctionNotFound => null,
+                else => return err,
+            };
+            splitk_reduce_f32 = library.createPipeline("splitk_reduce_f32") catch |err| switch (err) {
                 error.FunctionNotFound => null,
                 else => return err,
             };
@@ -448,11 +500,19 @@ pub const TrainKernelLib = struct {
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
             .matmul_grad_w_bf16_nax_f32 = matmul_grad_w_bf16_nax_f32,
+            .matmul_bf16_nax_splitk_f32 = matmul_bf16_nax_splitk_f32,
+            .matmul_grad_x_bf16_nax_splitk_f32 = matmul_grad_x_bf16_nax_splitk_f32,
+            .matmul_grad_w_bf16_nax_splitk_f32 = matmul_grad_w_bf16_nax_splitk_f32,
+            .splitk_reduce_f32 = splitk_reduce_f32,
             .device_supports_bf16_nax = hw_bf16_nax,
         };
     }
 
     pub fn deinit(self: *TrainKernelLib) void {
+        if (self.splitk_reduce_f32) |*p| p.deinit();
+        if (self.matmul_grad_w_bf16_nax_splitk_f32) |*p| p.deinit();
+        if (self.matmul_grad_x_bf16_nax_splitk_f32) |*p| p.deinit();
+        if (self.matmul_bf16_nax_splitk_f32) |*p| p.deinit();
         if (self.matmul_grad_w_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
@@ -1357,6 +1417,75 @@ pub const TrainKernelLib = struct {
             self.matmul_grad_w_bf16_nax_f32 != null;
     }
 
+    /// Returns true if Split-K BF16 NAX pipelines and deterministic slice reduction loaded cleanly.
+    pub fn hasBf16NaxSplitK(self: *const TrainKernelLib) bool {
+        return self.device_supports_bf16_nax and
+            self.matmul_bf16_nax_splitk_f32 != null and
+            self.matmul_grad_x_bf16_nax_splitk_f32 != null and
+            self.matmul_grad_w_bf16_nax_splitk_f32 != null and
+            self.splitk_reduce_f32 != null;
+    }
+
+    /// Selects Split-K factor (`1` or `2..4`) for `64x128` BF16 NAX GEMMs.
+    /// Automatically activates when `ceil(out_m/64) * ceil(out_n/128) < 40` and `red_k >= 512`
+    /// to saturate all 40 Apple M5 Max GPU cores on small-M / narrow shapes.
+    pub fn chooseBf16NaxSplitK(out_m: usize, out_n: usize, red_k: usize) u32 {
+        if (out_m == 0 or out_n == 0 or red_k < 512) return 1;
+        const tiles_m: usize = (out_m + 63) / 64;
+        const tiles_n: usize = (out_n + 127) / 128;
+        const total_tiles: usize = tiles_m * tiles_n;
+        if (total_tiles >= 40) return 1;
+        const needed: usize = (40 + total_tiles - 1) / total_tiles;
+        const max_by_k: usize = red_k / 256;
+        const raw: usize = @min(@as(usize, 4), @min(needed, max_by_k));
+        return @intCast(@max(@as(usize, 2), raw));
+    }
+
+    /// Required FP32 scratch buffer byte size for Split-K partials.
+    pub fn splitKScratchBytes(out_rows: usize, out_cols: usize, split_k: u32) usize {
+        return out_rows * out_cols * @as(usize, split_k) * @sizeOf(f32);
+    }
+
+    fn splitKChunkSize(red_k: usize, split_k: u32) MetalError!u32 {
+        const sk: usize = @intCast(split_k);
+        const base: usize = (red_k + sk - 1) / sk;
+        const aligned: usize = ((base + 31) / 32) * 32;
+        return checkedU32(@max(@as(usize, 32), aligned));
+    }
+
+    fn encodeSplitKReduce(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        partials: BufferSlice,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        rows: usize,
+        cols: usize,
+        split_k: u32,
+        accumulate: bool,
+    ) MetalError!void {
+        const reduce_pipe = &(self.splitk_reduce_f32 orelse return error.Metal4Unavailable);
+        var flags: u32 = 0;
+        if (bias != null) flags |= 1;
+        if (accumulate) flags |= 2;
+        const rparams = TrainSplitKReduceParams{
+            .rows = try checkedU32(rows),
+            .cols = try checkedU32(cols),
+            .split_k = split_k,
+            .flags = flags,
+        };
+        const bias_slice = bias orelse out;
+        const tg_x: u64 = @min(@as(u64, @intCast(cols)), @as(u64, 32));
+        const tg_y: u64 = @min(@as(u64, @intCast(rows)), @as(u64, 8));
+        try enc.dispatchThreads(
+            reduce_pipe,
+            .{ @intCast(cols), @intCast(rows), 1 },
+            .{ tg_x, tg_y, 1 },
+            &.{ partials.binding(0), bias_slice.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(TrainSplitKReduceParams, &rparams, 3)},
+        );
+    }
+
     /// Encodes GPU zero-fill over `count` FP32 elements.
     pub fn encodeZero(
         self: *const TrainKernelLib,
@@ -1512,7 +1641,7 @@ pub const TrainKernelLib = struct {
         );
     }
 
-    /// Encodes Apple M5+ BF16 NAX forward GEMM:
+    /// Encodes Apple M5+ BF16 NAX forward GEMM (`64x128` tile, `8x8` L2 tile swizzle, auto Split-K):
     /// `Y_f32[m, n] = X_bf16[m, k] @ W_bf16[n, k]^T + optional bias_f32[n]`.
     pub fn encodeMatmulBf16Nax(
         self: *const TrainKernelLib,
@@ -1528,6 +1657,14 @@ pub const TrainKernelLib = struct {
         if (m == 0 or n == 0) return;
         if (k == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+
+        const split_k = chooseBf16NaxSplitK(m, n, k);
+        if (split_k > 1 and self.hasBf16NaxSplitK()) {
+            var scratch = try enc.cmd.device.allocPrivate(splitKScratchBytes(m, n, split_k));
+            defer scratch.deinit();
+            return self.encodeMatmulBf16NaxSplitK(enc, x_bf16, w_bf16, bias, out_f32, BufferSlice.whole(&scratch), m, n, k, split_k);
+        }
+
         const pipe = &(self.matmul_bf16_nax_f32 orelse return error.Metal4Unavailable);
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w == 0) return error.InvalidThreadgroupSize;
@@ -1538,7 +1675,7 @@ pub const TrainKernelLib = struct {
             .k = try checkedU32(k),
             .flags = if (bias != null) 1 else 0,
         };
-        const tg_grid_x: u64 = divCeilU64(@intCast(n), 64);
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), 128);
         const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
         const bias_slice = bias orelse out_f32;
 
@@ -1551,7 +1688,50 @@ pub const TrainKernelLib = struct {
         );
     }
 
-    /// Encodes Apple M5+ BF16 NAX backward input gradient GEMM:
+    /// Encodes Split-K BF16 NAX forward GEMM with caller-supplied FP32 partial scratch (`>= m * n * split_k * 4` bytes).
+    pub fn encodeMatmulBf16NaxSplitK(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        x_bf16: BufferSlice,
+        w_bf16: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        scratch_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        split_k: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or split_k < 2) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_bf16_nax_splitk_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        const params = TrainSplitKMatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .flags = if (bias != null) 1 else 0,
+            .split_k = split_k,
+            .k_chunk = try splitKChunkSize(k, split_k),
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), 128);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, @intCast(split_k) },
+            .{ simd_w * 4, 1, 1 },
+            &.{ x_bf16.binding(0), w_bf16.binding(1), scratch_f32.binding(2) },
+            &.{BytesBinding.fromValue(TrainSplitKMatmulParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        try self.encodeSplitKReduce(enc, scratch_f32, bias, out_f32, m, n, split_k, false);
+    }
+
+    /// Encodes Apple M5+ BF16 NAX backward input gradient GEMM (`64x128` tile, `8x8` L2 tile swizzle, auto Split-K):
     /// `dX_f32[m, k] (+)= dY_bf16[m, n] @ W_bf16[n, k]`.
     pub fn encodeMatmulGradXBf16Nax(
         self: *const TrainKernelLib,
@@ -1567,6 +1747,14 @@ pub const TrainKernelLib = struct {
         if (m == 0 or k == 0) return;
         if (n == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+
+        const split_k = chooseBf16NaxSplitK(m, k, n);
+        if (split_k > 1 and self.hasBf16NaxSplitK()) {
+            var scratch = try enc.cmd.device.allocPrivate(splitKScratchBytes(m, k, split_k));
+            defer scratch.deinit();
+            return self.encodeMatmulGradXBf16NaxSplitK(enc, dy_bf16, w_bf16, dx_f32, BufferSlice.whole(&scratch), m, n, k, accumulate, split_k);
+        }
+
         const pipe = &(self.matmul_grad_x_bf16_nax_f32 orelse return error.Metal4Unavailable);
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w == 0) return error.InvalidThreadgroupSize;
@@ -1577,7 +1765,7 @@ pub const TrainKernelLib = struct {
             .k = try checkedU32(k),
             .flags = if (accumulate) 1 else 0,
         };
-        const tg_grid_x: u64 = divCeilU64(@intCast(k), 64);
+        const tg_grid_x: u64 = divCeilU64(@intCast(k), 128);
         const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
 
         try enc.dispatchThreadgroups(
@@ -1589,7 +1777,50 @@ pub const TrainKernelLib = struct {
         );
     }
 
-    /// Encodes Apple M5+ BF16 NAX backward weight gradient GEMM:
+    /// Encodes Split-K BF16 NAX backward input gradient GEMM with caller-supplied FP32 scratch (`>= m * k * split_k * 4` bytes).
+    pub fn encodeMatmulGradXBf16NaxSplitK(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dy_bf16: BufferSlice,
+        w_bf16: BufferSlice,
+        dx_f32: BufferSlice,
+        scratch_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+        split_k: u32,
+    ) MetalError!void {
+        if (m == 0 or k == 0) return;
+        if (n == 0 or split_k < 2) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_grad_x_bf16_nax_splitk_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        const params = TrainSplitKMatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .flags = if (accumulate) 1 else 0,
+            .split_k = split_k,
+            .k_chunk = try splitKChunkSize(n, split_k),
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(k), 128);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, @intCast(split_k) },
+            .{ simd_w * 4, 1, 1 },
+            &.{ dy_bf16.binding(0), w_bf16.binding(1), scratch_f32.binding(2) },
+            &.{BytesBinding.fromValue(TrainSplitKMatmulParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        try self.encodeSplitKReduce(enc, scratch_f32, null, dx_f32, m, k, split_k, accumulate);
+    }
+
+    /// Encodes Apple M5+ BF16 NAX backward weight gradient GEMM (`64x128` tile, `8x8` L2 tile swizzle, auto Split-K):
     /// `dW_f32[n, k] (+)= dY_bf16[m, n]^T @ X_bf16[m, k]`.
     pub fn encodeMatmulGradWBf16Nax(
         self: *const TrainKernelLib,
@@ -1605,6 +1836,14 @@ pub const TrainKernelLib = struct {
         if (n == 0 or k == 0) return;
         if (m == 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+
+        const split_k = chooseBf16NaxSplitK(n, k, m);
+        if (split_k > 1 and self.hasBf16NaxSplitK()) {
+            var scratch = try enc.cmd.device.allocPrivate(splitKScratchBytes(n, k, split_k));
+            defer scratch.deinit();
+            return self.encodeMatmulGradWBf16NaxSplitK(enc, dy_bf16, x_bf16, dw_f32, BufferSlice.whole(&scratch), m, n, k, accumulate, split_k);
+        }
+
         const pipe = &(self.matmul_grad_w_bf16_nax_f32 orelse return error.Metal4Unavailable);
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w == 0) return error.InvalidThreadgroupSize;
@@ -1615,7 +1854,7 @@ pub const TrainKernelLib = struct {
             .k = try checkedU32(k),
             .flags = if (accumulate) 1 else 0,
         };
-        const tg_grid_x: u64 = divCeilU64(@intCast(k), 64);
+        const tg_grid_x: u64 = divCeilU64(@intCast(k), 128);
         const tg_grid_y: u64 = divCeilU64(@intCast(n), 64);
 
         try enc.dispatchThreadgroups(
@@ -1625,6 +1864,49 @@ pub const TrainKernelLib = struct {
             &.{ dy_bf16.binding(0), x_bf16.binding(1), dw_f32.binding(2) },
             &.{BytesBinding.fromValue(TrainMatmulParams, &params, 3)},
         );
+    }
+
+    /// Encodes Split-K BF16 NAX backward weight gradient GEMM with caller-supplied FP32 scratch (`>= n * k * split_k * 4` bytes).
+    pub fn encodeMatmulGradWBf16NaxSplitK(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dy_bf16: BufferSlice,
+        x_bf16: BufferSlice,
+        dw_f32: BufferSlice,
+        scratch_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        accumulate: bool,
+        split_k: u32,
+    ) MetalError!void {
+        if (n == 0 or k == 0) return;
+        if (m == 0 or split_k < 2) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_bf16_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_grad_w_bf16_nax_splitk_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        const params = TrainSplitKMatmulParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .flags = if (accumulate) 1 else 0,
+            .split_k = split_k,
+            .k_chunk = try splitKChunkSize(m, split_k),
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(k), 128);
+        const tg_grid_y: u64 = divCeilU64(@intCast(n), 64);
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, @intCast(split_k) },
+            .{ simd_w * 4, 1, 1 },
+            &.{ dy_bf16.binding(0), x_bf16.binding(1), scratch_f32.binding(2) },
+            &.{BytesBinding.fromValue(TrainSplitKMatmulParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        try self.encodeSplitKReduce(enc, scratch_f32, null, dw_f32, n, k, split_k, accumulate);
     }
 
     /// Encodes split-region SWA batched RoPE (forward `forward_dir == true` or backward `false`)

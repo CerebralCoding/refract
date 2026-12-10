@@ -22,6 +22,28 @@ struct TrainMatmulParams {
     uint flags; // bit 0: has_bias (matmul_f32) or accumulate (grad kernels)
 };
 
+struct TrainSplitKMatmulParams {
+    uint m;
+    uint n;
+    uint k;
+    uint flags;
+    uint split_k;
+    uint k_chunk;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct TrainSplitKReduceParams {
+    uint rows;
+    uint cols;
+    uint split_k;
+    uint flags; // bit 0: has_bias, bit 1: accumulate
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint _pad3;
+};
+
 struct BiasGradParams {
     uint m;
     uint n;
@@ -2500,6 +2522,19 @@ kernel void topk_extract_f32(
 
 #if REFRACT_HAS_MPP_NAX
 
+// Pure-ALU 2D L2 cache tile swizzling (8-tile-row strip / 8x8 super-tile bijection).
+// Preserves exact 1-to-1 coverage for arbitrary (tiles_x, tiles_y) including partial edge strips.
+static inline uint2 swizzle_tile_8x8(uint2 tg_id, uint tiles_x, uint tiles_y) {
+    constexpr uint STRIP_H = 8u;
+    const uint idx = tg_id.y * tiles_x + tg_id.x;
+    const uint strip_tiles = tiles_x * STRIP_H;
+    const uint strip_id = idx / strip_tiles;
+    const uint tile_y0 = strip_id * STRIP_H;
+    const uint actual_h = min(STRIP_H, tiles_y - tile_y0);
+    const uint in_strip = idx - strip_id * strip_tiles;
+    return uint2(in_strip / actual_h, tile_y0 + (in_strip % actual_h));
+}
+
 kernel void cast_f32_to_bf16(
     device const float* src [[buffer(0)]],
     device bfloat* dst [[buffer(1)]],
@@ -2521,7 +2556,8 @@ kernel void cast_f32_to_bf16(
     }
 }
 
-// Forward GEMM: Y[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T + optional bias[N]
+// Forward GEMM (64x128 tile, 4 SIMD-groups, 8x8 L2 tile swizzle):
+//   Y[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T + optional bias[N]
 kernel void matmul_bf16_nax_f32(
     device const bfloat* x [[buffer(0)]],
     device const bfloat* w [[buffer(1)]],
@@ -2531,10 +2567,17 @@ kernel void matmul_bf16_nax_f32(
     uint2 tg_id [[threadgroup_position_in_grid]]
 ) {
     constexpr int TILE_M = 64;
-    constexpr int TILE_N = 64;
+    constexpr int TILE_N = 128;
 
-    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
-    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const uint tiles_x = (params.n + 127u) >> 7;
+    const uint tiles_y = (params.m + 63u) >> 6;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+
+    const int block_n = static_cast<int>(tile.x) * TILE_N;
+    const int block_m = static_cast<int>(tile.y) * TILE_M;
     const int M = static_cast<int>(params.m);
     const int N = static_cast<int>(params.n);
     const int K = static_cast<int>(params.k);
@@ -2608,7 +2651,8 @@ kernel void matmul_bf16_nax_f32(
     }
 }
 
-// Backward Input Gradient GEMM: dX[M, K] (+)= dY_bf16[M, N] @ W_bf16[N, K]
+// Backward Input Gradient GEMM (64x128 tile, 4 SIMD-groups, 8x8 L2 tile swizzle):
+//   dX[M, K] (+)= dY_bf16[M, N] @ W_bf16[N, K]
 kernel void matmul_grad_x_bf16_nax_f32(
     device const bfloat* dy [[buffer(0)]],
     device const bfloat* w [[buffer(1)]],
@@ -2617,10 +2661,17 @@ kernel void matmul_grad_x_bf16_nax_f32(
     uint2 tg_id [[threadgroup_position_in_grid]]
 ) {
     constexpr int TILE_M = 64;
-    constexpr int TILE_K = 64;
+    constexpr int TILE_K = 128;
 
-    const int block_k = static_cast<int>(tg_id.x) * TILE_K;
-    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const uint tiles_x = (params.k + 127u) >> 7;
+    const uint tiles_y = (params.m + 63u) >> 6;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+
+    const int block_k = static_cast<int>(tile.x) * TILE_K;
+    const int block_m = static_cast<int>(tile.y) * TILE_M;
     const int M = static_cast<int>(params.m);
     const int N = static_cast<int>(params.n);
     const int K = static_cast<int>(params.k);
@@ -2683,7 +2734,8 @@ kernel void matmul_grad_x_bf16_nax_f32(
     }
 }
 
-// Backward Weight Gradient GEMM: dW[N, K] (+)= dY_bf16[M, N]^T @ X_bf16[M, K]
+// Backward Weight Gradient GEMM (64x128 tile, 4 SIMD-groups, 8x8 L2 tile swizzle):
+//   dW[N, K] (+)= dY_bf16[M, N]^T @ X_bf16[M, K]
 kernel void matmul_grad_w_bf16_nax_f32(
     device const bfloat* dy [[buffer(0)]],
     device const bfloat* x [[buffer(1)]],
@@ -2692,10 +2744,17 @@ kernel void matmul_grad_w_bf16_nax_f32(
     uint2 tg_id [[threadgroup_position_in_grid]]
 ) {
     constexpr int TILE_N = 64;
-    constexpr int TILE_K = 64;
+    constexpr int TILE_K = 128;
 
-    const int block_k = static_cast<int>(tg_id.x) * TILE_K;
-    const int block_n = static_cast<int>(tg_id.y) * TILE_N;
+    const uint tiles_x = (params.k + 127u) >> 7;
+    const uint tiles_y = (params.n + 63u) >> 6;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+
+    const int block_k = static_cast<int>(tile.x) * TILE_K;
+    const int block_n = static_cast<int>(tile.y) * TILE_N;
     const int M = static_cast<int>(params.m);
     const int N = static_cast<int>(params.n);
     const int K = static_cast<int>(params.k);
@@ -2755,6 +2814,266 @@ kernel void matmul_grad_w_bf16_nax_f32(
             mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroups<4>> op;
             op.run(mA, mB, mC);
         }
+    }
+}
+
+// Split-K Forward GEMM along tg_id.z (64x128 tile, 4 SIMD-groups, 8x8 L2 swizzle).
+// Writes slice z into partials[z * M * N .. (z + 1) * M * N].
+kernel void matmul_bf16_nax_splitk_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* partials [[buffer(2)]],
+    constant TrainSplitKMatmulParams& params [[buffer(3)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_N = 128;
+
+    const uint tiles_x = (params.n + 127u) >> 7;
+    const uint tiles_y = (params.m + 63u) >> 6;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y || tg_id.z >= params.split_k) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(uint2(tg_id.x, tg_id.y), tiles_x, tiles_y);
+
+    const int block_n = static_cast<int>(tile.x) * TILE_N;
+    const int block_m = static_cast<int>(tile.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) {
+        return;
+    }
+
+    device float* slice_out = partials + (size_t)tg_id.z * (size_t)params.m * (size_t)params.n;
+    const uint k_start_u = tg_id.z * params.k_chunk;
+    if (k_start_u >= params.k) {
+        for (uint r = 0u; r < 64u; ++r) {
+            const uint gm = static_cast<uint>(block_m) + r;
+            const uint gn = static_cast<uint>(block_n) + tid;
+            if (gm < params.m && gn < params.n) {
+                slice_out[(size_t)gm * (size_t)params.n + (size_t)gn] = 0.0f;
+            }
+        }
+        return;
+    }
+    const int k_start = static_cast<int>(k_start_u);
+    const int k_len = static_cast<int>(min(params.k_chunk, params.k - k_start_u));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_N,
+        static_cast<int>(dynamic_extent),
+        false,
+        true,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x + k_start),
+        dextents<int32_t, 2>(k_len, M),
+        array<int32_t, 2>{1, K});
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(w + k_start),
+        dextents<int32_t, 2>(k_len, N),
+        array<int32_t, 2>{1, K});
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        slice_out, dextents<int32_t, 2>(N, M));
+
+    if (block_m + TILE_M <= M && block_n + TILE_N <= N) {
+        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.slice<dynamic_extent, TILE_N>(0, block_n);
+        auto sC = tC.slice<TILE_N, TILE_M>(block_n, block_m);
+        op.run(sA, sB, sC);
+    } else {
+        auto mA = tA.slice(0, block_m);
+        auto mB = tB.slice(0, block_n);
+        auto mC = tC.slice(block_n, block_m);
+        op.run(mA, mB, mC);
+    }
+}
+
+// Split-K Backward Input Gradient GEMM along tg_id.z (splits reduction dim N).
+// Writes slice z into partials[z * M * K .. (z + 1) * M * K].
+kernel void matmul_grad_x_bf16_nax_splitk_f32(
+    device const bfloat* dy [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* partials [[buffer(2)]],
+    constant TrainSplitKMatmulParams& params [[buffer(3)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_K = 128;
+
+    const uint tiles_x = (params.k + 127u) >> 7;
+    const uint tiles_y = (params.m + 63u) >> 6;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y || tg_id.z >= params.split_k) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(uint2(tg_id.x, tg_id.y), tiles_x, tiles_y);
+
+    const int block_k = static_cast<int>(tile.x) * TILE_K;
+    const int block_m = static_cast<int>(tile.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_k >= K || block_m >= M) {
+        return;
+    }
+
+    device float* slice_out = partials + (size_t)tg_id.z * (size_t)params.m * (size_t)params.k;
+    const uint n_start_u = tg_id.z * params.k_chunk;
+    if (n_start_u >= params.n) {
+        for (uint r = 0u; r < 64u; ++r) {
+            const uint gm = static_cast<uint>(block_m) + r;
+            const uint gk = static_cast<uint>(block_k) + tid;
+            if (gm < params.m && gk < params.k) {
+                slice_out[(size_t)gm * (size_t)params.k + (size_t)gk] = 0.0f;
+            }
+        }
+        return;
+    }
+    const int n_len = static_cast<int>(min(params.k_chunk, params.n - n_start_u));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_K,
+        static_cast<int>(dynamic_extent),
+        false,
+        false,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(dy + (size_t)n_start_u),
+        dextents<int32_t, 2>(n_len, M),
+        array<int32_t, 2>{1, N});
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(w + (size_t)n_start_u * (size_t)params.k),
+        dextents<int32_t, 2>(K, n_len));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        slice_out, dextents<int32_t, 2>(K, M));
+
+    if (block_m + TILE_M <= M && block_k + TILE_K <= K) {
+        auto sA = tA.slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.slice<TILE_K, dynamic_extent>(block_k, 0);
+        auto sC = tC.slice<TILE_K, TILE_M>(block_k, block_m);
+        op.run(sA, sB, sC);
+    } else {
+        auto mA = tA.slice(0, block_m);
+        auto mB = tB.slice(block_k, 0);
+        auto mC = tC.slice(block_k, block_m);
+        op.run(mA, mB, mC);
+    }
+}
+
+// Split-K Backward Weight Gradient GEMM along tg_id.z (splits reduction dim M).
+// Writes slice z into partials[z * N * K .. (z + 1) * N * K].
+kernel void matmul_grad_w_bf16_nax_splitk_f32(
+    device const bfloat* dy [[buffer(0)]],
+    device const bfloat* x [[buffer(1)]],
+    device float* partials [[buffer(2)]],
+    constant TrainSplitKMatmulParams& params [[buffer(3)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr int TILE_N = 64;
+    constexpr int TILE_K = 128;
+
+    const uint tiles_x = (params.k + 127u) >> 7;
+    const uint tiles_y = (params.n + 63u) >> 6;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y || tg_id.z >= params.split_k) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(uint2(tg_id.x, tg_id.y), tiles_x, tiles_y);
+
+    const int block_k = static_cast<int>(tile.x) * TILE_K;
+    const int block_n = static_cast<int>(tile.y) * TILE_N;
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_k >= K || block_n >= N) {
+        return;
+    }
+
+    device float* slice_out = partials + (size_t)tg_id.z * (size_t)params.n * (size_t)params.k;
+    const uint m_start_u = tg_id.z * params.k_chunk;
+    if (m_start_u >= params.m) {
+        for (uint r = 0u; r < 64u; ++r) {
+            const uint gn = static_cast<uint>(block_n) + r;
+            const uint gk = static_cast<uint>(block_k) + tid;
+            if (gn < params.n && gk < params.k) {
+                slice_out[(size_t)gn * (size_t)params.k + (size_t)gk] = 0.0f;
+            }
+        }
+        return;
+    }
+    const int m_len = static_cast<int>(min(params.k_chunk, params.m - m_start_u));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_N,
+        TILE_K,
+        static_cast<int>(dynamic_extent),
+        true,
+        false,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(dy + (size_t)m_start_u * (size_t)params.n),
+        dextents<int32_t, 2>(N, m_len));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x + (size_t)m_start_u * (size_t)params.k),
+        dextents<int32_t, 2>(K, m_len));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        slice_out, dextents<int32_t, 2>(K, N));
+
+    if (block_n + TILE_N <= N && block_k + TILE_K <= K) {
+        auto sA = tA.slice<TILE_N, dynamic_extent>(block_n, 0);
+        auto sB = tB.slice<TILE_K, dynamic_extent>(block_k, 0);
+        auto sC = tC.slice<TILE_K, TILE_N>(block_k, block_n);
+        op.run(sA, sB, sC);
+    } else {
+        auto mA = tA.slice(block_n, 0);
+        auto mB = tB.slice(block_k, 0);
+        auto mC = tC.slice(block_k, block_n);
+        op.run(mA, mB, mC);
+    }
+}
+
+// Deterministic fixed-order Split-K slice reduction (z = 0 .. split_k - 1).
+kernel void splitk_reduce_f32(
+    device const float* partials [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant TrainSplitKReduceParams& params [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint col = gid.x;
+    const uint row = gid.y;
+    if (col >= params.cols || row >= params.rows) {
+        return;
+    }
+    const size_t plane = (size_t)params.rows * (size_t)params.cols;
+    const size_t idx = (size_t)row * (size_t)params.cols + (size_t)col;
+    float sum = 0.0f;
+    for (uint z = 0u; z < params.split_k; ++z) {
+        sum += partials[(size_t)z * plane + idx];
+    }
+    if ((params.flags & 1u) != 0u) {
+        sum += bias[col];
+    }
+    if ((params.flags & 2u) != 0u) {
+        out[idx] += sum;
+    } else {
+        out[idx] = sum;
     }
 }
 

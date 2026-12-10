@@ -34,4 +34,5 @@ comptime {
     _ = @import("smollm3_test.zig");
     _ = @import("model_families_test.zig");
     _ = @import("runtime_arch_test.zig");
+    _ = @import("nax_turbo_test.zig");
 }

@@ -37,6 +37,42 @@ struct LinearI8QkvParams {
     uint _pad2;
 };
 
+struct LinearW8A8Params {
+    uint m;
+    uint n;
+    uint k;
+    uint num_blocks; // k / 256
+    uint has_bias;
+    uint seed;
+    uint _pad0;
+    uint _pad1;
+};
+
+static inline float hadamard_sign_f32(uint col, uint seed) {
+    uint h = (col ^ seed) * 0x9E3779B1u;
+    h ^= (h >> 16u);
+    h *= 0x85EBCA6Bu;
+    h ^= (h >> 13u);
+    return ((h & 1u) != 0u) ? -1.0f : 1.0f;
+}
+
+static inline float simd_reduce_sum_xor(float v) {
+    v += simd_shuffle_xor(v, 16u);
+    v += simd_shuffle_xor(v, 8u);
+    v += simd_shuffle_xor(v, 4u);
+    v += simd_shuffle_xor(v, 2u);
+    v += simd_shuffle_xor(v, 1u);
+    return v;
+}
+
+static inline float dot_f32x16_u4(float4 x0, float4 x1, float4 x2, float4 x3, uint4 w16) {
+    float s = dot(x0, float4(as_type<char4>(w16.x)));
+    s += dot(x1, float4(as_type<char4>(w16.y)));
+    s += dot(x2, float4(as_type<char4>(w16.z)));
+    s += dot(x3, float4(as_type<char4>(w16.w)));
+    return s;
+}
+
 static inline void dot_i8_2rows(
     device const float* x_row,
     device const char* w_row0,
@@ -49,6 +85,31 @@ static inline void dot_i8_2rows(
 ) {
     acc0 = 0.0f;
     acc1 = 0.0f;
+
+    // 128-bit uint4 fast path (16x INT8 weights per lane per load, 512 elements per SIMD-group step).
+    const bool aligned16 =
+        ((k_dim & 15u) == 0u) &&
+        ((((uintptr_t)x_row | (uintptr_t)w_row0 | (uintptr_t)w_row1) & 15u) == 0u);
+    if (aligned16) {
+        const uint k_vec16 = k_dim >> 4; // number of 16-element chunks
+        device const float4* x4 = reinterpret_cast<device const float4*>(x_row);
+        device const uint4* w0_u4 = reinterpret_cast<device const uint4*>(w_row0);
+        device const uint4* w1_u4 = reinterpret_cast<device const uint4*>(w_row1);
+        for (uint idx = simd_lane; idx < k_vec16; idx += 32u) {
+            const uint x_off = idx << 2;
+            const float4 xv0 = x4[x_off + 0u];
+            const float4 xv1 = x4[x_off + 1u];
+            const float4 xv2 = x4[x_off + 2u];
+            const float4 xv3 = x4[x_off + 3u];
+            const uint4 w0_16 = w0_u4[idx];
+            acc0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, w0_16);
+            if (has_n1) {
+                const uint4 w1_16 = w1_u4[idx];
+                acc1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, w1_16);
+            }
+        }
+        return;
+    }
 
     const uint k_vec_limit = k_dim & ~3u;
     uint k = simd_lane * 4u;
@@ -125,7 +186,7 @@ kernel void matvec_i8_per_row_f32(
     float acc1 = 0.0f;
     dot_i8_2rows(x_row, w_row0, w_row1, has_n1, params.k, simd_lane, acc0, acc1);
 
-    float total0 = simd_sum(acc0) * scales[n0];
+    float total0 = simd_reduce_sum_xor(acc0) * scales[n0];
     if (simd_lane == 0u) {
         if (params.has_bias != 0u) {
             total0 += bias[n0];
@@ -134,7 +195,7 @@ kernel void matvec_i8_per_row_f32(
     }
 
     if (has_n1) {
-        float total1 = simd_sum(acc1) * scales[n1];
+        float total1 = simd_reduce_sum_xor(acc1) * scales[n1];
         if (simd_lane == 0u) {
             if (params.has_bias != 0u) {
                 total1 += bias[n1];
@@ -179,7 +240,7 @@ kernel void matvec_i8_add_residual_f32(
     dot_i8_2rows(x_row, w_row0, w_row1, has_n1, params.k, simd_lane, acc0, acc1);
 
     const size_t row_off = (size_t)m * (size_t)params.n;
-    float total0 = simd_sum(acc0) * scales[n0];
+    float total0 = simd_reduce_sum_xor(acc0) * scales[n0];
     if (simd_lane == 0u) {
         if (params.has_bias != 0u) {
             total0 += bias[n0];
@@ -188,7 +249,7 @@ kernel void matvec_i8_add_residual_f32(
     }
 
     if (has_n1) {
-        float total1 = simd_sum(acc1) * scales[n1];
+        float total1 = simd_reduce_sum_xor(acc1) * scales[n1];
         if (simd_lane == 0u) {
             if (params.has_bias != 0u) {
                 total1 += bias[n1];
@@ -288,12 +349,12 @@ kernel void matvec_i8_qkv_f32(
     float acc1 = 0.0f;
     dot_i8_2rows(x_row, w_row0, w_row1, has_r1, params.k, simd_lane, acc0, acc1);
 
-    const float total0 = simd_sum(acc0) * scale0 + bias0;
+    const float total0 = simd_reduce_sum_xor(acc0) * scale0 + bias0;
     if (simd_lane == 0u) {
         *dst0 = total0;
     }
     if (has_r1) {
-        const float total1 = simd_sum(acc1) * scale1 + bias1;
+        const float total1 = simd_reduce_sum_xor(acc1) * scale1 + bias1;
         if (simd_lane == 0u) {
             *dst1 = total1;
         }
@@ -335,55 +396,80 @@ kernel void matvec_i8_swiglu_f32(
     float ag0 = 0.0f, au0 = 0.0f;
     float ag1 = 0.0f, au1 = 0.0f;
 
-    const uint k_vec_limit = params.k & ~3u;
-    uint k = simd_lane * 4u;
-    for (; k + 128u < k_vec_limit; k += 256u) {
-        const float4 xv0 = float4(*(device const packed_float4*)(x_row + k));
-        ag0 += dot(xv0, float4(char4(*(device const packed_char4*)(wg0 + k))));
-        au0 += dot(xv0, float4(char4(*(device const packed_char4*)(wu0 + k))));
-        if (has_n1) {
-            ag1 += dot(xv0, float4(char4(*(device const packed_char4*)(wg1 + k))));
-            au1 += dot(xv0, float4(char4(*(device const packed_char4*)(wu1 + k))));
+    const bool aligned16 =
+        ((params.k & 15u) == 0u) &&
+        ((((uintptr_t)x_row | (uintptr_t)wg0 | (uintptr_t)wu0 | (uintptr_t)wg1 | (uintptr_t)wu1) & 15u) == 0u);
+    if (aligned16) {
+        const uint k_vec16 = params.k >> 4;
+        device const float4* x4 = reinterpret_cast<device const float4*>(x_row);
+        device const uint4* wg0_u4 = reinterpret_cast<device const uint4*>(wg0);
+        device const uint4* wu0_u4 = reinterpret_cast<device const uint4*>(wu0);
+        device const uint4* wg1_u4 = reinterpret_cast<device const uint4*>(wg1);
+        device const uint4* wu1_u4 = reinterpret_cast<device const uint4*>(wu1);
+        for (uint idx = simd_lane; idx < k_vec16; idx += 32u) {
+            const uint x_off = idx << 2;
+            const float4 xv0 = x4[x_off + 0u];
+            const float4 xv1 = x4[x_off + 1u];
+            const float4 xv2 = x4[x_off + 2u];
+            const float4 xv3 = x4[x_off + 3u];
+            ag0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wg0_u4[idx]);
+            au0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wu0_u4[idx]);
+            if (has_n1) {
+                ag1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wg1_u4[idx]);
+                au1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wu1_u4[idx]);
+            }
         }
+    } else {
+        const uint k_vec_limit = params.k & ~3u;
+        uint k = simd_lane * 4u;
+        for (; k + 128u < k_vec_limit; k += 256u) {
+            const float4 xv0 = float4(*(device const packed_float4*)(x_row + k));
+            ag0 += dot(xv0, float4(char4(*(device const packed_char4*)(wg0 + k))));
+            au0 += dot(xv0, float4(char4(*(device const packed_char4*)(wu0 + k))));
+            if (has_n1) {
+                ag1 += dot(xv0, float4(char4(*(device const packed_char4*)(wg1 + k))));
+                au1 += dot(xv0, float4(char4(*(device const packed_char4*)(wu1 + k))));
+            }
 
-        const uint k2 = k + 128u;
-        const float4 xv1 = float4(*(device const packed_float4*)(x_row + k2));
-        ag0 += dot(xv1, float4(char4(*(device const packed_char4*)(wg0 + k2))));
-        au0 += dot(xv1, float4(char4(*(device const packed_char4*)(wu0 + k2))));
-        if (has_n1) {
-            ag1 += dot(xv1, float4(char4(*(device const packed_char4*)(wg1 + k2))));
-            au1 += dot(xv1, float4(char4(*(device const packed_char4*)(wu1 + k2))));
+            const uint k2 = k + 128u;
+            const float4 xv1 = float4(*(device const packed_float4*)(x_row + k2));
+            ag0 += dot(xv1, float4(char4(*(device const packed_char4*)(wg0 + k2))));
+            au0 += dot(xv1, float4(char4(*(device const packed_char4*)(wu0 + k2))));
+            if (has_n1) {
+                ag1 += dot(xv1, float4(char4(*(device const packed_char4*)(wg1 + k2))));
+                au1 += dot(xv1, float4(char4(*(device const packed_char4*)(wu1 + k2))));
+            }
         }
-    }
-    for (; k < k_vec_limit; k += 128u) {
-        const float4 xv = float4(*(device const packed_float4*)(x_row + k));
-        ag0 += dot(xv, float4(char4(*(device const packed_char4*)(wg0 + k))));
-        au0 += dot(xv, float4(char4(*(device const packed_char4*)(wu0 + k))));
-        if (has_n1) {
-            ag1 += dot(xv, float4(char4(*(device const packed_char4*)(wg1 + k))));
-            au1 += dot(xv, float4(char4(*(device const packed_char4*)(wu1 + k))));
+        for (; k < k_vec_limit; k += 128u) {
+            const float4 xv = float4(*(device const packed_float4*)(x_row + k));
+            ag0 += dot(xv, float4(char4(*(device const packed_char4*)(wg0 + k))));
+            au0 += dot(xv, float4(char4(*(device const packed_char4*)(wu0 + k))));
+            if (has_n1) {
+                ag1 += dot(xv, float4(char4(*(device const packed_char4*)(wg1 + k))));
+                au1 += dot(xv, float4(char4(*(device const packed_char4*)(wu1 + k))));
+            }
         }
-    }
-    const uint k_tail = k_vec_limit + simd_lane;
-    if (k_tail < params.k) {
-        const float xv = x_row[k_tail];
-        ag0 += xv * float(wg0[k_tail]);
-        au0 += xv * float(wu0[k_tail]);
-        if (has_n1) {
-            ag1 += xv * float(wg1[k_tail]);
-            au1 += xv * float(wu1[k_tail]);
+        const uint k_tail = k_vec_limit + simd_lane;
+        if (k_tail < params.k) {
+            const float xv = x_row[k_tail];
+            ag0 += xv * float(wg0[k_tail]);
+            au0 += xv * float(wu0[k_tail]);
+            if (has_n1) {
+                ag1 += xv * float(wg1[k_tail]);
+                au1 += xv * float(wu1[k_tail]);
+            }
         }
     }
 
-    const float g0 = simd_sum(ag0) * scales_gate[n0];
-    const float u0 = simd_sum(au0) * scales_up[n0];
+    const float g0 = simd_reduce_sum_xor(ag0) * scales_gate[n0];
+    const float u0 = simd_reduce_sum_xor(au0) * scales_up[n0];
     if (simd_lane == 0u) {
         out[(size_t)m * (size_t)params.n + (size_t)n0] = (g0 / (1.0f + exp(-g0))) * u0;
     }
 
     if (has_n1) {
-        const float g1 = simd_sum(ag1) * scales_gate[n1];
-        const float u1 = simd_sum(au1) * scales_up[n1];
+        const float g1 = simd_reduce_sum_xor(ag1) * scales_gate[n1];
+        const float u1 = simd_reduce_sum_xor(au1) * scales_up[n1];
         if (simd_lane == 0u) {
             out[(size_t)m * (size_t)params.n + (size_t)n1] = (g1 / (1.0f + exp(-g1))) * u1;
         }
@@ -429,101 +515,164 @@ kernel void matvec_i8_per_row_small_m_f32(
     float acc0_0 = 0.0f, acc0_1 = 0.0f, acc0_2 = 0.0f, acc0_3 = 0.0f;
     float acc1_0 = 0.0f, acc1_1 = 0.0f, acc1_2 = 0.0f, acc1_3 = 0.0f;
 
-    const uint k_vec_limit = params.k & ~3u;
-    uint k = simd_lane * 4u;
+    const bool aligned16 =
+        ((params.k & 15u) == 0u) &&
+        ((((uintptr_t)x0 | (uintptr_t)w_row0 | (uintptr_t)w_row1) & 15u) == 0u);
+    if (aligned16) {
+        const uint k_vec16 = params.k >> 4;
+        device const float4* x0_4 = reinterpret_cast<device const float4*>(x0);
+        device const float4* x1_4 = reinterpret_cast<device const float4*>(x1);
+        device const float4* x2_4 = reinterpret_cast<device const float4*>(x2);
+        device const float4* x3_4 = reinterpret_cast<device const float4*>(x3);
+        device const uint4* w0_u4 = reinterpret_cast<device const uint4*>(w_row0);
+        device const uint4* w1_u4 = reinterpret_cast<device const uint4*>(w_row1);
+        for (uint idx = simd_lane; idx < k_vec16; idx += 32u) {
+            const uint4 w0_16 = w0_u4[idx];
+            const float4 w0_a = float4(as_type<char4>(w0_16.x));
+            const float4 w0_b = float4(as_type<char4>(w0_16.y));
+            const float4 w0_c = float4(as_type<char4>(w0_16.z));
+            const float4 w0_d = float4(as_type<char4>(w0_16.w));
 
-    for (; k + 128u < k_vec_limit; k += 256u) {
-        const float4 w0_a = float4(char4(*(device const packed_char4*)(w_row0 + k)));
-        const float4 w1_a = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k))) : float4(0.0f);
+            float4 w1_a = float4(0.0f), w1_b = float4(0.0f), w1_c = float4(0.0f), w1_d = float4(0.0f);
+            if (has_n1) {
+                const uint4 w1_16 = w1_u4[idx];
+                w1_a = float4(as_type<char4>(w1_16.x));
+                w1_b = float4(as_type<char4>(w1_16.y));
+                w1_c = float4(as_type<char4>(w1_16.z));
+                w1_d = float4(as_type<char4>(w1_16.w));
+            }
 
-        const float4 xv0_a = float4(*(device const packed_float4*)(x0 + k));
-        acc0_0 += dot(xv0_a, w0_a);
-        if (has_n1) acc1_0 += dot(xv0_a, w1_a);
+            const uint x_off = idx << 2;
+            {
+                const float4 xv0 = x0_4[x_off + 0u];
+                const float4 xv1 = x0_4[x_off + 1u];
+                const float4 xv2 = x0_4[x_off + 2u];
+                const float4 xv3 = x0_4[x_off + 3u];
+                acc0_0 += dot(xv0, w0_a) + dot(xv1, w0_b) + dot(xv2, w0_c) + dot(xv3, w0_d);
+                if (has_n1) acc1_0 += dot(xv0, w1_a) + dot(xv1, w1_b) + dot(xv2, w1_c) + dot(xv3, w1_d);
+            }
+            if (m_cnt > 1u) {
+                const float4 xv0 = x1_4[x_off + 0u];
+                const float4 xv1 = x1_4[x_off + 1u];
+                const float4 xv2 = x1_4[x_off + 2u];
+                const float4 xv3 = x1_4[x_off + 3u];
+                acc0_1 += dot(xv0, w0_a) + dot(xv1, w0_b) + dot(xv2, w0_c) + dot(xv3, w0_d);
+                if (has_n1) acc1_1 += dot(xv0, w1_a) + dot(xv1, w1_b) + dot(xv2, w1_c) + dot(xv3, w1_d);
+            }
+            if (m_cnt > 2u) {
+                const float4 xv0 = x2_4[x_off + 0u];
+                const float4 xv1 = x2_4[x_off + 1u];
+                const float4 xv2 = x2_4[x_off + 2u];
+                const float4 xv3 = x2_4[x_off + 3u];
+                acc0_2 += dot(xv0, w0_a) + dot(xv1, w0_b) + dot(xv2, w0_c) + dot(xv3, w0_d);
+                if (has_n1) acc1_2 += dot(xv0, w1_a) + dot(xv1, w1_b) + dot(xv2, w1_c) + dot(xv3, w1_d);
+            }
+            if (m_cnt > 3u) {
+                const float4 xv0 = x3_4[x_off + 0u];
+                const float4 xv1 = x3_4[x_off + 1u];
+                const float4 xv2 = x3_4[x_off + 2u];
+                const float4 xv3 = x3_4[x_off + 3u];
+                acc0_3 += dot(xv0, w0_a) + dot(xv1, w0_b) + dot(xv2, w0_c) + dot(xv3, w0_d);
+                if (has_n1) acc1_3 += dot(xv0, w1_a) + dot(xv1, w1_b) + dot(xv2, w1_c) + dot(xv3, w1_d);
+            }
+        }
+    } else {
+        const uint k_vec_limit = params.k & ~3u;
+        uint k = simd_lane * 4u;
 
-        if (m_cnt > 1u) {
-            const float4 xv1_a = float4(*(device const packed_float4*)(x1 + k));
-            acc0_1 += dot(xv1_a, w0_a);
-            if (has_n1) acc1_1 += dot(xv1_a, w1_a);
-        }
-        if (m_cnt > 2u) {
-            const float4 xv2_a = float4(*(device const packed_float4*)(x2 + k));
-            acc0_2 += dot(xv2_a, w0_a);
-            if (has_n1) acc1_2 += dot(xv2_a, w1_a);
-        }
-        if (m_cnt > 3u) {
-            const float4 xv3_a = float4(*(device const packed_float4*)(x3 + k));
-            acc0_3 += dot(xv3_a, w0_a);
-            if (has_n1) acc1_3 += dot(xv3_a, w1_a);
+        for (; k + 128u < k_vec_limit; k += 256u) {
+            const float4 w0_a = float4(char4(*(device const packed_char4*)(w_row0 + k)));
+            const float4 w1_a = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k))) : float4(0.0f);
+
+            const float4 xv0_a = float4(*(device const packed_float4*)(x0 + k));
+            acc0_0 += dot(xv0_a, w0_a);
+            if (has_n1) acc1_0 += dot(xv0_a, w1_a);
+
+            if (m_cnt > 1u) {
+                const float4 xv1_a = float4(*(device const packed_float4*)(x1 + k));
+                acc0_1 += dot(xv1_a, w0_a);
+                if (has_n1) acc1_1 += dot(xv1_a, w1_a);
+            }
+            if (m_cnt > 2u) {
+                const float4 xv2_a = float4(*(device const packed_float4*)(x2 + k));
+                acc0_2 += dot(xv2_a, w0_a);
+                if (has_n1) acc1_2 += dot(xv2_a, w1_a);
+            }
+            if (m_cnt > 3u) {
+                const float4 xv3_a = float4(*(device const packed_float4*)(x3 + k));
+                acc0_3 += dot(xv3_a, w0_a);
+                if (has_n1) acc1_3 += dot(xv3_a, w1_a);
+            }
+
+            const uint k2 = k + 128u;
+            const float4 w0_b = float4(char4(*(device const packed_char4*)(w_row0 + k2)));
+            const float4 w1_b = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k2))) : float4(0.0f);
+
+            const float4 xv0_b = float4(*(device const packed_float4*)(x0 + k2));
+            acc0_0 += dot(xv0_b, w0_b);
+            if (has_n1) acc1_0 += dot(xv0_b, w1_b);
+
+            if (m_cnt > 1u) {
+                const float4 xv1_b = float4(*(device const packed_float4*)(x1 + k2));
+                acc0_1 += dot(xv1_b, w0_b);
+                if (has_n1) acc1_1 += dot(xv1_b, w1_b);
+            }
+            if (m_cnt > 2u) {
+                const float4 xv2_b = float4(*(device const packed_float4*)(x2 + k2));
+                acc0_2 += dot(xv2_b, w0_b);
+                if (has_n1) acc1_2 += dot(xv2_b, w1_b);
+            }
+            if (m_cnt > 3u) {
+                const float4 xv3_b = float4(*(device const packed_float4*)(x3 + k2));
+                acc0_3 += dot(xv3_b, w0_b);
+                if (has_n1) acc1_3 += dot(xv3_b, w1_b);
+            }
         }
 
-        const uint k2 = k + 128u;
-        const float4 w0_b = float4(char4(*(device const packed_char4*)(w_row0 + k2)));
-        const float4 w1_b = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k2))) : float4(0.0f);
+        for (; k < k_vec_limit; k += 128u) {
+            const float4 w0_v = float4(char4(*(device const packed_char4*)(w_row0 + k)));
+            const float4 w1_v = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k))) : float4(0.0f);
 
-        const float4 xv0_b = float4(*(device const packed_float4*)(x0 + k2));
-        acc0_0 += dot(xv0_b, w0_b);
-        if (has_n1) acc1_0 += dot(xv0_b, w1_b);
+            const float4 xv0 = float4(*(device const packed_float4*)(x0 + k));
+            acc0_0 += dot(xv0, w0_v);
+            if (has_n1) acc1_0 += dot(xv0, w1_v);
 
-        if (m_cnt > 1u) {
-            const float4 xv1_b = float4(*(device const packed_float4*)(x1 + k2));
-            acc0_1 += dot(xv1_b, w0_b);
-            if (has_n1) acc1_1 += dot(xv1_b, w1_b);
+            if (m_cnt > 1u) {
+                const float4 xv1 = float4(*(device const packed_float4*)(x1 + k));
+                acc0_1 += dot(xv1, w0_v);
+                if (has_n1) acc1_1 += dot(xv1, w1_v);
+            }
+            if (m_cnt > 2u) {
+                const float4 xv2 = float4(*(device const packed_float4*)(x2 + k));
+                acc0_2 += dot(xv2, w0_v);
+                if (has_n1) acc1_2 += dot(xv2, w1_v);
+            }
+            if (m_cnt > 3u) {
+                const float4 xv3 = float4(*(device const packed_float4*)(x3 + k));
+                acc0_3 += dot(xv3, w0_v);
+                if (has_n1) acc1_3 += dot(xv3, w1_v);
+            }
         }
-        if (m_cnt > 2u) {
-            const float4 xv2_b = float4(*(device const packed_float4*)(x2 + k2));
-            acc0_2 += dot(xv2_b, w0_b);
-            if (has_n1) acc1_2 += dot(xv2_b, w1_b);
-        }
-        if (m_cnt > 3u) {
-            const float4 xv3_b = float4(*(device const packed_float4*)(x3 + k2));
-            acc0_3 += dot(xv3_b, w0_b);
-            if (has_n1) acc1_3 += dot(xv3_b, w1_b);
-        }
-    }
 
-    for (; k < k_vec_limit; k += 128u) {
-        const float4 w0_v = float4(char4(*(device const packed_char4*)(w_row0 + k)));
-        const float4 w1_v = has_n1 ? float4(char4(*(device const packed_char4*)(w_row1 + k))) : float4(0.0f);
+        const uint k_tail = k_vec_limit + simd_lane;
+        if (k_tail < params.k) {
+            const float w0_t = float(w_row0[k_tail]);
+            const float w1_t = has_n1 ? float(w_row1[k_tail]) : 0.0f;
 
-        const float4 xv0 = float4(*(device const packed_float4*)(x0 + k));
-        acc0_0 += dot(xv0, w0_v);
-        if (has_n1) acc1_0 += dot(xv0, w1_v);
-
-        if (m_cnt > 1u) {
-            const float4 xv1 = float4(*(device const packed_float4*)(x1 + k));
-            acc0_1 += dot(xv1, w0_v);
-            if (has_n1) acc1_1 += dot(xv1, w1_v);
-        }
-        if (m_cnt > 2u) {
-            const float4 xv2 = float4(*(device const packed_float4*)(x2 + k));
-            acc0_2 += dot(xv2, w0_v);
-            if (has_n1) acc1_2 += dot(xv2, w1_v);
-        }
-        if (m_cnt > 3u) {
-            const float4 xv3 = float4(*(device const packed_float4*)(x3 + k));
-            acc0_3 += dot(xv3, w0_v);
-            if (has_n1) acc1_3 += dot(xv3, w1_v);
-        }
-    }
-
-    const uint k_tail = k_vec_limit + simd_lane;
-    if (k_tail < params.k) {
-        const float w0_t = float(w_row0[k_tail]);
-        const float w1_t = has_n1 ? float(w_row1[k_tail]) : 0.0f;
-
-        acc0_0 += x0[k_tail] * w0_t;
-        if (has_n1) acc1_0 += x0[k_tail] * w1_t;
-        if (m_cnt > 1u) {
-            acc0_1 += x1[k_tail] * w0_t;
-            if (has_n1) acc1_1 += x1[k_tail] * w1_t;
-        }
-        if (m_cnt > 2u) {
-            acc0_2 += x2[k_tail] * w0_t;
-            if (has_n1) acc1_2 += x2[k_tail] * w1_t;
-        }
-        if (m_cnt > 3u) {
-            acc0_3 += x3[k_tail] * w0_t;
-            if (has_n1) acc1_3 += x3[k_tail] * w1_t;
+            acc0_0 += x0[k_tail] * w0_t;
+            if (has_n1) acc1_0 += x0[k_tail] * w1_t;
+            if (m_cnt > 1u) {
+                acc0_1 += x1[k_tail] * w0_t;
+                if (has_n1) acc1_1 += x1[k_tail] * w1_t;
+            }
+            if (m_cnt > 2u) {
+                acc0_2 += x2[k_tail] * w0_t;
+                if (has_n1) acc1_2 += x2[k_tail] * w1_t;
+            }
+            if (m_cnt > 3u) {
+                acc0_3 += x3[k_tail] * w0_t;
+                if (has_n1) acc1_3 += x3[k_tail] * w1_t;
+            }
         }
     }
 
@@ -532,18 +681,18 @@ kernel void matvec_i8_per_row_small_m_f32(
     const float b0 = (params.has_bias != 0u) ? bias[n0] : 0.0f;
 
     {
-        float t0 = simd_sum(acc0_0) * s0;
+        float t0 = simd_reduce_sum_xor(acc0_0) * s0;
         if (simd_lane == 0u) out[(size_t)n0] = t0 + b0;
         if (m_cnt > 1u) {
-            float t1 = simd_sum(acc0_1) * s0;
+            float t1 = simd_reduce_sum_xor(acc0_1) * s0;
             if (simd_lane == 0u) out[n_stride + (size_t)n0] = t1 + b0;
         }
         if (m_cnt > 2u) {
-            float t2 = simd_sum(acc0_2) * s0;
+            float t2 = simd_reduce_sum_xor(acc0_2) * s0;
             if (simd_lane == 0u) out[2u * n_stride + (size_t)n0] = t2 + b0;
         }
         if (m_cnt > 3u) {
-            float t3 = simd_sum(acc0_3) * s0;
+            float t3 = simd_reduce_sum_xor(acc0_3) * s0;
             if (simd_lane == 0u) out[3u * n_stride + (size_t)n0] = t3 + b0;
         }
     }
@@ -551,18 +700,18 @@ kernel void matvec_i8_per_row_small_m_f32(
     if (has_n1) {
         const float s1 = scales[n1];
         const float b1 = (params.has_bias != 0u) ? bias[n1] : 0.0f;
-        float t0 = simd_sum(acc1_0) * s1;
+        float t0 = simd_reduce_sum_xor(acc1_0) * s1;
         if (simd_lane == 0u) out[(size_t)n1] = t0 + b1;
         if (m_cnt > 1u) {
-            float t1 = simd_sum(acc1_1) * s1;
+            float t1 = simd_reduce_sum_xor(acc1_1) * s1;
             if (simd_lane == 0u) out[n_stride + (size_t)n1] = t1 + b1;
         }
         if (m_cnt > 2u) {
-            float t2 = simd_sum(acc1_2) * s1;
+            float t2 = simd_reduce_sum_xor(acc1_2) * s1;
             if (simd_lane == 0u) out[2u * n_stride + (size_t)n1] = t2 + b1;
         }
         if (m_cnt > 3u) {
-            float t3 = simd_sum(acc1_3) * s1;
+            float t3 = simd_reduce_sum_xor(acc1_3) * s1;
             if (simd_lane == 0u) out[3u * n_stride + (size_t)n1] = t3 + b1;
         }
     }
@@ -877,6 +1026,18 @@ kernel void matmul_i8_group_f32(
 
 #if REFRACT_HAS_MPP_NAX
 
+// Pure-ALU 2D L2 cache tile swizzling (8-tile-row strip / 8x8 super-tile bijection).
+static inline uint2 swizzle_tile_8x8(uint2 tg_id, uint tiles_x, uint tiles_y) {
+    constexpr uint STRIP_H = 8u;
+    const uint idx = tg_id.y * tiles_x + tg_id.x;
+    const uint strip_tiles = tiles_x * STRIP_H;
+    const uint strip_id = idx / strip_tiles;
+    const uint tile_y0 = strip_id * STRIP_H;
+    const uint actual_h = min(STRIP_H, tiles_y - tile_y0);
+    const uint in_strip = idx - strip_id * strip_tiles;
+    return uint2(in_strip / actual_h, tile_y0 + (in_strip % actual_h));
+}
+
 kernel void matmul_i8_nax_f32(
     device const float* x [[buffer(0)]],
     device const int8_t* w [[buffer(1)]],
@@ -991,8 +1152,15 @@ static inline void matmul_i8_nax_f16_impl(
     constant LinearI8Params& params,
     uint2 tg_id
 ) {
-    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
-    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const uint tiles_x = (params.n + static_cast<uint>(TILE_N) - 1u) / static_cast<uint>(TILE_N);
+    const uint tiles_y = (params.m + static_cast<uint>(TILE_M) - 1u) / static_cast<uint>(TILE_M);
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+
+    const int block_n = static_cast<int>(tile.x) * TILE_N;
+    const int block_m = static_cast<int>(tile.y) * TILE_M;
     const int M = static_cast<int>(params.m);
     const int N = static_cast<int>(params.n);
     const int K = static_cast<int>(params.k);
@@ -1066,6 +1234,7 @@ static inline void matmul_i8_nax_f16_impl(
     }
 }
 
+// Prefill / Large-M W8A16 NAX GEMM: 64x128 tile (execution_simdgroups<4>) + 8x8 L2 swizzle.
 kernel void matmul_i8_nax_f16_f32(
     device const half* x [[buffer(0)]],
     device const int8_t* w [[buffer(1)]],
@@ -1075,9 +1244,13 @@ kernel void matmul_i8_nax_f16_f32(
     constant LinearI8Params& params [[buffer(5)]],
     uint2 tg_id [[threadgroup_position_in_grid]]
 ) {
-    matmul_i8_nax_f16_impl<64, 64>(x, w, scales, bias, out, params, tg_id);
+    matmul_i8_nax_f16_impl<64, 128>(x, w, scales, bias, out, params, tg_id);
 }
 
+// Narrow / Small-M (M <= 16) W8A16 NAX GEMM:
+//   For K >= 512, 4 SIMD-groups run independent per-SIMD-group `execution_simdgroup`
+//   matmul2d(16, 64, 32) split-K across the 4 SIMD-groups with deterministic threadgroup reduction.
+//   For small K (< 512), uses direct cooperative `16x64` to avoid idle SIMD-groups and TG sync overhead.
 kernel void matmul_i8_nax_f16_m16_f32(
     device const half* x [[buffer(0)]],
     device const int8_t* w [[buffer(1)]],
@@ -1085,9 +1258,111 @@ kernel void matmul_i8_nax_f16_m16_f32(
     device const float* bias [[buffer(3)]],
     device float* out [[buffer(4)]],
     constant LinearI8Params& params [[buffer(5)]],
-    uint2 tg_id [[threadgroup_position_in_grid]]
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
-    matmul_i8_nax_f16_impl<16, 64>(x, w, scales, bias, out, params, tg_id);
+    if (params.k < 512u) {
+        matmul_i8_nax_f16_impl<16, 64>(x, w, scales, bias, out, params, tg_id);
+        return;
+    }
+
+    constexpr int TILE_M = 16;
+    constexpr int TILE_N = 64;
+    constexpr int TILE_K = 32;
+    constexpr uint TILE_ELEMS = 16u * 64u;
+
+    const int block_n = static_cast<int>(tg_id.x) * TILE_N;
+    const int block_m = static_cast<int>(tg_id.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) {
+        return;
+    }
+
+    threadgroup float tg_partials[4u * TILE_ELEMS];
+
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_N,
+        TILE_K,
+        false,
+        true,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc_acc, execution_simdgroup> op_sg;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(x), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w), dextents<int32_t, 2>(K, N));
+    auto tTG = tensor<threadgroup float, extents<int32_t, TILE_N, TILE_M>, tensor_inline>(
+        tg_partials + simd_id * TILE_ELEMS, extents<int32_t, TILE_N, TILE_M>());
+
+    const int k_start = static_cast<int>(simd_id) * TILE_K;
+    if (block_m + TILE_M <= M && block_n + TILE_N <= N && K >= TILE_K) {
+        auto sA0 = tA.template slice<TILE_K, TILE_M>(0, block_m);
+        auto sB0 = tB.template slice<TILE_K, TILE_N>(0, block_n);
+        auto cT = op_sg.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                cT[i] = 0.0f;
+            }
+        }
+        int k = k_start;
+        for (; k + TILE_K <= K; k += TILE_K * 4) {
+            auto sA = tA.template slice<TILE_K, TILE_M>(k, block_m);
+            auto sB = tB.template slice<TILE_K, TILE_N>(k, block_n);
+            op_sg.run(sA, sB, cT);
+        }
+        if (k < K) {
+            auto mA = tA.template slice<dynamic_extent, TILE_M>(k, block_m);
+            auto mB = tB.template slice<dynamic_extent, TILE_N>(k, block_n);
+            op_sg.run(mA, mB, cT);
+        }
+        cT.store(tTG);
+    } else {
+        auto mA0 = tA.slice(0, block_m);
+        auto mB0 = tB.slice(0, block_n);
+        auto cT = op_sg.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                cT[i] = 0.0f;
+            }
+        }
+        for (int k = k_start; k < K; k += TILE_K * 4) {
+            auto mA = tA.slice(k, block_m);
+            auto mB = tB.slice(k, block_n);
+            op_sg.run(mA, mB, cT);
+        }
+        cT.store(tTG);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Deterministic fixed-order reduction across the 4 SIMD-groups (128 threads -> 8 outputs/thread).
+    const uint col = tid & 63u;
+    const uint row_half = tid >> 6; // 0 or 1
+    const uint gn = static_cast<uint>(block_n) + col;
+    if (gn < params.n) {
+        const float s = scales[gn];
+        const float b = (params.has_bias != 0u) ? bias[gn] : 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint r = row_half * 8u + i;
+            const uint gm = static_cast<uint>(block_m) + r;
+            if (gm < params.m) {
+                const uint off = r * 64u + col;
+                const float total =
+                    (tg_partials[0u * TILE_ELEMS + off] + tg_partials[1u * TILE_ELEMS + off]) +
+                    (tg_partials[2u * TILE_ELEMS + off] + tg_partials[3u * TILE_ELEMS + off]);
+                out[(size_t)gm * (size_t)params.n + (size_t)gn] = total * s + b;
+            }
+        }
+    }
 }
 
 kernel void matmul_i8_nax_f16_m32_f32(
@@ -1100,6 +1375,341 @@ kernel void matmul_i8_nax_f16_m32_f32(
     uint2 tg_id [[threadgroup_position_in_grid]]
 ) {
     matmul_i8_nax_f16_impl<32, 64>(x, w, scales, bias, out, params, tg_id);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Native W8A8 (`int8_t x int8_t -> int32_t`) Block-Hadamard (b = 256) Pipeline
+//    Unlocks Apple M5 (Apple10) 2x INT8 NAX throughput (~130 TOP/s on M5 Max)
+//    while suppressing activation outliers via orthogonal signed 256-pt FWHT.
+// ---------------------------------------------------------------------------
+
+// In-register 256-point signed Walsh-Hadamard transform + symmetric [-127, 127]
+// block quantization. 1 SIMD-group (32 lanes x 8 floats/lane) per 256-element block:
+// 3 local register butterfly stages + 5 simd_shuffle_xor stages, zero threadgroup memory!
+// Emits block-major scales `out_scales[K/256, M]` for coalesced GEMM block loads.
+kernel void fwht_quantize_i8_b256_f32(
+    device const float* x [[buffer(0)]],
+    device int8_t* out_i8 [[buffer(1)]],
+    device float* out_scales [[buffer(2)]],
+    constant LinearW8A8Params& params [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint g = tg_id.x;
+    const uint row = tg_id.y * simd_groups + simd_id;
+    if (g >= params.num_blocks || row >= params.m) {
+        return;
+    }
+
+    const uint col_base = g * 256u + simd_lane * 8u;
+    device const float* row_ptr = x + (size_t)row * (size_t)params.k + (size_t)col_base;
+    const float4 a4 = float4(*(device const packed_float4*)(row_ptr));
+    const float4 b4 = float4(*(device const packed_float4*)(row_ptr + 4u));
+
+    float v[8] = {
+        a4.x * hadamard_sign_f32(col_base + 0u, params.seed),
+        a4.y * hadamard_sign_f32(col_base + 1u, params.seed),
+        a4.z * hadamard_sign_f32(col_base + 2u, params.seed),
+        a4.w * hadamard_sign_f32(col_base + 3u, params.seed),
+        b4.x * hadamard_sign_f32(col_base + 4u, params.seed),
+        b4.y * hadamard_sign_f32(col_base + 5u, params.seed),
+        b4.z * hadamard_sign_f32(col_base + 6u, params.seed),
+        b4.w * hadamard_sign_f32(col_base + 7u, params.seed),
+    };
+
+    // Stage 0 (stride 1, local registers)
+    {
+        float t0 = v[0] + v[1], t1 = v[0] - v[1]; v[0] = t0; v[1] = t1;
+        float t2 = v[2] + v[3], t3 = v[2] - v[3]; v[2] = t2; v[3] = t3;
+        float t4 = v[4] + v[5], t5 = v[4] - v[5]; v[4] = t4; v[5] = t5;
+        float t6 = v[6] + v[7], t7 = v[6] - v[7]; v[6] = t6; v[7] = t7;
+    }
+    // Stage 1 (stride 2, local registers)
+    {
+        float t0 = v[0] + v[2], t2 = v[0] - v[2]; v[0] = t0; v[2] = t2;
+        float t1 = v[1] + v[3], t3 = v[1] - v[3]; v[1] = t1; v[3] = t3;
+        float t4 = v[4] + v[6], t6 = v[4] - v[6]; v[4] = t4; v[6] = t6;
+        float t5 = v[5] + v[7], t7 = v[5] - v[7]; v[5] = t5; v[7] = t7;
+    }
+    // Stage 2 (stride 4, local registers)
+    {
+        float t0 = v[0] + v[4], t4 = v[0] - v[4]; v[0] = t0; v[4] = t4;
+        float t1 = v[1] + v[5], t5 = v[1] - v[5]; v[1] = t1; v[5] = t5;
+        float t2 = v[2] + v[6], t6 = v[2] - v[6]; v[2] = t2; v[6] = t6;
+        float t3 = v[3] + v[7], t7 = v[3] - v[7]; v[3] = t3; v[7] = t7;
+    }
+
+    // Stages 3..7 (strides 8, 16, 32, 64, 128 via simd_shuffle_xor across 32 lanes)
+    #pragma clang loop unroll(full)
+    for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
+        const bool upper = ((simd_lane & mask) != 0u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            const float peer = simd_shuffle_xor(v[i], mask);
+            v[i] = upper ? (peer - v[i]) : (v[i] + peer);
+        }
+    }
+
+    // Orthogonal normalization (1 / sqrt(256) = 1/16) + block amax across all 256 elements
+    float local_max = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) {
+        v[i] *= 0.0625f;
+        local_max = max(local_max, fabs(v[i]));
+    }
+    const float block_max = simd_max(local_max);
+    const float scale = block_max * (1.0f / 127.0f);
+    const float inv_scale = (block_max > 0.0f) ? (127.0f / block_max) : 0.0f;
+
+    const char4 q0 = char4(
+        static_cast<int8_t>(clamp(rint(v[0] * inv_scale), -127.0f, 127.0f)),
+        static_cast<int8_t>(clamp(rint(v[1] * inv_scale), -127.0f, 127.0f)),
+        static_cast<int8_t>(clamp(rint(v[2] * inv_scale), -127.0f, 127.0f)),
+        static_cast<int8_t>(clamp(rint(v[3] * inv_scale), -127.0f, 127.0f))
+    );
+    const char4 q1 = char4(
+        static_cast<int8_t>(clamp(rint(v[4] * inv_scale), -127.0f, 127.0f)),
+        static_cast<int8_t>(clamp(rint(v[5] * inv_scale), -127.0f, 127.0f)),
+        static_cast<int8_t>(clamp(rint(v[6] * inv_scale), -127.0f, 127.0f)),
+        static_cast<int8_t>(clamp(rint(v[7] * inv_scale), -127.0f, 127.0f))
+    );
+
+    device int8_t* dst_ptr = out_i8 + (size_t)row * (size_t)params.k + (size_t)col_base;
+    *(device packed_char4*)(dst_ptr) = packed_char4(q0);
+    *(device packed_char4*)(dst_ptr + 4u) = packed_char4(q1);
+
+    if (simd_lane == 0u) {
+        out_scales[(size_t)g * (size_t)params.m + (size_t)row] = scale;
+    }
+}
+
+// Native `int8_t x int8_t -> int32_t` (W8A8) Block-256 NAX GEMM:
+//   Tile: 64x128 (`execution_simdgroups<8>`, 256 threads) + 8x8 L2 tile swizzle.
+//   Per 256-element K-block g, |C_g| <= 256 * 127^2 = 4,129,024 < 2^24, so
+//   float(C_g) is exact (0 ULP rounding). Folds fma(float(C_g), xs[g,m]*ws[g,n], acc)
+//   in deterministic block order with explicit cT.get_capacity() overflow guard.
+kernel void matmul_i8_w8a8_nax_b256_f32(
+    device const int8_t* x_i8 [[buffer(0)]],
+    device const float* x_scales [[buffer(1)]],
+    device const int8_t* w_i8 [[buffer(2)]],
+    device const float* w_scales [[buffer(3)]],
+    device const float* bias [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_N = 128;
+    constexpr int BLOCK_K = 256;
+    constexpr uint16_t MAX_COOP_CAP = 64u;
+
+    const uint tiles_x = (params.n + 127u) >> 7;
+    const uint tiles_y = (params.m + 63u) >> 6;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) {
+        return;
+    }
+    const uint2 tile = swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+
+    const int block_n = static_cast<int>(tile.x) * TILE_N;
+    const int block_m = static_cast<int>(tile.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) {
+        return;
+    }
+
+    threadgroup float xs_tg[2][TILE_M];
+    threadgroup float ws_tg[2][TILE_N];
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_N,
+        static_cast<int>(dynamic_extent),
+        false, // transpose_left: X_i8 is [M, K]
+        true,  // transpose_right: W_i8 is [N, K]
+        false, // relaxed_precision
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<8>> op;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(w_i8), dextents<int32_t, 2>(K, N));
+
+    float acc[MAX_COOP_CAP];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < MAX_COOP_CAP; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    const bool is_interior = (block_m + TILE_M <= M && block_n + TILE_N <= N);
+
+    if (is_interior) {
+        auto sA0 = tA.template slice<BLOCK_K, TILE_M>(0, block_m);
+        auto sB0 = tB.template slice<BLOCK_K, TILE_N>(0, block_n);
+        auto cT = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int32_t>();
+        const uint16_t cap = cT.get_capacity();
+        const uint16_t fast_cap = min(cap, MAX_COOP_CAP);
+
+        for (uint g = 0u; g < params.num_blocks; ++g) {
+            const uint slot = g & 1u;
+            if (tid < static_cast<uint>(TILE_M)) {
+                xs_tg[slot][tid] = x_scales[(size_t)g * (size_t)params.m + (size_t)(block_m + static_cast<int>(tid))];
+            }
+            if (tid < static_cast<uint>(TILE_N)) {
+                ws_tg[slot][tid] = w_scales[(size_t)g * (size_t)params.n + (size_t)(block_n + static_cast<int>(tid))];
+            }
+
+            const int k0 = static_cast<int>(g * static_cast<uint>(BLOCK_K));
+            auto sA = tA.template slice<BLOCK_K, TILE_M>(k0, block_m);
+            auto sB = tB.template slice<BLOCK_K, TILE_N>(k0, block_n);
+            op.run(sA, sB, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < fast_cap; ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    acc[i] = fma(float(cT[i]), xs_tg[slot][idx[1]] * ws_tg[slot][idx[0]], acc[i]);
+                }
+            }
+            if (cap > MAX_COOP_CAP) {
+                for (uint16_t i = MAX_COOP_CAP; i < cap; ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const uint gn = static_cast<uint>(block_n + idx[0]);
+                        const uint gm = static_cast<uint>(block_m + idx[1]);
+                        const size_t oidx = (size_t)gm * (size_t)params.n + (size_t)gn;
+                        const float prev = (g == 0u) ? 0.0f : out[oidx];
+                        out[oidx] = fma(float(cT[i]), xs_tg[slot][idx[1]] * ws_tg[slot][idx[0]], prev);
+                    }
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < fast_cap; ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint gn = static_cast<uint>(block_n + idx[0]);
+                const uint gm = static_cast<uint>(block_m + idx[1]);
+                float val = acc[i];
+                if (params.has_bias != 0u) {
+                    val += bias[gn];
+                }
+                out[(size_t)gm * (size_t)params.n + (size_t)gn] = val;
+            }
+        }
+        if (cap > MAX_COOP_CAP && params.has_bias != 0u) {
+            for (uint16_t i = MAX_COOP_CAP; i < cap; ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    out[(size_t)gm * (size_t)params.n + (size_t)gn] += bias[gn];
+                }
+            }
+        }
+    } else {
+        auto tA0 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device int8_t*>(x_i8),
+            dextents<int32_t, 2>(BLOCK_K, M),
+            array<int32_t, 2>{1, K});
+        auto tB0 = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device int8_t*>(w_i8),
+            dextents<int32_t, 2>(BLOCK_K, N),
+            array<int32_t, 2>{1, K});
+        auto mA0 = tA0.slice(0, block_m);
+        auto mB0 = tB0.slice(0, block_n);
+        auto cT = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), int32_t>();
+        const uint16_t cap = cT.get_capacity();
+        const uint16_t fast_cap = min(cap, MAX_COOP_CAP);
+
+        for (uint g = 0u; g < params.num_blocks; ++g) {
+            const uint slot = g & 1u;
+            if (tid < static_cast<uint>(TILE_M)) {
+                const uint gm = static_cast<uint>(block_m) + tid;
+                xs_tg[slot][tid] = (gm < params.m) ? x_scales[(size_t)g * (size_t)params.m + (size_t)gm] : 0.0f;
+            }
+            if (tid < static_cast<uint>(TILE_N)) {
+                const uint gn = static_cast<uint>(block_n) + tid;
+                ws_tg[slot][tid] = (gn < params.n) ? w_scales[(size_t)g * (size_t)params.n + (size_t)gn] : 0.0f;
+            }
+
+            const size_t k0 = (size_t)g * (size_t)BLOCK_K;
+            auto tAg = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device int8_t*>(x_i8 + k0),
+                dextents<int32_t, 2>(BLOCK_K, M),
+                array<int32_t, 2>{1, K});
+            auto tBg = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device int8_t*>(w_i8 + k0),
+                dextents<int32_t, 2>(BLOCK_K, N),
+                array<int32_t, 2>{1, K});
+            auto mA = tAg.slice(0, block_m);
+            auto mB = tBg.slice(0, block_n);
+            op.run(mA, mB, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < fast_cap; ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    if (gn < params.n && gm < params.m) {
+                        acc[i] = fma(float(cT[i]), xs_tg[slot][idx[1]] * ws_tg[slot][idx[0]], acc[i]);
+                    }
+                }
+            }
+            if (cap > MAX_COOP_CAP) {
+                for (uint16_t i = MAX_COOP_CAP; i < cap; ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const uint gn = static_cast<uint>(block_n + idx[0]);
+                        const uint gm = static_cast<uint>(block_m + idx[1]);
+                        if (gn < params.n && gm < params.m) {
+                            const size_t oidx = (size_t)gm * (size_t)params.n + (size_t)gn;
+                            const float prev = (g == 0u) ? 0.0f : out[oidx];
+                            out[oidx] = fma(float(cT[i]), xs_tg[slot][idx[1]] * ws_tg[slot][idx[0]], prev);
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < fast_cap; ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint gn = static_cast<uint>(block_n + idx[0]);
+                const uint gm = static_cast<uint>(block_m + idx[1]);
+                if (gn < params.n && gm < params.m) {
+                    float val = acc[i];
+                    if (params.has_bias != 0u) {
+                        val += bias[gn];
+                    }
+                    out[(size_t)gm * (size_t)params.n + (size_t)gn] = val;
+                }
+            }
+        }
+        if (cap > MAX_COOP_CAP && params.has_bias != 0u) {
+            for (uint16_t i = MAX_COOP_CAP; i < cap; ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    if (gn < params.n && gm < params.m) {
+                        out[(size_t)gm * (size_t)params.n + (size_t)gn] += bias[gn];
+                    }
+                }
+            }
+        }
+    }
 }
 
 #endif // REFRACT_HAS_MPP_NAX
