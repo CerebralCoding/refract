@@ -138,4 +138,4 @@ zig build bench -Doptimize=ReleaseFast -- --perf-batch --json benchmarks/results
 
 ## License
 
-Refract is licensed under the **Apache License, Version 2.0** (`Copyright 2026 Sebastian Christiansen`). See [LICENSE](LICENSE), [NOTICE](NOTICE), and [docs/PROVENANCE.md](docs/PROVENANCE.md) for license terms, attribution, and clean-room provenance details.
+Refract is licensed under the **Apache License, Version 2.0** (`Copyright 2026 Sebastian Christiansen`). See [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [docs/PROVENANCE.md](docs/PROVENANCE.md) for license terms, acknowledgements, attribution, and clean-room provenance details.
