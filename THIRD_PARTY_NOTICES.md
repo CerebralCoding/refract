@@ -39,6 +39,7 @@ Even where no source code is incorporated, we gratefully acknowledge the followi
 ## Special Thanks
 
 - **Samuel Reed (`@STRML`, https://github.com/STRML):** Special thanks for extensive contributions and engineering work across the Apple Silicon inference ecosystem — including Mote, MLX-Serve, Sushi, and TurboNAX — that indirectly informed and inspired many of the ideas explored in Refract.
+- **Ivan Fioravanti (`@ivanfioravanti`, https://github.com/ivanfioravanti):** Special thanks for his open-source work, benchmarks, and contributions across the Apple Silicon local inference ecosystem that helped inform and inspire Refract.
 
 ---
 
