@@ -30,6 +30,7 @@ pub const GdnVerifySnapshot = gdn_metal.GdnVerifySnapshot;
 pub const SessionOptions = gdn_metal.SessionOptions;
 pub const SessionMemoryReport = gdn_metal.SessionMemoryReport;
 pub const Qwen38MetalSession = gdn_metal.Qwen38MetalSession;
+pub const MAX_TAP_LAYERS = gdn_metal.Qwen38MetalSession.MAX_TAP_LAYERS;
 
 pub const Qwen38HybridPhotonConfig = hybrid_photon.Qwen38HybridPhotonConfig;
 pub const Qwen38MemoryComparison = hybrid_photon.Qwen38MemoryComparison;
@@ -39,6 +40,7 @@ pub const Qwen38HybridPhotonCpu = hybrid_photon.Qwen38HybridPhotonCpu;
 pub const HybridReleaseReport = hybrid_photon.HybridReleaseReport;
 pub const HybridSessionMemoryReport = hybrid_photon.HybridSessionMemoryReport;
 pub const Qwen38HybridPhotonSession = hybrid_photon.Qwen38HybridPhotonSession;
+pub const PREFILL_CHUNK_TOKENS = hybrid_photon.Qwen38HybridPhotonSession.PREFILL_CHUNK_TOKENS;
 
 pub const Q38pError = q38p_io.Q38pError;
 pub const Q38pDType = q38p_io.Q38pDType;

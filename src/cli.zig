@@ -169,6 +169,8 @@ pub const GenerateQwen38Opts = struct {
     draft_k: usize = 4,
     max_tokens: usize = 64,
     max_context: usize = 4096,
+    prefill_chunk: usize = qwen38.PREFILL_CHUNK_TOKENS,
+    prefill_w8a8: bool = false,
     kv_quant: metal.KvPrecision = .i8,
     seed: u64 = 0,
     temperature: f32 = 0.0,
@@ -206,6 +208,9 @@ pub const BenchQwen38Opts = struct {
     concurrency_count: usize = 4,
     conc_ctx: usize = 32768,
     max_tokens: usize = 64,
+    prefill_chunk: usize = qwen38.PREFILL_CHUNK_TOKENS,
+    prefill_w8a8: bool = false,
+    nax_verify: bool = false,
     draft_k: usize = 4,
     mtp_k: usize = 2,
     kv_quant: metal.KvPrecision = .i8,
@@ -680,6 +685,13 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
                 if (val == 0) return error.InvalidArgument;
                 opts.max_context = val;
+            } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.prefill_chunk = val;
+            } else if (std.mem.eql(u8, flag, "--prefill-w8a8")) {
+                opts.prefill_w8a8 = true;
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
                 opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
             } else if (std.mem.eql(u8, flag, "--seed")) {
@@ -745,6 +757,15 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--max-tokens")) {
                 const raw = try nextValue(args, &i);
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.prefill_chunk = val;
+            } else if (std.mem.eql(u8, flag, "--prefill-w8a8")) {
+                opts.prefill_w8a8 = true;
+            } else if (std.mem.eql(u8, flag, "--nax-verify")) {
+                opts.nax_verify = true;
             } else if (std.mem.eql(u8, flag, "--draft-k")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -2240,6 +2261,9 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         .load_mtp = (opts.draft_mode == .mtp),
     });
     defer loaded.deinit();
+    if (opts.prefill_w8a8) {
+        try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_kernels);
+    }
     const load_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| load_t0)) / 1_000_000.0;
 
     const max_seq = @max(opts.max_context, prompt_ids.len + opts.max_tokens + 16);
@@ -2261,7 +2285,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 &loaded.weights,
                 .{
                     .max_seq = max_seq,
-                    .max_prefill_chunk = 256,
+                    .max_prefill_chunk = opts.prefill_chunk,
                     .kv_precision = opts.kv_quant,
                     .use_wy_prefill = true,
                     .max_verify_tokens = 8,
@@ -2271,7 +2295,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         },
         .photon => blk: {
             const cw = &(loaded.coarse_weights orelse return error.InvalidArgument);
-            hybrid_sess = try qwen38.Qwen38HybridPhotonSession.initDirect(
+            hybrid_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
                 alloc,
                 &device,
                 &photon_kernels,
@@ -2282,6 +2306,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 loaded.hcfg,
                 max_seq,
                 8,
+                opts.prefill_chunk,
             );
             break :blk .{ .hybrid = &hybrid_sess.? };
         },
@@ -2417,9 +2442,15 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     }
 
     const cfg = &loaded.weights.config;
+    var w8a8_pack_ms: f64 = 0.0;
+    if (opts.prefill_w8a8) {
+        const pack_t0 = metal.profiler.hostTimeNs();
+        try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_kernels);
+        w8a8_pack_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| pack_t0)) / 1_000_000.0;
+    }
     try out.print(
         "=== Refract Qwen3.8 Head-to-Head Showdown ({s}) ===\n" ++
-            "Model: {d}L ({d} GDN + {d} full), D={d}, V={d}, i8_gpu={d:.2} GiB, has_mtp={}, has_external={}, load_ms={d:.1}\n\n",
+            "Model: {d}L ({d} GDN + {d} full), D={d}, V={d}, i8_gpu={d:.2} GiB, has_mtp={}, has_external={}, prefill_w8a8={} (pack={d:.1}ms), load_ms={d:.1}\n\n",
         .{
             device.info.name(),
             cfg.num_hidden_layers,
@@ -2430,6 +2461,8 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
             @as(f64, @floatFromInt(loaded.totalGpuWeightBytes())) / (1024.0 * 1024.0 * 1024.0),
             loaded.mtp_weights != null,
             draft_loaded != null,
+            opts.prefill_w8a8,
+            w8a8_pack_ms,
             load_ms,
         },
     );
@@ -2454,14 +2487,16 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
             .vanilla => blk: {
                 v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
                     .max_seq = verify_max_seq,
-                    .max_prefill_chunk = 256,
+                    .max_prefill_chunk = opts.prefill_chunk,
                     .kv_precision = opts.kv_quant,
                     .use_wy_prefill = true,
+                    .use_nax_verify = opts.nax_verify,
                 });
                 break :blk .{ .vanilla = &v_sess.? };
             },
             .photon => blk: {
-                h_sess = try qwen38.Qwen38HybridPhotonSession.initDirect(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, verify_max_seq, 8);
+                h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, verify_max_seq, 8, opts.prefill_chunk);
+                h_sess.?.use_nax_verify = opts.nax_verify;
                 break :blk .{ .hybrid = &h_sess.? };
             },
         };
@@ -2520,6 +2555,27 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                 .{ mode.name(), opts.draft_k, exact, ext_res.stats.effectiveTokPerSec(), ext_res.stats.acceptanceRate(), ext_res.stats.meanAcceptedPerStep() },
             );
         }
+        if (mode == .photon) {
+            // Measure M=4 (MTP) & M=8 (DFlash-2) single-pass verification latency (ms)
+            try h_sess.?.reset();
+            _ = try h_sess.?.prefillGreedy(prompt_ids);
+            const v_toks = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+            inline for (.{ @as(usize, 4), @as(usize, 8) }) |m_ver| {
+                try h_sess.?.snapshotState();
+                _ = try h_sess.?.verifyDraftTokens(v_toks[0..m_ver]);
+                try h_sess.?.restoreStateTo(0);
+                var times_ms: [3]f64 = undefined;
+                for (0..3) |ri| {
+                    try h_sess.?.snapshotState();
+                    const vt0 = metal.profiler.hostTimeNs();
+                    _ = try h_sess.?.verifyDraftTokens(v_toks[0..m_ver]);
+                    times_ms[ri] = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| vt0)) / 1_000_000.0;
+                    try h_sess.?.restoreStateTo(0);
+                }
+                std.mem.sort(f64, &times_ms, {}, std.sort.asc(f64));
+                try out.print("[photon/verify(M={d},nax={})] median_ms={d:.2}\n", .{ m_ver, opts.nax_verify, times_ms[1] });
+            }
+        }
         try out.flush();
     }
 
@@ -2545,14 +2601,16 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                 .vanilla => blk: {
                     v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
                         .max_seq = max_seq,
-                        .max_prefill_chunk = 256,
+                        .max_prefill_chunk = opts.prefill_chunk,
                         .kv_precision = opts.kv_quant,
                         .use_wy_prefill = true,
+                        .use_nax_verify = opts.nax_verify,
                     });
                     break :blk .{ .vanilla = &v_sess.? };
                 },
                 .photon => blk: {
-                    h_sess = try qwen38.Qwen38HybridPhotonSession.initDirect(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, max_seq, 8);
+                    h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, max_seq, 8, opts.prefill_chunk);
+                    h_sess.?.use_nax_verify = opts.nax_verify;
                     break :blk .{ .hybrid = &h_sess.? };
                 },
             };
@@ -2650,7 +2708,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                     alloc.free(sessions);
                 }
                 for (0..c) |i| {
-                    sessions[i] = try qwen38.Qwen38HybridPhotonSession.initDirect(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, opts.conc_ctx, 1);
+                    sessions[i] = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, opts.conc_ctx, 1, 32);
                     _ = sessions[i].releaseLowerEncoder();
                     built += 1;
                 }

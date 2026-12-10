@@ -37,5 +37,6 @@ comptime {
     _ = @import("nax_turbo_test.zig");
     _ = @import("qwen38_test.zig");
     _ = @import("qwen38_drafter_test.zig");
+    _ = @import("qwen38_prefill_test.zig");
     _ = @import("wsp_compiler_test.zig");
 }
