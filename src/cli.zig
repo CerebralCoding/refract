@@ -135,19 +135,9 @@ pub const Qwen38Mode = enum {
     }
 };
 
-pub const Qwen38DraftMode = enum {
-    none,
-    mtp,
-    external,
+pub const Qwen38DraftMode = qwen38.DraftMode;
 
-    pub fn name(self: Qwen38DraftMode) []const u8 {
-        return switch (self) {
-            .none => "none",
-            .mtp => "mtp",
-            .external => "external",
-        };
-    }
-};
+pub const DEFAULT_DFLASH2_DIR: []const u8 = "zig-out/hf-cache/Qwen3.8-27B-DFlash2";
 
 pub const ConvertQwen38Opts = struct {
     teacher_dir: []const u8,
@@ -166,6 +156,7 @@ pub const GenerateQwen38Opts = struct {
     mode: Qwen38Mode = .photon,
     draft_mode: Qwen38DraftMode = .none,
     draft_model_path: ?[]const u8 = null,
+    dflash2_dir: ?[]const u8 = null,
     draft_k: usize = 4,
     max_tokens: usize = 64,
     max_context: usize = 4096,
@@ -201,6 +192,7 @@ pub const BenchQwen38Opts = struct {
     model_path: []const u8,
     tokenizer_path: []const u8,
     draft_model_path: ?[]const u8 = null,
+    dflash2_dir: ?[]const u8 = null,
     prompt: []const u8 = "Explain how Gated DeltaNet and sliding-window attention work together to bound KV cache memory during long-context autoregressive decoding:",
     contexts: [8]usize = .{ 128, 8192, 32768, 0, 0, 0, 0, 0 },
     context_count: usize = 3,
@@ -216,6 +208,8 @@ pub const BenchQwen38Opts = struct {
     kv_quant: metal.KvPrecision = .i8,
     skip_checksum: bool = false,
     skip_concurrency: bool = false,
+    skip_vanilla: bool = false,
+    skip_verify_section: bool = false,
 };
 
 pub const Command = union(enum) {
@@ -667,11 +661,21 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                     opts.draft_mode = .mtp;
                 } else if (std.mem.eql(u8, raw, "external")) {
                     opts.draft_mode = .external;
+                } else if (std.mem.eql(u8, raw, "suffix")) {
+                    opts.draft_mode = .suffix;
+                } else if (std.mem.eql(u8, raw, "dflash2")) {
+                    opts.draft_mode = .dflash2;
+                } else if (std.mem.eql(u8, raw, "cascade")) {
+                    opts.draft_mode = .cascade;
                 } else {
                     return error.InvalidArgument;
                 }
             } else if (std.mem.eql(u8, flag, "--draft-model")) {
                 opts.draft_model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--dflash2-dir")) {
+                const dir = try nextValue(args, &i);
+                if (dir.len == 0) return error.InvalidArgument;
+                opts.dflash2_dir = dir;
             } else if (std.mem.eql(u8, flag, "--draft-k")) {
                 const raw = try nextValue(args, &i);
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -743,6 +747,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 tok_path = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--draft-model")) {
                 opts.draft_model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--dflash2-dir")) {
+                const dir = try nextValue(args, &i);
+                if (dir.len == 0) return error.InvalidArgument;
+                opts.dflash2_dir = dir;
             } else if (std.mem.eql(u8, flag, "--prompt")) {
                 opts.prompt = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--contexts")) {
@@ -782,6 +790,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.skip_checksum = true;
             } else if (std.mem.eql(u8, flag, "--skip-concurrency")) {
                 opts.skip_concurrency = true;
+            } else if (std.mem.eql(u8, flag, "--photon-only")) {
+                opts.skip_vanilla = true;
+            } else if (std.mem.eql(u8, flag, "--skip-verify-section")) {
+                opts.skip_verify_section = true;
             } else {
                 return error.InvalidArgument;
             }
@@ -843,8 +855,8 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract serve --model <path.rfrt> [options]
         \\  refract chat --model <path.rfrt> [options]
         \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.q38p> [--calib-tokens 512] [--coarse-layers 4]
-        \\  refract generate-qwen38 --model <path.q38p> --tokenizer <tok.json> --prompt <text> [--mode photon|vanilla] [--draft-mode none|mtp|external] [--draft-model <path.q38p>] [--draft-k 4] [--max-tokens 64] [--stats]
-        \\  refract bench-qwen38 --model <path.q38p> --tokenizer <tok.json> [--draft-model <path.q38p>] [--contexts 128,8192,32768] [--max-tokens 64]
+        \\  refract generate-qwen38 --model <path.q38p> --tokenizer <tok.json> --prompt <text> [--mode photon|vanilla] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
+        \\  refract bench-qwen38 --model <path.q38p> --tokenizer <tok.json> [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--contexts 128,8192,32768] [--max-tokens 64]
         \\
         \\Generate options:
         \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
@@ -2266,6 +2278,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     }
     const load_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| load_t0)) / 1_000_000.0;
 
+    const max_verify: usize = if (opts.draft_mode == .suffix or opts.draft_mode == .cascade) 16 else 8;
     const max_seq = @max(opts.max_context, prompt_ids.len + opts.max_tokens + 16);
     const sampling = try opts.samplingConfig();
 
@@ -2288,7 +2301,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                     .max_prefill_chunk = opts.prefill_chunk,
                     .kv_precision = opts.kv_quant,
                     .use_wy_prefill = true,
-                    .max_verify_tokens = 8,
+                    .max_verify_tokens = max_verify,
                 },
             );
             break :blk .{ .vanilla = &vanilla_sess.? };
@@ -2305,7 +2318,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 cw,
                 loaded.hcfg,
                 max_seq,
-                8,
+                max_verify,
                 opts.prefill_chunk,
             );
             break :blk .{ .hybrid = &hybrid_sess.? };
@@ -2319,6 +2332,14 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     var draft_metal_sess: ?qwen38.Qwen38MetalSession = null;
     defer if (draft_metal_sess) |*ds| ds.deinit();
     var ext_drafter: ?qwen38.ExternalQwen38Drafter = null;
+    var suffix_drafter: ?generation.AdaptiveSuffixDrafter = null;
+    defer if (suffix_drafter) |*s| s.deinit();
+    var dflash2_kernels: ?qwen38.dflash2.DFlash2KernelLib = null;
+    defer if (dflash2_kernels) |*dk| dk.deinit();
+    var dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null;
+    defer if (dflash2_weights) |*dw| dw.deinit();
+    var dflash2_sess: ?qwen38.dflash2.DFlash2MetalSession = null;
+    defer if (dflash2_sess) |*ds| ds.deinit();
 
     const drafter: qwen38.Qwen38Drafter = switch (opts.draft_mode) {
         .none => .none,
@@ -2360,6 +2381,46 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
             ext_drafter = qwen38.ExternalQwen38Drafter.init(&draft_metal_sess.?);
             break :blk .{ .external = &ext_drafter.? };
         },
+        .suffix => blk: {
+            suffix_drafter = try generation.AdaptiveSuffixDrafter.init(alloc, .{});
+            break :blk .{ .suffix = &suffix_drafter.? };
+        },
+        .dflash2 => blk: {
+            const df_dir = opts.dflash2_dir orelse DEFAULT_DFLASH2_DIR;
+            dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
+            dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+            dflash2_sess = try qwen38.dflash2.DFlash2MetalSession.init(
+                alloc,
+                &device,
+                &photon_kernels,
+                &qwen38_kernels,
+                &int8_kernels,
+                &dflash2_kernels.?,
+                &dflash2_weights.?,
+                .{ .max_ctx_chunk = 64 },
+            );
+            break :blk .{ .dflash2 = &dflash2_sess.? };
+        },
+        .cascade => blk: {
+            const df_dir = opts.dflash2_dir orelse DEFAULT_DFLASH2_DIR;
+            suffix_drafter = try generation.AdaptiveSuffixDrafter.init(alloc, .{});
+            dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
+            dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+            dflash2_sess = try qwen38.dflash2.DFlash2MetalSession.init(
+                alloc,
+                &device,
+                &photon_kernels,
+                &qwen38_kernels,
+                &int8_kernels,
+                &dflash2_kernels.?,
+                &dflash2_weights.?,
+                .{ .max_ctx_chunk = 64 },
+            );
+            break :blk .{ .cascade = .{
+                .suffix = &suffix_drafter.?,
+                .dflash2 = &dflash2_sess.?,
+            } };
+        },
     };
 
     const eos_id = tok.eosId();
@@ -2384,8 +2445,11 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         else
             0.0;
         const driver_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+        const draft_ms = @as(f64, @floatFromInt(res.stats.draft_ns)) / 1_000_000.0;
+        const verify_ms = @as(f64, @floatFromInt(res.stats.verify_ns)) / 1_000_000.0;
+        const rollback_ms = @as(f64, @floatFromInt(res.stats.rollback_ns)) / 1_000_000.0;
         try out.print(
-            "[stats] mode={s} draft={s} k={d} load_ms={d:.1} prompt_toks={d} emitted={d} ttft_ms={d:.1} prefill_tok_s={d:.1} decode_tok_s={d:.2} accept_rate={d:.3} mean_accepted={d:.2} driver_mib={d:.1}\n",
+            "[stats] mode={s} draft={s} k={d} load_ms={d:.1} prompt_toks={d} emitted={d} steps={d} ttft_ms={d:.1} prefill_tok_s={d:.1} decode_tok_s={d:.2} accept_rate={d:.3} mean_accepted={d:.2} draft_ms={d:.1} verify_ms={d:.1} rollback_ms={d:.1} suf_hits={d} suf_acc={d} df_calls={d} df_acc={d} driver_mib={d:.1}\n",
             .{
                 opts.mode.name(),
                 opts.draft_mode.name(),
@@ -2393,11 +2457,19 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 load_ms,
                 prompt_ids.len,
                 res.stats.total_emitted,
+                res.stats.steps,
                 ttft_ms,
                 prefill_tok_s,
                 res.stats.effectiveTokPerSec(),
                 res.stats.acceptanceRate(),
                 res.stats.meanAcceptedPerStep(),
+                draft_ms,
+                verify_ms,
+                rollback_ms,
+                res.stats.suffix_hits,
+                res.stats.suffix_accepted,
+                res.stats.dflash2_calls,
+                res.stats.dflash2_accepted,
                 driver_mib,
             },
         );
@@ -2441,6 +2513,30 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
         });
     }
 
+    var dflash2_kernels: ?qwen38.dflash2.DFlash2KernelLib = null;
+    defer if (dflash2_kernels) |*dk| dk.deinit();
+    var dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null;
+    defer if (dflash2_weights) |*dw| dw.deinit();
+    var dflash2_sess: ?qwen38.dflash2.DFlash2MetalSession = null;
+    defer if (dflash2_sess) |*ds| ds.deinit();
+    var dflash2_load_ms: f64 = 0.0;
+    if (opts.dflash2_dir) |df_dir| {
+        const df_t0 = metal.profiler.hostTimeNs();
+        dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
+        dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+        dflash2_sess = try qwen38.dflash2.DFlash2MetalSession.init(
+            alloc,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels.?,
+            &dflash2_weights.?,
+            .{ .max_ctx_chunk = 64 },
+        );
+        dflash2_load_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| df_t0)) / 1_000_000.0;
+    }
+
     const cfg = &loaded.weights.config;
     var w8a8_pack_ms: f64 = 0.0;
     if (opts.prefill_w8a8) {
@@ -2450,7 +2546,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     }
     try out.print(
         "=== Refract Qwen3.8 Head-to-Head Showdown ({s}) ===\n" ++
-            "Model: {d}L ({d} GDN + {d} full), D={d}, V={d}, i8_gpu={d:.2} GiB, has_mtp={}, has_external={}, prefill_w8a8={} (pack={d:.1}ms), load_ms={d:.1}\n\n",
+            "Model: {d}L ({d} GDN + {d} full), D={d}, V={d}, i8_gpu={d:.2} GiB, has_mtp={}, has_external={}, has_dflash2={} (load={d:.1}ms), prefill_w8a8={} (pack={d:.1}ms), load_ms={d:.1}\n\n",
         .{
             device.info.name(),
             cfg.num_hidden_layers,
@@ -2461,6 +2557,8 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
             @as(f64, @floatFromInt(loaded.totalGpuWeightBytes())) / (1024.0 * 1024.0 * 1024.0),
             loaded.mtp_weights != null,
             draft_loaded != null,
+            dflash2_sess != null,
+            dflash2_load_ms,
             opts.prefill_w8a8,
             w8a8_pack_ms,
             load_ms,
@@ -2473,116 +2571,226 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     const prompt_ids = try tok.encode(alloc, opts.prompt);
     defer alloc.free(prompt_ids);
     if (prompt_ids.len == 0) return error.InvalidArgument;
-    const verify_tokens: usize = @min(opts.max_tokens, @as(usize, 48));
+    const verify_tokens: usize = opts.max_tokens;
     const verify_max_seq: usize = prompt_ids.len + verify_tokens + 16;
 
-    try out.print("--- 1. Coherent Generation & Lossless Greedy Exact Match ({d} new tokens) ---\n", .{verify_tokens});
-    inline for (.{ Qwen38Mode.vanilla, Qwen38Mode.photon }) |mode| {
-        var v_sess: ?qwen38.Qwen38MetalSession = null;
-        defer if (v_sess) |*s| s.deinit();
-        var h_sess: ?qwen38.Qwen38HybridPhotonSession = null;
-        defer if (h_sess) |*s| s.deinit();
+    if (!opts.skip_verify_section) {
+        try out.print("--- 1. Coherent Generation & Lossless Greedy Exact Match ({d} prompt -> {d} new tokens) ---\n", .{ prompt_ids.len, verify_tokens });
+        inline for (.{ Qwen38Mode.vanilla, Qwen38Mode.photon }) |mode| {
+            if (!(opts.skip_vanilla and mode == .vanilla)) {
+                var v_sess: ?qwen38.Qwen38MetalSession = null;
+                defer if (v_sess) |*s| s.deinit();
+                var h_sess: ?qwen38.Qwen38HybridPhotonSession = null;
+                defer if (h_sess) |*s| s.deinit();
 
-        const target: qwen38.Qwen38TargetSession = switch (mode) {
-            .vanilla => blk: {
-                v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
-                    .max_seq = verify_max_seq,
-                    .max_prefill_chunk = opts.prefill_chunk,
-                    .kv_precision = opts.kv_quant,
-                    .use_wy_prefill = true,
-                    .use_nax_verify = opts.nax_verify,
+                const target: qwen38.Qwen38TargetSession = switch (mode) {
+                    .vanilla => blk: {
+                        v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
+                            .max_seq = verify_max_seq,
+                            .max_prefill_chunk = opts.prefill_chunk,
+                            .kv_precision = opts.kv_quant,
+                            .use_wy_prefill = true,
+                            .use_nax_verify = opts.nax_verify,
+                            .max_verify_tokens = 16,
+                        });
+                        break :blk .{ .vanilla = &v_sess.? };
+                    },
+                    .photon => blk: {
+                        h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, verify_max_seq, 16, opts.prefill_chunk);
+                        h_sess.?.use_nax_verify = opts.nax_verify;
+                        break :blk .{ .hybrid = &h_sess.? };
+                    },
+                };
+
+                var ref_res = try qwen38.generateQwen38(alloc, target, .none, prompt_ids, .{
+                    .max_new_tokens = verify_tokens,
+                    .ignore_eos = true,
                 });
-                break :blk .{ .vanilla = &v_sess.? };
-            },
-            .photon => blk: {
-                h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, verify_max_seq, 8, opts.prefill_chunk);
-                h_sess.?.use_nax_verify = opts.nax_verify;
-                break :blk .{ .hybrid = &h_sess.? };
-            },
-        };
+                defer ref_res.deinit();
+                const ref_text = try tok.decode(alloc, ref_res.tokens);
+                defer alloc.free(ref_text);
+                const ref_pf_tps = if (ref_res.prefill_ns > 0) (@as(f64, @floatFromInt(prompt_ids.len)) * 1e9) / @as(f64, @floatFromInt(ref_res.prefill_ns)) else 0.0;
+                const ref_drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                try out.print(
+                    "[{s}/none] tok/s={d:.2} prefill_tok/s={d:.1} driver_mib={d:.1} text={s}\n",
+                    .{ mode.name(), ref_res.stats.effectiveTokPerSec(), ref_pf_tps, ref_drv_mib, ref_text },
+                );
 
-        var ref_res = try qwen38.generateQwen38(alloc, target, .none, prompt_ids, .{
-            .max_new_tokens = verify_tokens,
-            .ignore_eos = true,
-        });
-        defer ref_res.deinit();
-        const ref_text = try tok.decode(alloc, ref_res.tokens);
-        defer alloc.free(ref_text);
-        try out.print("[{s}/none] tok/s={d:.2} text={s}\n", .{ mode.name(), ref_res.stats.effectiveTokPerSec(), ref_text });
-
-        if (loaded.mtp_weights) |*mw| {
-            switch (target) {
-                .vanilla => |s| s.reset(),
-                .hybrid => |s| try s.reset(),
-            }
-            var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, verify_max_seq, opts.kv_quant);
-            defer mtp_s.deinit();
-            var mtp_res = try qwen38.generateQwen38(alloc, target, .{ .mtp = &mtp_s }, prompt_ids, .{
-                .max_new_tokens = verify_tokens,
-                .draft_k = opts.mtp_k,
-                .ignore_eos = true,
-            });
-            defer mtp_res.deinit();
-            const exact = std.mem.eql(u32, ref_res.tokens, mtp_res.tokens);
-            try out.print(
-                "[{s}/mtp(k={d})] exact_match={} tok/s={d:.2} accept_rate={d:.3} mean_acc={d:.2}\n",
-                .{ mode.name(), opts.mtp_k, exact, mtp_res.stats.effectiveTokPerSec(), mtp_res.stats.acceptanceRate(), mtp_res.stats.meanAcceptedPerStep() },
-            );
-        }
-
-        if (draft_loaded) |*dl| {
-            switch (target) {
-                .vanilla => |s| s.reset(),
-                .hybrid => |s| try s.reset(),
-            }
-            var ds = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &dl.weights, .{
-                .max_seq = verify_max_seq,
-                .max_prefill_chunk = 256,
-                .kv_precision = opts.kv_quant,
-                .use_wy_prefill = true,
-            });
-            defer ds.deinit();
-            var ed = qwen38.ExternalQwen38Drafter.init(&ds);
-            var ext_res = try qwen38.generateQwen38(alloc, target, .{ .external = &ed }, prompt_ids, .{
-                .max_new_tokens = verify_tokens,
-                .draft_k = opts.draft_k,
-                .ignore_eos = true,
-            });
-            defer ext_res.deinit();
-            const exact = std.mem.eql(u32, ref_res.tokens, ext_res.tokens);
-            try out.print(
-                "[{s}/external(k={d})] exact_match={} tok/s={d:.2} accept_rate={d:.3} mean_acc={d:.2}\n",
-                .{ mode.name(), opts.draft_k, exact, ext_res.stats.effectiveTokPerSec(), ext_res.stats.acceptanceRate(), ext_res.stats.meanAcceptedPerStep() },
-            );
-        }
-        if (mode == .photon) {
-            // Measure M=4 (MTP) & M=8 (DFlash-2) single-pass verification latency (ms)
-            try h_sess.?.reset();
-            _ = try h_sess.?.prefillGreedy(prompt_ids);
-            const v_toks = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
-            inline for (.{ @as(usize, 4), @as(usize, 8) }) |m_ver| {
-                try h_sess.?.snapshotState();
-                _ = try h_sess.?.verifyDraftTokens(v_toks[0..m_ver]);
-                try h_sess.?.restoreStateTo(0);
-                var times_ms: [3]f64 = undefined;
-                for (0..3) |ri| {
-                    try h_sess.?.snapshotState();
-                    const vt0 = metal.profiler.hostTimeNs();
-                    _ = try h_sess.?.verifyDraftTokens(v_toks[0..m_ver]);
-                    times_ms[ri] = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| vt0)) / 1_000_000.0;
-                    try h_sess.?.restoreStateTo(0);
+                // Suffix
+                {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var suf = try generation.AdaptiveSuffixDrafter.init(alloc, .{});
+                    defer suf.deinit();
+                    var suf_res = try qwen38.generateQwen38(alloc, target, .{ .suffix = &suf }, prompt_ids, .{
+                        .max_new_tokens = verify_tokens,
+                        .ignore_eos = true,
+                    });
+                    defer suf_res.deinit();
+                    const exact = std.mem.eql(u32, ref_res.tokens, suf_res.tokens);
+                    try out.print(
+                        "[{s}/suffix] exact_match={} tok/s={d:.2} accept_rate={d:.3} mean_acc={d:.2} draft_ms={d:.1} verify_ms={d:.1} suf_hits={d} suf_acc={d}\n",
+                        .{
+                            mode.name(),
+                            exact,
+                            suf_res.stats.effectiveTokPerSec(),
+                            suf_res.stats.acceptanceRate(),
+                            suf_res.stats.meanAcceptedPerStep(),
+                            formatMs(suf_res.stats.draft_ns),
+                            formatMs(suf_res.stats.verify_ns),
+                            suf_res.stats.suffix_hits,
+                            suf_res.stats.suffix_accepted,
+                        },
+                    );
                 }
-                std.mem.sort(f64, &times_ms, {}, std.sort.asc(f64));
-                try out.print("[photon/verify(M={d},nax={})] median_ms={d:.2}\n", .{ m_ver, opts.nax_verify, times_ms[1] });
+
+                // MTP
+                if (loaded.mtp_weights) |*mw| {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, verify_max_seq, opts.kv_quant);
+                    defer mtp_s.deinit();
+                    var mtp_res = try qwen38.generateQwen38(alloc, target, .{ .mtp = &mtp_s }, prompt_ids, .{
+                        .max_new_tokens = verify_tokens,
+                        .draft_k = opts.mtp_k,
+                        .ignore_eos = true,
+                    });
+                    defer mtp_res.deinit();
+                    const exact = std.mem.eql(u32, ref_res.tokens, mtp_res.tokens);
+                    try out.print(
+                        "[{s}/mtp(k={d})] exact_match={} tok/s={d:.2} accept_rate={d:.3} mean_acc={d:.2} draft_ms={d:.1} verify_ms={d:.1}\n",
+                        .{
+                            mode.name(),
+                            opts.mtp_k,
+                            exact,
+                            mtp_res.stats.effectiveTokPerSec(),
+                            mtp_res.stats.acceptanceRate(),
+                            mtp_res.stats.meanAcceptedPerStep(),
+                            formatMs(mtp_res.stats.draft_ns),
+                            formatMs(mtp_res.stats.verify_ns),
+                        },
+                    );
+                }
+
+                // DFlash-2 (B=8)
+                if (dflash2_sess) |*df| {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var df_res = try qwen38.generateQwen38(alloc, target, .{ .dflash2 = df }, prompt_ids, .{
+                        .max_new_tokens = verify_tokens,
+                        .ignore_eos = true,
+                    });
+                    defer df_res.deinit();
+                    const exact = std.mem.eql(u32, ref_res.tokens, df_res.tokens);
+                    const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                    try out.print(
+                        "[{s}/dflash2(B=8)] exact_match={} tok/s={d:.2} accept_rate={d:.3} mean_acc={d:.2} draft_ms={d:.1} verify_ms={d:.1} sync_ms={d:.1} steps={d} driver_mib={d:.1}\n",
+                        .{
+                            mode.name(),
+                            exact,
+                            df_res.stats.effectiveTokPerSec(),
+                            df_res.stats.acceptanceRate(),
+                            df_res.stats.meanAcceptedPerStep(),
+                            formatMs(df_res.stats.draft_ns),
+                            formatMs(df_res.stats.verify_ns),
+                            formatMs(df_res.stats.rollback_ns),
+                            df_res.stats.steps,
+                            drv_mib,
+                        },
+                    );
+
+                    // Cascade (Suffix -> DFlash-2)
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var suf = try generation.AdaptiveSuffixDrafter.init(alloc, .{});
+                    defer suf.deinit();
+                    var cas_res = try qwen38.generateQwen38(alloc, target, .{ .cascade = .{ .suffix = &suf, .dflash2 = df } }, prompt_ids, .{
+                        .max_new_tokens = verify_tokens,
+                        .ignore_eos = true,
+                    });
+                    defer cas_res.deinit();
+                    const cas_exact = std.mem.eql(u32, ref_res.tokens, cas_res.tokens);
+                    try out.print(
+                        "[{s}/cascade] exact_match={} tok/s={d:.2} accept_rate={d:.3} mean_acc={d:.2} draft_ms={d:.1} verify_ms={d:.1} sync_ms={d:.1} suf_hits={d} suf_acc={d} df_calls={d} df_acc={d}\n",
+                        .{
+                            mode.name(),
+                            cas_exact,
+                            cas_res.stats.effectiveTokPerSec(),
+                            cas_res.stats.acceptanceRate(),
+                            cas_res.stats.meanAcceptedPerStep(),
+                            formatMs(cas_res.stats.draft_ns),
+                            formatMs(cas_res.stats.verify_ns),
+                            formatMs(cas_res.stats.rollback_ns),
+                            cas_res.stats.suffix_hits,
+                            cas_res.stats.suffix_accepted,
+                            cas_res.stats.dflash2_calls,
+                            cas_res.stats.dflash2_accepted,
+                        },
+                    );
+                }
+
+                if (draft_loaded) |*dl| {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var ds = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &dl.weights, .{
+                        .max_seq = verify_max_seq,
+                        .max_prefill_chunk = 256,
+                        .kv_precision = opts.kv_quant,
+                        .use_wy_prefill = true,
+                    });
+                    defer ds.deinit();
+                    var ed = qwen38.ExternalQwen38Drafter.init(&ds);
+                    var ext_res = try qwen38.generateQwen38(alloc, target, .{ .external = &ed }, prompt_ids, .{
+                        .max_new_tokens = verify_tokens,
+                        .draft_k = opts.draft_k,
+                        .ignore_eos = true,
+                    });
+                    defer ext_res.deinit();
+                    const exact = std.mem.eql(u32, ref_res.tokens, ext_res.tokens);
+                    try out.print(
+                        "[{s}/external(k={d})] exact_match={} tok/s={d:.2} accept_rate={d:.3} mean_acc={d:.2}\n",
+                        .{ mode.name(), opts.draft_k, exact, ext_res.stats.effectiveTokPerSec(), ext_res.stats.acceptanceRate(), ext_res.stats.meanAcceptedPerStep() },
+                    );
+                }
+                if (mode == .photon) {
+                    try h_sess.?.reset();
+                    _ = try h_sess.?.prefillGreedy(prompt_ids);
+                    const v_toks = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+                    inline for (.{ @as(usize, 4), @as(usize, 8) }) |m_ver| {
+                        try h_sess.?.snapshotState();
+                        _ = try h_sess.?.verifyDraftTokens(v_toks[0..m_ver]);
+                        try h_sess.?.restoreStateTo(0);
+                        var times_ms: [3]f64 = undefined;
+                        for (0..3) |ri| {
+                            try h_sess.?.snapshotState();
+                            const vt0 = metal.profiler.hostTimeNs();
+                            _ = try h_sess.?.verifyDraftTokens(v_toks[0..m_ver]);
+                            times_ms[ri] = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| vt0)) / 1_000_000.0;
+                            try h_sess.?.restoreStateTo(0);
+                        }
+                        std.mem.sort(f64, &times_ms, {}, std.sort.asc(f64));
+                        try out.print("[photon/verify(M={d},nax={})] median_ms={d:.2}\n", .{ m_ver, opts.nax_verify, times_ms[1] });
+                    }
+                }
+                try out.flush();
             }
         }
-        try out.flush();
     }
 
-    // 2. Context Speed & Acceptance Table (serialized Vanilla vs Hybrid PHOTON x none/mtp/external)
+    // 2. Context Speed & Acceptance Table (serialized Vanilla vs Hybrid PHOTON x none/suffix/mtp/dflash2/cascade/external)
     try out.print("\n--- 2. Serialized Speed & Acceptance Showdown (c=1, decode={d} tokens) ---\n", .{opts.max_tokens});
-    try out.print("| ctx | mode | draft | tok/s | accept_rate | mean_acc | ttft_ms | prefill_tok/s | state_mib | driver_mib |\n", .{});
-    try out.print("|---:|---|---|---:|---:|---:|---:|---:|---:|---:|\n", .{});
+    try out.print("| ctx | mode | draft | exact | tok/s | accept_rate | mean_acc | draft_ms | verify_ms | ttft_ms | prefill_tok/s | state_mib | driver_mib |\n", .{});
+    try out.print("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n", .{});
     try out.flush();
 
     for (opts.contexts[0..opts.context_count]) |ctx| {
@@ -2592,98 +2800,161 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
         const max_seq = ctx + opts.max_tokens + 16;
 
         inline for (.{ Qwen38Mode.vanilla, Qwen38Mode.photon }) |mode| {
-            var v_sess: ?qwen38.Qwen38MetalSession = null;
-            defer if (v_sess) |*s| s.deinit();
-            var h_sess: ?qwen38.Qwen38HybridPhotonSession = null;
-            defer if (h_sess) |*s| s.deinit();
+            if (!(opts.skip_vanilla and mode == .vanilla)) {
+                var v_sess: ?qwen38.Qwen38MetalSession = null;
+                defer if (v_sess) |*s| s.deinit();
+                var h_sess: ?qwen38.Qwen38HybridPhotonSession = null;
+                defer if (h_sess) |*s| s.deinit();
 
-            const target: qwen38.Qwen38TargetSession = switch (mode) {
-                .vanilla => blk: {
-                    v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
+                const target: qwen38.Qwen38TargetSession = switch (mode) {
+                    .vanilla => blk: {
+                        v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
+                            .max_seq = max_seq,
+                            .max_prefill_chunk = opts.prefill_chunk,
+                            .kv_precision = opts.kv_quant,
+                            .use_wy_prefill = true,
+                            .use_nax_verify = opts.nax_verify,
+                            .max_verify_tokens = 16,
+                        });
+                        break :blk .{ .vanilla = &v_sess.? };
+                    },
+                    .photon => blk: {
+                        h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, max_seq, 16, opts.prefill_chunk);
+                        h_sess.?.use_nax_verify = opts.nax_verify;
+                        break :blk .{ .hybrid = &h_sess.? };
+                    },
+                };
+
+                const state_bytes: usize = switch (target) {
+                    .vanilla => |s| blk: {
+                        const mr = s.memoryReport();
+                        break :blk mr.gdn_state_bytes + mr.full_kv_bytes;
+                    },
+                    .hybrid => |s| s.memoryReport().total_steady_state_bytes,
+                };
+                const state_mib = @as(f64, @floatFromInt(state_bytes)) / (1024.0 * 1024.0);
+
+                // Draft mode: none (reference tokens for exact_match verification)
+                var ref_none = try qwen38.generateQwen38(alloc, target, .none, ctx_prompt, .{
+                    .max_new_tokens = opts.max_tokens,
+                    .ignore_eos = true,
+                });
+                defer ref_none.deinit();
+                {
+                    const ttft_ms = formatMs(ref_none.ttft_ns);
+                    const pf_tps = if (ref_none.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(ref_none.prefill_ns)) else 0.0;
+                    const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                    try out.print("| {d} | {s} | none | true | {d:.2} | - | - | - | - | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), ref_none.stats.effectiveTokPerSec(), ttft_ms, pf_tps, state_mib, drv_mib });
+                    try out.flush();
+                }
+
+                // Draft mode: suffix
+                {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var suf = try generation.AdaptiveSuffixDrafter.init(alloc, .{});
+                    defer suf.deinit();
+                    var r = try qwen38.generateQwen38(alloc, target, .{ .suffix = &suf }, ctx_prompt, .{
+                        .max_new_tokens = opts.max_tokens,
+                        .ignore_eos = true,
+                    });
+                    defer r.deinit();
+                    const exact = std.mem.eql(u32, ref_none.tokens, r.tokens);
+                    const ttft_ms = formatMs(r.ttft_ns);
+                    const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
+                    const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                    try out.print("| {d} | {s} | suffix | {} | {d:.2} | {d:.3} | {d:.2} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), exact, r.stats.effectiveTokPerSec(), r.stats.acceptanceRate(), r.stats.meanAcceptedPerStep(), formatMs(r.stats.draft_ns), formatMs(r.stats.verify_ns), ttft_ms, pf_tps, state_mib, drv_mib });
+                    try out.flush();
+                }
+
+                // Draft mode: mtp
+                if (loaded.mtp_weights) |*mw| {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, max_seq, opts.kv_quant);
+                    defer mtp_s.deinit();
+                    var r = try qwen38.generateQwen38(alloc, target, .{ .mtp = &mtp_s }, ctx_prompt, .{
+                        .max_new_tokens = opts.max_tokens,
+                        .draft_k = opts.mtp_k,
+                        .ignore_eos = true,
+                    });
+                    defer r.deinit();
+                    const exact = std.mem.eql(u32, ref_none.tokens, r.tokens);
+                    const ttft_ms = formatMs(r.ttft_ns);
+                    const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
+                    const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                    try out.print("| {d} | {s} | mtp(k={d}) | {} | {d:.2} | {d:.3} | {d:.2} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), opts.mtp_k, exact, r.stats.effectiveTokPerSec(), r.stats.acceptanceRate(), r.stats.meanAcceptedPerStep(), formatMs(r.stats.draft_ns), formatMs(r.stats.verify_ns), ttft_ms, pf_tps, state_mib, drv_mib });
+                    try out.flush();
+                }
+
+                // Draft mode: dflash2 & cascade
+                if (dflash2_sess) |*df| {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var r = try qwen38.generateQwen38(alloc, target, .{ .dflash2 = df }, ctx_prompt, .{
+                        .max_new_tokens = opts.max_tokens,
+                        .ignore_eos = true,
+                    });
+                    defer r.deinit();
+                    const exact = std.mem.eql(u32, ref_none.tokens, r.tokens);
+                    const ttft_ms = formatMs(r.ttft_ns);
+                    const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
+                    const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                    try out.print("| {d} | {s} | dflash2 | {} | {d:.2} | {d:.3} | {d:.2} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), exact, r.stats.effectiveTokPerSec(), r.stats.acceptanceRate(), r.stats.meanAcceptedPerStep(), formatMs(r.stats.draft_ns), formatMs(r.stats.verify_ns), ttft_ms, pf_tps, state_mib, drv_mib });
+                    try out.flush();
+
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var suf = try generation.AdaptiveSuffixDrafter.init(alloc, .{});
+                    defer suf.deinit();
+                    var rc = try qwen38.generateQwen38(alloc, target, .{ .cascade = .{ .suffix = &suf, .dflash2 = df } }, ctx_prompt, .{
+                        .max_new_tokens = opts.max_tokens,
+                        .ignore_eos = true,
+                    });
+                    defer rc.deinit();
+                    const cas_exact = std.mem.eql(u32, ref_none.tokens, rc.tokens);
+                    const cas_ttft_ms = formatMs(rc.ttft_ns);
+                    const cas_pf_tps = if (rc.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(rc.prefill_ns)) else 0.0;
+                    const cas_drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                    try out.print("| {d} | {s} | cascade | {} | {d:.2} | {d:.3} | {d:.2} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), cas_exact, rc.stats.effectiveTokPerSec(), rc.stats.acceptanceRate(), rc.stats.meanAcceptedPerStep(), formatMs(rc.stats.draft_ns), formatMs(rc.stats.verify_ns), cas_ttft_ms, cas_pf_tps, state_mib, cas_drv_mib });
+                    try out.flush();
+                }
+
+                // Draft mode: external
+                if (draft_loaded) |*dl| {
+                    switch (target) {
+                        .vanilla => |s| s.reset(),
+                        .hybrid => |s| try s.reset(),
+                    }
+                    var ds = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &dl.weights, .{
                         .max_seq = max_seq,
-                        .max_prefill_chunk = opts.prefill_chunk,
+                        .max_prefill_chunk = 256,
                         .kv_precision = opts.kv_quant,
                         .use_wy_prefill = true,
-                        .use_nax_verify = opts.nax_verify,
                     });
-                    break :blk .{ .vanilla = &v_sess.? };
-                },
-                .photon => blk: {
-                    h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, max_seq, 8, opts.prefill_chunk);
-                    h_sess.?.use_nax_verify = opts.nax_verify;
-                    break :blk .{ .hybrid = &h_sess.? };
-                },
-            };
-
-            const state_bytes: usize = switch (target) {
-                .vanilla => |s| blk: {
-                    const mr = s.memoryReport();
-                    break :blk mr.gdn_state_bytes + mr.full_kv_bytes;
-                },
-                .hybrid => |s| s.memoryReport().total_steady_state_bytes,
-            };
-            const state_mib = @as(f64, @floatFromInt(state_bytes)) / (1024.0 * 1024.0);
-
-            // Draft mode: none
-            {
-                var r = try qwen38.generateQwen38(alloc, target, .none, ctx_prompt, .{
-                    .max_new_tokens = opts.max_tokens,
-                    .ignore_eos = true,
-                });
-                defer r.deinit();
-                const ttft_ms = @as(f64, @floatFromInt(r.ttft_ns)) / 1_000_000.0;
-                const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
-                const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
-                try out.print("| {d} | {s} | none | {d:.2} | - | - | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), r.stats.effectiveTokPerSec(), ttft_ms, pf_tps, state_mib, drv_mib });
-                try out.flush();
-            }
-
-            // Draft mode: mtp
-            if (loaded.mtp_weights) |*mw| {
-                switch (target) {
-                    .vanilla => |s| s.reset(),
-                    .hybrid => |s| try s.reset(),
+                    defer ds.deinit();
+                    var ed = qwen38.ExternalQwen38Drafter.init(&ds);
+                    var r = try qwen38.generateQwen38(alloc, target, .{ .external = &ed }, ctx_prompt, .{
+                        .max_new_tokens = opts.max_tokens,
+                        .draft_k = opts.draft_k,
+                        .ignore_eos = true,
+                    });
+                    defer r.deinit();
+                    const exact = std.mem.eql(u32, ref_none.tokens, r.tokens);
+                    const ttft_ms = formatMs(r.ttft_ns);
+                    const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
+                    const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+                    try out.print("| {d} | {s} | ext(k={d}) | {} | {d:.2} | {d:.3} | {d:.2} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), opts.draft_k, exact, r.stats.effectiveTokPerSec(), r.stats.acceptanceRate(), r.stats.meanAcceptedPerStep(), formatMs(r.stats.draft_ns), formatMs(r.stats.verify_ns), ttft_ms, pf_tps, state_mib, drv_mib });
+                    try out.flush();
                 }
-                var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, max_seq, opts.kv_quant);
-                defer mtp_s.deinit();
-                var r = try qwen38.generateQwen38(alloc, target, .{ .mtp = &mtp_s }, ctx_prompt, .{
-                    .max_new_tokens = opts.max_tokens,
-                    .draft_k = opts.mtp_k,
-                    .ignore_eos = true,
-                });
-                defer r.deinit();
-                const ttft_ms = @as(f64, @floatFromInt(r.ttft_ns)) / 1_000_000.0;
-                const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
-                const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
-                try out.print("| {d} | {s} | mtp(k={d}) | {d:.2} | {d:.3} | {d:.2} | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), opts.mtp_k, r.stats.effectiveTokPerSec(), r.stats.acceptanceRate(), r.stats.meanAcceptedPerStep(), ttft_ms, pf_tps, state_mib, drv_mib });
-                try out.flush();
-            }
-
-            // Draft mode: external
-            if (draft_loaded) |*dl| {
-                switch (target) {
-                    .vanilla => |s| s.reset(),
-                    .hybrid => |s| try s.reset(),
-                }
-                var ds = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &dl.weights, .{
-                    .max_seq = max_seq,
-                    .max_prefill_chunk = 256,
-                    .kv_precision = opts.kv_quant,
-                    .use_wy_prefill = true,
-                });
-                defer ds.deinit();
-                var ed = qwen38.ExternalQwen38Drafter.init(&ds);
-                var r = try qwen38.generateQwen38(alloc, target, .{ .external = &ed }, ctx_prompt, .{
-                    .max_new_tokens = opts.max_tokens,
-                    .draft_k = opts.draft_k,
-                    .ignore_eos = true,
-                });
-                defer r.deinit();
-                const ttft_ms = @as(f64, @floatFromInt(r.ttft_ns)) / 1_000_000.0;
-                const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
-                const drv_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
-                try out.print("| {d} | {s} | ext(k={d}) | {d:.2} | {d:.3} | {d:.2} | {d:.1} | {d:.1} | {d:.1} | {d:.1} |\n", .{ ctx, mode.name(), opts.draft_k, r.stats.effectiveTokPerSec(), r.stats.acceptanceRate(), r.stats.meanAcceptedPerStep(), ttft_ms, pf_tps, state_mib, drv_mib });
-                try out.flush();
             }
         }
     }

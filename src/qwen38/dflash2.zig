@@ -1274,6 +1274,9 @@ pub const DFlash2DraftResult = struct {
     tokens: [MAX_DFLASH2_BLOCK]u32 = @splat(0),
     len: usize = 0,
     scores: [MAX_DFLASH2_BLOCK]f32 = @splat(0.0),
+    top_k: usize = 0,
+    topk_ids: [MAX_DFLASH2_BLOCK][MAX_DFLASH2_TOP_K]u32 = @splat(@splat(0)),
+    topk_probs: [MAX_DFLASH2_BLOCK][MAX_DFLASH2_TOP_K]f64 = @splat(@splat(0.0)),
     gpu_ns: u64 = 0,
     selector_ns: u64 = 0,
 
@@ -1363,6 +1366,12 @@ pub fn runPairwisePathSelector(
                 const p = @exp(step_scores[k] * inv_temp - max_s);
                 probs[k] = p;
                 sum_e += p;
+            }
+            out.top_k = top_k;
+            const inv_sum: f64 = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
+            for (0..top_k) |k| {
+                out.topk_ids[j][k] = ids_row[k];
+                out.topk_probs[j][k] = probs[k] * inv_sum;
             }
             const u = rng.?.nextUnitF64() * sum_e;
             var cum: f64 = 0.0;
@@ -1900,7 +1909,7 @@ pub const TargetEmbedRef = union(enum) {
 
 pub const TargetSharedRef = struct {
     embed_tokens: TargetEmbedRef,
-    lm_head: *const MetalLinearWeight,
+    lm_head: ?*const MetalLinearWeight,
 };
 
 const MetalKvRing = struct {
@@ -2136,6 +2145,15 @@ pub const DFlash2MetalSession = struct {
         self.undo_count = 0;
     }
 
+    /// Advances `ctx_len` past tokens that will be overwritten before the sliding window ends
+    /// (used for `prompt.len > ring_cap` prefill so earlier tokens skip tap ingestion cleanly).
+    pub fn advanceContextLen(self: *DFlash2MetalSession, skip: usize) void {
+        if (skip == 0) return;
+        self.ctx_len += skip;
+        self.undo_base_ctx_len = null;
+        self.undo_count = 0;
+    }
+
     /// Ingests host-side tapped target hidden states `[count, num_taps * D]` into the 5-layer GPU KV ring.
     pub fn ingestTargetContextHost(
         self: *DFlash2MetalSession,
@@ -2169,8 +2187,41 @@ pub const DFlash2MetalSession = struct {
         }
     }
 
-    /// Ingests device-resident tapped target hidden states `[count, num_taps * D]` in ONE GPU CommandBuffer.
+    /// Ingests device-resident tapped target hidden states `[count, num_taps * D]` into the 5-layer KV ring.
+    /// Automatically chunks across `min(max_ctx_chunk, ring_cap)` when `save_undo == false` (and skips
+    /// evicted prefix rows when `count > ring_cap`) so full prefill chunks ingest in zero-copy GPU passes!
     pub fn ingestTargetContextGpu(
+        self: *DFlash2MetalSession,
+        taps_slice: BufferSlice,
+        count: usize,
+        save_undo: bool,
+    ) DFlash2Error!void {
+        if (count == 0) return;
+        const cfg = self.weights.config;
+        if (save_undo) {
+            if (count > cfg.block_size or count > self.ring_cap) return error.InvalidBlockSize;
+            if (count > self.max_ctx_chunk) return error.InvalidShape;
+            return self.ingestTargetContextGpuChunk(taps_slice, count, true);
+        }
+
+        const fc_in = cfg.fcInDim();
+        const row_bytes: u64 = @intCast(fc_in * @sizeOf(f32));
+        var offset: usize = 0;
+        if (count > self.ring_cap) {
+            const skip = count - self.ring_cap;
+            self.advanceContextLen(skip);
+            offset = skip;
+        }
+        const step_cap: usize = @min(self.max_ctx_chunk, self.ring_cap);
+        while (offset < count) {
+            const take: usize = @min(step_cap, count - offset);
+            const sub_slice = BufferSlice.at(taps_slice.buffer, taps_slice.offset + @as(u64, @intCast(offset)) * row_bytes);
+            try self.ingestTargetContextGpuChunk(sub_slice, take, false);
+            offset += take;
+        }
+    }
+
+    fn ingestTargetContextGpuChunk(
         self: *DFlash2MetalSession,
         taps_slice: BufferSlice,
         count: usize,
@@ -2742,19 +2793,33 @@ pub const DFlash2MetalSession = struct {
 
             // 3. Shared target lm_head batched over B - 1 noise positions + GPU top_k
             const noise_off: u64 = @intCast(d * @sizeOf(f32));
-            try gdn_metal.encodeLinearDispatch(
-                self.photon_kernels,
-                self.qwen38_kernels,
-                self.int8_kernels,
-                &enc,
-                BufferSlice.at(&self.normed_buf, noise_off),
-                null,
-                target_shared.lm_head,
-                BufferSlice.whole(logits_b),
-                dl,
-                cfg.vocab_size,
-                d,
-            );
+            if (target_shared.lm_head) |lm_h| {
+                try gdn_metal.encodeLinearDispatch(
+                    self.photon_kernels,
+                    self.qwen38_kernels,
+                    self.int8_kernels,
+                    &enc,
+                    BufferSlice.at(&self.normed_buf, noise_off),
+                    null,
+                    lm_h,
+                    BufferSlice.whole(logits_b),
+                    dl,
+                    cfg.vocab_size,
+                    d,
+                );
+            } else switch (target_shared.embed_tokens) {
+                .f32 => |emb| try self.photon_kernels.encodeLinear(
+                    &enc,
+                    BufferSlice.at(&self.normed_buf, noise_off),
+                    emb,
+                    null,
+                    BufferSlice.whole(logits_b),
+                    dl,
+                    cfg.vocab_size,
+                    d,
+                ),
+                .f16 => return error.InvalidConfig,
+            }
             enc.memoryBarrier();
 
             try self.dflash2_kernels.encodeTopK(

@@ -6,7 +6,7 @@ const refract = @import("refract");
 const metal = refract.metal;
 const generation = refract.generation;
 const qwen38 = refract.qwen38;
-const dflash2 = generation.dflash2;
+const dflash2 = qwen38.dflash2;
 
 const AdaptiveSuffixDrafter = generation.AdaptiveSuffixDrafter;
 const SplitMix64 = generation.SplitMix64;
@@ -701,6 +701,240 @@ test "DFLASH2-3: Live Apache-2.0 incoai/Qwen3.8-27B-DFlash2 i8-nax16 loader, exa
     }
 
     // Zero GPU buffer leaks verified after weights & session deinit!
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}
+
+// ============================================================================
+// DFLASH2-4: End-to-End Lossless Greedy Exact Parity across none / suffix /
+//            dflash2 / cascade on BOTH Vanilla & Hybrid PHOTON (crossing B=16
+//            coarse chunk boundaries & sliding_window wraparound, 0 leaks!)
+// ============================================================================
+
+test "DFLASH2-4: End-to-end lossless greedy parity across none/suffix/dflash2/cascade on Vanilla & Hybrid PHOTON (crossing B=16 chunks, 0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const base_buffers = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var dflash2_kernels = try dflash2.DFlash2KernelLib.init(&device);
+    defer dflash2_kernels.deinit();
+
+    {
+        // 8-layer Qwen3.8 target (6 GDN + 2 full_attention) matching 5-layer tap structure
+        const layer_types = try allocator.alloc(qwen38.LayerType, 8);
+        layer_types[0] = .linear_attention;
+        layer_types[1] = .linear_attention;
+        layer_types[2] = .linear_attention;
+        layer_types[3] = .full_attention;
+        layer_types[4] = .linear_attention;
+        layer_types[5] = .linear_attention;
+        layer_types[6] = .linear_attention;
+        layer_types[7] = .full_attention;
+
+        const target_cfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = 96,
+            .hidden_size = 64,
+            .intermediate_size = 128,
+            .num_hidden_layers = 8,
+            .rms_norm_eps = 1e-6,
+            .max_position_embeddings = 512,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 16,
+            .attn_output_gate = true,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 16,
+            .linear_value_head_dim = 16,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 4,
+            .mtp_num_hidden_layers = 0,
+            .tie_word_embeddings = false,
+            .layer_types = layer_types,
+        };
+
+        var target_host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, target_cfg, 0xDF14_0001);
+        defer target_host.deinit();
+
+        const hcfg = qwen38.Qwen38HybridPhotonConfig{
+            .swa_window = 32,
+            .coarse_chunk_size = 16,
+            .prefix_len = 2,
+            .coarse_enc_layers = 2,
+            .sparse_recall_top_k = 2,
+            .indexer_dim = 16,
+            .indexer_heads = 2,
+            .coarse_kv_precision = .i8,
+        };
+        var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(allocator, target_cfg.hidden_size, hcfg, 0xDF14_0002);
+        defer coarse_host.deinit();
+
+        var target_metal = try qwen38.Qwen38MetalWeights.uploadFromHost(allocator, &device, &target_host, .f32, .private);
+        defer target_metal.deinit();
+        var coarse_metal = try qwen38.HybridCoarseMetalWeights.upload(&device, &coarse_host, .private);
+        defer coarse_metal.deinit();
+
+        // Matching 5-tap DFlash-2 drafter with small sliding_window=16 to exercise prefill skip & KV ring wraparound!
+        const df_cfg = dflash2.DFlash2Config{
+            .vocab_size = 96,
+            .hidden_size = 64,
+            .intermediate_size = 128,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 16,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 16,
+            .num_target_layers = 8,
+            .block_size = 8,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 95,
+            .selector_rank = 16,
+            .selector_top_k = 16,
+            .num_target_taps = 5,
+            .target_layer_ids = .{ 0, 2, 4, 6, 7, 0, 0, 0 },
+        };
+        var df_host = try dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, 0xDF14_0003);
+        defer df_host.deinit();
+        var df_metal = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &df_host, .f32, .private);
+        defer df_metal.deinit();
+        var df_sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &df_metal,
+            .{ .max_ctx_chunk = 16 },
+        );
+        defer df_sess.deinit();
+
+        // Prompt of 25 tokens (> B=16 and > sliding_window=16), generating 36 tokens (pos 25 -> 61,
+        // crossing B=16 coarse chunk boundaries at 32 and 48 multiple times!).
+        const prompt = [_]u32{
+            3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51,
+            3, 7, 11, 15, 19, 23, 27, 31, 4,  8,  12, 16,
+        };
+        const gen_tokens: usize = 36;
+        const max_seq: usize = 128;
+
+        // Test BOTH Vanilla and Hybrid PHOTON targets!
+        inline for (.{ false, true }) |use_hybrid| {
+            var v_sess: ?qwen38.Qwen38MetalSession = null;
+            defer if (v_sess) |*s| s.deinit();
+            var h_sess: ?qwen38.Qwen38HybridPhotonSession = null;
+            defer if (h_sess) |*s| s.deinit();
+
+            const target: qwen38.Qwen38TargetSession = if (use_hybrid) blk: {
+                h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+                    allocator,
+                    &device,
+                    &photon_kernels,
+                    &qwen38_kernels,
+                    &int8_kernels,
+                    &target_metal,
+                    &coarse_metal,
+                    hcfg,
+                    max_seq,
+                    16,
+                    16,
+                );
+                break :blk .{ .hybrid = &h_sess.? };
+            } else blk: {
+                v_sess = try qwen38.Qwen38MetalSession.init(
+                    allocator,
+                    &device,
+                    &photon_kernels,
+                    &qwen38_kernels,
+                    &int8_kernels,
+                    &target_metal,
+                    .{
+                        .max_seq = max_seq,
+                        .max_prefill_chunk = 16,
+                        .kv_precision = .f32,
+                        .use_wy_prefill = true,
+                        .max_verify_tokens = 16,
+                    },
+                );
+                break :blk .{ .vanilla = &v_sess.? };
+            };
+
+            // 1. Reference target-only (`none`)
+            var ref_res = try qwen38.generateQwen38(allocator, target, .none, &prompt, .{
+                .max_new_tokens = gen_tokens,
+                .ignore_eos = true,
+            });
+            defer ref_res.deinit();
+            try testing.expectEqual(gen_tokens, ref_res.tokens.len);
+
+            // 2. Adaptive SuffixDecoding (`suffix`)
+            switch (target) {
+                .vanilla => |s| s.reset(),
+                .hybrid => |s| try s.reset(),
+            }
+            var suf1 = try AdaptiveSuffixDrafter.init(allocator, .{ .min_match = 2, .min_draft = 2, .max_draft = 12 });
+            defer suf1.deinit();
+            var suf_res = try qwen38.generateQwen38(allocator, target, .{ .suffix = &suf1 }, &prompt, .{
+                .max_new_tokens = gen_tokens,
+                .ignore_eos = true,
+            });
+            defer suf_res.deinit();
+            try testing.expectEqualSlices(u32, ref_res.tokens, suf_res.tokens);
+
+            // 3. DFlash-2 (`dflash2`, crossing B=16 chunk boundaries & ring wraparound!)
+            switch (target) {
+                .vanilla => |s| s.reset(),
+                .hybrid => |s| try s.reset(),
+            }
+            var df_res = try qwen38.generateQwen38(allocator, target, .{ .dflash2 = &df_sess }, &prompt, .{
+                .max_new_tokens = gen_tokens,
+                .ignore_eos = true,
+            });
+            defer df_res.deinit();
+            try testing.expectEqualSlices(u32, ref_res.tokens, df_res.tokens);
+            try testing.expect(df_res.stats.dflash2_calls > 0);
+            try testing.expectEqual(target.pos(), df_sess.ctx_len);
+
+            // 4. Cascade (`suffix -> dflash2`) via options ergonomics (`opts.draft_mode = .cascade`)
+            switch (target) {
+                .vanilla => |s| s.reset(),
+                .hybrid => |s| try s.reset(),
+            }
+            var suf2 = try AdaptiveSuffixDrafter.init(allocator, .{ .min_match = 2, .min_draft = 2, .max_draft = 12 });
+            defer suf2.deinit();
+            // Pre-seed cross-turn archive with a snippet from ref_res so suffix fires on cascade too!
+            try suf2.appendTokens(ref_res.tokens[0..@min(ref_res.tokens.len, 16)]);
+            var cas_res = try qwen38.generateQwen38(allocator, target, .none, &prompt, .{
+                .max_new_tokens = gen_tokens,
+                .ignore_eos = true,
+                .draft_mode = .cascade,
+                .suffix_drafter = &suf2,
+                .dflash2_session = &df_sess,
+            });
+            defer cas_res.deinit();
+            try testing.expectEqualSlices(u32, ref_res.tokens, cas_res.tokens);
+            try testing.expect(cas_res.stats.suffix_hits > 0);
+            try testing.expect(cas_res.stats.dflash2_calls > 0);
+            try testing.expectEqual(target.pos(), df_sess.ctx_len);
+        }
+    }
+
+    // Zero GPU buffer leaks across all Vanilla & Hybrid PHOTON modes!
     try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }

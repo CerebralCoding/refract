@@ -2686,6 +2686,19 @@ pub const Qwen38MetalSession = struct {
         };
     }
 
+    /// Prefills `tokens` in chunks of `max_prefill_chunk` without running `lm_head`.
+    pub fn prefillNoLogits(self: *Qwen38MetalSession, tokens: []const u32) MetalRuntimeError!void {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (self.pos + tokens.len > self.options.max_seq) return error.ContextLengthExceeded;
+
+        var offset: usize = 0;
+        while (offset < tokens.len) {
+            const chunk_len: usize = @min(self.options.max_prefill_chunk, tokens.len - offset);
+            try self.runForwardChunk(tokens[offset .. offset + chunk_len], false, false);
+            offset += chunk_len;
+        }
+    }
+
     /// Prefills `tokens` in chunks of `max_prefill_chunk` and returns final token logits `[vocab_size]`.
     pub fn prefill(self: *Qwen38MetalSession, tokens: []const u32) MetalRuntimeError![]const f32 {
         if (tokens.len == 0) return error.EmptyPrompt;

@@ -68,4 +68,3 @@ pub const SuffixProposal = suffix_draft.SuffixProposal;
 pub const SuffixStats = suffix_draft.SuffixStats;
 pub const MatchSource = suffix_draft.MatchSource;
 pub const AdaptiveSuffixDrafter = suffix_draft.AdaptiveSuffixDrafter;
-pub const dflash2 = @import("../qwen38/dflash2.zig");

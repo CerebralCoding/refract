@@ -5,6 +5,7 @@ pub const hybrid_photon = @import("hybrid_photon.zig");
 pub const q38p_io = @import("q38p_io.zig");
 pub const convert = @import("convert.zig");
 pub const drafter = @import("drafter.zig");
+pub const dflash2 = @import("dflash2.zig");
 
 pub const Qwen38Error = config.Qwen38Error;
 pub const LayerType = config.LayerType;
@@ -62,6 +63,8 @@ pub const MtpCpuSession = drafter.MtpCpuSession;
 pub const MtpMetalSession = drafter.MtpMetalSession;
 pub const ExternalQwen38Drafter = drafter.ExternalQwen38Drafter;
 pub const Qwen38TargetSession = drafter.Qwen38TargetSession;
+pub const DraftMode = drafter.DraftMode;
+pub const CascadeDrafter = drafter.CascadeDrafter;
 pub const Qwen38Drafter = drafter.Qwen38Drafter;
 pub const GenerateQwen38Options = drafter.GenerateQwen38Options;
 pub const Qwen38GenerateResult = drafter.Qwen38GenerateResult;

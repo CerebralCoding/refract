@@ -6,6 +6,7 @@ const config_mod = @import("config.zig");
 const gdn_cpu = @import("gdn_cpu.zig");
 const gdn_metal = @import("gdn_metal.zig");
 const hybrid_photon = @import("hybrid_photon.zig");
+const dflash2 = @import("dflash2.zig");
 
 const Device = metal.Device;
 const Buffer = metal.Buffer;
@@ -29,10 +30,11 @@ const Qwen38HybridPhotonSession = hybrid_photon.Qwen38HybridPhotonSession;
 
 const SamplingConfig = generation.SamplingConfig;
 const SplitMix64 = generation.SplitMix64;
+const AdaptiveSuffixDrafter = generation.AdaptiveSuffixDrafter;
 const speculative = generation.speculative;
 const SpeculativeStats = speculative.SpeculativeStats;
 
-pub const DrafterError = MetalRuntimeError || speculative.SpeculativeError;
+pub const DrafterError = MetalRuntimeError || speculative.SpeculativeError || dflash2.DFlash2Error || generation.SuffixError;
 
 // ============================================================================
 // 1. CPU Reference Oracle for Native Qwen3.8 / Qwen3.5 MTP-1 Drafter
@@ -770,6 +772,55 @@ pub const Qwen38TargetSession = union(enum) {
         };
     }
 
+    pub fn prefillNoLogits(self: Qwen38TargetSession, tokens: []const u32) MetalRuntimeError!void {
+        return switch (self) {
+            .vanilla => |s| s.prefillNoLogits(tokens),
+            .hybrid => |s| s.prefillNoLogits(tokens),
+        };
+    }
+
+    pub fn maxPrefillChunk(self: Qwen38TargetSession) usize {
+        return switch (self) {
+            .vanilla => |s| s.options.max_prefill_chunk,
+            .hybrid => |s| s.max_batch_chunk,
+        };
+    }
+
+    pub fn maxVerifyTokens(self: Qwen38TargetSession) usize {
+        return switch (self) {
+            .vanilla => |s| @max(@as(usize, 1), @min(s.options.max_verify_tokens, s.options.max_prefill_chunk)),
+            .hybrid => |s| s.max_verify_tokens,
+        };
+    }
+
+    pub fn setHiddenTapLayers(self: Qwen38TargetSession, layer_indices: []const u16) MetalRuntimeError!void {
+        return switch (self) {
+            .vanilla => |s| s.setHiddenTapLayers(layer_indices),
+            .hybrid => |s| s.setHiddenTapLayers(layer_indices),
+        };
+    }
+
+    pub fn tappedHiddenRange(self: Qwen38TargetSession, count: usize) ?BufferSlice {
+        return switch (self) {
+            .vanilla => |s| s.tappedHiddenRange(count),
+            .hybrid => |s| s.tappedHiddenRange(count),
+        };
+    }
+
+    pub fn sharedDFlash2Ref(self: Qwen38TargetSession) dflash2.TargetSharedRef {
+        const w = switch (self) {
+            .vanilla => |s| s.weights,
+            .hybrid => |s| s.weights,
+        };
+        return .{
+            .embed_tokens = if (w.embed_is_f16)
+                .{ .f16 = BufferSlice.whole(&w.embed_tokens) }
+            else
+                .{ .f32 = BufferSlice.whole(&w.embed_tokens) },
+            .lm_head = if (w.lm_head) |*h| h else null,
+        };
+    }
+
     pub fn lastHiddenSlice(self: Qwen38TargetSession, row: usize, normed: bool) BufferSlice {
         return switch (self) {
             .vanilla => |s| if (normed) s.lastNormedHiddenSlice(row) else s.lastRawHiddenSlice(row),
@@ -778,10 +829,39 @@ pub const Qwen38TargetSession = union(enum) {
     }
 };
 
-pub const Qwen38Drafter = union(enum) {
+pub const DraftMode = enum {
+    none,
+    mtp,
+    external,
+    suffix,
+    dflash2,
+    cascade,
+
+    pub fn name(self: DraftMode) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .mtp => "mtp",
+            .external => "external",
+            .suffix => "suffix",
+            .dflash2 => "dflash2",
+            .cascade => "cascade",
+        };
+    }
+};
+
+pub const CascadeDrafter = struct {
+    suffix: *AdaptiveSuffixDrafter,
+    dflash2: *dflash2.DFlash2MetalSession,
+    min_suffix_draft: usize = 2,
+};
+
+pub const Qwen38Drafter = union(DraftMode) {
     none,
     mtp: *MtpMetalSession,
     external: *ExternalQwen38Drafter,
+    suffix: *AdaptiveSuffixDrafter,
+    dflash2: *dflash2.DFlash2MetalSession,
+    cascade: CascadeDrafter,
 };
 
 pub const GenerateQwen38Options = struct {
@@ -790,6 +870,9 @@ pub const GenerateQwen38Options = struct {
     eos_token_id: ?u32 = null,
     ignore_eos: bool = false,
     sampling: SamplingConfig = .{},
+    draft_mode: ?DraftMode = null,
+    dflash2_session: ?*dflash2.DFlash2MetalSession = null,
+    suffix_drafter: ?*AdaptiveSuffixDrafter = null,
 };
 
 pub const Qwen38GenerateResult = struct {
@@ -817,17 +900,54 @@ fn sampleFromProbsLocal(probs: []const f64, u: f64) u32 {
     return @intCast(last_nz);
 }
 
+fn resolveDrafter(drafter: Qwen38Drafter, opts: GenerateQwen38Options) DrafterError!Qwen38Drafter {
+    if (drafter != .none) return drafter;
+    if (opts.draft_mode) |mode| {
+        return switch (mode) {
+            .none => .none,
+            .mtp, .external => error.InvalidConfig,
+            .suffix => .{ .suffix = opts.suffix_drafter orelse return error.InvalidConfig },
+            .dflash2 => .{ .dflash2 = opts.dflash2_session orelse return error.InvalidConfig },
+            .cascade => .{ .cascade = .{
+                .suffix = opts.suffix_drafter orelse return error.InvalidConfig,
+                .dflash2 = opts.dflash2_session orelse return error.InvalidConfig,
+            } },
+        };
+    }
+    if (opts.suffix_drafter != null and opts.dflash2_session != null) {
+        return .{ .cascade = .{
+            .suffix = opts.suffix_drafter.?,
+            .dflash2 = opts.dflash2_session.?,
+        } };
+    }
+    if (opts.dflash2_session) |df| return .{ .dflash2 = df };
+    if (opts.suffix_drafter) |sf| return .{ .suffix = sf };
+    return .none;
+}
+
 /// Runs lossless generation on Vanilla or Hybrid PHOTON `Qwen3.8` / `Qwen3.5` with optional
-/// Native MTP-1 or External Model speculative drafting.
+/// Native MTP-1, External Model, Adaptive SuffixDecoding, DFlash-2, or Suffix->DFlash-2 Cascade drafting.
 pub fn generateQwen38(
     allocator: std.mem.Allocator,
     target: Qwen38TargetSession,
-    drafter: Qwen38Drafter,
+    drafter_in: Qwen38Drafter,
     prompt: []const u32,
     opts: GenerateQwen38Options,
 ) DrafterError!Qwen38GenerateResult {
     if (prompt.len == 0) return error.EmptyPrompt;
     try opts.sampling.validate();
+
+    const drafter = try resolveDrafter(drafter_in, opts);
+    const df_opt: ?*dflash2.DFlash2MetalSession = switch (drafter) {
+        .dflash2 => |d| d,
+        .cascade => |c| c.dflash2,
+        else => null,
+    };
+    const suf_opt: ?*AdaptiveSuffixDrafter = switch (drafter) {
+        .suffix => |s| s,
+        .cascade => |c| c.suffix,
+        else => null,
+    };
 
     const vocab = target.vocabSize();
     const greedy = (opts.sampling.mode == .greedy);
@@ -840,9 +960,63 @@ pub fn generateQwen38(
 
     const t_start_ns = metal.profiler.hostTimeNs();
 
-    // 1. Prefill target (+ external drafter if enabled)
+    // Ensure hidden-state tapping is cleanly disabled when generation finishes.
+    if (df_opt != null) {
+        // Defer clear so subsequent non-DFlash2 runs incur zero tap overhead.
+    }
+    defer if (df_opt != null) {
+        target.setHiddenTapLayers(&.{}) catch {};
+    };
+
+    // 1. Prefill target (+ DFlash-2 5-layer tap ingestion / external drafter / suffix index)
     var cur_tok: u32 = undefined;
-    if (greedy) {
+    if (df_opt) |df| {
+        df.reset();
+        const raw_taps = df.weights.config.targetLayers();
+        if (raw_taps.len == 0 or raw_taps.len > gdn_metal.Qwen38MetalSession.MAX_TAP_LAYERS) {
+            return error.InvalidTapCount;
+        }
+        var tap_u16: [gdn_metal.Qwen38MetalSession.MAX_TAP_LAYERS]u16 = undefined;
+        for (raw_taps, 0..) |lid, ti| {
+            tap_u16[ti] = std.math.cast(u16, lid) orelse return error.InvalidConfig;
+        }
+
+        const chunk_sz = @max(@as(usize, 1), target.maxPrefillChunk());
+        const win = df.ring_cap;
+        // Align skipped prefix down to exact `chunk_sz` boundary so target prefill chunking is
+        // 100% bit-identical to `target.prefill(prompt)` while skipping tap work older than `win`!
+        const skip: usize = if (prompt.len > win)
+            ((prompt.len - win) / chunk_sz) * chunk_sz
+        else
+            0;
+
+        if (skip > 0) {
+            try target.setHiddenTapLayers(&.{});
+            try target.prefillNoLogits(prompt[0..skip]);
+            df.advanceContextLen(skip);
+        }
+
+        try target.setHiddenTapLayers(tap_u16[0..raw_taps.len]);
+        var offset: usize = skip;
+        while (offset < prompt.len) {
+            const take: usize = @min(chunk_sz, prompt.len - offset);
+            const is_last = (offset + take == prompt.len);
+            if (!is_last) {
+                try target.prefillNoLogits(prompt[offset .. offset + take]);
+            } else if (greedy) {
+                cur_tok = try target.prefillGreedy(prompt[offset .. offset + take]);
+            } else {
+                const logits = try target.prefill(prompt[offset .. offset + take]);
+                const probs = try allocator.alloc(f64, vocab);
+                defer allocator.free(probs);
+                try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs);
+                cur_tok = sampleFromProbsLocal(probs, rng.nextUnitF64());
+            }
+            const tap_range = target.tappedHiddenRange(take) orelse return error.InvalidConfig;
+            try df.ingestTargetContextGpu(tap_range, take, false);
+            offset += take;
+        }
+    } else if (greedy) {
         cur_tok = try target.prefillGreedy(prompt);
     } else {
         const logits = try target.prefill(prompt);
@@ -858,6 +1032,15 @@ pub fn generateQwen38(
         .external => |e| {
             e.reset();
             try e.prefill(prompt);
+        },
+        .suffix => |s| {
+            try s.startNewTurn();
+            try s.appendTokens(prompt);
+        },
+        .dflash2 => {},
+        .cascade => |c| {
+            try c.suffix.startNewTurn();
+            try c.suffix.appendTokens(prompt);
         },
     }
 
@@ -876,6 +1059,7 @@ pub fn generateQwen38(
     }
 
     try emitted.append(allocator, cur_tok);
+    if (suf_opt) |s| try s.appendToken(cur_tok);
     stats.total_emitted += 1;
     if (eos_opt) |eos| {
         if (cur_tok == eos) {
@@ -890,19 +1074,18 @@ pub fn generateQwen38(
     }
 
     const decode_start_ns = metal.profiler.hostTimeNs();
+    const probs_single: []f64 = if (!greedy) try allocator.alloc(f64, vocab) else &.{};
+    defer if (!greedy) allocator.free(probs_single);
 
     // Fast path: No drafter (pure target decode)
     if (drafter == .none) {
-        const probs: []f64 = if (!greedy) try allocator.alloc(f64, vocab) else &.{};
-        defer if (!greedy) allocator.free(probs);
-
         while (emitted.items.len < opts.max_new_tokens) {
             const next_tok: u32 = if (greedy)
                 try target.decodeGreedy(cur_tok)
             else blk: {
                 const logits = try target.decodeStep(cur_tok);
-                try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs);
-                break :blk sampleFromProbsLocal(probs, rng.nextUnitF64());
+                try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs_single);
+                break :blk sampleFromProbsLocal(probs_single, rng.nextUnitF64());
             };
             stats.steps += 1;
             try emitted.append(allocator, next_tok);
@@ -922,77 +1105,63 @@ pub fn generateQwen38(
         };
     }
 
-    // Speculative decode path (MTP or External drafter)
-    const max_k: usize = @max(@as(usize, 1), @min(opts.draft_k, @as(usize, 7)));
-    var draft_toks: [8]u32 = undefined;
-    var verify_batch: [9]u32 = undefined;
-    const draft_logits_opt: ?[]f32 = if (!greedy) try allocator.alloc(f32, max_k * vocab) else null;
+    // Speculative decode path (MTP, External, Suffix, DFlash-2, or Suffix->DFlash-2 Cascade)
+    const target_max_k: usize = if (target.maxVerifyTokens() > 1) target.maxVerifyTokens() - 1 else 0;
+    const max_mtp_ext_k: usize = @max(@as(usize, 1), @min(opts.draft_k, @min(@as(usize, 7), @max(@as(usize, 1), target_max_k))));
+    var draft_toks: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = undefined;
+    var verify_batch: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
+    const needs_dense_draft_logits = (!greedy and (drafter == .mtp or drafter == .external));
+    const draft_logits_opt: ?[]f32 = if (needs_dense_draft_logits) try allocator.alloc(f32, max_mtp_ext_k * vocab) else null;
     defer if (draft_logits_opt) |b| allocator.free(b);
 
+    const target_shared = target.sharedDFlash2Ref();
+
     // Track row index in target's last hidden buffer for MTP seeding
-    var seed_hidden_row: usize = if (prompt.len > 0) 0 else 0;
+    var seed_hidden_row: usize = 0;
     var seed_from_prefill = true;
 
     while (emitted.items.len < opts.max_new_tokens) {
         const remaining = opts.max_new_tokens - emitted.items.len;
-        var k: usize = @min(max_k, remaining);
 
-        // Hybrid PHOTON `rem_in_chunk` boundary capping: avoid splitting a 27B verify forward
-        // pass into TWO full passes across a coarse chunk boundary `B`!
-        if (target == .hybrid) {
-            const hs = target.hybrid;
-            const rem_in_chunk = hs.hcfg.coarse_chunk_size - (hs.pos % hs.hcfg.coarse_chunk_size);
-            if (rem_in_chunk == 1) {
-                // Advance MTP before target overwrites hidden_a/normed, then step single token cleanly.
-                if (drafter == .mtp) {
-                    const m = drafter.mtp;
-                    const hid_row: usize = if (seed_from_prefill)
-                        (if (hs.last_chunk_len > 0) hs.last_chunk_len - 1 else 0)
-                    else
-                        seed_hidden_row;
-                    const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
-                    _ = try m.stepFromGpuHidden(cur_tok, seed_hid, if (target.pos() > 0) target.pos() - 1 else 0, false);
-                }
-                const next_tok: u32 = if (greedy)
-                    try target.decodeGreedy(cur_tok)
-                else blk: {
-                    const logits = try target.decodeStep(cur_tok);
-                    const p = try allocator.alloc(f64, vocab);
-                    defer allocator.free(p);
-                    try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, p);
-                    break :blk sampleFromProbsLocal(p, rng.nextUnitF64());
-                };
-                if (drafter == .external) {
-                    _ = try drafter.external.session.decodeGreedy(cur_tok);
-                }
-                stats.steps += 1;
-                cur_tok = next_tok;
-                try emitted.append(allocator, cur_tok);
-                stats.total_emitted += 1;
-                seed_hidden_row = 0;
-                seed_from_prefill = false;
-                if (eos_opt) |eos| {
-                    if (cur_tok == eos) break;
-                }
-                continue;
+        // If only 1 token remains (or target verification capacity < 2), step target directly.
+        if (remaining == 1 or target_max_k == 0) {
+            const next_tok: u32 = if (greedy)
+                try target.decodeGreedy(cur_tok)
+            else blk: {
+                const logits = try target.decodeStep(cur_tok);
+                try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs_single);
+                break :blk sampleFromProbsLocal(probs_single, rng.nextUnitF64());
+            };
+            if (df_opt) |df| {
+                const tap_range = target.tappedHiddenRange(1) orelse return error.InvalidConfig;
+                try df.ingestTargetContextGpu(tap_range, 1, false);
             }
-            k = @min(k, rem_in_chunk - 1);
+            if (suf_opt) |s| try s.appendToken(next_tok);
+            stats.steps += 1;
+            cur_tok = next_tok;
+            try emitted.append(allocator, cur_tok);
+            stats.total_emitted += 1;
+            if (eos_opt) |eos| {
+                if (cur_tok == eos) break;
+            }
+            continue;
         }
 
-        // Cap `k` to remaining MTP KV capacity so `draftK` never overflows `max_seq`.
-        if (drafter == .mtp) {
-            const m = drafter.mtp;
-            if (m.pos >= m.max_seq) return error.ContextLengthExceeded;
-            k = @min(k, m.max_seq - m.pos);
-        }
-
-        // 1. Draft K tokens
-        const t_d0 = metal.profiler.hostTimeNs();
+        // 1. Draft K tokens according to active drafter mode
+        var k: usize = 0;
         var mtp_saved_pos: usize = 0;
         var mtp_rope_base: usize = 0;
+        var step_used_suffix = false;
+        var step_df_res: dflash2.DFlash2DraftResult = .{};
+        var step_has_df_sparse = false;
+
+        const t_d0 = metal.profiler.hostTimeNs();
         switch (drafter) {
             .none => unreachable,
             .mtp => |m| {
+                k = @min(max_mtp_ext_k, remaining);
+                if (m.pos >= m.max_seq) return error.ContextLengthExceeded;
+                k = @min(k, m.max_seq - m.pos);
                 const hid_row: usize = if (seed_from_prefill)
                     switch (target) {
                         .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
@@ -1015,6 +1184,7 @@ pub fn generateQwen38(
                 );
             },
             .external => |e| {
+                k = @min(max_mtp_ext_k, remaining);
                 try e.draftK(
                     allocator,
                     cur_tok,
@@ -1025,8 +1195,86 @@ pub fn generateQwen38(
                     draft_logits_opt,
                 );
             },
+            .suffix => |s| {
+                const suf_cap = @min(remaining, @min(target_max_k, s.config.max_draft));
+                const prop = if (suf_cap >= s.config.min_draft)
+                    s.propose(suf_cap)
+                else
+                    generation.SuffixProposal{};
+                if (prop.shouldUse()) {
+                    k = prop.len;
+                    @memcpy(draft_toks[0..k], prop.slice());
+                    step_used_suffix = true;
+                    stats.suffix_hits += 1;
+                    stats.suffix_proposed += k;
+                }
+            },
+            .dflash2 => |df| {
+                step_df_res = try df.draftStep(
+                    cur_tok,
+                    target_shared,
+                    if (greedy) null else opts.sampling,
+                    if (greedy) null else &rng,
+                );
+                k = @min(step_df_res.len, @min(remaining, target_max_k));
+                @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
+                step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
+                stats.dflash2_calls += 1;
+                stats.dflash2_proposed += k;
+            },
+            .cascade => |c| {
+                const suf_cap = @min(remaining, @min(target_max_k, c.suffix.config.max_draft));
+                const min_suf = @max(c.min_suffix_draft, c.suffix.config.min_draft);
+                const prop = if (suf_cap >= min_suf)
+                    c.suffix.propose(suf_cap)
+                else
+                    generation.SuffixProposal{};
+                if (prop.shouldUse() and prop.len >= c.min_suffix_draft) {
+                    k = prop.len;
+                    @memcpy(draft_toks[0..k], prop.slice());
+                    step_used_suffix = true;
+                    stats.suffix_hits += 1;
+                    stats.suffix_proposed += k;
+                } else {
+                    step_df_res = try c.dflash2.draftStep(
+                        cur_tok,
+                        target_shared,
+                        if (greedy) null else opts.sampling,
+                        if (greedy) null else &rng,
+                    );
+                    k = @min(step_df_res.len, @min(remaining, target_max_k));
+                    @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
+                    step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
+                    stats.dflash2_calls += 1;
+                    stats.dflash2_proposed += k;
+                }
+            },
         }
         stats.draft_ns += metal.profiler.hostTimeNs() -| t_d0;
+
+        // Suffix-only defer: step target 1 token directly with zero verify overhead!
+        if (k == 0) {
+            const t_v0 = metal.profiler.hostTimeNs();
+            const next_tok: u32 = if (greedy)
+                try target.decodeGreedy(cur_tok)
+            else blk: {
+                const logits = try target.decodeStep(cur_tok);
+                try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs_single);
+                break :blk sampleFromProbsLocal(probs_single, rng.nextUnitF64());
+            };
+            stats.verify_ns += metal.profiler.hostTimeNs() -| t_v0;
+            if (suf_opt) |s| try s.appendToken(next_tok);
+            stats.steps += 1;
+            cur_tok = next_tok;
+            try emitted.append(allocator, cur_tok);
+            stats.total_emitted += 1;
+            seed_hidden_row = 0;
+            seed_from_prefill = false;
+            if (eos_opt) |eos| {
+                if (cur_tok == eos) break;
+            }
+            continue;
+        }
 
         // 2. Verify `[cur_tok, d_0, ..., d_{k-1}]` in ONE batched forward pass on Target!
         verify_batch[0] = cur_tok;
@@ -1037,7 +1285,7 @@ pub fn generateQwen38(
         const target_logits = try target.verifyDraftTokens(verify_batch[0 .. 1 + k]);
         const outcome = if (greedy)
             try speculative.verifyGreedy(draft_toks[0..k], target_logits, vocab)
-        else
+        else if (needs_dense_draft_logits)
             try speculative.verifyStochastic(
                 allocator,
                 draft_toks[0..k],
@@ -1046,23 +1294,52 @@ pub fn generateQwen38(
                 vocab,
                 opts.sampling,
                 &rng,
+            )
+        else if (step_has_df_sparse) blk: {
+            var sparse_dists: [dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+            for (0..k) |j| {
+                sparse_dists[j] = .{
+                    .ids = step_df_res.topk_ids[j][0..step_df_res.top_k],
+                    .probs = step_df_res.topk_probs[j][0..step_df_res.top_k],
+                };
+            }
+            break :blk try speculative.verifySparseStochastic(
+                allocator,
+                draft_toks[0..k],
+                sparse_dists[0..k],
+                target_logits,
+                vocab,
+                opts.sampling,
+                &rng,
             );
+        } else try speculative.verifySparseStochastic(
+            allocator,
+            draft_toks[0..k],
+            null,
+            target_logits,
+            vocab,
+            opts.sampling,
+            &rng,
+        );
         stats.verify_ns += metal.profiler.hostTimeNs() -| t_v0;
 
         stats.steps += 1;
         stats.draft_proposed += k;
         stats.draft_accepted += outcome.accepted_count;
+        if (step_used_suffix) {
+            if (suf_opt) |s| s.recordOutcome(k, outcome.accepted_count);
+            stats.suffix_accepted += outcome.accepted_count;
+        } else if (df_opt != null) {
+            stats.dflash2_accepted += outcome.accepted_count;
+        }
 
-        // 3. Roll back Target & Drafter to exact committed position `saved_pos + outcome.accepted_count + 1`
+        // 3. Roll back Target & synchronize Drafter state to exact committed `saved_pos + a + 1`
         const t_r0 = metal.profiler.hostTimeNs();
         try target.restoreStateTo(outcome.accepted_count + 1);
         switch (drafter) {
             .none => unreachable,
             .mtp => |m| {
                 if (outcome.all_accepted) {
-                    // `draftK` wrote MTP KV slots `[mtp_saved_pos .. mtp_saved_pos + k)` for `[cur_tok, d_0..d_{k-2}]`.
-                    // Populate slot `mtp_saved_pos + k` with `(d_{k-1}, target_h_{T+k-1})` when generation continues
-                    // so `m.pos` never advances past written KV slots.
                     var will_stop = (emitted.items.len + outcome.accepted_count + 1) >= opts.max_new_tokens;
                     if (!will_stop) {
                         if (eos_opt) |eos| {
@@ -1080,7 +1357,6 @@ pub fn generateQwen38(
                         _ = try m.stepFromGpuHidden(draft_toks[k - 1], bridge_hid, mtp_rope_base + k, false);
                     }
                 } else {
-                    // For `a < k`, `a + 1 <= k`, so slots `[mtp_saved_pos .. mtp_saved_pos + a]` were all written by `draftK`.
                     m.rollbackTo(mtp_saved_pos + outcome.accepted_count + 1);
                 }
             },
@@ -1091,6 +1367,18 @@ pub fn generateQwen38(
                     draft_toks[k - 1],
                 );
             },
+            .suffix => {},
+            .dflash2 => |df| {
+                const commit_n = outcome.accepted_count + 1;
+                const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
+                try df.ingestTargetContextGpu(tap_range, commit_n, false);
+            },
+            .cascade => |c| {
+                // Keep DFlash-2's KV ring 100% synchronized EVEN on steps where Suffix drafted!
+                const commit_n = outcome.accepted_count + 1;
+                const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
+                try c.dflash2.ingestTargetContextGpu(tap_range, commit_n, false);
+            },
         }
         stats.rollback_ns += metal.profiler.hostTimeNs() -| t_r0;
 
@@ -1099,6 +1387,7 @@ pub fn generateQwen38(
         for (0..outcome.accepted_count) |i| {
             const tok = draft_toks[i];
             try emitted.append(allocator, tok);
+            if (suf_opt) |s| try s.appendToken(tok);
             stats.total_emitted += 1;
             if (eos_opt) |eos| {
                 if (tok == eos) {
@@ -1112,6 +1401,7 @@ pub fn generateQwen38(
 
         cur_tok = outcome.next_token;
         try emitted.append(allocator, cur_tok);
+        if (suf_opt) |s| try s.appendToken(cur_tok);
         stats.total_emitted += 1;
         seed_hidden_row = outcome.accepted_count;
         seed_from_prefill = false;

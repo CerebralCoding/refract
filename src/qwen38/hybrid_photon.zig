@@ -1778,6 +1778,20 @@ pub const Qwen38HybridPhotonSession = struct {
         self.chunk_fill = 0;
     }
 
+    /// Macro-chunked multi-token prefill without running `lm_head` (for streaming prompt chunks
+    /// with hidden-state tap ingestion).
+    pub fn prefillNoLogits(self: *Qwen38HybridPhotonSession, tokens: []const u32) MetalRuntimeError!void {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (self.pos + tokens.len > self.max_seq) return error.ContextLengthExceeded;
+
+        var offset: usize = 0;
+        while (offset < tokens.len) {
+            const take: usize = @min(self.max_batch_chunk, tokens.len - offset);
+            try self.runChunkInternal(tokens[offset .. offset + take], false, false, false, 0, null);
+            offset += take;
+        }
+    }
+
     /// Macro-chunked multi-token prefill (up to `max_batch_chunk = 256` tokens = 16 coarse chunks
     /// per single pass over the 64 `dec[1]` layers using `64x128` L2-swizzled `i8-nax16` GEMM!).
     /// Returns borrowed FP32 logits `[vocab_size]` for the final prompt token.

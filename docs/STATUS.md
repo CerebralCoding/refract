@@ -3,7 +3,7 @@
 - **Version:** `0.1.0-experimental` (Experimental Pre-Release)
 - **Last Updated:** `2026-12-10`
 - **Target Platform:** Apple Silicon (`aarch64-macos.26.0`, Mach-O `minos 26.0`), Zig `0.17.1`, Metal 4 (`-std=metal4.0` / `-std=metal4.1`), native Apple frameworks only
-- **Verification Status:** `224/224` live Apple M5 Max tests passing across 38 suites (`live_buffer_count == 0`)
+- **Verification Status:** `231/231` live Apple M5 Max tests passing across 40 suites (`live_buffer_count == 0`)
 
 > **Pre-Release Notice:** Refract is an experimental research inference engine. CLI flags, HTTP/SSE serving APIs, internal modules, and the `RFRT` binary checkpoint schema remain subject to breaking changes before `1.0`.
 
@@ -40,7 +40,7 @@ All models below are exported locally via `refract-convert` or `refract-convert-
 | **`Qwen2.5-PHOTON-0.5B`** (`flags=0x2`, QKV bias) | `670.9M` (`547.4M`) | `50`-step `--freeze-backbone` (`70.6%` mem saved) | **`1,021.7 tok/s`** (`8.4 ms` TTFT, `-239 MB` rel.) | `7.33e-5` parity (`16/16`), `100%` `RecGen` agree, live Qwen2.5 Jinja `refract serve` verified | Short smoke polish (`50` steps); full distillation pending |
 | **`Qwen3-PHOTON-0.6B`** (`flags=0x4`, QK-norm, `head_dim=128`) | `799.2M` (`650.2M`) | `50`-step BF16-NAX smoke | **`759.8 tok/s`** (`16.5 ms` TTFT, `-418 MB` rel.) | `3.62e-5` parity (`16/16`), live Qwen3 `<think>` Jinja `refract serve` verified | Short smoke polish (`50` steps); full distillation pending |
 | **`Qwen3-PHOTON-8B`** (`flags=0x14`, asymmetric WSP + LoRA) | `8,498.4M` (`7,940.2M`) | Stage A WSP (`122s`, `17.3 GiB`) + `254K`-tok Offline-Teacher LoRA (`35.0 GiB` peak, `-60.1 GiB` saved) | **`72.8 tok/s`** (`49.8 ms` TTFT, `9.94 GB` live GPU after `-1.07 GB` rel.) | `full-dec1` step-0 `val_ppl_64 = 61.9`; asymmetric `10,658 -> 166.2` in `6.7 min`; `4/4` parity (`~3e-6` rel) | Early `254K`-tok LoRA smoke; longer Stage B polish needed for full quality |
-| **`Qwen3.8-27B` (8-bit `Q38P v1` + MTP-1)** (Gated DeltaNet + Hybrid PHOTON) | `26.90B` LM + `1.49B` coarse + `425M` MTP (`28.12 GiB` `i8`) | Streaming WSP Stage A (`46.0s`, `639 MiB` peak GPU) | `32K`: **`18.60`** / **`46.50 tok/s`** (`mtp(k=3)`, **`3.80×`** vs Vanilla `none`, **`8.56×`** vs Vanilla `mtp`), **`3.07×`** faster prefill; `64K` `c=32`: **`33.36 GiB`** (`18.23 tok/s`) vs Vanilla **OOM (`>90 GiB`)** | `100%` lossless greedy match across `none` / `mtp` / `external 0.8B` (`33.7 tok/s` short); `6.4×` smaller `32K` & `11.0×` smaller `64K` state (`202 MiB` vs `2,232 MiB`) | Stage A zero-shock WSP only (short-context exact; long-context `enc[2]` coarse recall benefits from optional Stage B polish) |
+| **`Qwen3.8-27B` (8-bit `Q38P v1` + MTP-1 / `DFlash-2`)** (Gated DeltaNet + Hybrid PHOTON) | `26.90B` LM + `1.49B` coarse + `425M` MTP (`28.12 GiB` `i8`) + opt. `1.80 GiB` `DFlash-2` | Streaming WSP Stage A (`46.0s`, `639 MiB` peak GPU) | **`1,140 tok/s` flat `1K–32K` W8A8 prefill** (`28.7s` vs `195.8s` Vanilla = **`6.81×`**); Chat **`40–48 tok/s`** (`2.2–2.6×`); Zig code **`59.7`** (`dflash2`) / **`72.4 tok/s`** (`cascade`, **`3.92×`**); `32K` **`81.5`** (`dflash2`, **`6.80×`**) / **`135.9 tok/s`** (`cascade`, **`11.35×`** vs Vanilla `12.0`); `64K` `c=32` **`33.4 GiB`** vs Vanilla **OOM** | `100%` lossless greedy match across `none`/`suffix`/`mtp`/`external`/`dflash2`/`cascade`; `6.4×` smaller `32K` & `11.0×` smaller `64K` state (`202 MiB` vs `2,232 MiB`) | Stage A zero-shock WSP only (short-context exact; long-context `enc[2]` coarse recall benefits from optional Stage B polish) |
 
 ---
 
