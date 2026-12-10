@@ -55,6 +55,18 @@ pub const ByteTokenizer = struct {
         return PAD_ID;
     }
 
+    pub fn isSpecialId(_: ByteTokenizer, id: u32) bool {
+        return id >= 256 and id < VOCAB_SIZE;
+    }
+
+    pub fn lookupTokenId(_: ByteTokenizer, text: []const u8) ?u32 {
+        if (text.len == 1) return @as(u32, text[0]);
+        if (std.mem.eql(u8, text, "<pad>")) return PAD_ID;
+        if (std.mem.eql(u8, text, "<bos>")) return BOS_ID;
+        if (std.mem.eql(u8, text, "<eos>")) return EOS_ID;
+        return null;
+    }
+
     pub fn encode(self: ByteTokenizer, allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u32 {
         return self.encodeWithOptions(allocator, text, .{});
     }
@@ -221,11 +233,19 @@ pub const TableTokenizer = struct {
         return self.specials.pad_id;
     }
 
-    fn isSpecialId(self: *const TableTokenizer, id: u32) bool {
+    pub fn isSpecialId(self: *const TableTokenizer, id: u32) bool {
         if (self.specials.bos_id) |s| if (id == s) return true;
         if (self.specials.eos_id) |s| if (id == s) return true;
         if (self.specials.pad_id) |s| if (id == s) return true;
         return false;
+    }
+
+    pub fn lookupTokenId(self: *const TableTokenizer, text: []const u8) ?u32 {
+        if (text.len == 0) return null;
+        for (self.pieces, 0..) |piece, idx| {
+            if (std.mem.eql(u8, piece, text)) return @intCast(idx);
+        }
+        return null;
     }
 
     pub fn encode(
@@ -385,6 +405,22 @@ pub const Tokenizer = union(enum) {
             .byte => |b| b.padId(),
             .table => |*t| t.padId(),
             .bpe => |*b| b.padId(),
+        };
+    }
+
+    pub fn isSpecialId(self: *const Tokenizer, id: u32) bool {
+        return switch (self.*) {
+            .byte => |b| b.isSpecialId(id),
+            .table => |*t| t.isSpecialId(id),
+            .bpe => |*b| b.isSpecialId(id),
+        };
+    }
+
+    pub fn lookupTokenId(self: *const Tokenizer, text: []const u8) ?u32 {
+        return switch (self.*) {
+            .byte => |b| b.lookupTokenId(text),
+            .table => |*t| t.lookupTokenId(text),
+            .bpe => |*b| b.lookupTokenId(text),
         };
     }
 

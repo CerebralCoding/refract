@@ -466,6 +466,270 @@ pub const MetalDualReleaseReport = struct {
     }
 };
 
+/// Compact private GPU snapshot of one encoder level's prefix KV cache and outputs
+/// for coarse `B`-aligned prefix caching (`src/serve/prefix_cache.zig`).
+pub const MetalPrefixLevelSnapshot = struct {
+    enc_kv_len: usize,
+    kv_precision: KvPrecision,
+    n_layers: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    layer_bytes: u64,
+    v_base_offset: u64,
+    scale_layer_bytes: u64 = 0,
+    k_scales_offset: u64 = 0,
+    v_scales_offset: u64 = 0,
+    kv_buf: Buffer,
+    enc_out_buf: Buffer,
+
+    pub fn deinit(self: *MetalPrefixLevelSnapshot) void {
+        self.kv_buf.deinit();
+        self.enc_out_buf.deinit();
+    }
+
+    pub fn allocatedBytes(self: *const MetalPrefixLevelSnapshot) u64 {
+        return self.kv_buf.allocated_bytes + self.enc_out_buf.allocated_bytes;
+    }
+};
+
+/// Immutable GPU snapshot of a `B`-aligned prompt prefix (`enc_kv[0..L-1]`,
+/// `enc_out[0..L-1]`, and optional `indexer_k`), reusable across independent
+/// `MetalSession`s via fast GPU-to-GPU blit copies with exact numerical parity.
+pub const MetalPrefixSnapshot = struct {
+    allocator: std.mem.Allocator,
+    prefix_tokens: []u32,
+    num_levels: usize,
+    meta_stride: usize,
+    kv_precision: KvPrecision,
+    levels: [MAX_LEVELS]?MetalPrefixLevelSnapshot = @splat(null),
+    indexer_k_buf: ?Buffer = null,
+    indexer_k_len: usize = 0,
+    total_gpu_bytes: u64 = 0,
+
+    pub fn deinit(self: *MetalPrefixSnapshot) void {
+        for (0..MAX_LEVELS) |lvl| {
+            if (self.levels[lvl]) |*ls| {
+                ls.deinit();
+                self.levels[lvl] = null;
+            }
+        }
+        if (self.indexer_k_buf) |*b| {
+            b.deinit();
+            self.indexer_k_buf = null;
+        }
+        if (self.prefix_tokens.len > 0) {
+            self.allocator.free(self.prefix_tokens);
+            self.prefix_tokens = &.{};
+        }
+        self.total_gpu_bytes = 0;
+    }
+};
+
+fn encodeBlitRestoreKv(
+    cmd: *CommandBuffer,
+    snap: *const MetalPrefixLevelSnapshot,
+    dst: *MetalKvCache,
+    q_match: usize,
+) RuntimeError!void {
+    if (q_match == 0) return;
+    std.debug.assert(q_match <= snap.enc_kv_len);
+    std.debug.assert(q_match <= dst.capacity);
+    std.debug.assert(snap.kv_precision == dst.precision);
+
+    const dst_buf = if (dst.buf) |*b| b else return error.KvCacheOverflow;
+    const kv_dim = snap.n_kv_heads * snap.head_dim;
+
+    if (snap.kv_precision == .f32) {
+        const active_bytes = try checkedFloatBytes(q_match * kv_dim);
+        for (0..snap.n_layers) |li| {
+            const li_u64: u64 = @intCast(li);
+            try cmd.encodeBlitCopy(&snap.kv_buf, li_u64 * snap.layer_bytes, dst_buf, li_u64 * dst.layer_bytes, active_bytes);
+            try cmd.encodeBlitCopy(
+                &snap.kv_buf,
+                snap.v_base_offset + li_u64 * snap.layer_bytes,
+                dst_buf,
+                dst.v_base_offset + li_u64 * dst.layer_bytes,
+                active_bytes,
+            );
+        }
+    } else {
+        const active_q_bytes: u64 = @intCast(q_match * kv_dim);
+        const active_s_bytes = try checkedFloatBytes(q_match * snap.n_kv_heads);
+        for (0..snap.n_layers) |li| {
+            const li_u64: u64 = @intCast(li);
+            try cmd.encodeBlitCopy(&snap.kv_buf, li_u64 * snap.layer_bytes, dst_buf, li_u64 * dst.layer_bytes, active_q_bytes);
+            try cmd.encodeBlitCopy(
+                &snap.kv_buf,
+                snap.v_base_offset + li_u64 * snap.layer_bytes,
+                dst_buf,
+                dst.v_base_offset + li_u64 * dst.layer_bytes,
+                active_q_bytes,
+            );
+            try cmd.encodeBlitCopy(
+                &snap.kv_buf,
+                snap.k_scales_offset + li_u64 * snap.scale_layer_bytes,
+                dst_buf,
+                dst.k_scales_offset + li_u64 * dst.scale_layer_bytes,
+                active_s_bytes,
+            );
+            try cmd.encodeBlitCopy(
+                &snap.kv_buf,
+                snap.v_scales_offset + li_u64 * snap.scale_layer_bytes,
+                dst_buf,
+                dst.v_scales_offset + li_u64 * dst.scale_layer_bytes,
+                active_s_bytes,
+            );
+        }
+    }
+    dst.len = q_match;
+}
+
+fn allocAndEncodeCaptureSnapshot(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    cmd: *CommandBuffer,
+    cfg: *const PhotonConfig,
+    cum_strides: *const [MAX_LEVELS + 1]usize,
+    prompt_aligned: []const u32,
+    enc_kv: []const MetalKvCache,
+    prefill_arena: *const Buffer,
+    prefill_enc_offs: *const [MAX_LEVELS]u64,
+    indexer_k_buf: ?*const Buffer,
+    indexer_k_len: usize,
+) RuntimeError!MetalPrefixSnapshot {
+    const num_levels = cfg.num_levels;
+    const meta_stride = cum_strides[num_levels];
+    std.debug.assert(prompt_aligned.len >= meta_stride and prompt_aligned.len % meta_stride == 0);
+
+    const prefix_copy = try allocator.dupe(u32, prompt_aligned);
+    var snap = MetalPrefixSnapshot{
+        .allocator = allocator,
+        .prefix_tokens = prefix_copy,
+        .num_levels = num_levels,
+        .meta_stride = meta_stride,
+        .kv_precision = enc_kv[0].precision,
+    };
+    errdefer snap.deinit();
+
+    const d_model = cfg.d_model;
+    const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+    for (0..num_levels) |lvl| {
+        const q_cap = prompt_aligned.len / cum_strides[lvl + 1];
+        const src_kv = &enc_kv[lvl];
+        const src_buf = if (src_kv.buf) |*b| b else return error.KvCacheOverflow;
+        std.debug.assert(src_kv.len >= q_cap);
+
+        const out_bytes = try checkedFloatBytes(q_cap * d_model);
+        var enc_out_buf = try device.allocPrivate(@intCast(out_bytes));
+        errdefer enc_out_buf.deinit();
+        try cmd.encodeBlitCopy(prefill_arena, prefill_enc_offs[lvl], &enc_out_buf, 0, out_bytes);
+
+        if (src_kv.precision == .f32) {
+            const active_bytes = try checkedFloatBytes(q_cap * kv_dim);
+            const layer_bytes = alignUp(active_bytes, SLICE_ALIGN);
+            const k_total = std.math.mul(u64, @intCast(cfg.n_layers), layer_bytes) catch return error.ByteSizeOverflow;
+            const v_base = alignUp(k_total, SLICE_ALIGN);
+            const total_bytes = std.math.add(u64, v_base, k_total) catch return error.ByteSizeOverflow;
+
+            var kv_buf = try device.allocPrivate(@intCast(total_bytes));
+            errdefer kv_buf.deinit();
+            for (0..cfg.n_layers) |li| {
+                const li_u64: u64 = @intCast(li);
+                try cmd.encodeBlitCopy(src_buf, li_u64 * src_kv.layer_bytes, &kv_buf, li_u64 * layer_bytes, active_bytes);
+                try cmd.encodeBlitCopy(
+                    src_buf,
+                    src_kv.v_base_offset + li_u64 * src_kv.layer_bytes,
+                    &kv_buf,
+                    v_base + li_u64 * layer_bytes,
+                    active_bytes,
+                );
+            }
+            snap.levels[lvl] = .{
+                .enc_kv_len = q_cap,
+                .kv_precision = .f32,
+                .n_layers = cfg.n_layers,
+                .n_kv_heads = cfg.n_kv_heads,
+                .head_dim = cfg.head_dim,
+                .layer_bytes = layer_bytes,
+                .v_base_offset = v_base,
+                .kv_buf = kv_buf,
+                .enc_out_buf = enc_out_buf,
+            };
+        } else {
+            const active_q_bytes: u64 = @intCast(q_cap * kv_dim);
+            const layer_bytes = alignUp(active_q_bytes, SLICE_ALIGN);
+            const k_total = std.math.mul(u64, @intCast(cfg.n_layers), layer_bytes) catch return error.ByteSizeOverflow;
+            const v_base = alignUp(k_total, SLICE_ALIGN);
+            const k_scales_off = alignUp(std.math.add(u64, v_base, k_total) catch return error.ByteSizeOverflow, SLICE_ALIGN);
+
+            const active_s_bytes = try checkedFloatBytes(q_cap * cfg.n_kv_heads);
+            const scale_layer_bytes = alignUp(active_s_bytes, SLICE_ALIGN);
+            const s_total = std.math.mul(u64, @intCast(cfg.n_layers), scale_layer_bytes) catch return error.ByteSizeOverflow;
+            const v_scales_off = alignUp(std.math.add(u64, k_scales_off, s_total) catch return error.ByteSizeOverflow, SLICE_ALIGN);
+            const total_bytes = std.math.add(u64, v_scales_off, s_total) catch return error.ByteSizeOverflow;
+
+            var kv_buf = try device.allocPrivate(@intCast(total_bytes));
+            errdefer kv_buf.deinit();
+            for (0..cfg.n_layers) |li| {
+                const li_u64: u64 = @intCast(li);
+                try cmd.encodeBlitCopy(src_buf, li_u64 * src_kv.layer_bytes, &kv_buf, li_u64 * layer_bytes, active_q_bytes);
+                try cmd.encodeBlitCopy(
+                    src_buf,
+                    src_kv.v_base_offset + li_u64 * src_kv.layer_bytes,
+                    &kv_buf,
+                    v_base + li_u64 * layer_bytes,
+                    active_q_bytes,
+                );
+                try cmd.encodeBlitCopy(
+                    src_buf,
+                    src_kv.k_scales_offset + li_u64 * src_kv.scale_layer_bytes,
+                    &kv_buf,
+                    k_scales_off + li_u64 * scale_layer_bytes,
+                    active_s_bytes,
+                );
+                try cmd.encodeBlitCopy(
+                    src_buf,
+                    src_kv.v_scales_offset + li_u64 * src_kv.scale_layer_bytes,
+                    &kv_buf,
+                    v_scales_off + li_u64 * scale_layer_bytes,
+                    active_s_bytes,
+                );
+            }
+            snap.levels[lvl] = .{
+                .enc_kv_len = q_cap,
+                .kv_precision = .i8,
+                .n_layers = cfg.n_layers,
+                .n_kv_heads = cfg.n_kv_heads,
+                .head_dim = cfg.head_dim,
+                .layer_bytes = layer_bytes,
+                .v_base_offset = v_base,
+                .scale_layer_bytes = scale_layer_bytes,
+                .k_scales_offset = k_scales_off,
+                .v_scales_offset = v_scales_off,
+                .kv_buf = kv_buf,
+                .enc_out_buf = enc_out_buf,
+            };
+        }
+        snap.total_gpu_bytes += snap.levels[lvl].?.allocatedBytes();
+    }
+
+    const q_top = prompt_aligned.len / meta_stride;
+    if (indexer_k_buf) |idx_src| {
+        if (indexer_k_len >= q_top and q_top > 0) {
+            const idx_bytes = try checkedFloatBytes(q_top * @as(usize, @intCast(cfg.lightning_indexer_dim)));
+            var idx_dst = try device.allocPrivate(@intCast(idx_bytes));
+            errdefer idx_dst.deinit();
+            try cmd.encodeBlitCopy(idx_src, 0, &idx_dst, 0, idx_bytes);
+            snap.total_gpu_bytes += idx_dst.allocated_bytes;
+            snap.indexer_k_buf = idx_dst;
+            snap.indexer_k_len = q_top;
+        }
+    }
+
+    return snap;
+}
+
 const IngestPhase = enum {
     prefill,
     decode,
@@ -2136,6 +2400,11 @@ pub const MetalSession = struct {
     // Host Convention-P next-token logits `[V]`
     last_logits: []f32,
 
+    // Optional per-step logit processor (e.g., constrained JSON/tool-call masking)
+    logit_processor: ?generation.LogitProcessor = null,
+    // Number of prompt tokens served from coarse prefix cache in the most recent prefill
+    last_prefill_cached_tokens: usize = 0,
+
     // Retained token history for explicit counted multi-turn RecGen fallback only
     retained_tokens: std.ArrayList(u32),
 
@@ -2635,8 +2904,16 @@ pub const MetalSession = struct {
 
         self.sampler.reset();
         self.counters.reset();
+        self.last_prefill_cached_tokens = 0;
         self.is_prefilled = false;
         self.cancelled = false;
+    }
+
+    pub fn setLogitProcessor(self: *MetalSession, processor: ?generation.LogitProcessor) void {
+        self.logit_processor = processor;
+        if (processor != null) {
+            self.has_gpu_argmax_tok = false;
+        }
     }
 
     /// Cancels the session and immediately releases all per-session GPU KV buffers without
@@ -3244,7 +3521,20 @@ pub const MetalSession = struct {
     /// Batches the entire bottom-up encoder prefill AND open-chunk top-down decoder initialization
     /// into ONE Metal command buffer (`<= 2`).
     pub fn prefill(self: *MetalSession, prompt: []const u32) RuntimeError!void {
-        return self.prefillCore(prompt, false);
+        return self.prefillCore(prompt, false, null, 0, null);
+    }
+
+    /// Prefills `prompt` while optionally restoring an aligned `B`-token prefix from
+    /// `matched_prefix` (skipping redundant bottom-up encoder computation on `[0..matched_prefix_len)`)
+    /// and/or capturing a new aligned prefix snapshot into `capture_out` inside the SAME CommandBuffer.
+    pub fn prefillWithPrefixCache(
+        self: *MetalSession,
+        prompt: []const u32,
+        matched_prefix: ?*const MetalPrefixSnapshot,
+        matched_prefix_len: usize,
+        capture_out: ?*?MetalPrefixSnapshot,
+    ) RuntimeError!void {
+        return self.prefillCore(prompt, false, matched_prefix, matched_prefix_len, capture_out);
     }
 
     /// Multimodal Hybrid Prefill on Apple Silicon Metal (ADR-0001 Path C `injection_level = 1`
@@ -4536,7 +4826,14 @@ pub const MetalSession = struct {
         };
     }
 
-    fn prefillCore(self: *MetalSession, prompt: []const u32, preserve_fallback_counters: bool) RuntimeError!void {
+    fn prefillCore(
+        self: *MetalSession,
+        prompt: []const u32,
+        preserve_fallback_counters: bool,
+        matched_prefix: ?*const MetalPrefixSnapshot,
+        matched_prefix_len: usize,
+        capture_out: ?*?MetalPrefixSnapshot,
+    ) RuntimeError!void {
         if (self.cancelled) return error.Cancelled;
         if (prompt.len > self.config.max_context_tokens) {
             return error.ContextLengthExceeded;
@@ -4794,10 +5091,68 @@ pub const MetalSession = struct {
         defer if (prefill_unique_blocks.len > 0) self.allocator.free(prefill_unique_blocks);
         var prefill_pending_slots: [photon.MAX_SPARSE_RECALL_K]u32 = @splat(0);
 
+        // Validate optional coarse prefix cache match (`B`-aligned, same precision & tokens).
+        var effective_match_len: usize = 0;
+        var q_match: [MAX_LEVELS + 1]usize = @splat(0);
+        if (matched_prefix) |snap| {
+            const valid_recall = (!use_indexer_recall) or
+                (snap.indexer_k_buf != null and snap.indexer_k_len >= matched_prefix_len / meta_size);
+            if (matched_prefix_len >= meta_size and
+                matched_prefix_len % meta_size == 0 and
+                matched_prefix_len <= active_prompt.len and
+                matched_prefix_len <= snap.prefix_tokens.len and
+                snap.num_levels == num_levels and
+                snap.meta_stride == meta_size and
+                snap.kv_precision == self.kv_precision and
+                valid_recall and
+                std.mem.eql(u32, active_prompt[0..matched_prefix_len], snap.prefix_tokens[0..matched_prefix_len]))
+            {
+                var levels_ok = true;
+                for (0..num_levels) |lvl| {
+                    if (snap.levels[lvl]) |*ls| {
+                        const ql = matched_prefix_len / self.cum_strides[lvl + 1];
+                        if (ls.enc_kv_len < ql or ls.kv_precision != self.kv_precision) {
+                            levels_ok = false;
+                            break;
+                        }
+                    } else {
+                        levels_ok = false;
+                        break;
+                    }
+                }
+                if (levels_ok) {
+                    effective_match_len = matched_prefix_len;
+                    q_match[0] = matched_prefix_len;
+                    for (0..num_levels) |lvl| {
+                        q_match[lvl + 1] = matched_prefix_len / self.cum_strides[lvl + 1];
+                    }
+                }
+            }
+        }
+        self.last_prefill_cached_tokens = effective_match_len;
+
         // Encode prefill in ONE batched CommandBuffer for <= 8K prompts (or TWO when sparse recall
         // has eligible blocks; long >8K prompts flush per encoder chunk to bound CB runtime).
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
+
+        // Blit-restore cached coarse prefix state BEFORE opening the compute encoder (zero CPU round-trips).
+        if (effective_match_len > 0) {
+            const snap = matched_prefix.?;
+            const arena_ref = &prefill_arena.?;
+            for (0..num_levels) |lvl| {
+                const ls = &snap.levels[lvl].?;
+                try encodeBlitRestoreKv(&cmd, ls, &self.enc_kv[lvl], q_match[lvl + 1]);
+                const out_bytes = try checkedFloatBytes(q_match[lvl + 1] * d_model);
+                try cmd.encodeBlitCopy(&ls.enc_out_buf, 0, arena_ref, prefill_enc_offs[lvl], out_bytes);
+            }
+            if (use_indexer_recall and self.indexer_k_buf != null) {
+                const idx_bytes = try checkedFloatBytes(q_match[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim)));
+                try cmd.encodeBlitCopy(&snap.indexer_k_buf.?, 0, &self.indexer_k_buf.?, 0, idx_bytes);
+                self.indexer_k_len = q_match[num_levels];
+            }
+        }
+
         var enc = try cmd.beginComputeEncoderConcurrent();
         var enc_active = true;
         errdefer if (enc_active) enc.end();
@@ -4824,7 +5179,8 @@ pub const MetalSession = struct {
                 const chunker_w = try self.weights.chunker(lvl);
                 const encoder_w = try self.weights.encoder(lvl);
 
-                var row_start: usize = 0;
+                var row_start: usize = q_match[lvl + 1];
+                const newly_encoded = num_full - row_start;
                 while (row_start < num_full) {
                     const cur_rows: usize = @min(ENC_PREFILL_CHUNK_ROWS, num_full - row_start);
                     if (lvl == 0) {
@@ -4898,27 +5254,31 @@ pub const MetalSession = struct {
                     }
                 }
 
-                self.counters.chunker_invocations[lvl] += @intCast(num_full);
-                self.counters.chunker_prefill_invocations[lvl] += @intCast(num_full);
+                self.counters.chunker_invocations[lvl] += @intCast(newly_encoded);
+                self.counters.chunker_prefill_invocations[lvl] += @intCast(newly_encoded);
 
-                const enc_out_slice = BufferSlice.at(arena_ref, prefill_enc_offs[lvl]);
                 if (lvl == top_lvl and use_indexer_recall and self.indexer_k_buf != null) {
                     const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
                     const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
                     const d_h_idx: usize = d_idx / h_idx;
                     const idx_k_slice = BufferSlice.whole(&self.indexer_k_buf.?);
-                    try self.kernels.encodeLinear(
-                        &enc,
-                        enc_out_slice,
-                        self.weights.indexerWK(),
-                        null,
-                        idx_k_slice,
-                        num_full,
-                        d_idx,
-                        d_model,
-                    );
+                    if (newly_encoded > 0) {
+                        const new_src_off = prefill_enc_offs[lvl] + @as(u64, @intCast(q_match[lvl + 1] * d_model)) * @sizeOf(f32);
+                        const new_dst_off = @as(u64, @intCast(q_match[lvl + 1] * d_idx)) * @sizeOf(f32);
+                        try self.kernels.encodeLinear(
+                            &enc,
+                            BufferSlice.at(arena_ref, new_src_off),
+                            self.weights.indexerWK(),
+                            null,
+                            BufferSlice.at(&self.indexer_k_buf.?, new_dst_off),
+                            newly_encoded,
+                            d_idx,
+                            d_model,
+                        );
+                    }
                     self.indexer_k_len = num_full;
                     if (use_recall_prefill and prefill_scores_buf != null and score_q_len > 0) {
+                        if (newly_encoded > 0) enc.memoryBarrier();
                         const q_src_off = prefill_enc_offs[lvl] + @as(u64, @intCast(score_q_start * d_model)) * @sizeOf(f32);
                         const idx_q_slice = BufferSlice.at(arena_ref, prefill_idx_q_off);
                         try self.kernels.encodeLinear(
@@ -4948,9 +5308,9 @@ pub const MetalSession = struct {
                     }
                     enc.memoryBarrier();
                 }
-                self.counters.encoder_invocations[lvl] += @intCast(num_full);
-                self.counters.enc_prefill_invocations[lvl] += @intCast(num_full);
-                self.counters.cache_updates[lvl] += @intCast(num_full);
+                self.counters.encoder_invocations[lvl] += @intCast(newly_encoded);
+                self.counters.enc_prefill_invocations[lvl] += @intCast(newly_encoded);
+                self.counters.cache_updates[lvl] += @intCast(newly_encoded);
             }
 
             // Save trailing open partial encoder states at levels 1 .. L - 1.
@@ -5509,8 +5869,36 @@ pub const MetalSession = struct {
         enc.end();
         enc_active = false;
 
+        // Optionally capture aligned B-token prefix snapshot via GPU-to-GPU blit on the SAME CommandBuffer.
+        var pending_capture: ?MetalPrefixSnapshot = null;
+        errdefer if (pending_capture) |*cs| cs.deinit();
+        if (capture_out != null) {
+            const cap_len = (active_prompt.len / meta_size) * meta_size;
+            if (cap_len >= meta_size and prefill_arena != null) {
+                pending_capture = try allocAndEncodeCaptureSnapshot(
+                    self.allocator,
+                    self.device,
+                    &cmd,
+                    cfg,
+                    &self.cum_strides,
+                    active_prompt[0..cap_len],
+                    self.enc_kv,
+                    &prefill_arena.?,
+                    &prefill_enc_offs,
+                    if (self.indexer_k_buf) |*b| b else null,
+                    self.indexer_k_len,
+                );
+            }
+        }
+
         const sample = try PhotonKernelLib.submitAndProfile(&cmd, &self.profiler, "prefill");
         self.recordCommandTiming(sample, true, if (use_recall_prefill) 2 else 1);
+
+        if (capture_out) |out_slot| {
+            if (out_slot.*) |*old| old.deinit();
+            out_slot.* = pending_capture;
+            pending_capture = null;
+        }
 
         // Post-prefill RecGen residency release (PHOTON_SPEC §5.1 Step 3).
         if (self.config.mode == .rec_gen) {
@@ -5524,7 +5912,7 @@ pub const MetalSession = struct {
 
         self.counters.tokens_ingested = @intCast(active_prompt.len);
         self.counters.tokens_prefilled = @intCast(active_prompt.len);
-        self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy);
+        self.has_gpu_argmax_tok = (self.config.sampling.mode == .greedy and self.logit_processor == null);
         self.is_prefilled = true;
     }
 
@@ -6308,7 +6696,7 @@ pub const MetalSession = struct {
             self.counters.eos_hit = false;
 
             try self.retained_tokens.appendSlice(self.allocator, tokens);
-            return self.prefillCore(self.retained_tokens.items, true);
+            return self.prefillCore(self.retained_tokens.items, true, null, 0, null);
         }
 
         if (tokens.len == 0) return;
@@ -6349,11 +6737,14 @@ pub const MetalSession = struct {
             return error.ContextLengthExceeded;
         }
 
-        const tok: u32 = if (self.sampler.config.mode == .greedy and self.has_gpu_argmax_tok) blk: {
+        const tok: u32 = if (self.logit_processor == null and self.sampler.config.mode == .greedy and self.has_gpu_argmax_tok) blk: {
             const gpu_tok = (try self.greedy_tok_buf.asSliceConst(u32))[0];
             if (gpu_tok == photon_kernels.ARGMAX_NON_FINITE_SENTINEL) return error.NonFiniteLogits;
             break :blk gpu_tok;
-        } else try self.sampler.sample(self.allocator, self.last_logits);
+        } else try self.sampler.sampleWithProcessor(self.allocator, self.last_logits, self.logit_processor);
+        if (self.logit_processor) |proc| {
+            proc.onToken(tok);
+        }
         const pos: usize = @intCast(self.counters.tokens_ingested);
         self.counters.tokens_emitted += 1;
 
@@ -6782,6 +7173,7 @@ pub const MetalSession = struct {
         const use_fused_greedy = (self.config.mode == .rec_gen) and
             (self.config.sampling.mode == .greedy) and
             (self.sampler.config.mode == .greedy) and
+            (self.logit_processor == null) and
             (!options.capture_pre_sample_logits) and
             (options.max_new_tokens >= 2);
 
@@ -8664,7 +9056,7 @@ pub const MetalBatchedRecGenExecutor = struct {
         const all_logits = try self.logits_buf.asSliceConst(f32);
 
         for (sessions, 0..) |sess, b| {
-            if (ran_argmax and sess.config.sampling.mode == .greedy) {
+            if (ran_argmax and sess.config.sampling.mode == .greedy and sess.logit_processor == null) {
                 (try sess.greedy_tok_buf.asSliceMut(u32))[0] = tok_ring[c + b];
                 sess.has_gpu_argmax_tok = true;
             } else {

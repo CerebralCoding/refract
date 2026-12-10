@@ -3,6 +3,7 @@ const core = @import("../core/mod.zig");
 const photon = @import("../photon/mod.zig");
 const generation = @import("../generation/mod.zig");
 const metal = @import("../metal/mod.zig");
+const vision = @import("../vision/mod.zig");
 const budget_mod = @import("budget.zig");
 
 pub const SchedulerError = budget_mod.SchedulerError;
@@ -60,6 +61,11 @@ pub const RequestSpec = struct {
     max_new_tokens: usize,
     session_config: generation.SessionConfig = .{},
     capture_pre_sample_logits: bool = false,
+    logit_processor: ?generation.LogitProcessor = null,
+    prefix_snapshot: ?*const metal.MetalPrefixSnapshot = null,
+    prefix_match_len: usize = 0,
+    capture_prefix_out: ?*?metal.MetalPrefixSnapshot = null,
+    multimodal_segments: ?[]const vision.PromptSegment = null,
 };
 
 pub const RequestStatus = enum(u8) {
@@ -136,6 +142,12 @@ const RequestEntry = struct {
     max_new_tokens: usize,
     session_config: generation.SessionConfig,
     capture_pre_sample_logits: bool,
+    logit_processor: ?generation.LogitProcessor = null,
+    prefix_snapshot: ?*const metal.MetalPrefixSnapshot = null,
+    prefix_match_len: usize = 0,
+    capture_prefix_out: ?*?metal.MetalPrefixSnapshot = null,
+    multimodal_segments: ?[]const vision.PromptSegment = null,
+    cached_prompt_tokens: usize = 0,
     estimate: SessionMemoryEstimate,
     reserved_bytes: u64 = 0,
 
@@ -376,6 +388,9 @@ pub const ConcurrentScheduler = struct {
             req.session_config,
             self.config.kv_precision,
         );
+        if (req.logit_processor) |proc| {
+            req.session.?.setLogitProcessor(proc);
+        }
         req.reserved_bytes = req.estimate.admission_peak_bytes;
         req.status = .prefilling;
         req.admitted_ns = metal.profiler.hostTimeNs();
@@ -449,6 +464,11 @@ pub const ConcurrentScheduler = struct {
             .max_new_tokens = spec.max_new_tokens,
             .session_config = spec.session_config,
             .capture_pre_sample_logits = spec.capture_pre_sample_logits,
+            .logit_processor = spec.logit_processor,
+            .prefix_snapshot = spec.prefix_snapshot,
+            .prefix_match_len = spec.prefix_match_len,
+            .capture_prefix_out = spec.capture_prefix_out,
+            .multimodal_segments = spec.multimodal_segments,
             .estimate = est,
             .submitted_ns = now,
         };
@@ -539,7 +559,24 @@ pub const ConcurrentScheduler = struct {
             const prev_sub = sess.gpu_stats.total_host_submit_to_complete_ns;
 
             req.prefill_start_ns = metal.profiler.hostTimeNs();
-            try sess.prefill(req.prompt);
+            if (req.multimodal_segments) |segs| {
+                _ = try sess.prefillMultimodal(segs, .{});
+                req.cached_prompt_tokens = 0;
+            } else if (req.prefix_snapshot != null or req.capture_prefix_out != null) {
+                try sess.prefillWithPrefixCache(
+                    req.prompt,
+                    req.prefix_snapshot,
+                    req.prefix_match_len,
+                    req.capture_prefix_out,
+                );
+                req.cached_prompt_tokens = sess.last_prefill_cached_tokens;
+                req.prefix_snapshot = null;
+                req.prefix_match_len = 0;
+                req.capture_prefix_out = null;
+            } else {
+                try sess.prefill(req.prompt);
+                req.cached_prompt_tokens = 0;
+            }
             req.prefill_end_ns = metal.profiler.hostTimeNs();
             self.total_prefill_wall_ns += req.prefill_end_ns -| req.prefill_start_ns;
             self.last_activity_ns = req.prefill_end_ns;
@@ -908,10 +945,10 @@ pub const ConcurrentScheduler = struct {
                     if (eligible_recgen) {
                         try recgen_sessions.append(self.allocator, sess);
                         try recgen_tokens.append(self.allocator, prep.result.token);
-                        const need_logits = req.capture_pre_sample_logits or (sess.sampler.config.mode != .greedy);
+                        const need_logits = req.capture_pre_sample_logits or (sess.sampler.config.mode != .greedy) or (sess.logit_processor != null);
                         try recgen_copy_logits.append(self.allocator, need_logits);
                         try recgen_item_idxs.append(self.allocator, item_idx);
-                        if (sess.config.sampling.mode == .greedy) any_greedy_recgen = true;
+                        if (sess.config.sampling.mode == .greedy and sess.logit_processor == null) any_greedy_recgen = true;
                     }
                 }
 
@@ -1035,6 +1072,7 @@ pub const ConcurrentScheduler = struct {
             const sess = &req.session.?;
             if (sess.config.mode != .rec_gen) return false;
             if (sess.config.sampling.mode != .greedy or sess.sampler.config.mode != .greedy) return false;
+            if (sess.logit_processor != null) return false;
             if (req.capture_pre_sample_logits) return false;
             const can_hit_eos = (!sess.config.ignore_eos) and (sess.config.eos_token_id != null);
             if (can_hit_eos) return false;
@@ -1115,6 +1153,30 @@ pub const ConcurrentScheduler = struct {
 
     pub fn requestTokens(self: *const ConcurrentScheduler, request_id: u64) SchedulerError![]const u32 {
         return (try self.findRequest(request_id)).emitted_tokens.items;
+    }
+
+    pub fn requestCachedTokens(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!usize {
+        return (try self.findRequest(request_id)).cached_prompt_tokens;
+    }
+
+    pub fn requestStopReason(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!?generation.StopReason {
+        return (try self.findRequest(request_id)).stop_reason;
+    }
+
+    /// Reclaims host bookkeeping for a completed or cancelled request so long-running servers
+    /// maintain O(active) memory. No-op if the request is still active or not found.
+    pub fn removeFinished(self: *ConcurrentScheduler, request_id: u64) void {
+        for (self.requests.items, 0..) |req, idx| {
+            if (req.id == request_id) {
+                if (req.status == .completed or req.status == .cancelled) {
+                    req.releaseActiveSession(&self.budget);
+                    req.deinit(self.allocator);
+                    self.allocator.destroy(req);
+                    _ = self.requests.orderedRemove(idx);
+                }
+                return;
+            }
+        }
     }
 
     pub fn requestCapturedLogits(self: *const ConcurrentScheduler, request_id: u64) SchedulerError!?[]const f32 {

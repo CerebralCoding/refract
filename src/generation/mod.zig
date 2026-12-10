@@ -10,6 +10,7 @@ pub const SplitMix64 = sampler.SplitMix64;
 pub const SamplingMode = sampler.SamplingMode;
 pub const SamplingConfig = sampler.SamplingConfig;
 pub const Sampler = sampler.Sampler;
+pub const LogitProcessor = sampler.LogitProcessor;
 pub const sampleGreedy = sampler.sampleGreedy;
 
 pub const MAX_LEVELS = session.MAX_LEVELS;

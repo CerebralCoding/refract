@@ -232,7 +232,7 @@ test "G7-E2E-2: CLI argument parser and invalid option rejection" {
     try testing.expect(par.parity.release_lower_encoders);
 
     // Explicit rejection of invalid commands, missing required args, and invalid flag combinations
-    try testing.expectError(error.UnknownCommand, cli.parseArgs(&.{"serve"}));
+    try testing.expectError(error.UnknownCommand, cli.parseArgs(&.{"unknown-cmd"}));
     try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "probe", "--extra" }));
     try testing.expectError(error.MissingArgument, cli.parseArgs(&.{"inspect"}));
     try testing.expectError(error.MissingArgument, cli.parseArgs(&.{ "inspect", "--model" }));

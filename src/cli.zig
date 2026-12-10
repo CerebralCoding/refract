@@ -7,6 +7,7 @@ const model = @import("model/mod.zig");
 const photon = @import("photon/mod.zig");
 const generation = @import("generation/mod.zig");
 const vision = @import("vision/mod.zig");
+const serve = @import("serve/mod.zig");
 const build_options = @import("build_options");
 
 pub const MAX_CLI_IMAGES: usize = 16;
@@ -94,6 +95,24 @@ pub const ParityOpts = struct {
     max_abs_tolerance: f32 = 1e-4,
 };
 
+pub const ServeOpts = struct {
+    model_path: []const u8,
+    tokenizer_path: ?[]const u8 = null,
+    host: []const u8 = serve.server.DEFAULT_HOST,
+    port: u16 = serve.server.DEFAULT_PORT,
+    model_id: ?[]const u8 = null,
+    quant: ?metal.photon_weights.WeightPrecision = null,
+    kv_quant: ?metal.KvPrecision = null,
+    max_concurrency: usize = 8,
+    max_context_tokens: usize = 4096,
+    prefix_cache_entries: usize = 16,
+    /// Default ON for `serve` so continuous prefill & multi-turn tool loops work indefinitely.
+    keep_lower_encoders: bool = true,
+    sparse_recall_k: ?u32 = null,
+};
+
+pub const ChatOpts = serve.ChatOpts;
+
 pub const Command = union(enum) {
     help,
     version,
@@ -101,6 +120,8 @@ pub const Command = union(enum) {
     inspect: InspectOpts,
     generate: GenerateOpts,
     parity: ParityOpts,
+    serve: ServeOpts,
+    chat: ChatOpts,
 };
 
 pub const ParityReport = struct {
@@ -314,6 +335,124 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         opts.prompt = prompt orelse return error.MissingArgument;
         return .{ .parity = opts };
     }
+    if (std.mem.eql(u8, sub, "serve")) {
+        var model_path: ?[]const u8 = null;
+        var opts = ServeOpts{ .model_path = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--model")) {
+                model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+                const tok_path = try nextValue(args, &i);
+                if (tok_path.len == 0) return error.InvalidArgument;
+                opts.tokenizer_path = tok_path;
+            } else if (std.mem.eql(u8, flag, "--host")) {
+                const h = try nextValue(args, &i);
+                if (h.len == 0) return error.InvalidArgument;
+                opts.host = h;
+            } else if (std.mem.eql(u8, flag, "--port")) {
+                const raw = try nextValue(args, &i);
+                opts.port = std.fmt.parseInt(u16, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--model-id")) {
+                const mid = try nextValue(args, &i);
+                if (mid.len == 0) return error.InvalidArgument;
+                opts.model_id = mid;
+            } else if (std.mem.eql(u8, flag, "--quant")) {
+                opts.quant = try parseQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--kv-quant")) {
+                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--max-concurrency")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.max_concurrency = val;
+            } else if (std.mem.eql(u8, flag, "--max-context")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.max_context_tokens = val;
+            } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
+                const raw = try nextValue(args, &i);
+                opts.prefix_cache_entries = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--keep-lower-encoders")) {
+                opts.keep_lower_encoders = true;
+            } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
+                if (val > photon.MAX_SPARSE_RECALL_K) return error.InvalidArgument;
+                opts.sparse_recall_k = val;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        opts.model_path = model_path orelse return error.MissingArgument;
+        return .{ .serve = opts };
+    }
+    if (std.mem.eql(u8, sub, "chat")) {
+        var model_path: ?[]const u8 = null;
+        var opts = ChatOpts{ .model_path = "" };
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--model")) {
+                model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+                const tok_path = try nextValue(args, &i);
+                if (tok_path.len == 0) return error.InvalidArgument;
+                opts.tokenizer_path = tok_path;
+            } else if (std.mem.eql(u8, flag, "--system")) {
+                opts.system_prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tools")) {
+                opts.enable_tools = true;
+            } else if (std.mem.eql(u8, flag, "--demo-tools")) {
+                opts.demo_tools = true;
+                opts.enable_tools = true;
+            } else if (std.mem.eql(u8, flag, "--quant")) {
+                opts.quant = try parseQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--kv-quant")) {
+                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--max-tokens")) {
+                const raw = try nextValue(args, &i);
+                opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--max-context")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.max_context_tokens = val;
+            } else if (std.mem.eql(u8, flag, "--sparse-recall-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidArgument;
+                if (val > photon.MAX_SPARSE_RECALL_K) return error.InvalidArgument;
+                opts.sparse_recall_k = val;
+            } else if (std.mem.eql(u8, flag, "--seed")) {
+                const raw = try nextValue(args, &i);
+                opts.seed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
+            } else if (std.mem.eql(u8, flag, "--temp")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val < 0.0) return error.InvalidArgument;
+                opts.temperature = val;
+            } else if (std.mem.eql(u8, flag, "--top-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.top_k = val;
+            } else if (std.mem.eql(u8, flag, "--top-p")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val <= 0.0 or val > 1.0) return error.InvalidArgument;
+                opts.top_p = val;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        opts.model_path = model_path orelse return error.MissingArgument;
+        _ = opts.samplingConfig() catch return error.InvalidArgument;
+        return .{ .chat = opts };
+    }
 
     return error.UnknownCommand;
 }
@@ -348,30 +487,36 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract inspect --model <path.rfrt>
         \\  refract generate --model <path.rfrt> --prompt <text> [options]
         \\  refract parity --model <path.rfrt> --prompt <text> [options]
+        \\  refract serve --model <path.rfrt> [options]
+        \\  refract chat --model <path.rfrt> [options]
         \\
         \\Generate options:
-        \\  --tokenizer <path/to/tokenizer.json>   Hugging Face BPE tokenizer (required when vocab_size != 259)
+        \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
         \\  --image <path>                         Input image (repeatable; PNG/JPEG/HEIC/WebP via Apple ImageIO)
         \\  --mode <recgen|hiergen|hiergen-meta>   Decoding mode (default: recgen)
         \\  --backend <metal|cpu>                  Execution backend (default: metal)
-        \\  --quant <f32|i8|i8-nax16>              Weight precision on Metal (default: i8-nax16 on M5+, else i8; f32 on CPU)
-        \\  --kv-quant <f32|i8>                    Coarse encoder KV cache precision on Metal (default: i8; f32 on CPU)
+        \\  --quant <f32|i8|i8-nax16>              Weight precision on Metal (default: i8-nax16 on M5+, else i8)
+        \\  --kv-quant <f32|i8>                    Encoder KV cache precision on Metal (default: i8; f32 on CPU)
         \\  --max-tokens <N>                       Maximum generated tokens (default: 64)
-        \\  --release-lower-encoders               Physically release lower-encoder (& vision) KV & weights (default ON in recgen)
+        \\  --release-lower-encoders               Release lower-encoder (& vision) KV & weights (default ON in recgen)
         \\  --keep-lower-encoders                  Retain lower-encoder (& vision) weights/KV during recgen decode
-        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (default: model config; 0=off, 1..64; built-in H=16 halo)
-        \\  --seed <S>                             Deterministic sampler seed (default: 0)
-        \\  --temp <T>                             Sampling temperature; 0 = greedy (default: 0)
-        \\  --top-k <K>                            Top-k cutoff (requires K >= 1)
-        \\  --top-p <P>                            Nucleus threshold in (0, 1]
-        \\  --stats                                Print counters, latency/throughput, and memory residency
+        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse recall top-K (0=off, 1..64)
+        \\  --seed <S> / --temp <T> / --top-k <K> / --top-p <P> / --stats
         \\
         \\Parity options:
-        \\  --tokenizer <path/to/tokenizer.json>   Hugging Face BPE tokenizer (required when vocab_size != 259)
-        \\  --mode <hiergen|hiergen-meta|recgen>   Decoding mode (default: hiergen)
-        \\  --max-tokens <N>                       Tokens to compare CPU vs Metal (default: 16)
-        \\  --release-lower-encoders               Test physical lower-encoder release on CPU & Metal (recgen only)
-        \\  --sparse-recall-k <K>                  Override Lightning-Indexer sparse fine-block recall top-K (0=off, 1..64; built-in H=16 halo)
+        \\  --tokenizer <path> --mode <hiergen|hiergen-meta|recgen> --max-tokens <N>
+        \\  --release-lower-encoders --sparse-recall-k <K>
+        \\
+        \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling):
+        \\  --tokenizer <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
+        \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
+        \\  --max-concurrency <N> --max-context <N> --prefix-cache-entries <N>
+        \\  --keep-lower-encoders (default ON) --sparse-recall-k <K>
+        \\
+        \\Chat options (Interactive REPL & --demo-tools):
+        \\  --tokenizer <path> --system <text> --tools --demo-tools
+        \\  --quant <f32|i8|i8-nax16> --kv-quant <f32|i8> --max-tokens <N> --max-context <N>
+        \\  --seed <S> --temp <T> --top-k <K> --top-p <P>
         \\
     , .{build_options.refract_version});
 }
@@ -1413,6 +1558,168 @@ pub fn runParity(allocator: std.mem.Allocator, io: Io, opts: ParityOpts, out: *I
     return parityFromReaderWithTokenizer(allocator, &reader, &tok, opts, out);
 }
 
+fn defaultModelIdFromPath(path: []const u8) []const u8 {
+    const base = std.fs.path.basename(path);
+    if (std.mem.endsWith(u8, base, ".rfrt") and base.len > 5) {
+        return base[0 .. base.len - 5];
+    }
+    return if (base.len > 0) base else "refract-local";
+}
+
+pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
+    // Use thread-safe malloc-backed allocator so per-request memory is reclaimed immediately.
+    const alloc = std.heap.c_allocator;
+
+    var reader = try model.CheckpointReader.openFile(alloc, Io.Dir.cwd(), io, opts.model_path);
+    defer reader.deinit();
+
+    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, reader.meta().vocab_size, out);
+    defer tok.deinit();
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    const effective_quant: metal.photon_weights.WeightPrecision = opts.quant orelse
+        if (device.info.supports_apple10 and device.info.supports_metal4) .i8_row_f16 else .i8_row;
+    const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
+
+    var weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(alloc, &device, &reader, .{
+        .precision = effective_quant,
+    });
+    defer weights.deinit();
+
+    var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8())
+        try metal.int8_kernels.Int8KernelLib.init(&device)
+    else
+        null;
+    defer if (int8_lib) |*ik| ik.deinit();
+
+    const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
+    const max_ctx = @max(opts.max_context_tokens, @as(usize, reader.meta().max_seq_len));
+
+    var srv = try serve.RefractServer.init(alloc, io, &device, &kernels, &weights, &tok, .{
+        .host = opts.host,
+        .port = opts.port,
+        .model_id = model_id,
+        .max_concurrency = opts.max_concurrency,
+        .max_context_tokens = max_ctx,
+        .kv_precision = effective_kv_quant,
+        .sparse_recall_top_k_override = opts.sparse_recall_k,
+        .retain_encoder_for_multiturn = opts.keep_lower_encoders,
+        .prefix_cache = .{ .max_entries = opts.prefix_cache_entries },
+        .borrowed_int8_kernels = if (int8_lib) |*ik| ik else null,
+    });
+    defer srv.deinit();
+
+    serve.server.installSignalHandlers();
+    try srv.startBackground();
+
+    try out.print(
+        "Refract Server listening on http://{s}:{d} (model={s}, quant={s}, kv_quant={s}, max_concurrency={d}, prefix_cache={d}, device={s})\n",
+        .{
+            opts.host,
+            srv.boundPort(),
+            model_id,
+            effective_quant.name(),
+            effective_kv_quant.name(),
+            opts.max_concurrency,
+            opts.prefix_cache_entries,
+            device.info.name(),
+        },
+    );
+    try out.flush();
+
+    while (!serve.server.signalStopRequested() and !srv.stopping.load(.acquire)) {
+        io.sleep(.fromMilliseconds(50), .awake) catch break;
+    }
+
+    try out.print("Refract Server shutting down...\n", .{});
+    try out.flush();
+    srv.stop();
+}
+
+pub fn runChat(io: Io, opts: ChatOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    var reader = try model.CheckpointReader.openFile(alloc, Io.Dir.cwd(), io, opts.model_path);
+    defer reader.deinit();
+
+    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, reader.meta().vocab_size, out);
+    defer tok.deinit();
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    var kernels = try metal.PhotonKernelLib.init(&device);
+    defer kernels.deinit();
+
+    const effective_quant: metal.photon_weights.WeightPrecision = opts.quant orelse
+        if (device.info.supports_apple10 and device.info.supports_metal4) .i8_row_f16 else .i8_row;
+    const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
+
+    var weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(alloc, &device, &reader, .{
+        .precision = effective_quant,
+    });
+    defer weights.deinit();
+
+    var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8())
+        try metal.int8_kernels.Int8KernelLib.init(&device)
+    else
+        null;
+    defer if (int8_lib) |*ik| ik.deinit();
+
+    var vocab_table = try serve.VocabByteTable.init(alloc, &tok);
+    defer vocab_table.deinit();
+
+    var prefix_cache = serve.CoarsePrefixCache.init(alloc, .{});
+    defer prefix_cache.deinit();
+
+    const sampling = try opts.samplingConfig();
+    const max_ctx = @max(opts.max_context_tokens, @as(usize, reader.meta().max_seq_len));
+    const mode: generation.GenerationMode = if (weights.config.num_levels == 1 and weights.config.d_0_enc != weights.config.d0Dec())
+        .hier_gen
+    else
+        .rec_gen;
+
+    var session = try metal.MetalSession.initWithKvPrecision(
+        alloc,
+        &device,
+        &kernels,
+        if (int8_lib) |*ik| ik else null,
+        &weights,
+        .{
+            .mode = mode,
+            .max_context_tokens = max_ctx,
+            .eos_token_id = vocab_table.specials.primaryStopTokenId(),
+            .ignore_eos = false,
+            .retain_encoder_for_multiturn = true,
+            .sparse_recall_top_k_override = opts.sparse_recall_k,
+            .sampling = sampling,
+        },
+        effective_kv_quant,
+    );
+    defer session.deinit();
+
+    if (opts.demo_tools) {
+        _ = try serve.runDemoToolsWorkflow(
+            alloc,
+            io,
+            &session,
+            &tok,
+            &vocab_table,
+            &prefix_cache,
+            opts.system_prompt,
+            opts.max_tokens,
+            out,
+        );
+    } else {
+        try serve.runInteractiveRepl(alloc, io, &session, &tok, &vocab_table, &prefix_cache, opts, out);
+    }
+}
+
 pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writer) !void {
     switch (cmd) {
         .help => try printUsage(out),
@@ -1423,5 +1730,7 @@ pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writ
         .parity => |opts| {
             _ = try runParity(allocator, io, opts, out);
         },
+        .serve => |opts| try runServe(io, opts, out),
+        .chat => |opts| try runChat(io, opts, out),
     }
 }

@@ -702,6 +702,18 @@ pub const BpeTokenizer = struct {
         return self.is_special[id];
     }
 
+    /// Looks up the exact token ID for an added token or literal vocabulary piece.
+    pub fn lookupTokenId(self: *const BpeTokenizer, text: []const u8) ?u32 {
+        if (text.len == 0) return null;
+        for (self.added_tokens) |tok| {
+            if (std.mem.eql(u8, tok.content, text)) return tok.id;
+        }
+        for (self.pieces, 0..) |piece, idx| {
+            if (std.mem.eql(u8, piece, text)) return @intCast(idx);
+        }
+        return null;
+    }
+
     pub fn tokenPiece(self: *const BpeTokenizer, id: u32) TokenizerError![]const u8 {
         if (id >= self.pieces.len) return error.TokenIdOutOfRange;
         return self.pieces[id];
