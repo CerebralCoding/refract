@@ -3,6 +3,7 @@
 **Hardware:** Apple M5 Max (`Apple10`, Metal 4, `107.52 GiB` recommended max working set, `80.64 GiB` max single `MTLBuffer`)  
 **Toolchain:** Pure Zig `0.17.1` + Metal 4 (`-std=metal4.0`, Mach-O `minos 26.0`, `-Doptimize=ReleaseFast`) + native Apple frameworks only  
 **Raw JSON:** [m5_max_longctx_splitk.json](results/m5_max_longctx_splitk.json) (`is_synthetic_fixture = false`, `live_buffers_at_teardown = 0`)  
+**`SmolPHOTON-3B` (`1K–16K` NIAH + `32K` Speed + Live Serving PoC):** [SMOLLM3_3B.md](SMOLLM3_3B.md) / [m5_max_smollm3_3b.json](results/m5_max_smollm3_3b.json)  
 **Reproduce:** `zig build bench -Doptimize=ReleaseFast -- --longctx --json benchmarks/results/m5_max_longctx_splitk.json`
 
 > **Scope & Fairness Notice:**

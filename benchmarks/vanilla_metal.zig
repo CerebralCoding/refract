@@ -1880,7 +1880,8 @@ pub const VanillaMetalBatch = struct {
             }
             enc.memoryBarrier();
 
-            // 2. Concurrent per-session RoPE + KV cache append
+            // 2. Concurrent per-session RoPE (skipped on NoPE layers) + KV cache append
+            const apply_rope = cfg.layerUsesRope(li);
             for (sessions, 0..) |sess, b| {
                 const pos = sess.kv_cache.len;
                 const kv_bufs = try sess.kv_cache.layerBuffers(li);
@@ -1889,41 +1890,73 @@ pub const VanillaMetalBatch = struct {
                 const v_b = BufferSlice.at(&self.arena, self.layout.v + @as(u64, @intCast(b * kv_dim)) * @sizeOf(f32));
 
                 if (kv_bufs.precision == .i8) {
-                    try self.kernels.encodeRopeQkKvAppendI8(
-                        enc,
-                        q_b,
-                        k_b,
-                        v_b,
-                        kv_bufs.k_cache,
-                        kv_bufs.v_cache,
-                        kv_bufs.k_scales.?,
-                        kv_bufs.v_scales.?,
-                        1,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                        pos,
-                        pos,
-                        kv_bufs.max_seq,
-                        cfg.rope_theta,
-                    );
+                    if (apply_rope) {
+                        try self.kernels.encodeRopeQkKvAppendI8(
+                            enc,
+                            q_b,
+                            k_b,
+                            v_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            kv_bufs.k_scales.?,
+                            kv_bufs.v_scales.?,
+                            1,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                            pos,
+                            kv_bufs.max_seq,
+                            cfg.rope_theta,
+                        );
+                    } else {
+                        try self.kernels.encodeKvCacheAppendI8(
+                            enc,
+                            k_b,
+                            v_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            kv_bufs.k_scales.?,
+                            kv_bufs.v_scales.?,
+                            1,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                            kv_bufs.max_seq,
+                        );
+                    }
                 } else {
-                    try self.kernels.encodeRopeQkKvAppend(
-                        enc,
-                        q_b,
-                        k_b,
-                        v_b,
-                        kv_bufs.k_cache,
-                        kv_bufs.v_cache,
-                        1,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                        pos,
-                        pos,
-                        kv_bufs.max_seq,
-                        cfg.rope_theta,
-                    );
+                    if (apply_rope) {
+                        try self.kernels.encodeRopeQkKvAppend(
+                            enc,
+                            q_b,
+                            k_b,
+                            v_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            1,
+                            cfg.n_heads,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                            pos,
+                            kv_bufs.max_seq,
+                            cfg.rope_theta,
+                        );
+                    } else {
+                        try self.kernels.encodeKvCacheAppend(
+                            enc,
+                            k_b,
+                            v_b,
+                            kv_bufs.k_cache,
+                            kv_bufs.v_cache,
+                            1,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            pos,
+                            kv_bufs.max_seq,
+                        );
+                    }
                 }
             }
             enc.memoryBarrier();

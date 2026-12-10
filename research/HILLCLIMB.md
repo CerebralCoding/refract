@@ -733,3 +733,22 @@ Resumed `SmolPHOTON-1.7B` from its `6.95M`-tok `T = 512` baseline (`smolphoton-1
   - Standalone `refract parity --mode recgen`: **PASS** `4.148e-5` (`K=0`, `5`-tok) & **`4.768e-5`** (`K=4`, `179`-tok `>W=128`, `16/16`, `0` lower disp., `-1,912.8 MB` release).
   - Default out-of-the-box `refract generate --stats` (`i8-nax16` + `kv-i8` + lower release, `1,805.6 MB` GPU, `0` lower disp.): verbatim passcode recall at **`2,529` tok** (`K7M4Q9.`, `535.1 tok/s`), **`3,883` tok** (`M9D5T2.`, `540.9 tok/s`), and **`7,499` tok** (`H8R3N6.`, `28,723 tok/s` prefill, **`534.2 tok/s`** decode), vs total miss under `--sparse-recall-k 0`.
 
+---
+
+## 19. Flagship `SmolPHOTON-3B` (`SmolLM3-3B`, `64K` Native Context) & Live Serving PoC (`TRAIN-SMOLLM3-3B`)
+
+Converted and distilled Apache-2.0 `HuggingFaceTB/SmolLM3-3B` (`3,075,098,624` params, `36L` `3:1` NoPE, `D=2048`, `d_ff=11008`, `16:4` GQA, `head_dim=128`, `V=128,256`, `64K` native context) into zero-drop `36L` (`9L/stack` U-Net) **`SmolPHOTON-3B`** (`zig-out/models/smolphoton-3b.rfrt`, `RFRT v1`, `VALID`, `is_synthetic_fixture=false`, `13,750,182,496 B` = `13.75 GB`, `3,437,539,332` params, SHA-256 `1d46edcbcd91037c9eb238e612989661d0ab4b8f756e5d52a2ace8fae0454f5b`; full report [benchmarks/SMOLLM3_3B.md](../benchmarks/SMOLLM3_3B.md), raw JSON [m5_max_smollm3_3b.json](../benchmarks/results/m5_max_smollm3_3b.json)):
+
+- **BF16-NAX Distillation (`T=2,048, B=1`, `10.13M` cum. tok, `< 82 GiB` peak UMA, frozen `128K` vocab):**
+  - Stage 0 (`450` steps = `921K` tok, `997 tok/s`, `77.47 GiB`): FP32 `val_ppl_64` `221,196.6 -> 5,086.3` (`val_lrec=0.0036`, `100%` `RecGen` agree).
+  - Stage 1 (`4,500` steps = `9.21M` tok, `914 tok/s`, `81.96 GiB`, `60%` FineWeb-Edu + `20%` disjoint needles `ans_w=25x` + `20%` disjoint ChatML/tools, `topk64`, JEPA/EMA `0.996`, `RecGen p=0.30`): monotonic `val_ppl_64` `5,086.3 -> 310.6 -> 268.4 -> 226.1 -> 121.1 -> 109.6 -> 95.3 -> 82.1 -> 76.6 ->` **`76.655`** (teacher `24.804`); `val_ppl_512 = 43.514` (`K=4`) / `45.176` (`K=0`) / `57.880` (`conv[1]=0`, **`+33.02%`** coarse gain; teacher `9.912`); **`100.0%` `192`-tok `RecGen` agreement** on BOTH `5`-tok (`KL=0.0000`) & `160`-tok (`KL=0.0047`, `first_div=null`, `cos_dist=0.0000`) prompts; `T=512` 64-trial needle `95.31%` hit / `3.212` PPL / `76.37%` tok / `23.44%` full.
+- **`1K–16K` NIAH (`8×` Extrap.), Multi-Needle & Long-Doc PPL (Exact FP32, `0` Lower Dispatches):**
+  - `1K / 2K / 4K / 8K / 16K` NIAH: **`55.0% / 65.0% / 45.0% / 40.0% / 35.0%`** `full_exact` (`100% / 100% / 95% / 90% / 85%` hit; `16K` `8.34` PPL / `65.5%` tok vs `K=0` `0.0%` everywhere & Vanilla `SmolLM3-3B` `85%/80%/85%/75%/90%`).
+  - `2K` 2-Fact Multi-Needle: **`75.0%` `both_full`** (`100%` `both_hit`, **`1.094` PPL**, `97.1%` tok vs Vanilla `87.5%` / `1.109` PPL; `K=0` `0.0%`); `4K` Multi-Needle `18.8%` `both_hit` / `0.0%` `both_full`.
+  - Long-Doc PPL (`16K` span): strictly monotonic **`38.923 -> 37.882 -> 37.494 -> 37.311`** (`1K -> 8K`, `-1.28` to `-1.44` vs `K=0`, vs Vanilla `8.080 -> 6.385`).
+- **Parity, Speed & Live Serving PoC (`i8-nax16` + `kv-i8`, Apple M5 Max):**
+  - Standalone `refract parity --mode recgen --release-lower-encoders`: **PASS** `4.196e-5` (`K=0`, `5`-tok) & **`5.341e-5`** (`K=4`, `158`-tok `>W=128`, `16/16`, `0` lower disp., `-3.68 GB` released).
+  - Fair Split-K / Batched-NAX Vanilla `SmolLM3-3B` parity PASS (`5.591e-5` Split-K, `0.000e0` `c=4` batched). Single-stream `64 -> 32K`: `SmolPHOTON-3B` holds flat **`285 -> 272 tok/s`** (`K=0`) / **`277 -> 259 tok/s`** (`K=4`) vs Vanilla `117.3 -> 30.1 tok/s` (**`9.02×` / `8.61×`** faster `32K` decode, `57.6×–57.9×` faster prefill, `44.6×–50.8×` smaller KV). Batched NAX `c = 16` at `8K`: **`2,746.6` (`2,831.1` `f=4`) `K=0` / `2,548.5` (`2,613.8` `f=4`) `K=4`** vs Vanilla `127.7 tok/s` (**`21.51×` / `19.96×`** faster, scaling to **`4,276.8 / 3,908.7 tok/s`** at `c = 32` in `4.97–5.12 GiB`).
+  - Live `refract serve` + `refract chat --demo-tools` verified end-to-end: streaming SSE factual chat (`"The capital is the city of Paris."`, clean `<|im_end|>` stop), autonomous `tool_choice: "auto"` (`get_utc_time`) and constrained `tool_choice: "required"` (`calculate`) OpenAI `tool_calls`, and Turn 2 `role: "tool"` coarse prefix-cache hits (`cached_tokens = 128–192`).
+
+

@@ -447,6 +447,7 @@ pub fn main(init: std.process.Init) !void {
     var eval_skip_niah = false;
     var eval_skip_multi = false;
     var eval_skip_ppl = false;
+    var eval_include_16k = false;
     var eval_trials_per_cell: usize = 4;
     var eval_multi_trials: usize = 16;
     var merge_json_inputs: std.ArrayList([]const u8) = .empty;
@@ -504,6 +505,8 @@ pub fn main(init: std.process.Init) !void {
             eval_skip_multi = true;
         } else if (std.mem.eql(u8, arg, "--skip-ppl")) {
             eval_skip_ppl = true;
+        } else if (std.mem.eql(u8, arg, "--include-16k")) {
+            eval_include_16k = true;
         } else if (std.mem.eql(u8, arg, "--trials-per-cell")) {
             const raw = args_it.next() orelse return error.InvalidArgument;
             eval_trials_per_cell = try std.fmt.parseInt(usize, raw, 10);
@@ -561,6 +564,7 @@ pub fn main(init: std.process.Init) !void {
             .skip_niah = eval_skip_niah,
             .skip_multi = eval_skip_multi,
             .skip_ppl = eval_skip_ppl,
+            .include_16k = eval_include_16k,
             .trials_per_cell = eval_trials_per_cell,
             .multi_trials = eval_multi_trials,
         });

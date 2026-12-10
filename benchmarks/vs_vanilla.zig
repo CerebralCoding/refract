@@ -70,6 +70,14 @@ const ALL_SCALES = [_]ScaleSpec{
         .hf_dir = "zig-out/hf-cache/SmolLM2-1.7B",
         .photon_ckpt = "zig-out/models/smolphoton-1.7b.rfrt",
     },
+    .{
+        .id = "3b",
+        .label = "3B",
+        .vanilla_name = "SmolLM3-3B",
+        .photon_name = "SmolPHOTON-3B",
+        .hf_dir = "zig-out/hf-cache/SmolLM3-3B",
+        .photon_ckpt = "zig-out/models/smolphoton-3b.rfrt",
+    },
 };
 
 pub const Options = struct {
@@ -557,32 +565,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         return;
     }
 
-    // Load shared WikiText-2 validation tokens once using SmolLM2-135M tokenizer (all SmolLM2 share identical 49,152 BPE vocab).
     const num_threads = conversion.teacher.defaultThreadCount(16);
-    var shared_hf_dir = try std.Io.Dir.cwd().openDir(io, ALL_SCALES[0].hf_dir, .{});
-    defer shared_hf_dir.close(io);
-    var shared_tok = try model.BpeTokenizer.openFile(allocator, shared_hf_dir, io, "tokenizer.json");
-    defer shared_tok.deinit();
-
-    const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &shared_tok, num_threads);
-    defer allocator.free(val_tokens);
-    std.debug.print("\nLoaded held-out WikiText-2 validation split ({s}): {d} tokens\n", .{ VAL_CORPUS_DIR, val_tokens.len });
-
-    const val_win_64 = try conversion.buildPackedWindows(allocator, val_tokens, 64, 64, 32);
-    defer allocator.free(val_win_64);
-    const val_win_512 = try conversion.buildPackedWindows(allocator, val_tokens, 512, 512, 0);
-    defer allocator.free(val_win_512);
-    const unified_tok = model.Tokenizer{ .bpe = shared_tok };
-    var needle_set = try conversion.metal_distill.buildNeedleTrials(
-        allocator,
-        &unified_tok,
-        val_tokens,
-        NEEDLE_TRIALS,
-        NEEDLE_SEQ_LEN,
-        NEEDLE_EVAL_SEED,
-        true,
-    );
-    defer needle_set.deinit();
 
     // -----------------------------------------------------------------------
     // Step 2: Serialized Warm Speed & Memory Matrix + Text Samples per Scale
@@ -599,6 +582,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         defer hf_dir.close(io);
         var tok = try model.BpeTokenizer.openFile(allocator, hf_dir, io, "tokenizer.json");
         defer tok.deinit();
+
+        const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &tok, num_threads);
+        defer allocator.free(val_tokens);
+        const val_win_64 = try conversion.buildPackedWindows(allocator, val_tokens, 64, 64, 32);
+        defer allocator.free(val_win_64);
+        const val_win_512 = try conversion.buildPackedWindows(allocator, val_tokens, 512, 512, 0);
+        defer allocator.free(val_win_512);
+        const unified_tok = model.Tokenizer{ .bpe = tok };
+        var needle_set = try conversion.metal_distill.buildNeedleTrials(
+            allocator,
+            &unified_tok,
+            val_tokens,
+            NEEDLE_TRIALS,
+            NEEDLE_SEQ_LEN,
+            NEEDLE_EVAL_SEED,
+            true,
+        );
+        defer needle_set.deinit();
+        std.debug.print("  Loaded held-out WikiText-2 val split ({s}, vocab={d}): {d} tokens\n", .{ VAL_CORPUS_DIR, tok.vocabSize(), val_tokens.len });
 
         // 2a. Exact FP32 Quality & 64-Trial Needle on Vanilla SmolLM2 (GPU-accelerated exact FP32)
         if (!opts.skip_quality) {
@@ -1301,22 +1303,8 @@ pub fn runLongCtx(allocator: std.mem.Allocator, io: std.Io, opts: LongCtxOptions
         opts.scale_filter,
     });
 
-    // Load held-out WikiText-2 validation tokens once and build a deterministic 65,536+ token pool.
     const num_threads = conversion.teacher.defaultThreadCount(16);
-    var shared_hf_dir = try std.Io.Dir.cwd().openDir(io, ALL_SCALES[0].hf_dir, .{});
-    defer shared_hf_dir.close(io);
-    var shared_tok = try model.BpeTokenizer.openFile(allocator, shared_hf_dir, io, "tokenizer.json");
-    defer shared_tok.deinit();
-
-    const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &shared_tok, num_threads);
-    defer allocator.free(val_tokens);
     const pool_len = @max(opts.max_ctx + 4096, 70000);
-    const prompt_pool = try buildTiledPromptPool(allocator, val_tokens, pool_len);
-    defer allocator.free(prompt_pool);
-    std.debug.print("Loaded WikiText-2 val split ({d} tokens) -> deterministic prompt pool ({d} tokens)\n\n", .{
-        val_tokens.len,
-        prompt_pool.len,
-    });
 
     var parity_rows: std.ArrayList(ParityGateResult) = .empty;
     defer parity_rows.deinit(allocator);
@@ -1335,6 +1323,15 @@ pub fn runLongCtx(allocator: std.mem.Allocator, io: std.Io, opts: LongCtxOptions
     });
     for (ALL_SCALES) |spec| {
         if (!scaleSelected(opts.scale_filter, spec)) continue;
+        var p_hf_dir = try std.Io.Dir.cwd().openDir(io, spec.hf_dir, .{});
+        defer p_hf_dir.close(io);
+        var p_tok = try model.BpeTokenizer.openFile(allocator, p_hf_dir, io, "tokenizer.json");
+        defer p_tok.deinit();
+        const p_val = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &p_tok, num_threads);
+        defer allocator.free(p_val);
+        const p_pool = try buildTiledPromptPool(allocator, p_val, LONGCTX_PARITY_PROMPT_LEN + 64);
+        defer allocator.free(p_pool);
+
         const res = try vanilla_metal.verifyCpuVsMetalParity(
             allocator,
             io,
@@ -1342,7 +1339,7 @@ pub fn runLongCtx(allocator: std.mem.Allocator, io: std.Io, opts: LongCtxOptions
             &kernels,
             spec.vanilla_name,
             spec.hf_dir,
-            prompt_pool[0..LONGCTX_PARITY_PROMPT_LEN],
+            p_pool[0..LONGCTX_PARITY_PROMPT_LEN],
             PARITY_DECODE_TOKENS,
             PARITY_TOL,
         );
@@ -1377,7 +1374,7 @@ pub fn runLongCtx(allocator: std.mem.Allocator, io: std.Io, opts: LongCtxOptions
         opts.max_ctx,
         GEN_TOKENS,
     });
-    std.debug.print("Note: >8K exceeds SmolLM2's native 8K RoPE training window and measures strictly hardware speed & memory scaling.\n", .{});
+    std.debug.print("Note: >8K exceeds SmolLM2's native 8K RoPE window (SmolLM3-3B is native 64K); sweep measures hardware speed & memory scaling.\n", .{});
 
     for (ALL_SCALES) |spec| {
         if (!scaleSelected(opts.scale_filter, spec)) continue;
@@ -1386,6 +1383,15 @@ pub fn runLongCtx(allocator: std.mem.Allocator, io: std.Io, opts: LongCtxOptions
             spec.vanilla_name,
             spec.photon_name,
         });
+
+        var s_hf_dir = try std.Io.Dir.cwd().openDir(io, spec.hf_dir, .{});
+        defer s_hf_dir.close(io);
+        var s_tok = try model.BpeTokenizer.openFile(allocator, s_hf_dir, io, "tokenizer.json");
+        defer s_tok.deinit();
+        const s_val = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &s_tok, num_threads);
+        defer allocator.free(s_val);
+        const prompt_pool = try buildTiledPromptPool(allocator, s_val, pool_len);
+        defer allocator.free(prompt_pool);
 
         // 2a. Vanilla SmolLM2 (i8-nax16 + kv-i8 + Split-K FlashDecoding)
         const live_v_before = device.accounting.live_buffer_count;
@@ -1489,6 +1495,15 @@ pub fn runLongCtx(allocator: std.mem.Allocator, io: std.Io, opts: LongCtxOptions
             if (std.mem.eql(u8, opts.scale_filter, "all") and std.mem.eql(u8, spec.id, "135m")) continue;
 
             std.debug.print("\n================ Concurrency Scale {s} (ctx=8,192) ================\n", .{spec.label});
+
+            var c_hf_dir = try std.Io.Dir.cwd().openDir(io, spec.hf_dir, .{});
+            defer c_hf_dir.close(io);
+            var c_tok = try model.BpeTokenizer.openFile(allocator, c_hf_dir, io, "tokenizer.json");
+            defer c_tok.deinit();
+            const c_val = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &c_tok, num_threads);
+            defer allocator.free(c_val);
+            const prompt_pool = try buildTiledPromptPool(allocator, c_val, LONGCTX_CONC_MAX_SEQ + 4096);
+            defer allocator.free(prompt_pool);
 
             // Vanilla concurrency
             const live_vc_before = device.accounting.live_buffer_count;

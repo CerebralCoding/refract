@@ -22,9 +22,11 @@ const MultiNeedleTrial = conversion.metal_distill.MultiNeedleTrial;
 const VAL_CORPUS_DIR = "zig-out/hf-cache/wikitext2-full";
 
 pub const NIAH_LENGTHS = [_]usize{ 1024, 2048, 4096, 8192 };
+pub const NIAH_LENGTHS_16K = [_]usize{ 1024, 2048, 4096, 8192, 16384 };
 pub const NIAH_DEPTHS = [_]usize{ 10, 30, 50, 70, 90 };
 pub const MULTI_LENGTHS = [_]usize{ 2048, 4096 };
 pub const PPL_LENGTHS = [_]usize{ 1024, 2048, 4096 };
+pub const PPL_LENGTHS_16K = [_]usize{ 1024, 2048, 4096, 8192 };
 pub const PPL_TOTAL_TOKENS: usize = 16384;
 
 pub const NIAH_SEED_BASE: u64 = 0x71E2_2A00_0000_0001;
@@ -64,6 +66,14 @@ const ALL_SCALES = [_]ScaleSpec{
         .hf_dir = "zig-out/hf-cache/SmolLM2-1.7B",
         .photon_ckpt = "zig-out/models/smolphoton-1.7b.rfrt",
     },
+    .{
+        .id = "3b",
+        .label = "3B",
+        .vanilla_name = "SmolLM3-3B",
+        .photon_name = "SmolPHOTON-3B",
+        .hf_dir = "zig-out/hf-cache/SmolLM3-3B",
+        .photon_ckpt = "zig-out/models/smolphoton-3b.rfrt",
+    },
 };
 
 pub const Options = struct {
@@ -76,6 +86,7 @@ pub const Options = struct {
     skip_niah: bool = false,
     skip_multi: bool = false,
     skip_ppl: bool = false,
+    include_16k: bool = false,
     trials_per_cell: usize = 4,
     multi_trials: usize = 16,
 };
@@ -710,85 +721,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         opts.multi_trials,
     });
 
-    // Load held-out WikiText-2 validation split once using shared SmolLM2 BPE tokenizer.
     const num_threads = conversion.teacher.defaultThreadCount(16);
-    var shared_hf_dir = try std.Io.Dir.cwd().openDir(io, ALL_SCALES[0].hf_dir, .{});
-    defer shared_hf_dir.close(io);
-    var shared_tok = try model.BpeTokenizer.openFile(allocator, shared_hf_dir, io, "tokenizer.json");
-    defer shared_tok.deinit();
-
-    const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &shared_tok, num_threads);
-    defer allocator.free(val_tokens);
-    std.debug.print("Loaded held-out WikiText-2 validation split ({s}): {d} tokens\n\n", .{ VAL_CORPUS_DIR, val_tokens.len });
-
-    const unified_tok = model.Tokenizer{ .bpe = shared_tok };
-
-    // Build deterministic NIAH grid (4 lengths x 5 depths) once so EVERY model sees identical trials!
-    const num_cells = NIAH_LENGTHS.len * NIAH_DEPTHS.len;
-    var niah_grid: [num_cells]conversion.metal_distill.NiahTrialSet = undefined;
-    var niah_grid_init: usize = 0;
-    defer {
-        for (niah_grid[0..niah_grid_init]) |*ns| ns.deinit();
-    }
-    if (!opts.skip_niah) {
-        for (NIAH_LENGTHS, 0..) |seq_len, li| {
-            for (NIAH_DEPTHS, 0..) |depth_pct, di| {
-                const cell_idx = li * NIAH_DEPTHS.len + di;
-                const cell_seed = NIAH_SEED_BASE + @as(u64, @intCast(seq_len)) * 1000 + @as(u64, @intCast(depth_pct));
-                niah_grid[cell_idx] = try conversion.metal_distill.buildNiahDepthTrials(
-                    allocator,
-                    &unified_tok,
-                    val_tokens,
-                    seq_len,
-                    depth_pct,
-                    opts.trials_per_cell,
-                    128,
-                    16,
-                    cell_seed,
-                    true,
-                );
-                niah_grid_init += 1;
-            }
-        }
-    }
-
-    // Build deterministic Multi-Needle sets (2K & 4K) once.
-    var multi_sets: [MULTI_LENGTHS.len]conversion.metal_distill.MultiNeedleTrialSet = undefined;
-    var multi_init: usize = 0;
-    defer {
-        for (multi_sets[0..multi_init]) |*ms| ms.deinit();
-    }
-    if (!opts.skip_multi) {
-        for (MULTI_LENGTHS, 0..) |seq_len, mi| {
-            const seed = MULTI_SEED_BASE + @as(u64, @intCast(seq_len));
-            multi_sets[mi] = try conversion.metal_distill.buildMultiNeedleTrials(
-                allocator,
-                &unified_tok,
-                val_tokens,
-                seq_len,
-                opts.multi_trials,
-                128,
-                16,
-                seed,
-                true,
-            );
-            multi_init += 1;
-        }
-    }
-
-    // Build contiguous Long-Doc PPL windows on the exact same 16,384-token held-out span.
-    const ppl_span = val_tokens[0..@min(PPL_TOTAL_TOKENS, val_tokens.len)];
-    var ppl_windows: [PPL_LENGTHS.len][]const []const u32 = undefined;
-    var ppl_init: usize = 0;
-    defer {
-        for (ppl_windows[0..ppl_init]) |ws| allocator.free(ws);
-    }
-    if (!opts.skip_ppl) {
-        for (PPL_LENGTHS, 0..) |seq_len, pi| {
-            ppl_windows[pi] = try conversion.buildPackedWindows(allocator, ppl_span, seq_len, seq_len, 0);
-            ppl_init += 1;
-        }
-    }
+    const active_niah_lengths: []const usize = if (opts.include_16k) &NIAH_LENGTHS_16K else &NIAH_LENGTHS;
+    const active_ppl_lengths: []const usize = if (opts.include_16k) &PPL_LENGTHS_16K else &PPL_LENGTHS;
+    const max_ppl_len: usize = if (opts.include_16k) 16384 else 4096;
 
     var niah_cells: std.ArrayList(NiahCellRow) = .empty;
     defer niah_cells.deinit(allocator);
@@ -798,6 +734,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     defer multi_rows.deinit(allocator);
     var ppl_rows: std.ArrayList(LongDocPplRow) = .empty;
     defer ppl_rows.deinit(allocator);
+    var last_val_tokens_loaded: usize = 0;
 
     for (ALL_SCALES) |spec| {
         if (!scaleSelected(opts.scale_filter, spec)) continue;
@@ -810,8 +747,93 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
             photon_label,
         });
 
+        var scale_hf_dir = try std.Io.Dir.cwd().openDir(io, spec.hf_dir, .{});
+        defer scale_hf_dir.close(io);
+        var scale_tok = try model.BpeTokenizer.openFile(allocator, scale_hf_dir, io, "tokenizer.json");
+        defer scale_tok.deinit();
+
+        const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &scale_tok, num_threads);
+        defer allocator.free(val_tokens);
+        last_val_tokens_loaded = val_tokens.len;
+        std.debug.print("Loaded held-out WikiText-2 validation split ({s}, vocab={d}): {d} tokens\n\n", .{
+            VAL_CORPUS_DIR,
+            scale_tok.vocabSize(),
+            val_tokens.len,
+        });
+
+        const unified_tok = model.Tokenizer{ .bpe = scale_tok };
+
+        // Build deterministic NIAH grid (lengths x 5 depths) so Vanilla and PHOTON see identical trials!
+        const num_cells = active_niah_lengths.len * NIAH_DEPTHS.len;
+        const niah_grid = try allocator.alloc(conversion.metal_distill.NiahTrialSet, num_cells);
+        var niah_grid_init: usize = 0;
+        defer {
+            for (niah_grid[0..niah_grid_init]) |*ns| ns.deinit();
+            allocator.free(niah_grid);
+        }
+        if (!opts.skip_niah) {
+            for (active_niah_lengths, 0..) |seq_len, li| {
+                for (NIAH_DEPTHS, 0..) |depth_pct, di| {
+                    const cell_idx = li * NIAH_DEPTHS.len + di;
+                    const cell_seed = NIAH_SEED_BASE + @as(u64, @intCast(seq_len)) * 1000 + @as(u64, @intCast(depth_pct));
+                    niah_grid[cell_idx] = try conversion.metal_distill.buildNiahDepthTrials(
+                        allocator,
+                        &unified_tok,
+                        val_tokens,
+                        seq_len,
+                        depth_pct,
+                        opts.trials_per_cell,
+                        128,
+                        16,
+                        cell_seed,
+                        true,
+                    );
+                    niah_grid_init += 1;
+                }
+            }
+        }
+
+        // Build deterministic Multi-Needle sets (2K & 4K).
+        var multi_sets: [MULTI_LENGTHS.len]conversion.metal_distill.MultiNeedleTrialSet = undefined;
+        var multi_init: usize = 0;
+        defer {
+            for (multi_sets[0..multi_init]) |*ms| ms.deinit();
+        }
+        if (!opts.skip_multi) {
+            for (MULTI_LENGTHS, 0..) |seq_len, mi| {
+                const seed = MULTI_SEED_BASE + @as(u64, @intCast(seq_len));
+                multi_sets[mi] = try conversion.metal_distill.buildMultiNeedleTrials(
+                    allocator,
+                    &unified_tok,
+                    val_tokens,
+                    seq_len,
+                    opts.multi_trials,
+                    128,
+                    16,
+                    seed,
+                    true,
+                );
+                multi_init += 1;
+            }
+        }
+
+        // Build contiguous Long-Doc PPL windows on the exact same 16,384-token held-out span.
+        const ppl_span = val_tokens[0..@min(PPL_TOTAL_TOKENS, val_tokens.len)];
+        const ppl_windows = try allocator.alloc([]const []const u32, active_ppl_lengths.len);
+        var ppl_init: usize = 0;
+        defer {
+            for (ppl_windows[0..ppl_init]) |ws| allocator.free(ws);
+            allocator.free(ppl_windows);
+        }
+        if (!opts.skip_ppl) {
+            for (active_ppl_lengths, 0..) |seq_len, pi| {
+                ppl_windows[pi] = try conversion.buildPackedWindows(allocator, ppl_span, seq_len, seq_len, 0);
+                ppl_init += 1;
+            }
+        }
+
         // ---------------------------------------------------------------
-        // 1. Vanilla SmolLM2 (Exact FP32)
+        // 1. Vanilla Teacher (Exact FP32)
         // ---------------------------------------------------------------
         if (!opts.skip_vanilla) {
             const live_before = device.accounting.live_buffer_count;
@@ -821,7 +843,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
 
                 if (!opts.skip_niah) {
                     std.debug.print("  [Vanilla {s} NIAH Grid (Exact FP32)]\n", .{spec.vanilla_name});
-                    for (NIAH_LENGTHS, 0..) |seq_len, li| {
+                    for (active_niah_lengths, 0..) |seq_len, li| {
                         const start_idx = niah_cells.items.len;
                         for (NIAH_DEPTHS, 0..) |depth_pct, di| {
                             const cell_idx = li * NIAH_DEPTHS.len + di;
@@ -839,7 +861,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                         }
                         const sum_row = summarizeNiahLength(niah_cells.items[start_idx..]);
                         try niah_summaries.append(allocator, sum_row);
-                        std.debug.print("    len={d:4}: ppl={d:7.3} tok_exact={d:5.1}% full_exact={d:5.1}% | depths(10/30/50/70/90 full%): {d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}\n", .{
+                        std.debug.print("    len={d:5}: ppl={d:7.3} tok_exact={d:5.1}% full_exact={d:5.1}% | depths(10/30/50/70/90 full%): {d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}\n", .{
                             seq_len,
                             sum_row.needle_ppl,
                             sum_row.tok_exact_acc * 100.0,
@@ -871,9 +893,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
 
                 if (!opts.skip_ppl) {
                     std.debug.print("  [Vanilla {s} Long-Doc PPL (Exact FP32, {d} tok span)]\n", .{ spec.vanilla_name, ppl_span.len });
-                    var ppl_sess = try VanillaMetalSession.init(allocator, &device, &kernels, null, &vw, 4096, .f32, .{ .mode = .greedy });
+                    var ppl_sess = try VanillaMetalSession.init(allocator, &device, &kernels, null, &vw, max_ppl_len, .f32, .{ .mode = .greedy });
                     defer ppl_sess.deinit();
-                    for (PPL_LENGTHS, 0..) |seq_len, pi| {
+                    for (active_ppl_lengths, 0..) |seq_len, pi| {
                         const res = try ppl_sess.evalWindowsPplMetal(ppl_windows[pi]);
                         const prow = LongDocPplRow{
                             .scale = spec.label,
@@ -887,7 +909,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                             .perplexity = res.perplexity,
                         };
                         try ppl_rows.append(allocator, prow);
-                        std.debug.print("    T={d:4} ({d:2} win, {d:5} tgt): nll={d:.4} ppl={d:.3}\n", .{
+                        std.debug.print("    T={d:5} ({d:2} win, {d:5} tgt): nll={d:.4} ppl={d:.3}\n", .{
                             seq_len,
                             prow.num_windows,
                             prow.total_targets,
@@ -917,7 +939,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                     for ([_]u32{ 4, 0 }) |k_val| {
                         if (!opts.skip_niah) {
                             std.debug.print("  [{s} K={d} NIAH Grid (FP32 RecGen + lower release)]\n", .{ photon_label, k_val });
-                            for (NIAH_LENGTHS, 0..) |seq_len, li| {
+                            for (active_niah_lengths, 0..) |seq_len, li| {
                                 const start_idx = niah_cells.items.len;
                                 for (NIAH_DEPTHS, 0..) |depth_pct, di| {
                                     const cell_idx = li * NIAH_DEPTHS.len + di;
@@ -937,7 +959,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                                 }
                                 const sum_row = summarizeNiahLength(niah_cells.items[start_idx..]);
                                 try niah_summaries.append(allocator, sum_row);
-                                std.debug.print("    len={d:4}: hit={d:5.1}% ppl={d:7.3} tok_exact={d:5.1}% full_exact={d:5.1}% lower_disp={d} | depths(10/30/50/70/90 full%): {d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}\n", .{
+                                std.debug.print("    len={d:5}: hit={d:5.1}% ppl={d:7.3} tok_exact={d:5.1}% full_exact={d:5.1}% lower_disp={d} | depths(10/30/50/70/90 full%): {d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}/{d:4.0}\n", .{
                                     seq_len,
                                     (sum_row.routing_hit_rate orelse 0.0) * 100.0,
                                     sum_row.needle_ppl,
@@ -983,7 +1005,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                     }
                 }
 
-                // 2b. Long-Document Perplexity (T = 1024, 2048, 4096) via exact FP32 MetalDistillEngine
+                // 2b. Long-Document Perplexity (T = 1024..4096 [..16384]) via exact FP32 MetalDistillEngine
                 if (!opts.skip_ppl) {
                     var loaded_w = try refract.generation.weights_io.loadWeightsFromReader(allocator, &reader);
                     defer loaded_w.deinit();
@@ -1003,7 +1025,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                     const loss_cfg = photon.LossConfig{ .alpha = 0.25, .stop_grad_target = true };
                     for ([_]u32{ 4, 0 }) |k_val| {
                         std.debug.print("  [{s} K={d} Long-Doc PPL (Exact FP32, {d} tok span)]\n", .{ photon_label, k_val, ppl_span.len });
-                        for (PPL_LENGTHS, 0..) |seq_len, pi| {
+                        for (active_ppl_lengths, 0..) |seq_len, pi| {
                             const res = try eval_eng.evalWindowsMetalWithRecall(ppl_windows[pi], loss_cfg, 1, false, k_val);
                             const prow = LongDocPplRow{
                                 .scale = spec.label,
@@ -1017,7 +1039,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                                 .perplexity = res.perplexity,
                             };
                             try ppl_rows.append(allocator, prow);
-                            std.debug.print("    T={d:4} ({d:2} win, {d:5} tgt): nll={d:.4} ppl={d:.3}\n", .{
+                            std.debug.print("    T={d:5} ({d:2} win, {d:5} tgt): nll={d:.4} ppl={d:.3}\n", .{
                                 seq_len,
                                 prow.num_windows,
                                 prow.total_targets,
@@ -1049,7 +1071,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
             .device_name = device.info.name(),
             .highest_apple_family = device.info.highest_apple_family,
             .val_corpus_dir = VAL_CORPUS_DIR,
-            .val_tokens_loaded = val_tokens.len,
+            .val_tokens_loaded = last_val_tokens_loaded,
             .niah_seed_base = NIAH_SEED_BASE,
             .multi_seed_base = MULTI_SEED_BASE,
             .trials_per_cell = opts.trials_per_cell,

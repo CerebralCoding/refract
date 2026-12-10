@@ -31,6 +31,8 @@ const ScaleSpec = struct {
     id: []const u8,
     label: []const u8,
     model_name: []const u8,
+    vanilla_name: []const u8,
+    hf_dir: []const u8,
     ckpt_path: []const u8,
 };
 
@@ -39,19 +41,33 @@ const ALL_SCALES = [_]ScaleSpec{
         .id = "135m",
         .label = "135M",
         .model_name = "SmolPHOTON-135M",
+        .vanilla_name = "SmolLM2-135M",
+        .hf_dir = "zig-out/hf-cache/SmolLM2-135M",
         .ckpt_path = "zig-out/models/smolphoton-135m.rfrt",
     },
     .{
         .id = "360m",
         .label = "360M",
         .model_name = "SmolPHOTON-360M",
+        .vanilla_name = "SmolLM2-360M",
+        .hf_dir = "zig-out/hf-cache/SmolLM2-360M",
         .ckpt_path = "zig-out/models/smolphoton-360m.rfrt",
     },
     .{
         .id = "1.7b",
         .label = "1.7B",
         .model_name = "SmolPHOTON-1.7B",
+        .vanilla_name = "SmolLM2-1.7B",
+        .hf_dir = "zig-out/hf-cache/SmolLM2-1.7B",
         .ckpt_path = "zig-out/models/smolphoton-1.7b.rfrt",
+    },
+    .{
+        .id = "3b",
+        .label = "3B",
+        .model_name = "SmolPHOTON-3B",
+        .vanilla_name = "SmolLM3-3B",
+        .hf_dir = "zig-out/hf-cache/SmolLM3-3B",
+        .ckpt_path = "zig-out/models/smolphoton-3b.rfrt",
     },
 };
 
@@ -649,15 +665,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         opts.precision.name(),
     });
 
-    // Load held-out WikiText-2 tokens
     const num_threads = conversion.teacher.defaultThreadCount(16);
-    var hf_dir = try std.Io.Dir.cwd().openDir(io, "zig-out/hf-cache/SmolLM2-135M", .{});
-    defer hf_dir.close(io);
-    var tok = try model.BpeTokenizer.openFile(allocator, hf_dir, io, "tokenizer.json");
-    defer tok.deinit();
-
-    const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &tok, num_threads);
-    defer allocator.free(val_tokens);
 
     var kernel_rows: []KernelBwRow = &.{};
     defer if (kernel_rows.len > 0) allocator.free(kernel_rows);
@@ -683,6 +691,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     std.debug.print("--- 2. Serialized Warm End-to-End Profile (RecGen + kv-i8 + lower release, gen=64) ---\n", .{});
     for (ALL_SCALES) |spec| {
         if (!scaleSelected(opts.scale_filter, spec.id)) continue;
+
+        var hf_dir = try std.Io.Dir.cwd().openDir(io, spec.hf_dir, .{});
+        defer hf_dir.close(io);
+        var tok = try model.BpeTokenizer.openFile(allocator, hf_dir, io, "tokenizer.json");
+        defer tok.deinit();
+        const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &tok, num_threads);
+        defer allocator.free(val_tokens);
 
         var reader = try model.CheckpointReader.openFile(allocator, std.Io.Dir.cwd(), io, spec.ckpt_path);
         defer reader.deinit();
@@ -1058,6 +1073,7 @@ fn runVanillaBatchRow(
     kernels: *const PhotonKernelLib,
     int8: *const Int8KernelLib,
     weights: *const vanilla_metal.VanillaMetalWeights,
+    spec: ScaleSpec,
     conc: usize,
     ctx_len: usize,
     fused_steps: usize,
@@ -1158,8 +1174,8 @@ fn runVanillaBatchRow(
 
         row = .{
             .engine = "vanilla_flat",
-            .scale = "1.7B",
-            .model_name = "SmolLM2-1.7B",
+            .scale = spec.label,
+            .model_name = spec.vanilla_name,
             .execution_mode = "batched_nax",
             .fused_greedy_steps = if (conc == 1) 1 else fused_steps,
             .staggered = false,
@@ -1206,15 +1222,7 @@ pub fn runBatch(allocator: std.mem.Allocator, io: std.Io, opts: BatchOptions) !v
         opts.precision.name(),
     });
 
-    // Load held-out WikiText-2 tokens
     const num_threads = conversion.teacher.defaultThreadCount(16);
-    var hf_dir = try std.Io.Dir.cwd().openDir(io, "zig-out/hf-cache/SmolLM2-135M", .{});
-    defer hf_dir.close(io);
-    var tok = try model.BpeTokenizer.openFile(allocator, hf_dir, io, "tokenizer.json");
-    defer tok.deinit();
-
-    const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &tok, num_threads);
-    defer allocator.free(val_tokens);
 
     var kernel_rows: []BatchKernelRow = &.{};
     defer if (kernel_rows.len > 0) allocator.free(kernel_rows);
@@ -1246,6 +1254,13 @@ pub fn runBatch(allocator: std.mem.Allocator, io: std.Io, opts: BatchOptions) !v
     std.debug.print("--- 2. SmolPHOTON True Weight-Sharing Batched M = c NAX Scaling (RecGen + i8-nax16 + kv-i8 + lower release, gen=64) ---\n", .{});
     for (ALL_SCALES) |spec| {
         if (!scaleSelected(opts.scale_filter, spec.id)) continue;
+
+        var hf_dir = try std.Io.Dir.cwd().openDir(io, spec.hf_dir, .{});
+        defer hf_dir.close(io);
+        var tok = try model.BpeTokenizer.openFile(allocator, hf_dir, io, "tokenizer.json");
+        defer tok.deinit();
+        const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &tok, num_threads);
+        defer allocator.free(val_tokens);
 
         var reader = try model.CheckpointReader.openFile(allocator, std.Io.Dir.cwd(), io, spec.ckpt_path);
         defer reader.deinit();
@@ -1317,107 +1332,88 @@ pub fn runBatch(allocator: std.mem.Allocator, io: std.Io, opts: BatchOptions) !v
         }
     }
 
-    if (!opts.skip_vanilla and (scaleSelected(opts.scale_filter, "1.7b"))) {
-        std.debug.print("\n--- 3. Fair Batched NAX + Split-K Vanilla SmolLM2-1.7B Parity Gate & Scaling (ctx=7936, kv-i8, gen=64) ---\n", .{});
+    if (!opts.skip_vanilla) {
+        for (ALL_SCALES) |spec| {
+            if (!scaleSelected(opts.scale_filter, spec.id)) continue;
+            if (!std.mem.eql(u8, spec.id, "1.7b") and !std.mem.eql(u8, spec.id, "3b")) continue;
 
-        // 3a. Mandatory FP32 Batched (c=4 mixed lengths) vs Solo parity gate on SmolLM2-135M (fast FP32 gate <= 1e-4, 16/16 tokens)
-        //     AND SmolLM2-1.7B i8-nax16 batched vs solo check!
-        {
-            var vw_f32 = try vanilla_metal.VanillaMetalWeights.uploadFromDir(allocator, io, &device, "zig-out/hf-cache/SmolLM2-135M", .f32);
-            defer vw_f32.deinit();
-            const mixed_prompts = [_][]const u32{
-                val_tokens[0..29],
-                val_tokens[64 .. 64 + 35],
-                val_tokens[128 .. 128 + 41],
-                val_tokens[192 .. 192 + 53],
-            };
-            const p_f32 = try vanilla_metal.verifyBatchedVsSoloParity(allocator, &device, &kernels, null, &vw_f32, &mixed_prompts, 16, .f32, 1e-4);
-            try vanilla_parity_rows.append(allocator, .{
-                .model_name = "SmolLM2-135M",
-                .quant = "f32",
-                .kv_quant = "f32",
-                .concurrency = p_f32.concurrency,
-                .decode_steps = p_f32.decode_steps,
-                .max_abs_diff = p_f32.max_abs_diff,
-                .tokens_matched = p_f32.tokens_matched,
-                .total_tokens = p_f32.total_tokens,
-                .live_buffers_after = p_f32.live_buffers_after_teardown,
-                .passed = p_f32.passed,
-            });
-            std.debug.print("  Vanilla Parity Gate (SmolLM2-135M f32, c=4 mixed): max_diff={e:.3} tokens={d}/{d} leaks={d} PASS={any}\n", .{
-                p_f32.max_abs_diff,
-                p_f32.tokens_matched,
-                p_f32.total_tokens,
-                p_f32.live_buffers_after_teardown,
-                p_f32.passed,
-            });
-            if (!p_f32.passed) return error.ParityGateFailed;
-        }
-        {
-            var vw_17b_f32 = try vanilla_metal.VanillaMetalWeights.uploadFromDir(allocator, io, &device, "zig-out/hf-cache/SmolLM2-1.7B", .f32);
-            defer vw_17b_f32.deinit();
-            const mixed_prompts = [_][]const u32{
-                val_tokens[0..29],
-                val_tokens[64 .. 64 + 35],
-                val_tokens[128 .. 128 + 41],
-                val_tokens[192 .. 192 + 53],
-            };
-            const p_17b = try vanilla_metal.verifyBatchedVsSoloParity(allocator, &device, &kernels, null, &vw_17b_f32, &mixed_prompts, 16, .f32, 1e-4);
-            try vanilla_parity_rows.append(allocator, .{
-                .model_name = "SmolLM2-1.7B",
-                .quant = "f32",
-                .kv_quant = "f32",
-                .concurrency = p_17b.concurrency,
-                .decode_steps = p_17b.decode_steps,
-                .max_abs_diff = p_17b.max_abs_diff,
-                .tokens_matched = p_17b.tokens_matched,
-                .total_tokens = p_17b.total_tokens,
-                .live_buffers_after = p_17b.live_buffers_after_teardown,
-                .passed = p_17b.passed,
-            });
-            std.debug.print("  Vanilla Parity Gate (SmolLM2-1.7B f32, c=4 mixed): max_diff={e:.3} tokens={d}/{d} leaks={d} PASS={any}\n", .{
-                p_17b.max_abs_diff,
-                p_17b.tokens_matched,
-                p_17b.total_tokens,
-                p_17b.live_buffers_after_teardown,
-                p_17b.passed,
-            });
-            if (!p_17b.passed) return error.ParityGateFailed;
-        }
+            var v_hf_dir = try std.Io.Dir.cwd().openDir(io, spec.hf_dir, .{});
+            defer v_hf_dir.close(io);
+            var v_tok = try model.BpeTokenizer.openFile(allocator, v_hf_dir, io, "tokenizer.json");
+            defer v_tok.deinit();
+            const val_tokens = try conversion.loadWikiTextSplitParallel(allocator, io, VAL_CORPUS_DIR, "val_", &v_tok, num_threads);
+            defer allocator.free(val_tokens);
 
-        // 3b. Fair Batched NAX + Split-K Vanilla SmolLM2-1.7B scaling (`c = 1, 2, 4, 8, 16` at `ctx = 7,936`)
-        var vw_17b = try vanilla_metal.VanillaMetalWeights.uploadFromDir(allocator, io, &device, "zig-out/hf-cache/SmolLM2-1.7B", opts.precision);
-        defer vw_17b.deinit();
+            std.debug.print("\n--- 3. Fair Batched NAX + Split-K Vanilla {s} Parity Gate & Scaling (ctx=7936, kv-i8, gen=64) ---\n", .{spec.vanilla_name});
 
-        // Warmup
-        _ = try runVanillaBatchRow(allocator, &device, &kernels, &int8, &vw_17b, 2, 256, 1, val_tokens);
+            {
+                var vw_f32 = try vanilla_metal.VanillaMetalWeights.uploadFromDir(allocator, io, &device, spec.hf_dir, .f32);
+                defer vw_f32.deinit();
+                const mixed_prompts = [_][]const u32{
+                    val_tokens[0..29],
+                    val_tokens[64 .. 64 + 35],
+                    val_tokens[128 .. 128 + 41],
+                    val_tokens[192 .. 192 + 53],
+                };
+                const p_v = try vanilla_metal.verifyBatchedVsSoloParity(allocator, &device, &kernels, null, &vw_f32, &mixed_prompts, 16, .f32, 1e-4);
+                try vanilla_parity_rows.append(allocator, .{
+                    .model_name = spec.vanilla_name,
+                    .quant = "f32",
+                    .kv_quant = "f32",
+                    .concurrency = p_v.concurrency,
+                    .decode_steps = p_v.decode_steps,
+                    .max_abs_diff = p_v.max_abs_diff,
+                    .tokens_matched = p_v.tokens_matched,
+                    .total_tokens = p_v.total_tokens,
+                    .live_buffers_after = p_v.live_buffers_after_teardown,
+                    .passed = p_v.passed,
+                });
+                std.debug.print("  Vanilla Parity Gate ({s} f32, c=4 mixed): max_diff={e:.3} tokens={d}/{d} leaks={d} PASS={any}\n", .{
+                    spec.vanilla_name,
+                    p_v.max_abs_diff,
+                    p_v.tokens_matched,
+                    p_v.total_tokens,
+                    p_v.live_buffers_after_teardown,
+                    p_v.passed,
+                });
+                if (!p_v.passed) return error.ParityGateFailed;
+            }
 
-        for ([_]usize{ 1, 2, 4, 8, 16 }) |c| {
-            const row = try runVanillaBatchRow(allocator, &device, &kernels, &int8, &vw_17b, c, 7936, 1, val_tokens);
-            try batch_rows.append(allocator, row);
-            std.debug.print("  Vanilla-1.7B    K=0 ctx=7936 c={d:2} [f=1]: agg={d:8.1} tok/s | per_req={d:6.1} tok/s | itl p50={d:5.2} p95={d:5.2}ms | gpu={d:6.2}ms kv={d:7.1}MB drv={d:.2}GiB\n", .{
-                row.concurrency,
-                row.aggregate_decode_tok_s,
-                row.mean_per_request_decode_tok_s,
-                row.itl_p50_ms,
-                row.itl_p95_ms,
-                row.decode_gpu_ms,
-                row.total_kv_allocated_mb,
-                row.driver_allocated_gib,
-            });
-        }
-        for ([_]usize{ 8, 16 }) |c| {
-            const row = try runVanillaBatchRow(allocator, &device, &kernels, &int8, &vw_17b, c, 7936, 4, val_tokens);
-            try batch_rows.append(allocator, row);
-            std.debug.print("  Vanilla-1.7B    K=0 ctx=7936 c={d:2} [f=4]: agg={d:8.1} tok/s | per_req={d:6.1} tok/s | gpu={d:6.2}ms cbs={d:2} kv={d:7.1}MB drv={d:.2}GiB\n", .{
-                row.concurrency,
-                row.aggregate_decode_tok_s,
-                row.mean_per_request_decode_tok_s,
-                row.decode_gpu_ms,
-                row.decode_cbs,
-                row.total_kv_allocated_mb,
-                row.driver_allocated_gib,
-            });
+            var vw = try vanilla_metal.VanillaMetalWeights.uploadFromDir(allocator, io, &device, spec.hf_dir, opts.precision);
+            defer vw.deinit();
+
+            // Warmup
+            _ = try runVanillaBatchRow(allocator, &device, &kernels, &int8, &vw, spec, 2, 256, 1, val_tokens);
+
+            for ([_]usize{ 1, 2, 4, 8, 16 }) |c| {
+                const row = try runVanillaBatchRow(allocator, &device, &kernels, &int8, &vw, spec, c, 7936, 1, val_tokens);
+                try batch_rows.append(allocator, row);
+                std.debug.print("  Vanilla-{s:4}   K=0 ctx=7936 c={d:2} [f=1]: agg={d:8.1} tok/s | per_req={d:6.1} tok/s | itl p50={d:5.2} p95={d:5.2}ms | gpu={d:6.2}ms kv={d:7.1}MB drv={d:.2}GiB\n", .{
+                    spec.label,
+                    row.concurrency,
+                    row.aggregate_decode_tok_s,
+                    row.mean_per_request_decode_tok_s,
+                    row.itl_p50_ms,
+                    row.itl_p95_ms,
+                    row.decode_gpu_ms,
+                    row.total_kv_allocated_mb,
+                    row.driver_allocated_gib,
+                });
+            }
+            for ([_]usize{ 8, 16 }) |c| {
+                const row = try runVanillaBatchRow(allocator, &device, &kernels, &int8, &vw, spec, c, 7936, 4, val_tokens);
+                try batch_rows.append(allocator, row);
+                std.debug.print("  Vanilla-{s:4}   K=0 ctx=7936 c={d:2} [f=4]: agg={d:8.1} tok/s | per_req={d:6.1} tok/s | gpu={d:6.2}ms cbs={d:2} kv={d:7.1}MB drv={d:.2}GiB\n", .{
+                    spec.label,
+                    row.concurrency,
+                    row.aggregate_decode_tok_s,
+                    row.mean_per_request_decode_tok_s,
+                    row.decode_gpu_ms,
+                    row.decode_cbs,
+                    row.total_kv_allocated_mb,
+                    row.driver_allocated_gib,
+                });
+            }
         }
     }
 
