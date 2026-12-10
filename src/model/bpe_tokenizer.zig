@@ -5,6 +5,8 @@ pub const TokenizerError = tokenizer_mod.TokenizerError;
 pub const SpecialTokens = tokenizer_mod.SpecialTokens;
 pub const EncodeOptions = tokenizer_mod.EncodeOptions;
 pub const DecodeOptions = tokenizer_mod.DecodeOptions;
+pub const PromptOrigin = tokenizer_mod.PromptOrigin;
+pub const PromptSpan = tokenizer_mod.PromptSpan;
 
 pub const BpeLoadError = error{
     InvalidJson,
@@ -744,36 +746,87 @@ pub const BpeTokenizer = struct {
             try ids.append(allocator, bos);
         }
 
-        if (self.added_tokens.len == 0) {
-            try self.encodePlainSegment(allocator, text, &ids, &work);
-        } else {
-            var seg_start: usize = 0;
-            var scan: usize = 0;
-            while (scan < text.len) {
-                if (!self.added_first_byte[text[scan]]) {
-                    scan += 1;
-                    continue;
-                }
-                var matched: ?AddedToken = null;
-                for (self.added_tokens) |tok| {
-                    if (std.mem.startsWith(u8, text[scan..], tok.content)) {
-                        matched = tok;
-                        break;
-                    }
-                }
-                if (matched) |tok| {
-                    if (scan > seg_start) {
-                        try self.encodePlainSegment(allocator, text[seg_start..scan], &ids, &work);
-                    }
-                    try ids.append(allocator, tok.id);
-                    scan += tok.content.len;
-                    seg_start = scan;
-                } else {
-                    scan += 1;
-                }
+        try self.encodeWithAddedTokens(allocator, text, &ids, &work);
+
+        if (opts.add_eos) {
+            const eos = self.specials.eos_id orelse return error.MissingSpecialToken;
+            try ids.append(allocator, eos);
+        }
+
+        return ids.toOwnedSlice(allocator);
+    }
+
+    /// Encodes `text` strictly through byte-level BPE without matching any special
+    /// or added control tokens.
+    pub fn encodeNoSpecial(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+    ) (TokenizerError || std.mem.Allocator.Error)![]u32 {
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(allocator);
+
+        var work: std.ArrayList(u32) = .empty;
+        defer work.deinit(allocator);
+
+        try self.encodePlainSegment(allocator, text, &ids, &work);
+        return ids.toOwnedSlice(allocator);
+    }
+
+    /// Encodes `text` using byte-origin provenance `spans`. Adjacent spans sharing
+    /// special-token eligibility (`.template` vs non-`.template`) are coalesced so
+    /// template-emitted control tags match cleanly while `.input`/`.assistant` bytes
+    /// never activate special/added control tokens.
+    pub fn encodeWithSpans(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        spans: []const PromptSpan,
+        opts: EncodeOptions,
+    ) (TokenizerError || std.mem.Allocator.Error)![]u32 {
+        if (spans.len == 0) {
+            return self.encodeWithOptions(allocator, text, opts);
+        }
+
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(allocator);
+
+        var work: std.ArrayList(u32) = .empty;
+        defer work.deinit(allocator);
+
+        if (opts.add_bos) {
+            const bos = self.specials.bos_id orelse return error.MissingSpecialToken;
+            try ids.append(allocator, bos);
+        }
+
+        var idx: usize = 0;
+        while (idx < spans.len) {
+            const first = spans[idx];
+            if (first.start > text.len or first.len > text.len - first.start) {
+                return error.UnknownToken;
             }
-            if (seg_start < text.len) {
-                try self.encodePlainSegment(allocator, text[seg_start..], &ids, &work);
+            const allow_special = (first.origin == .template);
+            const run_start = first.start;
+            var run_end = first.start + first.len;
+            idx += 1;
+
+            while (idx < spans.len) {
+                const next = spans[idx];
+                if (next.start > text.len or next.len > text.len - next.start) {
+                    return error.UnknownToken;
+                }
+                if ((next.origin == .template) != allow_special or next.start != run_end) break;
+                run_end += next.len;
+                idx += 1;
+            }
+
+            if (run_end > run_start) {
+                const slice = text[run_start..run_end];
+                if (allow_special) {
+                    try self.encodeWithAddedTokens(allocator, slice, &ids, &work);
+                } else {
+                    try self.encodePlainSegment(allocator, slice, &ids, &work);
+                }
             }
         }
 
@@ -783,6 +836,47 @@ pub const BpeTokenizer = struct {
         }
 
         return ids.toOwnedSlice(allocator);
+    }
+
+    fn encodeWithAddedTokens(
+        self: *const BpeTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        ids: *std.ArrayList(u32),
+        work: *std.ArrayList(u32),
+    ) (TokenizerError || std.mem.Allocator.Error)!void {
+        if (self.added_tokens.len == 0) {
+            try self.encodePlainSegment(allocator, text, ids, work);
+            return;
+        }
+        var seg_start: usize = 0;
+        var scan: usize = 0;
+        while (scan < text.len) {
+            if (!self.added_first_byte[text[scan]]) {
+                scan += 1;
+                continue;
+            }
+            var matched: ?AddedToken = null;
+            for (self.added_tokens) |tok| {
+                if (std.mem.startsWith(u8, text[scan..], tok.content)) {
+                    matched = tok;
+                    break;
+                }
+            }
+            if (matched) |tok| {
+                if (scan > seg_start) {
+                    try self.encodePlainSegment(allocator, text[seg_start..scan], ids, work);
+                }
+                try ids.append(allocator, tok.id);
+                scan += tok.content.len;
+                seg_start = scan;
+            } else {
+                scan += 1;
+            }
+        }
+        if (seg_start < text.len) {
+            try self.encodePlainSegment(allocator, text[seg_start..], ids, work);
+        }
     }
 
     fn encodePlainSegment(

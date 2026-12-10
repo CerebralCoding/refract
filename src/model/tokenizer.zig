@@ -26,6 +26,22 @@ pub const EncodeOptions = struct {
     add_eos: bool = false,
 };
 
+/// Byte-origin provenance of rendered chat prompt text.
+/// Only `.template` bytes are permitted to activate special/added control tokens
+/// during span-aware tokenization, blocking prompt-injection from user/tool content.
+pub const PromptOrigin = enum {
+    template,
+    assistant,
+    input,
+};
+
+/// Contiguous byte range `[start .. start + len)` with uniform origin provenance.
+pub const PromptSpan = struct {
+    start: usize,
+    len: usize,
+    origin: PromptOrigin,
+};
+
 pub const DecodeOptions = struct {
     skip_special_tokens: bool = true,
 };
@@ -442,6 +458,37 @@ pub const Tokenizer = union(enum) {
             .byte => |b| b.encodeWithOptions(allocator, text, opts),
             .table => |*t| t.encodeWithOptions(allocator, text, opts),
             .bpe => |*b| b.encodeWithOptions(allocator, text, opts),
+        };
+    }
+
+    /// Encodes `text` without matching special/added control tokens so untrusted
+    /// user or tool text is always tokenized literally.
+    pub fn encodeNoSpecial(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+    ) (TokenizerError || std.mem.Allocator.Error)![]u32 {
+        return switch (self.*) {
+            .byte => |b| b.encodeWithOptions(allocator, text, .{}),
+            .table => |*t| t.encodeWithOptions(allocator, text, .{}),
+            .bpe => |*b| b.encodeNoSpecial(allocator, text),
+        };
+    }
+
+    /// Encodes `text` using byte-origin provenance spans: `.template` spans may
+    /// activate special/added control tokens, whereas `.input` and `.assistant`
+    /// spans are encoded literally without activating special tokens.
+    pub fn encodeWithSpans(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        spans: []const PromptSpan,
+        opts: EncodeOptions,
+    ) (TokenizerError || std.mem.Allocator.Error)![]u32 {
+        return switch (self.*) {
+            .byte => |b| b.encodeWithOptions(allocator, text, opts),
+            .table => |*t| t.encodeWithOptions(allocator, text, opts),
+            .bpe => |*b| b.encodeWithSpans(allocator, text, spans, opts),
         };
     }
 

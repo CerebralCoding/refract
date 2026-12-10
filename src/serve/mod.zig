@@ -1,3 +1,4 @@
+pub const jinja = @import("jinja.zig");
 pub const template = @import("template.zig");
 pub const tool_parser = @import("tool_parser.zig");
 pub const json_mask = @import("json_mask.zig");
@@ -5,6 +6,8 @@ pub const prefix_cache = @import("prefix_cache.zig");
 pub const server = @import("server.zig");
 pub const chat = @import("chat.zig");
 
+pub const Origin = template.Origin;
+pub const PromptSpan = template.PromptSpan;
 pub const Role = template.Role;
 pub const ContentPart = template.ContentPart;
 pub const ToolCall = template.ToolCall;
@@ -14,6 +17,12 @@ pub const ToolChoice = template.ToolChoice;
 pub const ResponseFormat = template.ResponseFormat;
 pub const SpecialTokenIds = template.SpecialTokenIds;
 pub const FormattedPrompt = template.FormattedPrompt;
+pub const ChatTemplate = template.ChatTemplate;
+pub const RenderChatOptions = template.RenderChatOptions;
+pub const renderChatPrompt = template.renderChatPrompt;
+pub const detectPromptOpenedThink = template.detectPromptOpenedThink;
+pub const detectPromptOpenedThinkWithSpans = template.detectPromptOpenedThinkWithSpans;
+pub const detectIncludeStubFilename = template.detectIncludeStubFilename;
 pub const formatChatPrompt = template.formatChatPrompt;
 pub const decodeBase64DataUri = template.decodeBase64DataUri;
 

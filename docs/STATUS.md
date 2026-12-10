@@ -60,7 +60,8 @@ All models below are exported locally via `refract-convert` or `refract-convert-
 2. **Long-Horizon `16K–64K` Retrieval Coverage:** Extend training context beyond `T=2,048` to close early-depth (`10%–30%`) `16K+` NIAH recall drop-offs.
 3. **Multimodal VLM Fine-Tuning:** Run frozen-ViT multimodal distillation on `SmolVLM-PHOTON-256M`/`500M` to upgrade them from zero-shot grafts to verified VQA/captioning models.
 4. **Serving & Tool-Calling Hardening:** Broaden ChatML/tool-calling distillation across diverse unseen tool schemas, expand OpenAI API coverage (additional parameters, concurrency controls, observability), and harden `refract serve` for sustained interactive workloads.
-5. **Pre-`1.0` Format & API Stabilization:** Freeze `RFRT` checkpoint metadata, CLI flags, and Zig library interfaces only after quality, multimodal, and serving tracks mature.
+5. **Linux/CUDA Backend & Multi-GPU Training:** Add a Linux/CUDA compute backend and multi-GPU training/distillation support while keeping core host modules (including the pure-Zig Jinja2 chat template engine in `src/serve/jinja.zig`) strictly platform-independent with zero Metal coupling.
+6. **Pre-`1.0` Format & API Stabilization:** Freeze `RFRT` checkpoint metadata, CLI flags, and Zig library interfaces only after quality, multimodal, and serving tracks mature.
 
 ---
 
