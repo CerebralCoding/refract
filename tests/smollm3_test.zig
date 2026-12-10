@@ -714,3 +714,162 @@ test "SMOLLM3-5: ChatML and XML tool-calling distillation sample generator sanit
     try testing.expect(saw_tool_call);
     try testing.expect(saw_tool_resp);
 }
+
+test "SMOLLM3-6: MetalTeacherRunner forwardBatchLogits and chunked forwardBatchTopK parity with total_rows > 512" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var train_kernels = try TrainKernelLib.init(&device);
+    defer train_kernels.deinit();
+    var photon_kernels = try PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var use_rope: [teacher.MAX_TEACHER_LAYERS]bool = @splat(true);
+        use_rope[1] = false; // 1 RoPE + 1 NoPE layer
+
+        const cfg = teacher.TeacherConfig{
+            .vocab_size = 64,
+            .d_model = 64,
+            .d_ff = 128,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .head_dim = 16,
+            .n_layers = 2,
+            .rope_theta = 5_000_000.0,
+            .norm_eps = 1e-6,
+            .max_position_embeddings = 1024,
+            .tie_word_embeddings = true,
+            .no_rope_layer_interval = 2,
+            .use_rope_layer = use_rope,
+        };
+        try cfg.validate();
+
+        var tw = try teacher.TeacherWeights.allocZeroed(allocator, cfg);
+        defer tw.deinit();
+
+        var rng = reference.DeterministicRng.init(20261213);
+        for (try tw.embed_tokens.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.05);
+        for (try tw.final_norm.asSliceMut(f32)) |*v| v.* = 1.0 + rng.nextNormal(0.02);
+        for (tw.layers) |*layer| {
+            for (try layer.attn_norm.asSliceMut(f32)) |*v| v.* = 1.0 + rng.nextNormal(0.02);
+            for (try layer.ffn_norm.asSliceMut(f32)) |*v| v.* = 1.0 + rng.nextNormal(0.02);
+            for (try layer.w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.04);
+            for (try layer.w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.04);
+            for (try layer.w_v.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.04);
+            for (try layer.w_o.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.04);
+            for (try layer.w_gate.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.04);
+            for (try layer.w_up.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.04);
+            for (try layer.w_down.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.04);
+        }
+
+        // B=2, T=300 => total_rows = 600 > TEACHER_TOPK_CHUNK_ROWS (512).
+        const seq_len: usize = 300;
+        var seq0: [seq_len]u32 = undefined;
+        var seq1: [seq_len]u32 = undefined;
+        for (0..seq_len) |i| {
+            seq0[i] = @intCast((i * 13 + 5) % cfg.vocab_size);
+            seq1[i] = @intCast((i * 29 + 17) % cfg.vocab_size);
+        }
+        const batch = [_][]const u32{ &seq0, &seq1 };
+
+        const cpu_logits = try allocator.alloc(f32, 2 * seq_len * cfg.vocab_size);
+        defer allocator.free(cpu_logits);
+        try teacher.forwardLogits(allocator, &tw, &seq0, cpu_logits[0 .. seq_len * cfg.vocab_size], 4);
+        try teacher.forwardLogits(allocator, &tw, &seq1, cpu_logits[seq_len * cfg.vocab_size ..], 4);
+
+        // 1. FP32 full logits + chunked top-K with total_rows = 600 > 512.
+        var tr_f32 = try metal_distill.MetalTeacherRunner.initWithPrecision(
+            allocator,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            null,
+            &tw,
+            .f32,
+        );
+        defer tr_f32.deinit();
+
+        const gpu_logits = try tr_f32.forwardBatchLogits(&batch);
+        try testing.expectEqual(2 * seq_len * cfg.vocab_size, gpu_logits.data.len);
+        for (gpu_logits.data) |v| try testing.expect(std.math.isFinite(v));
+        try testing.expect(maxAbsDiff(cpu_logits, gpu_logits.data) <= 1e-4);
+
+        const top_k: usize = 16;
+        const temp: f32 = 2.0;
+        const tk_f32 = try tr_f32.forwardBatchTopK(&batch, top_k, temp);
+        try testing.expectEqual(top_k, tk_f32.top_k);
+        try testing.expectEqual(2 * (seq_len - 1) * top_k, tk_f32.ids.data.len);
+        try testing.expectEqual(2 * (seq_len - 1) * top_k, tk_f32.probs.data.len);
+
+        // Spot-check packed Convention-P rows spanning both chunks (row 0, row 298, row 299, row 597).
+        const check_rows = [_]usize{ 0, 298, 299, 2 * (seq_len - 1) - 1 };
+        for (check_rows) |packed_r| {
+            const b = packed_r / (seq_len - 1);
+            const t = packed_r % (seq_len - 1);
+            const cpu_row = cpu_logits[(b * seq_len + t) * cfg.vocab_size ..][0..cfg.vocab_size];
+
+            var top_max: f32 = -std.math.inf(f32);
+            var min_top_logit: f32 = std.math.inf(f32);
+            for (0..top_k) |k| {
+                const tid = tk_f32.ids.data[packed_r * top_k + k];
+                try testing.expect(tid < cfg.vocab_size);
+                const z = cpu_row[tid];
+                top_max = @max(top_max, z / temp);
+                min_top_logit = @min(min_top_logit, z);
+            }
+            // Verify no un-selected vocab entry exceeds the smallest selected top-K logit.
+            var count_strictly_greater: usize = 0;
+            for (cpu_row) |z| {
+                if (z > min_top_logit + 2e-4) count_strictly_greater += 1;
+            }
+            try testing.expect(count_strictly_greater < top_k);
+
+            var sum_topk_e: f64 = 0.0;
+            for (0..top_k) |k| {
+                const tid = tk_f32.ids.data[packed_r * top_k + k];
+                sum_topk_e += @exp(@as(f64, (cpu_row[tid] / temp) - top_max));
+            }
+
+            var prob_sum: f64 = 0.0;
+            var prev_p: f32 = std.math.inf(f32);
+            for (0..top_k) |k| {
+                const idx = packed_r * top_k + k;
+                const tid = tk_f32.ids.data[idx];
+                const p = tk_f32.probs.data[idx];
+                try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= prev_p + 1e-5);
+                prev_p = p;
+                prob_sum += p;
+
+                const expected_p: f32 = @floatCast(@exp(@as(f64, (cpu_row[tid] / temp) - top_max)) / sum_topk_e);
+                try testing.expect(@abs(p - expected_p) <= 1e-4);
+            }
+            try testing.expect(@abs(prob_sum - 1.0) <= 1e-4);
+        }
+
+        // 2. BF16-NAX full logits + chunked top-K with total_rows = 600 > 512 (no arena overwrite / NaN).
+        if (train_kernels.hasBf16Nax()) {
+            var tr_bf16 = try metal_distill.MetalTeacherRunner.initWithPrecision(
+                allocator,
+                &device,
+                &train_kernels,
+                &photon_kernels,
+                null,
+                &tw,
+                .bf16_nax,
+            );
+            defer tr_bf16.deinit();
+
+            const bf16_logits = try tr_bf16.forwardBatchLogits(&batch);
+            try testing.expectEqual(2 * seq_len * cfg.vocab_size, bf16_logits.data.len);
+            for (bf16_logits.data) |v| try testing.expect(std.math.isFinite(v));
+
+            const tk_bf16 = try tr_bf16.forwardBatchTopK(&batch, top_k, temp);
+            try testing.expectEqual(2 * (seq_len - 1) * top_k, tk_bf16.probs.data.len);
+            for (tk_bf16.probs.data) |p| try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0001);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

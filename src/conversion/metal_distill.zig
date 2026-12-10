@@ -671,10 +671,7 @@ pub const MetalTeacherRunner = struct {
         const gate = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const up = self.act_arena.allocFloats(total_rows * cfg.d_ff);
         const ffn_hidden = self.act_arena.allocFloats(total_rows * cfg.d_ff);
-        const TEACHER_TOPK_CHUNK_ROWS: usize = 512;
-        const use_chunked_topk = (total_rows > TEACHER_TOPK_CHUNK_ROWS);
-        const logits_rows = if (use_chunked_topk) TEACHER_TOPK_CHUNK_ROWS else total_rows;
-        const logits = self.act_arena.allocFloats(logits_rows * cfg.vocab_size);
+        const logits = self.act_arena.allocFloats(total_rows * cfg.vocab_size);
         const attn_probs_tmp: ?SharedView = if (capture_ba)
             self.act_arena.allocFloats(batch_size * cfg.n_heads * (seq_len * (seq_len + 1) / 2))
         else
