@@ -495,7 +495,6 @@ pub const Int8KernelLib = struct {
     gemv_hint8_inline_f16in_f32: ?Pipeline,
     gemv_hint8_inline_add_residual_f32: ?Pipeline,
     gemv_hint8_inline_swiglu_f32: ?Pipeline,
-    matmul_i8_w8a8_nax_b256_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_layouts_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline,
     matmul_i8_hint8_inline_f32: ?Pipeline,
@@ -602,9 +601,6 @@ pub const Int8KernelLib = struct {
         var gemv_hint8_inline_swiglu_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_swiglu_f32");
         errdefer if (gemv_hint8_inline_swiglu_f32) |*p| p.deinit();
 
-        var matmul_i8_w8a8_nax_b256_f32: ?Pipeline = null;
-        errdefer if (matmul_i8_w8a8_nax_b256_f32) |*p| p.deinit();
-
         var matmul_i8_w8a8_nax_b256_layouts_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_b256_layouts_f32) |*p| p.deinit();
 
@@ -623,7 +619,6 @@ pub const Int8KernelLib = struct {
             matmul_i8_nax_f16_m16_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_m16_f32");
             matmul_i8_nax_f16_m32_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_m32_f32");
             cast_f32_to_f16 = try createOptionalPipeline(&library, "cast_f32_to_f16");
-            matmul_i8_w8a8_nax_b256_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_f32");
             matmul_i8_w8a8_nax_b256_layouts_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_layouts_f32");
             matmul_i8_w8a8_nax_b256_narrow_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_f32");
             matmul_i8_hint8_inline_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f32");
@@ -660,7 +655,6 @@ pub const Int8KernelLib = struct {
             .gemv_hint8_inline_f16in_f32 = gemv_hint8_inline_f16in_f32,
             .gemv_hint8_inline_add_residual_f32 = gemv_hint8_inline_add_residual_f32,
             .gemv_hint8_inline_swiglu_f32 = gemv_hint8_inline_swiglu_f32,
-            .matmul_i8_w8a8_nax_b256_f32 = matmul_i8_w8a8_nax_b256_f32,
             .matmul_i8_w8a8_nax_b256_layouts_f32 = matmul_i8_w8a8_nax_b256_layouts_f32,
             .matmul_i8_w8a8_nax_b256_narrow_f32 = matmul_i8_w8a8_nax_b256_narrow_f32,
             .matmul_i8_hint8_inline_f32 = matmul_i8_hint8_inline_f32,
@@ -674,7 +668,6 @@ pub const Int8KernelLib = struct {
         if (self.matmul_i8_hint8_inline_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_layouts_f32) |*p| p.deinit();
-        if (self.matmul_i8_w8a8_nax_b256_f32) |*p| p.deinit();
         if (self.gemv_hint8_inline_swiglu_f32) |*p| p.deinit();
         if (self.gemv_hint8_inline_add_residual_f32) |*p| p.deinit();
         if (self.gemv_hint8_inline_f16in_f32) |*p| p.deinit();
@@ -720,7 +713,7 @@ pub const Int8KernelLib = struct {
     pub fn hasW8A8Nax(self: *const Int8KernelLib) bool {
         return self.device_supports_nax and
             self.fwht_quantize_i8_b256_f32 != null and
-            (self.matmul_i8_w8a8_nax_b256_layouts_f32 != null or self.matmul_i8_w8a8_nax_b256_f32 != null);
+            self.matmul_i8_w8a8_nax_b256_layouts_f32 != null;
     }
 
     /// Returns true if the Layout-S (barrier-free per-SG) W8A8 NAX GEMM pipeline is available.
@@ -2048,27 +2041,6 @@ pub const Int8KernelLib = struct {
         );
     }
 
-    /// Encodes Layout-C (cooperative `execution_simdgroups<8>`) W8A8 Block-256 NAX GEMM (`64x128`).
-    pub fn encodeMatmulI8W8A8HadamardB256LayoutC(
-        self: *const Int8KernelLib,
-        enc: *ComputeEncoder,
-        x_i8: BufferSlice,
-        x_scales: BufferSlice,
-        w_i8: BufferSlice,
-        w_scales: BufferSlice,
-        bias: ?BufferSlice,
-        out_f32: BufferSlice,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) MetalError!void {
-        if (m == 0 or n == 0) return;
-        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
-        if (!self.device_supports_nax) return error.Metal4Unavailable;
-        const pipe = &(self.matmul_i8_w8a8_nax_b256_f32 orelse return error.Metal4Unavailable);
-        return encodeW8A8NaxGrid(pipe, 64, 128, 8, enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
-    }
-
     /// Encodes Layout-S (4 independent per-SG `32x64` tiles covering `64x128`, zero TG memory/barriers,
     /// `8x8` L2 swizzle) native `int8_t x int8_t -> int32_t` W8A8 Block-256 NAX GEMM.
     pub fn encodeMatmulI8W8A8HadamardB256LayoutS(
@@ -2163,7 +2135,7 @@ pub const Int8KernelLib = struct {
 
     /// Auto-routing native W8A8 Block-256 NAX GEMM:
     /// - `M < 64` -> Narrow Split-K (`16x64`, 4-SG Split-K)
-    /// - `M >= 64` -> Layout-S (`64x128`, 8 independent per-SG `16x64` tiles, zero per-block barriers)
+    /// - `M >= 64` -> Layout-S (`64x128`, 4 independent per-SG `32x64` tiles, zero per-block barriers)
     pub fn encodeMatmulI8W8A8HadamardB256(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -2181,10 +2153,7 @@ pub const Int8KernelLib = struct {
         if (m < 64 and self.matmul_i8_w8a8_nax_b256_narrow_f32 != null) {
             return self.encodeMatmulI8W8A8HadamardB256Narrow(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
         }
-        if (self.matmul_i8_w8a8_nax_b256_layouts_f32 != null) {
-            return self.encodeMatmulI8W8A8HadamardB256LayoutS(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
-        }
-        return self.encodeMatmulI8W8A8HadamardB256LayoutC(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+        return self.encodeMatmulI8W8A8HadamardB256LayoutS(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
     }
 
     /// Encodes zero-scratch inline-FWHT W8A8 NAX GEMM (`FP32` input -> in-TG FWHT+i8 -> NAX `int8xint8->int32`).

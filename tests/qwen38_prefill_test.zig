@@ -629,7 +629,7 @@ test "QWEN38-PREFILL-3: live Qwen/Qwen3.5-0.8B M=256 prefill parity (16/16 greed
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const q38p_path = "zig-out/models/qwen35-0.8b-photon-i8.q38p";
+    const q38p_path = "zig-out/models/qwen35-0.8b-hint8.rfrt";
     const tok_path = "zig-out/hf-cache/Qwen3.5-0.8B/tokenizer.json";
     std.Io.Dir.cwd().access(io, q38p_path, .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, tok_path, .{}) catch return error.SkipZigTest;

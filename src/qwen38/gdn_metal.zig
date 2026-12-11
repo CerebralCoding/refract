@@ -287,7 +287,7 @@ pub const Qwen38KernelLib = struct {
     update_block_bounds_q4: Pipeline,
     block_sparse_score_decode: Pipeline,
     block_sparse_score_prefill: Pipeline,
-    block_sparse_topk: Pipeline,
+    block_sparse_radix_topk: Pipeline,
     block_sparse_sdpa_decode_f32: Pipeline,
     block_sparse_sdpa_decode_i8: Pipeline,
     block_sparse_sdpa_decode_q4: Pipeline,
@@ -399,8 +399,8 @@ pub const Qwen38KernelLib = struct {
         var block_sparse_score_prefill = try library.createPipeline("qwen38_block_sparse_score_prefill");
         errdefer block_sparse_score_prefill.deinit();
 
-        var block_sparse_topk = try library.createPipeline("qwen38_block_sparse_topk");
-        errdefer block_sparse_topk.deinit();
+        var block_sparse_radix_topk = try library.createPipeline("qwen38_block_sparse_radix_topk");
+        errdefer block_sparse_radix_topk.deinit();
 
         var block_sparse_sdpa_decode_f32 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_f32");
         errdefer block_sparse_sdpa_decode_f32.deinit();
@@ -454,7 +454,7 @@ pub const Qwen38KernelLib = struct {
             .update_block_bounds_q4 = update_block_bounds_q4,
             .block_sparse_score_decode = block_sparse_score_decode,
             .block_sparse_score_prefill = block_sparse_score_prefill,
-            .block_sparse_topk = block_sparse_topk,
+            .block_sparse_radix_topk = block_sparse_radix_topk,
             .block_sparse_sdpa_decode_f32 = block_sparse_sdpa_decode_f32,
             .block_sparse_sdpa_decode_i8 = block_sparse_sdpa_decode_i8,
             .block_sparse_sdpa_decode_q4 = block_sparse_sdpa_decode_q4,
@@ -471,7 +471,7 @@ pub const Qwen38KernelLib = struct {
         self.block_sparse_sdpa_decode_q4.deinit();
         self.block_sparse_sdpa_decode_i8.deinit();
         self.block_sparse_sdpa_decode_f32.deinit();
-        self.block_sparse_topk.deinit();
+        self.block_sparse_radix_topk.deinit();
         self.block_sparse_score_prefill.deinit();
         self.block_sparse_score_decode.deinit();
         self.update_block_bounds_q4.deinit();
@@ -1547,7 +1547,7 @@ pub const Qwen38KernelLib = struct {
             enc.memoryBarrier();
         }
         try enc.dispatchThreadgroups(
-            &self.block_sparse_topk,
+            &self.block_sparse_radix_topk,
             .{ @intCast(n_heads), @intCast(q_len), 1 },
             .{ 256, 1, 1 },
             &.{ block_scores.binding(0), selected_blocks.binding(1), num_selected.binding(2) },
@@ -1611,7 +1611,7 @@ pub const Qwen38KernelLib = struct {
             enc.memoryBarrier();
         }
         try enc.dispatchThreadgroups(
-            &self.block_sparse_topk,
+            &self.block_sparse_radix_topk,
             .{ @intCast(n_heads), q_tiles, 1 },
             .{ 256, 1, 1 },
             &.{ block_scores.binding(0), selected_blocks.binding(1), num_selected.binding(2) },

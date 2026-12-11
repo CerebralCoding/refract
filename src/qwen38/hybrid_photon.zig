@@ -173,7 +173,7 @@ fn halfRoundUpCpu(x: f32) f16 {
 }
 
 /// CPU reference per-query-head Quest bounding-box block selector matching
-/// `qwen38_block_sparse_score_{decode,prefill}` + `qwen38_block_sparse_topk`.
+/// `qwen38_block_sparse_score_{decode,prefill}` + `qwen38_block_sparse_radix_topk`.
 /// `q_tile` has shape `[q_tile_len, n_heads, head_dim]`, `k_min`/`k_max` have shape
 /// `[num_blocks_total, head_dim]` for the KV head paired with query `head`.
 /// Writes strictly ascending selected block indices into `out_blocks` and returns count.
@@ -1824,23 +1824,6 @@ pub const Qwen38HybridPhotonSession = struct {
     w8a8_x_i8: ?Buffer = null,
     w8a8_x_scales: ?Buffer = null,
     hint8_x_rot: ?Buffer = null,
-
-    /// Backward-compatible initializer (ignores unused `host_embed_ref`; chunk mean now runs on GPU).
-    pub fn init(
-        allocator: std.mem.Allocator,
-        device: *Device,
-        photon_kernels: *const PhotonKernelLib,
-        qwen38_kernels: *const Qwen38KernelLib,
-        int8_kernels: ?*const Int8KernelLib,
-        weights: *const Qwen38MetalWeights,
-        coarse_weights: *const HybridCoarseMetalWeights,
-        host_embed_ref: []const f32,
-        hcfg: Qwen38HybridPhotonConfig,
-        max_seq: usize,
-    ) MetalRuntimeError!Qwen38HybridPhotonSession {
-        _ = host_embed_ref;
-        return initDirect(allocator, device, photon_kernels, qwen38_kernels, int8_kernels, weights, coarse_weights, hcfg, max_seq, 8);
-    }
 
     /// Direct-to-GPU initializer requiring zero CPU embedding table copy (ideal for 27B!).
     /// Defaults to `PREFILL_CHUNK_TOKENS = 256` macro-chunk prefill (`16` coarse chunks at once!).

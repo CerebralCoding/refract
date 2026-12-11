@@ -1393,8 +1393,6 @@ test "HINT8-2: Layout-S W8A8 NAX GEMM vs Layout-C and CPU FP64 oracle parity + 2
         defer allocator.free(bias);
         const ref_out = try allocator.alloc(f32, sh.m * sh.n);
         defer allocator.free(ref_out);
-        const out_c = try allocator.alloc(f32, sh.m * sh.n);
-        defer allocator.free(out_c);
         const out_s = try allocator.alloc(f32, sh.m * sh.n);
         defer allocator.free(out_s);
 
@@ -1418,8 +1416,6 @@ test "HINT8-2: Layout-S W8A8 NAX GEMM vs Layout-C and CPU FP64 oracle parity + 2
         defer x_s_buf.deinit();
         var b_buf = try allocAndUploadF32(&device, bias);
         defer b_buf.deinit();
-        var out_c_buf = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
-        defer out_c_buf.deinit();
         var out_s_buf = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
         defer out_s_buf.deinit();
 
@@ -1430,15 +1426,12 @@ test "HINT8-2: Layout-S W8A8 NAX GEMM vs Layout-C and CPU FP64 oracle parity + 2
         var enc = try cmd.beginComputeEncoder();
         try lib.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), sh.m, sh.k, int8.default_hadamard_seed);
         enc.memoryBarrier();
-        try lib.encodeMatmulI8W8A8HadamardB256LayoutC(&enc, BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_c_buf), sh.m, sh.n, sh.k);
         try lib.encodeMatmulI8W8A8HadamardB256LayoutS(&enc, BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_s_buf), sh.m, sh.n, sh.k);
         enc.end();
         _ = try cmd.commitAndWait(null, "hint8_2_layouts_parity");
 
-        try out_c_buf.readSlice(f32, out_c);
         try out_s_buf.readSlice(f32, out_s);
 
-        try testing.expect(maxAbsDiff(out_c, out_s) <= 1e-4);
         try testing.expect(relRmsError(ref_out, out_s) < 0.015);
         try testing.expect(cosineSimilarity(ref_out, out_s) > 0.9998);
     }
@@ -1464,22 +1457,6 @@ test "HINT8-2: Layout-S W8A8 NAX GEMM vs Layout-C and CPU FP64 oracle parity + 2
         const ops: u64 = 2 * @as(u64, sh.m) * @as(u64, sh.n) * @as(u64, sh.k);
         const bytes: u64 = @as(u64, sh.m) * sh.k + @as(u64, sh.n) * sh.k + @as(u64, sh.m) * sh.n * 4;
 
-        const res_c = try runBench(&device, struct {
-            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
-                try c.lib.encodeMatmulI8W8A8HadamardB256LayoutC(enc, c.x, c.xs, c.w, c.ws, null, c.out, c.m, c.n, c.k);
-            }
-        }.f, .{
-            .lib = &lib,
-            .x = BufferSlice.whole(&x_i8),
-            .xs = BufferSlice.whole(&x_s),
-            .w = BufferSlice.whole(&w_i8),
-            .ws = BufferSlice.whole(&w_s),
-            .out = BufferSlice.whole(&out_buf),
-            .m = sh.m,
-            .n = sh.n,
-            .k = sh.k,
-        }, ops, bytes, 4, 2, 9);
-
         const res_s = try runBench(&device, struct {
             fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
                 try c.lib.encodeMatmulI8W8A8HadamardB256LayoutS(enc, c.x, c.xs, c.w, c.ws, null, c.out, c.m, c.n, c.k);
@@ -1497,8 +1474,8 @@ test "HINT8-2: Layout-S W8A8 NAX GEMM vs Layout-C and CPU FP64 oracle parity + 2
         }, ops, bytes, 4, 2, 9);
 
         std.debug.print(
-            "\n[HINT8-2 {d}x{d}x{d}] Layout-C={d:.1}us ({d:.2} TOP/s) | Layout-S={d:.1}us ({d:.2} TOP/s, {d:.2}x)\n",
-            .{ sh.m, sh.n, sh.k, res_c.median_us, res_c.tops, res_s.median_us, res_s.tops, res_c.median_us / res_s.median_us },
+            "\n[HINT8-2 {d}x{d}x{d}] Layout-S={d:.1}us ({d:.2} TOP/s)\n",
+            .{ sh.m, sh.n, sh.k, res_s.median_us, res_s.tops },
         );
         try testing.expect(res_s.tops > 0.0);
     }
@@ -2048,23 +2025,63 @@ test "HINT8-5: Stacked QMV ([gate; up], [q; k; v], [qkv; z; a; b]) bit-exact par
         );
     }
 
-    // Part B: Live Qwen3.5-0.8B 16/16 greedy parity (when local checkpoint is present) + single-store VRAM check!
+    // Part B: Single-store VRAM replacement on synthetic non-HINT8 fixture + live Qwen3.5-0.8B HINT8 .rfrt check!
     {
+        // B1. Synthetic K=256 non-HINT8 upload -> prepareW8A8PrefillWeights replaces weights in-place (single-store VRAM).
+        const lt = try allocator.dupe(qwen38.LayerType, &.{ .linear_attention, .full_attention });
+        const syn_cfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = 64,
+            .hidden_size = 256,
+            .intermediate_size = 256,
+            .num_hidden_layers = 2,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 128,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .attn_output_gate = true,
+            .rope_theta = 10_000.0,
+            .partial_rotary_factor = 0.25,
+            .linear_num_key_heads = 4,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 64,
+            .linear_value_head_dim = 64,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 2,
+            .layer_types = lt,
+            .mtp_num_hidden_layers = 0,
+        };
+        var syn_host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, syn_cfg, 0xA850_2560);
+        defer syn_host.deinit();
+        var syn_w = try qwen38.Qwen38MetalWeights.uploadFromHost(allocator, &device, &syn_host, .i8, .private);
+        defer syn_w.deinit();
+        try testing.expect(!syn_w.hasHint8Weights());
+        const syn_before = device.accounting.totalAllocatedBytes();
+        try syn_w.prepareW8A8PrefillWeights(&device, &qwen38_lib);
+        const syn_after = device.accounting.totalAllocatedBytes();
+        try testing.expect(syn_w.hasHint8Weights());
+        try testing.expect(@as(f64, @floatFromInt(syn_after)) / @as(f64, @floatFromInt(syn_before)) < 1.15);
+
+        // B2. Live Qwen3.5-0.8B canonical HINT8 RFRT v1 checkpoint (direct load -> 0 ms prepareW8A8 + 16/16 greedy match).
         const io = testing.io;
-        const q38p_path = "zig-out/models/qwen35-0.8b-photon-i8.q38p";
+        const rfrt_path = "zig-out/models/qwen35-0.8b-hint8.rfrt";
         const tok_path = "zig-out/hf-cache/Qwen3.5-0.8B/tokenizer.json";
         const has_model = blk: {
-            std.Io.Dir.cwd().access(io, q38p_path, .{}) catch break :blk false;
+            std.Io.Dir.cwd().access(io, rfrt_path, .{}) catch break :blk false;
             std.Io.Dir.cwd().access(io, tok_path, .{}) catch break :blk false;
             break :blk true;
         };
         if (has_model) {
-            var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, q38p_path, .{
+            var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, rfrt_path, .{
                 .verify_checksum = false,
                 .load_hybrid_coarse = false,
                 .load_mtp = false,
             });
             defer loaded.deinit();
+
+            try testing.expect(loaded.weights.hasHint8Weights());
 
             const tok_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .limited(32 * 1024 * 1024));
             defer allocator.free(tok_bytes);
@@ -2093,9 +2110,12 @@ test "HINT8-5: Stacked QMV ([gate; up], [q; k; v], [qkv; z; a; b]) bit-exact par
             }
 
             const before_bytes = device.accounting.totalAllocatedBytes();
+            const t0 = metal.profiler.hostTimeNs();
             try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_lib);
+            const prep_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0)) / 1_000_000.0;
             const after_bytes = device.accounting.totalAllocatedBytes();
-            try testing.expect(@as(f64, @floatFromInt(after_bytes)) / @as(f64, @floatFromInt(before_bytes)) < 1.15);
+            try testing.expectEqual(before_bytes, after_bytes);
+            try testing.expect(prep_ms < 1.0);
 
             var hint_toks: [gen_len]u32 = undefined;
             {
@@ -2118,10 +2138,10 @@ test "HINT8-5: Stacked QMV ([gate; up], [q; k; v], [qkv; z; a; b]) bit-exact par
             for (0..gen_len) |i| {
                 if (base_toks[i] == hint_toks[i]) matches += 1;
             }
-            std.debug.print("\n[HINT8-5 LIVE Qwen3.5-0.8B] {d}/{d} greedy match | VRAM before={d} MiB -> after={d} MiB\n", .{
+            std.debug.print("\n[HINT8-5 LIVE Qwen3.5-0.8B] {d}/{d} greedy match | prepareW8A8={d:.3}ms | VRAM={d} MiB\n", .{
                 matches,
                 gen_len,
-                before_bytes / (1024 * 1024),
+                prep_ms,
                 after_bytes / (1024 * 1024),
             });
             try testing.expectEqual(gen_len, matches);

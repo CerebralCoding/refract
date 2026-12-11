@@ -33,10 +33,8 @@ const Qwen38HybridPhotonConfig = hybrid_photon.Qwen38HybridPhotonConfig;
 const HybridCoarseHostWeights = hybrid_photon.HybridCoarseHostWeights;
 const HybridCoarseMetalWeights = hybrid_photon.HybridCoarseMetalWeights;
 
-pub const Q38P_MAGIC: [8]u8 = .{ 'Q', '3', '8', 'P', 0, 1, 0, 0 };
 pub const Q38P_FORMAT_VERSION: u32 = model.FORMAT_VERSION;
 pub const Q38P_ALIGN: u64 = 64;
-pub const Q38P_LEGACY_HEADER_BYTES: usize = 256;
 pub const Q38P_META_BYTES: usize = 256;
 pub const Q38P_HEADER_BYTES: usize = model.FIXED_HEADER_SIZE + Q38P_META_BYTES; // 128 + 256 = 384
 pub const Q38P_SPEC_VERSION: []const u8 = "qwen38-photon-1";
@@ -194,7 +192,6 @@ pub const Q38pHeader = struct {
     table_offset: u64,
     data_offset: u64,
     total_data_bytes: u64,
-    is_legacy_q38p: bool = false,
 
     pub fn isSynthetic(self: Q38pHeader) bool {
         return (self.flags & FLAG_Q38P_SYNTHETIC_FIXTURE) != 0;
@@ -218,10 +215,6 @@ pub const Q38pHeader = struct {
 
     pub fn hasHint8Weights(self: Q38pHeader) bool {
         return (self.flags & FLAG_Q38P_HAS_HINT8_WEIGHTS) != 0;
-    }
-
-    pub fn headerByteLen(self: Q38pHeader) u64 {
-        return if (self.is_legacy_q38p) Q38P_LEGACY_HEADER_BYTES else Q38P_HEADER_BYTES;
     }
 
     pub fn toHybridConfig(self: Q38pHeader) Qwen38HybridPhotonConfig {
@@ -333,196 +326,92 @@ pub const Q38pHeader = struct {
         return buf;
     }
 
-    /// Encodes the legacy 256-byte `"Q38P"` header (retained exclusively for backward-compat test fixtures).
-    pub fn encodeLegacy(self: Q38pHeader) [Q38P_LEGACY_HEADER_BYTES]u8 {
-        var buf: [Q38P_LEGACY_HEADER_BYTES]u8 = @splat(0);
-        @memcpy(buf[0..8], &Q38P_MAGIC);
-        var o: usize = 8;
-        writeU32(&buf, &o, self.format_version);
-        writeU32(&buf, &o, self.flags);
-        writeU32(&buf, &o, self.vocab_size);
-        writeU32(&buf, &o, self.hidden_size);
-        writeU32(&buf, &o, self.intermediate_size);
-        writeU32(&buf, &o, self.num_hidden_layers);
-        writeF32(&buf, &o, self.rms_norm_eps);
-        writeU32(&buf, &o, self.max_position_embeddings);
-        writeU32(&buf, &o, self.num_attention_heads);
-        writeU32(&buf, &o, self.num_key_value_heads);
-        writeU32(&buf, &o, self.head_dim);
-        writeU32(&buf, &o, self.attn_output_gate);
-        writeF32(&buf, &o, self.rope_theta);
-        writeF32(&buf, &o, self.partial_rotary_factor);
-        writeU32(&buf, &o, self.linear_num_key_heads);
-        writeU32(&buf, &o, self.linear_num_value_heads);
-        writeU32(&buf, &o, self.linear_key_head_dim);
-        writeU32(&buf, &o, self.linear_value_head_dim);
-        writeU32(&buf, &o, self.linear_conv_kernel_dim);
-        writeU32(&buf, &o, self.full_attention_interval);
-        writeU32(&buf, &o, self.mtp_num_hidden_layers);
-        writeU32(&buf, &o, self.swa_window);
-        writeU32(&buf, &o, self.coarse_chunk_size);
-        writeU32(&buf, &o, self.prefix_len);
-        writeU32(&buf, &o, self.coarse_enc_layers);
-        writeU32(&buf, &o, self.sparse_recall_top_k);
-        writeU32(&buf, &o, self.indexer_dim);
-        writeU32(&buf, &o, self.indexer_heads);
-        writeU32(&buf, &o, self.coarse_kv_precision);
-        writeU32(&buf, &o, self.num_tensors);
-        writeU32(&buf, &o, self.selected_coarse_count);
-        for (self.selected_coarse_layers) |v| writeU32(&buf, &o, v);
-        // Align o to 8 before u64s (o = 8 + 31*4 + 16*4 = 196 -> pad 4 to 200)
-        o = 200;
-        writeU64(&buf, &o, self.table_offset);
-        writeU64(&buf, &o, self.data_offset);
-        writeU64(&buf, &o, self.total_data_bytes);
-        return buf;
-    }
-
     pub fn decode(buf: *const [Q38P_HEADER_BYTES]u8) Q38pError!Q38pHeader {
         return decodeSlice(buf);
     }
 
-    /// Decodes EITHER a canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`, 384 bytes)
-    /// OR a legacy `"Q38P"` v1 header (256 bytes, read-only backward compatibility).
+    /// Decodes a canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`, 384 bytes) header.
     pub fn decodeSlice(buf: []const u8) Q38pError!Q38pHeader {
-        if (buf.len >= 4 and std.mem.eql(u8, buf[0..4], &model.MAGIC)) {
-            if (buf.len < Q38P_HEADER_BYTES) return error.TruncatedFile;
-            const kind = model.peekRfrtArchKind(buf[0..model.FIXED_HEADER_SIZE]) catch |err| switch (err) {
-                error.UnsupportedFormatVersion => return error.UnsupportedVersion,
-                error.InvalidMagic, error.UnsupportedFormatGguf => return error.InvalidMagic,
-                else => return error.CorruptHeader,
-            };
-            if (kind != .qwen38_hybrid_photon) return error.CorruptHeader;
-
-            var o: usize = 4;
-            const version = readU32(buf, &o);
-            if (version != Q38P_FORMAT_VERSION) return error.UnsupportedVersion;
-            const flags = readU32(buf, &o);
-            if ((flags & ~Q38P_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
-            const fixed_hdr_len = readU32(buf, &o);
-            if (fixed_hdr_len != model.FIXED_HEADER_SIZE) return error.CorruptHeader;
-
-            o = 72;
-            const meta_offset = readU64(buf, &o);
-            const meta_size = readU64(buf, &o);
-            const table_offset = readU64(buf, &o);
-            const table_size = readU64(buf, &o);
-            const data_offset = readU64(buf, &o);
-            const total_data_bytes = readU64(buf, &o);
-            const num_tensors = readU32(buf, &o);
-            const payload_align = readU32(buf, &o);
-
-            if (meta_offset != model.FIXED_HEADER_SIZE or meta_size != Q38P_META_BYTES or payload_align != Q38P_ALIGN) {
-                return error.CorruptHeader;
-            }
-            const expected_table_size = std.math.mul(u64, @as(u64, num_tensors), Q38P_ENTRY_BYTES) catch return error.ByteSizeOverflow;
-            if (table_size != expected_table_size) return error.CorruptHeader;
-
-            o = model.FIXED_HEADER_SIZE;
-            var hdr = Q38pHeader{
-                .format_version = version,
-                .flags = flags,
-                .vocab_size = readU32(buf, &o),
-                .hidden_size = readU32(buf, &o),
-                .intermediate_size = readU32(buf, &o),
-                .num_hidden_layers = readU32(buf, &o),
-                .rms_norm_eps = readF32(buf, &o),
-                .max_position_embeddings = readU32(buf, &o),
-                .num_attention_heads = readU32(buf, &o),
-                .num_key_value_heads = readU32(buf, &o),
-                .head_dim = readU32(buf, &o),
-                .attn_output_gate = readU32(buf, &o),
-                .rope_theta = readF32(buf, &o),
-                .partial_rotary_factor = readF32(buf, &o),
-                .linear_num_key_heads = readU32(buf, &o),
-                .linear_num_value_heads = readU32(buf, &o),
-                .linear_key_head_dim = readU32(buf, &o),
-                .linear_value_head_dim = readU32(buf, &o),
-                .linear_conv_kernel_dim = readU32(buf, &o),
-                .full_attention_interval = readU32(buf, &o),
-                .mtp_num_hidden_layers = readU32(buf, &o),
-                .swa_window = readU32(buf, &o),
-                .coarse_chunk_size = readU32(buf, &o),
-                .prefix_len = readU32(buf, &o),
-                .coarse_enc_layers = readU32(buf, &o),
-                .sparse_recall_top_k = readU32(buf, &o),
-                .indexer_dim = readU32(buf, &o),
-                .indexer_heads = readU32(buf, &o),
-                .coarse_kv_precision = readU32(buf, &o),
-                .rope_yarn_factor = readF32(buf, &o),
-                .num_tensors = num_tensors,
-                .selected_coarse_count = readU32(buf, &o),
-                .table_offset = table_offset,
-                .data_offset = data_offset,
-                .total_data_bytes = total_data_bytes,
-                .is_legacy_q38p = false,
-            };
-            if (!std.math.isFinite(hdr.rope_yarn_factor) or hdr.rope_yarn_factor < 1.0) {
-                hdr.rope_yarn_factor = 1.0;
-            }
-            for (&hdr.selected_coarse_layers) |*v| v.* = readU32(buf, &o);
-
-            try validateDecodedHeader(&hdr);
-            return hdr;
+        if (buf.len < 4 or !std.mem.eql(u8, buf[0..4], &model.MAGIC)) {
+            return error.InvalidMagic;
         }
+        if (buf.len < Q38P_HEADER_BYTES) return error.TruncatedFile;
+        const kind = model.peekRfrtArchKind(buf[0..model.FIXED_HEADER_SIZE]) catch |err| switch (err) {
+            error.UnsupportedFormatVersion => return error.UnsupportedVersion,
+            error.InvalidMagic, error.UnsupportedFormatGguf => return error.InvalidMagic,
+            else => return error.CorruptHeader,
+        };
+        if (kind != .qwen38_hybrid_photon) return error.CorruptHeader;
 
-        if (buf.len >= 8 and std.mem.eql(u8, buf[0..8], &Q38P_MAGIC)) {
-            if (buf.len < Q38P_LEGACY_HEADER_BYTES) return error.TruncatedFile;
-            var o: usize = 8;
-            const version = readU32(buf, &o);
-            if (version != Q38P_FORMAT_VERSION) return error.UnsupportedVersion;
-            const flags = readU32(buf, &o);
-            if ((flags & ~Q38P_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
+        var o: usize = 4;
+        const version = readU32(buf, &o);
+        if (version != Q38P_FORMAT_VERSION) return error.UnsupportedVersion;
+        const flags = readU32(buf, &o);
+        if ((flags & ~Q38P_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
+        const fixed_hdr_len = readU32(buf, &o);
+        if (fixed_hdr_len != model.FIXED_HEADER_SIZE) return error.CorruptHeader;
 
-            var hdr = Q38pHeader{
-                .format_version = version,
-                .flags = flags,
-                .vocab_size = readU32(buf, &o),
-                .hidden_size = readU32(buf, &o),
-                .intermediate_size = readU32(buf, &o),
-                .num_hidden_layers = readU32(buf, &o),
-                .rms_norm_eps = readF32(buf, &o),
-                .max_position_embeddings = readU32(buf, &o),
-                .num_attention_heads = readU32(buf, &o),
-                .num_key_value_heads = readU32(buf, &o),
-                .head_dim = readU32(buf, &o),
-                .attn_output_gate = readU32(buf, &o),
-                .rope_theta = readF32(buf, &o),
-                .partial_rotary_factor = readF32(buf, &o),
-                .linear_num_key_heads = readU32(buf, &o),
-                .linear_num_value_heads = readU32(buf, &o),
-                .linear_key_head_dim = readU32(buf, &o),
-                .linear_value_head_dim = readU32(buf, &o),
-                .linear_conv_kernel_dim = readU32(buf, &o),
-                .full_attention_interval = readU32(buf, &o),
-                .mtp_num_hidden_layers = readU32(buf, &o),
-                .swa_window = readU32(buf, &o),
-                .coarse_chunk_size = readU32(buf, &o),
-                .prefix_len = readU32(buf, &o),
-                .coarse_enc_layers = readU32(buf, &o),
-                .sparse_recall_top_k = readU32(buf, &o),
-                .indexer_dim = readU32(buf, &o),
-                .indexer_heads = readU32(buf, &o),
-                .coarse_kv_precision = readU32(buf, &o),
-                .rope_yarn_factor = 1.0,
-                .num_tensors = readU32(buf, &o),
-                .selected_coarse_count = readU32(buf, &o),
-                .table_offset = 0,
-                .data_offset = 0,
-                .total_data_bytes = 0,
-                .is_legacy_q38p = true,
-            };
-            for (&hdr.selected_coarse_layers) |*v| v.* = readU32(buf, &o);
-            o = 200;
-            hdr.table_offset = readU64(buf, &o);
-            hdr.data_offset = readU64(buf, &o);
-            hdr.total_data_bytes = readU64(buf, &o);
+        o = 72;
+        const meta_offset = readU64(buf, &o);
+        const meta_size = readU64(buf, &o);
+        const table_offset = readU64(buf, &o);
+        const table_size = readU64(buf, &o);
+        const data_offset = readU64(buf, &o);
+        const total_data_bytes = readU64(buf, &o);
+        const num_tensors = readU32(buf, &o);
+        const payload_align = readU32(buf, &o);
 
-            try validateDecodedHeader(&hdr);
-            return hdr;
+        if (meta_offset != model.FIXED_HEADER_SIZE or meta_size != Q38P_META_BYTES or payload_align != Q38P_ALIGN) {
+            return error.CorruptHeader;
         }
+        const expected_table_size = std.math.mul(u64, @as(u64, num_tensors), Q38P_ENTRY_BYTES) catch return error.ByteSizeOverflow;
+        if (table_size != expected_table_size) return error.CorruptHeader;
 
-        return error.InvalidMagic;
+        o = model.FIXED_HEADER_SIZE;
+        var hdr = Q38pHeader{
+            .format_version = version,
+            .flags = flags,
+            .vocab_size = readU32(buf, &o),
+            .hidden_size = readU32(buf, &o),
+            .intermediate_size = readU32(buf, &o),
+            .num_hidden_layers = readU32(buf, &o),
+            .rms_norm_eps = readF32(buf, &o),
+            .max_position_embeddings = readU32(buf, &o),
+            .num_attention_heads = readU32(buf, &o),
+            .num_key_value_heads = readU32(buf, &o),
+            .head_dim = readU32(buf, &o),
+            .attn_output_gate = readU32(buf, &o),
+            .rope_theta = readF32(buf, &o),
+            .partial_rotary_factor = readF32(buf, &o),
+            .linear_num_key_heads = readU32(buf, &o),
+            .linear_num_value_heads = readU32(buf, &o),
+            .linear_key_head_dim = readU32(buf, &o),
+            .linear_value_head_dim = readU32(buf, &o),
+            .linear_conv_kernel_dim = readU32(buf, &o),
+            .full_attention_interval = readU32(buf, &o),
+            .mtp_num_hidden_layers = readU32(buf, &o),
+            .swa_window = readU32(buf, &o),
+            .coarse_chunk_size = readU32(buf, &o),
+            .prefix_len = readU32(buf, &o),
+            .coarse_enc_layers = readU32(buf, &o),
+            .sparse_recall_top_k = readU32(buf, &o),
+            .indexer_dim = readU32(buf, &o),
+            .indexer_heads = readU32(buf, &o),
+            .coarse_kv_precision = readU32(buf, &o),
+            .rope_yarn_factor = readF32(buf, &o),
+            .num_tensors = num_tensors,
+            .selected_coarse_count = readU32(buf, &o),
+            .table_offset = table_offset,
+            .data_offset = data_offset,
+            .total_data_bytes = total_data_bytes,
+        };
+        if (!std.math.isFinite(hdr.rope_yarn_factor) or hdr.rope_yarn_factor < 1.0) {
+            hdr.rope_yarn_factor = 1.0;
+        }
+        for (&hdr.selected_coarse_layers) |*v| v.* = readU32(buf, &o);
+
+        try validateDecodedHeader(&hdr);
+        return hdr;
     }
 
     fn validateDecodedHeader(hdr: *const Q38pHeader) Q38pError!void {
@@ -532,7 +421,7 @@ pub const Q38pHeader = struct {
         if ((hdr.table_offset % Q38P_ALIGN) != 0 or (hdr.data_offset % Q38P_ALIGN) != 0) {
             return error.CorruptHeader;
         }
-        const lt_end = hdr.headerByteLen() + @as(u64, hdr.num_hidden_layers);
+        const lt_end = @as(u64, Q38P_HEADER_BYTES) + @as(u64, hdr.num_hidden_layers);
         if (hdr.table_offset < lt_end or hdr.data_offset < hdr.table_offset) {
             return error.CorruptHeader;
         }
@@ -701,32 +590,6 @@ pub const Q38pStreamWriter = struct {
         flags: u32,
         selected_coarse_layers: []const u32,
     ) Error!Q38pStreamWriter {
-        return createInternal(allocator, io, path, cfg, hcfg, flags, selected_coarse_layers, false);
-    }
-
-    /// Creates a legacy `"Q38P"` v1 writer (retained solely for backward-compatibility test fixtures).
-    pub fn createLegacy(
-        allocator: std.mem.Allocator,
-        io: Io,
-        path: []const u8,
-        cfg: *const Qwen38Config,
-        hcfg: Qwen38HybridPhotonConfig,
-        flags: u32,
-        selected_coarse_layers: []const u32,
-    ) Error!Q38pStreamWriter {
-        return createInternal(allocator, io, path, cfg, hcfg, flags, selected_coarse_layers, true);
-    }
-
-    fn createInternal(
-        allocator: std.mem.Allocator,
-        io: Io,
-        path: []const u8,
-        cfg: *const Qwen38Config,
-        hcfg: Qwen38HybridPhotonConfig,
-        flags: u32,
-        selected_coarse_layers: []const u32,
-        is_legacy: bool,
-    ) Error!Q38pStreamWriter {
         try cfg.validate();
         const duped_lt = try allocator.dupe(LayerType, cfg.layer_types);
         errdefer allocator.free(duped_lt);
@@ -782,7 +645,6 @@ pub const Q38pStreamWriter = struct {
                 .table_offset = 0,
                 .data_offset = 0,
                 .total_data_bytes = 0,
-                .is_legacy_q38p = is_legacy,
             },
             .layer_types = duped_lt,
             .entries = .empty,
@@ -873,8 +735,7 @@ pub const Q38pStreamWriter = struct {
     /// Writes the header, layer_types, and tensor directory table, preparing for streaming payloads.
     pub fn beginData(self: *Q38pStreamWriter) Error!void {
         if (self.data_started) return error.WriteOrderViolation;
-        const hdr_len = self.header.headerByteLen();
-        const lt_end = std.math.add(u64, hdr_len, @as(u64, self.layer_types.len)) catch return error.ByteSizeOverflow;
+        const lt_end = std.math.add(u64, @as(u64, Q38P_HEADER_BYTES), @as(u64, self.layer_types.len)) catch return error.ByteSizeOverflow;
         const table_offset = try checkedAlignUpU64(lt_end, Q38P_ALIGN);
         const num_tensors_u32 = std.math.cast(u32, self.entries.items.len) orelse return error.ByteSizeOverflow;
         const table_bytes = std.math.mul(u64, @as(u64, num_tensors_u32), Q38P_ENTRY_BYTES) catch return error.ByteSizeOverflow;
@@ -886,13 +747,8 @@ pub const Q38pStreamWriter = struct {
         self.header.data_offset = data_offset;
         self.header.total_data_bytes = self.next_rel_offset;
 
-        if (self.header.is_legacy_q38p) {
-            const legacy_hdr = self.header.encodeLegacy();
-            try writePositionalChunked(self.file, self.io, &self.file_offset, &self.hasher, &legacy_hdr);
-        } else {
-            const hdr_bytes = self.header.encode();
-            try writePositionalChunked(self.file, self.io, &self.file_offset, &self.hasher, &hdr_bytes);
-        }
+        const hdr_bytes = self.header.encode();
+        try writePositionalChunked(self.file, self.io, &self.file_offset, &self.hasher, &hdr_bytes);
 
         // Layer types + padding to table_offset
         const lt_bytes = try self.allocator.alloc(u8, self.layer_types.len);
@@ -1239,35 +1095,7 @@ pub fn saveHostToQ38p(
     hcfg: Qwen38HybridPhotonConfig,
     opts: SaveHostOptions,
 ) Error!Q38pWriteSummary {
-    return saveHostInternal(allocator, io, path, host, coarse, mtp, hcfg, opts, false);
-}
-
-/// Legacy `"Q38P"` v1 writer retained exclusively for backward-compatibility read tests.
-pub fn saveHostToLegacyQ38p(
-    allocator: std.mem.Allocator,
-    io: Io,
-    path: []const u8,
-    host: *const Qwen38HostWeights,
-    coarse: ?*const HybridCoarseHostWeights,
-    mtp: ?*const MtpHostWeights,
-    hcfg: Qwen38HybridPhotonConfig,
-    opts: SaveHostOptions,
-) Error!Q38pWriteSummary {
-    return saveHostInternal(allocator, io, path, host, coarse, mtp, hcfg, opts, true);
-}
-
-fn saveHostInternal(
-    allocator: std.mem.Allocator,
-    io: Io,
-    path: []const u8,
-    host: *const Qwen38HostWeights,
-    coarse: ?*const HybridCoarseHostWeights,
-    mtp: ?*const MtpHostWeights,
-    hcfg: Qwen38HybridPhotonConfig,
-    opts: SaveHostOptions,
-    write_legacy: bool,
-) Error!Q38pWriteSummary {
-    const use_hint8_backbone = if (write_legacy) false else (opts.use_hint8 orelse canUseHint8Backbone(&host.config));
+    const use_hint8_backbone = opts.use_hint8 orelse canUseHint8Backbone(&host.config);
     if (use_hint8_backbone and !canUseHint8Backbone(&host.config)) return error.InvalidConfig;
 
     var flags: u32 = 0;
@@ -1277,10 +1105,7 @@ fn saveHostInternal(
     if (opts.embed_f16) flags |= FLAG_Q38P_EMBED_F16;
     if (use_hint8_backbone) flags |= FLAG_Q38P_HAS_HINT8_WEIGHTS;
 
-    var writer = if (write_legacy)
-        try Q38pStreamWriter.createLegacy(allocator, io, path, &host.config, hcfg, flags, opts.selected_coarse_layers)
-    else
-        try Q38pStreamWriter.create(allocator, io, path, &host.config, hcfg, flags, opts.selected_coarse_layers);
+    var writer = try Q38pStreamWriter.create(allocator, io, path, &host.config, hcfg, flags, opts.selected_coarse_layers);
     defer writer.deinit();
 
     try registerCanonicalSpecs(&writer, &host.config, hcfg, opts.embed_f16, coarse != null, 0, mtp != null, use_hint8_backbone);
@@ -1400,12 +1225,14 @@ pub const Q38pReader = struct {
         errdefer file.close(io);
 
         const file_len = try file.length(io);
-        if (file_len < Q38P_LEGACY_HEADER_BYTES + Q38P_TRAILER_BYTES) return error.TruncatedFile;
+        if (file_len < 4) return error.TruncatedFile;
 
         var hdr_bytes: [Q38P_HEADER_BYTES]u8 = @splat(0);
         const hdr_read_len: usize = @intCast(@min(file_len, @as(u64, Q38P_HEADER_BYTES)));
         try readPositionalChunked(file, io, 0, hdr_bytes[0..hdr_read_len]);
-        const header = try Q38pHeader.decodeSlice(hdr_bytes[0..hdr_read_len]);
+        if (!std.mem.eql(u8, hdr_bytes[0..4], &model.MAGIC)) return error.InvalidMagic;
+        if (file_len < Q38P_HEADER_BYTES + Q38P_TRAILER_BYTES) return error.TruncatedFile;
+        const header = try Q38pHeader.decode(&hdr_bytes);
 
         const payload_end = std.math.add(u64, header.data_offset, header.total_data_bytes) catch return error.ByteSizeOverflow;
         const min_file_len = std.math.add(u64, payload_end, Q38P_TRAILER_BYTES) catch return error.ByteSizeOverflow;
@@ -1436,7 +1263,7 @@ pub const Q38pReader = struct {
         // Read layer types
         const lt_raw = try allocator.alloc(u8, header.num_hidden_layers);
         defer allocator.free(lt_raw);
-        try readPositionalChunked(file, io, header.headerByteLen(), lt_raw);
+        try readPositionalChunked(file, io, Q38P_HEADER_BYTES, lt_raw);
         const layer_types = try allocator.alloc(LayerType, header.num_hidden_layers);
         errdefer allocator.free(layer_types);
         for (lt_raw, 0..) |b, i| {
@@ -1795,9 +1622,9 @@ pub const LoadedQ38pMetal = struct {
     }
 };
 
-/// Loads a `Q38P` v1 8-bit checkpoint directly to Apple Silicon Metal GPU with zero FP32 weight expansion.
+/// Loads a canonical `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`) 8-bit checkpoint directly to Apple Silicon Metal GPU with zero FP32 weight expansion.
 /// Supports loading BOTH Vanilla (`load_hybrid_coarse = false`) AND Hybrid PHOTON (`load_hybrid_coarse = true`)
-/// plus optional native MTP-1 drafter from the exact same `.q38p` file!
+/// plus optional native MTP-1 drafter from the exact same `.rfrt` file!
 pub fn loadQ38pToMetal(
     allocator: std.mem.Allocator,
     io: Io,

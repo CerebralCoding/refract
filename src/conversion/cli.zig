@@ -271,7 +271,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.eval_seq_len = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--batch") or std.mem.eql(u8, arg, "--batch-size")) {
+        } else if (std.mem.eql(u8, arg, "--batch-size")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.batch_size = try std.fmt.parseInt(usize, args[i], 10);
@@ -283,12 +283,12 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.eval_windows_cap = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--phase1-steps") or std.mem.eql(u8, arg, "--arm-b-steps")) {
+        } else if (std.mem.eql(u8, arg, "--phase1-steps")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase1_steps = try std.fmt.parseInt(usize, args[i], 10);
             opts.phase1_steps_explicit = true;
-        } else if (std.mem.eql(u8, arg, "--phase2-steps") or std.mem.eql(u8, arg, "--arm-c-steps") or std.mem.eql(u8, arg, "--stage1-steps")) {
+        } else if (std.mem.eql(u8, arg, "--phase2-steps")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase2_steps = try std.fmt.parseInt(usize, args[i], 10);
@@ -311,7 +311,7 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.adapter_lr = try std.fmt.parseFloat(f32, args[i]);
-        } else if (std.mem.eql(u8, arg, "--phase2-lr") or std.mem.eql(u8, arg, "--arm-c-lr") or std.mem.eql(u8, arg, "--stage1-lr")) {
+        } else if (std.mem.eql(u8, arg, "--phase2-lr")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.phase2_lr = try std.fmt.parseFloat(f32, args[i]);
@@ -984,8 +984,6 @@ pub fn main(init: std.process.Init) !void {
             \\  --stage0-steps <N>             Stage-0 direct teacher hidden-state alignment steps (NO lm_head; default: 0)
             \\  --stage0-lr <F>                Stage-0 peak adapter LR (default: 0.0015)
             \\  --stage0-aux-weight <F>        Stage-0 intermediate stack tap alignment weight (default: 0.05)
-            \\  --stage1-steps <M>             Stage-1 end-to-end CE + KL steps (alias for --phase2-steps)
-            \\  --stage1-lr <F>                Stage-1 peak adapter LR (alias for --phase2-lr)
             \\  --kl-mode <topk|topk64|full>   Online GPU KL mode (default: topk64)
             \\  --topk <K>                     Top-K count in 1..64 for --kl-mode topk/topk64 (default: 64)
             \\  --hf-dir <dir>                 HF teacher directory (config.json, tokenizer.json, model.safetensors)
@@ -995,7 +993,7 @@ pub fn main(init: std.process.Init) !void {
             \\  --out-name <file>              Explicit final distilled checkpoint filename
             \\  --seq-len <T>                  Training sequence length divisible by 16 (default: 128)
             \\  --eval-seq-len <T>             Held-out validation window length divisible by 16 (default: 64)
-            \\  --batch-size <B> / --batch <B> Sequences per optimizer step (default: 16)
+            \\  --batch-size <B>               Sequences per optimizer step (default: 16)
             \\  --train-windows <N>            Max training windows (0 = unlimited on metal; default: 0)
             \\  --eval-windows <N>             Held-out validation windows (default: 32)
             \\  --phase1-steps <N>             Phase 1 frozen-backbone adapter warmup steps (default: 200; 0 if --resume)

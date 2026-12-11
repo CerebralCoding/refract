@@ -85,7 +85,7 @@ test "QWEN38-DRAFT-1: Q38P v1 streaming round-trip, SHA-256 tamper rejection, FP
     var mtp_host = try qwen38.MtpHostWeights.initSynthetic(allocator, &host.config, 0xCAFE_3303);
     defer mtp_host.deinit();
 
-    const tmp_path = "zig-out/test_qwen38_draft1.q38p";
+    const tmp_path = "zig-out/test_qwen38_draft1.rfrt";
     defer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
     const summary = try qwen38.saveHostToQ38p(allocator, io, tmp_path, &host, &coarse_host, &mtp_host, hcfg, .{
@@ -496,7 +496,7 @@ test "QWEN38-DRAFT-4: Generic RFRT dual-model speculative drafter (lossless gree
             "--teacher-dir",
             "zig-out/hf-cache/Qwen3.5-0.8B",
             "--out",
-            "zig-out/models/test.q38p",
+            "zig-out/models/test.rfrt",
             "--calib-tokens",
             "256",
             "--coarse-layers",
@@ -509,7 +509,7 @@ test "QWEN38-DRAFT-4: Generic RFRT dual-model speculative drafter (lossless gree
         const c2 = try cli.parseArgs(&.{
             "generate-qwen38",
             "--model",
-            "m.q38p",
+            "m.rfrt",
             "--tokenizer",
             "tok.json",
             "--prompt",
@@ -532,11 +532,11 @@ test "QWEN38-DRAFT-4: Generic RFRT dual-model speculative drafter (lossless gree
         const c3 = try cli.parseArgs(&.{
             "bench-qwen38",
             "--model",
-            "m.q38p",
+            "m.rfrt",
             "--tokenizer",
             "tok.json",
             "--draft-model",
-            "d.q38p",
+            "d.rfrt",
             "--contexts",
             "128,8192,32768",
             "--max-tokens",
@@ -608,8 +608,8 @@ test "QWEN38-DRAFT-4: Generic RFRT dual-model speculative drafter (lossless gree
         try testing.expect(spec_res.stats.steps > 0);
     }
 
-    // 3. Optional live Qwen/Qwen3.5-0.8B smoke check if pre-converted .q38p is present
-    const live_08b_path = "zig-out/models/qwen35-0.8b-photon-i8.q38p";
+    // 3. Optional live Qwen/Qwen3.5-0.8B smoke check if pre-converted .rfrt is present
+    const live_08b_path = "zig-out/models/qwen35-0.8b-hint8.rfrt";
     const has_08b = blk: {
         const f = Io.Dir.cwd().openFile(io, live_08b_path, .{ .mode = .read_only }) catch break :blk false;
         f.close(io);
@@ -718,7 +718,7 @@ test "QWEN38-DRAFT-5: Q38P validation, loadQ38pToMetal error-path safety, MTP al
     {
         var cfg = try tinyQwen38Config(allocator);
         defer cfg.deinit();
-        const dup_path = "zig-out/test_qwen38_dup.q38p";
+        const dup_path = "zig-out/test_qwen38_dup.rfrt";
         defer Io.Dir.cwd().deleteFile(io, dup_path) catch {};
         var w = try qio.Q38pStreamWriter.create(allocator, io, dup_path, &cfg, .{}, 0, &.{});
         defer w.deinit();
@@ -730,7 +730,7 @@ test "QWEN38-DRAFT-5: Q38P validation, loadQ38pToMetal error-path safety, MTP al
     {
         var cfg = try tinyQwen38Config(allocator);
         defer cfg.deinit();
-        const overlap_path = "zig-out/test_qwen38_overlap.q38p";
+        const overlap_path = "zig-out/test_qwen38_overlap.rfrt";
         defer Io.Dir.cwd().deleteFile(io, overlap_path) catch {};
         {
             var w = try qio.Q38pStreamWriter.create(allocator, io, overlap_path, &cfg, .{}, qio.FLAG_Q38P_SYNTHETIC_FIXTURE, &.{});
@@ -774,7 +774,7 @@ test "QWEN38-DRAFT-5: Q38P validation, loadQ38pToMetal error-path safety, MTP al
         const cfg = try tinyQwen38Config(allocator);
         var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0xCAFE_5505);
         defer host.deinit();
-        const err_path = "zig-out/test_qwen38_errpath.q38p";
+        const err_path = "zig-out/test_qwen38_errpath.rfrt";
         defer Io.Dir.cwd().deleteFile(io, err_path) catch {};
 
         // Save WITHOUT MTP weights, then set FLAG_Q38P_HAS_MTP + recompute SHA-256 so base weights load
@@ -1002,7 +1002,6 @@ test "L2-1: canonical RFRT v1 qwen38-hybrid-photon on-disk hint8_b256 zero-repac
     });
     defer loaded.deinit();
 
-    try testing.expect(!loaded.header.is_legacy_q38p);
     try testing.expect(loaded.header.hasHint8Weights());
     try testing.expect(loaded.weights.w8a8_prefill != null);
     try testing.expect(loaded.weights.hasHint8Weights());
@@ -1114,10 +1113,10 @@ test "L2-1: canonical RFRT v1 qwen38-hybrid-photon on-disk hint8_b256 zero-repac
 }
 
 // ============================================================================
-// L2-2: Legacy "Q38P" Magic Read-Only Backward Compatibility
+// L2-2: Strict Canonical RFRT v1 Enforcement (Obsolete "Q38P" Magic Rejected)
 // ============================================================================
 
-test "L2-2: legacy Q38P magic files still open, verify SHA-256, and load cleanly to Metal" {
+test "L2-2: obsolete Q38P magic files are strictly rejected with InvalidMagic" {
     const allocator = testing.allocator;
     const io = testing.io;
     const qio = qwen38.q38p_io;
@@ -1127,53 +1126,29 @@ test "L2-2: legacy Q38P magic files still open, verify SHA-256, and load cleanly
         testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
         device.deinit();
     }
-    var photon_kernels = try metal.PhotonKernelLib.init(&device);
-    defer photon_kernels.deinit();
-    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
-    defer qwen38_kernels.deinit();
-    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
-    defer int8_kernels.deinit();
 
-    const cfg = try tinyQwen38Config(allocator);
-    var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0x1202_0380);
-    defer host.deinit();
+    // 1. Raw header decode rejects "Q38P" magic directly
+    var bad_hdr: [qio.Q38P_HEADER_BYTES]u8 = @splat(0);
+    @memcpy(bad_hdr[0..8], "Q38P\x00\x01\x00\x00");
+    try testing.expectError(error.InvalidMagic, qio.Q38pHeader.decode(&bad_hdr));
+    try testing.expectError(error.InvalidMagic, qio.Q38pHeader.decodeSlice(bad_hdr[0..256]));
 
-    const legacy_path = "zig-out/test_l2_2_legacy.q38p";
-    defer Io.Dir.cwd().deleteFile(io, legacy_path) catch {};
-
-    _ = try qio.saveHostToLegacyQ38p(allocator, io, legacy_path, &host, null, null, .{}, .{
-        .embed_f16 = true,
-        .is_synthetic_fixture = true,
-    });
-
-    // Confirm raw file starts with legacy "Q38P" magic (NOT "RFRT")
+    // 2. On-disk file with "Q38P" magic is rejected by Q38pReader.open, loadQ38pToMetal, and cli.isQ38pCheckpoint
+    const rejected_path = "zig-out/test_l2_2_rejected_q38p.rfrt";
+    defer Io.Dir.cwd().deleteFile(io, rejected_path) catch {};
     {
-        const f = try Io.Dir.cwd().openFile(io, legacy_path, .{});
-        defer f.close(io);
-        var magic: [8]u8 = undefined;
-        try testing.expectEqual(@as(usize, 8), try f.readPositionalAll(io, &magic, 0));
-        try testing.expectEqualSlices(u8, &qio.Q38P_MAGIC, &magic);
+        var payload: [qio.Q38P_HEADER_BYTES + qio.Q38P_TRAILER_BYTES]u8 = @splat(0);
+        @memcpy(payload[0..8], "Q38P\x00\x01\x00\x00");
+        try model.writeFileChunked(Io.Dir.cwd(), io, rejected_path, &payload);
     }
-    try testing.expect(cli.isQ38pCheckpoint(io, legacy_path));
 
-    var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, legacy_path, .{
-        .verify_checksum = true,
+    try testing.expect(!cli.isQ38pCheckpoint(io, rejected_path));
+    try testing.expectError(error.InvalidMagic, qio.Q38pReader.open(allocator, io, rejected_path, true));
+    try testing.expectError(error.InvalidMagic, qwen38.loadQ38pToMetal(allocator, io, &device, rejected_path, .{
+        .verify_checksum = false,
         .load_hybrid_coarse = false,
         .load_mtp = false,
-    });
-    defer loaded.deinit();
-
-    try testing.expect(loaded.header.is_legacy_q38p);
-    try testing.expect(!loaded.header.hasHint8Weights());
-    try testing.expect(loaded.weights.w8a8_prefill == null);
-
-    var sess = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
-        .max_seq = 32,
-        .max_prefill_chunk = 8,
-    });
-    defer sess.deinit();
-    const tok = try sess.prefillGreedy(&.{ 1, 2, 3, 4 });
-    try testing.expect(tok < host.config.vocab_size);
+    }));
 }
 
 // ============================================================================

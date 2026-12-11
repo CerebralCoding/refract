@@ -121,7 +121,7 @@ pub const ServeOpts = struct {
     /// Stall timeout in seconds of token silence (default: 300s).
     timeout_secs: u64 = 300,
     enable_metrics: bool = true,
-    /// Q38P (`Qwen3.8-27B` / `Qwen3.5`) serving options (auto-detected via `Q38P` magic bytes).
+    /// Qwen3.8/Qwen3.5 Hybrid PHOTON serving options (auto-detected via `RFRT v1` `arch_tag = "qwen38-hybrid-photon"`).
     qwen38_mode: Qwen38Mode = .photon,
     draft_mode: Qwen38DraftMode = .none,
     dflash2_model_path: ?[]const u8 = null,
@@ -941,7 +941,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.skip_checksum = true;
             } else if (std.mem.eql(u8, flag, "--skip-concurrency")) {
                 opts.skip_concurrency = true;
-            } else if (std.mem.eql(u8, flag, "--photon-only") or std.mem.eql(u8, flag, "--skip-vanilla")) {
+            } else if (std.mem.eql(u8, flag, "--skip-vanilla")) {
                 opts.skip_vanilla = true;
             } else if (std.mem.eql(u8, flag, "--skip-verify-section")) {
                 opts.skip_verify_section = true;
@@ -1027,13 +1027,13 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --tokenizer <path> --mode <hiergen|hiergen-meta|recgen> --max-tokens <N>
         \\  --release-lower-encoders --sparse-recall-k <K>
         \\
-        \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling; auto-detects .rfrt and .q38p):
+        \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling; auto-detects RFRT v1 arch_tag):
         \\  --tokenizer <path> --chat-template <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
         \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
-        \\  --max-concurrency <N> --max-context <N> (default: 4096 RFRT / 32768 Q38P, up to 262144)
+        \\  --max-concurrency <N> --max-context <N> (default: 4096 dense / 32768 qwen38-hybrid-photon, up to 262144)
         \\  --prefill-chunk <tokens> --prefix-cache-entries <N> --keep-lower-encoders --sparse-recall-k <K>
         \\  --qwen38-mode <photon|vanilla> --draft-mode <none|mtp|suffix|dflash2|cascade> --dflash2-model <dir>
-        \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for Q38P) --draft-k <1..7> --skip-checksum
+        \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for qwen38-hybrid-photon) --draft-k <1..7> --skip-checksum
         \\  --api-key <key> | --api-key-env <VAR> | --api-key-file <path> [--api-key-strict]
         \\  --timeout <secs> (stall timeout, default: 300) --metrics / --no-metrics
         \\
@@ -1527,15 +1527,10 @@ pub fn inspectQwen38Reader(
         }
     }
 
-    const fmt_label: []const u8 = if (hdr.is_legacy_q38p)
-        "Q38P v1 (legacy)"
-    else
-        "RFRT v1 (qwen38-hybrid-photon)";
-
     try out.print("=== Refract RFRT v{d} Checkpoint Inspection ===\n", .{hdr.format_version});
     try out.print("source                         : {s}\n", .{source_label});
     try out.print("file_bytes                     : {d}\n", .{reader.file_len});
-    try out.print("format                         : {s}\n", .{fmt_label});
+    try out.print("format                         : RFRT v1 (qwen38-hybrid-photon)\n", .{});
     try out.print("arch_tag                       : {s}\n", .{model.ARCH_TAG_QWEN38_HYBRID});
     try out.print("is_synthetic_fixture           : {}\n", .{hdr.isSynthetic()});
     try out.print("sha256                         : {s}\n", .{&sha_hex});
@@ -2340,30 +2335,19 @@ fn defaultModelIdFromPath(path: []const u8) []const u8 {
     if (std.mem.endsWith(u8, base, ".rfrt") and base.len > 5) {
         return base[0 .. base.len - 5];
     }
-    if (std.mem.endsWith(u8, base, ".q38p") and base.len > 5) {
-        return base[0 .. base.len - 5];
-    }
     return if (base.len > 0) base else "refract-local";
 }
 
-/// Peeks the unified `RFRT v1` header via `model.peekRfrtArchKind` (with read-only legacy `"Q38P"`
-/// magic fallback) to detect `qwen38-hybrid-photon` checkpoints regardless of file extension.
+/// Peeks the canonical unified `RFRT v1` header via `model.peekRfrtArchKind`
+/// to detect `qwen38-hybrid-photon` checkpoints strictly by header metadata.
 pub fn isQ38pCheckpoint(io: Io, model_path: []const u8) bool {
-    if (Io.Dir.cwd().openFile(io, model_path, .{})) |file| {
-        defer file.close(io);
-        var hdr: [model.FIXED_HEADER_SIZE]u8 = undefined;
-        const n = file.readPositionalAll(io, &hdr, 0) catch 0;
-        if (n >= 48) {
-            if (model.peekRfrtArchKind(hdr[0..n])) |kind| {
-                return kind == .qwen38_hybrid_photon;
-            } else |_| {}
-        }
-        if (n >= 4) {
-            if (std.mem.eql(u8, hdr[0..4], "Q38P")) return true;
-            if (std.mem.eql(u8, hdr[0..4], "RFRT")) return false;
-        }
-    } else |_| {}
-    return std.mem.endsWith(u8, model_path, ".q38p");
+    const file = Io.Dir.cwd().openFile(io, model_path, .{}) catch return false;
+    defer file.close(io);
+    var hdr: [model.FIXED_HEADER_SIZE]u8 = undefined;
+    const n = file.readPositionalAll(io, &hdr, 0) catch return false;
+    if (n < 48) return false;
+    const kind = model.peekRfrtArchKind(hdr[0..n]) catch return false;
+    return kind == .qwen38_hybrid_photon;
 }
 
 fn peekQ38pHeader(io: Io, model_path: []const u8) !qwen38.Q38pHeader {

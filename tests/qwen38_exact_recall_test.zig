@@ -976,7 +976,7 @@ test "J1-6: YaRN 1M RoPE CPU vs Metal parity (factor=4.0, pos=500,000 < 1e-5), c
     const cmd_gen = try cli.parseArgs(&.{
         "generate-qwen38",
         "--model",
-        "m.q38p",
+        "m.rfrt",
         "--tokenizer",
         "tok.json",
         "--prompt-file",
@@ -1001,7 +1001,7 @@ test "J1-6: YaRN 1M RoPE CPU vs Metal parity (factor=4.0, pos=500,000 < 1e-5), c
     try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{
         "generate-qwen38",
         "--model",
-        "m.q38p",
+        "m.rfrt",
         "--tokenizer",
         "tok.json",
         "--prompt",
@@ -1015,7 +1015,7 @@ test "J1-6: YaRN 1M RoPE CPU vs Metal parity (factor=4.0, pos=500,000 < 1e-5), c
     const cmd_bench = try cli.parseArgs(&.{
         "bench-qwen38",
         "--model",
-        "m.q38p",
+        "m.rfrt",
         "--tokenizer",
         "tok.json",
         "--recall",
@@ -1041,7 +1041,7 @@ test "J1-6: YaRN 1M RoPE CPU vs Metal parity (factor=4.0, pos=500,000 < 1e-5), c
     const cmd_bench_def = try cli.parseArgs(&.{
         "bench-qwen38",
         "--model",
-        "m.q38p",
+        "m.rfrt",
         "--tokenizer",
         "tok.json",
     });
@@ -1057,8 +1057,6 @@ test "J1-6: YaRN 1M RoPE CPU vs Metal parity (factor=4.0, pos=500,000 < 1e-5), c
 test "J1-7: 256K per-head block-sparse decode/prefill latency & memory probe (H_q=24, H_kv=4, hd=256, B=32, 8192 blocks)" {
     var device = try metal.Device.initDefault();
     defer device.deinit();
-    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
-    defer qwen38_kernels.deinit();
     var fast_kernels = try qwen38.Qwen38FastKernelLib.init(&device);
     defer fast_kernels.deinit();
 
@@ -1824,8 +1822,6 @@ test "K2-2: 3-pass Radix Top-K bit-exact parity vs CPU oracle (N=100, 1024, 8192
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
-    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
-    defer qwen38_kernels.deinit();
     var fast_kernels = try qwen38.Qwen38FastKernelLib.init(&device);
     defer fast_kernels.deinit();
 
@@ -1913,7 +1909,7 @@ test "K2-2: 3-pass Radix Top-K bit-exact parity vs CPU oracle (N=100, 1024, 8192
             }
         }
 
-        // Timing comparison at full 256K (8,192 blocks, 16 layers x 16 prefill tiles x 24 heads, top_k=64)
+        // Timing probe at full 256K (8,192 blocks, 16 layers x 16 prefill tiles x 24 heads, top_k=64)
         const n_heads_27b: usize = 24;
         const q_tiles: usize = 16;
         const max_blocks: usize = 8192;
@@ -1929,47 +1925,16 @@ test "K2-2: 3-pass Radix Top-K bit-exact parity vs CPU oracle (N=100, 1024, 8192
         var b_cnt = try device.allocPrivate(slots * @sizeOf(u32));
         defer b_cnt.deinit();
 
-        const params_old = qwen38.gdn_metal.BlockSparseSelectParams{
-            .q_len = 256,
-            .n_heads = n_heads_27b,
-            .n_kv_heads = 4,
-            .head_dim = 256,
-            .q_pos_offset = 262144 - 256,
-            .block_size = 32,
-            .local_blocks = 8,
-            .top_k = 64,
-            .max_blocks = max_blocks,
-            .max_selected = max_sel,
-            .tile_size = 16,
-        };
-
         // Warmup
         {
             var cmd = try device.beginCommandBuffer();
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoder();
             errdefer enc.end();
-            try enc.dispatchThreadgroups(&qwen38_kernels.block_sparse_topk, .{ n_heads_27b, q_tiles, 1 }, .{ 256, 1, 1 }, &.{ metal.BufferSlice.whole(&b_scores).binding(0), metal.BufferSlice.whole(&b_sel).binding(1), metal.BufferSlice.whole(&b_cnt).binding(2) }, &.{metal.BytesBinding.fromValue(qwen38.gdn_metal.BlockSparseSelectParams, &params_old, 3)});
-            enc.memoryBarrier();
             try fast_kernels.encodeBlockSparseRadixTopK(&enc, metal.BufferSlice.whole(&b_scores), metal.BufferSlice.whole(&b_sel), metal.BufferSlice.whole(&b_cnt), 256, n_heads_27b, 4, 256, 262144 - 256, 32, 8, 64, max_blocks, max_sel, 16);
             enc.end();
             _ = try cmd.commitAndWait(null, "k2_2_warmup");
         }
-
-        const t0 = metal.profiler.hostTimeNs();
-        {
-            var cmd = try device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
-            for (0..16) |_| {
-                try enc.dispatchThreadgroups(&qwen38_kernels.block_sparse_topk, .{ n_heads_27b, q_tiles, 1 }, .{ 256, 1, 1 }, &.{ metal.BufferSlice.whole(&b_scores).binding(0), metal.BufferSlice.whole(&b_sel).binding(1), metal.BufferSlice.whole(&b_cnt).binding(2) }, &.{metal.BytesBinding.fromValue(qwen38.gdn_metal.BlockSparseSelectParams, &params_old, 3)});
-                enc.memoryBarrier();
-            }
-            enc.end();
-            _ = try cmd.commitAndWait(null, "k2_2_old_topk");
-        }
-        const old_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0)) / 1_000_000.0;
 
         const t1 = metal.profiler.hostTimeNs();
         {
@@ -1986,9 +1951,7 @@ test "K2-2: 3-pass Radix Top-K bit-exact parity vs CPU oracle (N=100, 1024, 8192
         }
         const radix_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t1)) / 1_000_000.0;
 
-        std.debug.print("\n[K2-2 Radix Top-K (16L, 16 tiles, 24H, 8192 blocks, top_k=64)] old_scan={d:.3}ms vs radix_3pass={d:.3}ms ({d:.2}x)\n", .{
-            old_ms, radix_ms, old_ms / @max(radix_ms, 0.001),
-        });
+        std.debug.print("\n[K2-2 Radix Top-K (16L, 16 tiles, 24H, 8192 blocks, top_k=64)] radix_3pass={d:.3}ms\n", .{radix_ms});
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }

@@ -149,22 +149,6 @@ pub const StreamParser = struct {
     truncated_tool_call: bool = false,
     matched_stop: ?[]u8 = null,
 
-    /// Backward-compatible initializer.
-    pub fn init(
-        allocator: std.mem.Allocator,
-        user_stops: []const []const u8,
-        include_chat_stops: bool,
-        parse_tool_calls: bool,
-    ) std.mem.Allocator.Error!StreamParser {
-        return initWithOptions(allocator, .{
-            .user_stops = user_stops,
-            .include_chat_stops = include_chat_stops,
-            .parse_tool_calls = parse_tool_calls,
-            .parse_reasoning = include_chat_stops,
-            .enable_repetition_guard = true,
-        });
-    }
-
     pub fn initWithOptions(
         allocator: std.mem.Allocator,
         opts: StreamParserOptions,

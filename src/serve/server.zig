@@ -263,8 +263,8 @@ pub const ServeBackend = union(enum) {
 };
 
 /// Pure-Zig OpenAI-compatible HTTP/1.1 serving engine running a dedicated single GPU
-/// worker (`ConcurrentScheduler` in `.batched_nax` mode for `.rfrt` or `Q38pServeEngine`
-/// for `.q38p`) with Jinja2 chat templates, span-provenance tokenization, full JSON Schema
+/// worker (`ConcurrentScheduler` in `.batched_nax` mode for dense `photon-hierarchical`
+/// `.rfrt` or `Q38pServeEngine` for `qwen38-hybrid-photon` `.rfrt`) with Jinja2 chat templates, span-provenance tokenization, full JSON Schema
 /// constrained decoding, O(N) `<think>` separation, multi-family tool calling, Bearer auth,
 /// Prometheus `/metrics`, bounded backpressure (`503`), and stall timeouts.
 pub const RefractServer = struct {
@@ -1170,10 +1170,10 @@ pub const RefractServer = struct {
     }
 
     fn parseThinkingBudget(obj: std.json.ObjectMap) !?usize {
-        const val = obj.get("thinking_budget_tokens") orelse obj.get("max_thinking_tokens") orelse blk: {
+        const val = obj.get("thinking_budget_tokens") orelse blk: {
             if (obj.get("chat_template_kwargs")) |kv| {
                 if (kv == .object) {
-                    if (kv.object.get("thinking_budget_tokens") orelse kv.object.get("max_thinking_tokens")) |v| {
+                    if (kv.object.get("thinking_budget_tokens")) |v| {
                         break :blk v;
                     }
                 }
@@ -2136,7 +2136,7 @@ pub const RefractServer = struct {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid thinking or template parameters");
         };
         const thinking_budget_opt = parseThinkingBudget(obj) catch {
-            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'thinking_budget_tokens' / 'max_thinking_tokens' parameter");
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'thinking_budget_tokens' parameter");
         };
         const user_stops = parseStopSequences(req_arena, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stop' parameter");

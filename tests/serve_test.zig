@@ -129,7 +129,13 @@ test "SERVE-2: Streaming UTF-8 split-byte safety, exact stop holdback, multi too
 
     // 1. Split 4-byte emoji + 3-byte CJK + `<tool_call>` + `<|im_end|>` across 1-byte boundaries!
     {
-        var parser = try serve.StreamParser.init(allocator, &.{"STOP!"}, true, true);
+        var parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .user_stops = &.{"STOP!"},
+            .include_chat_stops = true,
+            .parse_tool_calls = true,
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        });
         defer parser.deinit();
 
         const stream_bytes =
@@ -180,7 +186,13 @@ test "SERVE-2: Streaming UTF-8 split-byte safety, exact stop holdback, multi too
 
     // 2. Malformed JSON inside `<tool_call>` falls back cleanly to plain content (never drops or crashes).
     {
-        var parser = try serve.StreamParser.init(allocator, &.{}, true, true);
+        var parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .user_stops = &.{},
+            .include_chat_stops = true,
+            .parse_tool_calls = true,
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        });
         defer parser.deinit();
 
         const bad = "Prefix <tool_call>{not valid json}</tool_call> suffix";
@@ -233,7 +245,7 @@ test "SERVE-3: Constrained JSON & Tool-Call Logit Mask guarantees 100% valid JSO
 
     // Part A: `response_format = json_object` produces 100% parseable JSON object.
     {
-        var mask = try serve.ConstrainedJsonMask.init(allocator, &vocab_table, .json_object, &.{}, 48);
+        var mask = try serve.ConstrainedJsonMask.initWithOptions(allocator, &vocab_table, .json_object, .{}, 48);
         defer mask.deinit();
         session.setLogitProcessor(mask.logitProcessor());
         defer session.setLogitProcessor(null);
@@ -252,8 +264,11 @@ test "SERVE-3: Constrained JSON & Tool-Call Logit Mask guarantees 100% valid JSO
 
     // Part B: `tool_call_required` with declared tools produces valid `<tool_call>` JSON matching declared name!
     {
-        const tool_names = [_][]const u8{ "calculate", "get_utc_time" };
-        var mask = try serve.ConstrainedJsonMask.init(allocator, &vocab_table, .tool_call_required, &tool_names, 96);
+        const tool_specs = [_]serve.json_mask.ToolConstraintSpec{
+            .{ .name = "calculate", .parameters_json = null },
+            .{ .name = "get_utc_time", .parameters_json = null },
+        };
+        var mask = try serve.ConstrainedJsonMask.initWithOptions(allocator, &vocab_table, .tool_call_required, .{ .tools = &tool_specs }, 96);
         defer mask.deinit();
         session.setLogitProcessor(mask.logitProcessor());
         defer session.setLogitProcessor(null);
@@ -265,7 +280,13 @@ test "SERVE-3: Constrained JSON & Tool-Call Logit Mask guarantees 100% valid JSO
         const text = try tok.decode(allocator, gen.tokens);
         defer allocator.free(text);
 
-        var parser = try serve.StreamParser.init(allocator, &.{}, true, true);
+        var parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .user_stops = &.{},
+            .include_chat_stops = true,
+            .parse_tool_calls = true,
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+        });
         defer parser.deinit();
         var d1 = try parser.pushBytes(text);
         defer d1.deinit(allocator);
@@ -289,7 +310,7 @@ test "SERVE-3: Constrained JSON & Tool-Call Logit Mask guarantees 100% valid JSO
         defer tiny_tok.deinit();
         var tiny_table = try serve.VocabByteTable.init(allocator, &tiny_tok);
         defer tiny_table.deinit();
-        var tiny_mask = try serve.ConstrainedJsonMask.init(allocator, &tiny_table, .json_object, &.{}, 16);
+        var tiny_mask = try serve.ConstrainedJsonMask.initWithOptions(allocator, &tiny_table, .json_object, .{}, 16);
         defer tiny_mask.deinit();
 
         var logits = [_]f32{ 0.5, 1.2, -0.3 };

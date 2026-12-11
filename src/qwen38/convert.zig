@@ -1484,8 +1484,8 @@ fn loadSingleF32Gpu(
     return gdn_metal.uploadF32Buffer(device, data, .private);
 }
 
-/// Streaming 1-layer-at-a-time 8-bit (`i8-nax16` + FP16 embed) WSP Stage A converter from a
-/// Hugging Face `Qwen3_5ForConditionalGeneration` / `Qwen3.8-27B` directory to a `.q38p` v1 file.
+/// Streaming 1-layer-at-a-time 8-bit (`hint8_b256` + FP16 embed) WSP Stage A converter from a
+/// Hugging Face `Qwen3_5ForConditionalGeneration` / `Qwen3.8-27B` directory to an `RFRT v1` `.rfrt` file.
 /// Peak host & GPU memory stays `< 4 GiB` even for the 55.6 GB 18-shard `Qwen/Qwen3.8-27B` model!
 pub fn convertQwen38Streaming(
     allocator: std.mem.Allocator,

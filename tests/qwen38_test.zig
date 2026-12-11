@@ -262,7 +262,7 @@ test "QWEN38-2: synthetic Qwen3.8 GDN + full_attention CPU-vs-Metal parity (recu
             var hyb_cpu = try qwen38.Qwen38HybridPhotonCpu.init(allocator, &host_w, &coarse_host, hcfg);
             defer hyb_cpu.deinit();
 
-            var hyb_gpu = try qwen38.Qwen38HybridPhotonSession.init(
+            var hyb_gpu = try qwen38.Qwen38HybridPhotonSession.initDirect(
                 allocator,
                 &device,
                 &photon_kernels,
@@ -270,9 +270,9 @@ test "QWEN38-2: synthetic Qwen3.8 GDN + full_attention CPU-vs-Metal parity (recu
                 &int8_kernels,
                 &metal_w,
                 &coarse_metal,
-                host_w.embed_tokens,
                 hcfg,
                 128,
+                8,
             );
             defer hyb_gpu.deinit();
 
@@ -528,7 +528,7 @@ test "QWEN38-3: live real Apache-2.0 Qwen/Qwen3.5-0.8B CPU-vs-Metal parity, i8-n
         var coarse_metal = try qwen38.HybridCoarseMetalWeights.upload(&device, &coarse_host, .private);
         defer coarse_metal.deinit();
 
-        var hyb_8k = try qwen38.Qwen38HybridPhotonSession.init(
+        var hyb_8k = try qwen38.Qwen38HybridPhotonSession.initDirect(
             allocator,
             &device,
             &photon_kernels,
@@ -536,14 +536,14 @@ test "QWEN38-3: live real Apache-2.0 Qwen/Qwen3.5-0.8B CPU-vs-Metal parity, i8-n
             &int8_kernels,
             &metal_w_i8,
             &coarse_metal,
-            host_w.embed_tokens,
             hcfg,
             8192,
+            8,
         );
         defer hyb_8k.deinit();
         const hyb_8k_mem = hyb_8k.memoryReport();
 
-        var hyb_32k = try qwen38.Qwen38HybridPhotonSession.init(
+        var hyb_32k = try qwen38.Qwen38HybridPhotonSession.initDirect(
             allocator,
             &device,
             &photon_kernels,
@@ -551,9 +551,9 @@ test "QWEN38-3: live real Apache-2.0 Qwen/Qwen3.5-0.8B CPU-vs-Metal parity, i8-n
             &int8_kernels,
             &metal_w_i8,
             &coarse_metal,
-            host_w.embed_tokens,
             hcfg,
             32768,
+            8,
         );
         defer hyb_32k.deinit();
         const hyb_32k_mem = hyb_32k.memoryReport();

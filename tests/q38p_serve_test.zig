@@ -128,7 +128,7 @@ test "Q38P-SERVE-1: Live HTTP/1.1 Q38P server E2E (/health, /v1/models, /metrics
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_q38p_serve_e2e.q38p";
+    const fixture_path = "zig-out/test_q38p_serve_e2e.rfrt";
     try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9101);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 
@@ -282,7 +282,7 @@ test "Q38P-SERVE-2: Speculative --draft-mode suffix & mtp produce bit-identical 
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_q38p_serve_spec.q38p";
+    const fixture_path = "zig-out/test_q38p_serve_spec.rfrt";
     try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9202);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 
@@ -380,7 +380,7 @@ test "Q38P-SERVE-3: Mid-request cancellation, context-overflow 400, backpressure
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_q38p_serve_cancel.q38p";
+    const fixture_path = "zig-out/test_q38p_serve_cancel.rfrt";
     try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9303);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 
@@ -509,13 +509,13 @@ test "Q38P-SERVE-3: Mid-request cancellation, context-overflow 400, backpressure
     }
 }
 
-test "Q38P-SERVE-4: CLI parsing for Q38P serve flags and Q38P magic-byte auto-detection" {
+test "Q38P-SERVE-4: CLI parsing for Q38P serve flags and canonical RFRT v1 arch_tag auto-detection" {
     const io = testing.io;
 
     const cmd = try cli.parseArgs(&.{
         "serve",
         "--model",
-        "qwen38.q38p",
+        "qwen38.rfrt",
         "--tokenizer",
         "tokenizer.json",
         "--qwen38-mode",
@@ -530,7 +530,7 @@ test "Q38P-SERVE-4: CLI parsing for Q38P serve flags and Q38P magic-byte auto-de
     });
     switch (cmd) {
         .serve => |o| {
-            try testing.expectEqualStrings("qwen38.q38p", o.model_path);
+            try testing.expectEqualStrings("qwen38.rfrt", o.model_path);
             try testing.expectEqual(cli.Qwen38Mode.vanilla, o.qwen38_mode);
             try testing.expectEqual(cli.Qwen38DraftMode.cascade, o.draft_mode);
             try testing.expectEqualStrings("dflash2-dir", o.dflash2_model_path.?);
@@ -542,7 +542,7 @@ test "Q38P-SERVE-4: CLI parsing for Q38P serve flags and Q38P magic-byte auto-de
     }
 
     // Default serve flags: prefill_w8a8 is true, qwen38_mode is photon, draft_mode is none.
-    const def_cmd = try cli.parseArgs(&.{ "serve", "--model", "model.q38p" });
+    const def_cmd = try cli.parseArgs(&.{ "serve", "--model", "model.rfrt" });
     switch (def_cmd) {
         .serve => |o| {
             try testing.expectEqual(cli.Qwen38Mode.photon, o.qwen38_mode);
@@ -554,27 +554,42 @@ test "Q38P-SERVE-4: CLI parsing for Q38P serve flags and Q38P magic-byte auto-de
     }
 
     // Reject invalid --qwen38-mode and --draft-mode values.
-    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "serve", "--model", "m.q38p", "--qwen38-mode", "bogus" }));
-    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "serve", "--model", "m.q38p", "--draft-mode", "bogus" }));
+    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--qwen38-mode", "bogus" }));
+    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--draft-mode", "bogus" }));
 
-    // Magic-byte auto-detection distinguishes Q38P vs RFRT even without file extensions!
-    const q_magic_path = "zig-out/test_magic_q38p.bin";
-    const r_magic_path = "zig-out/test_magic_rfrt.bin";
-    defer Io.Dir.cwd().deleteFile(io, q_magic_path) catch {};
-    defer Io.Dir.cwd().deleteFile(io, r_magic_path) catch {};
+    // Strict canonical RFRT v1 arch_tag detection (even without .rfrt extension); obsolete "Q38P" magic is rejected!
+    const q38_rfrt_bin = "zig-out/test_magic_qwen38_rfrt.bin";
+    const dense_rfrt_bin = "zig-out/test_magic_dense_rfrt.bin";
+    const bad_q38p_bin = "zig-out/test_magic_bad_q38p.bin";
+    defer Io.Dir.cwd().deleteFile(io, q38_rfrt_bin) catch {};
+    defer Io.Dir.cwd().deleteFile(io, dense_rfrt_bin) catch {};
+    defer Io.Dir.cwd().deleteFile(io, bad_q38p_bin) catch {};
     {
-        const fq = try Io.Dir.cwd().createFile(io, q_magic_path, .{ .truncate = true });
-        defer fq.close(io);
-        try fq.writePositionalAll(io, "Q38P\x00\x01\x00\x00", 0);
+        var hdr: [model.FIXED_HEADER_SIZE]u8 = @splat(0);
+        @memcpy(hdr[0..4], &model.MAGIC);
+        std.mem.writeInt(u32, hdr[4..8], model.FORMAT_VERSION, .little);
+        @memcpy(hdr[16 .. 16 + model.ARCH_TAG_QWEN38_HYBRID.len], model.ARCH_TAG_QWEN38_HYBRID);
+        const f = try Io.Dir.cwd().createFile(io, q38_rfrt_bin, .{ .truncate = true });
+        defer f.close(io);
+        try f.writePositionalAll(io, &hdr, 0);
     }
     {
-        const fr = try Io.Dir.cwd().createFile(io, r_magic_path, .{ .truncate = true });
-        defer fr.close(io);
-        try fr.writePositionalAll(io, "RFRT\x00\x01\x00\x00", 0);
+        var hdr: [model.FIXED_HEADER_SIZE]u8 = @splat(0);
+        @memcpy(hdr[0..4], &model.MAGIC);
+        std.mem.writeInt(u32, hdr[4..8], model.FORMAT_VERSION, .little);
+        @memcpy(hdr[16 .. 16 + model.ARCH_TAG.len], model.ARCH_TAG);
+        const f = try Io.Dir.cwd().createFile(io, dense_rfrt_bin, .{ .truncate = true });
+        defer f.close(io);
+        try f.writePositionalAll(io, &hdr, 0);
     }
-    try testing.expect(cli.isQ38pCheckpoint(io, q_magic_path));
-    try testing.expect(!cli.isQ38pCheckpoint(io, r_magic_path));
-    try testing.expect(cli.isQ38pCheckpoint(io, "nonexistent_model.q38p"));
+    {
+        const f = try Io.Dir.cwd().createFile(io, bad_q38p_bin, .{ .truncate = true });
+        defer f.close(io);
+        try f.writePositionalAll(io, "Q38P\x00\x01\x00\x00", 0);
+    }
+    try testing.expect(cli.isQ38pCheckpoint(io, q38_rfrt_bin));
+    try testing.expect(!cli.isQ38pCheckpoint(io, dense_rfrt_bin));
+    try testing.expect(!cli.isQ38pCheckpoint(io, bad_q38p_bin));
     try testing.expect(!cli.isQ38pCheckpoint(io, "nonexistent_model.rfrt"));
 }
 
@@ -582,7 +597,7 @@ test "Q38P-SERVE-5: Q38pServeEngine.initFromPath post-load error cleanup has zer
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_q38p_serve_init_err.q38p";
+    const fixture_path = "zig-out/test_q38p_serve_init_err.rfrt";
     try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9505);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 
@@ -683,7 +698,7 @@ test "K3-2: /v1/models context_length & max_model_len metadata + OpenAI context_
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_k3_2_models_ctx.q38p";
+    const fixture_path = "zig-out/test_k3_2_models_ctx.rfrt";
     try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_3201);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 
@@ -780,7 +795,7 @@ test "K3-3: Q38P GuestScope preserves hot 600-token main session across disjoint
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_k3_3_guest_scope.q38p";
+    const fixture_path = "zig-out/test_k3_3_guest_scope.rfrt";
     try buildTinyQ38pFixtureWithMaxPos(allocator, io, fixture_path, 0xCAFE_3303, 1024);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 
@@ -875,7 +890,7 @@ test "K3-4b: Opt-in ThinkBudget cleanly force-injects </think>\\n and continues 
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_k3_4_think_budget.q38p";
+    const fixture_path = "zig-out/test_k3_4_think_budget.rfrt";
     try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_3404);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 
@@ -971,10 +986,10 @@ test "K3-4b: Opt-in ThinkBudget cleanly force-injects </think>\\n and continues 
         try testing.expect(content.len > 0);
     }
 
-    // 3. Invalid negative `max_thinking_tokens` -> HTTP 400 Bad Request.
+    // 3. Invalid negative `thinking_budget_tokens` -> HTTP 400 Bad Request.
     {
         const bad_payload =
-            \\{"model":"qwen38-think-budget","messages":[{"role":"user","content":"hi"}],"max_thinking_tokens":-5}
+            \\{"model":"qwen38-think-budget","messages":[{"role":"user","content":"hi"}],"thinking_budget_tokens":-5}
         ;
         const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", bad_payload);
         defer allocator.free(resp);
@@ -988,7 +1003,7 @@ test "K3-5b: Speculative verify WITH active repetition_penalty=1.15 & presence_p
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const fixture_path = "zig-out/test_k3_5_spec_penalties.q38p";
+    const fixture_path = "zig-out/test_k3_5_spec_penalties.rfrt";
     try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_3505);
     defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
 

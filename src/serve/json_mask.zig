@@ -1587,27 +1587,6 @@ pub const ConstrainedJsonMask = struct {
     tail_len: usize = 0,
     allowed_scratch: []bool,
 
-    /// Backward-compatible initializer for `json_object`, `tool_call_required`, and `tool_call_auto`.
-    pub fn init(
-        allocator: std.mem.Allocator,
-        vocab: *const VocabByteTable,
-        mode: ConstraintMode,
-        tool_names: []const []const u8,
-        max_tokens: usize,
-    ) std.mem.Allocator.Error!ConstrainedJsonMask {
-        var specs: [MAX_DECLARED_TOOLS]ToolConstraintSpec = undefined;
-        const count: usize = @min(tool_names.len, MAX_DECLARED_TOOLS);
-        for (0..count) |i| {
-            specs[i] = .{ .name = tool_names[i], .parameters_json = null };
-        }
-        return initWithOptions(allocator, vocab, mode, .{
-            .tools = specs[0..count],
-        }, max_tokens) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
-        };
-    }
-
     /// Full schema-aware & reasoning-aware initializer.
     pub fn initWithOptions(
         allocator: std.mem.Allocator,
