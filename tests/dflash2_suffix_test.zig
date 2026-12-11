@@ -1613,3 +1613,391 @@ test "DFLASH2-5: NAX FP16 ingest (count=64/256), B=8 core, dl=7 lm_head parity (
     try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }
+
+// ============================================================================
+// DFLASH2-6: FP16 KV Ring Wraparound + Rollback, DFlash2PrefixCheckpoint,
+//            NAX Split-KV hd=128 SDPA Parity & Timing, and Fused ingestAndDraftStep
+// ============================================================================
+
+test "DFLASH2-6: FP16 KV ring wraparound/rollback, DFlash2PrefixCheckpoint, NAX hd=128 Split-KV SDPA parity/bench, and ingestAndDraftStep equivalence (0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const base_buffers = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var dflash2_kernels = try dflash2.DFlash2KernelLib.init(&device);
+    defer dflash2_kernels.deinit();
+
+    // Part 1: Exact hd=128, gqa=4, B=8 (q_len * gqa = 32) end-to-end parity against DFlash2CpuSession
+    //         across wraparound, rollback, DFlash2PrefixCheckpoint save/restore, and ingestAndDraftStep!
+    {
+        const cfg = dflash2.DFlash2Config{
+            .vocab_size = 64,
+            .hidden_size = 128,
+            .intermediate_size = 256,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 8,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 64,
+            .num_target_layers = 64,
+            .block_size = 8,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 63,
+            .selector_rank = 16,
+            .selector_top_k = 16,
+            .num_target_taps = 5,
+            .target_layer_ids = .{ 5, 19, 33, 47, 61, 0, 0, 0 },
+        };
+        try cfg.validate();
+
+        var host = try dflash2.DFlash2HostWeights.initSynthetic(allocator, cfg, 0xDF16_0001);
+        defer host.deinit();
+
+        var rng = SplitMix64.init(0xDF16_0002);
+        const target_embed = try allocator.alloc(f32, cfg.vocab_size * cfg.hidden_size);
+        defer allocator.free(target_embed);
+        const target_lm_head = try allocator.alloc(f32, cfg.vocab_size * cfg.hidden_size);
+        defer allocator.free(target_lm_head);
+        for (target_embed) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+        for (target_lm_head) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.20);
+
+        var target_embed_gpu = try qwen38.gdn_metal.uploadF32Buffer(&device, target_embed, .private);
+        defer target_embed_gpu.deinit();
+        var target_lm_f32 = try qwen38.gdn_metal.MetalLinearWeight.upload(
+            allocator,
+            &device,
+            target_lm_head,
+            cfg.vocab_size,
+            cfg.hidden_size,
+            .f32,
+            .private,
+        );
+        defer target_lm_f32.deinit();
+        var target_lm_i8 = try qwen38.gdn_metal.MetalLinearWeight.upload(
+            allocator,
+            &device,
+            target_lm_head,
+            cfg.vocab_size,
+            cfg.hidden_size,
+            .i8,
+            .private,
+        );
+        defer target_lm_i8.deinit();
+        const shared_f32 = dflash2.TargetSharedRef{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_f32,
+        };
+        const shared_i8 = dflash2.TargetSharedRef{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_i8,
+        };
+
+        var mw_f32 = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host, .f32, .private);
+        defer mw_f32.deinit();
+        var mw_i8 = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+        defer mw_i8.deinit();
+
+        var cpu_sess = try dflash2.DFlash2CpuSession.init(allocator, &host);
+        defer cpu_sess.deinit();
+        var gpu_sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &mw_f32,
+            .{ .kv_f16 = true },
+        );
+        defer gpu_sess.deinit();
+
+        const fc_in = cfg.fcInDim();
+        const taps_a = try allocator.alloc(f32, 48 * fc_in);
+        defer allocator.free(taps_a);
+        for (taps_a) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.3);
+
+        const taps_b = try allocator.alloc(f32, 40 * fc_in);
+        defer allocator.free(taps_b);
+        for (taps_b) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.3);
+
+        const taps_overwrite = try allocator.alloc(f32, 80 * fc_in);
+        defer allocator.free(taps_overwrite);
+        for (taps_overwrite) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.4);
+
+        // 1a. Prefill 48 tokens (< ring_cap=64) -> NAX hd=128 SDPA parity vs CPU FP64 oracle
+        try cpu_sess.ingestTargetContext(taps_a, 48, false);
+        try gpu_sess.ingestTargetContextHost(taps_a, 48, false);
+        const cpu_d0 = try cpu_sess.draftStep(3, target_embed, target_lm_head, null, null);
+        const gpu_d0 = try gpu_sess.draftStep(3, shared_f32, null, null);
+        try testing.expect(maxAbsDiff(cpu_sess.final_hidden, try gpu_sess.finalHiddenConst()) <= 3e-3);
+        try testing.expect(cosineSim(cpu_sess.final_hidden, try gpu_sess.finalHiddenConst()) >= 0.99999);
+        try testing.expectEqualSlices(u32, cpu_d0.slice(), gpu_d0.slice());
+
+        // 1b. Wrap around ring_cap=64 (48 + 40 = 88) -> parity vs CPU FP64 oracle
+        try cpu_sess.ingestTargetContext(taps_b, 40, false);
+        try gpu_sess.ingestTargetContextHost(taps_b, 40, false);
+        try testing.expectEqual(@as(usize, 88), gpu_sess.ctx_len);
+        const cpu_d1 = try cpu_sess.draftStep(11, target_embed, target_lm_head, null, null);
+        const gpu_d1 = try gpu_sess.draftStep(11, shared_f32, null, null);
+        const saved_hidden = try allocator.dupe(f32, try gpu_sess.finalHiddenConst());
+        defer allocator.free(saved_hidden);
+        const saved_logits = try allocator.dupe(f32, (try gpu_sess.unaryLogitsConst()).?);
+        defer allocator.free(saved_logits);
+        try testing.expect(maxAbsDiff(cpu_sess.final_hidden, saved_hidden) <= 3e-3);
+        try testing.expect(cosineSim(cpu_sess.final_hidden, saved_hidden) >= 0.99999);
+        try testing.expectEqualSlices(u32, cpu_d1.slice(), gpu_d1.slice());
+
+        // 1c. DFlash2PrefixCheckpoint save -> completely overwrite ring (80 > 64) -> restore -> 0.0 bit-exact!
+        try testing.expectEqual(@as(?usize, null), gpu_sess.prefixCheckpointPos());
+        try testing.expect(try gpu_sess.savePrefixCheckpoint());
+        try testing.expectEqual(@as(?usize, 88), gpu_sess.prefixCheckpointPos());
+
+        try gpu_sess.ingestTargetContextHost(taps_overwrite, 80, false);
+        try testing.expectEqual(@as(usize, 168), gpu_sess.ctx_len);
+
+        try gpu_sess.restorePrefixCheckpoint();
+        try testing.expectEqual(@as(usize, 88), gpu_sess.ctx_len);
+        try testing.expectEqual(@as(?usize, 88), gpu_sess.prefixCheckpointPos());
+        const gpu_d1_restored = try gpu_sess.draftStep(11, shared_f32, null, null);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(saved_hidden, try gpu_sess.finalHiddenConst()));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(saved_logits, (try gpu_sess.unaryLogitsConst()).?));
+        try testing.expectEqualSlices(u32, gpu_d1.slice(), gpu_d1_restored.slice());
+
+        // 1d. Speculative rollback across wraparound on FP16 KV ring (pure half backup/restore -> 0.0 bit-exact!)
+        try gpu_sess.ingestTargetContextHost(taps_overwrite[0 .. 6 * fc_in], 6, true);
+        try testing.expectEqual(@as(usize, 94), gpu_sess.ctx_len);
+        try gpu_sess.rollbackToAccepted(0);
+        try testing.expectEqual(@as(usize, 88), gpu_sess.ctx_len);
+        const gpu_d1_rollback = try gpu_sess.draftStep(11, shared_f32, null, null);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(saved_hidden, try gpu_sess.finalHiddenConst()));
+        try testing.expectEqualSlices(u32, gpu_d1.slice(), gpu_d1_rollback.slice());
+
+        // 1e. Fused `ingestAndDraftStep` exact equivalence vs separate `ingestTargetContextGpu` + `draftStep`
+        //     for BOTH .f32 and .i8 weights across count = 1, 2, 3, 4 (covering small_m and nax_f16)!
+        inline for (.{ false, true }) |use_i8| {
+            const mw_ptr = if (use_i8) &mw_i8 else &mw_f32;
+            const t_shared = if (use_i8) shared_i8 else shared_f32;
+
+            var sep_sess = try dflash2.DFlash2MetalSession.init(
+                allocator,
+                &device,
+                &photon_kernels,
+                &qwen38_kernels,
+                &int8_kernels,
+                &dflash2_kernels,
+                mw_ptr,
+                .{ .kv_f16 = true },
+            );
+            defer sep_sess.deinit();
+            var fused_sess = try dflash2.DFlash2MetalSession.init(
+                allocator,
+                &device,
+                &photon_kernels,
+                &qwen38_kernels,
+                &int8_kernels,
+                &dflash2_kernels,
+                mw_ptr,
+                .{ .kv_f16 = true },
+            );
+            defer fused_sess.deinit();
+
+            try sep_sess.ingestTargetContextHost(taps_a, 48, false);
+            try fused_sess.ingestTargetContextHost(taps_a, 48, false);
+
+            var taps_gpu = try qwen38.gdn_metal.uploadF32Buffer(&device, taps_b[0 .. 10 * fc_in], .private);
+            defer taps_gpu.deinit();
+
+            const counts = [_]usize{ 1, 2, 3, 4 };
+            var row_off: usize = 0;
+            for (counts, 0..) |cnt, ci| {
+                const slice = metal.BufferSlice.at(&taps_gpu, @intCast(row_off * fc_in * @sizeOf(f32)));
+                const anchor: u32 = @intCast(5 + ci * 7);
+
+                try sep_sess.ingestTargetContextGpu(slice, cnt, false);
+                const r_sep = try sep_sess.draftStep(anchor, t_shared, null, null);
+
+                const r_fused = try fused_sess.ingestAndDraftStep(slice, cnt, anchor, t_shared, null, null);
+
+                try testing.expectEqual(sep_sess.ctx_len, fused_sess.ctx_len);
+                try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(try sep_sess.finalHiddenConst(), try fused_sess.finalHiddenConst()));
+                try testing.expectEqual(@as(f64, 0.0), maxAbsDiff((try sep_sess.unaryLogitsConst()).?, (try fused_sess.unaryLogitsConst()).?));
+                try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(try sep_sess.selectorHiddenConst(), try fused_sess.selectorHiddenConst()));
+                try testing.expectEqualSlices(u32, try sep_sess.topkIdsConst(), try fused_sess.topkIdsConst());
+                try testing.expectEqualSlices(u32, r_sep.slice(), r_fused.slice());
+                row_off += cnt;
+            }
+        }
+
+        // Verify reset() clears prefix checkpoint!
+        gpu_sess.reset();
+        try testing.expectEqual(@as(?usize, null), gpu_sess.prefixCheckpointPos());
+    }
+
+    // Part 2: 27B-shaped SDPA benchmark at ctx=2048 (5L, q_len=8, n_heads=32, n_kv_heads=8, head_dim=128)
+    //         comparing non-tiled FP16-KV vs NAX Query/GQA-Tiled across S = 1, 4, 8, 16 splits!
+    if (dflash2_kernels.hasNaxSdpa()) {
+        const q_len: usize = 8;
+        const n_heads: usize = 32;
+        const n_kv: usize = 8;
+        const hd: usize = 128;
+        const ring_cap: usize = 2048;
+        const ctx_len: usize = 2636; // wrapped ring (win_len = 2048, win_start = 588)
+        const n_layers: usize = 5;
+
+        var rng = SplitMix64.init(0xDF16_2048);
+
+        var q_buf = try device.allocShared(q_len * n_heads * hd * @sizeOf(f32));
+        defer q_buf.deinit();
+        for (try q_buf.asSliceMut(f32)) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.8);
+
+        var k_noise = try device.allocShared(q_len * n_kv * hd * @sizeOf(f32));
+        defer k_noise.deinit();
+        for (try k_noise.asSliceMut(f32)) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.8);
+
+        var v_noise = try device.allocShared(q_len * n_kv * hd * @sizeOf(f32));
+        defer v_noise.deinit();
+        for (try v_noise.asSliceMut(f32)) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.8);
+
+        // Allocate 5 distinct layer FP16 K/V rings (40 MiB total) so L2 cache behavior matches real 27B!
+        var k_rings: [n_layers]metal.Buffer = undefined;
+        var v_rings: [n_layers]metal.Buffer = undefined;
+        var built: usize = 0;
+        defer {
+            for (0..built) |i| {
+                v_rings[i].deinit();
+                k_rings[i].deinit();
+            }
+        }
+        const ring_elems = ring_cap * n_kv * hd;
+        var seed_f16 = try device.allocShared(ring_elems * @sizeOf(u16));
+        defer seed_f16.deinit();
+        {
+            const s16 = try seed_f16.asSliceMut(f16);
+            const seed_n: usize = @min(s16.len, 64 * n_kv * hd);
+            for (0..seed_n) |i| s16[i] = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.8);
+            var off: usize = seed_n;
+            while (off < s16.len) {
+                const take = @min(off, s16.len - off);
+                @memcpy(s16[off .. off + take], s16[0..take]);
+                off += take;
+            }
+        }
+        for (0..n_layers) |li| {
+            k_rings[li] = try device.allocPrivate(ring_elems * @sizeOf(u16));
+            errdefer k_rings[li].deinit();
+            v_rings[li] = try device.allocPrivate(ring_elems * @sizeOf(u16));
+            built += 1;
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            try cmd.encodeBlitCopy(&seed_f16, 0, &k_rings[li], 0, @intCast(ring_elems * @sizeOf(u16)));
+            try cmd.encodeBlitCopy(&seed_f16, 0, &v_rings[li], 0, @intCast(ring_elems * @sizeOf(u16)));
+            _ = try cmd.commitAndWait(null, "dflash2_sdpa_bench_init");
+        }
+
+        var out_ref = try device.allocShared(q_len * n_heads * hd * @sizeOf(f32));
+        defer out_ref.deinit();
+        var out_nax = try device.allocShared(q_len * n_heads * hd * @sizeOf(f32));
+        defer out_nax.deinit();
+        var partial_o = try device.allocPrivate(dflash2.MAX_DFLASH2_SWA_SPLITS * q_len * n_heads * hd * @sizeOf(f32));
+        defer partial_o.deinit();
+        var partial_ml = try device.allocPrivate(dflash2.MAX_DFLASH2_SWA_SPLITS * q_len * n_heads * 2 * @sizeOf(f32));
+        defer partial_ml.deinit();
+
+        // Measure non-tiled FP16-KV baseline (5 layers)
+        var base_times: [5]f64 = undefined;
+        for (0..6) |iter| {
+            const t0 = metal.profiler.hostTimeNs();
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+            for (0..n_layers) |li| {
+                try dflash2_kernels.encodeNonCausalSwaSdpa(
+                    &enc,
+                    metal.BufferSlice.whole(&q_buf),
+                    metal.BufferSlice.whole(&k_rings[li]),
+                    metal.BufferSlice.whole(&v_rings[li]),
+                    metal.BufferSlice.whole(&k_noise),
+                    metal.BufferSlice.whole(&v_noise),
+                    metal.BufferSlice.whole(&out_ref),
+                    q_len,
+                    ctx_len,
+                    ring_cap,
+                    n_heads,
+                    n_kv,
+                    hd,
+                );
+                enc.memoryBarrier();
+            }
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_sdpa_bench_base");
+            const t1 = metal.profiler.hostTimeNs();
+            if (iter > 0) base_times[iter - 1] = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
+        }
+        std.mem.sort(f64, &base_times, {}, std.sort.asc(f64));
+        const base_ms = base_times[2];
+
+        const split_opts = [_]usize{ 1, 4, 8, 16 };
+        var split_ms: [4]f64 = undefined;
+        for (split_opts, 0..) |s_cnt, si| {
+            var times: [5]f64 = undefined;
+            for (0..6) |iter| {
+                const t0 = metal.profiler.hostTimeNs();
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                errdefer enc.end();
+                for (0..n_layers) |li| {
+                    try dflash2_kernels.encodeNonCausalSwaSdpaNaxHd128(
+                        &enc,
+                        metal.BufferSlice.whole(&q_buf),
+                        metal.BufferSlice.whole(&k_rings[li]),
+                        metal.BufferSlice.whole(&v_rings[li]),
+                        metal.BufferSlice.whole(&k_noise),
+                        metal.BufferSlice.whole(&v_noise),
+                        metal.BufferSlice.whole(&out_nax),
+                        metal.BufferSlice.whole(&partial_o),
+                        metal.BufferSlice.whole(&partial_ml),
+                        q_len,
+                        ctx_len,
+                        ring_cap,
+                        n_heads,
+                        n_kv,
+                        s_cnt,
+                    );
+                    enc.memoryBarrier();
+                }
+                enc.end();
+                _ = try cmd.commitAndWait(null, "dflash2_sdpa_bench_nax");
+                const t1 = metal.profiler.hostTimeNs();
+                if (iter > 0) times[iter - 1] = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
+            }
+            std.mem.sort(f64, &times, {}, std.sort.asc(f64));
+            split_ms[si] = times[2];
+
+            const diff = maxAbsDiff(try out_ref.asSliceConst(f32), try out_nax.asSliceConst(f32));
+            const cos = cosineSim(try out_ref.asSliceConst(f32), try out_nax.asSliceConst(f32));
+            try testing.expect(diff <= 3e-3 and cos >= 0.99999);
+        }
+
+        std.debug.print(
+            "\n[DFLASH2-6 5L SDPA ctx=2048] non_tiled_f16kv={d:.3}ms | nax_hd128 S=1:{d:.3}ms S=4:{d:.3}ms S=8:{d:.3}ms S=16:{d:.3}ms\n",
+            .{ base_ms, split_ms[0], split_ms[1], split_ms[2], split_ms[3] },
+        );
+    }
+
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}

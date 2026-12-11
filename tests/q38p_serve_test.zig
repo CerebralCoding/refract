@@ -2505,10 +2505,15 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
             try testing.expectEqualSlices(u32, cold_p3.tokens.items, c_after_mm.tokens.items);
         }
 
-        // 4. DFlash-2 circular ring wraparound safety (`sliding_window = 32`, `P1.len = 45`):
+        // 4. DFlash-2 circular ring wraparound prefix-checkpoint reuse (`sliding_window = 32`, `P1.len = 45`):
         //    - When Turn 1 generates `G = 24` (`ctx_len = 69`, `oldest_intact = 37`) and Turn 2 adds
-        //      only `N_new = 10` (`P2_short.len = 55`, `win_start_after = 23 < 37`): MUST fall back
-        //      to full reset (`cached_prompt_tokens == 0`) rather than reading overwritten ring slots!
+        //      only `N_new = 10` (`P2_short.len = 55`, `win_start_after = 23 < 37`): `DFlash2PrefixCheckpoint`
+        //      restores the exact pre-generation FP16 KV ring -> 100% prefix cache hit (`cached_prompt_tokens == P1.len`)
+        //      AND exact identical tokens to a cold Turn 2 run!
+        //    - Same check with trailing `<think>\n` where Turn 1 generates `G = 40` (wrapping the entire
+        //      32-token ring past `snap_len = 45`!) and Turn 2 adds only 4 tokens + `<think>\n`!
+        //    - When `DFlash2PrefixCheckpoint` is unavailable (manually invalidated), fallback still
+        //      evicts safely (`cached_prompt_tokens == 0`) rather than reading overwritten ring slots!
         //    - When Turn 1 generates `G = 10` (`ctx_len = 55`, `oldest_intact = 23`) and Turn 2 adds
         //      `N_new = 30` (`P2.len = 75`, `win_start_after = 43 >= 23`): MUST hit checkpoint
         //      (`cached_prompt_tokens == P1.len`) and match cold prefill bit-identically!
@@ -2533,20 +2538,156 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
                 .server_stopping = &stop_flag,
                 .emitter = w1.emitter(),
             });
-            // Short extension where ring wrapped over [23..37): safe fallback to cold reset.
+            try testing.expectEqual(@as(?usize, p1.len), eng_wrap.dflash2_session.?.prefixCheckpointPos());
+
+            // Short extension where live ring wrapped over [23..37): DFlash2PrefixCheckpoint restores
+            // the exact ring -> 100% prefix cache hit & bit-identical tokens to a cold run!
             var w2_short = TokenCollector{ .allocator = allocator };
             defer w2_short.deinit();
-            const o_wrap_miss = try eng_wrap.runRequest(.{
+            const o_wrap_ckpt_hit = try eng_wrap.runRequest(.{
                 .prompt = p2[0 .. p1.len + 10],
-                .max_new_tokens = 8,
+                .max_new_tokens = 12,
                 .sampling = .{ .mode = .greedy },
                 .cancel_requested = &cancel_flag,
                 .server_stopping = &stop_flag,
                 .emitter = w2_short.emitter(),
             });
-            try testing.expectEqual(@as(usize, 0), o_wrap_miss.cached_prompt_tokens);
+            try testing.expectEqual(p1.len, o_wrap_ckpt_hit.cached_prompt_tokens);
 
-            // Reset via disjoint prompt, then test safe wraparound hit (`G = 10`, `N_new = 30`).
+            var eng_wrap_short_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_wrap_short_cold.deinit();
+            var w2_short_cold = TokenCollector{ .allocator = allocator };
+            defer w2_short_cold.deinit();
+            _ = try eng_wrap_short_cold.runRequest(.{
+                .prompt = p2[0 .. p1.len + 10],
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = w2_short_cold.emitter(),
+            });
+            try testing.expectEqualSlices(u32, w2_short_cold.tokens.items, w2_short.tokens.items);
+
+            // Trailing `<think>\n` with `P1.len > ring_cap` and Turn 1 generating G = 40 (> ring_cap=32!)
+            // so live ring completely wraps past `snap_len`: Turn 2 (+4 tokens + `<think>\n`) MUST STILL
+            // hit `cached_prompt_tokens == p1.len` and match cold Turn 2 bit-identically!
+            {
+                const think_tid: u32 = 240;
+                var p1_th: [p1.len + 2]u32 = undefined;
+                @memcpy(p1_th[0..p1.len], &p1);
+                p1_th[p1.len] = think_tid;
+                p1_th[p1.len + 1] = '\n';
+
+                var p2_th: [p1.len + 4 + 2]u32 = undefined;
+                @memcpy(p2_th[0 .. p1.len + 4], p2[0 .. p1.len + 4]);
+                p2_th[p1.len + 4] = think_tid;
+                p2_th[p1.len + 5] = '\n';
+
+                var eng_wrap_th = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
+                    .mode = qmode,
+                    .draft_mode = .cascade,
+                    .draft_mode_explicit = true,
+                    .max_context_tokens = 256,
+                    .prefill_chunk_tokens = 16,
+                    .kv_precision = .i8,
+                });
+                defer eng_wrap_th.deinit();
+
+                var wt1 = TokenCollector{ .allocator = allocator };
+                defer wt1.deinit();
+                _ = try eng_wrap_th.runRequest(.{
+                    .prompt = &p1_th,
+                    .max_new_tokens = 40,
+                    .sampling = .{ .mode = .greedy },
+                    .think_open_token_id = think_tid,
+                    .cancel_requested = &cancel_flag,
+                    .server_stopping = &stop_flag,
+                    .emitter = wt1.emitter(),
+                });
+                try testing.expectEqual(@as(?usize, p1.len), eng_wrap_th.dflash2_session.?.prefixCheckpointPos());
+
+                var wt2 = TokenCollector{ .allocator = allocator };
+                defer wt2.deinit();
+                const o_wt2 = try eng_wrap_th.runRequest(.{
+                    .prompt = &p2_th,
+                    .max_new_tokens = 12,
+                    .sampling = .{ .mode = .greedy },
+                    .think_open_token_id = think_tid,
+                    .cancel_requested = &cancel_flag,
+                    .server_stopping = &stop_flag,
+                    .emitter = wt2.emitter(),
+                });
+                try testing.expectEqual(p1.len, o_wt2.cached_prompt_tokens);
+
+                var eng_wrap_th_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
+                    .mode = qmode,
+                    .draft_mode = .cascade,
+                    .draft_mode_explicit = true,
+                    .max_context_tokens = 256,
+                    .prefill_chunk_tokens = 16,
+                    .kv_precision = .i8,
+                });
+                defer eng_wrap_th_cold.deinit();
+                var wt2_cold = TokenCollector{ .allocator = allocator };
+                defer wt2_cold.deinit();
+                _ = try eng_wrap_th_cold.runRequest(.{
+                    .prompt = &p2_th,
+                    .max_new_tokens = 12,
+                    .sampling = .{ .mode = .greedy },
+                    .think_open_token_id = think_tid,
+                    .cancel_requested = &cancel_flag,
+                    .server_stopping = &stop_flag,
+                    .emitter = wt2_cold.emitter(),
+                });
+                try testing.expectEqualSlices(u32, wt2_cold.tokens.items, wt2.tokens.items);
+            }
+
+            // Fallback guard when checkpoint was not captured: manually clear `df.prefix_checkpoint.valid`
+            // after wrapping and confirm safe eviction (`cached_prompt_tokens == 0`).
+            {
+                var eng_no_ckpt = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
+                    .mode = qmode,
+                    .draft_mode = .cascade,
+                    .draft_mode_explicit = true,
+                    .max_context_tokens = 256,
+                    .prefill_chunk_tokens = 16,
+                    .kv_precision = .i8,
+                });
+                defer eng_no_ckpt.deinit();
+
+                var wn1 = TokenCollector{ .allocator = allocator };
+                defer wn1.deinit();
+                _ = try eng_no_ckpt.runRequest(.{
+                    .prompt = &p1,
+                    .max_new_tokens = 24,
+                    .sampling = .{ .mode = .greedy },
+                    .cancel_requested = &cancel_flag,
+                    .server_stopping = &stop_flag,
+                    .emitter = wn1.emitter(),
+                });
+                eng_no_ckpt.dflash2_session.?.prefix_checkpoint.valid = false;
+
+                var wn2 = TokenCollector{ .allocator = allocator };
+                defer wn2.deinit();
+                const o_miss = try eng_no_ckpt.runRequest(.{
+                    .prompt = p2[0 .. p1.len + 10],
+                    .max_new_tokens = 8,
+                    .sampling = .{ .mode = .greedy },
+                    .cancel_requested = &cancel_flag,
+                    .server_stopping = &stop_flag,
+                    .emitter = wn2.emitter(),
+                });
+                try testing.expectEqual(@as(usize, 0), o_miss.cached_prompt_tokens);
+            }
+
+            // Test wraparound hit (`G = 10`, `N_new = 30`).
             var eng_wrap_ok = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
                 .mode = qmode,
                 .draft_mode = .cascade,

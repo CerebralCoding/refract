@@ -1087,11 +1087,12 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
             defer cw_f32.deinit();
 
             const prompt = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55 };
-            const draft = [_]u32{ 2, 4, 6, 8, 10 };
+            const draft = [_]u32{ 2, 4, 6, 8 };
             const follow_tok: u32 = 13;
 
-            // A. Vanilla deferred snapshot + parallel rollback across accept_cnt = 0, 1, 3, 5
-            for ([_]usize{ 0, 1, 3, 5 }) |acc_n| {
+            // A. Vanilla deferred snapshot + parallel rollback across accept_cnt = 0, 1, 3, 4
+            //    (M=1..4 all route to exact pre-rotated HINT8 -> 0.0 ULP bit-exact parity even with M=1 decodeStep!)
+            for ([_]usize{ 0, 1, 3, 4 }) |acc_n| {
                 var ref = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw_i8, .{
                     .max_seq = 64,
                     .max_prefill_chunk = 32,
@@ -1102,9 +1103,7 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
                 defer ref.deinit();
                 _ = try ref.prefill(&prompt);
                 if (acc_n == 1) {
-                    // Compare against W8A8 verify of 2 tokens restored to 1 so both use W8A8 inputs
-                    _ = try ref.verifyDraftTokens(draft[0..2]);
-                    try ref.restoreStateTo(1);
+                    _ = try ref.decodeStep(draft[0]);
                 } else if (acc_n > 1) {
                     _ = try ref.verifyDraftTokens(draft[0..acc_n]);
                 }
@@ -1177,7 +1176,7 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
 
             // B. Hybrid PHOTON (.exact & .coarse) deferred snapshot + parallel rollback parity
             for ([_]qwen38.Qwen38HybridPhotonConfig{ hcfg_exact, hcfg_coarse }) |hc| {
-                for ([_]usize{ 0, 1, 3, 5 }) |acc_n| {
+                for ([_]usize{ 0, 1, 3, 4 }) |acc_n| {
                     var ref = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
                         allocator,
                         &device,
@@ -1194,8 +1193,7 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
                     defer ref.deinit();
                     _ = try ref.prefill(&prompt);
                     if (acc_n == 1) {
-                        _ = try ref.verifyDraftTokens(draft[0..2]);
-                        try ref.restoreStateTo(1);
+                        _ = try ref.decodeStep(draft[0]);
                     } else if (acc_n > 1) {
                         _ = try ref.verifyDraftTokens(draft[0..acc_n]);
                     }
@@ -1656,6 +1654,716 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
                     "  serial (96 serial dispatches): {d:.1} us -> parallel (1 barrier): {d:.1} us ({d:.2}x speedup)\n",
                 .{ serial_samples[3], parallel_samples[3], serial_samples[3] / @max(parallel_samples[3], 0.1) },
             );
+        }
+    }
+
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+}
+
+// ============================================================================
+// VERIFY-M8-FAST: Register-Tiled M=2..8 Pre-Rotated HINT8 GEMV / AddResidual /
+//                 SwiGLU / Stacked Parity vs M=1 Decode + Live M5 Max 27B
+//                 Microbenchmarks (GEMV vs Narrow W8A8, SDPA ctx=2636 & 256K,
+//                 GDN WY vs Recurrent at M=4,8)
+// ============================================================================
+
+test "VERIFY-M8-FAST: M=2..8 pre-rotated HINT8 small-M parity vs M=1 and 27B M5 Max microbenchmarks" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var fast_kernels = try qwen38.Qwen38FastKernelLib.init(&device);
+    defer fast_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    const base_buffers = device.accounting.live_buffer_count;
+    const seed = metal.int8_kernels.default_hadamard_seed;
+
+    {
+        try testing.expect(int8_kernels.hasHint8SmallM());
+
+        // 1. Exact parity of M=2..8 pre-rotated HINT8 GEMV, AddResidual, SwiGLU, Stacked vs M=1!
+        {
+            const k: usize = 768; // 3 blocks of 256 (odd block count exercises blk_half tail!)
+            const n_single: usize = 131; // odd N exercises has_n1=false tail!
+            const n_swiglu: usize = 129; // odd N!
+            const stack_rows = [_]usize{ 131, 67, 19, 13 }; // odd slice boundaries!
+            const num_slices: usize = 4;
+            const total_stack_n: usize = 131 + 67 + 19 + 13;
+
+            const w_single_f32 = try allocator.alloc(f32, n_single * k);
+            defer allocator.free(w_single_f32);
+            fillDeterministicF32(w_single_f32, 0xA101, 0.2);
+            var wp_single = try metal.int8_kernels.packWeightsW8A8HadamardB256(allocator, w_single_f32, n_single, k, seed);
+            defer wp_single.deinit();
+            var w_single = try metal.int8_kernels.MetalW8A8HadamardMatrix.upload(&device, &wp_single, .private);
+            defer w_single.deinit();
+
+            const bias_h = try allocator.alloc(f32, n_single);
+            defer allocator.free(bias_h);
+            fillDeterministicF32(bias_h, 0xA102, 0.3);
+            var bias_buf = try device.allocShared(n_single * @sizeOf(f32));
+            defer bias_buf.deinit();
+            try bias_buf.writeSlice(f32, bias_h);
+
+            const wg_f32 = try allocator.alloc(f32, n_swiglu * k);
+            defer allocator.free(wg_f32);
+            const wu_f32 = try allocator.alloc(f32, n_swiglu * k);
+            defer allocator.free(wu_f32);
+            fillDeterministicF32(wg_f32, 0xA201, 0.2);
+            fillDeterministicF32(wu_f32, 0xA202, 0.2);
+            var wp_g = try metal.int8_kernels.packWeightsW8A8HadamardB256(allocator, wg_f32, n_swiglu, k, seed);
+            defer wp_g.deinit();
+            var wp_u = try metal.int8_kernels.packWeightsW8A8HadamardB256(allocator, wu_f32, n_swiglu, k, seed);
+            defer wp_u.deinit();
+            var gu_bank = try qwen38.gdn_metal.StackedHint8Bank.uploadFromHostPacked(&device, &.{ &wp_g, &wp_u }, .private);
+            defer gu_bank.deinit();
+
+            var stk_packed: [4]metal.int8_kernels.W8A8HadamardMatrix = undefined;
+            var stk_built: usize = 0;
+            defer for (0..stk_built) |i| stk_packed[i].deinit();
+            for (0..num_slices) |si| {
+                const wf = try allocator.alloc(f32, stack_rows[si] * k);
+                defer allocator.free(wf);
+                fillDeterministicF32(wf, 0xA300 +% si * 17, 0.2);
+                stk_packed[si] = try metal.int8_kernels.packWeightsW8A8HadamardB256(allocator, wf, stack_rows[si], k, seed);
+                stk_built += 1;
+            }
+            var stk_bank = try qwen38.gdn_metal.StackedHint8Bank.uploadFromHostPacked(
+                &device,
+                &.{ &stk_packed[0], &stk_packed[1], &stk_packed[2], &stk_packed[3] },
+                .private,
+            );
+            defer stk_bank.deinit();
+
+            for ([_]usize{ 2, 3, 4, 5, 7, 8 }) |m| {
+                const x_h = try allocator.alloc(f32, m * k);
+                defer allocator.free(x_h);
+                fillDeterministicF32(x_h, 0xB100 +% m * 13, 0.7);
+                const res_h = try allocator.alloc(f32, m * n_single);
+                defer allocator.free(res_h);
+                fillDeterministicF32(res_h, 0xB200 +% m * 19, 0.5);
+
+                var x_in = try device.allocShared(m * k * @sizeOf(f32));
+                defer x_in.deinit();
+                try x_in.writeSlice(f32, x_h);
+                var x_rot = try device.allocPrivate(m * k * @sizeOf(f32));
+                defer x_rot.deinit();
+                var res_buf = try device.allocShared(m * n_single * @sizeOf(f32));
+                defer res_buf.deinit();
+                try res_buf.writeSlice(f32, res_h);
+
+                var ref_gemv = try device.allocShared(m * n_single * @sizeOf(f32));
+                defer ref_gemv.deinit();
+                var got_gemv = try device.allocShared(m * n_single * @sizeOf(f32));
+                defer got_gemv.deinit();
+                var ref_add = try device.allocShared(m * n_single * @sizeOf(f32));
+                defer ref_add.deinit();
+                var got_add = try device.allocShared(m * n_single * @sizeOf(f32));
+                defer got_add.deinit();
+
+                var ref_swi = try device.allocShared(m * n_swiglu * @sizeOf(f32));
+                defer ref_swi.deinit();
+                var got_swi = try device.allocShared(m * n_swiglu * @sizeOf(f32));
+                defer got_swi.deinit();
+
+                var ref_stk: [4]metal.Buffer = undefined;
+                var got_stk: [4]metal.Buffer = undefined;
+                var sb_cnt: usize = 0;
+                defer for (0..sb_cnt) |si| {
+                    got_stk[si].deinit();
+                    ref_stk[si].deinit();
+                };
+                for (0..num_slices) |si| {
+                    ref_stk[si] = try device.allocShared(m * stack_rows[si] * @sizeOf(f32));
+                    errdefer ref_stk[si].deinit();
+                    got_stk[si] = try device.allocShared(m * stack_rows[si] * @sizeOf(f32));
+                    sb_cnt += 1;
+                }
+                var got_contig = try device.allocShared(m * total_stack_n * @sizeOf(f32));
+                defer got_contig.deinit();
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                errdefer enc.end();
+
+                try int8_kernels.encodeRotateHint8B256(&enc, metal.BufferSlice.whole(&x_in), metal.BufferSlice.whole(&x_rot), m, k, seed);
+                enc.memoryBarrier();
+
+                // Reference: M=1 decode called per row
+                for (0..m) |r| {
+                    const xr = metal.BufferSlice.at(&x_rot, @intCast(r * k * @sizeOf(f32)));
+                    const rn = metal.BufferSlice.at(&res_buf, @intCast(r * n_single * @sizeOf(f32)));
+                    try int8_kernels.encodeGemvHint8PreRotated(&enc, xr, w_single.weightsSlice(), w_single.scalesSlice(), metal.BufferSlice.whole(&bias_buf), metal.BufferSlice.at(&ref_gemv, @intCast(r * n_single * @sizeOf(f32))), 1, n_single, k);
+                    try int8_kernels.encodeGemvHint8PreRotatedAddResidual(&enc, xr, w_single.weightsSlice(), w_single.scalesSlice(), metal.BufferSlice.whole(&bias_buf), rn, metal.BufferSlice.at(&ref_add, @intCast(r * n_single * @sizeOf(f32))), 1, n_single, k);
+                    try gu_bank.encodePreRotatedSwiGlu(&int8_kernels, &enc, xr, metal.BufferSlice.at(&ref_swi, @intCast(r * n_swiglu * @sizeOf(f32))), 1);
+                    try stk_bank.encodePreRotatedStacked(
+                        &int8_kernels,
+                        &enc,
+                        xr,
+                        metal.BufferSlice.at(&ref_stk[0], @intCast(r * stack_rows[0] * @sizeOf(f32))),
+                        metal.BufferSlice.at(&ref_stk[1], @intCast(r * stack_rows[1] * @sizeOf(f32))),
+                        metal.BufferSlice.at(&ref_stk[2], @intCast(r * stack_rows[2] * @sizeOf(f32))),
+                        metal.BufferSlice.at(&ref_stk[3], @intCast(r * stack_rows[3] * @sizeOf(f32))),
+                        1,
+                        false,
+                    );
+                }
+
+                // Small-M batched dispatches
+                try int8_kernels.encodeGemvHint8PreRotated(&enc, metal.BufferSlice.whole(&x_rot), w_single.weightsSlice(), w_single.scalesSlice(), metal.BufferSlice.whole(&bias_buf), metal.BufferSlice.whole(&got_gemv), m, n_single, k);
+                try int8_kernels.encodeGemvHint8PreRotatedAddResidual(&enc, metal.BufferSlice.whole(&x_rot), w_single.weightsSlice(), w_single.scalesSlice(), metal.BufferSlice.whole(&bias_buf), metal.BufferSlice.whole(&res_buf), metal.BufferSlice.whole(&got_add), m, n_single, k);
+                try gu_bank.encodePreRotatedSwiGlu(&int8_kernels, &enc, metal.BufferSlice.whole(&x_rot), metal.BufferSlice.whole(&got_swi), m);
+                try stk_bank.encodePreRotatedStacked(
+                    &int8_kernels,
+                    &enc,
+                    metal.BufferSlice.whole(&x_rot),
+                    metal.BufferSlice.whole(&got_stk[0]),
+                    metal.BufferSlice.whole(&got_stk[1]),
+                    metal.BufferSlice.whole(&got_stk[2]),
+                    metal.BufferSlice.whole(&got_stk[3]),
+                    m,
+                    false,
+                );
+                try stk_bank.encodePreRotatedStacked(
+                    &int8_kernels,
+                    &enc,
+                    metal.BufferSlice.whole(&x_rot),
+                    metal.BufferSlice.whole(&got_contig),
+                    null,
+                    null,
+                    null,
+                    m,
+                    true,
+                );
+                enc.end();
+                _ = try cmd.commitAndWait(null, "verify_m8_small_m_parity");
+
+                try testing.expect(maxAbsDiff(try ref_gemv.asSliceConst(f32), try got_gemv.asSliceConst(f32)) <= 1e-5);
+                try testing.expect(maxAbsDiff(try ref_add.asSliceConst(f32), try got_add.asSliceConst(f32)) <= 1e-5);
+                try testing.expect(maxAbsDiff(try ref_swi.asSliceConst(f32), try got_swi.asSliceConst(f32)) <= 1e-5);
+
+                const contig_sl = try got_contig.asSliceConst(f32);
+                var col_off: usize = 0;
+                for (0..num_slices) |si| {
+                    const ns = stack_rows[si];
+                    const r_sl = try ref_stk[si].asSliceConst(f32);
+                    const g_sl = try got_stk[si].asSliceConst(f32);
+                    try testing.expect(maxAbsDiff(r_sl, g_sl) <= 1e-5);
+                    for (0..m) |row| {
+                        const c_row = contig_sl[row * total_stack_n + col_off .. row * total_stack_n + col_off + ns];
+                        const r_row = r_sl[row * ns .. (row + 1) * ns];
+                        try testing.expect(maxAbsDiff(c_row, r_row) <= 1e-5);
+                    }
+                    col_off += ns;
+                }
+            }
+        }
+
+        // 1b. Exact Parity of Static-Slice Padded-M Narrow W8A8 NAX (`16x32`, `AddResidual`, `Stacked4`)
+        if (int8_kernels.hasW8A8Nax() and int8_kernels.hasW8A8NarrowAddResidual()) {
+            const alloc = testing.allocator;
+            const k: usize = 512;
+            const nb = k / metal.int8_kernels.w8a8_hadamard_block_size;
+            const n_cases = [_]usize{ 64, 259 };
+            for (n_cases) |n_single| {
+                const w_f32 = try alloc.alloc(f32, n_single * k);
+                defer alloc.free(w_f32);
+                const wg_f32 = try alloc.alloc(f32, n_single * k);
+                defer alloc.free(wg_f32);
+                const wu_f32 = try alloc.alloc(f32, n_single * k);
+                defer alloc.free(wu_f32);
+                for (w_f32, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i % 211)) * 0.031) * 0.25;
+                for (wg_f32, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i % 193)) * 0.029) * 0.23;
+                for (wu_f32, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i % 179)) * 0.037) * 0.21;
+
+                var w_p = try metal.int8_kernels.packWeightsW8A8HadamardB256(alloc, w_f32, n_single, k, seed);
+                defer w_p.deinit();
+                var w_m = try metal.int8_kernels.MetalW8A8HadamardMatrix.upload(&device, &w_p, .private);
+                defer w_m.deinit();
+
+                var wg_p = try metal.int8_kernels.packWeightsW8A8HadamardB256(alloc, wg_f32, n_single, k, seed);
+                defer wg_p.deinit();
+                var wu_p = try metal.int8_kernels.packWeightsW8A8HadamardB256(alloc, wu_f32, n_single, k, seed);
+                defer wu_p.deinit();
+                var gu_bank = try qwen38.gdn_metal.StackedHint8Bank.uploadFromHostPacked(&device, &.{ &wg_p, &wu_p }, .private);
+                defer gu_bank.deinit();
+
+                var bias_buf = try device.allocShared(n_single * @sizeOf(f32));
+                defer bias_buf.deinit();
+                for (try bias_buf.asSliceMut(f32), 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.13) * 0.07;
+
+                for ([_]usize{ 2, 5, 8, 15, 16, 17 }) |m| {
+                    var x_f32 = try device.allocShared(m * k * @sizeOf(f32));
+                    defer x_f32.deinit();
+                    for (try x_f32.asSliceMut(f32), 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i % 257)) * 0.043 + 0.1) * 0.7;
+
+                    var res_buf = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer res_buf.deinit();
+                    for (try res_buf.asSliceMut(f32), 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i % 151)) * 0.05) * 0.3;
+
+                    // Exact-sized (unpadded) vs padded (>= alignUp(m,16)) x_i8 to test both static-slice & dynamic-slice paths!
+                    const pad_m = std.mem.alignForward(usize, m, 16);
+                    var x_i8_exact = try device.allocPrivate(m * k * @sizeOf(i8));
+                    defer x_i8_exact.deinit();
+                    var x_i8_pad = try device.allocPrivate(pad_m * k * @sizeOf(i8));
+                    defer x_i8_pad.deinit();
+                    var x_sc = try device.allocPrivate(m * nb * @sizeOf(f32));
+                    defer x_sc.deinit();
+
+                    var ref_lin = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer ref_lin.deinit();
+                    var got_lin_pad = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer got_lin_pad.deinit();
+                    var got_add_exact = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer got_add_exact.deinit();
+                    var got_add_pad = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer got_add_pad.deinit();
+                    var ref_g = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer ref_g.deinit();
+                    var ref_u = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer ref_u.deinit();
+                    var got_g_pad = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer got_g_pad.deinit();
+                    var got_u_pad = try device.allocShared(m * n_single * @sizeOf(f32));
+                    defer got_u_pad.deinit();
+
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    errdefer enc.end();
+
+                    try int8_kernels.encodeFwhtQuantizeI8B256(&enc, metal.BufferSlice.whole(&x_f32), metal.BufferSlice.whole(&x_i8_exact), metal.BufferSlice.whole(&x_sc), m, k, seed);
+                    try int8_kernels.encodeFwhtQuantizeI8B256(&enc, metal.BufferSlice.whole(&x_f32), metal.BufferSlice.whole(&x_i8_pad), metal.BufferSlice.whole(&x_sc), m, k, seed);
+                    enc.memoryBarrier();
+
+                    // Reference: Layout-S on exact x_i8
+                    try int8_kernels.encodeMatmulI8W8A8HadamardB256LayoutS(&enc, metal.BufferSlice.whole(&x_i8_exact), metal.BufferSlice.whole(&x_sc), w_m.weightsSlice(), w_m.scalesSlice(), metal.BufferSlice.whole(&bias_buf), metal.BufferSlice.whole(&ref_lin), m, n_single, k);
+                    try int8_kernels.encodeMatmulI8W8A8HadamardB256Narrow(&enc, metal.BufferSlice.whole(&x_i8_pad), metal.BufferSlice.whole(&x_sc), w_m.weightsSlice(), w_m.scalesSlice(), metal.BufferSlice.whole(&bias_buf), metal.BufferSlice.whole(&got_lin_pad), m, n_single, k);
+                    try int8_kernels.encodeMatmulI8W8A8HadamardB256NarrowAddResidual(&enc, metal.BufferSlice.whole(&x_i8_exact), metal.BufferSlice.whole(&x_sc), w_m.weightsSlice(), w_m.scalesSlice(), metal.BufferSlice.whole(&bias_buf), metal.BufferSlice.whole(&res_buf), metal.BufferSlice.whole(&got_add_exact), m, n_single, k);
+                    try int8_kernels.encodeMatmulI8W8A8HadamardB256NarrowAddResidual(&enc, metal.BufferSlice.whole(&x_i8_pad), metal.BufferSlice.whole(&x_sc), w_m.weightsSlice(), w_m.scalesSlice(), metal.BufferSlice.whole(&bias_buf), metal.BufferSlice.whole(&res_buf), metal.BufferSlice.whole(&got_add_pad), m, n_single, k);
+
+                    try qwen38.gdn_metal.encodeGateUpW8A8Stacked(&int8_kernels, &enc, metal.BufferSlice.whole(&x_i8_exact), metal.BufferSlice.whole(&x_sc), &gu_bank, metal.BufferSlice.whole(&ref_g), metal.BufferSlice.whole(&ref_u), m);
+                    try qwen38.gdn_metal.encodeGateUpW8A8Stacked(&int8_kernels, &enc, metal.BufferSlice.whole(&x_i8_pad), metal.BufferSlice.whole(&x_sc), &gu_bank, metal.BufferSlice.whole(&got_g_pad), metal.BufferSlice.whole(&got_u_pad), m);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "verify_m8_narrow_w8a8_parity");
+
+                    const ref_l = try ref_lin.asSliceConst(f32);
+                    const res_l = try res_buf.asSliceConst(f32);
+                    try testing.expect(maxAbsDiff(ref_l, try got_lin_pad.asSliceConst(f32)) <= 1e-4);
+
+                    const ref_add_cpu = try alloc.alloc(f32, m * n_single);
+                    defer alloc.free(ref_add_cpu);
+                    for (ref_add_cpu, 0..) |*v, i| v.* = ref_l[i] + res_l[i];
+                    try testing.expect(maxAbsDiff(ref_add_cpu, try got_add_exact.asSliceConst(f32)) <= 1e-4);
+                    try testing.expect(maxAbsDiff(ref_add_cpu, try got_add_pad.asSliceConst(f32)) <= 1e-4);
+
+                    try testing.expect(maxAbsDiff(try ref_g.asSliceConst(f32), try got_g_pad.asSliceConst(f32)) <= 1e-4);
+                    try testing.expect(maxAbsDiff(try ref_u.asSliceConst(f32), try got_u_pad.asSliceConst(f32)) <= 1e-4);
+                }
+            }
+        }
+
+        // 2. Live M5 Max 27B Shape Microbenchmark: Small-M Pre-Rotated HINT8 vs Static-Slice Fused Narrow W8A8!
+        if (int8_kernels.hasW8A8Nax() and int8_kernels.hasW8A8NarrowAddResidual()) {
+            std.debug.print("\n[VERIFY-M8-FAST 27B PRODUCTION KERNELS (PRE-ROTATED SMALL-M vs STATIC-SLICE FUSED W8A8)]\n", .{});
+            const Shape = struct { name: []const u8, n: usize, k: usize };
+            for ([_]Shape{
+                .{ .name = "mlp_up [17408, 5120]", .n = 17408, .k = 5120 },
+                .{ .name = "mlp_down [5120, 17408]", .n = 5120, .k = 17408 },
+            }) |sh| {
+                const max_m: usize = 16;
+                const nb = sh.k / metal.int8_kernels.w8a8_hadamard_block_size;
+                var w_buf = try device.allocPrivate(sh.n * sh.k * @sizeOf(i8));
+                defer w_buf.deinit();
+                var s_buf = try device.allocPrivate(nb * sh.n * @sizeOf(f32));
+                defer s_buf.deinit();
+                var x_rot = try device.allocPrivate(8 * sh.k * @sizeOf(f32));
+                defer x_rot.deinit();
+                var x_i8 = try device.allocPrivate(max_m * sh.k * @sizeOf(i8));
+                defer x_i8.deinit();
+                var x_sc = try device.allocPrivate(max_m * nb * @sizeOf(f32));
+                defer x_sc.deinit();
+                var res_buf = try device.allocPrivate(max_m * sh.n * @sizeOf(f32));
+                defer res_buf.deinit();
+                var out_buf = try device.allocPrivate(max_m * sh.n * @sizeOf(f32));
+                defer out_buf.deinit();
+
+                const w_gb = @as(f64, @floatFromInt(sh.n * sh.k)) / 1e9;
+                const Ctx = struct {
+                    ik: *const metal.int8_kernels.Int8KernelLib,
+                    x_rot: *const metal.Buffer,
+                    x_i8: *const metal.Buffer,
+                    x_sc: *const metal.Buffer,
+                    w: *const metal.Buffer,
+                    s: *const metal.Buffer,
+                    res: *const metal.Buffer,
+                    out: *const metal.Buffer,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                };
+                for ([_]usize{ 1, 2, 4, 8 }) |m| {
+                    const ctx = Ctx{ .ik = &int8_kernels, .x_rot = &x_rot, .x_i8 = &x_i8, .x_sc = &x_sc, .w = &w_buf, .s = &s_buf, .res = &res_buf, .out = &out_buf, .m = m, .n = sh.n, .k = sh.k };
+                    const us_small = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: Ctx) !void {
+                            try c.ik.encodeGemvHint8PreRotated(enc, metal.BufferSlice.whole(c.x_rot), metal.BufferSlice.whole(c.w), metal.BufferSlice.whole(c.s), null, metal.BufferSlice.whole(c.out), c.m, c.n, c.k);
+                        }
+                    }.run, ctx, 2, 7);
+                    const us_w8 = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: Ctx) !void {
+                            try c.ik.encodeMatmulI8W8A8HadamardB256Narrow(enc, metal.BufferSlice.whole(c.x_i8), metal.BufferSlice.whole(c.x_sc), metal.BufferSlice.whole(c.w), metal.BufferSlice.whole(c.s), null, metal.BufferSlice.whole(c.out), c.m, c.n, c.k);
+                        }
+                    }.run, ctx, 2, 7);
+                    const us_w8_res = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: Ctx) !void {
+                            try c.ik.encodeMatmulI8W8A8HadamardB256NarrowAddResidual(enc, metal.BufferSlice.whole(c.x_i8), metal.BufferSlice.whole(c.x_sc), metal.BufferSlice.whole(c.w), metal.BufferSlice.whole(c.s), null, metal.BufferSlice.whole(c.res), metal.BufferSlice.whole(c.out), c.m, c.n, c.k);
+                        }
+                    }.run, ctx, 2, 7);
+                    std.debug.print(
+                        "  {s} M={d}: small_m={d:>5.1}us({d:>5.1}GB/s) | w8_narrow={d:>5.1}us({d:>5.1}GB/s) | w8_addres={d:>5.1}us({d:>5.1}GB/s)\n",
+                        .{
+                            sh.name,   m,
+                            us_small,  w_gb / (us_small * 1e-6),
+                            us_w8,     w_gb / (us_w8 * 1e-6),
+                            us_w8_res, w_gb / (us_w8_res * 1e-6),
+                        },
+                    );
+                }
+            }
+
+            // Fused SwiGLU [17408x2, 5120] = 178.3 MB: Pre-Rotated vs Fused W8A8 SwiGLU+FWHT vs W8A8 Stacked+SiluFwht!
+            {
+                const n: usize = 17408;
+                const k: usize = 5120;
+                const nb = k / 256;
+                const w_gb = @as(f64, @floatFromInt(2 * n * k)) / 1e9;
+                var wg = try device.allocPrivate(2 * n * k * @sizeOf(i8));
+                defer wg.deinit();
+                var sg = try device.allocPrivate(2 * std.mem.alignForward(usize, nb * n * @sizeOf(f32), 256));
+                defer sg.deinit();
+                var x_rot = try device.allocPrivate(8 * k * @sizeOf(f32));
+                defer x_rot.deinit();
+                var x_i8 = try device.allocPrivate(16 * k * @sizeOf(i8));
+                defer x_i8.deinit();
+                var x_sc = try device.allocPrivate(16 * nb * @sizeOf(f32));
+                defer x_sc.deinit();
+                var out_g = try device.allocPrivate(16 * n * @sizeOf(f32));
+                defer out_g.deinit();
+                var out_u = try device.allocPrivate(16 * n * @sizeOf(f32));
+                defer out_u.deinit();
+                var x_down_i8 = try device.allocPrivate(16 * n * @sizeOf(i8));
+                defer x_down_i8.deinit();
+                var x_down_sc = try device.allocPrivate(16 * (n / 256) * @sizeOf(f32));
+                defer x_down_sc.deinit();
+                const s_off = std.mem.alignForward(usize, nb * n * @sizeOf(f32), 256);
+
+                const SwiCtx = struct {
+                    ik: *const metal.int8_kernels.Int8KernelLib,
+                    x_rot: *const metal.Buffer,
+                    x_i8: *const metal.Buffer,
+                    x_sc: *const metal.Buffer,
+                    w: *const metal.Buffer,
+                    s: *const metal.Buffer,
+                    og: *const metal.Buffer,
+                    ou: *const metal.Buffer,
+                    xdi8: *const metal.Buffer,
+                    xdsc: *const metal.Buffer,
+                    m: usize,
+                    s_off: usize,
+                };
+                for ([_]usize{ 1, 4, 8 }) |m| {
+                    const ctx = SwiCtx{ .ik = &int8_kernels, .x_rot = &x_rot, .x_i8 = &x_i8, .x_sc = &x_sc, .w = &wg, .s = &sg, .og = &out_g, .ou = &out_u, .xdi8 = &x_down_i8, .xdsc = &x_down_sc, .m = m, .s_off = s_off };
+                    const us_swi = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: SwiCtx) !void {
+                            try c.ik.encodeGemvHint8PreRotatedSwiGlu(enc, metal.BufferSlice.whole(c.x_rot), metal.BufferSlice.at(c.w, 0), metal.BufferSlice.at(c.s, 0), metal.BufferSlice.at(c.w, n * k), metal.BufferSlice.at(c.s, c.s_off), metal.BufferSlice.whole(c.og), c.m, n, k);
+                        }
+                    }.run, ctx, 2, 7);
+                    const us_w8_stk = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: SwiCtx) !void {
+                            try c.ik.encodeMatmulI8W8A8HadamardB256Stacked4(enc, metal.BufferSlice.whole(c.x_i8), metal.BufferSlice.whole(c.x_sc), metal.BufferSlice.whole(c.w), metal.BufferSlice.whole(c.s), metal.BufferSlice.whole(c.og), metal.BufferSlice.whole(c.ou), null, null, c.m, k, 2, .{ n, n, 0, 0 }, .{ 0, c.s_off / @sizeOf(f32), 0, 0 }, false);
+                            enc.memoryBarrier();
+                            try c.ik.encodeSiluMulFwhtI8B256(enc, metal.BufferSlice.whole(c.og), metal.BufferSlice.whole(c.ou), metal.BufferSlice.whole(c.xdi8), metal.BufferSlice.whole(c.xdsc), c.m, n, metal.int8_kernels.default_hadamard_seed);
+                        }
+                    }.run, ctx, 2, 7);
+                    std.debug.print(
+                        "  mlp_swiglu [17408x2, 5120] M={d}: small_m={d:>5.1}us({d:>5.1}GB/s) | w8_stk16x32+silu={d:>5.1}us({d:>5.1}GB/s)\n",
+                        .{ m, us_swi, w_gb / (us_swi * 1e-6), us_w8_stk, w_gb / (us_w8_stk * 1e-6) },
+                    );
+                }
+            }
+        }
+
+        // 3. Live M5 Max 27B 16-Layer Block-Sparse SDPA Verify Accuracy & Benchmark (ctx=2656 & ctx=262144)!
+        {
+            const n_heads: usize = 24;
+            const n_kv: usize = 4;
+            const hd: usize = 256;
+            const block_size: usize = 32;
+            const local_blocks: usize = 8;
+            const top_k: usize = 64;
+            const max_sel: usize = 96;
+
+            // 3a. Accuracy check at ctx=2656 (>2048), M=8: prefill_nax I8 vs decode_sdpa I8 on identical selected blocks
+            {
+                const total_t: usize = 2656;
+                const m_ver: usize = 8;
+                const max_blocks = total_t / block_size;
+                var k_i8 = try device.allocShared(n_kv * total_t * hd * @sizeOf(i8));
+                defer k_i8.deinit();
+                var v_i8 = try device.allocShared(n_kv * total_t * hd * @sizeOf(i8));
+                defer v_i8.deinit();
+                var ks = try device.allocShared(n_kv * total_t * @sizeOf(f32));
+                defer ks.deinit();
+                var vs = try device.allocShared(n_kv * total_t * @sizeOf(f32));
+                defer vs.deinit();
+                var k_bounds = try device.allocShared(n_kv * max_blocks * hd * 4);
+                defer k_bounds.deinit();
+                var q_buf = try device.allocShared(m_ver * n_heads * hd * @sizeOf(f32));
+                defer q_buf.deinit();
+                var score_buf = try device.allocPrivate(m_ver * n_heads * max_blocks * @sizeOf(f32));
+                defer score_buf.deinit();
+                var sel_buf = try device.allocPrivate(m_ver * n_heads * max_sel * @sizeOf(u32));
+                defer sel_buf.deinit();
+                var cnt_buf = try device.allocPrivate(m_ver * n_heads * @sizeOf(u32));
+                defer cnt_buf.deinit();
+                var out_dec = try device.allocShared(m_ver * n_heads * hd * @sizeOf(f32));
+                defer out_dec.deinit();
+                var out_pref = try device.allocShared(m_ver * n_heads * hd * @sizeOf(f32));
+                defer out_pref.deinit();
+                var out_splitk = try device.allocShared(m_ver * n_heads * hd * @sizeOf(f32));
+                defer out_splitk.deinit();
+                var part_out = try device.allocPrivate(m_ver * n_heads * qwen38.gdn_fast_dispatch.SPLIT_KV_PREFILL_SPLITS * hd * @sizeOf(f32));
+                defer part_out.deinit();
+                var part_ml = try device.allocPrivate(m_ver * n_heads * qwen38.gdn_fast_dispatch.SPLIT_KV_PREFILL_SPLITS * 2 * @sizeOf(f32));
+                defer part_ml.deinit();
+
+                for (try k_i8.asSliceMut(i8), 0..) |*v, i| v.* = @intCast(@as(i32, @intCast(i % 199)) - 99);
+                for (try v_i8.asSliceMut(i8), 0..) |*v, i| v.* = @intCast(@as(i32, @intCast((i * 3) % 199)) - 99);
+                for (try ks.asSliceMut(f32), 0..) |*v, i| v.* = 0.008 + 0.002 * @sin(@as(f32, @floatFromInt(i % 97)));
+                for (try vs.asSliceMut(f32), 0..) |*v, i| v.* = 0.008 + 0.002 * @cos(@as(f32, @floatFromInt(i % 89)));
+                for (try q_buf.asSliceMut(f32), 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i % 251)) * 0.037) * 0.5;
+                // Set uniform k_bounds so both paths select all 83 blocks (<= 96) deterministically, isolating causal NAX SDPA accuracy!
+                const kb_u16 = try k_bounds.asSliceMut(u16);
+                for (0..kb_u16.len / 2) |bi| {
+                    kb_u16[2 * bi] = @bitCast(@as(f16, -0.5));
+                    kb_u16[2 * bi + 1] = @bitCast(@as(f16, 0.5));
+                }
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                errdefer enc.end();
+
+                try fast_kernels.encodeBlockSparseSelectDecodeRadix(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&k_bounds), metal.BufferSlice.whole(&score_buf), metal.BufferSlice.whole(&sel_buf), metal.BufferSlice.whole(&cnt_buf), m_ver, n_heads, n_kv, hd, total_t - m_ver, block_size, local_blocks, top_k, max_blocks, max_sel);
+                enc.memoryBarrier();
+                try qwen38_kernels.encodeBlockSparseSdpaDecodeI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&k_i8), metal.BufferSlice.whole(&v_i8), metal.BufferSlice.whole(&ks), metal.BufferSlice.whole(&vs), metal.BufferSlice.whole(&sel_buf), metal.BufferSlice.whole(&cnt_buf), metal.BufferSlice.whole(&out_dec), m_ver, total_t, n_heads, n_kv, hd, total_t - m_ver, block_size, total_t, max_sel);
+                enc.memoryBarrier();
+
+                try fast_kernels.encodeBlockSparseSelectPrefillRadix(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&k_bounds), metal.BufferSlice.whole(&score_buf), metal.BufferSlice.whole(&sel_buf), metal.BufferSlice.whole(&cnt_buf), m_ver, n_heads, n_kv, hd, total_t - m_ver, block_size, local_blocks, top_k, max_blocks, max_sel);
+                enc.memoryBarrier();
+                try fast_kernels.encodeBlockSparseSdpaPrefillFastI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&k_i8), metal.BufferSlice.whole(&v_i8), metal.BufferSlice.whole(&ks), metal.BufferSlice.whole(&vs), metal.BufferSlice.whole(&sel_buf), metal.BufferSlice.whole(&cnt_buf), metal.BufferSlice.whole(&out_pref), m_ver, total_t, n_heads, n_kv, hd, total_t - m_ver, block_size, total_t, max_sel);
+                enc.memoryBarrier();
+                try fast_kernels.encodeBlockSparseSdpaPrefillFastSplitKI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&k_i8), metal.BufferSlice.whole(&v_i8), metal.BufferSlice.whole(&ks), metal.BufferSlice.whole(&vs), metal.BufferSlice.whole(&sel_buf), metal.BufferSlice.whole(&cnt_buf), metal.BufferSlice.whole(&part_out), metal.BufferSlice.whole(&part_ml), metal.BufferSlice.whole(&out_splitk), m_ver, total_t, n_heads, n_kv, hd, total_t - m_ver, block_size, total_t, max_sel, qwen38.gdn_fast_dispatch.SPLIT_KV_PREFILL_SPLITS);
+                enc.end();
+                _ = try cmd.commitAndWait(null, "verify_m8_sdpa_ctx2656_parity");
+
+                const d_sl = try out_dec.asSliceConst(f32);
+                const p_sl = try out_pref.asSliceConst(f32);
+                const s_sl = try out_splitk.asSliceConst(f32);
+                var dot_sum: f64 = 0.0;
+                var na: f64 = 0.0;
+                var nb_s: f64 = 0.0;
+                for (d_sl, p_sl, s_sl) |a, b, c| {
+                    try testing.expect(std.math.isFinite(b));
+                    try testing.expect(std.math.isFinite(c));
+                    dot_sum += @as(f64, a) * @as(f64, b);
+                    na += @as(f64, a) * @as(f64, a);
+                    nb_s += @as(f64, b) * @as(f64, b);
+                }
+                const cos_sdpa = dot_sum / @sqrt(@max(na * nb_s, 1e-18));
+                const diff_sdpa = maxAbsDiff(d_sl, p_sl);
+                const diff_splitk = maxAbsDiff(p_sl, s_sl);
+                std.debug.print("\n[VERIFY-M8-FAST SDPA M=8 ctx=2656 PARITY] cos={d:.6} max_abs_diff={e:.3} splitk_vs_pref={e:.3}\n", .{ cos_sdpa, diff_sdpa, diff_splitk });
+                try testing.expect(cos_sdpa >= 0.999);
+                try testing.expect(diff_splitk <= 1e-4);
+            }
+
+            std.debug.print("\n[VERIFY-M8-FAST 27B 16-LAYER BLOCK-SPARSE SDPA I8 (DECODE vs PREFILL NAX)]\n", .{});
+            for ([_]usize{ 2656, 262144 }) |total_t| {
+                const max_blocks = total_t / block_size;
+                var k_i8 = try device.allocPrivate(n_kv * total_t * hd * @sizeOf(i8));
+                defer k_i8.deinit();
+                var v_i8 = try device.allocPrivate(n_kv * total_t * hd * @sizeOf(i8));
+                defer v_i8.deinit();
+                var ks = try device.allocPrivate(n_kv * total_t * @sizeOf(f32));
+                defer ks.deinit();
+                var vs = try device.allocPrivate(n_kv * total_t * @sizeOf(f32));
+                defer vs.deinit();
+                var k_bounds = try device.allocPrivate(n_kv * max_blocks * hd * 4);
+                defer k_bounds.deinit();
+                var q_buf = try device.allocPrivate(16 * n_heads * hd * @sizeOf(f32));
+                defer q_buf.deinit();
+                var score_buf = try device.allocPrivate(16 * n_heads * max_blocks * @sizeOf(f32));
+                defer score_buf.deinit();
+                var sel_buf = try device.allocPrivate(16 * n_heads * max_sel * @sizeOf(u32));
+                defer sel_buf.deinit();
+                var cnt_buf = try device.allocPrivate(16 * n_heads * @sizeOf(u32));
+                defer cnt_buf.deinit();
+                var out_buf = try device.allocPrivate(16 * n_heads * hd * @sizeOf(f32));
+                defer out_buf.deinit();
+                var part_out = try device.allocPrivate(16 * n_heads * qwen38.gdn_fast_dispatch.SPLIT_KV_PREFILL_SPLITS * hd * @sizeOf(f32));
+                defer part_out.deinit();
+                var part_ml = try device.allocPrivate(16 * n_heads * qwen38.gdn_fast_dispatch.SPLIT_KV_PREFILL_SPLITS * 2 * @sizeOf(f32));
+                defer part_ml.deinit();
+
+                const SdpaCtx = struct {
+                    qk: *const qwen38.Qwen38KernelLib,
+                    fk: *const qwen38.Qwen38FastKernelLib,
+                    q: *const metal.Buffer,
+                    kb: *const metal.Buffer,
+                    k_i8: *const metal.Buffer,
+                    v_i8: *const metal.Buffer,
+                    ks: *const metal.Buffer,
+                    vs: *const metal.Buffer,
+                    sc: *const metal.Buffer,
+                    sel: *const metal.Buffer,
+                    cnt: *const metal.Buffer,
+                    po: *const metal.Buffer,
+                    pml: *const metal.Buffer,
+                    out: *const metal.Buffer,
+                    m: usize,
+                    total_t: usize,
+                    max_blocks: usize,
+                };
+                for ([_]usize{ 2, 4, 8, 16 }) |m| {
+                    const ctx = SdpaCtx{
+                        .qk = &qwen38_kernels,
+                        .fk = &fast_kernels,
+                        .q = &q_buf,
+                        .kb = &k_bounds,
+                        .k_i8 = &k_i8,
+                        .v_i8 = &v_i8,
+                        .ks = &ks,
+                        .vs = &vs,
+                        .sc = &score_buf,
+                        .sel = &sel_buf,
+                        .cnt = &cnt_buf,
+                        .po = &part_out,
+                        .pml = &part_ml,
+                        .out = &out_buf,
+                        .m = m,
+                        .total_t = total_t,
+                        .max_blocks = max_blocks,
+                    };
+                    const dec_us = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: SdpaCtx) !void {
+                            for (0..16) |_| {
+                                try c.fk.encodeBlockSparseSelectDecodeRadix(enc, metal.BufferSlice.whole(c.q), metal.BufferSlice.whole(c.kb), metal.BufferSlice.whole(c.sc), metal.BufferSlice.whole(c.sel), metal.BufferSlice.whole(c.cnt), c.m, n_heads, n_kv, hd, c.total_t - c.m, block_size, local_blocks, top_k, c.max_blocks, max_sel);
+                                enc.memoryBarrier();
+                                try c.qk.encodeBlockSparseSdpaDecodeI8(enc, metal.BufferSlice.whole(c.q), metal.BufferSlice.whole(c.k_i8), metal.BufferSlice.whole(c.v_i8), metal.BufferSlice.whole(c.ks), metal.BufferSlice.whole(c.vs), metal.BufferSlice.whole(c.sel), metal.BufferSlice.whole(c.cnt), metal.BufferSlice.whole(c.out), c.m, c.total_t, n_heads, n_kv, hd, c.total_t - c.m, block_size, c.total_t, max_sel);
+                                enc.memoryBarrier();
+                            }
+                        }
+                    }.run, ctx, 1, 5);
+                    const pref_us = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: SdpaCtx) !void {
+                            for (0..16) |_| {
+                                try c.fk.encodeBlockSparseSelectPrefillRadix(enc, metal.BufferSlice.whole(c.q), metal.BufferSlice.whole(c.kb), metal.BufferSlice.whole(c.sc), metal.BufferSlice.whole(c.sel), metal.BufferSlice.whole(c.cnt), c.m, n_heads, n_kv, hd, c.total_t - c.m, block_size, local_blocks, top_k, c.max_blocks, max_sel);
+                                enc.memoryBarrier();
+                                try c.fk.encodeBlockSparseSdpaPrefillFastI8(enc, metal.BufferSlice.whole(c.q), metal.BufferSlice.whole(c.k_i8), metal.BufferSlice.whole(c.v_i8), metal.BufferSlice.whole(c.ks), metal.BufferSlice.whole(c.vs), metal.BufferSlice.whole(c.sel), metal.BufferSlice.whole(c.cnt), metal.BufferSlice.whole(c.out), c.m, c.total_t, n_heads, n_kv, hd, c.total_t - c.m, block_size, c.total_t, max_sel);
+                                enc.memoryBarrier();
+                            }
+                        }
+                    }.run, ctx, 1, 5);
+                    const splitk_us = try timeGpuUs(&device, struct {
+                        fn run(enc: *metal.ComputeEncoder, c: SdpaCtx) !void {
+                            for (0..16) |_| {
+                                try c.fk.encodeBlockSparseSelectPrefillRadix(enc, metal.BufferSlice.whole(c.q), metal.BufferSlice.whole(c.kb), metal.BufferSlice.whole(c.sc), metal.BufferSlice.whole(c.sel), metal.BufferSlice.whole(c.cnt), c.m, n_heads, n_kv, hd, c.total_t - c.m, block_size, local_blocks, top_k, c.max_blocks, max_sel);
+                                enc.memoryBarrier();
+                                try c.fk.encodeBlockSparseSdpaPrefillFastSplitKI8(enc, metal.BufferSlice.whole(c.q), metal.BufferSlice.whole(c.k_i8), metal.BufferSlice.whole(c.v_i8), metal.BufferSlice.whole(c.ks), metal.BufferSlice.whole(c.vs), metal.BufferSlice.whole(c.sel), metal.BufferSlice.whole(c.cnt), metal.BufferSlice.whole(c.po), metal.BufferSlice.whole(c.pml), metal.BufferSlice.whole(c.out), c.m, c.total_t, n_heads, n_kv, hd, c.total_t - c.m, block_size, c.total_t, max_sel, qwen38.gdn_fast_dispatch.SPLIT_KV_PREFILL_SPLITS);
+                                enc.memoryBarrier();
+                            }
+                        }
+                    }.run, ctx, 1, 5);
+                    std.debug.print(
+                        "  ctx={d:>6} M={d:>2} (16L): decode_sdpa={d:>6.2}ms -> prefill_nax={d:>6.2}ms -> splitk8={d:>6.2}ms ({d:.2}x vs dec)\n",
+                        .{ total_t, m, dec_us / 1000.0, pref_us / 1000.0, splitk_us / 1000.0, dec_us / @max(splitk_us, 0.1) },
+                    );
+                }
+            }
+        }
+
+        // 4. Live M5 Max 27B 48-Layer GDN Recurrent vs WY-16 Benchmark at M = 4, 8!
+        {
+            const hk: usize = 16;
+            const hv: usize = 48;
+            const dk: usize = 128;
+            const dv: usize = 128;
+            const val_dim = hv * dv;
+            const conv_dim = 2 * hk * dk + val_dim;
+            var qkv = try device.allocPrivate(8 * conv_dim * @sizeOf(f32));
+            defer qkv.deinit();
+            var z_b = try device.allocPrivate(8 * val_dim * @sizeOf(f32));
+            defer z_b.deinit();
+            var a_b = try device.allocPrivate(8 * hv * @sizeOf(f32));
+            defer a_b.deinit();
+            var b_b = try device.allocPrivate(8 * hv * @sizeOf(f32));
+            defer b_b.deinit();
+            var a_log = try device.allocPrivate(hv * @sizeOf(f32));
+            defer a_log.deinit();
+            var dt_b = try device.allocPrivate(hv * @sizeOf(f32));
+            defer dt_b.deinit();
+            var nw = try device.allocPrivate(dv * @sizeOf(f32));
+            defer nw.deinit();
+            var state = try device.allocPrivate(hv * dk * dv * @sizeOf(f32));
+            defer state.deinit();
+            var out = try device.allocPrivate(8 * val_dim * @sizeOf(f32));
+            defer out.deinit();
+
+            const GdnCtx = struct {
+                qk: *const qwen38.Qwen38KernelLib,
+                qkv: *const metal.Buffer,
+                z: *const metal.Buffer,
+                a: *const metal.Buffer,
+                b: *const metal.Buffer,
+                al: *const metal.Buffer,
+                dt: *const metal.Buffer,
+                nw: *const metal.Buffer,
+                st: *const metal.Buffer,
+                out: *const metal.Buffer,
+                m: usize,
+                use_wy: bool,
+            };
+            std.debug.print("\n[VERIFY-M8-FAST 27B 48-LAYER GDN RECURRENT vs WY-16]\n", .{});
+            for ([_]usize{ 2, 4, 8 }) |m| {
+                const ctx_rec = GdnCtx{ .qk = &qwen38_kernels, .qkv = &qkv, .z = &z_b, .a = &a_b, .b = &b_b, .al = &a_log, .dt = &dt_b, .nw = &nw, .st = &state, .out = &out, .m = m, .use_wy = false };
+                const ctx_wy = GdnCtx{ .qk = &qwen38_kernels, .qkv = &qkv, .z = &z_b, .a = &a_b, .b = &b_b, .al = &a_log, .dt = &dt_b, .nw = &nw, .st = &state, .out = &out, .m = m, .use_wy = true };
+                const rec_us = try timeGpuUs(&device, struct {
+                    fn run(enc: *metal.ComputeEncoder, c: GdnCtx) !void {
+                        for (0..48) |_| {
+                            try c.qk.encodeGdnStepOrPrefill(enc, metal.BufferSlice.whole(c.qkv), metal.BufferSlice.whole(c.z), metal.BufferSlice.whole(c.a), metal.BufferSlice.whole(c.b), metal.BufferSlice.whole(c.al), metal.BufferSlice.whole(c.dt), metal.BufferSlice.whole(c.nw), metal.BufferSlice.whole(c.st), metal.BufferSlice.whole(c.out), c.m, hk, hv, dk, dv, 1e-6, c.use_wy);
+                            enc.memoryBarrier();
+                        }
+                    }
+                }.run, ctx_rec, 1, 5);
+                const wy_us = try timeGpuUs(&device, struct {
+                    fn run(enc: *metal.ComputeEncoder, c: GdnCtx) !void {
+                        for (0..48) |_| {
+                            try c.qk.encodeGdnStepOrPrefill(enc, metal.BufferSlice.whole(c.qkv), metal.BufferSlice.whole(c.z), metal.BufferSlice.whole(c.a), metal.BufferSlice.whole(c.b), metal.BufferSlice.whole(c.al), metal.BufferSlice.whole(c.dt), metal.BufferSlice.whole(c.nw), metal.BufferSlice.whole(c.st), metal.BufferSlice.whole(c.out), c.m, hk, hv, dk, dv, 1e-6, c.use_wy);
+                            enc.memoryBarrier();
+                        }
+                    }
+                }.run, ctx_wy, 1, 5);
+                std.debug.print(
+                    "  48L GDN M={d}: recurrent={d:>6.2}ms vs wy16={d:>6.2}ms ({d:.2}x)\n",
+                    .{ m, rec_us / 1000.0, wy_us / 1000.0, rec_us / @max(wy_us, 0.1) },
+                );
+            }
         }
     }
 

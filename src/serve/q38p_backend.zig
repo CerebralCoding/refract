@@ -1092,11 +1092,11 @@ pub const Q38pServeEngine = struct {
             eff_prompt.len > snap_len and
             std.mem.eql(u32, eff_prompt[0..snap_len], self.prefix_snap_tokens.items);
         const can_reuse_snap_df = if (df_opt) |df| blk: {
-            if (!self.prefix_snap_df_valid or df.ctx_len < snap_len) break :blk false;
-            // After ingesting `eff_prompt[snap_len..]`, DFlash-2's non-causal SWA SDPA reads
-            // `[win_start_after .. eff_prompt.len)`. Slots in `[win_start_after .. snap_len)` are
-            // guaranteed un-overwritten by Turn 1 decode iff either `win_start_after >= snap_len`
-            // (new suffix refills the entire ring) or `df_oldest_intact <= win_start_after`.
+            if (!self.prefix_snap_df_valid) break :blk false;
+            if (df.prefixCheckpointPos() == snap_len) break :blk true;
+            if (df.ctx_len < snap_len) break :blk false;
+            // Fallback when checkpoint wasn't captured: slots in `[win_start_after .. snap_len)`
+            // are guaranteed un-overwritten iff `win_start_after >= snap_len` or `df_oldest_intact <= win_start_after`.
             const win_start_after = eff_prompt.len -| df.ring_cap;
             const df_oldest_intact = df.ctx_len -| df.ring_cap;
             break :blk (win_start_after >= snap_len) or (df_oldest_intact <= win_start_after);
@@ -1113,9 +1113,13 @@ pub const Q38pServeEngine = struct {
         } else if (can_reuse_snap) {
             try target.restorePrefixCheckpoint();
             if (df_opt) |df| {
-                df.ctx_len = snap_len;
-                df.undo_base_ctx_len = null;
-                df.undo_count = 0;
+                if (df.prefixCheckpointPos() == snap_len) {
+                    try df.restorePrefixCheckpoint();
+                } else {
+                    df.ctx_len = snap_len;
+                    df.undo_base_ctx_len = null;
+                    df.undo_count = 0;
+                }
                 self.committed_dflash2_synced = true;
             } else {
                 self.committed_dflash2_synced = false;
@@ -1159,33 +1163,6 @@ pub const Q38pServeEngine = struct {
             &.{};
         defer if (pen_row.len > 0) self.allocator.free(pen_row);
 
-        // 1. Chunked cancellable prefill over `eff_prompt[cached_prefix..]`.
-        const chunk_sz = @max(@as(usize, 1), @min(self.config.prefill_chunk_tokens, target.maxPrefillChunk()));
-        var tap_u16: [qwen38.MAX_TAP_LAYERS]u16 = undefined;
-        var tap_count: usize = 0;
-        var df_skip_end: usize = cached_prefix;
-        var taps_enabled = false;
-
-        if (df_opt) |df| {
-            const raw_taps = df.weights.config.targetLayers();
-            if (raw_taps.len == 0 or raw_taps.len > qwen38.MAX_TAP_LAYERS) {
-                return error.InvalidConfig;
-            }
-            tap_count = raw_taps.len;
-            for (raw_taps, 0..) |lid, ti| {
-                tap_u16[ti] = std.math.cast(u16, lid) orelse return error.InvalidConfig;
-            }
-            if (eff_prompt.len > df.ring_cap) {
-                const need_start = eff_prompt.len - df.ring_cap;
-                if (need_start > cached_prefix) {
-                    df_skip_end = cached_prefix + ((need_start - cached_prefix) / chunk_sz) * chunk_sz;
-                }
-            }
-            if (df_skip_end > cached_prefix) {
-                try target.setHiddenTapLayers(&.{});
-            }
-        }
-
         // For thinking chat templates (e.g., Qwen3.8 ending with `<|im_start|>assistant\n<think>\n`),
         // checkpoint right BEFORE the trailing `<think>` opener so the next turn reuses the full
         // prompt even when `<think>` is stripped or rendered with empty reasoning (`<think>\n\n</think>`).
@@ -1210,6 +1187,34 @@ pub const Q38pServeEngine = struct {
                         break;
                     }
                 }
+            }
+        }
+
+        // 1. Chunked cancellable prefill over `eff_prompt[cached_prefix..]`.
+        const chunk_sz = @max(@as(usize, 1), @min(self.config.prefill_chunk_tokens, target.maxPrefillChunk()));
+        var tap_u16: [qwen38.MAX_TAP_LAYERS]u16 = undefined;
+        var tap_count: usize = 0;
+        var df_skip_end: usize = cached_prefix;
+        var taps_enabled = false;
+
+        if (df_opt) |df| {
+            const raw_taps = df.weights.config.targetLayers();
+            if (raw_taps.len == 0 or raw_taps.len > qwen38.MAX_TAP_LAYERS) {
+                return error.InvalidConfig;
+            }
+            tap_count = raw_taps.len;
+            for (raw_taps, 0..) |lid, ti| {
+                tap_u16[ti] = std.math.cast(u16, lid) orelse return error.InvalidConfig;
+            }
+            const df_win_anchor = if (should_save_snap) @min(eff_prompt.len, snap_target_len) else eff_prompt.len;
+            if (df_win_anchor > df.ring_cap) {
+                const need_start = df_win_anchor - df.ring_cap;
+                if (need_start > cached_prefix) {
+                    df_skip_end = cached_prefix + ((need_start - cached_prefix) / chunk_sz) * chunk_sz;
+                }
+            }
+            if (df_skip_end > cached_prefix) {
+                try target.setHiddenTapLayers(&.{});
             }
         }
 
@@ -1294,7 +1299,15 @@ pub const Q38pServeEngine = struct {
                     self.prefix_snap_tokens.clearRetainingCapacity();
                     try self.prefix_snap_tokens.appendSlice(self.allocator, eff_prompt[0..snap_target_len]);
                     self.prefix_snap_valid = true;
-                    self.prefix_snap_df_valid = (df_opt != null and self.committed_dflash2_synced);
+                    if (df_opt) |df| {
+                        if (self.committed_dflash2_synced) {
+                            self.prefix_snap_df_valid = try df.savePrefixCheckpoint();
+                        } else {
+                            self.prefix_snap_df_valid = false;
+                        }
+                    } else {
+                        self.prefix_snap_df_valid = false;
+                    }
                 } else {
                     self.prefix_snap_tokens.clearRetainingCapacity();
                     self.prefix_snap_valid = false;
@@ -1469,6 +1482,23 @@ pub const Q38pServeEngine = struct {
         var seed_hidden_row: usize = 0;
         var seed_from_prefill = !did_inject_post_prefill;
 
+        // Defer post-verify DFlash-2 context ingestion so the next DFlash-2 draft fuses
+        // `ingest(commit_n)` + `draftStep()` into ONE GPU command buffer. Declared AFTER
+        // `defer target.setHiddenTapLayers(&.{})` so LIFO flushes taps before clearing them!
+        var pending_df_ingest_n: usize = 0;
+        defer if (pending_df_ingest_n > 0) {
+            if (df_opt) |df| {
+                if (target.tappedHiddenRange(pending_df_ingest_n)) |tap_range| {
+                    df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false) catch {
+                        self.committed_dflash2_synced = false;
+                    };
+                } else {
+                    self.committed_dflash2_synced = false;
+                }
+            }
+            pending_df_ingest_n = 0;
+        };
+
         while (tokens_emitted < req.max_new_tokens) {
             if (isCancelled(req)) {
                 return .{
@@ -1495,6 +1525,13 @@ pub const Q38pServeEngine = struct {
             const force_single_for_think = if (rem_think_opt) |rt| (rt <= 1) else false;
 
             if (remaining == 1 or avail_ctx == 1 or target_max_k == 0 or force_single_for_think) {
+                if (pending_df_ingest_n > 0) {
+                    if (df_opt) |df| {
+                        const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                        try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                    }
+                    pending_df_ingest_n = 0;
+                }
                 var next_tok: u32 = undefined;
                 var lp: ?generation.TokenLogprob = null;
                 if (can_fast_greedy) {
@@ -1618,12 +1655,29 @@ pub const Q38pServeEngine = struct {
                 .dflash2 => |df| {
                     const df_cap = spec_ctrl.recommendNonSuffixDraftK(step_max_k);
                     if (df_cap > 0) {
-                        step_df_res = try df.draftStep(
-                            cur_tok,
-                            target_shared,
-                            if (greedy) null else req.sampling,
-                            if (greedy) null else &spec_rng,
-                        );
+                        if (pending_df_ingest_n > 0) {
+                            const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                            const df_ctx_before = df.ctx_len;
+                            errdefer if (df.ctx_len != df_ctx_before) {
+                                pending_df_ingest_n = 0;
+                            };
+                            step_df_res = try df.ingestAndDraftStep(
+                                tap_range,
+                                pending_df_ingest_n,
+                                cur_tok,
+                                target_shared,
+                                if (greedy) null else req.sampling,
+                                if (greedy) null else &spec_rng,
+                            );
+                            pending_df_ingest_n = 0;
+                        } else {
+                            step_df_res = try df.draftStep(
+                                cur_tok,
+                                target_shared,
+                                if (greedy) null else req.sampling,
+                                if (greedy) null else &spec_rng,
+                            );
+                        }
                         k = @min(step_df_res.len, df_cap);
                         @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
                         step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
@@ -1643,18 +1697,44 @@ pub const Q38pServeEngine = struct {
                     } else {
                         const df_cap = spec_ctrl.recommendNonSuffixDraftK(step_max_k);
                         if (df_cap > 0) {
-                            step_df_res = try c.dflash2.draftStep(
-                                cur_tok,
-                                target_shared,
-                                if (greedy) null else req.sampling,
-                                if (greedy) null else &spec_rng,
-                            );
+                            if (pending_df_ingest_n > 0) {
+                                const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                                const df_ctx_before = c.dflash2.ctx_len;
+                                errdefer if (c.dflash2.ctx_len != df_ctx_before) {
+                                    pending_df_ingest_n = 0;
+                                };
+                                step_df_res = try c.dflash2.ingestAndDraftStep(
+                                    tap_range,
+                                    pending_df_ingest_n,
+                                    cur_tok,
+                                    target_shared,
+                                    if (greedy) null else req.sampling,
+                                    if (greedy) null else &spec_rng,
+                                );
+                                pending_df_ingest_n = 0;
+                            } else {
+                                step_df_res = try c.dflash2.draftStep(
+                                    cur_tok,
+                                    target_shared,
+                                    if (greedy) null else req.sampling,
+                                    if (greedy) null else &spec_rng,
+                                );
+                            }
                             k = @min(step_df_res.len, df_cap);
                             @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
                             step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
                         }
                     }
                 },
+            }
+
+            // Flush pending DFlash-2 taps before suffix verify or deferred single-token decode overwrites them!
+            if (pending_df_ingest_n > 0) {
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                }
+                pending_df_ingest_n = 0;
             }
 
             // Drafter deferred: step target 1 token directly.
@@ -1864,13 +1944,8 @@ pub const Q38pServeEngine = struct {
                     }
                 },
                 .suffix => {},
-                .dflash2 => |df| {
-                    const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
-                    try df.ingestTargetContextGpu(tap_range, commit_n, false);
-                },
-                .cascade => |c| {
-                    const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
-                    try c.dflash2.ingestTargetContextGpu(tap_range, commit_n, false);
+                .dflash2, .cascade => {
+                    pending_df_ingest_n = commit_n;
                 },
             }
 
@@ -1948,6 +2023,13 @@ pub const Q38pServeEngine = struct {
                 }
             }
             if (think_tracker.shouldForceClose()) {
+                if (pending_df_ingest_n > 0) {
+                    if (df_opt) |df| {
+                        const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                        try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                    }
+                    pending_df_ingest_n = 0;
+                }
                 try self.injectThinkClose(
                     target,
                     self.config.max_context_tokens,
@@ -1966,6 +2048,14 @@ pub const Q38pServeEngine = struct {
                 seed_hidden_row = 0;
                 seed_from_prefill = false;
             }
+        }
+
+        if (pending_df_ingest_n > 0) {
+            if (df_opt) |df| {
+                const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+            }
+            pending_df_ingest_n = 0;
         }
 
         return .{

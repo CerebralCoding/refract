@@ -1259,11 +1259,32 @@ pub fn generateQwen38(
     var seed_hidden_row: usize = 0;
     var seed_from_prefill = true;
 
+    // Defer post-verify DFlash-2 context ingestion so the next DFlash-2 draft fuses
+    // `ingest(commit_n)` + `draftStep()` into ONE GPU command buffer (1 fewer sync/step!).
+    var pending_df_ingest_n: usize = 0;
+    defer if (pending_df_ingest_n > 0) {
+        if (df_opt) |df| {
+            if (target.tappedHiddenRange(pending_df_ingest_n)) |tap_range| {
+                df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false) catch {};
+            }
+        }
+        pending_df_ingest_n = 0;
+    };
+
     while (emitted.items.len < opts.max_new_tokens) {
         const remaining = opts.max_new_tokens - emitted.items.len;
 
         // If only 1 token remains (or target verification capacity < 2), step target directly.
         if (remaining == 1 or target_max_k == 0) {
+            if (pending_df_ingest_n > 0) {
+                const t_f0 = metal.profiler.hostTimeNs();
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                }
+                pending_df_ingest_n = 0;
+                stats.rollback_ns += metal.profiler.hostTimeNs() -| t_f0;
+            }
             const next_tok: u32 = if (greedy)
                 try target.decodeGreedy(cur_tok)
             else blk: {
@@ -1350,12 +1371,29 @@ pub fn generateQwen38(
                 }
             },
             .dflash2 => |df| {
-                step_df_res = try df.draftStep(
-                    cur_tok,
-                    target_shared,
-                    if (greedy) null else opts.sampling,
-                    if (greedy) null else &rng,
-                );
+                if (pending_df_ingest_n > 0) {
+                    const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                    const df_ctx_before = df.ctx_len;
+                    errdefer if (df.ctx_len != df_ctx_before) {
+                        pending_df_ingest_n = 0;
+                    };
+                    step_df_res = try df.ingestAndDraftStep(
+                        tap_range,
+                        pending_df_ingest_n,
+                        cur_tok,
+                        target_shared,
+                        if (greedy) null else opts.sampling,
+                        if (greedy) null else &rng,
+                    );
+                    pending_df_ingest_n = 0;
+                } else {
+                    step_df_res = try df.draftStep(
+                        cur_tok,
+                        target_shared,
+                        if (greedy) null else opts.sampling,
+                        if (greedy) null else &rng,
+                    );
+                }
                 k = @min(step_df_res.len, @min(remaining, target_max_k));
                 @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
                 step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
@@ -1376,12 +1414,29 @@ pub fn generateQwen38(
                     stats.suffix_hits += 1;
                     stats.suffix_proposed += k;
                 } else {
-                    step_df_res = try c.dflash2.draftStep(
-                        cur_tok,
-                        target_shared,
-                        if (greedy) null else opts.sampling,
-                        if (greedy) null else &rng,
-                    );
+                    if (pending_df_ingest_n > 0) {
+                        const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                        const df_ctx_before = c.dflash2.ctx_len;
+                        errdefer if (c.dflash2.ctx_len != df_ctx_before) {
+                            pending_df_ingest_n = 0;
+                        };
+                        step_df_res = try c.dflash2.ingestAndDraftStep(
+                            tap_range,
+                            pending_df_ingest_n,
+                            cur_tok,
+                            target_shared,
+                            if (greedy) null else opts.sampling,
+                            if (greedy) null else &rng,
+                        );
+                        pending_df_ingest_n = 0;
+                    } else {
+                        step_df_res = try c.dflash2.draftStep(
+                            cur_tok,
+                            target_shared,
+                            if (greedy) null else opts.sampling,
+                            if (greedy) null else &rng,
+                        );
+                    }
                     k = @min(step_df_res.len, @min(remaining, target_max_k));
                     @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
                     step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
@@ -1391,6 +1446,17 @@ pub fn generateQwen38(
             },
         }
         stats.draft_ns += metal.profiler.hostTimeNs() -| t_d0;
+
+        // If suffix drafted or drafter deferred, flush pending DFlash-2 taps BEFORE target overwrites them!
+        if (pending_df_ingest_n > 0) {
+            const t_f0 = metal.profiler.hostTimeNs();
+            if (df_opt) |df| {
+                const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+            }
+            pending_df_ingest_n = 0;
+            stats.rollback_ns += metal.profiler.hostTimeNs() -| t_f0;
+        }
 
         // Suffix-only defer: step target 1 token directly with zero verify overhead!
         if (k == 0) {
@@ -1508,16 +1574,10 @@ pub fn generateQwen38(
                 );
             },
             .suffix => {},
-            .dflash2 => |df| {
-                const commit_n = outcome.accepted_count + 1;
-                const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
-                try df.ingestTargetContextGpu(tap_range, commit_n, false);
-            },
-            .cascade => |c| {
-                // Keep DFlash-2's KV ring 100% synchronized EVEN on steps where Suffix drafted!
-                const commit_n = outcome.accepted_count + 1;
-                const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
-                try c.dflash2.ingestTargetContextGpu(tap_range, commit_n, false);
+            .dflash2, .cascade => {
+                // Keep DFlash-2's KV ring 100% synchronized EVEN on steps where Suffix drafted;
+                // fuses with the next DFlash-2 draft step or flushes before target overwrites taps!
+                pending_df_ingest_n = outcome.accepted_count + 1;
             },
         }
         stats.rollback_ns += metal.profiler.hostTimeNs() -| t_r0;
@@ -1549,6 +1609,16 @@ pub fn generateQwen38(
         if (eos_opt) |eos| {
             if (cur_tok == eos) break;
         }
+    }
+
+    if (pending_df_ingest_n > 0) {
+        const t_f0 = metal.profiler.hostTimeNs();
+        if (df_opt) |df| {
+            const tap_range = target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+            try df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+        }
+        pending_df_ingest_n = 0;
+        stats.rollback_ns += metal.profiler.hostTimeNs() -| t_f0;
     }
 
     stats.total_decode_ns = metal.profiler.hostTimeNs() -| decode_start_ns;

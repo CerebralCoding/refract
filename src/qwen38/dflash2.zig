@@ -237,8 +237,17 @@ pub const DFlash2NonCausalSwaParams = extern struct {
     n_kv_heads: u32,
     head_dim: u32,
     scale: f32,
-    _pad: u32 = 0,
+    num_splits: u32 = 1,
 };
+
+pub const DFlash2SwaSplitCombineParams = extern struct {
+    q_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    num_splits: u32,
+};
+
+pub const MAX_DFLASH2_SWA_SPLITS: usize = 16;
 
 pub const DFlash2TopKParams = extern struct {
     rows: u32,
@@ -258,6 +267,7 @@ comptime {
     std.debug.assert(@sizeOf(DFlash2DynConv2Params) == 32);
     std.debug.assert(@sizeOf(DFlash2KvRingParams) == 32);
     std.debug.assert(@sizeOf(DFlash2NonCausalSwaParams) == 32);
+    std.debug.assert(@sizeOf(DFlash2SwaSplitCombineParams) == 16);
     std.debug.assert(@sizeOf(DFlash2TopKParams) == 16);
     std.debug.assert(@sizeOf(DFlash2ConcatTapsParams) == 16);
 }
@@ -270,9 +280,22 @@ pub const DFlash2KernelLib = struct {
     library: Library,
     dyn_conv2_f32: Pipeline,
     kv_ring_op_f32: Pipeline,
+    kv_ring_append_f32_to_f16: Pipeline,
+    kv_ring_copy_f16: Pipeline,
     noncausal_swa_sdpa_f32: Pipeline,
+    noncausal_swa_sdpa_f16kv: Pipeline,
+    noncausal_swa_sdpa_f16kv_nax_hd128: ?Pipeline,
+    noncausal_swa_sdpa_split_combine_f32: Pipeline,
     topk_f32: Pipeline,
     concat_taps_f32: Pipeline,
+    device_supports_nax: bool,
+
+    fn createOptionalPipeline(library: *const Library, name: [:0]const u8) MetalError!?Pipeline {
+        return library.createPipeline(name) catch |err| switch (err) {
+            error.FunctionNotFound => null,
+            else => return err,
+        };
+    }
 
     pub fn init(device: *Device) MetalError!DFlash2KernelLib {
         return initFromData(device, qwen38_dflash2_metallib_bytes);
@@ -288,8 +311,27 @@ pub const DFlash2KernelLib = struct {
         var kv_ring_op_f32 = try library.createPipeline("dflash2_kv_ring_op_f32");
         errdefer kv_ring_op_f32.deinit();
 
+        var kv_ring_append_f32_to_f16 = try library.createPipeline("dflash2_kv_ring_append_f32_to_f16");
+        errdefer kv_ring_append_f32_to_f16.deinit();
+
+        var kv_ring_copy_f16 = try library.createPipeline("dflash2_kv_ring_copy_f16");
+        errdefer kv_ring_copy_f16.deinit();
+
         var noncausal_swa_sdpa_f32 = try library.createPipeline("dflash2_noncausal_swa_sdpa_f32");
         errdefer noncausal_swa_sdpa_f32.deinit();
+
+        var noncausal_swa_sdpa_f16kv = try library.createPipeline("dflash2_noncausal_swa_sdpa_f16kv");
+        errdefer noncausal_swa_sdpa_f16kv.deinit();
+
+        const hw_nax = device.info.supports_apple10 and device.info.supports_metal4;
+        var noncausal_swa_sdpa_f16kv_nax_hd128: ?Pipeline = if (hw_nax)
+            try createOptionalPipeline(&library, "dflash2_noncausal_swa_sdpa_f16kv_nax_hd128")
+        else
+            null;
+        errdefer if (noncausal_swa_sdpa_f16kv_nax_hd128) |*p| p.deinit();
+
+        var noncausal_swa_sdpa_split_combine_f32 = try library.createPipeline("dflash2_noncausal_swa_sdpa_split_combine_f32");
+        errdefer noncausal_swa_sdpa_split_combine_f32.deinit();
 
         var topk_f32 = try library.createPipeline("dflash2_topk_f32");
         errdefer topk_f32.deinit();
@@ -301,19 +343,34 @@ pub const DFlash2KernelLib = struct {
             .library = library,
             .dyn_conv2_f32 = dyn_conv2_f32,
             .kv_ring_op_f32 = kv_ring_op_f32,
+            .kv_ring_append_f32_to_f16 = kv_ring_append_f32_to_f16,
+            .kv_ring_copy_f16 = kv_ring_copy_f16,
             .noncausal_swa_sdpa_f32 = noncausal_swa_sdpa_f32,
+            .noncausal_swa_sdpa_f16kv = noncausal_swa_sdpa_f16kv,
+            .noncausal_swa_sdpa_f16kv_nax_hd128 = noncausal_swa_sdpa_f16kv_nax_hd128,
+            .noncausal_swa_sdpa_split_combine_f32 = noncausal_swa_sdpa_split_combine_f32,
             .topk_f32 = topk_f32,
             .concat_taps_f32 = concat_taps_f32,
+            .device_supports_nax = hw_nax,
         };
     }
 
     pub fn deinit(self: *DFlash2KernelLib) void {
         self.concat_taps_f32.deinit();
         self.topk_f32.deinit();
+        self.noncausal_swa_sdpa_split_combine_f32.deinit();
+        if (self.noncausal_swa_sdpa_f16kv_nax_hd128) |*p| p.deinit();
+        self.noncausal_swa_sdpa_f16kv.deinit();
         self.noncausal_swa_sdpa_f32.deinit();
+        self.kv_ring_copy_f16.deinit();
+        self.kv_ring_append_f32_to_f16.deinit();
         self.kv_ring_op_f32.deinit();
         self.dyn_conv2_f32.deinit();
         self.library.deinit();
+    }
+
+    pub fn hasNaxSdpa(self: *const DFlash2KernelLib) bool {
+        return self.device_supports_nax and self.noncausal_swa_sdpa_f16kv_nax_hd128 != null;
     }
 
     pub fn encodeDynConv2(
@@ -349,7 +406,7 @@ pub const DFlash2KernelLib = struct {
         );
     }
 
-    pub fn encodeKvRingOp(
+    pub fn encodeKvRingOpF32(
         self: *const DFlash2KernelLib,
         enc: *ComputeEncoder,
         k_ring: BufferSlice,
@@ -383,6 +440,77 @@ pub const DFlash2KernelLib = struct {
         );
     }
 
+    pub fn encodeKvRingOp(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_aux: BufferSlice,
+        v_aux: BufferSlice,
+        count: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        start_pos: usize,
+        ring_cap: usize,
+        mode: u32,
+    ) MetalError!void {
+        if (count == 0) return;
+        const kv_dim = n_kv_heads * head_dim;
+        const params = DFlash2KvRingParams{
+            .count = try checkedU32(count),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .start_pos = try checkedU32(start_pos),
+            .ring_cap = try checkedU32(ring_cap),
+            .mode = mode,
+        };
+        const pipe = if (mode == 0) &self.kv_ring_append_f32_to_f16 else &self.kv_ring_copy_f16;
+        const tg_x: u64 = @min(@as(u64, @intCast(kv_dim)), @as(u64, 256));
+        try enc.dispatchThreads(
+            pipe,
+            .{ @intCast(kv_dim), @intCast(count), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ k_ring.binding(0), v_ring.binding(1), k_aux.binding(2), v_aux.binding(3) },
+            &.{BytesBinding.fromValue(DFlash2KvRingParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeNonCausalSwaSdpaF32(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_noise: BufferSlice,
+        v_noise: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        ctx_len: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = DFlash2NonCausalSwaParams{
+            .q_len = try checkedU32(q_len),
+            .ctx_len = try checkedU32(ctx_len),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .num_splits = 1,
+        };
+        try enc.dispatchThreadgroups(
+            &self.noncausal_swa_sdpa_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_ring.binding(1), v_ring.binding(2), k_noise.binding(3), v_noise.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(DFlash2NonCausalSwaParams, &params, 6)},
+        );
+    }
+
     pub fn encodeNonCausalSwaSdpa(
         self: *const DFlash2KernelLib,
         enc: *ComputeEncoder,
@@ -408,14 +536,100 @@ pub const DFlash2KernelLib = struct {
             .n_kv_heads = try checkedU32(n_kv_heads),
             .head_dim = try checkedU32(head_dim),
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .num_splits = 1,
         };
         try enc.dispatchThreadgroups(
-            &self.noncausal_swa_sdpa_f32,
+            &self.noncausal_swa_sdpa_f16kv,
             .{ @intCast(n_heads), @intCast(q_len), 1 },
             .{ 128, 1, 1 },
             &.{ q.binding(0), k_ring.binding(1), v_ring.binding(2), k_noise.binding(3), v_noise.binding(4), out.binding(5) },
             &.{BytesBinding.fromValue(DFlash2NonCausalSwaParams, &params, 6)},
         );
+    }
+
+    /// Dispatches Apple10+ NAX query/GQA-tiled Split-KV non-causal SWA SDPA for `head_dim == 128`.
+    /// When `num_splits > 1`, `partial_o` and `partial_ml` must be provided and a split-combine
+    /// pass is automatically encoded right after a memory barrier.
+    pub fn encodeNonCausalSwaSdpaNaxHd128(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        k_noise: BufferSlice,
+        v_noise: BufferSlice,
+        out: BufferSlice,
+        partial_o: ?BufferSlice,
+        partial_ml: ?BufferSlice,
+        q_len: usize,
+        ctx_len: usize,
+        ring_cap: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        requested_splits: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const pipe = &(self.noncausal_swa_sdpa_f16kv_nax_hd128 orelse return error.Metal4Unavailable);
+
+        const win_len: usize = if (ring_cap > 0) @min(ctx_len, ring_cap) else 0;
+        const total_kv: usize = win_len + q_len;
+        const num_tiles: usize = (total_kv + 31) / 32;
+        const can_split = (partial_o != null and partial_ml != null);
+        const eff_splits: usize = if (can_split)
+            @max(@as(usize, 1), @min(@min(requested_splits, MAX_DFLASH2_SWA_SPLITS), num_tiles))
+        else
+            1;
+
+        const gqa = n_heads / n_kv_heads;
+        const total_m = q_len * gqa;
+        const q_tiles = (total_m + 31) / 32;
+
+        const params = DFlash2NonCausalSwaParams{
+            .q_len = try checkedU32(q_len),
+            .ctx_len = try checkedU32(ctx_len),
+            .ring_cap = try checkedU32(ring_cap),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = 128,
+            .scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            .num_splits = try checkedU32(eff_splits),
+        };
+        const po_bind = partial_o orelse out;
+        const pml_bind = partial_ml orelse out;
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(n_kv_heads), @intCast(q_tiles), @intCast(eff_splits) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_ring.binding(1),
+                v_ring.binding(2),
+                k_noise.binding(3),
+                v_noise.binding(4),
+                out.binding(5),
+                po_bind.binding(6),
+                pml_bind.binding(7),
+            },
+            &.{BytesBinding.fromValue(DFlash2NonCausalSwaParams, &params, 8)},
+        );
+
+        if (eff_splits > 1) {
+            enc.memoryBarrier();
+            const combine_params = DFlash2SwaSplitCombineParams{
+                .q_len = try checkedU32(q_len),
+                .n_heads = try checkedU32(n_heads),
+                .head_dim = 128,
+                .num_splits = try checkedU32(eff_splits),
+            };
+            try enc.dispatchThreadgroups(
+                &self.noncausal_swa_sdpa_split_combine_f32,
+                .{ @intCast(n_heads), @intCast(q_len), 1 },
+                .{ 128, 1, 1 },
+                &.{ po_bind.binding(0), pml_bind.binding(1), out.binding(2) },
+                &.{BytesBinding.fromValue(DFlash2SwaSplitCombineParams, &combine_params, 3)},
+            );
+        }
     }
 
     pub fn encodeTopK(
@@ -2269,14 +2483,16 @@ pub const TargetSharedRef = struct {
 };
 
 const MetalKvRing = struct {
-    k_ring: Buffer, // [ring_cap, kv_dim] f32
-    v_ring: Buffer, // [ring_cap, kv_dim] f32
-    k_backup: Buffer, // [block_size, kv_dim] f32
-    v_backup: Buffer, // [block_size, kv_dim] f32
+    k_ring: Buffer, // [ring_cap, kv_dim] f16 (or f32 in strict parity mode)
+    v_ring: Buffer, // [ring_cap, kv_dim] f16 (or f32 in strict parity mode)
+    k_backup: Buffer, // [block_size, kv_dim] f16 (or f32 in strict parity mode)
+    v_backup: Buffer, // [block_size, kv_dim] f16 (or f32 in strict parity mode)
+    k_ckpt: ?Buffer = null, // lazy prefix checkpoint [ring_cap, kv_dim]
+    v_ckpt: ?Buffer = null, // lazy prefix checkpoint [ring_cap, kv_dim]
 
-    fn init(device: *Device, ring_cap: usize, kv_dim: usize, max_undo: usize) MetalError!MetalKvRing {
-        const ring_bytes = ring_cap * kv_dim * @sizeOf(f32);
-        const undo_bytes = max_undo * kv_dim * @sizeOf(f32);
+    fn init(device: *Device, ring_cap: usize, kv_dim: usize, max_undo: usize, kv_elem_bytes: usize) MetalError!MetalKvRing {
+        const ring_bytes = ring_cap * kv_dim * kv_elem_bytes;
+        const undo_bytes = max_undo * kv_dim * kv_elem_bytes;
         var k_ring = try device.allocPrivate(ring_bytes);
         errdefer k_ring.deinit();
         var v_ring = try device.allocPrivate(ring_bytes);
@@ -2293,11 +2509,18 @@ const MetalKvRing = struct {
     }
 
     fn deinit(self: *MetalKvRing) void {
+        if (self.v_ckpt) |*b| b.deinit();
+        if (self.k_ckpt) |*b| b.deinit();
         self.v_backup.deinit();
         self.k_backup.deinit();
         self.v_ring.deinit();
         self.k_ring.deinit();
     }
+};
+
+pub const DFlash2PrefixCheckpoint = struct {
+    saved_ctx_len: usize = 0,
+    valid: bool = false,
 };
 
 pub const DFlash2SessionOptions = struct {
@@ -2307,6 +2530,9 @@ pub const DFlash2SessionOptions = struct {
     max_ctx_chunk: usize = 256,
     /// Allocate full `[B - 1, vocab_size]` logits buffer for `draftStep` with target `lm_head`.
     allocate_logits_buffer: bool = true,
+    /// Store DFlash-2's KV ring & prefix checkpoint in FP16 (`null` defaults to `true` for `.i8`
+    /// production sessions and `false` for strict `.f32` parity tests).
+    kv_f16: ?bool = null,
 };
 
 pub const DFlash2MetalSession = struct {
@@ -2319,9 +2545,11 @@ pub const DFlash2MetalSession = struct {
     weights: *const DFlash2MetalWeights,
     ring_cap: usize,
     max_ctx_chunk: usize,
+    kv_f16: bool,
     ctx_len: usize = 0,
     undo_base_ctx_len: ?usize = null,
     undo_count: usize = 0,
+    prefix_checkpoint: DFlash2PrefixCheckpoint = .{},
 
     kv_rings: []MetalKvRing,
 
@@ -2345,6 +2573,8 @@ pub const DFlash2MetalSession = struct {
     k_noise_buf: Buffer, // private [B, kvDim] f32
     v_noise_buf: Buffer, // private [B, kvDim] f32
     attn_out_buf: Buffer, // private [B, qDim] f32
+    swa_partial_o: ?Buffer, // private [MAX_DFLASH2_SWA_SPLITS, B, qDim] f32 (NAX Split-KV)
+    swa_partial_ml: ?Buffer, // private [MAX_DFLASH2_SWA_SPLITS, B, n_heads, 2] f32 (NAX Split-KV)
     sub_out_buf: Buffer, // private [B, D] f32
     ffn_gate_buf: Buffer, // private [B, FF] f32
     ffn_up_buf: Buffer, // private [B, FF] f32
@@ -2378,6 +2608,9 @@ pub const DFlash2MetalSession = struct {
         const cproj = cfg.convProjOutDim();
         const dl = cfg.draftLen();
 
+        const kv_f16 = opts.kv_f16 orelse (weights.precision != .f32);
+        const kv_elem_bytes: usize = if (kv_f16) @sizeOf(u16) else @sizeOf(f32);
+
         const kv_rings = try allocator.alloc(MetalKvRing, cfg.num_hidden_layers);
         var built: usize = 0;
         errdefer {
@@ -2385,7 +2618,7 @@ pub const DFlash2MetalSession = struct {
             allocator.free(kv_rings);
         }
         for (0..cfg.num_hidden_layers) |li| {
-            kv_rings[li] = try MetalKvRing.init(device, ring_cap, kv_dim, b);
+            kv_rings[li] = try MetalKvRing.init(device, ring_cap, kv_dim, b, kv_elem_bytes);
             built += 1;
         }
 
@@ -2435,6 +2668,17 @@ pub const DFlash2MetalSession = struct {
         errdefer v_noise_buf.deinit();
         var attn_out_buf = try device.allocPrivate(b * q_dim * @sizeOf(f32));
         errdefer attn_out_buf.deinit();
+        const use_nax_swa = kv_f16 and (cfg.head_dim == 128) and dflash2_kernels.hasNaxSdpa();
+        var swa_partial_o: ?Buffer = if (use_nax_swa)
+            try device.allocPrivate(MAX_DFLASH2_SWA_SPLITS * b * q_dim * @sizeOf(f32))
+        else
+            null;
+        errdefer if (swa_partial_o) |*buf| buf.deinit();
+        var swa_partial_ml: ?Buffer = if (use_nax_swa)
+            try device.allocPrivate(MAX_DFLASH2_SWA_SPLITS * b * cfg.num_attention_heads * 2 * @sizeOf(f32))
+        else
+            null;
+        errdefer if (swa_partial_ml) |*buf| buf.deinit();
         var sub_out_buf = try device.allocPrivate(b * d * @sizeOf(f32));
         errdefer sub_out_buf.deinit();
         var ffn_gate_buf = try device.allocPrivate(b * ff * @sizeOf(f32));
@@ -2464,6 +2708,7 @@ pub const DFlash2MetalSession = struct {
             .weights = weights,
             .ring_cap = ring_cap,
             .max_ctx_chunk = max_ctx_chunk,
+            .kv_f16 = kv_f16,
             .kv_rings = kv_rings,
             .ctx_taps_buf = ctx_taps_buf,
             .ctx_taps_f16 = ctx_taps_f16,
@@ -2482,6 +2727,8 @@ pub const DFlash2MetalSession = struct {
             .k_noise_buf = k_noise_buf,
             .v_noise_buf = v_noise_buf,
             .attn_out_buf = attn_out_buf,
+            .swa_partial_o = swa_partial_o,
+            .swa_partial_ml = swa_partial_ml,
             .sub_out_buf = sub_out_buf,
             .ffn_gate_buf = ffn_gate_buf,
             .ffn_up_buf = ffn_up_buf,
@@ -2500,6 +2747,8 @@ pub const DFlash2MetalSession = struct {
         self.ffn_up_buf.deinit();
         self.ffn_gate_buf.deinit();
         self.sub_out_buf.deinit();
+        if (self.swa_partial_ml) |*buf| buf.deinit();
+        if (self.swa_partial_o) |*buf| buf.deinit();
         self.attn_out_buf.deinit();
         self.v_noise_buf.deinit();
         self.k_noise_buf.deinit();
@@ -2523,6 +2772,76 @@ pub const DFlash2MetalSession = struct {
 
     pub fn reset(self: *DFlash2MetalSession) void {
         self.ctx_len = 0;
+        self.undo_base_ctx_len = null;
+        self.undo_count = 0;
+        self.prefix_checkpoint.valid = false;
+        self.prefix_checkpoint.saved_ctx_len = 0;
+    }
+
+    pub fn prefixCheckpointPos(self: *const DFlash2MetalSession) ?usize {
+        if (!self.prefix_checkpoint.valid) return null;
+        return self.prefix_checkpoint.saved_ctx_len;
+    }
+
+    /// Lazily allocates private backup rings (40 MiB in FP16 at 5L x 2048 x 1024) and blits
+    /// all layers' live KV rings in ONE GPU command buffer (`< 0.15 ms`).
+    pub fn savePrefixCheckpoint(self: *DFlash2MetalSession) MetalError!bool {
+        self.prefix_checkpoint.valid = false;
+        self.prefix_checkpoint.saved_ctx_len = 0;
+        if (self.ctx_len == 0) {
+            return false;
+        }
+        const kv_dim = self.weights.config.kvDim();
+        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+        const ring_bytes: u64 = @intCast(self.ring_cap * kv_dim * elem_bytes);
+        const copy_slots = @min(self.ctx_len, self.ring_cap);
+        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+
+        for (self.kv_rings) |*ring| {
+            if (ring.k_ckpt == null) {
+                ring.k_ckpt = try self.device.allocPrivate(ring_bytes);
+            }
+            if (ring.v_ckpt == null) {
+                ring.v_ckpt = try self.device.allocPrivate(ring_bytes);
+            }
+        }
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        for (self.kv_rings) |*ring| {
+            try cmd.encodeBlitCopy(&ring.k_ring, 0, &ring.k_ckpt.?, 0, copy_bytes);
+            try cmd.encodeBlitCopy(&ring.v_ring, 0, &ring.v_ckpt.?, 0, copy_bytes);
+        }
+        _ = try cmd.commitAndWait(null, "dflash2_save_prefix_ckpt");
+
+        self.prefix_checkpoint.saved_ctx_len = self.ctx_len;
+        self.prefix_checkpoint.valid = true;
+        return true;
+    }
+
+    /// Blits saved KV rings back to live rings in ONE GPU command buffer (`< 0.15 ms`),
+    /// restoring `self.ctx_len = saved_ctx_len` and clearing any pending undo state.
+    pub fn restorePrefixCheckpoint(self: *DFlash2MetalSession) DFlash2Error!void {
+        if (!self.prefix_checkpoint.valid or self.prefix_checkpoint.saved_ctx_len == 0) {
+            return error.InvalidConfig;
+        }
+        const saved_len = self.prefix_checkpoint.saved_ctx_len;
+        const kv_dim = self.weights.config.kvDim();
+        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+        const copy_slots = @min(saved_len, self.ring_cap);
+        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        for (self.kv_rings) |*ring| {
+            const kc = &(ring.k_ckpt orelse return error.InvalidConfig);
+            const vc = &(ring.v_ckpt orelse return error.InvalidConfig);
+            try cmd.encodeBlitCopy(kc, 0, &ring.k_ring, 0, copy_bytes);
+            try cmd.encodeBlitCopy(vc, 0, &ring.v_ring, 0, copy_bytes);
+        }
+        _ = try cmd.commitAndWait(null, "dflash2_restore_prefix_ckpt");
+
+        self.ctx_len = saved_len;
         self.undo_base_ctx_len = null;
         self.undo_count = 0;
     }
@@ -2603,8 +2922,49 @@ pub const DFlash2MetalSession = struct {
         }
     }
 
-    fn ingestTargetContextGpuChunk(
+    fn encodeIngestLinear(
+        self: *const DFlash2MetalSession,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        x_f16: ?BufferSlice,
+        w: *const MetalLinearWeight,
+        out: BufferSlice,
+        count: usize,
+        n: usize,
+        k: usize,
+        use_small_m: bool,
+    ) MetalError!void {
+        if (use_small_m and w.* == .i8 and !w.i8.is_hint8 and w.i8.scheme == .per_row) {
+            return self.int8_kernels.?.encodeMatvecPerRowSmallM(
+                enc,
+                x,
+                w.i8.weightsSlice(),
+                w.i8.scalesSlice(),
+                null,
+                out,
+                count,
+                n,
+                k,
+            );
+        }
+        return gdn_metal.encodeLinearDispatch(
+            self.photon_kernels,
+            self.qwen38_kernels,
+            self.int8_kernels,
+            enc,
+            x,
+            x_f16,
+            w,
+            out,
+            count,
+            n,
+            k,
+        );
+    }
+
+    fn encodeIngestTargetContextChunk(
         self: *DFlash2MetalSession,
+        enc: *ComputeEncoder,
         taps_slice: BufferSlice,
         count: usize,
         save_undo: bool,
@@ -2620,30 +2980,29 @@ pub const DFlash2MetalSession = struct {
         const n_kv = cfg.num_key_value_heads;
         const hd = cfg.head_dim;
 
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        var enc = try cmd.beginComputeEncoder();
-        errdefer enc.end();
-
+        // Use bandwidth-optimal `matvec_i8_per_row_small_m` for M=2..4 (580+ GB/s, zero f16 cast)
+        // and NAX FP16 GEMM for M>=5!
         const use_nax_f16 = self.weights.precision == .i8 and
-            count >= Int8KernelLib.nax_f16_min_m and
+            count >= 5 and
             self.int8_kernels != null and
             self.int8_kernels.?.hasNaxF16() and
             self.ctx_taps_f16 != null and
             self.ctx_norm_f16 != null;
+        const use_small_m = self.weights.precision == .i8 and
+            !use_nax_f16 and
+            count >= 2 and
+            count <= 4 and
+            self.int8_kernels != null;
         const ctx_taps_f16_slice: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.ctx_taps_f16.?) else null;
         const ctx_norm_f16_slice: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.ctx_norm_f16.?) else null;
 
         // 1. fc(5D -> D) + hidden_norm
         if (use_nax_f16) {
-            try self.int8_kernels.?.encodeCastF32ToF16(&enc, taps_slice, ctx_taps_f16_slice.?, count * fc_in);
+            try self.int8_kernels.?.encodeCastF32ToF16(enc, taps_slice, ctx_taps_f16_slice.?, count * fc_in);
             enc.memoryBarrier();
         }
-        try gdn_metal.encodeLinearDispatch(
-            self.photon_kernels,
-            self.qwen38_kernels,
-            self.int8_kernels,
-            &enc,
+        try self.encodeIngestLinear(
+            enc,
             taps_slice,
             ctx_taps_f16_slice,
             &self.weights.fc,
@@ -2651,11 +3010,12 @@ pub const DFlash2MetalSession = struct {
             count,
             d,
             fc_in,
+            use_small_m,
         );
         enc.memoryBarrier();
         if (use_nax_f16) {
             try self.photon_kernels.encodeRmsNormToF16(
-                &enc,
+                enc,
                 BufferSlice.whole(&self.ctx_proj_buf),
                 BufferSlice.whole(&self.weights.hidden_norm),
                 ctx_norm_f16_slice.?,
@@ -2665,7 +3025,7 @@ pub const DFlash2MetalSession = struct {
             );
         } else {
             try self.photon_kernels.encodeRmsNorm(
-                &enc,
+                enc,
                 BufferSlice.whole(&self.ctx_proj_buf),
                 BufferSlice.whole(&self.weights.hidden_norm),
                 BufferSlice.whole(&self.ctx_norm_buf),
@@ -2676,31 +3036,44 @@ pub const DFlash2MetalSession = struct {
         }
         enc.memoryBarrier();
 
-        // 2. Per-layer optional undo backup + K/V proj + k_norm + full-dim RoPE + ring append
+        // 2. Per-layer optional undo backup + K/V proj + k_norm + full-dim RoPE + FP16 ring append
         for (self.weights.layers, 0..) |*lw, li| {
             const ring = &self.kv_rings[li];
             if (save_undo) {
-                try self.dflash2_kernels.encodeKvRingOp(
-                    &enc,
-                    BufferSlice.whole(&ring.k_ring),
-                    BufferSlice.whole(&ring.v_ring),
-                    BufferSlice.whole(&ring.k_backup),
-                    BufferSlice.whole(&ring.v_backup),
-                    count,
-                    n_kv,
-                    hd,
-                    self.ctx_len,
-                    self.ring_cap,
-                    1, // backup ring -> aux
-                );
+                if (self.kv_f16) {
+                    try self.dflash2_kernels.encodeKvRingOp(
+                        enc,
+                        BufferSlice.whole(&ring.k_ring),
+                        BufferSlice.whole(&ring.v_ring),
+                        BufferSlice.whole(&ring.k_backup),
+                        BufferSlice.whole(&ring.v_backup),
+                        count,
+                        n_kv,
+                        hd,
+                        self.ctx_len,
+                        self.ring_cap,
+                        1, // backup f16 ring -> f16 aux
+                    );
+                } else {
+                    try self.dflash2_kernels.encodeKvRingOpF32(
+                        enc,
+                        BufferSlice.whole(&ring.k_ring),
+                        BufferSlice.whole(&ring.v_ring),
+                        BufferSlice.whole(&ring.k_backup),
+                        BufferSlice.whole(&ring.v_backup),
+                        count,
+                        n_kv,
+                        hd,
+                        self.ctx_len,
+                        self.ring_cap,
+                        1,
+                    );
+                }
                 enc.memoryBarrier();
             }
 
-            try gdn_metal.encodeLinearDispatch(
-                self.photon_kernels,
-                self.qwen38_kernels,
-                self.int8_kernels,
-                &enc,
+            try self.encodeIngestLinear(
+                enc,
                 BufferSlice.whole(&self.ctx_norm_buf),
                 ctx_norm_f16_slice,
                 &lw.k_proj,
@@ -2708,12 +3081,10 @@ pub const DFlash2MetalSession = struct {
                 count,
                 kv_dim,
                 d,
+                use_small_m,
             );
-            try gdn_metal.encodeLinearDispatch(
-                self.photon_kernels,
-                self.qwen38_kernels,
-                self.int8_kernels,
-                &enc,
+            try self.encodeIngestLinear(
+                enc,
                 BufferSlice.whole(&self.ctx_norm_buf),
                 ctx_norm_f16_slice,
                 &lw.v_proj,
@@ -2721,11 +3092,12 @@ pub const DFlash2MetalSession = struct {
                 count,
                 kv_dim,
                 d,
+                use_small_m,
             );
             enc.memoryBarrier();
 
             try self.photon_kernels.encodeRmsNorm(
-                &enc,
+                enc,
                 BufferSlice.whole(&self.ctx_k_buf),
                 BufferSlice.whole(&lw.k_norm),
                 BufferSlice.whole(&self.ctx_k_buf),
@@ -2736,7 +3108,7 @@ pub const DFlash2MetalSession = struct {
             enc.memoryBarrier();
 
             try self.photon_kernels.encodeRopeInPlace(
-                &enc,
+                enc,
                 BufferSlice.whole(&self.ctx_k_buf),
                 count,
                 n_kv,
@@ -2746,21 +3118,53 @@ pub const DFlash2MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            try self.dflash2_kernels.encodeKvRingOp(
-                &enc,
-                BufferSlice.whole(&ring.k_ring),
-                BufferSlice.whole(&ring.v_ring),
-                BufferSlice.whole(&self.ctx_k_buf),
-                BufferSlice.whole(&self.ctx_v_buf),
-                count,
-                n_kv,
-                hd,
-                self.ctx_len,
-                self.ring_cap,
-                0, // append aux -> ring
-            );
+            if (self.kv_f16) {
+                try self.dflash2_kernels.encodeKvRingOp(
+                    enc,
+                    BufferSlice.whole(&ring.k_ring),
+                    BufferSlice.whole(&ring.v_ring),
+                    BufferSlice.whole(&self.ctx_k_buf),
+                    BufferSlice.whole(&self.ctx_v_buf),
+                    count,
+                    n_kv,
+                    hd,
+                    self.ctx_len,
+                    self.ring_cap,
+                    0, // append f32 aux -> f16 ring
+                );
+            } else {
+                try self.dflash2_kernels.encodeKvRingOpF32(
+                    enc,
+                    BufferSlice.whole(&ring.k_ring),
+                    BufferSlice.whole(&ring.v_ring),
+                    BufferSlice.whole(&self.ctx_k_buf),
+                    BufferSlice.whole(&self.ctx_v_buf),
+                    count,
+                    n_kv,
+                    hd,
+                    self.ctx_len,
+                    self.ring_cap,
+                    0,
+                );
+            }
             enc.memoryBarrier();
         }
+    }
+
+    fn ingestTargetContextGpuChunk(
+        self: *DFlash2MetalSession,
+        taps_slice: BufferSlice,
+        count: usize,
+        save_undo: bool,
+    ) DFlash2Error!void {
+        if (count == 0) return;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        errdefer enc.end();
+
+        try self.encodeIngestTargetContextChunk(&enc, taps_slice, count, save_undo);
 
         enc.end();
         _ = try cmd.commitAndWait(null, "dflash2_ingest_ctx");
@@ -2786,7 +3190,8 @@ pub const DFlash2MetalSession = struct {
             const n_kv = cfg.num_key_value_heads;
             const hd = cfg.head_dim;
             const kv_dim = cfg.kvDim();
-            const backup_byte_off: u64 = @intCast(keep_count * kv_dim * @sizeOf(f32));
+            const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+            const backup_byte_off: u64 = @intCast(keep_count * kv_dim * elem_bytes);
 
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
@@ -2794,19 +3199,35 @@ pub const DFlash2MetalSession = struct {
             errdefer enc.end();
 
             for (self.kv_rings) |*ring| {
-                try self.dflash2_kernels.encodeKvRingOp(
-                    &enc,
-                    BufferSlice.whole(&ring.k_ring),
-                    BufferSlice.whole(&ring.v_ring),
-                    BufferSlice.at(&ring.k_backup, backup_byte_off),
-                    BufferSlice.at(&ring.v_backup, backup_byte_off),
-                    restore_cnt,
-                    n_kv,
-                    hd,
-                    base + keep_count,
-                    self.ring_cap,
-                    2, // restore aux -> ring
-                );
+                if (self.kv_f16) {
+                    try self.dflash2_kernels.encodeKvRingOp(
+                        &enc,
+                        BufferSlice.whole(&ring.k_ring),
+                        BufferSlice.whole(&ring.v_ring),
+                        BufferSlice.at(&ring.k_backup, backup_byte_off),
+                        BufferSlice.at(&ring.v_backup, backup_byte_off),
+                        restore_cnt,
+                        n_kv,
+                        hd,
+                        base + keep_count,
+                        self.ring_cap,
+                        2, // restore f16 aux -> f16 ring
+                    );
+                } else {
+                    try self.dflash2_kernels.encodeKvRingOpF32(
+                        &enc,
+                        BufferSlice.whole(&ring.k_ring),
+                        BufferSlice.whole(&ring.v_ring),
+                        BufferSlice.at(&ring.k_backup, backup_byte_off),
+                        BufferSlice.at(&ring.v_backup, backup_byte_off),
+                        restore_cnt,
+                        n_kv,
+                        hd,
+                        base + keep_count,
+                        self.ring_cap,
+                        2,
+                    );
+                }
             }
 
             enc.end();
@@ -2974,21 +3395,62 @@ pub const DFlash2MetalSession = struct {
             enc.memoryBarrier();
 
             // 3. Non-causal sliding-window SDPA over [ctx_kv_ring, noise_kv]
-            try self.dflash2_kernels.encodeNonCausalSwaSdpa(
-                enc,
-                BufferSlice.whole(&self.q_buf),
-                BufferSlice.whole(&ring.k_ring),
-                BufferSlice.whole(&ring.v_ring),
-                BufferSlice.whole(&self.k_noise_buf),
-                BufferSlice.whole(&self.v_noise_buf),
-                BufferSlice.whole(&self.attn_out_buf),
-                b,
-                self.ctx_len,
-                self.ring_cap,
-                n_heads,
-                n_kv,
-                hd,
-            );
+            if (!self.kv_f16) {
+                try self.dflash2_kernels.encodeNonCausalSwaSdpaF32(
+                    enc,
+                    BufferSlice.whole(&self.q_buf),
+                    BufferSlice.whole(&ring.k_ring),
+                    BufferSlice.whole(&ring.v_ring),
+                    BufferSlice.whole(&self.k_noise_buf),
+                    BufferSlice.whole(&self.v_noise_buf),
+                    BufferSlice.whole(&self.attn_out_buf),
+                    b,
+                    self.ctx_len,
+                    self.ring_cap,
+                    n_heads,
+                    n_kv,
+                    hd,
+                );
+            } else if (hd == 128 and self.dflash2_kernels.hasNaxSdpa()) {
+                const win_len = @min(self.ctx_len, self.ring_cap);
+                const total_kv = win_len + b;
+                const req_splits: usize = if (total_kv <= 128) 1 else if (total_kv <= 512) 4 else 16;
+                const po_slice: ?BufferSlice = if (self.swa_partial_o) |*buf| BufferSlice.whole(buf) else null;
+                const pml_slice: ?BufferSlice = if (self.swa_partial_ml) |*buf| BufferSlice.whole(buf) else null;
+                try self.dflash2_kernels.encodeNonCausalSwaSdpaNaxHd128(
+                    enc,
+                    BufferSlice.whole(&self.q_buf),
+                    BufferSlice.whole(&ring.k_ring),
+                    BufferSlice.whole(&ring.v_ring),
+                    BufferSlice.whole(&self.k_noise_buf),
+                    BufferSlice.whole(&self.v_noise_buf),
+                    BufferSlice.whole(&self.attn_out_buf),
+                    po_slice,
+                    pml_slice,
+                    b,
+                    self.ctx_len,
+                    self.ring_cap,
+                    n_heads,
+                    n_kv,
+                    req_splits,
+                );
+            } else {
+                try self.dflash2_kernels.encodeNonCausalSwaSdpa(
+                    enc,
+                    BufferSlice.whole(&self.q_buf),
+                    BufferSlice.whole(&ring.k_ring),
+                    BufferSlice.whole(&ring.v_ring),
+                    BufferSlice.whole(&self.k_noise_buf),
+                    BufferSlice.whole(&self.v_noise_buf),
+                    BufferSlice.whole(&self.attn_out_buf),
+                    b,
+                    self.ctx_len,
+                    self.ring_cap,
+                    n_heads,
+                    n_kv,
+                    hd,
+                );
+            }
             enc.memoryBarrier();
 
             // 4. o_proj -> post-conv + residual into x_buf
@@ -3198,130 +3660,119 @@ pub const DFlash2MetalSession = struct {
         );
     }
 
-    /// Runs ONE single GPU CommandBuffer for the complete DFlash-2 `B = 8` forward pass:
-    /// embed -> 5-layer stack -> final norm -> batched `lm_head` (`M = B - 1`) -> GPU `top_k`
-    /// -> `candidate_selector.hidden_projection`, followed by the `< 0.05 ms` pairwise path walk!
-    pub fn draftStep(
+    /// Encodes embed lookup -> 5-layer core stack -> batched `lm_head` (`M = B - 1`) -> GPU `top_k`
+    /// onto an active `ComputeEncoder` assuming `self.tok_buf` holds `[anchor_tok, mask, ..., mask]`
+    /// and `self.ctx_len` reflects all ingested context tokens.
+    fn encodeDraftBody(
         self: *DFlash2MetalSession,
-        anchor_tok: u32,
+        enc: *ComputeEncoder,
         target_shared: TargetSharedRef,
-        sampling: ?SamplingConfig,
-        rng: ?*SplitMix64,
-    ) DFlash2Error!DFlash2DraftResult {
+        logits_b: *const Buffer,
+    ) DFlash2Error!void {
         const cfg = self.weights.config;
-        if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
-        const logits_b = &(self.logits_buf orelse return error.InvalidConfig);
-
         const b = cfg.block_size;
         const d = cfg.hidden_size;
         const dl = cfg.draftLen();
 
-        const tok_slice = try self.tok_buf.asSliceMut(u32);
-        tok_slice[0] = anchor_tok;
-        for (1..b) |t| tok_slice[t] = cfg.mask_token_id;
+        // 1. Target embed_tokens lookup [anchor, mask, ..., mask]
+        switch (target_shared.embed_tokens) {
+            .f32 => |emb| try self.photon_kernels.encodeEmbedLookup(
+                enc,
+                BufferSlice.whole(&self.tok_buf),
+                emb,
+                BufferSlice.whole(&self.x_buf),
+                b,
+                cfg.vocab_size,
+                d,
+            ),
+            .f16 => |emb| try self.qwen38_kernels.encodeEmbedLookupF16(
+                enc,
+                BufferSlice.whole(&self.tok_buf),
+                emb,
+                BufferSlice.whole(&self.x_buf),
+                b,
+                cfg.vocab_size,
+                d,
+            ),
+        }
+        enc.memoryBarrier();
 
-        const t0_gpu = metal.profiler.hostTimeNs();
-        {
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
-            errdefer enc.end();
+        // 2. 5-layer DFlash-2 core stack + final norm + selector hidden_projection
+        try self.encodeCoreStack(enc);
 
-            // 1. Target embed_tokens lookup [anchor, mask, ..., mask]
-            switch (target_shared.embed_tokens) {
-                .f32 => |emb| try self.photon_kernels.encodeEmbedLookup(
-                    &enc,
-                    BufferSlice.whole(&self.tok_buf),
-                    emb,
-                    BufferSlice.whole(&self.x_buf),
-                    b,
-                    cfg.vocab_size,
-                    d,
-                ),
-                .f16 => |emb| try self.qwen38_kernels.encodeEmbedLookupF16(
-                    &enc,
-                    BufferSlice.whole(&self.tok_buf),
-                    emb,
-                    BufferSlice.whole(&self.x_buf),
-                    b,
-                    cfg.vocab_size,
-                    d,
-                ),
-            }
-            enc.memoryBarrier();
-
-            // 2. 5-layer DFlash-2 core stack + final norm + selector hidden_projection
-            try self.encodeCoreStack(&enc);
-
-            // 3. Shared target lm_head batched over B - 1 noise positions + GPU top_k
-            const noise_off: u64 = @intCast(d * @sizeOf(f32));
-            const noise_f16_slice: ?BufferSlice = if (self.weights.precision == .i8 and
-                dl >= Int8KernelLib.nax_f16_min_m and
-                self.int8_kernels != null and
-                self.int8_kernels.?.hasNaxF16() and
-                self.core_f16 != null)
-                BufferSlice.whole(&self.core_f16.?)
-            else
-                null;
-            if (target_shared.lm_head) |lm_h| {
-                if (noise_f16_slice != null and lm_h.* == .i8 and !lm_h.i8.is_hint8 and lm_h.i8.scheme == .per_row) {
-                    try self.int8_kernels.?.encodeMatmulNaxPerRowF16(
-                        &enc,
-                        noise_f16_slice.?,
-                        lm_h.i8.weightsSlice(),
-                        lm_h.i8.scalesSlice(),
-                        null,
-                        BufferSlice.whole(logits_b),
-                        dl,
-                        cfg.vocab_size,
-                        d,
-                    );
-                } else {
-                    try gdn_metal.encodeLinearDispatch(
-                        self.photon_kernels,
-                        self.qwen38_kernels,
-                        self.int8_kernels,
-                        &enc,
-                        BufferSlice.at(&self.normed_buf, noise_off),
-                        noise_f16_slice,
-                        lm_h,
-                        BufferSlice.whole(logits_b),
-                        dl,
-                        cfg.vocab_size,
-                        d,
-                    );
-                }
-            } else switch (target_shared.embed_tokens) {
-                .f32 => |emb| try self.photon_kernels.encodeLinear(
-                    &enc,
-                    BufferSlice.at(&self.normed_buf, noise_off),
-                    emb,
+        // 3. Shared target lm_head batched over B - 1 noise positions + GPU top_k
+        const noise_off: u64 = @intCast(d * @sizeOf(f32));
+        const noise_f16_slice: ?BufferSlice = if (self.weights.precision == .i8 and
+            dl >= Int8KernelLib.nax_f16_min_m and
+            self.int8_kernels != null and
+            self.int8_kernels.?.hasNaxF16() and
+            self.core_f16 != null)
+            BufferSlice.whole(&self.core_f16.?)
+        else
+            null;
+        if (target_shared.lm_head) |lm_h| {
+            if (noise_f16_slice != null and lm_h.* == .i8 and !lm_h.i8.is_hint8 and lm_h.i8.scheme == .per_row) {
+                try self.int8_kernels.?.encodeMatmulNaxPerRowF16(
+                    enc,
+                    noise_f16_slice.?,
+                    lm_h.i8.weightsSlice(),
+                    lm_h.i8.scalesSlice(),
                     null,
                     BufferSlice.whole(logits_b),
                     dl,
                     cfg.vocab_size,
                     d,
-                ),
-                .f16 => return error.InvalidConfig,
+                );
+            } else {
+                try gdn_metal.encodeLinearDispatch(
+                    self.photon_kernels,
+                    self.qwen38_kernels,
+                    self.int8_kernels,
+                    enc,
+                    BufferSlice.at(&self.normed_buf, noise_off),
+                    noise_f16_slice,
+                    lm_h,
+                    BufferSlice.whole(logits_b),
+                    dl,
+                    cfg.vocab_size,
+                    d,
+                );
             }
-            enc.memoryBarrier();
-
-            try self.dflash2_kernels.encodeTopK(
-                &enc,
+        } else switch (target_shared.embed_tokens) {
+            .f32 => |emb| try self.photon_kernels.encodeLinear(
+                enc,
+                BufferSlice.at(&self.normed_buf, noise_off),
+                emb,
+                null,
                 BufferSlice.whole(logits_b),
-                BufferSlice.whole(&self.topk_ids_buf),
-                BufferSlice.whole(&self.topk_vals_buf),
                 dl,
                 cfg.vocab_size,
-                cfg.selector_top_k,
-            );
-
-            enc.end();
-            _ = try cmd.commitAndWait(null, "dflash2_draft_step");
+                d,
+            ),
+            .f16 => return error.InvalidConfig,
         }
-        const t1_gpu = metal.profiler.hostTimeNs();
+        enc.memoryBarrier();
 
-        // 4. Pairwise path selector walk
+        try self.dflash2_kernels.encodeTopK(
+            enc,
+            BufferSlice.whole(logits_b),
+            BufferSlice.whole(&self.topk_ids_buf),
+            BufferSlice.whole(&self.topk_vals_buf),
+            dl,
+            cfg.vocab_size,
+            cfg.selector_top_k,
+        );
+    }
+
+    fn finishDraftSelector(
+        self: *DFlash2MetalSession,
+        anchor_tok: u32,
+        gpu_ns: u64,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+    ) DFlash2Error!DFlash2DraftResult {
+        const cfg = self.weights.config;
+        const dl = cfg.draftLen();
         const topk_ids = try self.topk_ids_buf.asSliceConst(u32);
         const topk_vals = try self.topk_vals_buf.asSliceConst(f32);
         const sel_h = try self.sel_h_buf.asSliceConst(f32);
@@ -3342,9 +3793,108 @@ pub const DFlash2MetalSession = struct {
             rng,
         );
         const t1_sel = metal.profiler.hostTimeNs();
-        res.gpu_ns = if (t1_gpu >= t0_gpu) t1_gpu - t0_gpu else 0;
+        res.gpu_ns = gpu_ns;
         res.selector_ns = if (t1_sel >= t0_sel) t1_sel - t0_sel else 0;
         return res;
+    }
+
+    /// Runs ONE single GPU CommandBuffer for the complete DFlash-2 `B = 8` forward pass:
+    /// embed -> 5-layer stack -> final norm -> batched `lm_head` (`M = B - 1`) -> GPU `top_k`
+    /// -> `candidate_selector.hidden_projection`, followed by the `< 0.05 ms` pairwise path walk!
+    pub fn draftStep(
+        self: *DFlash2MetalSession,
+        anchor_tok: u32,
+        target_shared: TargetSharedRef,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+    ) DFlash2Error!DFlash2DraftResult {
+        const cfg = self.weights.config;
+        if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
+        const logits_b = &(self.logits_buf orelse return error.InvalidConfig);
+
+        const b = cfg.block_size;
+        const tok_slice = try self.tok_buf.asSliceMut(u32);
+        tok_slice[0] = anchor_tok;
+        for (1..b) |t| tok_slice[t] = cfg.mask_token_id;
+
+        const t0_gpu = metal.profiler.hostTimeNs();
+        {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+
+            try self.encodeDraftBody(&enc, target_shared, logits_b);
+
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_draft_step");
+        }
+        const t1_gpu = metal.profiler.hostTimeNs();
+        const gpu_ns = if (t1_gpu >= t0_gpu) t1_gpu - t0_gpu else 0;
+
+        return self.finishDraftSelector(anchor_tok, gpu_ns, sampling, rng);
+    }
+
+    /// Fuses post-verify `ingestTargetContextGpu(taps_slice, count, false)` + `draftStep()`
+    /// into ONE single GPU CommandBuffer with ONE `commitAndWait()` sync!
+    pub fn ingestAndDraftStep(
+        self: *DFlash2MetalSession,
+        taps_slice: BufferSlice,
+        count: usize,
+        anchor_tok: u32,
+        target_shared: TargetSharedRef,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+    ) DFlash2Error!DFlash2DraftResult {
+        if (count == 0) {
+            return self.draftStep(anchor_tok, target_shared, sampling, rng);
+        }
+        if (count > self.max_ctx_chunk or count > self.ring_cap) {
+            try self.ingestTargetContextGpu(taps_slice, count, false);
+            return self.draftStep(anchor_tok, target_shared, sampling, rng);
+        }
+
+        const cfg = self.weights.config;
+        if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
+        const logits_b = &(self.logits_buf orelse return error.InvalidConfig);
+
+        const b = cfg.block_size;
+        const tok_slice = try self.tok_buf.asSliceMut(u32);
+        tok_slice[0] = anchor_tok;
+        for (1..b) |t| tok_slice[t] = cfg.mask_token_id;
+
+        const prev_ctx_len = self.ctx_len;
+        const prev_undo_base = self.undo_base_ctx_len;
+        const prev_undo_count = self.undo_count;
+
+        const t0_gpu = metal.profiler.hostTimeNs();
+        {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+
+            try self.encodeIngestTargetContextChunk(&enc, taps_slice, count, false);
+            enc.memoryBarrier();
+
+            self.ctx_len = prev_ctx_len + count;
+            self.undo_base_ctx_len = null;
+            self.undo_count = 0;
+            errdefer {
+                self.ctx_len = prev_ctx_len;
+                self.undo_base_ctx_len = prev_undo_base;
+                self.undo_count = prev_undo_count;
+            }
+
+            try self.encodeDraftBody(&enc, target_shared, logits_b);
+
+            enc.end();
+            _ = try cmd.commitAndWait(null, "dflash2_ingest_and_draft_step");
+        }
+        const t1_gpu = metal.profiler.hostTimeNs();
+        const gpu_ns = if (t1_gpu >= t0_gpu) t1_gpu - t0_gpu else 0;
+
+        return self.finishDraftSelector(anchor_tok, gpu_ns, sampling, rng);
     }
 
     /// Standalone single-pass `B = 8` forward from caller-provided `[B, D]` initial block embeddings

@@ -5062,7 +5062,7 @@ struct SdpaHd256FastShared {
     float inv_l_tg[16];         //     64 B
 };
 
-template <int KV_FMT>
+template <int KV_FMT, bool SPLIT_K>
 static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
     device const float* q,
     device const float* k_f32,
@@ -5076,16 +5076,19 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
     device const uint* selected_blocks,
     device const uint* num_selected,
     device float* out,
+    device float* partial_ml,
     constant BlockSparseSdpaParams& params,
     threadgroup SdpaHd256FastShared& sh,
-    uint2 tg_id,
+    uint head,
+    uint q_tile,
+    uint split_id,
+    uint num_splits,
     uint simd_lane,
     uint simd_id)
 {
-    const uint head = tg_id.x;
-    const uint q_tile = tg_id.y;
     const uint q_tg_start = q_tile * 16u;
     if (head >= params.n_heads || q_tg_start >= params.q_len || params.head_dim > 256u) return;
+    if (SPLIT_K && split_id >= num_splits) return;
 
     const uint group_size = params.n_heads / params.n_kv_heads;
     const uint kv_head = head / group_size;
@@ -5158,7 +5161,9 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
         valid_kv_row[k] = (q_idx < params.q_len) ? min(params.kv_len, params.q_pos_offset + q_idx + 1u) : 0u;
     }
 
-    for (uint sb = 0u; sb < n_sel; ++sb) {
+    const uint sb_start = SPLIT_K ? split_id : 0u;
+    const uint sb_step = SPLIT_K ? num_splits : 1u;
+    for (uint sb = sb_start; sb < n_sel; sb += sb_step) {
         const uint blk = sel_ptr[sb];
         const uint blk_start = blk * params.block_size;
         if (blk_start >= max_valid_kv) continue;
@@ -5317,25 +5322,52 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
         }
     }
 
-    // Epilogue: normalize by inv_l directly in registers & store to out!
-    if (simd_lane == 0u) {
-        for (uint k = 0u; k < 4u; ++k) {
-            const uint r = simd_id + k * 4u;
-            sh.inv_l_tg[r] = (l_i[k] > 0.0f) ? (1.0f / l_i[k]) : 0.0f;
+    // Epilogue: normalize by inv_l (or emit unnormalized Split-KV partials + m/l for merge)!
+    if (SPLIT_K) {
+        if (simd_lane == 0u) {
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint r = simd_id + k * 4u;
+                const uint q_idx = q_tg_start + r;
+                if (q_idx < params.q_len) {
+                    const ulong part_slot = ((ulong)q_idx * (ulong)params.n_heads + (ulong)head) * (ulong)num_splits + (ulong)split_id;
+                    partial_ml[part_slot * 2ul + 0ul] = (l_i[k] > 0.0f) ? m_i[k] : -FLT_MAX;
+                    partial_ml[part_slot * 2ul + 1ul] = l_i[k];
+                }
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) {
+                auto idx = cT_o.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint d = (uint)idx[0];
+                const uint q_idx = q_tg_start + r;
+                if (q_idx < params.q_len && d < params.head_dim) {
+                    const ulong part_slot = ((ulong)q_idx * (ulong)params.n_heads + (ulong)head) * (ulong)num_splits + (ulong)split_id;
+                    out[part_slot * (ulong)params.head_dim + (ulong)d] = cT_o[i];
+                }
+            }
+        }
+    } else {
+        if (simd_lane == 0u) {
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint r = simd_id + k * 4u;
+                sh.inv_l_tg[r] = (l_i[k] > 0.0f) ? (1.0f / l_i[k]) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
-        if (cT_o.is_valid_element(i)) {
-            auto idx = cT_o.get_multidimensional_index(i);
-            const uint r = (uint)idx[1];
-            const uint d = (uint)idx[0];
-            const uint q_idx = q_tg_start + r;
-            if (q_idx < params.q_len && d < params.head_dim) {
-                const ulong q_base = ((ulong)q_idx * (ulong)params.n_heads + (ulong)head) * (ulong)params.head_dim;
-                out[q_base + d] = cT_o[i] * sh.inv_l_tg[r];
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) {
+                auto idx = cT_o.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint d = (uint)idx[0];
+                const uint q_idx = q_tg_start + r;
+                if (q_idx < params.q_len && d < params.head_dim) {
+                    const ulong q_base = ((ulong)q_idx * (ulong)params.n_heads + (ulong)head) * (ulong)params.head_dim;
+                    out[q_base + d] = cT_o[i] * sh.inv_l_tg[r];
+                }
             }
         }
     }
@@ -5388,7 +5420,9 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
         valid_kv_row[r] = (q_idx < params.q_len) ? min(params.kv_len, params.q_pos_offset + q_idx + 1u) : 0u;
     }
 
-    for (uint sb = 0u; sb < n_sel; ++sb) {
+    const uint sb_start = SPLIT_K ? split_id : 0u;
+    const uint sb_step = SPLIT_K ? num_splits : 1u;
+    for (uint sb = sb_start; sb < n_sel; sb += sb_step) {
         const uint blk = sel_ptr[sb];
         const uint blk_start = blk * params.block_size;
         if (blk_start >= max_valid_kv) continue;
@@ -5577,7 +5611,7 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
         }
     }
 
-    // Epilogue: normalize by l_i strictly in FP32 and store [8, 128] slice to out.
+    // Epilogue: normalize by l_i strictly in FP32 (or emit unnormalized Split-KV partials).
     for (uint half_p = 0u; half_p < 2u; ++half_p) {
         const uint d_base = d_sg_base + half_p * 64u;
         for (uint db = 0u; db < 8u; ++db) {
@@ -5587,12 +5621,26 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
         for (uint r = 0u; r < 8u; ++r) {
             const uint q_idx = q_sg_start + r;
             if (q_idx >= params.q_len) continue;
-            const float inv_l = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;
-            const ulong q_base = ((ulong)q_idx * (ulong)params.n_heads + (ulong)head) * (ulong)params.head_dim;
-            for (uint d = simd_lane; d < 64u; d += 32u) {
-                const uint gd = d_base + d;
-                if (gd < params.head_dim) {
-                    out[q_base + gd] = sh.aux.o_tile[simd_id][r][d] * inv_l;
+            if (SPLIT_K) {
+                const ulong part_slot = ((ulong)q_idx * (ulong)params.n_heads + (ulong)head) * (ulong)num_splits + (ulong)split_id;
+                if (half_p == 0u && d_half == 0u && simd_lane == 0u) {
+                    partial_ml[part_slot * 2ul + 0ul] = (l_i[r] > 0.0f) ? m_i[r] : -FLT_MAX;
+                    partial_ml[part_slot * 2ul + 1ul] = l_i[r];
+                }
+                for (uint d = simd_lane; d < 64u; d += 32u) {
+                    const uint gd = d_base + d;
+                    if (gd < params.head_dim) {
+                        out[part_slot * (ulong)params.head_dim + (ulong)gd] = sh.aux.o_tile[simd_id][r][d];
+                    }
+                }
+            } else {
+                const float inv_l = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;
+                const ulong q_base = ((ulong)q_idx * (ulong)params.n_heads + (ulong)head) * (ulong)params.head_dim;
+                for (uint d = simd_lane; d < 64u; d += 32u) {
+                    const uint gd = d_base + d;
+                    if (gd < params.head_dim) {
+                        out[q_base + gd] = sh.aux.o_tile[simd_id][r][d] * inv_l;
+                    }
                 }
             }
         }
@@ -5614,9 +5662,9 @@ kernel void qwen38_block_sparse_sdpa_prefill_fast_f32(
     uint simd_id [[simdgroup_index_in_threadgroup]])
 {
     threadgroup SdpaHd256FastShared sh;
-    qwen38_block_sparse_sdpa_prefill_fast_impl<0>(
+    qwen38_block_sparse_sdpa_prefill_fast_impl<0, false>(
         q, k_fine, v_fine, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        selected_blocks, num_selected, out, params, sh, tg_id, simd_lane, simd_id);
+        selected_blocks, num_selected, out, nullptr, params, sh, tg_id.x, tg_id.y, 0u, 1u, simd_lane, simd_id);
 }
 
 kernel void qwen38_block_sparse_sdpa_prefill_fast_i8(
@@ -5634,9 +5682,9 @@ kernel void qwen38_block_sparse_sdpa_prefill_fast_i8(
     uint simd_id [[simdgroup_index_in_threadgroup]])
 {
     threadgroup SdpaHd256FastShared sh;
-    qwen38_block_sparse_sdpa_prefill_fast_impl<1>(
+    qwen38_block_sparse_sdpa_prefill_fast_impl<1, false>(
         q, nullptr, nullptr, k_fine, v_fine, k_scales, v_scales, nullptr, nullptr,
-        selected_blocks, num_selected, out, params, sh, tg_id, simd_lane, simd_id);
+        selected_blocks, num_selected, out, nullptr, params, sh, tg_id.x, tg_id.y, 0u, 1u, simd_lane, simd_id);
 }
 
 kernel void qwen38_block_sparse_sdpa_prefill_fast_q4(
@@ -5652,9 +5700,51 @@ kernel void qwen38_block_sparse_sdpa_prefill_fast_q4(
     uint simd_id [[simdgroup_index_in_threadgroup]])
 {
     threadgroup SdpaHd256FastShared sh;
-    qwen38_block_sparse_sdpa_prefill_fast_impl<2>(
+    qwen38_block_sparse_sdpa_prefill_fast_impl<2, false>(
         q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k_fine, v_fine,
-        selected_blocks, num_selected, out, params, sh, tg_id, simd_lane, simd_id);
+        selected_blocks, num_selected, out, nullptr, params, sh, tg_id.x, tg_id.y, 0u, 1u, simd_lane, simd_id);
+}
+
+kernel void qwen38_block_sparse_sdpa_prefill_fast_splitk_i8(
+    device const float* q [[buffer(0)]],
+    device const char* k_fine [[buffer(1)]],
+    device const char* v_fine [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const uint* selected_blocks [[buffer(5)]],
+    device const uint* num_selected [[buffer(6)]],
+    device float* partial_out [[buffer(7)]],
+    device float* partial_ml [[buffer(8)]],
+    constant BlockSparseSdpaParams& params [[buffer(9)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<1, true>(
+        q, nullptr, nullptr, k_fine, v_fine, k_scales, v_scales, nullptr, nullptr,
+        selected_blocks, num_selected, partial_out, partial_ml, params, sh,
+        tg_id.x, tg_id.z, tg_id.y, max(1u, params._pad0), simd_lane, simd_id);
+}
+
+kernel void qwen38_block_sparse_sdpa_prefill_fast_splitk_q4(
+    device const float* q [[buffer(0)]],
+    device const Q4Group32* k_fine [[buffer(1)]],
+    device const Q4Group32* v_fine [[buffer(2)]],
+    device const uint* selected_blocks [[buffer(3)]],
+    device const uint* num_selected [[buffer(4)]],
+    device float* partial_out [[buffer(5)]],
+    device float* partial_ml [[buffer(6)]],
+    constant BlockSparseSdpaParams& params [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<2, true>(
+        q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k_fine, v_fine,
+        selected_blocks, num_selected, partial_out, partial_ml, params, sh,
+        tg_id.x, tg_id.z, tg_id.y, max(1u, params._pad0), simd_lane, simd_id);
 }
 
 // ---------------------------------------------------------------------------

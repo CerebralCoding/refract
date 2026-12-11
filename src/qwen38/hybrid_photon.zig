@@ -2088,8 +2088,10 @@ pub const Qwen38HybridPhotonSession = struct {
             block_scores_buf = try device.allocPrivate(max_score_slots * cfg.num_attention_heads * max_blocks_exact * @sizeOf(f32));
             selected_blocks_buf = try device.allocPrivate(max_batch * cfg.num_attention_heads * eff_max_selected * @sizeOf(u32));
             num_selected_buf = try device.allocPrivate(max_batch * cfg.num_attention_heads * @sizeOf(u32));
-            splitk_partial_out = try device.allocPrivate(cfg.num_attention_heads * fast_mod.SPLIT_KV_DECODE_SPLITS * cfg.head_dim * @sizeOf(f32));
-            splitk_partial_ml = try device.allocPrivate(cfg.num_attention_heads * fast_mod.SPLIT_KV_DECODE_SPLITS * 2 * @sizeOf(f32));
+            const splitk_q_cap: usize = @max(clamped_verify, @as(usize, 1));
+            const splitk_max_splits: usize = @max(fast_mod.SPLIT_KV_DECODE_SPLITS, fast_mod.SPLIT_KV_PREFILL_SPLITS);
+            splitk_partial_out = try device.allocPrivate(splitk_q_cap * cfg.num_attention_heads * splitk_max_splits * cfg.head_dim * @sizeOf(f32));
+            splitk_partial_ml = try device.allocPrivate(splitk_q_cap * cfg.num_attention_heads * splitk_max_splits * 2 * @sizeOf(f32));
         } else {
             const coarse_kv_elems = @max(@as(usize, 1), hcfg.coarse_enc_layers) * max_chunks * cfg.kvDim();
             const coarse_scale_elems = @max(@as(usize, 1), hcfg.coarse_enc_layers) * max_chunks * cfg.num_key_value_heads;
@@ -2184,10 +2186,10 @@ pub const Qwen38HybridPhotonSession = struct {
         if (weights.w8a8_prefill != null) {
             const max_k = @max(@max(d, ff), @max(cfg.valueDim(), cfg.qDim()));
             const max_blocks = (max_k + metal.int8_kernels.w8a8_hadamard_block_size - 1) / metal.int8_kernels.w8a8_hadamard_block_size;
-            const w8_max_rows = @max(max_batch, clamped_verify);
+            const w8_max_rows = @max(@max(max_batch, clamped_verify), 16);
             w8a8_x_i8 = try device.allocPrivate(w8_max_rows * max_k * @sizeOf(i8));
             w8a8_x_scales = try device.allocPrivate(w8_max_rows * max_blocks * @sizeOf(f32));
-            hint8_x_rot = try device.allocPrivate(max_k * @sizeOf(f32));
+            hint8_x_rot = try device.allocPrivate(Int8KernelLib.hint8_small_m_max * max_k * @sizeOf(f32));
         }
 
         var fast_kernels = try Qwen38FastKernelLib.init(device);
@@ -2986,13 +2988,17 @@ pub const Qwen38HybridPhotonSession = struct {
         const use_macro_swa = (!is_exact and (num_active_chunks > 1 or seq_len > 1));
 
         const has_unified_hint8 = (self.weights.w8a8_prefill != null and self.int8_kernels != null);
-        const use_hint8_decode = (seq_len == 1 and has_unified_hint8 and self.hint8_x_rot != null and self.int8_kernels.?.hasHint8Decode());
-        const use_w8a8 = (seq_len >= 2 and has_unified_hint8 and self.w8a8_x_i8 != null and self.int8_kernels.?.hasW8A8Nax());
+        const has_w8a8_nax = (has_unified_hint8 and self.w8a8_x_i8 != null and self.int8_kernels.?.hasW8A8Nax());
+        const hint8_small_m_limit: usize = if (has_w8a8_nax) Int8KernelLib.hint8_small_m_route_max else Int8KernelLib.hint8_small_m_max;
+        const use_hint8_decode = (has_unified_hint8 and self.hint8_x_rot != null and
+            ((seq_len == 1 and self.int8_kernels.?.hasHint8Decode()) or
+                (seq_len >= 2 and seq_len <= hint8_small_m_limit and self.int8_kernels.?.hasHint8SmallM())));
+        const use_w8a8 = (!use_hint8_decode and seq_len >= 2 and has_w8a8_nax);
         const has_nax_f16 = (self.weights.precision == .i8 and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16());
         const auto_nax_verify = all_logits and ((self.use_nax_verify and seq_len >= Int8KernelLib.nax_f16_min_m) or (seq_len >= 5 and d >= 512));
         const use_nax_f16 = !use_w8a8 and !use_hint8_decode and has_nax_f16 and
             ((!all_logits and seq_len >= Int8KernelLib.nax_f16_min_m) or auto_nax_verify);
-        const use_wy = (!all_logits and seq_len >= 8);
+        const use_wy = (seq_len >= 5);
         const w8_seed = metal.int8_kernels.default_hadamard_seed;
 
         var cmd = try self.device.beginCommandBuffer();
@@ -3165,9 +3171,9 @@ pub const Qwen38HybridPhotonSession = struct {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_rot, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
-                        try metal_mod.encodeGdnInStacked(ik, &enc, x_rot, &bank.in_proj_bank, qkv_dst, BufferSlice.whole(&self.z_buf), a_dst, b_dst, 1);
+                        try metal_mod.encodeGdnInStacked(ik, &enc, x_rot, &bank.in_proj_bank, qkv_dst, BufferSlice.whole(&self.z_buf), a_dst, b_dst, seq_len);
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].linear_attention;
@@ -3229,17 +3235,17 @@ pub const Qwen38HybridPhotonSession = struct {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.gdn_out), x_rot, 1, val_dim, w8_seed);
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.gdn_out), x_rot, seq_len, val_dim, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.out_proj.weightsSlice(), bank.out_proj.scalesSlice(), null, cur_in, cur_out, 1, d, val_dim);
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.out_proj.weightsSlice(), bank.out_proj.scalesSlice(), null, cur_in, cur_out, seq_len, d, val_dim);
                         enc.memoryBarrier();
-                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), x_rot, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
-                        try metal_mod.encodeGateUpSwiGluStacked(ik, &enc, x_rot, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), 1);
+                        try metal_mod.encodeGateUpSwiGluStacked(ik, &enc, x_rot, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), seq_len);
                         enc.memoryBarrier();
-                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.ffn_gate), x_rot, 1, ff, w8_seed);
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.ffn_gate), x_rot, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.mlp_down.weightsSlice(), bank.mlp_down.scalesSlice(), null, cur_out, cur_in, 1, d, ff);
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.mlp_down.weightsSlice(), bank.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
                         enc.memoryBarrier();
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
@@ -3260,10 +3266,15 @@ pub const Qwen38HybridPhotonSession = struct {
                         enc.memoryBarrier();
                         try ik.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
-                        enc.memoryBarrier();
-                        try self.photon_kernels.encodeResidualAdd(&enc, cur_out, BufferSlice.whole(&self.sub_out), cur_in, seq_len * d);
-                        enc.memoryBarrier();
+                        if (seq_len < 64 and ik.hasW8A8NarrowAddResidual()) {
+                            try ik.encodeMatmulI8W8A8HadamardB256NarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
+                            enc.memoryBarrier();
+                        } else {
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
+                            enc.memoryBarrier();
+                            try self.photon_kernels.encodeResidualAdd(&enc, cur_out, BufferSlice.whole(&self.sub_out), cur_in, seq_len * d);
+                            enc.memoryBarrier();
+                        }
                     } else {
                         if (seq_len == 1 and w.out_proj == .i8) {
                             try metal_mod.encodeLinearAddResidualDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.gdn_out), gdn_f16, &w.out_proj, cur_in, BufferSlice.whole(&self.sub_out), cur_out, seq_len, d, val_dim);
@@ -3347,10 +3358,10 @@ pub const Qwen38HybridPhotonSession = struct {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_rot, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
                         const q_dst = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
-                        try metal_mod.encodeQkvStacked(ik, &enc, x_rot, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), 1);
+                        try metal_mod.encodeQkvStacked(ik, &enc, x_rot, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), seq_len);
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].full_attention;
@@ -3564,7 +3575,7 @@ pub const Qwen38HybridPhotonSession = struct {
                         const score_buf = BufferSlice.whole(&self.block_scores_buf.?);
                         const sel_buf = BufferSlice.whole(&self.selected_blocks_buf.?);
                         const cnt_buf = BufferSlice.whole(&self.num_selected_buf.?);
-                        const use_prefill_sdpa = (!all_logits and seq_len >= 8);
+                        const use_prefill_sdpa = (seq_len >= 8) or (all_logits and seq_len >= 4 and kv_len > 256);
 
                         if (use_prefill_sdpa) {
                             try self.fast_kernels.encodeBlockSparseSelectPrefillRadix(
@@ -3586,6 +3597,9 @@ pub const Qwen38HybridPhotonSession = struct {
                                 self.exact_max_selected,
                             );
                             enc.memoryBarrier();
+                            const total_blks_p = (self.pos / st.block_size) + 1;
+                            const expected_sel_p = @min(total_blks_p, 1 + @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K) + self.hcfg.recall_local_blocks + 1);
+                            const use_prefill_splitk = (seq_len <= 16 and seq_len <= self.max_verify_tokens and expected_sel_p >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
                             switch (st.format) {
                                 .f32 => try self.qwen38_kernels.encodeBlockSparseSdpaPrefillF32(
                                     &enc,
@@ -3605,7 +3619,29 @@ pub const Qwen38HybridPhotonSession = struct {
                                     st.padded_seq,
                                     self.exact_max_selected,
                                 ),
-                                .i8 => try self.fast_kernels.encodeBlockSparseSdpaPrefillFastI8(
+                                .i8 => if (use_prefill_splitk) try self.fast_kernels.encodeBlockSparseSdpaPrefillFastSplitKI8(
+                                    &enc,
+                                    BufferSlice.whole(&self.q_buf),
+                                    BufferSlice.whole(&st.k_fine),
+                                    BufferSlice.whole(&st.v_fine),
+                                    BufferSlice.whole(&st.k_scales.?),
+                                    BufferSlice.whole(&st.v_scales.?),
+                                    sel_buf,
+                                    cnt_buf,
+                                    BufferSlice.whole(&self.splitk_partial_out.?),
+                                    BufferSlice.whole(&self.splitk_partial_ml.?),
+                                    BufferSlice.whole(&self.attn_out),
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv,
+                                    hd,
+                                    self.pos,
+                                    st.block_size,
+                                    st.padded_seq,
+                                    self.exact_max_selected,
+                                    fast_mod.SPLIT_KV_PREFILL_SPLITS,
+                                ) else try self.fast_kernels.encodeBlockSparseSdpaPrefillFastI8(
                                     &enc,
                                     BufferSlice.whole(&self.q_buf),
                                     BufferSlice.whole(&st.k_fine),
@@ -3625,7 +3661,27 @@ pub const Qwen38HybridPhotonSession = struct {
                                     st.padded_seq,
                                     self.exact_max_selected,
                                 ),
-                                .q4 => try self.fast_kernels.encodeBlockSparseSdpaPrefillFastQ4(
+                                .q4 => if (use_prefill_splitk) try self.fast_kernels.encodeBlockSparseSdpaPrefillFastSplitKQ4(
+                                    &enc,
+                                    BufferSlice.whole(&self.q_buf),
+                                    BufferSlice.whole(&st.k_fine),
+                                    BufferSlice.whole(&st.v_fine),
+                                    sel_buf,
+                                    cnt_buf,
+                                    BufferSlice.whole(&self.splitk_partial_out.?),
+                                    BufferSlice.whole(&self.splitk_partial_ml.?),
+                                    BufferSlice.whole(&self.attn_out),
+                                    seq_len,
+                                    kv_len,
+                                    n_heads,
+                                    n_kv,
+                                    hd,
+                                    self.pos,
+                                    st.block_size,
+                                    st.padded_seq,
+                                    self.exact_max_selected,
+                                    fast_mod.SPLIT_KV_PREFILL_SPLITS,
+                                ) else try self.fast_kernels.encodeBlockSparseSdpaPrefillFastQ4(
                                     &enc,
                                     BufferSlice.whole(&self.q_buf),
                                     BufferSlice.whole(&st.k_fine),
@@ -3889,17 +3945,17 @@ pub const Qwen38HybridPhotonSession = struct {
                         const ik = self.int8_kernels.?;
                         const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
-                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), x_rot, 1, q_dim, w8_seed);
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), x_rot, seq_len, q_dim, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.o_proj.weightsSlice(), bank.o_proj.scalesSlice(), null, cur_in, cur_out, 1, d, q_dim);
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.o_proj.weightsSlice(), bank.o_proj.scalesSlice(), null, cur_in, cur_out, seq_len, d, q_dim);
                         enc.memoryBarrier();
-                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), x_rot, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
-                        try metal_mod.encodeGateUpSwiGluStacked(ik, &enc, x_rot, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), 1);
+                        try metal_mod.encodeGateUpSwiGluStacked(ik, &enc, x_rot, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), seq_len);
                         enc.memoryBarrier();
-                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.ffn_gate), x_rot, 1, ff, w8_seed);
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.ffn_gate), x_rot, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.mlp_down.weightsSlice(), bank.mlp_down.scalesSlice(), null, cur_out, cur_in, 1, d, ff);
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.mlp_down.weightsSlice(), bank.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
                         enc.memoryBarrier();
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
@@ -3920,10 +3976,15 @@ pub const Qwen38HybridPhotonSession = struct {
                         enc.memoryBarrier();
                         try ik.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
-                        enc.memoryBarrier();
-                        try self.photon_kernels.encodeResidualAdd(&enc, cur_out, BufferSlice.whole(&self.sub_out), cur_in, seq_len * d);
-                        enc.memoryBarrier();
+                        if (seq_len < 64 and ik.hasW8A8NarrowAddResidual()) {
+                            try ik.encodeMatmulI8W8A8HadamardB256NarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
+                            enc.memoryBarrier();
+                        } else {
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
+                            enc.memoryBarrier();
+                            try self.photon_kernels.encodeResidualAdd(&enc, cur_out, BufferSlice.whole(&self.sub_out), cur_in, seq_len * d);
+                            enc.memoryBarrier();
+                        }
                     } else {
                         if (seq_len == 1 and w.o_proj == .i8) {
                             try metal_mod.encodeLinearAddResidualDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.attn_out), attn_f16, &w.o_proj, cur_in, BufferSlice.whole(&self.sub_out), cur_out, seq_len, d, q_dim);
@@ -3981,7 +4042,7 @@ pub const Qwen38HybridPhotonSession = struct {
                     var lm_f16: ?BufferSlice = null;
                     // Empirically tuned on M5 Max (248320x5120): M=2..4 scalar small_m hits 581 GB/s,
                     // while M>=5 NAX FP16 (522 GB/s) beats small_m8 by 1.15x-1.89x.
-                    if ((use_nax_f16 or use_w8a8) and h.* == .i8 and !h.i8.is_hint8 and seq_len >= 5 and has_nax_f16) {
+                    if ((use_nax_f16 or use_w8a8 or use_hint8_decode) and h.* == .i8 and !h.i8.is_hint8 and seq_len >= 5 and has_nax_f16) {
                         try self.int8_kernels.?.encodeCastF32ToF16(&enc, norm_dst, BufferSlice.whole(&self.normed_f16), seq_len * d);
                         enc.memoryBarrier();
                         lm_f16 = BufferSlice.whole(&self.normed_f16);
