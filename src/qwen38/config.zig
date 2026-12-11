@@ -42,6 +42,52 @@ pub const VisionMetadata = struct {
     num_position_embeddings: usize = 0,
     out_hidden_size: usize = 0,
 
+    pub fn isEnabled(self: VisionMetadata) bool {
+        return self.depth > 0 and self.hidden_size > 0;
+    }
+
+    pub fn headDim(self: VisionMetadata) usize {
+        if (self.num_heads == 0) return 0;
+        return self.hidden_size / self.num_heads;
+    }
+
+    pub fn patchInputDim(self: VisionMetadata) usize {
+        return self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size;
+    }
+
+    pub fn mergedHiddenSize(self: VisionMetadata) usize {
+        return self.hidden_size * self.spatial_merge_size * self.spatial_merge_size;
+    }
+
+    pub fn gridPerSide(self: VisionMetadata) usize {
+        return std.math.sqrt(self.num_position_embeddings);
+    }
+
+    pub fn spatialFactor(self: VisionMetadata) usize {
+        return self.patch_size * self.spatial_merge_size;
+    }
+
+    pub fn validate(self: VisionMetadata) Qwen38Error!void {
+        if (self.depth == 0 or self.hidden_size == 0 or self.intermediate_size == 0 or self.num_heads == 0) {
+            return error.InvalidConfig;
+        }
+        if ((self.hidden_size % self.num_heads) != 0) return error.InvalidConfig;
+        const hd = self.headDim();
+        // 2D Vision RoPE splits head_dim into half_hd = hd/2 and freq_dim = half_hd/2.
+        if (hd < 4 or (hd % 4) != 0 or hd > 256) return error.InvalidConfig;
+        if (self.in_channels != 3) return error.InvalidConfig;
+        if (self.patch_size == 0 or self.temporal_patch_size == 0 or self.spatial_merge_size == 0) {
+            return error.InvalidConfig;
+        }
+        if (self.num_position_embeddings == 0 or self.out_hidden_size == 0) {
+            return error.InvalidConfig;
+        }
+        const side = self.gridPerSide();
+        if (side == 0 or side * side != self.num_position_embeddings) {
+            return error.InvalidConfig;
+        }
+    }
+
     pub fn totalParams(self: VisionMetadata) u64 {
         if (self.depth == 0 or self.hidden_size == 0) return 0;
         const d: u64 = @intCast(self.hidden_size);
@@ -115,6 +161,14 @@ pub const Qwen38Config = struct {
     // Optional auxiliary module metadata (for exact parameter accounting; skipped on LM load)
     mtp_num_hidden_layers: usize = 0,
     vision: VisionMetadata = .{},
+
+    // Multimodal special token IDs & 3D M-RoPE metadata
+    vision_start_token_id: u32 = 248053,
+    vision_end_token_id: u32 = 248054,
+    image_token_id: u32 = 248056,
+    video_token_id: u32 = 248057,
+    mrope_section: [3]u32 = .{ 11, 11, 10 },
+    mrope_interleaved: bool = true,
 
     pub fn deinit(self: *Qwen38Config) void {
         if (self.allocator) |a| {
@@ -196,6 +250,9 @@ pub const Qwen38Config = struct {
             self.linear_conv_kernel_dim == 0 or self.linear_conv_kernel_dim > 8)
         {
             return error.InvalidConfig;
+        }
+        if (self.vision.depth > 0 or self.vision.hidden_size > 0) {
+            try self.vision.validate();
         }
     }
 
@@ -374,11 +431,16 @@ pub const Qwen38Config = struct {
         var rope_yarn_orig_max_pos: usize = max_pos;
         var rope_yarn_beta_fast: f32 = 32.0;
         var rope_yarn_beta_slow: f32 = 1.0;
+        var mrope_section: [3]u32 = .{ 11, 11, 10 };
+        var mrope_interleaved: bool = jsonGetBool(text_obj, "mrope_interleaved") orelse true;
+        if (jsonGetU32Array3(text_obj, "mrope_section")) |ms| mrope_section = ms;
 
         if (text_obj.get("rope_parameters")) |rp| {
             if (rp == .object) {
                 if (jsonGetF32(rp.object, "rope_theta")) |rt| rope_theta = rt;
                 if (jsonGetF32(rp.object, "partial_rotary_factor")) |prf| partial_rotary_factor = prf;
+                if (jsonGetU32Array3(rp.object, "mrope_section")) |ms| mrope_section = ms;
+                if (jsonGetBool(rp.object, "mrope_interleaved")) |mi| mrope_interleaved = mi;
                 parseYarnFields(rp.object, &rope_yarn_factor, &rope_yarn_orig_max_pos, &rope_yarn_beta_fast, &rope_yarn_beta_slow);
             }
         }
@@ -386,9 +448,20 @@ pub const Qwen38Config = struct {
             if (rs == .object) {
                 if (jsonGetF32(rs.object, "rope_theta")) |rt| rope_theta = rt;
                 if (jsonGetF32(rs.object, "partial_rotary_factor")) |prf| partial_rotary_factor = prf;
+                if (jsonGetU32Array3(rs.object, "mrope_section")) |ms| mrope_section = ms;
+                if (jsonGetBool(rs.object, "mrope_interleaved")) |mi| mrope_interleaved = mi;
                 parseYarnFields(rs.object, &rope_yarn_factor, &rope_yarn_orig_max_pos, &rope_yarn_beta_fast, &rope_yarn_beta_slow);
             }
         }
+
+        const vision_start_token_id: u32 = jsonGetU32(root, "vision_start_token_id") orelse
+            jsonGetU32(text_obj, "vision_start_token_id") orelse 248053;
+        const vision_end_token_id: u32 = jsonGetU32(root, "vision_end_token_id") orelse
+            jsonGetU32(text_obj, "vision_end_token_id") orelse 248054;
+        const image_token_id: u32 = jsonGetU32(root, "image_token_id") orelse
+            jsonGetU32(text_obj, "image_token_id") orelse 248056;
+        const video_token_id: u32 = jsonGetU32(root, "video_token_id") orelse
+            jsonGetU32(text_obj, "video_token_id") orelse 248057;
 
         const lin_k_heads = jsonGetUsize(text_obj, "linear_num_key_heads") orelse return error.InvalidConfig;
         const lin_v_heads = jsonGetUsize(text_obj, "linear_num_value_heads") orelse return error.InvalidConfig;
@@ -466,6 +539,12 @@ pub const Qwen38Config = struct {
             .layer_types = layer_types,
             .mtp_num_hidden_layers = mtp_layers,
             .vision = vision_meta,
+            .vision_start_token_id = vision_start_token_id,
+            .vision_end_token_id = vision_end_token_id,
+            .image_token_id = image_token_id,
+            .video_token_id = video_token_id,
+            .mrope_section = mrope_section,
+            .mrope_interleaved = mrope_interleaved,
         };
         try cfg.validate();
         return cfg;
@@ -501,6 +580,31 @@ fn jsonGetUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
         .integer => |n| if (n < 0) null else std.math.cast(usize, n),
         else => null,
     };
+}
+
+fn jsonGetU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |n| if (n < 0) null else std.math.cast(u32, n),
+        else => null,
+    };
+}
+
+fn jsonGetU32Array3(obj: std.json.ObjectMap, key: []const u8) ?[3]u32 {
+    const v = obj.get(key) orelse return null;
+    const arr = switch (v) {
+        .array => |a| a,
+        else => return null,
+    };
+    if (arr.items.len != 3) return null;
+    var out: [3]u32 = undefined;
+    for (0..3) |i| {
+        out[i] = switch (arr.items[i]) {
+            .integer => |n| if (n < 0) return null else (std.math.cast(u32, n) orelse return null),
+            else => return null,
+        };
+    }
+    return out;
 }
 
 fn jsonGetF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {

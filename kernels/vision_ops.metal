@@ -716,3 +716,322 @@ kernel void pixel_shuffle_merge_f32(
     const size_t dst_off = (size_t)global_m * dst_dim + (size_t)sub * (size_t)params.d_v + (size_t)d;
     out[dst_off] = tokens[src_tok * (size_t)params.d_v + (size_t)d];
 }
+
+// ===========================================================================
+// 6. Qwen3.5 / Qwen3.8 Native Vision Tower Kernels (head_dim = 64 & 72+)
+//    Reuses vit_layernorm_f32, gelu_tanh_f32, vit_bidirectional_sdpa_f32 above
+//    plus PhotonKernelLib matmul_f32/residual_add_f32.
+// ===========================================================================
+
+struct Qwen38PosEmbedParams {
+    uint num_patches;
+    uint d_vis;
+    uint grid_h;
+    uint grid_w;
+    uint grid_per_side;
+    uint merge_size;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct Qwen38VitRope2dParams {
+    uint num_patches;
+    uint n_heads;
+    uint head_dim;
+    uint grid_w;
+    uint merge_size;
+    float rope_theta;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct Qwen38VitLinearParams {
+    uint m;
+    uint n;
+    uint k;
+    uint has_bias;
+};
+
+inline void decode_qwen38_patch_rc(
+    uint tok,
+    uint grid_w,
+    uint merge_size,
+    thread uint& r,
+    thread uint& c
+) {
+    const uint s2 = merge_size * merge_size;
+    const uint w_m = grid_w / merge_size;
+    const uint blk = tok / s2;
+    const uint sub = tok % s2;
+    const uint br = blk / w_m;
+    const uint bc = blk % w_m;
+    const uint mr = sub / merge_size;
+    const uint mc = sub % merge_size;
+    r = br * merge_size + mr;
+    c = bc * merge_size + mc;
+}
+
+// ---------------------------------------------------------------------------
+// 6a. Qwen3.5/3.8 Dynamic Bilinear 2D Position Embedding Add (align_corners=true)
+//     Adds interpolated pos_embed[grid_per_side^2, d_vis] in-place to hidden[N, d_vis]
+//     where tokens are ordered in 2x2 spatial-merge block order (br, bc, mr, mc).
+// ---------------------------------------------------------------------------
+
+kernel void qwen38_vit_add_pos_embed_f32(
+    device float* hidden [[buffer(0)]],
+    device const float* pos_embed [[buffer(1)]],
+    constant Qwen38PosEmbedParams& params [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint tok = gid.y;
+    if (d >= params.d_vis || tok >= params.num_patches) {
+        return;
+    }
+
+    uint r = 0u;
+    uint c = 0u;
+    decode_qwen38_patch_rc(tok, params.grid_w, params.merge_size, r, c);
+
+    const float max_coord = float(params.grid_per_side - 1u);
+    const float h_idx = (params.grid_h > 1u) ? (float(r) * max_coord / float(params.grid_h - 1u)) : 0.0f;
+    const float w_idx = (params.grid_w > 1u) ? (float(c) * max_coord / float(params.grid_w - 1u)) : 0.0f;
+    const uint h0 = uint(floor(h_idx));
+    const uint w0 = uint(floor(w_idx));
+    const uint h1 = min(h0 + 1u, params.grid_per_side - 1u);
+    const uint w1 = min(w0 + 1u, params.grid_per_side - 1u);
+    const float dh = h_idx - float(h0);
+    const float dw = w_idx - float(w0);
+    const float w00 = (1.0f - dh) * (1.0f - dw);
+    const float w01 = (1.0f - dh) * dw;
+    const float w10 = dh * (1.0f - dw);
+    const float w11 = dh * dw;
+
+    const size_t stride = (size_t)params.d_vis;
+    const size_t side = (size_t)params.grid_per_side;
+    const float p00 = pos_embed[((size_t)h0 * side + (size_t)w0) * stride + (size_t)d];
+    const float p01 = pos_embed[((size_t)h0 * side + (size_t)w1) * stride + (size_t)d];
+    const float p10 = pos_embed[((size_t)h1 * side + (size_t)w0) * stride + (size_t)d];
+    const float p11 = pos_embed[((size_t)h1 * side + (size_t)w1) * stride + (size_t)d];
+
+    hidden[(size_t)tok * stride + (size_t)d] += w00 * p00 + w01 * p01 + w10 * p10 + w11 * p11;
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Qwen3.5/3.8 2D Vision RoPE (in-place on [num_patches, n_heads, head_dim])
+//     Supports head_dim = 64 (0.8B), head_dim = 72 (27B), and any head_dim % 4 == 0.
+//     angles[0..freq_dim) = r * inv_freq[k], angles[freq_dim..half_hd) = c * inv_freq[k].
+// ---------------------------------------------------------------------------
+
+kernel void qwen38_vit_rope_2d_f32(
+    device float* data [[buffer(0)]],
+    constant Qwen38VitRope2dParams& params [[buffer(1)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint half_hd = params.head_dim >> 1;
+    const uint freq_dim = half_hd >> 1;
+    const uint pair_idx = gid.x;
+    const uint head_idx = gid.y;
+    const uint tok_idx = gid.z;
+    if (pair_idx >= half_hd || head_idx >= params.n_heads || tok_idx >= params.num_patches) {
+        return;
+    }
+
+    uint r = 0u;
+    uint c = 0u;
+    decode_qwen38_patch_rc(tok_idx, params.grid_w, params.merge_size, r, c);
+
+    const bool is_col = (pair_idx >= freq_dim);
+    const uint k = is_col ? (pair_idx - freq_dim) : pair_idx;
+    const float pos = is_col ? float(c) : float(r);
+    const float inv_freq = 1.0f / pow(params.rope_theta, float(2u * k) / float(half_hd));
+    const float angle = pos * inv_freq;
+    const float ca = cos(angle);
+    const float sa = sin(angle);
+
+    const size_t base = ((size_t)tok_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
+    const float x0 = data[base + pair_idx];
+    const float x1 = data[base + pair_idx + half_hd];
+    data[base + pair_idx] = x0 * ca - x1 * sa;
+    data[base + pair_idx + half_hd] = x0 * sa + x1 * ca;
+}
+
+// ---------------------------------------------------------------------------
+// 6c. Fused QKV unpack [N, 3, H, hd] -> Q, K, V [N, H, hd] + 2D Vision RoPE on Q & K
+// ---------------------------------------------------------------------------
+
+kernel void qwen38_vit_split_qkv_rope_2d_f32(
+    device const float* qkv [[buffer(0)]],
+    device float* q_out [[buffer(1)]],
+    device float* k_out [[buffer(2)]],
+    device float* v_out [[buffer(3)]],
+    constant Qwen38VitRope2dParams& params [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint half_hd = params.head_dim >> 1;
+    const uint freq_dim = half_hd >> 1;
+    const uint pair_idx = gid.x;
+    const uint head_idx = gid.y;
+    const uint tok_idx = gid.z;
+    if (pair_idx >= half_hd || head_idx >= params.n_heads || tok_idx >= params.num_patches) {
+        return;
+    }
+
+    uint r = 0u;
+    uint c = 0u;
+    decode_qwen38_patch_rc(tok_idx, params.grid_w, params.merge_size, r, c);
+
+    const bool is_col = (pair_idx >= freq_dim);
+    const uint k = is_col ? (pair_idx - freq_dim) : pair_idx;
+    const float pos = is_col ? float(c) : float(r);
+    const float inv_freq = 1.0f / pow(params.rope_theta, float(2u * k) / float(half_hd));
+    const float angle = pos * inv_freq;
+    const float ca = cos(angle);
+    const float sa = sin(angle);
+
+    const size_t d_vis = (size_t)params.n_heads * (size_t)params.head_dim;
+    const size_t head_off = (size_t)head_idx * (size_t)params.head_dim;
+    const size_t dst_base = (size_t)tok_idx * d_vis + head_off;
+    const size_t qkv_tok_base = (size_t)tok_idx * (3u * d_vis);
+
+    const size_t q_src = qkv_tok_base + head_off;
+    const size_t k_src = qkv_tok_base + d_vis + head_off;
+    const size_t v_src = qkv_tok_base + 2u * d_vis + head_off;
+
+    const float q0 = qkv[q_src + pair_idx];
+    const float q1 = qkv[q_src + pair_idx + half_hd];
+    q_out[dst_base + pair_idx] = q0 * ca - q1 * sa;
+    q_out[dst_base + pair_idx + half_hd] = q0 * sa + q1 * ca;
+
+    const float k0 = qkv[k_src + pair_idx];
+    const float k1 = qkv[k_src + pair_idx + half_hd];
+    k_out[dst_base + pair_idx] = k0 * ca - k1 * sa;
+    k_out[dst_base + pair_idx + half_hd] = k0 * sa + k1 * ca;
+
+    v_out[dst_base + pair_idx] = qkv[v_src + pair_idx];
+    v_out[dst_base + pair_idx + half_hd] = qkv[v_src + pair_idx + half_hd];
+}
+
+// ---------------------------------------------------------------------------
+// 6d. Exact PyTorch nn.GELU(): 0.5 * x * (1 + erf(x / sqrt(2)))
+//     Used in Qwen3_5VisionPatchMerger (max erf error <= 1.5e-7).
+// ---------------------------------------------------------------------------
+
+inline float qwen38_erf_f32(float x) {
+    const float sign_x = (x < 0.0f) ? -1.0f : 1.0f;
+    const float ax = fabs(x);
+    const float t = 1.0f / (1.0f + 0.3275911f * ax);
+    const float poly =
+        (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    const float y = 1.0f - poly * exp(-ax * ax);
+    return sign_x * y;
+}
+
+kernel void qwen38_vit_gelu_exact_f32(
+    device const float* input [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant VitElementwiseParams& params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params.count) {
+        return;
+    }
+    constexpr float INV_SQRT2 = 0.7071067811865475f;
+    const float x = input[gid];
+    out[gid] = 0.5f * x * (1.0f + qwen38_erf_f32(x * INV_SQRT2));
+}
+
+// ---------------------------------------------------------------------------
+// 6e. Tiled SIMD-group GEMM with FP16 weights & FP32 activations/accum/output
+//     Y[M, N] = X_f32[M, K] @ W_f16[N, K]^T + optional bias_f32[N]
+//     Block tile: 32x32, K-tile 16, 4 SIMD-groups (128 threads).
+// ---------------------------------------------------------------------------
+
+kernel void qwen38_vit_linear_f16_f32(
+    device const float* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant Qwen38VitLinearParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tile_a[32 * 16];
+    threadgroup float tile_b[16 * 32];
+    threadgroup float tile_c[32 * 32];
+
+    const uint block_n = tg_id.x * 32u;
+    const uint block_m = tg_id.y * 32u;
+    if (block_n >= params.n || block_m >= params.m) {
+        return;
+    }
+
+    const uint sg_m = simd_id >> 1;
+    const uint sg_n = simd_id & 1u;
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint load_col = tid & 15u;
+    const uint load_row_base = tid >> 4;
+
+    for (uint k_base = 0u; k_base < params.k; k_base += 16u) {
+        const uint gk = k_base + load_col;
+        const bool k_in_bounds = (gk < params.k);
+
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint r = load_row_base + i * 8u;
+            const uint gm = block_m + r;
+            tile_a[r * 16u + load_col] =
+                (gm < params.m && k_in_bounds) ? x[(size_t)gm * (size_t)params.k + (size_t)gk] : 0.0f;
+        }
+
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint c = load_row_base + i * 8u;
+            const uint gn = block_n + c;
+            tile_b[load_col * 32u + c] =
+                (gn < params.n && k_in_bounds) ? float(w[(size_t)gn * (size_t)params.k + (size_t)gk]) : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 16u; kk += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, tile_a + (sg_m * 16u + 0u) * 16u + kk, 16);
+            simdgroup_load(a1, tile_a + (sg_m * 16u + 8u) * 16u + kk, 16);
+            simdgroup_load(b0, tile_b + kk * 32u + (sg_n * 16u + 0u), 32);
+            simdgroup_load(b1, tile_b + kk * 32u + (sg_n * 16u + 8u), 32);
+
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, tile_c + (sg_m * 16u + 0u) * 32u + (sg_n * 16u + 0u), 32);
+    simdgroup_store(acc01, tile_c + (sg_m * 16u + 0u) * 32u + (sg_n * 16u + 8u), 32);
+    simdgroup_store(acc10, tile_c + (sg_m * 16u + 8u) * 32u + (sg_n * 16u + 0u), 32);
+    simdgroup_store(acc11, tile_c + (sg_m * 16u + 8u) * 32u + (sg_n * 16u + 8u), 32);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint out_col = tid & 31u;
+    const uint out_row_base = tid >> 5;
+    const uint gn = block_n + out_col;
+    if (gn < params.n) {
+        const float b_val = (params.has_bias != 0u) ? bias[gn] : 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint r = out_row_base + i * 4u;
+            const uint gm = block_m + r;
+            if (gm < params.m) {
+                out[(size_t)gm * (size_t)params.n + (size_t)gn] = tile_c[r * 32u + out_col] + b_val;
+            }
+        }
+    }
+}
