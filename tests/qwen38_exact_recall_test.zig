@@ -2438,3 +2438,129 @@ test "K1+K2: Qwen38HybridPhotonSession unified HINT8 stacked decode (M=1), Narro
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "J1-16: Exact dense NAX SDPA matches Vanilla full causal attention beyond top_k=64 (ctx=2560, i8 prefill + verify + decode)" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        const layers = try qwen38.config.buildPeriodicLayerTypes(allocator, 4, 4);
+
+        const cfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 4096,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 256,
+            .attn_output_gate = true,
+            .rope_theta = 10_000.0,
+            .partial_rotary_factor = 0.25,
+            .linear_num_key_heads = 4,
+            .linear_num_value_heads = 8,
+            .linear_key_head_dim = 32,
+            .linear_value_head_dim = 32,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 4,
+            .layer_types = layers,
+        };
+        var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0xD3A5_2026);
+        defer host.deinit();
+
+        const hcfg = qwen38.Qwen38HybridPhotonConfig{
+            .recall_mode = .exact,
+            .recall_top_k = qwen38.DEFAULT_RECALL_TOP_K,
+            .fine_kv_format = .i8,
+        };
+        var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(allocator, host.config.hidden_size, hcfg, 0xD3A5_2027);
+        defer coarse_host.deinit();
+
+        var mw = try qwen38.Qwen38MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+        defer mw.deinit();
+        try mw.prepareW8A8PrefillWeights(&device, &qwen38_kernels);
+
+        var cw = try qwen38.HybridCoarseMetalWeights.upload(&device, &coarse_host, .private);
+        defer cw.deinit();
+
+        var van = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw, .{
+            .max_seq = 2816,
+            .max_prefill_chunk = 256,
+            .kv_precision = .i8,
+            .use_wy_prefill = true,
+            .max_verify_tokens = 8,
+        });
+        defer van.deinit();
+
+        var hyb = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &mw,
+            &cw,
+            hcfg,
+            2816,
+            8,
+            256,
+        );
+        defer hyb.deinit();
+
+        // 2560 tokens = 80 blocks of 32 (> top_k=64 + local=8 = 72 blocks, so sparse Quest would drop 8 blocks).
+        const prompt = try allocator.alloc(u32, 2560);
+        defer allocator.free(prompt);
+        for (prompt, 0..) |*p, i| p.* = @intCast((i * 29 + 7) % host.config.vocab_size);
+
+        const van_p = try van.prefill(prompt);
+        const hyb_p = try hyb.prefill(prompt);
+        try testing.expect(cosineSimilarity(van_p, hyb_p) >= 0.9999);
+        try testing.expectEqual(qwen38.argmaxF32(van_p), qwen38.argmaxF32(hyb_p));
+
+        // 4 decode steps (exercises encodeDenseSdpaDecodeSplitKI8 across all 80 blocks).
+        var tok = qwen38.argmaxF32(van_p);
+        for (0..4) |_| {
+            const vl = try van.decodeStep(tok);
+            const hl = try hyb.decodeStep(tok);
+            try testing.expect(cosineSimilarity(vl, hl) >= 0.9999);
+            try testing.expectEqual(qwen38.argmaxF32(vl), qwen38.argmaxF32(hl));
+            tok = qwen38.argmaxF32(vl);
+        }
+
+        // M=8 verify (exercises encodeDenseSdpaPrefillFastSplitKI8 across all 81 blocks) + rollback.
+        const draft = [_]u32{ 3, 19, 35, 51, 67, 83, 99, 115 };
+        try van.snapshotState();
+        try hyb.snapshotState();
+        const van_ver = try van.verifyDraftTokens(&draft);
+        const hyb_ver = try hyb.verifyDraftTokens(&draft);
+        try testing.expectEqual(draft.len * host.config.vocab_size, hyb_ver.len);
+        for (0..draft.len) |r| {
+            const row_off = r * host.config.vocab_size;
+            const v_row = van_ver[row_off .. row_off + host.config.vocab_size];
+            const h_row = hyb_ver[row_off .. row_off + host.config.vocab_size];
+            try testing.expect(cosineSimilarity(v_row, h_row) >= 0.9999);
+            try testing.expectEqual(qwen38.argmaxF32(v_row), qwen38.argmaxF32(h_row));
+        }
+
+        try van.restoreStateTo(3);
+        try hyb.restoreStateTo(3);
+        const van_post = try van.decodeStep(draft[3]);
+        const hyb_post = try hyb.decodeStep(draft[3]);
+        try testing.expect(cosineSimilarity(van_post, hyb_post) >= 0.9999);
+        try testing.expectEqual(qwen38.argmaxF32(van_post), qwen38.argmaxF32(hyb_post));
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

@@ -5062,7 +5062,7 @@ struct SdpaHd256FastShared {
     float inv_l_tg[16];         //     64 B
 };
 
-template <int KV_FMT, bool SPLIT_K>
+template <int KV_FMT, bool SPLIT_K, bool DENSE = false>
 static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
     device const float* q,
     device const float* k_f32,
@@ -5098,8 +5098,12 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
     const ulong head_tok_base = (ulong)kv_head * (ulong)params.max_seq;
 
     const uint slot_idx = q_tile * params.n_heads + head;
-    const uint n_sel = num_selected[slot_idx];
-    device const uint* sel_ptr = selected_blocks + (ulong)slot_idx * (ulong)params.max_selected;
+    const uint n_sel = DENSE
+        ? ((max_valid_kv + params.block_size - 1u) / params.block_size)
+        : num_selected[slot_idx];
+    device const uint* sel_ptr = DENSE
+        ? nullptr
+        : (selected_blocks + (ulong)slot_idx * (ulong)params.max_selected);
 
 #if QWEN38_HAS_MPP_NAX
     // Apple M5+ NAX Block-Sparse FlashAttention-2 Prefill:
@@ -5164,7 +5168,7 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
     const uint sb_start = SPLIT_K ? split_id : 0u;
     const uint sb_step = SPLIT_K ? num_splits : 1u;
     for (uint sb = sb_start; sb < n_sel; sb += sb_step) {
-        const uint blk = sel_ptr[sb];
+        const uint blk = DENSE ? sb : sel_ptr[sb];
         const uint blk_start = blk * params.block_size;
         if (blk_start >= max_valid_kv) continue;
         const uint blk_end = min(blk_start + params.block_size, max_valid_kv);
@@ -5423,7 +5427,7 @@ static inline void qwen38_block_sparse_sdpa_prefill_fast_impl(
     const uint sb_start = SPLIT_K ? split_id : 0u;
     const uint sb_step = SPLIT_K ? num_splits : 1u;
     for (uint sb = sb_start; sb < n_sel; sb += sb_step) {
-        const uint blk = sel_ptr[sb];
+        const uint blk = DENSE ? sb : sel_ptr[sb];
         const uint blk_start = blk * params.block_size;
         if (blk_start >= max_valid_kv) continue;
         const uint blk_end = min(blk_start + params.block_size, max_valid_kv);
@@ -5747,12 +5751,119 @@ kernel void qwen38_block_sparse_sdpa_prefill_fast_splitk_q4(
         tg_id.x, tg_id.z, tg_id.y, max(1u, params._pad0), simd_lane, simd_id);
 }
 
+// Dense exact FlashAttention-2 prefill & Split-K verify kernels (100% lossless full causal attention).
+kernel void qwen38_dense_sdpa_prefill_fast_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_fine [[buffer(1)]],
+    device const float* v_fine [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant BlockSparseSdpaParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<0, false, true>(
+        q, k_fine, v_fine, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, out, nullptr, params, sh, tg_id.x, tg_id.y, 0u, 1u, simd_lane, simd_id);
+}
+
+kernel void qwen38_dense_sdpa_prefill_fast_i8(
+    device const float* q [[buffer(0)]],
+    device const char* k_fine [[buffer(1)]],
+    device const char* v_fine [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant BlockSparseSdpaParams& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<1, false, true>(
+        q, nullptr, nullptr, k_fine, v_fine, k_scales, v_scales, nullptr, nullptr,
+        nullptr, nullptr, out, nullptr, params, sh, tg_id.x, tg_id.y, 0u, 1u, simd_lane, simd_id);
+}
+
+kernel void qwen38_dense_sdpa_prefill_fast_q4(
+    device const float* q [[buffer(0)]],
+    device const Q4Group32* k_fine [[buffer(1)]],
+    device const Q4Group32* v_fine [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant BlockSparseSdpaParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<2, false, true>(
+        q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k_fine, v_fine,
+        nullptr, nullptr, out, nullptr, params, sh, tg_id.x, tg_id.y, 0u, 1u, simd_lane, simd_id);
+}
+
+kernel void qwen38_dense_sdpa_prefill_fast_splitk_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_fine [[buffer(1)]],
+    device const float* v_fine [[buffer(2)]],
+    device float* partial_out [[buffer(3)]],
+    device float* partial_ml [[buffer(4)]],
+    constant BlockSparseSdpaParams& params [[buffer(5)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<0, true, true>(
+        q, k_fine, v_fine, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, partial_out, partial_ml, params, sh,
+        tg_id.x, tg_id.z, tg_id.y, max(1u, params._pad0), simd_lane, simd_id);
+}
+
+kernel void qwen38_dense_sdpa_prefill_fast_splitk_i8(
+    device const float* q [[buffer(0)]],
+    device const char* k_fine [[buffer(1)]],
+    device const char* v_fine [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device float* partial_out [[buffer(5)]],
+    device float* partial_ml [[buffer(6)]],
+    constant BlockSparseSdpaParams& params [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<1, true, true>(
+        q, nullptr, nullptr, k_fine, v_fine, k_scales, v_scales, nullptr, nullptr,
+        nullptr, nullptr, partial_out, partial_ml, params, sh,
+        tg_id.x, tg_id.z, tg_id.y, max(1u, params._pad0), simd_lane, simd_id);
+}
+
+kernel void qwen38_dense_sdpa_prefill_fast_splitk_q4(
+    device const float* q [[buffer(0)]],
+    device const Q4Group32* k_fine [[buffer(1)]],
+    device const Q4Group32* v_fine [[buffer(2)]],
+    device float* partial_out [[buffer(3)]],
+    device float* partial_ml [[buffer(4)]],
+    constant BlockSparseSdpaParams& params [[buffer(5)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup SdpaHd256FastShared sh;
+    qwen38_block_sparse_sdpa_prefill_fast_impl<2, true, true>(
+        q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k_fine, v_fine,
+        nullptr, nullptr, partial_out, partial_ml, params, sh,
+        tg_id.x, tg_id.z, tg_id.y, max(1u, params._pad0), simd_lane, simd_id);
+}
+
 // ---------------------------------------------------------------------------
 // 23d. Split-KV Block-Sparse SDPA Decode (S=4 splits -> 96 TGs for H=24!)
 //      + Online-Softmax Merge Kernel (1 TG/head, zero barriers, exact FP32).
 //      Reuses BlockSparseSdpaParams with `_pad0` = `num_splits`.
 // ---------------------------------------------------------------------------
-template <int KV_FMT>
+template <int KV_FMT, bool DENSE = false>
 static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
     device const float* q,
     device const float* k_f32,
@@ -5785,8 +5896,12 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
     const uint q_pos = p.q_pos_offset + q_idx;
     const uint valid_kv = min(p.kv_len, q_pos + 1u);
     const uint slot_idx = q_idx * p.n_heads + head;
-    const uint n_sel = num_selected[slot_idx];
-    device const uint* sel_ptr = selected_blocks + (ulong)slot_idx * (ulong)p.max_selected;
+    const uint n_sel = DENSE
+        ? ((valid_kv + p.block_size - 1u) / p.block_size)
+        : num_selected[slot_idx];
+    device const uint* sel_ptr = DENSE
+        ? nullptr
+        : (selected_blocks + (ulong)slot_idx * (ulong)p.max_selected);
 
     const uint blk_per_split = (n_sel + num_splits - 1u) / num_splits;
     const uint sb_begin = split_id * blk_per_split;
@@ -5824,7 +5939,7 @@ static inline void qwen38_block_sparse_sdpa_decode_splitk_impl(
     bool sg_active = false;
 
     for (uint sb = sb_begin; sb < sb_end; ++sb) {
-        const uint blk = sel_ptr[sb];
+        const uint blk = DENSE ? sb : sel_ptr[sb];
         const uint blk_start = blk * p.block_size;
         if (blk_start >= valid_kv) continue;
         const uint blk_end = min(blk_start + p.block_size, valid_kv);
@@ -5997,6 +6112,62 @@ kernel void qwen38_block_sparse_sdpa_decode_splitk_q4(
     qwen38_block_sparse_sdpa_decode_splitk_impl<2>(
         q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k_fine, v_fine,
         selected_blocks, num_selected, partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen38_dense_sdpa_decode_splitk_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k_fine [[buffer(1)]],
+    device const float* v_fine [[buffer(2)]],
+    device float* partial_out [[buffer(3)]],
+    device float* partial_ml [[buffer(4)]],
+    constant BlockSparseSdpaParams& p [[buffer(5)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
+{
+    threadgroup BlockSparseDecodeShared sh;
+    qwen38_block_sparse_sdpa_decode_splitk_impl<0, true>(
+        q, k_fine, v_fine, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen38_dense_sdpa_decode_splitk_i8(
+    device const float* q [[buffer(0)]],
+    device const char* k_fine [[buffer(1)]],
+    device const char* v_fine [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device float* partial_out [[buffer(5)]],
+    device float* partial_ml [[buffer(6)]],
+    constant BlockSparseSdpaParams& p [[buffer(7)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
+{
+    threadgroup BlockSparseDecodeShared sh;
+    qwen38_block_sparse_sdpa_decode_splitk_impl<1, true>(
+        q, nullptr, nullptr, k_fine, v_fine, k_scales, v_scales, nullptr, nullptr,
+        nullptr, nullptr, partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen38_dense_sdpa_decode_splitk_q4(
+    device const float* q [[buffer(0)]],
+    device const Q4Group32* k_fine [[buffer(1)]],
+    device const Q4Group32* v_fine [[buffer(2)]],
+    device float* partial_out [[buffer(3)]],
+    device float* partial_ml [[buffer(4)]],
+    constant BlockSparseSdpaParams& p [[buffer(5)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]])
+{
+    threadgroup BlockSparseDecodeShared sh;
+    qwen38_block_sparse_sdpa_decode_splitk_impl<2, true>(
+        q, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k_fine, v_fine,
+        nullptr, nullptr, partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id, simd_groups);
 }
 
 kernel void qwen38_block_sparse_splitk_merge(

@@ -91,6 +91,8 @@ pub const StreamParserOptions = struct {
     parse_reasoning: bool = true,
     /// Enables span-gated cyclic repetition-loop detection & recovery.
     enable_repetition_guard: bool = true,
+    /// Prefix for generated tool call IDs (e.g. `"call_"` or `"call_<req>_"`) to keep IDs unique across turns.
+    call_id_prefix: []const u8 = "call_",
 };
 
 const ParserState = enum {
@@ -141,6 +143,8 @@ pub const StreamParser = struct {
     tool_buf: std.ArrayList(u8) = .empty,
     rep_buf: std.ArrayList(u8) = .empty,
 
+    call_id_prefix_buf: [32]u8 = @splat(0),
+    call_id_prefix_len: usize = 0,
     next_call_index: usize = 1,
     total_tool_calls_emitted: usize = 0,
     reasoning_tokens: usize = 0,
@@ -192,6 +196,11 @@ pub const StreamParser = struct {
             try collectToolParamSchemas(allocator, td, &pschemas);
         }
 
+        var prefix_buf: [32]u8 = @splat(0);
+        const eff_prefix = if (opts.call_id_prefix.len > 0) opts.call_id_prefix else "call_";
+        const prefix_len = @min(eff_prefix.len, prefix_buf.len);
+        @memcpy(prefix_buf[0..prefix_len], eff_prefix[0..prefix_len]);
+
         return .{
             .allocator = allocator,
             .chat_stops = try cstops.toOwnedSlice(allocator),
@@ -203,6 +212,8 @@ pub const StreamParser = struct {
             .enable_repetition_guard = opts.enable_repetition_guard,
             .state = if (opts.prompt_opened_think and opts.parse_reasoning) .in_think else .normal,
             .think_style = if (opts.prompt_opened_think and opts.parse_reasoning) .prompt_opened else .xml_think,
+            .call_id_prefix_buf = prefix_buf,
+            .call_id_prefix_len = prefix_len,
         };
     }
 
@@ -1041,7 +1052,10 @@ pub const StreamParser = struct {
         errdefer canonical_args.deinit(self.allocator);
         try serializeJsonValue(&canonical_args, self.allocator, validated.value);
 
-        const call_id = try std.fmt.allocPrint(self.allocator, "call_{d}", .{self.next_call_index});
+        const call_id = try std.fmt.allocPrint(self.allocator, "{s}{d}", .{
+            self.call_id_prefix_buf[0..self.call_id_prefix_len],
+            self.next_call_index,
+        });
         errdefer self.allocator.free(call_id);
         const owned_name = try self.allocator.dupe(u8, fn_name);
         errdefer self.allocator.free(owned_name);
@@ -1350,7 +1364,10 @@ pub const StreamParser = struct {
         const fn_name = maybe_name orelse return null;
         if (!self.isAllowedToolName(fn_name)) return null;
 
-        const call_id = try std.fmt.allocPrint(self.allocator, "call_{d}", .{self.next_call_index});
+        const call_id = try std.fmt.allocPrint(self.allocator, "{s}{d}", .{
+            self.call_id_prefix_buf[0..self.call_id_prefix_len],
+            self.next_call_index,
+        });
         errdefer self.allocator.free(call_id);
         const owned_name = try self.allocator.dupe(u8, fn_name);
         errdefer self.allocator.free(owned_name);

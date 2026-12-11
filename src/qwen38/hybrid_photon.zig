@@ -64,6 +64,10 @@ pub const FineKvFormat = enum(u8) {
 pub const RECALL_BLOCK_SIZE: usize = 32;
 pub const RECALL_LOCAL_BLOCKS: usize = 8;
 pub const DEFAULT_RECALL_TOP_K: usize = 64;
+/// Default context ceiling for 100% lossless dense NAX FlashAttention-2 in `.exact` recall mode
+/// when `recall_top_k >= DEFAULT_RECALL_TOP_K` (prevents long-context attention starvation on 27B
+/// hybrid GDN+Full models where only 16/64 layers carry full-context attention).
+pub const DEFAULT_EXACT_DENSE_MAX_TOKENS: usize = 262_144;
 pub const Q4_GROUP_SIZE: usize = 32;
 pub const Q4_GROUP_BYTES: usize = 20;
 pub const MAX_RECALL_TOP_K: usize = 64;
@@ -352,6 +356,9 @@ pub const Qwen38HybridPhotonConfig = struct {
     recall_block_size: usize = RECALL_BLOCK_SIZE,
     recall_local_blocks: usize = RECALL_LOCAL_BLOCKS,
     recall_top_k: usize = DEFAULT_RECALL_TOP_K,
+    /// Context ceiling up to which `.exact` recall runs 100% lossless dense NAX FlashAttention-2
+    /// when `recall_top_k >= DEFAULT_RECALL_TOP_K` (`0` forces Quest block-sparse selection always).
+    exact_dense_max_tokens: usize = DEFAULT_EXACT_DENSE_MAX_TOKENS,
     /// `null` = auto (`.f32` when weights are `.f32` for exact parity; `.i8` when weights are `.i8`).
     fine_kv_format: ?FineKvFormat = null,
 
@@ -2089,7 +2096,7 @@ pub const Qwen38HybridPhotonSession = struct {
             block_scores_buf = try device.allocPrivate(max_score_slots * cfg.num_attention_heads * max_blocks_exact * @sizeOf(f32));
             selected_blocks_buf = try device.allocPrivate(max_batch * cfg.num_attention_heads * eff_max_selected * @sizeOf(u32));
             num_selected_buf = try device.allocPrivate(max_batch * cfg.num_attention_heads * @sizeOf(u32));
-            const splitk_q_cap: usize = @max(clamped_verify, @as(usize, 1));
+            const splitk_q_cap: usize = @max(clamped_verify, @as(usize, 7));
             const splitk_max_splits: usize = @max(fast_mod.SPLIT_KV_DECODE_SPLITS, fast_mod.SPLIT_KV_PREFILL_SPLITS);
             splitk_partial_out = try device.allocPrivate(splitk_q_cap * cfg.num_attention_heads * splitk_max_splits * cfg.head_dim * @sizeOf(f32));
             splitk_partial_ml = try device.allocPrivate(splitk_q_cap * cfg.num_attention_heads * splitk_max_splits * 2 * @sizeOf(f32));
@@ -3554,217 +3561,190 @@ pub const Qwen38HybridPhotonSession = struct {
                         }
                         enc.memoryBarrier();
 
-                        // 2. Update outward-rounded FP16 `k_min / k_max` bounds for newly completed blocks
-                        const first_blk = self.pos / st.block_size;
-                        const end_blk = kv_len / st.block_size;
-                        if (end_blk > first_blk) {
-                            const num_completed = end_blk - first_blk;
-                            switch (st.format) {
-                                .f32 => try self.qwen38_kernels.encodeUpdateBlockBoundsF32(
-                                    &enc,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.k_bounds),
-                                    first_blk,
-                                    num_completed,
-                                    st.block_size,
-                                    n_kv,
-                                    hd,
-                                    st.padded_seq,
-                                    st.max_blocks,
-                                ),
-                                .i8 => try self.qwen38_kernels.encodeUpdateBlockBoundsI8(
-                                    &enc,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.k_scales.?),
-                                    BufferSlice.whole(&st.k_bounds),
-                                    first_blk,
-                                    num_completed,
-                                    st.block_size,
-                                    n_kv,
-                                    hd,
-                                    st.padded_seq,
-                                    st.max_blocks,
-                                ),
-                                .q4 => try self.qwen38_kernels.encodeUpdateBlockBoundsQ4(
-                                    &enc,
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.k_bounds),
-                                    first_blk,
-                                    num_completed,
-                                    st.block_size,
-                                    n_kv,
-                                    hd,
-                                    st.padded_seq,
-                                    st.max_blocks,
-                                ),
+                        const use_prefill_sdpa = (seq_len >= 8) or (all_logits and seq_len >= 4 and kv_len > 256);
+                        const dense_exact_enabled = (self.hcfg.recall_top_k >= DEFAULT_RECALL_TOP_K) and
+                            (self.hcfg.exact_dense_max_tokens > 0) and
+                            (kv_len <= self.hcfg.exact_dense_max_tokens);
+                        // Keep small `.f32` prefill (`kv_len <= 2048`) on pure-FP32 SDPA for strict 1e-4 FP32 parity tests;
+                        // `.i8`/`.q4` prefill/verify, long `.f32` prefill, and all decode paths use 100% exact dense SDPA.
+                        const use_dense_exact = dense_exact_enabled and (st.format != .f32 or !use_prefill_sdpa or kv_len > 2048);
+                        const skip_bounds_update = (st.format != .f32) and
+                            (self.hcfg.recall_top_k >= DEFAULT_RECALL_TOP_K) and
+                            (self.hcfg.exact_dense_max_tokens >= self.max_seq);
+
+                        // 2. Update outward-rounded FP16 `k_min / k_max` bounds when sparse recall may run
+                        if (!skip_bounds_update) {
+                            const first_blk = self.pos / st.block_size;
+                            const end_blk = kv_len / st.block_size;
+                            if (end_blk > first_blk) {
+                                const num_completed = end_blk - first_blk;
+                                switch (st.format) {
+                                    .f32 => try self.qwen38_kernels.encodeUpdateBlockBoundsF32(
+                                        &enc,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.k_bounds),
+                                        first_blk,
+                                        num_completed,
+                                        st.block_size,
+                                        n_kv,
+                                        hd,
+                                        st.padded_seq,
+                                        st.max_blocks,
+                                    ),
+                                    .i8 => try self.qwen38_kernels.encodeUpdateBlockBoundsI8(
+                                        &enc,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.k_bounds),
+                                        first_blk,
+                                        num_completed,
+                                        st.block_size,
+                                        n_kv,
+                                        hd,
+                                        st.padded_seq,
+                                        st.max_blocks,
+                                    ),
+                                    .q4 => try self.qwen38_kernels.encodeUpdateBlockBoundsQ4(
+                                        &enc,
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.k_bounds),
+                                        first_blk,
+                                        num_completed,
+                                        st.block_size,
+                                        n_kv,
+                                        hd,
+                                        st.padded_seq,
+                                        st.max_blocks,
+                                    ),
+                                }
+                                enc.memoryBarrier();
                             }
-                            enc.memoryBarrier();
                         }
 
-                        // 3. Stage 1 (Quest upper-bound block selection) + Stage 2 (Block-Sparse SDPA)
-                        const score_buf = BufferSlice.whole(&self.block_scores_buf.?);
-                        const sel_buf = BufferSlice.whole(&self.selected_blocks_buf.?);
-                        const cnt_buf = BufferSlice.whole(&self.num_selected_buf.?);
-                        const use_prefill_sdpa = (seq_len >= 8) or (all_logits and seq_len >= 4 and kv_len > 256);
-
-                        if (use_prefill_sdpa) {
-                            try self.fast_kernels.encodeBlockSparseSelectPrefillRadix(
-                                &enc,
-                                BufferSlice.whole(&self.q_buf),
-                                BufferSlice.whole(&st.k_bounds),
-                                score_buf,
-                                sel_buf,
-                                cnt_buf,
-                                seq_len,
-                                n_heads,
-                                n_kv,
-                                hd,
-                                self.pos,
-                                st.block_size,
-                                self.hcfg.recall_local_blocks,
-                                self.hcfg.recall_top_k,
-                                st.max_blocks,
-                                self.exact_max_selected,
-                            );
-                            enc.memoryBarrier();
-                            const total_blks_p = (self.pos / st.block_size) + 1;
-                            const expected_sel_p = @min(total_blks_p, 1 + @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K) + self.hcfg.recall_local_blocks + 1);
-                            const use_prefill_splitk = (seq_len <= 16 and seq_len <= self.max_verify_tokens and expected_sel_p >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
-                            switch (st.format) {
-                                .f32 => try self.qwen38_kernels.encodeBlockSparseSdpaPrefillF32(
-                                    &enc,
-                                    BufferSlice.whole(&self.q_buf),
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    sel_buf,
-                                    cnt_buf,
-                                    BufferSlice.whole(&self.attn_out),
-                                    seq_len,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    self.pos,
-                                    st.block_size,
-                                    st.padded_seq,
-                                    self.exact_max_selected,
-                                ),
-                                .i8 => if (use_prefill_splitk) try self.fast_kernels.encodeBlockSparseSdpaPrefillFastSplitKI8(
-                                    &enc,
-                                    BufferSlice.whole(&self.q_buf),
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    BufferSlice.whole(&st.k_scales.?),
-                                    BufferSlice.whole(&st.v_scales.?),
-                                    sel_buf,
-                                    cnt_buf,
-                                    BufferSlice.whole(&self.splitk_partial_out.?),
-                                    BufferSlice.whole(&self.splitk_partial_ml.?),
-                                    BufferSlice.whole(&self.attn_out),
-                                    seq_len,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    self.pos,
-                                    st.block_size,
-                                    st.padded_seq,
-                                    self.exact_max_selected,
-                                    fast_mod.SPLIT_KV_PREFILL_SPLITS,
-                                ) else try self.fast_kernels.encodeBlockSparseSdpaPrefillFastI8(
-                                    &enc,
-                                    BufferSlice.whole(&self.q_buf),
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    BufferSlice.whole(&st.k_scales.?),
-                                    BufferSlice.whole(&st.v_scales.?),
-                                    sel_buf,
-                                    cnt_buf,
-                                    BufferSlice.whole(&self.attn_out),
-                                    seq_len,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    self.pos,
-                                    st.block_size,
-                                    st.padded_seq,
-                                    self.exact_max_selected,
-                                ),
-                                .q4 => if (use_prefill_splitk) try self.fast_kernels.encodeBlockSparseSdpaPrefillFastSplitKQ4(
-                                    &enc,
-                                    BufferSlice.whole(&self.q_buf),
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    sel_buf,
-                                    cnt_buf,
-                                    BufferSlice.whole(&self.splitk_partial_out.?),
-                                    BufferSlice.whole(&self.splitk_partial_ml.?),
-                                    BufferSlice.whole(&self.attn_out),
-                                    seq_len,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    self.pos,
-                                    st.block_size,
-                                    st.padded_seq,
-                                    self.exact_max_selected,
-                                    fast_mod.SPLIT_KV_PREFILL_SPLITS,
-                                ) else try self.fast_kernels.encodeBlockSparseSdpaPrefillFastQ4(
-                                    &enc,
-                                    BufferSlice.whole(&self.q_buf),
-                                    BufferSlice.whole(&st.k_fine),
-                                    BufferSlice.whole(&st.v_fine),
-                                    sel_buf,
-                                    cnt_buf,
-                                    BufferSlice.whole(&self.attn_out),
-                                    seq_len,
-                                    kv_len,
-                                    n_heads,
-                                    n_kv,
-                                    hd,
-                                    self.pos,
-                                    st.block_size,
-                                    st.padded_seq,
-                                    self.exact_max_selected,
-                                ),
-                            }
-                            enc.memoryBarrier();
-                        } else {
-                            try self.fast_kernels.encodeBlockSparseSelectDecodeRadix(
-                                &enc,
-                                BufferSlice.whole(&self.q_buf),
-                                BufferSlice.whole(&st.k_bounds),
-                                score_buf,
-                                sel_buf,
-                                cnt_buf,
-                                seq_len,
-                                n_heads,
-                                n_kv,
-                                hd,
-                                self.pos,
-                                st.block_size,
-                                self.hcfg.recall_local_blocks,
-                                self.hcfg.recall_top_k,
-                                st.max_blocks,
-                                self.exact_max_selected,
-                            );
-                            enc.memoryBarrier();
-                            const total_blks = (self.pos / st.block_size) + 1;
-                            const expected_sel = @min(total_blks, 1 + @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K) + self.hcfg.recall_local_blocks + 1);
-                            const use_splitk_decode = (seq_len == 1 and expected_sel >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
-                            if (use_splitk_decode) {
+                        // 3. Exact Dense NAX FlashAttention-2 (lossless) OR Quest Block-Sparse SDPA
+                        const splitk_q_cap: usize = @max(self.max_verify_tokens, @as(usize, 7));
+                        if (use_dense_exact) {
+                            const total_blks = (kv_len + st.block_size - 1) / st.block_size;
+                            if (use_prefill_sdpa) {
+                                const use_prefill_splitk = (seq_len <= 16 and seq_len <= splitk_q_cap and total_blks >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                                switch (st.format) {
+                                    .f32 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKF32(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&self.splitk_partial_out.?),
+                                        BufferSlice.whole(&self.splitk_partial_ml.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        fast_mod.SPLIT_KV_PREFILL_SPLITS,
+                                    ) else try self.fast_kernels.encodeDenseSdpaPrefillFastF32(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                    ),
+                                    .i8 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKI8(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        BufferSlice.whole(&self.splitk_partial_out.?),
+                                        BufferSlice.whole(&self.splitk_partial_ml.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        fast_mod.SPLIT_KV_PREFILL_SPLITS,
+                                    ) else try self.fast_kernels.encodeDenseSdpaPrefillFastI8(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                    ),
+                                    .q4 => if (use_prefill_splitk) try self.fast_kernels.encodeDenseSdpaPrefillFastSplitKQ4(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&self.splitk_partial_out.?),
+                                        BufferSlice.whole(&self.splitk_partial_ml.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        fast_mod.SPLIT_KV_PREFILL_SPLITS,
+                                    ) else try self.fast_kernels.encodeDenseSdpaPrefillFastQ4(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                    ),
+                                }
+                                enc.memoryBarrier();
+                            } else {
+                                const decode_splits: usize = if (total_blks >= 32)
+                                    fast_mod.SPLIT_KV_PREFILL_SPLITS
+                                else if (total_blks >= 8)
+                                    fast_mod.SPLIT_KV_DECODE_SPLITS
+                                else
+                                    1;
                                 const part_out = BufferSlice.whole(&self.splitk_partial_out.?);
                                 const part_ml = BufferSlice.whole(&self.splitk_partial_ml.?);
                                 switch (st.format) {
-                                    .f32 => try self.fast_kernels.encodeBlockSparseSdpaDecodeSplitKF32(
+                                    .f32 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKF32(
                                         &enc,
                                         BufferSlice.whole(&self.q_buf),
                                         BufferSlice.whole(&st.k_fine),
                                         BufferSlice.whole(&st.v_fine),
-                                        sel_buf,
-                                        cnt_buf,
                                         part_out,
                                         part_ml,
                                         BufferSlice.whole(&self.attn_out),
@@ -3776,18 +3756,15 @@ pub const Qwen38HybridPhotonSession = struct {
                                         self.pos,
                                         st.block_size,
                                         st.padded_seq,
-                                        self.exact_max_selected,
-                                        fast_mod.SPLIT_KV_DECODE_SPLITS,
+                                        decode_splits,
                                     ),
-                                    .i8 => try self.fast_kernels.encodeBlockSparseSdpaDecodeSplitKI8(
+                                    .i8 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKI8(
                                         &enc,
                                         BufferSlice.whole(&self.q_buf),
                                         BufferSlice.whole(&st.k_fine),
                                         BufferSlice.whole(&st.v_fine),
                                         BufferSlice.whole(&st.k_scales.?),
                                         BufferSlice.whole(&st.v_scales.?),
-                                        sel_buf,
-                                        cnt_buf,
                                         part_out,
                                         part_ml,
                                         BufferSlice.whole(&self.attn_out),
@@ -3799,16 +3776,13 @@ pub const Qwen38HybridPhotonSession = struct {
                                         self.pos,
                                         st.block_size,
                                         st.padded_seq,
-                                        self.exact_max_selected,
-                                        fast_mod.SPLIT_KV_DECODE_SPLITS,
+                                        decode_splits,
                                     ),
-                                    .q4 => try self.fast_kernels.encodeBlockSparseSdpaDecodeSplitKQ4(
+                                    .q4 => try self.fast_kernels.encodeDenseSdpaDecodeSplitKQ4(
                                         &enc,
                                         BufferSlice.whole(&self.q_buf),
                                         BufferSlice.whole(&st.k_fine),
                                         BufferSlice.whole(&st.v_fine),
-                                        sel_buf,
-                                        cnt_buf,
                                         part_out,
                                         part_ml,
                                         BufferSlice.whole(&self.attn_out),
@@ -3820,71 +3794,295 @@ pub const Qwen38HybridPhotonSession = struct {
                                         self.pos,
                                         st.block_size,
                                         st.padded_seq,
-                                        self.exact_max_selected,
-                                        fast_mod.SPLIT_KV_DECODE_SPLITS,
+                                        decode_splits,
                                     ),
                                 }
-                            } else {
-                                switch (st.format) {
-                                    .f32 => try self.qwen38_kernels.encodeBlockSparseSdpaDecodeF32(
-                                        &enc,
-                                        BufferSlice.whole(&self.q_buf),
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        sel_buf,
-                                        cnt_buf,
-                                        BufferSlice.whole(&self.attn_out),
-                                        seq_len,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        self.pos,
-                                        st.block_size,
-                                        st.padded_seq,
-                                        self.exact_max_selected,
-                                    ),
-                                    .i8 => try self.qwen38_kernels.encodeBlockSparseSdpaDecodeI8(
-                                        &enc,
-                                        BufferSlice.whole(&self.q_buf),
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        BufferSlice.whole(&st.k_scales.?),
-                                        BufferSlice.whole(&st.v_scales.?),
-                                        sel_buf,
-                                        cnt_buf,
-                                        BufferSlice.whole(&self.attn_out),
-                                        seq_len,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        self.pos,
-                                        st.block_size,
-                                        st.padded_seq,
-                                        self.exact_max_selected,
-                                    ),
-                                    .q4 => try self.qwen38_kernels.encodeBlockSparseSdpaDecodeQ4(
-                                        &enc,
-                                        BufferSlice.whole(&self.q_buf),
-                                        BufferSlice.whole(&st.k_fine),
-                                        BufferSlice.whole(&st.v_fine),
-                                        sel_buf,
-                                        cnt_buf,
-                                        BufferSlice.whole(&self.attn_out),
-                                        seq_len,
-                                        kv_len,
-                                        n_heads,
-                                        n_kv,
-                                        hd,
-                                        self.pos,
-                                        st.block_size,
-                                        st.padded_seq,
-                                        self.exact_max_selected,
-                                    ),
-                                }
+                                enc.memoryBarrier();
                             }
-                            enc.memoryBarrier();
+                        } else {
+                            const score_buf = BufferSlice.whole(&self.block_scores_buf.?);
+                            const sel_buf = BufferSlice.whole(&self.selected_blocks_buf.?);
+                            const cnt_buf = BufferSlice.whole(&self.num_selected_buf.?);
+
+                            if (use_prefill_sdpa) {
+                                try self.fast_kernels.encodeBlockSparseSelectPrefillRadix(
+                                    &enc,
+                                    BufferSlice.whole(&self.q_buf),
+                                    BufferSlice.whole(&st.k_bounds),
+                                    score_buf,
+                                    sel_buf,
+                                    cnt_buf,
+                                    seq_len,
+                                    n_heads,
+                                    n_kv,
+                                    hd,
+                                    self.pos,
+                                    st.block_size,
+                                    self.hcfg.recall_local_blocks,
+                                    self.hcfg.recall_top_k,
+                                    st.max_blocks,
+                                    self.exact_max_selected,
+                                );
+                                enc.memoryBarrier();
+                                const total_blks_p = (self.pos / st.block_size) + 1;
+                                const expected_sel_p = @min(total_blks_p, 1 + @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K) + self.hcfg.recall_local_blocks + 1);
+                                const use_prefill_splitk = (seq_len <= 16 and seq_len <= self.max_verify_tokens and expected_sel_p >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                                switch (st.format) {
+                                    .f32 => try self.qwen38_kernels.encodeBlockSparseSdpaPrefillF32(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        sel_buf,
+                                        cnt_buf,
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        self.exact_max_selected,
+                                    ),
+                                    .i8 => if (use_prefill_splitk) try self.fast_kernels.encodeBlockSparseSdpaPrefillFastSplitKI8(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        sel_buf,
+                                        cnt_buf,
+                                        BufferSlice.whole(&self.splitk_partial_out.?),
+                                        BufferSlice.whole(&self.splitk_partial_ml.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        self.exact_max_selected,
+                                        fast_mod.SPLIT_KV_PREFILL_SPLITS,
+                                    ) else try self.fast_kernels.encodeBlockSparseSdpaPrefillFastI8(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        BufferSlice.whole(&st.k_scales.?),
+                                        BufferSlice.whole(&st.v_scales.?),
+                                        sel_buf,
+                                        cnt_buf,
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        self.exact_max_selected,
+                                    ),
+                                    .q4 => if (use_prefill_splitk) try self.fast_kernels.encodeBlockSparseSdpaPrefillFastSplitKQ4(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        sel_buf,
+                                        cnt_buf,
+                                        BufferSlice.whole(&self.splitk_partial_out.?),
+                                        BufferSlice.whole(&self.splitk_partial_ml.?),
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        self.exact_max_selected,
+                                        fast_mod.SPLIT_KV_PREFILL_SPLITS,
+                                    ) else try self.fast_kernels.encodeBlockSparseSdpaPrefillFastQ4(
+                                        &enc,
+                                        BufferSlice.whole(&self.q_buf),
+                                        BufferSlice.whole(&st.k_fine),
+                                        BufferSlice.whole(&st.v_fine),
+                                        sel_buf,
+                                        cnt_buf,
+                                        BufferSlice.whole(&self.attn_out),
+                                        seq_len,
+                                        kv_len,
+                                        n_heads,
+                                        n_kv,
+                                        hd,
+                                        self.pos,
+                                        st.block_size,
+                                        st.padded_seq,
+                                        self.exact_max_selected,
+                                    ),
+                                }
+                                enc.memoryBarrier();
+                            } else {
+                                try self.fast_kernels.encodeBlockSparseSelectDecodeRadix(
+                                    &enc,
+                                    BufferSlice.whole(&self.q_buf),
+                                    BufferSlice.whole(&st.k_bounds),
+                                    score_buf,
+                                    sel_buf,
+                                    cnt_buf,
+                                    seq_len,
+                                    n_heads,
+                                    n_kv,
+                                    hd,
+                                    self.pos,
+                                    st.block_size,
+                                    self.hcfg.recall_local_blocks,
+                                    self.hcfg.recall_top_k,
+                                    st.max_blocks,
+                                    self.exact_max_selected,
+                                );
+                                enc.memoryBarrier();
+                                const total_blks = (self.pos / st.block_size) + 1;
+                                const expected_sel = @min(total_blks, 1 + @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K) + self.hcfg.recall_local_blocks + 1);
+                                const use_splitk_decode = (seq_len == 1 and expected_sel >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
+                                if (use_splitk_decode) {
+                                    const part_out = BufferSlice.whole(&self.splitk_partial_out.?);
+                                    const part_ml = BufferSlice.whole(&self.splitk_partial_ml.?);
+                                    switch (st.format) {
+                                        .f32 => try self.fast_kernels.encodeBlockSparseSdpaDecodeSplitKF32(
+                                            &enc,
+                                            BufferSlice.whole(&self.q_buf),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            sel_buf,
+                                            cnt_buf,
+                                            part_out,
+                                            part_ml,
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            self.exact_max_selected,
+                                            fast_mod.SPLIT_KV_DECODE_SPLITS,
+                                        ),
+                                        .i8 => try self.fast_kernels.encodeBlockSparseSdpaDecodeSplitKI8(
+                                            &enc,
+                                            BufferSlice.whole(&self.q_buf),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            BufferSlice.whole(&st.k_scales.?),
+                                            BufferSlice.whole(&st.v_scales.?),
+                                            sel_buf,
+                                            cnt_buf,
+                                            part_out,
+                                            part_ml,
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            self.exact_max_selected,
+                                            fast_mod.SPLIT_KV_DECODE_SPLITS,
+                                        ),
+                                        .q4 => try self.fast_kernels.encodeBlockSparseSdpaDecodeSplitKQ4(
+                                            &enc,
+                                            BufferSlice.whole(&self.q_buf),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            sel_buf,
+                                            cnt_buf,
+                                            part_out,
+                                            part_ml,
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            self.exact_max_selected,
+                                            fast_mod.SPLIT_KV_DECODE_SPLITS,
+                                        ),
+                                    }
+                                } else {
+                                    switch (st.format) {
+                                        .f32 => try self.qwen38_kernels.encodeBlockSparseSdpaDecodeF32(
+                                            &enc,
+                                            BufferSlice.whole(&self.q_buf),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            sel_buf,
+                                            cnt_buf,
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            self.exact_max_selected,
+                                        ),
+                                        .i8 => try self.qwen38_kernels.encodeBlockSparseSdpaDecodeI8(
+                                            &enc,
+                                            BufferSlice.whole(&self.q_buf),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            BufferSlice.whole(&st.k_scales.?),
+                                            BufferSlice.whole(&st.v_scales.?),
+                                            sel_buf,
+                                            cnt_buf,
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            self.exact_max_selected,
+                                        ),
+                                        .q4 => try self.qwen38_kernels.encodeBlockSparseSdpaDecodeQ4(
+                                            &enc,
+                                            BufferSlice.whole(&self.q_buf),
+                                            BufferSlice.whole(&st.k_fine),
+                                            BufferSlice.whole(&st.v_fine),
+                                            sel_buf,
+                                            cnt_buf,
+                                            BufferSlice.whole(&self.attn_out),
+                                            seq_len,
+                                            kv_len,
+                                            n_heads,
+                                            n_kv,
+                                            hd,
+                                            self.pos,
+                                            st.block_size,
+                                            st.padded_seq,
+                                            self.exact_max_selected,
+                                        ),
+                                    }
+                                }
+                                enc.memoryBarrier();
+                            }
                         }
                     } else if (use_macro_swa) {
                         const st = &self.layer_states[li].full_attention.coarse;

@@ -210,6 +210,29 @@ test "SERVE-2: Streaming UTF-8 split-byte safety, exact stop holdback, multi too
         try testing.expectEqual(@as(usize, 0), d2.tool_calls.len);
         try testing.expectEqualStrings(bad, combined.items);
     }
+
+    // 3. Per-request `call_id_prefix` produces unique cross-turn IDs (`call_7_1`, `call_7_2`).
+    {
+        var parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .user_stops = &.{},
+            .include_chat_stops = true,
+            .parse_tool_calls = true,
+            .parse_reasoning = true,
+            .enable_repetition_guard = true,
+            .call_id_prefix = "call_7_",
+        });
+        defer parser.deinit();
+
+        const payload = "<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}</tool_call><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"b\"}}</tool_call>";
+        var d1 = try parser.pushBytes(payload);
+        defer d1.deinit(allocator);
+        var d2 = try parser.finish();
+        defer d2.deinit(allocator);
+
+        try testing.expectEqual(@as(usize, 2), d1.tool_calls.len);
+        try testing.expectEqualStrings("call_7_1", d1.tool_calls[0].id);
+        try testing.expectEqualStrings("call_7_2", d1.tool_calls[1].id);
+    }
 }
 
 test "SERVE-3: Constrained JSON & Tool-Call Logit Mask guarantees 100% valid JSON and declared tool name on real MetalSession" {

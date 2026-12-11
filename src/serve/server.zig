@@ -2552,6 +2552,12 @@ pub const RefractServer = struct {
         };
         submitted = true;
 
+        const resp_num = self.next_resp_id.fetchAdd(1, .acq_rel);
+        var id_buf: [48]u8 = undefined;
+        const resp_id = std.fmt.bufPrint(&id_buf, "chatcmpl-refract-{d}", .{resp_num}) catch "chatcmpl-refract";
+        var call_prefix_buf: [32]u8 = undefined;
+        const call_prefix = std.fmt.bufPrint(&call_prefix_buf, "call_{d}_", .{resp_num}) catch "call_";
+
         // Seed `in_think_block` strictly from `formatted.prompt_opened_think` (NEVER from request `enable_thinking`).
         var parser = tool_parser.StreamParser.initWithOptions(self.allocator, .{
             .user_stops = user_stops,
@@ -2562,14 +2568,11 @@ pub const RefractServer = struct {
             .prompt_opened_think = formatted.prompt_opened_think,
             .parse_reasoning = true,
             .enable_repetition_guard = true,
+            .call_id_prefix = call_prefix,
         }) catch {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
         };
         defer parser.deinit();
-
-        const resp_num = self.next_resp_id.fetchAdd(1, .acq_rel);
-        var id_buf: [48]u8 = undefined;
-        const resp_id = std.fmt.bufPrint(&id_buf, "chatcmpl-refract-{d}", .{resp_num}) catch "chatcmpl-refract";
 
         if (params.stream) {
             return self.streamChatSse(request, stream, job, &parser, resp_id, include_usage, params.logprobs, start_ns);
