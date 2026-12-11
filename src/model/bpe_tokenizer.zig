@@ -72,6 +72,8 @@ pub fn byteToUtf8(b: u8, buf: *[4]u8) []const u8 {
 pub const PreTokenizerConfig = struct {
     individual_digits: bool = false,
     max_digit_run: usize = 0, // 0 = unlimited (\p{N}+), e.g. 3 for LLaMA-3 (\p{N}{1,3})
+    cl100k_regex: bool = false, // CL100K/tiktoken Split regex ([^\r\n\p{L}\p{N}]?...)
+    include_marks: bool = false, // Unicode combining marks (\p{M}) in word/punct classes
 };
 
 const MergeTarget = struct {
@@ -161,6 +163,12 @@ fn inspectPreTokenizer(val: std.json.Value, cfg: *PreTokenizerConfig) void {
                     if (pat_obj.get("Regex")) |rx_val| {
                         switch (rx_val) {
                             .string => |rx| {
+                                if (std.mem.indexOf(u8, rx, "[^\\r\\n\\p{L}\\p{N}]?") != null) {
+                                    cfg.cl100k_regex = true;
+                                }
+                                if (std.mem.indexOf(u8, rx, "\\p{M}") != null) {
+                                    cfg.include_marks = true;
+                                }
                                 if (std.mem.indexOf(u8, rx, "\\p{N}{1,3}") != null) {
                                     cfg.max_digit_run = 3;
                                 } else if (std.mem.indexOf(u8, rx, "\\p{N}") != null and
@@ -223,7 +231,7 @@ fn decodeCharAt(text: []const u8, pos: usize) DecodedChar {
 
 fn isWhitespaceCp(cp: u21) bool {
     return switch (cp) {
-        ' ', '\t', '\n', '\r', 0x0B, 0x0C, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+        ' ', '\t', '\n', '\r', 0x0B, 0x0C, 0x0085, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
         else => false,
     };
 }
@@ -232,12 +240,47 @@ fn isDigitCp(cp: u21) bool {
     return cp >= '0' and cp <= '9';
 }
 
+fn isMarkCp(cp: u21) bool {
+    return switch (cp) {
+        0x0300...0x036F, // Combining Diacritical Marks
+        0x0483...0x0489, // Cyrillic combining marks
+        0x0591...0x05BD,
+        0x05BF,
+        0x05C1...0x05C2,
+        0x05C4...0x05C5,
+        0x05C7, // Hebrew marks
+        0x0610...0x061A,
+        0x064B...0x065F,
+        0x0670,
+        0x06D6...0x06DC,
+        0x06DF...0x06E4,
+        0x06E7...0x06E8,
+        0x06EA...0x06ED, // Arabic marks
+        0x0900...0x0903,
+        0x093A...0x093C,
+        0x093E...0x094F,
+        0x0951...0x0957,
+        0x0962...0x0963, // Devanagari marks
+        0x1AB0...0x1AFF, // Combining Diacritical Marks Extended
+        0x1DC0...0x1DFF, // Combining Diacritical Marks Supplement
+        0x20D0...0x20FF, // Combining Diacritical Marks for Symbols
+        0x302A...0x302F,
+        0x3099...0x309A, // CJK / Kana combining marks
+        0xFE00...0xFE0F, // Variation Selectors
+        0xFE20...0xFE2F, // Combining Half Marks
+        0xE0100...0xE01EF, // Variation Selectors Supplement
+        => true,
+        else => false,
+    };
+}
+
 fn isLetterCp(dc: DecodedChar) bool {
     if (!dc.valid_utf8) return false;
     const cp = dc.cp;
     if ((cp >= 'a' and cp <= 'z') or (cp >= 'A' and cp <= 'Z')) return true;
     if (cp < 0x80) return false;
     if (isWhitespaceCp(cp)) return false;
+    if (isMarkCp(cp)) return false;
     // Common Unicode punctuation / symbol ranges treated as non-letter.
     return switch (cp) {
         0x00A1...0x00BF,
@@ -255,6 +298,14 @@ fn isLetterCp(dc: DecodedChar) bool {
         => false,
         else => true,
     };
+}
+
+fn isWordChar(dc: DecodedChar, include_marks: bool) bool {
+    return isLetterCp(dc) or (include_marks and dc.valid_utf8 and isMarkCp(dc.cp));
+}
+
+fn isPunctChar(dc: DecodedChar, include_marks: bool) bool {
+    return !isWhitespaceCp(dc.cp) and !isWordChar(dc, include_marks) and !isDigitCp(dc.cp);
 }
 
 inline fn isAsciiLetter(b: u8) bool {
@@ -323,7 +374,142 @@ fn scanPunctEnd(text: []const u8, start_end: usize) usize {
     return end;
 }
 
-fn nextPreTokenEnd(text: []const u8, start: usize, cfg: PreTokenizerConfig) usize {
+fn scanWordEnd(text: []const u8, start_end: usize, include_marks: bool) usize {
+    var end = start_end;
+    while (end < text.len) {
+        const b = text[end];
+        if (b < 0x80) {
+            if (!isAsciiLetter(b)) break;
+            end += 1;
+        } else {
+            const ch = decodeCharAt(text, end);
+            if (!isWordChar(ch, include_marks)) break;
+            end += ch.len;
+        }
+    }
+    return end;
+}
+
+fn scanCl100kPunctEnd(text: []const u8, start_end: usize, include_marks: bool) usize {
+    var end = start_end;
+    while (end < text.len) {
+        const b = text[end];
+        if (b < 0x80) {
+            if (!isAsciiPunct(b)) break;
+            end += 1;
+        } else {
+            const ch = decodeCharAt(text, end);
+            if (!isPunctChar(ch, include_marks)) break;
+            end += ch.len;
+        }
+    }
+    while (end < text.len and (text[end] == '\r' or text[end] == '\n')) {
+        end += 1;
+    }
+    return end;
+}
+
+pub fn nextPreTokenEnd(text: []const u8, start: usize, cfg: PreTokenizerConfig) usize {
+    if (cfg.cl100k_regex) return nextPreTokenEndCl100k(text, start, cfg);
+    return nextPreTokenEndGpt2(text, start, cfg);
+}
+
+fn nextPreTokenEndCl100k(text: []const u8, start: usize, cfg: PreTokenizerConfig) usize {
+    std.debug.assert(start < text.len);
+    const b0 = text[start];
+
+    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (b0 == '\'') {
+        const contr_len = matchContractionLen(text, start);
+        if (contr_len > 0) return start + contr_len;
+    }
+
+    const first: DecodedChar = if (b0 < 0x80)
+        .{ .cp = b0, .len = 1, .valid_utf8 = true }
+    else
+        decodeCharAt(text, start);
+
+    // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ (or \p{L}+ when !cfg.include_marks)
+    if (isWordChar(first, cfg.include_marks)) {
+        return scanWordEnd(text, start + first.len, cfg.include_marks);
+    }
+    if (first.cp != '\r' and first.cp != '\n' and !isDigitCp(first.cp)) {
+        const after_first = start + first.len;
+        if (after_first < text.len) {
+            const b1 = text[after_first];
+            if (b1 < 0x80) {
+                if (isAsciiLetter(b1)) {
+                    return scanWordEnd(text, after_first + 1, cfg.include_marks);
+                }
+            } else {
+                const second = decodeCharAt(text, after_first);
+                if (isWordChar(second, cfg.include_marks)) {
+                    return scanWordEnd(text, after_first + second.len, cfg.include_marks);
+                }
+            }
+        }
+    }
+
+    // 3. \p{N} | \p{N}{1,max_digit_run} | \p{N}+
+    if (isDigitCp(first.cp)) {
+        if (cfg.individual_digits) return start + first.len;
+        return scanDigitsEnd(text, start + first.len, cfg.max_digit_run);
+    }
+
+    // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* (or [^\s\p{L}\p{N}]+ when !cfg.include_marks)
+    if (b0 == ' ') {
+        const after_space = start + 1;
+        if (after_space < text.len) {
+            const b1 = text[after_space];
+            if (b1 < 0x80) {
+                if (isAsciiPunct(b1)) {
+                    return scanCl100kPunctEnd(text, after_space + 1, cfg.include_marks);
+                }
+            } else {
+                const second = decodeCharAt(text, after_space);
+                if (isPunctChar(second, cfg.include_marks)) {
+                    return scanCl100kPunctEnd(text, after_space + second.len, cfg.include_marks);
+                }
+            }
+        }
+    } else if (isPunctChar(first, cfg.include_marks)) {
+        return scanCl100kPunctEnd(text, start + first.len, cfg.include_marks);
+    }
+
+    // 5/6/7. \s*[\r\n]+ | \s+(?!\S) | \s+
+    var end = start + first.len;
+    var last_ws_start = start;
+    var last_newline_end: usize = if (first.cp == '\r' or first.cp == '\n') end else 0;
+    while (end < text.len) {
+        const b = text[end];
+        if (b < 0x80) {
+            if (!isAsciiWs(b)) break;
+            last_ws_start = end;
+            end += 1;
+            if (b == '\r' or b == '\n') last_newline_end = end;
+        } else {
+            const ch = decodeCharAt(text, end);
+            if (!isWhitespaceCp(ch.cp)) break;
+            last_ws_start = end;
+            end += ch.len;
+        }
+    }
+
+    // 5. \s*[\r\n]+
+    if (last_newline_end > 0) {
+        return last_newline_end;
+    }
+
+    // 6. \s+(?!\S)
+    if (end < text.len and last_ws_start > start) {
+        return last_ws_start;
+    }
+
+    // 6 (at EOF) / 7. \s+
+    return end;
+}
+
+fn nextPreTokenEndGpt2(text: []const u8, start: usize, cfg: PreTokenizerConfig) usize {
     std.debug.assert(start < text.len);
 
     const b0 = text[start];

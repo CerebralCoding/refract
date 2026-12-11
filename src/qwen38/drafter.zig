@@ -862,6 +862,27 @@ pub const Qwen38TargetSession = union(enum) {
         };
     }
 
+    pub fn prefixCheckpointPos(self: Qwen38TargetSession) ?usize {
+        return switch (self) {
+            .vanilla => |s| s.prefixCheckpointPos(),
+            .hybrid => |s| s.prefixCheckpointPos(),
+        };
+    }
+
+    pub fn savePrefixCheckpoint(self: Qwen38TargetSession) MetalRuntimeError!bool {
+        return switch (self) {
+            .vanilla => |s| s.savePrefixCheckpoint(),
+            .hybrid => |s| s.savePrefixCheckpoint(),
+        };
+    }
+
+    pub fn restorePrefixCheckpoint(self: Qwen38TargetSession) MetalRuntimeError!void {
+        return switch (self) {
+            .vanilla => |s| s.restorePrefixCheckpoint(),
+            .hybrid => |s| s.restorePrefixCheckpoint(),
+        };
+    }
+
     pub fn prefillNoLogits(self: Qwen38TargetSession, tokens: []const u32) MetalRuntimeError!void {
         return switch (self) {
             .vanilla => |s| s.prefillNoLogits(tokens),

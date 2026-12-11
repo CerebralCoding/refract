@@ -1955,6 +1955,8 @@ pub const Qwen38HybridPhotonSession = struct {
 
     // Lazy speculative-verification buffers (zero overhead when speculative decoding is unused)
     hybrid_snapshot: ?HybridVerifySnapshot = null,
+    // Separate lazy prompt-boundary checkpoint (`.exact` mode only, isolated from `hybrid_snapshot`)
+    prefix_checkpoint: ?metal_mod.GdnPrefixCheckpoint = null,
     verify_logits_buf: ?Buffer = null, // [max_verify, vocab_size] shared
     verify_raw_hidden_buf: ?Buffer = null, // [max_verify, D] private
     verify_normed_hidden_buf: ?Buffer = null, // [max_verify, D] private
@@ -2271,6 +2273,7 @@ pub const Qwen38HybridPhotonSession = struct {
         if (self.verify_normed_hidden_buf) |*b| b.deinit();
         if (self.verify_raw_hidden_buf) |*b| b.deinit();
         if (self.verify_logits_buf) |*b| b.deinit();
+        if (self.prefix_checkpoint) |*p| p.deinit();
         if (self.hybrid_snapshot) |*s| s.deinit();
         self.argmax_out.deinit();
         self.argmax_idxs.deinit();
@@ -2333,6 +2336,10 @@ pub const Qwen38HybridPhotonSession = struct {
         if (self.hybrid_snapshot) |*s| {
             s.valid = false;
             s.last_verify_m = 0;
+        }
+        if (self.prefix_checkpoint) |*p| {
+            p.valid = false;
+            p.saved_pos = 0;
         }
         for (self.layer_states) |*s| {
             switch (s.*) {
@@ -2548,6 +2555,67 @@ pub const Qwen38HybridPhotonSession = struct {
 
         snap.valid = false;
         snap.gdn.valid = false;
+    }
+
+    pub fn prefixCheckpointPos(self: *const Qwen38HybridPhotonSession) ?usize {
+        if (self.hcfg.recall_mode != .exact) return null;
+        if (self.prefix_checkpoint) |*ckpt| {
+            if (ckpt.valid) return ckpt.saved_pos;
+        }
+        return null;
+    }
+
+    /// Captures a persistent prompt-boundary GPU blit checkpoint of all GDN recurrent states
+    /// (`.exact` recall mode only; returns `false` in `.coarse` SWA mode, at `pos == 0`, or when
+    /// `mrope_pos_offset != 0`). Separate from `hybrid_snapshot` so speculative `snapshotState()`
+    /// never overwrites the prompt boundary.
+    pub fn savePrefixCheckpoint(self: *Qwen38HybridPhotonSession) MetalRuntimeError!bool {
+        if (self.hcfg.recall_mode != .exact or self.pos == 0 or self.mrope_pos_offset != 0) {
+            if (self.prefix_checkpoint) |*ckpt| ckpt.valid = false;
+            return false;
+        }
+        if (self.prefix_checkpoint == null) {
+            self.prefix_checkpoint = try metal_mod.GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
+        }
+        const ckpt = &self.prefix_checkpoint.?;
+        if (ckpt.num_lin_layers > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            try ckpt.encodeCaptureBlits(&cmd, self.layer_states);
+            _ = try cmd.commitAndWait(null, "qwen38_hybrid_save_prefix_ckpt");
+        }
+        ckpt.saved_pos = self.pos;
+        ckpt.valid = true;
+        return true;
+    }
+
+    /// Restores GDN recurrent states and `.exact` Full-Attn KV position to the saved prompt-boundary
+    /// checkpoint (`saved_pos`). Completed blocks `< saved_pos / block_size` are immutable in
+    /// `k_bounds`, and any partial boundary block `>= saved_pos / block_size` recomputes its full
+    /// bounds from `k_fine` once completed.
+    pub fn restorePrefixCheckpoint(self: *Qwen38HybridPhotonSession) MetalRuntimeError!void {
+        if (self.hcfg.recall_mode != .exact) return error.InvalidConfig;
+        const ckpt = &(self.prefix_checkpoint orelse return error.InvalidConfig);
+        if (!ckpt.valid or ckpt.saved_pos > self.pos or self.mrope_pos_offset != 0) {
+            return error.InvalidConfig;
+        }
+        if (ckpt.num_lin_layers > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            try ckpt.encodeRestoreBlits(&cmd, self.layer_states);
+            _ = try cmd.commitAndWait(null, "qwen38_hybrid_restore_prefix_ckpt");
+        }
+        self.pos = ckpt.saved_pos;
+        self.mrope_pos_offset = 0;
+        self.last_chunk_len = 0;
+        self.last_all_logits = false;
+        self.tap_last_rows = 0;
+        if (self.hybrid_snapshot) |*s| {
+            s.valid = false;
+            s.last_verify_m = 0;
+            s.gdn.valid = false;
+            s.gdn.last_verify_m = 0;
+        }
     }
 
     pub fn lastRawHiddenSlice(self: *const Qwen38HybridPhotonSession, row: usize) BufferSlice {

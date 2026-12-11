@@ -103,6 +103,7 @@ const GenerationJob = struct {
     session_config: generation.SessionConfig,
     mask: ?json_mask.ConstrainedJsonMask = null,
     think_budget: ?q38p_backend.ThinkBudgetConfig = null,
+    think_open_token_id: ?u32 = null,
     think_close_tokens: []u32 = &.{},
 
     // Optional decoded multimodal image tensors + segments owned by this job.
@@ -2495,6 +2496,7 @@ pub const RefractServer = struct {
             .prompt_tokens = total_prompt_len,
             .mask = maybe_mask,
             .think_budget = maybe_think_budget,
+            .think_open_token_id = self.tokenizer.lookupTokenId("<think>"),
             .think_close_tokens = think_close_tokens,
             .image_tensors = owned_img_tensors,
             .multimodal_segments = owned_segments,
@@ -3156,6 +3158,7 @@ pub const RefractServer = struct {
                 .top_logprobs = job.session_config.top_logprobs,
                 .mask = if (job.mask) |*m| m else null,
                 .think_budget = job.think_budget,
+                .think_open_token_id = job.think_open_token_id,
                 .cancel_requested = &job.cancel_requested,
                 .server_stopping = &self.stopping,
                 .emitter = .{

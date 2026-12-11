@@ -3449,6 +3449,107 @@ pub const GdnVerifySnapshot = struct {
     }
 };
 
+/// Persistent GPU-private prompt-boundary checkpoint of all Gated DeltaNet recurrent states
+/// (`conv_state` + `ssm_state`), isolated from `GdnVerifySnapshot` so speculative decode
+/// snapshots never overwrite the saved prompt boundary.
+pub const GdnPrefixCheckpoint = struct {
+    allocator: std.mem.Allocator,
+    num_lin_layers: usize,
+    layer_to_lin_idx: []?usize,
+    conv_states: []Buffer,
+    ssm_states: []Buffer,
+    saved_pos: usize = 0,
+    valid: bool = false,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        cfg: *const Qwen38Config,
+    ) MetalRuntimeError!GdnPrefixCheckpoint {
+        const layer_to_lin_idx = try allocator.alloc(?usize, cfg.num_hidden_layers);
+        errdefer allocator.free(layer_to_lin_idx);
+
+        var num_lin: usize = 0;
+        for (cfg.layer_types, 0..) |lt, li| {
+            if (lt == .linear_attention) {
+                layer_to_lin_idx[li] = num_lin;
+                num_lin += 1;
+            } else {
+                layer_to_lin_idx[li] = null;
+            }
+        }
+
+        const conv_states = try allocator.alloc(Buffer, num_lin);
+        errdefer allocator.free(conv_states);
+        const ssm_states = try allocator.alloc(Buffer, num_lin);
+        errdefer allocator.free(ssm_states);
+
+        const conv_bytes = cfg.convDim() * cfg.linear_conv_kernel_dim * @sizeOf(f32);
+        const ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32);
+
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |i| {
+                ssm_states[i].deinit();
+                conv_states[i].deinit();
+            }
+        }
+
+        for (0..num_lin) |i| {
+            conv_states[i] = try device.allocPrivate(conv_bytes);
+            errdefer conv_states[i].deinit();
+            ssm_states[i] = try device.allocPrivate(ssm_bytes);
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .num_lin_layers = num_lin,
+            .layer_to_lin_idx = layer_to_lin_idx,
+            .conv_states = conv_states,
+            .ssm_states = ssm_states,
+        };
+    }
+
+    pub fn deinit(self: *GdnPrefixCheckpoint) void {
+        for (0..self.num_lin_layers) |i| {
+            self.ssm_states[i].deinit();
+            self.conv_states[i].deinit();
+        }
+        self.allocator.free(self.ssm_states);
+        self.allocator.free(self.conv_states);
+        self.allocator.free(self.layer_to_lin_idx);
+    }
+
+    pub fn encodeCaptureBlits(
+        self: *const GdnPrefixCheckpoint,
+        cmd: *metal.CommandBuffer,
+        gdn_states: anytype,
+    ) MetalError!void {
+        for (gdn_states, 0..) |*ls, li| {
+            if (self.layer_to_lin_idx[li]) |k| {
+                const st = &ls.linear_attention;
+                try cmd.encodeBlitCopy(&st.conv_state, 0, &self.conv_states[k], 0, st.conv_state.logical_bytes);
+                try cmd.encodeBlitCopy(&st.ssm_state, 0, &self.ssm_states[k], 0, st.ssm_state.logical_bytes);
+            }
+        }
+    }
+
+    pub fn encodeRestoreBlits(
+        self: *const GdnPrefixCheckpoint,
+        cmd: *metal.CommandBuffer,
+        gdn_states: anytype,
+    ) MetalError!void {
+        for (gdn_states, 0..) |*ls, li| {
+            if (self.layer_to_lin_idx[li]) |k| {
+                const st = &ls.linear_attention;
+                try cmd.encodeBlitCopy(&self.conv_states[k], 0, &st.conv_state, 0, st.conv_state.logical_bytes);
+                try cmd.encodeBlitCopy(&self.ssm_states[k], 0, &st.ssm_state, 0, st.ssm_state.logical_bytes);
+            }
+        }
+    }
+};
+
 pub const SessionOptions = struct {
     max_seq: usize = 2048,
     max_prefill_chunk: usize = 256,
@@ -3514,6 +3615,8 @@ pub const Qwen38MetalSession = struct {
     // Lazy speculative-verification buffers (allocated on first `snapshotState` / `verifyDraftTokens`
     // so non-speculative multi-session workloads pay zero snapshot overhead!)
     gdn_snapshot: ?GdnVerifySnapshot = null,
+    // Separate lazy prompt-boundary checkpoint (isolated from speculative `gdn_snapshot`)
+    prefix_checkpoint: ?GdnPrefixCheckpoint = null,
     verify_logits_buf: ?Buffer = null, // [max_verify_tokens, vocab_size] shared
     last_chunk_len: usize = 0,
     last_all_logits: bool = false,
@@ -3701,6 +3804,7 @@ pub const Qwen38MetalSession = struct {
         if (self.w8a8_x_i8) |*b| b.deinit();
         if (self.tap_hidden_buf) |*b| b.deinit();
         if (self.verify_logits_buf) |*b| b.deinit();
+        if (self.prefix_checkpoint) |*p| p.deinit();
         if (self.gdn_snapshot) |*s| s.deinit();
         self.splitk_out.deinit();
         self.splitk_sum.deinit();
@@ -3745,6 +3849,10 @@ pub const Qwen38MetalSession = struct {
         if (self.gdn_snapshot) |*s| {
             s.valid = false;
             s.last_verify_m = 0;
+        }
+        if (self.prefix_checkpoint) |*p| {
+            p.valid = false;
+            p.saved_pos = 0;
         }
         for (self.layer_states) |*s| {
             switch (s.*) {
@@ -3817,6 +3925,59 @@ pub const Qwen38MetalSession = struct {
         );
         self.pos = snap.saved_pos + accepted_count;
         snap.valid = false;
+    }
+
+    pub fn prefixCheckpointPos(self: *const Qwen38MetalSession) ?usize {
+        if (self.prefix_checkpoint) |*ckpt| {
+            if (ckpt.valid) return ckpt.saved_pos;
+        }
+        return null;
+    }
+
+    /// Captures a persistent prompt-boundary GPU blit checkpoint of all GDN recurrent states
+    /// separate from `gdn_snapshot`. Returns `false` if `pos == 0` or `mrope_pos_offset != 0`.
+    pub fn savePrefixCheckpoint(self: *Qwen38MetalSession) MetalRuntimeError!bool {
+        if (self.pos == 0 or self.mrope_pos_offset != 0) {
+            if (self.prefix_checkpoint) |*ckpt| ckpt.valid = false;
+            return false;
+        }
+        if (self.prefix_checkpoint == null) {
+            self.prefix_checkpoint = try GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
+        }
+        const ckpt = &self.prefix_checkpoint.?;
+        if (ckpt.num_lin_layers > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            try ckpt.encodeCaptureBlits(&cmd, self.layer_states);
+            _ = try cmd.commitAndWait(null, "qwen38_save_prefix_ckpt");
+        }
+        ckpt.saved_pos = self.pos;
+        ckpt.valid = true;
+        return true;
+    }
+
+    /// Restores GDN recurrent states and Full-Attn KV position to the saved prompt-boundary
+    /// checkpoint (`saved_pos`), ensuring `mrope_pos_offset == 0`.
+    pub fn restorePrefixCheckpoint(self: *Qwen38MetalSession) MetalRuntimeError!void {
+        const ckpt = &(self.prefix_checkpoint orelse return error.InvalidConfig);
+        if (!ckpt.valid or ckpt.saved_pos > self.pos or self.mrope_pos_offset != 0) {
+            return error.InvalidConfig;
+        }
+        if (ckpt.num_lin_layers > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            try ckpt.encodeRestoreBlits(&cmd, self.layer_states);
+            _ = try cmd.commitAndWait(null, "qwen38_restore_prefix_ckpt");
+        }
+        self.pos = ckpt.saved_pos;
+        self.mrope_pos_offset = 0;
+        self.last_chunk_len = 0;
+        self.last_all_logits = false;
+        self.tap_last_rows = 0;
+        if (self.gdn_snapshot) |*s| {
+            s.valid = false;
+            s.last_verify_m = 0;
+        }
     }
 
     /// Returns a GPU `BufferSlice` to the raw final-layer hidden state `[D]` for row `row`

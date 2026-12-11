@@ -1910,3 +1910,773 @@ test "Q38VIS-6B: End-to-end generateQwen38 multimodal prompt + embedded DFlash-2
         try testing.expectEqualSlices(u32, res_none.tokens, res_cascade.tokens);
     }
 }
+
+const LogprobCollector = struct {
+    allocator: std.mem.Allocator,
+    tokens: std.ArrayList(u32) = .empty,
+    first_logprob: ?refract.generation.TokenLogprob = null,
+
+    fn deinit(self: *LogprobCollector) void {
+        self.tokens.deinit(self.allocator);
+    }
+
+    fn emitter(self: *LogprobCollector) serve.q38p_backend.TokenEmitter {
+        return .{
+            .ctx = @ptrCast(self),
+            .push_fn = pushCb,
+        };
+    }
+
+    fn pushCb(ctx: *anyopaque, tok: u32, lp: ?refract.generation.TokenLogprob) anyerror!void {
+        const self: *LogprobCollector = @ptrCast(@alignCast(ctx));
+        if (self.tokens.items.len == 0) {
+            self.first_logprob = lp;
+        }
+        try self.tokens.append(self.allocator, tok);
+    }
+};
+
+fn buildPrefixThinkBundleFixture(
+    allocator: std.mem.Allocator,
+    io: Io,
+    out_path: []const u8,
+    seed: u64,
+    df_sliding_window: usize,
+    recall_local_blocks: usize,
+    recall_top_k: usize,
+) !void {
+    const layers = try qwen38.config.buildPeriodicLayerTypes(allocator, 4, 2);
+    const vis_meta = qwen38.VisionMetadata{
+        .depth = 2,
+        .hidden_size = 144,
+        .intermediate_size = 288,
+        .num_heads = 2,
+        .in_channels = 3,
+        .patch_size = 16,
+        .temporal_patch_size = 2,
+        .spatial_merge_size = 2,
+        .num_position_embeddings = 16,
+        .out_hidden_size = 32,
+    };
+    const cfg = qwen38.Qwen38Config{
+        .allocator = allocator,
+        .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+        .hidden_size = 32,
+        .intermediate_size = 64,
+        .num_hidden_layers = 4, // [GDN, Full, GDN, Full]
+        .rms_norm_eps = 1e-6,
+        .tie_word_embeddings = false,
+        .max_position_embeddings = 512,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 16,
+        .attn_output_gate = true,
+        .rope_theta = 10_000.0,
+        .partial_rotary_factor = 0.5,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 2,
+        .layer_types = layers,
+        .mtp_num_hidden_layers = 0,
+        .vision = vis_meta,
+        .vision_start_token_id = 250,
+        .vision_end_token_id = 251,
+        .image_token_id = 252,
+        .video_token_id = 253,
+        .mrope_section = .{ 11, 11, 10 },
+        .mrope_interleaved = true,
+    };
+    var llm_host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, seed);
+    defer llm_host.deinit();
+
+    const hcfg = qwen38.Qwen38HybridPhotonConfig{
+        .swa_window = 16,
+        .coarse_chunk_size = 4,
+        .prefix_len = 2,
+        .coarse_enc_layers = 1,
+        .sparse_recall_top_k = 2,
+        .indexer_dim = 8,
+        .indexer_heads = 2,
+        .recall_mode = .exact,
+        .recall_block_size = qwen38.RECALL_BLOCK_SIZE,
+        .recall_local_blocks = recall_local_blocks,
+        .recall_top_k = recall_top_k,
+    };
+    var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(
+        allocator,
+        llm_host.config.hidden_size,
+        hcfg,
+        seed ^ 0x5555_AAAA,
+    );
+    defer coarse_host.deinit();
+
+    var vis_host = try qwen38.Qwen38VisionHostWeights.initSynthetic(allocator, vis_meta, seed ^ 0x7151_0072);
+    defer vis_host.deinit();
+
+    const df_cfg = qwen38.dflash2.DFlash2Config{
+        .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+        .hidden_size = 32,
+        .intermediate_size = 64,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 16,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 10_000.0,
+        .sliding_window = df_sliding_window,
+        .num_target_layers = 4,
+        .block_size = 8,
+        .conv_group_size = 16,
+        .conv_kernel_size = 2,
+        .mask_token_id = 254,
+        .selector_rank = 16,
+        .selector_top_k = 8,
+        .num_target_taps = 2,
+        .target_layer_ids = .{ 1, 3, 0, 0, 0, 0, 0, 0 },
+    };
+    var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, seed ^ 0xDF1A_5402);
+    defer df_host.deinit();
+
+    _ = try qwen38.q38p_io.saveHostToQ38pBundle(
+        allocator,
+        io,
+        out_path,
+        &llm_host,
+        &coarse_host,
+        null,
+        &vis_host,
+        &df_host,
+        hcfg,
+        .{
+            .embed_f16 = true,
+            .is_synthetic_fixture = true,
+            .selected_coarse_layers = &.{1},
+            .vision_f16 = true,
+            .drafter_f16 = true,
+        },
+    );
+}
+
+test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse (Hybrid .exact + Vanilla, DFlash-2 .cascade, multimodal invalidation, ring wraparound, zero leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const bundle_path = "zig-out/test_q38p_prefix_think_bundle.rfrt";
+    const sparse_bundle_path = "zig-out/test_q38p_prefix_think_sparse.rfrt";
+    const wrap_bundle_path = "zig-out/test_q38p_prefix_think_wrap.rfrt";
+    try buildPrefixThinkBundleFixture(allocator, io, bundle_path, 0xCAFE_7111, 256, qwen38.RECALL_LOCAL_BLOCKS, qwen38.DEFAULT_RECALL_TOP_K);
+    defer Io.Dir.cwd().deleteFile(io, bundle_path) catch {};
+    try buildPrefixThinkBundleFixture(allocator, io, sparse_bundle_path, 0xCAFE_7113, 256, 1, 1);
+    defer Io.Dir.cwd().deleteFile(io, sparse_bundle_path) catch {};
+    try buildPrefixThinkBundleFixture(allocator, io, wrap_bundle_path, 0xCAFE_7112, 32, qwen38.RECALL_LOCAL_BLOCKS, qwen38.DEFAULT_RECALL_TOP_K);
+    defer Io.Dir.cwd().deleteFile(io, wrap_bundle_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    // P1: length 45 (non-multiple of RECALL_BLOCK_SIZE=32 -> block 0 complete, block 1 partial [32..45))
+    var p1: [45]u32 = undefined;
+    for (&p1, 0..) |*slot, i| {
+        slot.* = @intCast(33 + (i % 60));
+    }
+
+    // P2 = P1 ++ stripped_assistant_tool_call ++ tool_result (len = 45 + 30 = 75, crosses block 2 at 64!)
+    var p2: [75]u32 = undefined;
+    @memcpy(p2[0..p1.len], &p1);
+    for (p2[p1.len..], 0..) |*slot, i| {
+        slot.* = @intCast(97 + (i % 26));
+    }
+
+    // P3 = P2 ++ stripped_turn2 ++ user_followup (len = 75 + 64 = 139, crosses blocks 2, 3 & 4!)
+    var p3: [139]u32 = undefined;
+    @memcpy(p3[0..p2.len], &p2);
+    for (p3[p2.len..], 0..) |*slot, i| {
+        slot.* = @intCast(48 + (i % 40));
+    }
+
+    // Prepare a synthetic 32x32 image for multimodal checkpoint invalidation verification.
+    var synth_img = try refract.vision.RgbaImage.initZeroed(allocator, 32, 32);
+    defer synth_img.deinit();
+    const px = synth_img.pixelsMut();
+    for (0..32) |y| {
+        for (0..32) |x| {
+            const off = (y * 32 + x) * 4;
+            px[off + 0] = @intCast((x * 255) / 31);
+            px[off + 1] = @intCast((y * 255) / 31);
+            px[off + 2] = 180;
+            px[off + 3] = 255;
+        }
+    }
+
+    inline for ([_]serve.Q38pMode{ .photon, .vanilla }) |qmode| {
+        // 1. Cold baseline for P2 and P3 (separate fresh engine instances).
+        var cold_p2 = LogprobCollector{ .allocator = allocator };
+        defer cold_p2.deinit();
+        var cold_p2_logits: []f32 = undefined;
+        {
+            var eng_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_cold.deinit();
+
+            const out = try eng_cold.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .return_logprobs = true,
+                .top_logprobs = 4,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = cold_p2.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 0), out.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 16), out.tokens_emitted);
+
+            // Also capture exact post-prefill logits for cold P2 (max_new_tokens=0 -> no decode overwrite of logits_buf).
+            const logits_slice = switch (qmode) {
+                .photon => blk: {
+                    try eng_cold.hybrid_session.?.reset();
+                    break :blk try eng_cold.hybrid_session.?.prefill(&p2);
+                },
+                .vanilla => blk: {
+                    eng_cold.vanilla_session.?.reset();
+                    break :blk try eng_cold.vanilla_session.?.prefill(&p2);
+                },
+            };
+            cold_p2_logits = try allocator.dupe(f32, logits_slice);
+        }
+        defer allocator.free(cold_p2_logits);
+
+        var cold_p3 = LogprobCollector{ .allocator = allocator };
+        defer cold_p3.deinit();
+        var cold_p3_logits: []f32 = undefined;
+        {
+            var eng_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_cold.deinit();
+
+            const out = try eng_cold.runRequest(.{
+                .prompt = &p3,
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .return_logprobs = true,
+                .top_logprobs = 4,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = cold_p3.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 0), out.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 16), out.tokens_emitted);
+
+            const logits_slice = switch (qmode) {
+                .photon => blk: {
+                    try eng_cold.hybrid_session.?.reset();
+                    break :blk try eng_cold.hybrid_session.?.prefill(&p3);
+                },
+                .vanilla => blk: {
+                    eng_cold.vanilla_session.?.reset();
+                    break :blk try eng_cold.vanilla_session.?.prefill(&p3);
+                },
+            };
+            cold_p3_logits = try allocator.dupe(f32, logits_slice);
+        }
+        defer allocator.free(cold_p3_logits);
+
+        // 2. Warm 3-turn agentic loop with stripped `<think>` between every turn!
+        var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+            .mode = qmode,
+            .draft_mode = .cascade,
+            .draft_mode_explicit = true,
+            .max_context_tokens = 256,
+            .prefill_chunk_tokens = 16,
+            .kv_precision = .i8,
+        });
+        defer engine.deinit();
+        try testing.expectEqual(qwen38.DraftMode.cascade, engine.draftMode());
+
+        // Turn 1: prefill P1 (len=45), generate 24 tokens (pos crosses RECALL_BLOCK_SIZE=32 -> 64!).
+        var c1 = LogprobCollector{ .allocator = allocator };
+        defer c1.deinit();
+        const o1 = try engine.runRequest(.{
+            .prompt = &p1,
+            .max_new_tokens = 24,
+            .sampling = .{ .mode = .greedy },
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c1.emitter(),
+        });
+        try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 24), o1.tokens_emitted);
+        try testing.expect(engine.prefix_snap_valid);
+        try testing.expectEqual(p1.len, engine.prefix_snap_tokens.items.len);
+        // Ensure P2 diverges from committed_tokens right at P1.len (simulating stripped `<think>`).
+        if (engine.committed_tokens.items.len > p1.len and p2[p1.len] == engine.committed_tokens.items[p1.len]) {
+            p2[p1.len] = if (p2[p1.len] == 97) 98 else 97;
+            // Recompute P3 prefix and cold baselines if we ever collided (unreachable for distinct synthetic tok, guarded anyway).
+            return error.TestUnexpectedDivergenceCollision;
+        }
+
+        // Direct logits check for Turn 2 right after checkpoint restore (max_new_tokens=0 leaves logits_buf intact)
+        // followed by full Turn 2 generation!
+        {
+            var c2 = LogprobCollector{ .allocator = allocator };
+            defer c2.deinit();
+            const o2 = try engine.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .return_logprobs = true,
+                .top_logprobs = 4,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = c2.emitter(),
+            });
+            try testing.expectEqual(p1.len, o2.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 16), o2.tokens_emitted);
+            try testing.expectEqualSlices(u32, cold_p2.tokens.items, c2.tokens.items);
+            try testing.expect(c2.first_logprob != null and cold_p2.first_logprob != null);
+            try testing.expect(@abs(c2.first_logprob.?.logprob - cold_p2.first_logprob.?.logprob) <= 1e-5);
+            try testing.expectEqual(p2.len, engine.prefix_snap_tokens.items.len);
+        }
+
+        // Verify direct post-prefill logits from restored checkpoint on P2 (`max_diff <= 1e-5`).
+        {
+            var eng_logits = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_logits.deinit();
+
+            var tmp1 = TokenCollector{ .allocator = allocator };
+            defer tmp1.deinit();
+            _ = try eng_logits.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 24,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = tmp1.emitter(),
+            });
+            var tmp2 = TokenCollector{ .allocator = allocator };
+            defer tmp2.deinit();
+            const o2_logits = try eng_logits.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 0,
+                .sampling = .{ .mode = .greedy },
+                .return_logprobs = true,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = tmp2.emitter(),
+            });
+            try testing.expectEqual(p1.len, o2_logits.cached_prompt_tokens);
+            const warm_logits = switch (qmode) {
+                .photon => try eng_logits.hybrid_session.?.logits_buf.asSliceConst(f32),
+                .vanilla => try eng_logits.vanilla_session.?.logits_buf.asSliceConst(f32),
+            };
+            var max_diff: f32 = 0.0;
+            for (cold_p2_logits, warm_logits) |a, b| {
+                const d = @abs(a - b);
+                if (d > max_diff) max_diff = d;
+            }
+            try testing.expect(max_diff <= 1e-5);
+        }
+
+        // Turn 3: P3 extends P2 (diverging from Turn 2's committed decode tokens) -> chained hit at P2.len!
+        {
+            var c3 = LogprobCollector{ .allocator = allocator };
+            defer c3.deinit();
+            const o3 = try engine.runRequest(.{
+                .prompt = &p3,
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .return_logprobs = true,
+                .top_logprobs = 4,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = c3.emitter(),
+            });
+            try testing.expectEqual(p2.len, o3.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 16), o3.tokens_emitted);
+            try testing.expectEqualSlices(u32, cold_p3.tokens.items, c3.tokens.items);
+            try testing.expect(c3.first_logprob != null and cold_p3.first_logprob != null);
+            try testing.expect(@abs(c3.first_logprob.?.logprob - cold_p3.first_logprob.?.logprob) <= 1e-5);
+            try testing.expectEqual(p3.len, engine.prefix_snap_tokens.items.len);
+            try testing.expectEqual(@as(u64, 2), engine.statsSnapshot().prefix_reuse_hits);
+            try testing.expectEqual(@as(u64, p1.len + p2.len), engine.statsSnapshot().total_cached_prompt_tokens);
+        }
+
+        // Direct post-prefill logits verification for Turn 3 as well (`max_diff <= 1e-5`).
+        {
+            var eng_l3 = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_l3.deinit();
+
+            var t1 = TokenCollector{ .allocator = allocator };
+            defer t1.deinit();
+            _ = try eng_l3.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 24,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = t1.emitter(),
+            });
+            var t2 = TokenCollector{ .allocator = allocator };
+            defer t2.deinit();
+            const o2_l3 = try eng_l3.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = t2.emitter(),
+            });
+            try testing.expectEqual(p1.len, o2_l3.cached_prompt_tokens);
+            var t3 = TokenCollector{ .allocator = allocator };
+            defer t3.deinit();
+            const o3_l3 = try eng_l3.runRequest(.{
+                .prompt = &p3,
+                .max_new_tokens = 0,
+                .sampling = .{ .mode = .greedy },
+                .return_logprobs = true,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = t3.emitter(),
+            });
+            try testing.expectEqual(p2.len, o3_l3.cached_prompt_tokens);
+            const warm_p3_logits = switch (qmode) {
+                .photon => try eng_l3.hybrid_session.?.logits_buf.asSliceConst(f32),
+                .vanilla => try eng_l3.vanilla_session.?.logits_buf.asSliceConst(f32),
+            };
+            var max_diff: f32 = 0.0;
+            for (cold_p3_logits, warm_p3_logits) |a, b| {
+                const d = @abs(a - b);
+                if (d > max_diff) max_diff = d;
+            }
+            try testing.expect(max_diff <= 1e-5);
+        }
+
+        // 2b. Quest sparse block-selection bounds integrity check (`.photon` with `recall_local_blocks=1, recall_top_k=1`):
+        //     Turn 1 generates past block 1 boundary (64), dirtying `k_bounds[1]` with `<think>` tokens;
+        //     Turn 2 restores to 45 and overwrites block 1 with P2; Turn 3 reaches block 4 (pos 139) where
+        //     Quest actively scores `k_bounds[1]` & `k_bounds[2]` -> MUST be 0.0 bit-identical to a fresh
+        //     cold session prefilling P2 then P3[P2.len..]!
+        if (qmode == .photon) {
+            var eng_sp_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, sparse_bundle_path, .{
+                .mode = .photon,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_sp_cold.deinit();
+            try eng_sp_cold.hybrid_session.?.prefillNoLogits(&p1);
+            try eng_sp_cold.hybrid_session.?.prefillNoLogits(p2[p1.len..]);
+            const cold_sp_logits = try allocator.dupe(f32, try eng_sp_cold.hybrid_session.?.prefill(p3[p2.len..]));
+            defer allocator.free(cold_sp_logits);
+
+            var eng_sp_warm = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, sparse_bundle_path, .{
+                .mode = .photon,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_sp_warm.deinit();
+
+            var s1 = TokenCollector{ .allocator = allocator };
+            defer s1.deinit();
+            _ = try eng_sp_warm.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 24,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = s1.emitter(),
+            });
+            var s2 = TokenCollector{ .allocator = allocator };
+            defer s2.deinit();
+            const os2 = try eng_sp_warm.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 24,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = s2.emitter(),
+            });
+            try testing.expectEqual(p1.len, os2.cached_prompt_tokens);
+            var s3 = TokenCollector{ .allocator = allocator };
+            defer s3.deinit();
+            const os3 = try eng_sp_warm.runRequest(.{
+                .prompt = &p3,
+                .max_new_tokens = 0,
+                .sampling = .{ .mode = .greedy },
+                .return_logprobs = true,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = s3.emitter(),
+            });
+            try testing.expectEqual(p2.len, os3.cached_prompt_tokens);
+            const warm_sp_logits = try eng_sp_warm.hybrid_session.?.logits_buf.asSliceConst(f32);
+            var sp_max_diff: f32 = 0.0;
+            for (cold_sp_logits, warm_sp_logits) |a, b| {
+                const d = @abs(a - b);
+                if (d > sp_max_diff) sp_max_diff = d;
+            }
+            try testing.expectEqual(@as(f32, 0.0), sp_max_diff);
+        }
+
+        // 3. Multimodal turn MUST clear `prefix_snap_valid` cleanly and never collide with text checkpoints.
+        {
+            const vcfg = engine.visionConfig().?;
+            var pre = try qwen38.preprocessImageForQwen38(allocator, synth_img.view(), vcfg, engine.smartResizeOptions());
+            defer pre.deinit();
+            const pre_slice = [_]qwen38.PreprocessedImage{pre};
+            const mcfg = engine.modelConfig();
+            const mm_prompt = [_]u32{
+                'I',                        'm',                 'g',
+                mcfg.vision_start_token_id, mcfg.image_token_id, mcfg.vision_end_token_id,
+                '?',
+            };
+            var c_mm = TokenCollector{ .allocator = allocator };
+            defer c_mm.deinit();
+            const o_mm = try engine.runRequest(.{
+                .prompt = &mm_prompt,
+                .preprocessed_images = &pre_slice,
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = c_mm.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 0), o_mm.cached_prompt_tokens);
+            try testing.expect(!engine.prefix_snap_valid);
+            try testing.expectEqual(@as(usize, 0), engine.prefix_snap_tokens.items.len);
+
+            // Follow-up text request matching old P3 must miss cleanly (zero stale multimodal/text collision)
+            // and produce identical tokens to cold P3!
+            var c_after_mm = LogprobCollector{ .allocator = allocator };
+            defer c_after_mm.deinit();
+            const o_after = try engine.runRequest(.{
+                .prompt = &p3,
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = c_after_mm.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 0), o_after.cached_prompt_tokens);
+            try testing.expectEqual(@as(i64, 0), engine.mropePosOffset());
+            try testing.expect(engine.prefix_snap_valid);
+            try testing.expectEqualSlices(u32, cold_p3.tokens.items, c_after_mm.tokens.items);
+        }
+
+        // 4. DFlash-2 circular ring wraparound safety (`sliding_window = 32`, `P1.len = 45`):
+        //    - When Turn 1 generates `G = 24` (`ctx_len = 69`, `oldest_intact = 37`) and Turn 2 adds
+        //      only `N_new = 10` (`P2_short.len = 55`, `win_start_after = 23 < 37`): MUST fall back
+        //      to full reset (`cached_prompt_tokens == 0`) rather than reading overwritten ring slots!
+        //    - When Turn 1 generates `G = 10` (`ctx_len = 55`, `oldest_intact = 23`) and Turn 2 adds
+        //      `N_new = 30` (`P2.len = 75`, `win_start_after = 43 >= 23`): MUST hit checkpoint
+        //      (`cached_prompt_tokens == P1.len`) and match cold prefill bit-identically!
+        {
+            var eng_wrap = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_wrap.deinit();
+
+            var w1 = TokenCollector{ .allocator = allocator };
+            defer w1.deinit();
+            _ = try eng_wrap.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 24,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = w1.emitter(),
+            });
+            // Short extension where ring wrapped over [23..37): safe fallback to cold reset.
+            var w2_short = TokenCollector{ .allocator = allocator };
+            defer w2_short.deinit();
+            const o_wrap_miss = try eng_wrap.runRequest(.{
+                .prompt = p2[0 .. p1.len + 10],
+                .max_new_tokens = 8,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = w2_short.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 0), o_wrap_miss.cached_prompt_tokens);
+
+            // Reset via disjoint prompt, then test safe wraparound hit (`G = 10`, `N_new = 30`).
+            var eng_wrap_ok = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_wrap_ok.deinit();
+
+            var w_ok1 = TokenCollector{ .allocator = allocator };
+            defer w_ok1.deinit();
+            _ = try eng_wrap_ok.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 10,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = w_ok1.emitter(),
+            });
+            var w_ok2 = TokenCollector{ .allocator = allocator };
+            defer w_ok2.deinit();
+            const o_wrap_hit = try eng_wrap_ok.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = w_ok2.emitter(),
+            });
+            try testing.expectEqual(p1.len, o_wrap_hit.cached_prompt_tokens);
+
+            // Compare against cold P2 on the same wrap fixture.
+            var eng_wrap_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, wrap_bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_wrap_cold.deinit();
+            var w_cold = TokenCollector{ .allocator = allocator };
+            defer w_cold.deinit();
+            _ = try eng_wrap_cold.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = w_cold.emitter(),
+            });
+            try testing.expectEqualSlices(u32, w_cold.tokens.items, w_ok2.tokens.items);
+        }
+
+        // 5. Trailing `<think>\n` generation-prompt boundary (matches Qwen3.8 `chat_template.jinja`):
+        //    Turn 1 ends with `[..., <think>, '\n']`; Turn 2 diverges right at `<think>` (e.g.
+        //    empty `<think>\n\n</think>` or stripped `<think>`). Must checkpoint BEFORE `<think>`
+        //    so Turn 2 gets `cached_prompt_tokens == p1.len` and matches cold prefill bit-identically!
+        {
+            const think_tid: u32 = 240;
+            var p1_think: [p1.len + 2]u32 = undefined;
+            @memcpy(p1_think[0..p1.len], &p1);
+            p1_think[p1.len] = think_tid;
+            p1_think[p1.len + 1] = '\n';
+
+            var p2_think: [p2.len + 2]u32 = undefined;
+            @memcpy(p2_think[0..p2.len], &p2);
+            p2_think[p2.len] = think_tid;
+            p2_think[p2.len + 1] = '\n';
+
+            var eng_th = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_th.deinit();
+
+            var t1 = TokenCollector{ .allocator = allocator };
+            defer t1.deinit();
+            const o_th1 = try eng_th.runRequest(.{
+                .prompt = &p1_think,
+                .max_new_tokens = 10,
+                .sampling = .{ .mode = .greedy },
+                .think_open_token_id = think_tid,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = t1.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 0), o_th1.cached_prompt_tokens);
+            try testing.expectEqual(p1.len, eng_th.prefix_snap_tokens.items.len);
+
+            var t2 = TokenCollector{ .allocator = allocator };
+            defer t2.deinit();
+            const o_th2 = try eng_th.runRequest(.{
+                .prompt = &p2_think,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .think_open_token_id = think_tid,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = t2.emitter(),
+            });
+            try testing.expectEqual(p1.len, o_th2.cached_prompt_tokens);
+            try testing.expectEqual(p2.len, eng_th.prefix_snap_tokens.items.len);
+
+            var eng_th_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+                .mode = qmode,
+                .draft_mode = .cascade,
+                .draft_mode_explicit = true,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_th_cold.deinit();
+            var t2_cold = TokenCollector{ .allocator = allocator };
+            defer t2_cold.deinit();
+            _ = try eng_th_cold.runRequest(.{
+                .prompt = &p2_think,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .think_open_token_id = think_tid,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = t2_cold.emitter(),
+            });
+            try testing.expectEqualSlices(u32, t2_cold.tokens.items, t2.tokens.items);
+        }
+    }
+}

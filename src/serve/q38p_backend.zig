@@ -219,6 +219,7 @@ pub const Q38pRunRequest = struct {
     top_logprobs: u8 = 0,
     mask: ?*json_mask.ConstrainedJsonMask = null,
     think_budget: ?ThinkBudgetConfig = null,
+    think_open_token_id: ?u32 = null,
     cancel_requested: *const std.atomic.Value(bool),
     server_stopping: *const std.atomic.Value(bool),
     emitter: TokenEmitter,
@@ -272,6 +273,12 @@ pub const Q38pServeEngine = struct {
     committed_tokens: std.ArrayList(u32) = .empty,
     committed_valid: bool = false,
     committed_dflash2_synced: bool = false,
+
+    // Prompt-boundary prefix checkpoint (saved immediately after text prefill, before generation)
+    // so multi-turn agentic loops whose template strips `<think>...</think>` still hit the KV/GDN cache.
+    prefix_snap_tokens: std.ArrayList(u32) = .empty,
+    prefix_snap_valid: bool = false,
+    prefix_snap_df_valid: bool = false,
 
     // Live telemetry counters (updated on the single dedicated GPU worker thread).
     prefix_reuse_hits: u64 = 0,
@@ -490,6 +497,7 @@ pub const Q38pServeEngine = struct {
     }
 
     fn deinitInner(self: *Q38pServeEngine) void {
+        self.prefix_snap_tokens.deinit(self.allocator);
         self.committed_tokens.deinit(self.allocator);
         if (self.dflash2_session) |*s| s.deinit();
         if (self.dflash2_weights) |*w| w.deinit();
@@ -995,7 +1003,11 @@ pub const Q38pServeEngine = struct {
 
         const eff_prompt: []const u32 = if (mm_expanded) |*mm| mm.tokens else req.prompt;
 
-        errdefer self.committed_valid = false;
+        errdefer {
+            self.committed_valid = false;
+            self.prefix_snap_valid = false;
+            self.prefix_snap_df_valid = false;
+        }
 
         const sample_vocab: usize = if (req.mask) |m|
             @min(model_vocab, m.vocab.vocab_size)
@@ -1022,8 +1034,11 @@ pub const Q38pServeEngine = struct {
         const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
         var think_tracker = ThinkBudgetTracker.init(req.think_budget);
 
-        // Multi-turn exact prefix reuse when prompt strictly extends committed session state,
-        // otherwise O(1) zero-reallocation reset. Multimodal requests always reset cleanly so
+        // Multi-turn prefix reuse:
+        // 1. Exact extension of committed session state (prompt + generated tokens).
+        // 2. Prompt-boundary checkpoint reuse (restores pre-generation GDN + KV state so agentic
+        //    turns whose chat template strips `<think>...</think>` still reuse the entire prior prompt).
+        // Otherwise O(1) zero-reallocation reset. Multimodal requests always reset cleanly so
         // 3D M-RoPE offsets (`mrope_pos_offset`) and visual embeddings never collide with text prefix cache.
         var cached_prefix: usize = 0;
         const can_reuse_base = !has_images and
@@ -1036,14 +1051,51 @@ pub const Q38pServeEngine = struct {
             (self.committed_dflash2_synced and df.ctx_len == self.committed_tokens.items.len)
         else
             true;
+        const can_reuse_committed = can_reuse_base and can_reuse_df;
 
-        if (can_reuse_base and can_reuse_df) {
+        const snap_len = self.prefix_snap_tokens.items.len;
+        const can_reuse_snap_base = !can_reuse_committed and
+            !has_images and
+            self.prefix_snap_valid and
+            snap_len > 0 and
+            target.prefixCheckpointPos() == snap_len and
+            eff_prompt.len > snap_len and
+            std.mem.eql(u32, eff_prompt[0..snap_len], self.prefix_snap_tokens.items);
+        const can_reuse_snap_df = if (df_opt) |df| blk: {
+            if (!self.prefix_snap_df_valid or df.ctx_len < snap_len) break :blk false;
+            // After ingesting `eff_prompt[snap_len..]`, DFlash-2's non-causal SWA SDPA reads
+            // `[win_start_after .. eff_prompt.len)`. Slots in `[win_start_after .. snap_len)` are
+            // guaranteed un-overwritten by Turn 1 decode iff either `win_start_after >= snap_len`
+            // (new suffix refills the entire ring) or `df_oldest_intact <= win_start_after`.
+            const win_start_after = eff_prompt.len -| df.ring_cap;
+            const df_oldest_intact = df.ctx_len -| df.ring_cap;
+            break :blk (win_start_after >= snap_len) or (df_oldest_intact <= win_start_after);
+        } else true;
+        const can_reuse_snap = can_reuse_snap_base and can_reuse_snap_df;
+
+        if (can_reuse_committed) {
             cached_prefix = self.committed_tokens.items.len;
             self.prefix_reuse_hits += 1;
             self.total_cached_prompt_tokens += cached_prefix;
             if (df_opt == null) {
                 self.committed_dflash2_synced = false;
             }
+        } else if (can_reuse_snap) {
+            try target.restorePrefixCheckpoint();
+            if (df_opt) |df| {
+                df.ctx_len = snap_len;
+                df.undo_base_ctx_len = null;
+                df.undo_count = 0;
+                self.committed_dflash2_synced = true;
+            } else {
+                self.committed_dflash2_synced = false;
+            }
+            self.committed_tokens.clearRetainingCapacity();
+            try self.committed_tokens.appendSlice(self.allocator, self.prefix_snap_tokens.items);
+            self.committed_valid = true;
+            cached_prefix = snap_len;
+            self.prefix_reuse_hits += 1;
+            self.total_cached_prompt_tokens += cached_prefix;
         } else {
             self.prefix_reuse_misses += 1;
             try self.resetTarget();
@@ -1051,6 +1103,9 @@ pub const Q38pServeEngine = struct {
             self.committed_tokens.clearRetainingCapacity();
             self.committed_valid = !has_images;
             self.committed_dflash2_synced = (!has_images and df_opt != null);
+            self.prefix_snap_tokens.clearRetainingCapacity();
+            self.prefix_snap_valid = false;
+            self.prefix_snap_df_valid = false;
         }
 
         defer if (df_opt != null) {
@@ -1093,11 +1148,35 @@ pub const Q38pServeEngine = struct {
             for (raw_taps, 0..) |lid, ti| {
                 tap_u16[ti] = std.math.cast(u16, lid) orelse return error.InvalidConfig;
             }
-            if (cached_prefix == 0 and eff_prompt.len > df.ring_cap) {
-                df_skip_end = ((eff_prompt.len - df.ring_cap) / chunk_sz) * chunk_sz;
+            if (eff_prompt.len > df.ring_cap) {
+                const need_start = eff_prompt.len - df.ring_cap;
+                if (need_start > cached_prefix) {
+                    df_skip_end = cached_prefix + ((need_start - cached_prefix) / chunk_sz) * chunk_sz;
+                }
             }
             if (df_skip_end > cached_prefix) {
                 try target.setHiddenTapLayers(&.{});
+            }
+        }
+
+        // For thinking chat templates (e.g., Qwen3.8 ending with `<|im_start|>assistant\n<think>\n`),
+        // checkpoint right BEFORE the trailing `<think>` opener so the next turn reuses the full
+        // prompt even when `<think>` is stripped or rendered with empty reasoning (`<think>\n\n</think>`).
+        var snap_target_len: usize = eff_prompt.len;
+        if (!has_images) {
+            const think_tid_opt: ?u32 = req.think_open_token_id orelse if (req.think_budget) |tb| tb.think_open_token_id else null;
+            if (think_tid_opt) |think_tid| {
+                const scan_start = eff_prompt.len -| 8;
+                var scan_idx = eff_prompt.len;
+                while (scan_idx > scan_start) {
+                    scan_idx -= 1;
+                    if (eff_prompt[scan_idx] == think_tid) {
+                        if (scan_idx > cached_prefix) {
+                            snap_target_len = scan_idx;
+                        }
+                        break;
+                    }
+                }
             }
         }
 
@@ -1109,6 +1188,8 @@ pub const Q38pServeEngine = struct {
         while (offset < eff_prompt.len) {
             if (isCancelled(req)) {
                 self.committed_valid = false;
+                self.prefix_snap_valid = false;
+                self.prefix_snap_df_valid = false;
                 return .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
             }
             maybeTestDelay(req);
@@ -1120,6 +1201,9 @@ pub const Q38pServeEngine = struct {
             } else if (df_opt != null and !taps_enabled) {
                 try target.setHiddenTapLayers(tap_u16[0..tap_count]);
                 taps_enabled = true;
+            }
+            if (!has_images and offset < snap_target_len and offset + take > snap_target_len) {
+                take = snap_target_len - offset;
             }
 
             const is_last = (offset + take == eff_prompt.len);
@@ -1172,6 +1256,19 @@ pub const Q38pServeEngine = struct {
             }
 
             offset += take;
+
+            if (!has_images and offset == snap_target_len) {
+                if (try target.savePrefixCheckpoint()) {
+                    self.prefix_snap_tokens.clearRetainingCapacity();
+                    try self.prefix_snap_tokens.appendSlice(self.allocator, eff_prompt[0..snap_target_len]);
+                    self.prefix_snap_valid = true;
+                    self.prefix_snap_df_valid = (df_opt != null and self.committed_dflash2_synced);
+                } else {
+                    self.prefix_snap_tokens.clearRetainingCapacity();
+                    self.prefix_snap_valid = false;
+                    self.prefix_snap_df_valid = false;
+                }
+            }
         }
 
         // Initialize per-request drafter state after prefill.

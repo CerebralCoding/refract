@@ -1758,3 +1758,183 @@ test "K3-5a: Suffix warm-cursor +16 ranking bonus, shadow-view diff/JSON indexin
         try testing.expect(ctrl.recommendNonSuffixDraftK(6) >= 3);
     }
 }
+
+test "SERVE-HARDEN-6: Strip post-</think> and post-<channel|> leading newlines without touching plain responses or internal newlines (chunked + 1-byte streaming)" {
+    const allocator = testing.allocator;
+
+    const ParseResult = struct {
+        content: []u8,
+        reasoning: []u8,
+        calls: []serve.ParsedToolCall,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            alloc.free(self.content);
+            alloc.free(self.reasoning);
+            for (self.calls) |*tc| tc.deinit(alloc);
+            alloc.free(self.calls);
+        }
+    };
+
+    const runStream = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            opts: serve.StreamParserOptions,
+            input: []const u8,
+            byte_by_byte: bool,
+        ) !ParseResult {
+            var parser = try serve.StreamParser.initWithOptions(alloc, opts);
+            defer parser.deinit();
+
+            var content: std.ArrayList(u8) = .empty;
+            errdefer content.deinit(alloc);
+            var reasoning: std.ArrayList(u8) = .empty;
+            errdefer reasoning.deinit(alloc);
+            var calls: std.ArrayList(serve.ParsedToolCall) = .empty;
+            errdefer {
+                for (calls.items) |*tc| tc.deinit(alloc);
+                calls.deinit(alloc);
+            }
+
+            if (byte_by_byte) {
+                for (input) |b| {
+                    const one = [1]u8{b};
+                    var d = try parser.pushTokenBytes(&one);
+                    defer d.deinit(alloc);
+                    try content.appendSlice(alloc, d.content);
+                    try reasoning.appendSlice(alloc, d.reasoning_content);
+                    for (d.tool_calls) |tc| {
+                        try calls.append(alloc, .{
+                            .id = try alloc.dupe(u8, tc.id),
+                            .name = try alloc.dupe(u8, tc.name),
+                            .arguments = try alloc.dupe(u8, tc.arguments),
+                        });
+                    }
+                }
+            } else {
+                var d = try parser.pushTokenBytes(input);
+                defer d.deinit(alloc);
+                try content.appendSlice(alloc, d.content);
+                try reasoning.appendSlice(alloc, d.reasoning_content);
+                for (d.tool_calls) |tc| {
+                    try calls.append(alloc, .{
+                        .id = try alloc.dupe(u8, tc.id),
+                        .name = try alloc.dupe(u8, tc.name),
+                        .arguments = try alloc.dupe(u8, tc.arguments),
+                    });
+                }
+            }
+
+            var fin = try parser.finish();
+            defer fin.deinit(alloc);
+            try content.appendSlice(alloc, fin.content);
+            try reasoning.appendSlice(alloc, fin.reasoning_content);
+            for (fin.tool_calls) |tc| {
+                try calls.append(alloc, .{
+                    .id = try alloc.dupe(u8, tc.id),
+                    .name = try alloc.dupe(u8, tc.name),
+                    .arguments = try alloc.dupe(u8, tc.arguments),
+                });
+            }
+
+            return .{
+                .content = try content.toOwnedSlice(alloc),
+                .reasoning = try reasoning.toOwnedSlice(alloc),
+                .calls = try calls.toOwnedSlice(alloc),
+            };
+        }
+    }.call;
+
+    // 1. `<think>plan</think>\n\n<tool_call>...</tool_call>` -> empty content, reasoning "plan", 1 tool call (chunked + 1-byte).
+    const think_tool_xml =
+        "<think>plan</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\nfoo.txt\n</parameter>\n</function>\n</tool_call>";
+    for ([_]bool{ false, true }) |byte_by_byte| {
+        var r = try runStream(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"read"},
+            .parse_reasoning = true,
+        }, think_tool_xml, byte_by_byte);
+        defer r.deinit(allocator);
+
+        try testing.expectEqualStrings("", r.content);
+        try testing.expectEqualStrings("plan", r.reasoning);
+        try testing.expectEqual(@as(usize, 1), r.calls.len);
+        try testing.expectEqualStrings("read", r.calls[0].name);
+        var args = try std.json.parseFromSlice(std.json.Value, allocator, r.calls[0].arguments, .{});
+        defer args.deinit();
+        try testing.expectEqualStrings("foo.txt", args.value.object.get("path").?.string);
+    }
+
+    // 1b. Same with `prompt_opened_think = true` (Qwen3.8 template opens `<think>` in prompt).
+    const prompt_opened_tool_xml =
+        "Let me read.</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\nfoo.txt\n</parameter>\n</function>\n</tool_call>";
+    for ([_]bool{ false, true }) |byte_by_byte| {
+        var r = try runStream(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"read"},
+            .parse_reasoning = true,
+            .prompt_opened_think = true,
+        }, prompt_opened_tool_xml, byte_by_byte);
+        defer r.deinit(allocator);
+
+        try testing.expectEqualStrings("", r.content);
+        try testing.expectEqualStrings("Let me read.", r.reasoning);
+        try testing.expectEqual(@as(usize, 1), r.calls.len);
+        try testing.expectEqualStrings("read", r.calls[0].name);
+    }
+
+    // 2. `<think>plan</think>\n\nCEDAR-7426-LANTERN\n\nLine 2` -> leading newlines trimmed, internal `\n\n` preserved!
+    const think_text = "<think>plan</think>\r\n\nCEDAR-7426-LANTERN\n\nLine 2";
+    for ([_]bool{ false, true }) |byte_by_byte| {
+        var r = try runStream(allocator, .{
+            .parse_reasoning = true,
+        }, think_text, byte_by_byte);
+        defer r.deinit(allocator);
+
+        try testing.expectEqualStrings("CEDAR-7426-LANTERN\n\nLine 2", r.content);
+        try testing.expectEqualStrings("plan", r.reasoning);
+        try testing.expectEqual(@as(usize, 0), r.calls.len);
+    }
+
+    // 2b. Gemma `<|channel>thought...<channel|>\n\n...` also trims leading post-thought newlines only.
+    const gemma_text = "<|channel>thoughtplan<channel|>\n\nHello\n\nWorld";
+    for ([_]bool{ false, true }) |byte_by_byte| {
+        var r = try runStream(allocator, .{
+            .parse_reasoning = true,
+        }, gemma_text, byte_by_byte);
+        defer r.deinit(allocator);
+
+        try testing.expectEqualStrings("Hello\n\nWorld", r.content);
+        try testing.expectEqualStrings("plan", r.reasoning);
+    }
+
+    // 3. Plain non-think `"\n\nHello"` -> leading `\n\n` MUST be preserved untouched!
+    for ([_]bool{ false, true }) |byte_by_byte| {
+        var r = try runStream(allocator, .{
+            .parse_reasoning = true,
+            .parse_tool_calls = true,
+        }, "\n\nHello", byte_by_byte);
+        defer r.deinit(allocator);
+
+        try testing.expectEqualStrings("\n\nHello", r.content);
+        try testing.expectEqualStrings("", r.reasoning);
+    }
+
+    // 4. Think-only response with trailing `\n\n` (including held-back stop prefix at `finish()`) -> empty content!
+    for ([_]bool{ false, true }) |byte_by_byte| {
+        var r1 = try runStream(allocator, .{
+            .parse_reasoning = true,
+        }, "<think>only thinking</think>\n\n", byte_by_byte);
+        defer r1.deinit(allocator);
+        try testing.expectEqualStrings("", r1.content);
+        try testing.expectEqualStrings("only thinking", r1.reasoning);
+
+        // User stop starting with `\n\n` forces `\n\n` to stay in `holdback` until `finish()`.
+        var r2 = try runStream(allocator, .{
+            .parse_reasoning = true,
+            .user_stops = &.{"\n\nSTOP"},
+        }, "<think>only thinking</think>\n\n", byte_by_byte);
+        defer r2.deinit(allocator);
+        try testing.expectEqualStrings("", r2.content);
+        try testing.expectEqualStrings("only thinking", r2.reasoning);
+    }
+}

@@ -147,6 +147,7 @@ pub const StreamParser = struct {
     think_loop_recovered_once: bool = false,
     repetition_loop_stopped: bool = false,
     truncated_tool_call: bool = false,
+    trim_post_think_newlines: bool = false,
     matched_stop: ?[]u8 = null,
 
     pub fn initWithOptions(
@@ -395,10 +396,22 @@ pub const StreamParser = struct {
         };
     }
 
+    fn appendEmittedVisible(self: *StreamParser, out_content: *std.ArrayList(u8), chunk: []const u8) std.mem.Allocator.Error!void {
+        var slice = chunk;
+        if (self.trim_post_think_newlines) {
+            var i: usize = 0;
+            while (i < slice.len and (slice[i] == '\r' or slice[i] == '\n')) : (i += 1) {}
+            slice = slice[i..];
+            if (slice.len == 0) return;
+            self.trim_post_think_newlines = false;
+        }
+        try out_content.appendSlice(self.allocator, slice);
+    }
+
     fn appendVisibleContent(self: *StreamParser, out_content: *std.ArrayList(u8), text: []const u8) std.mem.Allocator.Error!void {
         if (text.len == 0) return;
         if (!self.parse_tool_calls) {
-            try out_content.appendSlice(self.allocator, text);
+            try self.appendEmittedVisible(out_content, text);
             return;
         }
         // Scrub leaked tool closer tags ONLY on `tools` requests.
@@ -419,10 +432,10 @@ pub const StreamParser = struct {
                 }
             }
             if (hit_pos) |hp| {
-                if (hp > pos) try out_content.appendSlice(self.allocator, text[pos..hp]);
+                if (hp > pos) try self.appendEmittedVisible(out_content, text[pos..hp]);
                 pos = hp + hit_len;
             } else {
-                try out_content.appendSlice(self.allocator, text[pos..]);
+                try self.appendEmittedVisible(out_content, text[pos..]);
                 break;
             }
         }
@@ -600,6 +613,7 @@ pub const StreamParser = struct {
                     self.think_holdback.clearRetainingCapacity();
                     self.rep_buf.clearRetainingCapacity();
                     self.state = .normal;
+                    self.trim_post_think_newlines = true;
                     if (tail.len > 0) {
                         try self.holdback.appendSlice(self.allocator, tail);
                         try self.drainNormal(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
@@ -792,6 +806,7 @@ pub const StreamParser = struct {
                 if (pos > 0) {
                     try self.appendVisibleContent(out_content, buf[0..pos]);
                 }
+                self.trim_post_think_newlines = false;
                 const after = pos + earliest_len;
                 switch (earliest_kind) {
                     .stop_chat => {

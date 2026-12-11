@@ -793,3 +793,340 @@ test "C2-LOADER-5: live SmolLM2-135M tokenizer.json smoke verification when cach
     defer allocator.free(full);
     try testing.expectEqualStrings("<|im_start|>user\nHello!<|im_end|>", full);
 }
+
+fn collectPreTokens(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    cfg: bpe_mod.PreTokenizerConfig,
+) ![][]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    errdefer parts.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const end = bpe_mod.nextPreTokenEnd(text, pos, cfg);
+        try testing.expect(end > pos and end <= text.len);
+        try parts.append(allocator, text[pos..end]);
+        pos = end;
+    }
+    return parts.toOwnedSlice(allocator);
+}
+
+fn expectPreTokens(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    cfg: bpe_mod.PreTokenizerConfig,
+    expected: []const []const u8,
+) !void {
+    const got = try collectPreTokens(allocator, text, cfg);
+    defer allocator.free(got);
+    try testing.expectEqual(expected.len, got.len);
+    for (expected, got) |exp, act| {
+        try testing.expectEqualStrings(exp, act);
+    }
+}
+
+fn buildSyntheticCl100kBpeJson(
+    allocator: std.mem.Allocator,
+    pre_tokenizer_json: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    // IDs:
+    // 0..255 = all 256 byte-level single-byte tokens
+    // 256 = "/o", 257 = "pt", 258 = "/opt"
+    // 259 = ".y", 260 = "ml", 261 = ".yml"
+    // 262 = ">Ċ" (">\n")
+    // 263 = "Ġ<", 264 = "Ġ</" (" </")
+    try out.appendSlice(allocator, "{\n  \"version\": \"1.0\",\n  \"pre_tokenizer\": ");
+    try out.appendSlice(allocator, pre_tokenizer_json);
+    try out.appendSlice(allocator, ",\n  \"model\": {\n    \"type\": \"BPE\",\n    \"vocab\": {\n");
+
+    var num_buf: [32]u8 = undefined;
+    for (0..256) |b| {
+        if (b > 0) try out.appendSlice(allocator, ",\n");
+        var utf8_buf: [4]u8 = undefined;
+        const piece = bpe_mod.byteToUtf8(@intCast(b), &utf8_buf);
+        try out.appendSlice(allocator, "      \"");
+        for (piece) |ch| {
+            switch (ch) {
+                '"' => try out.appendSlice(allocator, "\\\""),
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                else => try out.append(allocator, ch),
+            }
+        }
+        const id_str = std.fmt.bufPrint(&num_buf, "\": {d}", .{b}) catch unreachable;
+        try out.appendSlice(allocator, id_str);
+    }
+
+    try out.appendSlice(allocator,
+        \\,
+        \\      "/o": 256,
+        \\      "pt": 257,
+        \\      "/opt": 258,
+        \\      ".y": 259,
+        \\      "ml": 260,
+        \\      ".yml": 261,
+        \\      ">Ċ": 262,
+        \\      "Ġ<": 263,
+        \\      "Ġ</": 264
+        \\    },
+        \\    "merges": [
+        \\      ["/", "o"],
+        \\      ["p", "t"],
+        \\      ["/o", "pt"],
+        \\      [".", "y"],
+        \\      ["m", "l"],
+        \\      [".y", "ml"],
+        \\      [">", "Ċ"],
+        \\      ["Ġ", "<"],
+        \\      ["Ġ<", "/"]
+        \\    ]
+        \\  }
+        \\}
+    );
+
+    return out.toOwnedSlice(allocator);
+}
+
+test "C2-LOADER-6: CL100K/tiktoken 7-branch pre-tokenizer & regex auto-detection" {
+    const allocator = testing.allocator;
+
+    const qwen38_cfg = bpe_mod.PreTokenizerConfig{
+        .individual_digits = true,
+        .max_digit_run = 0,
+        .cl100k_regex = true,
+        .include_marks = true,
+    };
+    const smollm3_cfg = bpe_mod.PreTokenizerConfig{
+        .individual_digits = false,
+        .max_digit_run = 3,
+        .cl100k_regex = true,
+        .include_marks = false,
+    };
+    const gpt2_cfg = bpe_mod.PreTokenizerConfig{};
+
+    // Exact path pattern from live Qwen3.8-27B filename truncation bug:
+    // Branch 2 attaches '/' and '.' to letters; Branch 4 greedily consumes "/.".
+    try expectPreTokens(
+        allocator,
+        "/opt/app/.config/demo/refract.yml",
+        qwen38_cfg,
+        &.{ "/opt", "/app", "/.", "config", "/demo", "/refract", ".yml" },
+    );
+
+    // XML tool-call syntax: Branch 2 attaches '<' and '=', Branch 4 attaches trailing '\n' to '>'.
+    try expectPreTokens(
+        allocator,
+        "<function=read>\n<parameter=path>\n",
+        qwen38_cfg,
+        &.{ "<function", "=read", ">\n", "<parameter", "=path", ">\n" },
+    );
+    try expectPreTokens(
+        allocator,
+        " </parameter>\n",
+        qwen38_cfg,
+        &.{ " </", "parameter", ">\n" },
+    );
+
+    // Branch 5 (\s*[\r\n]+) + Branch 6 (\s+(?!\S)) + Branch 2 (leading ' ' + letters).
+    try expectPreTokens(
+        allocator,
+        "  \n\n  hello",
+        qwen38_cfg,
+        &.{ "  \n\n", " ", " hello" },
+    );
+    try expectPreTokens(
+        allocator,
+        "  hello",
+        qwen38_cfg,
+        &.{ " ", " hello" },
+    );
+
+    // Branch 6 (\s+(?!\S)) + Branch 7 (\s+) + Branch 3 (\p{N} vs \p{N}{1,3}): space does NOT attach to digits.
+    try expectPreTokens(
+        allocator,
+        "  123",
+        qwen38_cfg,
+        &.{ " ", " ", "1", "2", "3" },
+    );
+    try expectPreTokens(
+        allocator,
+        "   1234",
+        smollm3_cfg,
+        &.{ "  ", " ", "123", "4" },
+    );
+    try expectPreTokens(
+        allocator,
+        "123abc",
+        qwen38_cfg,
+        &.{ "1", "2", "3", "abc" },
+    );
+
+    // Branch 1: case-insensitive English contractions vs non-contraction leading apostrophe.
+    try expectPreTokens(
+        allocator,
+        "foo're don'T WE'VE 'x",
+        qwen38_cfg,
+        &.{ "foo", "'re", " don", "'T", " WE", "'VE", " '", "x" },
+    );
+    try expectPreTokens(
+        allocator,
+        "'x",
+        qwen38_cfg,
+        &.{"'x"},
+    );
+
+    // Branch 5 (\s*[\r\n]+), Branch 6 at EOF, Branch 4 trailing [\r\n]*, Branch 7 (\t before punct).
+    try expectPreTokens(allocator, "a\r\n", qwen38_cfg, &.{ "a", "\r\n" });
+    try expectPreTokens(allocator, "   ", qwen38_cfg, &.{"   "});
+    try expectPreTokens(allocator, "\n   ", qwen38_cfg, &.{ "\n", "   " });
+    try expectPreTokens(allocator, "foo!\r\n\nbar", qwen38_cfg, &.{ "foo", "!\r\n\n", "bar" });
+    try expectPreTokens(allocator, "\thello\t!", qwen38_cfg, &.{ "\thello", "\t", "!" });
+
+    // Combining marks (\p{M}): included in word class when include_marks=true, split when false.
+    try expectPreTokens(allocator, "cafe\u{0301}", qwen38_cfg, &.{"cafe\u{0301}"});
+    try expectPreTokens(allocator, "cafe\u{0301}", smollm3_cfg, &.{ "cafe", "\u{0301}" });
+    try expectPreTokens(allocator, ".\u{0301}", qwen38_cfg, &.{"." ++ "\u{0301}"});
+
+    // GPT-2 mode stays unchanged: only ' ' attaches to letters, not '/' or '.'.
+    try expectPreTokens(
+        allocator,
+        "/opt/refract.yml",
+        gpt2_cfg,
+        &.{ "/", "opt", "/", "refract", ".", "yml" },
+    );
+
+    // End-to-end JSON pre_tokenizer detection & BPE merge check for Qwen3.8, Qwen2.5, SmolLM3, and GPT-2.
+    const qwen38_pt =
+        \\{"type": "Sequence", "pretokenizers": [
+        \\  {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false},
+        \\  {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+        \\]}
+    ;
+    const qwen25_pt =
+        \\{"type": "Sequence", "pretokenizers": [
+        \\  {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false},
+        \\  {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+        \\]}
+    ;
+    const smollm3_pt =
+        \\{"type": "Sequence", "pretokenizers": [
+        \\  {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false},
+        \\  {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+        \\]}
+    ;
+    const gpt2_pt =
+        \\{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+    ;
+
+    {
+        const json = try buildSyntheticCl100kBpeJson(allocator, qwen38_pt);
+        defer allocator.free(json);
+        var tok = try bpe_mod.BpeTokenizer.initFromJsonBytes(allocator, json);
+        defer tok.deinit();
+
+        try testing.expect(tok.pre_tokenizer.cl100k_regex);
+        try testing.expect(tok.pre_tokenizer.include_marks);
+        try testing.expect(tok.pre_tokenizer.individual_digits);
+        try testing.expectEqual(@as(usize, 0), tok.pre_tokenizer.max_digit_run);
+
+        const sample = "/opt/app/.config/demo/refract.yml </parameter>\n";
+        const ids = try tok.encode(allocator, sample);
+        defer allocator.free(ids);
+        const ids_uncached = try tok.encodeUncached(allocator, sample);
+        defer allocator.free(ids_uncached);
+        try testing.expectEqualSlices(u32, ids_uncached, ids);
+
+        // Must emit single merged tokens for "/opt" (258), ".yml" (261), " </" (264), ">\n" (262).
+        try testing.expect(std.mem.indexOfScalar(u32, ids, 258) != null);
+        try testing.expect(std.mem.indexOfScalar(u32, ids, 261) != null);
+        try testing.expect(std.mem.indexOfScalar(u32, ids, 264) != null);
+        try testing.expect(std.mem.indexOfScalar(u32, ids, 262) != null);
+
+        const decoded = try tok.decode(allocator, ids);
+        defer allocator.free(decoded);
+        try testing.expectEqualStrings(sample, decoded);
+    }
+
+    {
+        const json = try buildSyntheticCl100kBpeJson(allocator, qwen25_pt);
+        defer allocator.free(json);
+        var tok = try bpe_mod.BpeTokenizer.initFromJsonBytes(allocator, json);
+        defer tok.deinit();
+        try testing.expect(tok.pre_tokenizer.cl100k_regex);
+        try testing.expect(!tok.pre_tokenizer.include_marks);
+        try testing.expect(tok.pre_tokenizer.individual_digits);
+    }
+
+    {
+        const json = try buildSyntheticCl100kBpeJson(allocator, smollm3_pt);
+        defer allocator.free(json);
+        var tok = try bpe_mod.BpeTokenizer.initFromJsonBytes(allocator, json);
+        defer tok.deinit();
+        try testing.expect(tok.pre_tokenizer.cl100k_regex);
+        try testing.expect(!tok.pre_tokenizer.include_marks);
+        try testing.expect(!tok.pre_tokenizer.individual_digits);
+        try testing.expectEqual(@as(usize, 3), tok.pre_tokenizer.max_digit_run);
+    }
+
+    {
+        const json = try buildSyntheticCl100kBpeJson(allocator, gpt2_pt);
+        defer allocator.free(json);
+        var tok = try bpe_mod.BpeTokenizer.initFromJsonBytes(allocator, json);
+        defer tok.deinit();
+        try testing.expect(!tok.pre_tokenizer.cl100k_regex);
+        try testing.expect(!tok.pre_tokenizer.include_marks);
+        try testing.expect(!tok.pre_tokenizer.individual_digits);
+
+        // GPT-2 does NOT attach '/' or '.' to letters, so "/opt" (258) and ".yml" (261) must not appear.
+        const ids = try tok.encode(allocator, "/opt/refract.yml");
+        defer allocator.free(ids);
+        try testing.expect(std.mem.indexOfScalar(u32, ids, 258) == null);
+        try testing.expect(std.mem.indexOfScalar(u32, ids, 261) == null);
+    }
+}
+
+test "C2-LOADER-7: live Qwen3.8-27B tokenizer.json CL100K exact token check when cached" {
+    const allocator = testing.allocator;
+    const cache_path = "zig-out/hf-cache/Qwen3.8-27B/tokenizer.json";
+
+    var tok = model.BpeTokenizer.openFile(allocator, std.Io.Dir.cwd(), testing.io, cache_path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer tok.deinit();
+
+    try testing.expect(tok.pre_tokenizer.cl100k_regex);
+    try testing.expect(tok.pre_tokenizer.include_marks);
+    try testing.expect(tok.pre_tokenizer.individual_digits);
+
+    const path_sample = "/opt/app/.config/demo/refract.yml";
+    const ids = try tok.encode(allocator, path_sample);
+    defer allocator.free(ids);
+    const ids_uncached = try tok.encodeUncached(allocator, path_sample);
+    defer allocator.free(ids_uncached);
+
+    try testing.expectEqualSlices(u32, ids_uncached, ids);
+    try testing.expect(std.mem.indexOfScalar(u32, ids, 84189) != null); // "/opt"
+    try testing.expect(std.mem.indexOfScalar(u32, ids, 10325) != null); // "/app"
+    try testing.expect(std.mem.indexOfScalar(u32, ids, 32814) != null); // ".yml"
+
+    const decoded = try tok.decode(allocator, ids);
+    defer allocator.free(decoded);
+    try testing.expectEqualStrings(path_sample, decoded);
+
+    const tool_sample = "<tool_call>\n<function=read>\n<parameter=path>\n/opt/app/.config/demo/refract.yml\n</parameter>\n</function>\n</tool_call>";
+    const tool_ids = try tok.encode(allocator, tool_sample);
+    defer allocator.free(tool_ids);
+    const tool_ids_uncached = try tok.encodeUncached(allocator, tool_sample);
+    defer allocator.free(tool_ids_uncached);
+    try testing.expectEqualSlices(u32, tool_ids_uncached, tool_ids);
+    try testing.expect(std.mem.indexOfScalar(u32, tool_ids, 84189) != null);
+    try testing.expect(std.mem.indexOfScalar(u32, tool_ids, 10325) != null);
+    try testing.expect(std.mem.indexOfScalar(u32, tool_ids, 32814) != null);
+
+    const tool_decoded = try tok.decodeWithOptions(allocator, tool_ids, .{ .skip_special_tokens = false });
+    defer allocator.free(tool_decoded);
+    try testing.expectEqualStrings(tool_sample, tool_decoded);
+}
