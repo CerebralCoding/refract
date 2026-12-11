@@ -270,6 +270,37 @@ pub fn build(b: *std.Build) void {
     const install_dflash2_metallib = b.addInstallFile(qwen38_dflash2_metallib, "share/refract/qwen38_dflash2.metallib");
     b.getInstallStep().dependOn(&install_dflash2_metallib.step);
 
+    // Compile kernels/qwen4_moe.metal -> qwen4_moe.air -> qwen4_moe.metallib via Xcode Metal toolchain.
+    // Use -fno-fast-math for strict FP32 parity against the Qwen4 FP64 CPU reference oracle.
+    const compile_qwen4_air = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        b.fmt("-std={s}", .{metal_std}),
+        metal_min_flag,
+        "-O2",
+        "-fno-fast-math",
+        "-c",
+    });
+    compile_qwen4_air.addFileArg(b.path("kernels/qwen4_moe.metal"));
+    compile_qwen4_air.addArg("-o");
+    const qwen4_moe_air = compile_qwen4_air.addOutputFileArg("qwen4_moe.air");
+
+    const link_qwen4_metallib = b.addSystemCommand(&.{
+        "xcrun",
+        "--toolchain",
+        "Metal",
+        "metal",
+        metal_min_flag,
+    });
+    link_qwen4_metallib.addFileArg(qwen4_moe_air);
+    link_qwen4_metallib.addArg("-o");
+    const qwen4_moe_metallib = link_qwen4_metallib.addOutputFileArg("qwen4_moe.metallib");
+
+    const install_qwen4_metallib = b.addInstallFile(qwen4_moe_metallib, "share/refract/qwen4_moe.metallib");
+    b.getInstallStep().dependOn(&install_qwen4_metallib.step);
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
@@ -375,6 +406,9 @@ pub fn build(b: *std.Build) void {
     refract_mod.addAnonymousImport("qwen38_dflash2_metallib", .{
         .root_source_file = qwen38_dflash2_metallib,
     });
+    refract_mod.addAnonymousImport("qwen4_moe_metallib", .{
+        .root_source_file = qwen4_moe_metallib,
+    });
 
     // CLI executable (`refract`).
     const exe_mod = b.createModule(.{
@@ -468,6 +502,7 @@ pub fn build(b: *std.Build) void {
     convert_vlm_step.dependOn(&convert_vlm_cmd.step);
 
     // `zig build test`
+    const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this substring");
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests/all.zig"),
         .target = target,
@@ -478,6 +513,7 @@ pub fn build(b: *std.Build) void {
     });
     const tests = b.addTest(.{
         .root_module = test_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
     });
     const run_tests = b.addRunArtifact(tests);
 

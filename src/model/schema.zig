@@ -15,6 +15,7 @@ pub const SHA256_SIZE: usize = 32;
 
 pub const ARCH_TAG: []const u8 = "photon-hierarchical";
 pub const ARCH_TAG_QWEN38_HYBRID: []const u8 = "qwen38-hybrid-photon";
+pub const ARCH_TAG_QWEN4_MOE: []const u8 = "qwen4-moe";
 pub const ARCH_TAG_FIELD_LEN: usize = 32;
 pub const SPEC_VERSION_FIELD_LEN: usize = 16;
 pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
@@ -22,6 +23,7 @@ pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
 pub const RfrtArchKind = enum {
     photon_hierarchical,
     qwen38_hybrid_photon,
+    qwen4_moe,
 };
 
 pub const MAX_LEVELS: usize = 8;
@@ -1422,6 +1424,7 @@ pub fn peekRfrtArchKind(header_bytes: []const u8) ModelIoError!RfrtArchKind {
     const field: *const [ARCH_TAG_FIELD_LEN]u8 = header_bytes[16..48];
     if (matchArchTag(field, ARCH_TAG)) return .photon_hierarchical;
     if (matchArchTag(field, ARCH_TAG_QWEN38_HYBRID)) return .qwen38_hybrid_photon;
+    if (matchArchTag(field, ARCH_TAG_QWEN4_MOE)) return .qwen4_moe;
     return error.UnsupportedArchitecture;
 }
 

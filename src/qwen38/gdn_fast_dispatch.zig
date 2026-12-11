@@ -203,6 +203,43 @@ pub const Qwen38FastKernelLib = struct {
         num_v_heads: usize,
         norm_eps: f32,
     ) MetalError!void {
+        return self.encodeGdnPrefillWy64Hd128F32WithGate(
+            enc,
+            qkv_conv,
+            z_in,
+            a_in,
+            b_in,
+            a_log,
+            dt_bias,
+            norm_w,
+            state,
+            out,
+            seq_len,
+            num_k_heads,
+            num_v_heads,
+            norm_eps,
+            0,
+        );
+    }
+
+    pub fn encodeGdnPrefillWy64Hd128F32WithGate(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
         if (seq_len == 0) return;
         const q_scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
         const params = GdnStepParams{
@@ -214,6 +251,7 @@ pub const Qwen38FastKernelLib = struct {
             .eps = 1e-6,
             .norm_eps = norm_eps,
             .q_scale = q_scale,
+            .gate_mode = gate_mode,
         };
         try enc.dispatchThreadgroups(
             &self.gdn_prefill_wy64_hd128_f32,

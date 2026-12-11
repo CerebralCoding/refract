@@ -52,6 +52,7 @@ pub const GdnStepParams = extern struct {
     eps: f32,
     norm_eps: f32,
     q_scale: f32,
+    gate_mode: u32 = 0, // 0 = silu (Qwen3.8), 1 = sigmoid (Qwen4)
 };
 
 pub const PartialRopeParams = extern struct {
@@ -248,7 +249,7 @@ pub const BlockSparseSdpaParams = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(GdnConvParams) == 16);
-    std.debug.assert(@sizeOf(GdnStepParams) == 32);
+    std.debug.assert(@sizeOf(GdnStepParams) == 36);
     std.debug.assert(@sizeOf(PartialRopeParams) == 48);
     std.debug.assert(@sizeOf(PartialMropeParams) == 64);
     std.debug.assert(@sizeOf(PartialRopeChunkedPrefixParams) == 32);
@@ -582,6 +583,49 @@ pub const Qwen38KernelLib = struct {
         norm_eps: f32,
         use_wy_prefill: bool,
     ) MetalError!void {
+        return self.encodeGdnStepOrPrefillWithGate(
+            enc,
+            qkv_conv,
+            z_in,
+            a_in,
+            b_in,
+            a_log,
+            dt_bias,
+            norm_w,
+            state,
+            out,
+            seq_len,
+            num_k_heads,
+            num_v_heads,
+            key_head_dim,
+            val_head_dim,
+            norm_eps,
+            use_wy_prefill,
+            0,
+        );
+    }
+
+    pub fn encodeGdnStepOrPrefillWithGate(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+        norm_eps: f32,
+        use_wy_prefill: bool,
+        gate_mode: u32,
+    ) MetalError!void {
         if (seq_len == 0) return;
         const q_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(key_head_dim)));
         const params = GdnStepParams{
@@ -593,6 +637,7 @@ pub const Qwen38KernelLib = struct {
             .eps = 1e-6,
             .norm_eps = norm_eps,
             .q_scale = q_scale,
+            .gate_mode = gate_mode,
         };
         const pipe: *const Pipeline = if (seq_len == 1)
             &self.gdn_step_f32

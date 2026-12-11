@@ -45,4 +45,5 @@ comptime {
     _ = @import("qwen38_exact_recall_test.zig");
     _ = @import("dflash2_suffix_test.zig");
     _ = @import("wsp_compiler_test.zig");
+    _ = @import("qwen4_test.zig");
 }

@@ -15,6 +15,7 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const auth_mod = @import("auth.zig");
 const metrics_mod = @import("metrics.zig");
 const q38p_backend = @import("q38p_backend.zig");
+const q4_backend = @import("q4_backend.zig");
 
 pub const DEFAULT_HOST = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
@@ -268,6 +269,7 @@ pub const RfrtBackend = struct {
 pub const ServeBackend = union(enum) {
     rfrt: RfrtBackend,
     q38p: *q38p_backend.Q38pServeEngine,
+    qwen4: *q4_backend.Qwen4ServeEngine,
 };
 
 /// Pure-Zig OpenAI-compatible HTTP/1.1 serving engine running a dedicated single GPU
@@ -387,6 +389,45 @@ pub const RefractServer = struct {
             .config = eff_config,
             .device = device,
             .backend = .{ .q38p = engine },
+            .tokenizer = tokenizer,
+            .vocab_table = vocab_table,
+            .specials = template.SpecialTokenIds.detect(tokenizer),
+            .created_ts = created_sec,
+            .auth = auth_state,
+            .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
+        };
+        return self;
+    }
+
+    pub fn initQwen4(
+        allocator: std.mem.Allocator,
+        io: Io,
+        device: *metal.Device,
+        engine: *q4_backend.Qwen4ServeEngine,
+        tokenizer: *const model.Tokenizer,
+        config: ServerConfig,
+    ) !*RefractServer {
+        const self = try allocator.create(RefractServer);
+        errdefer allocator.destroy(self);
+
+        var eff_config = config;
+        eff_config.max_context_tokens = @min(config.max_context_tokens, engine.maxContextTokens());
+
+        var auth_state = try auth_mod.AuthState.initFromConfig(allocator, Io.Dir.cwd(), io, eff_config.auth);
+        errdefer auth_state.deinit();
+
+        var vocab_table = try json_mask.VocabByteTable.init(allocator, tokenizer);
+        errdefer vocab_table.deinit();
+
+        const now_ts = Io.Timestamp.now(io, .real);
+        const created_sec: i64 = @intCast(@divFloor(now_ts.nanoseconds, std.time.ns_per_s));
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .config = eff_config,
+            .device = device,
+            .backend = .{ .qwen4 = engine },
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .specials = template.SpecialTokenIds.detect(tokenizer),
@@ -835,10 +876,12 @@ pub const RefractServer = struct {
         const quant_name: []const u8 = switch (self.backend) {
             .rfrt => |r| r.weights.precision.name(),
             .q38p => |eng| eng.quantName(),
+            .qwen4 => |eng| eng.quantName(),
         };
         const kv_quant_name: []const u8 = switch (self.backend) {
             .rfrt => self.config.kv_precision.name(),
             .q38p => |eng| eng.kvQuantName(),
+            .qwen4 => |eng| eng.kvQuantName(),
         };
         out.appendSlice(self.allocator, "{\"status\":\"ok\",\"model\":") catch return false;
         template.appendJsonQuotedString(&out, self.allocator, self.config.model_id) catch return false;
@@ -1507,7 +1550,7 @@ pub const RefractServer = struct {
                 .hier_gen
             else
                 .rec_gen,
-            .q38p => .rec_gen,
+            .q38p, .qwen4 => .rec_gen,
         };
 
         const job = self.allocator.create(GenerationJob) catch {
@@ -2299,6 +2342,9 @@ pub const RefractServer = struct {
 
                     extra_visual_ctx = total_vis_tokens -| q38p_imgs.items.len;
                 },
+                .qwen4 => {
+                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Qwen4 multimodal image inputs are not yet wired in serve mode");
+                },
             }
         }
 
@@ -2466,7 +2512,7 @@ pub const RefractServer = struct {
                 .hier_gen
             else
                 .rec_gen,
-            .q38p => .rec_gen,
+            .q38p, .qwen4 => .rec_gen,
         };
 
         var think_close_tokens: []u32 = &.{};
@@ -3102,7 +3148,8 @@ pub const RefractServer = struct {
     fn gpuWorkerMain(self: *RefractServer) void {
         switch (self.backend) {
             .rfrt => |r| self.gpuWorkerMainRfrt(r.kernels, r.weights, r.meta_stride),
-            .q38p => |eng| self.gpuWorkerMainQ38p(eng),
+            .q38p => |eng| self.gpuWorkerMainEngine(eng),
+            .qwen4 => |eng| self.gpuWorkerMainEngine(eng),
         }
     }
 
@@ -3111,8 +3158,8 @@ pub const RefractServer = struct {
         try job.pushToken(tok, lp);
     }
 
-    /// Dedicated single GPU worker thread for `Q38P` (`Qwen3.8-27B` / `Qwen3.5`) serving.
-    fn gpuWorkerMainQ38p(self: *RefractServer, engine: *q38p_backend.Q38pServeEngine) void {
+    /// Dedicated single GPU worker thread for `Q38P` (`Qwen3.8`/`Qwen3.5`) and `Qwen4-MoE` serving.
+    fn gpuWorkerMainEngine(self: *RefractServer, engine: anytype) void {
         var pending: std.ArrayList(*GenerationJob) = .empty;
         defer pending.deinit(self.allocator);
 
@@ -3139,7 +3186,7 @@ pub const RefractServer = struct {
                 for (pending.items) |job| job.markFailed("Server shutting down");
                 pending.clearRetainingCapacity();
                 self.worker_pending_count.store(0, .release);
-                self.updateHealthQ38p(0, 0, total_served, engine);
+                self.updateHealthEngine(0, 0, total_served, engine);
                 break;
             }
 
@@ -3150,11 +3197,11 @@ pub const RefractServer = struct {
 
             if (job.cancel_requested.load(.acquire)) {
                 job.markDone(.cancelled, 0);
-                self.updateHealthQ38p(0, pending.items.len, total_served, engine);
+                self.updateHealthEngine(0, pending.items.len, total_served, engine);
                 continue;
             }
 
-            self.updateHealthQ38p(1, pending.items.len, total_served, engine);
+            self.updateHealthEngine(1, pending.items.len, total_served, engine);
 
             const res = engine.runRequest(.{
                 .prompt = job.prompt,
@@ -3188,20 +3235,20 @@ pub const RefractServer = struct {
                     error.ContextLengthExceeded => job.markFailedWithStatusAndCode(.bad_request, "context_length_exceeded", "This model's maximum context length was exceeded."),
                     error.InvalidTokenId => job.markFailedWithStatus(.bad_request, "Prompt contains token ID out of model vocabulary range"),
                     error.ImageCountMismatch, error.InvalidImageGrid, error.EmbeddingSizeMismatch => job.markFailedWithStatus(.bad_request, "Invalid multimodal image input"),
-                    else => job.markFailedWithStatus(.internal_server_error, "Q38P inference failed"),
+                    else => job.markFailedWithStatus(.internal_server_error, "Inference failed"),
                 }
             }
 
-            self.updateHealthQ38p(0, pending.items.len, total_served, engine);
+            self.updateHealthEngine(0, pending.items.len, total_served, engine);
         }
     }
 
-    fn updateHealthQ38p(
+    fn updateHealthEngine(
         self: *RefractServer,
         active_count: usize,
         queued_pending: usize,
         total_served: u64,
-        engine: *const q38p_backend.Q38pServeEngine,
+        engine: anytype,
     ) void {
         const st = engine.statsSnapshot();
         self.stats_mutex.lockUncancelable(self.io);

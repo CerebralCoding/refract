@@ -36,6 +36,7 @@ pub const DType = enum {
     i8,
     u8,
     i32,
+    u32,
     i64,
 
     pub fn fromSafetensorsName(text: []const u8) SafetensorsError!DType {
@@ -45,6 +46,7 @@ pub const DType = enum {
         if (std.mem.eql(u8, text, "I8")) return .i8;
         if (std.mem.eql(u8, text, "U8")) return .u8;
         if (std.mem.eql(u8, text, "I32")) return .i32;
+        if (std.mem.eql(u8, text, "U32")) return .u32;
         if (std.mem.eql(u8, text, "I64")) return .i64;
         return error.UnsupportedDType;
     }
@@ -57,6 +59,7 @@ pub const DType = enum {
             .i8 => "I8",
             .u8 => "U8",
             .i32 => "I32",
+            .u32 => "U32",
             .i64 => "I64",
         };
     }
@@ -65,7 +68,7 @@ pub const DType = enum {
         return switch (self) {
             .i8, .u8 => 1,
             .f16, .bf16 => 2,
-            .f32, .i32 => 4,
+            .f32, .i32, .u32 => 4,
             .i64 => 8,
         };
     }
@@ -375,7 +378,7 @@ pub const SafetensorsFile = struct {
                     out_f32[i] = @floatCast(h);
                 }
             },
-            .i8, .u8, .i32, .i64 => return error.UnsupportedConversion,
+            .i8, .u8, .i32, .u32, .i64 => return error.UnsupportedConversion,
         }
     }
 };

@@ -29,6 +29,7 @@ struct GdnStepParams {
     float eps;
     float norm_eps;
     float q_scale;
+    uint gate_mode; // 0 = silu (Qwen3.8), 1 = sigmoid (Qwen4)
 };
 
 struct PartialRopeParams {
@@ -309,8 +310,8 @@ kernel void qwen38_gdn_step_f32(
     for (uint j = lid; j < d_v; j += tg_size) {
         const float o_j = (idx < 4u) ? o_reg[idx] : out_h[j];
         const float z_j = z_ptr[j];
-        const float silu_z = z_j / (1.0f + exp(-z_j));
-        out_h[j] = (o_j * inv_rms * norm_w[j]) * silu_z;
+        const float gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-z_j))) : (z_j / (1.0f + exp(-z_j)));
+        out_h[j] = (o_j * inv_rms * norm_w[j]) * gate_z;
         idx += 1u;
     }
 }
@@ -444,8 +445,8 @@ kernel void qwen38_gdn_prefill_f32(
         for (uint j = lid; j < d_v; j += tg_size) {
             const float o_j = (idx < 4u) ? o_reg[idx] : out_h[j];
             const float z_j = z_ptr[j];
-            const float silu_z = z_j / (1.0f + exp(-z_j));
-            out_h[j] = (o_j * inv_rms * norm_w[j]) * silu_z;
+            const float gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-z_j))) : (z_j / (1.0f + exp(-z_j)));
+            out_h[j] = (o_j * inv_rms * norm_w[j]) * gate_z;
             idx += 1u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -738,8 +739,8 @@ static inline void qwen38_gdn_prefill_wy_hd128_impl(
             const uint t = c0 + r;
             const ulong out_off = (ulong)t * (ulong)val_dim + (ulong)(h_v * 128u);
             const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-            const float4 silu_z = zv / (1.0f + exp(-zv));
-            const float4 res = (ov * inv_rms * nw4) * silu_z;
+            const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+            const float4 res = (ov * inv_rms * nw4) * gate_z;
             store_gdn_vec4(out + out_off, simd_lane, res);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1012,8 +1013,8 @@ static inline void qwen38_gdn_prefill_wy_generic_impl(
             if (lid < d_v) {
                 const uint t = c0 + r;
                 const float z_j = z_in[(ulong)t * (ulong)val_dim + h_v * d_v + lid];
-                const float silu_z = z_j / (1.0f + exp(-z_j));
-                const float res = (o_j * inv_rms * norm_w[lid]) * silu_z;
+                const float gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-z_j))) : (z_j / (1.0f + exp(-z_j)));
+                const float res = (o_j * inv_rms * norm_w[lid]) * gate_z;
                 out[(ulong)t * (ulong)val_dim + h_v * d_v + lid] = (OutT)res;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4135,8 +4136,8 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
                     const float inv_rms = rsqrt(tot_o_sq * (1.0f / 128.0f) + p.norm_eps);
                     const ulong out_off = (ulong)(c0 + r) * (ulong)val_dim + (ulong)(h_v * 128u);
                     const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-                    const float4 silu_z = zv / (1.0f + exp(-zv));
-                    const float4 res = (ov * inv_rms * nw4) * silu_z;
+                    const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+                    const float4 res = (ov * inv_rms * nw4) * gate_z;
                     store_gdn_vec4(out + out_off, simd_lane, res);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4624,8 +4625,8 @@ static inline void qwen38_gdn_prefill_wy64_hd128_impl(
                 const float inv_rms = rsqrt(tot_o_sq * (1.0f / 128.0f) + p.norm_eps);
                 const ulong out_off = (ulong)(c0 + r) * (ulong)val_dim + (ulong)(h_v * 128u);
                 const float4 zv = reinterpret_cast<device const float4*>(z_in + out_off)[simd_lane];
-                const float4 silu_z = zv / (1.0f + exp(-zv));
-                const float4 res = (ov * inv_rms * nw4) * silu_z;
+                const float4 gate_z = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+                const float4 res = (ov * inv_rms * nw4) * gate_z;
                 store_gdn_vec4(out + out_off, simd_lane, res);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
