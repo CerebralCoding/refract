@@ -8,6 +8,7 @@ const config_mod = @import("config.zig");
 const gdn_metal = @import("gdn_metal.zig");
 const hybrid_photon = @import("hybrid_photon.zig");
 const q38p_io = @import("q38p_io.zig");
+const dflash2 = @import("dflash2.zig");
 
 const Device = metal.Device;
 const Buffer = metal.Buffer;
@@ -36,6 +37,10 @@ pub const ConvertOptions = struct {
     embed_f16: bool = true,
     include_coarse_enc_layers: bool = true,
     is_synthetic_fixture: bool = false,
+    /// Automatically embeds all `model.visual.*` tensors as FP16 weights + FP32 norms/biases when present.
+    include_vision: bool = true,
+    /// Optional HF DFlash-2 drafter directory (`config.json` + safetensors) to embed as `dflash2.*` tensors.
+    draft_dir: ?[]const u8 = null,
     /// `null` automatically enables native on-disk `hint8_b256` whenever `canUseHint8Backbone(&cfg)` holds.
     use_hint8: ?bool = null,
     /// When true (with `hint8_b256` enabled and `calib_tokens > 0`), uses streaming 1-layer-at-a-time
@@ -60,6 +65,12 @@ pub const ConversionReport = struct {
     embed_f16: bool,
     use_hint8: bool,
     use_gptq: bool,
+    embedded_vision: bool = false,
+    vision_tensors: usize = 0,
+    vision_bytes: u64 = 0,
+    embedded_drafter: bool = false,
+    drafter_tensors: usize = 0,
+    drafter_bytes: u64 = 0,
     calib_tokens: usize,
     selected_coarse_layers: [16]u32,
     selected_coarse_count: usize,
@@ -829,6 +840,235 @@ fn streamF32Tensor(
     try writer.writeF32Tensor(dst_name, data);
 }
 
+/// Streams an arbitrary BF16/F16/F32 tensor from safetensors -> `.f16` on disk in bounded chunks
+/// (`<= 16 MiB` host scratch), avoiding full-tensor host expansion for large vision/drafter matrices.
+fn streamF16TensorChunked(
+    allocator: std.mem.Allocator,
+    st: *const StreamingSafetensors,
+    src_name: []const u8,
+    writer: *q38p_io.Q38pStreamWriter,
+    dst_name: []const u8,
+    total_elems: usize,
+) ConvertError!void {
+    const chunk_elems: usize = @min(total_elems, @as(usize, 4 * 1024 * 1024));
+    const f32_buf = try allocator.alloc(f32, chunk_elems);
+    defer allocator.free(f32_buf);
+    const f16_buf = try allocator.alloc(u16, chunk_elems);
+    defer allocator.free(f16_buf);
+
+    var done: usize = 0;
+    while (done < total_elems) {
+        const take: usize = @min(chunk_elems, total_elems - done);
+        try st.readTensorSliceAsF32(src_name, done, f32_buf[0..take]);
+        try q38p_io.f32SliceToF16Bits(f32_buf[0..take], f16_buf[0..take]);
+        try writer.writeTensorChunk(dst_name, std.mem.sliceAsBytes(f16_buf[0..take]));
+        done += take;
+    }
+}
+
+fn checkStShape1d(st: *const StreamingSafetensors, name: []const u8, d0: usize) ConvertError!void {
+    const loc = st.findTensor(name) orelse return error.MissingTensor;
+    if (loc.shape.len != 1 or loc.shape[0] != d0) return error.TensorShapeMismatch;
+}
+
+fn checkStShape2d(st: *const StreamingSafetensors, name: []const u8, d0: usize, d1: usize) ConvertError!void {
+    const loc = st.findTensor(name) orelse return error.MissingTensor;
+    if (loc.shape.len != 2 or loc.shape[0] != d0 or loc.shape[1] != d1) return error.TensorShapeMismatch;
+}
+
+fn checkStShape3d(st: *const StreamingSafetensors, name: []const u8, d0: usize, d1: usize, d2: usize) ConvertError!void {
+    const loc = st.findTensor(name) orelse return error.MissingTensor;
+    if (loc.shape.len != 3 or loc.shape[0] != d0 or loc.shape[1] != d1 or loc.shape[2] != d2) return error.TensorShapeMismatch;
+}
+
+fn validateVisionSafetensors(
+    st: *const StreamingSafetensors,
+    meta: config_mod.VisionMetadata,
+    vis_prefix: []const u8,
+) ConvertError!void {
+    try meta.validate();
+    const d = meta.hidden_size;
+    const ff = meta.intermediate_size;
+    const merged_d = meta.mergedHiddenSize();
+    const out_d = meta.out_hidden_size;
+    const patch_in = meta.patchInputDim();
+
+    var nb: [256]u8 = undefined;
+    const patch_w_name = std.fmt.bufPrint(&nb, "{s}patch_embed.proj.weight", .{vis_prefix}) catch return error.InvalidConfig;
+    const patch_w = st.findTensor(patch_w_name) orelse return error.MissingTensor;
+    const valid_patch_shape = (patch_w.shape.len == 5 and
+        patch_w.shape[0] == d and
+        patch_w.shape[1] == meta.in_channels and
+        patch_w.shape[2] == meta.temporal_patch_size and
+        patch_w.shape[3] == meta.patch_size and
+        patch_w.shape[4] == meta.patch_size) or
+        (patch_w.shape.len == 2 and patch_w.shape[0] == d and patch_w.shape[1] == patch_in);
+    if (!valid_patch_shape) return error.TensorShapeMismatch;
+
+    try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}patch_embed.proj.bias", .{vis_prefix}) catch return error.InvalidConfig, d);
+    try checkStShape2d(st, std.fmt.bufPrint(&nb, "{s}pos_embed.weight", .{vis_prefix}) catch return error.InvalidConfig, meta.num_position_embeddings, d);
+
+    for (0..meta.depth) |bi| {
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.norm1.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, d);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.norm1.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.attn.qkv.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, 3 * d, d);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.attn.qkv.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, 3 * d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.attn.proj.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, d, d);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.attn.proj.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, d);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.norm2.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, d);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.norm2.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.mlp.linear_fc1.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, ff, d);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.mlp.linear_fc1.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, ff);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.mlp.linear_fc2.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, d, ff);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}blocks.{d}.mlp.linear_fc2.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, d);
+    }
+
+    try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}merger.norm.weight", .{vis_prefix}) catch return error.InvalidConfig, d);
+    try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}merger.norm.bias", .{vis_prefix}) catch return error.InvalidConfig, d);
+    try checkStShape2d(st, std.fmt.bufPrint(&nb, "{s}merger.linear_fc1.weight", .{vis_prefix}) catch return error.InvalidConfig, merged_d, merged_d);
+    try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}merger.linear_fc1.bias", .{vis_prefix}) catch return error.InvalidConfig, merged_d);
+    try checkStShape2d(st, std.fmt.bufPrint(&nb, "{s}merger.linear_fc2.weight", .{vis_prefix}) catch return error.InvalidConfig, out_d, merged_d);
+    try checkStShape1d(st, std.fmt.bufPrint(&nb, "{s}merger.linear_fc2.bias", .{vis_prefix}) catch return error.InvalidConfig, out_d);
+}
+
+fn validateDFlash2Safetensors(
+    st: *const StreamingSafetensors,
+    df_cfg: dflash2.DFlash2Config,
+) ConvertError!void {
+    try df_cfg.validate();
+    const d = df_cfg.hidden_size;
+    const ff = df_cfg.intermediate_size;
+    const q_dim = df_cfg.qDim();
+    const kv_dim = df_cfg.kvDim();
+    const hd = df_cfg.head_dim;
+    const r = df_cfg.selector_rank;
+    const cproj = df_cfg.convProjOutDim();
+
+    try checkStShape2d(st, "fc.weight", d, df_cfg.fcInDim());
+    try checkStShape1d(st, "hidden_norm.weight", d);
+    try checkStShape1d(st, "norm.weight", d);
+    try checkStShape2d(st, "candidate_selector.hidden_projection.weight", r, d);
+    try checkStShape2d(st, "candidate_selector.predecessor_codebook", df_cfg.vocab_size, r);
+    try checkStShape2d(st, "candidate_selector.successor_codebook", df_cfg.vocab_size, r);
+
+    var nb: [256]u8 = undefined;
+    for (0..df_cfg.num_hidden_layers) |li| {
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidConfig, d);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidConfig, d);
+        try checkStShape3d(st, std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{li}) catch return error.InvalidConfig, 2, 2, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}) catch return error.InvalidConfig, cproj, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.InvalidConfig, q_dim, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.InvalidConfig, kv_dim, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.InvalidConfig, kv_dim, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.InvalidConfig, d, q_dim);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidConfig, hd);
+        try checkStShape1d(st, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidConfig, hd);
+        try checkStShape3d(st, std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{li}) catch return error.InvalidConfig, 2, 2, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch return error.InvalidConfig, cproj, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidConfig, ff, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidConfig, ff, d);
+        try checkStShape2d(st, std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidConfig, d, ff);
+    }
+}
+
+fn streamVisionToWriter(
+    allocator: std.mem.Allocator,
+    st: *const StreamingSafetensors,
+    meta: config_mod.VisionMetadata,
+    vis_prefix: []const u8,
+    writer: *q38p_io.Q38pStreamWriter,
+) ConvertError!struct { tensors: usize, bytes: u64 } {
+    const d = meta.hidden_size;
+    const ff = meta.intermediate_size;
+    const merged_d = meta.mergedHiddenSize();
+    const out_d = meta.out_hidden_size;
+    const patch_in = meta.patchInputDim();
+
+    const start_idx = writer.next_tensor_idx;
+    var snb: [256]u8 = undefined;
+    var dnb: [80]u8 = undefined;
+
+    try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}patch_embed.proj.weight", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.patch_embed.proj.weight", d * patch_in);
+    try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}patch_embed.proj.bias", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.patch_embed.proj.bias", d, false);
+    try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}pos_embed.weight", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.pos_embed.weight", meta.num_position_embeddings * d);
+
+    for (0..meta.depth) |bi| {
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.norm1.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.norm1.weight", .{bi}) catch return error.CorruptTensorTable, d, false);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.norm1.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.norm1.bias", .{bi}) catch return error.CorruptTensorTable, d, false);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.attn.qkv.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.attn.qkv.weight", .{bi}) catch return error.CorruptTensorTable, 3 * d * d);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.attn.qkv.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.attn.qkv.bias", .{bi}) catch return error.CorruptTensorTable, 3 * d, false);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.attn.proj.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.attn.proj.weight", .{bi}) catch return error.CorruptTensorTable, d * d);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.attn.proj.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.attn.proj.bias", .{bi}) catch return error.CorruptTensorTable, d, false);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.norm2.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.norm2.weight", .{bi}) catch return error.CorruptTensorTable, d, false);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.norm2.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.norm2.bias", .{bi}) catch return error.CorruptTensorTable, d, false);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.mlp.linear_fc1.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{bi}) catch return error.CorruptTensorTable, ff * d);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.mlp.linear_fc1.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{bi}) catch return error.CorruptTensorTable, ff, false);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.mlp.linear_fc2.weight", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{bi}) catch return error.CorruptTensorTable, d * ff);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}blocks.{d}.mlp.linear_fc2.bias", .{ vis_prefix, bi }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{bi}) catch return error.CorruptTensorTable, d, false);
+    }
+
+    try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}merger.norm.weight", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.merger.norm.weight", d, false);
+    try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}merger.norm.bias", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.merger.norm.bias", d, false);
+    try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}merger.linear_fc1.weight", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.merger.linear_fc1.weight", merged_d * merged_d);
+    try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}merger.linear_fc1.bias", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.merger.linear_fc1.bias", merged_d, false);
+    try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "{s}merger.linear_fc2.weight", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.merger.linear_fc2.weight", out_d * merged_d);
+    try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "{s}merger.linear_fc2.bias", .{vis_prefix}) catch return error.InvalidConfig, writer, "model.visual.merger.linear_fc2.bias", out_d, false);
+
+    const end_idx = writer.next_tensor_idx;
+    var bytes: u64 = 0;
+    for (writer.entries.items[start_idx..end_idx]) |*e| bytes += e.byte_len;
+    return .{ .tensors = end_idx - start_idx, .bytes = bytes };
+}
+
+fn streamDFlash2ToWriter(
+    allocator: std.mem.Allocator,
+    st: *const StreamingSafetensors,
+    df_cfg: dflash2.DFlash2Config,
+    writer: *q38p_io.Q38pStreamWriter,
+) ConvertError!struct { tensors: usize, bytes: u64 } {
+    const d = df_cfg.hidden_size;
+    const ff = df_cfg.intermediate_size;
+    const q_dim = df_cfg.qDim();
+    const kv_dim = df_cfg.kvDim();
+    const hd = df_cfg.head_dim;
+    const r = df_cfg.selector_rank;
+    const cproj = df_cfg.convProjOutDim();
+
+    const start_idx = writer.next_tensor_idx;
+    var snb: [256]u8 = undefined;
+    var dnb: [80]u8 = undefined;
+
+    try streamF16TensorChunked(allocator, st, "fc.weight", writer, "dflash2.fc.weight", d * df_cfg.fcInDim());
+    try streamF32Tensor(allocator, st, "hidden_norm.weight", writer, "dflash2.hidden_norm.weight", d, false);
+    try streamF32Tensor(allocator, st, "norm.weight", writer, "dflash2.norm.weight", d, false);
+    try streamF16TensorChunked(allocator, st, "candidate_selector.hidden_projection.weight", writer, "dflash2.candidate_selector.hidden_projection.weight", r * d);
+    try streamF16TensorChunked(allocator, st, "candidate_selector.predecessor_codebook", writer, "dflash2.candidate_selector.predecessor_codebook", df_cfg.vocab_size * r);
+    try streamF16TensorChunked(allocator, st, "candidate_selector.successor_codebook", writer, "dflash2.candidate_selector.successor_codebook", df_cfg.vocab_size * r);
+
+    for (0..df_cfg.num_hidden_layers) |li| {
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.input_layernorm.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.input_layernorm.weight", .{li}) catch return error.CorruptTensorTable, d, false);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.CorruptTensorTable, d, false);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.attention_conv.base_kernel", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.attention_conv.base_kernel", .{li}) catch return error.CorruptTensorTable, 4 * d, false);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.attention_conv.kernel_projection.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.attention_conv.kernel_projection.weight", .{li}) catch return error.CorruptTensorTable, cproj * d);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.CorruptTensorTable, q_dim * d);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.CorruptTensorTable, kv_dim * d);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.CorruptTensorTable, kv_dim * d);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.CorruptTensorTable, d * q_dim);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.CorruptTensorTable, hd, false);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.CorruptTensorTable, hd, false);
+        try streamF32Tensor(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.mlp_conv.base_kernel", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.mlp_conv.base_kernel", .{li}) catch return error.CorruptTensorTable, 4 * d, false);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch return error.CorruptTensorTable, cproj * d);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.CorruptTensorTable, ff * d);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.mlp.up_proj.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.CorruptTensorTable, ff * d);
+        try streamF16TensorChunked(allocator, st, std.fmt.bufPrint(&snb, "layers.{d}.mlp.down_proj.weight", .{li}) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "dflash2.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.CorruptTensorTable, d * ff);
+    }
+
+    const end_idx = writer.next_tensor_idx;
+    var bytes: u64 = 0;
+    for (writer.entries.items[start_idx..end_idx]) |*e| bytes += e.byte_len;
+    return .{ .tensors = end_idx - start_idx, .bytes = bytes };
+}
+
 /// Streams a huge 2D table `[rows, cols]` (`embed_tokens` or `lm_head`) row-by-row in `4096`-row chunks
 /// so peak host RAM stays `< 100 MiB` even for `248,320 x 5,120`!
 fn streamEmbedTable(
@@ -852,7 +1092,7 @@ fn streamEmbedTable(
         const elems = take_rows * cols;
         try st.readTensorSliceAsF32(src_name, r0 * cols, f32_buf[0..elems]);
         if (as_f16) {
-            q38p_io.f32SliceToF16Bits(f32_buf[0..elems], f16_buf[0..elems]);
+            try q38p_io.f32SliceToF16Bits(f32_buf[0..elems], f16_buf[0..elems]);
             try writer.writeTensorChunk("embed_tokens", std.mem.sliceAsBytes(f16_buf[0..elems]));
         } else {
             try writer.writeTensorChunk("embed_tokens", std.mem.sliceAsBytes(f32_buf[0..elems]));
@@ -1540,6 +1780,54 @@ pub fn convertQwen38Streaming(
 
     const has_mtp = (st.findTensor("mtp.fc.weight") != null);
 
+    // Detect & pre-validate embedded Vision Tower when enabled and present in teacher_dir
+    var embed_vision = false;
+    var vis_prefix: []const u8 = "model.visual.";
+    if (opts.include_vision and cfg.vision.isEnabled()) {
+        if (st.findTensor("model.visual.patch_embed.proj.weight") != null) {
+            vis_prefix = "model.visual.";
+            embed_vision = true;
+        } else if (st.findTensor("visual.patch_embed.proj.weight") != null) {
+            vis_prefix = "visual.";
+            embed_vision = true;
+        } else {
+            for (st.locs) |loc| {
+                if (std.mem.startsWith(u8, loc.name, "model.visual.") or std.mem.startsWith(u8, loc.name, "visual.")) {
+                    return error.MissingTensor;
+                }
+            }
+        }
+        if (embed_vision) {
+            try validateVisionSafetensors(&st, cfg.vision, vis_prefix);
+        }
+    }
+
+    // Open & pre-validate optional DFlash-2 drafter directory (`--draft-dir`)
+    var df_cfg_opt: ?dflash2.DFlash2Config = null;
+    var df_st_opt: ?StreamingSafetensors = null;
+    defer if (df_st_opt) |*dst| dst.deinit();
+    if (opts.draft_dir) |draft_dir| {
+        var d_dir = try Io.Dir.cwd().openDir(io, draft_dir, .{});
+        defer d_dir.close(io);
+        const df_cfg_bytes = try d_dir.readFileAlloc(io, "config.json", allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(df_cfg_bytes);
+        const df_cfg = try dflash2.DFlash2Config.parseFromConfigJson(allocator, df_cfg_bytes);
+        if (df_cfg.vocab_size != cfg.vocab_size or
+            df_cfg.hidden_size != cfg.hidden_size or
+            df_cfg.num_target_layers != cfg.num_hidden_layers)
+        {
+            return error.InvalidConfig;
+        }
+        for (df_cfg.targetLayers()) |tid| {
+            if (tid >= cfg.num_hidden_layers) return error.InvalidConfig;
+        }
+        var df_st = try StreamingSafetensors.openDirPath(allocator, io, draft_dir);
+        errdefer df_st.deinit();
+        try validateDFlash2Safetensors(&df_st, df_cfg);
+        df_cfg_opt = df_cfg;
+        df_st_opt = df_st;
+    }
+
     const hcfg = Qwen38HybridPhotonConfig{
         .swa_window = opts.swa_window,
         .coarse_chunk_size = opts.coarse_chunk_size,
@@ -1601,7 +1889,20 @@ pub fn convertQwen38Streaming(
     );
     defer writer.deinit();
 
+    if (embed_vision) {
+        try writer.setVisionConfig(&cfg);
+    }
+    if (df_cfg_opt) |df_cfg| {
+        try writer.setDFlash2Config(df_cfg);
+    }
+
     try q38p_io.registerCanonicalSpecs(&writer, &cfg, hcfg, opts.embed_f16, true, num_coarse_enc_write, has_mtp, use_hint8);
+    if (embed_vision) {
+        try q38p_io.registerVisionSpecs(&writer, cfg.vision, .f16);
+    }
+    if (df_cfg_opt) |df_cfg| {
+        try q38p_io.registerDFlash2Specs(&writer, df_cfg, .f16);
+    }
     try writer.beginData();
 
     const d = cfg.hidden_size;
@@ -1717,6 +2018,24 @@ pub fn convertQwen38Streaming(
         try streamAndQuantizeLinear(allocator, &st, "mtp.layers.0.mlp.down_proj.weight", &writer, "mtp.L0.mlp_down", d, ff);
     }
 
+    // 3e. Stream embedded FP16 Vision Tower (`model.visual.*`) when present
+    var vision_tensors: usize = 0;
+    var vision_bytes: u64 = 0;
+    if (embed_vision) {
+        const vis_rep = try streamVisionToWriter(allocator, &st, cfg.vision, vis_prefix, &writer);
+        vision_tensors = vis_rep.tensors;
+        vision_bytes = vis_rep.bytes;
+    }
+
+    // 3f. Stream embedded FP16 DFlash-2 Drafter (`dflash2.*`) when `--draft-dir` was provided
+    var drafter_tensors: usize = 0;
+    var drafter_bytes: u64 = 0;
+    if (df_cfg_opt) |df_cfg| {
+        const df_rep = try streamDFlash2ToWriter(allocator, &df_st_opt.?, df_cfg, &writer);
+        drafter_tensors = df_rep.tensors;
+        drafter_bytes = df_rep.bytes;
+    }
+
     const summary = try writer.finish();
     const t2_ns = metal.profiler.hostTimeNs();
 
@@ -1728,6 +2047,12 @@ pub fn convertQwen38Streaming(
         .embed_f16 = opts.embed_f16,
         .use_hint8 = use_hint8,
         .use_gptq = effective_gptq,
+        .embedded_vision = embed_vision,
+        .vision_tensors = vision_tensors,
+        .vision_bytes = vision_bytes,
+        .embedded_drafter = (df_cfg_opt != null),
+        .drafter_tensors = drafter_tensors,
+        .drafter_bytes = drafter_bytes,
         .calib_tokens = opts.calib_tokens,
         .selected_coarse_layers = selected_coarse,
         .selected_coarse_count = selected_count,

@@ -6,6 +6,8 @@ const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
 const gdn_metal = @import("gdn_metal.zig");
 const hybrid_photon = @import("hybrid_photon.zig");
+const vision_mod = @import("vision.zig");
+const dflash2 = @import("dflash2.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Device = metal.Device;
@@ -35,8 +37,8 @@ const HybridCoarseMetalWeights = hybrid_photon.HybridCoarseMetalWeights;
 
 pub const Q38P_FORMAT_VERSION: u32 = model.FORMAT_VERSION;
 pub const Q38P_ALIGN: u64 = 64;
-pub const Q38P_META_BYTES: usize = 256;
-pub const Q38P_HEADER_BYTES: usize = model.FIXED_HEADER_SIZE + Q38P_META_BYTES; // 128 + 256 = 384
+pub const Q38P_META_BYTES: usize = 512;
+pub const Q38P_HEADER_BYTES: usize = model.FIXED_HEADER_SIZE + Q38P_META_BYTES; // 128 + 512 = 640
 pub const Q38P_SPEC_VERSION: []const u8 = "qwen38-photon-1";
 pub const Q38P_ENTRY_BYTES: usize = 128;
 pub const Q38P_TRAILER_BYTES: usize = 32;
@@ -49,13 +51,17 @@ pub const FLAG_Q38P_HAS_HYBRID_COARSE: u32 = 1 << 2;
 pub const FLAG_Q38P_EMBED_F16: u32 = 1 << 3;
 pub const FLAG_Q38P_TIED_EMBEDDINGS: u32 = 1 << 4;
 pub const FLAG_Q38P_HAS_HINT8_WEIGHTS: u32 = model.FLAG_HAS_HINT8_WEIGHTS; // 1 << 5
+pub const FLAG_Q38P_HAS_VISION: u32 = 1 << 6;
+pub const FLAG_Q38P_HAS_DRAFTER: u32 = 1 << 7;
 pub const Q38P_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q38P_SYNTHETIC_FIXTURE |
     FLAG_Q38P_HAS_MTP |
     FLAG_Q38P_HAS_HYBRID_COARSE |
     FLAG_Q38P_EMBED_F16 |
     FLAG_Q38P_TIED_EMBEDDINGS |
-    FLAG_Q38P_HAS_HINT8_WEIGHTS;
+    FLAG_Q38P_HAS_HINT8_WEIGHTS |
+    FLAG_Q38P_HAS_VISION |
+    FLAG_Q38P_HAS_DRAFTER;
 
 /// Returns true iff every backbone linear input dimension (`D`, `ff`, `val_dim`, `q_dim`) is
 /// a non-zero multiple of `core.quant.HINT8_BLOCK_SIZE` (256), enabling direct on-disk `hint8_b256`.
@@ -82,10 +88,13 @@ pub const Q38pError = error{
     ChecksumMismatch,
     WriteOrderViolation,
     ByteSizeOverflow,
+    NonFiniteWeight,
 };
 
 pub const Error = Q38pError ||
     config_mod.Qwen38Error ||
+    vision_mod.VisionError ||
+    dflash2.DFlash2Error ||
     MetalError ||
     CoreError ||
     std.mem.Allocator.Error ||
@@ -189,6 +198,45 @@ pub const Q38pHeader = struct {
     num_tensors: u32,
     selected_coarse_count: u32,
     selected_coarse_layers: [16]u32 = @splat(0),
+
+    // Embedded Vision Tower + 3D M-RoPE metadata (zeroed when !hasVision())
+    vision_depth: u32 = 0,
+    vision_hidden_size: u32 = 0,
+    vision_intermediate_size: u32 = 0,
+    vision_num_heads: u32 = 0,
+    vision_in_channels: u32 = 0,
+    vision_patch_size: u32 = 0,
+    vision_temporal_patch_size: u32 = 0,
+    vision_spatial_merge_size: u32 = 0,
+    vision_num_position_embeddings: u32 = 0,
+    vision_out_hidden_size: u32 = 0,
+    vision_start_token_id: u32 = 0,
+    vision_end_token_id: u32 = 0,
+    image_token_id: u32 = 0,
+    video_token_id: u32 = 0,
+    mrope_section: [3]u32 = .{ 0, 0, 0 },
+    mrope_interleaved: u32 = 0,
+
+    // Embedded DFlash-2 Drafter metadata (zeroed when !hasDrafter())
+    dflash2_hidden_size: u32 = 0,
+    dflash2_intermediate_size: u32 = 0,
+    dflash2_num_hidden_layers: u32 = 0,
+    dflash2_num_attention_heads: u32 = 0,
+    dflash2_num_key_value_heads: u32 = 0,
+    dflash2_head_dim: u32 = 0,
+    dflash2_rms_norm_eps: f32 = 0.0,
+    dflash2_rope_theta: f32 = 0.0,
+    dflash2_sliding_window: u32 = 0,
+    dflash2_num_target_layers: u32 = 0,
+    dflash2_block_size: u32 = 0,
+    dflash2_conv_group_size: u32 = 0,
+    dflash2_conv_kernel_size: u32 = 0,
+    dflash2_mask_token_id: u32 = 0,
+    dflash2_selector_rank: u32 = 0,
+    dflash2_selector_top_k: u32 = 0,
+    dflash2_num_target_taps: u32 = 0,
+    dflash2_target_layer_ids: [8]u32 = @splat(0),
+
     table_offset: u64,
     data_offset: u64,
     total_data_bytes: u64,
@@ -217,6 +265,61 @@ pub const Q38pHeader = struct {
         return (self.flags & FLAG_Q38P_HAS_HINT8_WEIGHTS) != 0;
     }
 
+    pub fn hasVision(self: Q38pHeader) bool {
+        return (self.flags & FLAG_Q38P_HAS_VISION) != 0;
+    }
+
+    pub fn hasDrafter(self: Q38pHeader) bool {
+        return (self.flags & FLAG_Q38P_HAS_DRAFTER) != 0;
+    }
+
+    pub fn toVisionMetadata(self: Q38pHeader) config_mod.VisionMetadata {
+        if (!self.hasVision()) return .{};
+        return .{
+            .depth = self.vision_depth,
+            .hidden_size = self.vision_hidden_size,
+            .intermediate_size = self.vision_intermediate_size,
+            .num_heads = self.vision_num_heads,
+            .in_channels = self.vision_in_channels,
+            .patch_size = self.vision_patch_size,
+            .temporal_patch_size = self.vision_temporal_patch_size,
+            .spatial_merge_size = self.vision_spatial_merge_size,
+            .num_position_embeddings = self.vision_num_position_embeddings,
+            .out_hidden_size = self.vision_out_hidden_size,
+        };
+    }
+
+    pub fn toDFlash2Config(self: Q38pHeader) ?dflash2.DFlash2Config {
+        if (!self.hasDrafter()) return null;
+        var taps: [dflash2.MAX_DFLASH2_TAPS]usize = @splat(0);
+        for (0..dflash2.MAX_DFLASH2_TAPS) |i| {
+            taps[i] = self.dflash2_target_layer_ids[i];
+        }
+        const cfg = dflash2.DFlash2Config{
+            .vocab_size = self.vocab_size,
+            .hidden_size = self.dflash2_hidden_size,
+            .intermediate_size = self.dflash2_intermediate_size,
+            .num_hidden_layers = self.dflash2_num_hidden_layers,
+            .num_attention_heads = self.dflash2_num_attention_heads,
+            .num_key_value_heads = self.dflash2_num_key_value_heads,
+            .head_dim = self.dflash2_head_dim,
+            .rms_norm_eps = self.dflash2_rms_norm_eps,
+            .rope_theta = self.dflash2_rope_theta,
+            .sliding_window = self.dflash2_sliding_window,
+            .num_target_layers = self.dflash2_num_target_layers,
+            .block_size = self.dflash2_block_size,
+            .conv_group_size = self.dflash2_conv_group_size,
+            .conv_kernel_size = self.dflash2_conv_kernel_size,
+            .mask_token_id = self.dflash2_mask_token_id,
+            .selector_rank = self.dflash2_selector_rank,
+            .selector_top_k = self.dflash2_selector_top_k,
+            .num_target_taps = self.dflash2_num_target_taps,
+            .target_layer_ids = taps,
+        };
+        cfg.validate() catch return null;
+        return cfg;
+    }
+
     pub fn toHybridConfig(self: Q38pHeader) Qwen38HybridPhotonConfig {
         return .{
             .swa_window = self.swa_window,
@@ -237,7 +340,7 @@ pub const Q38pHeader = struct {
             self.rope_yarn_factor
         else
             1.0;
-        const cfg = Qwen38Config{
+        var cfg = Qwen38Config{
             .allocator = allocator,
             .vocab_size = self.vocab_size,
             .hidden_size = self.hidden_size,
@@ -262,13 +365,22 @@ pub const Q38pHeader = struct {
             .layer_types = duped,
             .mtp_num_hidden_layers = self.mtp_num_hidden_layers,
         };
+        if (self.hasVision()) {
+            cfg.vision = self.toVisionMetadata();
+            cfg.vision_start_token_id = self.vision_start_token_id;
+            cfg.vision_end_token_id = self.vision_end_token_id;
+            cfg.image_token_id = self.image_token_id;
+            cfg.video_token_id = self.video_token_id;
+            cfg.mrope_section = self.mrope_section;
+            cfg.mrope_interleaved = self.mrope_interleaved != 0;
+        }
         try cfg.validate();
         return cfg;
     }
 
     /// Encodes the canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`) header:
     /// - Bytes `0..128`: RFRT v1 Fixed File Header (compatible with `model.peekRfrtArchKind`).
-    /// - Bytes `128..384`: Qwen3.8 Hybrid PHOTON model/hybrid configuration metadata.
+    /// - Bytes `128..640`: Qwen3.8 Hybrid PHOTON + optional Vision/M-RoPE + optional DFlash-2 metadata (512 bytes).
     pub fn encode(self: Q38pHeader) [Q38P_HEADER_BYTES]u8 {
         var buf: [Q38P_HEADER_BYTES]u8 = @splat(0);
 
@@ -283,7 +395,7 @@ pub const Q38pHeader = struct {
         o = 64;
         writeU64(&buf, &o, 0); // provenance_seed / reserved
         writeU64(&buf, &o, model.FIXED_HEADER_SIZE); // meta_offset = 128
-        writeU64(&buf, &o, Q38P_META_BYTES); // meta_size = 256
+        writeU64(&buf, &o, Q38P_META_BYTES); // meta_size = 512
         writeU64(&buf, &o, self.table_offset);
         writeU64(&buf, &o, @as(u64, self.num_tensors) * Q38P_ENTRY_BYTES); // table_size
         writeU64(&buf, &o, self.data_offset); // payload_offset
@@ -291,7 +403,7 @@ pub const Q38pHeader = struct {
         writeU32(&buf, &o, self.num_tensors);
         writeU32(&buf, &o, @intCast(Q38P_ALIGN));
 
-        // Bytes 128..384: Qwen3.8 Hybrid PHOTON metadata block
+        // Bytes 128..308: Qwen3.8 Hybrid PHOTON core metadata
         o = model.FIXED_HEADER_SIZE;
         writeU32(&buf, &o, self.vocab_size);
         writeU32(&buf, &o, self.hidden_size);
@@ -323,6 +435,56 @@ pub const Q38pHeader = struct {
         writeF32(&buf, &o, self.rope_yarn_factor);
         writeU32(&buf, &o, self.selected_coarse_count);
         for (self.selected_coarse_layers) |v| writeU32(&buf, &o, v);
+        std.debug.assert(o == 308);
+
+        // Bytes 308..380: Vision + M-RoPE metadata (72 bytes, zeroed when !hasVision())
+        if (self.hasVision()) {
+            writeU32(&buf, &o, self.vision_depth);
+            writeU32(&buf, &o, self.vision_hidden_size);
+            writeU32(&buf, &o, self.vision_intermediate_size);
+            writeU32(&buf, &o, self.vision_num_heads);
+            writeU32(&buf, &o, self.vision_in_channels);
+            writeU32(&buf, &o, self.vision_patch_size);
+            writeU32(&buf, &o, self.vision_temporal_patch_size);
+            writeU32(&buf, &o, self.vision_spatial_merge_size);
+            writeU32(&buf, &o, self.vision_num_position_embeddings);
+            writeU32(&buf, &o, self.vision_out_hidden_size);
+            writeU32(&buf, &o, self.vision_start_token_id);
+            writeU32(&buf, &o, self.vision_end_token_id);
+            writeU32(&buf, &o, self.image_token_id);
+            writeU32(&buf, &o, self.video_token_id);
+            for (self.mrope_section) |s| writeU32(&buf, &o, s);
+            writeU32(&buf, &o, self.mrope_interleaved);
+        } else {
+            o += 72;
+        }
+        std.debug.assert(o == 380);
+
+        // Bytes 380..480: DFlash-2 Drafter metadata (100 bytes, zeroed when !hasDrafter())
+        if (self.hasDrafter()) {
+            writeU32(&buf, &o, self.dflash2_hidden_size);
+            writeU32(&buf, &o, self.dflash2_intermediate_size);
+            writeU32(&buf, &o, self.dflash2_num_hidden_layers);
+            writeU32(&buf, &o, self.dflash2_num_attention_heads);
+            writeU32(&buf, &o, self.dflash2_num_key_value_heads);
+            writeU32(&buf, &o, self.dflash2_head_dim);
+            writeF32(&buf, &o, self.dflash2_rms_norm_eps);
+            writeF32(&buf, &o, self.dflash2_rope_theta);
+            writeU32(&buf, &o, self.dflash2_sliding_window);
+            writeU32(&buf, &o, self.dflash2_num_target_layers);
+            writeU32(&buf, &o, self.dflash2_block_size);
+            writeU32(&buf, &o, self.dflash2_conv_group_size);
+            writeU32(&buf, &o, self.dflash2_conv_kernel_size);
+            writeU32(&buf, &o, self.dflash2_mask_token_id);
+            writeU32(&buf, &o, self.dflash2_selector_rank);
+            writeU32(&buf, &o, self.dflash2_selector_top_k);
+            writeU32(&buf, &o, self.dflash2_num_target_taps);
+            for (self.dflash2_target_layer_ids) |tid| writeU32(&buf, &o, tid);
+        } else {
+            o += 100;
+        }
+        std.debug.assert(o == 480);
+
         return buf;
     }
 
@@ -330,7 +492,7 @@ pub const Q38pHeader = struct {
         return decodeSlice(buf);
     }
 
-    /// Decodes a canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`, 384 bytes) header.
+    /// Decodes a canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`, 640 bytes) header.
     pub fn decodeSlice(buf: []const u8) Q38pError!Q38pHeader {
         if (buf.len < 4 or !std.mem.eql(u8, buf[0..4], &model.MAGIC)) {
             return error.InvalidMagic;
@@ -409,6 +571,47 @@ pub const Q38pHeader = struct {
             hdr.rope_yarn_factor = 1.0;
         }
         for (&hdr.selected_coarse_layers) |*v| v.* = readU32(buf, &o);
+        std.debug.assert(o == 308);
+
+        // Bytes 308..380: Vision + M-RoPE metadata
+        hdr.vision_depth = readU32(buf, &o);
+        hdr.vision_hidden_size = readU32(buf, &o);
+        hdr.vision_intermediate_size = readU32(buf, &o);
+        hdr.vision_num_heads = readU32(buf, &o);
+        hdr.vision_in_channels = readU32(buf, &o);
+        hdr.vision_patch_size = readU32(buf, &o);
+        hdr.vision_temporal_patch_size = readU32(buf, &o);
+        hdr.vision_spatial_merge_size = readU32(buf, &o);
+        hdr.vision_num_position_embeddings = readU32(buf, &o);
+        hdr.vision_out_hidden_size = readU32(buf, &o);
+        hdr.vision_start_token_id = readU32(buf, &o);
+        hdr.vision_end_token_id = readU32(buf, &o);
+        hdr.image_token_id = readU32(buf, &o);
+        hdr.video_token_id = readU32(buf, &o);
+        for (&hdr.mrope_section) |*s| s.* = readU32(buf, &o);
+        hdr.mrope_interleaved = readU32(buf, &o);
+        std.debug.assert(o == 380);
+
+        // Bytes 380..480: DFlash-2 Drafter metadata
+        hdr.dflash2_hidden_size = readU32(buf, &o);
+        hdr.dflash2_intermediate_size = readU32(buf, &o);
+        hdr.dflash2_num_hidden_layers = readU32(buf, &o);
+        hdr.dflash2_num_attention_heads = readU32(buf, &o);
+        hdr.dflash2_num_key_value_heads = readU32(buf, &o);
+        hdr.dflash2_head_dim = readU32(buf, &o);
+        hdr.dflash2_rms_norm_eps = readF32(buf, &o);
+        hdr.dflash2_rope_theta = readF32(buf, &o);
+        hdr.dflash2_sliding_window = readU32(buf, &o);
+        hdr.dflash2_num_target_layers = readU32(buf, &o);
+        hdr.dflash2_block_size = readU32(buf, &o);
+        hdr.dflash2_conv_group_size = readU32(buf, &o);
+        hdr.dflash2_conv_kernel_size = readU32(buf, &o);
+        hdr.dflash2_mask_token_id = readU32(buf, &o);
+        hdr.dflash2_selector_rank = readU32(buf, &o);
+        hdr.dflash2_selector_top_k = readU32(buf, &o);
+        hdr.dflash2_num_target_taps = readU32(buf, &o);
+        for (&hdr.dflash2_target_layer_ids) |*tid| tid.* = readU32(buf, &o);
+        std.debug.assert(o == 480);
 
         try validateDecodedHeader(&hdr);
         return hdr;
@@ -424,6 +627,17 @@ pub const Q38pHeader = struct {
         const lt_end = @as(u64, Q38P_HEADER_BYTES) + @as(u64, hdr.num_hidden_layers);
         if (hdr.table_offset < lt_end or hdr.data_offset < hdr.table_offset) {
             return error.CorruptHeader;
+        }
+        if (hdr.hasVision()) {
+            hdr.toVisionMetadata().validate() catch return error.CorruptHeader;
+        }
+        if (hdr.hasDrafter()) {
+            if (hdr.toDFlash2Config() == null) return error.CorruptHeader;
+            if (hdr.dflash2_hidden_size != hdr.hidden_size) return error.CorruptHeader;
+            if (hdr.dflash2_num_target_layers != hdr.num_hidden_layers) return error.CorruptHeader;
+            for (0..hdr.dflash2_num_target_taps) |i| {
+                if (hdr.dflash2_target_layer_ids[i] >= hdr.num_hidden_layers) return error.CorruptHeader;
+            }
         }
     }
 };
@@ -604,52 +818,117 @@ pub const Q38pStreamWriter = struct {
         var eff_flags = flags;
         if (cfg.tie_word_embeddings) eff_flags |= FLAG_Q38P_TIED_EMBEDDINGS;
 
+        var hdr = Q38pHeader{
+            .format_version = Q38P_FORMAT_VERSION,
+            .flags = eff_flags,
+            .vocab_size = @intCast(cfg.vocab_size),
+            .hidden_size = @intCast(cfg.hidden_size),
+            .intermediate_size = @intCast(cfg.intermediate_size),
+            .num_hidden_layers = @intCast(cfg.num_hidden_layers),
+            .rms_norm_eps = cfg.rms_norm_eps,
+            .max_position_embeddings = @intCast(cfg.max_position_embeddings),
+            .num_attention_heads = @intCast(cfg.num_attention_heads),
+            .num_key_value_heads = @intCast(cfg.num_key_value_heads),
+            .head_dim = @intCast(cfg.head_dim),
+            .attn_output_gate = if (cfg.attn_output_gate) 1 else 0,
+            .rope_theta = cfg.rope_theta,
+            .partial_rotary_factor = cfg.partial_rotary_factor,
+            .linear_num_key_heads = @intCast(cfg.linear_num_key_heads),
+            .linear_num_value_heads = @intCast(cfg.linear_num_value_heads),
+            .linear_key_head_dim = @intCast(cfg.linear_key_head_dim),
+            .linear_value_head_dim = @intCast(cfg.linear_value_head_dim),
+            .linear_conv_kernel_dim = @intCast(cfg.linear_conv_kernel_dim),
+            .full_attention_interval = @intCast(cfg.full_attention_interval),
+            .mtp_num_hidden_layers = @intCast(cfg.mtp_num_hidden_layers),
+            .swa_window = @intCast(hcfg.swa_window),
+            .coarse_chunk_size = @intCast(hcfg.coarse_chunk_size),
+            .prefix_len = @intCast(hcfg.prefix_len),
+            .coarse_enc_layers = @intCast(hcfg.coarse_enc_layers),
+            .sparse_recall_top_k = @intCast(hcfg.sparse_recall_top_k),
+            .indexer_dim = @intCast(hcfg.indexer_dim),
+            .indexer_heads = @intCast(hcfg.indexer_heads),
+            .coarse_kv_precision = if (hcfg.coarse_kv_precision == .f32) 0 else 1,
+            .rope_yarn_factor = cfg.rope_yarn_factor,
+            .num_tensors = 0,
+            .selected_coarse_count = @intCast(sel_n),
+            .selected_coarse_layers = sel_arr,
+            .table_offset = 0,
+            .data_offset = 0,
+            .total_data_bytes = 0,
+        };
+        if ((eff_flags & FLAG_Q38P_HAS_VISION) != 0) {
+            try applyVisionHeader(&hdr, cfg);
+        }
+
         return .{
             .allocator = allocator,
             .io = io,
             .file = file,
-            .header = .{
-                .format_version = Q38P_FORMAT_VERSION,
-                .flags = eff_flags,
-                .vocab_size = @intCast(cfg.vocab_size),
-                .hidden_size = @intCast(cfg.hidden_size),
-                .intermediate_size = @intCast(cfg.intermediate_size),
-                .num_hidden_layers = @intCast(cfg.num_hidden_layers),
-                .rms_norm_eps = cfg.rms_norm_eps,
-                .max_position_embeddings = @intCast(cfg.max_position_embeddings),
-                .num_attention_heads = @intCast(cfg.num_attention_heads),
-                .num_key_value_heads = @intCast(cfg.num_key_value_heads),
-                .head_dim = @intCast(cfg.head_dim),
-                .attn_output_gate = if (cfg.attn_output_gate) 1 else 0,
-                .rope_theta = cfg.rope_theta,
-                .partial_rotary_factor = cfg.partial_rotary_factor,
-                .linear_num_key_heads = @intCast(cfg.linear_num_key_heads),
-                .linear_num_value_heads = @intCast(cfg.linear_num_value_heads),
-                .linear_key_head_dim = @intCast(cfg.linear_key_head_dim),
-                .linear_value_head_dim = @intCast(cfg.linear_value_head_dim),
-                .linear_conv_kernel_dim = @intCast(cfg.linear_conv_kernel_dim),
-                .full_attention_interval = @intCast(cfg.full_attention_interval),
-                .mtp_num_hidden_layers = @intCast(cfg.mtp_num_hidden_layers),
-                .swa_window = @intCast(hcfg.swa_window),
-                .coarse_chunk_size = @intCast(hcfg.coarse_chunk_size),
-                .prefix_len = @intCast(hcfg.prefix_len),
-                .coarse_enc_layers = @intCast(hcfg.coarse_enc_layers),
-                .sparse_recall_top_k = @intCast(hcfg.sparse_recall_top_k),
-                .indexer_dim = @intCast(hcfg.indexer_dim),
-                .indexer_heads = @intCast(hcfg.indexer_heads),
-                .coarse_kv_precision = if (hcfg.coarse_kv_precision == .f32) 0 else 1,
-                .rope_yarn_factor = cfg.rope_yarn_factor,
-                .num_tensors = 0,
-                .selected_coarse_count = @intCast(sel_n),
-                .selected_coarse_layers = sel_arr,
-                .table_offset = 0,
-                .data_offset = 0,
-                .total_data_bytes = 0,
-            },
+            .header = hdr,
             .layer_types = duped_lt,
             .entries = .empty,
             .hasher = Sha256.init(.{}),
         };
+    }
+
+    fn applyVisionHeader(hdr: *Q38pHeader, cfg: *const Qwen38Config) Error!void {
+        if (!cfg.vision.isEnabled()) return error.InvalidConfig;
+        try cfg.vision.validate();
+        hdr.flags |= FLAG_Q38P_HAS_VISION;
+        hdr.vision_depth = std.math.cast(u32, cfg.vision.depth) orelse return error.ByteSizeOverflow;
+        hdr.vision_hidden_size = std.math.cast(u32, cfg.vision.hidden_size) orelse return error.ByteSizeOverflow;
+        hdr.vision_intermediate_size = std.math.cast(u32, cfg.vision.intermediate_size) orelse return error.ByteSizeOverflow;
+        hdr.vision_num_heads = std.math.cast(u32, cfg.vision.num_heads) orelse return error.ByteSizeOverflow;
+        hdr.vision_in_channels = std.math.cast(u32, cfg.vision.in_channels) orelse return error.ByteSizeOverflow;
+        hdr.vision_patch_size = std.math.cast(u32, cfg.vision.patch_size) orelse return error.ByteSizeOverflow;
+        hdr.vision_temporal_patch_size = std.math.cast(u32, cfg.vision.temporal_patch_size) orelse return error.ByteSizeOverflow;
+        hdr.vision_spatial_merge_size = std.math.cast(u32, cfg.vision.spatial_merge_size) orelse return error.ByteSizeOverflow;
+        hdr.vision_num_position_embeddings = std.math.cast(u32, cfg.vision.num_position_embeddings) orelse return error.ByteSizeOverflow;
+        hdr.vision_out_hidden_size = std.math.cast(u32, cfg.vision.out_hidden_size) orelse return error.ByteSizeOverflow;
+        hdr.vision_start_token_id = cfg.vision_start_token_id;
+        hdr.vision_end_token_id = cfg.vision_end_token_id;
+        hdr.image_token_id = cfg.image_token_id;
+        hdr.video_token_id = cfg.video_token_id;
+        hdr.mrope_section = cfg.mrope_section;
+        hdr.mrope_interleaved = if (cfg.mrope_interleaved) 1 else 0;
+    }
+
+    pub fn setVisionConfig(self: *Q38pStreamWriter, cfg: *const Qwen38Config) Error!void {
+        if (self.data_started) return error.WriteOrderViolation;
+        try applyVisionHeader(&self.header, cfg);
+    }
+
+    pub fn setDFlash2Config(self: *Q38pStreamWriter, df_cfg: dflash2.DFlash2Config) Error!void {
+        if (self.data_started) return error.WriteOrderViolation;
+        try df_cfg.validate();
+        if (df_cfg.vocab_size != self.header.vocab_size) return error.InvalidConfig;
+        if (df_cfg.hidden_size != self.header.hidden_size) return error.InvalidConfig;
+        if (df_cfg.num_target_layers != self.header.num_hidden_layers) return error.InvalidConfig;
+        for (df_cfg.targetLayers()) |tid| {
+            if (tid >= self.header.num_hidden_layers) return error.InvalidConfig;
+        }
+        self.header.flags |= FLAG_Q38P_HAS_DRAFTER;
+        self.header.dflash2_hidden_size = std.math.cast(u32, df_cfg.hidden_size) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_intermediate_size = std.math.cast(u32, df_cfg.intermediate_size) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_num_hidden_layers = std.math.cast(u32, df_cfg.num_hidden_layers) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_num_attention_heads = std.math.cast(u32, df_cfg.num_attention_heads) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_num_key_value_heads = std.math.cast(u32, df_cfg.num_key_value_heads) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_head_dim = std.math.cast(u32, df_cfg.head_dim) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_rms_norm_eps = df_cfg.rms_norm_eps;
+        self.header.dflash2_rope_theta = df_cfg.rope_theta;
+        self.header.dflash2_sliding_window = std.math.cast(u32, df_cfg.sliding_window) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_num_target_layers = std.math.cast(u32, df_cfg.num_target_layers) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_block_size = std.math.cast(u32, df_cfg.block_size) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_conv_group_size = std.math.cast(u32, df_cfg.conv_group_size) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_conv_kernel_size = std.math.cast(u32, df_cfg.conv_kernel_size) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_mask_token_id = df_cfg.mask_token_id;
+        self.header.dflash2_selector_rank = std.math.cast(u32, df_cfg.selector_rank) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_selector_top_k = std.math.cast(u32, df_cfg.selector_top_k) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_num_target_taps = std.math.cast(u32, df_cfg.num_target_taps) orelse return error.ByteSizeOverflow;
+        self.header.dflash2_target_layer_ids = @splat(0);
+        for (0..dflash2.MAX_DFLASH2_TAPS) |i| {
+            self.header.dflash2_target_layer_ids[i] = std.math.cast(u32, df_cfg.target_layer_ids[i]) orelse return error.ByteSizeOverflow;
+        }
     }
 
     pub fn deinit(self: *Q38pStreamWriter) void {
@@ -813,6 +1092,23 @@ pub const Q38pStreamWriter = struct {
         try self.writeTensorBytes(expected_name, std.mem.sliceAsBytes(vals));
     }
 
+    pub fn writeFloatTensorFromF32(self: *Q38pStreamWriter, expected_name: []const u8, vals: []const f32, dtype: Q38pDType) Error!void {
+        switch (dtype) {
+            .f32 => try self.writeF32Tensor(expected_name, vals),
+            .f16 => {
+                var chunk_buf: [4096]u16 = undefined;
+                var done: usize = 0;
+                while (done < vals.len) {
+                    const take: usize = @min(chunk_buf.len, vals.len - done);
+                    try f32SliceToF16Bits(vals[done .. done + take], chunk_buf[0..take]);
+                    try self.writeTensorChunk(expected_name, std.mem.sliceAsBytes(chunk_buf[0..take]));
+                    done += take;
+                }
+            },
+            else => return error.TensorDTypeMismatch,
+        }
+    }
+
     /// Quantizes an FP32 `[rows, cols]` matrix per-row to `i8` + `f32` scales and streams both.
     pub fn writeQuantizedLinearFromF32(
         self: *Q38pStreamWriter,
@@ -954,10 +1250,12 @@ pub fn quantizeRowWiseI8Fast(
     };
 }
 
-/// Converts FP32 slice to IEEE-754 FP16 bits (`u16`).
-pub fn f32SliceToF16Bits(src: []const f32, dst: []u16) void {
+/// Converts finite FP32 values to IEEE-754 FP16 bits (`u16`), rejecting `NaN`/`±inf` with
+/// `error.NonFiniteWeight` and clamping finite magnitudes exceeding FP16 max to `[-65504.0, 65504.0]`.
+pub fn f32SliceToF16Bits(src: []const f32, dst: []u16) Q38pError!void {
     std.debug.assert(src.len == dst.len);
     for (src, 0..) |v, i| {
+        if (!std.math.isFinite(v)) return error.NonFiniteWeight;
         const clamped = std.math.clamp(v, -65504.0, 65504.0);
         const h: f16 = @floatCast(clamped);
         dst[i] = @bitCast(h);
@@ -1075,12 +1373,111 @@ pub fn registerCanonicalSpecs(
     }
 }
 
+/// Registers all `9 + 12 * meta.depth` embedded Vision Tower (`model.visual.*`) tensors.
+/// Weight matrices & `pos_embed` use `weight_dtype` (`.f16` or `.f32`); LayerNorms & biases use `.f32`.
+pub fn registerVisionSpecs(
+    writer: *Q38pStreamWriter,
+    meta: config_mod.VisionMetadata,
+    weight_dtype: Q38pDType,
+) Error!void {
+    try meta.validate();
+    if (weight_dtype != .f16 and weight_dtype != .f32) return error.TensorDTypeMismatch;
+
+    const d = meta.hidden_size;
+    const ff = meta.intermediate_size;
+    const merged_d = meta.mergedHiddenSize();
+    const out_d = meta.out_hidden_size;
+    const patch_in = meta.patchInputDim();
+
+    try writer.addTensorSpec("model.visual.patch_embed.proj.weight", weight_dtype, &.{ d, patch_in });
+    try writer.addTensorSpec("model.visual.patch_embed.proj.bias", .f32, &.{d});
+    try writer.addTensorSpec("model.visual.pos_embed.weight", weight_dtype, &.{ meta.num_position_embeddings, d });
+
+    var nb: [80]u8 = undefined;
+    for (0..meta.depth) |bi| {
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.weight", .{bi}) catch return error.CorruptTensorTable, weight_dtype, &.{ 3 * d, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{3 * d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.weight", .{bi}) catch return error.CorruptTensorTable, weight_dtype, &.{ d, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{bi}) catch return error.CorruptTensorTable, weight_dtype, &.{ ff, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{ff});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{bi}) catch return error.CorruptTensorTable, weight_dtype, &.{ d, ff });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d});
+    }
+
+    try writer.addTensorSpec("model.visual.merger.norm.weight", .f32, &.{d});
+    try writer.addTensorSpec("model.visual.merger.norm.bias", .f32, &.{d});
+    try writer.addTensorSpec("model.visual.merger.linear_fc1.weight", weight_dtype, &.{ merged_d, merged_d });
+    try writer.addTensorSpec("model.visual.merger.linear_fc1.bias", .f32, &.{merged_d});
+    try writer.addTensorSpec("model.visual.merger.linear_fc2.weight", weight_dtype, &.{ out_d, merged_d });
+    try writer.addTensorSpec("model.visual.merger.linear_fc2.bias", .f32, &.{out_d});
+}
+
+/// Registers all `6 + 15 * df_cfg.num_hidden_layers` embedded DFlash-2 Drafter (`dflash2.*`) tensors.
+/// Linear/codebook matrices use `weight_dtype` (`.f16` or `.f32`); 1D RMSNorms & 3D conv base kernels use `.f32`.
+pub fn registerDFlash2Specs(
+    writer: *Q38pStreamWriter,
+    df_cfg: dflash2.DFlash2Config,
+    weight_dtype: Q38pDType,
+) Error!void {
+    try df_cfg.validate();
+    if (weight_dtype != .f16 and weight_dtype != .f32) return error.TensorDTypeMismatch;
+
+    const d = df_cfg.hidden_size;
+    const ff = df_cfg.intermediate_size;
+    const q_dim = df_cfg.qDim();
+    const kv_dim = df_cfg.kvDim();
+    const hd = df_cfg.head_dim;
+    const r = df_cfg.selector_rank;
+    const cproj = df_cfg.convProjOutDim();
+
+    try writer.addTensorSpec("dflash2.fc.weight", weight_dtype, &.{ d, df_cfg.fcInDim() });
+    try writer.addTensorSpec("dflash2.hidden_norm.weight", .f32, &.{d});
+    try writer.addTensorSpec("dflash2.norm.weight", .f32, &.{d});
+    try writer.addTensorSpec("dflash2.candidate_selector.hidden_projection.weight", weight_dtype, &.{ r, d });
+    try writer.addTensorSpec("dflash2.candidate_selector.predecessor_codebook", weight_dtype, &.{ df_cfg.vocab_size, r });
+    try writer.addTensorSpec("dflash2.candidate_selector.successor_codebook", weight_dtype, &.{ df_cfg.vocab_size, r });
+
+    var nb: [80]u8 = undefined;
+    for (0..df_cfg.num_hidden_layers) |li| {
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.input_layernorm.weight", .{li}) catch return error.CorruptTensorTable, .f32, &.{d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.CorruptTensorTable, .f32, &.{d});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.attention_conv.base_kernel", .{li}) catch return error.CorruptTensorTable, .f32, &.{ 2, 2, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.attention_conv.kernel_projection.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ cproj, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ q_dim, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ kv_dim, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ kv_dim, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ d, q_dim });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.CorruptTensorTable, .f32, &.{hd});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.CorruptTensorTable, .f32, &.{hd});
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp_conv.base_kernel", .{li}) catch return error.CorruptTensorTable, .f32, &.{ 2, 2, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ cproj, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ ff, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ ff, d });
+        try writer.addTensorSpec(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.CorruptTensorTable, weight_dtype, &.{ d, ff });
+    }
+}
+
 pub const SaveHostOptions = struct {
     embed_f16: bool = true,
     is_synthetic_fixture: bool = false,
     selected_coarse_layers: []const u32 = &.{},
     /// `null` automatically enables native on-disk `hint8_b256` whenever `canUseHint8Backbone(&host.config)` holds.
     use_hint8: ?bool = null,
+};
+
+pub const SaveBundleOptions = struct {
+    embed_f16: bool = true,
+    is_synthetic_fixture: bool = false,
+    selected_coarse_layers: []const u32 = &.{},
+    /// `null` automatically enables native on-disk `hint8_b256` whenever `canUseHint8Backbone(&host.config)` holds.
+    use_hint8: ?bool = null,
+    vision_f16: bool = true,
+    drafter_f16: bool = true,
 };
 
 /// Convenience helper: quantizes in-memory `Qwen38HostWeights` (+ optional Hybrid coarse & MTP)
@@ -1095,6 +1492,28 @@ pub fn saveHostToQ38p(
     hcfg: Qwen38HybridPhotonConfig,
     opts: SaveHostOptions,
 ) Error!Q38pWriteSummary {
+    return saveHostToQ38pBundle(allocator, io, path, host, coarse, mtp, null, null, hcfg, .{
+        .embed_f16 = opts.embed_f16,
+        .is_synthetic_fixture = opts.is_synthetic_fixture,
+        .selected_coarse_layers = opts.selected_coarse_layers,
+        .use_hint8 = opts.use_hint8,
+    });
+}
+
+/// Writes an all-in-one canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`) bundle
+/// containing the LLM (+ optional Hybrid coarse, MTP, Vision Tower, and DFlash-2 Drafter).
+pub fn saveHostToQ38pBundle(
+    allocator: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    host: *const Qwen38HostWeights,
+    coarse: ?*const HybridCoarseHostWeights,
+    mtp: ?*const MtpHostWeights,
+    vision_host: ?*const vision_mod.Qwen38VisionHostWeights,
+    dflash2_host: ?*const dflash2.DFlash2HostWeights,
+    hcfg: Qwen38HybridPhotonConfig,
+    opts: SaveBundleOptions,
+) Error!Q38pWriteSummary {
     const use_hint8_backbone = opts.use_hint8 orelse canUseHint8Backbone(&host.config);
     if (use_hint8_backbone and !canUseHint8Backbone(&host.config)) return error.InvalidConfig;
 
@@ -1108,7 +1527,25 @@ pub fn saveHostToQ38p(
     var writer = try Q38pStreamWriter.create(allocator, io, path, &host.config, hcfg, flags, opts.selected_coarse_layers);
     defer writer.deinit();
 
+    const vis_dtype: Q38pDType = if (opts.vision_f16) .f16 else .f32;
+    const df_dtype: Q38pDType = if (opts.drafter_f16) .f16 else .f32;
+
+    if (vision_host) |vh| {
+        var vis_cfg = host.config;
+        vis_cfg.vision = vh.config;
+        try writer.setVisionConfig(&vis_cfg);
+    }
+    if (dflash2_host) |dfh| {
+        try writer.setDFlash2Config(dfh.config);
+    }
+
     try registerCanonicalSpecs(&writer, &host.config, hcfg, opts.embed_f16, coarse != null, 0, mtp != null, use_hint8_backbone);
+    if (vision_host) |vh| {
+        try registerVisionSpecs(&writer, vh.config, vis_dtype);
+    }
+    if (dflash2_host) |dfh| {
+        try registerDFlash2Specs(&writer, dfh.config, df_dtype);
+    }
     try writer.beginData();
 
     const cfg = &host.config;
@@ -1124,7 +1561,7 @@ pub fn saveHostToQ38p(
     if (opts.embed_f16) {
         const f16_buf = try allocator.alloc(u16, host.embed_tokens.len);
         defer allocator.free(f16_buf);
-        f32SliceToF16Bits(host.embed_tokens, f16_buf);
+        try f32SliceToF16Bits(host.embed_tokens, f16_buf);
         try writer.writeF16Tensor("embed_tokens", f16_buf);
     } else {
         try writer.writeF32Tensor("embed_tokens", host.embed_tokens);
@@ -1195,6 +1632,61 @@ pub fn saveHostToQ38p(
         try writer.writeQuantizedLinearFromF32("mtp.L0.mlp_gate", w.mlp_gate, ff, d);
         try writer.writeQuantizedLinearFromF32("mtp.L0.mlp_up", w.mlp_up, ff, d);
         try writer.writeQuantizedLinearFromF32("mtp.L0.mlp_down", w.mlp_down, d, ff);
+    }
+
+    if (vision_host) |vh| {
+        try writer.writeFloatTensorFromF32("model.visual.patch_embed.proj.weight", vh.patch_embed_weight, vis_dtype);
+        try writer.writeF32Tensor("model.visual.patch_embed.proj.bias", vh.patch_embed_bias);
+        try writer.writeFloatTensorFromF32("model.visual.pos_embed.weight", vh.pos_embed, vis_dtype);
+
+        for (vh.blocks, 0..) |*blk, bi| {
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.weight", .{bi}) catch return error.CorruptTensorTable, blk.norm1_weight);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.bias", .{bi}) catch return error.CorruptTensorTable, blk.norm1_bias);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.weight", .{bi}) catch return error.CorruptTensorTable, blk.qkv_weight, vis_dtype);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.bias", .{bi}) catch return error.CorruptTensorTable, blk.qkv_bias);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.weight", .{bi}) catch return error.CorruptTensorTable, blk.proj_weight, vis_dtype);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.bias", .{bi}) catch return error.CorruptTensorTable, blk.proj_bias);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.weight", .{bi}) catch return error.CorruptTensorTable, blk.norm2_weight);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.bias", .{bi}) catch return error.CorruptTensorTable, blk.norm2_bias);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{bi}) catch return error.CorruptTensorTable, blk.fc1_weight, vis_dtype);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{bi}) catch return error.CorruptTensorTable, blk.fc1_bias);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{bi}) catch return error.CorruptTensorTable, blk.fc2_weight, vis_dtype);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{bi}) catch return error.CorruptTensorTable, blk.fc2_bias);
+        }
+
+        try writer.writeF32Tensor("model.visual.merger.norm.weight", vh.merger_norm_weight);
+        try writer.writeF32Tensor("model.visual.merger.norm.bias", vh.merger_norm_bias);
+        try writer.writeFloatTensorFromF32("model.visual.merger.linear_fc1.weight", vh.merger_fc1_weight, vis_dtype);
+        try writer.writeF32Tensor("model.visual.merger.linear_fc1.bias", vh.merger_fc1_bias);
+        try writer.writeFloatTensorFromF32("model.visual.merger.linear_fc2.weight", vh.merger_fc2_weight, vis_dtype);
+        try writer.writeF32Tensor("model.visual.merger.linear_fc2.bias", vh.merger_fc2_bias);
+    }
+
+    if (dflash2_host) |dfh| {
+        try writer.writeFloatTensorFromF32("dflash2.fc.weight", dfh.fc, df_dtype);
+        try writer.writeF32Tensor("dflash2.hidden_norm.weight", dfh.hidden_norm);
+        try writer.writeF32Tensor("dflash2.norm.weight", dfh.norm);
+        try writer.writeFloatTensorFromF32("dflash2.candidate_selector.hidden_projection.weight", dfh.selector_hidden_proj, df_dtype);
+        try writer.writeFloatTensorFromF32("dflash2.candidate_selector.predecessor_codebook", dfh.predecessor_codebook, df_dtype);
+        try writer.writeFloatTensorFromF32("dflash2.candidate_selector.successor_codebook", dfh.successor_codebook, df_dtype);
+
+        for (dfh.layers, 0..) |*lw, li| {
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.input_layernorm.weight", .{li}) catch return error.CorruptTensorTable, lw.input_layernorm);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.post_attention_layernorm.weight", .{li}) catch return error.CorruptTensorTable, lw.post_attention_layernorm);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.attention_conv.base_kernel", .{li}) catch return error.CorruptTensorTable, lw.attn_conv_base);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.attention_conv.kernel_projection.weight", .{li}) catch return error.CorruptTensorTable, lw.attn_conv_proj, df_dtype);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.q_proj.weight", .{li}) catch return error.CorruptTensorTable, lw.q_proj, df_dtype);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.k_proj.weight", .{li}) catch return error.CorruptTensorTable, lw.k_proj, df_dtype);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.v_proj.weight", .{li}) catch return error.CorruptTensorTable, lw.v_proj, df_dtype);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.o_proj.weight", .{li}) catch return error.CorruptTensorTable, lw.o_proj, df_dtype);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.q_norm.weight", .{li}) catch return error.CorruptTensorTable, lw.q_norm);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.self_attn.k_norm.weight", .{li}) catch return error.CorruptTensorTable, lw.k_norm);
+            try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp_conv.base_kernel", .{li}) catch return error.CorruptTensorTable, lw.mlp_conv_base);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch return error.CorruptTensorTable, lw.mlp_conv_proj, df_dtype);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp.gate_proj.weight", .{li}) catch return error.CorruptTensorTable, lw.gate_proj, df_dtype);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp.up_proj.weight", .{li}) catch return error.CorruptTensorTable, lw.up_proj, df_dtype);
+            try writer.writeFloatTensorFromF32(std.fmt.bufPrint(&nb, "dflash2.layers.{d}.mlp.down_proj.weight", .{li}) catch return error.CorruptTensorTable, lw.down_proj, df_dtype);
+        }
     }
 
     return writer.finish();
@@ -1295,15 +1787,41 @@ pub const Q38pReader = struct {
         defer allocator.free(ranges);
 
         var saw_hint8 = false;
+        var vision_tensor_count: u64 = 0;
+        var drafter_tensor_count: u64 = 0;
         for (0..num_tensors) |i| {
             const eb: *const [Q38P_ENTRY_BYTES]u8 = @ptrCast(raw_table[i * Q38P_ENTRY_BYTES ..][0..Q38P_ENTRY_BYTES].ptr);
             entries[i] = try Q38pTensorEntry.decode(eb);
             if (entries[i].dtype == .hint8_b256) saw_hint8 = true;
+            if (std.mem.startsWith(u8, entries[i].name(), "model.visual.")) vision_tensor_count += 1;
+            if (std.mem.startsWith(u8, entries[i].name(), "dflash2.")) drafter_tensor_count += 1;
             const end_rel = std.math.add(u64, entries[i].data_offset, entries[i].byte_len) catch return error.ByteSizeOverflow;
             if (end_rel > header.total_data_bytes) return error.CorruptTensorTable;
             ranges[i] = .{ .start = entries[i].data_offset, .end = end_rel };
         }
         if (header.hasHint8Weights() != saw_hint8) return error.CorruptHeader;
+        if (header.hasVision()) {
+            header.toVisionMetadata().validate() catch return error.CorruptHeader;
+            const expected_vis = std.math.add(
+                u64,
+                9,
+                std.math.mul(u64, 12, @as(u64, header.vision_depth)) catch return error.ByteSizeOverflow,
+            ) catch return error.ByteSizeOverflow;
+            if (vision_tensor_count != expected_vis) return error.CorruptHeader;
+        } else if (vision_tensor_count != 0) {
+            return error.CorruptHeader;
+        }
+        if (header.hasDrafter()) {
+            if (header.toDFlash2Config() == null) return error.CorruptHeader;
+            const expected_df = std.math.add(
+                u64,
+                6,
+                std.math.mul(u64, 15, @as(u64, header.dflash2_num_hidden_layers)) catch return error.ByteSizeOverflow,
+            ) catch return error.ByteSizeOverflow;
+            if (drafter_tensor_count != expected_df) return error.CorruptHeader;
+        } else if (drafter_tensor_count != 0) {
+            return error.CorruptHeader;
+        }
         std.mem.sort(PayloadRange, ranges, {}, struct {
             fn lt(_: void, a: PayloadRange, b: PayloadRange) bool {
                 if (a.start != b.start) return a.start < b.start;
@@ -1588,6 +2106,266 @@ pub const Q38pReader = struct {
         }
         return n;
     }
+
+    pub fn readTensorBytes(self: *const Q38pReader, entry: *const Q38pTensorEntry, dst: []u8) (Q38pError || Io.File.ReadPositionalError)!void {
+        if (dst.len != entry.byte_len) return error.TensorShapeMismatch;
+        const file_off = self.header.data_offset + entry.data_offset;
+        try readPositionalChunked(self.file, self.io, file_off, dst);
+    }
+
+    pub fn readTensorSliceAsF32(
+        self: *const Q38pReader,
+        name: []const u8,
+        elem_offset: usize,
+        dst: []f32,
+    ) (Q38pError || Io.File.ReadPositionalError)!void {
+        const entry = self.findTensor(name) orelse return error.MissingTensor;
+        const total_elems = try entry.numElements();
+        const end_elem = std.math.add(u64, @as(u64, @intCast(elem_offset)), @as(u64, @intCast(dst.len))) catch return error.ByteSizeOverflow;
+        if (end_elem > total_elems) return error.TensorShapeMismatch;
+        if (dst.len == 0) return;
+
+        const base_off = self.header.data_offset + entry.data_offset;
+        switch (entry.dtype) {
+            .f32 => {
+                const byte_off = std.math.mul(u64, @as(u64, @intCast(elem_offset)), @sizeOf(f32)) catch return error.ByteSizeOverflow;
+                try readPositionalChunked(self.file, self.io, base_off + byte_off, std.mem.sliceAsBytes(dst));
+            },
+            .f16 => {
+                var chunk_u16: [4096]u16 = undefined;
+                var done: usize = 0;
+                while (done < dst.len) {
+                    const take: usize = @min(chunk_u16.len, dst.len - done);
+                    const byte_off = std.math.mul(u64, @as(u64, @intCast(elem_offset + done)), @sizeOf(u16)) catch return error.ByteSizeOverflow;
+                    try readPositionalChunked(self.file, self.io, base_off + byte_off, std.mem.sliceAsBytes(chunk_u16[0..take]));
+                    for (0..take) |i| {
+                        const h: f16 = @bitCast(chunk_u16[i]);
+                        dst[done + i] = @floatCast(h);
+                    }
+                    done += take;
+                }
+            },
+            else => return error.TensorDTypeMismatch,
+        }
+    }
+
+    pub fn readTensorAsF32(
+        self: *const Q38pReader,
+        name: []const u8,
+        dst: []f32,
+    ) (Q38pError || Io.File.ReadPositionalError)!void {
+        const entry = self.findTensor(name) orelse return error.MissingTensor;
+        if (try entry.numElements() != dst.len) return error.TensorShapeMismatch;
+        try self.readTensorSliceAsF32(name, 0, dst);
+    }
+
+    fn readVisionTensorCheckedRaw(
+        self: *const Q38pReader,
+        name: []const u8,
+        expected_dtype: Q38pDType,
+        expected_dims: []const usize,
+        dst_bytes: []u8,
+        dst_off: u64,
+    ) (Q38pError || Io.File.ReadPositionalError)!void {
+        const entry = self.findTensor(name) orelse return error.MissingTensor;
+        if (entry.dtype != expected_dtype) return error.TensorDTypeMismatch;
+        if (entry.ndim != expected_dims.len) return error.TensorShapeMismatch;
+        for (expected_dims, 0..) |dim, i| {
+            if (entry.shape[i] != dim) return error.TensorShapeMismatch;
+        }
+        const off_usize: usize = @intCast(dst_off);
+        const len_usize: usize = std.math.cast(usize, entry.byte_len) orelse return error.ByteSizeOverflow;
+        try self.readTensorBytes(entry, dst_bytes[off_usize .. off_usize + len_usize]);
+    }
+
+    /// Streams the embedded Vision Tower (`model.visual.*`) straight from `.rfrt` into a single packed
+    /// `Qwen38VisionMetalWeights` GPU buffer (matching on-disk `.f16` or `.f32` weight precision).
+    pub fn loadVisionMetalWeights(
+        self: *const Q38pReader,
+        allocator: std.mem.Allocator,
+        device: *Device,
+        mode: StorageMode,
+    ) Error!vision_mod.Qwen38VisionMetalWeights {
+        if (!self.header.hasVision()) return error.CorruptHeader;
+        const meta = self.header.toVisionMetadata();
+        try meta.validate();
+
+        const checkedMul = struct {
+            fn f(a: usize, b: usize) Q38pError!usize {
+                return std.math.mul(usize, a, b) catch return error.ByteSizeOverflow;
+            }
+        }.f;
+
+        const d = meta.hidden_size;
+        const ff = meta.intermediate_size;
+        const out_d = meta.out_hidden_size;
+        const p2 = try checkedMul(meta.patch_size, meta.patch_size);
+        const tp_p2 = try checkedMul(meta.temporal_patch_size, p2);
+        const patch_in = try checkedMul(meta.in_channels, tp_p2);
+        const merge_sq = try checkedMul(meta.spatial_merge_size, meta.spatial_merge_size);
+        const merged_d = try checkedMul(d, merge_sq);
+
+        const patch_w_elems = try checkedMul(d, patch_in);
+        const pos_elems = try checkedMul(meta.num_position_embeddings, d);
+        const d3 = try checkedMul(3, d);
+        const qkv_w_elems = try checkedMul(d3, d);
+        const dd_elems = try checkedMul(d, d);
+        const ff_d_elems = try checkedMul(ff, d);
+        const merged_sq_elems = try checkedMul(merged_d, merged_d);
+        const mfc2_elems = try checkedMul(out_d, merged_d);
+
+        const patch_entry = self.findTensor("model.visual.patch_embed.proj.weight") orelse return error.MissingTensor;
+        const vis_precision: vision_mod.Qwen38VisionWeightPrecision = switch (patch_entry.dtype) {
+            .f16 => .f16,
+            .f32 => .f32,
+            else => return error.TensorDTypeMismatch,
+        };
+        const mat_dtype: Q38pDType = switch (vis_precision) {
+            .f16 => .f16,
+            .f32 => .f32,
+        };
+
+        const SLICE_ALIGN: u64 = 16;
+        const Planner = struct {
+            cursor: u64 = 0,
+            tensor_bytes: u64 = 0,
+
+            fn reserveBytes(p: *@This(), bytes: u64) Q38pError!u64 {
+                const aligned = try checkedAlignUpU64(p.cursor, SLICE_ALIGN);
+                p.cursor = std.math.add(u64, aligned, bytes) catch return error.ByteSizeOverflow;
+                p.tensor_bytes = std.math.add(u64, p.tensor_bytes, bytes) catch return error.ByteSizeOverflow;
+                return aligned;
+            }
+
+            fn reserveF32(p: *@This(), elems: usize) Q38pError!u64 {
+                const bytes = std.math.mul(u64, @as(u64, @intCast(elems)), @sizeOf(f32)) catch return error.ByteSizeOverflow;
+                return p.reserveBytes(bytes);
+            }
+
+            fn reserveMat(p: *@This(), elems: usize, prec: vision_mod.Qwen38VisionWeightPrecision) Q38pError!u64 {
+                const elem_sz: u64 = switch (prec) {
+                    .f32 => @sizeOf(f32),
+                    .f16 => @sizeOf(f16),
+                };
+                const bytes = std.math.mul(u64, @as(u64, @intCast(elems)), elem_sz) catch return error.ByteSizeOverflow;
+                return p.reserveBytes(bytes);
+            }
+        };
+
+        var planner = Planner{};
+        const patch_w_off = try planner.reserveMat(patch_w_elems, vis_precision);
+        const patch_b_off = try planner.reserveF32(d);
+        const pos_off = try planner.reserveF32(pos_elems);
+
+        const VisionBlockOffsets = std.meta.Elem(@FieldType(vision_mod.Qwen38VisionMetalWeights, "block_offsets"));
+        const block_offsets = try allocator.alloc(VisionBlockOffsets, meta.depth);
+        errdefer allocator.free(block_offsets);
+
+        for (0..meta.depth) |bi| {
+            block_offsets[bi] = .{
+                .norm1_weight = try planner.reserveF32(d),
+                .norm1_bias = try planner.reserveF32(d),
+                .qkv_weight = try planner.reserveMat(qkv_w_elems, vis_precision),
+                .qkv_bias = try planner.reserveF32(d3),
+                .proj_weight = try planner.reserveMat(dd_elems, vis_precision),
+                .proj_bias = try planner.reserveF32(d),
+                .norm2_weight = try planner.reserveF32(d),
+                .norm2_bias = try planner.reserveF32(d),
+                .fc1_weight = try planner.reserveMat(ff_d_elems, vis_precision),
+                .fc1_bias = try planner.reserveF32(ff),
+                .fc2_weight = try planner.reserveMat(ff_d_elems, vis_precision),
+                .fc2_bias = try planner.reserveF32(d),
+            };
+        }
+
+        const mn_w_off = try planner.reserveF32(d);
+        const mn_b_off = try planner.reserveF32(d);
+        const mfc1_w_off = try planner.reserveMat(merged_sq_elems, vis_precision);
+        const mfc1_b_off = try planner.reserveF32(merged_d);
+        const mfc2_w_off = try planner.reserveMat(mfc2_elems, vis_precision);
+        const mfc2_b_off = try planner.reserveF32(out_d);
+
+        const total_bytes_u64 = @max(try checkedAlignUpU64(planner.cursor, SLICE_ALIGN), SLICE_ALIGN);
+        const total_bytes: usize = std.math.cast(usize, total_bytes_u64) orelse return error.ByteSizeOverflow;
+
+        var staging = try device.allocShared(total_bytes);
+        errdefer staging.deinit();
+        const dst_bytes = try staging.asBytesMut();
+        @memset(dst_bytes, 0);
+
+        try self.readVisionTensorCheckedRaw("model.visual.patch_embed.proj.weight", mat_dtype, &.{ d, patch_in }, dst_bytes, patch_w_off);
+        try self.readVisionTensorCheckedRaw("model.visual.patch_embed.proj.bias", .f32, &.{d}, dst_bytes, patch_b_off);
+
+        // `pos_embed.weight` may be stored as `.f16` or `.f32` on disk, while the GPU kernel reads FP32.
+        {
+            const pos_entry = self.findTensor("model.visual.pos_embed.weight") orelse return error.MissingTensor;
+            if (pos_entry.dtype != .f16 and pos_entry.dtype != .f32) return error.TensorDTypeMismatch;
+            if (pos_entry.ndim != 2 or pos_entry.shape[0] != meta.num_position_embeddings or pos_entry.shape[1] != d) {
+                return error.TensorShapeMismatch;
+            }
+            const pos_off_usize: usize = @intCast(pos_off);
+            const pos_bytes = try checkedMul(pos_elems, @sizeOf(f32));
+            const pos_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, dst_bytes[pos_off_usize .. pos_off_usize + pos_bytes]));
+            try self.readTensorAsF32("model.visual.pos_embed.weight", pos_dst);
+        }
+
+        var nb: [80]u8 = undefined;
+        for (0..meta.depth) |bi| {
+            const off = block_offsets[bi];
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm1_weight);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm1_bias);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d3, d }, dst_bytes, off.qkv_weight);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d3}, dst_bytes, off.qkv_bias);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d, d }, dst_bytes, off.proj_weight);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.proj_bias);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm2_weight);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm2_bias);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ ff, d }, dst_bytes, off.fc1_weight);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{ff}, dst_bytes, off.fc1_bias);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d, ff }, dst_bytes, off.fc2_weight);
+            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.fc2_bias);
+        }
+
+        try self.readVisionTensorCheckedRaw("model.visual.merger.norm.weight", .f32, &.{d}, dst_bytes, mn_w_off);
+        try self.readVisionTensorCheckedRaw("model.visual.merger.norm.bias", .f32, &.{d}, dst_bytes, mn_b_off);
+        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc1.weight", mat_dtype, &.{ merged_d, merged_d }, dst_bytes, mfc1_w_off);
+        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc1.bias", .f32, &.{merged_d}, dst_bytes, mfc1_b_off);
+        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc2.weight", mat_dtype, &.{ out_d, merged_d }, dst_bytes, mfc2_w_off);
+        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc2.bias", .f32, &.{out_d}, dst_bytes, mfc2_b_off);
+
+        const final_buf: Buffer = if (mode == .shared)
+            staging
+        else blk: {
+            var priv = try device.allocPrivate(total_bytes);
+            errdefer priv.deinit();
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            try cmd.encodeBlitCopy(&staging, 0, &priv, 0, @intCast(total_bytes));
+            _ = try cmd.commitAndWait(null, "q38p_upload_vision_weights");
+            staging.deinit();
+            break :blk priv;
+        };
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .config = meta,
+            .precision = vis_precision,
+            .storage_mode = mode,
+            .buf = final_buf,
+            .tensor_bytes = planner.tensor_bytes,
+            .patch_embed_weight_off = patch_w_off,
+            .patch_embed_bias_off = patch_b_off,
+            .pos_embed_off = pos_off,
+            .block_offsets = block_offsets,
+            .merger_norm_weight_off = mn_w_off,
+            .merger_norm_bias_off = mn_b_off,
+            .merger_fc1_weight_off = mfc1_w_off,
+            .merger_fc1_bias_off = mfc1_b_off,
+            .merger_fc2_weight_off = mfc2_w_off,
+            .merger_fc2_bias_off = mfc2_b_off,
+        };
+    }
 };
 
 pub const LoadQ38pOptions = struct {
@@ -1595,6 +2373,10 @@ pub const LoadQ38pOptions = struct {
     load_hybrid_coarse: bool = true,
     load_mtp: bool = true,
     load_coarse_enc_layers: bool = false,
+    load_vision: bool = true,
+    load_drafter: bool = true,
+    /// Optional precision override for embedded DFlash-2 drafter weights (`null` = `.f32` if on-disk tensors are `.f32`, else `.i8`).
+    drafter_precision: ?gdn_metal.WeightPrecision = null,
     storage_mode: StorageMode = .private,
 };
 
@@ -1605,10 +2387,15 @@ pub const LoadedQ38pMetal = struct {
     weights: Qwen38MetalWeights,
     coarse_weights: ?HybridCoarseMetalWeights = null,
     mtp_weights: ?MtpMetalWeights = null,
+    vision_weights: ?vision_mod.Qwen38VisionMetalWeights = null,
+    dflash2_config: ?dflash2.DFlash2Config = null,
+    dflash2_weights: ?dflash2.DFlash2MetalWeights = null,
     sha256: [32]u8,
     file_bytes: u64,
 
     pub fn deinit(self: *LoadedQ38pMetal) void {
+        if (self.dflash2_weights) |*df| df.deinit();
+        if (self.vision_weights) |*v| v.deinit();
         if (self.mtp_weights) |*m| m.deinit();
         if (self.coarse_weights) |*c| c.deinit();
         self.weights.deinit();
@@ -1618,6 +2405,8 @@ pub const LoadedQ38pMetal = struct {
         var total = self.weights.totalWeightBytes();
         if (self.coarse_weights) |*c| total += c.totalWeightBytes();
         if (self.mtp_weights) |*m| total += m.totalWeightBytes();
+        if (self.vision_weights) |*v| total += @intCast(v.totalWeightBytes());
+        if (self.dflash2_weights) |*df| total += df.gpuByteLen();
         return total;
     }
 };
@@ -2094,6 +2883,29 @@ pub fn loadQ38pToMetal(
         };
     }
 
+    // Optional embedded Vision Tower weights
+    var vision_weights: ?vision_mod.Qwen38VisionMetalWeights = null;
+    errdefer if (vision_weights) |*v| v.deinit();
+    if (opts.load_vision and reader.header.hasVision()) {
+        vision_weights = try reader.loadVisionMetalWeights(allocator, device, opts.storage_mode);
+    }
+
+    // Optional embedded DFlash-2 Drafter weights
+    var dflash2_config: ?dflash2.DFlash2Config = null;
+    var dflash2_weights: ?dflash2.DFlash2MetalWeights = null;
+    errdefer if (dflash2_weights) |*df| df.deinit();
+    if (opts.load_drafter and reader.header.hasDrafter()) {
+        const df_w = try dflash2.DFlash2MetalWeights.loadFromQ38pReader(
+            allocator,
+            device,
+            &reader,
+            opts.drafter_precision,
+            opts.storage_mode,
+        );
+        dflash2_config = df_w.config;
+        dflash2_weights = df_w;
+    }
+
     return .{
         .allocator = allocator,
         .header = reader.header,
@@ -2101,6 +2913,9 @@ pub fn loadQ38pToMetal(
         .weights = weights,
         .coarse_weights = coarse_weights,
         .mtp_weights = mtp_weights,
+        .vision_weights = vision_weights,
+        .dflash2_config = dflash2_config,
+        .dflash2_weights = dflash2_weights,
         .sha256 = reader.sha256,
         .file_bytes = reader.file_len,
     };

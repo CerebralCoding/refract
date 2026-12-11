@@ -7,6 +7,178 @@ const GdnLayerWeights = config_mod.GdnLayerWeights;
 const FullAttnLayerWeights = config_mod.FullAttnLayerWeights;
 const Qwen38Error = config_mod.Qwen38Error;
 
+pub const MultimodalError = error{
+    ImageCountMismatch,
+    InvalidImageGrid,
+    EmbeddingSizeMismatch,
+} || std.mem.Allocator.Error;
+
+pub const MultimodalImageSpan = struct {
+    /// Encoded visual embeddings `[num_tokens * hidden_size]` (FP32)
+    embeddings: []const f32,
+    grid_t: usize = 1,
+    grid_h_merged: usize,
+    grid_w_merged: usize,
+
+    pub fn numTokens(self: MultimodalImageSpan) usize {
+        return self.grid_t * self.grid_h_merged * self.grid_w_merged;
+    }
+};
+
+pub const ImageTokenSpan = struct {
+    start_token: usize,
+    num_tokens: usize,
+    image_index: usize,
+};
+
+pub const ExpandedMultimodalPrompt = struct {
+    allocator: std.mem.Allocator,
+    tokens: []u32,
+    /// Interleaved 3D M-RoPE positions `[tokens.len * 3]` (T, H, W)
+    pos_thw: []u32,
+    image_spans: []ImageTokenSpan,
+    /// Next scalar 1D position for text/decode tokens after this sequence
+    next_mrope_pos: usize,
+
+    pub fn deinit(self: *ExpandedMultimodalPrompt) void {
+        self.allocator.free(self.image_spans);
+        self.allocator.free(self.pos_thw);
+        self.allocator.free(self.tokens);
+        self.image_spans = &.{};
+        self.pos_thw = &.{};
+        self.tokens = &.{};
+    }
+
+    pub fn mropePositionDelta(self: *const ExpandedMultimodalPrompt) i64 {
+        return @as(i64, @intCast(self.next_mrope_pos)) - @as(i64, @intCast(self.tokens.len));
+    }
+};
+
+/// Expands each single `image_token_id` placeholder in `prompt_tokens` 1:1 with `images`
+/// into `grid_t * grid_h_merged * grid_w_merged` tokens and computes exact Qwen3.5/Qwen3.8
+/// 3D M-RoPE `(T, H, W)` positions matching HF `get_rope_index`.
+pub fn expandMultimodalTokens(
+    allocator: std.mem.Allocator,
+    prompt_tokens: []const u32,
+    image_token_id: u32,
+    images: []const MultimodalImageSpan,
+) MultimodalError!ExpandedMultimodalPrompt {
+    var placeholder_count: usize = 0;
+    for (prompt_tokens) |tok| {
+        if (tok == image_token_id) placeholder_count += 1;
+    }
+    if (placeholder_count != images.len) return error.ImageCountMismatch;
+
+    var total_tokens: usize = prompt_tokens.len - images.len;
+    for (images) |img| {
+        if (img.grid_t == 0 or img.grid_h_merged == 0 or img.grid_w_merged == 0) {
+            return error.InvalidImageGrid;
+        }
+        const hw = std.math.mul(usize, img.grid_h_merged, img.grid_w_merged) catch return error.InvalidImageGrid;
+        const n_toks = std.math.mul(usize, img.grid_t, hw) catch return error.InvalidImageGrid;
+        total_tokens = std.math.add(usize, total_tokens, n_toks) catch return error.InvalidImageGrid;
+    }
+
+    const pos_elems = std.math.mul(usize, total_tokens, 3) catch return error.InvalidImageGrid;
+    const tokens = try allocator.alloc(u32, total_tokens);
+    errdefer allocator.free(tokens);
+    const pos_thw = try allocator.alloc(u32, pos_elems);
+    errdefer allocator.free(pos_thw);
+    const image_spans = try allocator.alloc(ImageTokenSpan, images.len);
+    errdefer allocator.free(image_spans);
+
+    var out_idx: usize = 0;
+    var img_idx: usize = 0;
+    var cur_pos: u32 = 0;
+
+    for (prompt_tokens) |tok| {
+        if (tok == image_token_id) {
+            const img = images[img_idx];
+            const num_toks = img.numTokens();
+            image_spans[img_idx] = .{
+                .start_token = out_idx,
+                .num_tokens = num_toks,
+                .image_index = img_idx,
+            };
+            for (0..img.grid_t) |t| {
+                const pt = std.math.add(u32, cur_pos, std.math.cast(u32, t) orelse return error.InvalidImageGrid) catch return error.InvalidImageGrid;
+                for (0..img.grid_h_merged) |r| {
+                    const ph = std.math.add(u32, cur_pos, std.math.cast(u32, r) orelse return error.InvalidImageGrid) catch return error.InvalidImageGrid;
+                    for (0..img.grid_w_merged) |c| {
+                        const pw = std.math.add(u32, cur_pos, std.math.cast(u32, c) orelse return error.InvalidImageGrid) catch return error.InvalidImageGrid;
+                        tokens[out_idx] = image_token_id;
+                        pos_thw[out_idx * 3 + 0] = pt;
+                        pos_thw[out_idx * 3 + 1] = ph;
+                        pos_thw[out_idx * 3 + 2] = pw;
+                        out_idx += 1;
+                    }
+                }
+            }
+            const max_dim = @max(img.grid_t, @max(img.grid_h_merged, img.grid_w_merged));
+            cur_pos = std.math.add(u32, cur_pos, std.math.cast(u32, max_dim) orelse return error.InvalidImageGrid) catch return error.InvalidImageGrid;
+            img_idx += 1;
+        } else {
+            tokens[out_idx] = tok;
+            pos_thw[out_idx * 3 + 0] = cur_pos;
+            pos_thw[out_idx * 3 + 1] = cur_pos;
+            pos_thw[out_idx * 3 + 2] = cur_pos;
+            out_idx += 1;
+            cur_pos = std.math.add(u32, cur_pos, 1) catch return error.InvalidImageGrid;
+        }
+    }
+
+    return .{
+        .allocator = allocator,
+        .tokens = tokens,
+        .pos_thw = pos_thw,
+        .image_spans = image_spans,
+        .next_mrope_pos = cur_pos,
+    };
+}
+
+pub fn validateMultimodalPrompt(
+    expanded: *const ExpandedMultimodalPrompt,
+    images: []const MultimodalImageSpan,
+    hidden_size: usize,
+    vocab_size: usize,
+) Qwen38Error!void {
+    if (expanded.tokens.len == 0) return error.EmptyPrompt;
+    if (expanded.pos_thw.len != expanded.tokens.len * 3) return error.TensorShapeMismatch;
+
+    var prev_end: usize = 0;
+    for (expanded.image_spans) |span| {
+        if (span.image_index >= images.len) return error.InvalidConfig;
+        if (span.start_token < prev_end) return error.InvalidConfig;
+        const span_end = std.math.add(usize, span.start_token, span.num_tokens) catch return error.InvalidConfig;
+        if (span_end > expanded.tokens.len) return error.InvalidConfig;
+
+        const img = images[span.image_index];
+        if (img.grid_t == 0 or img.grid_h_merged == 0 or img.grid_w_merged == 0) return error.InvalidConfig;
+        if (img.numTokens() != span.num_tokens) return error.TensorShapeMismatch;
+        const expected_elems = std.math.mul(usize, span.num_tokens, hidden_size) catch return error.TensorShapeMismatch;
+        if (img.embeddings.len != expected_elems) return error.TensorShapeMismatch;
+        prev_end = span_end;
+    }
+
+    // Validate all non-image text token IDs are in vocab bounds (and image tokens too if used by embed lookup).
+    var span_idx: usize = 0;
+    for (expanded.tokens, 0..) |tok, ti| {
+        while (span_idx < expanded.image_spans.len and ti >= expanded.image_spans[span_idx].start_token + expanded.image_spans[span_idx].num_tokens) {
+            span_idx += 1;
+        }
+        const in_span = span_idx < expanded.image_spans.len and
+            ti >= expanded.image_spans[span_idx].start_token and
+            ti < expanded.image_spans[span_idx].start_token + expanded.image_spans[span_idx].num_tokens;
+        if (!in_span and tok >= vocab_size) return error.InvalidTokenId;
+    }
+}
+
+pub fn effectiveRopePos(pos: usize, mrope_pos_offset: i64) usize {
+    const signed = @as(i64, @intCast(pos)) + mrope_pos_offset;
+    std.debug.assert(signed >= 0);
+    return @intCast(signed);
+}
+
 const GdnLayerState = struct {
     conv_state: []f32, // [conv_dim, conv_k] (slots [0..conv_k-2] hold history)
     ssm_state: []f32, // [H_v, d_k, d_v]
@@ -87,6 +259,7 @@ pub const Qwen38CpuSession = struct {
     weights: *const Qwen38HostWeights,
     max_seq: usize,
     pos: usize = 0,
+    mrope_pos_offset: i64 = 0,
     layer_states: []LayerState,
 
     // Reusable single-token scratch buffers
@@ -225,6 +398,7 @@ pub const Qwen38CpuSession = struct {
 
     pub fn reset(self: *Qwen38CpuSession) void {
         self.pos = 0;
+        self.mrope_pos_offset = 0;
         for (self.layer_states) |*s| s.reset();
     }
 
@@ -236,6 +410,52 @@ pub const Qwen38CpuSession = struct {
             try self.stepHiddenOnly(tok);
         }
         return self.decodeStep(tokens[tokens.len - 1]);
+    }
+
+    /// Prefills an expanded multimodal prompt with visual embeddings and exact 3D M-RoPE positions,
+    /// updating `mrope_pos_offset` for subsequent 1D decode steps, and returns final token logits.
+    pub fn prefillMultimodal(
+        self: *Qwen38CpuSession,
+        expanded: *const ExpandedMultimodalPrompt,
+        images: []const MultimodalImageSpan,
+    ) Qwen38Error![]const f32 {
+        const cfg = &self.weights.config;
+        const d = cfg.hidden_size;
+        try validateMultimodalPrompt(expanded, images, d, cfg.vocab_size);
+        if (self.pos + expanded.tokens.len > self.max_seq) return error.ContextLengthExceeded;
+
+        const base_rope_pos = effectiveRopePos(self.pos, self.mrope_pos_offset);
+        var span_idx: usize = 0;
+        for (expanded.tokens, 0..) |tok, ti| {
+            while (span_idx < expanded.image_spans.len and
+                ti >= expanded.image_spans[span_idx].start_token + expanded.image_spans[span_idx].num_tokens)
+            {
+                span_idx += 1;
+            }
+            const emb: []const f32 = if (span_idx < expanded.image_spans.len and
+                ti >= expanded.image_spans[span_idx].start_token and
+                ti < expanded.image_spans[span_idx].start_token + expanded.image_spans[span_idx].num_tokens)
+            blk: {
+                const span = expanded.image_spans[span_idx];
+                const img_row = ti - span.start_token;
+                break :blk images[span.image_index].embeddings[img_row * d ..][0..d];
+            } else blk: {
+                const emb_off = @as(usize, tok) * d;
+                break :blk self.weights.embed_tokens[emb_off .. emb_off + d];
+            };
+
+            const pos_thw = [3]usize{
+                base_rope_pos + @as(usize, expanded.pos_thw[ti * 3 + 0]),
+                base_rope_pos + @as(usize, expanded.pos_thw[ti * 3 + 1]),
+                base_rope_pos + @as(usize, expanded.pos_thw[ti * 3 + 2]),
+            };
+            try self.stepEmbeddingWithPos(emb, pos_thw);
+        }
+
+        self.mrope_pos_offset += expanded.mropePositionDelta();
+        rmsNormF64(self.hidden, self.weights.final_norm, self.normed, cfg.rms_norm_eps);
+        matvecF64(self.normed, self.weights.lmHeadWeights(), self.logits, cfg.vocab_size, cfg.hidden_size);
+        return self.logits;
     }
 
     /// Advances one token and computes full output logits `[vocab_size]`.
@@ -250,11 +470,16 @@ pub const Qwen38CpuSession = struct {
     fn stepHiddenOnly(self: *Qwen38CpuSession, token_id: u32) Qwen38Error!void {
         const cfg = &self.weights.config;
         if (token_id >= cfg.vocab_size) return error.InvalidTokenId;
-        if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
-
         const d = cfg.hidden_size;
         const emb_off = @as(usize, token_id) * d;
-        @memcpy(self.hidden, self.weights.embed_tokens[emb_off .. emb_off + d]);
+        return self.stepEmbeddingWithPos(self.weights.embed_tokens[emb_off .. emb_off + d], null);
+    }
+
+    fn stepEmbeddingWithPos(self: *Qwen38CpuSession, emb: []const f32, pos_thw: ?[3]usize) Qwen38Error!void {
+        const cfg = &self.weights.config;
+        if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
+
+        @memcpy(self.hidden, emb);
 
         for (0..cfg.num_hidden_layers) |li| {
             switch (self.weights.layers[li]) {
@@ -262,7 +487,7 @@ pub const Qwen38CpuSession = struct {
                     self.runGdnLayer(lw, &self.layer_states[li].linear_attention);
                 },
                 .full_attention => |*lw| {
-                    self.runFullAttnLayer(lw, &self.layer_states[li].full_attention);
+                    self.runFullAttnLayer(lw, &self.layer_states[li].full_attention, pos_thw);
                 },
             }
         }
@@ -387,7 +612,7 @@ pub const Qwen38CpuSession = struct {
         self.runSwiGluMlp(w.post_attention_layernorm, w.mlp_gate, w.mlp_up, w.mlp_down, d, ff);
     }
 
-    fn runFullAttnLayer(self: *Qwen38CpuSession, w: *const FullAttnLayerWeights, st: *FullKvState) void {
+    fn runFullAttnLayer(self: *Qwen38CpuSession, w: *const FullAttnLayerWeights, st: *FullKvState, pos_thw: ?[3]usize) void {
         const cfg = &self.weights.config;
         const d = cfg.hidden_size;
         const ff = cfg.intermediate_size;
@@ -425,31 +650,63 @@ pub const Qwen38CpuSession = struct {
             rmsNormF64(slice, w.k_norm, slice, cfg.rms_norm_eps);
         }
 
-        // 4. Partial half-split RoPE (with optional 1M YaRN scaling) on [0..rotary_dim)
-        applyPartialRopeYarnInPlace(
-            self.q_buf,
-            n_heads,
-            hd,
-            rdim,
-            self.pos,
-            cfg.rope_theta,
-            cfg.rope_yarn_factor,
-            cfg.rope_yarn_orig_max_pos,
-            cfg.rope_yarn_beta_fast,
-            cfg.rope_yarn_beta_slow,
-        );
-        applyPartialRopeYarnInPlace(
-            self.k_buf,
-            n_kv,
-            hd,
-            rdim,
-            self.pos,
-            cfg.rope_theta,
-            cfg.rope_yarn_factor,
-            cfg.rope_yarn_orig_max_pos,
-            cfg.rope_yarn_beta_fast,
-            cfg.rope_yarn_beta_slow,
-        );
+        // 4. Partial half-split RoPE (1D with mrope_pos_offset, or 3D interleaved M-RoPE) on [0..rotary_dim)
+        if (pos_thw) |thw| {
+            applyPartialMropeYarnInPlace(
+                self.q_buf,
+                n_heads,
+                hd,
+                rdim,
+                thw,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+                cfg.mrope_section,
+                cfg.mrope_interleaved,
+            );
+            applyPartialMropeYarnInPlace(
+                self.k_buf,
+                n_kv,
+                hd,
+                rdim,
+                thw,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+                cfg.mrope_section,
+                cfg.mrope_interleaved,
+            );
+        } else {
+            const rope_pos = effectiveRopePos(self.pos, self.mrope_pos_offset);
+            applyPartialRopeYarnInPlace(
+                self.q_buf,
+                n_heads,
+                hd,
+                rdim,
+                rope_pos,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+            applyPartialRopeYarnInPlace(
+                self.k_buf,
+                n_kv,
+                hd,
+                rdim,
+                rope_pos,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+        }
 
         // 5. Append K, V to cache
         const cache_off = self.pos * kv_dim;
@@ -678,6 +935,131 @@ pub fn applyPartialRopeYarnInPlace(
             const inv_freq = inv_freq_interp * ramp + inv_freq_extrap * extrap_weight;
 
             const angle = pos_f * inv_freq;
+            const c = @cos(angle) * mscale;
+            const s = @sin(angle) * mscale;
+            const x0: f64 = data[base + i];
+            const x1: f64 = data[base + i + half_rot];
+            data[base + i] = @floatCast(x0 * c - x1 * s);
+            data[base + i + half_rot] = @floatCast(x1 * c + x0 * s);
+        }
+    }
+}
+
+pub inline fn selectMropePos(
+    pair_idx: usize,
+    half_rot: usize,
+    pos_thw: [3]usize,
+    mrope_section: [3]u32,
+    mrope_interleaved: bool,
+) usize {
+    const sec_t: usize = mrope_section[0];
+    const sec_h: usize = mrope_section[1];
+    const sec_w: usize = mrope_section[2];
+    if (sec_t + sec_h + sec_w == half_rot) {
+        if (mrope_interleaved) {
+            const rem = pair_idx % 3;
+            if (rem == 1 and pair_idx < 3 * sec_h) return pos_thw[1];
+            if (rem == 2 and pair_idx < 3 * sec_w) return pos_thw[2];
+            return pos_thw[0];
+        } else {
+            if (pair_idx < sec_t) return pos_thw[0];
+            if (pair_idx < sec_t + sec_h) return pos_thw[1];
+            return pos_thw[2];
+        }
+    }
+    return pos_thw[0];
+}
+
+pub fn applyPartialMropeInPlace(
+    data: []f32,
+    n_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    pos_thw: [3]usize,
+    rope_theta: f32,
+    mrope_section: [3]u32,
+    mrope_interleaved: bool,
+) void {
+    applyPartialMropeYarnInPlace(
+        data,
+        n_heads,
+        head_dim,
+        rotary_dim,
+        pos_thw,
+        rope_theta,
+        1.0,
+        262144,
+        32.0,
+        1.0,
+        mrope_section,
+        mrope_interleaved,
+    );
+}
+
+/// Exact FP64 interleaved/contiguous 3D M-RoPE with optional YaRN scaling.
+/// Bit-identical to `applyPartialRopeYarnInPlace` whenever `pos_thw[0] == pos_thw[1] == pos_thw[2]`.
+pub fn applyPartialMropeYarnInPlace(
+    data: []f32,
+    n_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    pos_thw: [3]usize,
+    rope_theta: f32,
+    yarn_factor: f32,
+    yarn_orig_max_pos: usize,
+    yarn_beta_fast: f32,
+    yarn_beta_slow: f32,
+    mrope_section: [3]u32,
+    mrope_interleaved: bool,
+) void {
+    const half_rot = rotary_dim / 2;
+    const theta_f: f64 = @as(f64, rope_theta);
+    const rdim_f: f64 = @floatFromInt(rotary_dim);
+
+    if (yarn_factor <= 1.0) {
+        for (0..n_heads) |h| {
+            const base = h * head_dim;
+            for (0..half_rot) |i| {
+                const pos_i = selectMropePos(i, half_rot, pos_thw, mrope_section, mrope_interleaved);
+                const exponent = (2.0 * @as(f64, @floatFromInt(i))) / rdim_f;
+                const inv_freq = 1.0 / std.math.pow(f64, theta_f, exponent);
+                const angle = @as(f64, @floatFromInt(pos_i)) * inv_freq;
+                const c = @cos(angle);
+                const s = @sin(angle);
+                const x0: f64 = data[base + i];
+                const x1: f64 = data[base + i + half_rot];
+                data[base + i] = @floatCast(x0 * c - x1 * s);
+                data[base + i + half_rot] = @floatCast(x1 * c + x0 * s);
+            }
+        }
+        return;
+    }
+
+    const factor: f64 = @as(f64, yarn_factor);
+    const orig_max: f64 = @floatFromInt(yarn_orig_max_pos);
+    const two_pi: f64 = 2.0 * std.math.pi;
+    const log_theta: f64 = @log(theta_f);
+    const mscale: f64 = 0.1 * @log(factor) + 1.0;
+
+    const raw_low = (rdim_f * @log(orig_max / (@as(f64, yarn_beta_fast) * two_pi))) / (2.0 * log_theta);
+    const raw_high = (rdim_f * @log(orig_max / (@as(f64, yarn_beta_slow) * two_pi))) / (2.0 * log_theta);
+    const low: f64 = @max(@floor(raw_low), 0.0);
+    var high: f64 = @min(@ceil(raw_high), rdim_f - 1.0);
+    if (high <= low) high = low + 0.001;
+    const inv_span = 1.0 / (high - low);
+
+    for (0..n_heads) |h| {
+        const base = h * head_dim;
+        for (0..half_rot) |i| {
+            const pos_i = selectMropePos(i, half_rot, pos_thw, mrope_section, mrope_interleaved);
+            const exponent = (2.0 * @as(f64, @floatFromInt(i))) / rdim_f;
+            const inv_freq_extrap = 1.0 / std.math.pow(f64, theta_f, exponent);
+            const inv_freq_interp = inv_freq_extrap / factor;
+            const ramp = std.math.clamp((@as(f64, @floatFromInt(i)) - low) * inv_span, 0.0, 1.0);
+            const extrap_weight = 1.0 - ramp;
+            const inv_freq = inv_freq_interp * ramp + inv_freq_extrap * extrap_weight;
+
+            const angle = @as(f64, @floatFromInt(pos_i)) * inv_freq;
             const c = @cos(angle) * mscale;
             const s = @sin(angle) * mscale;
             const x0: f64 = data[base + i];

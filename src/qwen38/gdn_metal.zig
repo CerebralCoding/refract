@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
+const cpu_mod = @import("gdn_cpu.zig");
 pub const hint8_weights = @import("hint8_weights.zig");
 
 const CoreError = core.CoreError;
@@ -66,6 +67,25 @@ pub const PartialRopeParams = extern struct {
     yarn_beta_slow: f32 = 1.0,
     log_theta_hi: f32 = 0.0,
     log_theta_lo: f32 = 0.0,
+};
+
+pub const PartialMropeParams = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    pos_add: u32 = 0,
+    rope_theta: f32,
+    yarn_factor: f32 = 1.0,
+    yarn_orig_max_pos: u32 = 262144,
+    yarn_beta_fast: f32 = 32.0,
+    yarn_beta_slow: f32 = 1.0,
+    log_theta_hi: f32 = 0.0,
+    log_theta_lo: f32 = 0.0,
+    sec_t: u32 = 11,
+    sec_h: u32 = 11,
+    sec_w: u32 = 10,
+    interleaved: u32 = 1,
 };
 
 pub const PartialRopeChunkedPrefixParams = extern struct {
@@ -230,6 +250,7 @@ comptime {
     std.debug.assert(@sizeOf(GdnConvParams) == 16);
     std.debug.assert(@sizeOf(GdnStepParams) == 32);
     std.debug.assert(@sizeOf(PartialRopeParams) == 48);
+    std.debug.assert(@sizeOf(PartialMropeParams) == 64);
     std.debug.assert(@sizeOf(PartialRopeChunkedPrefixParams) == 32);
     std.debug.assert(@sizeOf(SplitQGateParams) == 16);
     std.debug.assert(@sizeOf(GateElemParams) == 8);
@@ -262,6 +283,7 @@ pub const Qwen38KernelLib = struct {
     gdn_prefill_wy_f16out: Pipeline,
     gdn_replay_state_f32: Pipeline,
     rope_partial_f32: Pipeline,
+    rope_partial_mrope_f32: Pipeline,
     rope_partial_chunked_prefix_f32: Pipeline,
     split_q_gate_f32: Pipeline,
     apply_sigmoid_gate_f32: Pipeline,
@@ -323,6 +345,9 @@ pub const Qwen38KernelLib = struct {
 
         var rope_partial_f32 = try library.createPipeline("qwen38_rope_partial_f32");
         errdefer rope_partial_f32.deinit();
+
+        var rope_partial_mrope_f32 = try library.createPipeline("qwen38_rope_partial_mrope_f32");
+        errdefer rope_partial_mrope_f32.deinit();
 
         var rope_partial_chunked_prefix_f32 = try library.createPipeline("qwen38_rope_partial_chunked_prefix_f32");
         errdefer rope_partial_chunked_prefix_f32.deinit();
@@ -429,6 +454,7 @@ pub const Qwen38KernelLib = struct {
             .gdn_prefill_wy_f16out = gdn_prefill_wy_f16out,
             .gdn_replay_state_f32 = gdn_replay_state_f32,
             .rope_partial_f32 = rope_partial_f32,
+            .rope_partial_mrope_f32 = rope_partial_mrope_f32,
             .rope_partial_chunked_prefix_f32 = rope_partial_chunked_prefix_f32,
             .split_q_gate_f32 = split_q_gate_f32,
             .apply_sigmoid_gate_f32 = apply_sigmoid_gate_f32,
@@ -497,6 +523,7 @@ pub const Qwen38KernelLib = struct {
         self.apply_sigmoid_gate_f32.deinit();
         self.split_q_gate_f32.deinit();
         self.rope_partial_chunked_prefix_f32.deinit();
+        self.rope_partial_mrope_f32.deinit();
         self.rope_partial_f32.deinit();
         self.gdn_replay_state_f32.deinit();
         self.gdn_prefill_wy_f16out.deinit();
@@ -650,6 +677,58 @@ pub const Qwen38KernelLib = struct {
             .{ tg_x, tg_y, 1 },
             &.{data.binding(0)},
             &.{BytesBinding.fromValue(PartialRopeParams, &params, 1)},
+        );
+    }
+
+    pub fn encodeRopePartialMrope(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        pos_thw: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_add: usize,
+        rope_theta: f32,
+        yarn_factor: f32,
+        yarn_orig_max_pos: usize,
+        yarn_beta_fast: f32,
+        yarn_beta_slow: f32,
+        mrope_section: [3]u32,
+        mrope_interleaved: bool,
+    ) MetalError!void {
+        if (seq_len == 0 or rotary_dim == 0) return;
+        const log_theta_f64: f64 = @log(@as(f64, rope_theta));
+        const log_theta_hi: f32 = @floatCast(log_theta_f64);
+        const log_theta_lo: f32 = @floatCast(log_theta_f64 - @as(f64, log_theta_hi));
+        const params = PartialMropeParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .pos_add = try checkedU32(pos_add),
+            .rope_theta = rope_theta,
+            .yarn_factor = yarn_factor,
+            .yarn_orig_max_pos = try checkedU32(yarn_orig_max_pos),
+            .yarn_beta_fast = yarn_beta_fast,
+            .yarn_beta_slow = yarn_beta_slow,
+            .log_theta_hi = log_theta_hi,
+            .log_theta_lo = log_theta_lo,
+            .sec_t = mrope_section[0],
+            .sec_h = mrope_section[1],
+            .sec_w = mrope_section[2],
+            .interleaved = if (mrope_interleaved) 1 else 0,
+        };
+        const half_rot: u64 = @intCast(rotary_dim / 2);
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.rope_partial_mrope_f32,
+            .{ half_rot, @intCast(n_heads), @intCast(seq_len) },
+            .{ tg_x, tg_y, 1 },
+            &.{ data.binding(0), pos_thw.binding(1) },
+            &.{BytesBinding.fromValue(PartialMropeParams, &params, 2)},
         );
     }
 
@@ -3057,6 +3136,113 @@ pub fn encodeEmbedLookupAny(
     }
 }
 
+pub const MultimodalChunkInput = struct {
+    expanded: *const cpu_mod.ExpandedMultimodalPrompt,
+    images: []const cpu_mod.MultimodalImageSpan,
+    chunk_start: usize,
+    base_rope_pos: usize,
+};
+
+pub fn prepareMultimodalChunkHost(
+    tok_dst: []u32,
+    pos_thw_dst: []u32,
+    embed_staging_dst: []f32,
+    mm: MultimodalChunkInput,
+    seq_len: usize,
+    d_model: usize,
+    vocab_size: usize,
+) MetalRuntimeError!usize {
+    const chunk_start = mm.chunk_start;
+    const chunk_end = chunk_start + seq_len;
+    @memcpy(tok_dst[0..seq_len], mm.expanded.tokens[chunk_start..chunk_end]);
+    @memcpy(pos_thw_dst[0 .. seq_len * 3], mm.expanded.pos_thw[chunk_start * 3 .. chunk_end * 3]);
+
+    var total_ov_rows: usize = 0;
+    for (mm.expanded.image_spans) |span| {
+        const span_end = span.start_token + span.num_tokens;
+        if (span_end <= chunk_start) continue;
+        if (span.start_token >= chunk_end) break;
+
+        const ov_start = @max(chunk_start, span.start_token);
+        const ov_end = @min(chunk_end, span_end);
+        const row_in_chunk = ov_start - chunk_start;
+        const row_in_img = ov_start - span.start_token;
+        const ov_rows = ov_end - ov_start;
+
+        const src = mm.images[span.image_index].embeddings[row_in_img * d_model .. (row_in_img + ov_rows) * d_model];
+        const dst = embed_staging_dst[row_in_chunk * d_model .. (row_in_chunk + ov_rows) * d_model];
+        @memcpy(dst, src);
+        // Zero out image placeholder token IDs so embed lookup never indexes out-of-bounds
+        // even on synthetic configs where image_token_id >= vocab_size.
+        @memset(tok_dst[row_in_chunk .. row_in_chunk + ov_rows], 0);
+        total_ov_rows += ov_rows;
+    }
+
+    for (tok_dst[0..seq_len]) |t| {
+        if (t >= vocab_size) return error.InvalidTokenId;
+    }
+    return total_ov_rows;
+}
+
+pub fn encodeMultimodalChunkEmbeddings(
+    photon_kernels: *const PhotonKernelLib,
+    qwen38_kernels: *const Qwen38KernelLib,
+    enc: *ComputeEncoder,
+    tok_buf: *const Buffer,
+    weights: *const Qwen38MetalWeights,
+    embed_staging: *const Buffer,
+    hidden_out: *const Buffer,
+    mm: MultimodalChunkInput,
+    seq_len: usize,
+    total_ov_rows: usize,
+) MetalError!void {
+    const d = weights.config.hidden_size;
+    if (total_ov_rows == seq_len) {
+        try qwen38_kernels.encodeCopyF32(
+            enc,
+            BufferSlice.whole(embed_staging),
+            BufferSlice.whole(hidden_out),
+            seq_len * d,
+        );
+        enc.memoryBarrier();
+        return;
+    }
+
+    try encodeEmbedLookupAny(
+        photon_kernels,
+        qwen38_kernels,
+        enc,
+        BufferSlice.whole(tok_buf),
+        weights,
+        BufferSlice.whole(hidden_out),
+        seq_len,
+    );
+    enc.memoryBarrier();
+
+    if (total_ov_rows == 0) return;
+
+    const chunk_start = mm.chunk_start;
+    const chunk_end = chunk_start + seq_len;
+    for (mm.expanded.image_spans) |span| {
+        const span_end = span.start_token + span.num_tokens;
+        if (span_end <= chunk_start) continue;
+        if (span.start_token >= chunk_end) break;
+
+        const ov_start = @max(chunk_start, span.start_token);
+        const ov_end = @min(chunk_end, span_end);
+        const row_in_chunk = ov_start - chunk_start;
+        const ov_rows = ov_end - ov_start;
+        const byte_off: u64 = @intCast(row_in_chunk * d * @sizeOf(f32));
+        try qwen38_kernels.encodeCopyF32(
+            enc,
+            BufferSlice.at(embed_staging, byte_off),
+            BufferSlice.at(hidden_out, byte_off),
+            ov_rows * d,
+        );
+    }
+    enc.memoryBarrier();
+}
+
 /// Reusable GPU-private snapshot of all Gated DeltaNet recurrent states (`conv_state` + `ssm_state`)
 /// plus saved verify-step `(qkv, a, b)` projections for O(1) GPU blit + state-only replay rollback.
 pub const GdnVerifySnapshot = struct {
@@ -3290,6 +3476,7 @@ pub const Qwen38MetalSession = struct {
     weights: *const Qwen38MetalWeights,
     options: SessionOptions,
     pos: usize = 0,
+    mrope_pos_offset: i64 = 0,
 
     layer_states: []MetalLayerState,
 
@@ -3342,6 +3529,10 @@ pub const Qwen38MetalSession = struct {
     w8a8_x_i8: ?Buffer = null,
     w8a8_x_scales: ?Buffer = null,
     hint8_x_rot: ?Buffer = null,
+
+    // Lazy multimodal staging buffers (allocated only on first `prefillMultimodal*` call)
+    mrope_pos_buf: ?Buffer = null, // [max_chunk * 3] u32 shared
+    mm_embed_staging: ?Buffer = null, // [max_chunk * D] f32 shared
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -3503,6 +3694,8 @@ pub const Qwen38MetalSession = struct {
     }
 
     pub fn deinit(self: *Qwen38MetalSession) void {
+        if (self.mm_embed_staging) |*b| b.deinit();
+        if (self.mrope_pos_buf) |*b| b.deinit();
         if (self.hint8_x_rot) |*b| b.deinit();
         if (self.w8a8_x_scales) |*b| b.deinit();
         if (self.w8a8_x_i8) |*b| b.deinit();
@@ -3545,6 +3738,7 @@ pub const Qwen38MetalSession = struct {
 
     pub fn reset(self: *Qwen38MetalSession) void {
         self.pos = 0;
+        self.mrope_pos_offset = 0;
         self.last_chunk_len = 0;
         self.last_all_logits = false;
         self.tap_last_rows = 0;
@@ -3601,7 +3795,7 @@ pub const Qwen38MetalSession = struct {
         if (!snap.valid or snap.saved_pos != self.pos) {
             try self.snapshotState();
         }
-        try self.runForwardChunkInternal(tokens, true, false, true, snap);
+        try self.runForwardChunkInternal(tokens, true, false, true, snap, null);
         snap.last_verify_m = tokens.len;
         const total = tokens.len * self.weights.config.vocab_size;
         return (try self.verify_logits_buf.?.asSliceConst(f32))[0..total];
@@ -3757,6 +3951,96 @@ pub const Qwen38MetalSession = struct {
         return (try self.argmax_out.asSliceConst(u32))[0];
     }
 
+    fn ensureMultimodalBuffers(self: *Qwen38MetalSession) MetalError!void {
+        const max_chunk = self.options.max_prefill_chunk;
+        const d = self.weights.config.hidden_size;
+        if (self.mrope_pos_buf == null) {
+            self.mrope_pos_buf = try self.device.allocShared(max_chunk * 3 * @sizeOf(u32));
+        }
+        if (self.mm_embed_staging == null) {
+            self.mm_embed_staging = try self.device.allocShared(max_chunk * d * @sizeOf(f32));
+        }
+    }
+
+    /// Prefills a sub-range `[start_token .. start_token + count)` of an expanded multimodal prompt
+    /// in `max_prefill_chunk` chunks (for streaming DFlash-2 tap ingestion). When `start_token + count`
+    /// reaches `expanded.tokens.len`, updates `self.mrope_pos_offset` for subsequent 1D decode steps.
+    pub fn prefillMultimodalRange(
+        self: *Qwen38MetalSession,
+        expanded: *const cpu_mod.ExpandedMultimodalPrompt,
+        images: []const cpu_mod.MultimodalImageSpan,
+        start_token: usize,
+        count: usize,
+        base_rope_pos: usize,
+        compute_logits: bool,
+        run_argmax: bool,
+    ) MetalRuntimeError!void {
+        const cfg = &self.weights.config;
+        try cpu_mod.validateMultimodalPrompt(expanded, images, cfg.hidden_size, cfg.vocab_size);
+        if (count == 0) return error.EmptyPrompt;
+        if (start_token + count > expanded.tokens.len) return error.InvalidConfig;
+        if (self.pos + count > self.options.max_seq) return error.ContextLengthExceeded;
+        try self.ensureMultimodalBuffers();
+
+        var offset: usize = 0;
+        while (offset < count) {
+            const chunk_len: usize = @min(self.options.max_prefill_chunk, count - offset);
+            const is_last = (offset + chunk_len == count);
+            const chunk_start = start_token + offset;
+            try self.runForwardChunkInternal(
+                expanded.tokens[chunk_start .. chunk_start + chunk_len],
+                compute_logits and is_last,
+                run_argmax and is_last,
+                false,
+                null,
+                .{
+                    .expanded = expanded,
+                    .images = images,
+                    .chunk_start = chunk_start,
+                    .base_rope_pos = base_rope_pos,
+                },
+            );
+            offset += chunk_len;
+        }
+        if (start_token + count == expanded.tokens.len) {
+            self.mrope_pos_offset += expanded.mropePositionDelta();
+        }
+    }
+
+    /// Prefills an expanded multimodal prompt with visual embeddings & interleaved 3D M-RoPE
+    /// without computing `lm_head` logits.
+    pub fn prefillMultimodalNoLogits(
+        self: *Qwen38MetalSession,
+        expanded: *const cpu_mod.ExpandedMultimodalPrompt,
+        images: []const cpu_mod.MultimodalImageSpan,
+    ) MetalRuntimeError!void {
+        const base_rope_pos = cpu_mod.effectiveRopePos(self.pos, self.mrope_pos_offset);
+        try self.prefillMultimodalRange(expanded, images, 0, expanded.tokens.len, base_rope_pos, false, false);
+    }
+
+    /// Prefills an expanded multimodal prompt with visual embeddings & interleaved 3D M-RoPE
+    /// and returns borrowed FP32 logits `[vocab_size]` for the final prompt token.
+    pub fn prefillMultimodal(
+        self: *Qwen38MetalSession,
+        expanded: *const cpu_mod.ExpandedMultimodalPrompt,
+        images: []const cpu_mod.MultimodalImageSpan,
+    ) MetalRuntimeError![]const f32 {
+        const base_rope_pos = cpu_mod.effectiveRopePos(self.pos, self.mrope_pos_offset);
+        try self.prefillMultimodalRange(expanded, images, 0, expanded.tokens.len, base_rope_pos, true, false);
+        return self.logits_buf.asSliceConst(f32);
+    }
+
+    /// Prefills an expanded multimodal prompt and returns greedy argmax token ID from GPU.
+    pub fn prefillMultimodalGreedy(
+        self: *Qwen38MetalSession,
+        expanded: *const cpu_mod.ExpandedMultimodalPrompt,
+        images: []const cpu_mod.MultimodalImageSpan,
+    ) MetalRuntimeError!u32 {
+        const base_rope_pos = cpu_mod.effectiveRopePos(self.pos, self.mrope_pos_offset);
+        try self.prefillMultimodalRange(expanded, images, 0, expanded.tokens.len, base_rope_pos, true, true);
+        return (try self.argmax_out.asSliceConst(u32))[0];
+    }
+
     /// Decodes a single token and returns borrowed FP32 logits `[vocab_size]`.
     pub fn decodeStep(self: *Qwen38MetalSession, token_id: u32) MetalRuntimeError![]const f32 {
         if (self.pos >= self.options.max_seq) return error.ContextLengthExceeded;
@@ -3779,7 +4063,7 @@ pub const Qwen38MetalSession = struct {
         compute_logits: bool,
         run_argmax: bool,
     ) MetalRuntimeError!void {
-        return self.runForwardChunkInternal(tokens, compute_logits, run_argmax, false, null);
+        return self.runForwardChunkInternal(tokens, compute_logits, run_argmax, false, null, null);
     }
 
     fn runForwardChunkInternal(
@@ -3789,15 +4073,29 @@ pub const Qwen38MetalSession = struct {
         run_argmax: bool,
         all_logits: bool,
         save_gdn_inputs: ?*const GdnVerifySnapshot,
+        mm_input: ?MultimodalChunkInput,
     ) MetalRuntimeError!void {
         const cfg = &self.weights.config;
         const seq_len = tokens.len;
-        for (tokens) |t| {
-            if (t >= cfg.vocab_size) return error.InvalidTokenId;
-        }
-        @memcpy((try self.tok_buf.asSliceMut(u32))[0..seq_len], tokens);
-
         const d = cfg.hidden_size;
+        var total_ov_rows: usize = 0;
+        if (mm_input) |mm| {
+            total_ov_rows = try prepareMultimodalChunkHost(
+                try self.tok_buf.asSliceMut(u32),
+                try self.mrope_pos_buf.?.asSliceMut(u32),
+                try self.mm_embed_staging.?.asSliceMut(f32),
+                mm,
+                seq_len,
+                d,
+                cfg.vocab_size,
+            );
+        } else {
+            for (tokens) |t| {
+                if (t >= cfg.vocab_size) return error.InvalidTokenId;
+            }
+            @memcpy((try self.tok_buf.asSliceMut(u32))[0..seq_len], tokens);
+        }
+
         const ff = cfg.intermediate_size;
         const conv_dim = cfg.convDim();
         const val_dim = cfg.valueDim();
@@ -3827,17 +4125,32 @@ pub const Qwen38MetalSession = struct {
         var enc = try cmd.beginComputeEncoder();
         errdefer enc.end();
 
-        // 1. Embedding lookup into hidden_a (supports both FP16 and FP32 embed tables)
-        try encodeEmbedLookupAny(
-            self.photon_kernels,
-            self.qwen38_kernels,
-            &enc,
-            BufferSlice.whole(&self.tok_buf),
-            self.weights,
-            BufferSlice.whole(&self.hidden_a),
-            seq_len,
-        );
-        enc.memoryBarrier();
+        // 1. Embedding lookup into hidden_a (+ visual embedding injection for multimodal chunks)
+        if (mm_input) |mm| {
+            try encodeMultimodalChunkEmbeddings(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                &enc,
+                &self.tok_buf,
+                self.weights,
+                &self.mm_embed_staging.?,
+                &self.hidden_a,
+                mm,
+                seq_len,
+                total_ov_rows,
+            );
+        } else {
+            try encodeEmbedLookupAny(
+                self.photon_kernels,
+                self.qwen38_kernels,
+                &enc,
+                BufferSlice.whole(&self.tok_buf),
+                self.weights,
+                BufferSlice.whole(&self.hidden_a),
+                seq_len,
+            );
+            enc.memoryBarrier();
+        }
 
         const cur_in = BufferSlice.whole(&self.hidden_a);
         const cur_out = BufferSlice.whole(&self.hidden_b);
@@ -4088,35 +4401,73 @@ pub const Qwen38MetalSession = struct {
                     try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&w.k_norm), BufferSlice.whole(&self.k_buf), seq_len * n_kv, hd, cfg.rms_norm_eps);
                     enc.memoryBarrier();
 
-                    // Partial RoPE (with optional 1M YaRN scaling) on [0..rotary_dim)
-                    try self.qwen38_kernels.encodePartialRopeYarnInPlace(
-                        &enc,
-                        BufferSlice.whole(&self.q_buf),
-                        seq_len,
-                        n_heads,
-                        hd,
-                        rdim,
-                        self.pos,
-                        cfg.rope_theta,
-                        cfg.rope_yarn_factor,
-                        cfg.rope_yarn_orig_max_pos,
-                        cfg.rope_yarn_beta_fast,
-                        cfg.rope_yarn_beta_slow,
-                    );
-                    try self.qwen38_kernels.encodePartialRopeYarnInPlace(
-                        &enc,
-                        BufferSlice.whole(&self.k_buf),
-                        seq_len,
-                        n_kv,
-                        hd,
-                        rdim,
-                        self.pos,
-                        cfg.rope_theta,
-                        cfg.rope_yarn_factor,
-                        cfg.rope_yarn_orig_max_pos,
-                        cfg.rope_yarn_beta_fast,
-                        cfg.rope_yarn_beta_slow,
-                    );
+                    // Partial RoPE (interleaved 3D M-RoPE for multimodal prefill, or 1D with mrope_pos_offset) on [0..rotary_dim)
+                    if (mm_input) |mm| {
+                        try self.qwen38_kernels.encodeRopePartialMrope(
+                            &enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&self.mrope_pos_buf.?),
+                            seq_len,
+                            n_heads,
+                            hd,
+                            rdim,
+                            mm.base_rope_pos,
+                            cfg.rope_theta,
+                            cfg.rope_yarn_factor,
+                            cfg.rope_yarn_orig_max_pos,
+                            cfg.rope_yarn_beta_fast,
+                            cfg.rope_yarn_beta_slow,
+                            cfg.mrope_section,
+                            cfg.mrope_interleaved,
+                        );
+                        try self.qwen38_kernels.encodeRopePartialMrope(
+                            &enc,
+                            BufferSlice.whole(&self.k_buf),
+                            BufferSlice.whole(&self.mrope_pos_buf.?),
+                            seq_len,
+                            n_kv,
+                            hd,
+                            rdim,
+                            mm.base_rope_pos,
+                            cfg.rope_theta,
+                            cfg.rope_yarn_factor,
+                            cfg.rope_yarn_orig_max_pos,
+                            cfg.rope_yarn_beta_fast,
+                            cfg.rope_yarn_beta_slow,
+                            cfg.mrope_section,
+                            cfg.mrope_interleaved,
+                        );
+                    } else {
+                        const rope_pos_off = cpu_mod.effectiveRopePos(self.pos, self.mrope_pos_offset);
+                        try self.qwen38_kernels.encodePartialRopeYarnInPlace(
+                            &enc,
+                            BufferSlice.whole(&self.q_buf),
+                            seq_len,
+                            n_heads,
+                            hd,
+                            rdim,
+                            rope_pos_off,
+                            cfg.rope_theta,
+                            cfg.rope_yarn_factor,
+                            cfg.rope_yarn_orig_max_pos,
+                            cfg.rope_yarn_beta_fast,
+                            cfg.rope_yarn_beta_slow,
+                        );
+                        try self.qwen38_kernels.encodePartialRopeYarnInPlace(
+                            &enc,
+                            BufferSlice.whole(&self.k_buf),
+                            seq_len,
+                            n_kv,
+                            hd,
+                            rdim,
+                            rope_pos_off,
+                            cfg.rope_theta,
+                            cfg.rope_yarn_factor,
+                            cfg.rope_yarn_orig_max_pos,
+                            cfg.rope_yarn_beta_fast,
+                            cfg.rope_yarn_beta_slow,
+                        );
+                    }
                     enc.memoryBarrier();
 
                     // Append KV + Causal GQA SDPA (automatic Split-K for long decode!)

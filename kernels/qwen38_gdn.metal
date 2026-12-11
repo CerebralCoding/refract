@@ -46,6 +46,25 @@ struct PartialRopeParams {
     float log_theta_lo;
 };
 
+struct PartialMropeParams {
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    uint rotary_dim;
+    uint pos_add;
+    float rope_theta;
+    float yarn_factor;
+    uint yarn_orig_max_pos;
+    float yarn_beta_fast;
+    float yarn_beta_slow;
+    float log_theta_hi;
+    float log_theta_lo;
+    uint sec_t;
+    uint sec_h;
+    uint sec_w;
+    uint interleaved;
+};
+
 struct PartialRopeChunkedPrefixParams {
     uint num_chunks;
     uint prefix_len;
@@ -1167,6 +1186,103 @@ kernel void qwen38_rope_partial_f32(
     const float2 inv_freq = df_add(df_mul(inv_freq_interp, ramp_df), df_mul(inv_freq_extrap, extrap_df));
 
     const float2 pos_df = float2((float)(p.pos_offset + s), 0.0f);
+    const float2 angle = df_mul(pos_df, inv_freq);
+    const float2 two_pi_df = float2(6.2831854820251465f, -1.7484555314695172e-7f);
+    const float q_turns = rint(angle.x * 0.15915494309189535f);
+    const float2 rem = df_add(angle, -df_mul(float2(q_turns, 0.0f), two_pi_df));
+
+    const float mscale = 0.1f * log(p.yarn_factor) + 1.0f;
+    const float c = cos(rem.x) * mscale;
+    const float sn = sin(rem.x) * mscale;
+    data[base + i] = x0 * c - x1 * sn;
+    data[base + i + half_rot] = x1 * c + x0 * sn;
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Interleaved / Contiguous 3D M-RoPE on [0..rotary_dim) of [seq_len, n_heads, head_dim]
+//     pos_thw: [seq_len * 3] interleaved (T, H, W) positions per token.
+//     Bit-identical to qwen38_rope_partial_f32 whenever T == H == W (and pos_add == 0),
+//     including 1M YaRN 48-bit double-float range reduction.
+// ---------------------------------------------------------------------------
+kernel void qwen38_rope_partial_mrope_f32(
+    device float* data [[buffer(0)]],
+    device const uint* pos_thw [[buffer(1)]],
+    constant PartialMropeParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint half_rot = p.rotary_dim / 2u;
+    const uint i = gid.x;
+    const uint h = gid.y;
+    const uint s = gid.z;
+    if (i >= half_rot || h >= p.n_heads || s >= p.seq_len) return;
+
+    const ulong pos_base = (ulong)s * 3ul;
+    const uint pos_t = pos_thw[pos_base] + p.pos_add;
+    const uint pos_h = pos_thw[pos_base + 1ul] + p.pos_add;
+    const uint pos_w = pos_thw[pos_base + 2ul] + p.pos_add;
+
+    uint pos_val = pos_t;
+    if (p.sec_t + p.sec_h + p.sec_w == half_rot) {
+        if (p.interleaved != 0u) {
+            const uint rem = i % 3u;
+            if (rem == 1u && i < 3u * p.sec_h) {
+                pos_val = pos_h;
+            } else if (rem == 2u && i < 3u * p.sec_w) {
+                pos_val = pos_w;
+            }
+        } else {
+            if (i < p.sec_t) {
+                pos_val = pos_t;
+            } else if (i < p.sec_t + p.sec_h) {
+                pos_val = pos_h;
+            } else {
+                pos_val = pos_w;
+            }
+        }
+    }
+
+    const ulong base = ((ulong)s * (ulong)p.n_heads + (ulong)h) * (ulong)p.head_dim;
+    const float x0 = data[base + i];
+    const float x1 = data[base + i + half_rot];
+
+    if (p.yarn_factor <= 1.0f) {
+        const float exponent = (2.0f * (float)i) / (float)p.rotary_dim;
+        const float inv_freq = 1.0f / pow(p.rope_theta, exponent);
+        const float angle = (float)pos_val * inv_freq;
+        const float c = cos(angle);
+        const float sn = sin(angle);
+        data[base + i] = x0 * c - x1 * sn;
+        data[base + i + half_rot] = x1 * c + x0 * sn;
+        return;
+    }
+
+    // YaRN 1M path: 48-bit double-float inv_freq + wavelength ramp + 2*pi range reduction.
+    const float rdim_f = (float)p.rotary_dim;
+    const float two_pi_f = 6.2831853071795865f;
+    const float log_theta = p.log_theta_hi;
+    const float orig_max = (float)p.yarn_orig_max_pos;
+    const float raw_low = (rdim_f * log(orig_max / (p.yarn_beta_fast * two_pi_f))) / (2.0f * log_theta);
+    const float raw_high = (rdim_f * log(orig_max / (p.yarn_beta_slow * two_pi_f))) / (2.0f * log_theta);
+    const float low = max(floor(raw_low), 0.0f);
+    float high = min(ceil(raw_high), rdim_f - 1.0f);
+    if (high <= low) high = low + 0.001f;
+
+    const float2 exp_arg = -df_mul(
+        df_div(float2((float)(2u * i), 0.0f), float2(rdim_f, 0.0f)),
+        float2(p.log_theta_hi, p.log_theta_lo));
+    const float2 inv_freq_extrap = df_exp(exp_arg);
+    const float2 inv_freq_interp = df_div(inv_freq_extrap, float2(p.yarn_factor, 0.0f));
+
+    float2 ramp_df = df_div(float2((float)i - low, 0.0f), float2(high - low, 0.0f));
+    if (ramp_df.x <= 0.0f) {
+        ramp_df = float2(0.0f, 0.0f);
+    } else if (ramp_df.x >= 1.0f) {
+        ramp_df = float2(1.0f, 0.0f);
+    }
+    const float2 extrap_df = df_add(float2(1.0f, 0.0f), -ramp_df);
+    const float2 inv_freq = df_add(df_mul(inv_freq_interp, ramp_df), df_mul(inv_freq_extrap, extrap_df));
+
+    const float2 pos_df = float2((float)pos_val, 0.0f);
     const float2 angle = df_mul(pos_df, inv_freq);
     const float2 two_pi_df = float2(6.2831854820251465f, -1.7484555314695172e-7f);
     const float q_turns = rint(angle.x * 0.15915494309189535f);

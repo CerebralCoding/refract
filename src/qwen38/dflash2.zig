@@ -6,6 +6,7 @@ const generation = @import("../generation/mod.zig");
 const wsp = @import("../conversion/wsp.zig");
 const gdn_cpu = @import("gdn_cpu.zig");
 const gdn_metal = @import("gdn_metal.zig");
+const q38p_io = @import("q38p_io.zig");
 
 const CoreError = core.CoreError;
 const MetalError = core.MetalError;
@@ -757,6 +758,63 @@ pub const CodebookTable = union(WeightPrecision) {
         }
     }
 
+    pub fn fromQ38pStreaming(
+        allocator: std.mem.Allocator,
+        reader: *const q38p_io.Q38pReader,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        precision: WeightPrecision,
+    ) (DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError)!CodebookTable {
+        const entry = reader.findTensor(name) orelse return error.MissingTensor;
+        if (entry.dtype != .f16 and entry.dtype != .f32) return error.TensorDTypeMismatch;
+        if (entry.ndim != 2 or entry.shape[0] != rows or entry.shape[1] != cols) {
+            return error.TensorShapeMismatch;
+        }
+        switch (precision) {
+            .f32 => {
+                const buf = try allocator.alloc(f32, rows * cols);
+                errdefer allocator.free(buf);
+                try reader.readTensorAsF32(name, buf);
+                return .{ .f32 = .{ .data = buf, .rows = rows, .cols = cols } };
+            },
+            .i8 => {
+                const q_data = try allocator.alloc(i8, rows * cols);
+                errdefer allocator.free(q_data);
+                const scales = try allocator.alloc(f32, rows);
+                errdefer allocator.free(scales);
+
+                const chunk_rows: usize = @min(rows, @as(usize, 8192));
+                const tmp = try allocator.alloc(f32, chunk_rows * cols);
+                defer allocator.free(tmp);
+
+                var r0: usize = 0;
+                while (r0 < rows) {
+                    const take: usize = @min(chunk_rows, rows - r0);
+                    try reader.readTensorSliceAsF32(name, r0 * cols, tmp[0 .. take * cols]);
+                    for (0..take) |ri| {
+                        const row_src = tmp[ri * cols ..][0..cols];
+                        const row_dst = q_data[(r0 + ri) * cols ..][0..cols];
+                        var amax: f32 = 0.0;
+                        for (row_src) |v| {
+                            const av = @abs(v);
+                            if (av > amax) amax = av;
+                        }
+                        const scale: f32 = amax / 127.0;
+                        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                        scales[r0 + ri] = scale;
+                        for (row_src, 0..) |v, ci| {
+                            const scaled = std.math.clamp(v * inv, -127.0, 127.0);
+                            row_dst[ci] = @intFromFloat(@round(scaled));
+                        }
+                    }
+                    r0 += take;
+                }
+                return .{ .i8 = .{ .data = q_data, .scales = scales, .rows = rows, .cols = cols } };
+            },
+        }
+    }
+
     pub fn deinit(self: *CodebookTable, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .f32 => |t| allocator.free(t.data),
@@ -1165,6 +1223,153 @@ pub const DFlash2MetalWeights = struct {
             .total_params = total_params,
         };
     }
+
+    /// Streams embedded DFlash-2 drafter weights (`dflash2.*`) directly from an open `Q38pReader`
+    /// into GPU `i8-nax16` or `f32` without external safetensors files.
+    pub fn loadFromQ38pReader(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        reader: *const q38p_io.Q38pReader,
+        precision_override: ?WeightPrecision,
+        mode: StorageMode,
+    ) (DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError)!DFlash2MetalWeights {
+        const cfg = reader.header.toDFlash2Config() orelse return error.InvalidConfig;
+        try cfg.validate();
+
+        const fc_entry = reader.findTensor("dflash2.fc.weight") orelse return error.MissingTensor;
+        if (fc_entry.dtype != .f16 and fc_entry.dtype != .f32) return error.TensorDTypeMismatch;
+        const precision: WeightPrecision = precision_override orelse (if (fc_entry.dtype == .f32) .f32 else .i8);
+
+        var drafter_tensors: usize = 0;
+        var total_params: usize = 0;
+        for (reader.entries) |*e| {
+            if (std.mem.startsWith(u8, e.name(), "dflash2.")) {
+                drafter_tensors += 1;
+                const elems = try e.numElements();
+                const elems_usize = std.math.cast(usize, elems) orelse return error.ByteSizeOverflow;
+                total_params = std.math.add(usize, total_params, elems_usize) catch return error.ByteSizeOverflow;
+            }
+        }
+        if (drafter_tensors != cfg.expectedTensorCount()) return error.TensorCountMismatch;
+
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const hd = cfg.head_dim;
+        const r = cfg.selector_rank;
+        const cproj = cfg.convProjOutDim();
+
+        var fc = try streamQ38pLinear2d(allocator, device, reader, "dflash2.fc.weight", d, cfg.fcInDim(), precision, mode);
+        errdefer fc.deinit();
+        var hidden_norm = try streamQ38pF321d(allocator, device, reader, "dflash2.hidden_norm.weight", d, mode);
+        errdefer hidden_norm.deinit();
+        var norm = try streamQ38pF321d(allocator, device, reader, "dflash2.norm.weight", d, mode);
+        errdefer norm.deinit();
+        var selector_hidden_proj = try streamQ38pLinear2d(
+            allocator,
+            device,
+            reader,
+            "dflash2.candidate_selector.hidden_projection.weight",
+            r,
+            d,
+            precision,
+            mode,
+        );
+        errdefer selector_hidden_proj.deinit();
+        var pred_cb = try CodebookTable.fromQ38pStreaming(
+            allocator,
+            reader,
+            "dflash2.candidate_selector.predecessor_codebook",
+            cfg.vocab_size,
+            r,
+            precision,
+        );
+        errdefer pred_cb.deinit(allocator);
+        var succ_cb = try CodebookTable.fromQ38pStreaming(
+            allocator,
+            reader,
+            "dflash2.candidate_selector.successor_codebook",
+            cfg.vocab_size,
+            r,
+            precision,
+        );
+        errdefer succ_cb.deinit(allocator);
+
+        const layers = try allocator.alloc(DFlash2LayerMetalWeights, cfg.num_hidden_layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*lw| lw.deinit();
+            allocator.free(layers);
+        }
+
+        var name_buf: [128]u8 = undefined;
+        for (0..cfg.num_hidden_layers) |li| {
+            var input_ln = try streamQ38pF321d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.input_layernorm.weight", .{li}), d, mode);
+            errdefer input_ln.deinit();
+            var post_ln = try streamQ38pF321d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.post_attention_layernorm.weight", .{li}), d, mode);
+            errdefer post_ln.deinit();
+            var attn_cb = try streamQ38pConvBase3d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.attention_conv.base_kernel", .{li}), d, mode);
+            errdefer attn_cb.deinit();
+            var attn_cp = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.attention_conv.kernel_projection.weight", .{li}), cproj, d, precision, mode);
+            errdefer attn_cp.deinit();
+            var q_p = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.q_proj.weight", .{li}), q_dim, d, precision, mode);
+            errdefer q_p.deinit();
+            var k_p = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.k_proj.weight", .{li}), kv_dim, d, precision, mode);
+            errdefer k_p.deinit();
+            var v_p = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.v_proj.weight", .{li}), kv_dim, d, precision, mode);
+            errdefer v_p.deinit();
+            var o_p = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.o_proj.weight", .{li}), d, q_dim, precision, mode);
+            errdefer o_p.deinit();
+            var q_n = try streamQ38pF321d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.q_norm.weight", .{li}), hd, mode);
+            errdefer q_n.deinit();
+            var k_n = try streamQ38pF321d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.k_norm.weight", .{li}), hd, mode);
+            errdefer k_n.deinit();
+            var mlp_cb = try streamQ38pConvBase3d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.mlp_conv.base_kernel", .{li}), d, mode);
+            errdefer mlp_cb.deinit();
+            var mlp_cp = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.mlp_conv.kernel_projection.weight", .{li}), cproj, d, precision, mode);
+            errdefer mlp_cp.deinit();
+            var gate_p = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.mlp.gate_proj.weight", .{li}), ff, d, precision, mode);
+            errdefer gate_p.deinit();
+            var up_p = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.mlp.up_proj.weight", .{li}), ff, d, precision, mode);
+            errdefer up_p.deinit();
+            const down_p = try streamQ38pLinear2d(allocator, device, reader, fmtName(&name_buf, "dflash2.layers.{d}.mlp.down_proj.weight", .{li}), d, ff, precision, mode);
+
+            layers[li] = .{
+                .input_layernorm = input_ln,
+                .post_attention_layernorm = post_ln,
+                .attn_conv_base = attn_cb,
+                .attn_conv_proj = attn_cp,
+                .q_proj = q_p,
+                .k_proj = k_p,
+                .v_proj = v_p,
+                .o_proj = o_p,
+                .q_norm = q_n,
+                .k_norm = k_n,
+                .mlp_conv_base = mlp_cb,
+                .mlp_conv_proj = mlp_cp,
+                .gate_proj = gate_p,
+                .up_proj = up_p,
+                .down_proj = down_p,
+            };
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .precision = precision,
+            .fc = fc,
+            .hidden_norm = hidden_norm,
+            .norm = norm,
+            .selector_hidden_proj = selector_hidden_proj,
+            .predecessor_codebook = pred_cb,
+            .successor_codebook = succ_cb,
+            .layers = layers,
+            .loaded_tensor_count = drafter_tensors,
+            .total_params = total_params,
+        };
+    }
 };
 
 fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -1244,6 +1449,101 @@ fn streamLinear2d(
     while (r0 < rows) {
         const take: usize = @min(chunk_rows, rows - r0);
         try st.readTensorSliceAsF32(name, r0 * cols, tmp[0 .. take * cols]);
+        for (0..take) |ri| {
+            const row_src = tmp[ri * cols ..][0..cols];
+            const row_dst = q_data[(r0 + ri) * cols ..][0..cols];
+            var amax: f32 = 0.0;
+            for (row_src) |v| {
+                const av = @abs(v);
+                if (av > amax) amax = av;
+            }
+            const scale: f32 = amax / 127.0;
+            const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+            scales[r0 + ri] = scale;
+            for (row_src, 0..) |v, ci| {
+                const scaled = std.math.clamp(v * inv, -127.0, 127.0);
+                row_dst[ci] = @intFromFloat(@round(scaled));
+            }
+        }
+        r0 += take;
+    }
+
+    return try MetalLinearWeight.uploadRawI8(device, q_data, scales, rows, cols, mode);
+}
+
+fn streamQ38pF321d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    reader: *const q38p_io.Q38pReader,
+    name: []const u8,
+    expected_len: usize,
+    mode: StorageMode,
+) (DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError)!Buffer {
+    const entry = reader.findTensor(name) orelse return error.MissingTensor;
+    if (entry.dtype != .f32) return error.TensorDTypeMismatch;
+    if (entry.ndim != 1 or entry.shape[0] != expected_len) return error.TensorShapeMismatch;
+    const data = try allocator.alloc(f32, expected_len);
+    defer allocator.free(data);
+    try reader.readTensorAsF32(name, data);
+    return try gdn_metal.uploadF32Buffer(device, data, mode);
+}
+
+fn streamQ38pConvBase3d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    reader: *const q38p_io.Q38pReader,
+    name: []const u8,
+    d: usize,
+    mode: StorageMode,
+) (DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError)!Buffer {
+    const entry = reader.findTensor(name) orelse return error.MissingTensor;
+    if (entry.dtype != .f32 and entry.dtype != .f16) return error.TensorDTypeMismatch;
+    if (entry.ndim != 3 or entry.shape[0] != 2 or entry.shape[1] != 2 or entry.shape[2] != d) {
+        return error.TensorShapeMismatch;
+    }
+    const data = try allocator.alloc(f32, 4 * d);
+    defer allocator.free(data);
+    try reader.readTensorAsF32(name, data);
+    return try gdn_metal.uploadF32Buffer(device, data, mode);
+}
+
+fn streamQ38pLinear2d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    reader: *const q38p_io.Q38pReader,
+    name: []const u8,
+    rows: usize,
+    cols: usize,
+    precision: WeightPrecision,
+    mode: StorageMode,
+) (DFlash2Error || q38p_io.Q38pError || Io.File.ReadPositionalError)!MetalLinearWeight {
+    const entry = reader.findTensor(name) orelse return error.MissingTensor;
+    if (entry.dtype != .f16 and entry.dtype != .f32) return error.TensorDTypeMismatch;
+    if (entry.ndim != 2 or entry.shape[0] != rows or entry.shape[1] != cols) {
+        return error.TensorShapeMismatch;
+    }
+
+    if (precision == .f32) {
+        const data = try allocator.alloc(f32, rows * cols);
+        defer allocator.free(data);
+        try reader.readTensorAsF32(name, data);
+        return try MetalLinearWeight.upload(allocator, device, data, rows, cols, .f32, mode);
+    }
+
+    const q_data = try allocator.alloc(i8, rows * cols);
+    defer allocator.free(q_data);
+    const scales = try allocator.alloc(f32, rows);
+    defer allocator.free(scales);
+
+    const max_chunk_elems: usize = 16 * 1024 * 1024;
+    const chunk_rows: usize = @max(@as(usize, 1), @min(rows, max_chunk_elems / @max(cols, @as(usize, 1))));
+    const tmp = try allocator.alloc(f32, chunk_rows * cols);
+    defer allocator.free(tmp);
+
+    var r0: usize = 0;
+    while (r0 < rows) {
+        const take: usize = @min(chunk_rows, rows - r0);
+        try reader.readTensorSliceAsF32(name, r0 * cols, tmp[0 .. take * cols]);
         for (0..take) |ri| {
             const row_src = tmp[ri * cols ..][0..cols];
             const row_dst = q_data[(r0 + ri) * cols ..][0..cols];

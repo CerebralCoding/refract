@@ -38,6 +38,8 @@ comptime {
     _ = @import("nax_turbo_test.zig");
     _ = @import("qwen38_test.zig");
     _ = @import("qwen38_vision_test.zig");
+    _ = @import("qwen38_mrope_test.zig");
+    _ = @import("qwen38_bundle_test.zig");
     _ = @import("qwen38_drafter_test.zig");
     _ = @import("qwen38_prefill_test.zig");
     _ = @import("qwen38_exact_recall_test.zig");
