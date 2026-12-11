@@ -69,10 +69,9 @@ pub const Shape = struct {
         return prod;
     }
 
-    /// Checked logical byte count for a dense tensor of `dt`.
+    /// Checked logical byte count for a dense (or block-quantized) tensor of `dt`.
     pub fn byteSize(self: *const Shape, dt: DType) CoreError!usize {
-        const count = try self.numel();
-        return std.math.mul(usize, count, dt.byteSize()) catch return error.ByteSizeOverflow;
+        return dt.tensorByteSize(self.slice());
     }
 
     /// Right-aligned broadcasting shape compatibility (standard array broadcasting).
@@ -208,6 +207,11 @@ pub const Strides = struct {
 
     /// Minimum backing byte span required from the tensor's `byte_offset`.
     pub fn requiredSpanBytes(self: Strides, shape: Shape, dt: DType) CoreError!usize {
+        if (dt.isBlockQuantized()) {
+            if (self.rank != shape.rank) return error.InvalidStride;
+            if (!self.isRowMajorContiguous(shape)) return error.NonContiguous;
+            return dt.tensorByteSize(shape.slice());
+        }
         const elems = try self.requiredSpanElements(shape);
         return std.math.mul(usize, elems, dt.byteSize()) catch return error.ByteSizeOverflow;
     }

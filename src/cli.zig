@@ -156,6 +156,21 @@ pub const ConvertQwen38Opts = struct {
     swa_window: usize = 128,
     embed_f16: bool = true,
     include_coarse_enc_layers: bool = true,
+    use_gptq: bool = false,
+};
+
+pub const QuantizeRfrtOpts = struct {
+    in_path: []const u8,
+    out_path: []const u8,
+    seed: u32 = core.quant.HINT8_DEFAULT_SEED,
+};
+
+pub const QuantizeRfrtReport = struct {
+    in_bytes: u64,
+    out_bytes: u64,
+    quantized_tensors: usize,
+    copied_tensors: usize,
+    sha256: [model.SHA256_SIZE]u8,
 };
 
 pub const GenerateQwen38Opts = struct {
@@ -239,6 +254,7 @@ pub const Command = union(enum) {
     serve: ServeOpts,
     chat: ChatOpts,
     convert_qwen38: ConvertQwen38Opts,
+    quantize_rfrt: QuantizeRfrtOpts,
     generate_qwen38: GenerateQwen38Opts,
     bench_qwen38: BenchQwen38Opts,
 };
@@ -692,6 +708,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.embed_f16 = false;
             } else if (std.mem.eql(u8, flag, "--no-coarse-enc")) {
                 opts.include_coarse_enc_layers = false;
+            } else if (std.mem.eql(u8, flag, "--gptq")) {
+                opts.use_gptq = true;
             } else {
                 return error.InvalidArgument;
             }
@@ -699,6 +717,36 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         opts.teacher_dir = teacher_dir orelse return error.MissingArgument;
         opts.out_path = out_path orelse return error.MissingArgument;
         return .{ .convert_qwen38 = opts };
+    }
+    if (std.mem.eql(u8, sub, "quantize-rfrt")) {
+        var in_path: ?[]const u8 = null;
+        var out_path: ?[]const u8 = null;
+        var seed: u32 = core.quant.HINT8_DEFAULT_SEED;
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--in")) {
+                in_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--out")) {
+                out_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--seed")) {
+                const raw = try nextValue(args, &i);
+                seed = std.fmt.parseInt(u32, raw, 0) catch return error.InvalidArgument;
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        const resolved_in = in_path orelse return error.MissingArgument;
+        const resolved_out = out_path orelse return error.MissingArgument;
+        if (resolved_in.len == 0 or resolved_out.len == 0 or std.mem.eql(u8, resolved_in, resolved_out)) {
+            return error.InvalidArgument;
+        }
+        return .{ .quantize_rfrt = .{
+            .in_path = resolved_in,
+            .out_path = resolved_out,
+            .seed = seed,
+        } };
     }
     if (std.mem.eql(u8, sub, "generate-qwen38")) {
         var model_path: ?[]const u8 = null;
@@ -953,13 +1001,14 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract --help
         \\  refract probe
         \\  refract inspect --model <path.rfrt>
+        \\  refract quantize-rfrt --in <in.rfrt> --out <out-hint8.rfrt> [--seed 0x52454652]
         \\  refract generate --model <path.rfrt> --prompt <text> [options]
         \\  refract parity --model <path.rfrt> --prompt <text> [options]
-        \\  refract serve --model <path.rfrt|path.q38p> [options]
+        \\  refract serve --model <path.rfrt> [options]
         \\  refract chat --model <path.rfrt> [options]
-        \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.q38p> [--calib-tokens 512] [--coarse-layers 4]
-        \\  refract generate-qwen38 --model <path.q38p> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
-        \\  refract bench-qwen38 --model <path.q38p> --tokenizer <tok.json> [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
+        \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--calib-tokens 512] [--coarse-layers 4] [--gptq]
+        \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
+        \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\
         \\Generate options:
         \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
@@ -1312,8 +1361,13 @@ pub fn inspectReader(
     var lower_encoder_tensors: usize = 0;
     var core_decode_tensors: usize = 0;
     var vision_tower_tensors: usize = 0;
+    var hint8_tensors: usize = 0;
     for (manifest.tensors) |*exp| {
-        const b: u64 = @intCast(try exp.byteSize());
+        const entry_opt = reader.findEntry(exp.name());
+        const b: u64 = if (entry_opt) |e| e.byte_size else @intCast(try exp.byteSize());
+        if (entry_opt) |e| {
+            if (e.dtype == .hint8_b256) hint8_tensors += 1;
+        }
         switch (exp.group) {
             .lower_encoder => {
                 lower_encoder_bytes += b;
@@ -1347,13 +1401,18 @@ pub fn inspectReader(
     try out.print("start_latent_mode              : {s}\n", .{@tagName(meta.start_latent_mode)});
     try out.print("rope_theta                     : {d:.1}\n", .{meta.rope_theta});
     try out.print("norm_eps                       : {e:.2}\n", .{meta.norm_eps});
-    try out.print("flags                          : 0x{x} (vision={} qkv_bias={} qk_norm={} nope_mask={} stride_rope={})\n", .{
+    try out.print("flags                          : 0x{x} (vision={} qkv_bias={} qk_norm={} nope_mask={} stride_rope={} hint8={})\n", .{
         reader.flags(),
         reader.hasVision(),
         meta.has_qkv_bias,
         meta.has_qk_norm,
         meta.hasAnyNopeMask(),
         meta.use_stride_rope,
+        reader.hasHint8Weights(),
+    });
+    try out.print("has_hint8_weights              : {} ({d} hint8_b256 tensors)\n", .{
+        reader.hasHint8Weights(),
+        hint8_tensors,
     });
     try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
         meta.local_swa_window,
@@ -1450,10 +1509,217 @@ pub fn inspectReader(
     try out.print("validation_status              : VALID\n", .{});
 }
 
+pub fn inspectQwen38Reader(
+    reader: *const qwen38.Q38pReader,
+    source_label: []const u8,
+    out: *Io.Writer,
+) !void {
+    const hdr = reader.header;
+    const sha_hex = formatSha256Hex(reader.sha256);
+    const hint8_count = reader.countHint8Tensors();
+
+    var num_gdn: usize = 0;
+    var num_full: usize = 0;
+    for (reader.layer_types) |lt| {
+        switch (lt) {
+            .linear_attention => num_gdn += 1,
+            .full_attention => num_full += 1,
+        }
+    }
+
+    const fmt_label: []const u8 = if (hdr.is_legacy_q38p)
+        "Q38P v1 (legacy)"
+    else
+        "RFRT v1 (qwen38-hybrid-photon)";
+
+    try out.print("=== Refract RFRT v{d} Checkpoint Inspection ===\n", .{hdr.format_version});
+    try out.print("source                         : {s}\n", .{source_label});
+    try out.print("file_bytes                     : {d}\n", .{reader.file_len});
+    try out.print("format                         : {s}\n", .{fmt_label});
+    try out.print("arch_tag                       : {s}\n", .{model.ARCH_TAG_QWEN38_HYBRID});
+    try out.print("is_synthetic_fixture           : {}\n", .{hdr.isSynthetic()});
+    try out.print("sha256                         : {s}\n", .{&sha_hex});
+    try out.print("flags                          : 0x{x} (hint8={} embed_f16={} coarse={} mtp={} tied={})\n", .{
+        hdr.flags,
+        hdr.hasHint8Weights(),
+        hdr.embedIsF16(),
+        hdr.hasHybridCoarse(),
+        hdr.hasMtp(),
+        hdr.tiedEmbeddings(),
+    });
+    try out.print("has_hint8_weights              : {} ({d} hint8_b256 tensors)\n", .{
+        hdr.hasHint8Weights(),
+        hint8_count,
+    });
+    try out.print("layers                         : {d}L = {d} GDN + {d} full\n", .{
+        hdr.num_hidden_layers,
+        num_gdn,
+        num_full,
+    });
+    try out.print("hidden_size                    : {d}\n", .{hdr.hidden_size});
+    try out.print("intermediate_size              : {d}\n", .{hdr.intermediate_size});
+    try out.print("vocab_size                     : {d}\n", .{hdr.vocab_size});
+    try out.print("max_position_embeddings        : {d}\n", .{hdr.max_position_embeddings});
+    try out.print("rope_theta                     : {d:.1} (yarn_factor={d:.2})\n", .{ hdr.rope_theta, hdr.rope_yarn_factor });
+    try out.print("has_mtp                        : {}\n", .{hdr.hasMtp()});
+    try out.print("coarse_layers                  : [", .{});
+    for (0..hdr.selected_coarse_count) |i| {
+        if (i > 0) try out.print(",", .{});
+        try out.print("{d}", .{hdr.selected_coarse_layers[i]});
+    }
+    try out.print("] (swa_window={d} chunk={d} prefix={d})\n", .{
+        hdr.swa_window,
+        hdr.coarse_chunk_size,
+        hdr.prefix_len,
+    });
+    try out.print("tensor_count                   : {d}\n", .{hdr.num_tensors});
+    try out.print("total_tensor_bytes             : {d}\n", .{hdr.total_data_bytes});
+    try out.print("validation_status              : VALID\n", .{});
+}
+
 pub fn runInspect(allocator: std.mem.Allocator, io: Io, opts: InspectOpts, out: *Io.Writer) !void {
+    if (isQ38pCheckpoint(io, opts.model_path)) {
+        var reader = try qwen38.Q38pReader.open(allocator, io, opts.model_path, true);
+        defer reader.deinit();
+        try inspectQwen38Reader(&reader, opts.model_path, out);
+        return;
+    }
     var reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, opts.model_path);
     defer reader.deinit();
     try inspectReader(allocator, &reader, opts.model_path, out);
+}
+
+fn convertDenseTensorToF32(
+    allocator: std.mem.Allocator,
+    dtype: core.DType,
+    raw_bytes: []const u8,
+    numel: usize,
+) ![]f32 {
+    const out = try allocator.alloc(f32, numel);
+    errdefer allocator.free(out);
+    switch (dtype) {
+        .f32 => {
+            for (0..numel) |i| {
+                const bits = std.mem.readInt(u32, raw_bytes[i * 4 ..][0..4], .little);
+                out[i] = @bitCast(bits);
+            }
+        },
+        .f16 => {
+            for (0..numel) |i| {
+                const bits = std.mem.readInt(u16, raw_bytes[i * 2 ..][0..2], .little);
+                const h: f16 = @bitCast(bits);
+                out[i] = @floatCast(h);
+            }
+        },
+        .bf16 => {
+            for (0..numel) |i| {
+                const bits = std.mem.readInt(u16, raw_bytes[i * 2 ..][0..2], .little);
+                out[i] = (core.Bf16{ .bits = bits }).toF32();
+            }
+        },
+        else => return error.InvalidArgument,
+    }
+    return out;
+}
+
+/// Converts any dense `"photon-hierarchical"` `.rfrt` checkpoint into a canonical `RFRT v1`
+/// checkpoint with on-disk `hint8_b256` (`I8-H256-B256F`) linear projection weights and fresh SHA-256.
+pub fn runQuantizeRfrt(
+    allocator: std.mem.Allocator,
+    io: Io,
+    opts: QuantizeRfrtOpts,
+    out: *Io.Writer,
+) !QuantizeRfrtReport {
+    if (opts.in_path.len == 0 or opts.out_path.len == 0 or std.mem.eql(u8, opts.in_path, opts.out_path)) {
+        return error.InvalidArgument;
+    }
+    var reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, opts.in_path);
+    defer reader.deinit();
+
+    const vision_opt: ?model.VisionHeader = if (reader.visionHeader()) |vh| vh.* else null;
+    var writer = try model.CheckpointWriter.initWithVision(
+        allocator,
+        reader.meta().*,
+        vision_opt,
+        reader.provenance(),
+    );
+    defer writer.deinit();
+
+    var owned_hint8: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_hint8.items) |buf| allocator.free(buf);
+        owned_hint8.deinit(allocator);
+    }
+
+    var quantized_tensors: usize = 0;
+    var copied_tensors: usize = 0;
+
+    for (reader.entries()) |entry| {
+        if (entry.dtype != .hint8_b256 and model.isHint8EligibleTensor(entry.name, entry.shape)) {
+            const rows = entry.shape.dims[0];
+            const cols = entry.shape.dims[1];
+            const raw = try reader.tensorBytes(entry.name);
+            const f32_buf = try convertDenseTensorToF32(allocator, entry.dtype, raw, rows * cols);
+            defer allocator.free(f32_buf);
+
+            const packed_h8 = try core.quant.packHint8B256Cpu(allocator, f32_buf, rows, cols, opts.seed);
+            owned_hint8.append(allocator, packed_h8) catch |err| {
+                allocator.free(packed_h8);
+                return err;
+            };
+            const td = try model.TensorData.fromHint8Bytes(entry.name, rows, cols, packed_h8);
+            try writer.addTensor(td);
+            quantized_tensors += 1;
+        } else {
+            const raw = try reader.tensorBytes(entry.name);
+            try writer.addTensor(.{
+                .name = entry.name,
+                .dtype = entry.dtype,
+                .shape = entry.shape,
+                .bytes = raw,
+            });
+            copied_tensors += 1;
+        }
+    }
+
+    const out_bytes = try writer.writeToOwnedBytes(allocator);
+    defer allocator.free(out_bytes);
+    try model.writeFileChunked(Io.Dir.cwd(), io, opts.out_path, out_bytes);
+
+    var sha256: [model.SHA256_SIZE]u8 = undefined;
+    @memcpy(&sha256, out_bytes[out_bytes.len - model.SHA256_SIZE ..]);
+    const sha_hex = formatSha256Hex(sha256);
+
+    const in_bytes: u64 = @intCast(reader.rawBytes().len);
+    const out_len: u64 = @intCast(out_bytes.len);
+    const ratio: f64 = if (out_len > 0)
+        @as(f64, @floatFromInt(in_bytes)) / @as(f64, @floatFromInt(out_len))
+    else
+        1.0;
+
+    try out.print(
+        "RFRT v1 hint8_b256 quantization complete:\n  in={s} ({d} bytes)\n  out={s} ({d} bytes, {d:.2}x compression)\n  quantized_tensors={d} copied_tensors={d} seed=0x{x}\n  sha256={s}\n",
+        .{
+            opts.in_path,
+            in_bytes,
+            opts.out_path,
+            out_len,
+            ratio,
+            quantized_tensors,
+            copied_tensors,
+            opts.seed,
+            &sha_hex,
+        },
+    );
+    try out.flush();
+
+    return .{
+        .in_bytes = in_bytes,
+        .out_bytes = out_len,
+        .quantized_tensors = quantized_tensors,
+        .copied_tensors = copied_tensors,
+        .sha256 = sha256,
+    };
 }
 
 pub fn generateFromReaderWithTokenizer(
@@ -2080,15 +2346,21 @@ fn defaultModelIdFromPath(path: []const u8) []const u8 {
     return if (base.len > 0) base else "refract-local";
 }
 
-/// Peeks the first 4 bytes of `model_path` for the `"Q38P"` checkpoint magic (falling back
-/// to the `.q38p` extension if the file cannot be opened yet).
+/// Peeks the unified `RFRT v1` header via `model.peekRfrtArchKind` (with read-only legacy `"Q38P"`
+/// magic fallback) to detect `qwen38-hybrid-photon` checkpoints regardless of file extension.
 pub fn isQ38pCheckpoint(io: Io, model_path: []const u8) bool {
     if (Io.Dir.cwd().openFile(io, model_path, .{})) |file| {
         defer file.close(io);
-        var magic: [4]u8 = undefined;
-        const n = file.readPositionalAll(io, &magic, 0) catch 0;
+        var hdr: [model.FIXED_HEADER_SIZE]u8 = undefined;
+        const n = file.readPositionalAll(io, &hdr, 0) catch 0;
+        if (n >= 48) {
+            if (model.peekRfrtArchKind(hdr[0..n])) |kind| {
+                return kind == .qwen38_hybrid_photon;
+            } else |_| {}
+        }
         if (n >= 4) {
-            return std.mem.eql(u8, &magic, "Q38P");
+            if (std.mem.eql(u8, hdr[0..4], "Q38P")) return true;
+            if (std.mem.eql(u8, hdr[0..4], "RFRT")) return false;
         }
     } else |_| {}
     return std.mem.endsWith(u8, model_path, ".q38p");
@@ -2099,8 +2371,7 @@ fn peekQ38pHeader(io: Io, model_path: []const u8) !qwen38.Q38pHeader {
     defer file.close(io);
     var hdr_buf: [qwen38.q38p_io.Q38P_HEADER_BYTES]u8 = undefined;
     const n = try file.readPositionalAll(io, &hdr_buf, 0);
-    if (n != hdr_buf.len) return error.TruncatedFile;
-    return qwen38.Q38pHeader.decode(&hdr_buf);
+    return qwen38.Q38pHeader.decodeSlice(hdr_buf[0..n]);
 }
 
 pub fn resolveChatTemplate(
@@ -2311,12 +2582,13 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
 
     try out.print(
-        "Refract Q38P Server listening on http://{s}:{d} (model={s}, qwen38_mode={s}, max_context={d}, prefill_chunk={d}, prefill_w8a8={}, draft_mode={s}, kv_quant={s}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (arch=qwen38-hybrid-photon, model={s}, qwen38_mode={s}, quant={s}, max_context={d}, prefill_chunk={d}, prefill_w8a8={}, draft_mode={s}, kv_quant={s}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
             model_id,
             q38p_mode.name(),
+            engine.quantName(),
             effective_max_ctx,
             effective_prefill_chunk,
             engine.w8a8Active(),
@@ -2448,8 +2720,8 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
     defer int8_kernels.deinit();
 
     try out.print(
-        "Converting Qwen3.8/Qwen3.5 checkpoint (streaming 1-layer-at-a-time i8-nax16):\n  teacher_dir={s}\n  out={s}\n  calib_tokens={d} coarse_layers={d} swa_window={d} embed_f16={}\n",
-        .{ opts.teacher_dir, opts.out_path, opts.calib_tokens, opts.coarse_layers, opts.swa_window, opts.embed_f16 },
+        "Converting Qwen3.8/Qwen3.5 checkpoint -> canonical RFRT v1 (qwen38-hybrid-photon, hint8_b256):\n  teacher_dir={s}\n  out={s}\n  calib_tokens={d} coarse_layers={d} swa_window={d} embed_f16={} gptq={}\n",
+        .{ opts.teacher_dir, opts.out_path, opts.calib_tokens, opts.coarse_layers, opts.swa_window, opts.embed_f16, opts.use_gptq },
     );
     try out.flush();
 
@@ -2468,16 +2740,19 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
             .swa_window = opts.swa_window,
             .embed_f16 = opts.embed_f16,
             .include_coarse_enc_layers = opts.include_coarse_enc_layers,
+            .use_gptq = opts.use_gptq,
         },
     );
 
     const hex = std.fmt.bytesToHex(rep.sha256, .lower);
     try out.print(
-        "Q38P v1 conversion complete:\n  file_bytes={d} ({d:.2} GiB) tensors={d} has_mtp={} embed_f16={}\n  calib_ms={d:.1} quant_write_ms={d:.1} total_ms={d:.1} peak_gpu_mib={d:.1}\n  selected_coarse_layers=[",
+        "RFRT v1 (qwen38-hybrid-photon) conversion complete:\n  file_bytes={d} ({d:.2} GiB) tensors={d} hint8={} gptq={} has_mtp={} embed_f16={}\n  calib_ms={d:.1} quant_write_ms={d:.1} total_ms={d:.1} peak_gpu_mib={d:.1}\n  selected_coarse_layers=[",
         .{
             rep.file_bytes,
             @as(f64, @floatFromInt(rep.file_bytes)) / (1024.0 * 1024.0 * 1024.0),
             rep.num_tensors,
+            rep.use_hint8,
+            rep.use_gptq,
             rep.has_mtp,
             rep.embed_f16,
             rep.calib_ms,
@@ -2821,7 +3096,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     bench_hcfg.fine_kv_format = eff_photon_kv;
 
     var w8a8_pack_ms: f64 = 0.0;
-    if (opts.prefill_w8a8) {
+    if (opts.prefill_w8a8 or loaded.weights.w8a8_prefill != null) {
         const pack_t0 = metal.profiler.hostTimeNs();
         try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_kernels);
         w8a8_pack_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| pack_t0)) / 1_000_000.0;
@@ -2841,7 +3116,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
             draft_loaded != null,
             dflash2_sess != null,
             dflash2_load_ms,
-            opts.prefill_w8a8,
+            loaded.weights.w8a8_prefill != null,
             w8a8_pack_ms,
             load_ms,
         },
@@ -3506,6 +3781,9 @@ pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writ
         .serve => |opts| try runServe(io, opts, out),
         .chat => |opts| try runChat(io, opts, out),
         .convert_qwen38 => |opts| try runConvertQwen38(io, opts, out),
+        .quantize_rfrt => |opts| {
+            _ = try runQuantizeRfrt(allocator, io, opts, out);
+        },
         .generate_qwen38 => |opts| try runGenerateQwen38(io, opts, out),
         .bench_qwen38 => |opts| try runBenchQwen38(io, opts, out),
     }

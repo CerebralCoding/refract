@@ -1068,3 +1068,225 @@ test "K3-5b: Speculative verify WITH active repetition_penalty=1.15 & presence_p
         }
     }
 }
+
+fn cosineSimilarityServeF32(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const xf: f64 = @floatCast(x);
+        const yf: f64 = @floatCast(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if (na == 0.0 or nb == 0.0) return 0.0;
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+test "L2-3: unified inspect, serve auto-detect on qwen38-hybrid-photon .rfrt, and quantize-rfrt end-to-end round-trip" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    // 1. Build a dense FP32 "photon-hierarchical" `.rfrt` (K=256) and quantize it via `refract quantize-rfrt`!
+    const dense_path = "zig-out/test_l2_3_dense.rfrt";
+    const hint8_path = "zig-out/test_l2_3_hint8.rfrt";
+    const q38_rfrt_path = "zig-out/test_l2_3_qwen38.rfrt";
+    defer {
+        Io.Dir.cwd().deleteFile(io, dense_path) catch {};
+        Io.Dir.cwd().deleteFile(io, hint8_path) catch {};
+        Io.Dir.cwd().deleteFile(io, q38_rfrt_path) catch {};
+    }
+
+    const meta = try model.HierarchyMeta.initUniform(.{
+        .dtype = .f32,
+        .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+        .enc_embed_dim = 64,
+        .hidden_dim = 256,
+        .d_ff = 256,
+        .n_heads = 4,
+        .n_kv_heads = 4,
+        .head_dim = 64,
+        .n_layers = 1,
+        .chunk_sizes = &.{4},
+        .prefix_lens = &.{2},
+        .local_swa_window = 8,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 16,
+        .lightning_indexer_heads = 4,
+    });
+    const fp32_bytes = try model.serializeSyntheticFixture(allocator, meta, 0x1203_F320);
+    defer allocator.free(fp32_bytes);
+    try model.writeFileChunked(Io.Dir.cwd(), io, dense_path, fp32_bytes);
+
+    // Reject `--in == --out` in both `parseArgs` and `runQuantizeRfrt` (prevents in-place overwrite!)
+    try testing.expectError(
+        error.InvalidArgument,
+        cli.parseArgs(&.{ "quantize-rfrt", "--in", dense_path, "--out", dense_path }),
+    );
+    var bad_out_buf: [256]u8 = undefined;
+    var bad_out = Io.Writer.fixed(&bad_out_buf);
+    try testing.expectError(
+        error.InvalidArgument,
+        cli.runQuantizeRfrt(allocator, io, .{ .in_path = dense_path, .out_path = dense_path }, &bad_out),
+    );
+
+    // Parse & run `refract quantize-rfrt --in <dense> --out <hint8>`
+    const q_cmd = try cli.parseArgs(&.{ "quantize-rfrt", "--in", dense_path, "--out", hint8_path });
+    const q_opts = switch (q_cmd) {
+        .quantize_rfrt => |o| o,
+        else => return error.UnexpectedCommand,
+    };
+    var q_out_buf: [2048]u8 = undefined;
+    var q_out = Io.Writer.fixed(&q_out_buf);
+    const q_rep = try cli.runQuantizeRfrt(allocator, io, q_opts, &q_out);
+    try testing.expect(q_rep.quantized_tensors > 0);
+    try testing.expect(q_rep.out_bytes < q_rep.in_bytes);
+
+    // Validate quantized `.rfrt` via CheckpointReader & inspect via `refract inspect`
+    try testing.expect(!cli.isQ38pCheckpoint(io, dense_path));
+    try testing.expect(!cli.isQ38pCheckpoint(io, hint8_path));
+    var h8_reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, hint8_path);
+    defer h8_reader.deinit();
+    try testing.expect(h8_reader.hasHint8Weights());
+
+    var inspect_photon_buf: [8192]u8 = undefined;
+    var inspect_photon_w = Io.Writer.fixed(&inspect_photon_buf);
+    try cli.runInspect(allocator, io, .{ .model_path = hint8_path }, &inspect_photon_w);
+    const inspect_photon_out = inspect_photon_w.buffered();
+    try testing.expect(std.mem.indexOf(u8, inspect_photon_out, "photon-hierarchical") != null);
+    try testing.expect(std.mem.indexOf(u8, inspect_photon_out, "has_hint8_weights              : true") != null);
+    try testing.expect(std.mem.indexOf(u8, inspect_photon_out, "validation_status              : VALID") != null);
+
+    // Direct Metal load of quantized `.rfrt` vs dense FP32 `.rfrt` -> logit parity (cos > 0.999) + 0 leaks!
+    {
+        var fp32_reader = try model.CheckpointReader.openFile(allocator, Io.Dir.cwd(), io, dense_path);
+        defer fp32_reader.deinit();
+
+        var w_fp32 = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &fp32_reader, .{ .precision = .f32 });
+        defer w_fp32.deinit();
+        var w_h8 = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, &h8_reader, .{ .precision = .f32 });
+        defer w_h8.deinit();
+        try testing.expect(w_h8.has_hint8_weights);
+
+        var int8_lib = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_lib.deinit();
+
+        const sess_cfg = refract.generation.SessionConfig{
+            .mode = .hier_gen,
+            .max_context_tokens = 64,
+            .sampling = .{ .mode = .greedy, .seed = 0 },
+        };
+        var s_fp32 = try metal.MetalSession.initWithKvPrecision(allocator, &device, &photon_kernels, null, &w_fp32, sess_cfg, .f32);
+        defer s_fp32.deinit();
+        var s_h8 = try metal.MetalSession.initWithKvPrecision(allocator, &device, &photon_kernels, &int8_lib, &w_h8, sess_cfg, .f32);
+        defer s_h8.deinit();
+
+        const prompt = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+        try s_fp32.prefill(&prompt);
+        try s_h8.prefill(&prompt);
+        const cos_pf = cosineSimilarityServeF32(try s_fp32.nextLogits(), try s_h8.nextLogits());
+        try testing.expect(cos_pf > 0.999);
+    }
+
+    // 2. Build a K=256 canonical `"qwen38-hybrid-photon"` `.rfrt` (with `.rfrt` extension!)
+    {
+        const layers = try qwen38.config.buildPeriodicLayerTypes(allocator, 2, 2);
+        const qcfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+            .hidden_size = 256,
+            .intermediate_size = 256,
+            .num_hidden_layers = 2,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 256,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .attn_output_gate = true,
+            .rope_theta = 10_000.0,
+            .partial_rotary_factor = 0.5,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 64,
+            .linear_value_head_dim = 64,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 2,
+            .layer_types = layers,
+            .mtp_num_hidden_layers = 0,
+        };
+        var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, qcfg, 0x1203_9380);
+        defer host.deinit();
+        const hcfg = qwen38.Qwen38HybridPhotonConfig{
+            .swa_window = 8,
+            .coarse_chunk_size = 4,
+            .prefix_len = 2,
+            .coarse_enc_layers = 1,
+            .sparse_recall_top_k = 2,
+            .indexer_dim = 16,
+            .indexer_heads = 2,
+        };
+        var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(allocator, host.config.hidden_size, hcfg, 0x1203_C0A5);
+        defer coarse_host.deinit();
+
+        _ = try qwen38.saveHostToQ38p(allocator, io, q38_rfrt_path, &host, &coarse_host, null, hcfg, .{
+            .embed_f16 = true,
+            .is_synthetic_fixture = true,
+            .selected_coarse_layers = &.{1},
+        });
+    }
+
+    // Auto-detection MUST route `.rfrt` with `arch_tag = "qwen38-hybrid-photon"` to the Qwen3.8 backend!
+    try testing.expect(cli.isQ38pCheckpoint(io, q38_rfrt_path));
+
+    // `refract inspect` on canonical `"qwen38-hybrid-photon"` `.rfrt`
+    var inspect_q38_buf: [8192]u8 = undefined;
+    var inspect_q38_w = Io.Writer.fixed(&inspect_q38_buf);
+    try cli.runInspect(allocator, io, .{ .model_path = q38_rfrt_path }, &inspect_q38_w);
+    const inspect_q38_out = inspect_q38_w.buffered();
+    try testing.expect(std.mem.indexOf(u8, inspect_q38_out, "qwen38-hybrid-photon") != null);
+    try testing.expect(std.mem.indexOf(u8, inspect_q38_out, "has_hint8_weights              : true") != null);
+    try testing.expect(std.mem.indexOf(u8, inspect_q38_out, "2L = 1 GDN + 1 full") != null);
+    try testing.expect(std.mem.indexOf(u8, inspect_q38_out, "validation_status              : VALID") != null);
+
+    // Serve engine loads directly from on-disk `hint8_b256` `.rfrt` and reports `quantName() == "hint8-b256"`!
+    {
+        var eng = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, q38_rfrt_path, .{
+            .mode = .photon,
+            .draft_mode = .none,
+            .max_context_tokens = 128,
+            .prefill_chunk_tokens = 16,
+        });
+        defer eng.deinit();
+
+        try testing.expect(eng.w8a8Active());
+        try testing.expectEqualStrings("hint8-b256", eng.quantName());
+
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var col = TokenCollector{ .allocator = allocator };
+        defer col.deinit();
+        const tok = model.Tokenizer.byteTokenizer();
+        const prompt = try tok.encode(allocator, "Hello unified RFRT v1");
+        defer allocator.free(prompt);
+        const outcome = try eng.runRequest(.{
+            .prompt = prompt,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = col.emitter(),
+        });
+        try testing.expectEqual(@as(usize, 8), outcome.tokens_emitted);
+    }
+}

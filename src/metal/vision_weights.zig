@@ -486,6 +486,17 @@ fn encodeVisionLinear(
                 dispatches.* += 1;
             }
         },
+        .hint8_b256 => |qw| {
+            const lib = int8_lib orelse return error.Metal4Unavailable;
+            if (m == 1) {
+                try lib.encodeGemvHint8Inline(enc, x, qw.weights, qw.scales, bias, out, 1, n, k, qw.seed);
+            } else if (lib.hasHint8InlineNax()) {
+                try lib.encodeMatmulI8Hint8Inline(enc, x, qw.weights, qw.scales, bias, out, m, n, k, qw.seed);
+            } else {
+                try lib.encodeGemvHint8Inline(enc, x, qw.weights, qw.scales, bias, out, m, n, k, qw.seed);
+            }
+            dispatches.* += 1;
+        },
     }
 }
 

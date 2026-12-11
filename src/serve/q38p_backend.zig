@@ -310,7 +310,9 @@ pub const Q38pServeEngine = struct {
 
         var w8a8_active = false;
         const has_w8a8_nax = if (int8_kernels) |*ik| ik.hasW8A8Nax() else false;
-        if (config.prefill_w8a8 and
+        if (loaded.weights.w8a8_prefill != null) {
+            w8a8_active = true;
+        } else if (config.prefill_w8a8 and
             loaded.weights.precision == .i8 and
             has_w8a8_nax and
             canUseW8A8Prefill(&loaded.weights.config))
@@ -493,7 +495,7 @@ pub const Q38pServeEngine = struct {
     }
 
     pub fn quantName(self: *const Q38pServeEngine) []const u8 {
-        if (self.w8a8_active) return "i8-w8a8";
+        if (self.w8a8_active) return "hint8-b256";
         return switch (self.loaded.weights.precision) {
             .i8 => "i8",
             .f32 => "f32",

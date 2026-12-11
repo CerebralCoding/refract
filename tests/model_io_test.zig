@@ -856,10 +856,10 @@ test "negative tests: unsupported flags, mismatched tensor byte_size, and refAll
     const base_entries = try manifestToRawEntries(testing.allocator, &manifest, &dims_storage);
     defer testing.allocator.free(base_entries);
 
-    // Unsupported reserved header flag bits (bits 3..31)
+    // Unsupported reserved header flag bits (bits 6..31)
     {
         const buf = try buildRawCheckpoint(testing.allocator, meta, .{
-            .flags = 0x0000_0020,
+            .flags = 0x0000_0040,
             .entries = base_entries,
         });
         defer testing.allocator.free(buf);
@@ -876,4 +876,547 @@ test "negative tests: unsupported flags, mismatched tensor byte_size, and refAll
         defer testing.allocator.free(buf);
         try testing.expectError(error.TensorByteSizeMismatch, model.validateBytes(testing.allocator, buf));
     }
+}
+
+fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const xf: f64 = @as(f64, x);
+        const yf: f64 = @as(f64, y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    if (denom == 0.0) return 1.0;
+    return dot / denom;
+}
+
+fn buildTinyHint8Meta() model.HierarchyMeta {
+    return model.HierarchyMeta.initUniform(.{
+        .vocab_size = 64,
+        .enc_embed_dim = 64,
+        .hidden_dim = 256,
+        .d_ff = 256,
+        .n_heads = 4,
+        .n_kv_heads = 4,
+        .head_dim = 64,
+        .n_layers = 1,
+        .chunk_sizes = &.{4},
+        .prefix_lens = &.{2},
+        .local_swa_window = 8,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 16,
+        .lightning_indexer_heads = 4,
+    }) catch unreachable;
+}
+
+fn repackRfrtToHint8(
+    allocator: std.mem.Allocator,
+    fp32_bytes: []const u8,
+    seed: u32,
+) ![]align(model.PAYLOAD_ALIGNMENT) u8 {
+    var reader = try model.CheckpointReader.openBorrowed(allocator, fp32_bytes);
+    defer reader.deinit();
+
+    var writer = try model.CheckpointWriter.init(allocator, reader.meta().*, reader.provenance());
+    defer writer.deinit();
+
+    var owned_hint8: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_hint8.items) |buf| allocator.free(buf);
+        owned_hint8.deinit(allocator);
+    }
+
+    for (reader.entries()) |entry| {
+        if (model.isHint8EligibleTensor(entry.name, entry.shape)) {
+            const rows = entry.shape.dims[0];
+            const cols = entry.shape.dims[1];
+            const w_f32 = try reader.tensorSlice(f32, entry.name);
+            const packed_h8 = try core.quant.packHint8B256Cpu(allocator, w_f32, rows, cols, seed);
+            try owned_hint8.append(allocator, packed_h8);
+            const td = try model.TensorData.fromHint8Bytes(entry.name, rows, cols, packed_h8);
+            try writer.addTensor(td);
+        } else {
+            const raw = try reader.tensorBytes(entry.name);
+            try writer.addTensor(.{
+                .name = entry.name,
+                .dtype = entry.dtype,
+                .shape = entry.shape,
+                .bytes = raw,
+            });
+        }
+    }
+
+    return writer.writeToOwnedBytes(allocator);
+}
+
+test "RFRT-HINT8-1: canonical DType sizing, CPU pack/dequant round-trip, and bit-exact parity with int8_kernels" {
+    const allocator = testing.allocator;
+    const int8 = refract.metal.int8_kernels;
+
+    // 1. Canonical seed & DType metadata contract
+    try testing.expectEqual(int8.default_hadamard_seed, core.quant.HINT8_DEFAULT_SEED);
+    try testing.expectEqual(@as(usize, 256), core.quant.HINT8_BLOCK_SIZE);
+
+    try testing.expectEqual(core.DType.hint8_b256, try core.DType.fromTag(7));
+    try testing.expectEqual(core.DType.hint4l_g16_b256, try core.DType.fromTag(8));
+    try testing.expectEqual(core.DType.hint8_b256, try core.DType.fromName("hint8_b256"));
+    try testing.expectEqual(core.DType.hint4l_g16_b256, try core.DType.fromName("hint4l_g16_b256"));
+    try testing.expectEqualStrings("hint8_b256", core.DType.hint8_b256.name());
+    try testing.expectEqualStrings("hint4l_g16_b256", core.DType.hint4l_g16_b256.name());
+
+    try testing.expect(core.DType.hint8_b256.isBlockQuantized());
+    try testing.expect(core.DType.hint4l_g16_b256.isBlockQuantized());
+    try testing.expect(!core.DType.f32.isBlockQuantized());
+    try testing.expect(!core.DType.i8.isBlockQuantized());
+
+    try testing.expect(core.DType.hint8_b256.isValidShapeForDType(&.{ 32, 256 }));
+    try testing.expect(core.DType.hint8_b256.isValidShapeForDType(&.{ 64, 512 }));
+    try testing.expect(!core.DType.hint8_b256.isValidShapeForDType(&.{256}));
+    try testing.expect(!core.DType.hint8_b256.isValidShapeForDType(&.{ 32, 128 }));
+    try testing.expect(!core.DType.hint8_b256.isValidShapeForDType(&.{ 0, 256 }));
+    try testing.expect(!core.DType.hint8_b256.isValidShapeForDType(&.{ 1, 32, 256 }));
+
+    // Exact byte formulas:
+    // HINT8 [N=64, K=512]: 64*512 + (512/256)*64*4 = 32768 + 512 = 33280
+    try testing.expectEqual(@as(usize, 32768), try core.quant.hint8WeightBytes(64, 512));
+    try testing.expectEqual(@as(usize, 512), try core.quant.hint8ScaleBytes(64, 512));
+    try testing.expectEqual(@as(usize, 33280), try core.quant.hint8TotalBytes(64, 512));
+    try testing.expectEqual(@as(usize, 33280), try core.DType.hint8_b256.tensorByteSize(&.{ 64, 512 }));
+
+    // HINT4L [N=64, K=512]: 64*(512/2) + (512/256)*16 + (512/256)*64*4 = 16384 + 32 + 512 = 16928
+    try testing.expectEqual(@as(usize, 16928), try core.DType.hint4l_g16_b256.tensorByteSize(&.{ 64, 512 }));
+    try testing.expectError(error.InvalidShape, core.DType.hint8_b256.tensorByteSize(&.{ 64, 300 }));
+    try testing.expectError(error.InvalidShape, core.DType.hint4l_g16_b256.tensorByteSize(&.{ 64, 300 }));
+
+    // 2. Pack <-> Dequant round-trip accuracy (cos > 0.9995) + bit-exact parity with int8_kernels
+    const rows: usize = 48;
+    const cols: usize = 512;
+    const weights = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(weights);
+
+    var prng = std.Random.DefaultPrng.init(0xC0DE_7818);
+    const rng = prng.random();
+    for (weights, 0..) |*w, i| {
+        const base = (rng.float(f32) * 2.0 - 1.0) * 0.25;
+        // Inject heavy-tailed outliers to test Hadamard rotation smoothing
+        w.* = if (i % 97 == 0) base * 12.0 else base;
+    }
+    // Include an all-zero row and a subnormal row to verify NaN/Inf safety
+    @memset(weights[0..cols], 0.0);
+    for (weights[cols .. 2 * cols]) |*w| w.* = 1e-30;
+
+    const packed_cpu = try core.quant.packHint8B256Cpu(allocator, weights, rows, cols, core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(packed_cpu);
+
+    const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
+    const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
+    try testing.expectEqual(w_bytes + s_bytes, packed_cpu.len);
+
+    // Bit-exact comparison on normal rows against `metal.int8_kernels.packWeightsW8A8HadamardB256`
+    var ref_packed = try int8.packWeightsW8A8HadamardB256(
+        allocator,
+        weights[2 * cols ..],
+        rows - 2,
+        cols,
+        int8.default_hadamard_seed,
+    );
+    defer ref_packed.deinit();
+
+    const cpu_normal = try core.quant.packHint8B256Cpu(
+        allocator,
+        weights[2 * cols ..],
+        rows - 2,
+        cols,
+        core.quant.HINT8_DEFAULT_SEED,
+    );
+    defer allocator.free(cpu_normal);
+
+    const normal_w_bytes = (rows - 2) * cols;
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_packed.data), cpu_normal[0..normal_w_bytes]);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_packed.scales), cpu_normal[normal_w_bytes..]);
+
+    // Round-trip dequantization accuracy & NaN-free zero/subnormal rows
+    const deq = try core.quant.dequantHint8B256Cpu(allocator, packed_cpu, rows, cols, core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(deq);
+
+    for (deq) |v| try testing.expect(std.math.isFinite(v));
+    for (deq[0..cols]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+
+    const cos = cosineSimilarityF32(weights[2 * cols ..], deq[2 * cols ..]);
+    try testing.expect(cos > 0.9995);
+}
+
+test "RFRT-HINT8-2: packHint8B256GptqCpu reduces correlated activation MSE (< 0.6x RTN) and handles singular Hessian" {
+    const allocator = testing.allocator;
+    const rows: usize = 64;
+    const cols: usize = 512;
+    const n_calib: usize = 128;
+    const B = core.quant.HINT8_BLOCK_SIZE;
+    const num_blocks = cols / B;
+
+    var prng = std.Random.DefaultPrng.init(0x6974_7102);
+    const rng = prng.random();
+
+    // Generate realistic low-rank correlated calibration activations X [n_calib, cols]
+    // (rank-16 latent factors + small isotropic noise -> strongly correlated covariance)
+    const latent_rank: usize = 16;
+    const basis = try allocator.alloc(f32, latent_rank * cols);
+    defer allocator.free(basis);
+    for (basis) |*v| v.* = (rng.float(f32) * 2.0 - 1.0);
+
+    const x_calib = try allocator.alloc(f32, n_calib * cols);
+    defer allocator.free(x_calib);
+    for (0..n_calib) |s| {
+        var z: [latent_rank]f32 = undefined;
+        for (&z) |*zv| zv.* = (rng.float(f32) * 2.0 - 1.0) * 2.5;
+        for (0..cols) |c| {
+            var acc: f32 = (rng.float(f32) * 2.0 - 1.0) * 0.05;
+            for (0..latent_rank) |l| {
+                acc += z[l] * basis[l * cols + c];
+            }
+            x_calib[s * cols + c] = acc;
+        }
+    }
+
+    // Generate dense FP32 weight matrix W [rows, cols]
+    const weights = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(weights);
+    for (weights) |*w| w.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+
+    // Accumulate exact per-256-block rotated Hessians H_g = (X_rot_g)^T X_rot_g / n_calib
+    const hessians = try allocator.alloc(f64, num_blocks * B * B);
+    defer allocator.free(hessians);
+    @memset(hessians, 0.0);
+
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(n_calib));
+    var x_rot: [B]f32 = undefined;
+    for (0..n_calib) |s| {
+        for (0..num_blocks) |g| {
+            const col_base = g * B;
+            const src_ptr: *const [B]f32 = x_calib[s * cols + col_base ..][0..B];
+            core.quant.rotateHint8BlockForward(src_ptr, &x_rot, col_base, core.quant.HINT8_DEFAULT_SEED);
+            const h_blk = hessians[g * B * B .. (g + 1) * B * B];
+            for (0..B) |i| {
+                const xi: f64 = @as(f64, x_rot[i]) * inv_n;
+                const h_row = h_blk[i * B ..][0..B];
+                for (i..B) |j| {
+                    h_row[j] += xi * @as(f64, x_rot[j]);
+                }
+            }
+        }
+    }
+    // Mirror upper triangle into lower triangle
+    for (0..num_blocks) |g| {
+        const h_blk = hessians[g * B * B .. (g + 1) * B * B];
+        for (0..B) |i| {
+            for (i + 1..B) |j| {
+                h_blk[j * B + i] = h_blk[i * B + j];
+            }
+        }
+    }
+
+    const packed_rtn = try core.quant.packHint8B256Cpu(allocator, weights, rows, cols, core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(packed_rtn);
+    const packed_gptq = try core.quant.packHint8B256GptqCpu(allocator, weights, hessians, rows, cols, core.quant.HINT8_DEFAULT_SEED, 0.01);
+    defer allocator.free(packed_gptq);
+
+    const w_rtn = try core.quant.dequantHint8B256Cpu(allocator, packed_rtn, rows, cols, core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(w_rtn);
+    const w_gptq = try core.quant.dequantHint8B256Cpu(allocator, packed_gptq, rows, cols, core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(w_gptq);
+
+    var mse_rtn: f64 = 0.0;
+    var mse_gptq: f64 = 0.0;
+    for (0..n_calib) |s| {
+        const x_row = x_calib[s * cols .. (s + 1) * cols];
+        for (0..rows) |r| {
+            const off = r * cols;
+            var y_ref: f64 = 0.0;
+            var y_rtn: f64 = 0.0;
+            var y_gptq: f64 = 0.0;
+            for (0..cols) |c| {
+                const xv: f64 = @as(f64, x_row[c]);
+                y_ref += xv * @as(f64, weights[off + c]);
+                y_rtn += xv * @as(f64, w_rtn[off + c]);
+                y_gptq += xv * @as(f64, w_gptq[off + c]);
+            }
+            const d_rtn = y_rtn - y_ref;
+            const d_gptq = y_gptq - y_ref;
+            mse_rtn += d_rtn * d_rtn;
+            mse_gptq += d_gptq * d_gptq;
+        }
+    }
+
+    try testing.expect(mse_rtn > 0.0);
+    try testing.expect(std.math.isFinite(mse_gptq));
+    const mse_ratio = mse_gptq / mse_rtn;
+    const reduction_pct = (1.0 - mse_ratio) * 100.0;
+    std.debug.print(
+        "\n[RFRT-HINT8-2] GPTQ vs RTN (K={d}, N={d}): mse_rtn={e:.4} mse_gptq={e:.4} ratio={d:.3}x (-{d:.1}% MSE)\n",
+        .{ cols, rows, mse_rtn, mse_gptq, mse_ratio, reduction_pct },
+    );
+    try testing.expect(mse_gptq < 0.6 * mse_rtn);
+
+    // Singular / zero Hessian must fall back cleanly to RTN with 0 NaN/Inf
+    const zero_h = try allocator.alloc(f64, num_blocks * B * B);
+    defer allocator.free(zero_h);
+    @memset(zero_h, 0.0);
+
+    const packed_zero_h = try core.quant.packHint8B256GptqCpu(allocator, weights, zero_h, rows, cols, core.quant.HINT8_DEFAULT_SEED, 0.01);
+    defer allocator.free(packed_zero_h);
+    try testing.expectEqualSlices(u8, packed_rtn, packed_zero_h);
+
+    // Rank-1 singular Hessian (only first entry nonzero) must also produce finite weights
+    zero_h[0] = 1.0;
+    const packed_rank1 = try core.quant.packHint8B256GptqCpu(allocator, weights, zero_h, rows, cols, core.quant.HINT8_DEFAULT_SEED, 0.01);
+    defer allocator.free(packed_rank1);
+    const deq_rank1 = try core.quant.dequantHint8B256Cpu(allocator, packed_rank1, rows, cols, core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(deq_rank1);
+    for (deq_rank1) |v| try testing.expect(std.math.isFinite(v));
+}
+
+test "RFRT-HINT8-3: unified RFRT v1 hint8_b256 round-trip, negative guards, and peekRfrtArchKind" {
+    const allocator = testing.allocator;
+    const meta = buildTinyHint8Meta();
+
+    const fp32_bytes = try model.serializeSyntheticFixture(allocator, meta, 2026);
+    defer allocator.free(fp32_bytes);
+
+    // 1. peekRfrtArchKind distinguishes photon-hierarchical vs qwen38-hybrid-photon and rejects invalid headers
+    try testing.expectEqual(model.RfrtArchKind.photon_hierarchical, try model.peekRfrtArchKind(fp32_bytes));
+    try testing.expectEqual(model.RfrtArchKind.photon_hierarchical, try model.peekRfrtArchKind(fp32_bytes[0..48]));
+
+    var q38_hdr: [48]u8 = @splat(0);
+    @memcpy(q38_hdr[0..4], &model.MAGIC);
+    writeU32Le(&q38_hdr, 4, model.FORMAT_VERSION);
+    @memcpy(q38_hdr[16 .. 16 + model.ARCH_TAG_QWEN38_HYBRID.len], model.ARCH_TAG_QWEN38_HYBRID);
+    try testing.expectEqual(model.RfrtArchKind.qwen38_hybrid_photon, try model.peekRfrtArchKind(&q38_hdr));
+
+    try testing.expectError(error.UnsupportedFormatGguf, model.peekRfrtArchKind("GGUF\x03\x00\x00\x00"));
+    try testing.expectError(error.InvalidMagic, model.peekRfrtArchKind("NOPE\x01\x00\x00\x00"));
+    try testing.expectError(error.TruncatedFile, model.peekRfrtArchKind(fp32_bytes[0..32]));
+    var bad_ver_hdr = q38_hdr;
+    writeU32Le(&bad_ver_hdr, 4, 2);
+    try testing.expectError(error.UnsupportedFormatVersion, model.peekRfrtArchKind(&bad_ver_hdr));
+    var bad_arch_hdr = q38_hdr;
+    @memcpy(bad_arch_hdr[16..24], "unknown\x00");
+    try testing.expectError(error.UnsupportedArchitecture, model.peekRfrtArchKind(&bad_arch_hdr));
+
+    // 2. Write / read / validate round-trip with canonical hint8_b256 2D linear weights
+    const hint8_bytes = try repackRfrtToHint8(allocator, fp32_bytes, core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(hint8_bytes);
+
+    try testing.expect(hint8_bytes.len < fp32_bytes.len);
+
+    var reader = try model.CheckpointReader.openBorrowed(allocator, hint8_bytes);
+    defer reader.deinit();
+
+    try testing.expectEqual(model.FORMAT_VERSION, reader.formatVersion());
+    try testing.expect(reader.hasHint8Weights());
+    try testing.expect((reader.flags() & model.FLAG_HAS_HINT8_WEIGHTS) != 0);
+    try testing.expectEqual(try meta.totalParameters(), reader.totalParameters());
+
+    // Embeddings/norms/indexer stayed f32; 2D K=256 linear projections are hint8_b256
+    try testing.expectEqual(core.DType.f32, reader.findEntry("enc_embed.weight").?.dtype);
+    try testing.expectEqual(core.DType.f32, reader.findEntry("dec_embed.weight").?.dtype);
+    try testing.expectEqual(core.DType.f32, reader.findEntry("level.1.encoder.layers.0.attn_norm.weight").?.dtype);
+    try testing.expectEqual(core.DType.hint8_b256, reader.findEntry("level.1.encoder.layers.0.attn.w_q").?.dtype);
+    try testing.expectEqual(core.DType.hint8_b256, reader.findEntry("level.1.decoder.layers.0.ffn.w_down").?.dtype);
+    try testing.expectEqual(core.DType.hint8_b256, reader.findEntry("lm_head.weight").?.dtype);
+
+    const wq_entry = reader.findEntry("level.1.encoder.layers.0.attn.w_q").?;
+    try testing.expectEqual(
+        @as(u64, @intCast(try core.DType.hint8_b256.tensorByteSize(&.{ 256, 256 }))),
+        wq_entry.byte_size,
+    );
+
+    // 3. Negative guards: malformed/truncated byte_size, non-256-aligned shape, and hint8 on non-linear embedding
+    var manifest = try model.generateExpectedManifest(allocator, &meta);
+    defer manifest.deinit();
+    var dims_storage: std.ArrayList(u64) = .empty;
+    defer dims_storage.deinit(allocator);
+    const base_entries = try manifestToRawEntries(allocator, &manifest, &dims_storage);
+    defer allocator.free(base_entries);
+
+    // 3a. Truncated hint8 byte_size on w_q -> TensorByteSizeMismatch
+    {
+        var bad = try allocator.alloc(RawEntrySpec, base_entries.len);
+        defer allocator.free(bad);
+        @memcpy(bad, base_entries);
+        var wq_idx: usize = 0;
+        for (bad, 0..) |e, i| {
+            if (std.mem.eql(u8, e.name, "level.1.encoder.layers.0.attn.w_q")) {
+                wq_idx = i;
+                break;
+            }
+        }
+        bad[wq_idx].dtype_tag = @backingInt(core.DType.hint8_b256);
+        bad[wq_idx].byte_size = @as(u64, @intCast(try core.quant.hint8TotalBytes(256, 256))) - 16;
+        const buf = try buildRawCheckpoint(allocator, meta, .{
+            .flags = model.FLAG_HAS_HINT8_WEIGHTS,
+            .entries = bad,
+        });
+        defer allocator.free(buf);
+        try testing.expectError(error.TensorByteSizeMismatch, model.validateBytes(allocator, buf));
+    }
+
+    // 3b. Non-256-aligned hint8_b256 tensor (K=64 on enc_embed.weight) -> InvalidShape
+    {
+        var bad = try allocator.alloc(RawEntrySpec, base_entries.len);
+        defer allocator.free(bad);
+        @memcpy(bad, base_entries);
+        bad[0].dtype_tag = @backingInt(core.DType.hint8_b256);
+        const buf = try buildRawCheckpoint(allocator, meta, .{
+            .flags = model.FLAG_HAS_HINT8_WEIGHTS,
+            .entries = bad,
+        });
+        defer allocator.free(buf);
+        try testing.expectError(error.InvalidShape, model.validateBytes(allocator, buf));
+    }
+
+    // 3c. Valid K=256 hint8_b256 placed on dec_embed.weight (embedding, not a linear projection) -> TensorDTypeMismatch
+    {
+        var bad = try allocator.alloc(RawEntrySpec, base_entries.len);
+        defer allocator.free(bad);
+        @memcpy(bad, base_entries);
+        var emb_idx: usize = 0;
+        for (bad, 0..) |e, i| {
+            if (std.mem.eql(u8, e.name, "dec_embed.weight")) {
+                emb_idx = i;
+                break;
+            }
+        }
+        bad[emb_idx].dtype_tag = @backingInt(core.DType.hint8_b256);
+        bad[emb_idx].byte_size = @intCast(try core.quant.hint8TotalBytes(64, 256));
+        const buf = try buildRawCheckpoint(allocator, meta, .{
+            .flags = model.FLAG_HAS_HINT8_WEIGHTS,
+            .entries = bad,
+        });
+        defer allocator.free(buf);
+        try testing.expectError(error.TensorDTypeMismatch, model.validateBytes(allocator, buf));
+    }
+
+    // 3d. Spoofed FLAG_HAS_HINT8_WEIGHTS mismatch: flag set on all-FP32 checkpoint -> InvalidHeader
+    {
+        const spoof_set = try allocator.dupe(u8, fp32_bytes);
+        defer allocator.free(spoof_set);
+        writeU32Le(spoof_set, 8, model.FLAG_HAS_HINT8_WEIGHTS);
+        const t_off = spoof_set.len - model.SHA256_SIZE;
+        const digest = model.computeTrailerSha256(spoof_set[0..t_off]);
+        @memcpy(spoof_set[t_off..], &digest);
+        try testing.expectError(error.InvalidHeader, model.validateBytes(allocator, spoof_set));
+    }
+
+    // 3e. Spoofed FLAG_HAS_HINT8_WEIGHTS mismatch: flag cleared on HINT8 checkpoint -> InvalidHeader
+    {
+        const spoof_clr = try allocator.dupe(u8, hint8_bytes);
+        defer allocator.free(spoof_clr);
+        writeU32Le(spoof_clr, 8, 0);
+        const t_off = spoof_clr.len - model.SHA256_SIZE;
+        const digest = model.computeTrailerSha256(spoof_clr[0..t_off]);
+        @memcpy(spoof_clr[t_off..], &digest);
+        try testing.expectError(error.InvalidHeader, model.validateBytes(allocator, spoof_clr));
+    }
+}
+
+test "RFRT-HINT8-4: live Metal MetalPhotonWeights direct zero-repack HINT8 load, forward parity, and 0 leaks" {
+    const allocator = testing.allocator;
+    const metal = refract.metal;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    {
+        var kernels = try metal.PhotonKernelLib.init(&device);
+        defer kernels.deinit();
+
+        const meta = buildTinyHint8Meta();
+        const fp32_rfrt = try model.serializeSyntheticFixture(allocator, meta, 4242);
+        defer allocator.free(fp32_rfrt);
+
+        const hint8_rfrt = try repackRfrtToHint8(allocator, fp32_rfrt, core.quant.HINT8_DEFAULT_SEED);
+        defer allocator.free(hint8_rfrt);
+
+        var fp32_weights = try metal.MetalPhotonWeights.uploadFromCheckpointBytes(allocator, &device, fp32_rfrt, .{
+            .storage_mode = .private,
+            .precision = .f32,
+        });
+        defer fp32_weights.deinit();
+
+        var hint8_weights = try metal.MetalPhotonWeights.uploadFromCheckpointBytes(allocator, &device, hint8_rfrt, .{
+            .storage_mode = .private,
+            .precision = .f32,
+        });
+        defer hint8_weights.deinit();
+
+        try testing.expect(!fp32_weights.has_hint8_weights);
+        try testing.expect(hint8_weights.has_hint8_weights);
+        try testing.expect(hint8_weights.quantized_matrix_count >= 16);
+        try testing.expect(hint8_weights.tensorBytes() < fp32_weights.tensorBytes());
+        try testing.expect(hint8_weights.lmHeadWeight() == .hint8_b256);
+
+        // Verify direct zero-repack standalone helper as well
+        var reader = try model.CheckpointReader.openBorrowed(allocator, hint8_rfrt);
+        defer reader.deinit();
+        const wq_bytes = try reader.tensorBytes("level.1.encoder.layers.0.attn.w_q");
+        var direct_q = try metal.photon_weights.uploadHint8MatrixDirect(
+            &device,
+            wq_bytes,
+            256,
+            256,
+            core.quant.HINT8_DEFAULT_SEED,
+            .private,
+        );
+        defer direct_q.deinit();
+        try testing.expect(direct_q.is_hint8);
+        try testing.expectEqual(core.quant.HINT8_DEFAULT_SEED, direct_q.hint8_seed);
+
+        // 1. Full forward pass parity (FP32 reference vs direct-loaded HINT8 Metal weights)
+        const tokens = [_]u32{ 1, 5, 12, 3, 7, 19, 2, 11 };
+        var trace_fp32 = try metal.forwardTraceMetal(allocator, &device, &kernels, &fp32_weights, &tokens, null);
+        defer trace_fp32.deinit();
+
+        var trace_h8 = try metal.forwardTraceMetal(allocator, &device, &kernels, &hint8_weights, &tokens, null);
+        defer trace_h8.deinit();
+
+        try testing.expectEqual(trace_fp32.logits.len, trace_h8.logits.len);
+        for (trace_h8.logits) |v| try testing.expect(std.math.isFinite(v));
+
+        const fwd_cos = cosineSimilarityF32(trace_fp32.logits, trace_h8.logits);
+        try testing.expect(fwd_cos > 0.995);
+
+        // 2. Live MetalSession prefill (M > 1) + decode step (M == 1) parity
+        const sess_cfg = refract.generation.SessionConfig{
+            .max_context_tokens = 32,
+            .mode = .hier_gen,
+        };
+        var sess_fp32 = try metal.MetalSession.init(allocator, &device, &kernels, &fp32_weights, sess_cfg);
+        defer sess_fp32.deinit();
+        var sess_h8 = try metal.MetalSession.init(allocator, &device, &kernels, &hint8_weights, sess_cfg);
+        defer sess_h8.deinit();
+
+        try sess_fp32.prefill(&tokens);
+        try sess_h8.prefill(&tokens);
+
+        const step_fp32 = try sess_fp32.stepToken();
+        const step_h8 = try sess_h8.stepToken();
+        try testing.expect(step_h8.token < meta.vocab_size);
+        try testing.expectEqual(step_fp32.token, step_h8.token);
+        const logits_fp32 = try sess_fp32.nextLogits();
+        const logits_h8 = try sess_h8.nextLogits();
+        const dec_cos = cosineSimilarityF32(logits_fp32, logits_h8);
+        try testing.expect(dec_cos > 0.995);
+        std.debug.print(
+            "\n[RFRT-HINT8-4] Live Metal direct HINT8 load: fwd_cos={d:.6} decode_cos={d:.6} q_mats={d} tensor_bytes={d} vs fp32={d}\n",
+            .{ fwd_cos, dec_cos, hint8_weights.quantized_matrix_count, hint8_weights.tensorBytes(), fp32_weights.tensorBytes() },
+        );
+    }
+
+    // Strict 0-leak check across all Metal buffers
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }

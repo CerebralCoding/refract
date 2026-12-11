@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const core = @import("../core/mod.zig");
+const model = @import("../model/mod.zig");
 const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
 const gdn_metal = @import("gdn_metal.zig");
@@ -23,29 +24,51 @@ const MetalLinearWeight = gdn_metal.MetalLinearWeight;
 const MetalLayerWeights = gdn_metal.MetalLayerWeights;
 const MetalFullAttnLayerWeights = gdn_metal.MetalFullAttnLayerWeights;
 const MtpMetalWeights = gdn_metal.MtpMetalWeights;
+const StackedHint8Bank = gdn_metal.StackedHint8Bank;
+const Hint8LayerBanks = gdn_metal.Hint8LayerBanks;
+const MetalW8A8LayerWeights = gdn_metal.MetalW8A8LayerWeights;
+const Qwen38W8A8PrefillWeights = gdn_metal.Qwen38W8A8PrefillWeights;
+const MetalW8A8HadamardMatrix = metal.int8_kernels.MetalW8A8HadamardMatrix;
 const Qwen38HybridPhotonConfig = hybrid_photon.Qwen38HybridPhotonConfig;
 const HybridCoarseHostWeights = hybrid_photon.HybridCoarseHostWeights;
 const HybridCoarseMetalWeights = hybrid_photon.HybridCoarseMetalWeights;
 
 pub const Q38P_MAGIC: [8]u8 = .{ 'Q', '3', '8', 'P', 0, 1, 0, 0 };
-pub const Q38P_FORMAT_VERSION: u32 = 1;
+pub const Q38P_FORMAT_VERSION: u32 = model.FORMAT_VERSION;
 pub const Q38P_ALIGN: u64 = 64;
-pub const Q38P_HEADER_BYTES: usize = 256;
+pub const Q38P_LEGACY_HEADER_BYTES: usize = 256;
+pub const Q38P_META_BYTES: usize = 256;
+pub const Q38P_HEADER_BYTES: usize = model.FIXED_HEADER_SIZE + Q38P_META_BYTES; // 128 + 256 = 384
+pub const Q38P_SPEC_VERSION: []const u8 = "qwen38-photon-1";
 pub const Q38P_ENTRY_BYTES: usize = 128;
 pub const Q38P_TRAILER_BYTES: usize = 32;
 pub const Q38P_IO_CHUNK_BYTES: usize = 64 * 1024 * 1024; // 64 MiB (> 2 GiB safe on Darwin)
+const HINT8_SLICE_ALIGN_BYTES: usize = 256;
 
 pub const FLAG_Q38P_SYNTHETIC_FIXTURE: u32 = 1 << 0;
 pub const FLAG_Q38P_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_Q38P_HAS_HYBRID_COARSE: u32 = 1 << 2;
 pub const FLAG_Q38P_EMBED_F16: u32 = 1 << 3;
 pub const FLAG_Q38P_TIED_EMBEDDINGS: u32 = 1 << 4;
+pub const FLAG_Q38P_HAS_HINT8_WEIGHTS: u32 = model.FLAG_HAS_HINT8_WEIGHTS; // 1 << 5
 pub const Q38P_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q38P_SYNTHETIC_FIXTURE |
     FLAG_Q38P_HAS_MTP |
     FLAG_Q38P_HAS_HYBRID_COARSE |
     FLAG_Q38P_EMBED_F16 |
-    FLAG_Q38P_TIED_EMBEDDINGS;
+    FLAG_Q38P_TIED_EMBEDDINGS |
+    FLAG_Q38P_HAS_HINT8_WEIGHTS;
+
+/// Returns true iff every backbone linear input dimension (`D`, `ff`, `val_dim`, `q_dim`) is
+/// a non-zero multiple of `core.quant.HINT8_BLOCK_SIZE` (256), enabling direct on-disk `hint8_b256`.
+pub fn canUseHint8Backbone(cfg: *const Qwen38Config) bool {
+    const b = core.quant.HINT8_BLOCK_SIZE;
+    if (cfg.hidden_size == 0 or (cfg.hidden_size % b) != 0) return false;
+    if (cfg.intermediate_size == 0 or (cfg.intermediate_size % b) != 0) return false;
+    if (cfg.valueDim() == 0 or (cfg.valueDim() % b) != 0) return false;
+    if (cfg.qDim() == 0 or (cfg.qDim() % b) != 0) return false;
+    return true;
+}
 
 pub const Q38pError = error{
     InvalidMagic,
@@ -77,12 +100,22 @@ pub const Q38pDType = enum(u8) {
     f32 = 0,
     f16 = 1,
     i8 = 2,
+    hint8_b256 = 7,
 
     pub fn byteSize(self: Q38pDType) usize {
         return switch (self) {
             .f32 => 4,
             .f16 => 2,
-            .i8 => 1,
+            .i8, .hint8_b256 => 1,
+        };
+    }
+
+    pub fn name(self: Q38pDType) []const u8 {
+        return switch (self) {
+            .f32 => "f32",
+            .f16 => "f16",
+            .i8 => "i8",
+            .hint8_b256 => "hint8_b256",
         };
     }
 
@@ -91,8 +124,33 @@ pub const Q38pDType = enum(u8) {
             0 => .f32,
             1 => .f16,
             2 => .i8,
+            7 => .hint8_b256,
             else => error.CorruptTensorTable,
         };
+    }
+
+    pub fn tensorByteLen(self: Q38pDType, dims: []const usize) Q38pError!u64 {
+        if (dims.len == 0 or dims.len > 4) return error.CorruptTensorTable;
+        switch (self) {
+            .hint8_b256 => {
+                if (dims.len != 2 or dims[0] == 0 or dims[1] == 0 or (dims[1] % core.quant.HINT8_BLOCK_SIZE) != 0) {
+                    return error.CorruptTensorTable;
+                }
+                const total = core.quant.hint8TotalBytes(dims[0], dims[1]) catch |err| switch (err) {
+                    error.ByteSizeOverflow => return error.ByteSizeOverflow,
+                    else => return error.CorruptTensorTable,
+                };
+                return @intCast(total);
+            },
+            .f32, .f16, .i8 => {
+                var elems: u64 = 1;
+                for (dims) |d| {
+                    if (d == 0) return error.CorruptTensorTable;
+                    elems = std.math.mul(u64, elems, d) catch return error.ByteSizeOverflow;
+                }
+                return std.math.mul(u64, elems, self.byteSize()) catch return error.ByteSizeOverflow;
+            },
+        }
     }
 };
 
@@ -128,6 +186,7 @@ pub const Q38pHeader = struct {
     indexer_dim: u32,
     indexer_heads: u32,
     coarse_kv_precision: u32, // 0 = f32, 1 = i8
+    rope_yarn_factor: f32 = 1.0,
 
     num_tensors: u32,
     selected_coarse_count: u32,
@@ -135,6 +194,7 @@ pub const Q38pHeader = struct {
     table_offset: u64,
     data_offset: u64,
     total_data_bytes: u64,
+    is_legacy_q38p: bool = false,
 
     pub fn isSynthetic(self: Q38pHeader) bool {
         return (self.flags & FLAG_Q38P_SYNTHETIC_FIXTURE) != 0;
@@ -156,6 +216,14 @@ pub const Q38pHeader = struct {
         return (self.flags & FLAG_Q38P_TIED_EMBEDDINGS) != 0;
     }
 
+    pub fn hasHint8Weights(self: Q38pHeader) bool {
+        return (self.flags & FLAG_Q38P_HAS_HINT8_WEIGHTS) != 0;
+    }
+
+    pub fn headerByteLen(self: Q38pHeader) u64 {
+        return if (self.is_legacy_q38p) Q38P_LEGACY_HEADER_BYTES else Q38P_HEADER_BYTES;
+    }
+
     pub fn toHybridConfig(self: Q38pHeader) Qwen38HybridPhotonConfig {
         return .{
             .swa_window = self.swa_window,
@@ -172,6 +240,10 @@ pub const Q38pHeader = struct {
     pub fn toQwen38Config(self: Q38pHeader, allocator: std.mem.Allocator, layer_types: []const LayerType) config_mod.Qwen38Error!Qwen38Config {
         const duped = try allocator.dupe(LayerType, layer_types);
         errdefer allocator.free(duped);
+        const yarn_factor: f32 = if (std.math.isFinite(self.rope_yarn_factor) and self.rope_yarn_factor >= 1.0)
+            self.rope_yarn_factor
+        else
+            1.0;
         const cfg = Qwen38Config{
             .allocator = allocator,
             .vocab_size = self.vocab_size,
@@ -187,6 +259,7 @@ pub const Q38pHeader = struct {
             .attn_output_gate = self.attn_output_gate != 0,
             .rope_theta = self.rope_theta,
             .partial_rotary_factor = self.partial_rotary_factor,
+            .rope_yarn_factor = yarn_factor,
             .linear_num_key_heads = self.linear_num_key_heads,
             .linear_num_value_heads = self.linear_num_value_heads,
             .linear_key_head_dim = self.linear_key_head_dim,
@@ -200,8 +273,69 @@ pub const Q38pHeader = struct {
         return cfg;
     }
 
+    /// Encodes the canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`) header:
+    /// - Bytes `0..128`: RFRT v1 Fixed File Header (compatible with `model.peekRfrtArchKind`).
+    /// - Bytes `128..384`: Qwen3.8 Hybrid PHOTON model/hybrid configuration metadata.
     pub fn encode(self: Q38pHeader) [Q38P_HEADER_BYTES]u8 {
         var buf: [Q38P_HEADER_BYTES]u8 = @splat(0);
+
+        // Bytes 0..128: Canonical RFRT v1 Fixed Header
+        @memcpy(buf[0..4], &model.MAGIC);
+        var o: usize = 4;
+        writeU32(&buf, &o, self.format_version);
+        writeU32(&buf, &o, self.flags);
+        writeU32(&buf, &o, model.FIXED_HEADER_SIZE);
+        @memcpy(buf[16 .. 16 + model.ARCH_TAG_QWEN38_HYBRID.len], model.ARCH_TAG_QWEN38_HYBRID);
+        @memcpy(buf[48 .. 48 + Q38P_SPEC_VERSION.len], Q38P_SPEC_VERSION);
+        o = 64;
+        writeU64(&buf, &o, 0); // provenance_seed / reserved
+        writeU64(&buf, &o, model.FIXED_HEADER_SIZE); // meta_offset = 128
+        writeU64(&buf, &o, Q38P_META_BYTES); // meta_size = 256
+        writeU64(&buf, &o, self.table_offset);
+        writeU64(&buf, &o, @as(u64, self.num_tensors) * Q38P_ENTRY_BYTES); // table_size
+        writeU64(&buf, &o, self.data_offset); // payload_offset
+        writeU64(&buf, &o, self.total_data_bytes); // payload_size
+        writeU32(&buf, &o, self.num_tensors);
+        writeU32(&buf, &o, @intCast(Q38P_ALIGN));
+
+        // Bytes 128..384: Qwen3.8 Hybrid PHOTON metadata block
+        o = model.FIXED_HEADER_SIZE;
+        writeU32(&buf, &o, self.vocab_size);
+        writeU32(&buf, &o, self.hidden_size);
+        writeU32(&buf, &o, self.intermediate_size);
+        writeU32(&buf, &o, self.num_hidden_layers);
+        writeF32(&buf, &o, self.rms_norm_eps);
+        writeU32(&buf, &o, self.max_position_embeddings);
+        writeU32(&buf, &o, self.num_attention_heads);
+        writeU32(&buf, &o, self.num_key_value_heads);
+        writeU32(&buf, &o, self.head_dim);
+        writeU32(&buf, &o, self.attn_output_gate);
+        writeF32(&buf, &o, self.rope_theta);
+        writeF32(&buf, &o, self.partial_rotary_factor);
+        writeU32(&buf, &o, self.linear_num_key_heads);
+        writeU32(&buf, &o, self.linear_num_value_heads);
+        writeU32(&buf, &o, self.linear_key_head_dim);
+        writeU32(&buf, &o, self.linear_value_head_dim);
+        writeU32(&buf, &o, self.linear_conv_kernel_dim);
+        writeU32(&buf, &o, self.full_attention_interval);
+        writeU32(&buf, &o, self.mtp_num_hidden_layers);
+        writeU32(&buf, &o, self.swa_window);
+        writeU32(&buf, &o, self.coarse_chunk_size);
+        writeU32(&buf, &o, self.prefix_len);
+        writeU32(&buf, &o, self.coarse_enc_layers);
+        writeU32(&buf, &o, self.sparse_recall_top_k);
+        writeU32(&buf, &o, self.indexer_dim);
+        writeU32(&buf, &o, self.indexer_heads);
+        writeU32(&buf, &o, self.coarse_kv_precision);
+        writeF32(&buf, &o, self.rope_yarn_factor);
+        writeU32(&buf, &o, self.selected_coarse_count);
+        for (self.selected_coarse_layers) |v| writeU32(&buf, &o, v);
+        return buf;
+    }
+
+    /// Encodes the legacy 256-byte `"Q38P"` header (retained exclusively for backward-compat test fixtures).
+    pub fn encodeLegacy(self: Q38pHeader) [Q38P_LEGACY_HEADER_BYTES]u8 {
+        var buf: [Q38P_LEGACY_HEADER_BYTES]u8 = @splat(0);
         @memcpy(buf[0..8], &Q38P_MAGIC);
         var o: usize = 8;
         writeU32(&buf, &o, self.format_version);
@@ -245,66 +379,163 @@ pub const Q38pHeader = struct {
     }
 
     pub fn decode(buf: *const [Q38P_HEADER_BYTES]u8) Q38pError!Q38pHeader {
-        if (!std.mem.eql(u8, buf[0..8], &Q38P_MAGIC)) return error.InvalidMagic;
-        var o: usize = 8;
-        const version = readU32(buf, &o);
-        if (version != Q38P_FORMAT_VERSION) return error.UnsupportedVersion;
-        const flags = readU32(buf, &o);
-        if ((flags & ~Q38P_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
+        return decodeSlice(buf);
+    }
 
-        var hdr = Q38pHeader{
-            .format_version = version,
-            .flags = flags,
-            .vocab_size = readU32(buf, &o),
-            .hidden_size = readU32(buf, &o),
-            .intermediate_size = readU32(buf, &o),
-            .num_hidden_layers = readU32(buf, &o),
-            .rms_norm_eps = readF32(buf, &o),
-            .max_position_embeddings = readU32(buf, &o),
-            .num_attention_heads = readU32(buf, &o),
-            .num_key_value_heads = readU32(buf, &o),
-            .head_dim = readU32(buf, &o),
-            .attn_output_gate = readU32(buf, &o),
-            .rope_theta = readF32(buf, &o),
-            .partial_rotary_factor = readF32(buf, &o),
-            .linear_num_key_heads = readU32(buf, &o),
-            .linear_num_value_heads = readU32(buf, &o),
-            .linear_key_head_dim = readU32(buf, &o),
-            .linear_value_head_dim = readU32(buf, &o),
-            .linear_conv_kernel_dim = readU32(buf, &o),
-            .full_attention_interval = readU32(buf, &o),
-            .mtp_num_hidden_layers = readU32(buf, &o),
-            .swa_window = readU32(buf, &o),
-            .coarse_chunk_size = readU32(buf, &o),
-            .prefix_len = readU32(buf, &o),
-            .coarse_enc_layers = readU32(buf, &o),
-            .sparse_recall_top_k = readU32(buf, &o),
-            .indexer_dim = readU32(buf, &o),
-            .indexer_heads = readU32(buf, &o),
-            .coarse_kv_precision = readU32(buf, &o),
-            .num_tensors = readU32(buf, &o),
-            .selected_coarse_count = readU32(buf, &o),
-            .table_offset = 0,
-            .data_offset = 0,
-            .total_data_bytes = 0,
-        };
-        for (&hdr.selected_coarse_layers) |*v| v.* = readU32(buf, &o);
-        o = 200;
-        hdr.table_offset = readU64(buf, &o);
-        hdr.data_offset = readU64(buf, &o);
-        hdr.total_data_bytes = readU64(buf, &o);
+    /// Decodes EITHER a canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`, 384 bytes)
+    /// OR a legacy `"Q38P"` v1 header (256 bytes, read-only backward compatibility).
+    pub fn decodeSlice(buf: []const u8) Q38pError!Q38pHeader {
+        if (buf.len >= 4 and std.mem.eql(u8, buf[0..4], &model.MAGIC)) {
+            if (buf.len < Q38P_HEADER_BYTES) return error.TruncatedFile;
+            const kind = model.peekRfrtArchKind(buf[0..model.FIXED_HEADER_SIZE]) catch |err| switch (err) {
+                error.UnsupportedFormatVersion => return error.UnsupportedVersion,
+                error.InvalidMagic, error.UnsupportedFormatGguf => return error.InvalidMagic,
+                else => return error.CorruptHeader,
+            };
+            if (kind != .qwen38_hybrid_photon) return error.CorruptHeader;
 
+            var o: usize = 4;
+            const version = readU32(buf, &o);
+            if (version != Q38P_FORMAT_VERSION) return error.UnsupportedVersion;
+            const flags = readU32(buf, &o);
+            if ((flags & ~Q38P_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
+            const fixed_hdr_len = readU32(buf, &o);
+            if (fixed_hdr_len != model.FIXED_HEADER_SIZE) return error.CorruptHeader;
+
+            o = 72;
+            const meta_offset = readU64(buf, &o);
+            const meta_size = readU64(buf, &o);
+            const table_offset = readU64(buf, &o);
+            const table_size = readU64(buf, &o);
+            const data_offset = readU64(buf, &o);
+            const total_data_bytes = readU64(buf, &o);
+            const num_tensors = readU32(buf, &o);
+            const payload_align = readU32(buf, &o);
+
+            if (meta_offset != model.FIXED_HEADER_SIZE or meta_size != Q38P_META_BYTES or payload_align != Q38P_ALIGN) {
+                return error.CorruptHeader;
+            }
+            const expected_table_size = std.math.mul(u64, @as(u64, num_tensors), Q38P_ENTRY_BYTES) catch return error.ByteSizeOverflow;
+            if (table_size != expected_table_size) return error.CorruptHeader;
+
+            o = model.FIXED_HEADER_SIZE;
+            var hdr = Q38pHeader{
+                .format_version = version,
+                .flags = flags,
+                .vocab_size = readU32(buf, &o),
+                .hidden_size = readU32(buf, &o),
+                .intermediate_size = readU32(buf, &o),
+                .num_hidden_layers = readU32(buf, &o),
+                .rms_norm_eps = readF32(buf, &o),
+                .max_position_embeddings = readU32(buf, &o),
+                .num_attention_heads = readU32(buf, &o),
+                .num_key_value_heads = readU32(buf, &o),
+                .head_dim = readU32(buf, &o),
+                .attn_output_gate = readU32(buf, &o),
+                .rope_theta = readF32(buf, &o),
+                .partial_rotary_factor = readF32(buf, &o),
+                .linear_num_key_heads = readU32(buf, &o),
+                .linear_num_value_heads = readU32(buf, &o),
+                .linear_key_head_dim = readU32(buf, &o),
+                .linear_value_head_dim = readU32(buf, &o),
+                .linear_conv_kernel_dim = readU32(buf, &o),
+                .full_attention_interval = readU32(buf, &o),
+                .mtp_num_hidden_layers = readU32(buf, &o),
+                .swa_window = readU32(buf, &o),
+                .coarse_chunk_size = readU32(buf, &o),
+                .prefix_len = readU32(buf, &o),
+                .coarse_enc_layers = readU32(buf, &o),
+                .sparse_recall_top_k = readU32(buf, &o),
+                .indexer_dim = readU32(buf, &o),
+                .indexer_heads = readU32(buf, &o),
+                .coarse_kv_precision = readU32(buf, &o),
+                .rope_yarn_factor = readF32(buf, &o),
+                .num_tensors = num_tensors,
+                .selected_coarse_count = readU32(buf, &o),
+                .table_offset = table_offset,
+                .data_offset = data_offset,
+                .total_data_bytes = total_data_bytes,
+                .is_legacy_q38p = false,
+            };
+            if (!std.math.isFinite(hdr.rope_yarn_factor) or hdr.rope_yarn_factor < 1.0) {
+                hdr.rope_yarn_factor = 1.0;
+            }
+            for (&hdr.selected_coarse_layers) |*v| v.* = readU32(buf, &o);
+
+            try validateDecodedHeader(&hdr);
+            return hdr;
+        }
+
+        if (buf.len >= 8 and std.mem.eql(u8, buf[0..8], &Q38P_MAGIC)) {
+            if (buf.len < Q38P_LEGACY_HEADER_BYTES) return error.TruncatedFile;
+            var o: usize = 8;
+            const version = readU32(buf, &o);
+            if (version != Q38P_FORMAT_VERSION) return error.UnsupportedVersion;
+            const flags = readU32(buf, &o);
+            if ((flags & ~Q38P_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
+
+            var hdr = Q38pHeader{
+                .format_version = version,
+                .flags = flags,
+                .vocab_size = readU32(buf, &o),
+                .hidden_size = readU32(buf, &o),
+                .intermediate_size = readU32(buf, &o),
+                .num_hidden_layers = readU32(buf, &o),
+                .rms_norm_eps = readF32(buf, &o),
+                .max_position_embeddings = readU32(buf, &o),
+                .num_attention_heads = readU32(buf, &o),
+                .num_key_value_heads = readU32(buf, &o),
+                .head_dim = readU32(buf, &o),
+                .attn_output_gate = readU32(buf, &o),
+                .rope_theta = readF32(buf, &o),
+                .partial_rotary_factor = readF32(buf, &o),
+                .linear_num_key_heads = readU32(buf, &o),
+                .linear_num_value_heads = readU32(buf, &o),
+                .linear_key_head_dim = readU32(buf, &o),
+                .linear_value_head_dim = readU32(buf, &o),
+                .linear_conv_kernel_dim = readU32(buf, &o),
+                .full_attention_interval = readU32(buf, &o),
+                .mtp_num_hidden_layers = readU32(buf, &o),
+                .swa_window = readU32(buf, &o),
+                .coarse_chunk_size = readU32(buf, &o),
+                .prefix_len = readU32(buf, &o),
+                .coarse_enc_layers = readU32(buf, &o),
+                .sparse_recall_top_k = readU32(buf, &o),
+                .indexer_dim = readU32(buf, &o),
+                .indexer_heads = readU32(buf, &o),
+                .coarse_kv_precision = readU32(buf, &o),
+                .rope_yarn_factor = 1.0,
+                .num_tensors = readU32(buf, &o),
+                .selected_coarse_count = readU32(buf, &o),
+                .table_offset = 0,
+                .data_offset = 0,
+                .total_data_bytes = 0,
+                .is_legacy_q38p = true,
+            };
+            for (&hdr.selected_coarse_layers) |*v| v.* = readU32(buf, &o);
+            o = 200;
+            hdr.table_offset = readU64(buf, &o);
+            hdr.data_offset = readU64(buf, &o);
+            hdr.total_data_bytes = readU64(buf, &o);
+
+            try validateDecodedHeader(&hdr);
+            return hdr;
+        }
+
+        return error.InvalidMagic;
+    }
+
+    fn validateDecodedHeader(hdr: *const Q38pHeader) Q38pError!void {
         if (hdr.num_hidden_layers == 0 or hdr.num_hidden_layers > 1024 or hdr.selected_coarse_count > 16) {
             return error.CorruptHeader;
         }
         if ((hdr.table_offset % Q38P_ALIGN) != 0 or (hdr.data_offset % Q38P_ALIGN) != 0) {
             return error.CorruptHeader;
         }
-        const lt_end = Q38P_HEADER_BYTES + @as(u64, hdr.num_hidden_layers);
+        const lt_end = hdr.headerByteLen() + @as(u64, hdr.num_hidden_layers);
         if (hdr.table_offset < lt_end or hdr.data_offset < hdr.table_offset) {
             return error.CorruptHeader;
         }
-        return hdr;
     }
 };
 
@@ -365,8 +596,9 @@ pub const Q38pTensorEntry = struct {
         entry.data_offset = readU64(buf, &o);
         entry.byte_len = readU64(buf, &o);
 
-        const elems = try entry.numElements();
-        const expected = std.math.mul(u64, elems, dt.byteSize()) catch return error.ByteSizeOverflow;
+        var dims: [4]usize = @splat(0);
+        for (0..entry.ndim) |i| dims[i] = entry.shape[i];
+        const expected = try dt.tensorByteLen(dims[0..entry.ndim]);
         if (entry.byte_len == 0 or expected != entry.byte_len or (entry.data_offset % Q38P_ALIGN) != 0) {
             return error.CorruptTensorTable;
         }
@@ -469,6 +701,32 @@ pub const Q38pStreamWriter = struct {
         flags: u32,
         selected_coarse_layers: []const u32,
     ) Error!Q38pStreamWriter {
+        return createInternal(allocator, io, path, cfg, hcfg, flags, selected_coarse_layers, false);
+    }
+
+    /// Creates a legacy `"Q38P"` v1 writer (retained solely for backward-compatibility test fixtures).
+    pub fn createLegacy(
+        allocator: std.mem.Allocator,
+        io: Io,
+        path: []const u8,
+        cfg: *const Qwen38Config,
+        hcfg: Qwen38HybridPhotonConfig,
+        flags: u32,
+        selected_coarse_layers: []const u32,
+    ) Error!Q38pStreamWriter {
+        return createInternal(allocator, io, path, cfg, hcfg, flags, selected_coarse_layers, true);
+    }
+
+    fn createInternal(
+        allocator: std.mem.Allocator,
+        io: Io,
+        path: []const u8,
+        cfg: *const Qwen38Config,
+        hcfg: Qwen38HybridPhotonConfig,
+        flags: u32,
+        selected_coarse_layers: []const u32,
+        is_legacy: bool,
+    ) Error!Q38pStreamWriter {
         try cfg.validate();
         const duped_lt = try allocator.dupe(LayerType, cfg.layer_types);
         errdefer allocator.free(duped_lt);
@@ -517,12 +775,14 @@ pub const Q38pStreamWriter = struct {
                 .indexer_dim = @intCast(hcfg.indexer_dim),
                 .indexer_heads = @intCast(hcfg.indexer_heads),
                 .coarse_kv_precision = if (hcfg.coarse_kv_precision == .f32) 0 else 1,
+                .rope_yarn_factor = cfg.rope_yarn_factor,
                 .num_tensors = 0,
                 .selected_coarse_count = @intCast(sel_n),
                 .selected_coarse_layers = sel_arr,
                 .table_offset = 0,
                 .data_offset = 0,
                 .total_data_bytes = 0,
+                .is_legacy_q38p = is_legacy,
             },
             .layer_types = duped_lt,
             .entries = .empty,
@@ -549,14 +809,15 @@ pub const Q38pStreamWriter = struct {
         for (self.entries.items) |*existing| {
             if (std.mem.eql(u8, existing.name(), tensor_name)) return error.DuplicateTensorName;
         }
-        var elems: u64 = 1;
         var shape: [4]u32 = @splat(0);
         for (dims, 0..) |d, i| {
             if (d == 0) return error.CorruptTensorTable;
             shape[i] = std.math.cast(u32, d) orelse return error.ByteSizeOverflow;
-            elems = std.math.mul(u64, elems, d) catch return error.ByteSizeOverflow;
         }
-        const byte_len = std.math.mul(u64, elems, dtype.byteSize()) catch return error.ByteSizeOverflow;
+        const byte_len = try dtype.tensorByteLen(dims);
+        if (dtype == .hint8_b256) {
+            self.header.flags |= FLAG_Q38P_HAS_HINT8_WEIGHTS;
+        }
         const next_end = std.math.add(u64, self.next_rel_offset, byte_len) catch return error.ByteSizeOverflow;
         const next_aligned = try checkedAlignUpU64(next_end, Q38P_ALIGN);
         var entry = Q38pTensorEntry{
@@ -586,10 +847,34 @@ pub const Q38pStreamWriter = struct {
         try self.addTensorSpec(s_name, .f32, &.{rows});
     }
 
+    pub fn addHint8LinearSpec(
+        self: *Q38pStreamWriter,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+    ) Error!void {
+        try self.addTensorSpec(name, .hint8_b256, &.{ rows, cols });
+    }
+
+    pub fn addLinearSpec(
+        self: *Q38pStreamWriter,
+        prefix: []const u8,
+        rows: usize,
+        cols: usize,
+        use_hint8: bool,
+    ) Error!void {
+        if (use_hint8 and (cols % core.quant.HINT8_BLOCK_SIZE) == 0) {
+            try self.addHint8LinearSpec(prefix, rows, cols);
+        } else {
+            try self.addQuantLinearSpec(prefix, rows, cols);
+        }
+    }
+
     /// Writes the header, layer_types, and tensor directory table, preparing for streaming payloads.
     pub fn beginData(self: *Q38pStreamWriter) Error!void {
         if (self.data_started) return error.WriteOrderViolation;
-        const lt_end = std.math.add(u64, Q38P_HEADER_BYTES, @as(u64, self.layer_types.len)) catch return error.ByteSizeOverflow;
+        const hdr_len = self.header.headerByteLen();
+        const lt_end = std.math.add(u64, hdr_len, @as(u64, self.layer_types.len)) catch return error.ByteSizeOverflow;
         const table_offset = try checkedAlignUpU64(lt_end, Q38P_ALIGN);
         const num_tensors_u32 = std.math.cast(u32, self.entries.items.len) orelse return error.ByteSizeOverflow;
         const table_bytes = std.math.mul(u64, @as(u64, num_tensors_u32), Q38P_ENTRY_BYTES) catch return error.ByteSizeOverflow;
@@ -601,8 +886,13 @@ pub const Q38pStreamWriter = struct {
         self.header.data_offset = data_offset;
         self.header.total_data_bytes = self.next_rel_offset;
 
-        const hdr_bytes = self.header.encode();
-        try writePositionalChunked(self.file, self.io, &self.file_offset, &self.hasher, &hdr_bytes);
+        if (self.header.is_legacy_q38p) {
+            const legacy_hdr = self.header.encodeLegacy();
+            try writePositionalChunked(self.file, self.io, &self.file_offset, &self.hasher, &legacy_hdr);
+        } else {
+            const hdr_bytes = self.header.encode();
+            try writePositionalChunked(self.file, self.io, &self.file_offset, &self.hasher, &hdr_bytes);
+        }
 
         // Layer types + padding to table_offset
         const lt_bytes = try self.allocator.alloc(u8, self.layer_types.len);
@@ -683,6 +973,41 @@ pub const Q38pStreamWriter = struct {
         const s_name = std.fmt.bufPrint(&s_buf, "{s}.s", .{prefix}) catch return error.CorruptTensorTable;
         try self.writeTensorBytes(q_name, std.mem.sliceAsBytes(q.data));
         try self.writeTensorBytes(s_name, std.mem.sliceAsBytes(q.scales));
+    }
+
+    /// Packs an FP32 `[rows, cols]` (`cols % 256 == 0`) matrix directly into canonical `hint8_b256`
+    /// (`I8-H256-B256F`) on CPU and streams `[rows * cols] i8` + `[(cols/256) * rows] f32` scales.
+    pub fn writeHint8LinearFromF32(
+        self: *Q38pStreamWriter,
+        name: []const u8,
+        data: []const f32,
+        rows: usize,
+        cols: usize,
+    ) Error!void {
+        const packed_bytes = try core.quant.packHint8B256Cpu(
+            self.allocator,
+            data,
+            rows,
+            cols,
+            core.quant.HINT8_DEFAULT_SEED,
+        );
+        defer self.allocator.free(packed_bytes);
+        try self.writeTensorBytes(name, packed_bytes);
+    }
+
+    pub fn writeLinearFromF32(
+        self: *Q38pStreamWriter,
+        prefix: []const u8,
+        data: []const f32,
+        rows: usize,
+        cols: usize,
+        use_hint8: bool,
+    ) Error!void {
+        if (use_hint8 and (cols % core.quant.HINT8_BLOCK_SIZE) == 0) {
+            try self.writeHint8LinearFromF32(prefix, data, rows, cols);
+        } else {
+            try self.writeQuantizedLinearFromF32(prefix, data, rows, cols);
+        }
     }
 
     /// Writes the 32-byte whole-file SHA-256 trailer and returns final digest & byte count.
@@ -783,7 +1108,9 @@ pub fn f32SliceToF16Bits(src: []const f32, dst: []u16) void {
     }
 }
 
-/// Registers the canonical Q38P v1 tensor schema for a given config + optional Hybrid coarse + optional MTP.
+/// Registers the canonical `RFRT v1` (`qwen38-hybrid-photon`) tensor schema for a given config
+/// + optional Hybrid coarse + optional MTP. When `use_hint8_backbone` is true, backbone linear
+/// projections are registered as native on-disk `hint8_b256` (`I8-H256-B256F`).
 pub fn registerCanonicalSpecs(
     writer: *Q38pStreamWriter,
     cfg: *const Qwen38Config,
@@ -792,6 +1119,7 @@ pub fn registerCanonicalSpecs(
     has_hybrid_coarse: bool,
     num_coarse_enc_layers: usize,
     has_mtp: bool,
+    use_hint8_backbone: bool,
 ) Error!void {
     const d = cfg.hidden_size;
     const ff = cfg.intermediate_size;
@@ -805,7 +1133,7 @@ pub fn registerCanonicalSpecs(
     const kv_dim = cfg.kvDim();
     const hd = cfg.head_dim;
 
-    // 1. Embeddings, final norm, and quantized lm_head (always stored in i8 for fast 248K decode!)
+    // 1. Embeddings, final norm, and quantized lm_head (per-row i8 so DFlash-2 & MTP share seamlessly)
     try writer.addTensorSpec("embed_tokens", if (embed_f16) .f16 else .f32, &.{ cfg.vocab_size, d });
     try writer.addTensorSpec("final_norm", .f32, &.{d});
     try writer.addQuantLinearSpec("lm_head", cfg.vocab_size, d);
@@ -820,28 +1148,28 @@ pub fn registerCanonicalSpecs(
 
         switch (cfg.layer_types[li]) {
             .linear_attention => {
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, conv_dim, d);
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, val_dim, d);
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, hv, d);
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, hv, d);
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, conv_dim, d, use_hint8_backbone);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, val_dim, d, use_hint8_backbone);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, hv, d, use_hint8_backbone);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, hv, d, use_hint8_backbone);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, use_hint8_backbone);
                 try writer.addTensorSpec(std.fmt.bufPrint(&name_buf, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, .f32, &.{ conv_dim, ck });
                 try writer.addTensorSpec(std.fmt.bufPrint(&name_buf, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, .f32, &.{hv});
                 try writer.addTensorSpec(std.fmt.bufPrint(&name_buf, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, .f32, &.{hv});
                 try writer.addTensorSpec(std.fmt.bufPrint(&name_buf, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, .f32, &.{dv});
             },
             .full_attention => {
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, q_proj_out, d);
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d);
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d);
-                try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, q_proj_out, d, use_hint8_backbone);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, use_hint8_backbone);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, use_hint8_backbone);
+                try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, use_hint8_backbone);
                 try writer.addTensorSpec(std.fmt.bufPrint(&name_buf, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, .f32, &.{hd});
                 try writer.addTensorSpec(std.fmt.bufPrint(&name_buf, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, .f32, &.{hd});
             },
         }
-        try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d);
-        try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d);
-        try writer.addQuantLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff);
+        try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d, use_hint8_backbone);
+        try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d, use_hint8_backbone);
+        try writer.addLinearSpec(std.fmt.bufPrint(&name_buf, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, use_hint8_backbone);
     }
 
     // 3. Optional Hybrid PHOTON coarse tower + converter + Lightning Indexer
@@ -891,8 +1219,16 @@ pub fn registerCanonicalSpecs(
     }
 }
 
+pub const SaveHostOptions = struct {
+    embed_f16: bool = true,
+    is_synthetic_fixture: bool = false,
+    selected_coarse_layers: []const u32 = &.{},
+    /// `null` automatically enables native on-disk `hint8_b256` whenever `canUseHint8Backbone(&host.config)` holds.
+    use_hint8: ?bool = null,
+};
+
 /// Convenience helper: quantizes in-memory `Qwen38HostWeights` (+ optional Hybrid coarse & MTP)
-/// and writes a complete `Q38P` v1 checkpoint (used by unit tests & small models).
+/// and writes a canonical unified `RFRT v1` (`arch_tag = "qwen38-hybrid-photon"`) checkpoint.
 pub fn saveHostToQ38p(
     allocator: std.mem.Allocator,
     io: Io,
@@ -901,22 +1237,53 @@ pub fn saveHostToQ38p(
     coarse: ?*const HybridCoarseHostWeights,
     mtp: ?*const MtpHostWeights,
     hcfg: Qwen38HybridPhotonConfig,
-    opts: struct {
-        embed_f16: bool = true,
-        is_synthetic_fixture: bool = false,
-        selected_coarse_layers: []const u32 = &.{},
-    },
+    opts: SaveHostOptions,
 ) Error!Q38pWriteSummary {
+    return saveHostInternal(allocator, io, path, host, coarse, mtp, hcfg, opts, false);
+}
+
+/// Legacy `"Q38P"` v1 writer retained exclusively for backward-compatibility read tests.
+pub fn saveHostToLegacyQ38p(
+    allocator: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    host: *const Qwen38HostWeights,
+    coarse: ?*const HybridCoarseHostWeights,
+    mtp: ?*const MtpHostWeights,
+    hcfg: Qwen38HybridPhotonConfig,
+    opts: SaveHostOptions,
+) Error!Q38pWriteSummary {
+    return saveHostInternal(allocator, io, path, host, coarse, mtp, hcfg, opts, true);
+}
+
+fn saveHostInternal(
+    allocator: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    host: *const Qwen38HostWeights,
+    coarse: ?*const HybridCoarseHostWeights,
+    mtp: ?*const MtpHostWeights,
+    hcfg: Qwen38HybridPhotonConfig,
+    opts: SaveHostOptions,
+    write_legacy: bool,
+) Error!Q38pWriteSummary {
+    const use_hint8_backbone = if (write_legacy) false else (opts.use_hint8 orelse canUseHint8Backbone(&host.config));
+    if (use_hint8_backbone and !canUseHint8Backbone(&host.config)) return error.InvalidConfig;
+
     var flags: u32 = 0;
     if (opts.is_synthetic_fixture) flags |= FLAG_Q38P_SYNTHETIC_FIXTURE;
     if (mtp != null) flags |= FLAG_Q38P_HAS_MTP;
     if (coarse != null) flags |= FLAG_Q38P_HAS_HYBRID_COARSE;
     if (opts.embed_f16) flags |= FLAG_Q38P_EMBED_F16;
+    if (use_hint8_backbone) flags |= FLAG_Q38P_HAS_HINT8_WEIGHTS;
 
-    var writer = try Q38pStreamWriter.create(allocator, io, path, &host.config, hcfg, flags, opts.selected_coarse_layers);
+    var writer = if (write_legacy)
+        try Q38pStreamWriter.createLegacy(allocator, io, path, &host.config, hcfg, flags, opts.selected_coarse_layers)
+    else
+        try Q38pStreamWriter.create(allocator, io, path, &host.config, hcfg, flags, opts.selected_coarse_layers);
     defer writer.deinit();
 
-    try registerCanonicalSpecs(&writer, &host.config, hcfg, opts.embed_f16, coarse != null, 0, mtp != null);
+    try registerCanonicalSpecs(&writer, &host.config, hcfg, opts.embed_f16, coarse != null, 0, mtp != null, use_hint8_backbone);
     try writer.beginData();
 
     const cfg = &host.config;
@@ -946,31 +1313,31 @@ pub fn saveHostToQ38p(
             .linear_attention => |*w| {
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, w.input_layernorm);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, w.post_attention_layernorm);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, w.in_proj_qkv, conv_dim, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, w.in_proj_z, val_dim, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, w.in_proj_a, hv, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, w.in_proj_b, hv, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, w.out_proj, d, val_dim);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, w.in_proj_qkv, conv_dim, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, w.in_proj_z, val_dim, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, w.in_proj_a, hv, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, w.in_proj_b, hv, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, w.out_proj, d, val_dim, use_hint8_backbone);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, w.conv1d);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, w.a_log);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, w.dt_bias);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, w.norm_weight);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, w.mlp_gate, ff, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, w.mlp_up, ff, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, w.mlp_down, d, ff);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, w.mlp_gate, ff, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, w.mlp_up, ff, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, w.mlp_down, d, ff, use_hint8_backbone);
             },
             .full_attention => |*w| {
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, w.input_layernorm);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, w.post_attention_layernorm);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, w.q_proj, q_proj_out, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, w.k_proj, kv_dim, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, w.v_proj, kv_dim, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, w.o_proj, d, q_dim);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, w.q_proj, q_proj_out, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, w.k_proj, kv_dim, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, w.v_proj, kv_dim, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, w.o_proj, d, q_dim, use_hint8_backbone);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, w.q_norm);
                 try writer.writeF32Tensor(std.fmt.bufPrint(&nb, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, w.k_norm);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, w.mlp_gate, ff, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, w.mlp_up, ff, d);
-                try writer.writeQuantizedLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, w.mlp_down, d, ff);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, w.mlp_gate, ff, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, w.mlp_up, ff, d, use_hint8_backbone);
+                try writer.writeLinearFromF32(std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, w.mlp_down, d, ff, use_hint8_backbone);
             },
         }
     }
@@ -1033,11 +1400,12 @@ pub const Q38pReader = struct {
         errdefer file.close(io);
 
         const file_len = try file.length(io);
-        if (file_len < Q38P_HEADER_BYTES + Q38P_TRAILER_BYTES) return error.TruncatedFile;
+        if (file_len < Q38P_LEGACY_HEADER_BYTES + Q38P_TRAILER_BYTES) return error.TruncatedFile;
 
-        var hdr_bytes: [Q38P_HEADER_BYTES]u8 = undefined;
-        try readPositionalChunked(file, io, 0, &hdr_bytes);
-        const header = try Q38pHeader.decode(&hdr_bytes);
+        var hdr_bytes: [Q38P_HEADER_BYTES]u8 = @splat(0);
+        const hdr_read_len: usize = @intCast(@min(file_len, @as(u64, Q38P_HEADER_BYTES)));
+        try readPositionalChunked(file, io, 0, hdr_bytes[0..hdr_read_len]);
+        const header = try Q38pHeader.decodeSlice(hdr_bytes[0..hdr_read_len]);
 
         const payload_end = std.math.add(u64, header.data_offset, header.total_data_bytes) catch return error.ByteSizeOverflow;
         const min_file_len = std.math.add(u64, payload_end, Q38P_TRAILER_BYTES) catch return error.ByteSizeOverflow;
@@ -1068,7 +1436,7 @@ pub const Q38pReader = struct {
         // Read layer types
         const lt_raw = try allocator.alloc(u8, header.num_hidden_layers);
         defer allocator.free(lt_raw);
-        try readPositionalChunked(file, io, Q38P_HEADER_BYTES, lt_raw);
+        try readPositionalChunked(file, io, header.headerByteLen(), lt_raw);
         const layer_types = try allocator.alloc(LayerType, header.num_hidden_layers);
         errdefer allocator.free(layer_types);
         for (lt_raw, 0..) |b, i| {
@@ -1099,13 +1467,16 @@ pub const Q38pReader = struct {
         const ranges = try allocator.alloc(PayloadRange, num_tensors);
         defer allocator.free(ranges);
 
+        var saw_hint8 = false;
         for (0..num_tensors) |i| {
             const eb: *const [Q38P_ENTRY_BYTES]u8 = @ptrCast(raw_table[i * Q38P_ENTRY_BYTES ..][0..Q38P_ENTRY_BYTES].ptr);
             entries[i] = try Q38pTensorEntry.decode(eb);
+            if (entries[i].dtype == .hint8_b256) saw_hint8 = true;
             const end_rel = std.math.add(u64, entries[i].data_offset, entries[i].byte_len) catch return error.ByteSizeOverflow;
             if (end_rel > header.total_data_bytes) return error.CorruptTensorTable;
             ranges[i] = .{ .start = entries[i].data_offset, .end = end_rel };
         }
+        if (header.hasHint8Weights() != saw_hint8) return error.CorruptHeader;
         std.mem.sort(PayloadRange, ranges, {}, struct {
             fn lt(_: void, a: PayloadRange, b: PayloadRange) bool {
                 if (a.start != b.start) return a.start < b.start;
@@ -1149,6 +1520,37 @@ pub const Q38pReader = struct {
         return &self.entries[idx];
     }
 
+    fn streamFileRangeToGpu(
+        self: *const Q38pReader,
+        device: *Device,
+        stage: *Buffer,
+        file_off: u64,
+        dst: *Buffer,
+        dst_off: u64,
+        byte_len: usize,
+        mode: StorageMode,
+    ) Error!void {
+        if (byte_len == 0) return;
+        if (mode == .shared) {
+            const dst_bytes = try dst.asBytesMut();
+            const off_usize: usize = @intCast(dst_off);
+            try readPositionalChunked(self.file, self.io, file_off, dst_bytes[off_usize .. off_usize + byte_len]);
+            return;
+        }
+        const stage_cap: usize = @intCast(stage.logical_bytes);
+        var done: usize = 0;
+        while (done < byte_len) {
+            const take: usize = @min(stage_cap, byte_len - done);
+            const stage_slice = (try stage.asBytesMut())[0..take];
+            try readPositionalChunked(self.file, self.io, file_off + done, stage_slice);
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            try cmd.encodeBlitCopy(stage, 0, dst, dst_off + @as(u64, @intCast(done)), @intCast(take));
+            _ = try cmd.commitAndWait(null, "q38p_direct_upload");
+            done += take;
+        }
+    }
+
     /// Streams a tensor straight from disk into a GPU Metal buffer using at most `stage.logical_bytes`
     /// of shared staging RAM (64 MiB), achieving zero host-RAM weight expansion!
     pub fn uploadTensorDirectToGpu(
@@ -1167,29 +1569,13 @@ pub const Q38pReader = struct {
         const file_off = self.header.data_offset + entry.data_offset;
         const size_usize: usize = std.math.cast(usize, entry.byte_len) orelse return error.ByteSizeOverflow;
 
-        if (mode == .shared) {
-            var buf = try device.allocShared(size_usize);
-            errdefer buf.deinit();
-            try readPositionalChunked(self.file, self.io, file_off, try buf.asBytesMut());
-            return buf;
-        }
-
-        var priv = try device.allocPrivate(size_usize);
-        errdefer priv.deinit();
-
-        const stage_cap: usize = @intCast(stage.logical_bytes);
-        var done: usize = 0;
-        while (done < size_usize) {
-            const take: usize = @min(stage_cap, size_usize - done);
-            const stage_slice = (try stage.asBytesMut())[0..take];
-            try readPositionalChunked(self.file, self.io, file_off + done, stage_slice);
-            var cmd = try device.beginCommandBuffer();
-            defer cmd.deinit();
-            try cmd.encodeBlitCopy(stage, 0, &priv, @intCast(done), @intCast(take));
-            _ = try cmd.commitAndWait(null, "q38p_direct_upload");
-            done += take;
-        }
-        return priv;
+        var buf = if (mode == .shared)
+            try device.allocShared(size_usize)
+        else
+            try device.allocPrivate(size_usize);
+        errdefer buf.deinit();
+        try self.streamFileRangeToGpu(device, stage, file_off, &buf, 0, size_usize, mode);
+        return buf;
     }
 
     pub fn uploadLinearI8DirectToGpu(
@@ -1222,6 +1608,158 @@ pub const Q38pReader = struct {
             .group_size = cols,
             .num_groups_per_row = 1,
         } };
+    }
+
+    /// Streams 1..4 on-disk `hint8_b256` tensors DIRECTLY into one contiguous `StackedHint8Bank`
+    /// GPU buffer pair (`weights` + `scales`) via staging blit — ZERO intermediate per-row `.i8`
+    /// allocation and ZERO load-time GPU FWHT rotation!
+    pub fn uploadStackedHint8BankDirectToGpu(
+        self: *const Q38pReader,
+        device: *Device,
+        stage: *Buffer,
+        names: []const []const u8,
+        rows_list: []const usize,
+        cols: usize,
+        mode: StorageMode,
+    ) Error!StackedHint8Bank {
+        if (names.len == 0 or names.len > 4 or names.len != rows_list.len) return error.CorruptTensorTable;
+        const b = core.quant.HINT8_BLOCK_SIZE;
+        if (cols == 0 or (cols % b) != 0) return error.TensorShapeMismatch;
+        const num_blocks = cols / b;
+
+        var entries: [4]*const Q38pTensorEntry = undefined;
+        var slice_rows: [4]usize = .{ 0, 0, 0, 0 };
+        var weight_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+        var scale_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+        var scale_elem_offsets: [4]usize = .{ 0, 0, 0, 0 };
+        var slice_w_bytes: [4]usize = .{ 0, 0, 0, 0 };
+        var slice_s_bytes: [4]usize = .{ 0, 0, 0, 0 };
+
+        var total_w_bytes: usize = 0;
+        var total_s_bytes: usize = 0;
+        for (names, rows_list, 0..) |name, rows, i| {
+            const entry = self.findTensor(name) orelse return error.MissingTensor;
+            if (entry.dtype != .hint8_b256) return error.TensorDTypeMismatch;
+            if (entry.ndim != 2 or entry.shape[0] != rows or entry.shape[1] != cols) {
+                return error.TensorShapeMismatch;
+            }
+            const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
+            const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
+            const expected_total = try core.quant.hint8TotalBytes(rows, cols);
+            if (entry.byte_len != expected_total) return error.TensorShapeMismatch;
+
+            entries[i] = entry;
+            slice_rows[i] = rows;
+            slice_w_bytes[i] = w_bytes;
+            slice_s_bytes[i] = s_bytes;
+            weight_offsets[i] = @intCast(total_w_bytes);
+            total_w_bytes = std.math.add(usize, total_w_bytes, w_bytes) catch return error.ByteSizeOverflow;
+
+            const s_off: usize = @intCast(try checkedAlignUpU64(@intCast(total_s_bytes), HINT8_SLICE_ALIGN_BYTES));
+            scale_offsets[i] = @intCast(s_off);
+            scale_elem_offsets[i] = s_off / @sizeOf(f32);
+            total_s_bytes = std.math.add(usize, s_off, s_bytes) catch return error.ByteSizeOverflow;
+        }
+
+        var w_buf = if (mode == .shared)
+            try device.allocShared(total_w_bytes)
+        else
+            try device.allocPrivate(total_w_bytes);
+        errdefer w_buf.deinit();
+        var s_buf = if (mode == .shared)
+            try device.allocShared(total_s_bytes)
+        else
+            try device.allocPrivate(total_s_bytes);
+        errdefer s_buf.deinit();
+        if (mode == .shared) {
+            @memset(try s_buf.asBytesMut(), 0);
+        }
+
+        for (0..names.len) |i| {
+            const file_off_w = self.header.data_offset + entries[i].data_offset;
+            const file_off_s = file_off_w + @as(u64, @intCast(slice_w_bytes[i]));
+            try self.streamFileRangeToGpu(device, stage, file_off_w, &w_buf, weight_offsets[i], slice_w_bytes[i], mode);
+            try self.streamFileRangeToGpu(device, stage, file_off_s, &s_buf, scale_offsets[i], slice_s_bytes[i], mode);
+        }
+
+        return .{
+            .weights = w_buf,
+            .scales = s_buf,
+            .num_slices = names.len,
+            .cols = cols,
+            .num_blocks = num_blocks,
+            .seed = core.quant.HINT8_DEFAULT_SEED,
+            .slice_rows = slice_rows,
+            .weight_offsets = weight_offsets,
+            .scale_offsets = scale_offsets,
+            .scale_elem_offsets = scale_elem_offsets,
+        };
+    }
+
+    /// Streams a standalone on-disk `hint8_b256` tensor DIRECTLY into an owning `MetalW8A8HadamardMatrix`.
+    pub fn uploadSingleHint8DirectToGpu(
+        self: *const Q38pReader,
+        device: *Device,
+        stage: *Buffer,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        mode: StorageMode,
+    ) Error!MetalW8A8HadamardMatrix {
+        const entry = self.findTensor(name) orelse return error.MissingTensor;
+        if (entry.dtype != .hint8_b256) return error.TensorDTypeMismatch;
+        if (entry.ndim != 2 or entry.shape[0] != rows or entry.shape[1] != cols) {
+            return error.TensorShapeMismatch;
+        }
+        const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
+        const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
+        const expected_total = try core.quant.hint8TotalBytes(rows, cols);
+        if (entry.byte_len != expected_total) return error.TensorShapeMismatch;
+
+        var w_buf = if (mode == .shared)
+            try device.allocShared(w_bytes)
+        else
+            try device.allocPrivate(w_bytes);
+        errdefer w_buf.deinit();
+        var s_buf = if (mode == .shared)
+            try device.allocShared(s_bytes)
+        else
+            try device.allocPrivate(s_bytes);
+        errdefer s_buf.deinit();
+
+        const file_off_w = self.header.data_offset + entry.data_offset;
+        const file_off_s = file_off_w + @as(u64, @intCast(w_bytes));
+        try self.streamFileRangeToGpu(device, stage, file_off_w, &w_buf, 0, w_bytes, mode);
+        try self.streamFileRangeToGpu(device, stage, file_off_s, &s_buf, 0, s_bytes, mode);
+
+        return .{
+            .weights = w_buf,
+            .scales = s_buf,
+            .rows = rows,
+            .cols = cols,
+            .num_blocks = cols / core.quant.HINT8_BLOCK_SIZE,
+            .seed = core.quant.HINT8_DEFAULT_SEED,
+            .owns_buffers = true,
+        };
+    }
+
+    pub fn hasHint8Backbone(self: *const Q38pReader, cfg: *const Qwen38Config) bool {
+        if (!self.header.hasHint8Weights() or !canUseHint8Backbone(cfg)) return false;
+        if (cfg.num_hidden_layers == 0) return false;
+        const probe_name: []const u8 = switch (cfg.layer_types[0]) {
+            .linear_attention => "L0.in_qkv",
+            .full_attention => "L0.q_proj",
+        };
+        const entry = self.findTensor(probe_name) orelse return false;
+        return entry.dtype == .hint8_b256;
+    }
+
+    pub fn countHint8Tensors(self: *const Q38pReader) usize {
+        var n: usize = 0;
+        for (self.entries) |*e| {
+            if (e.dtype == .hint8_b256) n += 1;
+        }
+        return n;
     }
 };
 
@@ -1309,6 +1847,170 @@ pub fn loadQ38pToMetal(
 
         const layers = try allocator.alloc(MetalLayerWeights, cfg.num_hidden_layers);
         var built: usize = 0;
+
+        if (reader.hasHint8Backbone(&cfg)) {
+            errdefer {
+                for (layers[0..built]) |*l| l.deinit();
+                allocator.free(layers);
+            }
+            const banks = try allocator.alloc(Hint8LayerBanks, cfg.num_hidden_layers);
+            errdefer {
+                for (banks[0..built]) |*b| b.deinit();
+                allocator.free(banks);
+            }
+            const w8_layers = try allocator.alloc(MetalW8A8LayerWeights, cfg.num_hidden_layers);
+            errdefer allocator.free(w8_layers);
+
+            var nb0: [80]u8 = undefined;
+            var nb1: [80]u8 = undefined;
+            var nb2: [80]u8 = undefined;
+            var nb3: [80]u8 = undefined;
+            for (0..cfg.num_hidden_layers) |li| {
+                var in_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+                errdefer in_norm.deinit();
+                var post_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+                errdefer post_norm.deinit();
+
+                switch (cfg.layer_types[li]) {
+                    .linear_attention => {
+                        const n_qkv = std.fmt.bufPrint(&nb0, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable;
+                        const n_z = std.fmt.bufPrint(&nb1, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable;
+                        const n_a = std.fmt.bufPrint(&nb2, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable;
+                        const n_b = std.fmt.bufPrint(&nb3, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable;
+                        var in_bank = try reader.uploadStackedHint8BankDirectToGpu(
+                            device,
+                            &stage,
+                            &.{ n_qkv, n_z, n_a, n_b },
+                            &.{ conv_dim, val_dim, hv, hv },
+                            d,
+                            opts.storage_mode,
+                        );
+                        errdefer in_bank.deinit();
+
+                        var out_p = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, opts.storage_mode);
+                        errdefer out_p.deinit();
+                        var conv1d = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(conv_dim * ck * @sizeOf(f32)), opts.storage_mode);
+                        errdefer conv1d.deinit();
+                        var a_log = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
+                        errdefer a_log.deinit();
+                        var dt_bias = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
+                        errdefer dt_bias.deinit();
+                        var norm_w = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(dv * @sizeOf(f32)), opts.storage_mode);
+                        errdefer norm_w.deinit();
+
+                        const n_mg = std.fmt.bufPrint(&nb0, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable;
+                        const n_mu = std.fmt.bufPrint(&nb1, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable;
+                        var mlp_gu = try reader.uploadStackedHint8BankDirectToGpu(
+                            device,
+                            &stage,
+                            &.{ n_mg, n_mu },
+                            &.{ ff, ff },
+                            d,
+                            opts.storage_mode,
+                        );
+                        errdefer mlp_gu.deinit();
+                        const mlp_d = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
+
+                        banks[li] = .{ .linear_attention = .{
+                            .in_proj_bank = in_bank,
+                            .out_proj = out_p,
+                            .mlp_gate_up_bank = mlp_gu,
+                            .mlp_down = mlp_d,
+                        } };
+                        layers[li] = .{ .linear_attention = .{
+                            .input_layernorm = in_norm,
+                            .post_attention_layernorm = post_norm,
+                            .in_proj_qkv = undefined,
+                            .in_proj_z = undefined,
+                            .in_proj_a = undefined,
+                            .in_proj_b = undefined,
+                            .out_proj = undefined,
+                            .conv1d = conv1d,
+                            .a_log = a_log,
+                            .dt_bias = dt_bias,
+                            .norm_weight = norm_w,
+                            .mlp_gate = undefined,
+                            .mlp_up = undefined,
+                            .mlp_down = undefined,
+                        } };
+                        Qwen38W8A8PrefillWeights.bindLayerViewsFromBank(&banks[li], &layers[li], &w8_layers[li]);
+                    },
+                    .full_attention => {
+                        const n_q = std.fmt.bufPrint(&nb0, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable;
+                        const n_k = std.fmt.bufPrint(&nb1, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable;
+                        const n_v = std.fmt.bufPrint(&nb2, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable;
+                        var qkv_bank = try reader.uploadStackedHint8BankDirectToGpu(
+                            device,
+                            &stage,
+                            &.{ n_q, n_k, n_v },
+                            &.{ q_proj_out, kv_dim, kv_dim },
+                            d,
+                            opts.storage_mode,
+                        );
+                        errdefer qkv_bank.deinit();
+
+                        var o_p = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, opts.storage_mode);
+                        errdefer o_p.deinit();
+                        var q_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                        errdefer q_norm.deinit();
+                        var k_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                        errdefer k_norm.deinit();
+
+                        const n_mg = std.fmt.bufPrint(&nb0, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable;
+                        const n_mu = std.fmt.bufPrint(&nb1, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable;
+                        var mlp_gu = try reader.uploadStackedHint8BankDirectToGpu(
+                            device,
+                            &stage,
+                            &.{ n_mg, n_mu },
+                            &.{ ff, ff },
+                            d,
+                            opts.storage_mode,
+                        );
+                        errdefer mlp_gu.deinit();
+                        const mlp_d = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
+
+                        banks[li] = .{ .full_attention = .{
+                            .qkv_bank = qkv_bank,
+                            .o_proj = o_p,
+                            .mlp_gate_up_bank = mlp_gu,
+                            .mlp_down = mlp_d,
+                        } };
+                        layers[li] = .{ .full_attention = .{
+                            .input_layernorm = in_norm,
+                            .post_attention_layernorm = post_norm,
+                            .q_proj = undefined,
+                            .k_proj = undefined,
+                            .v_proj = undefined,
+                            .o_proj = undefined,
+                            .q_norm = q_norm,
+                            .k_norm = k_norm,
+                            .mlp_gate = undefined,
+                            .mlp_up = undefined,
+                            .mlp_down = undefined,
+                        } };
+                        Qwen38W8A8PrefillWeights.bindLayerViewsFromBank(&banks[li], &layers[li], &w8_layers[li]);
+                    },
+                }
+                built += 1;
+            }
+
+            break :blk Qwen38MetalWeights{
+                .allocator = allocator,
+                .config = cfg,
+                .precision = .i8,
+                .embed_is_f16 = embed_is_f16,
+                .embed_tokens = embed_tokens,
+                .final_norm = final_norm,
+                .lm_head = lm_head,
+                .layers = layers,
+                .w8a8_prefill = .{
+                    .allocator = allocator,
+                    .banks = banks,
+                    .layers = w8_layers,
+                },
+            };
+        }
+
         errdefer {
             for (layers[0..built]) |*l| l.deinit();
             allocator.free(layers);

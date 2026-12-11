@@ -323,3 +323,411 @@ pub fn matmulI8Ref(
         }
     }
 }
+
+// ============================================================================
+// Canonical Refract HINT8 (`I8-H256-B256F`) Block-Hadamard Quantization
+// ============================================================================
+
+/// Canonical HINT8 Walsh-Hadamard block size (`b = 256`, exact `|C_g| < 2^24`).
+pub const HINT8_BLOCK_SIZE: usize = 256;
+/// Canonical deterministic column-sign seed shared across CPU packing, `.rfrt` storage,
+/// `metal.int8_kernels.default_hadamard_seed`, and `kernels/photon_int8.metal`.
+pub const HINT8_DEFAULT_SEED: u32 = 0x5245_4652;
+/// Scale floor matching `quantize_store_i8_b256` in `kernels/photon_int8.metal` (`1e-20f`).
+pub const HINT8_SCALE_FLOOR: f32 = 1e-20;
+
+fn validateHint8Dims(rows: usize, cols: usize) CoreError!void {
+    if (rows == 0 or cols == 0 or (cols % HINT8_BLOCK_SIZE) != 0) {
+        return error.InvalidShape;
+    }
+}
+
+/// Exact weight byte length (`rows * cols` bytes of `i8`) for a canonical `hint8_b256` matrix `[rows, cols]`.
+pub fn hint8WeightBytes(rows: usize, cols: usize) CoreError!usize {
+    try validateHint8Dims(rows, cols);
+    return std.math.mul(usize, rows, cols) catch return error.ByteSizeOverflow;
+}
+
+/// Exact scale byte length (`(cols / 256) * rows * 4` bytes of `f32`) for a canonical `hint8_b256` matrix `[rows, cols]`.
+pub fn hint8ScaleBytes(rows: usize, cols: usize) CoreError!usize {
+    try validateHint8Dims(rows, cols);
+    const num_blocks = cols / HINT8_BLOCK_SIZE;
+    const scale_elems = std.math.mul(usize, num_blocks, rows) catch return error.ByteSizeOverflow;
+    return std.math.mul(usize, scale_elems, @sizeOf(f32)) catch return error.ByteSizeOverflow;
+}
+
+/// Exact total serialized payload byte length (`hint8WeightBytes + hint8ScaleBytes`) for `hint8_b256`.
+pub fn hint8TotalBytes(rows: usize, cols: usize) CoreError!usize {
+    const w_bytes = try hint8WeightBytes(rows, cols);
+    const s_bytes = try hint8ScaleBytes(rows, cols);
+    return std.math.add(usize, w_bytes, s_bytes) catch return error.ByteSizeOverflow;
+}
+
+/// Deterministic ±1 column sign hash matching `hadamard_sign_f32` in `kernels/photon_int8.metal`
+/// and `hadamardSignF32` in `src/metal/int8_kernels.zig`.
+pub fn hint8HadamardSign(col: u32, seed: u32) f32 {
+    var h: u32 = (col ^ seed) *% 0x9E37_79B1;
+    h ^= h >> 16;
+    h *%= 0x85EB_CA6B;
+    h ^= h >> 13;
+    return if ((h & 1) != 0) -1.0 else 1.0;
+}
+
+/// In-place normalized 256-point radix-2 Walsh-Hadamard transform (`H_256 / 16`).
+/// Self-inverse orthogonal: `fwht256InPlace(fwht256InPlace(x)) == x`.
+pub fn fwht256InPlace(buf: *[HINT8_BLOCK_SIZE]f32) void {
+    var half: usize = 1;
+    while (half < HINT8_BLOCK_SIZE) : (half <<= 1) {
+        const step = half << 1;
+        var base: usize = 0;
+        while (base < HINT8_BLOCK_SIZE) : (base += step) {
+            for (0..half) |j| {
+                const a = buf[base + j];
+                const b = buf[base + j + half];
+                buf[base + j] = a + b;
+                buf[base + j + half] = a - b;
+            }
+        }
+    }
+    for (buf) |*v| {
+        v.* *= 0.0625;
+    }
+}
+
+/// Applies the forward signed 256-pt FWHT `R_g x = (H_256 / 16) (D_g x)` to a 256-element block.
+pub fn rotateHint8BlockForward(
+    src: *const [HINT8_BLOCK_SIZE]f32,
+    dst: *[HINT8_BLOCK_SIZE]f32,
+    col_base: usize,
+    seed: u32,
+) void {
+    for (0..HINT8_BLOCK_SIZE) |j| {
+        const col_u32: u32 = @intCast(col_base + j);
+        dst[j] = src[j] * hint8HadamardSign(col_u32, seed);
+    }
+    fwht256InPlace(dst);
+}
+
+fn roundToNearestEvenI8(x: f32) i8 {
+    if (!std.math.isFinite(x)) return 0;
+    const clamped = std.math.clamp(x, -127.0, 127.0);
+    // Exact IEEE-754 / MSL `rint` round-to-nearest-even semantics.
+    const floor_v = @floor(clamped);
+    const frac = clamped - floor_v;
+    const rounded: f32 = if (frac > 0.5)
+        floor_v + 1.0
+    else if (frac < 0.5)
+        floor_v
+    else blk: {
+        const fi: i32 = @intFromFloat(floor_v);
+        break :blk if ((@abs(fi) & 1) != 0) floor_v + 1.0 else floor_v;
+    };
+    return @intFromFloat(std.math.clamp(rounded, -127.0, 127.0));
+}
+
+fn writeScaleLe(scale_bytes: []u8, scale_idx: usize, scale: f32) void {
+    const off = scale_idx * @sizeOf(f32);
+    std.mem.writeInt(u32, scale_bytes[off..][0..4], @bitCast(scale), .little);
+}
+
+fn readScaleLe(scale_bytes: []const u8, scale_idx: usize) f32 {
+    const off = scale_idx * @sizeOf(f32);
+    return @bitCast(std.mem.readInt(u32, scale_bytes[off..][0..4], .little));
+}
+
+/// Packs an FP32 weight matrix `[rows, cols]` (`cols % 256 == 0`) into canonical `hint8_b256` bytes:
+/// `[rows * cols] i8` row-major rotated weights immediately followed by `[(cols / 256) * rows] f32`
+/// block-major little-endian scales. Bit-identical to `metal.int8_kernels.packWeightsW8A8HadamardB256`
+/// and `fwht_quantize_i8_b256_f32` in `kernels/photon_int8.metal`.
+pub fn packHint8B256Cpu(
+    allocator: std.mem.Allocator,
+    weights_f32: []const f32,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+) (CoreError || std.mem.Allocator.Error)![]u8 {
+    const w_bytes = try hint8WeightBytes(rows, cols);
+    const s_bytes = try hint8ScaleBytes(rows, cols);
+    const total_bytes = std.math.add(usize, w_bytes, s_bytes) catch return error.ByteSizeOverflow;
+    if (weights_f32.len != w_bytes) return error.ElementCountMismatch;
+
+    const out = try allocator.alloc(u8, total_bytes);
+    errdefer allocator.free(out);
+
+    const dst_i8 = out[0..w_bytes];
+    const dst_scales = out[w_bytes..total_bytes];
+    const num_blocks = cols / HINT8_BLOCK_SIZE;
+
+    var block: [HINT8_BLOCK_SIZE]f32 = undefined;
+    for (0..rows) |r| {
+        const row_base = r * cols;
+        for (0..num_blocks) |g| {
+            const col_base = g * HINT8_BLOCK_SIZE;
+            const src_ptr: *const [HINT8_BLOCK_SIZE]f32 = weights_f32[row_base + col_base ..][0..HINT8_BLOCK_SIZE];
+            rotateHint8BlockForward(src_ptr, &block, col_base, seed);
+
+            var amax: f32 = 0.0;
+            for (block) |v| {
+                const av = @abs(v);
+                if (av > amax) amax = av;
+            }
+            const positive = amax > 0.0 and std.math.isFinite(amax);
+            const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
+            const scale: f32 = if (positive) amax / 127.0 else 0.0;
+            const inv_scale: f32 = if (positive) 127.0 / safe_max else 0.0;
+            writeScaleLe(dst_scales, g * rows + r, scale);
+
+            const dst_base = row_base + col_base;
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                const q = roundToNearestEvenI8(block[j] * inv_scale);
+                dst_i8[dst_base + j] = @bitCast(q);
+            }
+        }
+    }
+
+    return out;
+}
+
+/// Computes normalized upper-triangular GPTQ error-propagation coefficients `coeff[j, k] = U[j, k] / U[j, j]`
+/// for `k > j`, where `H_damped = V V^T` (reverse upper-triangular Cholesky) and `U = V^{-1}`.
+/// Returns `false` if the block Hessian is zero/non-finite/non-SPD (caller falls back cleanly to RTN).
+fn computeGptqUpdateCoeffs(
+    h_in: []const f64,
+    h_sym: []f64,
+    v_mat: []f64,
+    v_t: []f64,
+    coeff: []f64,
+    damp_ratio: f64,
+) bool {
+    const B = HINT8_BLOCK_SIZE;
+    var trace: f64 = 0.0;
+    for (0..B) |i| {
+        for (i..B) |j| {
+            const a = h_in[i * B + j];
+            const b = h_in[j * B + i];
+            if (!std.math.isFinite(a) or !std.math.isFinite(b)) return false;
+            const avg = 0.5 * (a + b);
+            h_sym[i * B + j] = avg;
+            h_sym[j * B + i] = avg;
+        }
+        const d = h_sym[i * B + i];
+        if (d > 0.0) trace += d;
+    }
+
+    const mean_diag = trace / @as(f64, @floatFromInt(B));
+    if (!std.math.isFinite(mean_diag) or mean_diag <= 1e-30) return false;
+
+    const base_ratio: f64 = if (std.math.isFinite(damp_ratio) and damp_ratio > 0.0) damp_ratio else 0.01;
+    const damp_multipliers = [_]f64{ 1.0, 10.0, 100.0 };
+
+    var cholesky_ok = false;
+    for (damp_multipliers) |mult| {
+        const damp = base_ratio * mult * mean_diag;
+        @memset(v_mat, 0.0);
+        var ok = true;
+
+        // Reverse upper-triangular Cholesky: H_damped = V * V^T
+        var j_rev: usize = B;
+        while (j_rev > 0) {
+            j_rev -= 1;
+            const j = j_rev;
+            var diag = h_sym[j * B + j] + damp;
+            for (j + 1..B) |k| {
+                const vjk = v_mat[j * B + k];
+                diag -= vjk * vjk;
+            }
+            if (!std.math.isFinite(diag) or diag <= 1e-30) {
+                ok = false;
+                break;
+            }
+            const vjj = @sqrt(diag);
+            v_mat[j * B + j] = vjj;
+            const inv_vjj = 1.0 / vjj;
+            for (0..j) |i| {
+                var sum = h_sym[i * B + j];
+                for (j + 1..B) |k| {
+                    sum -= v_mat[i * B + k] * v_mat[j * B + k];
+                }
+                v_mat[i * B + j] = sum * inv_vjj;
+            }
+        }
+        if (ok) {
+            cholesky_ok = true;
+            break;
+        }
+    }
+    if (!cholesky_ok) return false;
+
+    // Transpose V -> v_t[k * B + m] = V[m, k] for contiguous inner dot products.
+    for (0..B) |m| {
+        for (m..B) |k| {
+            v_t[k * B + m] = v_mat[m * B + k];
+        }
+    }
+
+    // Solve normalized row j of U = V^{-1}: u_tilde[j] = 1, u_tilde[k] = -(1/V[k,k]) * sum_{m=j..k-1} u_tilde[m] * V[m,k].
+    @memset(coeff, 0.0);
+    for (0..B) |j| {
+        const crow = coeff[j * B ..][0..B];
+        crow[j] = 1.0;
+        for (j + 1..B) |k| {
+            const vt_col = v_t[k * B ..][0..B];
+            var dot: f64 = 0.0;
+            for (j..k) |m| {
+                dot += crow[m] * vt_col[m];
+            }
+            const vkk = v_mat[k * B + k];
+            const val = -dot / vkk;
+            if (!std.math.isFinite(val)) return false;
+            crow[k] = val;
+        }
+    }
+
+    return true;
+}
+
+/// Packs an FP32 weight matrix `[rows, cols]` (`cols % 256 == 0`) into canonical `hint8_b256` bytes
+/// using per-256-block Hessian-guided GPTQ rounding directly in the rotated `H_256` basis.
+///
+/// `hessian_blocks_f64` supplies `[cols / 256, 256, 256]` block Hessians `H_g = (X_rot_g)^T X_rot_g / N_calib`
+/// in the rotated `H_256` basis. Degenerate or zero block Hessians fall back cleanly to RTN without NaN.
+pub fn packHint8B256GptqCpu(
+    allocator: std.mem.Allocator,
+    weights_f32: []const f32,
+    hessian_blocks_f64: []const f64,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+    damp_ratio: f64,
+) (CoreError || std.mem.Allocator.Error)![]u8 {
+    const w_bytes = try hint8WeightBytes(rows, cols);
+    const s_bytes = try hint8ScaleBytes(rows, cols);
+    const total_bytes = std.math.add(usize, w_bytes, s_bytes) catch return error.ByteSizeOverflow;
+    if (weights_f32.len != w_bytes) return error.ElementCountMismatch;
+
+    const B = HINT8_BLOCK_SIZE;
+    const num_blocks = cols / B;
+    const block_h_elems = B * B;
+    const expected_h_elems = std.math.mul(usize, num_blocks, block_h_elems) catch return error.ShapeOverflow;
+    if (hessian_blocks_f64.len != expected_h_elems) return error.ElementCountMismatch;
+
+    const out = try allocator.alloc(u8, total_bytes);
+    errdefer allocator.free(out);
+
+    const h_sym = try allocator.alloc(f64, block_h_elems);
+    defer allocator.free(h_sym);
+    const v_mat = try allocator.alloc(f64, block_h_elems);
+    defer allocator.free(v_mat);
+    const v_t = try allocator.alloc(f64, block_h_elems);
+    defer allocator.free(v_t);
+    const coeff = try allocator.alloc(f64, block_h_elems);
+    defer allocator.free(coeff);
+
+    const dst_i8 = out[0..w_bytes];
+    const dst_scales = out[w_bytes..total_bytes];
+
+    var block_f32: [B]f32 = undefined;
+    var w_buf: [B]f64 = undefined;
+
+    // Iterate block-outer so each 256x256 Cholesky factor is computed once and reused across all N rows.
+    for (0..num_blocks) |g| {
+        const col_base = g * B;
+        const h_block = hessian_blocks_f64[g * block_h_elems .. (g + 1) * block_h_elems];
+        const use_gptq = computeGptqUpdateCoeffs(h_block, h_sym, v_mat, v_t, coeff, damp_ratio);
+
+        for (0..rows) |r| {
+            const row_base = r * cols;
+            const src_ptr: *const [B]f32 = weights_f32[row_base + col_base ..][0..B];
+            rotateHint8BlockForward(src_ptr, &block_f32, col_base, seed);
+
+            var amax: f32 = 0.0;
+            for (block_f32) |v| {
+                const av = @abs(v);
+                if (av > amax) amax = av;
+            }
+            const positive = amax > 0.0 and std.math.isFinite(amax);
+            const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
+            const scale: f32 = if (positive) amax / 127.0 else 0.0;
+            const inv_scale: f32 = if (positive) 127.0 / safe_max else 0.0;
+            writeScaleLe(dst_scales, g * rows + r, scale);
+
+            const dst_base = row_base + col_base;
+            if (!positive) {
+                @memset(dst_i8[dst_base .. dst_base + B], 0);
+                continue;
+            }
+
+            if (!use_gptq) {
+                for (0..B) |j| {
+                    const q = roundToNearestEvenI8(block_f32[j] * inv_scale);
+                    dst_i8[dst_base + j] = @bitCast(q);
+                }
+                continue;
+            }
+
+            for (0..B) |j| {
+                w_buf[j] = @as(f64, block_f32[j]);
+            }
+            const scale_f64: f64 = @as(f64, scale);
+            const inv_scale_f64: f64 = @as(f64, inv_scale);
+
+            for (0..B) |j| {
+                const wj = w_buf[j];
+                const q = roundToNearestEvenI8(@floatCast(wj * inv_scale_f64));
+                dst_i8[dst_base + j] = @bitCast(q);
+                const deq = @as(f64, @floatFromInt(q)) * scale_f64;
+                const err = wj - deq;
+                const crow = coeff[j * B ..][0..B];
+                for (j + 1..B) |k| {
+                    w_buf[k] -= err * crow[k];
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+/// Unpacks canonical `hint8_b256` payload bytes back into an FP32 `[rows, cols]` matrix
+/// by scaling each rotated block and applying the exact inverse signed 256-pt FWHT `R_g^T = D_g (H_256 / 16)`.
+pub fn dequantHint8B256Cpu(
+    allocator: std.mem.Allocator,
+    packed_bytes: []const u8,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+) (CoreError || std.mem.Allocator.Error)![]f32 {
+    const w_bytes = try hint8WeightBytes(rows, cols);
+    const s_bytes = try hint8ScaleBytes(rows, cols);
+    const total_bytes = std.math.add(usize, w_bytes, s_bytes) catch return error.ByteSizeOverflow;
+    if (packed_bytes.len != total_bytes) return error.ElementCountMismatch;
+
+    const out = try allocator.alloc(f32, w_bytes);
+    errdefer allocator.free(out);
+
+    const src_i8 = packed_bytes[0..w_bytes];
+    const src_scales = packed_bytes[w_bytes..total_bytes];
+    const num_blocks = cols / HINT8_BLOCK_SIZE;
+
+    var block: [HINT8_BLOCK_SIZE]f32 = undefined;
+    for (0..rows) |r| {
+        const row_base = r * cols;
+        for (0..num_blocks) |g| {
+            const col_base = g * HINT8_BLOCK_SIZE;
+            const scale = readScaleLe(src_scales, g * rows + r);
+            const src_base = row_base + col_base;
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                const q: i8 = @bitCast(src_i8[src_base + j]);
+                block[j] = @as(f32, @floatFromInt(q)) * scale;
+            }
+            // Inverse of R_g = H_256 * D_g is R_g^T = D_g * H_256 (FWHT first, then column sign).
+            fwht256InPlace(&block);
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                const col_u32: u32 = @intCast(col_base + j);
+                out[src_base + j] = block[j] * hint8HadamardSign(col_u32, seed);
+            }
+        }
+    }
+
+    return out;
+}

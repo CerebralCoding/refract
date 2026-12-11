@@ -34,8 +34,15 @@ pub const DType = enum(u8) {
     i32 = 4,
     u8 = 5,
     i8 = 6,
+    /// Canonical Refract 8.125-bpw HINT8 (`I8-H256-B256F`) 2D weight matrix `[N, K]` (`K % 256 == 0`).
+    /// Payload: `[N * K] i8` row-major signed-FWHT rotated weights + `[(K / 256) * N] f32` block-major scales.
+    hint8_b256 = 7,
+    /// Reserved canonical 4.375-bpw HINT4L (`L4G16-H256-B256F`) 2D weight matrix `[N, K]` (`K % 256 == 0`).
+    /// Payload: `[N * (K / 2)] u8` packed 4-bit LUT indices + `[(K / 256) * 16] i8` block LUTs + `[(K / 256) * N] f32` scales.
+    hint4l_g16_b256 = 8,
 
     pub const recommended_buffer_alignment: usize = 16;
+    pub const block_quant_alignment_cols: usize = 256;
 
     pub fn fromTag(tag: u8) CoreError!DType {
         return switch (tag) {
@@ -46,6 +53,8 @@ pub const DType = enum(u8) {
             4 => .i32,
             5 => .u8,
             6 => .i8,
+            7 => .hint8_b256,
+            8 => .hint4l_g16_b256,
             else => error.UnsupportedDType,
         };
     }
@@ -58,6 +67,8 @@ pub const DType = enum(u8) {
         if (std.mem.eql(u8, text, "i32")) return .i32;
         if (std.mem.eql(u8, text, "u8")) return .u8;
         if (std.mem.eql(u8, text, "i8")) return .i8;
+        if (std.mem.eql(u8, text, "hint8_b256")) return .hint8_b256;
+        if (std.mem.eql(u8, text, "hint4l_g16_b256")) return .hint4l_g16_b256;
         return error.UnsupportedDType;
     }
 
@@ -70,14 +81,17 @@ pub const DType = enum(u8) {
             .i32 => "i32",
             .u8 => "u8",
             .i8 => "i8",
+            .hint8_b256 => "hint8_b256",
+            .hint4l_g16_b256 => "hint4l_g16_b256",
         };
     }
 
+    /// Scalar element byte size (scalar dtypes `0..6`). For block-quantized dtypes, use `tensorByteSize(dims)`.
     pub fn byteSize(self: DType) usize {
         return switch (self) {
             .f32, .u32, .i32 => 4,
             .f16, .bf16 => 2,
-            .u8, .i8 => 1,
+            .u8, .i8, .hint8_b256, .hint4l_g16_b256 => 1,
         };
     }
 
@@ -85,9 +99,13 @@ pub const DType = enum(u8) {
         return @intCast(self.byteSize() * 8);
     }
 
-    /// Minimum natural scalar byte alignment required for safe typed loads/stores.
+    /// Minimum natural byte alignment required for safe typed loads/stores.
+    /// Block-quantized payloads embed trailing `f32` block scales at 16-byte-aligned offsets, requiring 4-byte alignment.
     pub fn alignment(self: DType) usize {
-        return self.byteSize();
+        return switch (self) {
+            .hint8_b256, .hint4l_g16_b256 => @alignOf(f32),
+            else => self.byteSize(),
+        };
     }
 
     /// Alignment recommended for SIMD / Metal buffer base addresses.
@@ -98,7 +116,7 @@ pub const DType = enum(u8) {
     pub fn isFloatingPoint(self: DType) bool {
         return switch (self) {
             .f32, .f16, .bf16 => true,
-            .u32, .i32, .u8, .i8 => false,
+            .u32, .i32, .u8, .i8, .hint8_b256, .hint4l_g16_b256 => false,
         };
     }
 
@@ -110,6 +128,55 @@ pub const DType = enum(u8) {
         return self == .u32 or self == .u8;
     }
 
+    pub fn isBlockQuantized(self: DType) bool {
+        return self == .hint8_b256 or self == .hint4l_g16_b256;
+    }
+
+    /// Returns true if `dims` is structurally valid for `self`.
+    /// Block-quantized dtypes require 2D `[N, K]` with `N > 0`, `K > 0`, and `K % 256 == 0`.
+    pub fn isValidShapeForDType(self: DType, dims: []const usize) bool {
+        if (!self.isBlockQuantized()) return true;
+        return dims.len == 2 and dims[0] > 0 and dims[1] > 0 and (dims[1] % block_quant_alignment_cols) == 0;
+    }
+
+    /// Exact checked serialized payload byte length for a tensor of shape `dims` and dtype `self`.
+    pub fn tensorByteSize(self: DType, dims: []const usize) CoreError!usize {
+        switch (self) {
+            .hint8_b256 => {
+                if (!self.isValidShapeForDType(dims)) return error.InvalidShape;
+                const rows = dims[0];
+                const cols = dims[1];
+                const weight_bytes = std.math.mul(usize, rows, cols) catch return error.ByteSizeOverflow;
+                const num_blocks = cols / block_quant_alignment_cols;
+                const scale_elems = std.math.mul(usize, num_blocks, rows) catch return error.ByteSizeOverflow;
+                const scale_bytes = std.math.mul(usize, scale_elems, @sizeOf(f32)) catch return error.ByteSizeOverflow;
+                return std.math.add(usize, weight_bytes, scale_bytes) catch return error.ByteSizeOverflow;
+            },
+            .hint4l_g16_b256 => {
+                if (!self.isValidShapeForDType(dims)) return error.InvalidShape;
+                const rows = dims[0];
+                const cols = dims[1];
+                const packed_bytes = std.math.mul(usize, rows, cols / 2) catch return error.ByteSizeOverflow;
+                const num_blocks = cols / block_quant_alignment_cols;
+                const lut_bytes = std.math.mul(usize, num_blocks, 16) catch return error.ByteSizeOverflow;
+                const scale_elems = std.math.mul(usize, num_blocks, rows) catch return error.ByteSizeOverflow;
+                const scale_bytes = std.math.mul(usize, scale_elems, @sizeOf(f32)) catch return error.ByteSizeOverflow;
+                const packed_plus_lut = std.math.add(usize, packed_bytes, lut_bytes) catch return error.ByteSizeOverflow;
+                return std.math.add(usize, packed_plus_lut, scale_bytes) catch return error.ByteSizeOverflow;
+            },
+            else => {
+                for (dims) |d| {
+                    if (d == 0) return 0;
+                }
+                var numel: usize = 1;
+                for (dims) |d| {
+                    numel = std.math.mul(usize, numel, d) catch return error.ShapeOverflow;
+                }
+                return std.math.mul(usize, numel, self.byteSize()) catch return error.ByteSizeOverflow;
+            },
+        }
+    }
+
     pub fn ZigType(comptime self: DType) type {
         return switch (self) {
             .f32 => f32,
@@ -119,6 +186,7 @@ pub const DType = enum(u8) {
             .i32 => i32,
             .u8 => u8,
             .i8 => i8,
+            .hint8_b256, .hint4l_g16_b256 => @compileError("block-quantized DType has no scalar ZigType"),
         };
     }
 

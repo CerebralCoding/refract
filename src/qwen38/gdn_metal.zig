@@ -2540,7 +2540,6 @@ pub const Qwen38W8A8PrefillWeights = struct {
             for (batch_start..batch_end) |li| {
                 switch (src_layers[li]) {
                     .linear_attention => |*w| {
-                        const b = &banks[li].linear_attention;
                         w.in_proj_qkv.deinit();
                         w.in_proj_z.deinit();
                         w.in_proj_a.deinit();
@@ -2549,29 +2548,8 @@ pub const Qwen38W8A8PrefillWeights = struct {
                         w.mlp_gate.deinit();
                         w.mlp_up.deinit();
                         w.mlp_down.deinit();
-
-                        w.in_proj_qkv = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(0) };
-                        w.in_proj_z = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(1) };
-                        w.in_proj_a = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(2) };
-                        w.in_proj_b = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(3) };
-                        w.out_proj = .{ .i8 = b.out_proj.asHint8QuantizedView() };
-                        w.mlp_gate = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(0) };
-                        w.mlp_up = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(1) };
-                        w.mlp_down = .{ .i8 = b.mlp_down.asHint8QuantizedView() };
-
-                        layers[li] = .{ .linear_attention = .{
-                            .in_proj_qkv = b.in_proj_bank.sliceAsW8A8(0),
-                            .in_proj_z = b.in_proj_bank.sliceAsW8A8(1),
-                            .in_proj_a = b.in_proj_bank.sliceAsW8A8(2),
-                            .in_proj_b = b.in_proj_bank.sliceAsW8A8(3),
-                            .out_proj = b.out_proj.borrowView(),
-                            .mlp_gate = b.mlp_gate_up_bank.sliceAsW8A8(0),
-                            .mlp_up = b.mlp_gate_up_bank.sliceAsW8A8(1),
-                            .mlp_down = b.mlp_down.borrowView(),
-                        } };
                     },
                     .full_attention => |*w| {
-                        const b = &banks[li].full_attention;
                         w.q_proj.deinit();
                         w.k_proj.deinit();
                         w.v_proj.deinit();
@@ -2579,32 +2557,69 @@ pub const Qwen38W8A8PrefillWeights = struct {
                         w.mlp_gate.deinit();
                         w.mlp_up.deinit();
                         w.mlp_down.deinit();
-
-                        w.q_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(0) };
-                        w.k_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(1) };
-                        w.v_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(2) };
-                        w.o_proj = .{ .i8 = b.o_proj.asHint8QuantizedView() };
-                        w.mlp_gate = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(0) };
-                        w.mlp_up = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(1) };
-                        w.mlp_down = .{ .i8 = b.mlp_down.asHint8QuantizedView() };
-
-                        layers[li] = .{ .full_attention = .{
-                            .q_proj = b.qkv_bank.sliceAsW8A8(0),
-                            .k_proj = b.qkv_bank.sliceAsW8A8(1),
-                            .v_proj = b.qkv_bank.sliceAsW8A8(2),
-                            .o_proj = b.o_proj.borrowView(),
-                            .mlp_gate = b.mlp_gate_up_bank.sliceAsW8A8(0),
-                            .mlp_up = b.mlp_gate_up_bank.sliceAsW8A8(1),
-                            .mlp_down = b.mlp_down.borrowView(),
-                        } };
                     },
                 }
+                bindLayerViewsFromBank(&banks[li], &src_layers[li], &layers[li]);
             }
 
             batch_start = batch_end;
         }
 
         return .{ .allocator = allocator, .banks = banks, .layers = layers };
+    }
+
+    /// Binds non-owning HINT8 views from `bank` into both `dst_layer` (`MetalLayerWeights`)
+    /// and `dst_w8` (`MetalW8A8LayerWeights`). Used identically by both in-place GPU packing
+    /// (`buildAndReplaceInPlace`) and zero-repack on-disk `hint8_b256` loading (`loadQ38pToMetal`).
+    pub fn bindLayerViewsFromBank(
+        bank: *const Hint8LayerBanks,
+        dst_layer: *MetalLayerWeights,
+        dst_w8: *MetalW8A8LayerWeights,
+    ) void {
+        switch (bank.*) {
+            .linear_attention => |*b| {
+                const w = &dst_layer.linear_attention;
+                w.in_proj_qkv = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(0) };
+                w.in_proj_z = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(1) };
+                w.in_proj_a = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(2) };
+                w.in_proj_b = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(3) };
+                w.out_proj = .{ .i8 = b.out_proj.asHint8QuantizedView() };
+                w.mlp_gate = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(0) };
+                w.mlp_up = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(1) };
+                w.mlp_down = .{ .i8 = b.mlp_down.asHint8QuantizedView() };
+
+                dst_w8.* = .{ .linear_attention = .{
+                    .in_proj_qkv = b.in_proj_bank.sliceAsW8A8(0),
+                    .in_proj_z = b.in_proj_bank.sliceAsW8A8(1),
+                    .in_proj_a = b.in_proj_bank.sliceAsW8A8(2),
+                    .in_proj_b = b.in_proj_bank.sliceAsW8A8(3),
+                    .out_proj = b.out_proj.borrowView(),
+                    .mlp_gate = b.mlp_gate_up_bank.sliceAsW8A8(0),
+                    .mlp_up = b.mlp_gate_up_bank.sliceAsW8A8(1),
+                    .mlp_down = b.mlp_down.borrowView(),
+                } };
+            },
+            .full_attention => |*b| {
+                const w = &dst_layer.full_attention;
+                w.q_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(0) };
+                w.k_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(1) };
+                w.v_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(2) };
+                w.o_proj = .{ .i8 = b.o_proj.asHint8QuantizedView() };
+                w.mlp_gate = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(0) };
+                w.mlp_up = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(1) };
+                w.mlp_down = .{ .i8 = b.mlp_down.asHint8QuantizedView() };
+
+                dst_w8.* = .{ .full_attention = .{
+                    .q_proj = b.qkv_bank.sliceAsW8A8(0),
+                    .k_proj = b.qkv_bank.sliceAsW8A8(1),
+                    .v_proj = b.qkv_bank.sliceAsW8A8(2),
+                    .o_proj = b.o_proj.borrowView(),
+                    .mlp_gate = b.mlp_gate_up_bank.sliceAsW8A8(0),
+                    .mlp_up = b.mlp_gate_up_bank.sliceAsW8A8(1),
+                    .mlp_down = b.mlp_down.borrowView(),
+                } };
+            },
+        }
     }
 
     pub fn byteLen(self: *const Qwen38W8A8PrefillWeights) usize {
@@ -2632,9 +2647,15 @@ pub const Qwen38MetalWeights = struct {
     layers: []MetalLayerWeights,
     w8a8_prefill: ?Qwen38W8A8PrefillWeights = null,
 
+    /// Returns true if backbone layers are resident in unified HINT8 (`hint8_b256`) stacked banks.
+    pub fn hasHint8Weights(self: *const Qwen38MetalWeights) bool {
+        return self.w8a8_prefill != null;
+    }
+
     /// Converts all layers' per-row INT8 linear weights on GPU into a SINGLE unified HINT8
     /// (`I8-H256-B256F`) weight store with stacked decode banks, immediately releasing the
     /// original unrotated per-row buffers in-place (zero 2x VRAM blowup!).
+    /// Instant 0 ms no-op when `self.w8a8_prefill != null` (e.g. direct on-disk `hint8_b256` load).
     pub fn prepareW8A8PrefillWeights(
         self: *Qwen38MetalWeights,
         device: *Device,

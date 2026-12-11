@@ -14,9 +14,15 @@ pub const PAYLOAD_ALIGNMENT: usize = 64;
 pub const SHA256_SIZE: usize = 32;
 
 pub const ARCH_TAG: []const u8 = "photon-hierarchical";
+pub const ARCH_TAG_QWEN38_HYBRID: []const u8 = "qwen38-hybrid-photon";
 pub const ARCH_TAG_FIELD_LEN: usize = 32;
 pub const SPEC_VERSION_FIELD_LEN: usize = 16;
 pub const DEFAULT_SPEC_VERSION: []const u8 = "photon-spec-g0";
+
+pub const RfrtArchKind = enum {
+    photon_hierarchical,
+    qwen38_hybrid_photon,
+};
 
 pub const MAX_LEVELS: usize = 8;
 pub const MAX_SPARSE_RECALL_K: u32 = 64;
@@ -31,17 +37,20 @@ pub const UNUSED_VISION_TOKEN_ID: u32 = 0xFFFF_FFFF;
 /// - bit 2: per-head QK-RMSNorm weights present (`attn.{q,k}_norm` of shape `[head_dim]` per layer)
 /// - bit 3: per-stack NoPE bitmasks present (`16 * num_levels` bytes appended to Section B)
 /// - bit 4: Nyquist-clamped stride RoPE enabled on encoder stacks (`pos * S_l` for `S_l * w_i < pi`)
-/// All unknown flag bits (`5..31`) MUST be zero (`error.UnsupportedFlags`).
+/// - bit 5: canonical HINT8 (`hint8_b256`) 2D linear projection weights present
+/// All unknown flag bits (`6..31`) MUST be zero (`error.UnsupportedFlags`).
 pub const FLAG_HAS_VISION_TOWER: u32 = 1 << 0;
 pub const FLAG_HAS_QKV_BIAS: u32 = 1 << 1;
 pub const FLAG_HAS_QK_NORM: u32 = 1 << 2;
 pub const FLAG_HAS_NOPE_MASK: u32 = 1 << 3;
 pub const FLAG_HAS_STRIDE_ROPE: u32 = 1 << 4;
+pub const FLAG_HAS_HINT8_WEIGHTS: u32 = 1 << 5;
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_VISION_TOWER |
     FLAG_HAS_QKV_BIAS |
     FLAG_HAS_QK_NORM |
     FLAG_HAS_NOPE_MASK |
-    FLAG_HAS_STRIDE_ROPE;
+    FLAG_HAS_STRIDE_ROPE |
+    FLAG_HAS_HINT8_WEIGHTS;
 
 pub const ModelIoError = error{
     UnsupportedFormatGguf,
@@ -1386,4 +1395,45 @@ pub fn alignUpU64(value: u64, alignment: u64) ModelIoError!u64 {
     const mask = alignment - 1;
     const bumped = std.math.add(u64, value, mask) catch return error.IntegerOverflow;
     return bumped & ~mask;
+}
+
+fn matchArchTag(field: *const [ARCH_TAG_FIELD_LEN]u8, tag: []const u8) bool {
+    if (!std.mem.eql(u8, field[0..tag.len], tag)) return false;
+    for (field[tag.len..]) |b| {
+        if (b != 0) return false;
+    }
+    return true;
+}
+
+/// Peeks the unified `RFRT` v1 fixed header (`header_bytes.len >= 48`), validates `"RFRT"` magic
+/// and `FORMAT_VERSION == 1`, and dispatches the 32-byte `arch_tag` at offset `16..48`.
+pub fn peekRfrtArchKind(header_bytes: []const u8) ModelIoError!RfrtArchKind {
+    if (header_bytes.len >= 4 and std.mem.eql(u8, header_bytes[0..4], &GGUF_MAGIC)) {
+        return error.UnsupportedFormatGguf;
+    }
+    if (header_bytes.len < 4) return error.TruncatedFile;
+    if (!std.mem.eql(u8, header_bytes[0..4], &MAGIC)) return error.InvalidMagic;
+    if (header_bytes.len < 8) return error.TruncatedFile;
+
+    const format_version = std.mem.readInt(u32, header_bytes[4..8], .little);
+    if (format_version != FORMAT_VERSION) return error.UnsupportedFormatVersion;
+    if (header_bytes.len < 48) return error.TruncatedFile;
+
+    const field: *const [ARCH_TAG_FIELD_LEN]u8 = header_bytes[16..48];
+    if (matchArchTag(field, ARCH_TAG)) return .photon_hierarchical;
+    if (matchArchTag(field, ARCH_TAG_QWEN38_HYBRID)) return .qwen38_hybrid_photon;
+    return error.UnsupportedArchitecture;
+}
+
+/// Returns true iff a `"photon-hierarchical"` manifest tensor may be stored as canonical `hint8_b256`.
+/// Embeddings, norms, biases, 4D patch convs, Lightning Indexer weights, and matrices with `K % 256 != 0`
+/// must remain floating-point (`f32`/`f16`/`bf16`); 2D linear projections with `K % 256 == 0` may be `hint8_b256`.
+pub fn isHint8EligibleTensor(name: []const u8, shape: core.Shape) bool {
+    if (!core.DType.hint8_b256.isValidShapeForDType(shape.slice())) return false;
+    if (std.mem.eql(u8, name, "enc_embed.weight")) return false;
+    if (std.mem.eql(u8, name, "dec_embed.weight")) return false;
+    if (std.mem.eql(u8, name, "vision.pos_embed.weight")) return false;
+    if (std.mem.endsWith(u8, name, ".pos_emb")) return false;
+    if (std.mem.startsWith(u8, name, "indexer.")) return false;
+    return true;
 }

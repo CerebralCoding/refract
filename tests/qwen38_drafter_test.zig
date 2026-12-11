@@ -790,8 +790,9 @@ test "QWEN38-DRAFT-5: Q38P validation, loadQ38pToMetal error-path safety, MTP al
             const buf = try allocator.alloc(u8, @intCast(flen));
             defer allocator.free(buf);
             _ = try f.readPositionalAll(io, buf, 0);
-            const old_flags = std.mem.readInt(u32, buf[12..16], .little);
-            std.mem.writeInt(u32, buf[12..16], old_flags | qio.FLAG_Q38P_HAS_MTP, .little);
+            // Canonical RFRT v1 header stores flags at offset 8..12
+            const old_flags = std.mem.readInt(u32, buf[8..12], .little);
+            std.mem.writeInt(u32, buf[8..12], old_flags | qio.FLAG_Q38P_HAS_MTP, .little);
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(buf[0 .. buf.len - qio.Q38P_TRAILER_BYTES], &digest, .{});
             @memcpy(buf[buf.len - qio.Q38P_TRAILER_BYTES ..], &digest);
@@ -889,4 +890,729 @@ test "QWEN38-DRAFT-5: Q38P validation, loadQ38pToMetal error-path safety, MTP al
         try testing.expectEqual(@as(f64, 0.0), probs[2]);
         try testing.expectEqual(@as(f64, 0.0), probs[3]);
     }
+}
+
+fn cosineSimilarityF32(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const xf: f64 = @floatCast(x);
+        const yf: f64 = @floatCast(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if (na == 0.0 or nb == 0.0) return 0.0;
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+fn k256Qwen38Config(allocator: std.mem.Allocator) !qwen38.Qwen38Config {
+    const layers = try qwen38.config.buildPeriodicLayerTypes(allocator, 2, 2);
+    return .{
+        .allocator = allocator,
+        .vocab_size = 64,
+        .hidden_size = 256,
+        .intermediate_size = 256,
+        .num_hidden_layers = 2, // [GDN, Full]
+        .rms_norm_eps = 1e-6,
+        .tie_word_embeddings = false,
+        .max_position_embeddings = 256,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64, // qDim = 4*64 = 256
+        .attn_output_gate = true,
+        .rope_theta = 10_000.0,
+        .partial_rotary_factor = 0.5,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 64,
+        .linear_value_head_dim = 64, // valDim = 4*64 = 256
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 2,
+        .layer_types = layers,
+        .mtp_num_hidden_layers = 0,
+    };
+}
+
+// ============================================================================
+// L2-1: Canonical RFRT v1 (qwen38-hybrid-photon) + On-Disk hint8_b256 Zero-Repack Load
+// ============================================================================
+
+test "L2-1: canonical RFRT v1 qwen38-hybrid-photon on-disk hint8_b256 zero-repack load, 0ms prepareW8A8, and FP32 parity" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    const cfg = try k256Qwen38Config(allocator);
+    var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0x1201_2560);
+    defer host.deinit();
+
+    const hcfg = qwen38.Qwen38HybridPhotonConfig{
+        .swa_window = 8,
+        .coarse_chunk_size = 4,
+        .prefix_len = 2,
+        .coarse_enc_layers = 1,
+        .sparse_recall_top_k = 2,
+        .indexer_dim = 16,
+        .indexer_heads = 2,
+    };
+    var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(allocator, host.config.hidden_size, hcfg, 0x1201_C0A5);
+    defer coarse_host.deinit();
+
+    const rfrt_path = "zig-out/test_l2_1_qwen38_hint8.rfrt";
+    defer Io.Dir.cwd().deleteFile(io, rfrt_path) catch {};
+
+    const summary = try qwen38.saveHostToQ38p(allocator, io, rfrt_path, &host, &coarse_host, null, hcfg, .{
+        .embed_f16 = true,
+        .is_synthetic_fixture = true,
+        .selected_coarse_layers = &.{1},
+    });
+    try testing.expect(summary.total_bytes > qwen38.q38p_io.Q38P_HEADER_BYTES + qwen38.q38p_io.Q38P_TRAILER_BYTES);
+
+    // 1. Verify raw header bytes are canonical RFRT v1 with arch_tag == "qwen38-hybrid-photon" + FLAG_HAS_HINT8_WEIGHTS
+    {
+        const f = try Io.Dir.cwd().openFile(io, rfrt_path, .{});
+        defer f.close(io);
+        var hdr128: [model.FIXED_HEADER_SIZE]u8 = undefined;
+        const n = try f.readPositionalAll(io, &hdr128, 0);
+        try testing.expectEqual(model.FIXED_HEADER_SIZE, n);
+        try testing.expectEqual(model.RfrtArchKind.qwen38_hybrid_photon, try model.peekRfrtArchKind(&hdr128));
+        const flags = std.mem.readInt(u32, hdr128[8..12], .little);
+        try testing.expect((flags & model.FLAG_HAS_HINT8_WEIGHTS) != 0);
+    }
+
+    // 2. Direct load into Metal: MUST populate w8a8_prefill directly from disk with ZERO GPU rotation!
+    var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, rfrt_path, .{
+        .verify_checksum = true,
+        .load_hybrid_coarse = true,
+        .load_mtp = false,
+    });
+    defer loaded.deinit();
+
+    try testing.expect(!loaded.header.is_legacy_q38p);
+    try testing.expect(loaded.header.hasHint8Weights());
+    try testing.expect(loaded.weights.w8a8_prefill != null);
+    try testing.expect(loaded.weights.hasHint8Weights());
+
+    // 3. prepareW8A8PrefillWeights MUST be an instant 0 ms no-op (zero buffer churn!)
+    const bufs_before = device.accounting.live_buffer_count;
+    const t0 = metal.profiler.hostTimeNs();
+    try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_kernels);
+    const prep_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0)) / 1_000_000.0;
+    try testing.expectEqual(bufs_before, device.accounting.live_buffer_count);
+    try testing.expect(prep_ms < 1.0);
+
+    // 4. Prefill & decode parity vs exact FP32 GPU reference (`cos > 0.999`)
+    var fp32_weights = try qwen38.Qwen38MetalWeights.uploadFromHost(allocator, &device, &host, .f32, .private);
+    defer fp32_weights.deinit();
+
+    var ref_sess = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &fp32_weights, .{
+        .max_seq = 64,
+        .max_prefill_chunk = 16,
+        .kv_precision = .f32,
+    });
+    defer ref_sess.deinit();
+
+    var h8_sess = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
+        .max_seq = 64,
+        .max_prefill_chunk = 16,
+        .kv_precision = .f32,
+    });
+    defer h8_sess.deinit();
+
+    const prompt = [_]u32{ 3, 11, 27, 42, 7, 19, 55, 1 };
+    const ref_pf = try allocator.dupe(f32, try ref_sess.prefill(&prompt));
+    defer allocator.free(ref_pf);
+    const h8_pf = try allocator.dupe(f32, try h8_sess.prefill(&prompt));
+    defer allocator.free(h8_pf);
+    const cos_pf = cosineSimilarityF32(ref_pf, h8_pf);
+    try testing.expect(cos_pf > 0.999);
+
+    const ref_dec = try allocator.dupe(f32, try ref_sess.decodeStep(5));
+    defer allocator.free(ref_dec);
+    const h8_dec = try allocator.dupe(f32, try h8_sess.decodeStep(5));
+    defer allocator.free(h8_dec);
+    const cos_dec = cosineSimilarityF32(ref_dec, h8_dec);
+    try testing.expect(cos_dec > 0.999);
+
+    // Also exercise Hybrid PHOTON session on the direct-loaded hint8_b256 weights
+    var hyb_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+        allocator,
+        &device,
+        &photon_kernels,
+        &qwen38_kernels,
+        &int8_kernels,
+        &loaded.weights,
+        &loaded.coarse_weights.?,
+        loaded.hcfg,
+        64,
+        4,
+        16,
+    );
+    defer hyb_sess.deinit();
+    const hyb_tok = try hyb_sess.prefillGreedy(&prompt);
+    try testing.expect(hyb_tok < host.config.vocab_size);
+    const hyb_next = try hyb_sess.decodeGreedy(hyb_tok);
+    try testing.expect(hyb_next < host.config.vocab_size);
+
+    std.debug.print(
+        "\n[L2-1] RFRT v1 hint8_b256 direct load: prepareW8A8={d:.4}ms cos_prefill={d:.6} cos_decode={d:.6}\n",
+        .{ prep_ms, cos_pf, cos_dec },
+    );
+
+    // 5. Anti-spoofing guard: FLAG_Q38P_HAS_HINT8_WEIGHTS MUST match presence of hint8_b256 tensors!
+    {
+        // 5a. Clear bit 5 on a hint8_b256 checkpoint + recompute SHA-256 -> MUST fail with error.CorruptHeader
+        const spoof_clear_path = "zig-out/test_l2_1_spoof_clear.rfrt";
+        defer Io.Dir.cwd().deleteFile(io, spoof_clear_path) catch {};
+        const orig = try model.readFileAllocChunked(allocator, Io.Dir.cwd(), io, rfrt_path, .@"1");
+        defer allocator.free(orig);
+        const orig_flags = std.mem.readInt(u32, orig[8..12], .little);
+        std.mem.writeInt(u32, orig[8..12], orig_flags & ~qwen38.q38p_io.FLAG_Q38P_HAS_HINT8_WEIGHTS, .little);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(orig[0 .. orig.len - qwen38.q38p_io.Q38P_TRAILER_BYTES], &digest, .{});
+        @memcpy(orig[orig.len - qwen38.q38p_io.Q38P_TRAILER_BYTES ..], &digest);
+        try model.writeFileChunked(Io.Dir.cwd(), io, spoof_clear_path, orig);
+        try testing.expectError(
+            error.CorruptHeader,
+            qwen38.Q38pReader.open(allocator, io, spoof_clear_path, true),
+        );
+
+        // 5b. Set bit 5 on a non-hint8 checkpoint + recompute SHA-256 -> MUST fail with error.CorruptHeader
+        const spoof_set_path = "zig-out/test_l2_1_spoof_set.rfrt";
+        defer Io.Dir.cwd().deleteFile(io, spoof_set_path) catch {};
+        _ = try qwen38.saveHostToQ38p(allocator, io, spoof_set_path, &host, null, null, hcfg, .{
+            .embed_f16 = true,
+            .is_synthetic_fixture = true,
+            .use_hint8 = false,
+        });
+        const non_h8 = try model.readFileAllocChunked(allocator, Io.Dir.cwd(), io, spoof_set_path, .@"1");
+        defer allocator.free(non_h8);
+        const non_h8_flags = std.mem.readInt(u32, non_h8[8..12], .little);
+        std.mem.writeInt(u32, non_h8[8..12], non_h8_flags | qwen38.q38p_io.FLAG_Q38P_HAS_HINT8_WEIGHTS, .little);
+        std.crypto.hash.sha2.Sha256.hash(non_h8[0 .. non_h8.len - qwen38.q38p_io.Q38P_TRAILER_BYTES], &digest, .{});
+        @memcpy(non_h8[non_h8.len - qwen38.q38p_io.Q38P_TRAILER_BYTES ..], &digest);
+        try model.writeFileChunked(Io.Dir.cwd(), io, spoof_set_path, non_h8);
+        try testing.expectError(
+            error.CorruptHeader,
+            qwen38.Q38pReader.open(allocator, io, spoof_set_path, true),
+        );
+    }
+}
+
+// ============================================================================
+// L2-2: Legacy "Q38P" Magic Read-Only Backward Compatibility
+// ============================================================================
+
+test "L2-2: legacy Q38P magic files still open, verify SHA-256, and load cleanly to Metal" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const qio = qwen38.q38p_io;
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    const cfg = try tinyQwen38Config(allocator);
+    var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0x1202_0380);
+    defer host.deinit();
+
+    const legacy_path = "zig-out/test_l2_2_legacy.q38p";
+    defer Io.Dir.cwd().deleteFile(io, legacy_path) catch {};
+
+    _ = try qio.saveHostToLegacyQ38p(allocator, io, legacy_path, &host, null, null, .{}, .{
+        .embed_f16 = true,
+        .is_synthetic_fixture = true,
+    });
+
+    // Confirm raw file starts with legacy "Q38P" magic (NOT "RFRT")
+    {
+        const f = try Io.Dir.cwd().openFile(io, legacy_path, .{});
+        defer f.close(io);
+        var magic: [8]u8 = undefined;
+        try testing.expectEqual(@as(usize, 8), try f.readPositionalAll(io, &magic, 0));
+        try testing.expectEqualSlices(u8, &qio.Q38P_MAGIC, &magic);
+    }
+    try testing.expect(cli.isQ38pCheckpoint(io, legacy_path));
+
+    var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, legacy_path, .{
+        .verify_checksum = true,
+        .load_hybrid_coarse = false,
+        .load_mtp = false,
+    });
+    defer loaded.deinit();
+
+    try testing.expect(loaded.header.is_legacy_q38p);
+    try testing.expect(!loaded.header.hasHint8Weights());
+    try testing.expect(loaded.weights.w8a8_prefill == null);
+
+    var sess = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
+        .max_seq = 32,
+        .max_prefill_chunk = 8,
+    });
+    defer sess.deinit();
+    const tok = try sess.prefillGreedy(&.{ 1, 2, 3, 4 });
+    try testing.expect(tok < host.config.vocab_size);
+}
+
+// ============================================================================
+// L2-4: Streaming `--gptq` Hessian-Guided Conversion on Synthetic K=256 Safetensors
+// ============================================================================
+
+const SyntheticStTensor = struct {
+    name: []const u8,
+    dims: [4]usize = .{ 0, 0, 0, 0 },
+    ndim: usize,
+    data: []const f32,
+};
+
+fn writeSyntheticSafetensorsFile(
+    allocator: std.mem.Allocator,
+    dir: Io.Dir,
+    io: Io,
+    sub_path: []const u8,
+    tensors: []const SyntheticStTensor,
+) !void {
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(allocator);
+
+    try hdr.append(allocator, '{');
+    var data_off: usize = 0;
+    var num_buf: [64]u8 = undefined;
+    for (tensors, 0..) |t, ti| {
+        if (ti > 0) try hdr.append(allocator, ',');
+        const byte_len = t.data.len * @sizeOf(f32);
+        try hdr.append(allocator, '"');
+        try hdr.appendSlice(allocator, t.name);
+        try hdr.appendSlice(allocator, "\":{\"dtype\":\"F32\",\"shape\":[");
+        for (0..t.ndim) |di| {
+            if (di > 0) try hdr.append(allocator, ',');
+            const ds = std.fmt.bufPrint(&num_buf, "{d}", .{t.dims[di]}) catch unreachable;
+            try hdr.appendSlice(allocator, ds);
+        }
+        try hdr.appendSlice(allocator, "],\"data_offsets\":[");
+        const s0 = std.fmt.bufPrint(&num_buf, "{d}", .{data_off}) catch unreachable;
+        try hdr.appendSlice(allocator, s0);
+        try hdr.append(allocator, ',');
+        const s1 = std.fmt.bufPrint(&num_buf, "{d}", .{data_off + byte_len}) catch unreachable;
+        try hdr.appendSlice(allocator, s1);
+        try hdr.appendSlice(allocator, "]}");
+        data_off += byte_len;
+    }
+    try hdr.append(allocator, '}');
+    while ((hdr.items.len % 8) != 0) try hdr.append(allocator, ' ');
+
+    const total_bytes = 8 + hdr.items.len + data_off;
+    const out = try allocator.alloc(u8, total_bytes);
+    defer allocator.free(out);
+    std.mem.writeInt(u64, out[0..8], @intCast(hdr.items.len), .little);
+    @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
+
+    var cursor = 8 + hdr.items.len;
+    for (tensors) |t| {
+        const raw = std.mem.sliceAsBytes(t.data);
+        @memcpy(out[cursor .. cursor + raw.len], raw);
+        cursor += raw.len;
+    }
+    try model.writeFileChunked(dir, io, sub_path, out);
+}
+
+fn writeSyntheticQwen38HfDir(
+    allocator: std.mem.Allocator,
+    io: Io,
+    dir_path: []const u8,
+    host: *const qwen38.Qwen38HostWeights,
+) !void {
+    try Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+
+    const cfg = &host.config;
+    const cfg_json = try std.fmt.allocPrint(
+        allocator,
+        \\{{
+        \\  "vocab_size": {d},
+        \\  "hidden_size": {d},
+        \\  "intermediate_size": {d},
+        \\  "num_hidden_layers": {d},
+        \\  "rms_norm_eps": {e:.6},
+        \\  "tie_word_embeddings": false,
+        \\  "max_position_embeddings": {d},
+        \\  "num_attention_heads": {d},
+        \\  "num_key_value_heads": {d},
+        \\  "head_dim": {d},
+        \\  "attn_output_gate": true,
+        \\  "rope_theta": {d:.1},
+        \\  "partial_rotary_factor": {d:.4},
+        \\  "linear_num_key_heads": {d},
+        \\  "linear_num_value_heads": {d},
+        \\  "linear_key_head_dim": {d},
+        \\  "linear_value_head_dim": {d},
+        \\  "linear_conv_kernel_dim": {d},
+        \\  "full_attention_interval": {d},
+        \\  "bos_token_id": 0
+        \\}}
+        \\
+    ,
+        .{
+            cfg.vocab_size,
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.num_hidden_layers,
+            cfg.rms_norm_eps,
+            cfg.max_position_embeddings,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.rope_theta,
+            cfg.partial_rotary_factor,
+            cfg.linear_num_key_heads,
+            cfg.linear_num_value_heads,
+            cfg.linear_key_head_dim,
+            cfg.linear_value_head_dim,
+            cfg.linear_conv_kernel_dim,
+            cfg.full_attention_interval,
+        },
+    );
+    defer allocator.free(cfg_json);
+    try model.writeFileChunked(dir, io, "config.json", cfg_json);
+
+    var owned_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_names.items) |s| allocator.free(s);
+        owned_names.deinit(allocator);
+    }
+    var owned_bufs: std.ArrayList([]f32) = .empty;
+    defer {
+        for (owned_bufs.items) |b| allocator.free(b);
+        owned_bufs.deinit(allocator);
+    }
+    var tensors: std.ArrayList(SyntheticStTensor) = .empty;
+    defer tensors.deinit(allocator);
+
+    const pushUnfolded = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            names: *std.ArrayList([]u8),
+            bufs: *std.ArrayList([]f32),
+            list: *std.ArrayList(SyntheticStTensor),
+            name: []u8,
+            src: []const f32,
+        ) !void {
+            try names.append(alloc, name);
+            const unfolded = try alloc.alloc(f32, src.len);
+            errdefer alloc.free(unfolded);
+            for (src, 0..) |v, i| unfolded[i] = v - 1.0;
+            try bufs.append(alloc, unfolded);
+            try list.append(alloc, .{ .name = name, .dims = .{ src.len, 0, 0, 0 }, .ndim = 1, .data = unfolded });
+        }
+    }.call;
+
+    const d = cfg.hidden_size;
+    const ff = cfg.intermediate_size;
+    const conv_dim = cfg.convDim();
+    const val_dim = cfg.valueDim();
+    const hv = cfg.linear_num_value_heads;
+    const dv = cfg.linear_value_head_dim;
+    const ck = cfg.linear_conv_kernel_dim;
+    const q_proj_out = cfg.qProjOutDim();
+    const q_dim = cfg.qDim();
+    const kv_dim = cfg.kvDim();
+
+    try tensors.append(allocator, .{ .name = "model.embed_tokens.weight", .dims = .{ cfg.vocab_size, d, 0, 0 }, .ndim = 2, .data = host.embed_tokens });
+    try pushUnfolded(allocator, &owned_names, &owned_bufs, &tensors, try allocator.dupe(u8, "model.norm.weight"), host.final_norm);
+    try tensors.append(allocator, .{ .name = "lm_head.weight", .dims = .{ cfg.vocab_size, d, 0, 0 }, .ndim = 2, .data = host.lmHeadWeights() });
+
+    for (host.layers, 0..) |*hl, li| {
+        switch (hl.*) {
+            .linear_attention => |*w| {
+                try pushUnfolded(allocator, &owned_names, &owned_bufs, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.input_layernorm.weight", .{li}), w.input_layernorm);
+                try pushUnfolded(allocator, &owned_names, &owned_bufs, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.post_attention_layernorm.weight", .{li}), w.post_attention_layernorm);
+
+                const add2d = struct {
+                    fn f(alloc: std.mem.Allocator, names: *std.ArrayList([]u8), list: *std.ArrayList(SyntheticStTensor), name: []u8, r: usize, c: usize, data: []const f32) !void {
+                        try names.append(alloc, name);
+                        try list.append(alloc, .{ .name = name, .dims = .{ r, c, 0, 0 }, .ndim = 2, .data = data });
+                    }
+                }.f;
+                const add1d = struct {
+                    fn f(alloc: std.mem.Allocator, names: *std.ArrayList([]u8), list: *std.ArrayList(SyntheticStTensor), name: []u8, len: usize, data: []const f32) !void {
+                        try names.append(alloc, name);
+                        try list.append(alloc, .{ .name = name, .dims = .{ len, 0, 0, 0 }, .ndim = 1, .data = data });
+                    }
+                }.f;
+
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.in_proj_qkv.weight", .{li}), conv_dim, d, w.in_proj_qkv);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.in_proj_z.weight", .{li}), val_dim, d, w.in_proj_z);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.in_proj_a.weight", .{li}), hv, d, w.in_proj_a);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.in_proj_b.weight", .{li}), hv, d, w.in_proj_b);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.out_proj.weight", .{li}), d, val_dim, w.out_proj);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.conv1d.weight", .{li}), conv_dim, ck, w.conv1d);
+                try add1d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.A_log", .{li}), hv, w.a_log);
+                try add1d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.dt_bias", .{li}), hv, w.dt_bias);
+                try add1d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.linear_attn.norm.weight", .{li}), dv, w.norm_weight);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.mlp.gate_proj.weight", .{li}), ff, d, w.mlp_gate);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.mlp.up_proj.weight", .{li}), ff, d, w.mlp_up);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.mlp.down_proj.weight", .{li}), d, ff, w.mlp_down);
+            },
+            .full_attention => |*w| {
+                try pushUnfolded(allocator, &owned_names, &owned_bufs, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.input_layernorm.weight", .{li}), w.input_layernorm);
+                try pushUnfolded(allocator, &owned_names, &owned_bufs, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.post_attention_layernorm.weight", .{li}), w.post_attention_layernorm);
+                try pushUnfolded(allocator, &owned_names, &owned_bufs, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.self_attn.q_norm.weight", .{li}), w.q_norm);
+                try pushUnfolded(allocator, &owned_names, &owned_bufs, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.self_attn.k_norm.weight", .{li}), w.k_norm);
+
+                const add2d = struct {
+                    fn f(alloc: std.mem.Allocator, names: *std.ArrayList([]u8), list: *std.ArrayList(SyntheticStTensor), name: []u8, r: usize, c: usize, data: []const f32) !void {
+                        try names.append(alloc, name);
+                        try list.append(alloc, .{ .name = name, .dims = .{ r, c, 0, 0 }, .ndim = 2, .data = data });
+                    }
+                }.f;
+
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.self_attn.q_proj.weight", .{li}), q_proj_out, d, w.q_proj);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.self_attn.k_proj.weight", .{li}), kv_dim, d, w.k_proj);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.self_attn.v_proj.weight", .{li}), kv_dim, d, w.v_proj);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.self_attn.o_proj.weight", .{li}), d, q_dim, w.o_proj);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.mlp.gate_proj.weight", .{li}), ff, d, w.mlp_gate);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.mlp.up_proj.weight", .{li}), ff, d, w.mlp_up);
+                try add2d(allocator, &owned_names, &tensors, try std.fmt.allocPrint(allocator, "model.layers.{d}.mlp.down_proj.weight", .{li}), d, ff, w.mlp_down);
+            },
+        }
+    }
+
+    try writeSyntheticSafetensorsFile(allocator, dir, io, "model.safetensors", tensors.items);
+}
+
+test "L2-4: streaming convert-qwen38 --gptq reduces layer output MSE vs RTN and round-trips cleanly with 0 leaks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Verify CLI `--gptq` flag parsing
+    const parsed_cmd = try cli.parseArgs(&.{
+        "convert-qwen38",
+        "--teacher-dir",
+        "dir_a",
+        "--out",
+        "out.rfrt",
+        "--calib-tokens",
+        "32",
+        "--gptq",
+    });
+    switch (parsed_cmd) {
+        .convert_qwen38 => |o| {
+            try testing.expect(o.use_gptq);
+            try testing.expectEqual(@as(usize, 32), o.calib_tokens);
+        },
+        else => return error.UnexpectedCommand,
+    }
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    const cfg = try k256Qwen38Config(allocator);
+    var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0x1204_6974);
+    defer host.deinit();
+
+    // Inject realistic low-rank correlated embeddings (rank 12) so calibration activations have strong
+    // cross-channel covariance where Hessian-guided GPTQ strictly outperforms RTN!
+    {
+        const d = host.config.hidden_size;
+        const v = host.config.vocab_size;
+        const rank: usize = 12;
+        var prng = std.Random.DefaultPrng.init(0x6974_C0DE);
+        const rng = prng.random();
+        const basis = try allocator.alloc(f32, rank * d);
+        defer allocator.free(basis);
+        for (basis) |*b| b.* = (rng.float(f32) * 2.0 - 1.0);
+        for (0..v) |tok| {
+            var z: [rank]f32 = undefined;
+            for (&z) |*zv| zv.* = (rng.float(f32) * 2.0 - 1.0) * 1.5;
+            for (0..d) |c| {
+                var acc: f32 = (rng.float(f32) * 2.0 - 1.0) * 0.02;
+                for (0..rank) |r| acc += z[r] * basis[r * d + c];
+                host.embed_tokens[tok * d + c] = acc;
+            }
+        }
+    }
+
+    const teacher_dir = "zig-out/test_l2_4_hf_dir";
+    const rtn_path = "zig-out/test_l2_4_rtn.rfrt";
+    const gptq_path = "zig-out/test_l2_4_gptq.rfrt";
+    defer {
+        Io.Dir.cwd().deleteFile(io, rtn_path) catch {};
+        Io.Dir.cwd().deleteFile(io, gptq_path) catch {};
+        Io.Dir.cwd().deleteTree(io, teacher_dir) catch {};
+    }
+
+    try writeSyntheticQwen38HfDir(allocator, io, teacher_dir, &host);
+
+    const rep_rtn = try qwen38.convertQwen38Streaming(
+        allocator,
+        io,
+        &device,
+        &photon_kernels,
+        &qwen38_kernels,
+        &int8_kernels,
+        teacher_dir,
+        rtn_path,
+        .{
+            .calib_tokens = 32,
+            .coarse_layers = 1,
+            .swa_window = 8,
+            .coarse_chunk_size = 4,
+            .prefix_len = 2,
+            .embed_f16 = false,
+            .include_coarse_enc_layers = false,
+            .is_synthetic_fixture = true,
+            .use_gptq = false,
+            .log_progress = false,
+        },
+    );
+    try testing.expect(rep_rtn.use_hint8);
+    try testing.expect(!rep_rtn.use_gptq);
+
+    const rep_gptq = try qwen38.convertQwen38Streaming(
+        allocator,
+        io,
+        &device,
+        &photon_kernels,
+        &qwen38_kernels,
+        &int8_kernels,
+        teacher_dir,
+        gptq_path,
+        .{
+            .calib_tokens = 32,
+            .coarse_layers = 1,
+            .swa_window = 8,
+            .coarse_chunk_size = 4,
+            .prefix_len = 2,
+            .embed_f16 = false,
+            .include_coarse_enc_layers = false,
+            .is_synthetic_fixture = true,
+            .use_gptq = true,
+            .log_progress = false,
+        },
+    );
+    try testing.expect(rep_gptq.use_hint8);
+    try testing.expect(rep_gptq.use_gptq);
+
+    // Measure exact layer-0 input projection (`L0.in_qkv`) output MSE on the calibration tokens:
+    // dequantize RTN vs GPTQ weights from both canonical `.rfrt` files and compare against exact FP32!
+    const d = host.config.hidden_size;
+    const conv_dim = host.config.convDim();
+    const t_cal: usize = 32;
+    var cal_tokens: [t_cal]u32 = undefined;
+    cal_tokens[0] = 0;
+    for (1..t_cal) |i| cal_tokens[i] = @intCast((i * 131 + 17) % host.config.vocab_size);
+
+    const x_norm = try allocator.alloc(f32, t_cal * d);
+    defer allocator.free(x_norm);
+    const in_norm_w = host.layers[0].linear_attention.input_layernorm;
+    for (0..t_cal) |ti| {
+        const emb = host.embed_tokens[@as(usize, cal_tokens[ti]) * d ..][0..d];
+        var sq: f64 = 0.0;
+        for (emb) |ev| sq += @as(f64, ev) * @as(f64, ev);
+        const inv_r: f32 = @floatCast(1.0 / @sqrt(sq / @as(f64, @floatFromInt(d)) + @as(f64, host.config.rms_norm_eps)));
+        for (0..d) |c| x_norm[ti * d + c] = emb[c] * inv_r * in_norm_w[c];
+    }
+
+    const readTensorBytesFromQ38p = struct {
+        fn call(alloc: std.mem.Allocator, io_ctx: Io, path: []const u8, name: []const u8) ![]u8 {
+            var rdr = try qwen38.Q38pReader.open(alloc, io_ctx, path, true);
+            defer rdr.deinit();
+            const e = rdr.findTensor(name) orelse return error.MissingTensor;
+            try testing.expectEqual(qwen38.Q38pDType.hint8_b256, e.dtype);
+            const buf = try alloc.alloc(u8, @intCast(e.byte_len));
+            errdefer alloc.free(buf);
+            const n = try rdr.file.readPositionalAll(io_ctx, buf, rdr.header.data_offset + e.data_offset);
+            try testing.expectEqual(buf.len, n);
+            return buf;
+        }
+    }.call;
+
+    const rtn_packed = try readTensorBytesFromQ38p(allocator, io, rtn_path, "L0.in_qkv");
+    defer allocator.free(rtn_packed);
+    const gptq_packed = try readTensorBytesFromQ38p(allocator, io, gptq_path, "L0.in_qkv");
+    defer allocator.free(gptq_packed);
+
+    const w_rtn = try refract.core.quant.dequantHint8B256Cpu(allocator, rtn_packed, conv_dim, d, refract.core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(w_rtn);
+    const w_gptq = try refract.core.quant.dequantHint8B256Cpu(allocator, gptq_packed, conv_dim, d, refract.core.quant.HINT8_DEFAULT_SEED);
+    defer allocator.free(w_gptq);
+
+    const w_ref = host.layers[0].linear_attention.in_proj_qkv;
+    var mse_rtn: f64 = 0.0;
+    var mse_gptq: f64 = 0.0;
+    for (0..t_cal) |ti| {
+        const xr = x_norm[ti * d ..][0..d];
+        for (0..conv_dim) |r| {
+            var yr: f64 = 0.0;
+            var y1: f64 = 0.0;
+            var y2: f64 = 0.0;
+            for (0..d) |c| {
+                const xv: f64 = @floatCast(xr[c]);
+                yr += xv * @as(f64, w_ref[r * d + c]);
+                y1 += xv * @as(f64, w_rtn[r * d + c]);
+                y2 += xv * @as(f64, w_gptq[r * d + c]);
+            }
+            const d1 = y1 - yr;
+            const d2 = y2 - yr;
+            mse_rtn += d1 * d1;
+            mse_gptq += d2 * d2;
+        }
+    }
+    const denom = @as(f64, @floatFromInt(t_cal * conv_dim));
+    mse_rtn /= denom;
+    mse_gptq /= denom;
+    std.debug.print(
+        "\n[L2-4] Streaming --gptq vs RTN (L0.in_qkv): mse_rtn={e:.4} mse_gptq={e:.4} ratio={d:.3}x (-{d:.1}% MSE)\n",
+        .{ mse_rtn, mse_gptq, mse_gptq / mse_rtn, (1.0 - mse_gptq / mse_rtn) * 100.0 },
+    );
+    try testing.expect(mse_gptq < mse_rtn);
+
+    // Verify full Metal direct load & forward pass on the GPTQ `.rfrt` checkpoint (0 leaks)
+    var loaded_gptq = try qwen38.loadQ38pToMetal(allocator, io, &device, gptq_path, .{
+        .verify_checksum = true,
+        .load_hybrid_coarse = true,
+        .load_mtp = false,
+    });
+    defer loaded_gptq.deinit();
+    try testing.expect(loaded_gptq.weights.w8a8_prefill != null);
+
+    var sess = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded_gptq.weights, .{
+        .max_seq = 64,
+        .max_prefill_chunk = 16,
+    });
+    defer sess.deinit();
+    const out_tok = try sess.prefillGreedy(cal_tokens[0..8]);
+    try testing.expect(out_tok < host.config.vocab_size);
 }

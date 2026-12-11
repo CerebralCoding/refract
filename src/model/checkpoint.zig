@@ -97,6 +97,26 @@ pub const TensorData = struct {
             .bytes = raw[tensor.desc.byte_offset..end],
         };
     }
+
+    /// Creates a `TensorData` descriptor for canonical HINT8 (`hint8_b256`) packed bytes `[rows, cols]`.
+    pub fn fromHint8Bytes(
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        packed_bytes: []const u8,
+    ) (ModelIoError || core.CoreError)!TensorData {
+        const dims = [_]usize{ rows, cols };
+        if (!core.DType.hint8_b256.isValidShapeForDType(&dims)) return error.InvalidShape;
+        const expected = try core.DType.hint8_b256.tensorByteSize(&dims);
+        if (packed_bytes.len != expected) return error.TensorByteSizeMismatch;
+        const shape = try core.Shape.init(&dims);
+        return .{
+            .name = name,
+            .dtype = .hint8_b256,
+            .shape = shape,
+            .bytes = packed_bytes,
+        };
+    }
 };
 
 fn writeU16Le(buf: []u8, offset: usize, value: u16) void {
@@ -177,10 +197,16 @@ pub const CheckpointWriter = struct {
         if (self.staged[idx] != null) return error.DuplicateTensor;
 
         const exp = &self.manifest.tensors[idx];
-        if (data.dtype != exp.dtype) return error.TensorDTypeMismatch;
         if (!data.shape.eql(exp.shape)) return error.TensorShapeMismatch;
+        const dtype_ok = if (data.dtype == exp.dtype)
+            true
+        else if (data.dtype == .hint8_b256)
+            schema.isHint8EligibleTensor(exp.name(), exp.shape)
+        else
+            false;
+        if (!dtype_ok) return error.TensorDTypeMismatch;
 
-        const expected_bytes = try exp.byteSize();
+        const expected_bytes = try data.dtype.tensorByteSize(data.shape.slice());
         if (data.bytes.len != expected_bytes) return error.TensorByteSizeMismatch;
 
         var staged_td = data;
@@ -217,9 +243,11 @@ pub const CheckpointWriter = struct {
 
         var table_size: u64 = 0;
         var payload_size: u64 = 0;
+        var has_hint8_weights = false;
 
         for (self.staged, 0..) |maybe_td, i| {
             const td = maybe_td orelse return error.MissingTensor;
+            if (td.dtype == .hint8_b256) has_hint8_weights = true;
             const rank: u64 = td.shape.rank;
             const entry_bytes = blk: {
                 var s: u64 = 8;
@@ -261,6 +289,7 @@ pub const CheckpointWriter = struct {
         if (self.meta.has_qk_norm) flags |= schema.FLAG_HAS_QK_NORM;
         if (has_nope_mask) flags |= schema.FLAG_HAS_NOPE_MASK;
         if (self.meta.use_stride_rope) flags |= schema.FLAG_HAS_STRIDE_ROPE;
+        if (has_hint8_weights) flags |= schema.FLAG_HAS_HINT8_WEIGHTS;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -605,6 +634,10 @@ pub const CheckpointReader = struct {
 
     pub fn hasStrideRope(self: *const CheckpointReader) bool {
         return self.validated.meta.use_stride_rope;
+    }
+
+    pub fn hasHint8Weights(self: *const CheckpointReader) bool {
+        return (self.validated.header.flags & schema.FLAG_HAS_HINT8_WEIGHTS) != 0;
     }
 
     pub fn hasVision(self: *const CheckpointReader) bool {

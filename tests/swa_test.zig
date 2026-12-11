@@ -552,11 +552,11 @@ test "RFRT unified SWA/Indexer round-trip, inspect output, and anti-spoofing rej
         resign(bad);
         try testing.expectError(error.UnsupportedFormatVersion, model.validateBytes(testing.allocator, bad));
     }
-    // Guard B: unsupported flag bit (1 << 5) -> UnsupportedFlags
+    // Guard B: unsupported flag bit (1 << 6) -> UnsupportedFlags
     {
         const bad = try testing.allocator.dupe(u8, bytes_ckpt);
         defer testing.allocator.free(bad);
-        writeU32Le(bad, 8, 1 << 5);
+        writeU32Le(bad, 8, 1 << 6);
         resign(bad);
         try testing.expectError(error.UnsupportedFlags, model.validateBytes(testing.allocator, bad));
     }

@@ -788,6 +788,19 @@ const LinearContext = struct {
                     if (self.gpu_stats) |gs| gs.int8_matmul_dispatches += 1;
                 }
             },
+            .hint8_b256 => |w_h8| {
+                const ik = self.int8 orelse return error.LibraryLoadFailed;
+                if (m == 1) {
+                    try ik.encodeGemvHint8Inline(enc, x, w_h8.weights, w_h8.scales, bias, out, 1, n, k, w_h8.seed);
+                    if (self.gpu_stats) |gs| gs.int8_matvec_dispatches += 1;
+                } else if (ik.hasHint8InlineNax()) {
+                    try ik.encodeMatmulI8Hint8Inline(enc, x, w_h8.weights, w_h8.scales, bias, out, m, n, k, w_h8.seed);
+                    if (self.gpu_stats) |gs| gs.int8_nax_f32_dispatches += 1;
+                } else {
+                    try ik.encodeGemvHint8Inline(enc, x, w_h8.weights, w_h8.scales, bias, out, m, n, k, w_h8.seed);
+                    if (self.gpu_stats) |gs| gs.int8_matmul_dispatches += 1;
+                }
+            },
         }
     }
 
@@ -807,13 +820,18 @@ const LinearContext = struct {
             .f32 => |w_f32| {
                 try self.kernels.encodeConverterProj(enc, latents, w_f32, conv.bias, out, num_chunks, d_in, prefix_len, d_out);
             },
-            .i8_row => {
+            .i8_row, .hint8_b256 => {
                 const expanded = std.math.mul(usize, prefix_len, d_out) catch return error.ShapeOverflow;
                 try self.encodeLinear(enc, latents, conv.weight, conv.bias, out, num_chunks, expanded, d_in);
             },
         }
     }
 };
+
+fn layerIsAllI8Row(w: MetalTransformerLayerWeights) bool {
+    return w.w_q == .i8_row and w.w_k == .i8_row and w.w_v == .i8_row and
+        w.w_o == .i8_row and w.w_gate == .i8_row and w.w_up == .i8_row and w.w_down == .i8_row;
+}
 
 fn encodeCopyFloats(
     kernels: *const PhotonKernelLib,
@@ -886,10 +904,11 @@ fn encodeTransformerLayerQuantized(
     const kv_len = std.math.add(usize, cache_offset, seq_len) catch return error.InvalidTransferRange;
     if (kv_len > kv_cache.max_seq) return error.InvalidTransferRange;
 
-    const use_nax_f16 = lin.useNaxF16(seq_len);
+    const all_i8_row = layerIsAllI8Row(weights);
+    const use_nax_f16 = all_i8_row and lin.useNaxF16(seq_len);
 
     // 1-4. Attention RMSNorm + Q, K, V projections
-    if (seq_len == 1) {
+    if (seq_len == 1 and all_i8_row) {
         try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, 1, cfg.d_model, cfg.norm_eps);
         enc.memoryBarrier();
         try ik.encodeMatvecQkvWithBias(
@@ -1065,7 +1084,7 @@ fn encodeTransformerLayerQuantized(
     }
 
     // 9-16. W_o + residual + FFN RMSNorm + SwiGLU + W_down + residual
-    if (seq_len == 1) {
+    if (seq_len == 1 and all_i8_row) {
         try ik.encodeMatvecPerRowAddResidual(
             enc,
             scratch.attn_ctx,
@@ -1293,7 +1312,7 @@ fn encodeTransformerStackAtPosWithRope(
             h_b;
         const layer_out = if (layer_idx % 2 == 0) h_a else h_b;
         const kv_bufs = try kv_cache.layerBuffers(layer_idx);
-        if (stack.precision == .f32) {
+        if (stack.precision == .f32 and !stack.has_hint8) {
             try lin.kernels.encodeTransformerLayer(
                 enc,
                 layer_cfg,
@@ -1436,7 +1455,7 @@ fn encodeMaterializeRecallBlocksTailWithSlots(
     const scratch = scratch_layout.layerScratch(scratch_buf);
     const h_a = scratch_layout.hA(scratch_buf);
     const h_b = scratch_layout.hB(scratch_buf);
-    const use_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_rows);
+    const use_nax_f16 = (stack.precision == .i8_row_f16) and !stack.has_hint8 and lin.useNaxF16(total_rows);
 
     const dec0_layers = stack.layers.len;
     for (0..dec0_layers) |layer_idx| {
@@ -1699,10 +1718,12 @@ fn encodeTransformerLayerSwaRecallQuantized(
     const ring_cap = ring_kv.max_seq;
     const use_recall = (recall_len > 0 and recall_kv != null);
 
+    const all_i8_row = layerIsAllI8Row(weights);
+
     try kernels.encodeRmsNorm(enc, input, weights.attn_norm, scratch.normed, seq_len, cfg.d_model, cfg.norm_eps);
     enc.memoryBarrier();
 
-    if (seq_len == 1) {
+    if (seq_len == 1 and all_i8_row) {
         try ik.encodeMatvecQkvWithBias(
             enc,
             scratch.normed,
@@ -1801,7 +1822,7 @@ fn encodeTransformerLayerSwaRecallQuantized(
     }
     enc.memoryBarrier();
 
-    if (seq_len == 1) {
+    if (seq_len == 1 and all_i8_row) {
         try ik.encodeMatvecPerRowAddResidual(
             enc,
             scratch.attn_ctx,
@@ -2062,8 +2083,8 @@ fn encodeSwaDecoderStackBatchedWithRecallAtOffset(
     const ffn_gate = BufferSlice.at(scratch_buf, layout.ffn_gate);
     const ffn_up = BufferSlice.at(scratch_buf, layout.ffn_up);
 
-    const use_pref_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_pref_rows);
-    const use_tok_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(num_tokens);
+    const use_pref_nax_f16 = (stack.precision == .i8_row_f16) and !stack.has_hint8 and lin.useNaxF16(total_pref_rows);
+    const use_tok_nax_f16 = (stack.precision == .i8_row_f16) and !stack.has_hint8 and lin.useNaxF16(num_tokens);
 
     const dec0_layers = stack.layers.len;
     for (0..dec0_layers) |layer_idx| {
@@ -2635,7 +2656,7 @@ pub const MetalSession = struct {
         if (config.top_logprobs > generation.MAX_TOP_LOGPROBS) return error.InvalidSessionConfig;
         if (config.top_logprobs > 0 and !config.return_logprobs) return error.InvalidSessionConfig;
 
-        var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8() and borrowed_int8_kernels == null)
+        var owned_int8: ?Int8KernelLib = if ((weights.precision.isQuantizedI8() or weights.has_hint8_weights) and borrowed_int8_kernels == null)
             try Int8KernelLib.init(device)
         else
             null;
@@ -3643,7 +3664,7 @@ pub const MetalSession = struct {
                 try self.recall_kv.?.layerBuffers(layer_idx)
             else
                 null;
-            if (stack.precision == .f32) {
+            if (stack.precision == .f32 and !stack.has_hint8) {
                 try self.kernels.encodeTransformerLayerSwaRecallBatch(
                     enc,
                     layer_cfg_i,
@@ -9134,7 +9155,7 @@ pub fn forwardTraceMetalWithOptions(
     const trace_recall_rows: usize = if (use_trace_recall) @max(meta_stride, trace_halo_blocks * 2 * meta_stride) else 0;
     const max_stack_seq = @max(@max(q_counts[1], max_local_win), trace_recall_rows);
 
-    var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8())
+    var owned_int8: ?Int8KernelLib = if (weights.precision.isQuantizedI8() or weights.has_hint8_weights)
         try Int8KernelLib.init(device)
     else
         null;
@@ -9681,7 +9702,7 @@ pub const MetalBatchedRecGenExecutor = struct {
         const c_1 = cfg.chunk_sizes[0];
         const stack = self.weights.decoder(0);
         const lin = self.linearContext();
-        const use_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(c);
+        const use_nax_f16 = (stack.precision == .i8_row_f16) and !stack.has_hint8 and lin.useNaxF16(c);
 
         const scratch = self.layout.tf.layerScratch(&self.arena);
         const h_a = self.layout.tf.hA(&self.arena);
@@ -9919,7 +9940,7 @@ pub const MetalBatchedRecGenExecutor = struct {
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const lin = self.linearContext();
-        const use_nax_f16 = (stack.precision == .i8_row_f16) and lin.useNaxF16(total_rows);
+        const use_nax_f16 = (stack.precision == .i8_row_f16) and !stack.has_hint8 and lin.useNaxF16(total_rows);
 
         const scratch = self.layout.tf.layerScratch(&self.arena);
         const h_a = self.layout.tf.hA(&self.arena);
@@ -10525,8 +10546,8 @@ pub const MetalBatchedRecGenExecutor = struct {
         const cfg = &self.weights.config;
         const d_0_dec = cfg.d0Dec();
         const lin = self.linearContext();
-        const lm_head_nax_f16 = (self.weights.precision == .i8_row_f16) and lin.useNaxF16(c);
-        const direct_f16_head = lm_head_nax_f16 and (cfg.num_levels >= 2);
+        const lm_head_nax_f16 = (self.weights.precision == .i8_row_f16) and (self.weights.lmHeadWeight() == .i8_row) and lin.useNaxF16(c);
+        const direct_f16_head = lm_head_nax_f16 and (cfg.num_levels >= 2) and !self.weights.decoder(0).has_hint8;
 
         // L == 1: copy each session's previous `active_token_rec` into its `open_bottleneck` before overwriting.
         if (cfg.num_levels == 1) {

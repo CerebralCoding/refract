@@ -363,6 +363,7 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     const has_qk_norm = (header.flags & schema.FLAG_HAS_QK_NORM) != 0;
     const has_nope_mask = (header.flags & schema.FLAG_HAS_NOPE_MASK) != 0;
     const has_stride_rope = (header.flags & schema.FLAG_HAS_STRIDE_ROPE) != 0;
+    const has_hint8_flag = (header.flags & schema.FLAG_HAS_HINT8_WEIGHTS) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
@@ -437,7 +438,10 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
             error.ShapeOverflow, error.ByteSizeOverflow, error.StrideOverflow => return error.IntegerOverflow,
             else => return err,
         };
-        const computed_bytes_usize = shape.byteSize(dtype) catch |err| switch (err) {
+        if (dtype.isBlockQuantized() and !dtype.isValidShapeForDType(dims[0..rank])) {
+            return error.InvalidShape;
+        }
+        const computed_bytes_usize = dtype.tensorByteSize(dims[0..rank]) catch |err| switch (err) {
             error.ShapeOverflow, error.ByteSizeOverflow, error.StrideOverflow => return error.IntegerOverflow,
             else => return err,
         };
@@ -511,14 +515,22 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     @memset(matched, false);
 
     var actual_total_params: u64 = 0;
+    var saw_hint8 = false;
     for (entries) |*entry| {
         if (!has_vision and std.mem.startsWith(u8, entry.name, "vision.")) {
             return error.UnexpectedTensor;
         }
         const exp_idx = expected_map.get(entry.name) orelse return error.UnexpectedTensor;
         const exp = &manifest.tensors[exp_idx];
-        if (entry.dtype != exp.dtype) return error.TensorDTypeMismatch;
         if (!entry.shape.eql(exp.shape)) return error.TensorShapeMismatch;
+        const dtype_ok = if (entry.dtype == exp.dtype)
+            true
+        else if (entry.dtype == .hint8_b256)
+            schema.isHint8EligibleTensor(entry.name, exp.shape)
+        else
+            false;
+        if (!dtype_ok) return error.TensorDTypeMismatch;
+        if (entry.dtype == .hint8_b256) saw_hint8 = true;
         entry.group = exp.group;
         matched[exp_idx] = true;
 
@@ -528,6 +540,10 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
 
     for (matched) |is_present| {
         if (!is_present) return error.MissingTensor;
+    }
+
+    if (has_hint8_flag != saw_hint8) {
+        return error.InvalidHeader;
     }
 
     var expected_total_params = try meta.totalParameters();

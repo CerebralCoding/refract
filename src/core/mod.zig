@@ -19,3 +19,12 @@ pub const DeviceKind = tensor.DeviceKind;
 pub const Ownership = tensor.Ownership;
 pub const TensorDesc = tensor.TensorDesc;
 pub const HostTensor = tensor.HostTensor;
+
+pub const HINT8_BLOCK_SIZE = quant.HINT8_BLOCK_SIZE;
+pub const HINT8_DEFAULT_SEED = quant.HINT8_DEFAULT_SEED;
+pub const hint8WeightBytes = quant.hint8WeightBytes;
+pub const hint8ScaleBytes = quant.hint8ScaleBytes;
+pub const hint8TotalBytes = quant.hint8TotalBytes;
+pub const packHint8B256Cpu = quant.packHint8B256Cpu;
+pub const packHint8B256GptqCpu = quant.packHint8B256GptqCpu;
+pub const dequantHint8B256Cpu = quant.dequantHint8B256Cpu;

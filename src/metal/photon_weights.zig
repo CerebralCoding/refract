@@ -8,6 +8,7 @@ const Device = @import("device.zig").Device;
 const Buffer = @import("buffer.zig").Buffer;
 const StorageMode = @import("buffer.zig").StorageMode;
 const photon_kernels = @import("photon_kernels.zig");
+const int8_kernels = @import("int8_kernels.zig");
 const vision_weights = @import("vision_weights.zig");
 
 const BufferSlice = photon_kernels.BufferSlice;
@@ -139,13 +140,135 @@ pub const MetalLinearWeight = union(enum) {
         weights: BufferSlice,
         scales: BufferSlice,
     },
+    hint8_b256: struct {
+        weights: BufferSlice,
+        scales: BufferSlice,
+        seed: u32 = core.quant.HINT8_DEFAULT_SEED,
+    },
+
+    /// Returns a non-owning `MetalQuantizedMatrixI8` view (`is_hint8 = true` for `.hint8_b256`),
+    /// or `null` for `.f32`.
+    pub fn asQuantizedMatrixI8(self: MetalLinearWeight, rows: usize, cols: usize) ?int8_kernels.MetalQuantizedMatrixI8 {
+        return switch (self) {
+            .f32 => null,
+            .i8_row => |w| .{
+                .weights = w.weights.buffer.*,
+                .scales = w.scales.buffer.*,
+                .rows = rows,
+                .cols = cols,
+                .scheme = .per_row,
+                .group_size = cols,
+                .num_groups_per_row = 1,
+                .weights_offset = w.weights.offset,
+                .scales_offset = w.scales.offset,
+                .owns_buffers = false,
+                .is_hint8 = false,
+            },
+            .hint8_b256 => |w| .{
+                .weights = w.weights.buffer.*,
+                .scales = w.scales.buffer.*,
+                .rows = rows,
+                .cols = cols,
+                .scheme = .per_group,
+                .group_size = core.quant.HINT8_BLOCK_SIZE,
+                .num_groups_per_row = cols / core.quant.HINT8_BLOCK_SIZE,
+                .weights_offset = w.weights.offset,
+                .scales_offset = w.scales.offset,
+                .owns_buffers = false,
+                .is_hint8 = true,
+                .hint8_seed = w.seed,
+            },
+        };
+    }
 };
+
+/// Uploads a pre-packed canonical `hint8_b256` payload directly into a `MetalQuantizedMatrixI8`
+/// (`is_hint8 = true`) without CPU dequantization or GPU rotation/quantization.
+pub fn uploadHint8MatrixDirect(
+    device: *Device,
+    packed_bytes: []const u8,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+    mode: StorageMode,
+) WeightsError!int8_kernels.MetalQuantizedMatrixI8 {
+    const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
+    const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
+    const total_bytes = try core.quant.hint8TotalBytes(rows, cols);
+    if (packed_bytes.len != total_bytes) return error.TensorByteSizeMismatch;
+
+    const w_src = packed_bytes[0..w_bytes];
+    const s_src = packed_bytes[w_bytes..total_bytes];
+    const num_blocks = cols / core.quant.HINT8_BLOCK_SIZE;
+
+    if (mode == .shared) {
+        var w_buf = try device.allocShared(w_bytes);
+        errdefer w_buf.deinit();
+        @memcpy((try w_buf.asBytesMut())[0..w_bytes], w_src);
+
+        var s_buf = try device.allocShared(s_bytes);
+        errdefer s_buf.deinit();
+        @memcpy((try s_buf.asBytesMut())[0..s_bytes], s_src);
+
+        return .{
+            .weights = w_buf,
+            .scales = s_buf,
+            .rows = rows,
+            .cols = cols,
+            .scheme = .per_group,
+            .group_size = core.quant.HINT8_BLOCK_SIZE,
+            .num_groups_per_row = num_blocks,
+            .is_hint8 = true,
+            .hint8_seed = seed,
+        };
+    }
+
+    var w_stage = try device.allocShared(w_bytes);
+    defer w_stage.deinit();
+    @memcpy((try w_stage.asBytesMut())[0..w_bytes], w_src);
+
+    var s_stage = try device.allocShared(s_bytes);
+    defer s_stage.deinit();
+    @memcpy((try s_stage.asBytesMut())[0..s_bytes], s_src);
+
+    var w_priv = try device.allocPrivate(w_bytes);
+    errdefer w_priv.deinit();
+    var s_priv = try device.allocPrivate(s_bytes);
+    errdefer s_priv.deinit();
+
+    var cmd = try device.beginCommandBuffer();
+    defer cmd.deinit();
+    try cmd.encodeBlitCopy(&w_stage, 0, &w_priv, 0, @intCast(w_bytes));
+    try cmd.encodeBlitCopy(&s_stage, 0, &s_priv, 0, @intCast(s_bytes));
+    _ = try cmd.commitAndWait(null, "upload_hint8_direct");
+
+    return .{
+        .weights = w_priv,
+        .scales = s_priv,
+        .rows = rows,
+        .cols = cols,
+        .scheme = .per_group,
+        .group_size = core.quant.HINT8_BLOCK_SIZE,
+        .num_groups_per_row = num_blocks,
+        .is_hint8 = true,
+        .hint8_seed = seed,
+    };
+}
 
 pub const MatrixOffset = struct {
     data: u64,
     scales: u64 = 0,
+    is_hint8: bool = false,
+    hint8_seed: u32 = core.quant.HINT8_DEFAULT_SEED,
 
     pub fn linearWeight(self: MatrixOffset, buf: *const Buffer, precision: WeightPrecision) MetalLinearWeight {
+        if (self.is_hint8) {
+            return .{ .hint8_b256 = .{
+                .weights = BufferSlice.at(buf, self.data),
+                .scales = BufferSlice.at(buf, self.scales),
+                .seed = self.hint8_seed,
+            } };
+        }
         return switch (precision) {
             .f32 => .{ .f32 = BufferSlice.at(buf, self.data) },
             .i8_row, .i8_row_f16 => .{ .i8_row = .{
@@ -199,11 +322,12 @@ pub const MetalConverterSlices = struct {
 pub const MetalStackSlices = struct {
     buffer: *const Buffer,
     precision: WeightPrecision,
+    has_hint8: bool = false,
     layers: []const LayerOffsets,
     final_norm_offset: u64,
 
     pub fn layerBuffers(self: MetalStackSlices, layer_idx: usize) TransformerLayerBuffers {
-        std.debug.assert(self.precision == .f32);
+        std.debug.assert(self.precision == .f32 and !self.has_hint8);
         const off = self.layers[layer_idx];
         return .{
             .attn_norm = BufferSlice.at(self.buffer, off.attn_norm),
@@ -268,6 +392,7 @@ pub const LayerOffsets = struct {
 const StackOffsets = struct {
     layers: []LayerOffsets,
     final_norm: u64,
+    has_hint8: bool = false,
 
     fn deinit(self: *StackOffsets, allocator: std.mem.Allocator) void {
         allocator.free(self.layers);
@@ -320,6 +445,7 @@ const ConverterOffsets = struct {
 const GroupBuilder = struct {
     precision: WeightPrecision,
     slice_align: u64,
+    has_hint8: bool = false,
     cursor: u64 = 0,
     tensor_bytes: u64 = 0,
     fp32_reference_bytes: u64 = 0,
@@ -328,9 +454,13 @@ const GroupBuilder = struct {
     linear_quantized_bytes: u64 = 0,
 
     fn init(precision: WeightPrecision) GroupBuilder {
+        return initAligned(precision, false);
+    }
+
+    fn initAligned(precision: WeightPrecision, force_i8_align: bool) GroupBuilder {
         return .{
             .precision = precision,
-            .slice_align = precision.sliceAlign(),
+            .slice_align = if (precision.isQuantizedI8() or force_i8_align) SLICE_ALIGN_I8 else SLICE_ALIGN_F32,
         };
     }
 
@@ -374,6 +504,159 @@ const GroupBuilder = struct {
         return .{
             .data = data_off,
             .scales = scale_off,
+        };
+    }
+
+    fn reserveHint8(self: *GroupBuilder, rows: usize, cols: usize) WeightsError!MatrixOffset {
+        const elems = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
+        const fp32_bytes = try checkedBytes(elems);
+        const w_bytes_usize = try core.quant.hint8WeightBytes(rows, cols);
+        const s_bytes_usize = try core.quant.hint8ScaleBytes(rows, cols);
+        const w_bytes: u64 = @intCast(w_bytes_usize);
+        const s_bytes: u64 = @intCast(s_bytes_usize);
+
+        const data_off = try self.reserveRaw(w_bytes);
+        const scale_off = try self.reserveRaw(s_bytes);
+
+        const q_bytes = w_bytes + s_bytes;
+        self.tensor_bytes += q_bytes;
+        self.fp32_reference_bytes += fp32_bytes;
+        self.quantized_matrix_count += 1;
+        self.linear_fp32_bytes += fp32_bytes;
+        self.linear_quantized_bytes += q_bytes;
+        self.has_hint8 = true;
+
+        return .{
+            .data = data_off,
+            .scales = scale_off,
+            .is_hint8 = true,
+            .hint8_seed = core.quant.HINT8_DEFAULT_SEED,
+        };
+    }
+
+    fn reserveLinearForReader(
+        self: *GroupBuilder,
+        reader: *const model.CheckpointReader,
+        comptime fmt: []const u8,
+        args: anytype,
+        rows: usize,
+        cols: usize,
+    ) WeightsError!MatrixOffset {
+        var name_buf: [model.MAX_TENSOR_NAME_LEN]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, fmt, args) catch return error.InvalidTensorName;
+        const entry = reader.findEntry(name) orelse return error.MissingTensor;
+        if (entry.dtype == .hint8_b256) {
+            return self.reserveHint8(rows, cols);
+        }
+        return self.reserveLinear(rows, cols);
+    }
+
+    fn reserveStackForReader(
+        self: *GroupBuilder,
+        allocator: std.mem.Allocator,
+        cfg: *const PhotonConfig,
+        n_layers: usize,
+        reader: *const model.CheckpointReader,
+        l1: usize,
+        comptime role: []const u8,
+    ) WeightsError!StackOffsets {
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const ff = cfg.d_ff;
+
+        const layers = try allocator.alloc(LayerOffsets, n_layers);
+        errdefer allocator.free(layers);
+
+        var stack_has_hint8 = false;
+        for (layers, 0..) |*layer, i| {
+            const w_q = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, q_dim, d);
+            const w_k = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, kv_dim, d);
+            const w_v = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
+            const w_o = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
+            const attn_norm = try self.reserveF32(d);
+            const q_bias = if (cfg.has_qkv_bias) try self.reserveF32(q_dim) else null;
+            const k_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null;
+            const v_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null;
+            const q_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null;
+            const k_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null;
+            const ffn_norm = try self.reserveF32(d);
+            const w_gate = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
+            const w_up = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
+            const w_down = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, d, ff);
+
+            if (w_q.is_hint8 or w_k.is_hint8 or w_v.is_hint8 or w_o.is_hint8 or
+                w_gate.is_hint8 or w_up.is_hint8 or w_down.is_hint8)
+            {
+                stack_has_hint8 = true;
+            }
+            layer.* = .{
+                .attn_norm = attn_norm,
+                .w_q = w_q,
+                .w_k = w_k,
+                .w_v = w_v,
+                .w_o = w_o,
+                .q_bias = q_bias,
+                .k_bias = k_bias,
+                .v_bias = v_bias,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
+                .ffn_norm = ffn_norm,
+                .w_gate = w_gate,
+                .w_up = w_up,
+                .w_down = w_down,
+            };
+        }
+        const final_norm = try self.reserveF32(d);
+        return .{
+            .layers = layers,
+            .final_norm = final_norm,
+            .has_hint8 = stack_has_hint8,
+        };
+    }
+
+    fn reserveChunkerForReader(
+        self: *GroupBuilder,
+        cfg: *const PhotonConfig,
+        lvl: usize,
+        reader: *const model.CheckpointReader,
+    ) WeightsError!ChunkerOffsets {
+        const l1 = lvl + 1;
+        const c_l = cfg.chunk_sizes[lvl];
+        const d_in = cfg.chunkerInputDim(lvl);
+        const d_out = cfg.d_model;
+        const flat_in = c_l * d_in;
+
+        return switch (cfg.chunkerTypeAt(lvl)) {
+            .concat => .{ .concat = {} },
+            .rmsnorm_linear => .{ .rmsnorm_linear = .{
+                .norm_weight = try self.reserveF32(flat_in),
+                .proj_weight = try self.reserveLinearForReader(reader, "level.{d}.chunker.proj.weight", .{l1}, d_out, flat_in),
+                .proj_bias = try self.reserveF32(d_out),
+            } },
+            .pos_linear => .{ .pos_linear = .{
+                .pos_emb = try self.reserveF32(c_l * d_in),
+                .proj_weight = try self.reserveLinearForReader(reader, "level.{d}.chunker.proj.weight", .{l1}, d_out, flat_in),
+                .proj_bias = try self.reserveF32(d_out),
+            } },
+            .linear => .{ .linear = .{
+                .proj_weight = try self.reserveLinearForReader(reader, "level.{d}.chunker.proj.weight", .{l1}, d_out, flat_in),
+                .proj_bias = try self.reserveF32(d_out),
+            } },
+        };
+    }
+
+    fn reserveConverterForReader(
+        self: *GroupBuilder,
+        cfg: *const PhotonConfig,
+        lvl: usize,
+        reader: *const model.CheckpointReader,
+    ) WeightsError!ConverterOffsets {
+        const l1 = lvl + 1;
+        const expanded = cfg.prefix_lens[lvl] * cfg.decoderDimAt(lvl);
+        return .{
+            .weight = try self.reserveLinearForReader(reader, "level.{d}.converter.weight", .{l1}, expanded, cfg.d_model),
+            .bias = try self.reserveF32(expanded),
         };
     }
 
@@ -602,17 +885,43 @@ fn writeReaderLinearAt(
     rows: usize,
     cols: usize,
 ) WeightsError!void {
-    if (!precision.isQuantizedI8()) {
-        return writeReaderTensorAt(dst_bytes, offset.data, reader, fmt, args, &.{ rows, cols });
-    }
-
     var name_buf: [model.MAX_TENSOR_NAME_LEN]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, fmt, args) catch return error.InvalidTensorName;
 
     const entry = reader.findEntry(name) orelse return error.MissingTensor;
-    if (entry.dtype != .f32) return error.TensorDTypeMismatch;
     const expected = try core.Shape.init(&.{ rows, cols });
     if (!entry.shape.eql(expected)) return error.TensorShapeMismatch;
+
+    // Direct zero-repack HINT8 path: slice raw payload directly into `[w_i8, scales]` without
+    // CPU dequantization or GPU rotation/quantization.
+    if (entry.dtype == .hint8_b256) {
+        std.debug.assert(offset.is_hint8);
+        const src = try reader.tensorBytes(name);
+        const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
+        const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
+        const total_bytes = try core.quant.hint8TotalBytes(rows, cols);
+        if (src.len != total_bytes) return error.TensorByteSizeMismatch;
+
+        const data_off: usize = @intCast(offset.data);
+        if (data_off + w_bytes > dst_bytes.len) return error.BufferTooSmall;
+        @memcpy(dst_bytes[data_off .. data_off + w_bytes], src[0..w_bytes]);
+
+        const scale_off: usize = @intCast(offset.scales);
+        if (scale_off + s_bytes > dst_bytes.len) return error.BufferTooSmall;
+        @memcpy(dst_bytes[scale_off .. scale_off + s_bytes], src[w_bytes..total_bytes]);
+        return;
+    }
+
+    if (!precision.isQuantizedI8()) {
+        if (entry.dtype != .f32) return error.TensorDTypeMismatch;
+        const src = try reader.tensorBytes(name);
+        const off: usize = @intCast(offset.data);
+        if (off + src.len > dst_bytes.len) return error.BufferTooSmall;
+        @memcpy(dst_bytes[off .. off + src.len], src);
+        return;
+    }
+
+    if (entry.dtype != .f32) return error.TensorDTypeMismatch;
 
     const src = try reader.tensorBytes(name);
     const total = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
@@ -737,6 +1046,7 @@ pub const MetalPhotonWeights = struct {
     config: PhotonConfig,
     storage_mode: StorageMode,
     precision: WeightPrecision,
+    has_hint8_weights: bool = false,
     is_synthetic_fixture: bool,
 
     // Residency Group 1 (releasable for RecGen): enc_embed, chunker[0..L-2], encoder[0..L-2]
@@ -847,6 +1157,96 @@ pub const MetalPhotonWeights = struct {
             // Always allocate a `[d_model]` FP32 slot for start_latent (zero-filled when `.zeros`).
             const start_latent_offset = try core_b.reserveF32(cfg.d_model);
             // Lightning Indexer weights stay exact FP32 in core_decode_group (< 0.1% params, zero quant noise).
+            const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
+            const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
+            const indexer_w_q_offset = try core_b.reserveF32(d_idx * cfg.d_model);
+            const indexer_w_k_offset = try core_b.reserveF32(d_idx * cfg.d_model);
+            const indexer_w_head_offset = try core_b.reserveF32(h_idx);
+
+            return .{
+                .lower_builder = lower,
+                .core_builder = core_b,
+                .enc_embed_offset = enc_embed_offset,
+                .lower_chunker_offsets = lower_chunkers,
+                .lower_encoder_offsets = lower_encoders,
+                .top_chunker_offset = top_chunker_offset,
+                .top_encoder_offset = top_encoder_offset,
+                .converter_offsets = converters,
+                .decoder_offsets = decoders,
+                .dec_embed_offset = dec_embed_offset,
+                .lm_head_offset = lm_head_offset,
+                .start_latent_offset = start_latent_offset,
+                .indexer_w_q_offset = indexer_w_q_offset,
+                .indexer_w_k_offset = indexer_w_k_offset,
+                .indexer_w_head_offset = indexer_w_head_offset,
+            };
+        }
+
+        fn initForReader(
+            allocator: std.mem.Allocator,
+            cfg: *const PhotonConfig,
+            precision: WeightPrecision,
+            reader: *const model.CheckpointReader,
+        ) WeightsError!LayoutPlan {
+            const num_levels = cfg.num_levels;
+            const top_lvl = num_levels - 1;
+
+            var any_hint8 = reader.hasHint8Weights();
+            if (!any_hint8) {
+                for (reader.entries()) |e| {
+                    if (e.dtype == .hint8_b256) {
+                        any_hint8 = true;
+                        break;
+                    }
+                }
+            }
+
+            var lower = GroupBuilder.initAligned(precision, any_hint8);
+            var core_b = GroupBuilder.initAligned(precision, any_hint8);
+
+            // Lower encoder group: enc_embed + chunker[0..L-2] + encoder[0..L-2]
+            const enc_embed_offset = try lower.reserveF32(cfg.vocab_size * cfg.d_0_enc);
+
+            const lower_chunkers = try allocator.alloc(ChunkerOffsets, top_lvl);
+            errdefer allocator.free(lower_chunkers);
+
+            const lower_encoders = try allocator.alloc(StackOffsets, top_lvl);
+            var le_init: usize = 0;
+            errdefer {
+                for (lower_encoders[0..le_init]) |*s| s.deinit(allocator);
+                allocator.free(lower_encoders);
+            }
+
+            for (0..top_lvl) |lvl| {
+                lower_chunkers[lvl] = try lower.reserveChunkerForReader(cfg, lvl, reader);
+                lower_encoders[lvl] = try lower.reserveStackForReader(allocator, cfg, cfg.encLayersAt(lvl), reader, lvl + 1, "encoder");
+                le_init += 1;
+            }
+
+            // Core decode group: top chunker/encoder, all converters/decoders, dec_embed, lm_head, start_latent
+            const top_chunker_offset = try core_b.reserveChunkerForReader(cfg, top_lvl, reader);
+            var top_encoder_offset = try core_b.reserveStackForReader(allocator, cfg, cfg.encLayersAt(top_lvl), reader, top_lvl + 1, "encoder");
+            errdefer top_encoder_offset.deinit(allocator);
+
+            const converters = try allocator.alloc(ConverterOffsets, num_levels);
+            errdefer allocator.free(converters);
+
+            const decoders = try allocator.alloc(StackOffsets, num_levels);
+            var dec_init: usize = 0;
+            errdefer {
+                for (decoders[0..dec_init]) |*s| s.deinit(allocator);
+                allocator.free(decoders);
+            }
+
+            for (0..num_levels) |lvl| {
+                converters[lvl] = try core_b.reserveConverterForReader(cfg, lvl, reader);
+                decoders[lvl] = try core_b.reserveStackForReader(allocator, cfg, cfg.decLayersAt(lvl), reader, lvl + 1, "decoder");
+                dec_init += 1;
+            }
+
+            const dec_embed_offset = try core_b.reserveF32(cfg.vocab_size * cfg.d0Dec());
+            const lm_head_offset = try core_b.reserveLinearForReader(reader, "lm_head.weight", .{}, cfg.vocab_size, cfg.d0Dec());
+            const start_latent_offset = try core_b.reserveF32(cfg.d_model);
             const d_idx: usize = @intCast(cfg.lightning_indexer_dim);
             const h_idx: usize = @intCast(cfg.lightning_indexer_heads);
             const indexer_w_q_offset = try core_b.reserveF32(d_idx * cfg.d_model);
@@ -1019,7 +1419,7 @@ pub const MetalPhotonWeights = struct {
         const d_0_dec = cfg.d0Dec();
         const precision = options.precision;
 
-        var plan = try LayoutPlan.init(allocator, &cfg, precision);
+        var plan = try LayoutPlan.initForReader(allocator, &cfg, precision, reader);
         errdefer plan.deinit(allocator);
 
         const start_latent_omit = if (cfg.start_latent_mode == .zeros) try checkedBytes(d_model) else 0;
@@ -1095,6 +1495,7 @@ pub const MetalPhotonWeights = struct {
             .config = cfg,
             .storage_mode = options.storage_mode,
             .precision = precision,
+            .has_hint8_weights = plan.lower_builder.has_hint8 or plan.core_builder.has_hint8,
             .is_synthetic_fixture = reader.provenance().is_synthetic_fixture,
             .lower_encoder_buf = finalized.lower,
             .enc_embed_offset = plan.enc_embed_offset,
@@ -1366,6 +1767,7 @@ pub const MetalPhotonWeights = struct {
         return .{
             .buffer = buf,
             .precision = self.precision,
+            .has_hint8 = stack.has_hint8,
             .layers = stack.layers,
             .final_norm_offset = stack.final_norm,
         };
@@ -1379,6 +1781,7 @@ pub const MetalPhotonWeights = struct {
         return .{
             .buffer = &self.core_decode_buf,
             .precision = self.precision,
+            .has_hint8 = self.top_encoder_offset.has_hint8,
             .layers = self.top_encoder_offset.layers,
             .final_norm_offset = self.top_encoder_offset.final_norm,
         };
@@ -1397,6 +1800,7 @@ pub const MetalPhotonWeights = struct {
         return .{
             .buffer = &self.core_decode_buf,
             .precision = self.precision,
+            .has_hint8 = stack.has_hint8,
             .layers = stack.layers,
             .final_norm_offset = stack.final_norm,
         };
@@ -1407,7 +1811,7 @@ pub const MetalPhotonWeights = struct {
     }
 
     pub fn lmHead(self: *const MetalPhotonWeights) BufferSlice {
-        std.debug.assert(self.precision == .f32);
+        std.debug.assert(self.precision == .f32 and !self.lm_head_offset.is_hint8);
         return BufferSlice.at(&self.core_decode_buf, self.lm_head_offset.data);
     }
 
