@@ -175,6 +175,7 @@ pub const Q38pMode = enum {
 pub const Q38pServeConfig = struct {
     mode: Q38pMode = .photon,
     draft_mode: qwen38.DraftMode = .none,
+    draft_mode_explicit: bool = false,
     dflash2_dir: ?[]const u8 = null,
     draft_k: usize = 4,
     max_context_tokens: usize = DEFAULT_Q38P_MAX_CONTEXT,
@@ -182,6 +183,8 @@ pub const Q38pServeConfig = struct {
     prefill_w8a8: bool = true,
     kv_precision: KvPrecision = .i8,
     verify_checksum: bool = true,
+    load_vision: bool = true,
+    vision_resize: ?qwen38.SmartResizeOptions = null,
 };
 
 pub const Q38pStatsSnapshot = struct {
@@ -207,6 +210,7 @@ pub const TokenEmitter = struct {
 
 pub const Q38pRunRequest = struct {
     prompt: []const u32,
+    preprocessed_images: []const qwen38.PreprocessedImage = &.{},
     max_new_tokens: usize,
     sampling: generation.SamplingConfig,
     eos_token_id: ?u32 = null,
@@ -249,6 +253,7 @@ pub const Q38pServeEngine = struct {
 
     qwen38_kernels: qwen38.Qwen38KernelLib,
     int8_kernels: ?Int8KernelLib = null,
+    vision_kernels: ?qwen38.Qwen38VisionKernelLib = null,
     loaded: qwen38.LoadedQ38pMetal,
     w8a8_active: bool = false,
 
@@ -301,10 +306,18 @@ pub const Q38pServeEngine = struct {
             if (int8_kernels) |*ik| ik.deinit();
         };
 
+        const want_embedded_drafter = (config.dflash2_dir == null) and
+            (if (config.draft_mode_explicit)
+                (config.draft_mode == .dflash2 or config.draft_mode == .cascade)
+            else
+                (config.draft_mode == .none or config.draft_mode == .dflash2 or config.draft_mode == .cascade));
+
         var loaded = try qwen38.loadQ38pToMetal(allocator, io, device, model_path, .{
             .verify_checksum = config.verify_checksum,
             .load_hybrid_coarse = (config.mode == .photon),
             .load_mtp = (config.draft_mode == .mtp),
+            .load_vision = config.load_vision,
+            .load_drafter = want_embedded_drafter,
         });
         errdefer if (!transferred) loaded.deinit();
 
@@ -329,6 +342,13 @@ pub const Q38pServeEngine = struct {
         var resolved_cfg = config;
         resolved_cfg.prefill_chunk_tokens = effective_prefill_chunk;
         resolved_cfg.draft_k = @max(@as(usize, 1), @min(config.draft_k, @as(usize, 7)));
+        if (!config.draft_mode_explicit and
+            config.draft_mode == .none and
+            config.dflash2_dir == null and
+            loaded.dflash2_weights != null)
+        {
+            resolved_cfg.draft_mode = .cascade;
+        }
 
         self.* = .{
             .allocator = allocator,
@@ -342,6 +362,10 @@ pub const Q38pServeEngine = struct {
         };
         transferred = true;
         errdefer self.deinitInner();
+
+        if (self.loaded.vision_weights != null) {
+            self.vision_kernels = try qwen38.Qwen38VisionKernelLib.init(device);
+        }
 
         const max_verify: usize = switch (resolved_cfg.draft_mode) {
             .none => 1,
@@ -405,16 +429,21 @@ pub const Q38pServeEngine = struct {
                 self.suffix_drafter = try generation.AdaptiveSuffixDrafter.init(allocator, .{});
             },
             .dflash2 => {
-                const df_dir = resolved_cfg.dflash2_dir orelse return error.InvalidConfig;
                 self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
-                self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
-                    allocator,
-                    io,
-                    device,
-                    df_dir,
-                    .i8,
-                    .private,
-                );
+                const df_weights_ptr: *const qwen38.dflash2.DFlash2MetalWeights = if (resolved_cfg.dflash2_dir) |df_dir| blk: {
+                    self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
+                        allocator,
+                        io,
+                        device,
+                        df_dir,
+                        .i8,
+                        .private,
+                    );
+                    break :blk &self.dflash2_weights.?;
+                } else if (self.loaded.dflash2_weights) |*emb|
+                    emb
+                else
+                    return error.InvalidConfig;
                 self.dflash2_session = try qwen38.dflash2.DFlash2MetalSession.init(
                     allocator,
                     device,
@@ -422,22 +451,27 @@ pub const Q38pServeEngine = struct {
                     &self.qwen38_kernels,
                     int8_ptr,
                     &self.dflash2_kernels.?,
-                    &self.dflash2_weights.?,
+                    df_weights_ptr,
                     .{ .max_ctx_chunk = 64 },
                 );
             },
             .cascade => {
-                const df_dir = resolved_cfg.dflash2_dir orelse return error.InvalidConfig;
                 self.suffix_drafter = try generation.AdaptiveSuffixDrafter.init(allocator, .{});
                 self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
-                self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
-                    allocator,
-                    io,
-                    device,
-                    df_dir,
-                    .i8,
-                    .private,
-                );
+                const df_weights_ptr: *const qwen38.dflash2.DFlash2MetalWeights = if (resolved_cfg.dflash2_dir) |df_dir| blk: {
+                    self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
+                        allocator,
+                        io,
+                        device,
+                        df_dir,
+                        .i8,
+                        .private,
+                    );
+                    break :blk &self.dflash2_weights.?;
+                } else if (self.loaded.dflash2_weights) |*emb|
+                    emb
+                else
+                    return error.InvalidConfig;
                 self.dflash2_session = try qwen38.dflash2.DFlash2MetalSession.init(
                     allocator,
                     device,
@@ -445,7 +479,7 @@ pub const Q38pServeEngine = struct {
                     &self.qwen38_kernels,
                     int8_ptr,
                     &self.dflash2_kernels.?,
-                    &self.dflash2_weights.?,
+                    df_weights_ptr,
                     .{ .max_ctx_chunk = 64 },
                 );
             },
@@ -464,6 +498,7 @@ pub const Q38pServeEngine = struct {
         if (self.mtp_session) |*m| m.deinit();
         if (self.vanilla_session) |*s| s.deinit();
         if (self.hybrid_session) |*s| s.deinit();
+        if (self.vision_kernels) |*vk| vk.deinit();
         self.loaded.deinit();
         if (self.int8_kernels) |*ik| ik.deinit();
         self.qwen38_kernels.deinit();
@@ -492,6 +527,49 @@ pub const Q38pServeEngine = struct {
 
     pub fn w8a8Active(self: *const Q38pServeEngine) bool {
         return self.w8a8_active;
+    }
+
+    pub fn hasVision(self: *const Q38pServeEngine) bool {
+        return self.loaded.vision_weights != null and self.vision_kernels != null;
+    }
+
+    pub fn hasEmbeddedDrafter(self: *const Q38pServeEngine) bool {
+        return self.loaded.dflash2_weights != null;
+    }
+
+    pub fn visionConfig(self: *const Q38pServeEngine) ?qwen38.VisionMetadata {
+        if (self.loaded.vision_weights) |*vw| return vw.config;
+        return null;
+    }
+
+    pub fn modelConfig(self: *const Q38pServeEngine) *const qwen38.Qwen38Config {
+        return &self.loaded.weights.config;
+    }
+
+    pub fn smartResizeOptions(self: *const Q38pServeEngine) qwen38.SmartResizeOptions {
+        if (self.config.vision_resize) |vr| return vr;
+        if (self.loaded.vision_weights) |*vw| {
+            const vm = vw.config;
+            // For compact synthetic test towers (e.g. 4x4 grid = 16 pos embeds), avoid upscaling
+            // tiny test images to 448x448 while keeping full Qwen3.8/Qwen3.5 defaults for real towers.
+            if (vm.num_position_embeddings > 0 and vm.num_position_embeddings < 256) {
+                const factor = vm.spatialFactor();
+                const grid_side = std.math.sqrt(vm.num_position_embeddings);
+                const max_side = @max(factor, grid_side * vm.patch_size);
+                return .{
+                    .min_pixels = factor * factor,
+                    .max_pixels = @min(qwen38.vision.DEFAULT_MAX_PIXELS, max_side * max_side),
+                };
+            }
+        }
+        return .{};
+    }
+
+    pub fn mropePosOffset(self: *const Q38pServeEngine) i64 {
+        return switch (self.config.mode) {
+            .photon => self.hybrid_session.?.mrope_pos_offset,
+            .vanilla => self.vanilla_session.?.mrope_pos_offset,
+        };
     }
 
     pub fn quantName(self: *const Q38pServeEngine) []const u8 {
@@ -570,6 +648,7 @@ pub const Q38pServeEngine = struct {
     }
 
     fn shouldUseGuestScope(self: *const Q38pServeEngine, req: Q38pRunRequest) bool {
+        if (req.preprocessed_images.len > 0) return false;
         if (!self.committed_valid) return false;
         if (self.committed_tokens.items.len < GUEST_MIN_MAIN_PREFIX) return false;
         if (req.prompt.len > GUEST_MAX_PROMPT_TOKENS) return false;
@@ -843,13 +922,17 @@ pub const Q38pServeEngine = struct {
     /// speculative or masked single-token decode) on the dedicated GPU worker thread.
     pub fn runRequest(self: *Q38pServeEngine, req: Q38pRunRequest) !Q38pRunOutcome {
         if (req.prompt.len == 0) return error.EmptyPrompt;
-        if (req.prompt.len > self.config.max_context_tokens) return error.ContextLengthExceeded;
         try req.sampling.validate();
 
         const target = self.targetSession();
         const model_vocab = target.vocabSize();
         for (req.prompt) |tid| {
             if (tid >= model_vocab) return error.InvalidTokenId;
+        }
+
+        const has_images = req.preprocessed_images.len > 0;
+        if (!has_images and req.prompt.len > self.config.max_context_tokens) {
+            return error.ContextLengthExceeded;
         }
 
         if (isCancelled(req)) {
@@ -861,6 +944,56 @@ pub const Q38pServeEngine = struct {
         if (self.shouldUseGuestScope(req)) {
             return self.runGuestRequest(req);
         }
+
+        // Encode any multimodal images on Metal GPU and expand `<|image_pad|>` placeholders.
+        var encoded_imgs: std.ArrayList(qwen38.EncodedImageResult) = .empty;
+        defer {
+            for (encoded_imgs.items) |*ei| ei.deinit();
+            encoded_imgs.deinit(self.allocator);
+        }
+        var img_spans: std.ArrayList(qwen38.gdn_cpu.MultimodalImageSpan) = .empty;
+        defer img_spans.deinit(self.allocator);
+        var mm_expanded: ?qwen38.gdn_cpu.ExpandedMultimodalPrompt = null;
+        defer if (mm_expanded) |*mm| mm.deinit();
+
+        if (has_images) {
+            if (!self.hasVision()) return error.InvalidConfig;
+            try encoded_imgs.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
+            try img_spans.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
+            for (req.preprocessed_images) |*pre| {
+                if (isCancelled(req)) {
+                    return .{ .stop_reason = .cancelled, .cached_prompt_tokens = 0, .tokens_emitted = 0 };
+                }
+                var enc = try qwen38.encodePatchesMetal(
+                    self.allocator,
+                    self.device,
+                    self.photon_kernels,
+                    &self.vision_kernels.?,
+                    &self.loaded.vision_weights.?,
+                    pre,
+                );
+                errdefer enc.deinit();
+                encoded_imgs.appendAssumeCapacity(enc);
+                const stored = &encoded_imgs.items[encoded_imgs.items.len - 1];
+                img_spans.appendAssumeCapacity(.{
+                    .embeddings = stored.embeddings,
+                    .grid_t = stored.grid_t,
+                    .grid_h_merged = stored.grid_h_merged,
+                    .grid_w_merged = stored.grid_w_merged,
+                });
+            }
+            mm_expanded = try qwen38.gdn_cpu.expandMultimodalTokens(
+                self.allocator,
+                req.prompt,
+                self.loaded.weights.config.image_token_id,
+                img_spans.items,
+            );
+            if (mm_expanded.?.tokens.len > self.config.max_context_tokens) {
+                return error.ContextLengthExceeded;
+            }
+        }
+
+        const eff_prompt: []const u32 = if (mm_expanded) |*mm| mm.tokens else req.prompt;
 
         errdefer self.committed_valid = false;
 
@@ -890,13 +1023,15 @@ pub const Q38pServeEngine = struct {
         var think_tracker = ThinkBudgetTracker.init(req.think_budget);
 
         // Multi-turn exact prefix reuse when prompt strictly extends committed session state,
-        // otherwise O(1) zero-reallocation reset.
+        // otherwise O(1) zero-reallocation reset. Multimodal requests always reset cleanly so
+        // 3D M-RoPE offsets (`mrope_pos_offset`) and visual embeddings never collide with text prefix cache.
         var cached_prefix: usize = 0;
-        const can_reuse_base = self.committed_valid and
+        const can_reuse_base = !has_images and
+            self.committed_valid and
             self.committed_tokens.items.len > 0 and
             self.committed_tokens.items.len == target.pos() and
-            req.prompt.len > self.committed_tokens.items.len and
-            std.mem.eql(u32, req.prompt[0..self.committed_tokens.items.len], self.committed_tokens.items);
+            eff_prompt.len > self.committed_tokens.items.len and
+            std.mem.eql(u32, eff_prompt[0..self.committed_tokens.items.len], self.committed_tokens.items);
         const can_reuse_df = if (df_opt) |df|
             (self.committed_dflash2_synced and df.ctx_len == self.committed_tokens.items.len)
         else
@@ -914,8 +1049,8 @@ pub const Q38pServeEngine = struct {
             try self.resetTarget();
             if (self.dflash2_session) |*df| df.reset();
             self.committed_tokens.clearRetainingCapacity();
-            self.committed_valid = true;
-            self.committed_dflash2_synced = (df_opt != null);
+            self.committed_valid = !has_images;
+            self.committed_dflash2_synced = (!has_images and df_opt != null);
         }
 
         defer if (df_opt != null) {
@@ -927,7 +1062,7 @@ pub const Q38pServeEngine = struct {
         var penalty_state = generation.TokenPenaltyState{};
         defer penalty_state.deinit(self.allocator);
         if (has_penalties) {
-            try penalty_state.recordPromptTokens(self.allocator, req.prompt);
+            try penalty_state.recordPromptTokens(self.allocator, eff_prompt);
         }
 
         const probs_single: []f64 = if (use_speculative and !greedy)
@@ -942,7 +1077,7 @@ pub const Q38pServeEngine = struct {
             &.{};
         defer if (pen_row.len > 0) self.allocator.free(pen_row);
 
-        // 1. Chunked cancellable prefill over `req.prompt[cached_prefix..]`.
+        // 1. Chunked cancellable prefill over `eff_prompt[cached_prefix..]`.
         const chunk_sz = @max(@as(usize, 1), @min(self.config.prefill_chunk_tokens, target.maxPrefillChunk()));
         var tap_u16: [qwen38.MAX_TAP_LAYERS]u16 = undefined;
         var tap_count: usize = 0;
@@ -958,26 +1093,27 @@ pub const Q38pServeEngine = struct {
             for (raw_taps, 0..) |lid, ti| {
                 tap_u16[ti] = std.math.cast(u16, lid) orelse return error.InvalidConfig;
             }
-            if (cached_prefix == 0 and req.prompt.len > df.ring_cap) {
-                df_skip_end = ((req.prompt.len - df.ring_cap) / chunk_sz) * chunk_sz;
+            if (cached_prefix == 0 and eff_prompt.len > df.ring_cap) {
+                df_skip_end = ((eff_prompt.len - df.ring_cap) / chunk_sz) * chunk_sz;
             }
             if (df_skip_end > cached_prefix) {
                 try target.setHiddenTapLayers(&.{});
             }
         }
 
+        const base_rope_pos = target.effectiveRopePos();
         var cur_tok: u32 = 0;
         var first_lp: ?generation.TokenLogprob = null;
         var offset: usize = cached_prefix;
 
-        while (offset < req.prompt.len) {
+        while (offset < eff_prompt.len) {
             if (isCancelled(req)) {
                 self.committed_valid = false;
                 return .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
             }
             maybeTestDelay(req);
 
-            var take: usize = @min(chunk_sz, req.prompt.len - offset);
+            var take: usize = @min(chunk_sz, eff_prompt.len - offset);
             const in_skip = (df_opt != null) and (offset < df_skip_end);
             if (in_skip) {
                 take = @min(take, df_skip_end - offset);
@@ -986,15 +1122,25 @@ pub const Q38pServeEngine = struct {
                 taps_enabled = true;
             }
 
-            const is_last = (offset + take == req.prompt.len);
-            const chunk = req.prompt[offset .. offset + take];
+            const is_last = (offset + take == eff_prompt.len);
+            const chunk = eff_prompt[offset .. offset + take];
 
             if (!is_last) {
-                try target.prefillNoLogits(chunk);
+                if (mm_expanded) |*mm| {
+                    try target.prefillMultimodalRangeNoLogits(mm, img_spans.items, offset, take, base_rope_pos);
+                } else {
+                    try target.prefillNoLogits(chunk);
+                }
             } else if (can_fast_greedy) {
-                cur_tok = try target.prefillGreedy(chunk);
+                cur_tok = if (mm_expanded) |*mm|
+                    try target.prefillMultimodalRangeGreedy(mm, img_spans.items, offset, take, base_rope_pos)
+                else
+                    try target.prefillGreedy(chunk);
             } else {
-                const raw_logits = try target.prefill(chunk);
+                const raw_logits = if (mm_expanded) |*mm|
+                    try target.prefillMultimodalRangeLogits(mm, img_spans.items, offset, take, base_rope_pos)
+                else
+                    try target.prefill(chunk);
                 if (use_speculative and !greedy) {
                     const eff_logits = if (has_penalties) blk: {
                         @memcpy(pen_row, raw_logits[0..model_vocab]);
@@ -1012,7 +1158,9 @@ pub const Q38pServeEngine = struct {
                 }
             }
 
-            try self.committed_tokens.appendSlice(self.allocator, chunk);
+            if (!has_images) {
+                try self.committed_tokens.appendSlice(self.allocator, chunk);
+            }
 
             if (df_opt) |df| {
                 if (in_skip) {
@@ -1032,12 +1180,12 @@ pub const Q38pServeEngine = struct {
             .mtp => |m| m.reset(),
             .suffix => |s| {
                 try s.startNewTurn();
-                try s.appendTokens(req.prompt);
+                try s.appendTokens(eff_prompt);
             },
             .dflash2 => {},
             .cascade => |c| {
                 try c.suffix.startNewTurn();
-                try c.suffix.appendTokens(req.prompt);
+                try c.suffix.appendTokens(eff_prompt);
             },
             .external => {},
         }
@@ -1076,7 +1224,7 @@ pub const Q38pServeEngine = struct {
                 &think_tracker,
                 &cur_tok,
                 &tokens_emitted,
-                &self.committed_tokens,
+                if (has_images) null else &self.committed_tokens,
                 df_opt,
                 suf_opt,
                 has_penalties,
@@ -1121,7 +1269,9 @@ pub const Q38pServeEngine = struct {
                     }
                 }
 
-                try self.committed_tokens.append(self.allocator, cur_tok);
+                if (!has_images) {
+                    try self.committed_tokens.append(self.allocator, cur_tok);
+                }
                 cur_tok = next_tok;
                 try req.emitter.push(cur_tok, lp);
                 tokens_emitted += 1;
@@ -1146,7 +1296,7 @@ pub const Q38pServeEngine = struct {
                         &think_tracker,
                         &cur_tok,
                         &tokens_emitted,
-                        &self.committed_tokens,
+                        if (has_images) null else &self.committed_tokens,
                         null,
                         null,
                         has_penalties,
@@ -1232,7 +1382,9 @@ pub const Q38pServeEngine = struct {
                         lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
                     }
                 }
-                try self.committed_tokens.append(self.allocator, cur_tok);
+                if (!has_images) {
+                    try self.committed_tokens.append(self.allocator, cur_tok);
+                }
                 if (df_opt) |df| {
                     const tap_range = target.tappedHiddenRange(1) orelse return error.InvalidConfig;
                     try df.ingestTargetContextGpu(tap_range, 1, false);
@@ -1264,7 +1416,7 @@ pub const Q38pServeEngine = struct {
                         &think_tracker,
                         &cur_tok,
                         &tokens_emitted,
-                        &self.committed_tokens,
+                        if (has_images) null else &self.committed_tokens,
                         df_opt,
                         suf_opt,
                         has_penalties,
@@ -1302,7 +1454,8 @@ pub const Q38pServeEngine = struct {
                             else
                                 seed_hidden_row;
                             const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
-                            mtp_rope_base = if (cur_pos > 0) cur_pos - 1 else 0;
+                            const eff_pos = target.effectiveRopePos();
+                            mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
                             mtp_saved_pos = try m.draftK(
                                 self.allocator,
                                 cur_tok,
@@ -1394,7 +1547,9 @@ pub const Q38pServeEngine = struct {
                         lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
                     }
                 }
-                try self.committed_tokens.append(self.allocator, cur_tok);
+                if (!has_images) {
+                    try self.committed_tokens.append(self.allocator, cur_tok);
+                }
                 if (df_opt) |df| {
                     const tap_range = target.tappedHiddenRange(1) orelse return error.InvalidConfig;
                     try df.ingestTargetContextGpu(tap_range, 1, false);
@@ -1426,7 +1581,7 @@ pub const Q38pServeEngine = struct {
                         &think_tracker,
                         &cur_tok,
                         &tokens_emitted,
-                        &self.committed_tokens,
+                        if (has_images) null else &self.committed_tokens,
                         df_opt,
                         suf_opt,
                         has_penalties,
@@ -1548,7 +1703,9 @@ pub const Q38pServeEngine = struct {
             // Roll back target & sync drafter state to exact committed `saved_pos + accepted_count + 1`.
             const commit_n = outcome.accepted_count + 1;
             try target.restoreStateTo(commit_n);
-            try self.committed_tokens.appendSlice(self.allocator, verify_batch[0..commit_n]);
+            if (!has_images) {
+                try self.committed_tokens.appendSlice(self.allocator, verify_batch[0..commit_n]);
+            }
 
             switch (drafter) {
                 .none, .external => unreachable,
@@ -1666,7 +1823,7 @@ pub const Q38pServeEngine = struct {
                     &think_tracker,
                     &cur_tok,
                     &tokens_emitted,
-                    &self.committed_tokens,
+                    if (has_images) null else &self.committed_tokens,
                     df_opt,
                     suf_opt,
                     has_penalties,

@@ -124,6 +124,7 @@ pub const ServeOpts = struct {
     /// Qwen3.8/Qwen3.5 Hybrid PHOTON serving options (auto-detected via `RFRT v1` `arch_tag = "qwen38-hybrid-photon"`).
     qwen38_mode: Qwen38Mode = .photon,
     draft_mode: Qwen38DraftMode = .none,
+    draft_mode_explicit: bool = false,
     dflash2_model_path: ?[]const u8 = null,
     draft_k: usize = 4,
     prefill_w8a8: bool = true,
@@ -156,6 +157,8 @@ pub const ConvertQwen38Opts = struct {
     swa_window: usize = 128,
     embed_f16: bool = true,
     include_coarse_enc_layers: bool = true,
+    include_vision: bool = true,
+    draft_dir: ?[]const u8 = null,
     use_gptq: bool = false,
 };
 
@@ -178,10 +181,13 @@ pub const GenerateQwen38Opts = struct {
     tokenizer_path: []const u8,
     prompt: []const u8,
     prompt_file: ?[]const u8 = null,
+    image_paths: [MAX_CLI_IMAGES][]const u8 = @splat(&.{}),
+    image_count: usize = 0,
     mode: Qwen38Mode = .photon,
     recall: qwen38.RecallMode = .exact,
     recall_top_k: usize = qwen38.DEFAULT_RECALL_TOP_K,
     draft_mode: Qwen38DraftMode = .none,
+    draft_mode_explicit: bool = false,
     draft_model_path: ?[]const u8 = null,
     dflash2_dir: ?[]const u8 = null,
     draft_k: usize = 4,
@@ -198,6 +204,10 @@ pub const GenerateQwen38Opts = struct {
     ignore_eos: bool = false,
     skip_checksum: bool = false,
     stats: bool = false,
+
+    pub fn images(self: *const GenerateQwen38Opts) []const []const u8 {
+        return self.image_paths[0..self.image_count];
+    }
 
     pub fn samplingConfig(self: GenerateQwen38Opts) generation.SamplerError!generation.SamplingConfig {
         const use_stochastic = self.temperature > 0.0 or self.top_k != null or self.top_p != null;
@@ -585,6 +595,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 } else {
                     return error.InvalidArgument;
                 }
+                opts.draft_mode_explicit = true;
             } else if (std.mem.eql(u8, flag, "--dflash2-model") or std.mem.eql(u8, flag, "--dflash2-dir")) {
                 const path = try nextValue(args, &i);
                 if (path.len == 0) return error.InvalidArgument;
@@ -708,6 +719,12 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.embed_f16 = false;
             } else if (std.mem.eql(u8, flag, "--no-coarse-enc")) {
                 opts.include_coarse_enc_layers = false;
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                opts.include_vision = false;
+            } else if (std.mem.eql(u8, flag, "--draft-dir")) {
+                const dir = try nextValue(args, &i);
+                if (dir.len == 0) return error.InvalidArgument;
+                opts.draft_dir = dir;
             } else if (std.mem.eql(u8, flag, "--gptq")) {
                 opts.use_gptq = true;
             } else {
@@ -767,6 +784,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const pf = try nextValue(args, &i);
                 if (pf.len == 0) return error.InvalidArgument;
                 opts.prompt_file = pf;
+            } else if (std.mem.eql(u8, flag, "--image")) {
+                const img_path = try nextValue(args, &i);
+                if (img_path.len == 0 or opts.image_count >= MAX_CLI_IMAGES) return error.InvalidArgument;
+                opts.image_paths[opts.image_count] = img_path;
+                opts.image_count += 1;
             } else if (std.mem.eql(u8, flag, "--mode")) {
                 const raw = try nextValue(args, &i);
                 if (std.mem.eql(u8, raw, "photon")) {
@@ -800,6 +822,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 } else {
                     return error.InvalidArgument;
                 }
+                opts.draft_mode_explicit = true;
             } else if (std.mem.eql(u8, flag, "--draft-model")) {
                 opts.draft_model_path = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--dflash2-dir")) {
@@ -1006,8 +1029,8 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract parity --model <path.rfrt> --prompt <text> [options]
         \\  refract serve --model <path.rfrt> [options]
         \\  refract chat --model <path.rfrt> [options]
-        \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--calib-tokens 512] [--coarse-layers 4] [--gptq]
-        \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
+        \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--coarse-layers 4] [--gptq]
+        \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\
         \\Generate options:
@@ -1534,13 +1557,15 @@ pub fn inspectQwen38Reader(
     try out.print("arch_tag                       : {s}\n", .{model.ARCH_TAG_QWEN38_HYBRID});
     try out.print("is_synthetic_fixture           : {}\n", .{hdr.isSynthetic()});
     try out.print("sha256                         : {s}\n", .{&sha_hex});
-    try out.print("flags                          : 0x{x} (hint8={} embed_f16={} coarse={} mtp={} tied={})\n", .{
+    try out.print("flags                          : 0x{x} (hint8={} embed_f16={} coarse={} mtp={} tied={} vision={} drafter={})\n", .{
         hdr.flags,
         hdr.hasHint8Weights(),
         hdr.embedIsF16(),
         hdr.hasHybridCoarse(),
         hdr.hasMtp(),
         hdr.tiedEmbeddings(),
+        hdr.hasVision(),
+        hdr.hasDrafter(),
     });
     try out.print("has_hint8_weights              : {} ({d} hint8_b256 tensors)\n", .{
         hdr.hasHint8Weights(),
@@ -1557,6 +1582,39 @@ pub fn inspectQwen38Reader(
     try out.print("max_position_embeddings        : {d}\n", .{hdr.max_position_embeddings});
     try out.print("rope_theta                     : {d:.1} (yarn_factor={d:.2})\n", .{ hdr.rope_theta, hdr.rope_yarn_factor });
     try out.print("has_mtp                        : {}\n", .{hdr.hasMtp()});
+    if (hdr.hasVision()) {
+        const vm = hdr.toVisionMetadata();
+        try out.print(
+            "has_vision                     : true (depth={d} D={d} H={d} hd={d} ff={d} out={d} mrope_section=[{d},{d},{d}])\n",
+            .{
+                vm.depth,
+                vm.hidden_size,
+                vm.num_heads,
+                vm.headDim(),
+                vm.intermediate_size,
+                vm.out_hidden_size,
+                hdr.mrope_section[0],
+                hdr.mrope_section[1],
+                hdr.mrope_section[2],
+            },
+        );
+    } else {
+        try out.print("has_vision                     : false\n", .{});
+    }
+    if (hdr.hasDrafter()) {
+        try out.print("has_drafter                    : true (layers={d} block_size={d} taps=[", .{
+            hdr.dflash2_num_hidden_layers,
+            hdr.dflash2_block_size,
+        });
+        const tap_n: usize = @min(@as(usize, hdr.dflash2_num_target_taps), hdr.dflash2_target_layer_ids.len);
+        for (0..tap_n) |ti| {
+            if (ti > 0) try out.print(",", .{});
+            try out.print("{d}", .{hdr.dflash2_target_layer_ids[ti]});
+        }
+        try out.print("] selector_top_k={d})\n", .{hdr.dflash2_selector_top_k});
+    } else {
+        try out.print("has_drafter                    : false\n", .{});
+    }
     try out.print("coarse_layers                  : [", .{});
     for (0..hdr.selected_coarse_count) |i| {
         if (i > 0) try out.print(",", .{});
@@ -2518,14 +2576,19 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .photon => .photon,
         .vanilla => .vanilla,
     };
-    const dflash2_dir: ?[]const u8 = if (opts.draft_mode == .dflash2 or opts.draft_mode == .cascade)
-        (opts.dflash2_model_path orelse DEFAULT_DFLASH2_DIR)
+    const dflash2_dir: ?[]const u8 = if (opts.dflash2_model_path != null)
+        opts.dflash2_model_path
+    else if (hdr.hasDrafter())
+        null
+    else if (opts.draft_mode == .dflash2 or opts.draft_mode == .cascade)
+        DEFAULT_DFLASH2_DIR
     else
-        opts.dflash2_model_path;
+        null;
 
     var engine = try serve.Q38pServeEngine.initFromPath(alloc, io, &device, &photon_kernels, opts.model_path, .{
         .mode = q38p_mode,
         .draft_mode = opts.draft_mode,
+        .draft_mode_explicit = opts.draft_mode_explicit,
         .dflash2_dir = dflash2_dir,
         .draft_k = opts.draft_k,
         .max_context_tokens = effective_max_ctx,
@@ -2533,6 +2596,7 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .prefill_w8a8 = opts.prefill_w8a8,
         .kv_precision = effective_kv_quant,
         .verify_checksum = !opts.skip_checksum,
+        .load_vision = true,
     });
     defer engine.deinit();
 
@@ -2566,7 +2630,7 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (arch=qwen38-hybrid-photon, model={s}, qwen38_mode={s}, quant={s}, max_context={d}, prefill_chunk={d}, prefill_w8a8={}, draft_mode={s}, kv_quant={s}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (arch=qwen38-hybrid-photon, model={s}, qwen38_mode={s}, quant={s}, max_context={d}, prefill_chunk={d}, prefill_w8a8={}, draft_mode={s}, vision={}, embedded_drafter={}, kv_quant={s}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -2576,7 +2640,9 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             effective_max_ctx,
             effective_prefill_chunk,
             engine.w8a8Active(),
-            opts.draft_mode.name(),
+            engine.draftMode().name(),
+            engine.hasVision(),
+            engine.hasEmbeddedDrafter(),
             engine.kvQuantName(),
             driver_mib,
             weights_mib,
@@ -2704,8 +2770,18 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
     defer int8_kernels.deinit();
 
     try out.print(
-        "Converting Qwen3.8/Qwen3.5 checkpoint -> canonical RFRT v1 (qwen38-hybrid-photon, hint8_b256):\n  teacher_dir={s}\n  out={s}\n  calib_tokens={d} coarse_layers={d} swa_window={d} embed_f16={} gptq={}\n",
-        .{ opts.teacher_dir, opts.out_path, opts.calib_tokens, opts.coarse_layers, opts.swa_window, opts.embed_f16, opts.use_gptq },
+        "Converting Qwen3.8/Qwen3.5 checkpoint -> canonical RFRT v1 (qwen38-hybrid-photon, hint8_b256):\n  teacher_dir={s}\n  out={s}\n  calib_tokens={d} coarse_layers={d} swa_window={d} embed_f16={} include_vision={} draft_dir={s} gptq={}\n",
+        .{
+            opts.teacher_dir,
+            opts.out_path,
+            opts.calib_tokens,
+            opts.coarse_layers,
+            opts.swa_window,
+            opts.embed_f16,
+            opts.include_vision,
+            opts.draft_dir orelse "<none>",
+            opts.use_gptq,
+        },
     );
     try out.flush();
 
@@ -2724,13 +2800,15 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
             .swa_window = opts.swa_window,
             .embed_f16 = opts.embed_f16,
             .include_coarse_enc_layers = opts.include_coarse_enc_layers,
+            .include_vision = opts.include_vision,
+            .draft_dir = opts.draft_dir,
             .use_gptq = opts.use_gptq,
         },
     );
 
     const hex = std.fmt.bytesToHex(rep.sha256, .lower);
     try out.print(
-        "RFRT v1 (qwen38-hybrid-photon) conversion complete:\n  file_bytes={d} ({d:.2} GiB) tensors={d} hint8={} gptq={} has_mtp={} embed_f16={}\n  calib_ms={d:.1} quant_write_ms={d:.1} total_ms={d:.1} peak_gpu_mib={d:.1}\n  selected_coarse_layers=[",
+        "RFRT v1 (qwen38-hybrid-photon) conversion complete:\n  file_bytes={d} ({d:.2} GiB) tensors={d} hint8={} gptq={} has_mtp={} embed_f16={}\n  embedded_vision={} vision_tensors={d} vision_bytes={d}\n  embedded_drafter={} drafter_tensors={d} drafter_bytes={d}\n  calib_ms={d:.1} quant_write_ms={d:.1} total_ms={d:.1} peak_gpu_mib={d:.1}\n  selected_coarse_layers=[",
         .{
             rep.file_bytes,
             @as(f64, @floatFromInt(rep.file_bytes)) / (1024.0 * 1024.0 * 1024.0),
@@ -2739,6 +2817,12 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
             rep.use_gptq,
             rep.has_mtp,
             rep.embed_f16,
+            rep.embedded_vision,
+            rep.vision_tensors,
+            rep.vision_bytes,
+            rep.embedded_drafter,
+            rep.drafter_tensors,
+            rep.drafter_bytes,
             rep.calib_ms,
             rep.quant_write_ms,
             rep.total_ms,
@@ -2782,11 +2866,22 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
     defer int8_kernels.deinit();
 
+    const cli_images = opts.images();
+    const external_df_dir: ?[]const u8 = opts.dflash2_dir orelse
+        (if (opts.draft_mode != .external) opts.draft_model_path else null);
+    const want_embedded_drafter = (external_df_dir == null) and
+        (if (opts.draft_mode_explicit)
+            (opts.draft_mode == .dflash2 or opts.draft_mode == .cascade)
+        else
+            (opts.draft_mode == .none or opts.draft_mode == .dflash2 or opts.draft_mode == .cascade));
+
     const load_t0 = metal.profiler.hostTimeNs();
     var loaded = try qwen38.loadQ38pToMetal(alloc, io, &device, opts.model_path, .{
         .verify_checksum = !opts.skip_checksum,
         .load_hybrid_coarse = (opts.mode == .photon),
         .load_mtp = (opts.draft_mode == .mtp),
+        .load_vision = (cli_images.len > 0),
+        .load_drafter = want_embedded_drafter,
     });
     defer loaded.deinit();
     if (opts.rope_yarn_factor > 1.0) {
@@ -2797,8 +2892,127 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     }
     const load_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| load_t0)) / 1_000_000.0;
 
-    const max_verify: usize = if (opts.draft_mode == .suffix or opts.draft_mode == .cascade) 16 else 8;
-    const max_seq = @max(opts.max_context, prompt_ids.len + opts.max_tokens + 16);
+    const effective_draft_mode: Qwen38DraftMode = if (!opts.draft_mode_explicit and opts.draft_mode == .none and
+        (loaded.dflash2_weights != null or external_df_dir != null))
+        .cascade
+    else
+        opts.draft_mode;
+
+    // Optional multimodal image preprocessing & Metal GPU encoding for `--image`.
+    var encoded_imgs: std.ArrayList(qwen38.EncodedImageResult) = .empty;
+    defer {
+        for (encoded_imgs.items) |*ei| ei.deinit();
+        encoded_imgs.deinit(alloc);
+    }
+    var img_spans: std.ArrayList(qwen38.gdn_cpu.MultimodalImageSpan) = .empty;
+    defer img_spans.deinit(alloc);
+    var mm_expanded: ?qwen38.gdn_cpu.ExpandedMultimodalPrompt = null;
+    defer if (mm_expanded) |*mm| mm.deinit();
+    var prepended_prompt: ?[]u32 = null;
+    defer if (prepended_prompt) |pp| alloc.free(pp);
+
+    if (cli_images.len > 0) {
+        if (!loaded.header.hasVision() or loaded.vision_weights == null) {
+            try out.print("Error: checkpoint '{s}' does not contain an embedded vision tower (required for --image)\n", .{opts.model_path});
+            try out.flush();
+            return error.InvalidArgument;
+        }
+        const cfg = &loaded.weights.config;
+        var vis_kernels = try qwen38.Qwen38VisionKernelLib.init(&device);
+        defer vis_kernels.deinit();
+
+        const resize_opts: qwen38.SmartResizeOptions = if (cfg.vision.num_position_embeddings > 0 and cfg.vision.num_position_embeddings < 256) blk: {
+            const factor = cfg.vision.spatialFactor();
+            const grid_side = std.math.sqrt(cfg.vision.num_position_embeddings);
+            const max_side = @max(factor, grid_side * cfg.vision.patch_size);
+            break :blk .{
+                .min_pixels = factor * factor,
+                .max_pixels = @min(qwen38.vision.DEFAULT_MAX_PIXELS, max_side * max_side),
+            };
+        } else .{};
+
+        try encoded_imgs.ensureTotalCapacity(alloc, cli_images.len);
+        try img_spans.ensureTotalCapacity(alloc, cli_images.len);
+
+        const vis_t0 = metal.profiler.hostTimeNs();
+        var total_merged_tokens: usize = 0;
+        for (cli_images) |img_path| {
+            var pre = try qwen38.vision.preprocessImageFileForQwen38(alloc, img_path, cfg.vision, resize_opts);
+            defer pre.deinit();
+            var enc = try qwen38.vision.encodePatchesMetal(
+                alloc,
+                &device,
+                &photon_kernels,
+                &vis_kernels,
+                &loaded.vision_weights.?,
+                &pre,
+            );
+            errdefer enc.deinit();
+            total_merged_tokens += enc.num_tokens;
+            encoded_imgs.appendAssumeCapacity(enc);
+            const stored = &encoded_imgs.items[encoded_imgs.items.len - 1];
+            img_spans.appendAssumeCapacity(.{
+                .embeddings = stored.embeddings,
+                .grid_t = stored.grid_t,
+                .grid_h_merged = stored.grid_h_merged,
+                .grid_w_merged = stored.grid_w_merged,
+            });
+        }
+        const vis_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| vis_t0)) / 1_000_000.0;
+        try out.print("[vision] images={d} merged_tokens={d} encode_ms={d:.1}\n", .{
+            cli_images.len,
+            total_merged_tokens,
+            vis_ms,
+        });
+        try out.flush();
+
+        var placeholder_count: usize = 0;
+        for (prompt_ids) |tid| {
+            if (tid == cfg.image_token_id) placeholder_count += 1;
+        }
+        const raw_mm_prompt: []const u32 = if (placeholder_count == 0) blk: {
+            const use_delims = cfg.vision_start_token_id < cfg.vocab_size and
+                cfg.vision_end_token_id < cfg.vocab_size and
+                (cfg.vision_start_token_id != 0 or cfg.vision_end_token_id != 0);
+            const per_img: usize = if (use_delims) 3 else 1;
+            const buf = try alloc.alloc(u32, cli_images.len * per_img + prompt_ids.len);
+            prepended_prompt = buf;
+            var pos: usize = 0;
+            for (0..cli_images.len) |_| {
+                if (use_delims) {
+                    buf[pos] = cfg.vision_start_token_id;
+                    buf[pos + 1] = cfg.image_token_id;
+                    buf[pos + 2] = cfg.vision_end_token_id;
+                    pos += 3;
+                } else {
+                    buf[pos] = cfg.image_token_id;
+                    pos += 1;
+                }
+            }
+            @memcpy(buf[pos..], prompt_ids);
+            break :blk buf;
+        } else if (placeholder_count == cli_images.len)
+            prompt_ids
+        else {
+            try out.print("Error: prompt contains {d} <|image_pad|> tokens but {d} --image arguments were provided\n", .{
+                placeholder_count,
+                cli_images.len,
+            });
+            try out.flush();
+            return error.InvalidArgument;
+        };
+
+        mm_expanded = try qwen38.gdn_cpu.expandMultimodalTokens(
+            alloc,
+            raw_mm_prompt,
+            cfg.image_token_id,
+            img_spans.items,
+        );
+    }
+
+    const effective_prompt_len: usize = if (mm_expanded) |*mm| mm.tokens.len else prompt_ids.len;
+    const max_verify: usize = if (effective_draft_mode == .suffix or effective_draft_mode == .cascade) 16 else 8;
+    const max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     const sampling = try opts.samplingConfig();
 
     const vanilla_kv_prec: metal.KvPrecision = if (opts.kv_quant == .f32) .f32 else .i8;
@@ -2867,7 +3081,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     var dflash2_sess: ?qwen38.dflash2.DFlash2MetalSession = null;
     defer if (dflash2_sess) |*ds| ds.deinit();
 
-    const drafter: qwen38.Qwen38Drafter = switch (opts.draft_mode) {
+    const drafter: qwen38.Qwen38Drafter = switch (effective_draft_mode) {
         .none => .none,
         .mtp => blk: {
             const mw = &(loaded.mtp_weights orelse return error.InvalidArgument);
@@ -2888,6 +3102,8 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 .verify_checksum = !opts.skip_checksum,
                 .load_hybrid_coarse = false,
                 .load_mtp = false,
+                .load_vision = false,
+                .load_drafter = false,
             });
             draft_metal_sess = try qwen38.Qwen38MetalSession.init(
                 alloc,
@@ -2912,9 +3128,16 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
             break :blk .{ .suffix = &suffix_drafter.? };
         },
         .dflash2 => blk: {
-            const df_dir = opts.dflash2_dir orelse DEFAULT_DFLASH2_DIR;
             dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
-            dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+            const df_w_ptr: *const qwen38.dflash2.DFlash2MetalWeights = if (external_df_dir) |df_dir| wblk: {
+                dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+                break :wblk &dflash2_weights.?;
+            } else if (loaded.dflash2_weights) |*emb|
+                emb
+            else wblk: {
+                dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, DEFAULT_DFLASH2_DIR, .i8, .private);
+                break :wblk &dflash2_weights.?;
+            };
             dflash2_sess = try qwen38.dflash2.DFlash2MetalSession.init(
                 alloc,
                 &device,
@@ -2922,16 +3145,23 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 &qwen38_kernels,
                 &int8_kernels,
                 &dflash2_kernels.?,
-                &dflash2_weights.?,
+                df_w_ptr,
                 .{ .max_ctx_chunk = 64 },
             );
             break :blk .{ .dflash2 = &dflash2_sess.? };
         },
         .cascade => blk: {
-            const df_dir = opts.dflash2_dir orelse DEFAULT_DFLASH2_DIR;
             suffix_drafter = try generation.AdaptiveSuffixDrafter.init(alloc, .{});
             dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
-            dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+            const df_w_ptr: *const qwen38.dflash2.DFlash2MetalWeights = if (external_df_dir) |df_dir| wblk: {
+                dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, df_dir, .i8, .private);
+                break :wblk &dflash2_weights.?;
+            } else if (loaded.dflash2_weights) |*emb|
+                emb
+            else wblk: {
+                dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(alloc, io, &device, DEFAULT_DFLASH2_DIR, .i8, .private);
+                break :wblk &dflash2_weights.?;
+            };
             dflash2_sess = try qwen38.dflash2.DFlash2MetalSession.init(
                 alloc,
                 &device,
@@ -2939,7 +3169,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 &qwen38_kernels,
                 &int8_kernels,
                 &dflash2_kernels.?,
-                &dflash2_weights.?,
+                df_w_ptr,
                 .{ .max_ctx_chunk = 64 },
             );
             break :blk .{ .cascade = .{
@@ -2957,6 +3187,8 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         .eos_token_id = eos_id,
         .ignore_eos = opts.ignore_eos,
         .sampling = sampling,
+        .multimodal_prompt = if (mm_expanded) |*mm| mm else null,
+        .multimodal_images = img_spans.items,
     });
     defer res.deinit();
 
@@ -2967,7 +3199,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     if (opts.stats) {
         const ttft_ms = @as(f64, @floatFromInt(res.ttft_ns)) / 1_000_000.0;
         const prefill_tok_s = if (res.prefill_ns > 0)
-            (@as(f64, @floatFromInt(prompt_ids.len)) * 1_000_000_000.0) / @as(f64, @floatFromInt(res.prefill_ns))
+            (@as(f64, @floatFromInt(effective_prompt_len)) * 1_000_000_000.0) / @as(f64, @floatFromInt(res.prefill_ns))
         else
             0.0;
         const driver_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
@@ -2983,10 +3215,10 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 opts.recall_top_k,
                 kv_name,
                 loaded.weights.config.rope_yarn_factor,
-                opts.draft_mode.name(),
+                effective_draft_mode.name(),
                 opts.draft_k,
                 load_ms,
-                prompt_ids.len,
+                effective_prompt_len,
                 res.stats.total_emitted,
                 res.stats.steps,
                 ttft_ms,

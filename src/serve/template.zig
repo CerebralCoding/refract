@@ -188,6 +188,13 @@ pub const ChatTemplate = struct {
         return astStmtsContainLiteral(self.compiled.stmts, "<function=");
     }
 
+    /// Walks the compiled Jinja AST to detect multimodal chat templates (such as Qwen3.8-27B /
+    /// Qwen3.5) that accept OpenAI list-typed `message.content` parts and render `<|image_pad|>`.
+    pub fn supportsMultimodalContent(self: *const ChatTemplate) bool {
+        return astStmtsContainLiteral(self.compiled.stmts, "<|image_pad|>") or
+            astStmtsContainLiteral(self.compiled.stmts, "image_url");
+    }
+
     /// Loads a chat template from an explicit `.jinja` file OR a JSON metadata file
     /// (`tokenizer_config.json` or HF model API JSON). Handles `transformers >= 5`
     /// `{% include 'chat_template.jinja' %}` pointer stubs by loading the sibling `.jinja`.
@@ -616,19 +623,35 @@ fn renderWithFoldedSystem(
         try appendMessageText(allocator, &folded_text, m);
     }
     const first_user = messages[sys_end];
-    if (folded_text.items.len > 0) {
-        try folded_text.appendSlice(allocator, "\n\n");
+    const keep_mm_parts = first_user.parts.len > 0 and hasImagePart(first_user.parts) and tmpl.supportsMultimodalContent();
+
+    var combined_parts: std.ArrayList(ContentPart) = .empty;
+    defer combined_parts.deinit(allocator);
+
+    if (keep_mm_parts) {
+        if (folded_text.items.len > 0) {
+            try folded_text.appendSlice(allocator, "\n\n");
+            try combined_parts.append(allocator, .{ .text = folded_text.items });
+        }
+        if (first_user.content.len > 0) {
+            try combined_parts.append(allocator, .{ .text = first_user.content });
+        }
+        try combined_parts.appendSlice(allocator, first_user.parts);
+    } else {
+        if (folded_text.items.len > 0) {
+            try folded_text.appendSlice(allocator, "\n\n");
+        }
+        try appendMessageText(allocator, &folded_text, first_user);
     }
-    try appendMessageText(allocator, &folded_text, first_user);
 
     const remaining = messages.len - sys_end;
     const adjusted = try allocator.alloc(ChatMessage, remaining);
     defer allocator.free(adjusted);
     adjusted[0] = .{
         .role = .user,
-        .content = folded_text.items,
+        .content = if (keep_mm_parts) "" else folded_text.items,
         .reasoning_content = first_user.reasoning_content,
-        .parts = &.{},
+        .parts = if (keep_mm_parts) combined_parts.items else &.{},
         .tool_calls = first_user.tool_calls,
         .tool_call_id = first_user.tool_call_id,
         .name = first_user.name,
@@ -637,6 +660,13 @@ fn renderWithFoldedSystem(
         adjusted[dst] = m;
     }
     return renderTemplateOnce(allocator, tmpl, adjusted, tools, opts);
+}
+
+fn hasImagePart(parts: []const ContentPart) bool {
+    for (parts) |part| {
+        if (part == .image_url) return true;
+    }
+    return false;
 }
 
 fn appendMessageText(allocator: std.mem.Allocator, out: *std.ArrayList(u8), msg: ChatMessage) std.mem.Allocator.Error!void {
@@ -681,9 +711,43 @@ fn renderTemplateOnce(
 
         try md.putStr(ca, "role", .{ .string = jinja.JString.fromLiteral(msg.role.name()) });
 
-        var content_buf: std.ArrayList(u8) = .empty;
-        try appendMessageText(ca, &content_buf, msg);
-        try md.putStr(ca, "content", .{ .string = jinja.JString.fromOrigin(content_buf.items, msg_origin) });
+        if (msg.parts.len > 0 and hasImagePart(msg.parts) and tmpl.supportsMultimodalContent()) {
+            const part_list = try ca.create(jinja.JList);
+            part_list.* = .{};
+            if (msg.content.len > 0) {
+                const td = try ca.create(jinja.JDict);
+                td.* = .{};
+                try td.putStr(ca, "type", .{ .string = jinja.JString.fromLiteral("text") });
+                try td.putStr(ca, "text", .{ .string = jinja.JString.fromOrigin(msg.content, msg_origin) });
+                try part_list.items.append(ca, .{ .dict = td });
+            }
+            for (msg.parts) |part| {
+                switch (part) {
+                    .text => |t| {
+                        const td = try ca.create(jinja.JDict);
+                        td.* = .{};
+                        try td.putStr(ca, "type", .{ .string = jinja.JString.fromLiteral("text") });
+                        try td.putStr(ca, "text", .{ .string = jinja.JString.fromOrigin(t, msg_origin) });
+                        try part_list.items.append(ca, .{ .dict = td });
+                    },
+                    .image_url => |uri| {
+                        const id = try ca.create(jinja.JDict);
+                        id.* = .{};
+                        try id.putStr(ca, "type", .{ .string = jinja.JString.fromLiteral("image_url") });
+                        const url_dict = try ca.create(jinja.JDict);
+                        url_dict.* = .{};
+                        try url_dict.putStr(ca, "url", .{ .string = jinja.JString.fromOrigin(uri, msg_origin) });
+                        try id.putStr(ca, "image_url", .{ .dict = url_dict });
+                        try part_list.items.append(ca, .{ .dict = id });
+                    },
+                }
+            }
+            try md.putStr(ca, "content", .{ .list = part_list });
+        } else {
+            var content_buf: std.ArrayList(u8) = .empty;
+            try appendMessageText(ca, &content_buf, msg);
+            try md.putStr(ca, "content", .{ .string = jinja.JString.fromOrigin(content_buf.items, msg_origin) });
+        }
 
         if (msg.reasoning_content) |rc| {
             try md.putStr(ca, "reasoning_content", .{ .string = jinja.JString.fromOrigin(rc, msg_origin) });

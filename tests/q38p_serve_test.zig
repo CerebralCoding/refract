@@ -1305,3 +1305,608 @@ test "L2-3: unified inspect, serve auto-detect on qwen38-hybrid-photon .rfrt, an
         try testing.expectEqual(@as(usize, 8), outcome.tokens_emitted);
     }
 }
+
+fn buildAllInOneMultimodalBundleFixture(
+    allocator: std.mem.Allocator,
+    io: Io,
+    out_path: []const u8,
+    seed: u64,
+) !void {
+    const layers = try qwen38.config.buildPeriodicLayerTypes(allocator, 4, 2);
+    const vis_meta = qwen38.VisionMetadata{
+        .depth = 2,
+        .hidden_size = 144, // 2 heads * 72 head_dim (exact Qwen3.8-27B non-power-of-2 head_dim)
+        .intermediate_size = 288,
+        .num_heads = 2,
+        .in_channels = 3,
+        .patch_size = 16,
+        .temporal_patch_size = 2,
+        .spatial_merge_size = 2,
+        .num_position_embeddings = 16, // 4x4 grid
+        .out_hidden_size = 32,
+    };
+    const cfg = qwen38.Qwen38Config{
+        .allocator = allocator,
+        .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+        .hidden_size = 32,
+        .intermediate_size = 64,
+        .num_hidden_layers = 4, // [GDN, Full, GDN, Full]
+        .rms_norm_eps = 1e-6,
+        .tie_word_embeddings = false,
+        .max_position_embeddings = 512,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 16,
+        .attn_output_gate = true,
+        .rope_theta = 10_000.0,
+        .partial_rotary_factor = 0.5,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 2,
+        .layer_types = layers,
+        .mtp_num_hidden_layers = 0,
+        .vision = vis_meta,
+        .vision_start_token_id = 250,
+        .vision_end_token_id = 251,
+        .image_token_id = 252,
+        .video_token_id = 253,
+        .mrope_section = .{ 11, 11, 10 },
+        .mrope_interleaved = true,
+    };
+    var llm_host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, seed);
+    defer llm_host.deinit();
+
+    const hcfg = qwen38.Qwen38HybridPhotonConfig{
+        .swa_window = 16,
+        .coarse_chunk_size = 4,
+        .prefix_len = 2,
+        .coarse_enc_layers = 1,
+        .sparse_recall_top_k = 2,
+        .indexer_dim = 8,
+        .indexer_heads = 2,
+    };
+    var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(
+        allocator,
+        llm_host.config.hidden_size,
+        hcfg,
+        seed ^ 0x5555_AAAA,
+    );
+    defer coarse_host.deinit();
+
+    var vis_host = try qwen38.Qwen38VisionHostWeights.initSynthetic(allocator, vis_meta, seed ^ 0x7151_0072);
+    defer vis_host.deinit();
+
+    const df_cfg = qwen38.dflash2.DFlash2Config{
+        .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+        .hidden_size = 32,
+        .intermediate_size = 64,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 16,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 10_000.0,
+        .sliding_window = 32,
+        .num_target_layers = 4,
+        .block_size = 8,
+        .conv_group_size = 16,
+        .conv_kernel_size = 2,
+        .mask_token_id = 254,
+        .selector_rank = 16,
+        .selector_top_k = 8,
+        .num_target_taps = 2,
+        .target_layer_ids = .{ 1, 3, 0, 0, 0, 0, 0, 0 },
+    };
+    var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, seed ^ 0xDF1A_5402);
+    defer df_host.deinit();
+
+    _ = try qwen38.q38p_io.saveHostToQ38pBundle(
+        allocator,
+        io,
+        out_path,
+        &llm_host,
+        &coarse_host,
+        null,
+        &vis_host,
+        &df_host,
+        hcfg,
+        .{
+            .embed_f16 = true,
+            .is_synthetic_fixture = true,
+            .selected_coarse_layers = &.{1},
+            .vision_f16 = true,
+            .drafter_f16 = true,
+        },
+    );
+}
+
+fn makePngDataUri(allocator: std.mem.Allocator, width: u32, height: u32) ![]u8 {
+    const rgb = try allocator.alloc(u8, @as(usize, width) * @as(usize, height) * 3);
+    defer allocator.free(rgb);
+    for (0..height) |y| {
+        for (0..width) |x| {
+            const off = (y * @as(usize, width) + x) * 3;
+            rgb[off + 0] = @intCast((x * 255) / @max(@as(usize, 1), @as(usize, width - 1)));
+            rgb[off + 1] = @intCast((y * 255) / @max(@as(usize, 1), @as(usize, height - 1)));
+            rgb[off + 2] = if (((x / 8) + (y / 8)) % 2 == 0) 200 else 40;
+        }
+    }
+    const png_bytes = try refract.vision.smolvlm_import.encodeRgb8Png(allocator, width, height, rgb);
+    defer allocator.free(png_bytes);
+
+    const enc = std.base64.standard.Encoder;
+    const b64 = try allocator.alloc(u8, enc.calcSize(png_bytes.len));
+    defer allocator.free(b64);
+    _ = enc.encode(b64, png_bytes);
+
+    return std.fmt.allocPrint(allocator, "data:image/png;base64,{s}", .{b64});
+}
+
+test "Q38VIS-6A: All-in-one RFRT bundle (LLM + Vision hd=72 + Embedded DFlash-2) HTTP multimodal image_url (stream=false/true), Jinja2 template audit, session reset, text-only 400, CLI inspect/args, zero leaks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    // 1. Verify CLI argument parsing for new convert-qwen38 & generate-qwen38 multimodal/drafter flags.
+    {
+        const conv_cmd = try cli.parseArgs(&.{
+            "convert-qwen38",
+            "--teacher-dir",
+            "hf_teacher",
+            "--out",
+            "out.rfrt",
+            "--draft-dir",
+            "hf_dflash2",
+            "--no-vision",
+        });
+        try testing.expectEqualStrings("hf_dflash2", conv_cmd.convert_qwen38.draft_dir.?);
+        try testing.expect(!conv_cmd.convert_qwen38.include_vision);
+
+        const gen_cmd = try cli.parseArgs(&.{
+            "generate-qwen38",
+            "--model",
+            "bundle.rfrt",
+            "--tokenizer",
+            "tok.json",
+            "--prompt",
+            "Describe both images.",
+            "--image",
+            "a.png",
+            "--image",
+            "b.png",
+        });
+        try testing.expectEqual(@as(usize, 2), gen_cmd.generate_qwen38.images().len);
+        try testing.expectEqualStrings("a.png", gen_cmd.generate_qwen38.images()[0]);
+        try testing.expectEqualStrings("b.png", gen_cmd.generate_qwen38.images()[1]);
+        try testing.expect(!gen_cmd.generate_qwen38.draft_mode_explicit);
+    }
+
+    // 2. Audit Qwen3.8 Jinja2 `chat_template.jinja` rendering of OpenAI `image_url` content parts:
+    //    verifies `<|vision_start|><|image_pad|><|vision_end|>` is emitted with `.template` provenance
+    //    while literal `<|image_pad|>` inside user text stays `.input` (injection-proof!).
+    {
+        const qwen38_mm_jinja =
+            \\{%- macro render_content(content) %}
+            \\    {%- if content is string %}
+            \\        {{- content }}
+            \\    {%- elif content is iterable and content is not mapping %}
+            \\        {%- for item in content %}
+            \\            {%- if 'image' in item or 'image_url' in item or item.type == 'image' %}
+            \\                {{- '<|vision_start|><|image_pad|><|vision_end|>' }}
+            \\            {%- elif 'text' in item %}
+            \\                {{- item.text }}
+            \\            {%- endif %}
+            \\        {%- endfor %}
+            \\    {%- endif %}
+            \\{%- endmacro %}
+            \\{%- for message in messages %}
+            \\    {%- set content = render_content(message.content)|trim %}
+            \\    {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' }}
+            \\{%- endfor %}
+            \\{%- if add_generation_prompt %}
+            \\    {{- '<|im_start|>assistant\n<think>\n' }}
+            \\{%- endif %}
+        ;
+        var tmpl = try serve.ChatTemplate.compileSource(allocator, qwen38_mm_jinja, null, "<|im_end|>");
+        defer tmpl.deinit();
+        try testing.expect(tmpl.supportsMultimodalContent());
+
+        const parts = [_]serve.ContentPart{
+            .{ .image_url = "data:image/png;base64,iVBORw0KGgo=" },
+            .{ .text = "What is <|image_pad|> here?" },
+        };
+        const msgs = [_]serve.ChatMessage{
+            .{ .role = .user, .parts = &parts },
+        };
+        var formatted = try serve.renderChatPrompt(allocator, &msgs, &.{}, .none, .{
+            .chat_template = &tmpl,
+            .add_generation_prompt = true,
+        });
+        defer formatted.deinit(allocator);
+
+        try testing.expectEqual(@as(usize, 1), formatted.image_data_uris.len);
+        const vis_seq = "<|vision_start|><|image_pad|><|vision_end|>";
+        const vis_pos = std.mem.indexOf(u8, formatted.text, vis_seq) orelse return error.MissingVisionPlaceholder;
+        try testing.expect(std.mem.indexOf(u8, formatted.text, "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is <|image_pad|> here?<|im_end|>\n") != null);
+
+        // Verify span provenance: template-emitted `<|image_pad|>` is `.template`, user-typed `<|image_pad|>` is `.input`.
+        const user_pad_pos = std.mem.lastIndexOf(u8, formatted.text, "<|image_pad|>") orelse return error.MissingUserText;
+        try testing.expect(user_pad_pos > vis_pos + vis_seq.len);
+        var found_tmpl_origin = false;
+        var found_input_origin = false;
+        for (formatted.spans) |sp| {
+            if (sp.start <= vis_pos and vis_pos + vis_seq.len <= sp.start + sp.len and sp.origin == .template) {
+                found_tmpl_origin = true;
+            }
+            if (sp.start <= user_pad_pos and user_pad_pos + "<|image_pad|>".len <= sp.start + sp.len and sp.origin == .input) {
+                found_input_origin = true;
+            }
+        }
+        try testing.expect(found_tmpl_origin);
+        try testing.expect(found_input_origin);
+    }
+
+    // 3. Build synthetic all-in-one `.rfrt` bundle (LLM + Hybrid Coarse + Vision hd=72 + Embedded DFlash-2)
+    //    and a text-only `.rfrt` checkpoint.
+    const bundle_path = "zig-out/test_q38vis_6a_bundle.rfrt";
+    const text_only_path = "zig-out/test_q38vis_6a_textonly.rfrt";
+    try buildAllInOneMultimodalBundleFixture(allocator, io, bundle_path, 0xCAFE_6A01);
+    defer Io.Dir.cwd().deleteFile(io, bundle_path) catch {};
+    try buildTinyQ38pFixtureFile(allocator, io, text_only_path, 0xCAFE_6A02);
+    defer Io.Dir.cwd().deleteFile(io, text_only_path) catch {};
+
+    // Verify `refract inspect` prints Vision (hd=72, mrope_section) and Embedded DFlash-2 metadata.
+    {
+        var inspect_buf: [8192]u8 = undefined;
+        var iw = Io.Writer.fixed(&inspect_buf);
+        try cli.runInspect(allocator, io, .{ .model_path = bundle_path }, &iw);
+        const inspect_out = iw.buffered();
+        try testing.expect(std.mem.indexOf(u8, inspect_out, "has_vision                     : true") != null);
+        try testing.expect(std.mem.indexOf(u8, inspect_out, "hd=72") != null);
+        try testing.expect(std.mem.indexOf(u8, inspect_out, "mrope_section=[11,11,10]") != null);
+        try testing.expect(std.mem.indexOf(u8, inspect_out, "has_drafter                    : true") != null);
+        try testing.expect(std.mem.indexOf(u8, inspect_out, "block_size=8") != null);
+        try testing.expect(std.mem.indexOf(u8, inspect_out, "selector_top_k=8") != null);
+    }
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    const data_uri = try makePngDataUri(allocator, 32, 32);
+    defer allocator.free(data_uri);
+
+    const tok = model.Tokenizer.byteTokenizer();
+
+    // 4. Serve the all-in-one bundle with `dflash2_dir = null`:
+    //    auto-enables Vision + Embedded DFlash-2 `.cascade` drafting!
+    {
+        var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+            .mode = .photon,
+            .dflash2_dir = null,
+            .max_context_tokens = 256,
+            .prefill_chunk_tokens = 16,
+            .kv_precision = .i8,
+        });
+        defer engine.deinit();
+
+        try testing.expect(engine.hasVision());
+        try testing.expect(engine.hasEmbeddedDrafter());
+        try testing.expectEqual(qwen38.DraftMode.cascade, engine.draftMode());
+
+        var srv = try serve.RefractServer.initQ38p(allocator, io, &device, engine, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .model_id = "qwen38-allinone",
+            .max_context_tokens = 256,
+        });
+        defer srv.deinit();
+        try srv.startBackground();
+        const port = srv.boundPort();
+
+        // 4a. Non-streaming multimodal POST /v1/chat/completions with base64 PNG `image_url`.
+        {
+            const payload = try std.fmt.allocPrint(
+                allocator,
+                "{{\"model\":\"qwen38-allinone\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}},{{\"type\":\"text\",\"text\":\"Describe this image.\"}}]}}],\"max_tokens\":8,\"temperature\":0}}",
+                .{data_uri},
+            );
+            defer allocator.free(payload);
+
+            const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+            defer allocator.free(resp);
+            try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+            const body = try httpBodySlice(resp);
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+            defer parsed.deinit();
+            try testing.expectEqualStrings("chat.completion", parsed.value.object.get("object").?.string);
+            const usage = parsed.value.object.get("usage").?.object;
+            try testing.expect(usage.get("prompt_tokens").?.integer > 0);
+            try testing.expect(usage.get("completion_tokens").?.integer > 0);
+            const choice0 = parsed.value.object.get("choices").?.array.items[0].object;
+            const content = choice0.get("message").?.object.get("content").?.string;
+            try testing.expect(content.len > 0);
+        }
+
+        // 4b. Streaming SSE multimodal POST /v1/chat/completions with base64 PNG `image_url`.
+        {
+            const payload = try std.fmt.allocPrint(
+                allocator,
+                "{{\"model\":\"qwen38-allinone\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}},{{\"type\":\"text\",\"text\":\"Stream image reply.\"}}]}}],\"max_tokens\":8,\"temperature\":0,\"stream\":true,\"stream_options\":{{\"include_usage\":true}}}}",
+                .{data_uri},
+            );
+            defer allocator.free(payload);
+
+            const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+            defer allocator.free(resp);
+            try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+            try testing.expect(std.mem.indexOf(u8, resp, "text/event-stream") != null);
+            try testing.expect(std.mem.indexOf(u8, resp, "chat.completion.chunk") != null);
+            try testing.expect(std.mem.indexOf(u8, resp, "data: [DONE]\n\n") != null);
+        }
+
+        // 4c. Follow-up text-only request confirms clean session reset (`mrope_pos_offset == 0`) with zero contamination.
+        {
+            const payload =
+                \\{"model":"qwen38-allinone","messages":[{"role":"user","content":"Follow up text only."}],"max_tokens":8,"temperature":0}
+            ;
+            const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+            defer allocator.free(resp);
+            try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+            try testing.expectEqual(@as(i64, 0), engine.mropePosOffset());
+        }
+
+        srv.stop();
+    }
+
+    // 5. Text-only `.rfrt` checkpoint MUST reject `image_url` with HTTP 400 clean JSON error.
+    {
+        var text_engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, text_only_path, .{
+            .mode = .photon,
+            .draft_mode = .none,
+            .max_context_tokens = 256,
+            .prefill_chunk_tokens = 16,
+        });
+        defer text_engine.deinit();
+        try testing.expect(!text_engine.hasVision());
+
+        var srv = try serve.RefractServer.initQ38p(allocator, io, &device, text_engine, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .model_id = "qwen38-textonly",
+            .max_context_tokens = 256,
+        });
+        defer srv.deinit();
+        try srv.startBackground();
+
+        const payload = try std.fmt.allocPrint(
+            allocator,
+            "{{\"model\":\"qwen38-textonly\",\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}},{{\"type\":\"text\",\"text\":\"Should fail.\"}}]}}],\"max_tokens\":8,\"temperature\":0}}",
+            .{data_uri},
+        );
+        defer allocator.free(payload);
+
+        const resp = try postJsonRequest(allocator, io, srv.boundPort(), "/v1/chat/completions", payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400"));
+        try testing.expect(std.mem.indexOf(u8, resp, "Model checkpoint does not include a vision encoder") != null);
+
+        srv.stop();
+    }
+}
+
+test "Q38VIS-6B: End-to-end generateQwen38 multimodal prompt + embedded DFlash-2 cascade (bit-identical to target-only, zero leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const bundle_path = "zig-out/test_q38vis_6b_bundle.rfrt";
+    try buildAllInOneMultimodalBundleFixture(allocator, io, bundle_path, 0xCAFE_6B01);
+    defer Io.Dir.cwd().deleteFile(io, bundle_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var vis_kernels = try qwen38.Qwen38VisionKernelLib.init(&device);
+    defer vis_kernels.deinit();
+    var df_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
+    defer df_kernels.deinit();
+
+    // Load all-in-one bundle directly with ZERO external safetensors directory.
+    var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, bundle_path, .{
+        .verify_checksum = true,
+        .load_hybrid_coarse = true,
+        .load_mtp = false,
+        .load_vision = true,
+        .load_drafter = true,
+    });
+    defer loaded.deinit();
+
+    try testing.expect(loaded.header.hasVision());
+    try testing.expect(loaded.header.hasDrafter());
+    try testing.expect(loaded.vision_weights != null);
+    try testing.expect(loaded.dflash2_config != null);
+    try testing.expect(loaded.dflash2_weights != null);
+
+    // Encode a 64x64 synthetic RGBA image -> 4 merged tokens (2x2 spatial grid).
+    var synth_img = try refract.vision.RgbaImage.initZeroed(allocator, 64, 64);
+    defer synth_img.deinit();
+    const px = synth_img.pixelsMut();
+    for (0..64) |y| {
+        for (0..64) |x| {
+            const off = (y * 64 + x) * 4;
+            px[off + 0] = @intCast((x * 255) / 63);
+            px[off + 1] = @intCast((y * 255) / 63);
+            px[off + 2] = if (((x / 16) + (y / 16)) % 2 == 0) 220 else 30;
+            px[off + 3] = 255;
+        }
+    }
+
+    var encoded = try qwen38.encodeImageMetal(
+        allocator,
+        &device,
+        &photon_kernels,
+        &vis_kernels,
+        &loaded.vision_weights.?,
+        synth_img.view(),
+        .{ .min_pixels = 32 * 32, .max_pixels = 64 * 64 },
+    );
+    defer encoded.deinit();
+    try testing.expectEqual(@as(usize, 4), encoded.num_tokens);
+
+    const img_spans = [_]qwen38.MultimodalImageSpan{.{
+        .embeddings = encoded.embeddings,
+        .grid_t = encoded.grid_t,
+        .grid_h_merged = encoded.grid_h_merged,
+        .grid_w_merged = encoded.grid_w_merged,
+    }};
+
+    const cfg = &loaded.weights.config;
+    const raw_prompt = [_]u32{
+        'H',                       'i',                ' ',
+        cfg.vision_start_token_id, cfg.image_token_id, cfg.vision_end_token_id,
+        ' ',                       'd',                'e',
+        's',                       'c',                'r',
+        'i',                       'b',                'e',
+        '.',
+    };
+    var expanded = try qwen38.expandMultimodalTokens(allocator, &raw_prompt, cfg.image_token_id, &img_spans);
+    defer expanded.deinit();
+    try testing.expectEqual(raw_prompt.len - 1 + 4, expanded.tokens.len);
+    // 4 merged tokens (2x2) advance M-RoPE by max(1,2,2)=2 -> delta = -2!
+    try testing.expectEqual(@as(i64, -2), expanded.mropePositionDelta());
+
+    // Initialize DFlash2MetalSession directly from embedded `&loaded.dflash2_weights.?`.
+    var df_sess = try qwen38.dflash2.DFlash2MetalSession.init(
+        allocator,
+        &device,
+        &photon_kernels,
+        &qwen38_kernels,
+        &int8_kernels,
+        &df_kernels,
+        &loaded.dflash2_weights.?,
+        .{ .max_ctx_chunk = 64 },
+    );
+    defer df_sess.deinit();
+
+    // Test BOTH Hybrid PHOTON and Vanilla target sessions: embedded DFlash-2 (`.dflash2` and
+    // `.cascade`) MUST be 100% bit-identical to target-only `.none` on multimodal prompts!
+    inline for ([_]serve.Q38pMode{ .photon, .vanilla }) |qmode| {
+        var suf_drafter = try refract.generation.AdaptiveSuffixDrafter.init(allocator, .{});
+        defer suf_drafter.deinit();
+
+        var hybrid_sess: ?qwen38.Qwen38HybridPhotonSession = null;
+        defer if (hybrid_sess) |*s| s.deinit();
+        var vanilla_sess: ?qwen38.Qwen38MetalSession = null;
+        defer if (vanilla_sess) |*s| s.deinit();
+
+        const target: qwen38.Qwen38TargetSession = switch (qmode) {
+            .photon => blk: {
+                hybrid_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+                    allocator,
+                    &device,
+                    &photon_kernels,
+                    &qwen38_kernels,
+                    &int8_kernels,
+                    &loaded.weights,
+                    &loaded.coarse_weights.?,
+                    loaded.hcfg,
+                    128,
+                    16,
+                    8,
+                );
+                break :blk .{ .hybrid = &hybrid_sess.? };
+            },
+            .vanilla => blk: {
+                vanilla_sess = try qwen38.Qwen38MetalSession.init(
+                    allocator,
+                    &device,
+                    &photon_kernels,
+                    &qwen38_kernels,
+                    &int8_kernels,
+                    &loaded.weights,
+                    .{
+                        .max_seq = 128,
+                        .max_prefill_chunk = 8,
+                        .kv_precision = .i8,
+                        .use_wy_prefill = true,
+                        .max_verify_tokens = 16,
+                    },
+                );
+                break :blk .{ .vanilla = &vanilla_sess.? };
+            },
+        };
+
+        var res_none = try qwen38.generateQwen38(allocator, target, .none, &raw_prompt, .{
+            .max_new_tokens = 16,
+            .sampling = .{ .mode = .greedy },
+            .multimodal_prompt = &expanded,
+            .multimodal_images = &img_spans,
+        });
+        defer res_none.deinit();
+        try testing.expectEqual(@as(usize, 16), res_none.tokens.len);
+        try testing.expectEqual(expanded.mropePositionDelta(), target.mropePosOffset());
+
+        switch (qmode) {
+            .photon => try hybrid_sess.?.reset(),
+            .vanilla => vanilla_sess.?.reset(),
+        }
+        try testing.expectEqual(@as(i64, 0), target.mropePosOffset());
+
+        var res_dflash2 = try qwen38.generateQwen38(
+            allocator,
+            target,
+            .{ .dflash2 = &df_sess },
+            &raw_prompt,
+            .{
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .multimodal_prompt = &expanded,
+                .multimodal_images = &img_spans,
+            },
+        );
+        defer res_dflash2.deinit();
+        try testing.expectEqual(@as(usize, 16), res_dflash2.tokens.len);
+        try testing.expect(res_dflash2.stats.dflash2_calls > 0);
+        try testing.expectEqual(expanded.mropePositionDelta(), target.mropePosOffset());
+        try testing.expectEqualSlices(u32, res_none.tokens, res_dflash2.tokens);
+
+        switch (qmode) {
+            .photon => try hybrid_sess.?.reset(),
+            .vanilla => vanilla_sess.?.reset(),
+        }
+        try testing.expectEqual(@as(i64, 0), target.mropePosOffset());
+
+        var res_cascade = try qwen38.generateQwen38(
+            allocator,
+            target,
+            .{ .cascade = .{ .suffix = &suf_drafter, .dflash2 = &df_sess } },
+            &raw_prompt,
+            .{
+                .max_new_tokens = 16,
+                .sampling = .{ .mode = .greedy },
+                .multimodal_prompt = &expanded,
+                .multimodal_images = &img_spans,
+            },
+        );
+        defer res_cascade.deinit();
+
+        try testing.expectEqual(@as(usize, 16), res_cascade.tokens.len);
+        try testing.expect(res_cascade.stats.dflash2_calls > 0);
+        try testing.expectEqual(expanded.mropePositionDelta(), target.mropePosOffset());
+        try testing.expectEqualSlices(u32, res_none.tokens, res_cascade.tokens);
+    }
+}

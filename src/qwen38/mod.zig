@@ -20,6 +20,11 @@ pub const LayerWeights = config.LayerWeights;
 pub const Qwen38HostWeights = config.Qwen38HostWeights;
 pub const MtpHostWeights = config.MtpHostWeights;
 
+pub const MultimodalError = gdn_cpu.MultimodalError;
+pub const MultimodalImageSpan = gdn_cpu.MultimodalImageSpan;
+pub const ImageTokenSpan = gdn_cpu.ImageTokenSpan;
+pub const ExpandedMultimodalPrompt = gdn_cpu.ExpandedMultimodalPrompt;
+pub const expandMultimodalTokens = gdn_cpu.expandMultimodalTokens;
 pub const Qwen38CpuSession = gdn_cpu.Qwen38CpuSession;
 pub const argmaxF32 = gdn_cpu.argmaxF32;
 pub const applyPartialRopeInPlace = gdn_cpu.applyPartialRopeInPlace;

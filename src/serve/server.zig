@@ -7,6 +7,7 @@ const model = @import("../model/mod.zig");
 const generation = @import("../generation/mod.zig");
 const scheduler_mod = @import("../scheduler/mod.zig");
 const vision = @import("../vision/mod.zig");
+const qwen38 = @import("../qwen38/mod.zig");
 const template = @import("template.zig");
 const tool_parser = @import("tool_parser.zig");
 const json_mask = @import("json_mask.zig");
@@ -107,6 +108,7 @@ const GenerationJob = struct {
     // Optional decoded multimodal image tensors + segments owned by this job.
     image_tensors: []core.HostTensor = &.{},
     multimodal_segments: []vision.PromptSegment = &.{},
+    q38p_images: []qwen38.PreprocessedImage = &.{},
 
     // Synchronization between HTTP connection handler (consumer) and GPU worker (producer).
     mutex: Io.Mutex = .init,
@@ -139,6 +141,8 @@ const GenerationJob = struct {
         if (self.multimodal_segments.len > 0) self.allocator.free(self.multimodal_segments);
         for (self.image_tensors) |*t| t.deinit();
         if (self.image_tensors.len > 0) self.allocator.free(self.image_tensors);
+        for (self.q38p_images) |*qi| qi.deinit();
+        if (self.q38p_images.len > 0) self.allocator.free(self.q38p_images);
         if (self.prompt.len > 0) self.allocator.free(self.prompt);
         self.tokens.deinit(self.allocator);
     }
@@ -2155,7 +2159,7 @@ pub const RefractServer = struct {
         defer formatted.deinit(self.allocator);
 
         // Span-provenance tokenization: untrusted user/tool content can NEVER inject special control tokens!
-        const prompt_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
+        var prompt_ids = self.tokenizer.encodeWithSpans(self.allocator, formatted.text, formatted.spans, .{}) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize formatted chat prompt");
         };
         var prompt_transferred = false;
@@ -2169,51 +2173,126 @@ pub const RefractServer = struct {
         }
         var segments: std.ArrayList(vision.PromptSegment) = .empty;
         defer segments.deinit(self.allocator);
+        var q38p_imgs: std.ArrayList(qwen38.PreprocessedImage) = .empty;
+        defer {
+            for (q38p_imgs.items) |*qi| qi.deinit();
+            q38p_imgs.deinit(self.allocator);
+        }
         var extra_visual_ctx: usize = 0;
 
         if (formatted.image_data_uris.len > 0) {
-            const rfrt = switch (self.backend) {
-                .rfrt => |r| r,
-                .q38p => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model does not support multimodal image inputs"),
-            };
-            const vw = if (rfrt.weights.vision_tower_group) |*vg| vg else {
-                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model does not support multimodal image inputs");
-            };
-            const vh = &vw.config;
-            const vtok_per_img: usize = @intCast(vh.numVisualTokens() catch {
-                return self.sendErrorJson(request, .internal_server_error, "server_error", "Invalid vision config");
-            });
-            const inj_lvl: usize = @intCast(vh.injection_level.resolve(@intCast(rfrt.weights.config.num_levels)) catch {
-                return self.sendErrorJson(request, .internal_server_error, "server_error", "Invalid vision injection level");
-            });
-            var inj_stride: usize = 1;
-            for (0..inj_lvl) |lvl| inj_stride *= rfrt.weights.config.chunk_sizes[lvl];
+            switch (self.backend) {
+                .rfrt => |rfrt| {
+                    const vw = if (rfrt.weights.vision_tower_group) |*vg| vg else {
+                        return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model does not support multimodal image inputs");
+                    };
+                    const vh = &vw.config;
+                    const vtok_per_img: usize = @intCast(vh.numVisualTokens() catch {
+                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Invalid vision config");
+                    });
+                    const inj_lvl: usize = @intCast(vh.injection_level.resolve(@intCast(rfrt.weights.config.num_levels)) catch {
+                        return self.sendErrorJson(request, .internal_server_error, "server_error", "Invalid vision injection level");
+                    });
+                    var inj_stride: usize = 1;
+                    for (0..inj_lvl) |lvl| inj_stride *= rfrt.weights.config.chunk_sizes[lvl];
 
-            for (formatted.image_data_uris) |uri| {
-                const raw_img = template.decodeBase64DataUri(self.allocator, uri) catch {
-                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported image_url (expected base64 data URI)");
-                };
-                defer self.allocator.free(raw_img);
+                    for (formatted.image_data_uris) |uri| {
+                        const raw_img = template.decodeBase64DataUri(self.allocator, uri) catch {
+                            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported image_url (expected base64 data URI)");
+                        };
+                        defer self.allocator.free(raw_img);
 
-                var rgba = vision.decodeMemory(raw_img, vision.image_io.DEFAULT_MAX_DIM) catch {
-                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to decode base64 image via Apple ImageIO");
-                };
-                defer rgba.deinit();
+                        var rgba = vision.decodeMemory(raw_img, vision.image_io.DEFAULT_MAX_DIM) catch {
+                            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to decode base64 image via Apple ImageIO");
+                        };
+                        defer rgba.deinit();
 
-                var resized = vision.resizeRgba8Bilinear(self.allocator, rgba.view(), vh.image_size, vh.image_size) catch {
-                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to resize image");
-                };
-                defer resized.deinit();
+                        var resized = vision.resizeRgba8Bilinear(self.allocator, rgba.view(), vh.image_size, vh.image_size) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to resize image");
+                        };
+                        defer resized.deinit();
 
-                var norm = vision.normalizeToPlanarChw(self.allocator, resized.view(), vh.image_mean, vh.image_std) catch {
-                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to normalize image");
-                };
-                img_tensors.append(self.allocator, norm) catch {
-                    norm.deinit();
-                    return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
-                };
+                        var norm = vision.normalizeToPlanarChw(self.allocator, resized.view(), vh.image_mean, vh.image_std) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Failed to normalize image");
+                        };
+                        img_tensors.append(self.allocator, norm) catch {
+                            norm.deinit();
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                    }
+                    extra_visual_ctx = formatted.image_data_uris.len * vtok_per_img * inj_stride;
+                },
+                .q38p => |eng| {
+                    if (!eng.hasVision()) {
+                        return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model checkpoint does not include a vision encoder");
+                    }
+                    const vis_meta = eng.visionConfig().?;
+                    const resize_opts = eng.smartResizeOptions();
+                    const cfg = eng.modelConfig();
+
+                    var total_vis_tokens: usize = 0;
+                    for (formatted.image_data_uris) |uri| {
+                        const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+                        var pre: qwen38.PreprocessedImage = undefined;
+                        if (trimmed.len >= 5 and std.ascii.startsWithIgnoreCase(trimmed, "data:")) {
+                            const raw_img = template.decodeBase64DataUri(self.allocator, trimmed) catch {
+                                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported image_url (expected base64 data URI)");
+                            };
+                            defer self.allocator.free(raw_img);
+                            pre = qwen38.preprocessImageBytesForQwen38(self.allocator, raw_img, vis_meta, resize_opts) catch {
+                                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to decode base64 image via Apple ImageIO");
+                            };
+                        } else if (trimmed.len > 0 and trimmed[0] == '/') {
+                            pre = qwen38.preprocessImageFileForQwen38(self.allocator, trimmed, vis_meta, resize_opts) catch {
+                                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to decode local image path via Apple ImageIO");
+                            };
+                        } else {
+                            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported image_url (expected base64 data URI or local image path)");
+                        }
+                        total_vis_tokens += pre.num_tokens;
+                        q38p_imgs.append(self.allocator, pre) catch {
+                            pre.deinit();
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                    }
+
+                    // Verify `<|image_pad|>` placeholders rendered by the Jinja2 template (or prepend cleanly
+                    // when serving without a multimodal chat template, e.g. ChatML fallback).
+                    var placeholder_count: usize = 0;
+                    for (prompt_ids) |tid| {
+                        if (tid == cfg.image_token_id) placeholder_count += 1;
+                    }
+                    if (placeholder_count == 0) {
+                        const use_vis_delims = cfg.vision_start_token_id < cfg.vocab_size and
+                            cfg.vision_end_token_id < cfg.vocab_size and
+                            (cfg.vision_start_token_id != 0 or cfg.vision_end_token_id != 0);
+                        const per_img_markers: usize = if (use_vis_delims) 3 else 1;
+                        const prefix_len = q38p_imgs.items.len * per_img_markers;
+                        const new_prompt = self.allocator.alloc(u32, prefix_len + prompt_ids.len) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        var pos: usize = 0;
+                        for (0..q38p_imgs.items.len) |_| {
+                            if (use_vis_delims) {
+                                new_prompt[pos] = cfg.vision_start_token_id;
+                                new_prompt[pos + 1] = cfg.image_token_id;
+                                new_prompt[pos + 2] = cfg.vision_end_token_id;
+                                pos += 3;
+                            } else {
+                                new_prompt[pos] = cfg.image_token_id;
+                                pos += 1;
+                            }
+                        }
+                        @memcpy(new_prompt[pos..], prompt_ids);
+                        self.allocator.free(prompt_ids);
+                        prompt_ids = new_prompt;
+                    } else if (placeholder_count != q38p_imgs.items.len) {
+                        return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Image count does not match <|image_pad|> placeholders in prompt");
+                    }
+
+                    extra_visual_ctx = total_vis_tokens -| q38p_imgs.items.len;
+                },
             }
-            extra_visual_ctx = formatted.image_data_uris.len * vtok_per_img * inj_stride;
         }
 
         const total_prompt_len = prompt_ids.len + extra_visual_ctx;
@@ -2250,6 +2329,15 @@ pub const RefractServer = struct {
         };
         var segs_transferred = false;
         defer if (!segs_transferred and owned_segments.len > 0) self.allocator.free(owned_segments);
+
+        const owned_q38p_imgs = q38p_imgs.toOwnedSlice(self.allocator) catch {
+            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+        };
+        var q38p_imgs_transferred = false;
+        defer if (!q38p_imgs_transferred) {
+            for (owned_q38p_imgs) |*qi| qi.deinit();
+            if (owned_q38p_imgs.len > 0) self.allocator.free(owned_q38p_imgs);
+        };
 
         // Configure optional constrained JSON / JSON Schema / tool-call logit mask.
         const parse_tools_enabled = tools.len > 0 and tool_choice != .none;
@@ -2410,6 +2498,7 @@ pub const RefractServer = struct {
             .think_close_tokens = think_close_tokens,
             .image_tensors = owned_img_tensors,
             .multimodal_segments = owned_segments,
+            .q38p_images = owned_q38p_imgs,
             .session_config = .{
                 .mode = mode,
                 .max_context_tokens = req_ctx,
@@ -2425,6 +2514,7 @@ pub const RefractServer = struct {
         prompt_transferred = true;
         imgs_transferred = true;
         segs_transferred = true;
+        q38p_imgs_transferred = true;
         mask_transferred = true;
         think_close_transferred = true;
 
@@ -3057,6 +3147,7 @@ pub const RefractServer = struct {
 
             const res = engine.runRequest(.{
                 .prompt = job.prompt,
+                .preprocessed_images = job.q38p_images,
                 .max_new_tokens = job.max_new_tokens,
                 .sampling = job.session_config.sampling,
                 .eos_token_id = job.session_config.eos_token_id,
@@ -3084,6 +3175,7 @@ pub const RefractServer = struct {
                     error.EmptyPrompt => job.markFailedWithStatus(.bad_request, "Prompt must contain at least one token"),
                     error.ContextLengthExceeded => job.markFailedWithStatusAndCode(.bad_request, "context_length_exceeded", "This model's maximum context length was exceeded."),
                     error.InvalidTokenId => job.markFailedWithStatus(.bad_request, "Prompt contains token ID out of model vocabulary range"),
+                    error.ImageCountMismatch, error.InvalidImageGrid, error.EmbeddingSizeMismatch => job.markFailedWithStatus(.bad_request, "Invalid multimodal image input"),
                     else => job.markFailedWithStatus(.internal_server_error, "Q38P inference failed"),
                 }
             }

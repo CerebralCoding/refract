@@ -723,6 +723,96 @@ pub const Qwen38TargetSession = union(enum) {
         };
     }
 
+    pub fn effectiveRopePos(self: Qwen38TargetSession) usize {
+        return switch (self) {
+            .vanilla => |s| gdn_cpu.effectiveRopePos(s.pos, s.mrope_pos_offset),
+            .hybrid => |s| gdn_cpu.effectiveRopePos(s.pos, s.mrope_pos_offset),
+        };
+    }
+
+    pub fn mropePosOffset(self: Qwen38TargetSession) i64 {
+        return switch (self) {
+            .vanilla => |s| s.mrope_pos_offset,
+            .hybrid => |s| s.mrope_pos_offset,
+        };
+    }
+
+    pub fn prefillMultimodal(
+        self: Qwen38TargetSession,
+        expanded: *const gdn_cpu.ExpandedMultimodalPrompt,
+        images: []const gdn_cpu.MultimodalImageSpan,
+    ) MetalRuntimeError![]const f32 {
+        return switch (self) {
+            .vanilla => |s| s.prefillMultimodal(expanded, images),
+            .hybrid => |s| s.prefillMultimodal(expanded, images),
+        };
+    }
+
+    pub fn prefillMultimodalGreedy(
+        self: Qwen38TargetSession,
+        expanded: *const gdn_cpu.ExpandedMultimodalPrompt,
+        images: []const gdn_cpu.MultimodalImageSpan,
+    ) MetalRuntimeError!u32 {
+        return switch (self) {
+            .vanilla => |s| s.prefillMultimodalGreedy(expanded, images),
+            .hybrid => |s| s.prefillMultimodalGreedy(expanded, images),
+        };
+    }
+
+    pub fn prefillMultimodalRangeNoLogits(
+        self: Qwen38TargetSession,
+        expanded: *const gdn_cpu.ExpandedMultimodalPrompt,
+        images: []const gdn_cpu.MultimodalImageSpan,
+        start_token: usize,
+        count: usize,
+        base_rope_pos: usize,
+    ) MetalRuntimeError!void {
+        return switch (self) {
+            .vanilla => |s| s.prefillMultimodalRange(expanded, images, start_token, count, base_rope_pos, false, false),
+            .hybrid => |s| s.prefillMultimodalRange(expanded, images, start_token, count, base_rope_pos, false, false),
+        };
+    }
+
+    pub fn prefillMultimodalRangeLogits(
+        self: Qwen38TargetSession,
+        expanded: *const gdn_cpu.ExpandedMultimodalPrompt,
+        images: []const gdn_cpu.MultimodalImageSpan,
+        start_token: usize,
+        count: usize,
+        base_rope_pos: usize,
+    ) MetalRuntimeError![]const f32 {
+        return switch (self) {
+            .vanilla => |s| blk: {
+                try s.prefillMultimodalRange(expanded, images, start_token, count, base_rope_pos, true, false);
+                break :blk try s.logits_buf.asSliceConst(f32);
+            },
+            .hybrid => |s| blk: {
+                try s.prefillMultimodalRange(expanded, images, start_token, count, base_rope_pos, true, false);
+                break :blk try s.logits_buf.asSliceConst(f32);
+            },
+        };
+    }
+
+    pub fn prefillMultimodalRangeGreedy(
+        self: Qwen38TargetSession,
+        expanded: *const gdn_cpu.ExpandedMultimodalPrompt,
+        images: []const gdn_cpu.MultimodalImageSpan,
+        start_token: usize,
+        count: usize,
+        base_rope_pos: usize,
+    ) MetalRuntimeError!u32 {
+        return switch (self) {
+            .vanilla => |s| blk: {
+                try s.prefillMultimodalRange(expanded, images, start_token, count, base_rope_pos, true, true);
+                break :blk (try s.argmax_out.asSliceConst(u32))[0];
+            },
+            .hybrid => |s| blk: {
+                try s.prefillMultimodalRange(expanded, images, start_token, count, base_rope_pos, true, true);
+                break :blk (try s.argmax_out.asSliceConst(u32))[0];
+            },
+        };
+    }
+
     pub fn prefill(self: Qwen38TargetSession, tokens: []const u32) MetalRuntimeError![]const f32 {
         return switch (self) {
             .vanilla => |s| s.prefill(tokens),
@@ -873,6 +963,8 @@ pub const GenerateQwen38Options = struct {
     draft_mode: ?DraftMode = null,
     dflash2_session: ?*dflash2.DFlash2MetalSession = null,
     suffix_drafter: ?*AdaptiveSuffixDrafter = null,
+    multimodal_prompt: ?*const gdn_cpu.ExpandedMultimodalPrompt = null,
+    multimodal_images: []const gdn_cpu.MultimodalImageSpan = &.{},
 };
 
 pub const Qwen38GenerateResult = struct {
@@ -934,7 +1026,8 @@ pub fn generateQwen38(
     prompt: []const u32,
     opts: GenerateQwen38Options,
 ) DrafterError!Qwen38GenerateResult {
-    if (prompt.len == 0) return error.EmptyPrompt;
+    const effective_prompt: []const u32 = if (opts.multimodal_prompt) |mm| mm.tokens else prompt;
+    if (effective_prompt.len == 0) return error.EmptyPrompt;
     try opts.sampling.validate();
 
     const drafter = try resolveDrafter(drafter_in, opts);
@@ -969,6 +1062,7 @@ pub fn generateQwen38(
     };
 
     // 1. Prefill target (+ DFlash-2 5-layer tap ingestion / external drafter / suffix index)
+    const base_rope_pos = target.effectiveRopePos();
     var cur_tok: u32 = undefined;
     if (df_opt) |df| {
         df.reset();
@@ -985,28 +1079,42 @@ pub fn generateQwen38(
         const win = df.ring_cap;
         // Align skipped prefix down to exact `chunk_sz` boundary so target prefill chunking is
         // 100% bit-identical to `target.prefill(prompt)` while skipping tap work older than `win`!
-        const skip: usize = if (prompt.len > win)
-            ((prompt.len - win) / chunk_sz) * chunk_sz
+        const skip: usize = if (effective_prompt.len > win)
+            ((effective_prompt.len - win) / chunk_sz) * chunk_sz
         else
             0;
 
         if (skip > 0) {
             try target.setHiddenTapLayers(&.{});
-            try target.prefillNoLogits(prompt[0..skip]);
+            if (opts.multimodal_prompt) |mm| {
+                try target.prefillMultimodalRangeNoLogits(mm, opts.multimodal_images, 0, skip, base_rope_pos);
+            } else {
+                try target.prefillNoLogits(effective_prompt[0..skip]);
+            }
             df.advanceContextLen(skip);
         }
 
         try target.setHiddenTapLayers(tap_u16[0..raw_taps.len]);
         var offset: usize = skip;
-        while (offset < prompt.len) {
-            const take: usize = @min(chunk_sz, prompt.len - offset);
-            const is_last = (offset + take == prompt.len);
+        while (offset < effective_prompt.len) {
+            const take: usize = @min(chunk_sz, effective_prompt.len - offset);
+            const is_last = (offset + take == effective_prompt.len);
             if (!is_last) {
-                try target.prefillNoLogits(prompt[offset .. offset + take]);
+                if (opts.multimodal_prompt) |mm| {
+                    try target.prefillMultimodalRangeNoLogits(mm, opts.multimodal_images, offset, take, base_rope_pos);
+                } else {
+                    try target.prefillNoLogits(effective_prompt[offset .. offset + take]);
+                }
             } else if (greedy) {
-                cur_tok = try target.prefillGreedy(prompt[offset .. offset + take]);
+                cur_tok = if (opts.multimodal_prompt) |mm|
+                    try target.prefillMultimodalRangeGreedy(mm, opts.multimodal_images, offset, take, base_rope_pos)
+                else
+                    try target.prefillGreedy(effective_prompt[offset .. offset + take]);
             } else {
-                const logits = try target.prefill(prompt[offset .. offset + take]);
+                const logits = if (opts.multimodal_prompt) |mm|
+                    try target.prefillMultimodalRangeLogits(mm, opts.multimodal_images, offset, take, base_rope_pos)
+                else
+                    try target.prefill(effective_prompt[offset .. offset + take]);
                 const probs = try allocator.alloc(f64, vocab);
                 defer allocator.free(probs);
                 try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs);
@@ -1016,10 +1124,20 @@ pub fn generateQwen38(
             try df.ingestTargetContextGpu(tap_range, take, false);
             offset += take;
         }
+    } else if (opts.multimodal_prompt) |mm| {
+        if (greedy) {
+            cur_tok = try target.prefillMultimodalGreedy(mm, opts.multimodal_images);
+        } else {
+            const logits = try target.prefillMultimodal(mm, opts.multimodal_images);
+            const probs = try allocator.alloc(f64, vocab);
+            defer allocator.free(probs);
+            try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs);
+            cur_tok = sampleFromProbsLocal(probs, rng.nextUnitF64());
+        }
     } else if (greedy) {
-        cur_tok = try target.prefillGreedy(prompt);
+        cur_tok = try target.prefillGreedy(effective_prompt);
     } else {
-        const logits = try target.prefill(prompt);
+        const logits = try target.prefill(effective_prompt);
         const probs = try allocator.alloc(f64, vocab);
         defer allocator.free(probs);
         try speculative.computeFilteredProbs(allocator, logits[0..vocab], opts.sampling, probs);
@@ -1031,16 +1149,16 @@ pub fn generateQwen38(
         .mtp => |m| m.reset(),
         .external => |e| {
             e.reset();
-            try e.prefill(prompt);
+            try e.prefill(effective_prompt);
         },
         .suffix => |s| {
             try s.startNewTurn();
-            try s.appendTokens(prompt);
+            try s.appendTokens(effective_prompt);
         },
         .dflash2 => {},
         .cascade => |c| {
             try c.suffix.startNewTurn();
-            try c.suffix.appendTokens(prompt);
+            try c.suffix.appendTokens(effective_prompt);
         },
     }
 
@@ -1170,7 +1288,8 @@ pub fn generateQwen38(
                 else
                     seed_hidden_row;
                 const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
-                mtp_rope_base = if (target.pos() > 0) target.pos() - 1 else 0;
+                const eff_pos = target.effectiveRopePos();
+                mtp_rope_base = if (eff_pos > 0) eff_pos - 1 else 0;
                 mtp_saved_pos = try m.draftK(
                     allocator,
                     cur_tok,
