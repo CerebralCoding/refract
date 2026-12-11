@@ -22,6 +22,85 @@ fn maxAbsDiff(a: []const f32, b: []const f32) f64 {
     return worst;
 }
 
+fn cosineSim(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const fx: f64 = x;
+        const fy: f64 = y;
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+    }
+    if (na == 0.0 or nb == 0.0) return 0.0;
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+fn makeTiledSyntheticI8Weight(
+    device: *metal.Device,
+    rows: usize,
+    cols: usize,
+    seed: u64,
+) !qwen38.gdn_metal.MetalLinearWeight {
+    const total_w_bytes: usize = rows * cols;
+    const tile_rows: usize = @min(rows, @max(@as(usize, 1), (4 * 1024 * 1024) / @max(cols, @as(usize, 1))));
+    const tile_bytes: usize = tile_rows * cols;
+
+    var w_stage = try device.allocShared(tile_bytes);
+    defer w_stage.deinit();
+    const w_tile = try w_stage.asSliceMut(i8);
+    var rng = SplitMix64.init(seed);
+    // Fill first 64 rows (or tile_rows) with pseudo-random i8, then tile via memcpy for fast Debug startup.
+    const seed_rows: usize = @min(tile_rows, 64);
+    for (0..seed_rows * cols) |i| {
+        const v: i32 = @intCast(@as(u32, @truncate(rng.nextU64() % 255)));
+        w_tile[i] = @intCast(v - 127);
+    }
+    var filled_rows: usize = seed_rows;
+    while (filled_rows < tile_rows) {
+        const take = @min(filled_rows, tile_rows - filled_rows);
+        @memcpy(w_tile[filled_rows * cols .. (filled_rows + take) * cols], w_tile[0 .. take * cols]);
+        filled_rows += take;
+    }
+
+    var s_stage = try device.allocShared(rows * @sizeOf(f32));
+    defer s_stage.deinit();
+    const scales = try s_stage.asSliceMut(f32);
+    const inv_scale: f64 = 0.015 / @sqrt(@as(f64, @floatFromInt(cols)));
+    for (scales, 0..) |*s, r| {
+        const jitter: f64 = 0.75 + 0.50 * (@as(f64, @floatFromInt((r * 2654435761) & 0xFF)) / 255.0);
+        s.* = @floatCast(inv_scale * jitter);
+    }
+
+    var w_priv = try device.allocPrivate(total_w_bytes);
+    errdefer w_priv.deinit();
+    var s_priv = try device.allocPrivate(rows * @sizeOf(f32));
+    errdefer s_priv.deinit();
+
+    var cmd = try device.beginCommandBuffer();
+    defer cmd.deinit();
+    var offset: usize = 0;
+    while (offset < total_w_bytes) {
+        const take = @min(tile_bytes, total_w_bytes - offset);
+        try cmd.encodeBlitCopy(&w_stage, 0, &w_priv, @intCast(offset), @intCast(take));
+        offset += take;
+    }
+    try cmd.encodeBlitCopy(&s_stage, 0, &s_priv, 0, @intCast(rows * @sizeOf(f32)));
+    _ = try cmd.commitAndWait(null, "dflash2_synth_i8_upload");
+
+    return .{ .i8 = .{
+        .weights = w_priv,
+        .scales = s_priv,
+        .rows = rows,
+        .cols = cols,
+        .scheme = .per_row,
+        .group_size = cols,
+        .num_groups_per_row = 1,
+    } };
+}
+
 // ============================================================================
 // DFLASH2-1: AdaptiveSuffixDrafter (Metal-free, 0 MB, < 0.2 ms CPU)
 // ============================================================================
@@ -935,6 +1014,602 @@ test "DFLASH2-4: End-to-end lossless greedy parity across none/suffix/dflash2/ca
     }
 
     // Zero GPU buffer leaks across all Vanilla & Hybrid PHOTON modes!
+    try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
+    try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
+}
+
+// ============================================================================
+// DFLASH2-5: NAX FP16 Parity (`ingestTargetContextGpu` count=64/256, `B=8` core,
+//            `dl=7` per-row & HINT8 `lm_head`) + 27B-Shaped M5 Max Timing Benchmark
+// ============================================================================
+
+test "DFLASH2-5: NAX FP16 ingest (count=64/256), B=8 core, dl=7 lm_head parity (cos >= 0.9999) and 27B-shaped M5 Max timing (0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const base_buffers = device.accounting.live_buffer_count;
+    const base_alloc = device.accounting.totalAllocatedBytes();
+
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var dflash2_kernels = try dflash2.DFlash2KernelLib.init(&device);
+    defer dflash2_kernels.deinit();
+
+    // Part 1: End-to-end DFlash2MetalSession NAX FP16 parity at count=64 & count=256, B=8, dl=7
+    {
+        const cfg = dflash2.DFlash2Config{
+            .vocab_size = 256,
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = 5,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 512,
+            .num_target_layers = 64,
+            .block_size = 8,
+            .conv_group_size = 16,
+            .conv_kernel_size = 2,
+            .mask_token_id = 255,
+            .selector_rank = 32,
+            .selector_top_k = 16,
+            .num_target_taps = 5,
+            .target_layer_ids = .{ 5, 19, 33, 47, 61, 0, 0, 0 },
+        };
+        try cfg.validate();
+
+        var host = try dflash2.DFlash2HostWeights.initSynthetic(allocator, cfg, 0xDF15_0001);
+        defer host.deinit();
+
+        var rng = SplitMix64.init(0xDF15_0002);
+        const target_embed = try allocator.alloc(f32, cfg.vocab_size * cfg.hidden_size);
+        defer allocator.free(target_embed);
+        const target_lm_head = try allocator.alloc(f32, cfg.vocab_size * cfg.hidden_size);
+        defer allocator.free(target_lm_head);
+        for (target_embed) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+        for (target_lm_head) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.15);
+        // Add clear row margins on distinct vocab tokens so deterministic argmax/selector paths are well-separated.
+        for (0..8) |k| {
+            const row = (k * 29 + 7) % (cfg.vocab_size - 1);
+            for (0..cfg.hidden_size) |c| {
+                const sgn: f32 = if (((row + c) & 1) == 0) 0.35 else -0.35;
+                target_lm_head[row * cfg.hidden_size + c] += sgn;
+            }
+        }
+
+        var target_embed_gpu = try qwen38.gdn_metal.uploadF32Buffer(&device, target_embed, .private);
+        defer target_embed_gpu.deinit();
+        var target_lm_f32 = try qwen38.gdn_metal.MetalLinearWeight.upload(
+            allocator,
+            &device,
+            target_lm_head,
+            cfg.vocab_size,
+            cfg.hidden_size,
+            .f32,
+            .private,
+        );
+        defer target_lm_f32.deinit();
+        var target_lm_i8 = try qwen38.gdn_metal.MetalLinearWeight.upload(
+            allocator,
+            &device,
+            target_lm_head,
+            cfg.vocab_size,
+            cfg.hidden_size,
+            .i8,
+            .private,
+        );
+        defer target_lm_i8.deinit();
+
+        // Also build a HINT8 target lm_head to verify the `is_hint8` dispatch path with `core_f16`.
+        var lm_hint8_host = try metal.int8_kernels.packWeightsW8A8HadamardB256(
+            allocator,
+            target_lm_head,
+            cfg.vocab_size,
+            cfg.hidden_size,
+            metal.int8_kernels.default_hadamard_seed,
+        );
+        defer lm_hint8_host.deinit();
+        var lm_hint8_dev = try metal.int8_kernels.MetalW8A8HadamardMatrix.upload(&device, &lm_hint8_host, .private);
+        defer lm_hint8_dev.deinit();
+        const target_lm_hint8 = qwen38.gdn_metal.MetalLinearWeight{ .i8 = lm_hint8_dev.asHint8QuantizedView() };
+
+        var mw_f32 = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host, .f32, .private);
+        defer mw_f32.deinit();
+        var mw_i8 = try dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+        defer mw_i8.deinit();
+
+        var ref_sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &mw_f32,
+            .{},
+        );
+        defer ref_sess.deinit();
+        var non_nax_sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &mw_i8,
+            .{},
+        );
+        defer non_nax_sess.deinit();
+        if (non_nax_sess.ctx_taps_f16) |*buf| {
+            buf.deinit();
+            non_nax_sess.ctx_taps_f16 = null;
+        }
+        if (non_nax_sess.ctx_norm_f16) |*buf| {
+            buf.deinit();
+            non_nax_sess.ctx_norm_f16 = null;
+        }
+        if (non_nax_sess.core_f16) |*buf| {
+            buf.deinit();
+            non_nax_sess.core_f16 = null;
+        }
+        var nax_sess = try dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &dflash2_kernels,
+            &mw_i8,
+            .{},
+        );
+        defer nax_sess.deinit();
+
+        // Default max_ctx_chunk >= 256 so 256-token prefill chunks ingest in ONE GPU call without splitting.
+        try testing.expectEqual(@as(usize, 256), nax_sess.max_ctx_chunk);
+        try testing.expect(ref_sess.ctx_taps_f16 == null and ref_sess.ctx_norm_f16 == null and ref_sess.core_f16 == null);
+        if (int8_kernels.hasNaxF16()) {
+            try testing.expect(nax_sess.ctx_taps_f16 != null and nax_sess.ctx_norm_f16 != null and nax_sess.core_f16 != null);
+        }
+
+        const fc_in = cfg.fcInDim();
+        const taps64 = try allocator.alloc(f32, 64 * fc_in);
+        defer allocator.free(taps64);
+        for (taps64) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+        var taps64_gpu = try qwen38.gdn_metal.uploadF32Buffer(&device, taps64, .private);
+        defer taps64_gpu.deinit();
+
+        const taps256 = try allocator.alloc(f32, 256 * fc_in);
+        defer allocator.free(taps256);
+        for (taps256) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+        var taps256_gpu = try qwen38.gdn_metal.uploadF32Buffer(&device, taps256, .private);
+        defer taps256_gpu.deinit();
+
+        // Ingest count=64 via zero-copy GPU path and verify B=8 + dl=7 parity!
+        try ref_sess.ingestTargetContextGpu(metal.BufferSlice.whole(&taps64_gpu), 64, false);
+        try non_nax_sess.ingestTargetContextGpu(metal.BufferSlice.whole(&taps64_gpu), 64, false);
+        try nax_sess.ingestTargetContextGpu(metal.BufferSlice.whole(&taps64_gpu), 64, false);
+
+        const ref_d64 = try ref_sess.draftStep(11, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_f32,
+        }, null, null);
+        const non_nax_d64 = try non_nax_sess.draftStep(11, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_i8,
+        }, null, null);
+        const nax_d64 = try nax_sess.draftStep(11, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_i8,
+        }, null, null);
+
+        const cos_h64 = cosineSim(try non_nax_sess.finalHiddenConst(), try nax_sess.finalHiddenConst());
+        const cos_l64 = cosineSim((try non_nax_sess.unaryLogitsConst()).?, (try nax_sess.unaryLogitsConst()).?);
+        const cos_s64 = cosineSim(try non_nax_sess.selectorHiddenConst(), try nax_sess.selectorHiddenConst());
+        const cos_f32_h64 = cosineSim(try ref_sess.finalHiddenConst(), try nax_sess.finalHiddenConst());
+
+        // Ingest count=256 in ONE single chunk via zero-copy GPU path and verify B=8 + dl=7 parity!
+        try ref_sess.ingestTargetContextGpu(metal.BufferSlice.whole(&taps256_gpu), 256, false);
+        try non_nax_sess.ingestTargetContextGpu(metal.BufferSlice.whole(&taps256_gpu), 256, false);
+        try nax_sess.ingestTargetContextGpu(metal.BufferSlice.whole(&taps256_gpu), 256, false);
+        try testing.expectEqual(@as(usize, 320), ref_sess.ctx_len);
+        try testing.expectEqual(@as(usize, 320), non_nax_sess.ctx_len);
+        try testing.expectEqual(@as(usize, 320), nax_sess.ctx_len);
+
+        const ref_d256 = try ref_sess.draftStep(23, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_f32,
+        }, null, null);
+        const non_nax_d256 = try non_nax_sess.draftStep(23, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_i8,
+        }, null, null);
+        const nax_d256 = try nax_sess.draftStep(23, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_i8,
+        }, null, null);
+
+        const cos_h256 = cosineSim(try non_nax_sess.finalHiddenConst(), try nax_sess.finalHiddenConst());
+        const cos_l256 = cosineSim((try non_nax_sess.unaryLogitsConst()).?, (try nax_sess.unaryLogitsConst()).?);
+        const cos_s256 = cosineSim(try non_nax_sess.selectorHiddenConst(), try nax_sess.selectorHiddenConst());
+        const cos_f32_h256 = cosineSim(try ref_sess.finalHiddenConst(), try nax_sess.finalHiddenConst());
+
+        // Also verify HINT8 target lm_head with `core_f16` at dl=7!
+        const non_nax_hint8_d = try non_nax_sess.draftStep(23, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_hint8,
+        }, null, null);
+        const nax_hint8_d = try nax_sess.draftStep(23, .{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&target_embed_gpu) },
+            .lm_head = &target_lm_hint8,
+        }, null, null);
+        const cos_l_hint8 = cosineSim((try non_nax_sess.unaryLogitsConst()).?, (try nax_sess.unaryLogitsConst()).?);
+
+        std.debug.print(
+            "\n[DFLASH2-5 PARITY] count=64: cos_h={d:.6} (vs_f32={d:.6}) cos_l={d:.6} cos_sel={d:.6} | count=256: cos_h={d:.6} (vs_f32={d:.6}) cos_l={d:.6} cos_sel={d:.6} hint8_l={d:.6}\n",
+            .{ cos_h64, cos_f32_h64, cos_l64, cos_s64, cos_h256, cos_f32_h256, cos_l256, cos_s256, cos_l_hint8 },
+        );
+
+        try testing.expect(cos_h64 >= 0.9999);
+        try testing.expect(cos_l64 >= 0.9999);
+        try testing.expect(cos_s64 >= 0.9999);
+        try testing.expect(cos_f32_h64 >= 0.995);
+        try testing.expectEqualSlices(u32, non_nax_d64.slice(), nax_d64.slice());
+        _ = ref_d64;
+
+        try testing.expect(cos_h256 >= 0.9999);
+        try testing.expect(cos_l256 >= 0.9999);
+        try testing.expect(cos_s256 >= 0.9999);
+        try testing.expect(cos_f32_h256 >= 0.995);
+        try testing.expectEqualSlices(u32, non_nax_d256.slice(), nax_d256.slice());
+        _ = ref_d256;
+
+        try testing.expect(cos_l_hint8 >= 0.9999);
+        try testing.expectEqualSlices(u32, non_nax_hint8_d.slice(), nax_hint8_d.slice());
+    }
+
+    // Part 2: Exact 27B-shaped M5 Max GPU NAX FP16 vs non-NAX parity & timing benchmark
+    //         (ingest count=256: fc [5120,25600] + 5L k/v [1024,5120];
+    //          core B=8: 5L [1280,5120]+[4096,5120]+2x[1024,5120]+[5120,4096]+[1280,5120]+2x[17408,5120]+[5120,17408]+[256,5120];
+    //          lm_head dl=7: [248320,5120])
+    if (int8_kernels.hasNaxF16()) {
+        const d: usize = 5120;
+        const fc_in: usize = 25600;
+        const q_dim: usize = 4096;
+        const kv_dim: usize = 1024;
+        const ff: usize = 17408;
+        const cproj: usize = 1280;
+        const sel_r: usize = 256;
+        const vocab: usize = 248_320;
+        const n_layers: usize = 5;
+        const count: usize = 256;
+        const b: usize = 8;
+        const dl: usize = 7;
+
+        var rng = SplitMix64.init(0xDF15_27B0);
+
+        // 2a. 27B Ingest benchmark (count=256): fc [5120,25600] + hidden_norm + 5L (k_proj + v_proj [1024,5120])
+        var w_fc = try makeTiledSyntheticI8Weight(&device, d, fc_in, 0xDF15_0101);
+        defer w_fc.deinit();
+        var w_kv = try makeTiledSyntheticI8Weight(&device, kv_dim, d, 0xDF15_0102);
+        defer w_kv.deinit();
+
+        var taps_buf = try device.allocShared(count * fc_in * @sizeOf(f32));
+        defer taps_buf.deinit();
+        {
+            const s = try taps_buf.asSliceMut(f32);
+            const seed_n: usize = @min(s.len, 8 * fc_in);
+            for (0..seed_n) |i| s[i] = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.5);
+            var off: usize = seed_n;
+            while (off < s.len) {
+                const take = @min(off, s.len - off);
+                @memcpy(s[off .. off + take], s[0..take]);
+                off += take;
+            }
+        }
+        var hnorm_w = try device.allocShared(d * @sizeOf(f32));
+        defer hnorm_w.deinit();
+        for (try hnorm_w.asSliceMut(f32)) |*v| v.* = 1.0;
+
+        var taps_f16 = try device.allocPrivate(count * fc_in * @sizeOf(u16));
+        defer taps_f16.deinit();
+        var ctx_proj_ref = try device.allocShared(count * d * @sizeOf(f32));
+        defer ctx_proj_ref.deinit();
+        var ctx_proj_nax = try device.allocShared(count * d * @sizeOf(f32));
+        defer ctx_proj_nax.deinit();
+        var ctx_norm_f32 = try device.allocPrivate(count * d * @sizeOf(f32));
+        defer ctx_norm_f32.deinit();
+        var ctx_norm_f16 = try device.allocPrivate(count * d * @sizeOf(u16));
+        defer ctx_norm_f16.deinit();
+        var ctx_k_ref = try device.allocShared(count * kv_dim * @sizeOf(f32));
+        defer ctx_k_ref.deinit();
+        var ctx_k_nax = try device.allocShared(count * kv_dim * @sizeOf(f32));
+        defer ctx_k_nax.deinit();
+        var ctx_v_buf = try device.allocPrivate(count * kv_dim * @sizeOf(f32));
+        defer ctx_v_buf.deinit();
+
+        // Warmup + timed BEFORE (x_f16 = null) vs AFTER (NAX FP16) for count=256 ingest
+        var ingest_before_ms: f64 = 0.0;
+        var ingest_after_ms: f64 = 0.0;
+        inline for (.{ false, true }) |use_f16| {
+            const out_proj = if (use_f16) &ctx_proj_nax else &ctx_proj_ref;
+            const out_k = if (use_f16) &ctx_k_nax else &ctx_k_ref;
+            var times: [3]f64 = undefined;
+            for (0..4) |iter| {
+                const t0 = metal.profiler.hostTimeNs();
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                errdefer enc.end();
+
+                if (use_f16) {
+                    try int8_kernels.encodeCastF32ToF16(&enc, metal.BufferSlice.whole(&taps_buf), metal.BufferSlice.whole(&taps_f16), count * fc_in);
+                    enc.memoryBarrier();
+                }
+                try qwen38.gdn_metal.encodeLinearDispatch(
+                    &photon_kernels,
+                    &qwen38_kernels,
+                    &int8_kernels,
+                    &enc,
+                    metal.BufferSlice.whole(&taps_buf),
+                    if (use_f16) metal.BufferSlice.whole(&taps_f16) else null,
+                    &w_fc,
+                    metal.BufferSlice.whole(out_proj),
+                    count,
+                    d,
+                    fc_in,
+                );
+                enc.memoryBarrier();
+                if (use_f16) {
+                    try photon_kernels.encodeRmsNormToF16(&enc, metal.BufferSlice.whole(out_proj), metal.BufferSlice.whole(&hnorm_w), metal.BufferSlice.whole(&ctx_norm_f16), count, d, 1e-6);
+                } else {
+                    try photon_kernels.encodeRmsNorm(&enc, metal.BufferSlice.whole(out_proj), metal.BufferSlice.whole(&hnorm_w), metal.BufferSlice.whole(&ctx_norm_f32), count, d, 1e-6);
+                }
+                enc.memoryBarrier();
+                for (0..n_layers) |_| {
+                    try qwen38.gdn_metal.encodeLinearDispatch(
+                        &photon_kernels,
+                        &qwen38_kernels,
+                        &int8_kernels,
+                        &enc,
+                        metal.BufferSlice.whole(&ctx_norm_f32),
+                        if (use_f16) metal.BufferSlice.whole(&ctx_norm_f16) else null,
+                        &w_kv,
+                        metal.BufferSlice.whole(out_k),
+                        count,
+                        kv_dim,
+                        d,
+                    );
+                    try qwen38.gdn_metal.encodeLinearDispatch(
+                        &photon_kernels,
+                        &qwen38_kernels,
+                        &int8_kernels,
+                        &enc,
+                        metal.BufferSlice.whole(&ctx_norm_f32),
+                        if (use_f16) metal.BufferSlice.whole(&ctx_norm_f16) else null,
+                        &w_kv,
+                        metal.BufferSlice.whole(&ctx_v_buf),
+                        count,
+                        kv_dim,
+                        d,
+                    );
+                    enc.memoryBarrier();
+                }
+                enc.end();
+                _ = try cmd.commitAndWait(null, if (use_f16) "dflash2_bench_ingest_nax" else "dflash2_bench_ingest_ref");
+                const t1 = metal.profiler.hostTimeNs();
+                if (iter > 0) times[iter - 1] = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
+            }
+            std.mem.sort(f64, &times, {}, std.sort.asc(f64));
+            if (use_f16) ingest_after_ms = times[1] else ingest_before_ms = times[1];
+        }
+        const fc_diff = maxAbsDiff(try ctx_proj_ref.asSliceConst(f32), try ctx_proj_nax.asSliceConst(f32));
+        const fc_cos = cosineSim(try ctx_proj_ref.asSliceConst(f32), try ctx_proj_nax.asSliceConst(f32));
+        const kv_diff = maxAbsDiff(try ctx_k_ref.asSliceConst(f32), try ctx_k_nax.asSliceConst(f32));
+        const kv_cos = cosineSim(try ctx_k_ref.asSliceConst(f32), try ctx_k_nax.asSliceConst(f32));
+        try testing.expect(fc_diff <= 2e-3 and fc_cos >= 0.99999);
+        try testing.expect(kv_diff <= 2e-3 and kv_cos >= 0.99999);
+
+        // 2b. 27B Core B=8 benchmark (all 5 layers' linear projections + selector_hidden_proj at dl=7)
+        var w_cproj = try makeTiledSyntheticI8Weight(&device, cproj, d, 0xDF15_0201);
+        defer w_cproj.deinit();
+        var w_q = try makeTiledSyntheticI8Weight(&device, q_dim, d, 0xDF15_0202);
+        defer w_q.deinit();
+        var w_o = try makeTiledSyntheticI8Weight(&device, d, q_dim, 0xDF15_0203);
+        defer w_o.deinit();
+        var w_gate = try makeTiledSyntheticI8Weight(&device, ff, d, 0xDF15_0204);
+        defer w_gate.deinit();
+        var w_up = try makeTiledSyntheticI8Weight(&device, ff, d, 0xDF15_0205);
+        defer w_up.deinit();
+        var w_down = try makeTiledSyntheticI8Weight(&device, d, ff, 0xDF15_0206);
+        defer w_down.deinit();
+        var w_sel = try makeTiledSyntheticI8Weight(&device, sel_r, d, 0xDF15_0207);
+        defer w_sel.deinit();
+
+        var x_b_d = try device.allocShared(b * d * @sizeOf(f32));
+        defer x_b_d.deinit();
+        for (try x_b_d.asSliceMut(f32)) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.5);
+        var x_b_q = try device.allocShared(b * q_dim * @sizeOf(f32));
+        defer x_b_q.deinit();
+        for (try x_b_q.asSliceMut(f32)) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.5);
+        var core_f16 = try device.allocPrivate(b * ff * @sizeOf(u16));
+        defer core_f16.deinit();
+        var out_cproj = try device.allocPrivate(b * cproj * @sizeOf(f32));
+        defer out_cproj.deinit();
+        var out_q = try device.allocPrivate(b * q_dim * @sizeOf(f32));
+        defer out_q.deinit();
+        var out_k = try device.allocPrivate(b * kv_dim * @sizeOf(f32));
+        defer out_k.deinit();
+        var out_v = try device.allocPrivate(b * kv_dim * @sizeOf(f32));
+        defer out_v.deinit();
+        var out_gate = try device.allocPrivate(b * ff * @sizeOf(f32));
+        defer out_gate.deinit();
+        var out_up = try device.allocPrivate(b * ff * @sizeOf(f32));
+        defer out_up.deinit();
+        var out_down_ref = try device.allocShared(b * d * @sizeOf(f32));
+        defer out_down_ref.deinit();
+        var out_down_nax = try device.allocShared(b * d * @sizeOf(f32));
+        defer out_down_nax.deinit();
+        var out_sel = try device.allocPrivate(dl * sel_r * @sizeOf(f32));
+        defer out_sel.deinit();
+
+        var core_before_ms: f64 = 0.0;
+        var core_after_ms: f64 = 0.0;
+        inline for (.{ false, true }) |use_f16| {
+            const out_d = if (use_f16) &out_down_nax else &out_down_ref;
+            const cf16: ?metal.BufferSlice = if (use_f16) metal.BufferSlice.whole(&core_f16) else null;
+            var times: [3]f64 = undefined;
+            for (0..4) |iter| {
+                const t0 = metal.profiler.hostTimeNs();
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                errdefer enc.end();
+
+                for (0..n_layers) |_| {
+                    if (use_f16) {
+                        try int8_kernels.encodeCastF32ToF16(&enc, metal.BufferSlice.whole(&x_b_d), cf16.?, b * d);
+                        enc.memoryBarrier();
+                    }
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_d), cf16, &w_cproj, metal.BufferSlice.whole(&out_cproj), b, cproj, d);
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_d), cf16, &w_q, metal.BufferSlice.whole(&out_q), b, q_dim, d);
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_d), cf16, &w_kv, metal.BufferSlice.whole(&out_k), b, kv_dim, d);
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_d), cf16, &w_kv, metal.BufferSlice.whole(&out_v), b, kv_dim, d);
+                    enc.memoryBarrier();
+
+                    if (use_f16) {
+                        try int8_kernels.encodeCastF32ToF16(&enc, metal.BufferSlice.whole(&x_b_q), cf16.?, b * q_dim);
+                        enc.memoryBarrier();
+                    }
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_q), cf16, &w_o, metal.BufferSlice.whole(out_d), b, d, q_dim);
+                    enc.memoryBarrier();
+
+                    if (use_f16) {
+                        try int8_kernels.encodeCastF32ToF16(&enc, metal.BufferSlice.whole(&x_b_d), cf16.?, b * d);
+                        enc.memoryBarrier();
+                    }
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_d), cf16, &w_cproj, metal.BufferSlice.whole(&out_cproj), b, cproj, d);
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_d), cf16, &w_gate, metal.BufferSlice.whole(&out_gate), b, ff, d);
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&x_b_d), cf16, &w_up, metal.BufferSlice.whole(&out_up), b, ff, d);
+                    enc.memoryBarrier();
+
+                    if (use_f16) {
+                        try photon_kernels.encodeSiluMulToF16(&enc, metal.BufferSlice.whole(&out_gate), metal.BufferSlice.whole(&out_up), cf16.?, b * ff);
+                    } else {
+                        try photon_kernels.encodeSiluMul(&enc, metal.BufferSlice.whole(&out_gate), metal.BufferSlice.whole(&out_up), metal.BufferSlice.whole(&out_gate), b * ff);
+                    }
+                    enc.memoryBarrier();
+                    try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.whole(&out_gate), cf16, &w_down, metal.BufferSlice.whole(out_d), b, d, ff);
+                    enc.memoryBarrier();
+                }
+
+                if (use_f16) {
+                    try int8_kernels.encodeCastF32ToF16(&enc, metal.BufferSlice.at(&x_b_d, d * @sizeOf(f32)), cf16.?, dl * d);
+                    enc.memoryBarrier();
+                }
+                try qwen38.gdn_metal.encodeLinearDispatch(&photon_kernels, &qwen38_kernels, &int8_kernels, &enc, metal.BufferSlice.at(&x_b_d, d * @sizeOf(f32)), cf16, &w_sel, metal.BufferSlice.whole(&out_sel), dl, sel_r, d);
+
+                enc.end();
+                _ = try cmd.commitAndWait(null, if (use_f16) "dflash2_bench_core_nax" else "dflash2_bench_core_ref");
+                const t1 = metal.profiler.hostTimeNs();
+                if (iter > 0) times[iter - 1] = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
+            }
+            std.mem.sort(f64, &times, {}, std.sort.asc(f64));
+            if (use_f16) core_after_ms = times[1] else core_before_ms = times[1];
+        }
+        const down_diff = maxAbsDiff(try out_down_ref.asSliceConst(f32), try out_down_nax.asSliceConst(f32));
+        const down_cos = cosineSim(try out_down_ref.asSliceConst(f32), try out_down_nax.asSliceConst(f32));
+        try testing.expect(down_diff <= 2e-3 and down_cos >= 0.99999);
+
+        // 2c. 27B lm_head dl=7 benchmark ([248320, 5120] = 1.18 GiB i8): small_m8 vs NAX FP16 16x64 split-K
+        var w_lm = try makeTiledSyntheticI8Weight(&device, vocab, d, 0xDF15_0301);
+        defer w_lm.deinit();
+        var logits_ref = try device.allocShared(dl * vocab * @sizeOf(f32));
+        defer logits_ref.deinit();
+        var logits_nax = try device.allocShared(dl * vocab * @sizeOf(f32));
+        defer logits_nax.deinit();
+
+        var lm_before_ms: f64 = 0.0;
+        var lm_after_ms: f64 = 0.0;
+        inline for (.{ false, true }) |use_f16| {
+            const out_l = if (use_f16) &logits_nax else &logits_ref;
+            var times: [3]f64 = undefined;
+            for (0..4) |iter| {
+                const t0 = metal.profiler.hostTimeNs();
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                errdefer enc.end();
+
+                if (use_f16) {
+                    try int8_kernels.encodeCastF32ToF16(&enc, metal.BufferSlice.at(&x_b_d, d * @sizeOf(f32)), metal.BufferSlice.whole(&core_f16), dl * d);
+                    enc.memoryBarrier();
+                    try int8_kernels.encodeMatmulNaxPerRowF16(
+                        &enc,
+                        metal.BufferSlice.whole(&core_f16),
+                        w_lm.i8.weightsSlice(),
+                        w_lm.i8.scalesSlice(),
+                        null,
+                        metal.BufferSlice.whole(out_l),
+                        dl,
+                        vocab,
+                        d,
+                    );
+                } else {
+                    try qwen38_kernels.encodeMatvecI8SmallM8(
+                        &enc,
+                        metal.BufferSlice.at(&x_b_d, d * @sizeOf(f32)),
+                        w_lm.i8.weightsSlice(),
+                        w_lm.i8.scalesSlice(),
+                        metal.BufferSlice.whole(out_l),
+                        dl,
+                        vocab,
+                        d,
+                    );
+                }
+                enc.end();
+                _ = try cmd.commitAndWait(null, if (use_f16) "dflash2_bench_lm_nax" else "dflash2_bench_lm_ref");
+                const t1 = metal.profiler.hostTimeNs();
+                if (iter > 0) times[iter - 1] = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
+            }
+            std.mem.sort(f64, &times, {}, std.sort.asc(f64));
+            if (use_f16) lm_after_ms = times[1] else lm_before_ms = times[1];
+        }
+        const lm_diff = maxAbsDiff(try logits_ref.asSliceConst(f32), try logits_nax.asSliceConst(f32));
+        const lm_cos = cosineSim(try logits_ref.asSliceConst(f32), try logits_nax.asSliceConst(f32));
+        try testing.expect(lm_diff <= 2e-3 and lm_cos >= 0.99999);
+
+        std.debug.print(
+            "[DFLASH2-5 27B TIMING] ingest256: {d:.2}ms -> {d:.2}ms ({d:.2}x, fc_diff={e:.2}, kv_diff={e:.2}) | core5L(B=8): {d:.2}ms -> {d:.2}ms ({d:.2}x, down_diff={e:.2}) | lm_head(dl=7,248320x5120): {d:.2}ms -> {d:.2}ms ({d:.2}x, diff={e:.2}, cos={d:.6}) | total draft: {d:.2}ms -> {d:.2}ms ({d:.2}x)\n",
+            .{
+                ingest_before_ms,
+                ingest_after_ms,
+                ingest_before_ms / @max(ingest_after_ms, 1e-6),
+                fc_diff,
+                kv_diff,
+                core_before_ms,
+                core_after_ms,
+                core_before_ms / @max(core_after_ms, 1e-6),
+                down_diff,
+                lm_before_ms,
+                lm_after_ms,
+                lm_before_ms / @max(lm_after_ms, 1e-6),
+                lm_diff,
+                lm_cos,
+                core_before_ms + lm_before_ms,
+                core_after_ms + lm_after_ms,
+                (core_before_ms + lm_before_ms) / @max(core_after_ms + lm_after_ms, 1e-6),
+            },
+        );
+    }
+
+    // Zero GPU buffer leaks verified!
     try testing.expectEqual(base_buffers, device.accounting.live_buffer_count);
     try testing.expectEqual(base_alloc, device.accounting.totalAllocatedBytes());
 }

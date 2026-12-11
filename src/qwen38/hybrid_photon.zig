@@ -1955,6 +1955,7 @@ pub const Qwen38HybridPhotonSession = struct {
 
     // Lazy speculative-verification buffers (zero overhead when speculative decoding is unused)
     hybrid_snapshot: ?HybridVerifySnapshot = null,
+    pending_snapshot_capture: bool = false,
     // Separate lazy prompt-boundary checkpoint (`.exact` mode only, isolated from `hybrid_snapshot`)
     prefix_checkpoint: ?metal_mod.GdnPrefixCheckpoint = null,
     verify_logits_buf: ?Buffer = null, // [max_verify, vocab_size] shared
@@ -2332,6 +2333,7 @@ pub const Qwen38HybridPhotonSession = struct {
         self.last_chunk_len = 0;
         self.last_all_logits = false;
         self.tap_last_rows = 0;
+        self.pending_snapshot_capture = false;
         @memset(try self.chunk_accum_gpu.asBytesMut(), 0);
         if (self.hybrid_snapshot) |*s| {
             s.valid = false;
@@ -2409,27 +2411,11 @@ pub const Qwen38HybridPhotonSession = struct {
         }
     }
 
-    /// Captures a private GPU-to-GPU blit snapshot of all GDN states (and coarse prefix K/V + chunk accumulator in coarse mode).
+    /// Defers the GPU-to-GPU blit snapshot of all GDN states (and coarse prefix K/V + chunk accumulator
+    /// in coarse mode) so it is fused at the start of the next forward/verify command buffer with zero extra sync!
     pub fn snapshotState(self: *Qwen38HybridPhotonSession) MetalRuntimeError!void {
         try self.ensureSpeculativeBuffers();
         const snap = &self.hybrid_snapshot.?;
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-        try snap.gdn.encodeCaptureBlits(&cmd, self.layer_states);
-        if (self.hcfg.recall_mode == .coarse) {
-            for (self.layer_states, 0..) |*ls, li| {
-                if (snap.layer_to_full_idx[li]) |fi| {
-                    const st = &ls.full_attention.coarse;
-                    try cmd.encodeBlitCopy(&st.k_pref, 0, &snap.saved_k_pref[fi], 0, st.k_pref.logical_bytes);
-                    try cmd.encodeBlitCopy(&st.v_pref, 0, &snap.saved_v_pref[fi], 0, st.v_pref.logical_bytes);
-                }
-            }
-            if (snap.saved_chunk_accum) |*sca| {
-                try cmd.encodeBlitCopy(&self.chunk_accum_gpu, 0, sca, 0, self.chunk_accum_gpu.logical_bytes);
-            }
-        }
-        _ = try cmd.commitAndWait(null, "qwen38_hybrid_snapshot");
-
         snap.saved_pos = self.pos;
         snap.saved_chunk_fill = self.chunk_fill;
         snap.saved_active_chunk_idx = self.active_chunk_idx;
@@ -2438,6 +2424,7 @@ pub const Qwen38HybridPhotonSession = struct {
         snap.gdn.valid = true;
         snap.last_verify_m = 0;
         snap.valid = true;
+        self.pending_snapshot_capture = true;
     }
 
     /// Runs batched forward verification over `tokens` (`M = K + 1 <= max_verify_tokens`),
@@ -2471,6 +2458,16 @@ pub const Qwen38HybridPhotonSession = struct {
         const snap = &(self.hybrid_snapshot orelse return error.InvalidConfig);
         if (!snap.valid) return error.InvalidConfig;
         if (accepted_count > snap.last_verify_m) return error.ContextLengthExceeded;
+
+        if (self.pending_snapshot_capture) {
+            self.pending_snapshot_capture = false;
+            self.pos = snap.saved_pos;
+            self.chunk_fill = snap.saved_chunk_fill;
+            self.active_chunk_idx = snap.saved_active_chunk_idx;
+            snap.valid = false;
+            snap.gdn.valid = false;
+            return;
+        }
 
         if (accepted_count == snap.last_verify_m and snap.last_verify_m > 0) {
             snap.valid = false;
@@ -2610,6 +2607,7 @@ pub const Qwen38HybridPhotonSession = struct {
         self.last_chunk_len = 0;
         self.last_all_logits = false;
         self.tap_last_rows = 0;
+        self.pending_snapshot_capture = false;
         if (self.hybrid_snapshot) |*s| {
             s.valid = false;
             s.last_verify_m = 0;
@@ -2999,6 +2997,24 @@ pub const Qwen38HybridPhotonSession = struct {
 
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
+        const capture_pending = self.pending_snapshot_capture;
+        if (capture_pending) {
+            if (self.hybrid_snapshot) |*snap| {
+                try snap.gdn.encodeCaptureBlits(&cmd, self.layer_states);
+                if (self.hcfg.recall_mode == .coarse) {
+                    for (self.layer_states, 0..) |*ls, li| {
+                        if (snap.layer_to_full_idx[li]) |fi| {
+                            const st = &ls.full_attention.coarse;
+                            try cmd.encodeBlitCopy(&st.k_pref, 0, &snap.saved_k_pref[fi], 0, st.k_pref.logical_bytes);
+                            try cmd.encodeBlitCopy(&st.v_pref, 0, &snap.saved_v_pref[fi], 0, st.v_pref.logical_bytes);
+                        }
+                    }
+                    if (snap.saved_chunk_accum) |*sca| {
+                        try cmd.encodeBlitCopy(&self.chunk_accum_gpu, 0, sca, 0, self.chunk_accum_gpu.logical_bytes);
+                    }
+                }
+            }
+        }
         var enc = try cmd.beginComputeEncoder();
         errdefer enc.end();
 
@@ -3155,14 +3171,19 @@ pub const Qwen38HybridPhotonSession = struct {
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].linear_attention;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
                         try ik.encodeRmsNormFwhtQuantizeI8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_qkv.weightsSlice(), w8.in_proj_qkv.scalesSlice(), null, qkv_dst, seq_len, conv_dim, d);
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_z.weightsSlice(), w8.in_proj_z.scalesSlice(), null, BufferSlice.whole(&self.z_buf), seq_len, val_dim, d);
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_a.weightsSlice(), w8.in_proj_a.scalesSlice(), null, a_dst, seq_len, hv, d);
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_b.weightsSlice(), w8.in_proj_b.scalesSlice(), null, b_dst, seq_len, hv, d);
+                        if (ik.hasW8A8Stacked()) {
+                            try metal_mod.encodeGdnInW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.in_proj_bank, qkv_dst, BufferSlice.whole(&self.z_buf), a_dst, b_dst, seq_len);
+                        } else {
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_qkv.weightsSlice(), w8.in_proj_qkv.scalesSlice(), null, qkv_dst, seq_len, conv_dim, d);
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_z.weightsSlice(), w8.in_proj_z.scalesSlice(), null, BufferSlice.whole(&self.z_buf), seq_len, val_dim, d);
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_a.weightsSlice(), w8.in_proj_a.scalesSlice(), null, a_dst, seq_len, hv, d);
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_b.weightsSlice(), w8.in_proj_b.scalesSlice(), null, b_dst, seq_len, hv, d);
+                        }
                     } else {
                         if (use_nax_f16) {
                             try self.photon_kernels.encodeRmsNormToF16(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed_f16), seq_len, d, cfg.rms_norm_eps);
@@ -3223,14 +3244,19 @@ pub const Qwen38HybridPhotonSession = struct {
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].linear_attention;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
                         try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, &w8.out_proj, null, BufferSlice.whole(&self.sub_out), seq_len);
                         enc.memoryBarrier();
                         try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
+                        if (ik.hasW8A8Stacked()) {
+                            try metal_mod.encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), seq_len);
+                        } else {
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
+                        }
                         enc.memoryBarrier();
                         try ik.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
@@ -3328,17 +3354,20 @@ pub const Qwen38HybridPhotonSession = struct {
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].full_attention;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
                         try ik.encodeRmsNormFwhtQuantizeI8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
-                        if (cfg.attn_output_gate) {
-                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.q_proj.weightsSlice(), w8.q_proj.scalesSlice(), null, BufferSlice.whole(&self.q_gate_buf), seq_len, q_proj_out, d);
+                        const q_dst = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
+                        if (ik.hasW8A8Stacked()) {
+                            try metal_mod.encodeQkvW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), seq_len);
                         } else {
-                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.q_proj.weightsSlice(), w8.q_proj.scalesSlice(), null, BufferSlice.whole(&self.q_buf), seq_len, q_dim, d);
+                            const q_out_dim = if (cfg.attn_output_gate) q_proj_out else q_dim;
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.q_proj.weightsSlice(), w8.q_proj.scalesSlice(), null, q_dst, seq_len, q_out_dim, d);
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.k_proj.weightsSlice(), w8.k_proj.scalesSlice(), null, BufferSlice.whole(&self.k_buf), seq_len, kv_dim, d);
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.v_proj.weightsSlice(), w8.v_proj.scalesSlice(), null, BufferSlice.whole(&self.v_buf), seq_len, kv_dim, d);
                         }
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.k_proj.weightsSlice(), w8.k_proj.scalesSlice(), null, BufferSlice.whole(&self.k_buf), seq_len, kv_dim, d);
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.v_proj.weightsSlice(), w8.v_proj.scalesSlice(), null, BufferSlice.whole(&self.v_buf), seq_len, kv_dim, d);
                     } else {
                         if (use_nax_f16) {
                             try self.photon_kernels.encodeRmsNormToF16(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed_f16), seq_len, d, cfg.rms_norm_eps);
@@ -3875,14 +3904,19 @@ pub const Qwen38HybridPhotonSession = struct {
                     } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].full_attention;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
                         try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.attn_out), x_i8, x_sc, &w8.o_proj, null, BufferSlice.whole(&self.sub_out), seq_len);
                         enc.memoryBarrier();
                         try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
-                        try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
+                        if (ik.hasW8A8Stacked()) {
+                            try metal_mod.encodeGateUpW8A8Stacked(ik, &enc, x_i8, x_sc, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), seq_len);
+                        } else {
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
+                            try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
+                        }
                         enc.memoryBarrier();
                         try ik.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
@@ -3945,7 +3979,9 @@ pub const Qwen38HybridPhotonSession = struct {
                 const logits_dst = BufferSlice.at(&self.verify_logits_buf.?, @as(u64, @intCast(verify_row_offset * cfg.vocab_size * @sizeOf(f32))));
                 if (self.weights.lm_head) |*h| {
                     var lm_f16: ?BufferSlice = null;
-                    if ((use_nax_f16 or use_w8a8) and h.* == .i8 and !h.i8.is_hint8 and seq_len >= Int8KernelLib.nax_f16_min_m and has_nax_f16) {
+                    // Empirically tuned on M5 Max (248320x5120): M=2..4 scalar small_m hits 581 GB/s,
+                    // while M>=5 NAX FP16 (522 GB/s) beats small_m8 by 1.15x-1.89x.
+                    if ((use_nax_f16 or use_w8a8) and h.* == .i8 and !h.i8.is_hint8 and seq_len >= 5 and has_nax_f16) {
                         try self.int8_kernels.?.encodeCastF32ToF16(&enc, norm_dst, BufferSlice.whole(&self.normed_f16), seq_len * d);
                         enc.memoryBarrier();
                         lm_f16 = BufferSlice.whole(&self.normed_f16);
@@ -3990,6 +4026,9 @@ pub const Qwen38HybridPhotonSession = struct {
             );
         }
         _ = try cmd.commitAndWait(null, "qwen38_hybrid_step");
+        if (capture_pending) {
+            self.pending_snapshot_capture = false;
+        }
         if (!is_exact) {
             if (num_refresh == 0) {
                 self.chunk_fill += seq_len;

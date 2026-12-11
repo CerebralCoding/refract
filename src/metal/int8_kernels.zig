@@ -497,6 +497,8 @@ pub const Int8KernelLib = struct {
     gemv_hint8_inline_swiglu_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_layouts_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_b256_layouts_stacked4_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_b256_narrow_stacked4_f32: ?Pipeline,
     matmul_i8_hint8_inline_f32: ?Pipeline,
     matmul_i8_hint8_inline_f16in_f32: ?Pipeline,
     device_supports_nax: bool,
@@ -607,6 +609,12 @@ pub const Int8KernelLib = struct {
         var matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
 
+        var matmul_i8_w8a8_nax_b256_layouts_stacked4_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_b256_layouts_stacked4_f32) |*p| p.deinit();
+
+        var matmul_i8_w8a8_nax_b256_narrow_stacked4_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_b256_narrow_stacked4_f32) |*p| p.deinit();
+
         var matmul_i8_hint8_inline_f32: ?Pipeline = null;
         errdefer if (matmul_i8_hint8_inline_f32) |*p| p.deinit();
 
@@ -621,6 +629,8 @@ pub const Int8KernelLib = struct {
             cast_f32_to_f16 = try createOptionalPipeline(&library, "cast_f32_to_f16");
             matmul_i8_w8a8_nax_b256_layouts_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_layouts_f32");
             matmul_i8_w8a8_nax_b256_narrow_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_f32");
+            matmul_i8_w8a8_nax_b256_layouts_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_layouts_stacked4_f32");
+            matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_stacked4_f32");
             matmul_i8_hint8_inline_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f32");
             matmul_i8_hint8_inline_f16in_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f16in_f32");
         }
@@ -657,6 +667,8 @@ pub const Int8KernelLib = struct {
             .gemv_hint8_inline_swiglu_f32 = gemv_hint8_inline_swiglu_f32,
             .matmul_i8_w8a8_nax_b256_layouts_f32 = matmul_i8_w8a8_nax_b256_layouts_f32,
             .matmul_i8_w8a8_nax_b256_narrow_f32 = matmul_i8_w8a8_nax_b256_narrow_f32,
+            .matmul_i8_w8a8_nax_b256_layouts_stacked4_f32 = matmul_i8_w8a8_nax_b256_layouts_stacked4_f32,
+            .matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 = matmul_i8_w8a8_nax_b256_narrow_stacked4_f32,
             .matmul_i8_hint8_inline_f32 = matmul_i8_hint8_inline_f32,
             .matmul_i8_hint8_inline_f16in_f32 = matmul_i8_hint8_inline_f16in_f32,
             .device_supports_nax = hw_nax,
@@ -666,6 +678,8 @@ pub const Int8KernelLib = struct {
     pub fn deinit(self: *Int8KernelLib) void {
         if (self.matmul_i8_hint8_inline_f16in_f32) |*p| p.deinit();
         if (self.matmul_i8_hint8_inline_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_b256_narrow_stacked4_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_b256_layouts_stacked4_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_layouts_f32) |*p| p.deinit();
         if (self.gemv_hint8_inline_swiglu_f32) |*p| p.deinit();
@@ -724,6 +738,13 @@ pub const Int8KernelLib = struct {
     /// Returns true if the Narrow Split-K (`M=2..63`) W8A8 NAX GEMM pipeline is available.
     pub fn hasW8A8Narrow(self: *const Int8KernelLib) bool {
         return self.device_supports_nax and self.matmul_i8_w8a8_nax_b256_narrow_f32 != null;
+    }
+
+    /// Returns true if stacked multi-output W8A8 NAX GEMM pipelines (`layouts_stacked4` + `narrow_stacked4`) are available.
+    pub fn hasW8A8Stacked(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and
+            self.matmul_i8_w8a8_nax_b256_layouts_stacked4_f32 != null and
+            self.matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 != null;
     }
 
     /// Returns true if pre-rotated HINT8 decode GEMV + rotation pipelines are available.
@@ -2154,6 +2175,227 @@ pub const Int8KernelLib = struct {
             return self.encodeMatmulI8W8A8HadamardB256Narrow(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
         }
         return self.encodeMatmulI8W8A8HadamardB256LayoutS(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+    }
+
+    /// Encodes Layout-S stacked multi-output W8A8 NAX GEMM directly over a `StackedHint8Bank`
+    /// (`[qkv; z; a; b]`, `[q; k; v]`, or `[gate; up]`), sharing `x_i8` reads with zero extra VRAM.
+    pub fn encodeMatmulI8W8A8HadamardB256LayoutSStacked4(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        if (m == 0 or num_slices == 0 or num_slices > 4) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_w8a8_nax_b256_layouts_stacked4_f32 orelse return error.Metal4Unavailable);
+        return encodeW8A8NaxStacked4Grid(
+            pipe,
+            64,
+            128,
+            4,
+            enc,
+            x_i8,
+            x_scales,
+            w_stacked,
+            s_stacked,
+            out0,
+            out1,
+            out2,
+            out3,
+            m,
+            k,
+            num_slices,
+            slice_rows,
+            scale_elem_offsets,
+            contiguous_out,
+        );
+    }
+
+    /// Encodes Narrow Split-K (`M = 2..63`) stacked multi-output W8A8 NAX GEMM directly over a `StackedHint8Bank`.
+    pub fn encodeMatmulI8W8A8HadamardB256NarrowStacked4(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        if (m == 0 or num_slices == 0 or num_slices > 4) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 orelse return error.Metal4Unavailable);
+        return encodeW8A8NaxStacked4Grid(
+            pipe,
+            16,
+            64,
+            4,
+            enc,
+            x_i8,
+            x_scales,
+            w_stacked,
+            s_stacked,
+            out0,
+            out1,
+            out2,
+            out3,
+            m,
+            k,
+            num_slices,
+            slice_rows,
+            scale_elem_offsets,
+            contiguous_out,
+        );
+    }
+
+    /// Auto-routing stacked multi-output W8A8 Block-256 NAX GEMM:
+    /// - `M < 64` -> `matmul_i8_w8a8_nax_b256_narrow_stacked4_f32` (`16x64` Split-K)
+    /// - `M >= 64` -> `matmul_i8_w8a8_nax_b256_layouts_stacked4_f32` (`64x128` Layout-S)
+    pub fn encodeMatmulI8W8A8HadamardB256Stacked4(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        if (m == 0 or num_slices == 0 or num_slices > 4) return;
+        if (m < 64 and self.matmul_i8_w8a8_nax_b256_narrow_stacked4_f32 != null) {
+            return self.encodeMatmulI8W8A8HadamardB256NarrowStacked4(
+                enc,
+                x_i8,
+                x_scales,
+                w_stacked,
+                s_stacked,
+                out0,
+                out1,
+                out2,
+                out3,
+                m,
+                k,
+                num_slices,
+                slice_rows,
+                scale_elem_offsets,
+                contiguous_out,
+            );
+        }
+        return self.encodeMatmulI8W8A8HadamardB256LayoutSStacked4(
+            enc,
+            x_i8,
+            x_scales,
+            w_stacked,
+            s_stacked,
+            out0,
+            out1,
+            out2,
+            out3,
+            m,
+            k,
+            num_slices,
+            slice_rows,
+            scale_elem_offsets,
+            contiguous_out,
+        );
+    }
+
+    fn encodeW8A8NaxStacked4Grid(
+        pipe: *const Pipeline,
+        tile_m: u64,
+        tile_n: u64,
+        num_sgs: u64,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        var total_n: usize = 0;
+        var rows_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        var sc_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..num_slices) |i| {
+            rows_u32[i] = try checkedU32(slice_rows[i]);
+            sc_u32[i] = try checkedU32(scale_elem_offsets[i]);
+            total_n += slice_rows[i];
+        }
+        if (total_n == 0) return;
+
+        const params = StackedHint8Params{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .num_slices = try checkedU32(num_slices),
+            .slice_rows = rows_u32,
+            .scale_offsets = sc_u32,
+            .out_mode = if (contiguous_out) 1 else 0,
+        };
+
+        const tg_grid_x: u64 = divCeilU64(@intCast(total_n), tile_n);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), tile_m);
+        const o1 = out1 orelse out0;
+        const o2 = out2 orelse out0;
+        const o3 = out3 orelse out0;
+
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * num_sgs, 1, 1 },
+            &.{
+                x_i8.binding(0),
+                x_scales.binding(1),
+                w_stacked.binding(2),
+                s_stacked.binding(3),
+                out0.binding(4),
+                o1.binding(5),
+                o2.binding(6),
+                o3.binding(7),
+            },
+            &.{BytesBinding.fromValue(StackedHint8Params, &params, 8)},
+        );
     }
 
     /// Encodes zero-scratch inline-FWHT W8A8 NAX GEMM (`FP32` input -> in-TG FWHT+i8 -> NAX `int8xint8->int32`).
