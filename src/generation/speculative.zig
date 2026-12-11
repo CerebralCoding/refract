@@ -94,6 +94,9 @@ pub fn verifyGreedy(
     };
 }
 
+pub const SparseProb = sampler_mod.SparseProb;
+pub const extractFilteredSupport = sampler_mod.extractFilteredSupport;
+
 /// Computes exact FP64 normalized probability distribution after temperature, `top_k`, `min_p`,
 /// and `top_p` filtering (matching `sampler.zig` semantics).
 pub fn computeFilteredProbs(
@@ -105,77 +108,59 @@ pub fn computeFilteredProbs(
     if (logits.len == 0 or logits.len != probs_out.len) return error.EmptyLogits;
     try cfg.validate();
 
-    const inv_temp: f64 = if (cfg.mode == .stochastic) 1.0 / @as(f64, cfg.temperature) else 1.0;
+    const needs_filter = (cfg.mode == .stochastic) and
+        (cfg.top_k != null or cfg.top_p < 1.0 or cfg.min_p > 0.0);
 
-    var max_scaled: f64 = -std.math.inf(f64);
+    if (needs_filter) {
+        var active: std.ArrayList(SparseProb) = .empty;
+        defer active.deinit(allocator);
+        try extractFilteredSupport(allocator, logits, cfg, &active);
+        @memset(probs_out, 0.0);
+        for (active.items) |c| {
+            probs_out[c.idx] = c.p;
+        }
+        return;
+    }
+
+    const inv_temp: f64 = if (cfg.mode == .stochastic) 1.0 / @as(f64, @floatCast(cfg.temperature)) else 1.0;
+
+    var max_logit: f32 = -std.math.inf(f32);
     for (logits) |v| {
         if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-        const sv = @as(f64, v) * inv_temp;
-        if (sv > max_scaled) max_scaled = sv;
+        if (v > max_logit) max_logit = v;
     }
+    const max_f64: f64 = @floatCast(max_logit);
 
     var sum_exp: f64 = 0.0;
     for (logits, 0..) |v, i| {
-        const p = @exp(@as(f64, v) * inv_temp - max_scaled);
+        const p = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
         probs_out[i] = p;
         sum_exp += p;
     }
     if (sum_exp <= 0.0 or !std.math.isFinite(sum_exp)) return error.NonFiniteLogits;
-    for (probs_out) |*p| p.* /= sum_exp;
+    const inv_sum = 1.0 / sum_exp;
+    for (probs_out) |*p| p.* *= inv_sum;
+}
 
-    const needs_filter = (cfg.mode == .stochastic) and
-        (cfg.top_k != null or cfg.top_p < 1.0 or cfg.min_p > 0.0);
-    if (!needs_filter) return;
-
-    const Candidate = struct { idx: usize, p: f64 };
-    const cands = try allocator.alloc(Candidate, logits.len);
-    defer allocator.free(cands);
-    for (probs_out, 0..) |p, i| cands[i] = .{ .idx = i, .p = p };
-
-    std.mem.sort(Candidate, cands, {}, struct {
-        fn gt(_: void, a: Candidate, b: Candidate) bool {
-            if (a.p != b.p) return a.p > b.p;
-            return a.idx < b.idx;
+pub fn sampleFromSparse(active: []const SparseProb, u: f64) u32 {
+    std.debug.assert(active.len > 0);
+    var cum: f64 = 0.0;
+    var last_nz: u32 = active[0].idx;
+    for (active) |a| {
+        if (a.p > 0.0) {
+            last_nz = a.idx;
+            cum += a.p;
+            if (u < cum) return a.idx;
         }
-    }.gt);
+    }
+    return last_nz;
+}
 
-    var keep_n: usize = cands.len;
-    if (cfg.top_k) |tk| {
-        keep_n = @min(keep_n, tk);
+pub fn lookupSparseProb(active: []const SparseProb, tok: u32) f64 {
+    for (active) |a| {
+        if (a.idx == tok) return a.p;
     }
-    if (cfg.min_p > 0.0 and keep_n > 0) {
-        const thresh = cands[0].p * @as(f64, cfg.min_p);
-        var m_keep: usize = 1;
-        while (m_keep < keep_n and cands[m_keep].p >= thresh) : (m_keep += 1) {}
-        keep_n = m_keep;
-    }
-    if (cfg.top_p < 1.0 and keep_n > 0) {
-        var pre_mass: f64 = 0.0;
-        for (cands[0..keep_n]) |c| pre_mass += c.p;
-        const tp: f64 = @as(f64, cfg.top_p) * (if (pre_mass > 0.0) pre_mass else 1.0);
-        var cum: f64 = 0.0;
-        var p_keep: usize = 0;
-        while (p_keep < keep_n) : (p_keep += 1) {
-            cum += cands[p_keep].p;
-            if (cum >= tp) {
-                p_keep += 1;
-                break;
-            }
-        }
-        keep_n = @max(@as(usize, 1), @min(p_keep, keep_n));
-    }
-
-    @memset(probs_out, 0.0);
-    var renorm: f64 = 0.0;
-    for (cands[0..keep_n]) |c| {
-        probs_out[c.idx] = c.p;
-        renorm += c.p;
-    }
-    if (renorm > 0.0) {
-        for (cands[0..keep_n]) |c| probs_out[c.idx] /= renorm;
-    } else {
-        probs_out[cands[0].idx] = 1.0;
-    }
+    return 0.0;
 }
 
 fn sampleFromProbs(probs: []const f64, u: f64) u32 {
@@ -189,6 +174,33 @@ fn sampleFromProbs(probs: []const f64, u: f64) u32 {
         }
     }
     return @intCast(last_nz);
+}
+
+pub fn sampleDenseSoftmax(logits: []const f32, inv_temp: f64, u: f64) SpeculativeError!u32 {
+    if (logits.len == 0) return error.EmptyLogits;
+    var max_logit: f32 = -std.math.inf(f32);
+    for (logits) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+        if (v > max_logit) max_logit = v;
+    }
+    const max_f64: f64 = @floatCast(max_logit);
+    var sum_exp: f64 = 0.0;
+    for (logits) |v| {
+        sum_exp += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+    }
+    if (sum_exp <= 0.0 or !std.math.isFinite(sum_exp)) return error.NonFiniteLogits;
+    const target_u = u * sum_exp;
+    var cum: f64 = 0.0;
+    var last_nz: u32 = 0;
+    for (logits, 0..) |v, i| {
+        const e = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+        if (e > 0.0) {
+            last_nz = @intCast(i);
+            cum += e;
+            if (target_u < cum) return @intCast(i);
+        }
+    }
+    return last_nz;
 }
 
 /// Exact lossless Leviathan et al. (2023) speculative rejection sampling:
@@ -279,6 +291,107 @@ pub const SparseDraftDist = struct {
     probs: []const f64,
 };
 
+pub fn draftProbAt(sparse_dists: ?[]const SparseDraftDist, pos: usize, draft_tok: u32, tok: u32) f64 {
+    if (sparse_dists) |sd| {
+        const d = sd[pos];
+        var sum: f64 = 0.0;
+        for (d.ids, d.probs) |id, pr| {
+            if (id == tok) sum += pr;
+        }
+        return sum;
+    }
+    return if (tok == draft_tok) 1.0 else 0.0;
+}
+
+/// Samples from exact normalized residual `max(0, p_target - p_draft)` directly over the
+/// tiny sparse active support (`O(|active|)` time, zero dense `vocab_size` allocations).
+pub fn sampleSparseResidual(
+    active: []const SparseProb,
+    sparse_dists: ?[]const SparseDraftDist,
+    pos: usize,
+    draft_tok: u32,
+    u_res: f64,
+) u32 {
+    var res_sum: f64 = 0.0;
+    for (active) |a| {
+        const dp = draftProbAt(sparse_dists, pos, draft_tok, a.idx);
+        res_sum += @max(0.0, a.p - dp);
+    }
+    if (res_sum > 1e-15) {
+        const target_u = u_res * res_sum;
+        var cum: f64 = 0.0;
+        var last_nz: u32 = active[0].idx;
+        for (active) |a| {
+            const dp = draftProbAt(sparse_dists, pos, draft_tok, a.idx);
+            const diff = @max(0.0, a.p - dp);
+            if (diff > 0.0) {
+                last_nz = a.idx;
+                cum += diff;
+                if (target_u < cum) return a.idx;
+            }
+        }
+        return last_nz;
+    }
+    return sampleFromSparse(active, u_res);
+}
+
+/// Samples from exact normalized residual `max(0, p_target - p_draft)` for an unfiltered dense
+/// softmax row (`top_k == null, top_p == 1.0, min_p == 0.0`), allocating `p_target` lazily once.
+pub fn sampleDenseResidual(
+    allocator: std.mem.Allocator,
+    t_row: []const f32,
+    max_f64: f64,
+    inv_temp: f64,
+    sum_exp: f64,
+    sparse_dists: ?[]const SparseDraftDist,
+    pos: usize,
+    draft_tok: u32,
+    u_res: f64,
+) SpeculativeError!u32 {
+    const vocab_size = t_row.len;
+    const p_target = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(p_target);
+
+    const inv_sum = 1.0 / sum_exp;
+    for (t_row, 0..) |v, idx| {
+        p_target[idx] = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp) * inv_sum;
+    }
+
+    if (sparse_dists) |sd| {
+        const d = sd[pos];
+        for (d.ids, d.probs) |id, pr| {
+            if (id < vocab_size) {
+                p_target[id] = @max(0.0, p_target[id] - pr);
+            }
+        }
+    } else {
+        p_target[draft_tok] = 0.0;
+    }
+
+    var res_sum: f64 = 0.0;
+    for (p_target) |rv| res_sum += rv;
+
+    if (res_sum > 1e-15) {
+        const target_u = u_res * res_sum;
+        var cum: f64 = 0.0;
+        var last_nz: usize = 0;
+        for (p_target, 0..) |rv, idx| {
+            if (rv > 0.0) {
+                last_nz = idx;
+                cum += rv;
+                if (target_u < cum) return @intCast(idx);
+            }
+        }
+        return @intCast(last_nz);
+    }
+
+    // Degenerate zero-residual fallback: sample directly from exact dense p_target.
+    for (t_row, 0..) |v, idx| {
+        p_target[idx] = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp) * inv_sum;
+    }
+    return sampleFromProbs(p_target, u_res);
+}
+
 /// Exact lossless Leviathan rejection sampling for sparse/deterministic drafters
 /// (AdaptiveSuffixDrafter where `sparse_dists == null` => 1-hot delta at `draft_tokens[i]`,
 /// or DFlash-2 pairwise top-K proposals where `sparse_dists[i]` lists the normalized top-K support).
@@ -302,30 +415,77 @@ pub fn verifySparseStochastic(
     }
     try sampling_cfg.validate();
 
-    const p_target = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(p_target);
-    const residual = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(residual);
+    const needs_filter = sampling_cfg.top_k != null or sampling_cfg.top_p < 1.0 or sampling_cfg.min_p > 0.0;
 
+    if (needs_filter) {
+        var active: std.ArrayList(SparseProb) = .empty;
+        defer active.deinit(allocator);
+        try active.ensureTotalCapacity(allocator, 256);
+
+        for (0..k) |i| {
+            const x = draft_tokens[i];
+            if (x >= vocab_size) return error.TokenOutOfRange;
+            if (sparse_dists) |sd| {
+                if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
+            }
+
+            const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+            try extractFilteredSupport(allocator, t_row, sampling_cfg, &active);
+
+            const pd = draftProbAt(sparse_dists, i, x, x);
+            const pt = lookupSparseProb(active.items, x);
+            const accept_p: f64 = if (pd <= 0.0)
+                (if (pt > 0.0) 1.0 else 0.0)
+            else
+                @min(1.0, pt / pd);
+
+            if (rng.nextUnitF64() < accept_p) {
+                continue;
+            }
+
+            const next_tok = sampleSparseResidual(active.items, sparse_dists, i, x, rng.nextUnitF64());
+            return .{
+                .accepted_count = i,
+                .next_token = next_tok,
+                .all_accepted = false,
+            };
+        }
+
+        const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+        try extractFilteredSupport(allocator, bonus_row, sampling_cfg, &active);
+        const bonus_tok = sampleFromSparse(active.items, rng.nextUnitF64());
+        return .{
+            .accepted_count = k,
+            .next_token = bonus_tok,
+            .all_accepted = true,
+        };
+    }
+
+    // Unfiltered dense temperature softmax (`top_k == null, top_p == 1.0, min_p == 0.0`):
+    // zero sorting, zero allocation on accepted positions or bonus token.
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(sampling_cfg.temperature));
     for (0..k) |i| {
         const x = draft_tokens[i];
         if (x >= vocab_size) return error.TokenOutOfRange;
-
-        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
-        try computeFilteredProbs(allocator, t_row, sampling_cfg, p_target);
-
-        var pd: f64 = 0.0;
         if (sparse_dists) |sd| {
-            const d = sd[i];
-            if (d.ids.len != d.probs.len) return error.LogitsShapeMismatch;
-            for (d.ids, d.probs) |id, pr| {
-                if (id == x) pd += pr;
-            }
-        } else {
-            pd = 1.0;
+            if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
         }
 
-        const pt = p_target[x];
+        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+        var max_logit: f32 = -std.math.inf(f32);
+        for (t_row) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+            if (v > max_logit) max_logit = v;
+        }
+        const max_f64: f64 = @floatCast(max_logit);
+        var sum_exp: f64 = 0.0;
+        for (t_row) |v| {
+            sum_exp += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+        }
+        if (sum_exp <= 0.0 or !std.math.isFinite(sum_exp)) return error.NonFiniteLogits;
+
+        const pt = @exp((@as(f64, @floatCast(t_row[x])) - max_f64) * inv_temp) / sum_exp;
+        const pd = draftProbAt(sparse_dists, i, x, x);
         const accept_p: f64 = if (pd <= 0.0)
             (if (pt > 0.0) 1.0 else 0.0)
         else
@@ -335,27 +495,17 @@ pub fn verifySparseStochastic(
             continue;
         }
 
-        @memcpy(residual, p_target);
-        if (sparse_dists) |sd| {
-            const d = sd[i];
-            for (d.ids, d.probs) |id, pr| {
-                if (id < vocab_size) {
-                    residual[id] = @max(0.0, residual[id] - pr);
-                }
-            }
-        } else {
-            residual[x] = 0.0;
-        }
-
-        var res_sum: f64 = 0.0;
-        for (residual) |rv| res_sum += rv;
-
-        const u_res = rng.nextUnitF64();
-        const next_tok: u32 = if (res_sum > 1e-15) blk: {
-            for (residual) |*rv| rv.* /= res_sum;
-            break :blk sampleFromProbs(residual, u_res);
-        } else sampleFromProbs(p_target, u_res);
-
+        const next_tok = try sampleDenseResidual(
+            allocator,
+            t_row,
+            max_f64,
+            inv_temp,
+            sum_exp,
+            sparse_dists,
+            i,
+            x,
+            rng.nextUnitF64(),
+        );
         return .{
             .accepted_count = i,
             .next_token = next_tok,
@@ -364,8 +514,7 @@ pub fn verifySparseStochastic(
     }
 
     const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
-    try computeFilteredProbs(allocator, bonus_row, sampling_cfg, p_target);
-    const bonus_tok = sampleFromProbs(p_target, rng.nextUnitF64());
+    const bonus_tok = try sampleDenseSoftmax(bonus_row, inv_temp, rng.nextUnitF64());
     return .{
         .accepted_count = k,
         .next_token = bonus_tok,

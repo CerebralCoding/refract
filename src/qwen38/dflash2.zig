@@ -1655,37 +1655,93 @@ pub fn runPairwisePathSelector(
             out.scores[j] = @floatCast(best_score);
             prev_tok = best_tok;
         } else {
-            var max_s: f64 = -std.math.inf(f64);
+            const sc = sampling.?;
+            const SelCand = struct {
+                id: u32,
+                score: f64,
+                p: f64,
+            };
+            var cands: [MAX_DFLASH2_TOP_K]SelCand = undefined;
             for (0..top_k) |k| {
-                const sv = step_scores[k] * inv_temp;
-                if (sv > max_s) max_s = sv;
+                cands[k] = .{
+                    .id = ids_row[k],
+                    .score = step_scores[k],
+                    .p = 0.0,
+                };
             }
-            var sum_e: f64 = 0.0;
-            var probs: [MAX_DFLASH2_TOP_K]f64 = undefined;
-            for (0..top_k) |k| {
-                const p = @exp(step_scores[k] * inv_temp - max_s);
-                probs[k] = p;
-                sum_e += p;
+            // Tiny insertion sort (`top_k <= MAX_DFLASH2_TOP_K`): descending by `(score, lowest id)`.
+            for (1..top_k) |k| {
+                const cur = cands[k];
+                var pos: usize = k;
+                while (pos > 0 and (cur.score > cands[pos - 1].score or
+                    (cur.score == cands[pos - 1].score and cur.id < cands[pos - 1].id))) : (pos -= 1)
+                {
+                    cands[pos] = cands[pos - 1];
+                }
+                cands[pos] = cur;
             }
+
+            // Align candidate support with `top_k`, `min_p`, and `top_p` (always keeping >= top-1).
+            var keep_n: usize = if (sc.top_k) |tk| @min(tk, top_k) else top_k;
+            if (keep_n == 0) keep_n = 1;
+
+            const max_score = cands[0].score;
+            for (0..keep_n) |k| {
+                cands[k].p = @exp((cands[k].score - max_score) * inv_temp);
+            }
+
+            if (sc.min_p > 0.0 and keep_n > 1) {
+                const thresh = @as(f64, @floatCast(sc.min_p)) * cands[0].p;
+                var m_keep: usize = 1;
+                while (m_keep < keep_n and cands[m_keep].p >= thresh) : (m_keep += 1) {}
+                keep_n = m_keep;
+            }
+
+            if (sc.top_p < 1.0 and keep_n > 1) {
+                var pre_mass: f64 = 0.0;
+                for (0..keep_n) |k| pre_mass += cands[k].p;
+                const tp = @as(f64, @floatCast(sc.top_p)) * pre_mass;
+                var cum_p: f64 = 0.0;
+                var p_keep: usize = 0;
+                while (p_keep < keep_n) : (p_keep += 1) {
+                    cum_p += cands[p_keep].p;
+                    if (cum_p >= tp) {
+                        p_keep += 1;
+                        break;
+                    }
+                }
+                keep_n = @max(@as(usize, 1), @min(p_keep, keep_n));
+            }
+
+            var renorm: f64 = 0.0;
+            for (0..keep_n) |k| renorm += cands[k].p;
             out.top_k = top_k;
-            const inv_sum: f64 = if (sum_e > 0.0) 1.0 / sum_e else 0.0;
-            for (0..top_k) |k| {
-                out.topk_ids[j][k] = ids_row[k];
-                out.topk_probs[j][k] = probs[k] * inv_sum;
+            const inv_renorm: f64 = if (renorm > 0.0) 1.0 / renorm else 0.0;
+            for (0..keep_n) |k| {
+                out.topk_ids[j][k] = cands[k].id;
+                out.topk_probs[j][k] = if (renorm > 0.0)
+                    cands[k].p * inv_renorm
+                else
+                    (if (k == 0) 1.0 else 0.0);
             }
-            const u = rng.?.nextUnitF64() * sum_e;
+            for (keep_n..top_k) |k| {
+                out.topk_ids[j][k] = cands[k].id;
+                out.topk_probs[j][k] = 0.0;
+            }
+
+            const u = rng.?.nextUnitF64();
             var cum: f64 = 0.0;
-            var picked: usize = top_k - 1;
-            for (0..top_k) |k| {
-                cum += probs[k];
+            var picked: usize = keep_n - 1;
+            for (0..keep_n) |k| {
+                cum += out.topk_probs[j][k];
                 if (u < cum) {
                     picked = k;
                     break;
                 }
             }
-            out.tokens[j] = ids_row[picked];
-            out.scores[j] = @floatCast(step_scores[picked]);
-            prev_tok = ids_row[picked];
+            out.tokens[j] = cands[picked].id;
+            out.scores[j] = @floatCast(cands[picked].score);
+            prev_tok = cands[picked].id;
         }
     }
 

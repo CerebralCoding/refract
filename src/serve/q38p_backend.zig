@@ -38,7 +38,9 @@ pub const ThinkBudgetConfig = struct {
 /// - ALWAYS permits strong suffix hits (`>= min_suffix_bypass_len`, default 4) to bypass cooldown.
 pub const AdaptiveSpecController = struct {
     ema_accept_rate: f32 = 0.65,
+    ema_accepted: f32 = 2.0,
     ema_alpha: f32 = 0.25,
+    fixed_block_drafter: bool = false,
     base_k: usize = 4,
     min_k: usize = 1,
     cooldown_steps_remaining: usize = 0,
@@ -53,8 +55,18 @@ pub const AdaptiveSpecController = struct {
         };
     }
 
+    pub fn initFixedBlock(base_k: usize) AdaptiveSpecController {
+        return .{
+            .base_k = @max(@as(usize, 1), base_k),
+            .fixed_block_drafter = true,
+            .ema_accepted = 2.0,
+            .cooldown_duration = 3,
+        };
+    }
+
     pub fn reset(self: *AdaptiveSpecController) void {
         self.ema_accept_rate = 0.65;
+        self.ema_accepted = 2.0;
         self.cooldown_steps_remaining = 0;
         self.consecutive_low_steps = 0;
     }
@@ -71,6 +83,9 @@ pub const AdaptiveSpecController = struct {
             return 0;
         }
         const capped_base = @min(self.base_k, max_k);
+        if (self.fixed_block_drafter) {
+            return capped_base;
+        }
         if (self.ema_accept_rate < 0.35) {
             return @max(self.min_k, @min(capped_base, @as(usize, 2)));
         }
@@ -86,6 +101,21 @@ pub const AdaptiveSpecController = struct {
         const clamped_acc = @min(accepted, proposed);
         const rate: f32 = @as(f32, @floatFromInt(clamped_acc)) / @as(f32, @floatFromInt(proposed));
         self.ema_accept_rate = (1.0 - self.ema_alpha) * self.ema_accept_rate + self.ema_alpha * rate;
+
+        if (self.fixed_block_drafter) {
+            const fixed_alpha: f32 = 0.35;
+            self.ema_accepted = (1.0 - fixed_alpha) * self.ema_accepted + fixed_alpha * @as(f32, @floatFromInt(clamped_acc));
+            if (clamped_acc >= 1) {
+                self.consecutive_low_steps = 0;
+                self.cooldown_steps_remaining = 0;
+            } else if (!used_suffix) {
+                self.consecutive_low_steps += 1;
+                if (self.consecutive_low_steps >= 4 and self.ema_accepted < 0.45) {
+                    self.cooldown_steps_remaining = self.cooldown_duration;
+                }
+            }
+            return;
+        }
 
         if (clamped_acc >= 2 or rate >= 0.50) {
             self.consecutive_low_steps = 0;
@@ -459,7 +489,7 @@ pub const Q38pServeEngine = struct {
                     int8_ptr,
                     &self.dflash2_kernels.?,
                     df_weights_ptr,
-                    .{ .max_ctx_chunk = 64 },
+                    .{ .max_ctx_chunk = effective_prefill_chunk },
                 );
             },
             .cascade => {
@@ -487,7 +517,7 @@ pub const Q38pServeEngine = struct {
                     int8_ptr,
                     &self.dflash2_kernels.?,
                     df_weights_ptr,
-                    .{ .max_ctx_chunk = 64 },
+                    .{ .max_ctx_chunk = effective_prefill_chunk },
                 );
             },
             .external => return error.InvalidConfig,
@@ -1120,11 +1150,8 @@ pub const Q38pServeEngine = struct {
             try penalty_state.recordPromptTokens(self.allocator, eff_prompt);
         }
 
-        const probs_single: []f64 = if (use_speculative and !greedy)
-            try self.allocator.alloc(f64, model_vocab)
-        else
-            &.{};
-        defer if (probs_single.len > 0) self.allocator.free(probs_single);
+        var sparse_single: std.ArrayList(speculative.SparseProb) = .empty;
+        defer sparse_single.deinit(self.allocator);
 
         const pen_row: []f32 = if (use_speculative and has_penalties)
             try self.allocator.alloc(f32, model_vocab)
@@ -1162,6 +1189,7 @@ pub const Q38pServeEngine = struct {
         // For thinking chat templates (e.g., Qwen3.8 ending with `<|im_start|>assistant\n<think>\n`),
         // checkpoint right BEFORE the trailing `<think>` opener so the next turn reuses the full
         // prompt even when `<think>` is stripped or rendered with empty reasoning (`<think>\n\n</think>`).
+        var should_save_snap: bool = !has_images;
         var snap_target_len: usize = eff_prompt.len;
         if (!has_images) {
             const think_tid_opt: ?u32 = req.think_open_token_id orelse if (req.think_budget) |tb| tb.think_open_token_id else null;
@@ -1173,6 +1201,11 @@ pub const Q38pServeEngine = struct {
                     if (eff_prompt[scan_idx] == think_tid) {
                         if (scan_idx > cached_prefix) {
                             snap_target_len = scan_idx;
+                        } else if (scan_idx == cached_prefix and
+                            self.prefix_snap_valid and
+                            self.prefix_snap_tokens.items.len == scan_idx)
+                        {
+                            should_save_snap = false;
                         }
                         break;
                     }
@@ -1202,7 +1235,7 @@ pub const Q38pServeEngine = struct {
                 try target.setHiddenTapLayers(tap_u16[0..tap_count]);
                 taps_enabled = true;
             }
-            if (!has_images and offset < snap_target_len and offset + take > snap_target_len) {
+            if (should_save_snap and offset < snap_target_len and offset + take > snap_target_len) {
                 take = snap_target_len - offset;
             }
 
@@ -1231,8 +1264,7 @@ pub const Q38pServeEngine = struct {
                         penalty_state.applyInPlace(req.sampling, pen_row);
                         break :blk pen_row;
                     } else raw_logits[0..model_vocab];
-                    try speculative.computeFilteredProbs(self.allocator, eff_logits, req.sampling, probs_single);
-                    cur_tok = sampleFromProbsLocal(probs_single, spec_rng.nextUnitF64());
+                    cur_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
                 } else {
                     cur_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
                     if (proc_opt) |p| p.onToken(cur_tok);
@@ -1257,7 +1289,7 @@ pub const Q38pServeEngine = struct {
 
             offset += take;
 
-            if (!has_images and offset == snap_target_len) {
+            if (should_save_snap and offset == snap_target_len) {
                 if (try target.savePrefixCheckpoint()) {
                     self.prefix_snap_tokens.clearRetainingCapacity();
                     try self.prefix_snap_tokens.appendSlice(self.allocator, eff_prompt[0..snap_target_len]);
@@ -1416,9 +1448,14 @@ pub const Q38pServeEngine = struct {
         const max_mtp_k: usize = @max(@as(usize, 1), @min(self.config.draft_k, @min(@as(usize, 7), @max(@as(usize, 1), target_max_k))));
         const ctrl_base_k: usize = switch (drafter) {
             .mtp => max_mtp_k,
+            .dflash2 => |df| @min(df.weights.config.draftLen(), @max(@as(usize, 1), target_max_k)),
+            .cascade => |c| @min(c.dflash2.weights.config.draftLen(), @max(@as(usize, 1), target_max_k)),
             else => @max(@as(usize, 1), target_max_k),
         };
-        var spec_ctrl = AdaptiveSpecController.init(ctrl_base_k);
+        var spec_ctrl = switch (drafter) {
+            .dflash2, .cascade => AdaptiveSpecController.initFixedBlock(ctrl_base_k),
+            else => AdaptiveSpecController.init(ctrl_base_k),
+        };
         var draft_toks: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = undefined;
         var verify_batch: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
         const needs_dense_draft_logits = (!greedy and drafter == .mtp);
@@ -1472,8 +1509,7 @@ pub const Q38pServeEngine = struct {
                     if (greedy) {
                         next_tok = try generation.sampleGreedy(eff_logits);
                     } else {
-                        try speculative.computeFilteredProbs(self.allocator, eff_logits, req.sampling, probs_single);
-                        next_tok = sampleFromProbsLocal(probs_single, spec_rng.nextUnitF64());
+                        next_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
                     }
                     if (req.return_logprobs) {
                         lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
@@ -1637,8 +1673,7 @@ pub const Q38pServeEngine = struct {
                     if (greedy) {
                         next_tok = try generation.sampleGreedy(eff_logits);
                     } else {
-                        try speculative.computeFilteredProbs(self.allocator, eff_logits, req.sampling, probs_single);
-                        next_tok = sampleFromProbsLocal(probs_single, spec_rng.nextUnitF64());
+                        next_tok = try sampleSingleStochastic(self.allocator, eff_logits, req.sampling, &sparse_single, &spec_rng);
                     }
                     if (req.return_logprobs) {
                         lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
@@ -2066,6 +2101,39 @@ fn verifyStochasticWithPenalties(
     };
 }
 
+fn sampleSingleStochastic(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    cfg: generation.SamplingConfig,
+    sparse_scratch: *std.ArrayList(speculative.SparseProb),
+    rng: *generation.SplitMix64,
+) speculative.SpeculativeError!u32 {
+    const needs_filter = cfg.top_k != null or cfg.top_p < 1.0 or cfg.min_p > 0.0;
+    if (needs_filter) {
+        try speculative.extractFilteredSupport(allocator, logits, cfg, sparse_scratch);
+        return speculative.sampleFromSparse(sparse_scratch.items, rng.nextUnitF64());
+    }
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(cfg.temperature));
+    return speculative.sampleDenseSoftmax(logits, inv_temp, rng.nextUnitF64());
+}
+
+fn hasActivePenaltyEntries(
+    penalty_state: *const generation.TokenPenaltyState,
+    cfg: generation.SamplingConfig,
+) bool {
+    if (cfg.repetition_penalty != 1.0 and
+        (penalty_state.prompt_seen.count() > 0 or penalty_state.generated_counts.count() > 0))
+    {
+        return true;
+    }
+    if ((cfg.presence_penalty != 0.0 or cfg.frequency_penalty != 0.0) and
+        penalty_state.generated_counts.count() > 0)
+    {
+        return true;
+    }
+    return false;
+}
+
 /// Lossless sparse/deterministic Leviathan speculative verification with exact per-position `TokenPenaltyState`.
 fn verifySparseStochasticWithPenalties(
     allocator: std.mem.Allocator,
@@ -2086,33 +2154,95 @@ fn verifySparseStochasticWithPenalties(
     if (sparse_dists) |sd| {
         if (sd.len != k) return error.LogitsShapeMismatch;
     }
+    try sampling_cfg.validate();
 
-    const p_target = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(p_target);
-    const residual = try allocator.alloc(f64, vocab_size);
-    defer allocator.free(residual);
+    const needs_filter = sampling_cfg.top_k != null or sampling_cfg.top_p < 1.0 or sampling_cfg.min_p > 0.0;
 
+    if (needs_filter) {
+        var active: std.ArrayList(speculative.SparseProb) = .empty;
+        defer active.deinit(allocator);
+        try active.ensureTotalCapacity(allocator, 256);
+
+        for (0..k) |i| {
+            const x = draft_tokens[i];
+            if (x >= vocab_size) return error.TokenOutOfRange;
+            if (sparse_dists) |sd| {
+                if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
+            }
+
+            const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+            const eff_row: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+                @memcpy(pen_row, t_row);
+                penalty_state.applyInPlace(sampling_cfg, pen_row);
+                break :blk pen_row;
+            } else t_row;
+
+            try speculative.extractFilteredSupport(allocator, eff_row, sampling_cfg, &active);
+
+            const pd = speculative.draftProbAt(sparse_dists, i, x, x);
+            const pt = speculative.lookupSparseProb(active.items, x);
+            const accept_p: f64 = if (pd <= 0.0)
+                (if (pt > 0.0) 1.0 else 0.0)
+            else
+                @min(1.0, pt / pd);
+
+            if (rng.nextUnitF64() < accept_p) {
+                try penalty_state.recordGeneratedToken(allocator, x);
+                continue;
+            }
+
+            const next_tok = speculative.sampleSparseResidual(active.items, sparse_dists, i, x, rng.nextUnitF64());
+            return .{
+                .accepted_count = i,
+                .next_token = next_tok,
+                .all_accepted = false,
+            };
+        }
+
+        const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+        const eff_bonus: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+            @memcpy(pen_row, bonus_row);
+            penalty_state.applyInPlace(sampling_cfg, pen_row);
+            break :blk pen_row;
+        } else bonus_row;
+        try speculative.extractFilteredSupport(allocator, eff_bonus, sampling_cfg, &active);
+        const bonus_tok = speculative.sampleFromSparse(active.items, rng.nextUnitF64());
+        return .{
+            .accepted_count = k,
+            .next_token = bonus_tok,
+            .all_accepted = true,
+        };
+    }
+
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(sampling_cfg.temperature));
     for (0..k) |i| {
         const x = draft_tokens[i];
         if (x >= vocab_size) return error.TokenOutOfRange;
-
-        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
-        @memcpy(pen_row, t_row);
-        penalty_state.applyInPlace(sampling_cfg, pen_row);
-        try speculative.computeFilteredProbs(allocator, pen_row, sampling_cfg, p_target);
-
-        var pd: f64 = 0.0;
         if (sparse_dists) |sd| {
-            const d = sd[i];
-            if (d.ids.len != d.probs.len) return error.LogitsShapeMismatch;
-            for (d.ids, d.probs) |id, pr| {
-                if (id == x) pd += pr;
-            }
-        } else {
-            pd = 1.0;
+            if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
         }
 
-        const pt = p_target[x];
+        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+        const eff_row: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+            @memcpy(pen_row, t_row);
+            penalty_state.applyInPlace(sampling_cfg, pen_row);
+            break :blk pen_row;
+        } else t_row;
+
+        var max_logit: f32 = -std.math.inf(f32);
+        for (eff_row) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+            if (v > max_logit) max_logit = v;
+        }
+        const max_f64: f64 = @floatCast(max_logit);
+        var sum_exp: f64 = 0.0;
+        for (eff_row) |v| {
+            sum_exp += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+        }
+        if (sum_exp <= 0.0 or !std.math.isFinite(sum_exp)) return error.NonFiniteLogits;
+
+        const pt = @exp((@as(f64, @floatCast(eff_row[x])) - max_f64) * inv_temp) / sum_exp;
+        const pd = speculative.draftProbAt(sparse_dists, i, x, x);
         const accept_p: f64 = if (pd <= 0.0)
             (if (pt > 0.0) 1.0 else 0.0)
         else
@@ -2123,27 +2253,17 @@ fn verifySparseStochasticWithPenalties(
             continue;
         }
 
-        @memcpy(residual, p_target);
-        if (sparse_dists) |sd| {
-            const d = sd[i];
-            for (d.ids, d.probs) |id, pr| {
-                if (id < vocab_size) {
-                    residual[id] = @max(0.0, residual[id] - pr);
-                }
-            }
-        } else {
-            residual[x] = 0.0;
-        }
-
-        var res_sum: f64 = 0.0;
-        for (residual) |rv| res_sum += rv;
-
-        const u_res = rng.nextUnitF64();
-        const next_tok: u32 = if (res_sum > 1e-15) blk: {
-            for (residual) |*rv| rv.* /= res_sum;
-            break :blk sampleFromProbsLocal(residual, u_res);
-        } else sampleFromProbsLocal(p_target, u_res);
-
+        const next_tok = try speculative.sampleDenseResidual(
+            allocator,
+            eff_row,
+            max_f64,
+            inv_temp,
+            sum_exp,
+            sparse_dists,
+            i,
+            x,
+            rng.nextUnitF64(),
+        );
         return .{
             .accepted_count = i,
             .next_token = next_tok,
@@ -2152,10 +2272,12 @@ fn verifySparseStochasticWithPenalties(
     }
 
     const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
-    @memcpy(pen_row, bonus_row);
-    penalty_state.applyInPlace(sampling_cfg, pen_row);
-    try speculative.computeFilteredProbs(allocator, pen_row, sampling_cfg, p_target);
-    const bonus_tok = sampleFromProbsLocal(p_target, rng.nextUnitF64());
+    const eff_bonus: []const f32 = if (hasActivePenaltyEntries(penalty_state, sampling_cfg)) blk: {
+        @memcpy(pen_row, bonus_row);
+        penalty_state.applyInPlace(sampling_cfg, pen_row);
+        break :blk pen_row;
+    } else bonus_row;
+    const bonus_tok = try speculative.sampleDenseSoftmax(eff_bonus, inv_temp, rng.nextUnitF64());
     return .{
         .accepted_count = k,
         .next_token = bonus_tok,

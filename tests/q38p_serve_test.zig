@@ -2680,3 +2680,490 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
         }
     }
 }
+
+fn bruteForceFilteredProbsRef(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    cfg: refract.generation.SamplingConfig,
+    probs_out: []f64,
+) !void {
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(cfg.temperature));
+    var max_logit: f64 = -std.math.inf(f64);
+    for (logits) |v| {
+        const vf: f64 = @floatCast(v);
+        if (vf > max_logit) max_logit = vf;
+    }
+
+    const Cand = struct { idx: u32, logit: f32, p: f64 };
+    const cands = try allocator.alloc(Cand, logits.len);
+    defer allocator.free(cands);
+    for (logits, 0..) |v, i| {
+        cands[i] = .{ .idx = @intCast(i), .logit = v, .p = 0.0 };
+    }
+    std.mem.sort(Cand, cands, {}, struct {
+        fn gt(_: void, a: Cand, b: Cand) bool {
+            if (a.logit != b.logit) return a.logit > b.logit;
+            return a.idx < b.idx;
+        }
+    }.gt);
+
+    var keep_n: usize = if (cfg.top_k) |tk| @min(tk, cands.len) else cands.len;
+    var sum_exp: f64 = 0.0;
+    for (cands[0..keep_n]) |*c| {
+        const e = @exp((@as(f64, @floatCast(c.logit)) - max_logit) * inv_temp);
+        c.p = e;
+        sum_exp += e;
+    }
+    for (cands[0..keep_n]) |*c| c.p /= sum_exp;
+
+    if (cfg.min_p > 0.0 and keep_n > 1) {
+        const thresh = @as(f64, @floatCast(cfg.min_p)) * cands[0].p;
+        var m_keep: usize = 1;
+        while (m_keep < keep_n and cands[m_keep].p >= thresh) : (m_keep += 1) {}
+        keep_n = m_keep;
+        var rsum: f64 = 0.0;
+        for (cands[0..keep_n]) |c| rsum += c.p;
+        for (cands[0..keep_n]) |*c| c.p /= rsum;
+    }
+    if (cfg.top_p < 1.0 and keep_n > 1) {
+        const tp: f64 = @floatCast(cfg.top_p);
+        var cum: f64 = 0.0;
+        var p_keep: usize = 0;
+        while (p_keep < keep_n) : (p_keep += 1) {
+            cum += cands[p_keep].p;
+            if (cum >= tp) {
+                p_keep += 1;
+                break;
+            }
+        }
+        keep_n = @max(@as(usize, 1), @min(p_keep, keep_n));
+    }
+
+    @memset(probs_out, 0.0);
+    var renorm: f64 = 0.0;
+    for (cands[0..keep_n]) |c| renorm += c.p;
+    for (cands[0..keep_n]) |c| probs_out[c.idx] = c.p / renorm;
+}
+
+fn bruteForceSampleRef(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    cfg: refract.generation.SamplingConfig,
+    rng: *refract.generation.SplitMix64,
+) !u32 {
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(cfg.temperature));
+    var max_logit: f64 = -std.math.inf(f64);
+    for (logits) |v| {
+        const vf: f64 = @floatCast(v);
+        if (vf > max_logit) max_logit = vf;
+    }
+    const Cand = struct { idx: u32, logit: f32, p: f64 };
+    const cands = try allocator.alloc(Cand, logits.len);
+    defer allocator.free(cands);
+    for (logits, 0..) |v, i| cands[i] = .{ .idx = @intCast(i), .logit = v, .p = 0.0 };
+    std.mem.sort(Cand, cands, {}, struct {
+        fn gt(_: void, a: Cand, b: Cand) bool {
+            if (a.logit != b.logit) return a.logit > b.logit;
+            return a.idx < b.idx;
+        }
+    }.gt);
+
+    var keep_n: usize = if (cfg.top_k) |tk| @min(tk, cands.len) else cands.len;
+    var sum_exp: f64 = 0.0;
+    for (cands[0..keep_n]) |*c| {
+        const e = @exp((@as(f64, @floatCast(c.logit)) - max_logit) * inv_temp);
+        c.p = e;
+        sum_exp += e;
+    }
+    for (cands[0..keep_n]) |*c| c.p /= sum_exp;
+
+    if (cfg.min_p > 0.0 and keep_n > 1) {
+        const thresh = @as(f64, @floatCast(cfg.min_p)) * cands[0].p;
+        var m_keep: usize = 1;
+        while (m_keep < keep_n and cands[m_keep].p >= thresh) : (m_keep += 1) {}
+        keep_n = m_keep;
+        var rsum: f64 = 0.0;
+        for (cands[0..keep_n]) |c| rsum += c.p;
+        for (cands[0..keep_n]) |*c| c.p /= rsum;
+    }
+    if (cfg.top_p < 1.0 and keep_n > 1) {
+        const tp: f64 = @floatCast(cfg.top_p);
+        var cum: f64 = 0.0;
+        var p_keep: usize = 0;
+        while (p_keep < keep_n) : (p_keep += 1) {
+            cum += cands[p_keep].p;
+            if (cum >= tp) {
+                p_keep += 1;
+                break;
+            }
+        }
+        keep_n = @max(@as(usize, 1), @min(p_keep, keep_n));
+    }
+    var active_sum: f64 = 0.0;
+    for (cands[0..keep_n]) |c| active_sum += c.p;
+    const draw = rng.nextUnitF64() * active_sum;
+    var cdf: f64 = 0.0;
+    for (cands[0..keep_n]) |c| {
+        cdf += c.p;
+        if (draw < cdf) return c.idx;
+    }
+    return cands[keep_n - 1].idx;
+}
+
+test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7), DFlash-2 support alignment, fixed-block AdaptiveSpecController, and 3x repeat-prompt cache hit" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const generation = refract.generation;
+    const speculative = generation.speculative;
+
+    const V: usize = 248_320;
+
+    // 1. Exactness verification against brute-force full-sort reference across 4 distributions:
+    //    (a) sharp realistic V=248,320 with temp=0.6, top_p=0.95
+    //    (b) top_k=20 + min_p=0.05 + top_p=0.9
+    //    (c) ultra-flat uniform V=248,320 (fallback path!)
+    //    (d) exact tie-breaking
+    {
+        const logits_sharp = try allocator.alloc(f32, V);
+        defer allocator.free(logits_sharp);
+        var l_rng = generation.SplitMix64.init(0x5EED_2483);
+        for (logits_sharp, 0..) |*slot, i| {
+            // Realistic LLM background logits in [-4.0, 2.0]
+            slot.* = @floatCast(-4.0 + l_rng.nextUnitF64() * 6.0);
+            _ = i;
+        }
+        // Inject 32 realistic high-probability nucleus tokens peaking at 18.0
+        for (0..32) |j| {
+            const tid = (j * 7919 + 42) % V;
+            logits_sharp[tid] = 18.0 - @as(f32, @floatFromInt(j)) * 0.35;
+        }
+
+        const p_fast = try allocator.alloc(f64, V);
+        defer allocator.free(p_fast);
+        const p_ref = try allocator.alloc(f64, V);
+        defer allocator.free(p_ref);
+
+        // (a) Sharp realistic V=248,320 with temp=0.6, top_p=0.95
+        {
+            const cfg = generation.SamplingConfig{
+                .mode = .stochastic,
+                .seed = 0xA11CE,
+                .temperature = 0.6,
+                .top_p = 0.95,
+            };
+            try speculative.computeFilteredProbs(allocator, logits_sharp, cfg, p_fast);
+            try bruteForceFilteredProbsRef(allocator, logits_sharp, cfg, p_ref);
+            var max_diff: f64 = 0.0;
+            for (p_fast, p_ref) |a, b| {
+                const d = @abs(a - b);
+                if (d > max_diff) max_diff = d;
+            }
+            try testing.expect(max_diff <= 1e-12);
+
+            var s_fast = try generation.Sampler.init(cfg);
+            var r_ref = generation.SplitMix64.init(cfg.seed);
+            for (0..8) |_| {
+                const t_fast = try s_fast.sample(allocator, logits_sharp);
+                const t_ref = try bruteForceSampleRef(allocator, logits_sharp, cfg, &r_ref);
+                try testing.expectEqual(t_ref, t_fast);
+            }
+        }
+
+        // (b) top_k=20 + min_p=0.05 + top_p=0.9
+        {
+            const cfg = generation.SamplingConfig{
+                .mode = .stochastic,
+                .seed = 0xB0B0,
+                .temperature = 0.7,
+                .top_k = 20,
+                .min_p = 0.05,
+                .top_p = 0.9,
+            };
+            try speculative.computeFilteredProbs(allocator, logits_sharp, cfg, p_fast);
+            try bruteForceFilteredProbsRef(allocator, logits_sharp, cfg, p_ref);
+            var max_diff: f64 = 0.0;
+            for (p_fast, p_ref) |a, b| {
+                const d = @abs(a - b);
+                if (d > max_diff) max_diff = d;
+            }
+            try testing.expect(max_diff <= 1e-12);
+
+            var s_fast = try generation.Sampler.init(cfg);
+            var r_ref = generation.SplitMix64.init(cfg.seed);
+            for (0..8) |_| {
+                const t_fast = try s_fast.sample(allocator, logits_sharp);
+                const t_ref = try bruteForceSampleRef(allocator, logits_sharp, cfg, &r_ref);
+                try testing.expectEqual(t_ref, t_fast);
+            }
+        }
+
+        // (c) Ultra-flat uniform V=248,320 logits (triggers fallback path cleanly!)
+        {
+            const logits_flat = try allocator.alloc(f32, V);
+            defer allocator.free(logits_flat);
+            @memset(logits_flat, 1.25);
+
+            const cfg = generation.SamplingConfig{
+                .mode = .stochastic,
+                .seed = 0xF1A7,
+                .temperature = 0.8,
+                .top_p = 0.95,
+            };
+            try speculative.computeFilteredProbs(allocator, logits_flat, cfg, p_fast);
+            try bruteForceFilteredProbsRef(allocator, logits_flat, cfg, p_ref);
+            var max_diff: f64 = 0.0;
+            for (p_fast, p_ref) |a, b| {
+                const d = @abs(a - b);
+                if (d > max_diff) max_diff = d;
+            }
+            try testing.expect(max_diff <= 1e-12);
+
+            var s_fast = try generation.Sampler.init(cfg);
+            var r_ref = generation.SplitMix64.init(cfg.seed);
+            const t_fast = try s_fast.sample(allocator, logits_flat);
+            const t_ref = try bruteForceSampleRef(allocator, logits_flat, cfg, &r_ref);
+            try testing.expectEqual(t_ref, t_fast);
+        }
+
+        // (d) Exact lowest-ID tie-breaking under top_k / min_p / top_p
+        {
+            const tie_logits = [_]f32{ 2.0, 5.0, 5.0, 5.0, 2.0, 5.0, 1.0, 5.0 };
+            var pf_tie: [8]f64 = undefined;
+            var pr_tie: [8]f64 = undefined;
+            const cfg = generation.SamplingConfig{
+                .mode = .stochastic,
+                .seed = 0x71E5,
+                .temperature = 1.0,
+                .top_k = 3,
+                .top_p = 0.65,
+            };
+            try speculative.computeFilteredProbs(allocator, &tie_logits, cfg, &pf_tie);
+            try bruteForceFilteredProbsRef(allocator, &tie_logits, cfg, &pr_tie);
+            for (pf_tie, pr_tie) |a, b| try testing.expect(@abs(a - b) <= 1e-12);
+            // Must keep indices 1 and 2 (lowest IDs among tied 5.0 logits) and zero 3, 5, 7!
+            try testing.expect(pf_tie[1] > 0.49 and pf_tie[2] > 0.49);
+            try testing.expectEqual(@as(f64, 0.0), pf_tie[3]);
+            try testing.expectEqual(@as(f64, 0.0), pf_tie[5]);
+
+            var s_fast = try generation.Sampler.init(cfg);
+            var r_ref = generation.SplitMix64.init(cfg.seed);
+            for (0..8) |_| {
+                try testing.expectEqual(
+                    try bruteForceSampleRef(allocator, &tie_logits, cfg, &r_ref),
+                    try s_fast.sample(allocator, &tie_logits),
+                );
+            }
+        }
+
+        // 2. Benchmark `verifySparseStochastic` (`k = 7`, `V = 248,320`, `temp=0.6, top_p=0.95`)
+        //    Must complete in `< 10 ms` per step (down from ~150 ms with full V sort!).
+        {
+            const K: usize = 7;
+            const target_logits = try allocator.alloc(f32, (K + 1) * V);
+            defer allocator.free(target_logits);
+            for (0..K + 1) |row| {
+                @memcpy(target_logits[row * V .. (row + 1) * V], logits_sharp);
+            }
+            const top_tok: u32 = 42;
+            const draft_toks = [_]u32{ top_tok, top_tok, top_tok, top_tok, top_tok, top_tok, top_tok };
+            var sd_ids: [K][4]u32 = undefined;
+            var sd_probs: [K][4]f64 = undefined;
+            var sparse_dists: [K]speculative.SparseDraftDist = undefined;
+            for (0..K) |j| {
+                sd_ids[j] = .{ top_tok, (7919 + 42) % V, (2 * 7919 + 42) % V, (3 * 7919 + 42) % V };
+                sd_probs[j] = .{ 0.60, 0.25, 0.10, 0.05 };
+                sparse_dists[j] = .{ .ids = &sd_ids[j], .probs = &sd_probs[j] };
+            }
+            const verify_cfg = generation.SamplingConfig{
+                .mode = .stochastic,
+                .seed = 0xBEEF,
+                .temperature = 0.6,
+                .top_p = 0.95,
+            };
+
+            // Warmup 1 step
+            var v_rng = generation.SplitMix64.init(0xBEEF);
+            _ = try speculative.verifySparseStochastic(allocator, &draft_toks, &sparse_dists, target_logits, V, verify_cfg, &v_rng);
+
+            const iters: usize = 5;
+            const t0 = metal.profiler.hostTimeNs();
+            for (0..iters) |_| {
+                const outcome = try speculative.verifySparseStochastic(allocator, &draft_toks, &sparse_dists, target_logits, V, verify_cfg, &v_rng);
+                try testing.expect(outcome.next_token < V);
+            }
+            const t1 = metal.profiler.hostTimeNs();
+            const avg_ms = @as(f64, @floatFromInt(t1 - t0)) / (@as(f64, @floatFromInt(iters)) * 1_000_000.0);
+            std.debug.print(
+                "\n[SERVE-SPEED-1] verifySparseStochastic (V={d}, k={d}, temp=0.6, top_p=0.95): {d:.3} ms/step\n",
+                .{ V, K, avg_ms },
+            );
+            try testing.expect(avg_ms < 10.0);
+        }
+    }
+
+    // 2b. Verify stochastic DFlash-2 `runPairwisePathSelector` respects `top_k`, `min_p`, `top_p`.
+    {
+        const rank: usize = 4;
+        const vocab: usize = 16;
+        const zeros = try allocator.alloc(f32, vocab * rank);
+        defer allocator.free(zeros);
+        @memset(zeros, 0.0);
+        const cb = qwen38.dflash2.CodebookTable{ .f32 = .{ .data = zeros, .rows = vocab, .cols = rank } };
+
+        const ids = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        const vals = [_]f32{ 10.0, 9.5, 5.0, 1.0, 0.0, -2.0, -5.0, -8.0 };
+        const sel_h = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+        var df_rng = generation.SplitMix64.init(0xDF02);
+        const df_res = try qwen38.dflash2.runPairwisePathSelector(
+            allocator,
+            0,
+            1,
+            8,
+            rank,
+            &ids,
+            &vals,
+            &sel_h,
+            &cb,
+            &cb,
+            .{
+                .mode = .stochastic,
+                .temperature = 0.6,
+                .top_k = 4,
+                .min_p = 0.05,
+                .top_p = 0.95,
+            },
+            &df_rng,
+        );
+        try testing.expectEqual(@as(usize, 8), df_res.top_k);
+        // Only tokens 0 (10.0) and 1 (9.5) pass min_p=0.05 (token 2 is exp(-5/0.6) = 2.4e-4 < 0.05)!
+        try testing.expect(df_res.topk_probs[0][0] > 0.0 and df_res.topk_probs[0][1] > 0.0);
+        for (2..8) |k_idx| {
+            try testing.expectEqual(@as(f64, 0.0), df_res.topk_probs[0][k_idx]);
+        }
+        var sum_p: f64 = 0.0;
+        for (0..8) |k_idx| sum_p += df_res.topk_probs[0][k_idx];
+        try testing.expect(@abs(sum_p - 1.0) <= 1e-12);
+        try testing.expect(df_res.tokens[0] == 0 or df_res.tokens[0] == 1);
+    }
+
+    // 3. `AdaptiveSpecController` with `fixed_block_drafter = true`:
+    //    - Keeps `k = 7` across sustained `2/7` (`28.6%`) acceptance!
+    //    - Only enters cooldown after 4 consecutive `0`-accept steps!
+    {
+        var ctrl = serve.q38p_backend.AdaptiveSpecController.initFixedBlock(7);
+        try testing.expect(ctrl.fixed_block_drafter);
+        for (0..20) |_| {
+            try testing.expectEqual(@as(usize, 7), ctrl.recommendNonSuffixDraftK(7));
+            ctrl.recordStep(7, 2, false);
+        }
+        try testing.expectEqual(@as(usize, 0), ctrl.cooldown_steps_remaining);
+        try testing.expectEqual(@as(usize, 7), ctrl.recommendNonSuffixDraftK(7));
+
+        // 3 consecutive 0-accept steps MUST NOT trigger cooldown yet!
+        for (0..3) |_| {
+            ctrl.recordStep(7, 0, false);
+            try testing.expectEqual(@as(usize, 0), ctrl.cooldown_steps_remaining);
+            try testing.expectEqual(@as(usize, 7), ctrl.recommendNonSuffixDraftK(7));
+        }
+        // 4th consecutive 0-accept step triggers cooldown (`cooldown_duration == 3`)!
+        ctrl.recordStep(7, 0, false);
+        try testing.expectEqual(@as(usize, 3), ctrl.cooldown_steps_remaining);
+        try testing.expectEqual(@as(usize, 0), ctrl.recommendNonSuffixDraftK(7));
+        try testing.expectEqual(@as(usize, 0), ctrl.recommendNonSuffixDraftK(7));
+        try testing.expectEqual(@as(usize, 0), ctrl.recommendNonSuffixDraftK(7));
+        // Cooldown expires -> full k = 7 restored!
+        try testing.expectEqual(@as(usize, 7), ctrl.recommendNonSuffixDraftK(7));
+    }
+
+    // 4. Repeat-same-prompt (`P1 + <think>\n` sent 3x consecutively) gets
+    //    `cached_prompt_tokens == P1.len` on BOTH Request 2 AND Request 3!
+    {
+        const bundle_path = "zig-out/test_serve_speed_1_repeat_prompt.rfrt";
+        try buildPrefixThinkBundleFixture(
+            allocator,
+            io,
+            bundle_path,
+            0xCAFE_59E1,
+            256,
+            qwen38.RECALL_LOCAL_BLOCKS,
+            qwen38.DEFAULT_RECALL_TOP_K,
+        );
+        defer Io.Dir.cwd().deleteFile(io, bundle_path) catch {};
+
+        var device = try metal.Device.initDefault();
+        defer {
+            testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+            device.deinit();
+        }
+        var photon_kernels = try metal.PhotonKernelLib.init(&device);
+        defer photon_kernels.deinit();
+
+        const think_tid: u32 = 240;
+        var p1_think: [47]u32 = undefined;
+        for (p1_think[0..45], 0..) |*slot, i| {
+            slot.* = @intCast(33 + (i % 60));
+        }
+        p1_think[45] = think_tid;
+        p1_think[46] = '\n';
+
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var stop_flag = std.atomic.Value(bool).init(false);
+
+        var eng = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+            .mode = .photon,
+            .draft_mode = .cascade,
+            .draft_mode_explicit = true,
+            .max_context_tokens = 256,
+            .prefill_chunk_tokens = 16,
+            .kv_precision = .i8,
+        });
+        defer eng.deinit();
+
+        // Request 1: cold prefill, saves checkpoint at P1.len (45)
+        var c1 = TokenCollector{ .allocator = allocator };
+        defer c1.deinit();
+        const o1 = try eng.runRequest(.{
+            .prompt = &p1_think,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .think_open_token_id = think_tid,
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c1.emitter(),
+        });
+        try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 45), eng.prefix_snap_tokens.items.len);
+
+        // Request 2: SAME prompt -> hits checkpoint (45) and preserves checkpoint at 45!
+        var c2 = TokenCollector{ .allocator = allocator };
+        defer c2.deinit();
+        const o2 = try eng.runRequest(.{
+            .prompt = &p1_think,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .think_open_token_id = think_tid,
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c2.emitter(),
+        });
+        try testing.expectEqual(@as(usize, 45), o2.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 45), eng.prefix_snap_tokens.items.len);
+        try testing.expectEqualSlices(u32, c1.tokens.items, c2.tokens.items);
+
+        // Request 3: SAME prompt again -> MUST STILL hit checkpoint (45), NOT miss!
+        var c3 = TokenCollector{ .allocator = allocator };
+        defer c3.deinit();
+        const o3 = try eng.runRequest(.{
+            .prompt = &p1_think,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .think_open_token_id = think_tid,
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c3.emitter(),
+        });
+        try testing.expectEqual(@as(usize, 45), o3.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 45), eng.prefix_snap_tokens.items.len);
+        try testing.expectEqualSlices(u32, c1.tokens.items, c3.tokens.items);
+    }
+}

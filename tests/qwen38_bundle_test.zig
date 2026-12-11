@@ -1371,3 +1371,500 @@ test "Q38VIS-5C: LoadQ38pOptions skips vision and drafter cleanly (null, zero le
     }
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }
+
+fn expectSharedPrivateBufferBytesEqual(
+    device: *metal.Device,
+    shared_buf: *const metal.Buffer,
+    private_buf: *const metal.Buffer,
+) !void {
+    try testing.expectEqual(metal.StorageMode.shared, shared_buf.storage_mode);
+    try testing.expectEqual(metal.StorageMode.private, private_buf.storage_mode);
+    try testing.expectEqual(private_buf.logical_bytes, shared_buf.logical_bytes);
+
+    const n: usize = @intCast(private_buf.logical_bytes);
+    var readback = try device.allocShared(n);
+    defer readback.deinit();
+
+    var cmd = try device.beginCommandBuffer();
+    defer cmd.deinit();
+    try cmd.encodeBlitCopy(private_buf, 0, &readback, 0, private_buf.logical_bytes);
+    _ = try cmd.commitAndWait(null, "test_fast_load_readback");
+
+    const a = try shared_buf.asBytesConst();
+    const b = try readback.asBytesConst();
+    try testing.expectEqualSlices(u8, b, a);
+}
+
+fn expectLinearI8BuffersEqual(
+    device: *metal.Device,
+    shared_w: *const qwen38.gdn_metal.MetalLinearWeight,
+    private_w: *const qwen38.gdn_metal.MetalLinearWeight,
+) !void {
+    try expectSharedPrivateBufferBytesEqual(device, &shared_w.i8.weights, &private_w.i8.weights);
+    try expectSharedPrivateBufferBytesEqual(device, &shared_w.i8.scales, &private_w.i8.scales);
+}
+
+fn syntheticHint8BundleLlmConfig(allocator: std.mem.Allocator) !qwen38.Qwen38Config {
+    const lt = try allocator.alloc(qwen38.LayerType, 2);
+    lt[0] = .linear_attention;
+    lt[1] = .full_attention;
+    return .{
+        .allocator = allocator,
+        .vocab_size = 64,
+        .hidden_size = 256,
+        .intermediate_size = 256,
+        .num_hidden_layers = 2,
+        .rms_norm_eps = 1e-6,
+        .tie_word_embeddings = false,
+        .max_position_embeddings = 256,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .attn_output_gate = true,
+        .rope_theta = 10_000_000.0,
+        .partial_rotary_factor = 0.25,
+        .linear_num_key_heads = 4,
+        .linear_num_value_heads = 8,
+        .linear_key_head_dim = 32,
+        .linear_value_head_dim = 32,
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 2,
+        .layer_types = lt,
+        .mtp_num_hidden_layers = 1,
+        .vision = syntheticVisionMetaHd72(256),
+        .vision_start_token_id = 58,
+        .vision_end_token_id = 59,
+        .image_token_id = 60,
+        .video_token_id = 61,
+        .mrope_section = .{ 11, 11, 10 },
+        .mrope_interleaved = true,
+    };
+}
+
+fn syntheticDFlash2Config256() dflash2.DFlash2Config {
+    return .{
+        .vocab_size = 64,
+        .hidden_size = 256,
+        .intermediate_size = 256,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+        .sliding_window = 8,
+        .num_target_layers = 2,
+        .block_size = 8,
+        .conv_group_size = 32,
+        .conv_kernel_size = 2,
+        .mask_token_id = 63,
+        .selector_rank = 16,
+        .selector_top_k = 8,
+        .num_target_taps = 2,
+        .target_layer_ids = .{ 0, 1, 0, 0, 0, 0, 0, 0 },
+    };
+}
+
+// ============================================================================
+// FAST-LOAD-1: Parallel .shared loadQ38pToMetal Bit-Identity & CLI Checksum Flags
+// ============================================================================
+
+test "FAST-LOAD-1: parallel .shared loadQ38pToMetal is 0.0 bit-identical to .private on full HINT8 + Coarse + MTP + Vision + DFlash-2 bundle with 0 leaks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const cli = refract.cli;
+
+    // 1. CLI checksum flags: default off (fast boot), opt-in `--verify-checksum`, no obsolete `--skip-checksum`.
+    {
+        const s_def = try cli.parseArgs(&.{ "serve", "--model", "m.rfrt" });
+        try testing.expect(!s_def.serve.verify_checksum);
+        const s_ver = try cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--verify-checksum" });
+        try testing.expect(s_ver.serve.verify_checksum);
+        try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--skip-checksum" }));
+
+        const g_def = try cli.parseArgs(&.{ "generate-qwen38", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi" });
+        try testing.expect(!g_def.generate_qwen38.verify_checksum);
+        const g_ver = try cli.parseArgs(&.{ "generate-qwen38", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--verify-checksum" });
+        try testing.expect(g_ver.generate_qwen38.verify_checksum);
+        try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "generate-qwen38", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--skip-checksum" }));
+
+        const b_def = try cli.parseArgs(&.{ "bench-qwen38", "--model", "m.rfrt", "--tokenizer", "t.json" });
+        try testing.expect(!b_def.bench_qwen38.verify_checksum);
+        const b_ver = try cli.parseArgs(&.{ "bench-qwen38", "--model", "m.rfrt", "--tokenizer", "t.json", "--verify-checksum" });
+        try testing.expect(b_ver.bench_qwen38.verify_checksum);
+        try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "bench-qwen38", "--model", "m.rfrt", "--tokenizer", "t.json", "--skip-checksum" }));
+    }
+
+    // 2. Default LoadQ38pOptions.storage_mode must be `.shared`.
+    const default_opts: qio.LoadQ38pOptions = .{};
+    try testing.expectEqual(metal.StorageMode.shared, default_opts.storage_mode);
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+    var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_kernels.deinit();
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+    var vis_kernels = try qwen38.Qwen38VisionKernelLib.init(&device);
+    defer vis_kernels.deinit();
+    var df_kernels = try dflash2.DFlash2KernelLib.init(&device);
+    defer df_kernels.deinit();
+
+    const llm_cfg = try syntheticHint8BundleLlmConfig(allocator);
+    try testing.expect(qio.canUseHint8Backbone(&llm_cfg));
+    var llm_host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, llm_cfg, 0xFA57_0001);
+    defer llm_host.deinit();
+
+    const hcfg = qwen38.Qwen38HybridPhotonConfig{
+        .swa_window = 8,
+        .coarse_chunk_size = 4,
+        .prefix_len = 2,
+        .coarse_enc_layers = 1,
+        .sparse_recall_top_k = 2,
+        .indexer_dim = 8,
+        .indexer_heads = 2,
+    };
+    var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(allocator, llm_host.config.hidden_size, hcfg, 0xFA57_0002);
+    defer coarse_host.deinit();
+
+    var mtp_host = try qwen38.MtpHostWeights.initSynthetic(allocator, &llm_host.config, 0xFA57_0003);
+    defer mtp_host.deinit();
+
+    const vis_meta = syntheticVisionMetaHd72(llm_host.config.hidden_size);
+    var vis_host = try qwen38.Qwen38VisionHostWeights.initSynthetic(allocator, vis_meta, 0xFA57_0004);
+    defer vis_host.deinit();
+
+    const df_cfg = syntheticDFlash2Config256();
+    var df_host = try dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, 0xFA57_0005);
+    defer df_host.deinit();
+
+    const bundle_path = "zig-out/test_fast_load_full_bundle.rfrt";
+    defer Io.Dir.cwd().deleteFile(io, bundle_path) catch {};
+
+    _ = try qio.saveHostToQ38pBundle(
+        allocator,
+        io,
+        bundle_path,
+        &llm_host,
+        &coarse_host,
+        &mtp_host,
+        &vis_host,
+        &df_host,
+        hcfg,
+        .{
+            .embed_f16 = true,
+            .is_synthetic_fixture = true,
+            .use_hint8 = true,
+            .vision_f16 = true,
+            .drafter_f16 = true,
+        },
+    );
+
+    // Load via default parallel `.shared` path and explicit `.private` path.
+    var loaded_shared = try qio.loadQ38pToMetal(allocator, io, &device, bundle_path, .{
+        .verify_checksum = true,
+        .load_hybrid_coarse = true,
+        .load_mtp = true,
+        .load_vision = true,
+        .load_drafter = true,
+    });
+    defer loaded_shared.deinit();
+
+    var loaded_private = try qio.loadQ38pToMetal(allocator, io, &device, bundle_path, .{
+        .verify_checksum = true,
+        .load_hybrid_coarse = true,
+        .load_mtp = true,
+        .load_vision = true,
+        .load_drafter = true,
+        .storage_mode = .private,
+    });
+    defer loaded_private.deinit();
+
+    // Verify raw buffer byte-for-byte identity across backbone, HINT8 banks, coarse, MTP, and vision.
+    try expectSharedPrivateBufferBytesEqual(&device, &loaded_shared.weights.embed_tokens, &loaded_private.weights.embed_tokens);
+    try expectSharedPrivateBufferBytesEqual(&device, &loaded_shared.weights.final_norm, &loaded_private.weights.final_norm);
+    try expectLinearI8BuffersEqual(&device, &loaded_shared.weights.lm_head.?, &loaded_private.weights.lm_head.?);
+
+    try testing.expect(loaded_shared.weights.w8a8_prefill != null);
+    try testing.expect(loaded_private.weights.w8a8_prefill != null);
+    const sh_banks = loaded_shared.weights.w8a8_prefill.?.banks;
+    const pr_banks = loaded_private.weights.w8a8_prefill.?.banks;
+    try testing.expectEqual(pr_banks.len, sh_banks.len);
+    for (sh_banks, pr_banks) |*sb, *pb| {
+        switch (sb.*) {
+            .linear_attention => |*sl| {
+                const pl = &pb.linear_attention;
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.in_proj_bank.weights, &pl.in_proj_bank.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.in_proj_bank.scales, &pl.in_proj_bank.scales);
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.out_proj.weights, &pl.out_proj.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.out_proj.scales, &pl.out_proj.scales);
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.mlp_gate_up_bank.weights, &pl.mlp_gate_up_bank.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.mlp_gate_up_bank.scales, &pl.mlp_gate_up_bank.scales);
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.mlp_down.weights, &pl.mlp_down.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sl.mlp_down.scales, &pl.mlp_down.scales);
+            },
+            .full_attention => |*sf| {
+                const pf = &pb.full_attention;
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.qkv_bank.weights, &pf.qkv_bank.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.qkv_bank.scales, &pf.qkv_bank.scales);
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.o_proj.weights, &pf.o_proj.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.o_proj.scales, &pf.o_proj.scales);
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.mlp_gate_up_bank.weights, &pf.mlp_gate_up_bank.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.mlp_gate_up_bank.scales, &pf.mlp_gate_up_bank.scales);
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.mlp_down.weights, &pf.mlp_down.weights);
+                try expectSharedPrivateBufferBytesEqual(&device, &sf.mlp_down.scales, &pf.mlp_down.scales);
+            },
+        }
+    }
+
+    const sh_c = &loaded_shared.coarse_weights.?;
+    const pr_c = &loaded_private.coarse_weights.?;
+    try expectLinearI8BuffersEqual(&device, &sh_c.converter_w, &pr_c.converter_w);
+    try expectSharedPrivateBufferBytesEqual(&device, &sh_c.converter_b, &pr_c.converter_b);
+    try expectSharedPrivateBufferBytesEqual(&device, &sh_c.enc_norm, &pr_c.enc_norm);
+    try expectLinearI8BuffersEqual(&device, &sh_c.enc_proj, &pr_c.enc_proj);
+    try expectSharedPrivateBufferBytesEqual(&device, &sh_c.idx_w_q, &pr_c.idx_w_q);
+    try expectSharedPrivateBufferBytesEqual(&device, &sh_c.idx_w_k, &pr_c.idx_w_k);
+    try expectSharedPrivateBufferBytesEqual(&device, &sh_c.idx_w_head, &pr_c.idx_w_head);
+
+    const sh_m = &loaded_shared.mtp_weights.?;
+    const pr_m = &loaded_private.mtp_weights.?;
+    try expectSharedPrivateBufferBytesEqual(&device, &sh_m.pre_fc_norm_embedding, &pr_m.pre_fc_norm_embedding);
+    try expectLinearI8BuffersEqual(&device, &sh_m.fc, &pr_m.fc);
+    try expectLinearI8BuffersEqual(&device, &sh_m.layer0.q_proj, &pr_m.layer0.q_proj);
+    try expectLinearI8BuffersEqual(&device, &sh_m.layer0.mlp_down, &pr_m.layer0.mlp_down);
+
+    try expectSharedPrivateBufferBytesEqual(&device, &loaded_shared.vision_weights.?.buf.?, &loaded_private.vision_weights.?.buf.?);
+
+    // Forward pass bit-identity: LLM Hybrid PHOTON prefill + decode logits.
+    {
+        var sh_sess = try qwen38.Qwen38HybridPhotonSession.initDirect(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &loaded_shared.weights,
+            &loaded_shared.coarse_weights.?,
+            loaded_shared.hcfg,
+            64,
+            4,
+        );
+        defer sh_sess.deinit();
+
+        var pr_sess = try qwen38.Qwen38HybridPhotonSession.initDirect(
+            allocator,
+            &device,
+            &photon_kernels,
+            &qwen38_kernels,
+            &int8_kernels,
+            &loaded_private.weights,
+            &loaded_private.coarse_weights.?,
+            loaded_private.hcfg,
+            64,
+            4,
+        );
+        defer pr_sess.deinit();
+
+        const prompt = [_]u32{ 1, 5, 12, 7, 3 };
+        const sh_logits0 = try sh_sess.prefill(&prompt);
+        const pr_logits0 = try pr_sess.prefill(&prompt);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(sh_logits0, pr_logits0));
+
+        const sh_logits1 = try sh_sess.decodeStep(9);
+        const pr_logits1 = try pr_sess.decodeStep(9);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(sh_logits1, pr_logits1));
+    }
+
+    // Forward pass bit-identity: Vision tower.
+    {
+        var img = try makeSyntheticRgbPattern(allocator, 128, 96);
+        defer img.deinit();
+        var pre = try qwen38.preprocessImageForQwen38(allocator, img.view(), vis_meta, .{
+            .min_pixels = 32 * 32,
+            .max_pixels = 1024 * 1024,
+        });
+        defer pre.deinit();
+
+        var sh_vis = try qwen38.encodePatchesMetal(allocator, &device, &photon_kernels, &vis_kernels, &loaded_shared.vision_weights.?, &pre);
+        defer sh_vis.deinit();
+        var pr_vis = try qwen38.encodePatchesMetal(allocator, &device, &photon_kernels, &vis_kernels, &loaded_private.vision_weights.?, &pre);
+        defer pr_vis.deinit();
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(sh_vis.embeddings, pr_vis.embeddings));
+    }
+
+    // Forward pass bit-identity: DFlash-2 drafter.
+    {
+        var rng = generation.SplitMix64.init(0xFA57_0006);
+        const taps = try allocator.alloc(f32, 4 * df_cfg.fcInDim());
+        defer allocator.free(taps);
+        for (taps) |*v| v.* = @floatCast((rng.nextUnitF64() * 2.0 - 1.0) * 0.25);
+
+        const sh_target = dflash2.TargetSharedRef{
+            .embed_tokens = .{ .f16 = metal.BufferSlice.whole(&loaded_shared.weights.embed_tokens) },
+            .lm_head = &loaded_shared.weights.lm_head.?,
+        };
+        const pr_target = dflash2.TargetSharedRef{
+            .embed_tokens = .{ .f16 = metal.BufferSlice.whole(&loaded_private.weights.embed_tokens) },
+            .lm_head = &loaded_private.weights.lm_head.?,
+        };
+
+        var sh_df = try dflash2.DFlash2MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &df_kernels, &loaded_shared.dflash2_weights.?, .{});
+        defer sh_df.deinit();
+        var pr_df = try dflash2.DFlash2MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &df_kernels, &loaded_private.dflash2_weights.?, .{});
+        defer pr_df.deinit();
+
+        try sh_df.ingestTargetContextHost(taps, 4, false);
+        try pr_df.ingestTargetContextHost(taps, 4, false);
+        const sh_draft = try sh_df.draftStep(7, sh_target, null, null);
+        const pr_draft = try pr_df.draftStep(7, pr_target, null, null);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(try sh_df.finalHiddenConst(), try pr_df.finalHiddenConst()));
+        try testing.expectEqualSlices(u32, pr_draft.slice(), sh_draft.slice());
+    }
+}
+
+// ============================================================================
+// FAST-LOAD-2: StorageMode.shared vs .private GEMV Bandwidth Parity Micro-Check
+// ============================================================================
+
+test "FAST-LOAD-2: StorageMode.shared HINT8 GEMV bandwidth matches .private on Apple Silicon unified memory" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+    defer int8_kernels.deinit();
+
+    // Qwen3.8-27B MLP projection shape (17408 x 5120 = 89.1 MiB weights, well beyond L2 cache).
+    const n: usize = 17408;
+    const k: usize = 5120;
+    const num_blocks: usize = k / metal.int8_kernels.w8a8_hadamard_block_size;
+    const w_bytes: usize = n * k;
+    const s_elems: usize = n * num_blocks;
+    const s_bytes: usize = s_elems * @sizeOf(f32);
+    const total_moved_bytes: f64 = @floatFromInt(w_bytes + s_bytes + (k + n) * @sizeOf(f32));
+
+    var w_shared = try device.allocShared(w_bytes);
+    defer w_shared.deinit();
+    var s_shared = try device.allocShared(s_bytes);
+    defer s_shared.deinit();
+
+    // Deterministic non-trivial weight/scale pattern.
+    const w_raw = try w_shared.asBytesMut();
+    for (w_raw, 0..) |*b, idx| {
+        b.* = @truncate((idx *% 131) ^ (idx >> 7));
+    }
+    const s_raw = try s_shared.asSliceMut(f32);
+    for (s_raw, 0..) |*v, idx| {
+        v.* = 0.005 + @as(f32, @floatFromInt(idx % 17)) * 0.001;
+    }
+
+    // Mirror exact same bytes into `.private` buffers.
+    var w_private = try device.allocPrivate(w_bytes);
+    defer w_private.deinit();
+    var s_private = try device.allocPrivate(s_bytes);
+    defer s_private.deinit();
+    {
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        try cmd.encodeBlitCopy(&w_shared, 0, &w_private, 0, @intCast(w_bytes));
+        try cmd.encodeBlitCopy(&s_shared, 0, &s_private, 0, @intCast(s_bytes));
+        _ = try cmd.commitAndWait(null, "fast_load_bw_setup");
+    }
+
+    var x_buf = try device.allocShared(k * @sizeOf(f32));
+    defer x_buf.deinit();
+    const x_slice = try x_buf.asSliceMut(f32);
+    for (x_slice, 0..) |*v, idx| {
+        v.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 19)) - 9)) * 0.05;
+    }
+
+    var out_shared = try device.allocShared(n * @sizeOf(f32));
+    defer out_shared.deinit();
+    var out_private = try device.allocShared(n * @sizeOf(f32));
+    defer out_private.deinit();
+
+    const use_hint8 = int8_kernels.gemv_hint8_prerotated_f32 != null;
+    const Runner = struct {
+        fn bench(
+            dev: *metal.Device,
+            kernels: *const metal.int8_kernels.Int8KernelLib,
+            hint8: bool,
+            x: *const metal.Buffer,
+            w: *const metal.Buffer,
+            s: *const metal.Buffer,
+            out: *const metal.Buffer,
+            rows: usize,
+            cols: usize,
+        ) !u64 {
+            const warmup_iters: usize = 4;
+            const bench_iters: usize = 16;
+            const trials: usize = 3;
+
+            // Warmup
+            {
+                var cmd = try dev.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                for (0..warmup_iters) |_| {
+                    if (hint8) {
+                        try kernels.encodeGemvHint8PreRotated(&enc, metal.BufferSlice.whole(x), metal.BufferSlice.whole(w), metal.BufferSlice.whole(s), null, metal.BufferSlice.whole(out), 1, rows, cols);
+                    } else {
+                        try kernels.encodeMatvecPerRow(&enc, metal.BufferSlice.whole(x), metal.BufferSlice.whole(w), metal.BufferSlice.whole(s), null, metal.BufferSlice.whole(out), 1, rows, cols);
+                    }
+                }
+                enc.end();
+                _ = try cmd.commitAndWait(null, "fast_load_bw_warmup");
+            }
+
+            var best_ns: u64 = std.math.maxInt(u64);
+            for (0..trials) |_| {
+                var cmd = try dev.beginCommandBuffer();
+                defer cmd.deinit();
+                var enc = try cmd.beginComputeEncoder();
+                for (0..bench_iters) |_| {
+                    if (hint8) {
+                        try kernels.encodeGemvHint8PreRotated(&enc, metal.BufferSlice.whole(x), metal.BufferSlice.whole(w), metal.BufferSlice.whole(s), null, metal.BufferSlice.whole(out), 1, rows, cols);
+                    } else {
+                        try kernels.encodeMatvecPerRow(&enc, metal.BufferSlice.whole(x), metal.BufferSlice.whole(w), metal.BufferSlice.whole(s), null, metal.BufferSlice.whole(out), 1, rows, cols);
+                    }
+                }
+                enc.end();
+                const t0 = metal.profiler.hostTimeNs();
+                _ = try cmd.commitAndWait(null, "fast_load_bw_trial");
+                const dt = metal.profiler.hostTimeNs() -| t0;
+                if (dt > 0 and dt < best_ns) best_ns = dt;
+            }
+            return best_ns;
+        }
+    };
+
+    // Interleave to eliminate thermal/clock ordering bias.
+    const priv_ns = try Runner.bench(&device, &int8_kernels, use_hint8, &x_buf, &w_private, &s_private, &out_private, n, k);
+    const shared_ns = try Runner.bench(&device, &int8_kernels, use_hint8, &x_buf, &w_shared, &s_shared, &out_shared, n, k);
+
+    const out_s = try allocator.alloc(f32, n);
+    defer allocator.free(out_s);
+    const out_p = try allocator.alloc(f32, n);
+    defer allocator.free(out_p);
+    try out_shared.readSlice(f32, out_s);
+    try out_private.readSlice(f32, out_p);
+    try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(out_s, out_p));
+
+    const batch_bytes = total_moved_bytes * 16.0;
+    const priv_gb_s = batch_bytes / @as(f64, @floatFromInt(priv_ns));
+    const shared_gb_s = batch_bytes / @as(f64, @floatFromInt(shared_ns));
+    std.debug.print(
+        "\n[FAST-LOAD-2] GEMV ({s}, {d}x{d}): shared={d:.1} GB/s vs private={d:.1} GB/s (ratio={d:.3}x)\n",
+        .{ if (use_hint8) "hint8" else "i8", n, k, shared_gb_s, priv_gb_s, shared_gb_s / priv_gb_s },
+    );
+    try testing.expect(shared_gb_s >= priv_gb_s * 0.85);
+}

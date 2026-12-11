@@ -43,6 +43,9 @@ pub const Q38P_SPEC_VERSION: []const u8 = "qwen38-photon-1";
 pub const Q38P_ENTRY_BYTES: usize = 128;
 pub const Q38P_TRAILER_BYTES: usize = 32;
 pub const Q38P_IO_CHUNK_BYTES: usize = 64 * 1024 * 1024; // 64 MiB (> 2 GiB safe on Darwin)
+const Q38P_PARALLEL_SPLIT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+const Q38P_PARALLEL_READ_SPLIT_BYTES: usize = 32 * 1024 * 1024;
+const Q38P_MAX_READ_WORKERS: usize = 8;
 const HINT8_SLICE_ALIGN_BYTES: usize = 256;
 
 pub const FLAG_Q38P_SYNTHETIC_FIXTURE: u32 = 1 << 0;
@@ -769,6 +772,111 @@ fn readPositionalChunked(file: Io.File, io: Io, offset: u64, dst: []u8) (Q38pErr
         done += take;
     }
 }
+
+const ReadJob = struct {
+    file_off: u64,
+    dst_ptr: [*]u8,
+    byte_len: usize,
+};
+
+const ParallelReadQueue = struct {
+    allocator: std.mem.Allocator,
+    jobs: std.ArrayList(ReadJob) = .empty,
+
+    fn init(allocator: std.mem.Allocator) ParallelReadQueue {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *ParallelReadQueue) void {
+        self.jobs.deinit(self.allocator);
+    }
+
+    fn enqueue(self: *ParallelReadQueue, file_off: u64, dst: []u8) std.mem.Allocator.Error!void {
+        if (dst.len == 0) return;
+        if (dst.len <= Q38P_PARALLEL_SPLIT_THRESHOLD_BYTES) {
+            try self.jobs.append(self.allocator, .{
+                .file_off = file_off,
+                .dst_ptr = dst.ptr,
+                .byte_len = dst.len,
+            });
+            return;
+        }
+        var off: usize = 0;
+        while (off < dst.len) {
+            const take: usize = @min(Q38P_PARALLEL_READ_SPLIT_BYTES, dst.len - off);
+            try self.jobs.append(self.allocator, .{
+                .file_off = file_off + @as(u64, @intCast(off)),
+                .dst_ptr = dst.ptr + off,
+                .byte_len = take,
+            });
+            off += take;
+        }
+    }
+
+    fn execute(self: *ParallelReadQueue, file: Io.File, io: Io) (Q38pError || Io.File.ReadPositionalError)!void {
+        const jobs = self.jobs.items;
+        if (jobs.len == 0) return;
+
+        std.mem.sort(ReadJob, jobs, {}, struct {
+            fn lt(_: void, a: ReadJob, b: ReadJob) bool {
+                return a.file_off < b.file_off;
+            }
+        }.lt);
+
+        const cpu_count = std.Thread.getCpuCount() catch 4;
+        const max_workers: usize = @min(Q38P_MAX_READ_WORKERS, @max(@as(usize, 1), cpu_count));
+        const n_threads: usize = @min(max_workers, jobs.len);
+
+        if (n_threads <= 1) {
+            for (jobs) |job| {
+                try readPositionalChunked(file, io, job.file_off, job.dst_ptr[0..job.byte_len]);
+            }
+            return;
+        }
+
+        const ReadErr = Q38pError || Io.File.ReadPositionalError;
+        const Shared = struct {
+            file: Io.File,
+            io: Io,
+            jobs: []const ReadJob,
+            next_idx: std.atomic.Value(usize) = .init(0),
+            err_claimed: std.atomic.Value(bool) = .init(false),
+            first_err: ?ReadErr = null,
+
+            fn workerMain(s: *@This()) void {
+                while (true) {
+                    if (s.err_claimed.load(.acquire)) return;
+                    const idx = s.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= s.jobs.len) return;
+                    const job = s.jobs[idx];
+                    readPositionalChunked(s.file, s.io, job.file_off, job.dst_ptr[0..job.byte_len]) catch |err| {
+                        if (!s.err_claimed.swap(true, .acq_rel)) {
+                            s.first_err = err;
+                        }
+                        return;
+                    };
+                }
+            }
+        };
+
+        var shared = Shared{
+            .file = file,
+            .io = io,
+            .jobs = jobs,
+        };
+
+        var handles: [Q38P_MAX_READ_WORKERS]?std.Thread = @splat(null);
+        for (1..n_threads) |t| {
+            handles[t] = std.Thread.spawn(.{}, Shared.workerMain, .{&shared}) catch null;
+        }
+        Shared.workerMain(&shared);
+        for (1..n_threads) |t| {
+            if (handles[t]) |h| h.join();
+        }
+
+        if (shared.first_err) |err| return err;
+    }
+};
 
 // ============================================================================
 // Streaming Q38P v1 Writer (O(1 tensor) RAM, 64B aligned, streaming SHA-256)
@@ -1865,10 +1973,11 @@ pub const Q38pReader = struct {
         return &self.entries[idx];
     }
 
-    fn streamFileRangeToGpu(
+    fn streamFileRangeToGpuQueued(
         self: *const Q38pReader,
         device: *Device,
-        stage: *Buffer,
+        stage: ?*Buffer,
+        queue: ?*ParallelReadQueue,
         file_off: u64,
         dst: *Buffer,
         dst_off: u64,
@@ -1879,18 +1988,24 @@ pub const Q38pReader = struct {
         if (mode == .shared) {
             const dst_bytes = try dst.asBytesMut();
             const off_usize: usize = @intCast(dst_off);
-            try readPositionalChunked(self.file, self.io, file_off, dst_bytes[off_usize .. off_usize + byte_len]);
+            const slice = dst_bytes[off_usize .. off_usize + byte_len];
+            if (queue) |q| {
+                try q.enqueue(file_off, slice);
+            } else {
+                try readPositionalChunked(self.file, self.io, file_off, slice);
+            }
             return;
         }
-        const stage_cap: usize = @intCast(stage.logical_bytes);
+        const stg = stage orelse return error.BufferAllocationFailed;
+        const stage_cap: usize = @intCast(stg.logical_bytes);
         var done: usize = 0;
         while (done < byte_len) {
             const take: usize = @min(stage_cap, byte_len - done);
-            const stage_slice = (try stage.asBytesMut())[0..take];
+            const stage_slice = (try stg.asBytesMut())[0..take];
             try readPositionalChunked(self.file, self.io, file_off + done, stage_slice);
             var cmd = try device.beginCommandBuffer();
             defer cmd.deinit();
-            try cmd.encodeBlitCopy(stage, 0, dst, dst_off + @as(u64, @intCast(done)), @intCast(take));
+            try cmd.encodeBlitCopy(stg, 0, dst, dst_off + @as(u64, @intCast(done)), @intCast(take));
             _ = try cmd.commitAndWait(null, "q38p_direct_upload");
             done += take;
         }
@@ -1902,6 +2017,19 @@ pub const Q38pReader = struct {
         self: *const Q38pReader,
         device: *Device,
         stage: *Buffer,
+        name: []const u8,
+        expected_dtype: Q38pDType,
+        expected_bytes: u64,
+        mode: StorageMode,
+    ) Error!Buffer {
+        return self.uploadTensorDirectToGpuQueued(device, stage, null, name, expected_dtype, expected_bytes, mode);
+    }
+
+    fn uploadTensorDirectToGpuQueued(
+        self: *const Q38pReader,
+        device: *Device,
+        stage: ?*Buffer,
+        queue: ?*ParallelReadQueue,
         name: []const u8,
         expected_dtype: Q38pDType,
         expected_bytes: u64,
@@ -1919,7 +2047,7 @@ pub const Q38pReader = struct {
         else
             try device.allocPrivate(size_usize);
         errdefer buf.deinit();
-        try self.streamFileRangeToGpu(device, stage, file_off, &buf, 0, size_usize, mode);
+        try self.streamFileRangeToGpuQueued(device, stage, queue, file_off, &buf, 0, size_usize, mode);
         return buf;
     }
 
@@ -1927,6 +2055,19 @@ pub const Q38pReader = struct {
         self: *const Q38pReader,
         device: *Device,
         stage: *Buffer,
+        prefix: []const u8,
+        rows: usize,
+        cols: usize,
+        mode: StorageMode,
+    ) Error!MetalLinearWeight {
+        return self.uploadLinearI8DirectToGpuQueued(device, stage, null, prefix, rows, cols, mode);
+    }
+
+    fn uploadLinearI8DirectToGpuQueued(
+        self: *const Q38pReader,
+        device: *Device,
+        stage: ?*Buffer,
+        queue: ?*ParallelReadQueue,
         prefix: []const u8,
         rows: usize,
         cols: usize,
@@ -1940,9 +2081,9 @@ pub const Q38pReader = struct {
         const w_bytes = std.math.mul(u64, rows, cols) catch return error.ByteSizeOverflow;
         const s_bytes = std.math.mul(u64, rows, @sizeOf(f32)) catch return error.ByteSizeOverflow;
 
-        var w_buf = try self.uploadTensorDirectToGpu(device, stage, q_name, .i8, w_bytes, mode);
+        var w_buf = try self.uploadTensorDirectToGpuQueued(device, stage, queue, q_name, .i8, w_bytes, mode);
         errdefer w_buf.deinit();
-        const s_buf_gpu = try self.uploadTensorDirectToGpu(device, stage, s_name, .f32, s_bytes, mode);
+        const s_buf_gpu = try self.uploadTensorDirectToGpuQueued(device, stage, queue, s_name, .f32, s_bytes, mode);
 
         return .{ .i8 = .{
             .weights = w_buf,
@@ -1956,12 +2097,25 @@ pub const Q38pReader = struct {
     }
 
     /// Streams 1..4 on-disk `hint8_b256` tensors DIRECTLY into one contiguous `StackedHint8Bank`
-    /// GPU buffer pair (`weights` + `scales`) via staging blit — ZERO intermediate per-row `.i8`
-    /// allocation and ZERO load-time GPU FWHT rotation!
+    /// GPU buffer pair (`weights` + `scales`) via direct shared read or staging blit — ZERO
+    /// intermediate per-row `.i8` allocation and ZERO load-time GPU FWHT rotation!
     pub fn uploadStackedHint8BankDirectToGpu(
         self: *const Q38pReader,
         device: *Device,
         stage: *Buffer,
+        names: []const []const u8,
+        rows_list: []const usize,
+        cols: usize,
+        mode: StorageMode,
+    ) Error!StackedHint8Bank {
+        return self.uploadStackedHint8BankDirectToGpuQueued(device, stage, null, names, rows_list, cols, mode);
+    }
+
+    fn uploadStackedHint8BankDirectToGpuQueued(
+        self: *const Q38pReader,
+        device: *Device,
+        stage: ?*Buffer,
+        queue: ?*ParallelReadQueue,
         names: []const []const u8,
         rows_list: []const usize,
         cols: usize,
@@ -2017,14 +2171,25 @@ pub const Q38pReader = struct {
             try device.allocPrivate(total_s_bytes);
         errdefer s_buf.deinit();
         if (mode == .shared) {
-            @memset(try s_buf.asBytesMut(), 0);
+            const s_bytes_mut = try s_buf.asBytesMut();
+            var prev_end: usize = 0;
+            for (0..names.len) |i| {
+                const s_off: usize = @intCast(scale_offsets[i]);
+                if (s_off > prev_end) {
+                    @memset(s_bytes_mut[prev_end..s_off], 0);
+                }
+                prev_end = s_off + slice_s_bytes[i];
+            }
+            if (total_s_bytes > prev_end) {
+                @memset(s_bytes_mut[prev_end..total_s_bytes], 0);
+            }
         }
 
         for (0..names.len) |i| {
             const file_off_w = self.header.data_offset + entries[i].data_offset;
             const file_off_s = file_off_w + @as(u64, @intCast(slice_w_bytes[i]));
-            try self.streamFileRangeToGpu(device, stage, file_off_w, &w_buf, weight_offsets[i], slice_w_bytes[i], mode);
-            try self.streamFileRangeToGpu(device, stage, file_off_s, &s_buf, scale_offsets[i], slice_s_bytes[i], mode);
+            try self.streamFileRangeToGpuQueued(device, stage, queue, file_off_w, &w_buf, weight_offsets[i], slice_w_bytes[i], mode);
+            try self.streamFileRangeToGpuQueued(device, stage, queue, file_off_s, &s_buf, scale_offsets[i], slice_s_bytes[i], mode);
         }
 
         return .{
@@ -2046,6 +2211,19 @@ pub const Q38pReader = struct {
         self: *const Q38pReader,
         device: *Device,
         stage: *Buffer,
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        mode: StorageMode,
+    ) Error!MetalW8A8HadamardMatrix {
+        return self.uploadSingleHint8DirectToGpuQueued(device, stage, null, name, rows, cols, mode);
+    }
+
+    fn uploadSingleHint8DirectToGpuQueued(
+        self: *const Q38pReader,
+        device: *Device,
+        stage: ?*Buffer,
+        queue: ?*ParallelReadQueue,
         name: []const u8,
         rows: usize,
         cols: usize,
@@ -2074,8 +2252,8 @@ pub const Q38pReader = struct {
 
         const file_off_w = self.header.data_offset + entry.data_offset;
         const file_off_s = file_off_w + @as(u64, @intCast(w_bytes));
-        try self.streamFileRangeToGpu(device, stage, file_off_w, &w_buf, 0, w_bytes, mode);
-        try self.streamFileRangeToGpu(device, stage, file_off_s, &s_buf, 0, s_bytes, mode);
+        try self.streamFileRangeToGpuQueued(device, stage, queue, file_off_w, &w_buf, 0, w_bytes, mode);
+        try self.streamFileRangeToGpuQueued(device, stage, queue, file_off_s, &s_buf, 0, s_bytes, mode);
 
         return .{
             .weights = w_buf,
@@ -2159,14 +2337,16 @@ pub const Q38pReader = struct {
         try self.readTensorSliceAsF32(name, 0, dst);
     }
 
-    fn readVisionTensorCheckedRaw(
+    fn readVisionTensorCheckedRawQueued(
         self: *const Q38pReader,
         name: []const u8,
         expected_dtype: Q38pDType,
         expected_dims: []const usize,
         dst_bytes: []u8,
         dst_off: u64,
-    ) (Q38pError || Io.File.ReadPositionalError)!void {
+        prev_end: *usize,
+        queue: *ParallelReadQueue,
+    ) (Q38pError || std.mem.Allocator.Error)!void {
         const entry = self.findTensor(name) orelse return error.MissingTensor;
         if (entry.dtype != expected_dtype) return error.TensorDTypeMismatch;
         if (entry.ndim != expected_dims.len) return error.TensorShapeMismatch;
@@ -2175,7 +2355,11 @@ pub const Q38pReader = struct {
         }
         const off_usize: usize = @intCast(dst_off);
         const len_usize: usize = std.math.cast(usize, entry.byte_len) orelse return error.ByteSizeOverflow;
-        try self.readTensorBytes(entry, dst_bytes[off_usize .. off_usize + len_usize]);
+        if (off_usize > prev_end.*) {
+            @memset(dst_bytes[prev_end.*..off_usize], 0);
+        }
+        prev_end.* = off_usize + len_usize;
+        try queue.enqueue(self.header.data_offset + entry.data_offset, dst_bytes[off_usize .. off_usize + len_usize]);
     }
 
     /// Streams the embedded Vision Tower (`model.visual.*`) straight from `.rfrt` into a single packed
@@ -2185,6 +2369,16 @@ pub const Q38pReader = struct {
         allocator: std.mem.Allocator,
         device: *Device,
         mode: StorageMode,
+    ) Error!vision_mod.Qwen38VisionMetalWeights {
+        return self.loadVisionMetalWeightsQueued(allocator, device, mode, null);
+    }
+
+    fn loadVisionMetalWeightsQueued(
+        self: *const Q38pReader,
+        allocator: std.mem.Allocator,
+        device: *Device,
+        mode: StorageMode,
+        external_queue: ?*ParallelReadQueue,
     ) Error!vision_mod.Qwen38VisionMetalWeights {
         if (!self.header.hasVision()) return error.CorruptHeader;
         const meta = self.header.toVisionMetadata();
@@ -2291,10 +2485,16 @@ pub const Q38pReader = struct {
         var staging = try device.allocShared(total_bytes);
         errdefer staging.deinit();
         const dst_bytes = try staging.asBytesMut();
-        @memset(dst_bytes, 0);
 
-        try self.readVisionTensorCheckedRaw("model.visual.patch_embed.proj.weight", mat_dtype, &.{ d, patch_in }, dst_bytes, patch_w_off);
-        try self.readVisionTensorCheckedRaw("model.visual.patch_embed.proj.bias", .f32, &.{d}, dst_bytes, patch_b_off);
+        // Only defer reads into the caller's queue when `mode == .shared` so `.private` blits see complete data.
+        var local_queue = ParallelReadQueue.init(allocator);
+        defer local_queue.deinit();
+        const use_external = (mode == .shared and external_queue != null);
+        const q: *ParallelReadQueue = if (use_external) external_queue.? else &local_queue;
+
+        var prev_end: usize = 0;
+        try self.readVisionTensorCheckedRawQueued("model.visual.patch_embed.proj.weight", mat_dtype, &.{ d, patch_in }, dst_bytes, patch_w_off, &prev_end, q);
+        try self.readVisionTensorCheckedRawQueued("model.visual.patch_embed.proj.bias", .f32, &.{d}, dst_bytes, patch_b_off, &prev_end, q);
 
         // `pos_embed.weight` may be stored as `.f16` or `.f32` on disk, while the GPU kernel reads FP32.
         {
@@ -2305,33 +2505,49 @@ pub const Q38pReader = struct {
             }
             const pos_off_usize: usize = @intCast(pos_off);
             const pos_bytes = try checkedMul(pos_elems, @sizeOf(f32));
-            const pos_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, dst_bytes[pos_off_usize .. pos_off_usize + pos_bytes]));
-            try self.readTensorAsF32("model.visual.pos_embed.weight", pos_dst);
+            if (pos_off_usize > prev_end) {
+                @memset(dst_bytes[prev_end..pos_off_usize], 0);
+            }
+            prev_end = pos_off_usize + pos_bytes;
+            if (pos_entry.dtype == .f32) {
+                try q.enqueue(self.header.data_offset + pos_entry.data_offset, dst_bytes[pos_off_usize .. pos_off_usize + pos_bytes]);
+            } else {
+                const pos_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, dst_bytes[pos_off_usize .. pos_off_usize + pos_bytes]));
+                try self.readTensorAsF32("model.visual.pos_embed.weight", pos_dst);
+            }
         }
 
         var nb: [80]u8 = undefined;
         for (0..meta.depth) |bi| {
             const off = block_offsets[bi];
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm1_weight);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm1_bias);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d3, d }, dst_bytes, off.qkv_weight);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d3}, dst_bytes, off.qkv_bias);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d, d }, dst_bytes, off.proj_weight);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.proj_bias);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm2_weight);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm2_bias);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ ff, d }, dst_bytes, off.fc1_weight);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{ff}, dst_bytes, off.fc1_bias);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d, ff }, dst_bytes, off.fc2_weight);
-            try self.readVisionTensorCheckedRaw(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.fc2_bias);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm1_weight, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm1_bias, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d3, d }, dst_bytes, off.qkv_weight, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.qkv.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d3}, dst_bytes, off.qkv_bias, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d, d }, dst_bytes, off.proj_weight, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.attn.proj.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.proj_bias, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.weight", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm2_weight, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.norm2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.norm2_bias, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ ff, d }, dst_bytes, off.fc1_weight, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc1.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{ff}, dst_bytes, off.fc1_bias, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.weight", .{bi}) catch return error.CorruptTensorTable, mat_dtype, &.{ d, ff }, dst_bytes, off.fc2_weight, &prev_end, q);
+            try self.readVisionTensorCheckedRawQueued(std.fmt.bufPrint(&nb, "model.visual.blocks.{d}.mlp.linear_fc2.bias", .{bi}) catch return error.CorruptTensorTable, .f32, &.{d}, dst_bytes, off.fc2_bias, &prev_end, q);
         }
 
-        try self.readVisionTensorCheckedRaw("model.visual.merger.norm.weight", .f32, &.{d}, dst_bytes, mn_w_off);
-        try self.readVisionTensorCheckedRaw("model.visual.merger.norm.bias", .f32, &.{d}, dst_bytes, mn_b_off);
-        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc1.weight", mat_dtype, &.{ merged_d, merged_d }, dst_bytes, mfc1_w_off);
-        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc1.bias", .f32, &.{merged_d}, dst_bytes, mfc1_b_off);
-        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc2.weight", mat_dtype, &.{ out_d, merged_d }, dst_bytes, mfc2_w_off);
-        try self.readVisionTensorCheckedRaw("model.visual.merger.linear_fc2.bias", .f32, &.{out_d}, dst_bytes, mfc2_b_off);
+        try self.readVisionTensorCheckedRawQueued("model.visual.merger.norm.weight", .f32, &.{d}, dst_bytes, mn_w_off, &prev_end, q);
+        try self.readVisionTensorCheckedRawQueued("model.visual.merger.norm.bias", .f32, &.{d}, dst_bytes, mn_b_off, &prev_end, q);
+        try self.readVisionTensorCheckedRawQueued("model.visual.merger.linear_fc1.weight", mat_dtype, &.{ merged_d, merged_d }, dst_bytes, mfc1_w_off, &prev_end, q);
+        try self.readVisionTensorCheckedRawQueued("model.visual.merger.linear_fc1.bias", .f32, &.{merged_d}, dst_bytes, mfc1_b_off, &prev_end, q);
+        try self.readVisionTensorCheckedRawQueued("model.visual.merger.linear_fc2.weight", mat_dtype, &.{ out_d, merged_d }, dst_bytes, mfc2_w_off, &prev_end, q);
+        try self.readVisionTensorCheckedRawQueued("model.visual.merger.linear_fc2.bias", .f32, &.{out_d}, dst_bytes, mfc2_b_off, &prev_end, q);
+
+        if (total_bytes > prev_end) {
+            @memset(dst_bytes[prev_end..total_bytes], 0);
+        }
+
+        if (!use_external) {
+            try local_queue.execute(self.file, self.io);
+        }
 
         const final_buf: Buffer = if (mode == .shared)
             staging
@@ -2377,7 +2593,7 @@ pub const LoadQ38pOptions = struct {
     load_drafter: bool = true,
     /// Optional precision override for embedded DFlash-2 drafter weights (`null` = `.f32` if on-disk tensors are `.f32`, else `.i8`).
     drafter_precision: ?gdn_metal.WeightPrecision = null,
-    storage_mode: StorageMode = .private,
+    storage_mode: StorageMode = .shared,
 };
 
 pub const LoadedQ38pMetal = struct {
@@ -2426,10 +2642,17 @@ pub fn loadQ38pToMetal(
 
     const hcfg = reader.header.toHybridConfig();
 
-    // Single reusable 64 MiB shared staging buffer for direct-to-Private streaming!
-    const max_stage: usize = @intCast(@min(reader.header.total_data_bytes, @as(u64, Q38P_IO_CHUNK_BYTES)));
-    var stage = try device.allocShared(@max(@as(usize, 4096), max_stage));
-    defer stage.deinit();
+    // Single reusable 64 MiB shared staging buffer (only needed when explicitly requesting `.private`).
+    var stage: ?Buffer = if (opts.storage_mode == .private) blk: {
+        const max_stage: usize = @intCast(@min(reader.header.total_data_bytes, @as(u64, Q38P_IO_CHUNK_BYTES)));
+        break :blk try device.allocShared(@max(@as(usize, 4096), max_stage));
+    } else null;
+    defer if (stage) |*s| s.deinit();
+    const stage_ptr: ?*Buffer = if (stage) |*s| s else null;
+
+    var read_queue = ParallelReadQueue.init(allocator);
+    defer read_queue.deinit();
+    const queue_ptr: ?*ParallelReadQueue = if (opts.storage_mode == .shared) &read_queue else null;
 
     // Scope base-weight ownership inside `blk` so none of the per-field `errdefer`s
     // remain active once `weights` takes ownership (prevents double-free / double-release).
@@ -2452,13 +2675,13 @@ pub fn loadQ38pToMetal(
         const embed_is_f16 = reader.header.embedIsF16();
         const embed_dtype: Q38pDType = if (embed_is_f16) .f16 else .f32;
         const embed_bytes = std.math.mul(u64, cfg.vocab_size * d, embed_dtype.byteSize()) catch return error.ByteSizeOverflow;
-        var embed_tokens = try reader.uploadTensorDirectToGpu(device, &stage, "embed_tokens", embed_dtype, embed_bytes, opts.storage_mode);
+        var embed_tokens = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "embed_tokens", embed_dtype, embed_bytes, opts.storage_mode);
         errdefer embed_tokens.deinit();
 
-        var final_norm = try reader.uploadTensorDirectToGpu(device, &stage, "final_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+        var final_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "final_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
         errdefer final_norm.deinit();
 
-        var lm_head = try reader.uploadLinearI8DirectToGpu(device, &stage, "lm_head", cfg.vocab_size, d, opts.storage_mode);
+        var lm_head = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "lm_head", cfg.vocab_size, d, opts.storage_mode);
         errdefer lm_head.deinit();
 
         const layers = try allocator.alloc(MetalLayerWeights, cfg.num_hidden_layers);
@@ -2482,9 +2705,9 @@ pub fn loadQ38pToMetal(
             var nb2: [80]u8 = undefined;
             var nb3: [80]u8 = undefined;
             for (0..cfg.num_hidden_layers) |li| {
-                var in_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+                var in_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
                 errdefer in_norm.deinit();
-                var post_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+                var post_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
                 errdefer post_norm.deinit();
 
                 switch (cfg.layer_types[li]) {
@@ -2493,9 +2716,10 @@ pub fn loadQ38pToMetal(
                         const n_z = std.fmt.bufPrint(&nb1, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable;
                         const n_a = std.fmt.bufPrint(&nb2, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable;
                         const n_b = std.fmt.bufPrint(&nb3, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable;
-                        var in_bank = try reader.uploadStackedHint8BankDirectToGpu(
+                        var in_bank = try reader.uploadStackedHint8BankDirectToGpuQueued(
                             device,
-                            &stage,
+                            stage_ptr,
+                            queue_ptr,
                             &.{ n_qkv, n_z, n_a, n_b },
                             &.{ conv_dim, val_dim, hv, hv },
                             d,
@@ -2503,29 +2727,30 @@ pub fn loadQ38pToMetal(
                         );
                         errdefer in_bank.deinit();
 
-                        var out_p = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, opts.storage_mode);
+                        var out_p = try reader.uploadSingleHint8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, opts.storage_mode);
                         errdefer out_p.deinit();
-                        var conv1d = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(conv_dim * ck * @sizeOf(f32)), opts.storage_mode);
+                        var conv1d = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(conv_dim * ck * @sizeOf(f32)), opts.storage_mode);
                         errdefer conv1d.deinit();
-                        var a_log = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
+                        var a_log = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
                         errdefer a_log.deinit();
-                        var dt_bias = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
+                        var dt_bias = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
                         errdefer dt_bias.deinit();
-                        var norm_w = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(dv * @sizeOf(f32)), opts.storage_mode);
+                        var norm_w = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(dv * @sizeOf(f32)), opts.storage_mode);
                         errdefer norm_w.deinit();
 
                         const n_mg = std.fmt.bufPrint(&nb0, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable;
                         const n_mu = std.fmt.bufPrint(&nb1, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable;
-                        var mlp_gu = try reader.uploadStackedHint8BankDirectToGpu(
+                        var mlp_gu = try reader.uploadStackedHint8BankDirectToGpuQueued(
                             device,
-                            &stage,
+                            stage_ptr,
+                            queue_ptr,
                             &.{ n_mg, n_mu },
                             &.{ ff, ff },
                             d,
                             opts.storage_mode,
                         );
                         errdefer mlp_gu.deinit();
-                        const mlp_d = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
+                        const mlp_d = try reader.uploadSingleHint8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
 
                         banks[li] = .{ .linear_attention = .{
                             .in_proj_bank = in_bank,
@@ -2555,9 +2780,10 @@ pub fn loadQ38pToMetal(
                         const n_q = std.fmt.bufPrint(&nb0, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable;
                         const n_k = std.fmt.bufPrint(&nb1, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable;
                         const n_v = std.fmt.bufPrint(&nb2, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable;
-                        var qkv_bank = try reader.uploadStackedHint8BankDirectToGpu(
+                        var qkv_bank = try reader.uploadStackedHint8BankDirectToGpuQueued(
                             device,
-                            &stage,
+                            stage_ptr,
+                            queue_ptr,
                             &.{ n_q, n_k, n_v },
                             &.{ q_proj_out, kv_dim, kv_dim },
                             d,
@@ -2565,25 +2791,26 @@ pub fn loadQ38pToMetal(
                         );
                         errdefer qkv_bank.deinit();
 
-                        var o_p = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, opts.storage_mode);
+                        var o_p = try reader.uploadSingleHint8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, opts.storage_mode);
                         errdefer o_p.deinit();
-                        var q_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                        var q_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
                         errdefer q_norm.deinit();
-                        var k_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                        var k_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
                         errdefer k_norm.deinit();
 
                         const n_mg = std.fmt.bufPrint(&nb0, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable;
                         const n_mu = std.fmt.bufPrint(&nb1, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable;
-                        var mlp_gu = try reader.uploadStackedHint8BankDirectToGpu(
+                        var mlp_gu = try reader.uploadStackedHint8BankDirectToGpuQueued(
                             device,
-                            &stage,
+                            stage_ptr,
+                            queue_ptr,
                             &.{ n_mg, n_mu },
                             &.{ ff, ff },
                             d,
                             opts.storage_mode,
                         );
                         errdefer mlp_gu.deinit();
-                        const mlp_d = try reader.uploadSingleHint8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb0, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
+                        const mlp_d = try reader.uploadSingleHint8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb0, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
 
                         banks[li] = .{ .full_attention = .{
                             .qkv_bank = qkv_bank,
@@ -2634,36 +2861,36 @@ pub fn loadQ38pToMetal(
 
         var nb: [80]u8 = undefined;
         for (0..cfg.num_hidden_layers) |li| {
-            var in_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+            var in_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.in_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
             errdefer in_norm.deinit();
-            var post_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+            var post_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.post_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
             errdefer post_norm.deinit();
 
             switch (cfg.layer_types[li]) {
                 .linear_attention => {
-                    var in_qkv = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, conv_dim, d, opts.storage_mode);
+                    var in_qkv = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, conv_dim, d, opts.storage_mode);
                     errdefer in_qkv.deinit();
-                    var in_z = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, val_dim, d, opts.storage_mode);
+                    var in_z = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, val_dim, d, opts.storage_mode);
                     errdefer in_z.deinit();
-                    var in_a = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, hv, d, opts.storage_mode);
+                    var in_a = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, hv, d, opts.storage_mode);
                     errdefer in_a.deinit();
-                    var in_b = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, hv, d, opts.storage_mode);
+                    var in_b = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, hv, d, opts.storage_mode);
                     errdefer in_b.deinit();
-                    var out_proj = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, opts.storage_mode);
+                    var out_proj = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.out_proj", .{li}) catch return error.CorruptTensorTable, d, val_dim, opts.storage_mode);
                     errdefer out_proj.deinit();
-                    var conv1d = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(conv_dim * ck * @sizeOf(f32)), opts.storage_mode);
+                    var conv1d = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.conv1d", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(conv_dim * ck * @sizeOf(f32)), opts.storage_mode);
                     errdefer conv1d.deinit();
-                    var a_log = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
+                    var a_log = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.a_log", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
                     errdefer a_log.deinit();
-                    var dt_bias = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
+                    var dt_bias = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.dt_bias", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hv * @sizeOf(f32)), opts.storage_mode);
                     errdefer dt_bias.deinit();
-                    var norm_w = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(dv * @sizeOf(f32)), opts.storage_mode);
+                    var norm_w = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.norm_w", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(dv * @sizeOf(f32)), opts.storage_mode);
                     errdefer norm_w.deinit();
-                    var mlp_gate = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
+                    var mlp_gate = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
                     errdefer mlp_gate.deinit();
-                    var mlp_up = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
+                    var mlp_up = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
                     errdefer mlp_up.deinit();
-                    const mlp_down = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
+                    const mlp_down = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
 
                     layers[li] = .{ .linear_attention = .{
                         .input_layernorm = in_norm,
@@ -2683,23 +2910,23 @@ pub fn loadQ38pToMetal(
                     } };
                 },
                 .full_attention => {
-                    var q_proj = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, q_proj_out, d, opts.storage_mode);
+                    var q_proj = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, q_proj_out, d, opts.storage_mode);
                     errdefer q_proj.deinit();
-                    var k_proj = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
+                    var k_proj = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
                     errdefer k_proj.deinit();
-                    var v_proj = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
+                    var v_proj = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
                     errdefer v_proj.deinit();
-                    var o_proj = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, opts.storage_mode);
+                    var o_proj = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.o_proj", .{li}) catch return error.CorruptTensorTable, d, q_dim, opts.storage_mode);
                     errdefer o_proj.deinit();
-                    var q_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                    var q_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.q_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
                     errdefer q_norm.deinit();
-                    var k_norm = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                    var k_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.k_norm", .{li}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
                     errdefer k_norm.deinit();
-                    var mlp_gate = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
+                    var mlp_gate = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
                     errdefer mlp_gate.deinit();
-                    var mlp_up = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
+                    var mlp_up = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
                     errdefer mlp_up.deinit();
-                    const mlp_down = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
+                    const mlp_down = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "L{d}.mlp_down", .{li}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
 
                     layers[li] = .{ .full_attention = .{
                         .input_layernorm = in_norm,
@@ -2747,19 +2974,19 @@ pub fn loadQ38pToMetal(
     if (opts.load_hybrid_coarse and reader.header.hasHybridCoarse()) {
         const exp_dim = hcfg.prefix_len * d;
         const idx_total = hcfg.indexer_heads * hcfg.indexer_dim;
-        var converter_w = try reader.uploadLinearI8DirectToGpu(device, &stage, "coarse.converter_w", exp_dim, d, opts.storage_mode);
+        var converter_w = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "coarse.converter_w", exp_dim, d, opts.storage_mode);
         errdefer converter_w.deinit();
-        var converter_b = try reader.uploadTensorDirectToGpu(device, &stage, "coarse.converter_b", .f32, @intCast(exp_dim * @sizeOf(f32)), opts.storage_mode);
+        var converter_b = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "coarse.converter_b", .f32, @intCast(exp_dim * @sizeOf(f32)), opts.storage_mode);
         errdefer converter_b.deinit();
-        var enc_norm = try reader.uploadTensorDirectToGpu(device, &stage, "coarse.enc_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+        var enc_norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "coarse.enc_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
         errdefer enc_norm.deinit();
-        var enc_proj = try reader.uploadLinearI8DirectToGpu(device, &stage, "coarse.enc_proj", d, d, opts.storage_mode);
+        var enc_proj = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "coarse.enc_proj", d, d, opts.storage_mode);
         errdefer enc_proj.deinit();
-        var idx_w_q = try reader.uploadTensorDirectToGpu(device, &stage, "coarse.idx_w_q", .f32, @intCast(idx_total * d * @sizeOf(f32)), opts.storage_mode);
+        var idx_w_q = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "coarse.idx_w_q", .f32, @intCast(idx_total * d * @sizeOf(f32)), opts.storage_mode);
         errdefer idx_w_q.deinit();
-        var idx_w_k = try reader.uploadTensorDirectToGpu(device, &stage, "coarse.idx_w_k", .f32, @intCast(idx_total * d * @sizeOf(f32)), opts.storage_mode);
+        var idx_w_k = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "coarse.idx_w_k", .f32, @intCast(idx_total * d * @sizeOf(f32)), opts.storage_mode);
         errdefer idx_w_k.deinit();
-        var idx_w_head = try reader.uploadTensorDirectToGpu(device, &stage, "coarse.idx_w_head", .f32, @intCast(hcfg.indexer_heads * @sizeOf(f32)), opts.storage_mode);
+        var idx_w_head = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "coarse.idx_w_head", .f32, @intCast(hcfg.indexer_heads * @sizeOf(f32)), opts.storage_mode);
         errdefer idx_w_head.deinit();
 
         var enc_layers: []MetalFullAttnLayerWeights = &.{};
@@ -2775,27 +3002,27 @@ pub fn loadQ38pToMetal(
                     allocator.free(enc_layers);
                 }
                 for (0..n_c) |ci| {
-                    var c_in = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.in_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+                    var c_in = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.in_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
                     errdefer c_in.deinit();
-                    var c_post = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.post_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+                    var c_post = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.post_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
                     errdefer c_post.deinit();
-                    var c_q = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.q_proj", .{ci}) catch return error.CorruptTensorTable, q_proj_out, d, opts.storage_mode);
+                    var c_q = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.q_proj", .{ci}) catch return error.CorruptTensorTable, q_proj_out, d, opts.storage_mode);
                     errdefer c_q.deinit();
-                    var c_k = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.k_proj", .{ci}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
+                    var c_k = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.k_proj", .{ci}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
                     errdefer c_k.deinit();
-                    var c_v = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.v_proj", .{ci}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
+                    var c_v = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.v_proj", .{ci}) catch return error.CorruptTensorTable, kv_dim, d, opts.storage_mode);
                     errdefer c_v.deinit();
-                    var c_o = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.o_proj", .{ci}) catch return error.CorruptTensorTable, d, q_dim, opts.storage_mode);
+                    var c_o = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.o_proj", .{ci}) catch return error.CorruptTensorTable, d, q_dim, opts.storage_mode);
                     errdefer c_o.deinit();
-                    var c_qn = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.q_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                    var c_qn = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.q_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
                     errdefer c_qn.deinit();
-                    var c_kn = try reader.uploadTensorDirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.k_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+                    var c_kn = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.k_norm", .{ci}) catch return error.CorruptTensorTable, .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
                     errdefer c_kn.deinit();
-                    var c_mg = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.mlp_gate", .{ci}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
+                    var c_mg = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.mlp_gate", .{ci}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
                     errdefer c_mg.deinit();
-                    var c_mu = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.mlp_up", .{ci}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
+                    var c_mu = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.mlp_up", .{ci}) catch return error.CorruptTensorTable, ff, d, opts.storage_mode);
                     errdefer c_mu.deinit();
-                    const c_md = try reader.uploadLinearI8DirectToGpu(device, &stage, std.fmt.bufPrint(&nb, "C{d}.mlp_down", .{ci}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
+                    const c_md = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, std.fmt.bufPrint(&nb, "C{d}.mlp_down", .{ci}) catch return error.CorruptTensorTable, d, ff, opts.storage_mode);
                     enc_layers[ci] = .{
                         .input_layernorm = c_in,
                         .post_attention_layernorm = c_post,
@@ -2831,36 +3058,36 @@ pub fn loadQ38pToMetal(
     var mtp_weights: ?MtpMetalWeights = null;
     errdefer if (mtp_weights) |*m| m.deinit();
     if (opts.load_mtp and reader.header.hasMtp()) {
-        var pre_emb = try reader.uploadTensorDirectToGpu(device, &stage, "mtp.pre_fc_emb", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+        var pre_emb = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.pre_fc_emb", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
         errdefer pre_emb.deinit();
-        var pre_hid = try reader.uploadTensorDirectToGpu(device, &stage, "mtp.pre_fc_hid", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+        var pre_hid = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.pre_fc_hid", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
         errdefer pre_hid.deinit();
-        var fc = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.fc", d, 2 * d, opts.storage_mode);
+        var fc = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.fc", d, 2 * d, opts.storage_mode);
         errdefer fc.deinit();
-        var norm = try reader.uploadTensorDirectToGpu(device, &stage, "mtp.norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+        var norm = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
         errdefer norm.deinit();
 
-        var m_in = try reader.uploadTensorDirectToGpu(device, &stage, "mtp.L0.in_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+        var m_in = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.in_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
         errdefer m_in.deinit();
-        var m_post = try reader.uploadTensorDirectToGpu(device, &stage, "mtp.L0.post_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
+        var m_post = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.post_norm", .f32, @intCast(d * @sizeOf(f32)), opts.storage_mode);
         errdefer m_post.deinit();
-        var m_q = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.L0.q_proj", q_proj_out, d, opts.storage_mode);
+        var m_q = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.q_proj", q_proj_out, d, opts.storage_mode);
         errdefer m_q.deinit();
-        var m_k = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.L0.k_proj", kv_dim, d, opts.storage_mode);
+        var m_k = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.k_proj", kv_dim, d, opts.storage_mode);
         errdefer m_k.deinit();
-        var m_v = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.L0.v_proj", kv_dim, d, opts.storage_mode);
+        var m_v = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.v_proj", kv_dim, d, opts.storage_mode);
         errdefer m_v.deinit();
-        var m_o = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.L0.o_proj", d, q_dim, opts.storage_mode);
+        var m_o = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.o_proj", d, q_dim, opts.storage_mode);
         errdefer m_o.deinit();
-        var m_qn = try reader.uploadTensorDirectToGpu(device, &stage, "mtp.L0.q_norm", .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+        var m_qn = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.q_norm", .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
         errdefer m_qn.deinit();
-        var m_kn = try reader.uploadTensorDirectToGpu(device, &stage, "mtp.L0.k_norm", .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
+        var m_kn = try reader.uploadTensorDirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.k_norm", .f32, @intCast(hd * @sizeOf(f32)), opts.storage_mode);
         errdefer m_kn.deinit();
-        var m_mg = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.L0.mlp_gate", ff, d, opts.storage_mode);
+        var m_mg = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.mlp_gate", ff, d, opts.storage_mode);
         errdefer m_mg.deinit();
-        var m_mu = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.L0.mlp_up", ff, d, opts.storage_mode);
+        var m_mu = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.mlp_up", ff, d, opts.storage_mode);
         errdefer m_mu.deinit();
-        const m_md = try reader.uploadLinearI8DirectToGpu(device, &stage, "mtp.L0.mlp_down", d, ff, opts.storage_mode);
+        const m_md = try reader.uploadLinearI8DirectToGpuQueued(device, stage_ptr, queue_ptr, "mtp.L0.mlp_down", d, ff, opts.storage_mode);
 
         mtp_weights = .{
             .pre_fc_norm_embedding = pre_emb,
@@ -2887,7 +3114,11 @@ pub fn loadQ38pToMetal(
     var vision_weights: ?vision_mod.Qwen38VisionMetalWeights = null;
     errdefer if (vision_weights) |*v| v.deinit();
     if (opts.load_vision and reader.header.hasVision()) {
-        vision_weights = try reader.loadVisionMetalWeights(allocator, device, opts.storage_mode);
+        vision_weights = try reader.loadVisionMetalWeightsQueued(allocator, device, opts.storage_mode, queue_ptr);
+    }
+
+    if (opts.storage_mode == .shared) {
+        try read_queue.execute(reader.file, reader.io);
     }
 
     // Optional embedded DFlash-2 Drafter weights

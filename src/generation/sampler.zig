@@ -279,17 +279,292 @@ pub const TokenPenaltyState = struct {
     }
 };
 
-const Candidate = struct {
-    id: u32,
-    logit: f32,
-    prob: f64,
-
-    fn greaterThan(_: void, a: Candidate, b: Candidate) bool {
-        if (a.logit != b.logit) return a.logit > b.logit;
-        // Deterministic lowest-ID tie-breaking.
-        return a.id < b.id;
-    }
+pub const SparseProb = struct {
+    idx: u32,
+    p: f64,
 };
+
+fn sparseGreaterThan(_: void, a: SparseProb, b: SparseProb) bool {
+    if (a.p != b.p) return a.p > b.p;
+    // Deterministic lowest-ID tie-breaking.
+    return a.idx < b.idx;
+}
+
+fn cutoffLowerBoundF32(val_f64: f64) f32 {
+    if (!std.math.isFinite(val_f64)) return -std.math.inf(f32);
+    const f32_max: f64 = @floatCast(std.math.floatMax(f32));
+    if (val_f64 <= -f32_max) return -std.math.inf(f32);
+    if (val_f64 >= f32_max) return std.math.floatMax(f32);
+    const approx: f32 = @floatCast(val_f64);
+    if (@as(f64, approx) > val_f64) {
+        return std.math.nextAfter(f32, approx, -std.math.inf(f32));
+    }
+    return approx;
+}
+
+fn findTopPCutoff(cands: []const SparseProb, target_mass: f64) usize {
+    var cum: f64 = 0.0;
+    for (cands, 0..) |c, i| {
+        cum += c.p;
+        if (cum >= target_mass) return i + 1;
+    }
+    return cands.len + 1;
+}
+
+fn normalizeSparse(cands: []SparseProb) void {
+    if (cands.len == 0) return;
+    var sum: f64 = 0.0;
+    for (cands) |c| sum += c.p;
+    if (sum > 0.0) {
+        const inv = 1.0 / sum;
+        for (cands) |*c| c.p *= inv;
+    } else {
+        for (cands) |*c| c.p = 0.0;
+        cands[0].p = 1.0;
+    }
+}
+
+fn sampleSortedSparse(cands: []const SparseProb, u: f64) u32 {
+    std.debug.assert(cands.len > 0);
+    var cdf: f64 = 0.0;
+    for (cands) |c| {
+        cdf += c.p;
+        if (u < cdf) return c.idx;
+    }
+    return cands[cands.len - 1].idx;
+}
+
+fn pickIndexInPrefix(cands: []const SparseProb, target_mass: f64) ?u32 {
+    var cdf: f64 = 0.0;
+    for (cands) |c| {
+        cdf += c.p;
+        if (target_mass < cdf) return c.idx;
+    }
+    return null;
+}
+
+/// Exact `O(V)` sparse filtered-probability extractor for temperature, `top_k`, `min_p`, and `top_p`.
+/// Populates `out_cands` with the sorted active support `(idx, p)` (ordered by logit desc, idx asc)
+/// normalized to sum to `1.0`. Mathematically exact in all cases (including flat uniform distributions
+/// via exact interval verification and clean full-vocabulary fallback).
+pub fn extractFilteredSupport(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    cfg: SamplingConfig,
+    out_cands: *std.ArrayList(SparseProb),
+) Error!void {
+    return extractFilteredSupportCore(allocator, logits, cfg, false, out_cands);
+}
+
+fn extractFilteredSupportCore(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    cfg: SamplingConfig,
+    comptime ignore_non_finite: bool,
+    out_cands: *std.ArrayList(SparseProb),
+) Error!void {
+    if (logits.len == 0) return error.EmptyLogits;
+    try cfg.validate();
+    out_cands.clearRetainingCapacity();
+
+    // Pass 1: validate finiteness and locate global argmax with lowest-ID tie-breaking.
+    var max_logit: f32 = -std.math.inf(f32);
+    var max_idx: u32 = 0;
+    var finite_count: usize = 0;
+    for (logits, 0..) |v, i| {
+        if (!std.math.isFinite(v)) {
+            if (ignore_non_finite) continue;
+            return error.NonFiniteLogits;
+        }
+        if (finite_count == 0 or v > max_logit) {
+            max_logit = v;
+            max_idx = @intCast(i);
+        }
+        finite_count += 1;
+    }
+    if (finite_count == 0) return error.NonFiniteLogits;
+
+    if (cfg.mode == .greedy or finite_count == 1 or (cfg.top_k != null and cfg.top_k.? == 1)) {
+        try out_cands.append(allocator, .{ .idx = max_idx, .p = 1.0 });
+        return;
+    }
+
+    const max_f64: f64 = @floatCast(max_logit);
+    const temp_f64: f64 = @floatCast(cfg.temperature);
+    const inv_temp: f64 = 1.0 / temp_f64;
+    const has_top_k = cfg.top_k != null;
+    const has_min_p = cfg.min_p > 0.0;
+    const has_top_p = cfg.top_p < 1.0;
+
+    // Fast path A: `min_p > 0.0` (with or without `top_k` / `top_p`).
+    // Any token with `exp((v - max_logit) * inv_temp) < min_p` cannot survive `min_p`,
+    // and renormalization after `min_p` cancels any pruned mass completely.
+    if (has_min_p) {
+        const min_scaled = @log(@as(f64, @floatCast(cfg.min_p))) - 1e-5;
+        const cutoff_f32 = cutoffLowerBoundF32(max_f64 + min_scaled * temp_f64);
+        for (logits, 0..) |v, i| {
+            if (ignore_non_finite and !std.math.isFinite(v)) continue;
+            if (v >= cutoff_f32) {
+                try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+            }
+        }
+        std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
+        if (cfg.top_k) |tk| {
+            if (out_cands.items.len > tk) out_cands.items.len = tk;
+        }
+        for (out_cands.items) |*c| {
+            c.p = @exp((c.p - max_f64) * inv_temp);
+        }
+        const thresh: f64 = @as(f64, @floatCast(cfg.min_p)) * out_cands.items[0].p;
+        var m_keep: usize = 1;
+        while (m_keep < out_cands.items.len and out_cands.items[m_keep].p >= thresh) : (m_keep += 1) {}
+        out_cands.items.len = m_keep;
+
+        if (has_top_p and out_cands.items.len > 1) {
+            var pre_mass: f64 = 0.0;
+            for (out_cands.items) |c| pre_mass += c.p;
+            const tp: f64 = @as(f64, @floatCast(cfg.top_p)) * pre_mass;
+            const p_keep = findTopPCutoff(out_cands.items, tp);
+            out_cands.items.len = @max(@as(usize, 1), @min(p_keep, out_cands.items.len));
+        }
+        normalizeSparse(out_cands.items);
+        return;
+    }
+
+    // Fast path B: `top_k != null` (no `min_p`, with or without `top_p`).
+    if (has_top_k) {
+        const tk: usize = @min(cfg.top_k.?, finite_count);
+        const cutoff_f32 = cutoffLowerBoundF32(max_f64 - 12.0 * temp_f64);
+        for (logits, 0..) |v, i| {
+            if (ignore_non_finite and !std.math.isFinite(v)) continue;
+            if (v >= cutoff_f32) {
+                try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+            }
+        }
+        if (out_cands.items.len < tk) {
+            out_cands.clearRetainingCapacity();
+            try out_cands.ensureTotalCapacity(allocator, finite_count);
+            for (logits, 0..) |v, i| {
+                if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                out_cands.appendAssumeCapacity(.{ .idx = @intCast(i), .p = @floatCast(v) });
+            }
+        }
+        std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
+        out_cands.items.len = tk;
+
+        var pre_mass: f64 = 0.0;
+        for (out_cands.items) |*c| {
+            const e = @exp((c.p - max_f64) * inv_temp);
+            c.p = e;
+            pre_mass += e;
+        }
+        if (has_top_p and out_cands.items.len > 1) {
+            const tp: f64 = @as(f64, @floatCast(cfg.top_p)) * pre_mass;
+            const p_keep = findTopPCutoff(out_cands.items, tp);
+            out_cands.items.len = @max(@as(usize, 1), @min(p_keep, out_cands.items.len));
+        }
+        normalizeSparse(out_cands.items);
+        return;
+    }
+
+    // Fast path C: `top_p < 1.0` only (no `top_k`, no `min_p`).
+    // 3-band scan: collect `scaled_diff >= -12`, sum exact `exp` for `[-24, -12)`,
+    // and track exact mathematical upper bound for `< -24` (`0` exp calls on far tail).
+    if (has_top_p) {
+        const cand_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 12.0 * temp_f64);
+        const mid_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 24.0 * temp_f64);
+        var mid_sum: f64 = 0.0;
+        var far_count: usize = 0;
+        var far_max_logit: f32 = -std.math.inf(f32);
+
+        for (logits, 0..) |v, i| {
+            if (ignore_non_finite and !std.math.isFinite(v)) continue;
+            if (v >= cand_cutoff_f32) {
+                try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+            } else if (v >= mid_cutoff_f32) {
+                mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+            } else {
+                far_count += 1;
+                if (v > far_max_logit) far_max_logit = v;
+            }
+        }
+
+        std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
+        var cand_sum: f64 = 0.0;
+        for (out_cands.items) |*c| {
+            const e = @exp((c.p - max_f64) * inv_temp);
+            c.p = e;
+            cand_sum += e;
+        }
+
+        const far_ub: f64 = if (far_count > 0)
+            @as(f64, @floatFromInt(far_count)) * @exp((@as(f64, @floatCast(far_max_logit)) - max_f64) * inv_temp)
+        else
+            0.0;
+
+        const top_p_f64: f64 = @floatCast(cfg.top_p);
+        const sum_lo = cand_sum + mid_sum;
+        const sum_hi = sum_lo + far_ub;
+        const k_lo = findTopPCutoff(out_cands.items, top_p_f64 * sum_lo * (1.0 - 1e-12));
+        const k_hi = findTopPCutoff(out_cands.items, top_p_f64 * sum_hi * (1.0 + 1e-12));
+
+        if (k_lo == k_hi and k_lo <= out_cands.items.len) {
+            out_cands.items.len = @max(@as(usize, 1), k_lo);
+            normalizeSparse(out_cands.items);
+            return;
+        }
+
+        // Exact tail sum over `[-54, -24)` (`exp(-54) = 3.5e-24` is < 0.01 ULP of `sum_exp >= 1.0`).
+        const zero_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 54.0 * temp_f64);
+        var far_sum: f64 = 0.0;
+        if (far_count > 0 and far_max_logit >= zero_cutoff_f32) {
+            for (logits) |v| {
+                if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
+                    far_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                }
+            }
+        }
+        const total_sum = cand_sum + mid_sum + far_sum;
+        const exact_k = findTopPCutoff(out_cands.items, top_p_f64 * total_sum);
+        if (exact_k <= out_cands.items.len) {
+            out_cands.items.len = @max(@as(usize, 1), exact_k);
+            normalizeSparse(out_cands.items);
+            return;
+        }
+
+        // Ultra-flat distribution fallback: nucleus extends past `-12.0`, sort all finite entries.
+        out_cands.clearRetainingCapacity();
+        try out_cands.ensureTotalCapacity(allocator, finite_count);
+        for (logits, 0..) |v, i| {
+            if (ignore_non_finite and !std.math.isFinite(v)) continue;
+            out_cands.appendAssumeCapacity(.{ .idx = @intCast(i), .p = @floatCast(v) });
+        }
+        std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
+        var full_sum: f64 = 0.0;
+        for (out_cands.items) |*c| {
+            const e = @exp((c.p - max_f64) * inv_temp);
+            c.p = e;
+            full_sum += e;
+        }
+        const full_k = findTopPCutoff(out_cands.items, top_p_f64 * full_sum);
+        out_cands.items.len = @max(@as(usize, 1), @min(full_k, out_cands.items.len));
+        normalizeSparse(out_cands.items);
+        return;
+    }
+
+    // No filter active (`top_k == null, min_p == 0, top_p == 1`): return full sorted support.
+    try out_cands.ensureTotalCapacity(allocator, finite_count);
+    for (logits, 0..) |v, i| {
+        if (ignore_non_finite and !std.math.isFinite(v)) continue;
+        out_cands.appendAssumeCapacity(.{ .idx = @intCast(i), .p = @floatCast(v) });
+    }
+    std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
+    for (out_cands.items) |*c| {
+        c.p = @exp((c.p - max_f64) * inv_temp);
+    }
+    normalizeSparse(out_cands.items);
+}
 
 /// Optional per-step logit processor (e.g., constrained JSON/tool-call masking)
 /// invoked on a mutable FP32 logits buffer `[vocab_size]` prior to sampling.
@@ -438,71 +713,119 @@ pub const Sampler = struct {
         };
     }
 
-    fn selectFromCandidates(self: *Sampler, candidates: []Candidate) u32 {
-        std.mem.sort(Candidate, candidates, {}, Candidate.greaterThan);
+    fn sampleStochasticCore(
+        self: *Sampler,
+        allocator: std.mem.Allocator,
+        logits: []const f32,
+        comptime ignore_non_finite: bool,
+    ) Error!u32 {
+        if (logits.len == 0) return error.EmptyLogits;
 
-        const k_limit: usize = if (self.config.top_k) |k|
-            @min(k, candidates.len)
+        var active: std.ArrayList(SparseProb) = .empty;
+        defer active.deinit(allocator);
+
+        const needs_filter = self.config.top_k != null or self.config.top_p < 1.0 or self.config.min_p > 0.0;
+        if (needs_filter) {
+            try extractFilteredSupportCore(allocator, logits, self.config, ignore_non_finite, &active);
+            const u = self.rng.nextUnitF64();
+            return sampleSortedSparse(active.items, u);
+        }
+
+        // Pure temperature softmax (`top_k == null, min_p == 0, top_p == 1`):
+        // fast 3-band exact prefix sampling matching full logit-descending CDF order.
+        var max_logit: f32 = -std.math.inf(f32);
+        var max_idx: u32 = 0;
+        var finite_count: usize = 0;
+        for (logits, 0..) |v, i| {
+            if (!std.math.isFinite(v)) {
+                if (ignore_non_finite) continue;
+                return error.NonFiniteLogits;
+            }
+            if (finite_count == 0 or v > max_logit) {
+                max_logit = v;
+                max_idx = @intCast(i);
+            }
+            finite_count += 1;
+        }
+        if (finite_count == 0) return error.NonFiniteLogits;
+
+        const u = self.rng.nextUnitF64();
+        if (finite_count == 1) return max_idx;
+
+        const max_f64: f64 = @floatCast(max_logit);
+        const temp_f64: f64 = @floatCast(self.config.temperature);
+        const inv_temp: f64 = 1.0 / temp_f64;
+
+        const cand_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 12.0 * temp_f64);
+        const mid_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 24.0 * temp_f64);
+        var mid_sum: f64 = 0.0;
+        var far_count: usize = 0;
+        var far_max_logit: f32 = -std.math.inf(f32);
+
+        for (logits, 0..) |v, i| {
+            if (ignore_non_finite and !std.math.isFinite(v)) continue;
+            if (v >= cand_cutoff_f32) {
+                try active.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+            } else if (v >= mid_cutoff_f32) {
+                mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+            } else {
+                far_count += 1;
+                if (v > far_max_logit) far_max_logit = v;
+            }
+        }
+
+        std.mem.sort(SparseProb, active.items, {}, sparseGreaterThan);
+        var cand_sum: f64 = 0.0;
+        for (active.items) |*c| {
+            const e = @exp((c.p - max_f64) * inv_temp);
+            c.p = e;
+            cand_sum += e;
+        }
+
+        const far_ub: f64 = if (far_count > 0)
+            @as(f64, @floatFromInt(far_count)) * @exp((@as(f64, @floatCast(far_max_logit)) - max_f64) * inv_temp)
         else
-            candidates.len;
+            0.0;
 
-        var kept = candidates[0..k_limit];
-        const max_logit: f64 = @floatCast(kept[0].logit);
-        const inv_temp: f64 = 1.0 / @as(f64, @floatCast(self.config.temperature));
-
-        var sum_exp: f64 = 0.0;
-        for (kept) |*c| {
-            const scaled = (@as(f64, @floatCast(c.logit)) - max_logit) * inv_temp;
-            const e = @exp(scaled);
-            c.prob = e;
-            sum_exp += e;
-        }
-        const inv_sum = 1.0 / sum_exp;
-        for (kept) |*c| {
-            c.prob *= inv_sum;
-        }
-
-        // Apply min_p filtering after temperature scaling, before top_p, preserving at least top-1.
-        if (self.config.min_p > 0.0) {
-            const threshold: f64 = @as(f64, @floatCast(self.config.min_p)) * kept[0].prob;
-            var min_p_len: usize = 1;
-            while (min_p_len < kept.len and kept[min_p_len].prob >= threshold) : (min_p_len += 1) {}
-            if (min_p_len < kept.len) {
-                kept = kept[0..min_p_len];
-                var renorm_sum: f64 = 0.0;
-                for (kept) |c| renorm_sum += c.prob;
-                const inv_renorm = 1.0 / renorm_sum;
-                for (kept) |*c| c.prob *= inv_renorm;
+        const sum_lo = cand_sum + mid_sum;
+        const sum_hi = sum_lo + far_ub;
+        if (pickIndexInPrefix(active.items, u * sum_lo * (1.0 - 1e-12))) |tok_lo| {
+            if (pickIndexInPrefix(active.items, u * sum_hi * (1.0 + 1e-12))) |tok_hi| {
+                if (tok_lo == tok_hi) return tok_lo;
             }
         }
 
-        // Apply nucleus (top-p) truncation, always retaining at least the top-1 candidate.
-        var nucleus_len: usize = kept.len;
-        if (self.config.top_p < 1.0) {
-            const top_p_f64: f64 = @floatCast(self.config.top_p);
-            var cum: f64 = 0.0;
-            nucleus_len = 0;
-            for (kept) |c| {
-                cum += c.prob;
-                nucleus_len += 1;
-                if (cum >= top_p_f64) break;
+        // Exact tail sum over `[-54, -24)`.
+        const zero_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 54.0 * temp_f64);
+        var far_sum: f64 = 0.0;
+        if (far_count > 0 and far_max_logit >= zero_cutoff_f32) {
+            for (logits) |v| {
+                if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
+                    far_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                }
             }
-            if (nucleus_len == 0) nucleus_len = 1;
+        }
+        const total_sum = cand_sum + mid_sum + far_sum;
+        if (pickIndexInPrefix(active.items, u * total_sum)) |tok| {
+            return tok;
         }
 
-        const active = kept[0..nucleus_len];
-        var active_sum: f64 = 0.0;
-        for (active) |c| {
-            active_sum += c.prob;
+        // Fallback: draw landed in the far tail -> sort all finite candidates.
+        active.clearRetainingCapacity();
+        try active.ensureTotalCapacity(allocator, finite_count);
+        for (logits, 0..) |v, i| {
+            if (ignore_non_finite and !std.math.isFinite(v)) continue;
+            active.appendAssumeCapacity(.{ .idx = @intCast(i), .p = @floatCast(v) });
         }
-
-        const draw = self.rng.nextUnitF64() * active_sum;
-        var cdf: f64 = 0.0;
-        for (active) |c| {
-            cdf += c.prob;
-            if (draw < cdf) return c.id;
+        std.mem.sort(SparseProb, active.items, {}, sparseGreaterThan);
+        var full_sum: f64 = 0.0;
+        for (active.items) |*c| {
+            const e = @exp((c.p - max_f64) * inv_temp);
+            c.p = e;
+            full_sum += e;
         }
-        return active[active.len - 1].id;
+        return pickIndexInPrefix(active.items, u * full_sum) orelse active.items[active.items.len - 1].idx;
     }
 
     fn sampleStochasticFiltered(
@@ -511,38 +834,11 @@ pub const Sampler = struct {
         masked_logits: []const f32,
         finite_count: usize,
     ) Error!u32 {
-        const candidates = try allocator.alloc(Candidate, finite_count);
-        defer allocator.free(candidates);
-
-        var cursor: usize = 0;
-        for (masked_logits, 0..) |v, i| {
-            if (!std.math.isFinite(v)) continue;
-            candidates[cursor] = .{
-                .id = @intCast(i),
-                .logit = v,
-                .prob = 0.0,
-            };
-            cursor += 1;
-        }
-
-        return self.selectFromCandidates(candidates);
+        _ = finite_count;
+        return self.sampleStochasticCore(allocator, masked_logits, true);
     }
 
     fn sampleStochastic(self: *Sampler, allocator: std.mem.Allocator, logits: []const f32) Error!u32 {
-        if (logits.len == 0) return error.EmptyLogits;
-
-        const candidates = try allocator.alloc(Candidate, logits.len);
-        defer allocator.free(candidates);
-
-        for (logits, 0..) |v, i| {
-            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-            candidates[i] = .{
-                .id = @intCast(i),
-                .logit = v,
-                .prob = 0.0,
-            };
-        }
-
-        return self.selectFromCandidates(candidates);
+        return self.sampleStochasticCore(allocator, logits, false);
     }
 };

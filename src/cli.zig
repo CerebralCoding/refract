@@ -128,7 +128,7 @@ pub const ServeOpts = struct {
     dflash2_model_path: ?[]const u8 = null,
     draft_k: usize = 4,
     prefill_w8a8: bool = true,
-    skip_checksum: bool = false,
+    verify_checksum: bool = false,
 };
 
 pub const ChatOpts = serve.ChatOpts;
@@ -202,7 +202,7 @@ pub const GenerateQwen38Opts = struct {
     top_k: ?usize = null,
     top_p: ?f32 = null,
     ignore_eos: bool = false,
-    skip_checksum: bool = false,
+    verify_checksum: bool = false,
     stats: bool = false,
 
     pub fn images(self: *const GenerateQwen38Opts) []const []const u8 {
@@ -248,7 +248,7 @@ pub const BenchQwen38Opts = struct {
     kv_quant: ?qwen38.FineKvFormat = null,
     rope_yarn_factor: f32 = 1.0,
     niah_bench: bool = false,
-    skip_checksum: bool = false,
+    verify_checksum: bool = false,
     skip_concurrency: bool = false,
     skip_vanilla: bool = false,
     skip_verify_section: bool = false,
@@ -609,8 +609,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.prefill_w8a8 = true;
             } else if (std.mem.eql(u8, flag, "--no-prefill-w8a8")) {
                 opts.prefill_w8a8 = false;
-            } else if (std.mem.eql(u8, flag, "--skip-checksum")) {
-                opts.skip_checksum = true;
+            } else if (std.mem.eql(u8, flag, "--verify-checksum")) {
+                opts.verify_checksum = true;
             } else {
                 return error.InvalidArgument;
             }
@@ -876,8 +876,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.top_p = val;
             } else if (std.mem.eql(u8, flag, "--ignore-eos")) {
                 opts.ignore_eos = true;
-            } else if (std.mem.eql(u8, flag, "--skip-checksum")) {
-                opts.skip_checksum = true;
+            } else if (std.mem.eql(u8, flag, "--verify-checksum")) {
+                opts.verify_checksum = true;
             } else if (std.mem.eql(u8, flag, "--stats")) {
                 opts.stats = true;
             } else {
@@ -960,8 +960,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.rope_yarn_factor = val;
             } else if (std.mem.eql(u8, flag, "--niah-bench")) {
                 opts.niah_bench = true;
-            } else if (std.mem.eql(u8, flag, "--skip-checksum")) {
-                opts.skip_checksum = true;
+            } else if (std.mem.eql(u8, flag, "--verify-checksum")) {
+                opts.verify_checksum = true;
             } else if (std.mem.eql(u8, flag, "--skip-concurrency")) {
                 opts.skip_concurrency = true;
             } else if (std.mem.eql(u8, flag, "--skip-vanilla")) {
@@ -1056,7 +1056,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --max-concurrency <N> --max-context <N> (default: 4096 dense / 32768 qwen38-hybrid-photon, up to 262144)
         \\  --prefill-chunk <tokens> --prefix-cache-entries <N> --keep-lower-encoders --sparse-recall-k <K>
         \\  --qwen38-mode <photon|vanilla> --draft-mode <none|mtp|suffix|dflash2|cascade> --dflash2-model <dir>
-        \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for qwen38-hybrid-photon) --draft-k <1..7> --skip-checksum
+        \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for qwen38-hybrid-photon) --draft-k <1..7> --verify-checksum
         \\  --api-key <key> | --api-key-env <VAR> | --api-key-file <path> [--api-key-strict]
         \\  --timeout <secs> (stall timeout, default: 300) --metrics / --no-metrics
         \\
@@ -2595,7 +2595,7 @@ fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .prefill_chunk_tokens = effective_prefill_chunk,
         .prefill_w8a8 = opts.prefill_w8a8,
         .kv_precision = effective_kv_quant,
-        .verify_checksum = !opts.skip_checksum,
+        .verify_checksum = opts.verify_checksum,
         .load_vision = true,
     });
     defer engine.deinit();
@@ -2877,7 +2877,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
 
     const load_t0 = metal.profiler.hostTimeNs();
     var loaded = try qwen38.loadQ38pToMetal(alloc, io, &device, opts.model_path, .{
-        .verify_checksum = !opts.skip_checksum,
+        .verify_checksum = opts.verify_checksum,
         .load_hybrid_coarse = (opts.mode == .photon),
         .load_mtp = (opts.draft_mode == .mtp),
         .load_vision = (cli_images.len > 0),
@@ -3099,7 +3099,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         },
         .external => blk: {
             draft_loaded = try qwen38.loadQ38pToMetal(alloc, io, &device, opts.draft_model_path.?, .{
-                .verify_checksum = !opts.skip_checksum,
+                .verify_checksum = opts.verify_checksum,
                 .load_hybrid_coarse = false,
                 .load_mtp = false,
                 .load_vision = false,
@@ -3259,7 +3259,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
 
     const t_load0 = metal.profiler.hostTimeNs();
     var loaded = try qwen38.loadQ38pToMetal(alloc, io, &device, opts.model_path, .{
-        .verify_checksum = !opts.skip_checksum,
+        .verify_checksum = opts.verify_checksum,
         .load_hybrid_coarse = true,
         .load_mtp = true,
     });
@@ -3270,7 +3270,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     defer if (draft_loaded) |*dl| dl.deinit();
     if (opts.draft_model_path) |dp| {
         draft_loaded = try qwen38.loadQ38pToMetal(alloc, io, &device, dp, .{
-            .verify_checksum = !opts.skip_checksum,
+            .verify_checksum = opts.verify_checksum,
             .load_hybrid_coarse = false,
             .load_mtp = false,
         });
