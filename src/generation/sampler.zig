@@ -343,6 +343,146 @@ fn pickIndexInPrefix(cands: []const SparseProb, target_mass: f64) ?u32 {
     return null;
 }
 
+const TopKEntry = struct {
+    val: f32,
+    idx: u32,
+};
+
+inline fn topKIsWorse(a: TopKEntry, b: TopKEntry) bool {
+    if (a.val != b.val) return a.val < b.val;
+    return a.idx > b.idx;
+}
+
+fn topKGreaterThan(_: void, a: TopKEntry, b: TopKEntry) bool {
+    if (a.val != b.val) return a.val > b.val;
+    return a.idx < b.idx;
+}
+
+fn topKSiftDown(heap: []TopKEntry, start: usize) void {
+    const n = heap.len;
+    var i = start;
+    const item = heap[i];
+    while (true) {
+        const left = i * 2 + 1;
+        if (left >= n) break;
+        const right = left + 1;
+        var worst = left;
+        if (right < n and topKIsWorse(heap[right], heap[left])) {
+            worst = right;
+        }
+        if (!topKIsWorse(heap[worst], item)) break;
+        heap[i] = heap[worst];
+        i = worst;
+    }
+    heap[i] = item;
+}
+
+/// Single-pass SIMD-accelerated exact bounded top-K extraction (`1 <= tk <= 256`).
+/// Validates finiteness across the entire slice (when `!ignore_non_finite`) and maintains exact
+/// lowest-ID tie-breaking (strict `>` against the min-heap root during ascending index scan).
+fn extractTopKBoundedSimd(
+    logits: []const f32,
+    tk: usize,
+    comptime ignore_non_finite: bool,
+    heap_buf: *[256]TopKEntry,
+) SamplerError!usize {
+    const Vec = @Vector(8, f32);
+    const zero_v: Vec = @splat(0.0);
+
+    var heap_len: usize = 0;
+    var idx: usize = 0;
+    const n = logits.len;
+
+    // Fill the first `tk` finite entries.
+    while (idx < n and heap_len < tk) : (idx += 1) {
+        const v = logits[idx];
+        if (!std.math.isFinite(v)) {
+            if (ignore_non_finite) continue;
+            return error.NonFiniteLogits;
+        }
+        heap_buf[heap_len] = .{ .val = v, .idx = @intCast(idx) };
+        heap_len += 1;
+    }
+
+    if (heap_len == 0) return error.NonFiniteLogits;
+    if (idx == n) {
+        std.mem.sort(TopKEntry, heap_buf[0..heap_len], {}, topKGreaterThan);
+        return heap_len;
+    }
+
+    // Build min-heap over `heap_buf[0..tk]` (`heap_buf[0]` holds the smallest value / highest tie idx).
+    const heap = heap_buf[0..tk];
+    var h: usize = tk / 2;
+    while (h > 0) {
+        h -= 1;
+        topKSiftDown(heap, h);
+    }
+
+    var thresh: f32 = heap[0].val;
+
+    // Fast SIMD scan: 8 floats per iteration; >99.9% of chunks skip the scalar heap update.
+    if (!ignore_non_finite) {
+        while (idx + 8 <= n) : (idx += 8) {
+            const vec: Vec = logits[idx..][0..8].*;
+            const diff = vec - vec;
+            if (@reduce(.Or, diff != zero_v)) return error.NonFiniteLogits;
+            if (@reduce(.Max, vec) > thresh) {
+                inline for (0..8) |lane| {
+                    const v = vec[lane];
+                    if (v > thresh) {
+                        heap[0] = .{ .val = v, .idx = @intCast(idx + lane) };
+                        topKSiftDown(heap, 0);
+                        thresh = heap[0].val;
+                    }
+                }
+            }
+        }
+    } else {
+        while (idx + 8 <= n) : (idx += 8) {
+            const vec: Vec = logits[idx..][0..8].*;
+            const diff = vec - vec;
+            const finite_mask = (diff == zero_v);
+            if (@reduce(.And, finite_mask)) {
+                if (@reduce(.Max, vec) > thresh) {
+                    inline for (0..8) |lane| {
+                        const v = vec[lane];
+                        if (v > thresh) {
+                            heap[0] = .{ .val = v, .idx = @intCast(idx + lane) };
+                            topKSiftDown(heap, 0);
+                            thresh = heap[0].val;
+                        }
+                    }
+                }
+            } else {
+                inline for (0..8) |lane| {
+                    const v = vec[lane];
+                    if (std.math.isFinite(v) and v > thresh) {
+                        heap[0] = .{ .val = v, .idx = @intCast(idx + lane) };
+                        topKSiftDown(heap, 0);
+                        thresh = heap[0].val;
+                    }
+                }
+            }
+        }
+    }
+
+    while (idx < n) : (idx += 1) {
+        const v = logits[idx];
+        if (!std.math.isFinite(v)) {
+            if (ignore_non_finite) continue;
+            return error.NonFiniteLogits;
+        }
+        if (v > thresh) {
+            heap[0] = .{ .val = v, .idx = @intCast(idx) };
+            topKSiftDown(heap, 0);
+            thresh = heap[0].val;
+        }
+    }
+
+    std.mem.sort(TopKEntry, heap, {}, topKGreaterThan);
+    return tk;
+}
+
 /// Exact `O(V)` sparse filtered-probability extractor for temperature, `top_k`, `min_p`, and `top_p`.
 /// Populates `out_cands` with the sorted active support `(idx, p)` (ordered by logit desc, idx asc)
 /// normalized to sum to `1.0`. Mathematically exact in all cases (including flat uniform distributions
@@ -367,20 +507,92 @@ fn extractFilteredSupportCore(
     try cfg.validate();
     out_cands.clearRetainingCapacity();
 
-    // Pass 1: validate finiteness and locate global argmax with lowest-ID tie-breaking.
+    const has_top_k = cfg.top_k != null;
+    const has_min_p = cfg.min_p > 0.0;
+    const has_top_p = cfg.top_p < 1.0;
+
+    // Ultra-fast single-pass SIMD min-heap path for `top_k <= 256` (with optional `min_p` and `top_p`):
+    // avoids collecting/sorting thousands of sub-threshold logits on large vocabularies (e.g. 248K).
+    if (cfg.mode == .stochastic and has_top_k and cfg.top_k.? <= 256) {
+        const tk_req = cfg.top_k.?;
+        if (tk_req == 1) {
+            const best_idx = try sampleGreedyCore(logits, ignore_non_finite);
+            try out_cands.append(allocator, .{ .idx = best_idx, .p = 1.0 });
+            return;
+        }
+        var heap_buf: [256]TopKEntry = undefined;
+        const found = try extractTopKBoundedSimd(logits, tk_req, ignore_non_finite, &heap_buf);
+        const top_slice = heap_buf[0..found];
+        try out_cands.ensureTotalCapacity(allocator, found);
+        const max_f64: f64 = @floatCast(top_slice[0].val);
+        const inv_temp: f64 = 1.0 / @as(f64, @floatCast(cfg.temperature));
+
+        var pre_mass: f64 = 0.0;
+        for (top_slice) |entry| {
+            const e = @exp((@as(f64, @floatCast(entry.val)) - max_f64) * inv_temp);
+            out_cands.appendAssumeCapacity(.{ .idx = entry.idx, .p = e });
+            pre_mass += e;
+        }
+
+        if (has_min_p and out_cands.items.len > 1) {
+            const thresh: f64 = @as(f64, @floatCast(cfg.min_p)) * out_cands.items[0].p;
+            var m_keep: usize = 1;
+            while (m_keep < out_cands.items.len and out_cands.items[m_keep].p >= thresh) : (m_keep += 1) {}
+            out_cands.items.len = m_keep;
+            pre_mass = 0.0;
+            for (out_cands.items) |c| pre_mass += c.p;
+        }
+
+        if (has_top_p and out_cands.items.len > 1) {
+            const tp: f64 = @as(f64, @floatCast(cfg.top_p)) * pre_mass;
+            const p_keep = findTopPCutoff(out_cands.items, tp);
+            out_cands.items.len = @max(@as(usize, 1), @min(p_keep, out_cands.items.len));
+        }
+
+        normalizeSparse(out_cands.items);
+        return;
+    }
+
+    // Pass 1: SIMD-accelerated finiteness validation and global argmax with lowest-ID tie-breaking.
     var max_logit: f32 = -std.math.inf(f32);
     var max_idx: u32 = 0;
     var finite_count: usize = 0;
-    for (logits, 0..) |v, i| {
-        if (!std.math.isFinite(v)) {
-            if (ignore_non_finite) continue;
-            return error.NonFiniteLogits;
+    {
+        const Vec = @Vector(8, f32);
+        const zero_v: Vec = @splat(0.0);
+        var i: usize = 0;
+        const n = logits.len;
+        if (!ignore_non_finite) {
+            while (i + 8 <= n) : (i += 8) {
+                const vec: Vec = logits[i..][0..8].*;
+                if (@reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
+                const vmax = @reduce(.Max, vec);
+                if (finite_count == 0 or vmax > max_logit) {
+                    inline for (0..8) |lane| {
+                        const v = vec[lane];
+                        if (finite_count == 0 or v > max_logit) {
+                            max_logit = v;
+                            max_idx = @intCast(i + lane);
+                        }
+                        finite_count += 1;
+                    }
+                } else {
+                    finite_count += 8;
+                }
+            }
         }
-        if (finite_count == 0 or v > max_logit) {
-            max_logit = v;
-            max_idx = @intCast(i);
+        while (i < n) : (i += 1) {
+            const v = logits[i];
+            if (!std.math.isFinite(v)) {
+                if (ignore_non_finite) continue;
+                return error.NonFiniteLogits;
+            }
+            if (finite_count == 0 or v > max_logit) {
+                max_logit = v;
+                max_idx = @intCast(i);
+            }
+            finite_count += 1;
         }
-        finite_count += 1;
     }
     if (finite_count == 0) return error.NonFiniteLogits;
 
@@ -392,9 +604,6 @@ fn extractFilteredSupportCore(
     const max_f64: f64 = @floatCast(max_logit);
     const temp_f64: f64 = @floatCast(cfg.temperature);
     const inv_temp: f64 = 1.0 / temp_f64;
-    const has_top_k = cfg.top_k != null;
-    const has_min_p = cfg.min_p > 0.0;
-    const has_top_p = cfg.top_p < 1.0;
 
     // Fast path A: `min_p > 0.0` (with or without `top_k` / `top_p`).
     // Any token with `exp((v - max_logit) * inv_temp) < min_p` cannot survive `min_p`,
@@ -468,69 +677,79 @@ fn extractFilteredSupportCore(
     }
 
     // Fast path C: `top_p < 1.0` only (no `top_k`, no `min_p`).
-    // 3-band scan: collect `scaled_diff >= -12`, sum exact `exp` for `[-24, -12)`,
-    // and track exact mathematical upper bound for `< -24` (`0` exp calls on far tail).
+    // 3-band scan: try tight `[-6, 0]` candidate band first (typically <100 tokens -> microseconds),
+    // widen to `[-12, 0]` only if needed, sum exact `exp` for `[-24, band)`, and bound `< -24`.
     if (has_top_p) {
-        const cand_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 12.0 * temp_f64);
+        const band_widths = [_]f64{ 6.0, 12.0 };
         const mid_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 24.0 * temp_f64);
-        var mid_sum: f64 = 0.0;
-        var far_count: usize = 0;
-        var far_max_logit: f32 = -std.math.inf(f32);
-
-        for (logits, 0..) |v, i| {
-            if (ignore_non_finite and !std.math.isFinite(v)) continue;
-            if (v >= cand_cutoff_f32) {
-                try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
-            } else if (v >= mid_cutoff_f32) {
-                mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
-            } else {
-                far_count += 1;
-                if (v > far_max_logit) far_max_logit = v;
-            }
-        }
-
-        std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
-        var cand_sum: f64 = 0.0;
-        for (out_cands.items) |*c| {
-            const e = @exp((c.p - max_f64) * inv_temp);
-            c.p = e;
-            cand_sum += e;
-        }
-
-        const far_ub: f64 = if (far_count > 0)
-            @as(f64, @floatFromInt(far_count)) * @exp((@as(f64, @floatCast(far_max_logit)) - max_f64) * inv_temp)
-        else
-            0.0;
-
         const top_p_f64: f64 = @floatCast(cfg.top_p);
-        const sum_lo = cand_sum + mid_sum;
-        const sum_hi = sum_lo + far_ub;
-        const k_lo = findTopPCutoff(out_cands.items, top_p_f64 * sum_lo * (1.0 - 1e-12));
-        const k_hi = findTopPCutoff(out_cands.items, top_p_f64 * sum_hi * (1.0 + 1e-12));
+        var far_sum_cached: ?f64 = null;
 
-        if (k_lo == k_hi and k_lo <= out_cands.items.len) {
-            out_cands.items.len = @max(@as(usize, 1), k_lo);
-            normalizeSparse(out_cands.items);
-            return;
-        }
+        for (band_widths) |band_w| {
+            out_cands.clearRetainingCapacity();
+            const cand_cutoff_f32 = cutoffLowerBoundF32(max_f64 - band_w * temp_f64);
+            var mid_sum: f64 = 0.0;
+            var far_count: usize = 0;
+            var far_max_logit: f32 = -std.math.inf(f32);
 
-        // Exact tail sum over `[-54, -24)` (`exp(-54) = 3.5e-24` is < 0.01 ULP of `sum_exp >= 1.0`).
-        const zero_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 54.0 * temp_f64);
-        var far_sum: f64 = 0.0;
-        if (far_count > 0 and far_max_logit >= zero_cutoff_f32) {
-            for (logits) |v| {
+            for (logits, 0..) |v, i| {
                 if (ignore_non_finite and !std.math.isFinite(v)) continue;
-                if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
-                    far_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                if (v >= cand_cutoff_f32) {
+                    try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+                } else if (v >= mid_cutoff_f32) {
+                    mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                } else {
+                    far_count += 1;
+                    if (v > far_max_logit) far_max_logit = v;
                 }
             }
-        }
-        const total_sum = cand_sum + mid_sum + far_sum;
-        const exact_k = findTopPCutoff(out_cands.items, top_p_f64 * total_sum);
-        if (exact_k <= out_cands.items.len) {
-            out_cands.items.len = @max(@as(usize, 1), exact_k);
-            normalizeSparse(out_cands.items);
-            return;
+
+            std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
+            var cand_sum: f64 = 0.0;
+            for (out_cands.items) |*c| {
+                const e = @exp((c.p - max_f64) * inv_temp);
+                c.p = e;
+                cand_sum += e;
+            }
+
+            const far_ub: f64 = if (far_count > 0)
+                @as(f64, @floatFromInt(far_count)) * @exp((@as(f64, @floatCast(far_max_logit)) - max_f64) * inv_temp)
+            else
+                0.0;
+
+            const sum_lo = cand_sum + mid_sum;
+            const sum_hi = sum_lo + far_ub;
+            const k_lo = findTopPCutoff(out_cands.items, top_p_f64 * sum_lo * (1.0 - 1e-12));
+            const k_hi = findTopPCutoff(out_cands.items, top_p_f64 * sum_hi * (1.0 + 1e-12));
+
+            if (k_lo == k_hi and k_lo <= out_cands.items.len) {
+                out_cands.items.len = @max(@as(usize, 1), k_lo);
+                normalizeSparse(out_cands.items);
+                return;
+            }
+
+            // Exact tail sum over `[-54, -24)` (`exp(-54) = 3.5e-24` is < 0.01 ULP of `sum_exp >= 1.0`).
+            const far_sum: f64 = if (far_sum_cached) |cached| cached else blk: {
+                const zero_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 54.0 * temp_f64);
+                var acc: f64 = 0.0;
+                if (far_count > 0 and far_max_logit >= zero_cutoff_f32) {
+                    for (logits) |v| {
+                        if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                        if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
+                            acc += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                        }
+                    }
+                }
+                far_sum_cached = acc;
+                break :blk acc;
+            };
+            const total_sum = cand_sum + mid_sum + far_sum;
+            const exact_k = findTopPCutoff(out_cands.items, top_p_f64 * total_sum);
+            if (exact_k <= out_cands.items.len) {
+                out_cands.items.len = @max(@as(usize, 1), exact_k);
+                normalizeSparse(out_cands.items);
+                return;
+            }
         }
 
         // Ultra-flat distribution fallback: nucleus extends past `-12.0`, sort all finite entries.
@@ -584,23 +803,53 @@ pub const LogitProcessor = struct {
     }
 };
 
-/// Deterministic greedy argmax with lowest-ID tie-breaking.
-pub fn sampleGreedy(logits: []const f32) SamplerError!u32 {
+fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool) SamplerError!u32 {
     if (logits.len == 0) return error.EmptyLogits;
-    if (!std.math.isFinite(logits[0])) return error.NonFiniteLogits;
+    const Vec = @Vector(8, f32);
+    const zero_v: Vec = @splat(0.0);
 
     var best_id: u32 = 0;
-    var best_val: f32 = logits[0];
+    var best_val: f32 = -std.math.inf(f32);
+    var found = false;
+    var i: usize = 0;
+    const n = logits.len;
 
-    for (logits[1..], 1..) |v, idx| {
-        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-        // Strict `>` guarantees lowest token ID wins exact ties.
-        if (v > best_val) {
-            best_val = v;
-            best_id = @intCast(idx);
+    if (!ignore_non_finite) {
+        while (i + 8 <= n) : (i += 8) {
+            const vec: Vec = logits[i..][0..8].*;
+            if (@reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
+            if (!found or @reduce(.Max, vec) > best_val) {
+                inline for (0..8) |lane| {
+                    const v = vec[lane];
+                    if (!found or v > best_val) {
+                        best_val = v;
+                        best_id = @intCast(i + lane);
+                        found = true;
+                    }
+                }
+            }
         }
     }
+
+    while (i < n) : (i += 1) {
+        const v = logits[i];
+        if (!std.math.isFinite(v)) {
+            if (ignore_non_finite) continue;
+            return error.NonFiniteLogits;
+        }
+        if (!found or v > best_val) {
+            best_val = v;
+            best_id = @intCast(i);
+            found = true;
+        }
+    }
+    if (!found) return error.NonFiniteLogits;
     return best_id;
+}
+
+/// Deterministic greedy argmax with lowest-ID tie-breaking.
+pub fn sampleGreedy(logits: []const f32) SamplerError!u32 {
+    return sampleGreedyCore(logits, false);
 }
 
 /// Stateful deterministic token sampler supporting `.greedy` and seeded `.stochastic` modes.

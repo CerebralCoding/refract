@@ -2229,8 +2229,8 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
         });
         try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
         try testing.expectEqual(@as(usize, 24), o1.tokens_emitted);
-        try testing.expect(engine.prefix_snap_valid);
-        try testing.expectEqual(p1.len, engine.prefix_snap_tokens.items.len);
+        try testing.expect(engine.hasValidPrefixCheckpoint());
+        try testing.expectEqual(p1.len, engine.longestPrefixCheckpointLen());
         // Ensure P2 diverges from committed_tokens right at P1.len (simulating stripped `<think>`).
         if (engine.committed_tokens.items.len > p1.len and p2[p1.len] == engine.committed_tokens.items[p1.len]) {
             p2[p1.len] = if (p2[p1.len] == 97) 98 else 97;
@@ -2258,7 +2258,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
             try testing.expectEqualSlices(u32, cold_p2.tokens.items, c2.tokens.items);
             try testing.expect(c2.first_logprob != null and cold_p2.first_logprob != null);
             try testing.expect(@abs(c2.first_logprob.?.logprob - cold_p2.first_logprob.?.logprob) <= 1e-5);
-            try testing.expectEqual(p2.len, engine.prefix_snap_tokens.items.len);
+            try testing.expectEqual(p2.len, engine.longestPrefixCheckpointLen());
         }
 
         // Verify direct post-prefill logits from restored checkpoint on P2 (`max_diff <= 1e-5`).
@@ -2326,7 +2326,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
             try testing.expectEqualSlices(u32, cold_p3.tokens.items, c3.tokens.items);
             try testing.expect(c3.first_logprob != null and cold_p3.first_logprob != null);
             try testing.expect(@abs(c3.first_logprob.?.logprob - cold_p3.first_logprob.?.logprob) <= 1e-5);
-            try testing.expectEqual(p3.len, engine.prefix_snap_tokens.items.len);
+            try testing.expectEqual(p3.len, engine.longestPrefixCheckpointLen());
             try testing.expectEqual(@as(u64, 2), engine.statsSnapshot().prefix_reuse_hits);
             try testing.expectEqual(@as(u64, p1.len + p2.len), engine.statsSnapshot().total_cached_prompt_tokens);
         }
@@ -2484,8 +2484,8 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
                 .emitter = c_mm.emitter(),
             });
             try testing.expectEqual(@as(usize, 0), o_mm.cached_prompt_tokens);
-            try testing.expect(!engine.prefix_snap_valid);
-            try testing.expectEqual(@as(usize, 0), engine.prefix_snap_tokens.items.len);
+            try testing.expect(!engine.hasValidPrefixCheckpoint());
+            try testing.expectEqual(@as(usize, 0), engine.longestPrefixCheckpointLen());
 
             // Follow-up text request matching old P3 must miss cleanly (zero stale multimodal/text collision)
             // and produce identical tokens to cold P3!
@@ -2501,7 +2501,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
             });
             try testing.expectEqual(@as(usize, 0), o_after.cached_prompt_tokens);
             try testing.expectEqual(@as(i64, 0), engine.mropePosOffset());
-            try testing.expect(engine.prefix_snap_valid);
+            try testing.expect(engine.hasValidPrefixCheckpoint());
             try testing.expectEqualSlices(u32, cold_p3.tokens.items, c_after_mm.tokens.items);
         }
 
@@ -2672,7 +2672,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
                     .server_stopping = &stop_flag,
                     .emitter = wn1.emitter(),
                 });
-                eng_no_ckpt.dflash2_session.?.prefix_checkpoint.valid = false;
+                for (&eng_no_ckpt.dflash2_session.?.prefix_checkpoints) |*c| c.valid = false;
 
                 var wn2 = TokenCollector{ .allocator = allocator };
                 defer wn2.deinit();
@@ -2781,7 +2781,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
                 .emitter = t1.emitter(),
             });
             try testing.expectEqual(@as(usize, 0), o_th1.cached_prompt_tokens);
-            try testing.expectEqual(p1.len, eng_th.prefix_snap_tokens.items.len);
+            try testing.expectEqual(p1.len, eng_th.longestPrefixCheckpointLen());
 
             var t2 = TokenCollector{ .allocator = allocator };
             defer t2.deinit();
@@ -2795,7 +2795,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
                 .emitter = t2.emitter(),
             });
             try testing.expectEqual(p1.len, o_th2.cached_prompt_tokens);
-            try testing.expectEqual(p2.len, eng_th.prefix_snap_tokens.items.len);
+            try testing.expectEqual(p2.len, eng_th.longestPrefixCheckpointLen());
 
             var eng_th_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
                 .mode = qmode,
@@ -3273,7 +3273,7 @@ test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7),
             .emitter = c1.emitter(),
         });
         try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
-        try testing.expectEqual(@as(usize, 45), eng.prefix_snap_tokens.items.len);
+        try testing.expectEqual(@as(usize, 45), eng.longestPrefixCheckpointLen());
 
         // Request 2: SAME prompt -> hits checkpoint (45) and preserves checkpoint at 45!
         var c2 = TokenCollector{ .allocator = allocator };
@@ -3288,7 +3288,7 @@ test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7),
             .emitter = c2.emitter(),
         });
         try testing.expectEqual(@as(usize, 45), o2.cached_prompt_tokens);
-        try testing.expectEqual(@as(usize, 45), eng.prefix_snap_tokens.items.len);
+        try testing.expectEqual(@as(usize, 45), eng.longestPrefixCheckpointLen());
         try testing.expectEqualSlices(u32, c1.tokens.items, c2.tokens.items);
 
         // Request 3: SAME prompt again -> MUST STILL hit checkpoint (45), NOT miss!
@@ -3304,7 +3304,282 @@ test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7),
             .emitter = c3.emitter(),
         });
         try testing.expectEqual(@as(usize, 45), o3.cached_prompt_tokens);
-        try testing.expectEqual(@as(usize, 45), eng.prefix_snap_tokens.items.len);
+        try testing.expectEqual(@as(usize, 45), eng.longestPrefixCheckpointLen());
         try testing.expectEqualSlices(u32, c1.tokens.items, c3.tokens.items);
     }
+}
+
+test "K3-7: Multi-slot prefix cache preserves branch roots across title-fork & shared-header GuestScope title calls" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const bundle_path = "zig-out/test_k3_7_multislot_title_fork.rfrt";
+    try buildPrefixThinkBundleFixture(
+        allocator,
+        io,
+        bundle_path,
+        0xCAFE_3737,
+        2048,
+        qwen38.RECALL_LOCAL_BLOCKS,
+        qwen38.DEFAULT_RECALL_TOP_K,
+    );
+    defer Io.Dir.cwd().deleteFile(io, bundle_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    const think_tid: u32 = 240;
+
+    // Main Turn 1: 700-token prefix (with 40-token generic system header) + trailing `<think>\n`.
+    var turn1_prompt: [702]u32 = undefined;
+    for (0..40) |i| turn1_prompt[i] = @intCast(10 + (i % 20)); // shared chat/system header
+    for (40..700) |i| turn1_prompt[i] = @intCast(40 + (i % 150));
+    turn1_prompt[700] = think_tid;
+    turn1_prompt[701] = '\n';
+
+    // Concurrent `title-fork`: shares Turn 1's 700-token pre-`<think>` prefix, diverges for 64 tokens.
+    var fork_prompt: [766]u32 = undefined;
+    @memcpy(fork_prompt[0..700], turn1_prompt[0..700]);
+    for (700..764) |i| fork_prompt[i] = @intCast(190 + (i % 35));
+    fork_prompt[764] = think_tid;
+    fork_prompt[765] = '\n';
+
+    // Disjoint background `title` call: 180 tokens sharing the 40-token chat header AND max_tokens=16384!
+    var title_prompt: [180]u32 = undefined;
+    @memcpy(title_prompt[0..40], turn1_prompt[0..40]);
+    for (40..180) |i| title_prompt[i] = @intCast(200 + (i % 30));
+
+    // Main Turn 2: extends Turn 1's 700-token pre-`<think>` prefix with assistant + tool results (820 tokens).
+    var turn2_prompt: [822]u32 = undefined;
+    @memcpy(turn2_prompt[0..700], turn1_prompt[0..700]);
+    for (700..820) |i| turn2_prompt[i] = @intCast(60 + ((i * 7) % 120));
+    turn2_prompt[820] = think_tid;
+    turn2_prompt[821] = '\n';
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    // Cold baseline for Turn 2
+    var cold_t2 = TokenCollector{ .allocator = allocator };
+    defer cold_t2.deinit();
+    {
+        var eng_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+            .mode = .photon,
+            .draft_mode = .cascade,
+            .draft_mode_explicit = true,
+            .max_context_tokens = 2048,
+            .prefill_chunk_tokens = 64,
+            .kv_precision = .i8,
+        });
+        defer eng_cold.deinit();
+        _ = try eng_cold.runRequest(.{
+            .prompt = &turn2_prompt,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .think_open_token_id = think_tid,
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = cold_t2.emitter(),
+        });
+    }
+
+    var eng = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
+        .mode = .photon,
+        .draft_mode = .cascade,
+        .draft_mode_explicit = true,
+        .max_context_tokens = 2048,
+        .prefill_chunk_tokens = 64,
+        .kv_precision = .i8,
+    });
+    defer eng.deinit();
+
+    // 1. Turn 1: cold prefill, saves checkpoint at 700 in slot 0.
+    var c1 = TokenCollector{ .allocator = allocator };
+    defer c1.deinit();
+    const o1 = try eng.runRequest(.{
+        .prompt = &turn1_prompt,
+        .max_new_tokens = 10,
+        .sampling = .{ .mode = .greedy },
+        .think_open_token_id = think_tid,
+        .cancel_requested = &cancel_flag,
+        .server_stopping = &stop_flag,
+        .emitter = c1.emitter(),
+    });
+    try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
+    try testing.expect(!o1.used_guest_scope);
+
+    // 2. `title-fork`: hits slot 0 (700) and saves fork into slot 1, PRESERVING slot 0 (700)!
+    var c_fork = TokenCollector{ .allocator = allocator };
+    defer c_fork.deinit();
+    const o_fork = try eng.runRequest(.{
+        .prompt = &fork_prompt,
+        .max_new_tokens = 8,
+        .sampling = .{ .mode = .greedy },
+        .think_open_token_id = think_tid,
+        .cancel_requested = &cancel_flag,
+        .server_stopping = &stop_flag,
+        .emitter = c_fork.emitter(),
+    });
+    try testing.expectEqual(@as(usize, 700), o_fork.cached_prompt_tokens);
+    try testing.expect(!o_fork.used_guest_scope);
+    try testing.expectEqual(@as(usize, 2), eng.statsSnapshot().cached_prefix_slots);
+
+    // 3. Disjoint `title` with 40-token shared chat header & `max_new_tokens = 16384`:
+    //    MUST run in GuestScope (stopping on EOS or small budget) without evicting main cache!
+    var c_title = TokenCollector{ .allocator = allocator };
+    defer c_title.deinit();
+    const o_title = try eng.runRequest(.{
+        .prompt = &title_prompt,
+        .max_new_tokens = 6,
+        .sampling = .{ .mode = .greedy },
+        .cancel_requested = &cancel_flag,
+        .server_stopping = &stop_flag,
+        .emitter = c_title.emitter(),
+    });
+    try testing.expect(o_title.used_guest_scope);
+    try testing.expectEqual(@as(u64, 1), eng.statsSnapshot().guest_requests_served);
+
+    // 3b. Disjoint `title` with `max_new_tokens = 16384` (matching `omp`'s `alwaysSendMaxTokens: true`)
+    //     hitting EOS early MUST ALSO stay in GuestScope without evicting main cache!
+    {
+        var c_title_hi = TokenCollector{ .allocator = allocator };
+        defer c_title_hi.deinit();
+        const o_title_hi = try eng.runRequest(.{
+            .prompt = &title_prompt,
+            .max_new_tokens = 16384,
+            .eos_token_id = c_title.tokens.items[0],
+            .sampling = .{ .mode = .greedy },
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c_title_hi.emitter(),
+        });
+        try testing.expect(o_title_hi.used_guest_scope);
+        try testing.expectEqual(@as(usize, 1), o_title_hi.tokens_emitted);
+        try testing.expectEqual(@as(u64, 2), eng.statsSnapshot().guest_requests_served);
+    }
+
+    // 4. Turn 2: MUST STILL HIT slot 0 (700) and match cold Turn 2 bit-for-bit!
+    var c2 = TokenCollector{ .allocator = allocator };
+    defer c2.deinit();
+    const o2 = try eng.runRequest(.{
+        .prompt = &turn2_prompt,
+        .max_new_tokens = 12,
+        .sampling = .{ .mode = .greedy },
+        .think_open_token_id = think_tid,
+        .cancel_requested = &cancel_flag,
+        .server_stopping = &stop_flag,
+        .emitter = c2.emitter(),
+    });
+    try testing.expectEqual(@as(usize, 700), o2.cached_prompt_tokens);
+    try testing.expect(!o2.used_guest_scope);
+    try testing.expectEqualSlices(u32, cold_t2.tokens.items, c2.tokens.items);
+    try testing.expectEqual(@as(u64, 2), eng.statsSnapshot().prefix_reuse_hits);
+    try testing.expectEqual(@as(u64, 1), eng.statsSnapshot().prefix_reuse_misses);
+}
+
+test "SAMPLER-SIMD-TOPK: Bounded SIMD Top-K extraction matches exact full-sort reference across top_k, min_p, top_p, ties, and non-finite guards" {
+    const allocator = testing.allocator;
+    const gen = refract.generation;
+
+    const RefEntry = struct {
+        idx: u32,
+        val: f32,
+    };
+    const refLessThan = struct {
+        fn cmp(_: void, a: RefEntry, b: RefEntry) bool {
+            if (a.val != b.val) return a.val > b.val;
+            return a.idx < b.idx;
+        }
+    }.cmp;
+
+    // Non-multiple-of-8 length (4103) with deliberate ties, negative/positive dynamic range, and late peaks.
+    const vocab_len: usize = 4103;
+    const logits = try allocator.alloc(f32, vocab_len);
+    defer allocator.free(logits);
+
+    var rng = gen.SplitMix64.init(0x5A11_7091);
+    for (logits, 0..) |*v, i| {
+        const u = rng.nextUnitF64();
+        v.* = @floatCast((u - 0.5) * 18.0);
+        if (i % 500 == 17) v.* = 8.25; // exact tie cluster across SIMD lanes
+    }
+    logits[vocab_len - 1] = 9.5; // peak in scalar tail
+    logits[vocab_len - 2] = 8.25; // tie in scalar tail
+    logits[3] = 9.5; // lower-ID exact tie with scalar tail peak
+
+    const cases = [_]gen.SamplingConfig{
+        .{ .mode = .stochastic, .temperature = 1.0, .top_k = 1, .top_p = 0.95, .min_p = 0.0 },
+        .{ .mode = .stochastic, .temperature = 1.0, .top_k = 20, .top_p = 0.95, .min_p = 0.0 },
+        .{ .mode = .stochastic, .temperature = 0.7, .top_k = 64, .top_p = 0.9, .min_p = 0.05 },
+        .{ .mode = .stochastic, .temperature = 1.3, .top_k = 256, .top_p = 1.0, .min_p = 0.0 },
+    };
+
+    var got: std.ArrayList(gen.sampler.SparseProb) = .empty;
+    defer got.deinit(allocator);
+    const ref_all = try allocator.alloc(RefEntry, vocab_len);
+    defer allocator.free(ref_all);
+    var ref_probs: std.ArrayList(gen.sampler.SparseProb) = .empty;
+    defer ref_probs.deinit(allocator);
+
+    for (cases) |cfg| {
+        try gen.sampler.extractFilteredSupport(allocator, logits, cfg, &got);
+
+        for (logits, 0..) |v, i| ref_all[i] = .{ .idx = @intCast(i), .val = v };
+        std.mem.sort(RefEntry, ref_all, {}, refLessThan);
+
+        const tk = @min(cfg.top_k.?, vocab_len);
+        ref_probs.clearRetainingCapacity();
+        const max_f64: f64 = @floatCast(ref_all[0].val);
+        const inv_temp: f64 = 1.0 / @as(f64, @floatCast(cfg.temperature));
+        var pre_mass: f64 = 0.0;
+        for (ref_all[0..tk]) |e| {
+            const p = @exp((@as(f64, @floatCast(e.val)) - max_f64) * inv_temp);
+            try ref_probs.append(allocator, .{ .idx = e.idx, .p = p });
+            pre_mass += p;
+        }
+        if (cfg.min_p > 0.0 and ref_probs.items.len > 1) {
+            const thresh: f64 = @as(f64, @floatCast(cfg.min_p)) * ref_probs.items[0].p;
+            var m_keep: usize = 1;
+            while (m_keep < ref_probs.items.len and ref_probs.items[m_keep].p >= thresh) : (m_keep += 1) {}
+            ref_probs.items.len = m_keep;
+            pre_mass = 0.0;
+            for (ref_probs.items) |c| pre_mass += c.p;
+        }
+        if (cfg.top_p < 1.0 and ref_probs.items.len > 1) {
+            const tp: f64 = @as(f64, @floatCast(cfg.top_p)) * pre_mass;
+            var cdf: f64 = 0.0;
+            var p_keep: usize = 0;
+            for (ref_probs.items) |c| {
+                cdf += c.p;
+                p_keep += 1;
+                if (cdf >= tp) break;
+            }
+            ref_probs.items.len = @max(@as(usize, 1), p_keep);
+        }
+        var norm_sum: f64 = 0.0;
+        for (ref_probs.items) |c| norm_sum += c.p;
+        for (ref_probs.items) |*c| c.p /= norm_sum;
+
+        try testing.expectEqual(ref_probs.items.len, got.items.len);
+        for (ref_probs.items, got.items) |r, g| {
+            try testing.expectEqual(r.idx, g.idx);
+            try testing.expectApproxEqAbs(r.p, g.p, 1e-12);
+        }
+    }
+
+    // NonFiniteLogits detection in SIMD body and scalar tail.
+    const saved_body = logits[1234];
+    logits[1234] = std.math.nan(f32);
+    try testing.expectError(error.NonFiniteLogits, gen.sampler.extractFilteredSupport(allocator, logits, cases[1], &got));
+    logits[1234] = saved_body;
+
+    const saved_tail = logits[vocab_len - 1];
+    logits[vocab_len - 1] = std.math.inf(f32);
+    try testing.expectError(error.NonFiniteLogits, gen.sampler.extractFilteredSupport(allocator, logits, cases[1], &got));
+    logits[vocab_len - 1] = saved_tail;
 }

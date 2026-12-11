@@ -1880,6 +1880,7 @@ const HybridVerifySnapshot = struct {
 pub const Qwen38HybridPhotonSession = struct {
     pub const PREFILL_CHUNK_TOKENS: usize = 256;
     pub const MAX_TAP_LAYERS: usize = 8;
+    pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
 
     allocator: std.mem.Allocator,
     device: *Device,
@@ -1956,8 +1957,8 @@ pub const Qwen38HybridPhotonSession = struct {
     // Lazy speculative-verification buffers (zero overhead when speculative decoding is unused)
     hybrid_snapshot: ?HybridVerifySnapshot = null,
     pending_snapshot_capture: bool = false,
-    // Separate lazy prompt-boundary checkpoint (`.exact` mode only, isolated from `hybrid_snapshot`)
-    prefix_checkpoint: ?metal_mod.GdnPrefixCheckpoint = null,
+    // Separate lazy prompt-boundary checkpoints (`.exact` mode only, isolated from `hybrid_snapshot`)
+    prefix_checkpoints: [MAX_PREFIX_CHECKPOINTS]?metal_mod.GdnPrefixCheckpoint = @splat(null),
     verify_logits_buf: ?Buffer = null, // [max_verify, vocab_size] shared
     verify_raw_hidden_buf: ?Buffer = null, // [max_verify, D] private
     verify_normed_hidden_buf: ?Buffer = null, // [max_verify, D] private
@@ -2276,7 +2277,9 @@ pub const Qwen38HybridPhotonSession = struct {
         if (self.verify_normed_hidden_buf) |*b| b.deinit();
         if (self.verify_raw_hidden_buf) |*b| b.deinit();
         if (self.verify_logits_buf) |*b| b.deinit();
-        if (self.prefix_checkpoint) |*p| p.deinit();
+        for (&self.prefix_checkpoints) |*slot| {
+            if (slot.*) |*p| p.deinit();
+        }
         if (self.hybrid_snapshot) |*s| s.deinit();
         self.argmax_out.deinit();
         self.argmax_idxs.deinit();
@@ -2341,9 +2344,11 @@ pub const Qwen38HybridPhotonSession = struct {
             s.valid = false;
             s.last_verify_m = 0;
         }
-        if (self.prefix_checkpoint) |*p| {
-            p.valid = false;
-            p.saved_pos = 0;
+        for (&self.prefix_checkpoints) |*slot| {
+            if (slot.*) |*p| {
+                p.valid = false;
+                p.saved_pos = 0;
+            }
         }
         for (self.layer_states) |*s| {
             switch (s.*) {
@@ -2557,26 +2562,35 @@ pub const Qwen38HybridPhotonSession = struct {
     }
 
     pub fn prefixCheckpointPos(self: *const Qwen38HybridPhotonSession) ?usize {
-        if (self.hcfg.recall_mode != .exact) return null;
-        if (self.prefix_checkpoint) |*ckpt| {
+        return self.prefixCheckpointPosAt(0);
+    }
+
+    pub fn prefixCheckpointPosAt(self: *const Qwen38HybridPhotonSession, slot: usize) ?usize {
+        if (self.hcfg.recall_mode != .exact or slot >= MAX_PREFIX_CHECKPOINTS) return null;
+        if (self.prefix_checkpoints[slot]) |*ckpt| {
             if (ckpt.valid) return ckpt.saved_pos;
         }
         return null;
     }
 
-    /// Captures a persistent prompt-boundary GPU blit checkpoint of all GDN recurrent states
-    /// (`.exact` recall mode only; returns `false` in `.coarse` SWA mode, at `pos == 0`, or when
-    /// `mrope_pos_offset != 0`). Separate from `hybrid_snapshot` so speculative `snapshotState()`
-    /// never overwrites the prompt boundary.
     pub fn savePrefixCheckpoint(self: *Qwen38HybridPhotonSession) MetalRuntimeError!bool {
+        return self.savePrefixCheckpointAt(0);
+    }
+
+    /// Captures a persistent prompt-boundary GPU blit checkpoint of all GDN recurrent states
+    /// into `slot` (`.exact` recall mode only; returns `false` in `.coarse` SWA mode, at `pos == 0`,
+    /// or when `mrope_pos_offset != 0`). Separate from `hybrid_snapshot` so speculative
+    /// `snapshotState()` never overwrites any prompt boundary.
+    pub fn savePrefixCheckpointAt(self: *Qwen38HybridPhotonSession, slot: usize) MetalRuntimeError!bool {
+        if (slot >= MAX_PREFIX_CHECKPOINTS) return false;
         if (self.hcfg.recall_mode != .exact or self.pos == 0 or self.mrope_pos_offset != 0) {
-            if (self.prefix_checkpoint) |*ckpt| ckpt.valid = false;
+            if (self.prefix_checkpoints[slot]) |*ckpt| ckpt.valid = false;
             return false;
         }
-        if (self.prefix_checkpoint == null) {
-            self.prefix_checkpoint = try metal_mod.GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
+        if (self.prefix_checkpoints[slot] == null) {
+            self.prefix_checkpoints[slot] = try metal_mod.GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
         }
-        const ckpt = &self.prefix_checkpoint.?;
+        const ckpt = &self.prefix_checkpoints[slot].?;
         if (ckpt.num_lin_layers > 0) {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
@@ -2588,23 +2602,30 @@ pub const Qwen38HybridPhotonSession = struct {
         return true;
     }
 
-    /// Restores GDN recurrent states and `.exact` Full-Attn KV position to the saved prompt-boundary
-    /// checkpoint (`saved_pos`). Completed blocks `< saved_pos / block_size` are immutable in
-    /// `k_bounds`, and any partial boundary block `>= saved_pos / block_size` recomputes its full
-    /// bounds from `k_fine` once completed.
     pub fn restorePrefixCheckpoint(self: *Qwen38HybridPhotonSession) MetalRuntimeError!void {
-        if (self.hcfg.recall_mode != .exact) return error.InvalidConfig;
-        const ckpt = &(self.prefix_checkpoint orelse return error.InvalidConfig);
+        return self.restorePrefixCheckpointAt(0);
+    }
+
+    /// Restores GDN recurrent states and `.exact` Full-Attn KV position to the saved prompt-boundary
+    /// checkpoint in `slot` (`saved_pos`). Completed blocks `< saved_pos / block_size` are immutable in
+    /// `k_bounds`, and any partial boundary block `>= saved_pos / block_size` recomputes its full
+    /// bounds from `k_fine` once completed. Invalidates any deeper checkpoint slots (`> saved_pos`)
+    /// while preserving `slot` and shallower checkpoints so branching prompts (e.g. title forks)
+    /// never destroy earlier branch roots!
+    pub fn restorePrefixCheckpointAt(self: *Qwen38HybridPhotonSession, slot: usize) MetalRuntimeError!void {
+        if (self.hcfg.recall_mode != .exact or slot >= MAX_PREFIX_CHECKPOINTS) return error.InvalidConfig;
+        const ckpt = &(self.prefix_checkpoints[slot] orelse return error.InvalidConfig);
         if (!ckpt.valid or ckpt.saved_pos > self.pos or self.mrope_pos_offset != 0) {
             return error.InvalidConfig;
         }
+        const target_pos = ckpt.saved_pos;
         if (ckpt.num_lin_layers > 0) {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
             try ckpt.encodeRestoreBlits(&cmd, self.layer_states);
             _ = try cmd.commitAndWait(null, "qwen38_hybrid_restore_prefix_ckpt");
         }
-        self.pos = ckpt.saved_pos;
+        self.pos = target_pos;
         self.mrope_pos_offset = 0;
         self.last_chunk_len = 0;
         self.last_all_logits = false;
@@ -2615,6 +2636,15 @@ pub const Qwen38HybridPhotonSession = struct {
             s.last_verify_m = 0;
             s.gdn.valid = false;
             s.gdn.last_verify_m = 0;
+        }
+        for (&self.prefix_checkpoints, 0..) |*other_opt, idx| {
+            if (idx == slot) continue;
+            if (other_opt.*) |*other| {
+                if (other.valid and other.saved_pos > target_pos) {
+                    other.valid = false;
+                    other.saved_pos = 0;
+                }
+            }
         }
     }
 

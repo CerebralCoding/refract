@@ -41,6 +41,9 @@ pub const RuntimeSnapshot = struct {
     prefix_cache_misses: u64 = 0,
     prefix_cache_evictions: u64 = 0,
     prefix_cache_gpu_bytes: u64 = 0,
+    spec_proposed: u64 = 0,
+    spec_accepted: u64 = 0,
+    guest_requests: u64 = 0,
     gpu_driver_allocated_bytes: u64 = 0,
     gpu_tracked_allocated_bytes: u64 = 0,
     gpu_live_buffers: usize = 0,
@@ -315,6 +318,15 @@ pub const MetricsRegistry = struct {
             \\# HELP refract_prefix_cache_gpu_bytes GPU bytes retained in coarse prefix cache.
             \\# TYPE refract_prefix_cache_gpu_bytes gauge
             \\refract_prefix_cache_gpu_bytes{{model="{s}"}} {d}
+            \\# HELP refract_spec_proposed_total Speculative draft tokens proposed.
+            \\# TYPE refract_spec_proposed_total counter
+            \\refract_spec_proposed_total{{model="{s}"}} {d}
+            \\# HELP refract_spec_accepted_total Speculative draft tokens accepted.
+            \\# TYPE refract_spec_accepted_total counter
+            \\refract_spec_accepted_total{{model="{s}"}} {d}
+            \\# HELP refract_guest_requests_total Disjoint requests served in isolated GuestScope without evicting main cache.
+            \\# TYPE refract_guest_requests_total counter
+            \\refract_guest_requests_total{{model="{s}"}} {d}
             \\# HELP refract_gpu_driver_allocated_bytes Live GPU driver-reported allocated bytes.
             \\# TYPE refract_gpu_driver_allocated_bytes gauge
             \\refract_gpu_driver_allocated_bytes{{model="{s}"}} {d}
@@ -333,6 +345,9 @@ pub const MetricsRegistry = struct {
             m, snap.prefix_cache_misses,
             m, snap.prefix_cache_evictions,
             m, snap.prefix_cache_gpu_bytes,
+            m, snap.spec_proposed,
+            m, snap.spec_accepted,
+            m, snap.guest_requests,
             m, snap.gpu_driver_allocated_bytes,
             m, snap.gpu_tracked_allocated_bytes,
             m, snap.gpu_live_buffers,

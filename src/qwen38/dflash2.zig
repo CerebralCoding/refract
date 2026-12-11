@@ -2482,13 +2482,15 @@ pub const TargetSharedRef = struct {
     lm_head: ?*const MetalLinearWeight,
 };
 
+pub const MAX_DFLASH2_PREFIX_CHECKPOINTS: usize = 4;
+
 const MetalKvRing = struct {
     k_ring: Buffer, // [ring_cap, kv_dim] f16 (or f32 in strict parity mode)
     v_ring: Buffer, // [ring_cap, kv_dim] f16 (or f32 in strict parity mode)
     k_backup: Buffer, // [block_size, kv_dim] f16 (or f32 in strict parity mode)
     v_backup: Buffer, // [block_size, kv_dim] f16 (or f32 in strict parity mode)
-    k_ckpt: ?Buffer = null, // lazy prefix checkpoint [ring_cap, kv_dim]
-    v_ckpt: ?Buffer = null, // lazy prefix checkpoint [ring_cap, kv_dim]
+    k_ckpts: [MAX_DFLASH2_PREFIX_CHECKPOINTS]?Buffer = @splat(null), // lazy prefix checkpoints [ring_cap, kv_dim]
+    v_ckpts: [MAX_DFLASH2_PREFIX_CHECKPOINTS]?Buffer = @splat(null), // lazy prefix checkpoints [ring_cap, kv_dim]
 
     fn init(device: *Device, ring_cap: usize, kv_dim: usize, max_undo: usize, kv_elem_bytes: usize) MetalError!MetalKvRing {
         const ring_bytes = ring_cap * kv_dim * kv_elem_bytes;
@@ -2509,8 +2511,12 @@ const MetalKvRing = struct {
     }
 
     fn deinit(self: *MetalKvRing) void {
-        if (self.v_ckpt) |*b| b.deinit();
-        if (self.k_ckpt) |*b| b.deinit();
+        for (&self.v_ckpts) |*b| {
+            if (b.*) |*buf| buf.deinit();
+        }
+        for (&self.k_ckpts) |*b| {
+            if (b.*) |*buf| buf.deinit();
+        }
         self.v_backup.deinit();
         self.k_backup.deinit();
         self.v_ring.deinit();
@@ -2549,7 +2555,7 @@ pub const DFlash2MetalSession = struct {
     ctx_len: usize = 0,
     undo_base_ctx_len: ?usize = null,
     undo_count: usize = 0,
-    prefix_checkpoint: DFlash2PrefixCheckpoint = .{},
+    prefix_checkpoints: [MAX_DFLASH2_PREFIX_CHECKPOINTS]DFlash2PrefixCheckpoint = @splat(.{}),
 
     kv_rings: []MetalKvRing,
 
@@ -2774,20 +2780,32 @@ pub const DFlash2MetalSession = struct {
         self.ctx_len = 0;
         self.undo_base_ctx_len = null;
         self.undo_count = 0;
-        self.prefix_checkpoint.valid = false;
-        self.prefix_checkpoint.saved_ctx_len = 0;
+        for (&self.prefix_checkpoints) |*ckpt| {
+            ckpt.valid = false;
+            ckpt.saved_ctx_len = 0;
+        }
     }
 
     pub fn prefixCheckpointPos(self: *const DFlash2MetalSession) ?usize {
-        if (!self.prefix_checkpoint.valid) return null;
-        return self.prefix_checkpoint.saved_ctx_len;
+        return self.prefixCheckpointPosAt(0);
     }
 
-    /// Lazily allocates private backup rings (40 MiB in FP16 at 5L x 2048 x 1024) and blits
-    /// all layers' live KV rings in ONE GPU command buffer (`< 0.15 ms`).
+    pub fn prefixCheckpointPosAt(self: *const DFlash2MetalSession, slot: usize) ?usize {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return null;
+        if (!self.prefix_checkpoints[slot].valid) return null;
+        return self.prefix_checkpoints[slot].saved_ctx_len;
+    }
+
     pub fn savePrefixCheckpoint(self: *DFlash2MetalSession) MetalError!bool {
-        self.prefix_checkpoint.valid = false;
-        self.prefix_checkpoint.saved_ctx_len = 0;
+        return self.savePrefixCheckpointAt(0);
+    }
+
+    /// Lazily allocates private backup rings for `slot` (40 MiB in FP16 at 5L x 2048 x 1024)
+    /// and blits all layers' live KV rings in ONE GPU command buffer (`< 0.15 ms`).
+    pub fn savePrefixCheckpointAt(self: *DFlash2MetalSession, slot: usize) MetalError!bool {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return false;
+        self.prefix_checkpoints[slot].valid = false;
+        self.prefix_checkpoints[slot].saved_ctx_len = 0;
         if (self.ctx_len == 0) {
             return false;
         }
@@ -2798,34 +2816,39 @@ pub const DFlash2MetalSession = struct {
         const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
 
         for (self.kv_rings) |*ring| {
-            if (ring.k_ckpt == null) {
-                ring.k_ckpt = try self.device.allocPrivate(ring_bytes);
+            if (ring.k_ckpts[slot] == null) {
+                ring.k_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
             }
-            if (ring.v_ckpt == null) {
-                ring.v_ckpt = try self.device.allocPrivate(ring_bytes);
+            if (ring.v_ckpts[slot] == null) {
+                ring.v_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
             }
         }
 
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         for (self.kv_rings) |*ring| {
-            try cmd.encodeBlitCopy(&ring.k_ring, 0, &ring.k_ckpt.?, 0, copy_bytes);
-            try cmd.encodeBlitCopy(&ring.v_ring, 0, &ring.v_ckpt.?, 0, copy_bytes);
+            try cmd.encodeBlitCopy(&ring.k_ring, 0, &ring.k_ckpts[slot].?, 0, copy_bytes);
+            try cmd.encodeBlitCopy(&ring.v_ring, 0, &ring.v_ckpts[slot].?, 0, copy_bytes);
         }
         _ = try cmd.commitAndWait(null, "dflash2_save_prefix_ckpt");
 
-        self.prefix_checkpoint.saved_ctx_len = self.ctx_len;
-        self.prefix_checkpoint.valid = true;
+        self.prefix_checkpoints[slot].saved_ctx_len = self.ctx_len;
+        self.prefix_checkpoints[slot].valid = true;
         return true;
     }
 
-    /// Blits saved KV rings back to live rings in ONE GPU command buffer (`< 0.15 ms`),
-    /// restoring `self.ctx_len = saved_ctx_len` and clearing any pending undo state.
     pub fn restorePrefixCheckpoint(self: *DFlash2MetalSession) DFlash2Error!void {
-        if (!self.prefix_checkpoint.valid or self.prefix_checkpoint.saved_ctx_len == 0) {
+        return self.restorePrefixCheckpointAt(0);
+    }
+
+    /// Blits saved KV rings from `slot` back to live rings in ONE GPU command buffer (`< 0.15 ms`),
+    /// restoring `self.ctx_len = saved_ctx_len` and clearing any pending undo state.
+    pub fn restorePrefixCheckpointAt(self: *DFlash2MetalSession, slot: usize) DFlash2Error!void {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return error.InvalidConfig;
+        if (!self.prefix_checkpoints[slot].valid or self.prefix_checkpoints[slot].saved_ctx_len == 0) {
             return error.InvalidConfig;
         }
-        const saved_len = self.prefix_checkpoint.saved_ctx_len;
+        const saved_len = self.prefix_checkpoints[slot].saved_ctx_len;
         const kv_dim = self.weights.config.kvDim();
         const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
         const copy_slots = @min(saved_len, self.ring_cap);
@@ -2834,8 +2857,8 @@ pub const DFlash2MetalSession = struct {
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         for (self.kv_rings) |*ring| {
-            const kc = &(ring.k_ckpt orelse return error.InvalidConfig);
-            const vc = &(ring.v_ckpt orelse return error.InvalidConfig);
+            const kc = &(ring.k_ckpts[slot] orelse return error.InvalidConfig);
+            const vc = &(ring.v_ckpts[slot] orelse return error.InvalidConfig);
             try cmd.encodeBlitCopy(kc, 0, &ring.k_ring, 0, copy_bytes);
             try cmd.encodeBlitCopy(vc, 0, &ring.v_ring, 0, copy_bytes);
         }

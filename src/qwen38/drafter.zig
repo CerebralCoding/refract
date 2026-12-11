@@ -863,23 +863,35 @@ pub const Qwen38TargetSession = union(enum) {
     }
 
     pub fn prefixCheckpointPos(self: Qwen38TargetSession) ?usize {
+        return self.prefixCheckpointPosAt(0);
+    }
+
+    pub fn prefixCheckpointPosAt(self: Qwen38TargetSession, slot: usize) ?usize {
         return switch (self) {
-            .vanilla => |s| s.prefixCheckpointPos(),
-            .hybrid => |s| s.prefixCheckpointPos(),
+            .vanilla => |s| s.prefixCheckpointPosAt(slot),
+            .hybrid => |s| s.prefixCheckpointPosAt(slot),
         };
     }
 
     pub fn savePrefixCheckpoint(self: Qwen38TargetSession) MetalRuntimeError!bool {
+        return self.savePrefixCheckpointAt(0);
+    }
+
+    pub fn savePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize) MetalRuntimeError!bool {
         return switch (self) {
-            .vanilla => |s| s.savePrefixCheckpoint(),
-            .hybrid => |s| s.savePrefixCheckpoint(),
+            .vanilla => |s| s.savePrefixCheckpointAt(slot),
+            .hybrid => |s| s.savePrefixCheckpointAt(slot),
         };
     }
 
     pub fn restorePrefixCheckpoint(self: Qwen38TargetSession) MetalRuntimeError!void {
+        return self.restorePrefixCheckpointAt(0);
+    }
+
+    pub fn restorePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize) MetalRuntimeError!void {
         return switch (self) {
-            .vanilla => |s| s.restorePrefixCheckpoint(),
-            .hybrid => |s| s.restorePrefixCheckpoint(),
+            .vanilla => |s| s.restorePrefixCheckpointAt(slot),
+            .hybrid => |s| s.restorePrefixCheckpointAt(slot),
         };
     }
 

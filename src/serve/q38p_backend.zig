@@ -14,11 +14,25 @@ const speculative = generation.speculative;
 pub const DEFAULT_Q38P_MAX_CONTEXT: usize = 32768;
 pub const MAX_Q38P_CONTEXT: usize = 262144;
 
-/// GuestScope thresholds: tiny disjoint requests run in an ephemeral session sharing the
-/// loaded GPU weights so a hot long-context main session is never evicted.
+/// GuestScope thresholds: disjoint short-prompt requests (e.g. background title/summary calls
+/// that only share a generic system/chat header) run in a reusable compact guest session sharing
+/// the loaded GPU weights so a hot long-context main session and its prefix checkpoints are never
+/// evicted. Requests whose output outgrows the guest context window transparently spill over to
+/// the main session with zero truncation.
 pub const GUEST_MIN_MAIN_PREFIX: usize = 512;
-pub const GUEST_MAX_PROMPT_TOKENS: usize = 256;
+pub const GUEST_MAX_PROMPT_TOKENS: usize = 2048;
 pub const GUEST_MAX_NEW_TOKENS: usize = 128;
+pub const GUEST_SESSION_MAX_SEQ: usize = 4096;
+pub const GUEST_MAX_SHARED_PREFIX: usize = 128;
+
+pub const MAX_PREFIX_SLOTS: usize = qwen38.Qwen38HybridPhotonSession.MAX_PREFIX_CHECKPOINTS;
+
+const PrefixSlot = struct {
+    tokens: std.ArrayList(u32) = .empty,
+    valid: bool = false,
+    df_valid: bool = false,
+    last_used_seq: u64 = 0,
+};
 
 /// Opt-in thinking budget configuration: once `max_thinking_tokens` tokens have been emitted
 /// inside `<think>` without closing, the engine force-injects `close_tokens` (e.g. `</think>\n`)
@@ -220,6 +234,7 @@ pub const Q38pServeConfig = struct {
 pub const Q38pStatsSnapshot = struct {
     has_cached_prefix: bool = false,
     cached_prefix_tokens: usize = 0,
+    cached_prefix_slots: usize = 0,
     prefix_reuse_hits: u64 = 0,
     prefix_reuse_misses: u64 = 0,
     total_cached_prompt_tokens: u64 = 0,
@@ -292,6 +307,12 @@ pub const Q38pServeEngine = struct {
     hybrid_session: ?qwen38.Qwen38HybridPhotonSession = null,
     vanilla_session: ?qwen38.Qwen38MetalSession = null,
 
+    // Lazy reusable compact GuestScope session sharing `&self.loaded.weights` so disjoint
+    // background requests (e.g. title generation) incur 0 ms setup and never evict main cache.
+    guest_hybrid_session: ?qwen38.Qwen38HybridPhotonSession = null,
+    guest_vanilla_session: ?qwen38.Qwen38MetalSession = null,
+    guest_session_max_seq: usize = 0,
+
     // Optional speculative drafter resources.
     mtp_session: ?qwen38.MtpMetalSession = null,
     suffix_drafter: ?generation.AdaptiveSuffixDrafter = null,
@@ -304,11 +325,11 @@ pub const Q38pServeEngine = struct {
     committed_valid: bool = false,
     committed_dflash2_synced: bool = false,
 
-    // Prompt-boundary prefix checkpoint (saved immediately after text prefill, before generation)
-    // so multi-turn agentic loops whose template strips `<think>...</think>` still hit the KV/GDN cache.
-    prefix_snap_tokens: std.ArrayList(u32) = .empty,
-    prefix_snap_valid: bool = false,
-    prefix_snap_df_valid: bool = false,
+    // Multi-slot prompt-boundary prefix checkpoints (saved immediately after text prefill, before
+    // generation) so branching requests (e.g. title forks) and `<think>` stripping preserve earlier
+    // conversation branch roots without duplicating Full-Attn KV buffers.
+    prefix_slots: [MAX_PREFIX_SLOTS]PrefixSlot = @splat(.{}),
+    prefix_seq_counter: u64 = 0,
 
     // Live telemetry counters (updated on the single dedicated GPU worker thread).
     prefix_reuse_hits: u64 = 0,
@@ -527,8 +548,12 @@ pub const Q38pServeEngine = struct {
     }
 
     fn deinitInner(self: *Q38pServeEngine) void {
-        self.prefix_snap_tokens.deinit(self.allocator);
+        for (&self.prefix_slots) |*slot| {
+            slot.tokens.deinit(self.allocator);
+        }
         self.committed_tokens.deinit(self.allocator);
+        if (self.guest_vanilla_session) |*s| s.deinit();
+        if (self.guest_hybrid_session) |*s| s.deinit();
         if (self.dflash2_session) |*s| s.deinit();
         if (self.dflash2_weights) |*w| w.deinit();
         if (self.dflash2_kernels) |*k| k.deinit();
@@ -631,10 +656,117 @@ pub const Q38pServeEngine = struct {
         return total;
     }
 
+    fn nextPrefixSeq(self: *Q38pServeEngine) u64 {
+        self.prefix_seq_counter += 1;
+        return self.prefix_seq_counter;
+    }
+
+    fn invalidateAllPrefixSlots(self: *Q38pServeEngine) void {
+        for (&self.prefix_slots) |*slot| {
+            slot.tokens.clearRetainingCapacity();
+            slot.valid = false;
+            slot.df_valid = false;
+            slot.last_used_seq = 0;
+        }
+    }
+
+    fn invalidateDeeperPrefixSlots(self: *Q38pServeEngine, max_keep_pos: usize) void {
+        for (&self.prefix_slots) |*slot| {
+            if (slot.valid and slot.tokens.items.len > max_keep_pos) {
+                slot.tokens.clearRetainingCapacity();
+                slot.valid = false;
+                slot.df_valid = false;
+                slot.last_used_seq = 0;
+            }
+        }
+    }
+
+    fn longestValidMainPrefixLen(self: *const Q38pServeEngine) usize {
+        var best: usize = if (self.committed_valid) self.committed_tokens.items.len else 0;
+        for (&self.prefix_slots) |*slot| {
+            if (slot.valid and slot.tokens.items.len > best) {
+                best = slot.tokens.items.len;
+            }
+        }
+        return best;
+    }
+
+    fn bestMainPrefixMatchLen(self: *const Q38pServeEngine, prompt: []const u32) usize {
+        var best: usize = if (self.committed_valid and self.committed_tokens.items.len > 0)
+            commonPrefixLen(prompt, self.committed_tokens.items)
+        else
+            0;
+        for (&self.prefix_slots) |*slot| {
+            if (slot.valid and slot.tokens.items.len > 0) {
+                const m = commonPrefixLen(prompt, slot.tokens.items);
+                if (m > best) best = m;
+            }
+        }
+        return best;
+    }
+
+    fn countValidPrefixSlots(self: *const Q38pServeEngine) usize {
+        var cnt: usize = 0;
+        for (&self.prefix_slots) |*slot| {
+            if (slot.valid and slot.tokens.items.len > 0) cnt += 1;
+        }
+        if (cnt == 0 and self.committed_valid and self.committed_tokens.items.len > 0) {
+            return 1;
+        }
+        return cnt;
+    }
+
+    fn findExactPrefixSlot(self: *const Q38pServeEngine, tokens: []const u32) ?usize {
+        for (&self.prefix_slots, 0..) |*slot, idx| {
+            if (slot.valid and slot.tokens.items.len == tokens.len and std.mem.eql(u32, slot.tokens.items, tokens)) {
+                return idx;
+            }
+        }
+        return null;
+    }
+
+    fn pickSavePrefixSlot(self: *const Q38pServeEngine, protected_slot: ?usize) usize {
+        for (&self.prefix_slots, 0..) |*slot, idx| {
+            if (!slot.valid) return idx;
+        }
+        var victim: usize = 0;
+        var oldest_seq: u64 = std.math.maxInt(u64);
+        var found_non_protected = false;
+        for (&self.prefix_slots, 0..) |*slot, idx| {
+            if (protected_slot != null and idx == protected_slot.?) continue;
+            if (!found_non_protected or slot.last_used_seq < oldest_seq) {
+                oldest_seq = slot.last_used_seq;
+                victim = idx;
+                found_non_protected = true;
+            }
+        }
+        if (found_non_protected) return victim;
+        return 0;
+    }
+
+    pub fn hasValidPrefixCheckpoint(self: *const Q38pServeEngine) bool {
+        for (&self.prefix_slots) |*slot| {
+            if (slot.valid and slot.tokens.items.len > 0) return true;
+        }
+        return false;
+    }
+
+    pub fn longestPrefixCheckpointLen(self: *const Q38pServeEngine) usize {
+        var best: usize = 0;
+        for (&self.prefix_slots) |*slot| {
+            if (slot.valid and slot.tokens.items.len > best) {
+                best = slot.tokens.items.len;
+            }
+        }
+        return best;
+    }
+
     pub fn statsSnapshot(self: *const Q38pServeEngine) Q38pStatsSnapshot {
+        const best_len = self.longestValidMainPrefixLen();
         return .{
-            .has_cached_prefix = self.committed_valid and self.committed_tokens.items.len > 0,
-            .cached_prefix_tokens = if (self.committed_valid) self.committed_tokens.items.len else 0,
+            .has_cached_prefix = best_len > 0,
+            .cached_prefix_tokens = best_len,
+            .cached_prefix_slots = self.countValidPrefixSlots(),
             .prefix_reuse_hits = self.prefix_reuse_hits,
             .prefix_reuse_misses = self.prefix_reuse_misses,
             .total_cached_prompt_tokens = self.total_cached_prompt_tokens,
@@ -687,11 +819,69 @@ pub const Q38pServeEngine = struct {
 
     fn shouldUseGuestScope(self: *const Q38pServeEngine, req: Q38pRunRequest) bool {
         if (req.preprocessed_images.len > 0) return false;
-        if (!self.committed_valid) return false;
-        if (self.committed_tokens.items.len < GUEST_MIN_MAIN_PREFIX) return false;
+        const main_len = self.longestValidMainPrefixLen();
+        if (main_len < GUEST_MIN_MAIN_PREFIX) return false;
+        const guest_cap = @min(GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens);
+        if (req.prompt.len >= guest_cap) return false;
         if (req.prompt.len > GUEST_MAX_PROMPT_TOKENS) return false;
-        if (req.max_new_tokens > GUEST_MAX_NEW_TOKENS) return false;
-        return commonPrefixLen(req.prompt, self.committed_tokens.items) == 0;
+        if (req.prompt.len * 2 > main_len) return false;
+        const match_len = self.bestMainPrefixMatchLen(req.prompt);
+        return match_len < GUEST_MAX_SHARED_PREFIX and match_len * 4 < main_len;
+    }
+
+    fn ensureGuestTargetSession(self: *Q38pServeEngine) !qwen38.Qwen38TargetSession {
+        const guest_max_seq: usize = @max(
+            @as(usize, 32),
+            @min(GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens),
+        );
+        const guest_chunk: usize = @min(self.config.prefill_chunk_tokens, guest_max_seq);
+        const int8_ptr: ?*const Int8KernelLib = if (self.int8_kernels) |*ik| ik else null;
+
+        switch (self.config.mode) {
+            .photon => {
+                if (self.guest_hybrid_session == null) {
+                    const cw = &(self.loaded.coarse_weights orelse return error.InvalidConfig);
+                    self.guest_hybrid_session = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+                        self.allocator,
+                        self.device,
+                        self.photon_kernels,
+                        &self.qwen38_kernels,
+                        int8_ptr,
+                        &self.loaded.weights,
+                        cw,
+                        self.loaded.hcfg,
+                        guest_max_seq,
+                        1,
+                        guest_chunk,
+                    );
+                    self.guest_session_max_seq = guest_max_seq;
+                }
+                try self.guest_hybrid_session.?.reset();
+                return .{ .hybrid = &self.guest_hybrid_session.? };
+            },
+            .vanilla => {
+                if (self.guest_vanilla_session == null) {
+                    self.guest_vanilla_session = try qwen38.Qwen38MetalSession.init(
+                        self.allocator,
+                        self.device,
+                        self.photon_kernels,
+                        &self.qwen38_kernels,
+                        int8_ptr,
+                        &self.loaded.weights,
+                        .{
+                            .max_seq = guest_max_seq,
+                            .max_prefill_chunk = guest_chunk,
+                            .kv_precision = self.config.kv_precision,
+                            .use_wy_prefill = true,
+                            .max_verify_tokens = 1,
+                        },
+                    );
+                    self.guest_session_max_seq = guest_max_seq;
+                }
+                self.guest_vanilla_session.?.reset();
+                return .{ .vanilla = &self.guest_vanilla_session.? };
+            },
+        }
     }
 
     fn injectThinkClose(
@@ -735,58 +925,14 @@ pub const Q38pServeEngine = struct {
         }
     }
 
-    /// Executes a tiny disjoint guest request in a lightweight ephemeral session sharing
-    /// `&self.loaded.weights` so the active long-context main session is never evicted or mutated.
+    /// Executes a disjoint short-prompt guest request in a reusable compact session sharing
+    /// `&self.loaded.weights` so the active long-context main session and its prefix checkpoints
+    /// are never evicted or mutated. If a guest response ever outgrows `guest_session_max_seq`,
+    /// seamlessly spills over to the main session without dropping or truncating any tokens.
     fn runGuestRequest(self: *Q38pServeEngine, req: Q38pRunRequest) !Q38pRunOutcome {
-        const guest_max_seq: usize = @max(
-            @as(usize, 32),
-            @min(self.config.max_context_tokens, req.prompt.len + req.max_new_tokens + 16),
-        );
-        const guest_chunk: usize = @min(self.config.prefill_chunk_tokens, @max(@as(usize, 16), req.prompt.len));
-        const int8_ptr: ?*const Int8KernelLib = if (self.int8_kernels) |*ik| ik else null;
-
-        var guest_hybrid: ?qwen38.Qwen38HybridPhotonSession = null;
-        defer if (guest_hybrid) |*s| s.deinit();
-        var guest_vanilla: ?qwen38.Qwen38MetalSession = null;
-        defer if (guest_vanilla) |*s| s.deinit();
-
-        const target: qwen38.Qwen38TargetSession = switch (self.config.mode) {
-            .photon => blk: {
-                const cw = &(self.loaded.coarse_weights orelse return error.InvalidConfig);
-                guest_hybrid = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
-                    self.allocator,
-                    self.device,
-                    self.photon_kernels,
-                    &self.qwen38_kernels,
-                    int8_ptr,
-                    &self.loaded.weights,
-                    cw,
-                    self.loaded.hcfg,
-                    guest_max_seq,
-                    1,
-                    guest_chunk,
-                );
-                break :blk .{ .hybrid = &guest_hybrid.? };
-            },
-            .vanilla => blk: {
-                guest_vanilla = try qwen38.Qwen38MetalSession.init(
-                    self.allocator,
-                    self.device,
-                    self.photon_kernels,
-                    &self.qwen38_kernels,
-                    int8_ptr,
-                    &self.loaded.weights,
-                    .{
-                        .max_seq = guest_max_seq,
-                        .max_prefill_chunk = guest_chunk,
-                        .kv_precision = self.config.kv_precision,
-                        .use_wy_prefill = true,
-                        .max_verify_tokens = 1,
-                    },
-                );
-                break :blk .{ .vanilla = &guest_vanilla.? };
-            },
-        };
+        var target = try self.ensureGuestTargetSession();
+        var active_max_seq: usize = self.guest_session_max_seq;
+        var spilled_to_main = false;
 
         self.guest_requests_served += 1;
 
@@ -809,7 +955,12 @@ pub const Q38pServeEngine = struct {
             try penalty_state.recordPromptTokens(self.allocator, req.prompt);
         }
 
-        const chunk_sz = @max(@as(usize, 1), @min(guest_chunk, target.maxPrefillChunk()));
+        const track_spill = (req.prompt.len + req.max_new_tokens > active_max_seq) and
+            (active_max_seq < self.config.max_context_tokens);
+        var guest_emitted: std.ArrayList(u32) = .empty;
+        defer guest_emitted.deinit(self.allocator);
+
+        const chunk_sz = @max(@as(usize, 1), @min(self.config.prefill_chunk_tokens, target.maxPrefillChunk()));
         var cur_tok: u32 = 0;
         var first_lp: ?generation.TokenLogprob = null;
         var offset: usize = 0;
@@ -865,12 +1016,12 @@ pub const Q38pServeEngine = struct {
         if (think_tracker.shouldForceClose()) {
             try self.injectThinkClose(
                 target,
-                guest_max_seq,
+                active_max_seq,
                 req,
                 &think_tracker,
                 &cur_tok,
                 &tokens_emitted,
-                null,
+                if (track_spill) &guest_emitted else null,
                 null,
                 null,
                 has_penalties,
@@ -885,18 +1036,49 @@ pub const Q38pServeEngine = struct {
                     .stop_reason = .cancelled,
                     .cached_prompt_tokens = 0,
                     .tokens_emitted = tokens_emitted,
-                    .used_guest_scope = true,
+                    .used_guest_scope = !spilled_to_main,
                     .think_budget_forced_close = think_tracker.forced_closed,
                 };
             }
-            if (target.pos() >= guest_max_seq) {
-                return .{
-                    .stop_reason = .max_tokens,
-                    .cached_prompt_tokens = 0,
-                    .tokens_emitted = tokens_emitted,
-                    .used_guest_scope = true,
-                    .think_budget_forced_close = think_tracker.forced_closed,
-                };
+            if (target.pos() >= active_max_seq) {
+                if (!spilled_to_main and track_spill and active_max_seq < self.config.max_context_tokens) {
+                    // Seamless spillover: replay `prompt ++ guest_emitted[0..len-1]` onto main session
+                    // so `cur_tok` (last emitted token) steps directly into main decode without truncation.
+                    try self.resetTarget();
+                    if (self.dflash2_session) |*df| df.reset();
+                    self.committed_tokens.clearRetainingCapacity();
+                    self.committed_valid = true;
+                    self.committed_dflash2_synced = false;
+                    self.invalidateAllPrefixSlots();
+
+                    target = self.targetSession();
+                    active_max_seq = self.config.max_context_tokens;
+                    spilled_to_main = true;
+
+                    const main_chunk = @max(@as(usize, 1), @min(self.config.prefill_chunk_tokens, target.maxPrefillChunk()));
+                    const spill_hist_len = req.prompt.len + guest_emitted.items.len;
+                    const spill_buf = try self.allocator.alloc(u32, spill_hist_len);
+                    defer self.allocator.free(spill_buf);
+                    @memcpy(spill_buf[0..req.prompt.len], req.prompt);
+                    if (guest_emitted.items.len > 0) {
+                        @memcpy(spill_buf[req.prompt.len..], guest_emitted.items);
+                    }
+                    var sp_off: usize = 0;
+                    while (sp_off < spill_buf.len) {
+                        const take = @min(main_chunk, spill_buf.len - sp_off);
+                        try target.prefillNoLogits(spill_buf[sp_off .. sp_off + take]);
+                        try self.committed_tokens.appendSlice(self.allocator, spill_buf[sp_off .. sp_off + take]);
+                        sp_off += take;
+                    }
+                } else {
+                    return .{
+                        .stop_reason = .max_tokens,
+                        .cached_prompt_tokens = 0,
+                        .tokens_emitted = tokens_emitted,
+                        .used_guest_scope = !spilled_to_main,
+                        .think_budget_forced_close = think_tracker.forced_closed,
+                    };
+                }
             }
             maybeTestDelay(req);
 
@@ -912,6 +1094,11 @@ pub const Q38pServeEngine = struct {
                     lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
                 }
             }
+            if (spilled_to_main) {
+                try self.committed_tokens.append(self.allocator, cur_tok);
+            } else if (track_spill) {
+                try guest_emitted.append(self.allocator, cur_tok);
+            }
             cur_tok = next_tok;
             try req.emitter.push(cur_tok, lp);
             tokens_emitted += 1;
@@ -924,7 +1111,7 @@ pub const Q38pServeEngine = struct {
                         .stop_reason = .eos,
                         .cached_prompt_tokens = 0,
                         .tokens_emitted = tokens_emitted,
-                        .used_guest_scope = true,
+                        .used_guest_scope = !spilled_to_main,
                         .think_budget_forced_close = think_tracker.forced_closed,
                     };
                 }
@@ -932,12 +1119,12 @@ pub const Q38pServeEngine = struct {
             if (think_tracker.shouldForceClose()) {
                 try self.injectThinkClose(
                     target,
-                    guest_max_seq,
+                    active_max_seq,
                     req,
                     &think_tracker,
                     &cur_tok,
                     &tokens_emitted,
-                    null,
+                    if (spilled_to_main) &self.committed_tokens else if (track_spill) &guest_emitted else null,
                     null,
                     null,
                     has_penalties,
@@ -951,7 +1138,7 @@ pub const Q38pServeEngine = struct {
             .stop_reason = .max_tokens,
             .cached_prompt_tokens = 0,
             .tokens_emitted = tokens_emitted,
-            .used_guest_scope = true,
+            .used_guest_scope = !spilled_to_main,
             .think_budget_forced_close = think_tracker.forced_closed,
         };
     }
@@ -1035,8 +1222,7 @@ pub const Q38pServeEngine = struct {
 
         errdefer {
             self.committed_valid = false;
-            self.prefix_snap_valid = false;
-            self.prefix_snap_df_valid = false;
+            self.invalidateAllPrefixSlots();
         }
 
         const sample_vocab: usize = if (req.mask) |m|
@@ -1066,11 +1252,13 @@ pub const Q38pServeEngine = struct {
 
         // Multi-turn prefix reuse:
         // 1. Exact extension of committed session state (prompt + generated tokens).
-        // 2. Prompt-boundary checkpoint reuse (restores pre-generation GDN + KV state so agentic
-        //    turns whose chat template strips `<think>...</think>` still reuse the entire prior prompt).
+        // 2. Longest-match prompt-boundary checkpoint reuse across `MAX_PREFIX_SLOTS` (restores
+        //    pre-generation GDN + DFlash-2 KV state while keeping the restored slot & shallower
+        //    branch roots valid so branching calls like `title-fork` never evict main turns!).
         // Otherwise O(1) zero-reallocation reset. Multimodal requests always reset cleanly so
         // 3D M-RoPE offsets (`mrope_pos_offset`) and visual embeddings never collide with text prefix cache.
         var cached_prefix: usize = 0;
+        var restored_slot: ?usize = null;
         const can_reuse_base = !has_images and
             self.committed_valid and
             self.committed_tokens.items.len > 0 and
@@ -1083,25 +1271,28 @@ pub const Q38pServeEngine = struct {
             true;
         const can_reuse_committed = can_reuse_base and can_reuse_df;
 
-        const snap_len = self.prefix_snap_tokens.items.len;
-        const can_reuse_snap_base = !can_reuse_committed and
-            !has_images and
-            self.prefix_snap_valid and
-            snap_len > 0 and
-            target.prefixCheckpointPos() == snap_len and
-            eff_prompt.len > snap_len and
-            std.mem.eql(u32, eff_prompt[0..snap_len], self.prefix_snap_tokens.items);
-        const can_reuse_snap_df = if (df_opt) |df| blk: {
-            if (!self.prefix_snap_df_valid) break :blk false;
-            if (df.prefixCheckpointPos() == snap_len) break :blk true;
-            if (df.ctx_len < snap_len) break :blk false;
-            // Fallback when checkpoint wasn't captured: slots in `[win_start_after .. snap_len)`
-            // are guaranteed un-overwritten iff `win_start_after >= snap_len` or `df_oldest_intact <= win_start_after`.
-            const win_start_after = eff_prompt.len -| df.ring_cap;
-            const df_oldest_intact = df.ctx_len -| df.ring_cap;
-            break :blk (win_start_after >= snap_len) or (df_oldest_intact <= win_start_after);
-        } else true;
-        const can_reuse_snap = can_reuse_snap_base and can_reuse_snap_df;
+        var best_slot_opt: ?usize = null;
+        var best_slot_len: usize = 0;
+        if (!can_reuse_committed and !has_images) {
+            for (&self.prefix_slots, 0..) |*slot, idx| {
+                if (!slot.valid) continue;
+                const slen = slot.tokens.items.len;
+                if (slen == 0 or slen <= best_slot_len or eff_prompt.len <= slen) continue;
+                if (target.prefixCheckpointPosAt(idx) != slen) continue;
+                if (!std.mem.eql(u32, eff_prompt[0..slen], slot.tokens.items)) continue;
+                const slot_df_ok = if (df_opt) |df| blk: {
+                    if (!slot.df_valid) break :blk false;
+                    if (df.prefixCheckpointPosAt(idx) == slen) break :blk true;
+                    if (df.ctx_len < slen) break :blk false;
+                    const win_start_after = eff_prompt.len -| df.ring_cap;
+                    const df_oldest_intact = df.ctx_len -| df.ring_cap;
+                    break :blk (win_start_after >= slen) or (df_oldest_intact <= win_start_after);
+                } else true;
+                if (!slot_df_ok) continue;
+                best_slot_opt = idx;
+                best_slot_len = slen;
+            }
+        }
 
         if (can_reuse_committed) {
             cached_prefix = self.committed_tokens.items.len;
@@ -1110,13 +1301,13 @@ pub const Q38pServeEngine = struct {
             if (df_opt == null) {
                 self.committed_dflash2_synced = false;
             }
-        } else if (can_reuse_snap) {
-            try target.restorePrefixCheckpoint();
+        } else if (best_slot_opt) |best_idx| {
+            try target.restorePrefixCheckpointAt(best_idx);
             if (df_opt) |df| {
-                if (df.prefixCheckpointPos() == snap_len) {
-                    try df.restorePrefixCheckpoint();
+                if (df.prefixCheckpointPosAt(best_idx) == best_slot_len) {
+                    try df.restorePrefixCheckpointAt(best_idx);
                 } else {
-                    df.ctx_len = snap_len;
+                    df.ctx_len = best_slot_len;
                     df.undo_base_ctx_len = null;
                     df.undo_count = 0;
                 }
@@ -1124,10 +1315,13 @@ pub const Q38pServeEngine = struct {
             } else {
                 self.committed_dflash2_synced = false;
             }
+            self.invalidateDeeperPrefixSlots(best_slot_len);
+            self.prefix_slots[best_idx].last_used_seq = self.nextPrefixSeq();
+            restored_slot = best_idx;
             self.committed_tokens.clearRetainingCapacity();
-            try self.committed_tokens.appendSlice(self.allocator, self.prefix_snap_tokens.items);
+            try self.committed_tokens.appendSlice(self.allocator, self.prefix_slots[best_idx].tokens.items);
             self.committed_valid = true;
-            cached_prefix = snap_len;
+            cached_prefix = best_slot_len;
             self.prefix_reuse_hits += 1;
             self.total_cached_prompt_tokens += cached_prefix;
         } else {
@@ -1137,9 +1331,7 @@ pub const Q38pServeEngine = struct {
             self.committed_tokens.clearRetainingCapacity();
             self.committed_valid = !has_images;
             self.committed_dflash2_synced = (!has_images and df_opt != null);
-            self.prefix_snap_tokens.clearRetainingCapacity();
-            self.prefix_snap_valid = false;
-            self.prefix_snap_df_valid = false;
+            self.invalidateAllPrefixSlots();
         }
 
         defer if (df_opt != null) {
@@ -1178,14 +1370,20 @@ pub const Q38pServeEngine = struct {
                     if (eff_prompt[scan_idx] == think_tid) {
                         if (scan_idx > cached_prefix) {
                             snap_target_len = scan_idx;
-                        } else if (scan_idx == cached_prefix and
-                            self.prefix_snap_valid and
-                            self.prefix_snap_tokens.items.len == scan_idx)
-                        {
-                            should_save_snap = false;
+                        } else if (scan_idx == cached_prefix) {
+                            if (self.findExactPrefixSlot(eff_prompt[0..scan_idx])) |existing_idx| {
+                                self.prefix_slots[existing_idx].last_used_seq = self.nextPrefixSeq();
+                                should_save_snap = false;
+                            }
                         }
                         break;
                     }
+                }
+            }
+            if (should_save_snap and snap_target_len > 0) {
+                if (self.findExactPrefixSlot(eff_prompt[0..snap_target_len])) |existing_idx| {
+                    self.prefix_slots[existing_idx].last_used_seq = self.nextPrefixSeq();
+                    should_save_snap = false;
                 }
             }
         }
@@ -1226,8 +1424,7 @@ pub const Q38pServeEngine = struct {
         while (offset < eff_prompt.len) {
             if (isCancelled(req)) {
                 self.committed_valid = false;
-                self.prefix_snap_valid = false;
-                self.prefix_snap_df_valid = false;
+                self.invalidateAllPrefixSlots();
                 return .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
             }
             maybeTestDelay(req);
@@ -1295,23 +1492,28 @@ pub const Q38pServeEngine = struct {
             offset += take;
 
             if (should_save_snap and offset == snap_target_len) {
-                if (try target.savePrefixCheckpoint()) {
-                    self.prefix_snap_tokens.clearRetainingCapacity();
-                    try self.prefix_snap_tokens.appendSlice(self.allocator, eff_prompt[0..snap_target_len]);
-                    self.prefix_snap_valid = true;
+                const dst_slot = self.pickSavePrefixSlot(restored_slot);
+                if (try target.savePrefixCheckpointAt(dst_slot)) {
+                    const slot = &self.prefix_slots[dst_slot];
+                    slot.tokens.clearRetainingCapacity();
+                    try slot.tokens.appendSlice(self.allocator, eff_prompt[0..snap_target_len]);
+                    slot.valid = true;
+                    slot.last_used_seq = self.nextPrefixSeq();
                     if (df_opt) |df| {
                         if (self.committed_dflash2_synced) {
-                            self.prefix_snap_df_valid = try df.savePrefixCheckpoint();
+                            slot.df_valid = try df.savePrefixCheckpointAt(dst_slot);
                         } else {
-                            self.prefix_snap_df_valid = false;
+                            slot.df_valid = false;
                         }
                     } else {
-                        self.prefix_snap_df_valid = false;
+                        slot.df_valid = false;
                     }
                 } else {
-                    self.prefix_snap_tokens.clearRetainingCapacity();
-                    self.prefix_snap_valid = false;
-                    self.prefix_snap_df_valid = false;
+                    const slot = &self.prefix_slots[dst_slot];
+                    slot.tokens.clearRetainingCapacity();
+                    slot.valid = false;
+                    slot.df_valid = false;
+                    slot.last_used_seq = 0;
                 }
             }
         }

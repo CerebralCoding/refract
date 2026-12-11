@@ -81,6 +81,9 @@ pub const HealthSnapshot = struct {
     prefix_cache_gpu_bytes: u64 = 0,
     cached_prompt_tokens: u64 = 0,
     total_requests_served: u64 = 0,
+    spec_proposed: u64 = 0,
+    spec_accepted: u64 = 0,
+    guest_requests: u64 = 0,
 };
 
 const JobTokenEvent = struct {
@@ -872,6 +875,9 @@ pub const RefractServer = struct {
             .prefix_cache_misses = h.prefix_cache_misses,
             .prefix_cache_evictions = h.prefix_cache_evictions,
             .prefix_cache_gpu_bytes = h.prefix_cache_gpu_bytes,
+            .spec_proposed = h.spec_proposed,
+            .spec_accepted = h.spec_accepted,
+            .guest_requests = h.guest_requests,
             .gpu_driver_allocated_bytes = self.device.driverCurrentAllocatedBytes(),
             .gpu_tracked_allocated_bytes = self.device.accounting.totalAllocatedBytes(),
             .gpu_live_buffers = self.device.accounting.live_buffer_count,
@@ -3200,13 +3206,16 @@ pub const RefractServer = struct {
         self.health = .{
             .active_requests = active_count,
             .queued_requests = queued_pending,
-            .prefix_cache_entries = if (st.has_cached_prefix) 1 else 0,
+            .prefix_cache_entries = st.cached_prefix_slots,
             .prefix_cache_hits = st.prefix_reuse_hits,
             .prefix_cache_misses = st.prefix_reuse_misses,
             .prefix_cache_evictions = 0,
             .prefix_cache_gpu_bytes = 0,
             .cached_prompt_tokens = st.total_cached_prompt_tokens,
             .total_requests_served = total_served,
+            .spec_proposed = st.total_spec_proposed,
+            .spec_accepted = st.total_spec_accepted,
+            .guest_requests = st.guest_requests_served,
         };
     }
 
