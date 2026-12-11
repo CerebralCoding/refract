@@ -32,7 +32,14 @@ Even where no source code is incorporated, we gratefully acknowledge the followi
 - **Repository:** https://github.com/davidtai/turbonax
 - **Author:** David Tai (`@davidtai`)
 - **License:** MIT License (`Copyright (c) 2026 David Tai`; Apache License 2.0 on PR #4)
-- **Inspiration & Role:** Architectural inspiration for Apple M5 (`MTLGPUFamilyApple10`) NAX and Metal 4 kernel optimization techniques, including rectangular `64×128` output tiling, 2D L2 cache tile swizzling, Split-K scheduling, 128-bit coalesced decode loads, and W8A8 block-Hadamard integer matrix multiplication (`E4`, PR #4 head `5371f3fa963e8d691b32105b286622264515108d`, base `563004adaa37cd5307a124eb4b93157444e9e668`).
+- **Inspiration & Role:** Architectural inspiration for Apple M5 (`MTLGPUFamilyApple10`) NAX and Metal 4 kernel optimization techniques, including rectangular `64×128` output tiling, 2D L2 cache tile swizzling, Split-K scheduling, 128-bit coalesced decode loads, and W8A8 block-Hadamard integer matrix multiplication (`E4`, PR #4 head `5371f3fa963e8d691b32105b286622264515108d`, base `563004adaa37cd5307a124eb4b93157444e9e668`; re-audited at `main` `5e3ed82`).
+
+## Nefon
+
+- **Repository:** https://github.com/catonooka/nefon
+- **Author:** `@catonooka`
+- **License:** MIT License
+- **Inspiration & Role:** Architectural inspiration for local long-context inference and serving resilience, including Gated DeltaNet chunked prefill design, agent-loop session isolation (`GuestScope`), OpenAI `context_length_exceeded` auto-compaction metadata, tool-calling KV-prefix preservation, `ThinkBudget` handling, and adaptive speculative decoding (`V5`, pinned at `19af3c85d5f08f947cd199f681b07b8c4fd79408`; re-audited at `main` `9aab642`).
 
 ---
 

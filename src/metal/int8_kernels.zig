@@ -57,6 +57,30 @@ pub const LinearW8A8Params = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const RmsNormFwhtParams = extern struct {
+    m: u32,
+    k: u32,
+    num_blocks: u32,
+    eps: f32,
+    seed: u32 = default_hadamard_seed,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const StackedHint8Params = extern struct {
+    m: u32,
+    k: u32,
+    num_blocks: u32,
+    num_slices: u32,
+    slice_rows: [4]u32,
+    scale_offsets: [4]u32,
+    out_mode: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
 /// Block size for W8A8 signed Walsh-Hadamard prefill quantization (`b = 256`, exact `|C_g| < 2^24`).
 pub const w8a8_hadamard_block_size: usize = 256;
 /// Default deterministic column-sign seed shared between host weight packing and GPU FWHT.
@@ -66,6 +90,8 @@ comptime {
     std.debug.assert(@sizeOf(LinearI8Params) == 32);
     std.debug.assert(@sizeOf(LinearI8QkvParams) == 32);
     std.debug.assert(@sizeOf(LinearW8A8Params) == 32);
+    std.debug.assert(@sizeOf(RmsNormFwhtParams) == 32);
+    std.debug.assert(@sizeOf(StackedHint8Params) == 64);
 }
 
 /// Deterministic ±1 sign hash matching `hadamard_sign_f32` in `kernels/photon_int8.metal`.
@@ -200,6 +226,7 @@ pub fn packWeightsW8A8HadamardB256(
 }
 
 /// Device-resident W8A8 Block-Hadamard (`b = 256`) weight matrix (`i8` weights + block-major `f32` scales).
+/// Supports non-owning byte-offset views into a single stacked HINT8 bank (`owns_buffers = false`).
 pub const MetalW8A8HadamardMatrix = struct {
     weights: Buffer,
     scales: Buffer,
@@ -207,6 +234,9 @@ pub const MetalW8A8HadamardMatrix = struct {
     cols: usize,
     num_blocks: usize,
     seed: u32,
+    weights_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    owns_buffers: bool = true,
 
     pub fn upload(
         device: *Device,
@@ -266,16 +296,55 @@ pub const MetalW8A8HadamardMatrix = struct {
     }
 
     pub fn deinit(self: *MetalW8A8HadamardMatrix) void {
+        if (!self.owns_buffers) return;
         self.scales.deinit();
         self.weights.deinit();
     }
 
+    pub fn byteLen(self: *const MetalW8A8HadamardMatrix) usize {
+        if (!self.owns_buffers) return 0;
+        return @intCast(self.weights.logical_bytes + self.scales.logical_bytes);
+    }
+
     pub fn weightsSlice(self: *const MetalW8A8HadamardMatrix) BufferSlice {
-        return BufferSlice.whole(&self.weights);
+        return BufferSlice.at(&self.weights, self.weights_offset);
     }
 
     pub fn scalesSlice(self: *const MetalW8A8HadamardMatrix) BufferSlice {
-        return BufferSlice.whole(&self.scales);
+        return BufferSlice.at(&self.scales, self.scales_offset);
+    }
+
+    /// Returns a non-owning view suitable for aliasing a single HINT8 weight store.
+    pub fn borrowView(self: *const MetalW8A8HadamardMatrix) MetalW8A8HadamardMatrix {
+        return .{
+            .weights = self.weights,
+            .scales = self.scales,
+            .rows = self.rows,
+            .cols = self.cols,
+            .num_blocks = self.num_blocks,
+            .seed = self.seed,
+            .weights_offset = self.weights_offset,
+            .scales_offset = self.scales_offset,
+            .owns_buffers = false,
+        };
+    }
+
+    /// Returns a non-owning `MetalQuantizedMatrixI8` view tagged as HINT8 (`is_hint8 = true`).
+    pub fn asHint8QuantizedView(self: *const MetalW8A8HadamardMatrix) MetalQuantizedMatrixI8 {
+        return .{
+            .weights = self.weights,
+            .scales = self.scales,
+            .rows = self.rows,
+            .cols = self.cols,
+            .scheme = .per_group,
+            .group_size = w8a8_hadamard_block_size,
+            .num_groups_per_row = self.num_blocks,
+            .weights_offset = self.weights_offset,
+            .scales_offset = self.scales_offset,
+            .owns_buffers = false,
+            .is_hint8 = true,
+            .hint8_seed = self.seed,
+        };
     }
 };
 
@@ -288,6 +357,8 @@ fn divCeilU64(num: u64, den: u64) u64 {
 }
 
 /// Device-resident quantized INT8 weight matrix (`i8` weights + `f32` scales).
+/// Also supports unified HINT8 (`I8-H256-B256F`) storage (`is_hint8 = true`) and non-owning
+/// byte-offset views into stacked HINT8 banks (`owns_buffers = false`).
 pub const MetalQuantizedMatrixI8 = struct {
     weights: Buffer,
     scales: Buffer,
@@ -296,6 +367,11 @@ pub const MetalQuantizedMatrixI8 = struct {
     scheme: QuantScheme,
     group_size: usize,
     num_groups_per_row: usize,
+    weights_offset: u64 = 0,
+    scales_offset: u64 = 0,
+    owns_buffers: bool = true,
+    is_hint8: bool = false,
+    hint8_seed: u32 = default_hadamard_seed,
 
     pub fn upload(
         device: *Device,
@@ -358,16 +434,22 @@ pub const MetalQuantizedMatrixI8 = struct {
     }
 
     pub fn deinit(self: *MetalQuantizedMatrixI8) void {
+        if (!self.owns_buffers) return;
         self.scales.deinit();
         self.weights.deinit();
     }
 
+    pub fn byteLen(self: *const MetalQuantizedMatrixI8) usize {
+        if (!self.owns_buffers) return 0;
+        return @intCast(self.weights.logical_bytes + self.scales.logical_bytes);
+    }
+
     pub fn weightsSlice(self: *const MetalQuantizedMatrixI8) BufferSlice {
-        return BufferSlice.whole(&self.weights);
+        return BufferSlice.at(&self.weights, self.weights_offset);
     }
 
     pub fn scalesSlice(self: *const MetalQuantizedMatrixI8) BufferSlice {
-        return BufferSlice.whole(&self.scales);
+        return BufferSlice.at(&self.scales, self.scales_offset);
     }
 };
 
@@ -398,9 +480,34 @@ pub const Int8KernelLib = struct {
     matmul_i8_nax_f16_m16_f32: ?Pipeline,
     matmul_i8_nax_f16_m32_f32: ?Pipeline,
     cast_f32_to_f16: ?Pipeline,
+    rotate_hint8_b256_f32: ?Pipeline,
+    rmsnorm_rotate_hint8_b256_f32: ?Pipeline,
+    residual_add_rmsnorm_rotate_hint8_b256_f32: ?Pipeline,
     fwht_quantize_i8_b256_f32: ?Pipeline,
+    silu_mul_fwht_i8_b256_f32: ?Pipeline,
+    rmsnorm_fwht_quantize_i8_b256_f32: ?Pipeline,
+    residual_add_rmsnorm_fwht_i8_b256_f32: ?Pipeline,
+    gemv_hint8_prerotated_f32: ?Pipeline,
+    gemv_hint8_prerotated_add_residual_f32: ?Pipeline,
+    gemv_hint8_prerotated_swiglu_f32: ?Pipeline,
+    gemv_hint8_prerotated_stacked_f32: ?Pipeline,
+    gemv_hint8_inline_f32: ?Pipeline,
+    gemv_hint8_inline_f16in_f32: ?Pipeline,
+    gemv_hint8_inline_add_residual_f32: ?Pipeline,
+    gemv_hint8_inline_swiglu_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_b256_layouts_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline,
+    matmul_i8_hint8_inline_f32: ?Pipeline,
+    matmul_i8_hint8_inline_f16in_f32: ?Pipeline,
     device_supports_nax: bool,
+
+    fn createOptionalPipeline(library: *const Library, name: [:0]const u8) MetalError!?Pipeline {
+        return library.createPipeline(name) catch |err| switch (err) {
+            error.FunctionNotFound => null,
+            else => return err,
+        };
+    }
 
     pub fn init(device: *Device) MetalError!Int8KernelLib {
         return initFromData(device, photon_int8_metallib_bytes);
@@ -450,41 +557,77 @@ pub const Int8KernelLib = struct {
         var cast_f32_to_f16: ?Pipeline = null;
         errdefer if (cast_f32_to_f16) |*p| p.deinit();
 
-        var fwht_quantize_i8_b256_f32: ?Pipeline = null;
+        var rotate_hint8_b256_f32 = try createOptionalPipeline(&library, "rotate_hint8_b256_f32");
+        errdefer if (rotate_hint8_b256_f32) |*p| p.deinit();
+
+        var rmsnorm_rotate_hint8_b256_f32 = try createOptionalPipeline(&library, "rmsnorm_rotate_hint8_b256_f32");
+        errdefer if (rmsnorm_rotate_hint8_b256_f32) |*p| p.deinit();
+
+        var residual_add_rmsnorm_rotate_hint8_b256_f32 = try createOptionalPipeline(&library, "residual_add_rmsnorm_rotate_hint8_b256_f32");
+        errdefer if (residual_add_rmsnorm_rotate_hint8_b256_f32) |*p| p.deinit();
+
+        var fwht_quantize_i8_b256_f32 = try createOptionalPipeline(&library, "fwht_quantize_i8_b256_f32");
         errdefer if (fwht_quantize_i8_b256_f32) |*p| p.deinit();
+
+        var silu_mul_fwht_i8_b256_f32 = try createOptionalPipeline(&library, "silu_mul_fwht_i8_b256_f32");
+        errdefer if (silu_mul_fwht_i8_b256_f32) |*p| p.deinit();
+
+        var rmsnorm_fwht_quantize_i8_b256_f32 = try createOptionalPipeline(&library, "rmsnorm_fwht_quantize_i8_b256_f32");
+        errdefer if (rmsnorm_fwht_quantize_i8_b256_f32) |*p| p.deinit();
+
+        var residual_add_rmsnorm_fwht_i8_b256_f32 = try createOptionalPipeline(&library, "residual_add_rmsnorm_fwht_i8_b256_f32");
+        errdefer if (residual_add_rmsnorm_fwht_i8_b256_f32) |*p| p.deinit();
+
+        var gemv_hint8_prerotated_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_f32");
+        errdefer if (gemv_hint8_prerotated_f32) |*p| p.deinit();
+
+        var gemv_hint8_prerotated_add_residual_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_add_residual_f32");
+        errdefer if (gemv_hint8_prerotated_add_residual_f32) |*p| p.deinit();
+
+        var gemv_hint8_prerotated_swiglu_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_swiglu_f32");
+        errdefer if (gemv_hint8_prerotated_swiglu_f32) |*p| p.deinit();
+
+        var gemv_hint8_prerotated_stacked_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_stacked_f32");
+        errdefer if (gemv_hint8_prerotated_stacked_f32) |*p| p.deinit();
+
+        var gemv_hint8_inline_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_f32");
+        errdefer if (gemv_hint8_inline_f32) |*p| p.deinit();
+
+        var gemv_hint8_inline_f16in_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_f16in_f32");
+        errdefer if (gemv_hint8_inline_f16in_f32) |*p| p.deinit();
+
+        var gemv_hint8_inline_add_residual_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_add_residual_f32");
+        errdefer if (gemv_hint8_inline_add_residual_f32) |*p| p.deinit();
+
+        var gemv_hint8_inline_swiglu_f32 = try createOptionalPipeline(&library, "gemv_hint8_inline_swiglu_f32");
+        errdefer if (gemv_hint8_inline_swiglu_f32) |*p| p.deinit();
 
         var matmul_i8_w8a8_nax_b256_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_b256_f32) |*p| p.deinit();
 
+        var matmul_i8_w8a8_nax_b256_layouts_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_b256_layouts_f32) |*p| p.deinit();
+
+        var matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
+
+        var matmul_i8_hint8_inline_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_hint8_inline_f32) |*p| p.deinit();
+
+        var matmul_i8_hint8_inline_f16in_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_hint8_inline_f16in_f32) |*p| p.deinit();
+
         if (hw_nax) {
-            matmul_i8_nax_f32 = library.createPipeline("matmul_i8_nax_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_i8_nax_f16_f32 = library.createPipeline("matmul_i8_nax_f16_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_i8_nax_f16_m16_f32 = library.createPipeline("matmul_i8_nax_f16_m16_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_i8_nax_f16_m32_f32 = library.createPipeline("matmul_i8_nax_f16_m32_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            cast_f32_to_f16 = library.createPipeline("cast_f32_to_f16") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            fwht_quantize_i8_b256_f32 = library.createPipeline("fwht_quantize_i8_b256_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
-            matmul_i8_w8a8_nax_b256_f32 = library.createPipeline("matmul_i8_w8a8_nax_b256_f32") catch |err| switch (err) {
-                error.FunctionNotFound => null,
-                else => return err,
-            };
+            matmul_i8_nax_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f32");
+            matmul_i8_nax_f16_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_f32");
+            matmul_i8_nax_f16_m16_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_m16_f32");
+            matmul_i8_nax_f16_m32_f32 = try createOptionalPipeline(&library, "matmul_i8_nax_f16_m32_f32");
+            cast_f32_to_f16 = try createOptionalPipeline(&library, "cast_f32_to_f16");
+            matmul_i8_w8a8_nax_b256_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_f32");
+            matmul_i8_w8a8_nax_b256_layouts_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_layouts_f32");
+            matmul_i8_w8a8_nax_b256_narrow_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_f32");
+            matmul_i8_hint8_inline_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f32");
+            matmul_i8_hint8_inline_f16in_f32 = try createOptionalPipeline(&library, "matmul_i8_hint8_inline_f16in_f32");
         }
 
         return .{
@@ -502,15 +645,51 @@ pub const Int8KernelLib = struct {
             .matmul_i8_nax_f16_m16_f32 = matmul_i8_nax_f16_m16_f32,
             .matmul_i8_nax_f16_m32_f32 = matmul_i8_nax_f16_m32_f32,
             .cast_f32_to_f16 = cast_f32_to_f16,
+            .rotate_hint8_b256_f32 = rotate_hint8_b256_f32,
+            .rmsnorm_rotate_hint8_b256_f32 = rmsnorm_rotate_hint8_b256_f32,
+            .residual_add_rmsnorm_rotate_hint8_b256_f32 = residual_add_rmsnorm_rotate_hint8_b256_f32,
             .fwht_quantize_i8_b256_f32 = fwht_quantize_i8_b256_f32,
+            .silu_mul_fwht_i8_b256_f32 = silu_mul_fwht_i8_b256_f32,
+            .rmsnorm_fwht_quantize_i8_b256_f32 = rmsnorm_fwht_quantize_i8_b256_f32,
+            .residual_add_rmsnorm_fwht_i8_b256_f32 = residual_add_rmsnorm_fwht_i8_b256_f32,
+            .gemv_hint8_prerotated_f32 = gemv_hint8_prerotated_f32,
+            .gemv_hint8_prerotated_add_residual_f32 = gemv_hint8_prerotated_add_residual_f32,
+            .gemv_hint8_prerotated_swiglu_f32 = gemv_hint8_prerotated_swiglu_f32,
+            .gemv_hint8_prerotated_stacked_f32 = gemv_hint8_prerotated_stacked_f32,
+            .gemv_hint8_inline_f32 = gemv_hint8_inline_f32,
+            .gemv_hint8_inline_f16in_f32 = gemv_hint8_inline_f16in_f32,
+            .gemv_hint8_inline_add_residual_f32 = gemv_hint8_inline_add_residual_f32,
+            .gemv_hint8_inline_swiglu_f32 = gemv_hint8_inline_swiglu_f32,
             .matmul_i8_w8a8_nax_b256_f32 = matmul_i8_w8a8_nax_b256_f32,
+            .matmul_i8_w8a8_nax_b256_layouts_f32 = matmul_i8_w8a8_nax_b256_layouts_f32,
+            .matmul_i8_w8a8_nax_b256_narrow_f32 = matmul_i8_w8a8_nax_b256_narrow_f32,
+            .matmul_i8_hint8_inline_f32 = matmul_i8_hint8_inline_f32,
+            .matmul_i8_hint8_inline_f16in_f32 = matmul_i8_hint8_inline_f16in_f32,
             .device_supports_nax = hw_nax,
         };
     }
 
     pub fn deinit(self: *Int8KernelLib) void {
+        if (self.matmul_i8_hint8_inline_f16in_f32) |*p| p.deinit();
+        if (self.matmul_i8_hint8_inline_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_b256_layouts_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_f32) |*p| p.deinit();
+        if (self.gemv_hint8_inline_swiglu_f32) |*p| p.deinit();
+        if (self.gemv_hint8_inline_add_residual_f32) |*p| p.deinit();
+        if (self.gemv_hint8_inline_f16in_f32) |*p| p.deinit();
+        if (self.gemv_hint8_inline_f32) |*p| p.deinit();
+        if (self.gemv_hint8_prerotated_stacked_f32) |*p| p.deinit();
+        if (self.gemv_hint8_prerotated_swiglu_f32) |*p| p.deinit();
+        if (self.gemv_hint8_prerotated_add_residual_f32) |*p| p.deinit();
+        if (self.gemv_hint8_prerotated_f32) |*p| p.deinit();
+        if (self.residual_add_rmsnorm_fwht_i8_b256_f32) |*p| p.deinit();
+        if (self.rmsnorm_fwht_quantize_i8_b256_f32) |*p| p.deinit();
+        if (self.silu_mul_fwht_i8_b256_f32) |*p| p.deinit();
         if (self.fwht_quantize_i8_b256_f32) |*p| p.deinit();
+        if (self.residual_add_rmsnorm_rotate_hint8_b256_f32) |*p| p.deinit();
+        if (self.rmsnorm_rotate_hint8_b256_f32) |*p| p.deinit();
+        if (self.rotate_hint8_b256_f32) |*p| p.deinit();
         if (self.cast_f32_to_f16) |*p| p.deinit();
         if (self.matmul_i8_nax_f16_m32_f32) |*p| p.deinit();
         if (self.matmul_i8_nax_f16_m16_f32) |*p| p.deinit();
@@ -541,7 +720,31 @@ pub const Int8KernelLib = struct {
     pub fn hasW8A8Nax(self: *const Int8KernelLib) bool {
         return self.device_supports_nax and
             self.fwht_quantize_i8_b256_f32 != null and
-            self.matmul_i8_w8a8_nax_b256_f32 != null;
+            (self.matmul_i8_w8a8_nax_b256_layouts_f32 != null or self.matmul_i8_w8a8_nax_b256_f32 != null);
+    }
+
+    /// Returns true if the Layout-S (barrier-free per-SG) W8A8 NAX GEMM pipeline is available.
+    pub fn hasW8A8LayoutS(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and self.matmul_i8_w8a8_nax_b256_layouts_f32 != null;
+    }
+
+    /// Returns true if the Narrow Split-K (`M=2..63`) W8A8 NAX GEMM pipeline is available.
+    pub fn hasW8A8Narrow(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and self.matmul_i8_w8a8_nax_b256_narrow_f32 != null;
+    }
+
+    /// Returns true if pre-rotated HINT8 decode GEMV + rotation pipelines are available.
+    pub fn hasHint8Decode(self: *const Int8KernelLib) bool {
+        return self.rotate_hint8_b256_f32 != null and
+            self.gemv_hint8_prerotated_f32 != null and
+            self.gemv_hint8_prerotated_stacked_f32 != null;
+    }
+
+    /// Returns true if inline-FWHT HINT8 NAX GEMM pipelines (zero scratch) are available.
+    pub fn hasHint8InlineNax(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and
+            self.matmul_i8_hint8_inline_f32 != null and
+            self.matmul_i8_hint8_inline_f16in_f32 != null;
     }
 
     /// Commits a batched `CommandBuffer`, waits for completion, and records timing in `profiler`.
@@ -1167,7 +1370,7 @@ pub const Int8KernelLib = struct {
         return self.encodeMatmulGroup(enc, x, w_i8, scales, bias, out, m, n, k, group_size);
     }
 
-    /// Auto-dispatches using a `MetalQuantizedMatrixI8` descriptor.
+    /// Auto-dispatches using a `MetalQuantizedMatrixI8` descriptor (including unified HINT8 weights).
     pub fn encodeLinear(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
@@ -1177,13 +1380,167 @@ pub const Int8KernelLib = struct {
         out: BufferSlice,
         m: usize,
     ) MetalError!void {
+        if (w.is_hint8) {
+            if (m == 1) {
+                return self.encodeGemvHint8Inline(enc, x, w.weightsSlice(), w.scalesSlice(), bias, out, 1, w.rows, w.cols, w.hint8_seed);
+            }
+            if (self.hasHint8InlineNax()) {
+                return self.encodeMatmulI8Hint8Inline(enc, x, w.weightsSlice(), w.scalesSlice(), bias, out, m, w.rows, w.cols, w.hint8_seed);
+            }
+            return self.encodeGemvHint8Inline(enc, x, w.weightsSlice(), w.scalesSlice(), bias, out, m, w.rows, w.cols, w.hint8_seed);
+        }
         return switch (w.scheme) {
             .per_row => self.encodeLinearPerRow(enc, x, w.weightsSlice(), w.scalesSlice(), bias, out, m, w.rows, w.cols),
             .per_group => self.encodeLinearGroup(enc, x, w.weightsSlice(), w.scalesSlice(), bias, out, m, w.rows, w.cols, w.group_size),
         };
     }
 
-    /// Encodes in-register 256-point signed block Walsh-Hadamard transform + symmetric INT8 quantization.
+    /// Unified linear dispatcher for both standard per-row/per-group `.i8` and unified HINT8 weights:
+    /// - `M == 1` on HINT8 -> `rotate_hint8` + `gemv_hint8_prerotated` (or inline fallback)
+    /// - `M in 2..63` on HINT8 -> Narrow Split-K W8A8 NAX
+    /// - `M >= 64` on HINT8 -> Layout-S W8A8 NAX
+    pub fn encodeLinearAny(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        x_rot_scratch: ?BufferSlice,
+        x_i8_scratch: ?BufferSlice,
+        x_scales_scratch: ?BufferSlice,
+        w: *const MetalQuantizedMatrixI8,
+        bias: ?BufferSlice,
+        out: BufferSlice,
+        m: usize,
+    ) MetalError!void {
+        if (m == 0 or w.rows == 0) return;
+        if (w.is_hint8) {
+            const view = MetalW8A8HadamardMatrix{
+                .weights = w.weights,
+                .scales = w.scales,
+                .rows = w.rows,
+                .cols = w.cols,
+                .num_blocks = w.cols / w8a8_hadamard_block_size,
+                .seed = w.hint8_seed,
+                .weights_offset = w.weights_offset,
+                .scales_offset = w.scales_offset,
+                .owns_buffers = false,
+            };
+            return self.encodeMatmulAny(enc, x_f32, x_rot_scratch, x_i8_scratch, x_scales_scratch, &view, bias, out, m);
+        }
+        return self.encodeLinear(enc, x_f32, w, bias, out, m);
+    }
+
+    /// Encodes in-register 256-point signed block Walsh-Hadamard rotation (`FP32 -> FP32`).
+    pub fn encodeRotateHint8B256(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        out_rot: BufferSlice,
+        m: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.rotate_hint8_b256_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = 0,
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = if (m == 1) 1 else 4;
+        const tg_grid_x: u64 = @intCast(num_blocks);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), simd_groups);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f32.binding(0), out_rot.binding(1) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 2)},
+        );
+    }
+
+    /// Encodes fused `RMSNorm(x, w, eps)` + signed 256-pt FWHT rotation (`FP32 -> FP32`) in ONE dispatch.
+    pub fn encodeRmsNormRotateHint8B256(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        norm_w: BufferSlice,
+        out_rot: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.rmsnorm_rotate_hint8_b256_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ x_f32.binding(0), norm_w.binding(1), out_rot.binding(2) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 3)},
+        );
+    }
+
+    /// Encodes fused `residual_out = a + b` + `RMSNorm` + signed 256-pt FWHT rotation (`FP32 -> FP32`).
+    pub fn encodeResidualAddRmsNormRotateHint8B256(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        a_f32: BufferSlice,
+        b_f32: BufferSlice,
+        norm_w: BufferSlice,
+        residual_out: BufferSlice,
+        out_rot: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.residual_add_rmsnorm_rotate_hint8_b256_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ a_f32.binding(0), b_f32.binding(1), norm_w.binding(2), residual_out.binding(3), out_rot.binding(4) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 5)},
+        );
+    }
+
+    /// Encodes in-register 256-point signed block Walsh-Hadamard transform + hardened symmetric INT8 quantization.
     /// Outputs `out_i8 [m, k]` and block-major `out_scales [k / 256, m]`.
     pub fn encodeFwhtQuantizeI8B256(
         self: *const Int8KernelLib,
@@ -1197,7 +1554,6 @@ pub const Int8KernelLib = struct {
     ) MetalError!void {
         if (m == 0) return;
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
-        if (!self.device_supports_nax) return error.Metal4Unavailable;
         const pipe = &(self.fwht_quantize_i8_b256_f32 orelse return error.Metal4Unavailable);
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w != 32) return error.InvalidThreadgroupSize;
@@ -1225,9 +1581,475 @@ pub const Int8KernelLib = struct {
         );
     }
 
-    /// Encodes native Apple M5+ `int8_t x int8_t -> int32_t` (W8A8) Block-256 NAX GEMM (`64x128`, 8 SIMD-groups, 8x8 swizzle).
-    /// Expects `x_i8 [m, k]`, block-major `x_scales [k/256, m]`, `w_i8 [n, k]`, block-major `w_scales [k/256, n]`.
-    pub fn encodeMatmulI8W8A8HadamardB256(
+    /// Encodes hardened fused `SiLU(gate) * up` + signed 256-pt FWHT + symmetric INT8 quantization.
+    pub fn encodeSiluMulFwhtI8B256(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        gate: BufferSlice,
+        up: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        m: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.silu_mul_fwht_i8_b256_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = 0,
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = 4;
+        const tg_grid_x: u64 = @intCast(num_blocks);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), simd_groups);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ gate.binding(0), up.binding(1), out_i8.binding(2), out_scales.binding(3) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 4)},
+        );
+    }
+
+    /// Encodes single-dispatch fused `RMSNorm(x, w, eps)` -> signed 256-pt FWHT -> symmetric INT8 + `[K/256, M]` scales.
+    pub fn encodeRmsNormFwhtQuantizeI8B256(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        norm_w: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.rmsnorm_fwht_quantize_i8_b256_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ x_f32.binding(0), norm_w.binding(1), out_i8.binding(2), out_scales.binding(3) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 4)},
+        );
+    }
+
+    /// Encodes single-dispatch fused `residual_out = a + b` -> `RMSNorm` -> signed 256-pt FWHT -> symmetric INT8.
+    pub fn encodeResidualAddRmsNormFwhtI8B256(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        a_f32: BufferSlice,
+        b_f32: BufferSlice,
+        norm_w: BufferSlice,
+        residual_out: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.residual_add_rmsnorm_fwht_i8_b256_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ a_f32.binding(0), b_f32.binding(1), norm_w.binding(2), residual_out.binding(3), out_i8.binding(4), out_scales.binding(5) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 6)},
+        );
+    }
+
+    /// Encodes bandwidth-optimal pre-rotated HINT8 GEMV (`uint4` coalesced loads, block-major scales, zero barriers).
+    pub fn encodeGemvHint8PreRotated(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_prerotated_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = if (bias != null) 1 else 0,
+            .seed = default_hadamard_seed,
+        };
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_rot.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), out_f32.binding(4) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 5)},
+        );
+    }
+
+    /// Encodes pre-rotated HINT8 GEMV + fused residual add (`out = residual + x_rot @ W_hint8^T`).
+    pub fn encodeGemvHint8PreRotatedAddResidual(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        residual: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_prerotated_add_residual_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = if (bias != null) 1 else 0,
+            .seed = default_hadamard_seed,
+        };
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_rot.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), residual.binding(4), out_f32.binding(5) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 6)},
+        );
+    }
+
+    /// Encodes fused SwiGLU pre-rotated HINT8 GEMV reading `x_rot` ONCE across `gate` and `up`.
+    pub fn encodeGemvHint8PreRotatedSwiGlu(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_gate: BufferSlice,
+        s_gate: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_prerotated_swiglu_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .has_bias = 0,
+            .seed = default_hadamard_seed,
+        };
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_rot.binding(0), w_gate.binding(1), s_gate.binding(2), w_up.binding(3), s_up.binding(4), out_f32.binding(5) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 6)},
+        );
+    }
+
+    /// Encodes single-dispatch Stacked HINT8 pre-rotated GEMV across 2, 3, or 4 stacked matrices
+    /// (`[gate; up]`, `[q; k; v]`, or `[qkv; z; a; b]`) from one contiguous stacked bank.
+    pub fn encodeGemvHint8PreRotatedStacked(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_stacked: BufferSlice,
+        s_stacked: BufferSlice,
+        out0: BufferSlice,
+        out1: ?BufferSlice,
+        out2: ?BufferSlice,
+        out3: ?BufferSlice,
+        m: usize,
+        k: usize,
+        num_slices: usize,
+        slice_rows: [4]usize,
+        scale_elem_offsets: [4]usize,
+        contiguous_out: bool,
+    ) MetalError!void {
+        if (m == 0 or num_slices == 0 or num_slices > 4) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_prerotated_stacked_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        var total_n: usize = 0;
+        var rows_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        var sc_u32: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..num_slices) |i| {
+            rows_u32[i] = try checkedU32(slice_rows[i]);
+            sc_u32[i] = try checkedU32(scale_elem_offsets[i]);
+            total_n += slice_rows[i];
+        }
+        if (total_n == 0) return;
+
+        const params = StackedHint8Params{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .num_slices = try checkedU32(num_slices),
+            .slice_rows = rows_u32,
+            .scale_offsets = sc_u32,
+            .out_mode = if (contiguous_out) 1 else 0,
+        };
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(total_n), rows_per_tg);
+        const o1 = out1 orelse out0;
+        const o2 = out2 orelse out0;
+        const o3 = out3 orelse out0;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                w_stacked.binding(1),
+                s_stacked.binding(2),
+                out0.binding(3),
+                o1.binding(4),
+                o2.binding(5),
+                o3.binding(6),
+            },
+            &.{BytesBinding.fromValue(StackedHint8Params, &params, 7)},
+        );
+    }
+
+    /// Encodes inline-FWHT HINT8 GEMV (zero external scratch; accepts unrotated FP32 `x`).
+    pub fn encodeGemvHint8Inline(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_inline_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = if (bias != null) 1 else 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = 4;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), simd_groups * 2);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f32.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), out_f32.binding(4) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 5)},
+        );
+    }
+
+    /// Encodes inline-FWHT HINT8 GEMV accepting unrotated FP16 `x_f16` (zero external scratch).
+    pub fn encodeGemvHint8InlineF16In(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_inline_f16in_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = if (bias != null) 1 else 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = 4;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), simd_groups * 2);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f16.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), out_f32.binding(4) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 5)},
+        );
+    }
+
+    /// Encodes inline-FWHT HINT8 GEMV + fused residual add (zero external scratch).
+    pub fn encodeGemvHint8InlineAddResidual(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        residual: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_inline_add_residual_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = if (bias != null) 1 else 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = 4;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), simd_groups * 2);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f32.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), residual.binding(4), out_f32.binding(5) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 6)},
+        );
+    }
+
+    /// Encodes inline-FWHT HINT8 fused SwiGLU GEMV (zero external scratch).
+    pub fn encodeGemvHint8InlineSwiGlu(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        w_gate: BufferSlice,
+        s_gate: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.gemv_hint8_inline_swiglu_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = 0,
+            .seed = seed,
+        };
+        const simd_groups: u64 = 4;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), simd_groups * 2);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, @intCast(m), 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_f32.binding(0), w_gate.binding(1), s_gate.binding(2), w_up.binding(3), s_up.binding(4), out_f32.binding(5) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 6)},
+        );
+    }
+
+    /// Encodes Layout-C (cooperative `execution_simdgroups<8>`) W8A8 Block-256 NAX GEMM (`64x128`).
+    pub fn encodeMatmulI8W8A8HadamardB256LayoutC(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,
         x_i8: BufferSlice,
@@ -1244,6 +2066,68 @@ pub const Int8KernelLib = struct {
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
         const pipe = &(self.matmul_i8_w8a8_nax_b256_f32 orelse return error.Metal4Unavailable);
+        return encodeW8A8NaxGrid(pipe, 64, 128, 8, enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+    }
+
+    /// Encodes Layout-S (4 independent per-SG `32x64` tiles covering `64x128`, zero TG memory/barriers,
+    /// `8x8` L2 swizzle) native `int8_t x int8_t -> int32_t` W8A8 Block-256 NAX GEMM.
+    pub fn encodeMatmulI8W8A8HadamardB256LayoutS(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_w8a8_nax_b256_layouts_f32 orelse return error.Metal4Unavailable);
+        return encodeW8A8NaxGrid(pipe, 64, 128, 4, enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+    }
+
+    /// Encodes Narrow Split-K (`M = 2..63`, `16x64` tile, 4-SG Split-K) W8A8 Block-256 NAX GEMM.
+    pub fn encodeMatmulI8W8A8HadamardB256Narrow(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_w8a8_nax_b256_narrow_f32 orelse return error.Metal4Unavailable);
+        return encodeW8A8NaxGrid(pipe, 16, 64, 4, enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+    }
+
+    fn encodeW8A8NaxGrid(
+        pipe: *const Pipeline,
+        tile_m: u64,
+        tile_n: u64,
+        num_sgs: u64,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w == 0) return error.InvalidThreadgroupSize;
 
@@ -1257,14 +2141,14 @@ pub const Int8KernelLib = struct {
             .seed = default_hadamard_seed,
         };
 
-        const tg_grid_x: u64 = divCeilU64(@intCast(n), 128);
-        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), tile_n);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), tile_m);
         const bias_slice = bias orelse out_f32;
 
         try enc.dispatchThreadgroups(
             pipe,
             .{ tg_grid_x, tg_grid_y, 1 },
-            .{ simd_w * 8, 1, 1 },
+            .{ simd_w * num_sgs, 1, 1 },
             &.{
                 x_i8.binding(0),
                 x_scales.binding(1),
@@ -1277,9 +2161,163 @@ pub const Int8KernelLib = struct {
         );
     }
 
+    /// Auto-routing native W8A8 Block-256 NAX GEMM:
+    /// - `M < 64` -> Narrow Split-K (`16x64`, 4-SG Split-K)
+    /// - `M >= 64` -> Layout-S (`64x128`, 8 independent per-SG `16x64` tiles, zero per-block barriers)
+    pub fn encodeMatmulI8W8A8HadamardB256(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (m < 64 and self.matmul_i8_w8a8_nax_b256_narrow_f32 != null) {
+            return self.encodeMatmulI8W8A8HadamardB256Narrow(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+        }
+        if (self.matmul_i8_w8a8_nax_b256_layouts_f32 != null) {
+            return self.encodeMatmulI8W8A8HadamardB256LayoutS(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+        }
+        return self.encodeMatmulI8W8A8HadamardB256LayoutC(enc, x_i8, x_scales, w_i8, w_scales, bias, out_f32, m, n, k);
+    }
+
+    /// Encodes zero-scratch inline-FWHT W8A8 NAX GEMM (`FP32` input -> in-TG FWHT+i8 -> NAX `int8xint8->int32`).
+    pub fn encodeMatmulI8Hint8Inline(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_hint8_inline_f32 orelse return error.Metal4Unavailable);
+        return encodeHint8InlineNax(pipe, enc, x_f32, w_i8, w_scales, bias, out_f32, m, n, k, seed);
+    }
+
+    /// Encodes zero-scratch inline-FWHT W8A8 NAX GEMM (`FP16` input -> in-TG FWHT+i8 -> NAX `int8xint8->int32`).
+    pub fn encodeMatmulI8Hint8InlineF16In(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_hint8_inline_f16in_f32 orelse return error.Metal4Unavailable);
+        return encodeHint8InlineNax(pipe, enc, x_f16, w_i8, w_scales, bias, out_f32, m, n, k, seed);
+    }
+
+    fn encodeHint8InlineNax(
+        pipe: *const Pipeline,
+        enc: *ComputeEncoder,
+        x_in: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        seed: u32,
+    ) MetalError!void {
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = if (bias != null) 1 else 0,
+            .seed = seed,
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), 64);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 16);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * 4, 1, 1 },
+            &.{ x_in.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), out_f32.binding(4) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 5)},
+        );
+    }
+
+    /// Unified HINT8 matmul dispatcher (`M == 1` -> rotate + pre-rotated GEMV; `M in 2..63` -> Narrow
+    /// W8A8 NAX; `M >= 64` -> Layout-S W8A8 NAX). Falls back cleanly to zero-scratch inline kernels
+    /// when optional scratch slices are null.
+    pub fn encodeMatmulAny(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        x_rot_scratch: ?BufferSlice,
+        x_i8_scratch: ?BufferSlice,
+        x_scales_scratch: ?BufferSlice,
+        w: *const MetalW8A8HadamardMatrix,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+    ) MetalError!void {
+        if (m == 0 or w.rows == 0) return;
+        if (m == 1) {
+            if (x_rot_scratch) |xrot| {
+                try self.encodeRotateHint8B256(enc, x_f32, xrot, 1, w.cols, w.seed);
+                enc.memoryBarrier();
+                try self.encodeGemvHint8PreRotated(enc, xrot, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols);
+                return;
+            }
+            try self.encodeGemvHint8Inline(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols, w.seed);
+            return;
+        }
+        if (x_i8_scratch != null and x_scales_scratch != null and self.hasW8A8Nax()) {
+            try self.encodeFwhtQuantizeI8B256(enc, x_f32, x_i8_scratch.?, x_scales_scratch.?, m, w.cols, w.seed);
+            enc.memoryBarrier();
+            try self.encodeMatmulI8W8A8HadamardB256(
+                enc,
+                x_i8_scratch.?,
+                x_scales_scratch.?,
+                w.weightsSlice(),
+                w.scalesSlice(),
+                bias,
+                out_f32,
+                m,
+                w.rows,
+                w.cols,
+            );
+            return;
+        }
+        if (self.hasHint8InlineNax()) {
+            try self.encodeMatmulI8Hint8Inline(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, m, w.rows, w.cols, w.seed);
+            return;
+        }
+        try self.encodeGemvHint8Inline(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, m, w.rows, w.cols, w.seed);
+    }
+
     /// End-to-end W8A8 Block-Hadamard prefill linear dispatch:
     /// rotates & quantizes `x_f32 [m, w.cols]` into `x_i8_scratch` / `x_scales_scratch`, inserts a
-    /// buffer barrier, and executes native `int8_t x int8_t -> int32_t` NAX GEMM against `w`.
+    /// buffer barrier, and executes native `int8_t x int8_t -> int32_t` NAX GEMM against `w`
+    /// (auto-routing `M < 64` -> Narrow Split-K, `M >= 64` -> Layout-S).
     pub fn dispatchMatmulI8W8A8Hadamard(
         self: *const Int8KernelLib,
         enc: *ComputeEncoder,

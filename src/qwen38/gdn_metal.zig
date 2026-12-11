@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
+pub const hint8_weights = @import("hint8_weights.zig");
 
 const CoreError = core.CoreError;
 const MetalError = core.MetalError;
@@ -18,6 +19,8 @@ const Int8KernelLib = metal.int8_kernels.Int8KernelLib;
 const MetalQuantizedMatrixI8 = metal.int8_kernels.MetalQuantizedMatrixI8;
 const MetalW8A8HadamardMatrix = metal.int8_kernels.MetalW8A8HadamardMatrix;
 const KvPrecision = metal.KvPrecision;
+pub const StackedHint8Bank = hint8_weights.StackedHint8Bank;
+pub const Hint8LayerBanks = hint8_weights.Hint8LayerBanks;
 
 const Qwen38Config = config_mod.Qwen38Config;
 const Qwen38HostWeights = config_mod.Qwen38HostWeights;
@@ -57,8 +60,12 @@ pub const PartialRopeParams = extern struct {
     rotary_dim: u32,
     pos_offset: u32,
     rope_theta: f32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
+    yarn_factor: f32 = 1.0,
+    yarn_orig_max_pos: u32 = 262144,
+    yarn_beta_fast: f32 = 32.0,
+    yarn_beta_slow: f32 = 1.0,
+    log_theta_hi: f32 = 0.0,
+    log_theta_lo: f32 = 0.0,
 };
 
 pub const PartialRopeChunkedPrefixParams = extern struct {
@@ -167,10 +174,62 @@ pub const PackW8A8Params = extern struct {
     seed: u32,
 };
 
+pub const KvWriteParams = extern struct {
+    seq_len: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    pos_offset: u32,
+    max_seq: u32,
+    num_groups: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const BlockBoundsParams = extern struct {
+    start_block: u32,
+    num_blocks: u32,
+    block_size: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    max_seq: u32,
+    max_blocks: u32,
+    num_groups: u32,
+};
+
+pub const BlockSparseSelectParams = extern struct {
+    q_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    q_pos_offset: u32,
+    block_size: u32,
+    local_blocks: u32,
+    top_k: u32,
+    max_blocks: u32,
+    max_selected: u32,
+    tile_size: u32 = 1,
+    _pad1: u32 = 0,
+};
+
+pub const BlockSparseSdpaParams = extern struct {
+    q_len: u32,
+    kv_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    q_pos_offset: u32,
+    block_size: u32,
+    max_seq: u32,
+    max_selected: u32,
+    num_groups: u32,
+    scale: f32,
+    _pad0: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(GdnConvParams) == 16);
     std.debug.assert(@sizeOf(GdnStepParams) == 32);
-    std.debug.assert(@sizeOf(PartialRopeParams) == 32);
+    std.debug.assert(@sizeOf(PartialRopeParams) == 48);
     std.debug.assert(@sizeOf(PartialRopeChunkedPrefixParams) == 32);
     std.debug.assert(@sizeOf(SplitQGateParams) == 16);
     std.debug.assert(@sizeOf(GateElemParams) == 8);
@@ -183,6 +242,10 @@ comptime {
     std.debug.assert(@sizeOf(SdpaPrefillHd256Params) == 32);
     std.debug.assert(@sizeOf(TapHiddenCopyParams) == 32);
     std.debug.assert(@sizeOf(PackW8A8Params) == 16);
+    std.debug.assert(@sizeOf(KvWriteParams) == 32);
+    std.debug.assert(@sizeOf(BlockBoundsParams) == 32);
+    std.debug.assert(@sizeOf(BlockSparseSelectParams) == 48);
+    std.debug.assert(@sizeOf(BlockSparseSdpaParams) == 48);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -216,6 +279,21 @@ pub const Qwen38KernelLib = struct {
     copy_f32: Pipeline,
     pack_i8_to_w8a8_b256: Pipeline,
     silu_mul_fwht_i8_b256: Pipeline,
+    kv_write_f32: Pipeline,
+    kv_write_i8: Pipeline,
+    kv_write_q4: Pipeline,
+    update_block_bounds_f32: Pipeline,
+    update_block_bounds_i8: Pipeline,
+    update_block_bounds_q4: Pipeline,
+    block_sparse_score_decode: Pipeline,
+    block_sparse_score_prefill: Pipeline,
+    block_sparse_topk: Pipeline,
+    block_sparse_sdpa_decode_f32: Pipeline,
+    block_sparse_sdpa_decode_i8: Pipeline,
+    block_sparse_sdpa_decode_q4: Pipeline,
+    block_sparse_sdpa_prefill_f32: Pipeline,
+    block_sparse_sdpa_prefill_i8: Pipeline,
+    block_sparse_sdpa_prefill_q4: Pipeline,
 
     pub fn init(device: *Device) MetalError!Qwen38KernelLib {
         return initFromData(device, qwen38_gdn_metallib_bytes);
@@ -297,6 +375,51 @@ pub const Qwen38KernelLib = struct {
         var silu_mul_fwht_i8_b256 = try library.createPipeline("qwen38_silu_mul_fwht_i8_b256");
         errdefer silu_mul_fwht_i8_b256.deinit();
 
+        var kv_write_f32 = try library.createPipeline("qwen38_kv_write_f32");
+        errdefer kv_write_f32.deinit();
+
+        var kv_write_i8 = try library.createPipeline("qwen38_kv_write_i8");
+        errdefer kv_write_i8.deinit();
+
+        var kv_write_q4 = try library.createPipeline("qwen38_kv_write_q4");
+        errdefer kv_write_q4.deinit();
+
+        var update_block_bounds_f32 = try library.createPipeline("qwen38_update_block_bounds_f32");
+        errdefer update_block_bounds_f32.deinit();
+
+        var update_block_bounds_i8 = try library.createPipeline("qwen38_update_block_bounds_i8");
+        errdefer update_block_bounds_i8.deinit();
+
+        var update_block_bounds_q4 = try library.createPipeline("qwen38_update_block_bounds_q4");
+        errdefer update_block_bounds_q4.deinit();
+
+        var block_sparse_score_decode = try library.createPipeline("qwen38_block_sparse_score_decode");
+        errdefer block_sparse_score_decode.deinit();
+
+        var block_sparse_score_prefill = try library.createPipeline("qwen38_block_sparse_score_prefill");
+        errdefer block_sparse_score_prefill.deinit();
+
+        var block_sparse_topk = try library.createPipeline("qwen38_block_sparse_topk");
+        errdefer block_sparse_topk.deinit();
+
+        var block_sparse_sdpa_decode_f32 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_f32");
+        errdefer block_sparse_sdpa_decode_f32.deinit();
+
+        var block_sparse_sdpa_decode_i8 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_i8");
+        errdefer block_sparse_sdpa_decode_i8.deinit();
+
+        var block_sparse_sdpa_decode_q4 = try library.createPipeline("qwen38_block_sparse_sdpa_decode_q4");
+        errdefer block_sparse_sdpa_decode_q4.deinit();
+
+        var block_sparse_sdpa_prefill_f32 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_f32");
+        errdefer block_sparse_sdpa_prefill_f32.deinit();
+
+        var block_sparse_sdpa_prefill_i8 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_i8");
+        errdefer block_sparse_sdpa_prefill_i8.deinit();
+
+        var block_sparse_sdpa_prefill_q4 = try library.createPipeline("qwen38_block_sparse_sdpa_prefill_q4");
+        errdefer block_sparse_sdpa_prefill_q4.deinit();
+
         return .{
             .library = library,
             .gdn_conv1d_silu_f32 = gdn_conv1d_silu_f32,
@@ -323,10 +446,40 @@ pub const Qwen38KernelLib = struct {
             .copy_f32 = copy_f32,
             .pack_i8_to_w8a8_b256 = pack_i8_to_w8a8_b256,
             .silu_mul_fwht_i8_b256 = silu_mul_fwht_i8_b256,
+            .kv_write_f32 = kv_write_f32,
+            .kv_write_i8 = kv_write_i8,
+            .kv_write_q4 = kv_write_q4,
+            .update_block_bounds_f32 = update_block_bounds_f32,
+            .update_block_bounds_i8 = update_block_bounds_i8,
+            .update_block_bounds_q4 = update_block_bounds_q4,
+            .block_sparse_score_decode = block_sparse_score_decode,
+            .block_sparse_score_prefill = block_sparse_score_prefill,
+            .block_sparse_topk = block_sparse_topk,
+            .block_sparse_sdpa_decode_f32 = block_sparse_sdpa_decode_f32,
+            .block_sparse_sdpa_decode_i8 = block_sparse_sdpa_decode_i8,
+            .block_sparse_sdpa_decode_q4 = block_sparse_sdpa_decode_q4,
+            .block_sparse_sdpa_prefill_f32 = block_sparse_sdpa_prefill_f32,
+            .block_sparse_sdpa_prefill_i8 = block_sparse_sdpa_prefill_i8,
+            .block_sparse_sdpa_prefill_q4 = block_sparse_sdpa_prefill_q4,
         };
     }
 
     pub fn deinit(self: *Qwen38KernelLib) void {
+        self.block_sparse_sdpa_prefill_q4.deinit();
+        self.block_sparse_sdpa_prefill_i8.deinit();
+        self.block_sparse_sdpa_prefill_f32.deinit();
+        self.block_sparse_sdpa_decode_q4.deinit();
+        self.block_sparse_sdpa_decode_i8.deinit();
+        self.block_sparse_sdpa_decode_f32.deinit();
+        self.block_sparse_topk.deinit();
+        self.block_sparse_score_prefill.deinit();
+        self.block_sparse_score_decode.deinit();
+        self.update_block_bounds_q4.deinit();
+        self.update_block_bounds_i8.deinit();
+        self.update_block_bounds_f32.deinit();
+        self.kv_write_q4.deinit();
+        self.kv_write_i8.deinit();
+        self.kv_write_f32.deinit();
         self.silu_mul_fwht_i8_b256.deinit();
         self.pack_i8_to_w8a8_b256.deinit();
         self.copy_f32.deinit();
@@ -452,7 +605,28 @@ pub const Qwen38KernelLib = struct {
         pos_offset: usize,
         rope_theta: f32,
     ) MetalError!void {
+        return self.encodePartialRopeYarnInPlace(enc, data, seq_len, n_heads, head_dim, rotary_dim, pos_offset, rope_theta, 1.0, 262144, 32.0, 1.0);
+    }
+
+    pub fn encodePartialRopeYarnInPlace(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        rope_theta: f32,
+        yarn_factor: f32,
+        yarn_orig_max_pos: usize,
+        yarn_beta_fast: f32,
+        yarn_beta_slow: f32,
+    ) MetalError!void {
         if (seq_len == 0 or rotary_dim == 0) return;
+        const log_theta_f64: f64 = @log(@as(f64, rope_theta));
+        const log_theta_hi: f32 = @floatCast(log_theta_f64);
+        const log_theta_lo: f32 = @floatCast(log_theta_f64 - @as(f64, log_theta_hi));
         const params = PartialRopeParams{
             .seq_len = try checkedU32(seq_len),
             .n_heads = try checkedU32(n_heads),
@@ -460,6 +634,12 @@ pub const Qwen38KernelLib = struct {
             .rotary_dim = try checkedU32(rotary_dim),
             .pos_offset = try checkedU32(pos_offset),
             .rope_theta = rope_theta,
+            .yarn_factor = yarn_factor,
+            .yarn_orig_max_pos = try checkedU32(yarn_orig_max_pos),
+            .yarn_beta_fast = yarn_beta_fast,
+            .yarn_beta_slow = yarn_beta_slow,
+            .log_theta_hi = log_theta_hi,
+            .log_theta_lo = log_theta_lo,
         };
         const half_rot: u64 = @intCast(rotary_dim / 2);
         const tg_x: u64 = @min(half_rot, @as(u64, 64));
@@ -1103,6 +1283,600 @@ pub const Qwen38KernelLib = struct {
             &.{BytesBinding.fromValue(PackW8A8Params, &params, 4)},
         );
     }
+
+    pub fn encodeKvWriteF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = KvWriteParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .max_seq = try checkedU32(max_seq),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_kv_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.kv_write_f32,
+            .{ @intCast(head_dim), @intCast(n_kv_heads), @intCast(seq_len) },
+            .{ tg_x, tg_y, 1 },
+            &.{ k_in.binding(0), v_in.binding(1), k_fine.binding(2), v_fine.binding(3) },
+            &.{BytesBinding.fromValue(KvWriteParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeKvWriteI8(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const params = KvWriteParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .max_seq = try checkedU32(max_seq),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+        };
+        try enc.dispatchThreadgroups(
+            &self.kv_write_i8,
+            .{ @intCast(n_kv_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                k_in.binding(0),
+                v_in.binding(1),
+                k_fine.binding(2),
+                v_fine.binding(3),
+                k_scales.binding(4),
+                v_scales.binding(5),
+            },
+            &.{BytesBinding.fromValue(KvWriteParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeKvWriteQ4(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        max_seq: usize,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const num_groups = (head_dim + 31) / 32;
+        const params = KvWriteParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .max_seq = try checkedU32(max_seq),
+            .num_groups = try checkedU32(num_groups),
+        };
+        try enc.dispatchThreadgroups(
+            &self.kv_write_q4,
+            .{ @intCast(num_groups), @intCast(n_kv_heads), @intCast(seq_len) },
+            .{ 32, 1, 1 },
+            &.{ k_in.binding(0), v_in.binding(1), k_fine.binding(2), v_fine.binding(3) },
+            &.{BytesBinding.fromValue(KvWriteParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeUpdateBlockBoundsF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        k_fine: BufferSlice,
+        k_bounds: BufferSlice,
+        start_block: usize,
+        num_blocks: usize,
+        block_size: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_blocks: usize,
+    ) MetalError!void {
+        if (num_blocks == 0) return;
+        const params = BlockBoundsParams{
+            .start_block = try checkedU32(start_block),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_size = try checkedU32(block_size),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .max_seq = try checkedU32(max_seq),
+            .max_blocks = try checkedU32(max_blocks),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(num_blocks)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.update_block_bounds_f32,
+            .{ @intCast(head_dim), @intCast(num_blocks), @intCast(n_kv_heads) },
+            .{ tg_x, tg_y, 1 },
+            &.{ k_fine.binding(0), k_bounds.binding(1) },
+            &.{BytesBinding.fromValue(BlockBoundsParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeUpdateBlockBoundsI8(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        k_fine: BufferSlice,
+        k_scales: BufferSlice,
+        k_bounds: BufferSlice,
+        start_block: usize,
+        num_blocks: usize,
+        block_size: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_blocks: usize,
+    ) MetalError!void {
+        if (num_blocks == 0) return;
+        const params = BlockBoundsParams{
+            .start_block = try checkedU32(start_block),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_size = try checkedU32(block_size),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .max_seq = try checkedU32(max_seq),
+            .max_blocks = try checkedU32(max_blocks),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(num_blocks)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.update_block_bounds_i8,
+            .{ @intCast(head_dim), @intCast(num_blocks), @intCast(n_kv_heads) },
+            .{ tg_x, tg_y, 1 },
+            &.{ k_fine.binding(0), k_scales.binding(1), k_bounds.binding(2) },
+            &.{BytesBinding.fromValue(BlockBoundsParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeUpdateBlockBoundsQ4(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        k_fine: BufferSlice,
+        k_bounds: BufferSlice,
+        start_block: usize,
+        num_blocks: usize,
+        block_size: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq: usize,
+        max_blocks: usize,
+    ) MetalError!void {
+        if (num_blocks == 0) return;
+        const params = BlockBoundsParams{
+            .start_block = try checkedU32(start_block),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_size = try checkedU32(block_size),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .max_seq = try checkedU32(max_seq),
+            .max_blocks = try checkedU32(max_blocks),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(num_blocks)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.update_block_bounds_q4,
+            .{ @intCast(head_dim), @intCast(num_blocks), @intCast(n_kv_heads) },
+            .{ tg_x, tg_y, 1 },
+            &.{ k_fine.binding(0), k_bounds.binding(1) },
+            &.{BytesBinding.fromValue(BlockBoundsParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeBlockSparseSelectDecode(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_bounds: BufferSlice,
+        block_scores: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        q_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        local_blocks: usize,
+        top_k: usize,
+        max_blocks: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or block_size == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = BlockSparseSelectParams{
+            .q_len = try checkedU32(q_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .local_blocks = try checkedU32(local_blocks),
+            .top_k = try checkedU32(top_k),
+            .max_blocks = try checkedU32(max_blocks),
+            .max_selected = try checkedU32(max_selected),
+            .tile_size = 1,
+        };
+        const last_blk = (q_pos_offset + q_len - 1) / block_size;
+        const local_start_max = last_blk -| local_blocks;
+        const max_cand = local_start_max -| 1;
+        const eff_top_k = @min(top_k, @as(usize, 64));
+        if (eff_top_k > 0 and max_cand > eff_top_k) {
+            const blk_groups: u64 = (@as(u64, @intCast(max_cand)) + 15) / 16;
+            try enc.dispatchThreadgroups(
+                &self.block_sparse_score_decode,
+                .{ blk_groups, @intCast(n_kv_heads), @intCast(q_len) },
+                .{ 128, 1, 1 },
+                &.{ q.binding(0), k_bounds.binding(1), block_scores.binding(2) },
+                &.{BytesBinding.fromValue(BlockSparseSelectParams, &params, 3)},
+            );
+            enc.memoryBarrier();
+        }
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_topk,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 256, 1, 1 },
+            &.{ block_scores.binding(0), selected_blocks.binding(1), num_selected.binding(2) },
+            &.{BytesBinding.fromValue(BlockSparseSelectParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeBlockSparseSelectPrefill(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_bounds: BufferSlice,
+        block_scores: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        q_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        local_blocks: usize,
+        top_k: usize,
+        max_blocks: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or head_dim > 256 or block_size == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = BlockSparseSelectParams{
+            .q_len = try checkedU32(q_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .local_blocks = try checkedU32(local_blocks),
+            .top_k = try checkedU32(top_k),
+            .max_blocks = try checkedU32(max_blocks),
+            .max_selected = try checkedU32(max_selected),
+            .tile_size = 16,
+        };
+        const q_tiles_usize: usize = (q_len + 15) / 16;
+        const q_tiles: u64 = @intCast(q_tiles_usize);
+        const last_tile_first_pos = q_pos_offset + (q_tiles_usize - 1) * 16;
+        const first_blk_last = last_tile_first_pos / block_size;
+        const local_start_max = first_blk_last -| local_blocks;
+        const max_cand = local_start_max -| 1;
+        const eff_top_k = @min(top_k, @as(usize, 64));
+        if (eff_top_k > 0 and max_cand > eff_top_k) {
+            const blk_groups: u64 = (@as(u64, @intCast(max_cand)) + 31) / 32;
+            const q_tile_groups: u64 = (q_tiles + 3) / 4;
+            try enc.dispatchThreadgroups(
+                &self.block_sparse_score_prefill,
+                .{ blk_groups, @intCast(n_kv_heads), q_tile_groups },
+                .{ 128, 1, 1 },
+                &.{ q.binding(0), k_bounds.binding(1), block_scores.binding(2) },
+                &.{BytesBinding.fromValue(BlockSparseSelectParams, &params, 3)},
+            );
+            enc.memoryBarrier();
+        }
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_topk,
+            .{ @intCast(n_heads), q_tiles, 1 },
+            .{ 256, 1, 1 },
+            &.{ block_scores.binding(0), selected_blocks.binding(1), num_selected.binding(2) },
+            &.{BytesBinding.fromValue(BlockSparseSelectParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeBlockSparseSdpaDecodeF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = try checkedU32(max_selected),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_sdpa_decode_f32,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 256, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), selected_blocks.binding(3), num_selected.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeBlockSparseSdpaDecodeI8(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = try checkedU32(max_selected),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_sdpa_decode_i8,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 256, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), selected_blocks.binding(5), num_selected.binding(6), out.binding(7) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 8)},
+        );
+    }
+
+    pub fn encodeBlockSparseSdpaDecodeQ4(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = try checkedU32(max_selected),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_sdpa_decode_q4,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 256, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), selected_blocks.binding(3), num_selected.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeBlockSparseSdpaPrefillF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = try checkedU32(max_selected),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_sdpa_prefill_f32,
+            .{ @intCast(n_heads), q_tiles, 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), selected_blocks.binding(3), num_selected.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeBlockSparseSdpaPrefillI8(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = try checkedU32(max_selected),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_sdpa_prefill_i8,
+            .{ @intCast(n_heads), q_tiles, 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), selected_blocks.binding(5), num_selected.binding(6), out.binding(7) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 8)},
+        );
+    }
+
+    pub fn encodeBlockSparseSdpaPrefillQ4(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        selected_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        block_size: usize,
+        max_seq: usize,
+        max_selected: usize,
+    ) MetalError!void {
+        if (q_len == 0) return;
+        const params = BlockSparseSdpaParams{
+            .q_len = try checkedU32(q_len),
+            .kv_len = try checkedU32(kv_len),
+            .n_heads = try checkedU32(n_heads),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .q_pos_offset = try checkedU32(q_pos_offset),
+            .block_size = try checkedU32(block_size),
+            .max_seq = try checkedU32(max_seq),
+            .max_selected = try checkedU32(max_selected),
+            .num_groups = try checkedU32((head_dim + 31) / 32),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        try enc.dispatchThreadgroups(
+            &self.block_sparse_sdpa_prefill_q4,
+            .{ @intCast(n_heads), q_tiles, 1 },
+            .{ 128, 1, 1 },
+            &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), selected_blocks.binding(3), num_selected.binding(4), out.binding(5) },
+            &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 6)},
+        );
+    }
 };
 
 // ============================================================================
@@ -1171,7 +1945,7 @@ pub const MetalLinearWeight = union(WeightPrecision) {
     pub fn byteLen(self: *const MetalLinearWeight) usize {
         return switch (self.*) {
             .f32 => |*b| @intCast(b.logical_bytes),
-            .i8 => |*q| @intCast(q.weights.logical_bytes + q.scales.logical_bytes),
+            .i8 => |*q| q.byteLen(),
         };
     }
 };
@@ -1231,6 +2005,30 @@ pub fn encodeLinearDispatch(
         },
         .i8 => |*qw| {
             const ik = int8_kernels orelse return error.Metal4Unavailable;
+            if (qw.is_hint8) {
+                if (m == 1) {
+                    if (x_f16) |xf16| {
+                        try ik.encodeGemvHint8InlineF16In(enc, xf16, qw.weightsSlice(), qw.scalesSlice(), null, out, 1, n, k, qw.hint8_seed);
+                    } else {
+                        try ik.encodeGemvHint8Inline(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, out, 1, n, k, qw.hint8_seed);
+                    }
+                    return;
+                }
+                if (x_f16) |xf16| {
+                    if (ik.hasHint8InlineNax()) {
+                        try ik.encodeMatmulI8Hint8InlineF16In(enc, xf16, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k, qw.hint8_seed);
+                    } else {
+                        try ik.encodeGemvHint8InlineF16In(enc, xf16, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k, qw.hint8_seed);
+                    }
+                    return;
+                }
+                if (ik.hasHint8InlineNax()) {
+                    try ik.encodeMatmulI8Hint8Inline(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k, qw.hint8_seed);
+                } else {
+                    try ik.encodeGemvHint8Inline(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k, qw.hint8_seed);
+                }
+                return;
+            }
             if (m >= Int8KernelLib.nax_f16_min_m and ik.hasNaxF16()) {
                 if (x_f16) |xf16| {
                     try ik.encodeMatmulNaxPerRowF16(enc, xf16, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k);
@@ -1246,6 +2044,86 @@ pub fn encodeLinearDispatch(
             try ik.encodeLinearPerRow(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, out, m, n, k);
         },
     }
+}
+
+/// Unified linear dispatcher with optional HINT8 scratch (`x_rot` for M=1 decode, `x_i8`/`x_scales`
+/// for M=2..63 Narrow W8A8 NAX and M>=64 Layout-S W8A8 NAX). Falls back cleanly to `encodeLinearDispatch`
+/// for `.f32` or non-256-aligned per-row `.i8` weights.
+pub fn encodeLinearAny(
+    photon_kernels: *const PhotonKernelLib,
+    qwen38_kernels: ?*const Qwen38KernelLib,
+    int8_kernels: ?*const Int8KernelLib,
+    enc: *ComputeEncoder,
+    x: BufferSlice,
+    x_f16: ?BufferSlice,
+    x_rot_scratch: ?BufferSlice,
+    x_i8_scratch: ?BufferSlice,
+    x_scales_scratch: ?BufferSlice,
+    w: *const MetalLinearWeight,
+    out: BufferSlice,
+    m: usize,
+    n: usize,
+    k: usize,
+) MetalError!void {
+    if (w.* == .i8 and w.i8.is_hint8) {
+        const ik = int8_kernels orelse return error.Metal4Unavailable;
+        return ik.encodeLinearAny(enc, x, x_rot_scratch, x_i8_scratch, x_scales_scratch, &w.i8, null, out, m);
+    }
+    return encodeLinearDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, x, x_f16, w, out, m, n, k);
+}
+
+/// Single-dispatch stacked GDN input projections (`[in_proj_qkv; z; a; b]`) from pre-rotated `x_rot`.
+pub fn encodeGdnInStacked(
+    int8_kernels: *const Int8KernelLib,
+    enc: *ComputeEncoder,
+    x_rot: BufferSlice,
+    bank: *const StackedHint8Bank,
+    qkv_dst: BufferSlice,
+    z_dst: BufferSlice,
+    a_dst: BufferSlice,
+    b_dst: BufferSlice,
+    m: usize,
+) MetalError!void {
+    try bank.encodePreRotatedStacked(int8_kernels, enc, x_rot, qkv_dst, z_dst, a_dst, b_dst, m, false);
+}
+
+/// Single-dispatch stacked Full-Attention QKV projections (`[q_proj; k_proj; v_proj]`) from pre-rotated `x_rot`.
+pub fn encodeQkvStacked(
+    int8_kernels: *const Int8KernelLib,
+    enc: *ComputeEncoder,
+    x_rot: BufferSlice,
+    bank: *const StackedHint8Bank,
+    q_dst: BufferSlice,
+    k_dst: BufferSlice,
+    v_dst: BufferSlice,
+    m: usize,
+) MetalError!void {
+    try bank.encodePreRotatedStacked(int8_kernels, enc, x_rot, q_dst, k_dst, v_dst, null, m, false);
+}
+
+/// Single-dispatch stacked MLP `[gate; up]` projections into separate buffers from pre-rotated `x_rot`.
+pub fn encodeGateUpStacked(
+    int8_kernels: *const Int8KernelLib,
+    enc: *ComputeEncoder,
+    x_rot: BufferSlice,
+    bank: *const StackedHint8Bank,
+    gate_dst: BufferSlice,
+    up_dst: BufferSlice,
+    m: usize,
+) MetalError!void {
+    try bank.encodePreRotatedStacked(int8_kernels, enc, x_rot, gate_dst, up_dst, null, null, m, false);
+}
+
+/// Single-dispatch fused SwiGLU on stacked `[gate; up]` HINT8 bank from pre-rotated `x_rot`.
+pub fn encodeGateUpSwiGluStacked(
+    int8_kernels: *const Int8KernelLib,
+    enc: *ComputeEncoder,
+    x_rot: BufferSlice,
+    bank: *const StackedHint8Bank,
+    out_dst: BufferSlice,
+    m: usize,
+) MetalError!void {
+    try bank.encodePreRotatedSwiGlu(int8_kernels, enc, x_rot, out_dst, m);
 }
 
 pub fn encodeLinearAddResidualDispatch(
@@ -1266,6 +2144,10 @@ pub fn encodeLinearAddResidualDispatch(
     if (m == 1 and w.* == .i8) {
         const ik = int8_kernels orelse return error.Metal4Unavailable;
         const qw = &w.i8;
+        if (qw.is_hint8) {
+            try ik.encodeGemvHint8InlineAddResidual(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, residual, out, 1, n, k, qw.hint8_seed);
+            return;
+        }
         try ik.encodeMatvecPerRowAddResidual(enc, x, qw.weightsSlice(), qw.scalesSlice(), null, residual, out, 1, n, k);
         return;
     }
@@ -1296,18 +2178,34 @@ pub fn encodeSwiGluMlp(
 ) MetalError!void {
     if (m == 1 and w_gate.* == .i8 and w_up.* == .i8) {
         const ik = int8_kernels orelse return error.Metal4Unavailable;
-        try ik.encodeMatvecSwiGlu(
-            enc,
-            normed,
-            w_gate.i8.weightsSlice(),
-            w_gate.i8.scalesSlice(),
-            w_up.i8.weightsSlice(),
-            w_up.i8.scalesSlice(),
-            ffn_gate,
-            1,
-            ff,
-            d,
-        );
+        if (w_gate.i8.is_hint8 and w_up.i8.is_hint8) {
+            try ik.encodeGemvHint8InlineSwiGlu(
+                enc,
+                normed,
+                w_gate.i8.weightsSlice(),
+                w_gate.i8.scalesSlice(),
+                w_up.i8.weightsSlice(),
+                w_up.i8.scalesSlice(),
+                ffn_gate,
+                1,
+                ff,
+                d,
+                w_gate.i8.hint8_seed,
+            );
+        } else {
+            try ik.encodeMatvecSwiGlu(
+                enc,
+                normed,
+                w_gate.i8.weightsSlice(),
+                w_gate.i8.scalesSlice(),
+                w_up.i8.weightsSlice(),
+                w_up.i8.scalesSlice(),
+                ffn_gate,
+                1,
+                ff,
+                d,
+            );
+        }
         enc.memoryBarrier();
         try encodeLinearAddResidualDispatch(photon_kernels, qwen38_kernels, int8_kernels, enc, ffn_gate, null, w_down, residual, sub_out, out, 1, d, ff);
         return;
@@ -1494,131 +2392,232 @@ pub const MetalW8A8LayerWeights = union(config_mod.LayerType) {
     }
 };
 
-/// On-GPU packed W8A8 Block-Hadamard (`b = 256`) linear weights for 91-99 TOP/s native INT8 NAX prefill.
-/// Built directly from existing per-row `i8` GPU weights in ~150 ms with zero `.q38p` format change!
+/// Unified single-store HINT8 (`I8-H256-B256F`) weight store with stacked decode banks
+/// (`[qkv; z; a; b]`, `[q; k; v]`, `[gate; up]`). Replaces and releases original per-row `.i8`
+/// layer buffers in-place (cutting 27B GPU weight RAM in half from ~52 GiB -> ~27 GiB) while
+/// preserving non-owning views in both `layers` (`MetalW8A8LayerWeights`) and `Qwen38MetalWeights.layers`.
 pub const Qwen38W8A8PrefillWeights = struct {
     allocator: std.mem.Allocator,
+    banks: []Hint8LayerBanks,
     layers: []MetalW8A8LayerWeights,
 
-    fn allocAndEncodePack(
-        device: *Device,
-        qwen38_kernels: *const Qwen38KernelLib,
-        enc: *ComputeEncoder,
-        src: *const MetalLinearWeight,
-    ) MetalRuntimeError!MetalW8A8HadamardMatrix {
-        if (src.* != .i8) return error.InvalidConfig;
-        const qw = &src.i8;
+    fn validateLinearForHint8(w: *const MetalLinearWeight) MetalRuntimeError!void {
+        if (w.* != .i8) return error.InvalidConfig;
+        const qw = &w.i8;
         const b = metal.int8_kernels.w8a8_hadamard_block_size;
-        if (qw.cols == 0 or (qw.cols % b) != 0) return error.InvalidConfig;
-        const num_blocks = qw.cols / b;
-        var out_w = try device.allocPrivate(qw.rows * qw.cols * @sizeOf(i8));
-        errdefer out_w.deinit();
-        var out_s = try device.allocPrivate(num_blocks * qw.rows * @sizeOf(f32));
-        errdefer out_s.deinit();
-        const seed = metal.int8_kernels.default_hadamard_seed;
-        try qwen38_kernels.encodePackI8ToW8A8B256(
-            enc,
-            qw.weightsSlice(),
-            qw.scalesSlice(),
-            BufferSlice.whole(&out_w),
-            BufferSlice.whole(&out_s),
-            qw.rows,
-            qw.cols,
-            seed,
-        );
-        return .{
-            .weights = out_w,
-            .scales = out_s,
-            .rows = qw.rows,
-            .cols = qw.cols,
-            .num_blocks = num_blocks,
-            .seed = seed,
-        };
+        if (qw.is_hint8 or qw.rows == 0 or qw.cols == 0 or (qw.cols % b) != 0) {
+            return error.InvalidConfig;
+        }
     }
 
-    pub fn buildFromI8(
+    fn validateAllLayers(src_layers: []const MetalLayerWeights) MetalRuntimeError!void {
+        for (src_layers) |*sl| {
+            switch (sl.*) {
+                .linear_attention => |*w| {
+                    try validateLinearForHint8(&w.in_proj_qkv);
+                    try validateLinearForHint8(&w.in_proj_z);
+                    try validateLinearForHint8(&w.in_proj_a);
+                    try validateLinearForHint8(&w.in_proj_b);
+                    try validateLinearForHint8(&w.out_proj);
+                    try validateLinearForHint8(&w.mlp_gate);
+                    try validateLinearForHint8(&w.mlp_up);
+                    try validateLinearForHint8(&w.mlp_down);
+                },
+                .full_attention => |*w| {
+                    try validateLinearForHint8(&w.q_proj);
+                    try validateLinearForHint8(&w.k_proj);
+                    try validateLinearForHint8(&w.v_proj);
+                    try validateLinearForHint8(&w.o_proj);
+                    try validateLinearForHint8(&w.mlp_gate);
+                    try validateLinearForHint8(&w.mlp_up);
+                    try validateLinearForHint8(&w.mlp_down);
+                },
+            }
+        }
+    }
+
+    /// Packs all layers in 4-layer batches into unified stacked HINT8 banks, immediately releasing
+    /// the original per-row `.i8` weight & scale buffers in `src_layers` after each batch commits
+    /// (keeping peak VRAM overhead minimal and final VRAM at 1x!).
+    /// Destructive on mid-batch error: `deinit()` remains leak/double-free safe, but the caller
+    /// must discard `src_layers` rather than continuing inference after a failed conversion.
+    pub fn buildAndReplaceInPlace(
         allocator: std.mem.Allocator,
         device: *Device,
         qwen38_kernels: *const Qwen38KernelLib,
-        src_layers: []const MetalLayerWeights,
+        src_layers: []MetalLayerWeights,
     ) MetalRuntimeError!Qwen38W8A8PrefillWeights {
+        try validateAllLayers(src_layers);
+
+        const banks = try allocator.alloc(Hint8LayerBanks, src_layers.len);
+        errdefer allocator.free(banks);
         const layers = try allocator.alloc(MetalW8A8LayerWeights, src_layers.len);
+        errdefer allocator.free(layers);
+
         var built: usize = 0;
         errdefer {
-            for (layers[0..built]) |*l| l.deinit();
-            allocator.free(layers);
+            for (banks[0..built]) |*b| b.deinit();
         }
 
-        var cmd = try device.beginCommandBuffer();
-        defer cmd.deinit();
-        var enc = try cmd.beginComputeEncoder();
-        errdefer enc.end();
+        const seed = metal.int8_kernels.default_hadamard_seed;
+        const batch_layers: usize = 4;
+        var batch_start: usize = 0;
+        while (batch_start < src_layers.len) {
+            const batch_end = @min(batch_start + batch_layers, src_layers.len);
 
-        for (src_layers, 0..) |*sl, li| {
-            switch (sl.*) {
-                .linear_attention => |*w| {
-                    var in_qkv = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.in_proj_qkv);
-                    errdefer in_qkv.deinit();
-                    var in_z = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.in_proj_z);
-                    errdefer in_z.deinit();
-                    var in_a = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.in_proj_a);
-                    errdefer in_a.deinit();
-                    var in_b = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.in_proj_b);
-                    errdefer in_b.deinit();
-                    var out_p = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.out_proj);
-                    errdefer out_p.deinit();
-                    var mg = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.mlp_gate);
-                    errdefer mg.deinit();
-                    var mu = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.mlp_up);
-                    errdefer mu.deinit();
-                    const md = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.mlp_down);
-                    layers[li] = .{ .linear_attention = .{
-                        .in_proj_qkv = in_qkv,
-                        .in_proj_z = in_z,
-                        .in_proj_a = in_a,
-                        .in_proj_b = in_b,
-                        .out_proj = out_p,
-                        .mlp_gate = mg,
-                        .mlp_up = mu,
-                        .mlp_down = md,
-                    } };
-                },
-                .full_attention => |*w| {
-                    var qp = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.q_proj);
-                    errdefer qp.deinit();
-                    var kp = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.k_proj);
-                    errdefer kp.deinit();
-                    var vp = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.v_proj);
-                    errdefer vp.deinit();
-                    var op = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.o_proj);
-                    errdefer op.deinit();
-                    var mg = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.mlp_gate);
-                    errdefer mg.deinit();
-                    var mu = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.mlp_up);
-                    errdefer mu.deinit();
-                    const md = try allocAndEncodePack(device, qwen38_kernels, &enc, &w.mlp_down);
-                    layers[li] = .{ .full_attention = .{
-                        .q_proj = qp,
-                        .k_proj = kp,
-                        .v_proj = vp,
-                        .o_proj = op,
-                        .mlp_gate = mg,
-                        .mlp_up = mu,
-                        .mlp_down = md,
-                    } };
-                },
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoder();
+            errdefer enc.end();
+
+            for (batch_start..batch_end) |li| {
+                switch (src_layers[li]) {
+                    .linear_attention => |*w| {
+                        var in_bank = try StackedHint8Bank.allocAndEncodePackFromI8(
+                            device,
+                            qwen38_kernels,
+                            &enc,
+                            &.{ &w.in_proj_qkv.i8, &w.in_proj_z.i8, &w.in_proj_a.i8, &w.in_proj_b.i8 },
+                            seed,
+                        );
+                        errdefer in_bank.deinit();
+                        var out_p = try hint8_weights.allocAndEncodePackSingleFromI8(device, qwen38_kernels, &enc, &w.out_proj.i8, seed);
+                        errdefer out_p.deinit();
+                        var mlp_gu = try StackedHint8Bank.allocAndEncodePackFromI8(
+                            device,
+                            qwen38_kernels,
+                            &enc,
+                            &.{ &w.mlp_gate.i8, &w.mlp_up.i8 },
+                            seed,
+                        );
+                        errdefer mlp_gu.deinit();
+                        const mlp_d = try hint8_weights.allocAndEncodePackSingleFromI8(device, qwen38_kernels, &enc, &w.mlp_down.i8, seed);
+
+                        banks[li] = .{ .linear_attention = .{
+                            .in_proj_bank = in_bank,
+                            .out_proj = out_p,
+                            .mlp_gate_up_bank = mlp_gu,
+                            .mlp_down = mlp_d,
+                        } };
+                    },
+                    .full_attention => |*w| {
+                        var qkv_bank = try StackedHint8Bank.allocAndEncodePackFromI8(
+                            device,
+                            qwen38_kernels,
+                            &enc,
+                            &.{ &w.q_proj.i8, &w.k_proj.i8, &w.v_proj.i8 },
+                            seed,
+                        );
+                        errdefer qkv_bank.deinit();
+                        var o_p = try hint8_weights.allocAndEncodePackSingleFromI8(device, qwen38_kernels, &enc, &w.o_proj.i8, seed);
+                        errdefer o_p.deinit();
+                        var mlp_gu = try StackedHint8Bank.allocAndEncodePackFromI8(
+                            device,
+                            qwen38_kernels,
+                            &enc,
+                            &.{ &w.mlp_gate.i8, &w.mlp_up.i8 },
+                            seed,
+                        );
+                        errdefer mlp_gu.deinit();
+                        const mlp_d = try hint8_weights.allocAndEncodePackSingleFromI8(device, qwen38_kernels, &enc, &w.mlp_down.i8, seed);
+
+                        banks[li] = .{ .full_attention = .{
+                            .qkv_bank = qkv_bank,
+                            .o_proj = o_p,
+                            .mlp_gate_up_bank = mlp_gu,
+                            .mlp_down = mlp_d,
+                        } };
+                    },
+                }
+                built += 1;
             }
-            built += 1;
+
+            enc.end();
+            _ = try cmd.commitAndWait(null, "qwen38_pack_hint8_unified");
+
+            // GPU packing for this batch is complete: release original per-row `.i8` buffers
+            // immediately and bind non-owning HINT8 views into both `src_layers` and `layers`.
+            for (batch_start..batch_end) |li| {
+                switch (src_layers[li]) {
+                    .linear_attention => |*w| {
+                        const b = &banks[li].linear_attention;
+                        w.in_proj_qkv.deinit();
+                        w.in_proj_z.deinit();
+                        w.in_proj_a.deinit();
+                        w.in_proj_b.deinit();
+                        w.out_proj.deinit();
+                        w.mlp_gate.deinit();
+                        w.mlp_up.deinit();
+                        w.mlp_down.deinit();
+
+                        w.in_proj_qkv = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(0) };
+                        w.in_proj_z = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(1) };
+                        w.in_proj_a = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(2) };
+                        w.in_proj_b = .{ .i8 = b.in_proj_bank.sliceAsQuantizedI8(3) };
+                        w.out_proj = .{ .i8 = b.out_proj.asHint8QuantizedView() };
+                        w.mlp_gate = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(0) };
+                        w.mlp_up = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(1) };
+                        w.mlp_down = .{ .i8 = b.mlp_down.asHint8QuantizedView() };
+
+                        layers[li] = .{ .linear_attention = .{
+                            .in_proj_qkv = b.in_proj_bank.sliceAsW8A8(0),
+                            .in_proj_z = b.in_proj_bank.sliceAsW8A8(1),
+                            .in_proj_a = b.in_proj_bank.sliceAsW8A8(2),
+                            .in_proj_b = b.in_proj_bank.sliceAsW8A8(3),
+                            .out_proj = b.out_proj.borrowView(),
+                            .mlp_gate = b.mlp_gate_up_bank.sliceAsW8A8(0),
+                            .mlp_up = b.mlp_gate_up_bank.sliceAsW8A8(1),
+                            .mlp_down = b.mlp_down.borrowView(),
+                        } };
+                    },
+                    .full_attention => |*w| {
+                        const b = &banks[li].full_attention;
+                        w.q_proj.deinit();
+                        w.k_proj.deinit();
+                        w.v_proj.deinit();
+                        w.o_proj.deinit();
+                        w.mlp_gate.deinit();
+                        w.mlp_up.deinit();
+                        w.mlp_down.deinit();
+
+                        w.q_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(0) };
+                        w.k_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(1) };
+                        w.v_proj = .{ .i8 = b.qkv_bank.sliceAsQuantizedI8(2) };
+                        w.o_proj = .{ .i8 = b.o_proj.asHint8QuantizedView() };
+                        w.mlp_gate = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(0) };
+                        w.mlp_up = .{ .i8 = b.mlp_gate_up_bank.sliceAsQuantizedI8(1) };
+                        w.mlp_down = .{ .i8 = b.mlp_down.asHint8QuantizedView() };
+
+                        layers[li] = .{ .full_attention = .{
+                            .q_proj = b.qkv_bank.sliceAsW8A8(0),
+                            .k_proj = b.qkv_bank.sliceAsW8A8(1),
+                            .v_proj = b.qkv_bank.sliceAsW8A8(2),
+                            .o_proj = b.o_proj.borrowView(),
+                            .mlp_gate = b.mlp_gate_up_bank.sliceAsW8A8(0),
+                            .mlp_up = b.mlp_gate_up_bank.sliceAsW8A8(1),
+                            .mlp_down = b.mlp_down.borrowView(),
+                        } };
+                    },
+                }
+            }
+
+            batch_start = batch_end;
         }
 
-        enc.end();
-        _ = try cmd.commitAndWait(null, "qwen38_pack_w8a8_prefill");
-        return .{ .allocator = allocator, .layers = layers };
+        return .{ .allocator = allocator, .banks = banks, .layers = layers };
+    }
+
+    pub fn byteLen(self: *const Qwen38W8A8PrefillWeights) usize {
+        var total: usize = 0;
+        for (self.banks) |*b| total += b.byteLen();
+        return total;
     }
 
     pub fn deinit(self: *Qwen38W8A8PrefillWeights) void {
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
+        for (self.banks) |*b| b.deinit();
+        self.allocator.free(self.banks);
     }
 };
 
@@ -1633,8 +2632,9 @@ pub const Qwen38MetalWeights = struct {
     layers: []MetalLayerWeights,
     w8a8_prefill: ?Qwen38W8A8PrefillWeights = null,
 
-    /// Packs all 64 layers' per-row INT8 linear weights on GPU into W8A8 Block-Hadamard (`b=256`)
-    /// format for 91-99 TOP/s native INT8 NAX prefill (~150 ms on M5 Max for 27B).
+    /// Converts all layers' per-row INT8 linear weights on GPU into a SINGLE unified HINT8
+    /// (`I8-H256-B256F`) weight store with stacked decode banks, immediately releasing the
+    /// original unrotated per-row buffers in-place (zero 2x VRAM blowup!).
     pub fn prepareW8A8PrefillWeights(
         self: *Qwen38MetalWeights,
         device: *Device,
@@ -1642,7 +2642,7 @@ pub const Qwen38MetalWeights = struct {
     ) MetalRuntimeError!void {
         if (self.w8a8_prefill != null) return;
         if (self.precision != .i8) return error.InvalidConfig;
-        self.w8a8_prefill = try Qwen38W8A8PrefillWeights.buildFromI8(self.allocator, device, qwen38_kernels, self.layers);
+        self.w8a8_prefill = try Qwen38W8A8PrefillWeights.buildAndReplaceInPlace(self.allocator, device, qwen38_kernels, self.layers);
     }
 
     pub fn uploadFromHost(
@@ -1804,6 +2804,7 @@ pub const Qwen38MetalWeights = struct {
         var total: usize = @intCast(self.embed_tokens.logical_bytes + self.final_norm.logical_bytes);
         if (self.lm_head) |*h| total += h.byteLen();
         for (self.layers) |*l| total += l.byteLen();
+        if (self.w8a8_prefill) |*w8| total += w8.byteLen();
         return total;
     }
 };
@@ -2316,9 +3317,10 @@ pub const Qwen38MetalSession = struct {
     tap_buf_num_taps: usize = 0,
     tap_last_rows: usize = 0,
 
-    // Optional W8A8 Block-Hadamard prefill scratch (allocated only when weights.w8a8_prefill != null)
+    // Optional unified HINT8 / W8A8 Block-Hadamard scratch (allocated only when weights.w8a8_prefill != null)
     w8a8_x_i8: ?Buffer = null,
     w8a8_x_scales: ?Buffer = null,
+    hint8_x_rot: ?Buffer = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2421,11 +3423,14 @@ pub const Qwen38MetalSession = struct {
         errdefer if (w8a8_x_i8) |*b| b.deinit();
         var w8a8_x_scales: ?Buffer = null;
         errdefer if (w8a8_x_scales) |*b| b.deinit();
+        var hint8_x_rot: ?Buffer = null;
+        errdefer if (hint8_x_rot) |*b| b.deinit();
         if (weights.w8a8_prefill != null) {
             const max_k = @max(@max(d, ff), @max(val_dim, q_dim));
             const max_blocks = (max_k + metal.int8_kernels.w8a8_hadamard_block_size - 1) / metal.int8_kernels.w8a8_hadamard_block_size;
             w8a8_x_i8 = try device.allocPrivate(max_chunk * max_k * @sizeOf(i8));
             w8a8_x_scales = try device.allocPrivate(max_chunk * max_blocks * @sizeOf(f32));
+            hint8_x_rot = try device.allocPrivate(max_k * @sizeOf(f32));
         }
 
         var resolved_opts = options;
@@ -2472,10 +3477,12 @@ pub const Qwen38MetalSession = struct {
             .splitk_out = splitk_out,
             .w8a8_x_i8 = w8a8_x_i8,
             .w8a8_x_scales = w8a8_x_scales,
+            .hint8_x_rot = hint8_x_rot,
         };
     }
 
     pub fn deinit(self: *Qwen38MetalSession) void {
+        if (self.hint8_x_rot) |*b| b.deinit();
         if (self.w8a8_x_scales) |*b| b.deinit();
         if (self.w8a8_x_i8) |*b| b.deinit();
         if (self.tap_hidden_buf) |*b| b.deinit();
@@ -2785,9 +3792,11 @@ pub const Qwen38MetalSession = struct {
         const q_dim = cfg.qDim();
         const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.kvDim();
-        const use_w8a8 = (!all_logits and seq_len >= 64 and self.weights.w8a8_prefill != null and self.w8a8_x_i8 != null and self.int8_kernels != null and self.int8_kernels.?.hasW8A8Nax());
+        const has_unified_hint8 = (self.weights.w8a8_prefill != null and self.int8_kernels != null);
+        const use_hint8_decode = (seq_len == 1 and has_unified_hint8 and self.hint8_x_rot != null and self.int8_kernels.?.hasHint8Decode());
+        const use_w8a8 = (seq_len >= 2 and has_unified_hint8 and self.w8a8_x_i8 != null and self.int8_kernels.?.hasW8A8Nax());
         const auto_nax_verify = all_logits and ((self.options.use_nax_verify and seq_len >= Int8KernelLib.nax_f16_min_m) or (seq_len >= 5 and d >= 512));
-        const use_nax_f16 = !use_w8a8 and (self.weights.precision == .i8 and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16()) and
+        const use_nax_f16 = !use_w8a8 and !use_hint8_decode and (self.weights.precision == .i8 and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16()) and
             ((!all_logits and seq_len >= Int8KernelLib.nax_f16_min_m) or auto_nax_verify);
         const use_wy = (!all_logits and self.options.use_wy_prefill);
         const w8_seed = metal.int8_kernels.default_hadamard_seed;
@@ -2816,31 +3825,36 @@ pub const Qwen38MetalSession = struct {
             switch (self.weights.layers[li]) {
                 .linear_attention => |*w| {
                     const st = &self.layer_states[li].linear_attention;
-                    // Input RMSNorm
-                    if (use_nax_f16) {
-                        try self.photon_kernels.encodeRmsNormToF16(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed_f16), seq_len, d, cfg.rms_norm_eps);
-                    } else {
-                        try self.photon_kernels.encodeRmsNorm(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), seq_len, d, cfg.rms_norm_eps);
-                    }
-                    enc.memoryBarrier();
-
                     const qkv_dst = if (save_gdn_inputs) |sn| BufferSlice.whole(&sn.saved_qkv[sn.layer_to_lin_idx[li].?]) else BufferSlice.whole(&self.qkv_buf);
                     const a_dst = if (save_gdn_inputs) |sn| BufferSlice.whole(&sn.saved_a[sn.layer_to_lin_idx[li].?]) else BufferSlice.whole(&self.a_buf);
                     const b_dst = if (save_gdn_inputs) |sn| BufferSlice.whole(&sn.saved_b[sn.layer_to_lin_idx[li].?]) else BufferSlice.whole(&self.b_buf);
 
                     const nf16: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.normed_f16) else null;
-                    if (use_w8a8) {
+                    if (use_hint8_decode) {
+                        const ik = self.int8_kernels.?;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
+                        const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        enc.memoryBarrier();
+                        try encodeGdnInStacked(ik, &enc, x_rot, &bank.in_proj_bank, qkv_dst, BufferSlice.whole(&self.z_buf), a_dst, b_dst, 1);
+                    } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        try ik.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&self.normed), x_i8, x_sc, seq_len, d, w8_seed);
+                        try ik.encodeRmsNormFwhtQuantizeI8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_qkv.weightsSlice(), w8.in_proj_qkv.scalesSlice(), null, qkv_dst, seq_len, conv_dim, d);
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_z.weightsSlice(), w8.in_proj_z.scalesSlice(), null, BufferSlice.whole(&self.z_buf), seq_len, val_dim, d);
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_a.weightsSlice(), w8.in_proj_a.scalesSlice(), null, a_dst, seq_len, hv, d);
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.in_proj_b.weightsSlice(), w8.in_proj_b.scalesSlice(), null, b_dst, seq_len, hv, d);
                     } else {
+                        if (use_nax_f16) {
+                            try self.photon_kernels.encodeRmsNormToF16(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed_f16), seq_len, d, cfg.rms_norm_eps);
+                        } else {
+                            try self.photon_kernels.encodeRmsNorm(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), seq_len, d, cfg.rms_norm_eps);
+                        }
+                        enc.memoryBarrier();
                         try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_qkv, qkv_dst, seq_len, conv_dim, d);
                         try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_z, BufferSlice.whole(&self.z_buf), seq_len, val_dim, d);
                         try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.in_proj_a, a_dst, seq_len, hv, d);
@@ -2913,21 +3927,35 @@ pub const Qwen38MetalSession = struct {
                     }
 
                     // Output projection + fused residual add & post-attention RMSNorm
-                    if (use_w8a8) {
+                    if (use_hint8_decode) {
+                        const ik = self.int8_kernels.?;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].linear_attention;
+                        const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.gdn_out), x_rot, 1, val_dim, w8_seed);
+                        enc.memoryBarrier();
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.out_proj.weightsSlice(), bank.out_proj.scalesSlice(), null, cur_in, cur_out, 1, d, val_dim);
+                        enc.memoryBarrier();
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        enc.memoryBarrier();
+                        try encodeGateUpSwiGluStacked(ik, &enc, x_rot, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), 1);
+                        enc.memoryBarrier();
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.ffn_gate), x_rot, 1, ff, w8_seed);
+                        enc.memoryBarrier();
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.mlp_down.weightsSlice(), bank.mlp_down.scalesSlice(), null, cur_out, cur_in, 1, d, ff);
+                        enc.memoryBarrier();
+                    } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].linear_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
                         try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.gdn_out), x_i8, x_sc, &w8.out_proj, null, BufferSlice.whole(&self.sub_out), seq_len);
                         enc.memoryBarrier();
-                        try self.photon_kernels.encodeResidualAddRmsNorm(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, BufferSlice.whole(&self.normed), seq_len, d, cfg.rms_norm_eps);
-                        enc.memoryBarrier();
-                        try ik.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&self.normed), x_i8, x_sc, seq_len, d, w8_seed);
+                        try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
                         enc.memoryBarrier();
-                        try self.qwen38_kernels.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
+                        try ik.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
                         enc.memoryBarrier();
@@ -2989,20 +4017,21 @@ pub const Qwen38MetalSession = struct {
                 },
                 .full_attention => |*w| {
                     const st = &self.layer_states[li].full_attention;
-                    if (use_nax_f16) {
-                        try self.photon_kernels.encodeRmsNormToF16(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed_f16), seq_len, d, cfg.rms_norm_eps);
-                    } else {
-                        try self.photon_kernels.encodeRmsNorm(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), seq_len, d, cfg.rms_norm_eps);
-                    }
-                    enc.memoryBarrier();
-
                     const nf16: ?BufferSlice = if (use_nax_f16) BufferSlice.whole(&self.normed_f16) else null;
-                    if (use_w8a8) {
+                    if (use_hint8_decode) {
+                        const ik = self.int8_kernels.?;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
+                        const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        enc.memoryBarrier();
+                        const q_dst = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
+                        try encodeQkvStacked(ik, &enc, x_rot, &bank.qkv_bank, q_dst, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), 1);
+                    } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].full_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
-                        try ik.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&self.normed), x_i8, x_sc, seq_len, d, w8_seed);
+                        try ik.encodeRmsNormFwhtQuantizeI8B256(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
                         if (cfg.attn_output_gate) {
                             try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.q_proj.weightsSlice(), w8.q_proj.scalesSlice(), null, BufferSlice.whole(&self.q_gate_buf), seq_len, q_proj_out, d);
@@ -3012,6 +4041,12 @@ pub const Qwen38MetalSession = struct {
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.k_proj.weightsSlice(), w8.k_proj.scalesSlice(), null, BufferSlice.whole(&self.k_buf), seq_len, kv_dim, d);
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.v_proj.weightsSlice(), w8.v_proj.scalesSlice(), null, BufferSlice.whole(&self.v_buf), seq_len, kv_dim, d);
                     } else {
+                        if (use_nax_f16) {
+                            try self.photon_kernels.encodeRmsNormToF16(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed_f16), seq_len, d, cfg.rms_norm_eps);
+                        } else {
+                            try self.photon_kernels.encodeRmsNorm(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), seq_len, d, cfg.rms_norm_eps);
+                        }
+                        enc.memoryBarrier();
                         if (cfg.attn_output_gate) {
                             try encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), nf16, &w.q_proj, BufferSlice.whole(&self.q_gate_buf), seq_len, q_proj_out, d);
                         } else {
@@ -3032,9 +4067,35 @@ pub const Qwen38MetalSession = struct {
                     try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&w.k_norm), BufferSlice.whole(&self.k_buf), seq_len * n_kv, hd, cfg.rms_norm_eps);
                     enc.memoryBarrier();
 
-                    // Partial RoPE on [0..rotary_dim)
-                    try self.qwen38_kernels.encodePartialRopeInPlace(&enc, BufferSlice.whole(&self.q_buf), seq_len, n_heads, hd, rdim, self.pos, cfg.rope_theta);
-                    try self.qwen38_kernels.encodePartialRopeInPlace(&enc, BufferSlice.whole(&self.k_buf), seq_len, n_kv, hd, rdim, self.pos, cfg.rope_theta);
+                    // Partial RoPE (with optional 1M YaRN scaling) on [0..rotary_dim)
+                    try self.qwen38_kernels.encodePartialRopeYarnInPlace(
+                        &enc,
+                        BufferSlice.whole(&self.q_buf),
+                        seq_len,
+                        n_heads,
+                        hd,
+                        rdim,
+                        self.pos,
+                        cfg.rope_theta,
+                        cfg.rope_yarn_factor,
+                        cfg.rope_yarn_orig_max_pos,
+                        cfg.rope_yarn_beta_fast,
+                        cfg.rope_yarn_beta_slow,
+                    );
+                    try self.qwen38_kernels.encodePartialRopeYarnInPlace(
+                        &enc,
+                        BufferSlice.whole(&self.k_buf),
+                        seq_len,
+                        n_kv,
+                        hd,
+                        rdim,
+                        self.pos,
+                        cfg.rope_theta,
+                        cfg.rope_yarn_factor,
+                        cfg.rope_yarn_orig_max_pos,
+                        cfg.rope_yarn_beta_fast,
+                        cfg.rope_yarn_beta_slow,
+                    );
                     enc.memoryBarrier();
 
                     // Append KV + Causal GQA SDPA (automatic Split-K for long decode!)
@@ -3195,21 +4256,35 @@ pub const Qwen38MetalSession = struct {
                     }
 
                     // Output projection + fused residual add & post-attention RMSNorm
-                    if (use_w8a8) {
+                    if (use_hint8_decode) {
+                        const ik = self.int8_kernels.?;
+                        const bank = &self.weights.w8a8_prefill.?.banks[li].full_attention;
+                        const x_rot = BufferSlice.whole(&self.hint8_x_rot.?);
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.attn_out), x_rot, 1, q_dim, w8_seed);
+                        enc.memoryBarrier();
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.o_proj.weightsSlice(), bank.o_proj.scalesSlice(), null, cur_in, cur_out, 1, d, q_dim);
+                        enc.memoryBarrier();
+                        try ik.encodeRmsNormRotateHint8B256(&enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), x_rot, 1, d, cfg.rms_norm_eps, w8_seed);
+                        enc.memoryBarrier();
+                        try encodeGateUpSwiGluStacked(ik, &enc, x_rot, &bank.mlp_gate_up_bank, BufferSlice.whole(&self.ffn_gate), 1);
+                        enc.memoryBarrier();
+                        try ik.encodeRotateHint8B256(&enc, BufferSlice.whole(&self.ffn_gate), x_rot, 1, ff, w8_seed);
+                        enc.memoryBarrier();
+                        try ik.encodeGemvHint8PreRotatedAddResidual(&enc, x_rot, bank.mlp_down.weightsSlice(), bank.mlp_down.scalesSlice(), null, cur_out, cur_in, 1, d, ff);
+                        enc.memoryBarrier();
+                    } else if (use_w8a8) {
                         const ik = self.int8_kernels.?;
                         const w8 = &self.weights.w8a8_prefill.?.layers[li].full_attention;
                         const x_i8 = BufferSlice.whole(&self.w8a8_x_i8.?);
                         const x_sc = BufferSlice.whole(&self.w8a8_x_scales.?);
                         try ik.dispatchMatmulI8W8A8Hadamard(&enc, BufferSlice.whole(&self.attn_out), x_i8, x_sc, &w8.o_proj, null, BufferSlice.whole(&self.sub_out), seq_len);
                         enc.memoryBarrier();
-                        try self.photon_kernels.encodeResidualAddRmsNorm(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, BufferSlice.whole(&self.normed), seq_len, d, cfg.rms_norm_eps);
-                        enc.memoryBarrier();
-                        try ik.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&self.normed), x_i8, x_sc, seq_len, d, w8_seed);
+                        try ik.encodeResidualAddRmsNormFwhtI8B256(&enc, cur_in, BufferSlice.whole(&self.sub_out), BufferSlice.whole(&w.post_attention_layernorm), cur_out, x_i8, x_sc, seq_len, d, cfg.rms_norm_eps, w8_seed);
                         enc.memoryBarrier();
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_gate.weightsSlice(), w8.mlp_gate.scalesSlice(), null, BufferSlice.whole(&self.ffn_gate), seq_len, ff, d);
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_up.weightsSlice(), w8.mlp_up.scalesSlice(), null, BufferSlice.whole(&self.ffn_up), seq_len, ff, d);
                         enc.memoryBarrier();
-                        try self.qwen38_kernels.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
+                        try ik.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
                         enc.memoryBarrier();
                         try ik.encodeMatmulI8W8A8HadamardB256(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, BufferSlice.whole(&self.sub_out), seq_len, d, ff);
                         enc.memoryBarrier();
@@ -3302,7 +4377,7 @@ pub const Qwen38MetalSession = struct {
                 const out_logits = BufferSlice.whole(&self.verify_logits_buf.?);
                 if (self.weights.lm_head) |*h| {
                     var lm_f16: ?BufferSlice = null;
-                    if (use_nax_f16 and h.* == .i8) {
+                    if ((use_nax_f16 or use_w8a8) and h.* == .i8 and !h.i8.is_hint8 and seq_len >= Int8KernelLib.nax_f16_min_m and self.int8_kernels != null and self.int8_kernels.?.hasNaxF16()) {
                         try self.int8_kernels.?.encodeCastF32ToF16(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.normed_f16), seq_len * d);
                         enc.memoryBarrier();
                         lm_f16 = BufferSlice.whole(&self.normed_f16);

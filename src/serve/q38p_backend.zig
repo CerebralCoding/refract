@@ -1,0 +1,1921 @@
+const std = @import("std");
+const Io = std.Io;
+const metal = @import("../metal/mod.zig");
+const generation = @import("../generation/mod.zig");
+const qwen38 = @import("../qwen38/mod.zig");
+const json_mask = @import("json_mask.zig");
+
+const Device = metal.Device;
+const PhotonKernelLib = metal.PhotonKernelLib;
+const Int8KernelLib = metal.int8_kernels.Int8KernelLib;
+const KvPrecision = metal.KvPrecision;
+const speculative = generation.speculative;
+
+pub const DEFAULT_Q38P_MAX_CONTEXT: usize = 32768;
+pub const MAX_Q38P_CONTEXT: usize = 262144;
+
+/// GuestScope thresholds: tiny disjoint requests run in an ephemeral session sharing the
+/// loaded GPU weights so a hot long-context main session is never evicted.
+pub const GUEST_MIN_MAIN_PREFIX: usize = 512;
+pub const GUEST_MAX_PROMPT_TOKENS: usize = 256;
+pub const GUEST_MAX_NEW_TOKENS: usize = 128;
+
+/// Opt-in thinking budget configuration: once `max_thinking_tokens` tokens have been emitted
+/// inside `<think>` without closing, the engine force-injects `close_tokens` (e.g. `</think>\n`)
+/// and continues generating the final answer.
+pub const ThinkBudgetConfig = struct {
+    max_thinking_tokens: usize,
+    prompt_opened_think: bool = false,
+    think_open_token_id: ?u32 = null,
+    think_close_token_id: ?u32 = null,
+    close_tokens: []const u32 = &.{},
+};
+
+/// Lightweight EMA adaptive speculative controller:
+/// - Tracks moving acceptance rate across speculative steps.
+/// - Dynamically scales non-suffix `draft_k` down or enters a short cooldown during
+///   low-acceptance turns so M=1 decode avoids wasted draft/verify overhead.
+/// - ALWAYS permits strong suffix hits (`>= min_suffix_bypass_len`, default 4) to bypass cooldown.
+pub const AdaptiveSpecController = struct {
+    ema_accept_rate: f32 = 0.65,
+    ema_alpha: f32 = 0.25,
+    base_k: usize = 4,
+    min_k: usize = 1,
+    cooldown_steps_remaining: usize = 0,
+    consecutive_low_steps: usize = 0,
+    low_accept_threshold: f32 = 0.25,
+    cooldown_duration: usize = 4,
+    min_suffix_bypass_len: usize = 4,
+
+    pub fn init(base_k: usize) AdaptiveSpecController {
+        return .{
+            .base_k = @max(@as(usize, 1), base_k),
+        };
+    }
+
+    pub fn reset(self: *AdaptiveSpecController) void {
+        self.ema_accept_rate = 0.65;
+        self.cooldown_steps_remaining = 0;
+        self.consecutive_low_steps = 0;
+    }
+
+    pub fn allowSuffixProposal(self: *const AdaptiveSpecController, suffix_len: usize) bool {
+        if (suffix_len >= self.min_suffix_bypass_len) return true;
+        return self.cooldown_steps_remaining == 0;
+    }
+
+    pub fn recommendNonSuffixDraftK(self: *AdaptiveSpecController, max_k: usize) usize {
+        if (max_k == 0) return 0;
+        if (self.cooldown_steps_remaining > 0) {
+            self.cooldown_steps_remaining -= 1;
+            return 0;
+        }
+        const capped_base = @min(self.base_k, max_k);
+        if (self.ema_accept_rate < 0.35) {
+            return @max(self.min_k, @min(capped_base, @as(usize, 2)));
+        }
+        if (self.ema_accept_rate < 0.50) {
+            const half = (capped_base + 1) / 2;
+            return @max(self.min_k, @min(capped_base, half));
+        }
+        return capped_base;
+    }
+
+    pub fn recordStep(self: *AdaptiveSpecController, proposed: usize, accepted: usize, used_suffix: bool) void {
+        if (proposed == 0) return;
+        const clamped_acc = @min(accepted, proposed);
+        const rate: f32 = @as(f32, @floatFromInt(clamped_acc)) / @as(f32, @floatFromInt(proposed));
+        self.ema_accept_rate = (1.0 - self.ema_alpha) * self.ema_accept_rate + self.ema_alpha * rate;
+
+        if (clamped_acc >= 2 or rate >= 0.50) {
+            self.consecutive_low_steps = 0;
+            self.cooldown_steps_remaining = 0;
+        } else if (!used_suffix and rate < self.low_accept_threshold) {
+            self.consecutive_low_steps += 1;
+            if (self.consecutive_low_steps >= 2 and self.ema_accept_rate < self.low_accept_threshold) {
+                self.cooldown_steps_remaining = self.cooldown_duration;
+            }
+        }
+    }
+};
+
+const ThinkBudgetTracker = struct {
+    enabled: bool = false,
+    in_think: bool = false,
+    forced_closed: bool = false,
+    think_tokens: usize = 0,
+    max_thinking_tokens: usize = 0,
+    open_id: ?u32 = null,
+    close_id: ?u32 = null,
+    close_tokens: []const u32 = &.{},
+
+    fn init(cfg_opt: ?ThinkBudgetConfig) ThinkBudgetTracker {
+        const cfg = cfg_opt orelse return .{};
+        if (cfg.close_tokens.len == 0) return .{};
+        return .{
+            .enabled = true,
+            .in_think = cfg.prompt_opened_think,
+            .forced_closed = false,
+            .think_tokens = 0,
+            .max_thinking_tokens = cfg.max_thinking_tokens,
+            .open_id = cfg.think_open_token_id,
+            .close_id = cfg.think_close_token_id,
+            .close_tokens = cfg.close_tokens,
+        };
+    }
+
+    fn observeEmitted(self: *ThinkBudgetTracker, tok: u32) void {
+        if (!self.enabled or self.forced_closed) return;
+        if (self.in_think) {
+            if (self.close_id) |cid| {
+                if (tok == cid) {
+                    self.in_think = false;
+                    return;
+                }
+            }
+            self.think_tokens += 1;
+        } else if (self.open_id) |oid| {
+            if (tok == oid) {
+                self.in_think = true;
+                self.think_tokens = 0;
+            }
+        }
+    }
+
+    fn shouldForceClose(self: *const ThinkBudgetTracker) bool {
+        return self.enabled and !self.forced_closed and self.in_think and
+            self.think_tokens >= self.max_thinking_tokens;
+    }
+
+    fn remainingBeforeClose(self: *const ThinkBudgetTracker) ?usize {
+        if (!self.enabled or self.forced_closed or !self.in_think) return null;
+        return self.max_thinking_tokens -| self.think_tokens;
+    }
+};
+
+fn commonPrefixLen(a: []const u32, b: []const u32) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) : (i += 1) {}
+    return i;
+}
+
+pub const Q38pMode = enum {
+    photon,
+    vanilla,
+
+    pub fn name(self: Q38pMode) []const u8 {
+        return switch (self) {
+            .photon => "photon",
+            .vanilla => "vanilla",
+        };
+    }
+};
+
+pub const Q38pServeConfig = struct {
+    mode: Q38pMode = .photon,
+    draft_mode: qwen38.DraftMode = .none,
+    dflash2_dir: ?[]const u8 = null,
+    draft_k: usize = 4,
+    max_context_tokens: usize = DEFAULT_Q38P_MAX_CONTEXT,
+    prefill_chunk_tokens: usize = qwen38.PREFILL_CHUNK_TOKENS,
+    prefill_w8a8: bool = true,
+    kv_precision: KvPrecision = .i8,
+    verify_checksum: bool = true,
+};
+
+pub const Q38pStatsSnapshot = struct {
+    has_cached_prefix: bool = false,
+    cached_prefix_tokens: usize = 0,
+    prefix_reuse_hits: u64 = 0,
+    prefix_reuse_misses: u64 = 0,
+    total_cached_prompt_tokens: u64 = 0,
+    total_spec_proposed: u64 = 0,
+    total_spec_accepted: u64 = 0,
+    total_tokens_emitted: u64 = 0,
+    guest_requests_served: u64 = 0,
+};
+
+pub const TokenEmitter = struct {
+    ctx: *anyopaque,
+    push_fn: *const fn (ctx: *anyopaque, tok: u32, lp: ?generation.TokenLogprob) anyerror!void,
+
+    pub fn push(self: TokenEmitter, tok: u32, lp: ?generation.TokenLogprob) !void {
+        return self.push_fn(self.ctx, tok, lp);
+    }
+};
+
+pub const Q38pRunRequest = struct {
+    prompt: []const u32,
+    max_new_tokens: usize,
+    sampling: generation.SamplingConfig,
+    eos_token_id: ?u32 = null,
+    ignore_eos: bool = false,
+    return_logprobs: bool = false,
+    top_logprobs: u8 = 0,
+    mask: ?*json_mask.ConstrainedJsonMask = null,
+    think_budget: ?ThinkBudgetConfig = null,
+    cancel_requested: *const std.atomic.Value(bool),
+    server_stopping: *const std.atomic.Value(bool),
+    emitter: TokenEmitter,
+    io: ?Io = null,
+    test_tick_delay_ms: u64 = 0,
+};
+
+pub const Q38pRunOutcome = struct {
+    stop_reason: generation.StopReason,
+    cached_prompt_tokens: usize,
+    tokens_emitted: usize,
+    used_guest_scope: bool = false,
+    think_budget_forced_close: bool = false,
+};
+
+pub fn canUseW8A8Prefill(cfg: *const qwen38.Qwen38Config) bool {
+    const b = metal.int8_kernels.w8a8_hadamard_block_size;
+    if (cfg.hidden_size == 0 or (cfg.hidden_size % b) != 0) return false;
+    if (cfg.intermediate_size == 0 or (cfg.intermediate_size % b) != 0) return false;
+    if (cfg.valueDim() == 0 or (cfg.valueDim() % b) != 0) return false;
+    if (cfg.qDim() == 0 or (cfg.qDim() % b) != 0) return false;
+    return true;
+}
+
+/// Reusable single-GPU serving engine for `Q38P` (`Qwen3.8-27B` / `Qwen3.5`) checkpoints.
+/// Heap-allocated so internal Metal session pointers into owned weights/kernels remain stable.
+pub const Q38pServeEngine = struct {
+    allocator: std.mem.Allocator,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    config: Q38pServeConfig,
+
+    qwen38_kernels: qwen38.Qwen38KernelLib,
+    int8_kernels: ?Int8KernelLib = null,
+    loaded: qwen38.LoadedQ38pMetal,
+    w8a8_active: bool = false,
+
+    // Target session (exactly one active depending on `config.mode`).
+    hybrid_session: ?qwen38.Qwen38HybridPhotonSession = null,
+    vanilla_session: ?qwen38.Qwen38MetalSession = null,
+
+    // Optional speculative drafter resources.
+    mtp_session: ?qwen38.MtpMetalSession = null,
+    suffix_drafter: ?generation.AdaptiveSuffixDrafter = null,
+    dflash2_kernels: ?qwen38.dflash2.DFlash2KernelLib = null,
+    dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null,
+    dflash2_session: ?qwen38.dflash2.DFlash2MetalSession = null,
+
+    // Exact committed token sequence currently resident in the target session for safe prefix reuse.
+    committed_tokens: std.ArrayList(u32) = .empty,
+    committed_valid: bool = false,
+    committed_dflash2_synced: bool = false,
+
+    // Live telemetry counters (updated on the single dedicated GPU worker thread).
+    prefix_reuse_hits: u64 = 0,
+    prefix_reuse_misses: u64 = 0,
+    total_cached_prompt_tokens: u64 = 0,
+    total_spec_proposed: u64 = 0,
+    total_spec_accepted: u64 = 0,
+    total_tokens_emitted: u64 = 0,
+    guest_requests_served: u64 = 0,
+
+    pub fn initFromPath(
+        allocator: std.mem.Allocator,
+        io: Io,
+        device: *Device,
+        photon_kernels: *const PhotonKernelLib,
+        model_path: []const u8,
+        config: Q38pServeConfig,
+    ) !*Q38pServeEngine {
+        if (config.max_context_tokens == 0) return error.InvalidConfig;
+        if (config.draft_mode == .external) return error.InvalidConfig;
+
+        const self = try allocator.create(Q38pServeEngine);
+        errdefer allocator.destroy(self);
+
+        var transferred = false;
+
+        var qwen38_kernels = try qwen38.Qwen38KernelLib.init(device);
+        errdefer if (!transferred) qwen38_kernels.deinit();
+
+        var int8_kernels: ?Int8KernelLib = try Int8KernelLib.init(device);
+        errdefer if (!transferred) {
+            if (int8_kernels) |*ik| ik.deinit();
+        };
+
+        var loaded = try qwen38.loadQ38pToMetal(allocator, io, device, model_path, .{
+            .verify_checksum = config.verify_checksum,
+            .load_hybrid_coarse = (config.mode == .photon),
+            .load_mtp = (config.draft_mode == .mtp),
+        });
+        errdefer if (!transferred) loaded.deinit();
+
+        var w8a8_active = false;
+        const has_w8a8_nax = if (int8_kernels) |*ik| ik.hasW8A8Nax() else false;
+        if (config.prefill_w8a8 and
+            loaded.weights.precision == .i8 and
+            has_w8a8_nax and
+            canUseW8A8Prefill(&loaded.weights.config))
+        {
+            try loaded.weights.prepareW8A8PrefillWeights(device, &qwen38_kernels);
+            w8a8_active = true;
+        }
+
+        const effective_prefill_chunk: usize = if (config.prefill_chunk_tokens == 0)
+            qwen38.PREFILL_CHUNK_TOKENS
+        else
+            config.prefill_chunk_tokens;
+
+        var resolved_cfg = config;
+        resolved_cfg.prefill_chunk_tokens = effective_prefill_chunk;
+        resolved_cfg.draft_k = @max(@as(usize, 1), @min(config.draft_k, @as(usize, 7)));
+
+        self.* = .{
+            .allocator = allocator,
+            .device = device,
+            .photon_kernels = photon_kernels,
+            .config = resolved_cfg,
+            .qwen38_kernels = qwen38_kernels,
+            .int8_kernels = int8_kernels,
+            .loaded = loaded,
+            .w8a8_active = w8a8_active,
+        };
+        transferred = true;
+        errdefer self.deinitInner();
+
+        const max_verify: usize = switch (resolved_cfg.draft_mode) {
+            .none => 1,
+            .suffix, .cascade => 16,
+            .mtp, .dflash2, .external => 8,
+        };
+        const int8_ptr: ?*const Int8KernelLib = if (self.int8_kernels) |*ik| ik else null;
+
+        switch (resolved_cfg.mode) {
+            .photon => {
+                const cw = &(self.loaded.coarse_weights orelse return error.InvalidConfig);
+                self.hybrid_session = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+                    allocator,
+                    device,
+                    photon_kernels,
+                    &self.qwen38_kernels,
+                    int8_ptr,
+                    &self.loaded.weights,
+                    cw,
+                    self.loaded.hcfg,
+                    resolved_cfg.max_context_tokens,
+                    max_verify,
+                    effective_prefill_chunk,
+                );
+            },
+            .vanilla => {
+                self.vanilla_session = try qwen38.Qwen38MetalSession.init(
+                    allocator,
+                    device,
+                    photon_kernels,
+                    &self.qwen38_kernels,
+                    int8_ptr,
+                    &self.loaded.weights,
+                    .{
+                        .max_seq = resolved_cfg.max_context_tokens,
+                        .max_prefill_chunk = effective_prefill_chunk,
+                        .kv_precision = resolved_cfg.kv_precision,
+                        .use_wy_prefill = true,
+                        .max_verify_tokens = max_verify,
+                    },
+                );
+            },
+        }
+
+        switch (resolved_cfg.draft_mode) {
+            .none => {},
+            .mtp => {
+                const mw = &(self.loaded.mtp_weights orelse return error.InvalidConfig);
+                self.mtp_session = try qwen38.MtpMetalSession.init(
+                    device,
+                    photon_kernels,
+                    &self.qwen38_kernels,
+                    int8_ptr,
+                    &self.loaded.weights,
+                    mw,
+                    resolved_cfg.max_context_tokens,
+                    resolved_cfg.kv_precision,
+                );
+            },
+            .suffix => {
+                self.suffix_drafter = try generation.AdaptiveSuffixDrafter.init(allocator, .{});
+            },
+            .dflash2 => {
+                const df_dir = resolved_cfg.dflash2_dir orelse return error.InvalidConfig;
+                self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+                self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
+                    allocator,
+                    io,
+                    device,
+                    df_dir,
+                    .i8,
+                    .private,
+                );
+                self.dflash2_session = try qwen38.dflash2.DFlash2MetalSession.init(
+                    allocator,
+                    device,
+                    photon_kernels,
+                    &self.qwen38_kernels,
+                    int8_ptr,
+                    &self.dflash2_kernels.?,
+                    &self.dflash2_weights.?,
+                    .{ .max_ctx_chunk = 64 },
+                );
+            },
+            .cascade => {
+                const df_dir = resolved_cfg.dflash2_dir orelse return error.InvalidConfig;
+                self.suffix_drafter = try generation.AdaptiveSuffixDrafter.init(allocator, .{});
+                self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+                self.dflash2_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
+                    allocator,
+                    io,
+                    device,
+                    df_dir,
+                    .i8,
+                    .private,
+                );
+                self.dflash2_session = try qwen38.dflash2.DFlash2MetalSession.init(
+                    allocator,
+                    device,
+                    photon_kernels,
+                    &self.qwen38_kernels,
+                    int8_ptr,
+                    &self.dflash2_kernels.?,
+                    &self.dflash2_weights.?,
+                    .{ .max_ctx_chunk = 64 },
+                );
+            },
+            .external => return error.InvalidConfig,
+        }
+
+        return self;
+    }
+
+    fn deinitInner(self: *Q38pServeEngine) void {
+        self.committed_tokens.deinit(self.allocator);
+        if (self.dflash2_session) |*s| s.deinit();
+        if (self.dflash2_weights) |*w| w.deinit();
+        if (self.dflash2_kernels) |*k| k.deinit();
+        if (self.suffix_drafter) |*s| s.deinit();
+        if (self.mtp_session) |*m| m.deinit();
+        if (self.vanilla_session) |*s| s.deinit();
+        if (self.hybrid_session) |*s| s.deinit();
+        self.loaded.deinit();
+        if (self.int8_kernels) |*ik| ik.deinit();
+        self.qwen38_kernels.deinit();
+    }
+
+    pub fn deinit(self: *Q38pServeEngine) void {
+        self.deinitInner();
+        self.allocator.destroy(self);
+    }
+
+    pub fn vocabSize(self: *const Q38pServeEngine) u32 {
+        return @intCast(self.loaded.weights.config.vocab_size);
+    }
+
+    pub fn maxContextTokens(self: *const Q38pServeEngine) usize {
+        return self.config.max_context_tokens;
+    }
+
+    pub fn mode(self: *const Q38pServeEngine) Q38pMode {
+        return self.config.mode;
+    }
+
+    pub fn draftMode(self: *const Q38pServeEngine) qwen38.DraftMode {
+        return self.config.draft_mode;
+    }
+
+    pub fn w8a8Active(self: *const Q38pServeEngine) bool {
+        return self.w8a8_active;
+    }
+
+    pub fn quantName(self: *const Q38pServeEngine) []const u8 {
+        if (self.w8a8_active) return "i8-w8a8";
+        return switch (self.loaded.weights.precision) {
+            .i8 => "i8",
+            .f32 => "f32",
+        };
+    }
+
+    pub fn kvQuantName(self: *const Q38pServeEngine) []const u8 {
+        return switch (self.config.mode) {
+            .photon => self.loaded.hcfg.coarse_kv_precision.name(),
+            .vanilla => self.config.kv_precision.name(),
+        };
+    }
+
+    pub fn totalGpuWeightBytes(self: *const Q38pServeEngine) usize {
+        var total = self.loaded.totalGpuWeightBytes();
+        if (self.dflash2_weights) |*dw| total += dw.gpuByteLen();
+        return total;
+    }
+
+    pub fn statsSnapshot(self: *const Q38pServeEngine) Q38pStatsSnapshot {
+        return .{
+            .has_cached_prefix = self.committed_valid and self.committed_tokens.items.len > 0,
+            .cached_prefix_tokens = if (self.committed_valid) self.committed_tokens.items.len else 0,
+            .prefix_reuse_hits = self.prefix_reuse_hits,
+            .prefix_reuse_misses = self.prefix_reuse_misses,
+            .total_cached_prompt_tokens = self.total_cached_prompt_tokens,
+            .total_spec_proposed = self.total_spec_proposed,
+            .total_spec_accepted = self.total_spec_accepted,
+            .total_tokens_emitted = self.total_tokens_emitted,
+            .guest_requests_served = self.guest_requests_served,
+        };
+    }
+
+    fn targetSession(self: *Q38pServeEngine) qwen38.Qwen38TargetSession {
+        return switch (self.config.mode) {
+            .photon => .{ .hybrid = &self.hybrid_session.? },
+            .vanilla => .{ .vanilla = &self.vanilla_session.? },
+        };
+    }
+
+    fn resetTarget(self: *Q38pServeEngine) qwen38.MetalRuntimeError!void {
+        switch (self.config.mode) {
+            .photon => try self.hybrid_session.?.reset(),
+            .vanilla => self.vanilla_session.?.reset(),
+        }
+    }
+
+    fn activeDrafter(self: *Q38pServeEngine) qwen38.Qwen38Drafter {
+        return switch (self.config.draft_mode) {
+            .none => .none,
+            .mtp => .{ .mtp = &self.mtp_session.? },
+            .suffix => .{ .suffix = &self.suffix_drafter.? },
+            .dflash2 => .{ .dflash2 = &self.dflash2_session.? },
+            .cascade => .{ .cascade = .{
+                .suffix = &self.suffix_drafter.?,
+                .dflash2 = &self.dflash2_session.?,
+            } },
+            .external => .none,
+        };
+    }
+
+    fn isCancelled(req: Q38pRunRequest) bool {
+        return req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire);
+    }
+
+    fn maybeTestDelay(req: Q38pRunRequest) void {
+        if (req.test_tick_delay_ms > 0) {
+            if (req.io) |io| {
+                io.sleep(.fromMilliseconds(@intCast(req.test_tick_delay_ms)), .awake) catch {};
+            }
+        }
+    }
+
+    fn shouldUseGuestScope(self: *const Q38pServeEngine, req: Q38pRunRequest) bool {
+        if (!self.committed_valid) return false;
+        if (self.committed_tokens.items.len < GUEST_MIN_MAIN_PREFIX) return false;
+        if (req.prompt.len > GUEST_MAX_PROMPT_TOKENS) return false;
+        if (req.max_new_tokens > GUEST_MAX_NEW_TOKENS) return false;
+        return commonPrefixLen(req.prompt, self.committed_tokens.items) == 0;
+    }
+
+    fn injectThinkClose(
+        self: *Q38pServeEngine,
+        target: qwen38.Qwen38TargetSession,
+        max_ctx: usize,
+        req: Q38pRunRequest,
+        think_tracker: *ThinkBudgetTracker,
+        cur_tok: *u32,
+        tokens_emitted: *usize,
+        committed_opt: ?*std.ArrayList(u32),
+        df_opt: ?*qwen38.dflash2.DFlash2MetalSession,
+        suf_opt: ?*generation.AdaptiveSuffixDrafter,
+        has_penalties: bool,
+        penalty_state: *generation.TokenPenaltyState,
+        proc_opt: ?generation.LogitProcessor,
+    ) !void {
+        think_tracker.forced_closed = true;
+        think_tracker.in_think = false;
+
+        for (think_tracker.close_tokens) |ctok| {
+            if (tokens_emitted.* >= req.max_new_tokens) break;
+            if (target.pos() >= max_ctx) break;
+            if (isCancelled(req)) break;
+
+            _ = try target.decodeGreedy(cur_tok.*);
+            if (committed_opt) |ct| {
+                try ct.append(self.allocator, cur_tok.*);
+            }
+            if (df_opt) |df| {
+                const tap_range = target.tappedHiddenRange(1) orelse return error.InvalidConfig;
+                try df.ingestTargetContextGpu(tap_range, 1, false);
+            }
+            cur_tok.* = ctok;
+            try req.emitter.push(ctok, null);
+            tokens_emitted.* += 1;
+            self.total_tokens_emitted += 1;
+            if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, ctok);
+            if (proc_opt) |p| p.onToken(ctok);
+            if (suf_opt) |s| try s.appendToken(ctok);
+        }
+    }
+
+    /// Executes a tiny disjoint guest request in a lightweight ephemeral session sharing
+    /// `&self.loaded.weights` so the active long-context main session is never evicted or mutated.
+    fn runGuestRequest(self: *Q38pServeEngine, req: Q38pRunRequest) !Q38pRunOutcome {
+        const guest_max_seq: usize = @max(
+            @as(usize, 32),
+            @min(self.config.max_context_tokens, req.prompt.len + req.max_new_tokens + 16),
+        );
+        const guest_chunk: usize = @min(self.config.prefill_chunk_tokens, @max(@as(usize, 16), req.prompt.len));
+        const int8_ptr: ?*const Int8KernelLib = if (self.int8_kernels) |*ik| ik else null;
+
+        var guest_hybrid: ?qwen38.Qwen38HybridPhotonSession = null;
+        defer if (guest_hybrid) |*s| s.deinit();
+        var guest_vanilla: ?qwen38.Qwen38MetalSession = null;
+        defer if (guest_vanilla) |*s| s.deinit();
+
+        const target: qwen38.Qwen38TargetSession = switch (self.config.mode) {
+            .photon => blk: {
+                const cw = &(self.loaded.coarse_weights orelse return error.InvalidConfig);
+                guest_hybrid = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+                    self.allocator,
+                    self.device,
+                    self.photon_kernels,
+                    &self.qwen38_kernels,
+                    int8_ptr,
+                    &self.loaded.weights,
+                    cw,
+                    self.loaded.hcfg,
+                    guest_max_seq,
+                    1,
+                    guest_chunk,
+                );
+                break :blk .{ .hybrid = &guest_hybrid.? };
+            },
+            .vanilla => blk: {
+                guest_vanilla = try qwen38.Qwen38MetalSession.init(
+                    self.allocator,
+                    self.device,
+                    self.photon_kernels,
+                    &self.qwen38_kernels,
+                    int8_ptr,
+                    &self.loaded.weights,
+                    .{
+                        .max_seq = guest_max_seq,
+                        .max_prefill_chunk = guest_chunk,
+                        .kv_precision = self.config.kv_precision,
+                        .use_wy_prefill = true,
+                        .max_verify_tokens = 1,
+                    },
+                );
+                break :blk .{ .vanilla = &guest_vanilla.? };
+            },
+        };
+
+        self.guest_requests_served += 1;
+
+        const model_vocab = target.vocabSize();
+        const sample_vocab: usize = if (req.mask) |m|
+            @min(model_vocab, m.vocab.vocab_size)
+        else
+            model_vocab;
+        const greedy = (req.sampling.mode == .greedy);
+        const has_penalties = req.sampling.hasPenalties();
+        const can_fast_greedy = greedy and (req.mask == null) and !has_penalties and !req.return_logprobs;
+        const eos_opt: ?u32 = if (req.ignore_eos) null else req.eos_token_id;
+        const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
+        var think_tracker = ThinkBudgetTracker.init(req.think_budget);
+
+        var sampler = try generation.Sampler.init(req.sampling);
+        var penalty_state = generation.TokenPenaltyState{};
+        defer penalty_state.deinit(self.allocator);
+        if (has_penalties) {
+            try penalty_state.recordPromptTokens(self.allocator, req.prompt);
+        }
+
+        const chunk_sz = @max(@as(usize, 1), @min(guest_chunk, target.maxPrefillChunk()));
+        var cur_tok: u32 = 0;
+        var first_lp: ?generation.TokenLogprob = null;
+        var offset: usize = 0;
+
+        while (offset < req.prompt.len) {
+            if (isCancelled(req)) {
+                return .{ .stop_reason = .cancelled, .cached_prompt_tokens = 0, .tokens_emitted = 0, .used_guest_scope = true };
+            }
+            maybeTestDelay(req);
+            const take: usize = @min(chunk_sz, req.prompt.len - offset);
+            const is_last = (offset + take == req.prompt.len);
+            const chunk = req.prompt[offset .. offset + take];
+
+            if (!is_last) {
+                try target.prefillNoLogits(chunk);
+            } else if (can_fast_greedy) {
+                cur_tok = try target.prefillGreedy(chunk);
+            } else {
+                const raw_logits = try target.prefill(chunk);
+                cur_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
+                if (proc_opt) |p| p.onToken(cur_tok);
+                if (req.return_logprobs) {
+                    first_lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], cur_tok, req.top_logprobs);
+                }
+            }
+            offset += take;
+        }
+
+        if (req.max_new_tokens == 0) {
+            return .{ .stop_reason = .max_tokens, .cached_prompt_tokens = 0, .tokens_emitted = 0, .used_guest_scope = true };
+        }
+        if (isCancelled(req)) {
+            return .{ .stop_reason = .cancelled, .cached_prompt_tokens = 0, .tokens_emitted = 0, .used_guest_scope = true };
+        }
+
+        var tokens_emitted: usize = 0;
+        try req.emitter.push(cur_tok, first_lp);
+        tokens_emitted += 1;
+        self.total_tokens_emitted += 1;
+        if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+        think_tracker.observeEmitted(cur_tok);
+        if (eos_opt) |eos| {
+            if (cur_tok == eos) {
+                return .{
+                    .stop_reason = .eos,
+                    .cached_prompt_tokens = 0,
+                    .tokens_emitted = tokens_emitted,
+                    .used_guest_scope = true,
+                    .think_budget_forced_close = think_tracker.forced_closed,
+                };
+            }
+        }
+        if (think_tracker.shouldForceClose()) {
+            try self.injectThinkClose(
+                target,
+                guest_max_seq,
+                req,
+                &think_tracker,
+                &cur_tok,
+                &tokens_emitted,
+                null,
+                null,
+                null,
+                has_penalties,
+                &penalty_state,
+                proc_opt,
+            );
+        }
+
+        while (tokens_emitted < req.max_new_tokens) {
+            if (isCancelled(req)) {
+                return .{
+                    .stop_reason = .cancelled,
+                    .cached_prompt_tokens = 0,
+                    .tokens_emitted = tokens_emitted,
+                    .used_guest_scope = true,
+                    .think_budget_forced_close = think_tracker.forced_closed,
+                };
+            }
+            if (target.pos() >= guest_max_seq) {
+                return .{
+                    .stop_reason = .max_tokens,
+                    .cached_prompt_tokens = 0,
+                    .tokens_emitted = tokens_emitted,
+                    .used_guest_scope = true,
+                    .think_budget_forced_close = think_tracker.forced_closed,
+                };
+            }
+            maybeTestDelay(req);
+
+            var next_tok: u32 = undefined;
+            var lp: ?generation.TokenLogprob = null;
+            if (can_fast_greedy) {
+                next_tok = try target.decodeGreedy(cur_tok);
+            } else {
+                const raw_logits = try target.decodeStep(cur_tok);
+                next_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
+                if (proc_opt) |p| p.onToken(next_tok);
+                if (req.return_logprobs) {
+                    lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
+                }
+            }
+            cur_tok = next_tok;
+            try req.emitter.push(cur_tok, lp);
+            tokens_emitted += 1;
+            self.total_tokens_emitted += 1;
+            if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+            think_tracker.observeEmitted(cur_tok);
+            if (eos_opt) |eos| {
+                if (cur_tok == eos) {
+                    return .{
+                        .stop_reason = .eos,
+                        .cached_prompt_tokens = 0,
+                        .tokens_emitted = tokens_emitted,
+                        .used_guest_scope = true,
+                        .think_budget_forced_close = think_tracker.forced_closed,
+                    };
+                }
+            }
+            if (think_tracker.shouldForceClose()) {
+                try self.injectThinkClose(
+                    target,
+                    guest_max_seq,
+                    req,
+                    &think_tracker,
+                    &cur_tok,
+                    &tokens_emitted,
+                    null,
+                    null,
+                    null,
+                    has_penalties,
+                    &penalty_state,
+                    proc_opt,
+                );
+            }
+        }
+
+        return .{
+            .stop_reason = .max_tokens,
+            .cached_prompt_tokens = 0,
+            .tokens_emitted = tokens_emitted,
+            .used_guest_scope = true,
+            .think_budget_forced_close = think_tracker.forced_closed,
+        };
+    }
+
+    /// Executes one full Q38P generation request (chunked cancellable prefill + streaming
+    /// speculative or masked single-token decode) on the dedicated GPU worker thread.
+    pub fn runRequest(self: *Q38pServeEngine, req: Q38pRunRequest) !Q38pRunOutcome {
+        if (req.prompt.len == 0) return error.EmptyPrompt;
+        if (req.prompt.len > self.config.max_context_tokens) return error.ContextLengthExceeded;
+        try req.sampling.validate();
+
+        const target = self.targetSession();
+        const model_vocab = target.vocabSize();
+        for (req.prompt) |tid| {
+            if (tid >= model_vocab) return error.InvalidTokenId;
+        }
+
+        if (isCancelled(req)) {
+            return .{ .stop_reason = .cancelled, .cached_prompt_tokens = 0, .tokens_emitted = 0 };
+        }
+
+        // GuestScope guard: run tiny disjoint probes in an ephemeral session sharing loaded weights
+        // so a hot long-context main session is never evicted or invalidated.
+        if (self.shouldUseGuestScope(req)) {
+            return self.runGuestRequest(req);
+        }
+
+        errdefer self.committed_valid = false;
+
+        const sample_vocab: usize = if (req.mask) |m|
+            @min(model_vocab, m.vocab.vocab_size)
+        else
+            model_vocab;
+        const greedy = (req.sampling.mode == .greedy);
+        const has_penalties = req.sampling.hasPenalties();
+        const use_speculative = (self.config.draft_mode != .none) and
+            (req.mask == null) and
+            (target.maxVerifyTokens() >= 2);
+        const drafter: qwen38.Qwen38Drafter = if (use_speculative) self.activeDrafter() else .none;
+        const df_opt: ?*qwen38.dflash2.DFlash2MetalSession = switch (drafter) {
+            .dflash2 => |d| d,
+            .cascade => |c| c.dflash2,
+            else => null,
+        };
+        const suf_opt: ?*generation.AdaptiveSuffixDrafter = switch (drafter) {
+            .suffix => |s| s,
+            .cascade => |c| c.suffix,
+            else => null,
+        };
+        const can_fast_greedy = greedy and (req.mask == null) and !has_penalties and !req.return_logprobs;
+        const eos_opt: ?u32 = if (req.ignore_eos) null else req.eos_token_id;
+        const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
+        var think_tracker = ThinkBudgetTracker.init(req.think_budget);
+
+        // Multi-turn exact prefix reuse when prompt strictly extends committed session state,
+        // otherwise O(1) zero-reallocation reset.
+        var cached_prefix: usize = 0;
+        const can_reuse_base = self.committed_valid and
+            self.committed_tokens.items.len > 0 and
+            self.committed_tokens.items.len == target.pos() and
+            req.prompt.len > self.committed_tokens.items.len and
+            std.mem.eql(u32, req.prompt[0..self.committed_tokens.items.len], self.committed_tokens.items);
+        const can_reuse_df = if (df_opt) |df|
+            (self.committed_dflash2_synced and df.ctx_len == self.committed_tokens.items.len)
+        else
+            true;
+
+        if (can_reuse_base and can_reuse_df) {
+            cached_prefix = self.committed_tokens.items.len;
+            self.prefix_reuse_hits += 1;
+            self.total_cached_prompt_tokens += cached_prefix;
+            if (df_opt == null) {
+                self.committed_dflash2_synced = false;
+            }
+        } else {
+            self.prefix_reuse_misses += 1;
+            try self.resetTarget();
+            if (self.dflash2_session) |*df| df.reset();
+            self.committed_tokens.clearRetainingCapacity();
+            self.committed_valid = true;
+            self.committed_dflash2_synced = (df_opt != null);
+        }
+
+        defer if (df_opt != null) {
+            target.setHiddenTapLayers(&.{}) catch {};
+        };
+
+        var sampler = try generation.Sampler.init(req.sampling);
+        var spec_rng = generation.SplitMix64.init(req.sampling.seed);
+        var penalty_state = generation.TokenPenaltyState{};
+        defer penalty_state.deinit(self.allocator);
+        if (has_penalties) {
+            try penalty_state.recordPromptTokens(self.allocator, req.prompt);
+        }
+
+        const probs_single: []f64 = if (use_speculative and !greedy)
+            try self.allocator.alloc(f64, model_vocab)
+        else
+            &.{};
+        defer if (probs_single.len > 0) self.allocator.free(probs_single);
+
+        const pen_row: []f32 = if (use_speculative and has_penalties)
+            try self.allocator.alloc(f32, model_vocab)
+        else
+            &.{};
+        defer if (pen_row.len > 0) self.allocator.free(pen_row);
+
+        // 1. Chunked cancellable prefill over `req.prompt[cached_prefix..]`.
+        const chunk_sz = @max(@as(usize, 1), @min(self.config.prefill_chunk_tokens, target.maxPrefillChunk()));
+        var tap_u16: [qwen38.MAX_TAP_LAYERS]u16 = undefined;
+        var tap_count: usize = 0;
+        var df_skip_end: usize = cached_prefix;
+        var taps_enabled = false;
+
+        if (df_opt) |df| {
+            const raw_taps = df.weights.config.targetLayers();
+            if (raw_taps.len == 0 or raw_taps.len > qwen38.MAX_TAP_LAYERS) {
+                return error.InvalidConfig;
+            }
+            tap_count = raw_taps.len;
+            for (raw_taps, 0..) |lid, ti| {
+                tap_u16[ti] = std.math.cast(u16, lid) orelse return error.InvalidConfig;
+            }
+            if (cached_prefix == 0 and req.prompt.len > df.ring_cap) {
+                df_skip_end = ((req.prompt.len - df.ring_cap) / chunk_sz) * chunk_sz;
+            }
+            if (df_skip_end > cached_prefix) {
+                try target.setHiddenTapLayers(&.{});
+            }
+        }
+
+        var cur_tok: u32 = 0;
+        var first_lp: ?generation.TokenLogprob = null;
+        var offset: usize = cached_prefix;
+
+        while (offset < req.prompt.len) {
+            if (isCancelled(req)) {
+                self.committed_valid = false;
+                return .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
+            }
+            maybeTestDelay(req);
+
+            var take: usize = @min(chunk_sz, req.prompt.len - offset);
+            const in_skip = (df_opt != null) and (offset < df_skip_end);
+            if (in_skip) {
+                take = @min(take, df_skip_end - offset);
+            } else if (df_opt != null and !taps_enabled) {
+                try target.setHiddenTapLayers(tap_u16[0..tap_count]);
+                taps_enabled = true;
+            }
+
+            const is_last = (offset + take == req.prompt.len);
+            const chunk = req.prompt[offset .. offset + take];
+
+            if (!is_last) {
+                try target.prefillNoLogits(chunk);
+            } else if (can_fast_greedy) {
+                cur_tok = try target.prefillGreedy(chunk);
+            } else {
+                const raw_logits = try target.prefill(chunk);
+                if (use_speculative and !greedy) {
+                    const eff_logits = if (has_penalties) blk: {
+                        @memcpy(pen_row, raw_logits[0..model_vocab]);
+                        penalty_state.applyInPlace(req.sampling, pen_row);
+                        break :blk pen_row;
+                    } else raw_logits[0..model_vocab];
+                    try speculative.computeFilteredProbs(self.allocator, eff_logits, req.sampling, probs_single);
+                    cur_tok = sampleFromProbsLocal(probs_single, spec_rng.nextUnitF64());
+                } else {
+                    cur_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
+                    if (proc_opt) |p| p.onToken(cur_tok);
+                }
+                if (req.return_logprobs) {
+                    first_lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], cur_tok, req.top_logprobs);
+                }
+            }
+
+            try self.committed_tokens.appendSlice(self.allocator, chunk);
+
+            if (df_opt) |df| {
+                if (in_skip) {
+                    df.advanceContextLen(take);
+                } else {
+                    const tap_range = target.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, take, false);
+                }
+            }
+
+            offset += take;
+        }
+
+        // Initialize per-request drafter state after prefill.
+        switch (drafter) {
+            .none => {},
+            .mtp => |m| m.reset(),
+            .suffix => |s| {
+                try s.startNewTurn();
+                try s.appendTokens(req.prompt);
+            },
+            .dflash2 => {},
+            .cascade => |c| {
+                try c.suffix.startNewTurn();
+                try c.suffix.appendTokens(req.prompt);
+            },
+            .external => {},
+        }
+
+        if (req.max_new_tokens == 0) {
+            return .{ .stop_reason = .max_tokens, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
+        }
+        if (isCancelled(req)) {
+            return .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
+        }
+
+        // Emit first token produced by prefill.
+        var tokens_emitted: usize = 0;
+        try req.emitter.push(cur_tok, first_lp);
+        tokens_emitted += 1;
+        self.total_tokens_emitted += 1;
+        if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+        if (suf_opt) |s| try s.appendToken(cur_tok);
+        think_tracker.observeEmitted(cur_tok);
+        if (eos_opt) |eos| {
+            if (cur_tok == eos) {
+                return .{
+                    .stop_reason = .eos,
+                    .cached_prompt_tokens = cached_prefix,
+                    .tokens_emitted = tokens_emitted,
+                    .think_budget_forced_close = think_tracker.forced_closed,
+                };
+            }
+        }
+        var did_inject_post_prefill = false;
+        if (think_tracker.shouldForceClose()) {
+            try self.injectThinkClose(
+                target,
+                self.config.max_context_tokens,
+                req,
+                &think_tracker,
+                &cur_tok,
+                &tokens_emitted,
+                &self.committed_tokens,
+                df_opt,
+                suf_opt,
+                has_penalties,
+                &penalty_state,
+                proc_opt,
+            );
+            if (drafter == .mtp) drafter.mtp.reset();
+            did_inject_post_prefill = true;
+        }
+
+        // 2. Non-speculative single-token decode path (also used when constrained JSON mask is active).
+        if (drafter == .none) {
+            while (tokens_emitted < req.max_new_tokens) {
+                if (isCancelled(req)) {
+                    return .{
+                        .stop_reason = .cancelled,
+                        .cached_prompt_tokens = cached_prefix,
+                        .tokens_emitted = tokens_emitted,
+                        .think_budget_forced_close = think_tracker.forced_closed,
+                    };
+                }
+                if (target.pos() >= self.config.max_context_tokens) {
+                    return .{
+                        .stop_reason = .max_tokens,
+                        .cached_prompt_tokens = cached_prefix,
+                        .tokens_emitted = tokens_emitted,
+                        .think_budget_forced_close = think_tracker.forced_closed,
+                    };
+                }
+                maybeTestDelay(req);
+
+                var next_tok: u32 = undefined;
+                var lp: ?generation.TokenLogprob = null;
+                if (can_fast_greedy) {
+                    next_tok = try target.decodeGreedy(cur_tok);
+                } else {
+                    const raw_logits = try target.decodeStep(cur_tok);
+                    next_tok = try sampler.sampleFull(self.allocator, raw_logits[0..sample_vocab], &penalty_state, proc_opt);
+                    if (proc_opt) |p| p.onToken(next_tok);
+                    if (req.return_logprobs) {
+                        lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
+                    }
+                }
+
+                try self.committed_tokens.append(self.allocator, cur_tok);
+                cur_tok = next_tok;
+                try req.emitter.push(cur_tok, lp);
+                tokens_emitted += 1;
+                self.total_tokens_emitted += 1;
+                if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+                think_tracker.observeEmitted(cur_tok);
+                if (eos_opt) |eos| {
+                    if (cur_tok == eos) {
+                        return .{
+                            .stop_reason = .eos,
+                            .cached_prompt_tokens = cached_prefix,
+                            .tokens_emitted = tokens_emitted,
+                            .think_budget_forced_close = think_tracker.forced_closed,
+                        };
+                    }
+                }
+                if (think_tracker.shouldForceClose()) {
+                    try self.injectThinkClose(
+                        target,
+                        self.config.max_context_tokens,
+                        req,
+                        &think_tracker,
+                        &cur_tok,
+                        &tokens_emitted,
+                        &self.committed_tokens,
+                        null,
+                        null,
+                        has_penalties,
+                        &penalty_state,
+                        proc_opt,
+                    );
+                }
+            }
+            return .{
+                .stop_reason = .max_tokens,
+                .cached_prompt_tokens = cached_prefix,
+                .tokens_emitted = tokens_emitted,
+                .think_budget_forced_close = think_tracker.forced_closed,
+            };
+        }
+
+        // 3. Lossless speculative decode path (`mtp` / `suffix` / `dflash2` / `cascade`) streaming every accepted token.
+        //    Supports active repetition/presence/frequency penalties and EMA adaptive depth control.
+        const target_max_k: usize = if (target.maxVerifyTokens() > 1) target.maxVerifyTokens() - 1 else 0;
+        const max_mtp_k: usize = @max(@as(usize, 1), @min(self.config.draft_k, @min(@as(usize, 7), @max(@as(usize, 1), target_max_k))));
+        const ctrl_base_k: usize = switch (drafter) {
+            .mtp => max_mtp_k,
+            else => @max(@as(usize, 1), target_max_k),
+        };
+        var spec_ctrl = AdaptiveSpecController.init(ctrl_base_k);
+        var draft_toks: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = undefined;
+        var verify_batch: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
+        const needs_dense_draft_logits = (!greedy and drafter == .mtp);
+        const draft_logits_opt: ?[]f32 = if (needs_dense_draft_logits)
+            try self.allocator.alloc(f32, max_mtp_k * model_vocab)
+        else
+            null;
+        defer if (draft_logits_opt) |b| self.allocator.free(b);
+
+        const target_shared = target.sharedDFlash2Ref();
+        var seed_hidden_row: usize = 0;
+        var seed_from_prefill = !did_inject_post_prefill;
+
+        while (tokens_emitted < req.max_new_tokens) {
+            if (isCancelled(req)) {
+                return .{
+                    .stop_reason = .cancelled,
+                    .cached_prompt_tokens = cached_prefix,
+                    .tokens_emitted = tokens_emitted,
+                    .think_budget_forced_close = think_tracker.forced_closed,
+                };
+            }
+            const cur_pos = target.pos();
+            if (cur_pos >= self.config.max_context_tokens) {
+                return .{
+                    .stop_reason = .max_tokens,
+                    .cached_prompt_tokens = cached_prefix,
+                    .tokens_emitted = tokens_emitted,
+                    .think_budget_forced_close = think_tracker.forced_closed,
+                };
+            }
+            maybeTestDelay(req);
+
+            const remaining = req.max_new_tokens - tokens_emitted;
+            const avail_ctx = self.config.max_context_tokens - cur_pos;
+            const rem_think_opt = think_tracker.remainingBeforeClose();
+            const force_single_for_think = if (rem_think_opt) |rt| (rt <= 1) else false;
+
+            if (remaining == 1 or avail_ctx == 1 or target_max_k == 0 or force_single_for_think) {
+                var next_tok: u32 = undefined;
+                var lp: ?generation.TokenLogprob = null;
+                if (can_fast_greedy) {
+                    next_tok = try target.decodeGreedy(cur_tok);
+                } else {
+                    const raw_logits = try target.decodeStep(cur_tok);
+                    const eff_logits = if (has_penalties) blk: {
+                        @memcpy(pen_row, raw_logits[0..model_vocab]);
+                        penalty_state.applyInPlace(req.sampling, pen_row);
+                        break :blk pen_row;
+                    } else raw_logits[0..model_vocab];
+                    if (greedy) {
+                        next_tok = try generation.sampleGreedy(eff_logits);
+                    } else {
+                        try speculative.computeFilteredProbs(self.allocator, eff_logits, req.sampling, probs_single);
+                        next_tok = sampleFromProbsLocal(probs_single, spec_rng.nextUnitF64());
+                    }
+                    if (req.return_logprobs) {
+                        lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
+                    }
+                }
+                try self.committed_tokens.append(self.allocator, cur_tok);
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(1) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, 1, false);
+                }
+                if (suf_opt) |s| try s.appendToken(next_tok);
+                cur_tok = next_tok;
+                try req.emitter.push(cur_tok, lp);
+                tokens_emitted += 1;
+                self.total_tokens_emitted += 1;
+                if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+                think_tracker.observeEmitted(cur_tok);
+                seed_hidden_row = 0;
+                seed_from_prefill = false;
+                if (eos_opt) |eos| {
+                    if (cur_tok == eos) {
+                        return .{
+                            .stop_reason = .eos,
+                            .cached_prompt_tokens = cached_prefix,
+                            .tokens_emitted = tokens_emitted,
+                            .think_budget_forced_close = think_tracker.forced_closed,
+                        };
+                    }
+                }
+                if (think_tracker.shouldForceClose()) {
+                    try self.injectThinkClose(
+                        target,
+                        self.config.max_context_tokens,
+                        req,
+                        &think_tracker,
+                        &cur_tok,
+                        &tokens_emitted,
+                        &self.committed_tokens,
+                        df_opt,
+                        suf_opt,
+                        has_penalties,
+                        &penalty_state,
+                        proc_opt,
+                    );
+                    if (drafter == .mtp) drafter.mtp.reset();
+                }
+                continue;
+            }
+
+            var step_max_k: usize = @min(remaining, @min(target_max_k, avail_ctx - 1));
+            if (rem_think_opt) |rt| {
+                step_max_k = @min(step_max_k, rt - 1);
+            }
+            var k: usize = 0;
+            var mtp_saved_pos: usize = 0;
+            var mtp_rope_base: usize = 0;
+            var step_used_suffix = false;
+            var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
+            var step_has_df_sparse = false;
+
+            switch (drafter) {
+                .none, .external => unreachable,
+                .mtp => |m| {
+                    const mtp_cap = spec_ctrl.recommendNonSuffixDraftK(@min(max_mtp_k, step_max_k));
+                    if (mtp_cap > 0 and m.pos < m.max_seq) {
+                        k = @min(mtp_cap, m.max_seq - m.pos);
+                        if (k > 0) {
+                            const hid_row: usize = if (seed_from_prefill)
+                                switch (target) {
+                                    .vanilla => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                    .hybrid => |s| if (s.last_chunk_len > 0) s.last_chunk_len - 1 else 0,
+                                }
+                            else
+                                seed_hidden_row;
+                            const seed_hid = target.lastHiddenSlice(hid_row, m.use_normed_target_hidden);
+                            mtp_rope_base = if (cur_pos > 0) cur_pos - 1 else 0;
+                            mtp_saved_pos = try m.draftK(
+                                self.allocator,
+                                cur_tok,
+                                seed_hid,
+                                mtp_rope_base,
+                                k,
+                                req.sampling,
+                                &spec_rng,
+                                draft_toks[0..k],
+                                draft_logits_opt,
+                            );
+                        }
+                    }
+                },
+                .suffix => |s| {
+                    const suf_cap = @min(step_max_k, s.config.max_draft);
+                    const prop = if (suf_cap >= s.config.min_draft)
+                        s.propose(suf_cap)
+                    else
+                        generation.SuffixProposal{};
+                    if (prop.shouldUse() and spec_ctrl.allowSuffixProposal(prop.len)) {
+                        k = prop.len;
+                        @memcpy(draft_toks[0..k], prop.slice());
+                        step_used_suffix = true;
+                    }
+                },
+                .dflash2 => |df| {
+                    const df_cap = spec_ctrl.recommendNonSuffixDraftK(step_max_k);
+                    if (df_cap > 0) {
+                        step_df_res = try df.draftStep(
+                            cur_tok,
+                            target_shared,
+                            if (greedy) null else req.sampling,
+                            if (greedy) null else &spec_rng,
+                        );
+                        k = @min(step_df_res.len, df_cap);
+                        @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
+                        step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
+                    }
+                },
+                .cascade => |c| {
+                    const suf_cap = @min(step_max_k, c.suffix.config.max_draft);
+                    const min_suf = @max(c.min_suffix_draft, c.suffix.config.min_draft);
+                    const prop = if (suf_cap >= min_suf)
+                        c.suffix.propose(suf_cap)
+                    else
+                        generation.SuffixProposal{};
+                    if (prop.shouldUse() and prop.len >= c.min_suffix_draft and spec_ctrl.allowSuffixProposal(prop.len)) {
+                        k = prop.len;
+                        @memcpy(draft_toks[0..k], prop.slice());
+                        step_used_suffix = true;
+                    } else {
+                        const df_cap = spec_ctrl.recommendNonSuffixDraftK(step_max_k);
+                        if (df_cap > 0) {
+                            step_df_res = try c.dflash2.draftStep(
+                                cur_tok,
+                                target_shared,
+                                if (greedy) null else req.sampling,
+                                if (greedy) null else &spec_rng,
+                            );
+                            k = @min(step_df_res.len, df_cap);
+                            @memcpy(draft_toks[0..k], step_df_res.slice()[0..k]);
+                            step_has_df_sparse = (!greedy and step_df_res.top_k > 0);
+                        }
+                    }
+                },
+            }
+
+            // Drafter deferred: step target 1 token directly.
+            if (k == 0) {
+                var next_tok: u32 = undefined;
+                var lp: ?generation.TokenLogprob = null;
+                if (can_fast_greedy) {
+                    next_tok = try target.decodeGreedy(cur_tok);
+                } else {
+                    const raw_logits = try target.decodeStep(cur_tok);
+                    const eff_logits = if (has_penalties) blk: {
+                        @memcpy(pen_row, raw_logits[0..model_vocab]);
+                        penalty_state.applyInPlace(req.sampling, pen_row);
+                        break :blk pen_row;
+                    } else raw_logits[0..model_vocab];
+                    if (greedy) {
+                        next_tok = try generation.sampleGreedy(eff_logits);
+                    } else {
+                        try speculative.computeFilteredProbs(self.allocator, eff_logits, req.sampling, probs_single);
+                        next_tok = sampleFromProbsLocal(probs_single, spec_rng.nextUnitF64());
+                    }
+                    if (req.return_logprobs) {
+                        lp = try generation.computeTokenLogprobs(raw_logits[0..model_vocab], next_tok, req.top_logprobs);
+                    }
+                }
+                try self.committed_tokens.append(self.allocator, cur_tok);
+                if (df_opt) |df| {
+                    const tap_range = target.tappedHiddenRange(1) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, 1, false);
+                }
+                if (suf_opt) |s| try s.appendToken(next_tok);
+                cur_tok = next_tok;
+                try req.emitter.push(cur_tok, lp);
+                tokens_emitted += 1;
+                self.total_tokens_emitted += 1;
+                if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+                think_tracker.observeEmitted(cur_tok);
+                seed_hidden_row = 0;
+                seed_from_prefill = false;
+                if (eos_opt) |eos| {
+                    if (cur_tok == eos) {
+                        return .{
+                            .stop_reason = .eos,
+                            .cached_prompt_tokens = cached_prefix,
+                            .tokens_emitted = tokens_emitted,
+                            .think_budget_forced_close = think_tracker.forced_closed,
+                        };
+                    }
+                }
+                if (think_tracker.shouldForceClose()) {
+                    try self.injectThinkClose(
+                        target,
+                        self.config.max_context_tokens,
+                        req,
+                        &think_tracker,
+                        &cur_tok,
+                        &tokens_emitted,
+                        &self.committed_tokens,
+                        df_opt,
+                        suf_opt,
+                        has_penalties,
+                        &penalty_state,
+                        proc_opt,
+                    );
+                    if (drafter == .mtp) drafter.mtp.reset();
+                }
+                continue;
+            }
+
+            // Batched target verification of `[cur_tok, d_0, ..., d_{k-1}]`.
+            verify_batch[0] = cur_tok;
+            @memcpy(verify_batch[1 .. 1 + k], draft_toks[0..k]);
+
+            try target.snapshotState();
+            const target_logits = try target.verifyDraftTokens(verify_batch[0 .. 1 + k]);
+            const outcome = if (has_penalties) blk: {
+                if (greedy) {
+                    break :blk try verifyGreedyWithPenalties(
+                        self.allocator,
+                        draft_toks[0..k],
+                        target_logits,
+                        model_vocab,
+                        req.sampling,
+                        &penalty_state,
+                        pen_row,
+                    );
+                } else if (needs_dense_draft_logits) {
+                    break :blk try verifyStochasticWithPenalties(
+                        self.allocator,
+                        draft_toks[0..k],
+                        draft_logits_opt.?[0 .. k * model_vocab],
+                        target_logits,
+                        model_vocab,
+                        req.sampling,
+                        &penalty_state,
+                        pen_row,
+                        &spec_rng,
+                    );
+                } else if (step_has_df_sparse) {
+                    var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                    for (0..k) |j| {
+                        sparse_dists[j] = .{
+                            .ids = step_df_res.topk_ids[j][0..step_df_res.top_k],
+                            .probs = step_df_res.topk_probs[j][0..step_df_res.top_k],
+                        };
+                    }
+                    break :blk try verifySparseStochasticWithPenalties(
+                        self.allocator,
+                        draft_toks[0..k],
+                        sparse_dists[0..k],
+                        target_logits,
+                        model_vocab,
+                        req.sampling,
+                        &penalty_state,
+                        pen_row,
+                        &spec_rng,
+                    );
+                } else {
+                    break :blk try verifySparseStochasticWithPenalties(
+                        self.allocator,
+                        draft_toks[0..k],
+                        null,
+                        target_logits,
+                        model_vocab,
+                        req.sampling,
+                        &penalty_state,
+                        pen_row,
+                        &spec_rng,
+                    );
+                }
+            } else if (greedy)
+                try speculative.verifyGreedy(draft_toks[0..k], target_logits, model_vocab)
+            else if (needs_dense_draft_logits)
+                try speculative.verifyStochastic(
+                    self.allocator,
+                    draft_toks[0..k],
+                    draft_logits_opt.?[0 .. k * model_vocab],
+                    target_logits,
+                    model_vocab,
+                    req.sampling,
+                    &spec_rng,
+                )
+            else if (step_has_df_sparse) blk: {
+                var sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                for (0..k) |j| {
+                    sparse_dists[j] = .{
+                        .ids = step_df_res.topk_ids[j][0..step_df_res.top_k],
+                        .probs = step_df_res.topk_probs[j][0..step_df_res.top_k],
+                    };
+                }
+                break :blk try speculative.verifySparseStochastic(
+                    self.allocator,
+                    draft_toks[0..k],
+                    sparse_dists[0..k],
+                    target_logits,
+                    model_vocab,
+                    req.sampling,
+                    &spec_rng,
+                );
+            } else try speculative.verifySparseStochastic(
+                self.allocator,
+                draft_toks[0..k],
+                null,
+                target_logits,
+                model_vocab,
+                req.sampling,
+                &spec_rng,
+            );
+
+            self.total_spec_proposed += k;
+            self.total_spec_accepted += outcome.accepted_count;
+            spec_ctrl.recordStep(k, outcome.accepted_count, step_used_suffix);
+            if (step_used_suffix) {
+                if (suf_opt) |s| s.recordOutcome(k, outcome.accepted_count);
+            }
+
+            // Roll back target & sync drafter state to exact committed `saved_pos + accepted_count + 1`.
+            const commit_n = outcome.accepted_count + 1;
+            try target.restoreStateTo(commit_n);
+            try self.committed_tokens.appendSlice(self.allocator, verify_batch[0..commit_n]);
+
+            switch (drafter) {
+                .none, .external => unreachable,
+                .mtp => |m| {
+                    if (outcome.all_accepted) {
+                        var will_stop = (tokens_emitted + commit_n) >= req.max_new_tokens or (m.pos >= m.max_seq);
+                        if (!will_stop) {
+                            if (eos_opt) |eos| {
+                                for (draft_toks[0..outcome.accepted_count]) |tok| {
+                                    if (tok == eos) {
+                                        will_stop = true;
+                                        break;
+                                    }
+                                }
+                                if (outcome.next_token == eos) will_stop = true;
+                            }
+                        }
+                        if (!will_stop) {
+                            const bridge_hid = target.lastHiddenSlice(k - 1, m.use_normed_target_hidden);
+                            _ = try m.stepFromGpuHidden(draft_toks[k - 1], bridge_hid, mtp_rope_base + k, false);
+                        }
+                    } else {
+                        m.rollbackTo(mtp_saved_pos + commit_n);
+                    }
+                },
+                .suffix => {},
+                .dflash2 => |df| {
+                    const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, commit_n, false);
+                },
+                .cascade => |c| {
+                    const tap_range = target.tappedHiddenRange(commit_n) orelse return error.InvalidConfig;
+                    try c.dflash2.ingestTargetContextGpu(tap_range, commit_n, false);
+                },
+            }
+
+            // Stream every accepted draft token immediately.
+            for (0..outcome.accepted_count) |i| {
+                const tok = draft_toks[i];
+                const lp: ?generation.TokenLogprob = if (req.return_logprobs)
+                    try generation.computeTokenLogprobs(
+                        target_logits[i * model_vocab .. (i + 1) * model_vocab],
+                        tok,
+                        req.top_logprobs,
+                    )
+                else
+                    null;
+                try req.emitter.push(tok, lp);
+                tokens_emitted += 1;
+                self.total_tokens_emitted += 1;
+                if (suf_opt) |s| try s.appendToken(tok);
+                think_tracker.observeEmitted(tok);
+                if (eos_opt) |eos| {
+                    if (tok == eos) {
+                        return .{
+                            .stop_reason = .eos,
+                            .cached_prompt_tokens = cached_prefix,
+                            .tokens_emitted = tokens_emitted,
+                            .think_budget_forced_close = think_tracker.forced_closed,
+                        };
+                    }
+                }
+                if (tokens_emitted >= req.max_new_tokens) {
+                    return .{
+                        .stop_reason = .max_tokens,
+                        .cached_prompt_tokens = cached_prefix,
+                        .tokens_emitted = tokens_emitted,
+                        .think_budget_forced_close = think_tracker.forced_closed,
+                    };
+                }
+                if (isCancelled(req)) {
+                    return .{
+                        .stop_reason = .cancelled,
+                        .cached_prompt_tokens = cached_prefix,
+                        .tokens_emitted = tokens_emitted,
+                        .think_budget_forced_close = think_tracker.forced_closed,
+                    };
+                }
+            }
+
+            // Stream corrected or bonus token.
+            const bonus_lp: ?generation.TokenLogprob = if (req.return_logprobs)
+                try generation.computeTokenLogprobs(
+                    target_logits[outcome.accepted_count * model_vocab .. (outcome.accepted_count + 1) * model_vocab],
+                    outcome.next_token,
+                    req.top_logprobs,
+                )
+            else
+                null;
+            cur_tok = outcome.next_token;
+            try req.emitter.push(cur_tok, bonus_lp);
+            tokens_emitted += 1;
+            self.total_tokens_emitted += 1;
+            if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+            if (suf_opt) |s| try s.appendToken(cur_tok);
+            think_tracker.observeEmitted(cur_tok);
+            seed_hidden_row = outcome.accepted_count;
+            seed_from_prefill = false;
+
+            if (eos_opt) |eos| {
+                if (cur_tok == eos) {
+                    return .{
+                        .stop_reason = .eos,
+                        .cached_prompt_tokens = cached_prefix,
+                        .tokens_emitted = tokens_emitted,
+                        .think_budget_forced_close = think_tracker.forced_closed,
+                    };
+                }
+            }
+            if (think_tracker.shouldForceClose()) {
+                try self.injectThinkClose(
+                    target,
+                    self.config.max_context_tokens,
+                    req,
+                    &think_tracker,
+                    &cur_tok,
+                    &tokens_emitted,
+                    &self.committed_tokens,
+                    df_opt,
+                    suf_opt,
+                    has_penalties,
+                    &penalty_state,
+                    proc_opt,
+                );
+                if (drafter == .mtp) drafter.mtp.reset();
+                seed_hidden_row = 0;
+                seed_from_prefill = false;
+            }
+        }
+
+        return .{
+            .stop_reason = .max_tokens,
+            .cached_prompt_tokens = cached_prefix,
+            .tokens_emitted = tokens_emitted,
+            .think_budget_forced_close = think_tracker.forced_closed,
+        };
+    }
+};
+
+/// Exact greedy speculative verification with per-position incremental `TokenPenaltyState`.
+/// Only records accepted draft tokens into `penalty_state` (so rejected tokens leave zero residue)
+/// and never mutates `target_logits`, producing 100% bit-identical output to single-token decode.
+fn verifyGreedyWithPenalties(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: generation.SamplingConfig,
+    penalty_state: *generation.TokenPenaltyState,
+    pen_row: []f32,
+) speculative.SpeculativeError!speculative.VerifyOutcome {
+    const k = draft_tokens.len;
+    if (vocab_size == 0) return error.EmptyLogits;
+    if (target_logits.len != (k + 1) * vocab_size or pen_row.len != vocab_size) {
+        return error.LogitsShapeMismatch;
+    }
+
+    for (0..k) |i| {
+        const row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+        @memcpy(pen_row, row);
+        penalty_state.applyInPlace(sampling_cfg, pen_row);
+        const target_tok = try generation.sampleGreedy(pen_row);
+        if (draft_tokens[i] != target_tok) {
+            return .{
+                .accepted_count = i,
+                .next_token = target_tok,
+                .all_accepted = false,
+            };
+        }
+        try penalty_state.recordGeneratedToken(allocator, draft_tokens[i]);
+    }
+
+    const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+    @memcpy(pen_row, bonus_row);
+    penalty_state.applyInPlace(sampling_cfg, pen_row);
+    const bonus_tok = try generation.sampleGreedy(pen_row);
+    return .{
+        .accepted_count = k,
+        .next_token = bonus_tok,
+        .all_accepted = true,
+    };
+}
+
+/// Lossless Leviathan stochastic speculative verification with exact per-position `TokenPenaltyState`.
+fn verifyStochasticWithPenalties(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    draft_logits: []const f32,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: generation.SamplingConfig,
+    penalty_state: *generation.TokenPenaltyState,
+    pen_row: []f32,
+    rng: *generation.SplitMix64,
+) speculative.SpeculativeError!speculative.VerifyOutcome {
+    const k = draft_tokens.len;
+    if (vocab_size == 0) return error.EmptyLogits;
+    if (draft_logits.len != k * vocab_size or target_logits.len != (k + 1) * vocab_size or pen_row.len != vocab_size) {
+        return error.LogitsShapeMismatch;
+    }
+
+    const p_draft = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(p_draft);
+    const p_target = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(p_target);
+    const residual = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(residual);
+
+    for (0..k) |i| {
+        const x = draft_tokens[i];
+        if (x >= vocab_size) return error.TokenOutOfRange;
+
+        const d_row = draft_logits[i * vocab_size .. (i + 1) * vocab_size];
+        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+        @memcpy(pen_row, t_row);
+        penalty_state.applyInPlace(sampling_cfg, pen_row);
+
+        try speculative.computeFilteredProbs(allocator, d_row, sampling_cfg, p_draft);
+        try speculative.computeFilteredProbs(allocator, pen_row, sampling_cfg, p_target);
+
+        const pd = p_draft[x];
+        const pt = p_target[x];
+        const accept_p: f64 = if (pd <= 0.0)
+            (if (pt > 0.0) 1.0 else 0.0)
+        else
+            @min(1.0, pt / pd);
+
+        if (rng.nextUnitF64() < accept_p) {
+            try penalty_state.recordGeneratedToken(allocator, x);
+            continue;
+        }
+
+        var res_sum: f64 = 0.0;
+        for (0..vocab_size) |v| {
+            const diff = @max(0.0, p_target[v] - p_draft[v]);
+            residual[v] = diff;
+            res_sum += diff;
+        }
+        const u_res = rng.nextUnitF64();
+        const next_tok: u32 = if (res_sum > 1e-15) blk: {
+            for (residual) |*rv| rv.* /= res_sum;
+            break :blk sampleFromProbsLocal(residual, u_res);
+        } else sampleFromProbsLocal(p_target, u_res);
+
+        return .{
+            .accepted_count = i,
+            .next_token = next_tok,
+            .all_accepted = false,
+        };
+    }
+
+    const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+    @memcpy(pen_row, bonus_row);
+    penalty_state.applyInPlace(sampling_cfg, pen_row);
+    try speculative.computeFilteredProbs(allocator, pen_row, sampling_cfg, p_target);
+    const bonus_tok = sampleFromProbsLocal(p_target, rng.nextUnitF64());
+    return .{
+        .accepted_count = k,
+        .next_token = bonus_tok,
+        .all_accepted = true,
+    };
+}
+
+/// Lossless sparse/deterministic Leviathan speculative verification with exact per-position `TokenPenaltyState`.
+fn verifySparseStochasticWithPenalties(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    sparse_dists: ?[]const speculative.SparseDraftDist,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: generation.SamplingConfig,
+    penalty_state: *generation.TokenPenaltyState,
+    pen_row: []f32,
+    rng: *generation.SplitMix64,
+) speculative.SpeculativeError!speculative.VerifyOutcome {
+    const k = draft_tokens.len;
+    if (vocab_size == 0) return error.EmptyLogits;
+    if (target_logits.len != (k + 1) * vocab_size or pen_row.len != vocab_size) {
+        return error.LogitsShapeMismatch;
+    }
+    if (sparse_dists) |sd| {
+        if (sd.len != k) return error.LogitsShapeMismatch;
+    }
+
+    const p_target = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(p_target);
+    const residual = try allocator.alloc(f64, vocab_size);
+    defer allocator.free(residual);
+
+    for (0..k) |i| {
+        const x = draft_tokens[i];
+        if (x >= vocab_size) return error.TokenOutOfRange;
+
+        const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+        @memcpy(pen_row, t_row);
+        penalty_state.applyInPlace(sampling_cfg, pen_row);
+        try speculative.computeFilteredProbs(allocator, pen_row, sampling_cfg, p_target);
+
+        var pd: f64 = 0.0;
+        if (sparse_dists) |sd| {
+            const d = sd[i];
+            if (d.ids.len != d.probs.len) return error.LogitsShapeMismatch;
+            for (d.ids, d.probs) |id, pr| {
+                if (id == x) pd += pr;
+            }
+        } else {
+            pd = 1.0;
+        }
+
+        const pt = p_target[x];
+        const accept_p: f64 = if (pd <= 0.0)
+            (if (pt > 0.0) 1.0 else 0.0)
+        else
+            @min(1.0, pt / pd);
+
+        if (rng.nextUnitF64() < accept_p) {
+            try penalty_state.recordGeneratedToken(allocator, x);
+            continue;
+        }
+
+        @memcpy(residual, p_target);
+        if (sparse_dists) |sd| {
+            const d = sd[i];
+            for (d.ids, d.probs) |id, pr| {
+                if (id < vocab_size) {
+                    residual[id] = @max(0.0, residual[id] - pr);
+                }
+            }
+        } else {
+            residual[x] = 0.0;
+        }
+
+        var res_sum: f64 = 0.0;
+        for (residual) |rv| res_sum += rv;
+
+        const u_res = rng.nextUnitF64();
+        const next_tok: u32 = if (res_sum > 1e-15) blk: {
+            for (residual) |*rv| rv.* /= res_sum;
+            break :blk sampleFromProbsLocal(residual, u_res);
+        } else sampleFromProbsLocal(p_target, u_res);
+
+        return .{
+            .accepted_count = i,
+            .next_token = next_tok,
+            .all_accepted = false,
+        };
+    }
+
+    const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+    @memcpy(pen_row, bonus_row);
+    penalty_state.applyInPlace(sampling_cfg, pen_row);
+    try speculative.computeFilteredProbs(allocator, pen_row, sampling_cfg, p_target);
+    const bonus_tok = sampleFromProbsLocal(p_target, rng.nextUnitF64());
+    return .{
+        .accepted_count = k,
+        .next_token = bonus_tok,
+        .all_accepted = true,
+    };
+}
+
+fn sampleFromProbsLocal(probs: []const f64, u: f64) u32 {
+    var cum: f64 = 0.0;
+    var last_nz: usize = 0;
+    for (probs, 0..) |p, i| {
+        if (p > 0.0) {
+            last_nz = i;
+            cum += p;
+            if (u < cum) return @intCast(i);
+        }
+    }
+    return @intCast(last_nz);
+}

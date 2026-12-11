@@ -1,6 +1,7 @@
 pub const config = @import("config.zig");
 pub const gdn_cpu = @import("gdn_cpu.zig");
 pub const gdn_metal = @import("gdn_metal.zig");
+pub const gdn_fast_dispatch = @import("gdn_fast_dispatch.zig");
 pub const hybrid_photon = @import("hybrid_photon.zig");
 pub const q38p_io = @import("q38p_io.zig");
 pub const convert = @import("convert.zig");
@@ -20,10 +21,15 @@ pub const MtpHostWeights = config.MtpHostWeights;
 
 pub const Qwen38CpuSession = gdn_cpu.Qwen38CpuSession;
 pub const argmaxF32 = gdn_cpu.argmaxF32;
+pub const applyPartialRopeInPlace = gdn_cpu.applyPartialRopeInPlace;
+pub const applyPartialRopeYarnInPlace = gdn_cpu.applyPartialRopeYarnInPlace;
 
 pub const qwen38_gdn_metallib_bytes = gdn_metal.qwen38_gdn_metallib_bytes;
 pub const MetalRuntimeError = gdn_metal.MetalRuntimeError;
 pub const Qwen38KernelLib = gdn_metal.Qwen38KernelLib;
+pub const Qwen38FastKernelLib = gdn_fast_dispatch.Qwen38FastKernelLib;
+pub const SPLIT_KV_DECODE_SPLITS = gdn_fast_dispatch.SPLIT_KV_DECODE_SPLITS;
+pub const SPLIT_KV_MIN_SELECTED_BLOCKS = gdn_fast_dispatch.SPLIT_KV_MIN_SELECTED_BLOCKS;
 pub const WeightPrecision = gdn_metal.WeightPrecision;
 pub const Qwen38MetalWeights = gdn_metal.Qwen38MetalWeights;
 pub const MtpMetalWeights = gdn_metal.MtpMetalWeights;
@@ -33,6 +39,20 @@ pub const SessionMemoryReport = gdn_metal.SessionMemoryReport;
 pub const Qwen38MetalSession = gdn_metal.Qwen38MetalSession;
 pub const MAX_TAP_LAYERS = gdn_metal.Qwen38MetalSession.MAX_TAP_LAYERS;
 
+pub const RecallMode = hybrid_photon.RecallMode;
+pub const FineKvFormat = hybrid_photon.FineKvFormat;
+pub const RECALL_BLOCK_SIZE = hybrid_photon.RECALL_BLOCK_SIZE;
+pub const RECALL_LOCAL_BLOCKS = hybrid_photon.RECALL_LOCAL_BLOCKS;
+pub const DEFAULT_RECALL_TOP_K = hybrid_photon.DEFAULT_RECALL_TOP_K;
+pub const Q4_GROUP_SIZE = hybrid_photon.Q4_GROUP_SIZE;
+pub const Q4_GROUP_BYTES = hybrid_photon.Q4_GROUP_BYTES;
+pub const MAX_RECALL_TOP_K = hybrid_photon.MAX_RECALL_TOP_K;
+pub const MAX_SELECTED_BLOCKS = hybrid_photon.MAX_SELECTED_BLOCKS;
+pub const Q4Group32 = hybrid_photon.Q4Group32;
+pub const quantizeQ4Group32Cpu = hybrid_photon.quantizeQ4Group32Cpu;
+pub const dequantizeQ4Group32Cpu = hybrid_photon.dequantizeQ4Group32Cpu;
+pub const blockSparseSelectCpu = hybrid_photon.blockSparseSelectCpu;
+pub const blockSparseSdpaCpu = hybrid_photon.blockSparseSdpaCpu;
 pub const Qwen38HybridPhotonConfig = hybrid_photon.Qwen38HybridPhotonConfig;
 pub const Qwen38MemoryComparison = hybrid_photon.Qwen38MemoryComparison;
 pub const HybridCoarseHostWeights = hybrid_photon.HybridCoarseHostWeights;

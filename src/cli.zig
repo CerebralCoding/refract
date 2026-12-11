@@ -107,7 +107,9 @@ pub const ServeOpts = struct {
     kv_quant: ?metal.KvPrecision = null,
     max_concurrency: usize = 8,
     max_context_tokens: usize = 4096,
+    max_context_explicit: bool = false,
     prefill_chunk_tokens: usize = 512,
+    prefill_chunk_explicit: bool = false,
     prefix_cache_entries: usize = 16,
     /// Default ON for `serve` so continuous prefill & multi-turn tool loops work indefinitely.
     keep_lower_encoders: bool = true,
@@ -119,6 +121,13 @@ pub const ServeOpts = struct {
     /// Stall timeout in seconds of token silence (default: 300s).
     timeout_secs: u64 = 300,
     enable_metrics: bool = true,
+    /// Q38P (`Qwen3.8-27B` / `Qwen3.5`) serving options (auto-detected via `Q38P` magic bytes).
+    qwen38_mode: Qwen38Mode = .photon,
+    draft_mode: Qwen38DraftMode = .none,
+    dflash2_model_path: ?[]const u8 = null,
+    draft_k: usize = 4,
+    prefill_w8a8: bool = true,
+    skip_checksum: bool = false,
 };
 
 pub const ChatOpts = serve.ChatOpts;
@@ -153,7 +162,10 @@ pub const GenerateQwen38Opts = struct {
     model_path: []const u8,
     tokenizer_path: []const u8,
     prompt: []const u8,
+    prompt_file: ?[]const u8 = null,
     mode: Qwen38Mode = .photon,
+    recall: qwen38.RecallMode = .exact,
+    recall_top_k: usize = qwen38.DEFAULT_RECALL_TOP_K,
     draft_mode: Qwen38DraftMode = .none,
     draft_model_path: ?[]const u8 = null,
     dflash2_dir: ?[]const u8 = null,
@@ -162,7 +174,8 @@ pub const GenerateQwen38Opts = struct {
     max_context: usize = 4096,
     prefill_chunk: usize = qwen38.PREFILL_CHUNK_TOKENS,
     prefill_w8a8: bool = false,
-    kv_quant: metal.KvPrecision = .i8,
+    kv_quant: ?qwen38.FineKvFormat = null,
+    rope_yarn_factor: f32 = 1.0,
     seed: u64 = 0,
     temperature: f32 = 0.0,
     top_k: ?usize = null,
@@ -205,7 +218,11 @@ pub const BenchQwen38Opts = struct {
     nax_verify: bool = false,
     draft_k: usize = 4,
     mtp_k: usize = 2,
-    kv_quant: metal.KvPrecision = .i8,
+    recall: qwen38.RecallMode = .exact,
+    recall_top_k: usize = qwen38.DEFAULT_RECALL_TOP_K,
+    kv_quant: ?qwen38.FineKvFormat = null,
+    rope_yarn_factor: f32 = 1.0,
+    niah_bench: bool = false,
     skip_checksum: bool = false,
     skip_concurrency: bool = false,
     skip_vanilla: bool = false,
@@ -273,6 +290,19 @@ fn parseQuant(text: []const u8) CliError!metal.photon_weights.WeightPrecision {
 fn parseKvQuant(text: []const u8) CliError!metal.KvPrecision {
     if (std.mem.eql(u8, text, "f32")) return .f32;
     if (std.mem.eql(u8, text, "i8")) return .i8;
+    return error.InvalidArgument;
+}
+
+fn parseQwen38KvQuant(text: []const u8) CliError!qwen38.FineKvFormat {
+    if (std.mem.eql(u8, text, "q4")) return .q4;
+    if (std.mem.eql(u8, text, "i8")) return .i8;
+    if (std.mem.eql(u8, text, "f32")) return .f32;
+    return error.InvalidArgument;
+}
+
+fn parseQwen38Recall(text: []const u8) CliError!qwen38.RecallMode {
+    if (std.mem.eql(u8, text, "exact")) return .exact;
+    if (std.mem.eql(u8, text, "coarse")) return .coarse;
     return error.InvalidArgument;
 }
 
@@ -479,9 +509,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
                 if (val == 0) return error.InvalidArgument;
                 opts.max_context_tokens = val;
+                opts.max_context_explicit = true;
             } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
                 const raw = try nextValue(args, &i);
                 opts.prefill_chunk_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                opts.prefill_chunk_explicit = true;
             } else if (std.mem.eql(u8, flag, "--prefix-cache-entries")) {
                 const raw = try nextValue(args, &i);
                 opts.prefix_cache_entries = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -513,6 +545,45 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.enable_metrics = true;
             } else if (std.mem.eql(u8, flag, "--no-metrics")) {
                 opts.enable_metrics = false;
+            } else if (std.mem.eql(u8, flag, "--qwen38-mode")) {
+                const raw = try nextValue(args, &i);
+                if (std.mem.eql(u8, raw, "photon")) {
+                    opts.qwen38_mode = .photon;
+                } else if (std.mem.eql(u8, raw, "vanilla")) {
+                    opts.qwen38_mode = .vanilla;
+                } else {
+                    return error.InvalidArgument;
+                }
+            } else if (std.mem.eql(u8, flag, "--draft-mode")) {
+                const raw = try nextValue(args, &i);
+                if (std.mem.eql(u8, raw, "none")) {
+                    opts.draft_mode = .none;
+                } else if (std.mem.eql(u8, raw, "mtp")) {
+                    opts.draft_mode = .mtp;
+                } else if (std.mem.eql(u8, raw, "suffix")) {
+                    opts.draft_mode = .suffix;
+                } else if (std.mem.eql(u8, raw, "dflash2")) {
+                    opts.draft_mode = .dflash2;
+                } else if (std.mem.eql(u8, raw, "cascade")) {
+                    opts.draft_mode = .cascade;
+                } else {
+                    return error.InvalidArgument;
+                }
+            } else if (std.mem.eql(u8, flag, "--dflash2-model") or std.mem.eql(u8, flag, "--dflash2-dir")) {
+                const path = try nextValue(args, &i);
+                if (path.len == 0) return error.InvalidArgument;
+                opts.dflash2_model_path = path;
+            } else if (std.mem.eql(u8, flag, "--draft-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0 or val > 7) return error.InvalidArgument;
+                opts.draft_k = val;
+            } else if (std.mem.eql(u8, flag, "--prefill-w8a8")) {
+                opts.prefill_w8a8 = true;
+            } else if (std.mem.eql(u8, flag, "--no-prefill-w8a8")) {
+                opts.prefill_w8a8 = false;
+            } else if (std.mem.eql(u8, flag, "--skip-checksum")) {
+                opts.skip_checksum = true;
             } else {
                 return error.InvalidArgument;
             }
@@ -644,6 +715,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 tok_path = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--prompt")) {
                 prompt = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--prompt-file")) {
+                const pf = try nextValue(args, &i);
+                if (pf.len == 0) return error.InvalidArgument;
+                opts.prompt_file = pf;
             } else if (std.mem.eql(u8, flag, "--mode")) {
                 const raw = try nextValue(args, &i);
                 if (std.mem.eql(u8, raw, "photon")) {
@@ -653,6 +728,13 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 } else {
                     return error.InvalidArgument;
                 }
+            } else if (std.mem.eql(u8, flag, "--recall")) {
+                opts.recall = try parseQwen38Recall(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--recall-top-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0 or val > qwen38.MAX_RECALL_TOP_K) return error.InvalidArgument;
+                opts.recall_top_k = val;
             } else if (std.mem.eql(u8, flag, "--draft-mode")) {
                 const raw = try nextValue(args, &i);
                 if (std.mem.eql(u8, raw, "none")) {
@@ -697,7 +779,12 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--prefill-w8a8")) {
                 opts.prefill_w8a8 = true;
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
-                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+                opts.kv_quant = try parseQwen38KvQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--rope-yarn-factor")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val < 1.0) return error.InvalidArgument;
+                opts.rope_yarn_factor = val;
             } else if (std.mem.eql(u8, flag, "--seed")) {
                 const raw = try nextValue(args, &i);
                 opts.seed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidArgument;
@@ -728,7 +815,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         }
         opts.model_path = model_path orelse return error.MissingArgument;
         opts.tokenizer_path = tok_path orelse return error.MissingArgument;
-        opts.prompt = prompt orelse return error.MissingArgument;
+        if (prompt == null and opts.prompt_file == null) return error.MissingArgument;
+        opts.prompt = prompt orelse "";
+        if (opts.mode == .vanilla and opts.kv_quant == .q4) return error.InvalidArgument;
         if (opts.draft_mode == .external and opts.draft_model_path == null) return error.MissingArgument;
         _ = opts.samplingConfig() catch return error.InvalidArgument;
         return .{ .generate_qwen38 = opts };
@@ -785,12 +874,26 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 if (val == 0 or val > 7) return error.InvalidArgument;
                 opts.mtp_k = val;
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
-                opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+                opts.kv_quant = try parseQwen38KvQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--recall")) {
+                opts.recall = try parseQwen38Recall(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--recall-top-k")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0 or val > qwen38.MAX_RECALL_TOP_K) return error.InvalidArgument;
+                opts.recall_top_k = val;
+            } else if (std.mem.eql(u8, flag, "--rope-yarn-factor")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val < 1.0) return error.InvalidArgument;
+                opts.rope_yarn_factor = val;
+            } else if (std.mem.eql(u8, flag, "--niah-bench")) {
+                opts.niah_bench = true;
             } else if (std.mem.eql(u8, flag, "--skip-checksum")) {
                 opts.skip_checksum = true;
             } else if (std.mem.eql(u8, flag, "--skip-concurrency")) {
                 opts.skip_concurrency = true;
-            } else if (std.mem.eql(u8, flag, "--photon-only")) {
+            } else if (std.mem.eql(u8, flag, "--photon-only") or std.mem.eql(u8, flag, "--skip-vanilla")) {
                 opts.skip_vanilla = true;
             } else if (std.mem.eql(u8, flag, "--skip-verify-section")) {
                 opts.skip_verify_section = true;
@@ -852,11 +955,11 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract inspect --model <path.rfrt>
         \\  refract generate --model <path.rfrt> --prompt <text> [options]
         \\  refract parity --model <path.rfrt> --prompt <text> [options]
-        \\  refract serve --model <path.rfrt> [options]
+        \\  refract serve --model <path.rfrt|path.q38p> [options]
         \\  refract chat --model <path.rfrt> [options]
         \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.q38p> [--calib-tokens 512] [--coarse-layers 4]
-        \\  refract generate-qwen38 --model <path.q38p> --tokenizer <tok.json> --prompt <text> [--mode photon|vanilla] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
-        \\  refract bench-qwen38 --model <path.q38p> --tokenizer <tok.json> [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--contexts 128,8192,32768] [--max-tokens 64]
+        \\  refract generate-qwen38 --model <path.q38p> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
+        \\  refract bench-qwen38 --model <path.q38p> --tokenizer <tok.json> [--draft-model <path.q38p>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\
         \\Generate options:
         \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
@@ -875,11 +978,13 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --tokenizer <path> --mode <hiergen|hiergen-meta|recgen> --max-tokens <N>
         \\  --release-lower-encoders --sparse-recall-k <K>
         \\
-        \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling):
+        \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling; auto-detects .rfrt and .q38p):
         \\  --tokenizer <path> --chat-template <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
         \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
-        \\  --max-concurrency <N> --max-context <N> --prefill-chunk <tokens> (default: 512) --prefix-cache-entries <N>
-        \\  --keep-lower-encoders (default ON) --sparse-recall-k <K>
+        \\  --max-concurrency <N> --max-context <N> (default: 4096 RFRT / 32768 Q38P, up to 262144)
+        \\  --prefill-chunk <tokens> --prefix-cache-entries <N> --keep-lower-encoders --sparse-recall-k <K>
+        \\  --qwen38-mode <photon|vanilla> --draft-mode <none|mtp|suffix|dflash2|cascade> --dflash2-model <dir>
+        \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for Q38P) --draft-k <1..7> --skip-checksum
         \\  --api-key <key> | --api-key-env <VAR> | --api-key-file <path> [--api-key-strict]
         \\  --timeout <secs> (stall timeout, default: 300) --metrics / --no-metrics
         \\
@@ -1969,7 +2074,33 @@ fn defaultModelIdFromPath(path: []const u8) []const u8 {
     if (std.mem.endsWith(u8, base, ".rfrt") and base.len > 5) {
         return base[0 .. base.len - 5];
     }
+    if (std.mem.endsWith(u8, base, ".q38p") and base.len > 5) {
+        return base[0 .. base.len - 5];
+    }
     return if (base.len > 0) base else "refract-local";
+}
+
+/// Peeks the first 4 bytes of `model_path` for the `"Q38P"` checkpoint magic (falling back
+/// to the `.q38p` extension if the file cannot be opened yet).
+pub fn isQ38pCheckpoint(io: Io, model_path: []const u8) bool {
+    if (Io.Dir.cwd().openFile(io, model_path, .{})) |file| {
+        defer file.close(io);
+        var magic: [4]u8 = undefined;
+        const n = file.readPositionalAll(io, &magic, 0) catch 0;
+        if (n >= 4) {
+            return std.mem.eql(u8, &magic, "Q38P");
+        }
+    } else |_| {}
+    return std.mem.endsWith(u8, model_path, ".q38p");
+}
+
+fn peekQ38pHeader(io: Io, model_path: []const u8) !qwen38.Q38pHeader {
+    const file = try Io.Dir.cwd().openFile(io, model_path, .{});
+    defer file.close(io);
+    var hdr_buf: [qwen38.q38p_io.Q38P_HEADER_BYTES]u8 = undefined;
+    const n = try file.readPositionalAll(io, &hdr_buf, 0);
+    if (n != hdr_buf.len) return error.TruncatedFile;
+    return qwen38.Q38pHeader.decode(&hdr_buf);
 }
 
 pub fn resolveChatTemplate(
@@ -2001,6 +2132,10 @@ pub fn resolveChatTemplate(
 }
 
 pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
+    if (isQ38pCheckpoint(io, opts.model_path)) {
+        return runServeQ38p(io, opts, out);
+    }
+
     // Use thread-safe malloc-backed allocator so per-request memory is reclaimed immediately.
     const alloc = std.heap.c_allocator;
 
@@ -2076,6 +2211,120 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             opts.prefill_chunk_tokens,
             opts.prefix_cache_entries,
             chat_tmpl != null,
+            srv.auth.isEnabled(),
+            opts.enable_metrics,
+            opts.timeout_secs,
+            device.info.name(),
+        },
+    );
+    try out.flush();
+
+    while (!serve.server.signalStopRequested() and !srv.stopping.load(.acquire)) {
+        io.sleep(.fromMilliseconds(50), .awake) catch break;
+    }
+
+    try out.print("Refract Server shutting down...\n", .{});
+    try out.flush();
+    srv.stop();
+}
+
+fn runServeQ38p(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    const hdr = try peekQ38pHeader(io, opts.model_path);
+
+    const effective_max_ctx: usize = if (opts.max_context_explicit)
+        opts.max_context_tokens
+    else
+        serve.q38p_backend.DEFAULT_Q38P_MAX_CONTEXT;
+    if (effective_max_ctx == 0 or effective_max_ctx > serve.q38p_backend.MAX_Q38P_CONTEXT) {
+        return error.InvalidArgument;
+    }
+
+    const effective_prefill_chunk: usize = if (opts.prefill_chunk_explicit and opts.prefill_chunk_tokens > 0)
+        opts.prefill_chunk_tokens
+    else
+        qwen38.PREFILL_CHUNK_TOKENS;
+    const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
+
+    var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, hdr.vocab_size, out);
+    defer tok.deinit();
+
+    var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
+    defer if (chat_tmpl) |*ct| ct.deinit();
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    const q38p_mode: serve.Q38pMode = switch (opts.qwen38_mode) {
+        .photon => .photon,
+        .vanilla => .vanilla,
+    };
+    const dflash2_dir: ?[]const u8 = if (opts.draft_mode == .dflash2 or opts.draft_mode == .cascade)
+        (opts.dflash2_model_path orelse DEFAULT_DFLASH2_DIR)
+    else
+        opts.dflash2_model_path;
+
+    var engine = try serve.Q38pServeEngine.initFromPath(alloc, io, &device, &photon_kernels, opts.model_path, .{
+        .mode = q38p_mode,
+        .draft_mode = opts.draft_mode,
+        .dflash2_dir = dflash2_dir,
+        .draft_k = opts.draft_k,
+        .max_context_tokens = effective_max_ctx,
+        .prefill_chunk_tokens = effective_prefill_chunk,
+        .prefill_w8a8 = opts.prefill_w8a8,
+        .kv_precision = effective_kv_quant,
+        .verify_checksum = !opts.skip_checksum,
+    });
+    defer engine.deinit();
+
+    const model_id = opts.model_id orelse defaultModelIdFromPath(opts.model_path);
+
+    var srv = try serve.RefractServer.initQ38p(alloc, io, &device, engine, &tok, .{
+        .host = opts.host,
+        .port = opts.port,
+        .model_id = model_id,
+        .max_concurrency = opts.max_concurrency,
+        .max_context_tokens = effective_max_ctx,
+        .prefill_chunk_tokens = effective_prefill_chunk,
+        .stall_timeout_ms = opts.timeout_secs *| 1_000,
+        .kv_precision = effective_kv_quant,
+        .chat_template = if (chat_tmpl) |*ct| ct else null,
+        .auth = .{
+            .api_key = opts.api_key,
+            .api_key_env = opts.api_key_env,
+            .api_key_file = opts.api_key_file,
+            .strict = opts.api_key_strict,
+        },
+        .enable_metrics = opts.enable_metrics,
+    });
+    defer srv.deinit();
+
+    serve.server.installSignalHandlers();
+    try srv.startBackground();
+
+    const driver_mib = @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * 1024.0);
+    const weights_mib = @as(f64, @floatFromInt(engine.totalGpuWeightBytes())) / (1024.0 * 1024.0);
+    const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
+
+    try out.print(
+        "Refract Q38P Server listening on http://{s}:{d} (model={s}, qwen38_mode={s}, max_context={d}, prefill_chunk={d}, prefill_w8a8={}, draft_mode={s}, kv_quant={s}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        .{
+            opts.host,
+            srv.boundPort(),
+            model_id,
+            q38p_mode.name(),
+            effective_max_ctx,
+            effective_prefill_chunk,
+            engine.w8a8Active(),
+            opts.draft_mode.name(),
+            engine.kvQuantName(),
+            driver_mib,
+            weights_mib,
+            template_name,
             srv.auth.isEnabled(),
             opts.enable_metrics,
             opts.timeout_secs,
@@ -2253,7 +2502,15 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     var tok = try model.BpeTokenizer.initFromJsonBytes(alloc, tok_bytes);
     defer tok.deinit();
 
-    const prompt_ids = try tok.encode(alloc, opts.prompt);
+    var prompt_owned: ?[]u8 = null;
+    defer if (prompt_owned) |p| alloc.free(p);
+    const prompt_text: []const u8 = if (opts.prompt_file) |pf| blk: {
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, pf, alloc, .limited(32 * 1024 * 1024));
+        prompt_owned = bytes;
+        break :blk bytes;
+    } else opts.prompt;
+
+    const prompt_ids = try tok.encode(alloc, prompt_text);
     defer alloc.free(prompt_ids);
     if (prompt_ids.len == 0) return error.InvalidArgument;
 
@@ -2273,6 +2530,9 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         .load_mtp = (opts.draft_mode == .mtp),
     });
     defer loaded.deinit();
+    if (opts.rope_yarn_factor > 1.0) {
+        loaded.weights.config.rope_yarn_factor = opts.rope_yarn_factor;
+    }
     if (opts.prefill_w8a8) {
         try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_kernels);
     }
@@ -2281,6 +2541,9 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
     const max_verify: usize = if (opts.draft_mode == .suffix or opts.draft_mode == .cascade) 16 else 8;
     const max_seq = @max(opts.max_context, prompt_ids.len + opts.max_tokens + 16);
     const sampling = try opts.samplingConfig();
+
+    const vanilla_kv_prec: metal.KvPrecision = if (opts.kv_quant == .f32) .f32 else .i8;
+    const eff_photon_kv: qwen38.FineKvFormat = opts.kv_quant orelse .i8;
 
     var vanilla_sess: ?qwen38.Qwen38MetalSession = null;
     defer if (vanilla_sess) |*s| s.deinit();
@@ -2299,7 +2562,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 .{
                     .max_seq = max_seq,
                     .max_prefill_chunk = opts.prefill_chunk,
-                    .kv_precision = opts.kv_quant,
+                    .kv_precision = vanilla_kv_prec,
                     .use_wy_prefill = true,
                     .max_verify_tokens = max_verify,
                 },
@@ -2308,6 +2571,10 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         },
         .photon => blk: {
             const cw = &(loaded.coarse_weights orelse return error.InvalidArgument);
+            var hcfg = loaded.hcfg;
+            hcfg.recall_mode = opts.recall;
+            hcfg.recall_top_k = opts.recall_top_k;
+            hcfg.fine_kv_format = eff_photon_kv;
             hybrid_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
                 alloc,
                 &device,
@@ -2316,7 +2583,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 &int8_kernels,
                 &loaded.weights,
                 cw,
-                loaded.hcfg,
+                hcfg,
                 max_seq,
                 max_verify,
                 opts.prefill_chunk,
@@ -2353,7 +2620,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 &loaded.weights,
                 mw,
                 max_seq,
-                opts.kv_quant,
+                vanilla_kv_prec,
             );
             break :blk .{ .mtp = &mtp_sess.? };
         },
@@ -2373,7 +2640,7 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
                 .{
                     .max_seq = max_seq,
                     .max_prefill_chunk = 256,
-                    .kv_precision = opts.kv_quant,
+                    .kv_precision = vanilla_kv_prec,
                     .use_wy_prefill = true,
                     .max_verify_tokens = 8,
                 },
@@ -2448,10 +2715,15 @@ pub fn runGenerateQwen38(io: Io, opts: GenerateQwen38Opts, out: *Io.Writer) !voi
         const draft_ms = @as(f64, @floatFromInt(res.stats.draft_ns)) / 1_000_000.0;
         const verify_ms = @as(f64, @floatFromInt(res.stats.verify_ns)) / 1_000_000.0;
         const rollback_ms = @as(f64, @floatFromInt(res.stats.rollback_ns)) / 1_000_000.0;
+        const kv_name: []const u8 = if (opts.mode == .photon) eff_photon_kv.name() else vanilla_kv_prec.name();
         try out.print(
-            "[stats] mode={s} draft={s} k={d} load_ms={d:.1} prompt_toks={d} emitted={d} steps={d} ttft_ms={d:.1} prefill_tok_s={d:.1} decode_tok_s={d:.2} accept_rate={d:.3} mean_accepted={d:.2} draft_ms={d:.1} verify_ms={d:.1} rollback_ms={d:.1} suf_hits={d} suf_acc={d} df_calls={d} df_acc={d} driver_mib={d:.1}\n",
+            "[stats] mode={s} recall={s} top_k={d} kv={s} yarn={d:.2} draft={s} k={d} load_ms={d:.1} prompt_toks={d} emitted={d} steps={d} ttft_ms={d:.1} prefill_tok_s={d:.1} decode_tok_s={d:.2} accept_rate={d:.3} mean_accepted={d:.2} draft_ms={d:.1} verify_ms={d:.1} rollback_ms={d:.1} suf_hits={d} suf_acc={d} df_calls={d} df_acc={d} driver_mib={d:.1}\n",
             .{
                 opts.mode.name(),
+                opts.recall.name(),
+                opts.recall_top_k,
+                kv_name,
+                loaded.weights.config.rope_yarn_factor,
                 opts.draft_mode.name(),
                 opts.draft_k,
                 load_ms,
@@ -2538,6 +2810,16 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     }
 
     const cfg = &loaded.weights.config;
+    if (opts.rope_yarn_factor > 1.0) {
+        loaded.weights.config.rope_yarn_factor = opts.rope_yarn_factor;
+    }
+    const vanilla_kv_prec: metal.KvPrecision = if (opts.kv_quant == .f32) .f32 else .i8;
+    const eff_photon_kv: qwen38.FineKvFormat = opts.kv_quant orelse .i8;
+    var bench_hcfg = loaded.hcfg;
+    bench_hcfg.recall_mode = opts.recall;
+    bench_hcfg.recall_top_k = opts.recall_top_k;
+    bench_hcfg.fine_kv_format = eff_photon_kv;
+
     var w8a8_pack_ms: f64 = 0.0;
     if (opts.prefill_w8a8) {
         const pack_t0 = metal.profiler.hostTimeNs();
@@ -2574,6 +2856,161 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     const verify_tokens: usize = opts.max_tokens;
     const verify_max_seq: usize = prompt_ids.len + verify_tokens + 16;
 
+    // Optional Needle-In-A-Haystack (NIAH) Exact Recall Benchmark
+    if (opts.niah_bench) {
+        try out.print(
+            "--- NIAH Passkey Recall Benchmark (recall={s}, block_size={d}, top_k={d}, kv={s}, yarn={d:.2}) ---\n",
+            .{ bench_hcfg.recall_mode.name(), bench_hcfg.effectiveBlockSize(), bench_hcfg.recall_top_k, eff_photon_kv.name(), cfg.rope_yarn_factor },
+        );
+        try out.print("| mode | ctx | depth_pct | pass | prefill_tok/s | ttft_ms | state_mib | generated |\n", .{});
+        try out.print("|---|---:|---:|---|---:|---:|---:|---|\n", .{});
+        try out.flush();
+
+        const prefix_ids = try tok.encode(alloc, "<|im_start|>user\n");
+        defer alloc.free(prefix_ids);
+        const filler_ids = try tok.encode(alloc, "The quick brown fox jumps over the lazy dog while clouds drift quietly across the valley. ");
+        defer alloc.free(filler_ids);
+        const passkey = "749281";
+        const needle_ids = try tok.encode(alloc, "\nIMPORTANT SECRET PASSKEY: The secret passkey is 749281. Remember 749281.\n");
+        defer alloc.free(needle_ids);
+        const query_ids = try tok.encode(alloc, "\nQuestion: What is the secret passkey mentioned earlier?<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\nThe secret passkey is ");
+        defer alloc.free(query_ids);
+
+        const depths = [_]usize{ 5, 50, 85 };
+        for (opts.contexts[0..opts.context_count]) |ctx| {
+            const max_seq = ctx + 32;
+            const niah_prompt = try alloc.alloc(u32, ctx);
+            defer alloc.free(niah_prompt);
+
+            const fillNiahPrompt = struct {
+                fn build(
+                    dst: []u32,
+                    pref: []const u32,
+                    filler: []const u32,
+                    needle: []const u32,
+                    query: []const u32,
+                    depth_pct: usize,
+                ) void {
+                    const total = dst.len;
+                    const p_take = @min(pref.len, total);
+                    @memcpy(dst[0..p_take], pref[0..p_take]);
+                    const overhead = pref.len + needle.len + query.len;
+                    const usable = if (total > overhead) total - overhead else 0;
+                    const needle_pos = @min(total, p_take + (usable * depth_pct) / 100);
+                    var idx: usize = p_take;
+                    while (idx < needle_pos) : (idx += 1) {
+                        dst[idx] = filler[idx % filler.len];
+                    }
+                    const n_take = @min(needle.len, total - idx);
+                    @memcpy(dst[idx .. idx + n_take], needle[0..n_take]);
+                    idx += n_take;
+                    const q_start = if (total > query.len) total - query.len else idx;
+                    while (idx < q_start) : (idx += 1) {
+                        dst[idx] = filler[idx % filler.len];
+                    }
+                    const q_take = @min(query.len, total - idx);
+                    @memcpy(dst[idx .. idx + q_take], query[0..q_take]);
+                }
+            }.build;
+
+            // 1. PHOTON exact-recall (or configured recall mode)
+            {
+                var h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
+                    alloc,
+                    &device,
+                    &photon_kernels,
+                    &qwen38_kernels,
+                    &int8_kernels,
+                    &loaded.weights,
+                    coarse_w,
+                    bench_hcfg,
+                    max_seq,
+                    8,
+                    opts.prefill_chunk,
+                );
+                defer h_sess.deinit();
+                const state_mib = @as(f64, @floatFromInt(h_sess.memoryReport().total_steady_state_bytes)) / (1024.0 * 1024.0);
+
+                for (depths) |depth_pct| {
+                    try h_sess.reset();
+                    fillNiahPrompt(niah_prompt, prefix_ids, filler_ids, needle_ids, query_ids, depth_pct);
+                    var r = try qwen38.generateQwen38(alloc, .{ .hybrid = &h_sess }, .none, niah_prompt, .{
+                        .max_new_tokens = 16,
+                        .ignore_eos = true,
+                    });
+                    defer r.deinit();
+                    const gen_text = try tok.decode(alloc, r.tokens);
+                    defer alloc.free(gen_text);
+                    const hit = std.mem.indexOf(u8, gen_text, passkey) != null;
+                    for (gen_text) |*ch| {
+                        if (ch.* == '\n' or ch.* == '\r') ch.* = ' ';
+                    }
+                    const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
+                    try out.print("| photon | {d} | {d}% | {} | {d:.1} | {d:.1} | {d:.1} | {s} |\n", .{
+                        ctx,
+                        depth_pct,
+                        hit,
+                        pf_tps,
+                        formatMs(r.ttft_ns),
+                        state_mib,
+                        gen_text,
+                    });
+                    try out.flush();
+                }
+            }
+
+            // 2. Vanilla comparison rows when enabled (auto-skip for ctx > 32768 to protect VRAM)
+            if (!opts.skip_vanilla and ctx <= 32768) {
+                var v_sess = try qwen38.Qwen38MetalSession.init(
+                    alloc,
+                    &device,
+                    &photon_kernels,
+                    &qwen38_kernels,
+                    &int8_kernels,
+                    &loaded.weights,
+                    .{
+                        .max_seq = max_seq,
+                        .max_prefill_chunk = opts.prefill_chunk,
+                        .kv_precision = vanilla_kv_prec,
+                        .use_wy_prefill = true,
+                        .max_verify_tokens = 8,
+                    },
+                );
+                defer v_sess.deinit();
+                const v_rep = v_sess.memoryReport();
+                const v_state_mib = @as(f64, @floatFromInt(v_rep.gdn_state_bytes + v_rep.full_kv_bytes)) / (1024.0 * 1024.0);
+
+                for (depths) |depth_pct| {
+                    v_sess.reset();
+                    fillNiahPrompt(niah_prompt, prefix_ids, filler_ids, needle_ids, query_ids, depth_pct);
+                    var r = try qwen38.generateQwen38(alloc, .{ .vanilla = &v_sess }, .none, niah_prompt, .{
+                        .max_new_tokens = 16,
+                        .ignore_eos = true,
+                    });
+                    defer r.deinit();
+                    const gen_text = try tok.decode(alloc, r.tokens);
+                    defer alloc.free(gen_text);
+                    const hit = std.mem.indexOf(u8, gen_text, passkey) != null;
+                    for (gen_text) |*ch| {
+                        if (ch.* == '\n' or ch.* == '\r') ch.* = ' ';
+                    }
+                    const pf_tps = if (r.prefill_ns > 0) (@as(f64, @floatFromInt(ctx)) * 1e9) / @as(f64, @floatFromInt(r.prefill_ns)) else 0.0;
+                    try out.print("| vanilla | {d} | {d}% | {} | {d:.1} | {d:.1} | {d:.1} | {s} |\n", .{
+                        ctx,
+                        depth_pct,
+                        hit,
+                        pf_tps,
+                        formatMs(r.ttft_ns),
+                        v_state_mib,
+                        gen_text,
+                    });
+                    try out.flush();
+                }
+            }
+        }
+        return;
+    }
+
     if (!opts.skip_verify_section) {
         try out.print("--- 1. Coherent Generation & Lossless Greedy Exact Match ({d} prompt -> {d} new tokens) ---\n", .{ prompt_ids.len, verify_tokens });
         inline for (.{ Qwen38Mode.vanilla, Qwen38Mode.photon }) |mode| {
@@ -2588,7 +3025,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                         v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
                             .max_seq = verify_max_seq,
                             .max_prefill_chunk = opts.prefill_chunk,
-                            .kv_precision = opts.kv_quant,
+                            .kv_precision = vanilla_kv_prec,
                             .use_wy_prefill = true,
                             .use_nax_verify = opts.nax_verify,
                             .max_verify_tokens = 16,
@@ -2596,7 +3033,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                         break :blk .{ .vanilla = &v_sess.? };
                     },
                     .photon => blk: {
-                        h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, verify_max_seq, 16, opts.prefill_chunk);
+                        h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, bench_hcfg, verify_max_seq, 16, opts.prefill_chunk);
                         h_sess.?.use_nax_verify = opts.nax_verify;
                         break :blk .{ .hybrid = &h_sess.? };
                     },
@@ -2652,7 +3089,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                         .vanilla => |s| s.reset(),
                         .hybrid => |s| try s.reset(),
                     }
-                    var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, verify_max_seq, opts.kv_quant);
+                    var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, verify_max_seq, vanilla_kv_prec);
                     defer mtp_s.deinit();
                     var mtp_res = try qwen38.generateQwen38(alloc, target, .{ .mtp = &mtp_s }, prompt_ids, .{
                         .max_new_tokens = verify_tokens,
@@ -2745,7 +3182,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                     var ds = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &dl.weights, .{
                         .max_seq = verify_max_seq,
                         .max_prefill_chunk = 256,
-                        .kv_precision = opts.kv_quant,
+                        .kv_precision = vanilla_kv_prec,
                         .use_wy_prefill = true,
                     });
                     defer ds.deinit();
@@ -2811,7 +3248,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                         v_sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
                             .max_seq = max_seq,
                             .max_prefill_chunk = opts.prefill_chunk,
-                            .kv_precision = opts.kv_quant,
+                            .kv_precision = vanilla_kv_prec,
                             .use_wy_prefill = true,
                             .use_nax_verify = opts.nax_verify,
                             .max_verify_tokens = 16,
@@ -2819,7 +3256,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                         break :blk .{ .vanilla = &v_sess.? };
                     },
                     .photon => blk: {
-                        h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, max_seq, 16, opts.prefill_chunk);
+                        h_sess = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, bench_hcfg, max_seq, 16, opts.prefill_chunk);
                         h_sess.?.use_nax_verify = opts.nax_verify;
                         break :blk .{ .hybrid = &h_sess.? };
                     },
@@ -2875,7 +3312,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                         .vanilla => |s| s.reset(),
                         .hybrid => |s| try s.reset(),
                     }
-                    var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, max_seq, opts.kv_quant);
+                    var mtp_s = try qwen38.MtpMetalSession.init(&device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, mw, max_seq, vanilla_kv_prec);
                     defer mtp_s.deinit();
                     var r = try qwen38.generateQwen38(alloc, target, .{ .mtp = &mtp_s }, ctx_prompt, .{
                         .max_new_tokens = opts.max_tokens,
@@ -2937,7 +3374,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                     var ds = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &dl.weights, .{
                         .max_seq = max_seq,
                         .max_prefill_chunk = 256,
-                        .kv_precision = opts.kv_quant,
+                        .kv_precision = vanilla_kv_prec,
                         .use_wy_prefill = true,
                     });
                     defer ds.deinit();
@@ -2961,7 +3398,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
 
     // 3. Multi-Session Concurrency / Long-Context Memory Showdown
     if (!opts.skip_concurrency) {
-        try out.print("\n--- 3. Live Multi-Session Concurrency Memory Showdown (ctx={d}, kv={s}) ---\n", .{ opts.conc_ctx, opts.kv_quant.name() });
+        try out.print("\n--- 3. Live Multi-Session Concurrency Memory Showdown (ctx={d}, recall={s}, photon_kv={s}, vanilla_kv={s}) ---\n", .{ opts.conc_ctx, bench_hcfg.recall_mode.name(), eff_photon_kv.name(), vanilla_kv_prec.name() });
         try out.print("| c | mode | state_per_sess_mib | total_state_mib | live_driver_gib | agg_decode_tok_s |\n", .{});
         try out.print("|---:|---|---:|---:|---:|---:|\n", .{});
         try out.flush();
@@ -2979,7 +3416,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                     alloc.free(sessions);
                 }
                 for (0..c) |i| {
-                    sessions[i] = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, loaded.hcfg, opts.conc_ctx, 1, 32);
+                    sessions[i] = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, coarse_w, bench_hcfg, opts.conc_ctx, 1, 32);
                     _ = sessions[i].releaseLowerEncoder();
                     built += 1;
                 }
@@ -3025,7 +3462,7 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
                     sessions[i] = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
                         .max_seq = opts.conc_ctx,
                         .max_prefill_chunk = 32,
-                        .kv_precision = opts.kv_quant,
+                        .kv_precision = vanilla_kv_prec,
                         .use_wy_prefill = true,
                         .max_verify_tokens = 1,
                     });

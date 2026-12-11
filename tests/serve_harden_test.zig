@@ -1330,3 +1330,431 @@ test "SERVE-HARDEN-7: Audit regressions (mid-key force_close, partial <think> lo
         try testing.expect(!serve.tool_parser.detectCyclicRepetition(&table_div));
     }
 }
+
+fn buildRichBenchmarkBpeJson(allocator: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    for (0..256) |b| {
+        if (b > 0) try out.append(allocator, ',');
+        var utf8_buf: [4]u8 = undefined;
+        const piece = model.bpe_tokenizer.byteToUtf8(@intCast(b), &utf8_buf);
+        try serve.template.appendJsonQuotedString(&out, allocator, piece);
+        var id_buf: [16]u8 = undefined;
+        const id_s = std.fmt.bufPrint(&id_buf, ":{d}", .{b}) catch unreachable;
+        try out.appendSlice(allocator, id_s);
+    }
+
+    // Build realistic multi-step BPE merge chains for common English/code tokens so the BPE merge loop
+    // does real multi-pass work on uncached words.
+    const extra_pieces = [_][]const u8{
+        "th",    "the",    "in",     "ing",   "er",     "re",      "on",       "an",     "en",    "at",
+        "es",    "ed",     "or",     "ti",    "te",     "al",      "ar",       "st",     "to",    "nt",
+        "fu",    "fun",    "func",   "funct", "functi", "functio", "function", "re",     "ret",   "retu",
+        "retur", "return", "co",     "con",   "cons",   "const",   "va",       "val",    "valu",  "value",
+        "pr",    "pro",    "prom",   "promp", "prompt", "ca",      "cac",      "cach",   "cache", "to",
+        "tok",   "toke",   "token",  "en",    "enc",    "enco",    "encod",    "encode", "se",    "ser",
+        "serv",  "serve",  "server", "co",    "cod",    "code",
+    };
+
+    var seen = std.StringHashMap(u32).init(allocator);
+    defer seen.deinit();
+    for (0..256) |b| {
+        var utf8_buf: [4]u8 = undefined;
+        const piece = model.bpe_tokenizer.byteToUtf8(@intCast(b), &utf8_buf);
+        try seen.put(try allocator.dupe(u8, piece), @intCast(b));
+    }
+    defer {
+        var kit = seen.keyIterator();
+        while (kit.next()) |kp| allocator.free(kp.*);
+    }
+
+    var next_id: u32 = 256;
+    for (extra_pieces) |p| {
+        if (seen.contains(p)) continue;
+        try out.append(allocator, ',');
+        try serve.template.appendJsonQuotedString(&out, allocator, p);
+        var id_buf: [16]u8 = undefined;
+        const id_s = std.fmt.bufPrint(&id_buf, ":{d}", .{next_id}) catch unreachable;
+        try out.appendSlice(allocator, id_s);
+        try seen.put(try allocator.dupe(u8, p), next_id);
+        next_id += 1;
+    }
+
+    const merges = [_][]const u8{
+        "t h",     "th e",     "i n",       "in g",  "e r",    "r e",
+        "o n",     "a n",      "e n",       "a t",   "e s",    "e d",
+        "o r",     "t i",      "t e",       "a l",   "a r",    "s t",
+        "t o",     "n t",      "f u",       "fu n",  "fun c",  "func t",
+        "funct i", "functi o", "functio n", "re t",  "ret u",  "retu r",
+        "retur n", "c o",      "co n",      "con s", "cons t", "v a",
+        "va l",    "val u",    "valu e",    "p r",   "pr o",   "pro m",
+        "prom p",  "promp t",  "c a",       "ca c",  "cac h",  "cach e",
+        "to k",    "tok e",    "toke n",    "en c",  "enc o",  "enco d",
+        "encod e", "s e",      "se r",      "ser v", "serv e", "serve r",
+        "co d",    "cod e",
+    };
+
+    try out.appendSlice(allocator, "},\"merges\":[");
+    for (merges, 0..) |m, idx| {
+        if (idx > 0) try out.append(allocator, ',');
+        try serve.template.appendJsonQuotedString(&out, allocator, m);
+    }
+
+    // Add 48 added tokens across multiple first bytes (`<`, `[`, `{`, `@`) including prefix ties.
+    try out.appendSlice(allocator, "]},\"added_tokens\":[");
+    const added_list = [_][]const u8{
+        "<|im_start|>",
+        "<|im_start|>system",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+        "<|python_tag|>",
+        "<|eom_id|>",
+        "[TOOL_CALLS]",
+        "[INST]",
+        "[/INST]",
+        "[BOS]",
+        "[EOS]",
+        "@control_a@",
+        "@control_ab@",
+        "{|special_0|}",
+    };
+    for (added_list, 0..) |at, i| {
+        if (i > 0) try out.append(allocator, ',');
+        var abuf: [96]u8 = undefined;
+        const head = std.fmt.bufPrint(&abuf, "{{\"id\":{d},\"content\":", .{next_id}) catch unreachable;
+        try out.appendSlice(allocator, head);
+        try serve.template.appendJsonQuotedString(&out, allocator, at);
+        try out.appendSlice(allocator, ",\"special\":true}");
+        next_id += 1;
+    }
+    // Add 32 more `<|reserved_N|>` added tokens in the `<` bucket to exercise bucket dispatch.
+    for (0..32) |r| {
+        try out.append(allocator, ',');
+        var rbuf: [96]u8 = undefined;
+        const entry = std.fmt.bufPrint(
+            &rbuf,
+            "{{\"id\":{d},\"content\":\"<|reserved_special_{d}|>\",\"special\":true}}",
+            .{ next_id, r },
+        ) catch unreachable;
+        try out.appendSlice(allocator, entry);
+        next_id += 1;
+    }
+
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
+}
+
+test "K3-1: BPE per-call word cache + 256-bucket added-token dispatch bit-exact parity & 64K speedup" {
+    const allocator = testing.allocator;
+    const json_bytes = try buildRichBenchmarkBpeJson(allocator);
+    defer allocator.free(json_bytes);
+
+    var bpe = try model.bpe_tokenizer.BpeTokenizer.initFromJsonBytes(allocator, json_bytes);
+    defer bpe.deinit();
+
+    // 1. Verify longest-match priority within first-byte buckets (`<|im_start|>system` beats `<|im_start|>`,
+    //    `@control_ab@` beats `@control_a@`) and fast lookupTokenId.
+    const im_start_id = bpe.lookupTokenId("<|im_start|>").?;
+    const im_start_sys_id = bpe.lookupTokenId("<|im_start|>system").?;
+    const ctrl_ab_id = bpe.lookupTokenId("@control_ab@").?;
+    const ctrl_a_id = bpe.lookupTokenId("@control_a@").?;
+    const sample_special = "<|im_start|>system hello <|im_start|> @control_ab@ @control_a@ [TOOL_CALLS] function return";
+    const s_cached = try bpe.encode(allocator, sample_special);
+    defer allocator.free(s_cached);
+    const s_uncached = try bpe.encodeUncached(allocator, sample_special);
+    defer allocator.free(s_uncached);
+    try testing.expectEqualSlices(u32, s_uncached, s_cached);
+    try testing.expectEqual(im_start_sys_id, s_cached[0]);
+    try testing.expect(std.mem.indexOfScalar(u32, s_cached, im_start_id) != null);
+    try testing.expect(std.mem.indexOfScalar(u32, s_cached, ctrl_ab_id) != null);
+    try testing.expect(std.mem.indexOfScalar(u32, s_cached, ctrl_a_id) != null);
+
+    // 2. Build a ~64K-byte realistic code + chat prompt with repeated words and special tags.
+    const unit =
+        "<|im_start|>user\nconst value = function(prompt, cache, token, encode, server, code) { return value; };\n" ++
+        "the function in the server will encode the prompt token value into the cache and return code.\n<|im_end|>\n";
+    var big_prompt: std.ArrayList(u8) = .empty;
+    defer big_prompt.deinit(allocator);
+    while (big_prompt.items.len < 65_536) {
+        try big_prompt.appendSlice(allocator, unit);
+    }
+
+    var ts0: std.c.timespec = undefined;
+    var ts1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.UPTIME_RAW, &ts0);
+    const ids_uncached = try bpe.encodeUncached(allocator, big_prompt.items);
+    defer allocator.free(ids_uncached);
+    _ = std.c.clock_gettime(.UPTIME_RAW, &ts1);
+    const uncached_ns: u64 = (@as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec))) -
+        (@as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec)));
+
+    _ = std.c.clock_gettime(.UPTIME_RAW, &ts0);
+    const ids_cached = try bpe.encode(allocator, big_prompt.items);
+    defer allocator.free(ids_cached);
+    _ = std.c.clock_gettime(.UPTIME_RAW, &ts1);
+    const cached_ns: u64 = (@as(u64, @intCast(ts1.sec)) * 1_000_000_000 + @as(u64, @intCast(ts1.nsec))) -
+        (@as(u64, @intCast(ts0.sec)) * 1_000_000_000 + @as(u64, @intCast(ts0.nsec)));
+
+    // Bit-exact parity between cached and uncached encoding!
+    try testing.expectEqualSlices(u32, ids_uncached, ids_cached);
+
+    // Also verify `encodeWithSpans` matches `encode` on all-`.template` spans and suppresses specials on `.input`.
+    const all_tmpl = [_]model.bpe_tokenizer.PromptSpan{.{ .start = 0, .len = big_prompt.items.len, .origin = .template }};
+    const ids_spans = try bpe.encodeWithSpans(allocator, big_prompt.items, &all_tmpl, .{});
+    defer allocator.free(ids_spans);
+    try testing.expectEqualSlices(u32, ids_uncached, ids_spans);
+
+    // Cached encoding must be strictly faster than uncached on a 64K prompt!
+    try testing.expect(cached_ns < uncached_ns);
+    const speedup = @as(f64, @floatFromInt(uncached_ns)) / @as(f64, @floatFromInt(@max(cached_ns, 1)));
+    std.debug.print(
+        "\n[K3-1] 64K BPE encode: uncached={d:.2}ms cached={d:.2}ms speedup={d:.2}x (tokens={d})\n",
+        .{
+            @as(f64, @floatFromInt(uncached_ns)) / 1_000_000.0,
+            @as(f64, @floatFromInt(cached_ns)) / 1_000_000.0,
+            speedup,
+            ids_cached.len,
+        },
+    );
+}
+
+test "K3-4: XML schema boolean/number coercion, tool-result tool_call_id reordering, and tool argument key-order preservation" {
+    const allocator = testing.allocator;
+
+    // 1. XML schema-typed coercion in `tool_parser`: Python `True`/`False`, YAML `yes`/`no`,
+    //    quoted integers/floats coerced when schema declares `boolean`/`integer`/`number`,
+    //    while `string` schema stays string!
+    {
+        const tool_defs = [_]serve.ToolDefinition{.{
+            .name = "configure",
+            .parameters_json =
+            \\{"type":"object","properties":{"flag_py":{"type":"boolean"},"flag_yaml":{"type":"boolean"},"flag_no":{"type":"boolean"},"count":{"type":"integer"},"ratio":{"type":"number"},"label":{"type":"string"}}}
+            ,
+        }};
+        var parser = try serve.StreamParser.initWithOptions(allocator, .{
+            .parse_tool_calls = true,
+            .declared_tools = &.{"configure"},
+            .tool_schemas = &tool_defs,
+        });
+        defer parser.deinit();
+
+        const xml_payload =
+            "<tool_call>\n" ++
+            "<function=configure>\n" ++
+            "<parameter=flag_py>True</parameter>\n" ++
+            "<parameter=flag_yaml>yes</parameter>\n" ++
+            "<parameter=flag_no>no</parameter>\n" ++
+            "<parameter=count>\"42\"</parameter>\n" ++
+            "<parameter=ratio>\"3.14\"</parameter>\n" ++
+            "<parameter=label>True</parameter>\n" ++
+            "</function>\n" ++
+            "</tool_call>";
+
+        var d1 = try parser.pushBytes(xml_payload);
+        defer d1.deinit(allocator);
+        var d2 = try parser.finish();
+        defer d2.deinit(allocator);
+
+        const calls = if (d1.tool_calls.len > 0) d1.tool_calls else d2.tool_calls;
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("configure", calls[0].name);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqual(true, obj.get("flag_py").?.bool);
+        try testing.expectEqual(true, obj.get("flag_yaml").?.bool);
+        try testing.expectEqual(false, obj.get("flag_no").?.bool);
+        try testing.expectEqual(@as(i64, 42), obj.get("count").?.integer);
+        try testing.expectApproxEqAbs(@as(f64, 3.14), obj.get("ratio").?.float, 1e-6);
+        try testing.expectEqualStrings("True", obj.get("label").?.string);
+    }
+
+    // 2. Consecutive out-of-order `role: "tool"` messages reordered by `tool_call_id` to match
+    //    preceding assistant `tool_calls` (both Jinja2 and ChatML fallback), without breaking single-tool turns.
+    {
+        const tool_calls = [_]serve.ToolCall{
+            .{ .id = "call_1", .name = "read", .arguments = "{\"z_path\":\"a.zig\",\"a_line\":10,\"m_meta\":{\"y\":true,\"b\":false}}" },
+            .{ .id = "call_2", .name = "read", .arguments = "{\"z_path\":\"b.zig\",\"a_line\":20}" },
+            .{ .id = "call_3", .name = "read", .arguments = "{\"z_path\":\"c.zig\",\"a_line\":30}" },
+        };
+        const messages = [_]serve.ChatMessage{
+            .{ .role = .user, .content = "Inspect files" },
+            .{ .role = .assistant, .content = "", .tool_calls = &tool_calls },
+            // Deliberately out of order: call_3, call_1, call_2!
+            .{ .role = .tool, .tool_call_id = "call_3", .content = "RESULT_C" },
+            .{ .role = .tool, .tool_call_id = "call_1", .content = "RESULT_A" },
+            .{ .role = .tool, .tool_call_id = "call_2", .content = "RESULT_B" },
+        };
+
+        // 2a. ChatML fallback (`formatChatPrompt`) reorders tool results AND preserves argument key order!
+        var chatml = try serve.formatChatPrompt(allocator, &messages, &.{}, .auto, true);
+        defer chatml.deinit(allocator);
+        const pos_a = std.mem.indexOf(u8, chatml.text, "RESULT_A").?;
+        const pos_b = std.mem.indexOf(u8, chatml.text, "RESULT_B").?;
+        const pos_c = std.mem.indexOf(u8, chatml.text, "RESULT_C").?;
+        try testing.expect(pos_a < pos_b and pos_b < pos_c);
+
+        // Argument key order preserved: `z_path` before `a_line` before `m_meta`, and `y` before `b`!
+        const kz = std.mem.indexOf(u8, chatml.text, "\"z_path\"").?;
+        const ka = std.mem.indexOf(u8, chatml.text, "\"a_line\"").?;
+        const km = std.mem.indexOf(u8, chatml.text, "\"m_meta\"").?;
+        try testing.expect(kz < ka and ka < km);
+
+        // 2b. Jinja2 `renderChatPrompt` with BOTH `| tojson` and `.items()` preserves exact key order AND reorders tool results!
+        const jinja_src =
+            \\{%- for m in messages -%}
+            \\<|im_start|>{{ m.role }}
+            \\{%- if m.tool_calls -%}
+            \\{%- for tc in m.tool_calls -%}
+            \\<call name="{{ tc.function.name }}" json={{ tc.function.arguments | tojson }} keys="{% for k, v in tc.function.arguments.items() %}{{ k }},{% endfor %}"/>
+            \\{%- endfor -%}
+            \\{%- else -%}
+            \\{{ m.content }}
+            \\{%- endif -%}<|im_end|>
+            \\{%- endfor -%}
+        ;
+        var tmpl = try serve.ChatTemplate.compileSource(allocator, jinja_src, null, "<|im_end|>");
+        defer tmpl.deinit();
+
+        var rendered = try serve.renderChatPrompt(allocator, &messages, &.{}, .auto, .{ .chat_template = &tmpl });
+        defer rendered.deinit(allocator);
+        const ja = std.mem.indexOf(u8, rendered.text, "RESULT_A").?;
+        const jb = std.mem.indexOf(u8, rendered.text, "RESULT_B").?;
+        const jc = std.mem.indexOf(u8, rendered.text, "RESULT_C").?;
+        try testing.expect(ja < jb and jb < jc);
+        try testing.expect(std.mem.indexOf(u8, rendered.text, "keys=\"z_path,a_line,m_meta,\"") != null);
+        const jz = std.mem.indexOf(u8, rendered.text, "\"z_path\": \"a.zig\", \"a_line\": 10, \"m_meta\": {\"y\": true, \"b\": false}");
+        try testing.expect(jz != null);
+
+        // 2c. Single-tool turn stays completely untouched.
+        const single_tc = [_]serve.ToolCall{.{ .id = "only_1", .name = "ping", .arguments = "{}" }};
+        const single_msgs = [_]serve.ChatMessage{
+            .{ .role = .user, .content = "ping" },
+            .{ .role = .assistant, .tool_calls = &single_tc },
+            .{ .role = .tool, .tool_call_id = "only_1", .content = "pong" },
+        };
+        const norm_single = try serve.template.normalizeToolResultOrder(allocator, &single_msgs);
+        defer allocator.free(norm_single);
+        try testing.expectEqualStrings("pong", norm_single[2].content);
+    }
+}
+
+test "K3-5a: Suffix warm-cursor +16 ranking bonus, shadow-view diff/JSON indexing, and AdaptiveSpecController" {
+    const allocator = testing.allocator;
+
+    // 1. Warm-cursor +16 bonus: Block A has a 4-token match continuing the previous accepted span;
+    //    Block B has a longer 6-token match elsewhere. Warm-cursor (+16) gives Block A score 20 > 6!
+    {
+        var suf = try refract.generation.AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 6,
+            .min_confidence = 0.4,
+            .enable_cross_turn = true,
+        });
+        defer suf.deinit();
+
+        // Corpus: Block A = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        //         Block B = [90, 91, 12, 13, 14, 15, 96, 97, 98, 99] (longer match at [90, 91, 12, 13, 14, 15] -> 96, 97!)
+        const corpus = [_]u32{
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+            50, 51, 52, 90, 91, 12, 13, 14, 15, 96,
+            97, 98, 99, 60, 61, 62,
+        };
+        try suf.appendTokens(&corpus);
+
+        // First query ends with [10, 11, 12] -> uniquely matches Block A at index 2 (continuation: 13, 14, 15, 16...).
+        try suf.appendTokens(&.{ 10, 11, 12 });
+        const p1 = suf.propose(4);
+        try testing.expect(p1.shouldUse());
+        try testing.expectEqual(@as(u32, 13), p1.tokens[0]);
+        try testing.expectEqual(@as(u32, 14), p1.tokens[1]);
+        try testing.expectEqual(@as(u32, 15), p1.tokens[2]);
+
+        // Accept 3 tokens (13, 14, 15) from Block A -> warm_cursor_pos = 2 + 3 = 5 (end of 15 in Block A).
+        suf.recordOutcome(p1.len, 3);
+        try suf.appendTokens(&.{ 13, 14, 15 });
+
+        // Now tail ends with [12, 13, 14, 15]. Both Block A (idx 5 -> 16, 17) and Block B (idx 18 -> 96, 97)
+        // match [12, 13, 14, 15]; even though Block B is MORE RECENT, Block A gets the +16 warm-cursor bonus!
+        const p2 = suf.propose(4);
+        try testing.expect(p2.shouldUse());
+        try testing.expect(p2.warm_cursor_hit);
+        try testing.expectEqual(@as(u32, 16), p2.tokens[0]);
+        try testing.expectEqual(@as(u32, 17), p2.tokens[1]);
+    }
+
+    // 2. Shadow-view indexing (`indexShadowDiffLines` & `indexShadowJsonEscaped`):
+    //    Raw source lines in prompt match `+`-prefixed unified diff lines AND JSON-escaped payloads!
+    {
+        const tok = model.Tokenizer.byteTokenizer();
+        var suf = try refract.generation.AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 4,
+            .min_draft = 2,
+            .max_draft = 12,
+            .min_confidence = 0.4,
+            .enable_cross_turn = true,
+        });
+        defer suf.deinit();
+
+        const raw_code = "const x = \"hello\";\nreturn x;\n";
+        try suf.indexShadowDiffLines(&tok, raw_code);
+        try suf.indexShadowJsonEscaped(&tok, raw_code);
+
+        // Query with a `+`-prefixed unified-diff prefix (`+const x`) -> drafts ` = "hello";\n`!
+        const diff_query = try tok.encode(allocator, "+const x");
+        defer allocator.free(diff_query);
+        try suf.appendTokens(diff_query);
+        const p_diff = suf.propose(12);
+        try testing.expect(p_diff.shouldUse());
+        const diff_draft = try tok.decode(allocator, p_diff.slice());
+        defer allocator.free(diff_draft);
+        try testing.expect(std.mem.startsWith(u8, diff_draft, " = \"hello\""));
+
+        // Start a fresh turn and query with JSON-escaped prefix (`const x = \"`) -> drafts `hello\";\n`!
+        try suf.startNewTurn();
+        const json_query = try tok.encode(allocator, "const x = \\\"");
+        defer allocator.free(json_query);
+        try suf.appendTokens(json_query);
+        const p_json = suf.propose(12);
+        try testing.expect(p_json.shouldUse());
+        const json_draft = try tok.decode(allocator, p_json.slice());
+        defer allocator.free(json_draft);
+        try testing.expect(std.mem.startsWith(u8, json_draft, "hello\\\""));
+    }
+
+    // 3. `AdaptiveSpecController`: scales down and enters cooldown on low-acceptance non-suffix streaks,
+    //    ALWAYS lets `>= 4`-token suffix hits bypass cooldown, and recovers on high acceptance!
+    {
+        var ctrl = serve.q38p_backend.AdaptiveSpecController.init(6);
+        try testing.expectEqual(@as(usize, 6), ctrl.recommendNonSuffixDraftK(6));
+
+        // Feed repeated 0-acceptance non-suffix steps until EMA drops below threshold and triggers cooldown.
+        for (0..5) |_| {
+            ctrl.recordStep(4, 0, false);
+        }
+        try testing.expect(ctrl.cooldown_steps_remaining > 0);
+        // Strong suffix hits (`>= 4` tokens) ALWAYS bypass cooldown!
+        try testing.expect(ctrl.allowSuffixProposal(4));
+        try testing.expect(ctrl.allowSuffixProposal(8));
+        try testing.expect(!ctrl.allowSuffixProposal(2));
+        // Non-suffix drafting is skipped during cooldown (`returns 0`).
+        try testing.expectEqual(@as(usize, 0), ctrl.recommendNonSuffixDraftK(6));
+
+        // High-acceptance step immediately clears cooldown and restores drafting!
+        ctrl.recordStep(4, 4, true);
+        ctrl.recordStep(4, 4, true);
+        ctrl.recordStep(4, 4, true);
+        try testing.expectEqual(@as(usize, 0), ctrl.cooldown_steps_remaining);
+        try testing.expect(ctrl.recommendNonSuffixDraftK(6) >= 3);
+    }
+}

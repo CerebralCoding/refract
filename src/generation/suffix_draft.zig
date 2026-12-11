@@ -1,8 +1,10 @@
 const std = @import("std");
+const tokenizer_mod = @import("../model/tokenizer.zig");
 
 /// Sentinel separating archived cross-turn token spans so suffix matches never bridge turns.
 pub const SENTINEL_TOKEN: u32 = std.math.maxInt(u32);
 pub const MAX_SUFFIX_DRAFT: usize = 32;
+pub const WARM_CURSOR_SCORE_BONUS: usize = 16;
 const NONE_INDEX: u32 = std.math.maxInt(u32);
 
 pub const SuffixError = error{
@@ -67,6 +69,7 @@ pub const SuffixProposal = struct {
     match_count: usize = 0,
     confidence: f32 = 0.0,
     source: MatchSource = .none,
+    warm_cursor_hit: bool = false,
     query_ns: u64 = 0,
 
     pub fn slice(self: *const SuffixProposal) []const u32 {
@@ -148,6 +151,8 @@ pub const AdaptiveSuffixDrafter = struct {
     prev: std.ArrayList(u32) = .empty,
     head: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     turn_start: usize = 0,
+    last_proposed_pos: ?usize = null,
+    warm_cursor_pos: ?usize = null,
     stats: SuffixStats = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: SuffixConfig) SuffixError!AdaptiveSuffixDrafter {
@@ -170,6 +175,8 @@ pub const AdaptiveSuffixDrafter = struct {
         self.prev.clearRetainingCapacity();
         self.head.clearRetainingCapacity();
         self.turn_start = 0;
+        self.last_proposed_pos = null;
+        self.warm_cursor_pos = null;
         self.stats = .{};
     }
 
@@ -177,6 +184,8 @@ pub const AdaptiveSuffixDrafter = struct {
     /// turn in the suffix index separated by `SENTINEL_TOKEN` (compacting if capacity is exceeded);
     /// otherwise clears the current turn cleanly.
     pub fn startNewTurn(self: *AdaptiveSuffixDrafter) SuffixError!void {
+        self.last_proposed_pos = null;
+        self.warm_cursor_pos = null;
         if (!self.config.enable_cross_turn) {
             self.truncateCurrentTurn(0);
             self.stats.consecutive_zero_accepts = 0;
@@ -239,9 +248,83 @@ pub const AdaptiveSuffixDrafter = struct {
             _ = self.tokens.pop();
             _ = self.prev.pop();
         }
+        if (self.last_proposed_pos) |lp| {
+            if (lp >= target_total) self.last_proposed_pos = null;
+        }
+        if (self.warm_cursor_pos) |wp| {
+            if (wp >= target_total) self.warm_cursor_pos = null;
+        }
     }
 
-    /// Records the verification outcome of a suffix proposal to adapt gating and draft length.
+    /// Indexes an auxiliary shadow token sequence (e.g., unified-diff `+`/` ` prefixed lines
+    /// or JSON-escaped string view) into the archived suffix corpus separated by `SENTINEL_TOKEN`
+    /// without disturbing the active turn's trailing tokens.
+    pub fn indexShadowTokens(self: *AdaptiveSuffixDrafter, shadow_toks: []const u32) SuffixError!void {
+        if (shadow_toks.len == 0) return;
+
+        var saved_turn: []u32 = &.{};
+        defer if (saved_turn.len > 0) self.allocator.free(saved_turn);
+        if (self.currentTurnLen() > 0) {
+            saved_turn = try self.allocator.dupe(u32, self.tokens.items[self.turn_start..]);
+            self.truncateCurrentTurn(0);
+        }
+
+        if (self.tokens.items.len > 0 and self.tokens.items[self.tokens.items.len - 1] != SENTINEL_TOKEN) {
+            try self.appendRawToken(SENTINEL_TOKEN);
+        }
+        try self.tokens.ensureUnusedCapacity(self.allocator, shadow_toks.len + 1);
+        try self.prev.ensureUnusedCapacity(self.allocator, shadow_toks.len + 1);
+        for (shadow_toks) |tok| {
+            if (tok == SENTINEL_TOKEN) continue;
+            try self.appendRawToken(tok);
+        }
+        try self.appendRawToken(SENTINEL_TOKEN);
+        self.turn_start = self.tokens.items.len;
+        self.last_proposed_pos = null;
+        self.warm_cursor_pos = null;
+
+        if (self.tokens.items.len > self.config.max_total_tokens) {
+            try self.compactArchive();
+        }
+        if (saved_turn.len > 0) {
+            try self.appendTokens(saved_turn);
+        }
+    }
+
+    /// Indexes both `+`-prefixed and space-prefixed unified-diff shadow views of `text` so
+    /// code-edit and patch turns match raw file blocks from earlier context.
+    pub fn indexShadowDiffLines(
+        self: *AdaptiveSuffixDrafter,
+        tok: *const tokenizer_mod.Tokenizer,
+        text: []const u8,
+    ) (SuffixError || tokenizer_mod.TokenizerError)!void {
+        if (text.len == 0) return;
+        inline for ([_]u8{ '+', ' ' }) |prefix| {
+            const view = try buildShadowDiffLines(self.allocator, text, prefix);
+            defer self.allocator.free(view);
+            const ids = try tok.encodeNoSpecial(self.allocator, view);
+            defer self.allocator.free(ids);
+            try self.indexShadowTokens(ids);
+        }
+    }
+
+    /// Indexes a JSON-string-escaped shadow view of `text` so tool-call file payloads
+    /// (`write_file` / `edit_file`) match raw source blocks from the prompt.
+    pub fn indexShadowJsonEscaped(
+        self: *AdaptiveSuffixDrafter,
+        tok: *const tokenizer_mod.Tokenizer,
+        text: []const u8,
+    ) (SuffixError || tokenizer_mod.TokenizerError)!void {
+        if (text.len == 0) return;
+        const escaped = try buildShadowJsonEscaped(self.allocator, text);
+        defer self.allocator.free(escaped);
+        const ids = try tok.encodeNoSpecial(self.allocator, escaped);
+        defer self.allocator.free(ids);
+        try self.indexShadowTokens(ids);
+    }
+
+    /// Records the verification outcome of a suffix proposal to adapt gating, draft length,
+    /// and warm-cursor continuation tracking.
     pub fn recordOutcome(self: *AdaptiveSuffixDrafter, proposed: usize, accepted: usize) void {
         if (proposed == 0) return;
         const clamped_acc: usize = @min(accepted, proposed);
@@ -254,8 +337,12 @@ pub const AdaptiveSuffixDrafter = struct {
 
         if (clamped_acc == 0) {
             self.stats.consecutive_zero_accepts += 1;
+            self.warm_cursor_pos = null;
         } else {
             self.stats.consecutive_zero_accepts = 0;
+            if (self.last_proposed_pos) |lp| {
+                self.warm_cursor_pos = lp + clamped_acc;
+            }
         }
     }
 
@@ -265,6 +352,7 @@ pub const AdaptiveSuffixDrafter = struct {
     pub fn propose(self: *AdaptiveSuffixDrafter, max_draft_override: ?usize) SuffixProposal {
         const t0 = monotonicNs();
         self.stats.queries += 1;
+        self.last_proposed_pos = null;
 
         var out = SuffixProposal{};
         defer {
@@ -303,8 +391,10 @@ pub const AdaptiveSuffixDrafter = struct {
 
         var best_pos: usize = 0;
         var best_match_len: usize = 0;
+        var best_score: usize = 0;
         var best_next_tok: u32 = SENTINEL_TOKEN;
         var best_is_current: bool = false;
+        var best_is_warm: bool = false;
         var scanned: usize = 0;
 
         // Track up to 8 distinct candidate next-tokens to measure continuation consensus.
@@ -352,16 +442,24 @@ pub const AdaptiveSuffixDrafter = struct {
                 agree_used += 1;
             }
 
-            // Strictly prefer longer matches; ties keep the most recent candidate (first visited).
-            if (mlen > best_match_len) {
+            // Prefer candidates continuing the warm cursor (+16 ranking bonus) and longer matches;
+            // ties keep the most recent candidate (first visited).
+            const is_warm = if (self.warm_cursor_pos) |wp| (c == wp or c == wp + 1) else false;
+            const score: usize = mlen + (if (is_warm) WARM_CURSOR_SCORE_BONUS else 0);
+            if (score > best_score) {
+                best_score = score;
                 best_match_len = mlen;
                 best_pos = c;
                 best_next_tok = next_tok;
                 best_is_current = (c >= self.turn_start);
+                best_is_warm = is_warm;
             }
         }
 
-        if (best_match_len < effective_min_match) return out;
+        if (best_match_len < effective_min_match) {
+            self.last_proposed_pos = null;
+            return out;
+        }
 
         // Count how many qualifying candidates agreed with the best match's next token.
         var consensus: usize = 1;
@@ -430,14 +528,17 @@ pub const AdaptiveSuffixDrafter = struct {
 
         if (written < self.config.min_draft) {
             out.len = 0;
+            self.last_proposed_pos = null;
             return out;
         }
 
+        self.last_proposed_pos = best_pos;
         out.len = written;
         out.match_len = best_match_len;
         out.match_count = consensus;
         out.confidence = confidence;
         out.source = if (best_is_current) .current_turn else .cross_turn;
+        out.warm_cursor_hit = best_is_warm;
         return out;
     }
 
@@ -475,6 +576,12 @@ pub const AdaptiveSuffixDrafter = struct {
         std.mem.copyForwards(u32, self.tokens.items[0..kept_len], self.tokens.items[drop..]);
         self.tokens.shrinkRetainingCapacity(kept_len);
         self.turn_start -= drop;
+        if (self.last_proposed_pos) |lp| {
+            self.last_proposed_pos = if (lp >= drop) lp - drop else null;
+        }
+        if (self.warm_cursor_pos) |wp| {
+            self.warm_cursor_pos = if (wp >= drop) wp - drop else null;
+        }
 
         // Rebuild O(kept_len) hash chain cleanly.
         self.head.clearRetainingCapacity();
@@ -495,6 +602,59 @@ pub const AdaptiveSuffixDrafter = struct {
         }
     }
 };
+
+/// Builds a unified-diff shadow text where every line is prefixed with `line_prefix` (e.g. `'+'` or `' '`).
+pub fn buildShadowDiffLines(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    line_prefix: u8,
+) std.mem.Allocator.Error![]u8 {
+    if (text.len == 0) return allocator.dupe(u8, "");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len + text.len / 16 + 4);
+
+    var line_start: usize = 0;
+    while (line_start < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, line_start, '\n');
+        const line_end = if (nl) |p| p + 1 else text.len;
+        try out.append(allocator, line_prefix);
+        try out.appendSlice(allocator, text[line_start..line_end]);
+        line_start = line_end;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Builds a JSON-string-escaped shadow view of `text` (without enclosing quotes) for matching
+/// code blocks emitted inside JSON tool-call string arguments.
+pub fn buildShadowJsonEscaped(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    if (text.len == 0) return allocator.dupe(u8, "");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len + text.len / 8 + 8);
+
+    const hex = "0123456789abcdef";
+    for (text) |b| {
+        switch (b) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\x08' => try out.appendSlice(allocator, "\\b"),
+            '\x0c' => try out.appendSlice(allocator, "\\f"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                const esc = [6]u8{ '\\', 'u', '0', '0', hex[(b >> 4) & 0x0f], hex[b & 0x0f] };
+                try out.appendSlice(allocator, &esc);
+            },
+            else => try out.append(allocator, b),
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 fn exactSuffixMatches(tokens: []const u32, end_a: usize, end_b: usize, n: usize) bool {
     if (end_a + 1 < n or end_b + 1 < n) return false;

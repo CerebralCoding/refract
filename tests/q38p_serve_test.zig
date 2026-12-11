@@ -1,0 +1,1070 @@
+const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+const refract = @import("refract");
+
+const cli = refract.cli;
+const metal = refract.metal;
+const model = refract.model;
+const qwen38 = refract.qwen38;
+const serve = refract.serve;
+
+fn tinyServeQwen38Config(allocator: std.mem.Allocator) !qwen38.Qwen38Config {
+    const layers = try qwen38.config.buildPeriodicLayerTypes(allocator, 4, 2);
+    return .{
+        .allocator = allocator,
+        .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+        .hidden_size = 32,
+        .intermediate_size = 64,
+        .num_hidden_layers = 4, // [GDN, Full, GDN, Full]
+        .rms_norm_eps = 1e-6,
+        .tie_word_embeddings = false,
+        .max_position_embeddings = 512,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 16,
+        .attn_output_gate = true,
+        .rope_theta = 10_000.0,
+        .partial_rotary_factor = 0.5,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 2,
+        .layer_types = layers,
+        .mtp_num_hidden_layers = 1,
+    };
+}
+
+fn buildTinyQ38pFixtureFile(
+    allocator: std.mem.Allocator,
+    io: Io,
+    out_path: []const u8,
+    seed: u64,
+) !void {
+    const cfg = try tinyServeQwen38Config(allocator);
+    var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, seed);
+    defer host.deinit();
+
+    const hcfg = qwen38.Qwen38HybridPhotonConfig{
+        .swa_window = 16,
+        .coarse_chunk_size = 4,
+        .prefix_len = 2,
+        .coarse_enc_layers = 1,
+        .sparse_recall_top_k = 2,
+        .indexer_dim = 8,
+        .indexer_heads = 2,
+    };
+    var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(
+        allocator,
+        host.config.hidden_size,
+        hcfg,
+        seed ^ 0x5555_AAAA,
+    );
+    defer coarse_host.deinit();
+
+    var mtp_host = try qwen38.MtpHostWeights.initSynthetic(allocator, &host.config, seed ^ 0xAAAA_5555);
+    defer mtp_host.deinit();
+
+    _ = try qwen38.saveHostToQ38p(allocator, io, out_path, &host, &coarse_host, &mtp_host, hcfg, .{
+        .embed_f16 = true,
+        .is_synthetic_fixture = true,
+        .selected_coarse_layers = &.{1},
+    });
+}
+
+fn sendRawHttpRequest(
+    allocator: std.mem.Allocator,
+    io: Io,
+    port: u16,
+    raw_req: []const u8,
+) ![]u8 {
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var sw = stream.writer(io, &wbuf);
+    try sw.interface.writeAll(raw_req);
+    try sw.interface.flush();
+
+    var rbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+
+    var resp: std.ArrayList(u8) = .empty;
+    errdefer resp.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = sr.interface.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        try resp.appendSlice(allocator, chunk[0..n]);
+    }
+    return resp.toOwnedSlice(allocator);
+}
+
+fn postJsonRequest(
+    allocator: std.mem.Allocator,
+    io: Io,
+    port: u16,
+    path: []const u8,
+    payload: []const u8,
+) ![]u8 {
+    const req = try std.fmt.allocPrint(
+        allocator,
+        "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ path, payload.len, payload },
+    );
+    defer allocator.free(req);
+    return sendRawHttpRequest(allocator, io, port, req);
+}
+
+fn httpBodySlice(raw_resp: []const u8) ![]const u8 {
+    const sep = std.mem.indexOf(u8, raw_resp, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    return raw_resp[sep + 4 ..];
+}
+
+test "Q38P-SERVE-1: Live HTTP/1.1 Q38P server E2E (/health, /v1/models, /metrics, /v1/tokenize, chat stream=false/true+include_usage, logprobs, json_schema, zero leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_q38p_serve_e2e.q38p";
+    try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9101);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+        .mode = .photon,
+        .draft_mode = .none,
+        .max_context_tokens = 256,
+        .prefill_chunk_tokens = 16,
+        .prefill_w8a8 = true,
+        .kv_precision = .i8,
+    });
+    defer engine.deinit();
+    try testing.expect(engine.totalGpuWeightBytes() > 0);
+
+    const tok = model.Tokenizer.byteTokenizer();
+    var srv = try serve.RefractServer.initQ38p(allocator, io, &device, engine, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .model_id = "qwen38-test-photon",
+        .max_context_tokens = 256,
+        .enable_metrics = true,
+    });
+    defer srv.deinit();
+
+    try srv.startBackground();
+    const port = srv.boundPort();
+    try testing.expect(port > 0);
+
+    // 1. GET /health & GET /v1/models return 200 OK with model ID.
+    {
+        const resp = try sendRawHttpRequest(allocator, io, port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
+        try testing.expectEqualStrings("qwen38-test-photon", parsed.value.object.get("model").?.string);
+    }
+    {
+        const resp = try sendRawHttpRequest(allocator, io, port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const data = parsed.value.object.get("data").?.array.items;
+        try testing.expectEqual(@as(usize, 1), data.len);
+        try testing.expectEqualStrings("qwen38-test-photon", data[0].object.get("id").?.string);
+    }
+
+    // 2. POST /v1/chat/completions (stream=false, with logprobs + top_logprobs) returns valid tokens + usage stats.
+    {
+        const payload =
+            \\{"model":"qwen38-test-photon","messages":[{"role":"user","content":"Hello Qwen3.8!"}],"max_tokens":10,"temperature":0,"logprobs":true,"top_logprobs":2}
+        ;
+        const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("chat.completion", parsed.value.object.get("object").?.string);
+        try testing.expectEqualStrings("qwen38-test-photon", parsed.value.object.get("model").?.string);
+        const usage = parsed.value.object.get("usage").?.object;
+        try testing.expect(usage.get("prompt_tokens").?.integer > 0);
+        try testing.expect(usage.get("completion_tokens").?.integer > 0);
+        try testing.expectEqual(
+            usage.get("prompt_tokens").?.integer + usage.get("completion_tokens").?.integer,
+            usage.get("total_tokens").?.integer,
+        );
+        const choice0 = parsed.value.object.get("choices").?.array.items[0].object;
+        try testing.expect(choice0.get("logprobs").? == .object);
+    }
+
+    // 3. POST /v1/chat/completions (stream=true with stream_options.include_usage=true).
+    {
+        const payload =
+            \\{"model":"qwen38-test-photon","messages":[{"role":"user","content":"Stream Qwen3.8!"}],"max_tokens":8,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}
+        ;
+        const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.indexOf(u8, resp, "text/event-stream") != null);
+        try testing.expect(std.mem.indexOf(u8, resp, "chat.completion.chunk") != null);
+        try testing.expect(std.mem.indexOf(u8, resp, "\"usage\":{\"prompt_tokens\":") != null);
+        try testing.expect(std.mem.indexOf(u8, resp, "data: [DONE]\n\n") != null);
+    }
+
+    // 4. POST /v1/chat/completions with response_format: json_schema produces schema-valid JSON!
+    {
+        const payload =
+            \\{"model":"qwen38-test-photon","messages":[{"role":"user","content":"Return structured status."}],
+            \\"response_format":{"type":"json_schema","json_schema":{"name":"status_obj","schema":{
+            \\"type":"object",
+            \\"properties":{"status":{"type":"string","enum":["ok","err"]},"count":{"type":"integer"},"ready":{"type":"boolean"}},
+            \\"required":["status","count","ready"],
+            \\"additionalProperties":false
+            \\}}},"max_tokens":96,"temperature":0}
+        ;
+        const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const ch0 = parsed.value.object.get("choices").?.array.items[0].object;
+        const content = ch0.get("message").?.object.get("content").?.string;
+
+        var schema_out = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+        defer schema_out.deinit();
+        try testing.expect(schema_out.value == .object);
+        const sobj = schema_out.value.object;
+        const st = sobj.get("status") orelse return error.MissingRequiredProp;
+        try testing.expect(st == .string);
+        try testing.expect(std.mem.eql(u8, st.string, "ok") or std.mem.eql(u8, st.string, "err"));
+        try testing.expect(sobj.get("count").? == .integer);
+        try testing.expect(sobj.get("ready").? == .bool);
+        try testing.expectEqual(@as(usize, 3), sobj.count());
+    }
+
+    // 5. POST /v1/tokenize, /v1/detokenize, GET /metrics, and empty prompt -> 400.
+    {
+        const rtok = try postJsonRequest(allocator, io, port, "/v1/tokenize", "{\"text\":\"abc\"}");
+        defer allocator.free(rtok);
+        try testing.expect(std.mem.startsWith(u8, rtok, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.indexOf(u8, rtok, "\"count\":3") != null);
+
+        const rempty = try postJsonRequest(allocator, io, port, "/v1/completions", "{\"prompt\":\"\",\"max_tokens\":4}");
+        defer allocator.free(rempty);
+        try testing.expect(std.mem.startsWith(u8, rempty, "HTTP/1.1 400"));
+
+        const rmet = try sendRawHttpRequest(allocator, io, port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        defer allocator.free(rmet);
+        try testing.expect(std.mem.startsWith(u8, rmet, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.indexOf(u8, rmet, "qwen38-test-photon") != null);
+    }
+
+    srv.stop();
+}
+
+test "Q38P-SERVE-2: Speculative --draft-mode suffix & mtp produce bit-identical tokens to --draft-mode none over HTTP (Hybrid PHOTON & Vanilla)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_q38p_serve_spec.q38p";
+    try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9202);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    const tok = model.Tokenizer.byteTokenizer();
+    // Repetitive prompt encourages suffix matches while testing exact greedy equivalence.
+    const chat_payload =
+        \\{"model":"qwen38-spec","messages":[{"role":"user","content":"alpha beta gamma alpha beta gamma alpha beta gamma"}],"max_tokens":20,"temperature":0}
+    ;
+
+    inline for ([_]serve.Q38pMode{ .photon, .vanilla }) |qmode| {
+        // Baseline: draft_mode = .none
+        var baseline_content: []u8 = undefined;
+        var baseline_comp_toks: i64 = 0;
+        {
+            var eng_none = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+                .mode = qmode,
+                .draft_mode = .none,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_none.deinit();
+
+            var srv_none = try serve.RefractServer.initQ38p(allocator, io, &device, eng_none, &tok, .{
+                .host = "127.0.0.1",
+                .port = 0,
+                .model_id = "qwen38-spec",
+                .max_context_tokens = 256,
+            });
+            defer srv_none.deinit();
+            try srv_none.startBackground();
+
+            const resp = try postJsonRequest(allocator, io, srv_none.boundPort(), "/v1/chat/completions", chat_payload);
+            defer allocator.free(resp);
+            try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+            const body = try httpBodySlice(resp);
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+            defer parsed.deinit();
+            const ch0 = parsed.value.object.get("choices").?.array.items[0].object;
+            baseline_content = try allocator.dupe(u8, ch0.get("message").?.object.get("content").?.string);
+            baseline_comp_toks = parsed.value.object.get("usage").?.object.get("completion_tokens").?.integer;
+
+            srv_none.stop();
+        }
+        defer allocator.free(baseline_content);
+
+        // Speculative modes: .suffix and .mtp MUST match baseline bit-identically!
+        inline for ([_]qwen38.DraftMode{ .suffix, .mtp }) |dmode| {
+            var eng_spec = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+                .mode = qmode,
+                .draft_mode = dmode,
+                .draft_k = 3,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+                .kv_precision = .i8,
+            });
+            defer eng_spec.deinit();
+
+            var srv_spec = try serve.RefractServer.initQ38p(allocator, io, &device, eng_spec, &tok, .{
+                .host = "127.0.0.1",
+                .port = 0,
+                .model_id = "qwen38-spec",
+                .max_context_tokens = 256,
+            });
+            defer srv_spec.deinit();
+            try srv_spec.startBackground();
+
+            const resp = try postJsonRequest(allocator, io, srv_spec.boundPort(), "/v1/chat/completions", chat_payload);
+            defer allocator.free(resp);
+            try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+            const body = try httpBodySlice(resp);
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+            defer parsed.deinit();
+            const ch0 = parsed.value.object.get("choices").?.array.items[0].object;
+            const spec_content = ch0.get("message").?.object.get("content").?.string;
+            const spec_comp_toks = parsed.value.object.get("usage").?.object.get("completion_tokens").?.integer;
+
+            try testing.expectEqual(baseline_comp_toks, spec_comp_toks);
+            try testing.expectEqualStrings(baseline_content, spec_content);
+
+            srv_spec.stop();
+        }
+    }
+}
+
+test "Q38P-SERVE-3: Mid-request cancellation, context-overflow 400, backpressure 503, and zero leaks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_q38p_serve_cancel.q38p";
+    try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9303);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    const tok = model.Tokenizer.byteTokenizer();
+
+    // Part A: Context overflow -> 400 Bad Request + Mid-stream disconnect cancellation -> active_requests == 0.
+    {
+        var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+            .mode = .photon,
+            .draft_mode = .suffix,
+            .max_context_tokens = 64,
+            .prefill_chunk_tokens = 8,
+        });
+        defer engine.deinit();
+        try testing.expect(engine.totalGpuWeightBytes() > 0);
+
+        var srv = try serve.RefractServer.initQ38p(allocator, io, &device, engine, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .model_id = "qwen38-cancel",
+            .max_context_tokens = 64,
+            .test_tick_delay_ms = 5,
+        });
+        defer srv.deinit();
+        try srv.startBackground();
+        const port = srv.boundPort();
+
+        // 1. Prompt exceeding max_context_tokens (64) -> 400 Bad Request!
+        const long_prompt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; // 96 bytes > 64 tokens
+        const overflow_payload = try std.fmt.allocPrint(
+            allocator,
+            "{{\"model\":\"qwen38-cancel\",\"prompt\":\"{s}\",\"max_tokens\":8}}",
+            .{long_prompt},
+        );
+        defer allocator.free(overflow_payload);
+        const r400 = try postJsonRequest(allocator, io, port, "/v1/completions", overflow_payload);
+        defer allocator.free(r400);
+        try testing.expect(std.mem.startsWith(u8, r400, "HTTP/1.1 400"));
+
+        // 2. Mid-request SSE disconnect cancellation.
+        {
+            const sse_payload =
+                \\{"model":"qwen38-cancel","messages":[{"role":"user","content":"Cancel me mid-stream"}],"max_tokens":64,"stream":true}
+            ;
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse_payload.len, sse_payload },
+            );
+            defer allocator.free(req);
+
+            const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+            const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+            var wbuf: [1024]u8 = undefined;
+            var sw = stream.writer(io, &wbuf);
+            try sw.interface.writeAll(req);
+            try sw.interface.flush();
+
+            var rbuf: [512]u8 = undefined;
+            var sr = stream.reader(io, &rbuf);
+            var first_bytes: [64]u8 = undefined;
+            const n_read = sr.interface.readSliceShort(&first_bytes) catch 0;
+            try testing.expect(n_read > 0);
+
+            // Abruptly disconnect client mid-stream.
+            stream.close(io);
+            io.sleep(.fromMilliseconds(80), .awake) catch {};
+        }
+
+        // Verify worker recovered cleanly and can serve a follow-up request with active_requests == 0!
+        const follow_payload =
+            \\{"model":"qwen38-cancel","messages":[{"role":"user","content":"Still alive?"}],"max_tokens":6}
+        ;
+        const r200 = try postJsonRequest(allocator, io, port, "/v1/chat/completions", follow_payload);
+        defer allocator.free(r200);
+        try testing.expect(std.mem.startsWith(u8, r200, "HTTP/1.1 200 OK"));
+
+        const hresp = try sendRawHttpRequest(allocator, io, port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        defer allocator.free(hresp);
+        const hbody = try httpBodySlice(hresp);
+        var hp = try std.json.parseFromSlice(std.json.Value, allocator, hbody, .{});
+        defer hp.deinit();
+        try testing.expectEqual(@as(i64, 0), hp.value.object.get("active_requests").?.integer);
+
+        srv.stop();
+    }
+
+    // Part B: Backpressure 503 Service Unavailable + Retry-After: 1 when queue is saturated.
+    {
+        var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+            .mode = .photon,
+            .draft_mode = .none,
+            .max_context_tokens = 128,
+            .prefill_chunk_tokens = 16,
+        });
+        defer engine.deinit();
+        try testing.expect(engine.totalGpuWeightBytes() > 0);
+
+        var srv = try serve.RefractServer.initQ38p(allocator, io, &device, engine, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .model_id = "qwen38-bp",
+            .max_concurrency = 1,
+            .max_queued_requests = 0,
+            .max_context_tokens = 128,
+        });
+        defer srv.deinit();
+        try srv.startBackground();
+
+        const payload = "{\"messages\":[{\"role\":\"user\",\"content\":\"trigger 503\"}],\"max_tokens\":4}";
+        const r503 = try postJsonRequest(allocator, io, srv.boundPort(), "/v1/chat/completions", payload);
+        defer allocator.free(r503);
+        try testing.expect(std.mem.startsWith(u8, r503, "HTTP/1.1 503"));
+        try testing.expect(std.mem.indexOf(u8, r503, "retry-after: 1") != null or std.mem.indexOf(u8, r503, "Retry-After: 1") != null);
+        try testing.expect(std.mem.indexOf(u8, r503, "server_overloaded") != null);
+
+        srv.stop();
+    }
+}
+
+test "Q38P-SERVE-4: CLI parsing for Q38P serve flags and Q38P magic-byte auto-detection" {
+    const io = testing.io;
+
+    const cmd = try cli.parseArgs(&.{
+        "serve",
+        "--model",
+        "qwen38.q38p",
+        "--tokenizer",
+        "tokenizer.json",
+        "--qwen38-mode",
+        "vanilla",
+        "--draft-mode",
+        "cascade",
+        "--dflash2-model",
+        "dflash2-dir",
+        "--prefill-w8a8",
+        "--max-context",
+        "262144",
+    });
+    switch (cmd) {
+        .serve => |o| {
+            try testing.expectEqualStrings("qwen38.q38p", o.model_path);
+            try testing.expectEqual(cli.Qwen38Mode.vanilla, o.qwen38_mode);
+            try testing.expectEqual(cli.Qwen38DraftMode.cascade, o.draft_mode);
+            try testing.expectEqualStrings("dflash2-dir", o.dflash2_model_path.?);
+            try testing.expect(o.prefill_w8a8);
+            try testing.expectEqual(@as(usize, 262144), o.max_context_tokens);
+            try testing.expect(o.max_context_explicit);
+        },
+        else => return error.UnexpectedCommand,
+    }
+
+    // Default serve flags: prefill_w8a8 is true, qwen38_mode is photon, draft_mode is none.
+    const def_cmd = try cli.parseArgs(&.{ "serve", "--model", "model.q38p" });
+    switch (def_cmd) {
+        .serve => |o| {
+            try testing.expectEqual(cli.Qwen38Mode.photon, o.qwen38_mode);
+            try testing.expectEqual(cli.Qwen38DraftMode.none, o.draft_mode);
+            try testing.expect(o.prefill_w8a8);
+            try testing.expect(!o.max_context_explicit);
+        },
+        else => return error.UnexpectedCommand,
+    }
+
+    // Reject invalid --qwen38-mode and --draft-mode values.
+    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "serve", "--model", "m.q38p", "--qwen38-mode", "bogus" }));
+    try testing.expectError(error.InvalidArgument, cli.parseArgs(&.{ "serve", "--model", "m.q38p", "--draft-mode", "bogus" }));
+
+    // Magic-byte auto-detection distinguishes Q38P vs RFRT even without file extensions!
+    const q_magic_path = "zig-out/test_magic_q38p.bin";
+    const r_magic_path = "zig-out/test_magic_rfrt.bin";
+    defer Io.Dir.cwd().deleteFile(io, q_magic_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, r_magic_path) catch {};
+    {
+        const fq = try Io.Dir.cwd().createFile(io, q_magic_path, .{ .truncate = true });
+        defer fq.close(io);
+        try fq.writePositionalAll(io, "Q38P\x00\x01\x00\x00", 0);
+    }
+    {
+        const fr = try Io.Dir.cwd().createFile(io, r_magic_path, .{ .truncate = true });
+        defer fr.close(io);
+        try fr.writePositionalAll(io, "RFRT\x00\x01\x00\x00", 0);
+    }
+    try testing.expect(cli.isQ38pCheckpoint(io, q_magic_path));
+    try testing.expect(!cli.isQ38pCheckpoint(io, r_magic_path));
+    try testing.expect(cli.isQ38pCheckpoint(io, "nonexistent_model.q38p"));
+    try testing.expect(!cli.isQ38pCheckpoint(io, "nonexistent_model.rfrt"));
+}
+
+test "Q38P-SERVE-5: Q38pServeEngine.initFromPath post-load error cleanup has zero double-frees and zero GPU leaks" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_q38p_serve_init_err.q38p";
+    try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_9505);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    // 1. Post-load error: draft_mode=.dflash2 with dflash2_dir=null must unwind cleanly with 0 leaks.
+    try testing.expectError(
+        error.InvalidConfig,
+        serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+            .mode = .photon,
+            .draft_mode = .dflash2,
+            .dflash2_dir = null,
+            .max_context_tokens = 128,
+            .prefill_chunk_tokens = 16,
+        }),
+    );
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+
+    // 2. Post-load error after DFlash2KernelLib init: nonexistent dflash2_dir must unwind cleanly with 0 leaks.
+    const missing_res = serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+        .mode = .photon,
+        .draft_mode = .cascade,
+        .dflash2_dir = "zig-out/does_not_exist_dflash2_dir",
+        .max_context_tokens = 128,
+        .prefill_chunk_tokens = 16,
+    });
+    try testing.expect(std.meta.isError(missing_res));
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+fn buildTinyQ38pFixtureWithMaxPos(
+    allocator: std.mem.Allocator,
+    io: Io,
+    out_path: []const u8,
+    seed: u64,
+    max_pos: usize,
+) !void {
+    var cfg = try tinyServeQwen38Config(allocator);
+    cfg.max_position_embeddings = max_pos;
+    var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, seed);
+    defer host.deinit();
+
+    const hcfg = qwen38.Qwen38HybridPhotonConfig{
+        .swa_window = 16,
+        .coarse_chunk_size = 4,
+        .prefix_len = 2,
+        .coarse_enc_layers = 1,
+        .sparse_recall_top_k = 2,
+        .indexer_dim = 8,
+        .indexer_heads = 2,
+    };
+    var coarse_host = try qwen38.HybridCoarseHostWeights.initDeterministic(
+        allocator,
+        host.config.hidden_size,
+        hcfg,
+        seed ^ 0x5555_AAAA,
+    );
+    defer coarse_host.deinit();
+
+    var mtp_host = try qwen38.MtpHostWeights.initSynthetic(allocator, &host.config, seed ^ 0xAAAA_5555);
+    defer mtp_host.deinit();
+
+    _ = try qwen38.saveHostToQ38p(allocator, io, out_path, &host, &coarse_host, &mtp_host, hcfg, .{
+        .embed_f16 = true,
+        .is_synthetic_fixture = true,
+        .selected_coarse_layers = &.{1},
+    });
+}
+
+const TokenCollector = struct {
+    allocator: std.mem.Allocator,
+    tokens: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *TokenCollector) void {
+        self.tokens.deinit(self.allocator);
+    }
+
+    fn emitter(self: *TokenCollector) serve.q38p_backend.TokenEmitter {
+        return .{
+            .ctx = @ptrCast(self),
+            .push_fn = pushCb,
+        };
+    }
+
+    fn pushCb(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+        const self: *TokenCollector = @ptrCast(@alignCast(ctx));
+        try self.tokens.append(self.allocator, tok);
+    }
+};
+
+test "K3-2: /v1/models context_length & max_model_len metadata + OpenAI context_length_exceeded error code and phrasing" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_k3_2_models_ctx.q38p";
+    try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_3201);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+        .mode = .photon,
+        .draft_mode = .none,
+        .max_context_tokens = 64,
+        .prefill_chunk_tokens = 16,
+    });
+    defer engine.deinit();
+
+    const tok = model.Tokenizer.byteTokenizer();
+    var srv = try serve.RefractServer.initQ38p(allocator, io, &device, engine, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .model_id = "qwen38-k3-ctx",
+        .max_context_tokens = 64,
+    });
+    defer srv.deinit();
+    try srv.startBackground();
+    const port = srv.boundPort();
+
+    // 1. `/v1/models` exposes `context_length` and `max_model_len` equal to 64.
+    {
+        const resp = try sendRawHttpRequest(allocator, io, port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const entry = parsed.value.object.get("data").?.array.items[0].object;
+        try testing.expectEqual(@as(i64, 64), entry.get("context_length").?.integer);
+        try testing.expectEqual(@as(i64, 64), entry.get("max_model_len").?.integer);
+    }
+
+    // 2. `/v1/completions` overflow -> HTTP 400 with OpenAI `context_length_exceeded` + exact phrasing.
+    {
+        const over_prompt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; // 80 bytes > 64
+        const payload = try std.fmt.allocPrint(
+            allocator,
+            "{{\"model\":\"qwen38-k3-ctx\",\"prompt\":\"{s}\",\"max_tokens\":8}}",
+            .{over_prompt},
+        );
+        defer allocator.free(payload);
+        const resp = try postJsonRequest(allocator, io, port, "/v1/completions", payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try testing.expectEqualStrings("context_length_exceeded", err_obj.get("code").?.string);
+        try testing.expectEqualStrings("invalid_request_error", err_obj.get("type").?.string);
+        try testing.expectEqualStrings(
+            "This model's maximum context length is 64 tokens. However, your messages resulted in 80 tokens.",
+            err_obj.get("message").?.string,
+        );
+    }
+
+    // 3. `/v1/chat/completions` overflow -> HTTP 400 with OpenAI `context_length_exceeded` + exact phrasing.
+    {
+        const over_msg = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+        const payload = try std.fmt.allocPrint(
+            allocator,
+            "{{\"model\":\"qwen38-k3-ctx\",\"messages\":[{{\"role\":\"user\",\"content\":\"{s}\"}}],\"max_tokens\":8}}",
+            .{over_msg},
+        );
+        defer allocator.free(payload);
+        const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try testing.expectEqualStrings("context_length_exceeded", err_obj.get("code").?.string);
+        const msg = err_obj.get("message").?.string;
+        try testing.expect(std.mem.startsWith(u8, msg, "This model's maximum context length is 64 tokens. However, your messages resulted in "));
+        try testing.expect(std.mem.endsWith(u8, msg, " tokens."));
+    }
+
+    srv.stop();
+}
+
+test "K3-3: Q38P GuestScope preserves hot 600-token main session across disjoint 32-token guest probes (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_k3_3_guest_scope.q38p";
+    try buildTinyQ38pFixtureWithMaxPos(allocator, io, fixture_path, 0xCAFE_3303, 1024);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    // Prepare 600-token main prompt, disjoint 32-token guest prompt, and 616-token follow-up extending main prompt.
+    var main_prompt: [600]u32 = undefined;
+    for (&main_prompt, 0..) |*slot, i| {
+        slot.* = @intCast(32 + (i % 64)); // bytes 32..95
+    }
+    var guest_prompt: [32]u32 = undefined;
+    for (&guest_prompt, 0..) |*slot, i| {
+        slot.* = @intCast(120 + (i % 20)); // completely disjoint first token (120 != 32)
+    }
+
+    inline for ([_]serve.Q38pMode{ .photon, .vanilla }) |qmode| {
+        var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+            .mode = qmode,
+            .draft_mode = .none,
+            .max_context_tokens = 1024,
+            .prefill_chunk_tokens = 64,
+        });
+        defer engine.deinit();
+
+        // Turn 1: Prefill 600-token main prompt and generate 4 tokens.
+        var c1 = TokenCollector{ .allocator = allocator };
+        defer c1.deinit();
+        const o1 = try engine.runRequest(.{
+            .prompt = &main_prompt,
+            .max_new_tokens = 4,
+            .sampling = .{ .mode = .greedy },
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c1.emitter(),
+        });
+        try testing.expect(!o1.used_guest_scope);
+        try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 4), o1.tokens_emitted);
+
+        // Turn 2: Disjoint 32-token guest probe -> runs in ephemeral GuestScope without evicting main session!
+        var c_guest = TokenCollector{ .allocator = allocator };
+        defer c_guest.deinit();
+        const o_guest = try engine.runRequest(.{
+            .prompt = &guest_prompt,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .greedy },
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c_guest.emitter(),
+        });
+        try testing.expect(o_guest.used_guest_scope);
+        try testing.expectEqual(@as(usize, 0), o_guest.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 6), o_guest.tokens_emitted);
+        try testing.expectEqual(@as(u64, 1), engine.statsSnapshot().guest_requests_served);
+
+        // Turn 3: Follow-up extending the exact committed main prefix (600 prompt + 3 committed decode tokens + new user tail).
+        const committed_prefix = try allocator.dupe(u32, engine.committed_tokens.items);
+        defer allocator.free(committed_prefix);
+        try testing.expect(committed_prefix.len >= 600);
+
+        var followup_prompt: std.ArrayList(u32) = .empty;
+        defer followup_prompt.deinit(allocator);
+        try followup_prompt.appendSlice(allocator, committed_prefix);
+        try followup_prompt.appendSlice(allocator, &.{ 65, 66, 67, 68, 69, 70 });
+
+        var c3 = TokenCollector{ .allocator = allocator };
+        defer c3.deinit();
+        const o3 = try engine.runRequest(.{
+            .prompt = followup_prompt.items,
+            .max_new_tokens = 4,
+            .sampling = .{ .mode = .greedy },
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = c3.emitter(),
+        });
+        try testing.expect(!o3.used_guest_scope);
+        try testing.expect(o3.cached_prompt_tokens >= 600);
+        try testing.expectEqual(@as(usize, 4), o3.tokens_emitted);
+    }
+}
+
+test "K3-4b: Opt-in ThinkBudget cleanly force-injects </think>\\n and continues final answer over HTTP" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_k3_4_think_budget.q38p";
+    try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_3404);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var engine = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+        .mode = .photon,
+        .draft_mode = .none,
+        .max_context_tokens = 256,
+        .prefill_chunk_tokens = 16,
+    });
+    defer engine.deinit();
+
+    const tok = model.Tokenizer.byteTokenizer();
+    const jinja_src =
+        \\{%- for m in messages -%}
+        \\<|im_start|>{{ m.role }}
+        \\{{ m.content }}<|im_end|>
+        \\{%- endfor -%}
+        \\{%- if add_generation_prompt -%}
+        \\<|im_start|>assistant
+        \\{%- if enable_thinking %}<think>
+        \\{%- endif -%}
+        \\{%- endif -%}
+    ;
+    var chat_tmpl = try serve.ChatTemplate.compileSource(allocator, jinja_src, null, "<|im_end|>");
+    defer chat_tmpl.deinit();
+
+    var srv = try serve.RefractServer.initQ38p(allocator, io, &device, engine, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .model_id = "qwen38-think-budget",
+        .max_context_tokens = 256,
+        .chat_template = &chat_tmpl,
+    });
+    defer srv.deinit();
+    try srv.startBackground();
+    const port = srv.boundPort();
+
+    // 1. Direct engine check: `ThinkBudgetConfig` forces `</think>\n` after 5 thinking tokens and keeps generating!
+    {
+        const close_seq = try tok.encode(allocator, "</think>\n");
+        defer allocator.free(close_seq);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var stop_flag = std.atomic.Value(bool).init(false);
+        var col = TokenCollector{ .allocator = allocator };
+        defer col.deinit();
+
+        const prompt = try tok.encode(allocator, "Question: 2+2? <think>\n");
+        defer allocator.free(prompt);
+        const out = try engine.runRequest(.{
+            .prompt = prompt,
+            .max_new_tokens = 24,
+            .sampling = .{ .mode = .greedy },
+            .think_budget = .{
+                .max_thinking_tokens = 5,
+                .prompt_opened_think = true,
+                .close_tokens = close_seq,
+            },
+            .cancel_requested = &cancel_flag,
+            .server_stopping = &stop_flag,
+            .emitter = col.emitter(),
+        });
+        try testing.expect(out.think_budget_forced_close);
+        try testing.expectEqual(@as(usize, 24), col.tokens.items.len);
+        // Tokens [5 .. 5 + close_seq.len] MUST be the exact injected `</think>\n` sequence,
+        // followed by 10 post-think answer tokens!
+        try testing.expectEqualSlices(u32, close_seq, col.tokens.items[5 .. 5 + close_seq.len]);
+    }
+
+    // 2. HTTP `/v1/chat/completions` with `enable_thinking: true` + `thinking_budget_tokens: 4` ->
+    //    emits BOTH `reasoning_content` AND post-`</think>` visible `content`!
+    {
+        const payload =
+            \\{"model":"qwen38-think-budget","messages":[{"role":"user","content":"Solve 2+2"}],"enable_thinking":true,"thinking_budget_tokens":4,"max_tokens":28,"temperature":0}
+        ;
+        const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+        const body = try httpBodySlice(resp);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        const reasoning = msg.get("reasoning_content").?.string;
+        const content = msg.get("content").?.string;
+        try testing.expect(reasoning.len > 0);
+        try testing.expect(content.len > 0);
+    }
+
+    // 3. Invalid negative `max_thinking_tokens` -> HTTP 400 Bad Request.
+    {
+        const bad_payload =
+            \\{"model":"qwen38-think-budget","messages":[{"role":"user","content":"hi"}],"max_thinking_tokens":-5}
+        ;
+        const resp = try postJsonRequest(allocator, io, port, "/v1/chat/completions", bad_payload);
+        defer allocator.free(resp);
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400"));
+    }
+
+    srv.stop();
+}
+
+test "K3-5b: Speculative verify WITH active repetition_penalty=1.15 & presence_penalty=0.5 is 100% bit-identical to draft_mode=.none" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    const fixture_path = "zig-out/test_k3_5_spec_penalties.q38p";
+    try buildTinyQ38pFixtureFile(allocator, io, fixture_path, 0xCAFE_3505);
+    defer Io.Dir.cwd().deleteFile(io, fixture_path) catch {};
+
+    var device = try metal.Device.initDefault();
+    defer {
+        testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count) catch unreachable;
+        device.deinit();
+    }
+    var photon_kernels = try metal.PhotonKernelLib.init(&device);
+    defer photon_kernels.deinit();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    // Repetitive prompt encourages suffix hits while testing penalized greedy parity across suffix & mtp.
+    const tok = model.Tokenizer.byteTokenizer();
+    const prompt = try tok.encode(allocator, "alpha beta gamma alpha beta gamma alpha beta gamma alpha beta");
+    defer allocator.free(prompt);
+
+    const pen_sampling = refract.generation.SamplingConfig{
+        .mode = .greedy,
+        .repetition_penalty = 1.15,
+        .presence_penalty = 0.5,
+        .frequency_penalty = 0.1,
+    };
+
+    inline for ([_]serve.Q38pMode{ .photon, .vanilla }) |qmode| {
+        // Baseline: draft_mode = .none
+        var base_col = TokenCollector{ .allocator = allocator };
+        defer base_col.deinit();
+        {
+            var eng_none = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+                .mode = qmode,
+                .draft_mode = .none,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+            });
+            defer eng_none.deinit();
+
+            const out_base = try eng_none.runRequest(.{
+                .prompt = prompt,
+                .max_new_tokens = 24,
+                .sampling = pen_sampling,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = base_col.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 24), out_base.tokens_emitted);
+        }
+
+        // Speculative modes `.suffix` and `.mtp` MUST run speculatively and match baseline 100% bit-identically!
+        inline for ([_]qwen38.DraftMode{ .suffix, .mtp }) |dmode| {
+            var eng_spec = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, fixture_path, .{
+                .mode = qmode,
+                .draft_mode = dmode,
+                .draft_k = 3,
+                .max_context_tokens = 256,
+                .prefill_chunk_tokens = 16,
+            });
+            defer eng_spec.deinit();
+
+            var spec_col = TokenCollector{ .allocator = allocator };
+            defer spec_col.deinit();
+            const out_spec = try eng_spec.runRequest(.{
+                .prompt = prompt,
+                .max_new_tokens = 24,
+                .sampling = pen_sampling,
+                .cancel_requested = &cancel_flag,
+                .server_stopping = &stop_flag,
+                .emitter = spec_col.emitter(),
+            });
+            try testing.expectEqual(@as(usize, 24), out_spec.tokens_emitted);
+            try testing.expectEqualSlices(u32, base_col.tokens.items, spec_col.tokens.items);
+            if (dmode == .mtp) {
+                try testing.expect(eng_spec.statsSnapshot().total_spec_proposed > 0);
+            }
+        }
+    }
+}

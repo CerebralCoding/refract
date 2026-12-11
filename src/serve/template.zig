@@ -484,11 +484,62 @@ pub fn detectPromptOpenedThinkWithSpans(text: []const u8, spans: []const PromptS
     return detectPromptOpenedThink(text[tail_start..]);
 }
 
+fn toolCallOrderKey(tool_calls: []const ToolCall, tool_call_id: ?[]const u8) usize {
+    const tid = tool_call_id orelse return std.math.maxInt(usize);
+    if (tid.len == 0) return std.math.maxInt(usize);
+    for (tool_calls, 0..) |tc, idx| {
+        if (tc.id.len > 0 and std.mem.eql(u8, tc.id, tid)) return idx;
+    }
+    return std.math.maxInt(usize);
+}
+
+/// Reorders consecutive runs of `>= 2` `role: "tool"` messages immediately following an
+/// assistant turn with `>= 2` `tool_calls` so tool responses match the assistant's `tool_calls`
+/// order by `tool_call_id` (stable sort; single-tool turns and unmatched IDs stay untouched).
+pub fn normalizeToolResultOrder(
+    allocator: std.mem.Allocator,
+    messages: []const ChatMessage,
+) std.mem.Allocator.Error![]ChatMessage {
+    const ordered = try allocator.dupe(ChatMessage, messages);
+    var i: usize = 0;
+    while (i < ordered.len) {
+        if (ordered[i].role != .tool) {
+            i += 1;
+            continue;
+        }
+        const run_start = i;
+        while (i < ordered.len and ordered[i].role == .tool) : (i += 1) {}
+        const run_end = i;
+        if (run_end - run_start < 2 or run_start == 0) continue;
+
+        const prev = ordered[run_start - 1];
+        if (prev.role != .assistant or prev.tool_calls.len < 2) continue;
+
+        // Stable insertion sort over the consecutive tool-result run.
+        var j: usize = run_start + 1;
+        while (j < run_end) : (j += 1) {
+            const cur = ordered[j];
+            const cur_key = toolCallOrderKey(prev.tool_calls, cur.tool_call_id);
+            var k = j;
+            while (k > run_start) {
+                const prev_key = toolCallOrderKey(prev.tool_calls, ordered[k - 1].tool_call_id);
+                if (prev_key <= cur_key) break;
+                ordered[k] = ordered[k - 1];
+                k -= 1;
+            }
+            ordered[k] = cur;
+        }
+    }
+    return ordered;
+}
+
 /// Renders OpenAI-compatible chat messages using a compiled HuggingFace `ChatTemplate` when
 /// provided (falling back cleanly to `formatChatPrompt` otherwise).
 /// - Extracts multimodal base64 `image_url` data URIs from user message parts.
 /// - Preserves byte-origin provenance (`PromptSpan`) so untrusted user/tool content cannot
 ///   activate special control tokens during tokenization.
+/// - Reorders consecutive out-of-order `role: "tool"` responses to match the preceding
+///   assistant `tool_calls` order by `tool_call_id`.
 /// - If a template raises `TemplateRaised` on leading `system` turns (e.g., Mistral v0.3),
 ///   retries once folding leading system content into the first `user` turn.
 pub fn renderChatPrompt(
@@ -502,13 +553,16 @@ pub fn renderChatPrompt(
         return formatChatPrompt(allocator, messages, tools, tool_choice, opts.add_generation_prompt);
     };
 
+    const ordered_messages = try normalizeToolResultOrder(allocator, messages);
+    defer allocator.free(ordered_messages);
+
     // Extract image URIs in encounter order.
     var images: std.ArrayList([]u8) = .empty;
     errdefer {
         for (images.items) |uri| allocator.free(uri);
         images.deinit(allocator);
     }
-    for (messages) |msg| {
+    for (ordered_messages) |msg| {
         if (msg.role == .user) {
             for (msg.parts) |part| {
                 if (part == .image_url) {
@@ -518,10 +572,10 @@ pub fn renderChatPrompt(
         }
     }
 
-    var rendered = renderTemplateOnce(allocator, tmpl, messages, tools, opts) catch |err| blk: {
-        if (err == error.TemplateRaised and canFoldLeadingSystem(messages)) {
+    var rendered = renderTemplateOnce(allocator, tmpl, ordered_messages, tools, opts) catch |err| blk: {
+        if (err == error.TemplateRaised and canFoldLeadingSystem(ordered_messages)) {
             if (opts.diagnostic) |diag| diag.deinit(allocator);
-            break :blk try renderWithFoldedSystem(allocator, tmpl, messages, tools, opts);
+            break :blk try renderWithFoldedSystem(allocator, tmpl, ordered_messages, tools, opts);
         }
         return err;
     };
@@ -655,7 +709,9 @@ fn renderTemplateOnce(
 
                 const trimmed_args = std.mem.trim(u8, tc.arguments, " \t\r\n");
                 if (trimmed_args.len > 0) {
-                    if (std.json.parseFromSlice(std.json.Value, ca, trimmed_args, .{})) |parsed_args| {
+                    // `std.json.ObjectMap` (`StringArrayHashMap`) + `jinja.JDict` preserve exact JSON key order
+                    // so multi-turn tool-call prefixes remain 100% KV-cache-hot.
+                    if (std.json.parseFromSlice(std.json.Value, ca, trimmed_args, .{ .duplicate_field_behavior = .use_last })) |parsed_args| {
                         const jv = try jinja.valueFromJson(ca, parsed_args.value, .assistant);
                         try fn_dict.putStr(ca, "arguments", jv);
                     } else |_| {
@@ -855,15 +911,18 @@ pub fn formatChatPrompt(
         images.deinit(allocator);
     }
 
+    const ordered_messages = try normalizeToolResultOrder(allocator, messages);
+    defer allocator.free(ordered_messages);
+
     const inject_tools = tools.len > 0;
     var start_idx: usize = 0;
 
     // Merge leading system message(s) with injected tool definitions into a single system block.
-    if (messages.len > 0 and messages[0].role == .system) {
+    if (ordered_messages.len > 0 and ordered_messages[0].role == .system) {
         try sb.appendSlice("<|im_start|>system\n", .template);
         var first_sys = true;
-        while (start_idx < messages.len and messages[start_idx].role == .system) : (start_idx += 1) {
-            const msg = messages[start_idx];
+        while (start_idx < ordered_messages.len and ordered_messages[start_idx].role == .system) : (start_idx += 1) {
+            const msg = ordered_messages[start_idx];
             if (!first_sys) try sb.appendByte('\n', .template);
             first_sys = false;
             try sb.appendSlice(msg.content, .input);
@@ -882,7 +941,7 @@ pub fn formatChatPrompt(
         try sb.appendSlice("<|im_end|>\n", .template);
     }
 
-    for (messages[start_idx..]) |msg| {
+    for (ordered_messages[start_idx..]) |msg| {
         try sb.appendSlice("<|im_start|>", .template);
         try sb.appendSlice(msg.role.name(), .template);
         try sb.appendByte('\n', .template);

@@ -97,6 +97,10 @@ pub const Qwen38Config = struct {
     attn_output_gate: bool = true,
     rope_theta: f32 = 10_000_000.0,
     partial_rotary_factor: f32 = 0.25,
+    rope_yarn_factor: f32 = 1.0,
+    rope_yarn_orig_max_pos: usize = 262144,
+    rope_yarn_beta_fast: f32 = 32.0,
+    rope_yarn_beta_slow: f32 = 1.0,
 
     // Linear attention (Gated DeltaNet)
     linear_num_key_heads: usize,
@@ -177,6 +181,13 @@ pub const Qwen38Config = struct {
         if (self.head_dim == 0 or self.head_dim > 256 or (self.head_dim % 2) != 0) return error.InvalidConfig;
         const rdim = self.rotaryDim();
         if (rdim == 0 or rdim > self.head_dim or (rdim % 2) != 0) return error.InvalidConfig;
+        if (!std.math.isFinite(self.rope_yarn_factor) or self.rope_yarn_factor < 1.0) return error.InvalidConfig;
+        if (self.rope_yarn_orig_max_pos == 0) return error.InvalidConfig;
+        if (!std.math.isFinite(self.rope_yarn_beta_fast) or !std.math.isFinite(self.rope_yarn_beta_slow) or
+            self.rope_yarn_beta_fast <= 0.0 or self.rope_yarn_beta_slow <= 0.0)
+        {
+            return error.InvalidConfig;
+        }
         if (self.linear_num_key_heads == 0 or self.linear_num_value_heads == 0 or (self.linear_num_value_heads % self.linear_num_key_heads) != 0) {
             return error.InvalidConfig;
         }
@@ -359,10 +370,23 @@ pub const Qwen38Config = struct {
 
         var rope_theta: f32 = jsonGetF32(text_obj, "rope_theta") orelse 10_000_000.0;
         var partial_rotary_factor: f32 = jsonGetF32(text_obj, "partial_rotary_factor") orelse 0.25;
+        var rope_yarn_factor: f32 = 1.0;
+        var rope_yarn_orig_max_pos: usize = max_pos;
+        var rope_yarn_beta_fast: f32 = 32.0;
+        var rope_yarn_beta_slow: f32 = 1.0;
+
         if (text_obj.get("rope_parameters")) |rp| {
             if (rp == .object) {
                 if (jsonGetF32(rp.object, "rope_theta")) |rt| rope_theta = rt;
                 if (jsonGetF32(rp.object, "partial_rotary_factor")) |prf| partial_rotary_factor = prf;
+                parseYarnFields(rp.object, &rope_yarn_factor, &rope_yarn_orig_max_pos, &rope_yarn_beta_fast, &rope_yarn_beta_slow);
+            }
+        }
+        if (text_obj.get("rope_scaling")) |rs| {
+            if (rs == .object) {
+                if (jsonGetF32(rs.object, "rope_theta")) |rt| rope_theta = rt;
+                if (jsonGetF32(rs.object, "partial_rotary_factor")) |prf| partial_rotary_factor = prf;
+                parseYarnFields(rs.object, &rope_yarn_factor, &rope_yarn_orig_max_pos, &rope_yarn_beta_fast, &rope_yarn_beta_slow);
             }
         }
 
@@ -429,6 +453,10 @@ pub const Qwen38Config = struct {
             .attn_output_gate = attn_output_gate,
             .rope_theta = rope_theta,
             .partial_rotary_factor = partial_rotary_factor,
+            .rope_yarn_factor = rope_yarn_factor,
+            .rope_yarn_orig_max_pos = rope_yarn_orig_max_pos,
+            .rope_yarn_beta_fast = rope_yarn_beta_fast,
+            .rope_yarn_beta_slow = rope_yarn_beta_slow,
             .linear_num_key_heads = lin_k_heads,
             .linear_num_value_heads = lin_v_heads,
             .linear_key_head_dim = lin_k_dim,
@@ -490,6 +518,35 @@ fn jsonGetBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
         .bool => |b| b,
         else => null,
     };
+}
+
+fn jsonGetString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn parseYarnFields(
+    obj: std.json.ObjectMap,
+    factor: *f32,
+    orig_max_pos: *usize,
+    beta_fast: *f32,
+    beta_slow: *f32,
+) void {
+    const rope_type = jsonGetString(obj, "rope_type") orelse jsonGetString(obj, "type");
+    const is_yarn = if (rope_type) |rt| std.mem.eql(u8, rt, "yarn") else false;
+    if (is_yarn or jsonGetF32(obj, "factor") != null) {
+        if (jsonGetF32(obj, "factor")) |f| {
+            if (is_yarn or f > 1.0) factor.* = f;
+        }
+        if (jsonGetUsize(obj, "original_max_position_embeddings")) |omp| {
+            orig_max_pos.* = omp;
+        }
+        if (jsonGetF32(obj, "beta_fast")) |bf| beta_fast.* = bf;
+        if (jsonGetF32(obj, "beta_slow")) |bs| beta_slow.* = bs;
+    }
 }
 
 // ============================================================================

@@ -13,12 +13,13 @@ const json_mask = @import("json_mask.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const auth_mod = @import("auth.zig");
 const metrics_mod = @import("metrics.zig");
+const q38p_backend = @import("q38p_backend.zig");
 
 pub const DEFAULT_HOST = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_TOKENS: usize = 256;
-pub const MAX_ALLOWED_MAX_TOKENS: usize = 8192;
+pub const MAX_ALLOWED_MAX_TOKENS: usize = 65536;
 pub const MAX_JSON_BODY_DEPTH: usize = 4096;
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 pub const DEFAULT_STALL_TIMEOUT_MS: u64 = 300_000;
@@ -100,6 +101,8 @@ const GenerationJob = struct {
     max_new_tokens: usize,
     session_config: generation.SessionConfig,
     mask: ?json_mask.ConstrainedJsonMask = null,
+    think_budget: ?q38p_backend.ThinkBudgetConfig = null,
+    think_close_tokens: []u32 = &.{},
 
     // Optional decoded multimodal image tensors + segments owned by this job.
     image_tensors: []core.HostTensor = &.{},
@@ -122,6 +125,7 @@ const GenerationJob = struct {
     done: bool = false,
     failed: bool = false,
     error_status: http.Status = .internal_server_error,
+    error_code: ?[]const u8 = null,
     error_message: []const u8 = "",
     stop_reason: generation.StopReason = .max_tokens,
     cached_prompt_tokens: usize = 0,
@@ -130,6 +134,7 @@ const GenerationJob = struct {
 
     fn deinit(self: *GenerationJob) void {
         if (self.mask) |*m| m.deinit();
+        if (self.think_close_tokens.len > 0) self.allocator.free(self.think_close_tokens);
         if (self.captured_snapshot) |*snap| snap.deinit();
         if (self.multimodal_segments.len > 0) self.allocator.free(self.multimodal_segments);
         for (self.image_tensors) |*t| t.deinit();
@@ -160,10 +165,20 @@ const GenerationJob = struct {
     }
 
     fn markFailedWithStatus(self: *GenerationJob, status: http.Status, msg: []const u8) void {
+        self.markFailedWithStatusAndCode(status, null, msg);
+    }
+
+    fn markFailedWithStatusAndCode(
+        self: *GenerationJob,
+        status: http.Status,
+        code: ?[]const u8,
+        msg: []const u8,
+    ) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.failed = true;
         self.error_status = status;
+        self.error_code = code;
         self.error_message = msg;
         self.done = true;
         self.cond.broadcast(self.io);
@@ -236,22 +251,31 @@ pub fn signalStopRequested() bool {
     return g_signal_stop.load(.acquire);
 }
 
+pub const RfrtBackend = struct {
+    kernels: *const metal.PhotonKernelLib,
+    weights: *const metal.MetalPhotonWeights,
+    meta_stride: usize,
+};
+
+pub const ServeBackend = union(enum) {
+    rfrt: RfrtBackend,
+    q38p: *q38p_backend.Q38pServeEngine,
+};
+
 /// Pure-Zig OpenAI-compatible HTTP/1.1 serving engine running a dedicated single GPU
-/// continuous-batching worker (`ConcurrentScheduler` in `.batched_nax` mode) with
-/// Jinja2 chat templates, span-provenance tokenization, full JSON Schema constrained
-/// decoding, O(N) `<think>` separation, multi-family tool calling, Bearer auth,
+/// worker (`ConcurrentScheduler` in `.batched_nax` mode for `.rfrt` or `Q38pServeEngine`
+/// for `.q38p`) with Jinja2 chat templates, span-provenance tokenization, full JSON Schema
+/// constrained decoding, O(N) `<think>` separation, multi-family tool calling, Bearer auth,
 /// Prometheus `/metrics`, bounded backpressure (`503`), and stall timeouts.
 pub const RefractServer = struct {
     allocator: std.mem.Allocator,
     io: Io,
     config: ServerConfig,
     device: *metal.Device,
-    kernels: *const metal.PhotonKernelLib,
-    weights: *const metal.MetalPhotonWeights,
+    backend: ServeBackend,
     tokenizer: *const model.Tokenizer,
     vocab_table: json_mask.VocabByteTable,
     specials: template.SpecialTokenIds,
-    meta_stride: usize,
     created_ts: i64,
     auth: auth_mod.AuthState,
     metrics: metrics_mod.MetricsRegistry,
@@ -311,15 +335,56 @@ pub const RefractServer = struct {
             .io = io,
             .config = config,
             .device = device,
-            .kernels = kernels,
-            .weights = weights,
+            .backend = .{ .rfrt = .{
+                .kernels = kernels,
+                .weights = weights,
+                .meta_stride = meta_stride,
+            } },
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .specials = template.SpecialTokenIds.detect(tokenizer),
-            .meta_stride = meta_stride,
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(config.enable_metrics),
+        };
+        return self;
+    }
+
+    pub fn initQ38p(
+        allocator: std.mem.Allocator,
+        io: Io,
+        device: *metal.Device,
+        engine: *q38p_backend.Q38pServeEngine,
+        tokenizer: *const model.Tokenizer,
+        config: ServerConfig,
+    ) !*RefractServer {
+        const self = try allocator.create(RefractServer);
+        errdefer allocator.destroy(self);
+
+        var eff_config = config;
+        eff_config.max_context_tokens = @min(config.max_context_tokens, engine.maxContextTokens());
+
+        var auth_state = try auth_mod.AuthState.initFromConfig(allocator, Io.Dir.cwd(), io, eff_config.auth);
+        errdefer auth_state.deinit();
+
+        var vocab_table = try json_mask.VocabByteTable.init(allocator, tokenizer);
+        errdefer vocab_table.deinit();
+
+        const now_ts = Io.Timestamp.now(io, .real);
+        const created_sec: i64 = @intCast(@divFloor(now_ts.nanoseconds, std.time.ns_per_s));
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .config = eff_config,
+            .device = device,
+            .backend = .{ .q38p = engine },
+            .tokenizer = tokenizer,
+            .vocab_table = vocab_table,
+            .specials = template.SpecialTokenIds.detect(tokenizer),
+            .created_ts = created_sec,
+            .auth = auth_state,
+            .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
         };
         return self;
     }
@@ -609,6 +674,27 @@ pub const RefractServer = struct {
         return self.sendErrorJsonWithCode(request, status, err_type, null, message, &.{});
     }
 
+    fn sendContextLengthExceededError(
+        self: *RefractServer,
+        request: *http.Server.Request,
+        prompt_tokens: usize,
+    ) bool {
+        var msg_buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &msg_buf,
+            "This model's maximum context length is {d} tokens. However, your messages resulted in {d} tokens.",
+            .{ self.config.max_context_tokens, prompt_tokens },
+        ) catch "This model's maximum context length was exceeded.";
+        return self.sendErrorJsonWithCode(
+            request,
+            .bad_request,
+            "invalid_request_error",
+            "context_length_exceeded",
+            msg,
+            &.{},
+        );
+    }
+
     fn findAuthHeader(request: *const http.Server.Request) ?[]const u8 {
         var it = request.iterateHeaders();
         while (it.next()) |h| {
@@ -738,12 +824,20 @@ pub const RefractServer = struct {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.allocator);
 
+        const quant_name: []const u8 = switch (self.backend) {
+            .rfrt => |r| r.weights.precision.name(),
+            .q38p => |eng| eng.quantName(),
+        };
+        const kv_quant_name: []const u8 = switch (self.backend) {
+            .rfrt => self.config.kv_precision.name(),
+            .q38p => |eng| eng.kvQuantName(),
+        };
         out.appendSlice(self.allocator, "{\"status\":\"ok\",\"model\":") catch return false;
         template.appendJsonQuotedString(&out, self.allocator, self.config.model_id) catch return false;
         out.appendSlice(self.allocator, ",\"quant\":") catch return false;
-        template.appendJsonQuotedString(&out, self.allocator, self.weights.precision.name()) catch return false;
+        template.appendJsonQuotedString(&out, self.allocator, quant_name) catch return false;
         out.appendSlice(self.allocator, ",\"kv_quant\":") catch return false;
-        template.appendJsonQuotedString(&out, self.allocator, self.config.kv_precision.name()) catch return false;
+        template.appendJsonQuotedString(&out, self.allocator, kv_quant_name) catch return false;
         var num_buf: [256]u8 = undefined;
         const tail = std.fmt.bufPrint(
             &num_buf,
@@ -801,8 +895,12 @@ pub const RefractServer = struct {
 
         out.appendSlice(self.allocator, "{\"object\":\"list\",\"data\":[{\"id\":") catch return false;
         template.appendJsonQuotedString(&out, self.allocator, self.config.model_id) catch return false;
-        var num_buf: [96]u8 = undefined;
-        const tail = std.fmt.bufPrint(&num_buf, ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"refract\"}}]}}", .{self.created_ts}) catch return false;
+        var num_buf: [192]u8 = undefined;
+        const tail = std.fmt.bufPrint(
+            &num_buf,
+            ",\"object\":\"model\",\"created\":{d},\"owned_by\":\"refract\",\"context_length\":{d},\"max_model_len\":{d}}}]}}",
+            .{ self.created_ts, self.config.max_context_tokens, self.config.max_context_tokens },
+        ) catch return false;
         out.appendSlice(self.allocator, tail) catch return false;
         return self.sendJsonResponse(request, .ok, out.items, true, &.{});
     }
@@ -1069,6 +1167,27 @@ pub const RefractServer = struct {
             }
         }
         return opts;
+    }
+
+    fn parseThinkingBudget(obj: std.json.ObjectMap) !?usize {
+        const val = obj.get("thinking_budget_tokens") orelse obj.get("max_thinking_tokens") orelse blk: {
+            if (obj.get("chat_template_kwargs")) |kv| {
+                if (kv == .object) {
+                    if (kv.object.get("thinking_budget_tokens") orelse kv.object.get("max_thinking_tokens")) |v| {
+                        break :blk v;
+                    }
+                }
+            }
+            return null;
+        };
+        return switch (val) {
+            .null => null,
+            .integer => |n| {
+                if (n < 0 or n > MAX_ALLOWED_MAX_TOKENS) return error.InvalidThinkingBudget;
+                return @intCast(n);
+            },
+            else => return error.InvalidThinkingBudget,
+        };
     }
 
     fn parseSamplingParams(
@@ -1361,16 +1480,24 @@ pub const RefractServer = struct {
         const prompt_ids = self.tokenizer.encode(self.allocator, prompt_text) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to tokenize prompt");
         };
-        if (prompt_ids.len > self.config.max_context_tokens) {
+        if (prompt_ids.len == 0) {
             self.allocator.free(prompt_ids);
-            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Prompt exceeds server max_context_tokens");
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Prompt must contain at least one token");
+        }
+        if (prompt_ids.len > self.config.max_context_tokens) {
+            const prompt_len = prompt_ids.len;
+            self.allocator.free(prompt_ids);
+            return self.sendContextLengthExceededError(request, prompt_len);
         }
 
         const req_ctx = @max(prompt_ids.len + params.max_tokens + 16, self.config.max_context_tokens);
-        const mode: generation.GenerationMode = if (self.weights.config.num_levels == 1 and self.weights.config.d_0_enc != self.weights.config.d0Dec())
-            .hier_gen
-        else
-            .rec_gen;
+        const mode: generation.GenerationMode = switch (self.backend) {
+            .rfrt => |r| if (r.weights.config.num_levels == 1 and r.weights.config.d_0_enc != r.weights.config.d0Dec())
+                .hier_gen
+            else
+                .rec_gen,
+            .q38p => .rec_gen,
+        };
 
         const job = self.allocator.create(GenerationJob) catch {
             self.allocator.free(prompt_ids);
@@ -1508,7 +1635,8 @@ pub const RefractServer = struct {
             return self.sendErrorJson(request, .gateway_timeout, "server_error", "Generation stalled past timeout");
         }
         if (job.failed) {
-            return self.sendErrorJson(request, job.error_status, "server_error", job.error_message);
+            const err_type: []const u8 = if (job.error_status == .bad_request) "invalid_request_error" else "server_error";
+            return self.sendErrorJsonWithCode(request, job.error_status, err_type, job.error_code, job.error_message, &.{});
         }
 
         var final_delta = parser.finish() catch return false;
@@ -2007,6 +2135,9 @@ pub const RefractServer = struct {
         const tmpl_opts = parseTemplateOptions(obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid thinking or template parameters");
         };
+        const thinking_budget_opt = parseThinkingBudget(obj) catch {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'thinking_budget_tokens' / 'max_thinking_tokens' parameter");
+        };
         const user_stops = parseStopSequences(req_arena, obj) catch {
             return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid 'stop' parameter");
         };
@@ -2041,18 +2172,22 @@ pub const RefractServer = struct {
         var extra_visual_ctx: usize = 0;
 
         if (formatted.image_data_uris.len > 0) {
-            const vw = if (self.weights.vision_tower_group) |*vg| vg else {
+            const rfrt = switch (self.backend) {
+                .rfrt => |r| r,
+                .q38p => return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model does not support multimodal image inputs"),
+            };
+            const vw = if (rfrt.weights.vision_tower_group) |*vg| vg else {
                 return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model does not support multimodal image inputs");
             };
             const vh = &vw.config;
             const vtok_per_img: usize = @intCast(vh.numVisualTokens() catch {
                 return self.sendErrorJson(request, .internal_server_error, "server_error", "Invalid vision config");
             });
-            const inj_lvl: usize = @intCast(vh.injection_level.resolve(@intCast(self.weights.config.num_levels)) catch {
+            const inj_lvl: usize = @intCast(vh.injection_level.resolve(@intCast(rfrt.weights.config.num_levels)) catch {
                 return self.sendErrorJson(request, .internal_server_error, "server_error", "Invalid vision injection level");
             });
             var inj_stride: usize = 1;
-            for (0..inj_lvl) |lvl| inj_stride *= self.weights.config.chunk_sizes[lvl];
+            for (0..inj_lvl) |lvl| inj_stride *= rfrt.weights.config.chunk_sizes[lvl];
 
             for (formatted.image_data_uris) |uri| {
                 const raw_img = template.decodeBase64DataUri(self.allocator, uri) catch {
@@ -2082,8 +2217,11 @@ pub const RefractServer = struct {
         }
 
         const total_prompt_len = prompt_ids.len + extra_visual_ctx;
+        if (total_prompt_len == 0) {
+            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Prompt must contain at least one token");
+        }
         if (total_prompt_len > self.config.max_context_tokens) {
-            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Prompt exceeds server max_context_tokens");
+            return self.sendContextLengthExceededError(request, total_prompt_len);
         }
 
         const owned_img_tensors = img_tensors.toOwnedSlice(self.allocator) catch {
@@ -2228,10 +2366,34 @@ pub const RefractServer = struct {
         }
 
         const req_ctx = @max(total_prompt_len + params.max_tokens + 16, self.config.max_context_tokens);
-        const mode: generation.GenerationMode = if (self.weights.config.num_levels == 1 and self.weights.config.d_0_enc != self.weights.config.d0Dec())
-            .hier_gen
-        else
-            .rec_gen;
+        const mode: generation.GenerationMode = switch (self.backend) {
+            .rfrt => |r| if (r.weights.config.num_levels == 1 and r.weights.config.d_0_enc != r.weights.config.d0Dec())
+                .hier_gen
+            else
+                .rec_gen,
+            .q38p => .rec_gen,
+        };
+
+        var think_close_tokens: []u32 = &.{};
+        var think_close_transferred = false;
+        defer if (!think_close_transferred and think_close_tokens.len > 0) self.allocator.free(think_close_tokens);
+        var maybe_think_budget: ?q38p_backend.ThinkBudgetConfig = null;
+        if (thinking_budget_opt) |budget| {
+            if (self.tokenizer.encode(self.allocator, "</think>\n")) |ctoks| {
+                if (ctoks.len > 0) {
+                    think_close_tokens = ctoks;
+                    maybe_think_budget = .{
+                        .max_thinking_tokens = budget,
+                        .prompt_opened_think = formatted.prompt_opened_think,
+                        .think_open_token_id = self.tokenizer.lookupTokenId("<think>"),
+                        .think_close_token_id = self.tokenizer.lookupTokenId("</think>"),
+                        .close_tokens = ctoks,
+                    };
+                } else {
+                    self.allocator.free(ctoks);
+                }
+            } else |_| {}
+        }
 
         const job = self.allocator.create(GenerationJob) catch {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
@@ -2244,6 +2406,8 @@ pub const RefractServer = struct {
             .max_new_tokens = params.max_tokens,
             .prompt_tokens = total_prompt_len,
             .mask = maybe_mask,
+            .think_budget = maybe_think_budget,
+            .think_close_tokens = think_close_tokens,
             .image_tensors = owned_img_tensors,
             .multimodal_segments = owned_segments,
             .session_config = .{
@@ -2262,6 +2426,7 @@ pub const RefractServer = struct {
         imgs_transferred = true;
         segs_transferred = true;
         mask_transferred = true;
+        think_close_transferred = true;
 
         var submitted = false;
         defer {
@@ -2295,6 +2460,7 @@ pub const RefractServer = struct {
             .include_chat_stops = true,
             .parse_tool_calls = parse_tools_enabled,
             .declared_tools = if (parse_tools_enabled) declared_tool_names else &.{},
+            .tool_schemas = if (parse_tools_enabled) tools else &.{},
             .prompt_opened_think = formatted.prompt_opened_think,
             .parse_reasoning = true,
             .enable_repetition_guard = true,
@@ -2395,7 +2561,8 @@ pub const RefractServer = struct {
             return self.sendErrorJson(request, .gateway_timeout, "server_error", "Generation stalled past timeout");
         }
         if (job.failed) {
-            return self.sendErrorJson(request, job.error_status, "server_error", job.error_message);
+            const err_type: []const u8 = if (job.error_status == .bad_request) "invalid_request_error" else "server_error";
+            return self.sendErrorJsonWithCode(request, job.error_status, err_type, job.error_code, job.error_message, &.{});
         }
 
         var final_delta = parser.finish() catch return false;
@@ -2831,11 +2998,133 @@ pub const RefractServer = struct {
         try out.appendSlice(self.allocator, "}]}\n\n");
     }
 
+    fn gpuWorkerMain(self: *RefractServer) void {
+        switch (self.backend) {
+            .rfrt => |r| self.gpuWorkerMainRfrt(r.kernels, r.weights, r.meta_stride),
+            .q38p => |eng| self.gpuWorkerMainQ38p(eng),
+        }
+    }
+
+    fn pushJobTokenCallback(ctx: *anyopaque, tok: u32, lp: ?generation.TokenLogprob) anyerror!void {
+        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+        try job.pushToken(tok, lp);
+    }
+
+    /// Dedicated single GPU worker thread for `Q38P` (`Qwen3.8-27B` / `Qwen3.5`) serving.
+    fn gpuWorkerMainQ38p(self: *RefractServer, engine: *q38p_backend.Q38pServeEngine) void {
+        var pending: std.ArrayList(*GenerationJob) = .empty;
+        defer pending.deinit(self.allocator);
+
+        var total_served: u64 = 0;
+
+        while (true) {
+            self.worker_mutex.lockUncancelable(self.io);
+            while (self.inbox.items.len == 0 and pending.items.len == 0 and !self.stopping.load(.acquire)) {
+                self.worker_cond.waitUncancelable(self.io, &self.worker_mutex);
+            }
+            if (self.inbox.items.len > 0) {
+                for (self.inbox.items) |job| {
+                    pending.append(self.allocator, job) catch {
+                        job.markFailed("Out of memory queuing request");
+                    };
+                }
+                self.inbox.clearRetainingCapacity();
+                self.worker_pending_count.store(pending.items.len, .release);
+            }
+            const is_stopping = self.stopping.load(.acquire);
+            self.worker_mutex.unlock(self.io);
+
+            if (is_stopping) {
+                for (pending.items) |job| job.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                self.updateHealthQ38p(0, 0, total_served, engine);
+                break;
+            }
+
+            if (pending.items.len == 0) continue;
+
+            const job = pending.orderedRemove(0);
+            self.worker_pending_count.store(pending.items.len, .release);
+
+            if (job.cancel_requested.load(.acquire)) {
+                job.markDone(.cancelled, 0);
+                self.updateHealthQ38p(0, pending.items.len, total_served, engine);
+                continue;
+            }
+
+            self.updateHealthQ38p(1, pending.items.len, total_served, engine);
+
+            const res = engine.runRequest(.{
+                .prompt = job.prompt,
+                .max_new_tokens = job.max_new_tokens,
+                .sampling = job.session_config.sampling,
+                .eos_token_id = job.session_config.eos_token_id,
+                .ignore_eos = job.session_config.ignore_eos,
+                .return_logprobs = job.session_config.return_logprobs,
+                .top_logprobs = job.session_config.top_logprobs,
+                .mask = if (job.mask) |*m| m else null,
+                .think_budget = job.think_budget,
+                .cancel_requested = &job.cancel_requested,
+                .server_stopping = &self.stopping,
+                .emitter = .{
+                    .ctx = @ptrCast(job),
+                    .push_fn = pushJobTokenCallback,
+                },
+                .io = self.io,
+                .test_tick_delay_ms = self.config.test_tick_delay_ms,
+            });
+
+            if (res) |outcome| {
+                total_served += 1;
+                job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+            } else |err| {
+                total_served += 1;
+                switch (err) {
+                    error.EmptyPrompt => job.markFailedWithStatus(.bad_request, "Prompt must contain at least one token"),
+                    error.ContextLengthExceeded => job.markFailedWithStatusAndCode(.bad_request, "context_length_exceeded", "This model's maximum context length was exceeded."),
+                    error.InvalidTokenId => job.markFailedWithStatus(.bad_request, "Prompt contains token ID out of model vocabulary range"),
+                    else => job.markFailedWithStatus(.internal_server_error, "Q38P inference failed"),
+                }
+            }
+
+            self.updateHealthQ38p(0, pending.items.len, total_served, engine);
+        }
+    }
+
+    fn updateHealthQ38p(
+        self: *RefractServer,
+        active_count: usize,
+        queued_pending: usize,
+        total_served: u64,
+        engine: *const q38p_backend.Q38pServeEngine,
+    ) void {
+        const st = engine.statsSnapshot();
+        self.stats_mutex.lockUncancelable(self.io);
+        defer self.stats_mutex.unlock(self.io);
+        self.health = .{
+            .active_requests = active_count,
+            .queued_requests = queued_pending,
+            .prefix_cache_entries = if (st.has_cached_prefix) 1 else 0,
+            .prefix_cache_hits = st.prefix_reuse_hits,
+            .prefix_cache_misses = st.prefix_reuse_misses,
+            .prefix_cache_evictions = 0,
+            .prefix_cache_gpu_bytes = 0,
+            .cached_prompt_tokens = st.total_cached_prompt_tokens,
+            .total_requests_served = total_served,
+        };
+    }
+
     /// Dedicated single GPU worker thread running continuous batching over
     /// `ConcurrentScheduler` (`ExecutionMode.batched_nax`) + `CoarsePrefixCache`.
-    fn gpuWorkerMain(self: *RefractServer) void {
-        const exec_mode: scheduler_mod.ExecutionMode = if (self.weights.config.num_levels == 1 and
-            self.weights.config.d_0_enc != self.weights.config.d0Dec())
+    fn gpuWorkerMainRfrt(
+        self: *RefractServer,
+        kernels: *const metal.PhotonKernelLib,
+        weights: *const metal.MetalPhotonWeights,
+        meta_stride: usize,
+    ) void {
+        const exec_mode: scheduler_mod.ExecutionMode = if (weights.config.num_levels == 1 and
+            weights.config.d_0_enc != weights.config.d0Dec())
             .batched_command_buffer
         else
             .batched_nax;
@@ -2843,8 +3132,8 @@ pub const RefractServer = struct {
         var sched = scheduler_mod.ConcurrentScheduler.init(
             self.allocator,
             self.device,
-            self.kernels,
-            self.weights,
+            kernels,
+            weights,
             .{
                 .max_concurrency = self.config.max_concurrency,
                 .max_budget_bytes = self.config.max_gpu_budget_bytes,
@@ -2918,11 +3207,11 @@ pub const RefractServer = struct {
 
                 const is_multimodal = job.multimodal_segments.len > 0;
                 const need_idx_k = blk: {
-                    const k = job.session_config.sparse_recall_top_k_override orelse self.weights.config.sparse_recall_top_k;
+                    const k = job.session_config.sparse_recall_top_k_override orelse weights.config.sparse_recall_top_k;
                     break :blk k > 0;
                 };
                 const match_opt = if (!is_multimodal)
-                    prefix_cache.matchLongestAligned(job.prompt, self.meta_stride, self.config.kv_precision, need_idx_k)
+                    prefix_cache.matchLongestAligned(job.prompt, meta_stride, self.config.kv_precision, need_idx_k)
                 else
                     null;
 
@@ -2933,15 +3222,15 @@ pub const RefractServer = struct {
                 const exclude_prefix_id: ?u64 = if (match_opt) |m| m.entry_id else null;
 
                 const est_dtype: core.DType = if (self.config.kv_precision == .i8) .i8 else .f32;
-                const req_est_opt = scheduler_mod.SessionMemoryEstimate.estimate(&self.weights.config, job.session_config, est_dtype) catch null;
+                const req_est_opt = scheduler_mod.SessionMemoryEstimate.estimate(&weights.config, job.session_config, est_dtype) catch null;
                 if (req_est_opt) |est| {
                     while (sched.budget.reserved_bytes + prefix_cache.total_gpu_bytes + est.admission_peak_bytes > sched.budget.max_budget_bytes) {
                         if (!prefix_cache.evictOldestExcept(exclude_prefix_id)) break;
                     }
                 }
 
-                const should_capture = !is_multimodal and job.prompt.len >= self.meta_stride and
-                    (match_opt == null or (job.prompt.len / self.meta_stride) * self.meta_stride > match_opt.?.matched_tokens);
+                const should_capture = !is_multimodal and job.prompt.len >= meta_stride and
+                    (match_opt == null or (job.prompt.len / meta_stride) * meta_stride > match_opt.?.matched_tokens);
 
                 const spec = scheduler_mod.RequestSpec{
                     .prompt = job.prompt,

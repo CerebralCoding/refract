@@ -5,6 +5,7 @@ pub const json_mask = @import("json_mask.zig");
 pub const prefix_cache = @import("prefix_cache.zig");
 pub const auth = @import("auth.zig");
 pub const metrics = @import("metrics.zig");
+pub const q38p_backend = @import("q38p_backend.zig");
 pub const server = @import("server.zig");
 pub const chat = @import("chat.zig");
 
@@ -52,8 +53,14 @@ pub const AuthState = auth.AuthState;
 pub const MetricsRegistry = metrics.MetricsRegistry;
 pub const RuntimeSnapshot = metrics.RuntimeSnapshot;
 
+pub const Q38pMode = q38p_backend.Q38pMode;
+pub const Q38pServeConfig = q38p_backend.Q38pServeConfig;
+pub const Q38pStatsSnapshot = q38p_backend.Q38pStatsSnapshot;
+pub const Q38pServeEngine = q38p_backend.Q38pServeEngine;
+
 pub const ServerConfig = server.ServerConfig;
 pub const HealthSnapshot = server.HealthSnapshot;
+pub const ServeBackend = server.ServeBackend;
 pub const RefractServer = server.RefractServer;
 
 pub const ChatOpts = chat.ChatOpts;

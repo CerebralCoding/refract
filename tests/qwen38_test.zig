@@ -511,8 +511,9 @@ test "QWEN38-3: live real Apache-2.0 Qwen/Qwen3.5-0.8B CPU-vs-Metal parity, i8-n
         defer allocator.free(i8_text);
         try testing.expect(std.mem.indexOf(u8, i8_text, "Paris") != null);
 
-        // Live Hybrid PHOTON session at 8K & 32K context
+        // Live Hybrid PHOTON session at 8K & 32K context (compact coarse SWA mode)
         const hcfg = qwen38.Qwen38HybridPhotonConfig{
+            .recall_mode = .coarse,
             .swa_window = 128,
             .coarse_chunk_size = 16,
             .prefix_len = 2,

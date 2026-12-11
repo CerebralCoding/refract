@@ -7,6 +7,7 @@ const quant = core.quant;
 const metal = refract.metal;
 const int8 = metal.int8_kernels;
 const train = metal.train_kernels;
+const qwen38 = refract.qwen38;
 const autograd = refract.training.autograd;
 
 const BufferSlice = metal.BufferSlice;
@@ -1099,6 +1100,1031 @@ test "NAX-TURBO live M5 Max GPU microbenchmark (REFRACT_NAX_TURBO_BENCH=1)" {
                 }, ops, bytes, 8, 5, 21);
                 std.debug.print("Per-SG NAX16 M={d:<2} N={d:5} K={d:4}: {d:6.1} us | {d:5.1} GB/s | {d:5.2} TF/s\n", .{ sh.m, sh.n, sh.k, res.median_us, res.gb_s, res.tops });
             }
+        }
+    }
+
+    // 4. HINT8 Unified Decode (M=1 pre-rotated uint4 GB/s) + Layout-S vs Layout-C (M=256) + Narrow W8A8 (M=8)
+    if (int8_lib.hasHint8Decode() and int8_lib.hasW8A8LayoutS() and int8_lib.hasW8A8Narrow()) {
+        std.debug.print("\n--- HINT8 Unified: Decode Pre-Rotated GEMV (M=1), Narrow Verify (M=8), Layout-S Prefill (M=256) ---\n", .{});
+        const Q27Shape = struct { n: usize, k: usize };
+        const q27_shapes = [_]Q27Shape{
+            .{ .n = 17408, .k = 5120 },
+            .{ .n = 5120, .k = 17408 },
+        };
+        for (q27_shapes) |sh| {
+            var x_rot = try device.allocPrivate(sh.k * @sizeOf(f32));
+            defer x_rot.deinit();
+            var w_i8 = try device.allocPrivate(sh.n * sh.k * @sizeOf(i8));
+            defer w_i8.deinit();
+            var w_s = try device.allocPrivate((sh.k / 256) * sh.n * @sizeOf(f32));
+            defer w_s.deinit();
+            var out1 = try device.allocPrivate(sh.n * @sizeOf(f32));
+            defer out1.deinit();
+
+            const ops1: u64 = 2 * @as(u64, sh.n) * @as(u64, sh.k);
+            const bytes1: u64 = @as(u64, sh.n) * sh.k + ((@as(u64, sh.k) / 256) * sh.n + sh.k + sh.n) * 4;
+            const res1 = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeGemvHint8PreRotated(enc, c.x, c.w, c.ws, null, c.out, 1, c.n, c.k);
+                }
+            }.f, .{
+                .lib = &int8_lib,
+                .x = BufferSlice.whole(&x_rot),
+                .w = BufferSlice.whole(&w_i8),
+                .ws = BufferSlice.whole(&w_s),
+                .out = BufferSlice.whole(&out1),
+                .n = sh.n,
+                .k = sh.k,
+            }, ops1, bytes1, 8, 5, 21);
+            std.debug.print("HINT8 M=1  N={d:5} K={d:5}: {d:6.1} us | {d:5.1} GB/s\n", .{ sh.n, sh.k, res1.median_us, res1.gb_s });
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+// ============================================================================
+// HINT8 Unified Single-Store, Layout-S, Narrow Split-K, Fused RMSNorm+FWHT,
+// and Stacked Decode QMV Tests (HINT8-1 through HINT8-5)
+// ============================================================================
+
+test "HINT8-1: rotate_hint8 + gemv_hint8_prerotated parity and single-store 50% VRAM savings (0 leaks)" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var photon_lib = try metal.PhotonKernelLib.init(&device);
+    defer photon_lib.deinit();
+    var qwen38_lib = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_lib.deinit();
+    var lib = try int8.Int8KernelLib.init(&device);
+    defer lib.deinit();
+
+    if (!lib.hasHint8Decode()) return;
+
+    // Part A: rotate_hint8 + gemv_hint8_prerotated (+ add_residual + inline + encodeMatmulAny) vs FP64 CPU reference
+    const Case = struct { n: usize, k: usize, bias: bool };
+    const cases = [_]Case{
+        .{ .n = 128, .k = 256, .bias = true },
+        .{ .n = 259, .k = 512, .bias = true },
+        .{ .n = 512, .k = 768, .bias = false },
+        .{ .n = 1024, .k = 1024, .bias = true },
+    };
+
+    for (cases, 0..) |tc, idx| {
+        const x = try allocator.alloc(f32, tc.k);
+        defer allocator.free(x);
+        const w = try allocator.alloc(f32, tc.n * tc.k);
+        defer allocator.free(w);
+        const bias = try allocator.alloc(f32, tc.n);
+        defer allocator.free(bias);
+        const residual = try allocator.alloc(f32, tc.n);
+        defer allocator.free(residual);
+        const ref_y = try allocator.alloc(f32, tc.n);
+        defer allocator.free(ref_y);
+        const ref_res = try allocator.alloc(f32, tc.n);
+        defer allocator.free(ref_res);
+
+        fillDeterministicF32(x, 0x8100 + idx, 0.4);
+        fillDeterministicF32(w, 0x8200 + idx, 0.4);
+        fillDeterministicF32(bias, 0x8300 + idx, 0.25);
+        fillDeterministicF32(residual, 0x8400 + idx, 0.3);
+
+        const b_opt: ?[]const f32 = if (tc.bias) bias else null;
+        matmulF32Ref(x, w, b_opt, ref_y, 1, tc.n, tc.k);
+        for (ref_y, residual, ref_res) |yv, rv, *dst| dst.* = yv + rv;
+
+        var packed_w = try int8.packWeightsW8A8HadamardB256(allocator, w, tc.n, tc.k, int8.default_hadamard_seed);
+        defer packed_w.deinit();
+        var dev_w = try int8.MetalW8A8HadamardMatrix.upload(&device, &packed_w, .shared);
+        defer dev_w.deinit();
+
+        var x_buf = try allocAndUploadF32(&device, x);
+        defer x_buf.deinit();
+        var x_rot_buf = try device.allocShared(tc.k * @sizeOf(f32));
+        defer x_rot_buf.deinit();
+        var b_buf = try allocAndUploadF32(&device, bias);
+        defer b_buf.deinit();
+        var res_buf = try allocAndUploadF32(&device, residual);
+        defer res_buf.deinit();
+        var out_pre = try device.allocShared(tc.n * @sizeOf(f32));
+        defer out_pre.deinit();
+        var out_add = try device.allocShared(tc.n * @sizeOf(f32));
+        defer out_add.deinit();
+        var out_inl = try device.allocShared(tc.n * @sizeOf(f32));
+        defer out_inl.deinit();
+        var out_any = try device.allocShared(tc.n * @sizeOf(f32));
+        defer out_any.deinit();
+
+        const b_slice: ?BufferSlice = if (tc.bias) BufferSlice.whole(&b_buf) else null;
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try lib.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_rot_buf), 1, tc.k, int8.default_hadamard_seed);
+        enc.memoryBarrier();
+        try lib.encodeGemvHint8PreRotated(&enc, BufferSlice.whole(&x_rot_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_pre), 1, tc.n, tc.k);
+        try lib.encodeGemvHint8PreRotatedAddResidual(&enc, BufferSlice.whole(&x_rot_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&res_buf), BufferSlice.whole(&out_add), 1, tc.n, tc.k);
+        try lib.encodeGemvHint8Inline(&enc, BufferSlice.whole(&x_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_inl), 1, tc.n, tc.k, int8.default_hadamard_seed);
+        try lib.encodeMatmulAny(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_rot_buf), null, null, &dev_w, b_slice, BufferSlice.whole(&out_any), 1);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "hint8_1_gemv");
+
+        const got_pre = try allocator.alloc(f32, tc.n);
+        defer allocator.free(got_pre);
+        const got_add = try allocator.alloc(f32, tc.n);
+        defer allocator.free(got_add);
+        const got_inl = try allocator.alloc(f32, tc.n);
+        defer allocator.free(got_inl);
+        const got_any = try allocator.alloc(f32, tc.n);
+        defer allocator.free(got_any);
+        try out_pre.readSlice(f32, got_pre);
+        try out_add.readSlice(f32, got_add);
+        try out_inl.readSlice(f32, got_inl);
+        try out_any.readSlice(f32, got_any);
+
+        try testing.expect(relRmsError(ref_y, got_pre) <= 2e-2);
+        try testing.expect(cosineSimilarity(ref_y, got_pre) > 0.9999);
+        try testing.expect(relRmsError(ref_res, got_add) <= 2e-2);
+        try testing.expect(cosineSimilarity(ref_res, got_add) > 0.9999);
+        try testing.expect(maxAbsDiff(got_pre, got_inl) <= 1e-4);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(got_pre, got_any));
+    }
+
+    // Part B: Single-store 50% VRAM savings proof on a synthetic Qwen3.8 model (K=256/512)
+    {
+        const layer_types = try allocator.alloc(qwen38.LayerType, 4);
+        layer_types[0] = .linear_attention;
+        layer_types[1] = .linear_attention;
+        layer_types[2] = .linear_attention;
+        layer_types[3] = .full_attention;
+        const cfg = qwen38.Qwen38Config{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .max_position_embeddings = 1024,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .attn_output_gate = true,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 64,
+            .linear_value_head_dim = 64,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 4,
+            .mtp_num_hidden_layers = 0,
+            .tie_word_embeddings = false,
+            .layer_types = layer_types,
+        };
+
+        var host = try qwen38.Qwen38HostWeights.initSynthetic(allocator, cfg, 0x9001);
+        defer host.deinit();
+
+        var mw = try qwen38.Qwen38MetalWeights.uploadFromHost(allocator, &device, &host, .i8, .private);
+        defer mw.deinit();
+
+        const before_alloc = device.accounting.totalAllocatedBytes();
+        const before_reported = mw.totalWeightBytes();
+
+        try mw.prepareW8A8PrefillWeights(&device, &qwen38_lib);
+
+        const after_alloc = device.accounting.totalAllocatedBytes();
+        const after_reported = mw.totalWeightBytes();
+
+        // Single HINT8 store MUST release original per-row buffers in-place (NOT 2x VRAM!).
+        const ratio = @as(f64, @floatFromInt(after_alloc)) / @as(f64, @floatFromInt(before_alloc));
+        const rep_ratio = @as(f64, @floatFromInt(after_reported)) / @as(f64, @floatFromInt(before_reported));
+        std.debug.print("\n[HINT8-1 Single-Store VRAM] before={d} B -> after={d} B (alloc_ratio={d:.3}x, reported_ratio={d:.3}x)\n", .{
+            before_alloc,
+            after_alloc,
+            ratio,
+            rep_ratio,
+        });
+        try testing.expect(ratio < 1.15);
+        try testing.expect(rep_ratio < 1.15);
+
+        // Verify forward prefill + decode + speculative verify execute cleanly on unified HINT8 weights.
+        var sess = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_lib, &qwen38_lib, &lib, &mw, .{
+            .max_seq = 128,
+            .max_prefill_chunk = 64,
+            .kv_precision = .f32,
+        });
+        defer sess.deinit();
+
+        const prompt = [_]u32{ 1, 5, 11, 23, 37, 42, 7, 19 };
+        const logits_p = try sess.prefill(&prompt);
+        try testing.expectEqual(cfg.vocab_size, logits_p.len);
+        for (logits_p) |v| try testing.expect(std.math.isFinite(v));
+
+        const tok_d = try sess.decodeGreedy(13);
+        try testing.expect(tok_d < cfg.vocab_size);
+    }
+
+    // Part C: M=1 decode bandwidth on Qwen3.8-27B MLP shapes (17408x5120 and 5120x17408)
+    {
+        const Shape = struct { n: usize, k: usize };
+        const shapes = [_]Shape{
+            .{ .n = 17408, .k = 5120 },
+            .{ .n = 5120, .k = 17408 },
+        };
+        for (shapes) |sh| {
+            var x_rot = try device.allocPrivate(sh.k * @sizeOf(f32));
+            defer x_rot.deinit();
+            var w_i8 = try device.allocPrivate(sh.n * sh.k * @sizeOf(i8));
+            defer w_i8.deinit();
+            var w_s = try device.allocPrivate((sh.k / 256) * sh.n * @sizeOf(f32));
+            defer w_s.deinit();
+            var out_buf = try device.allocPrivate(sh.n * @sizeOf(f32));
+            defer out_buf.deinit();
+
+            const ops: u64 = 2 * @as(u64, sh.n) * @as(u64, sh.k);
+            const bytes: u64 = @as(u64, sh.n) * sh.k + (sh.k / 256) * sh.n * 4 + sh.k * 4 + sh.n * 4;
+            const res = try runBench(&device, struct {
+                fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                    try c.lib.encodeGemvHint8PreRotated(enc, c.x, c.w, c.ws, null, c.out, 1, c.n, c.k);
+                }
+            }.f, .{
+                .lib = &lib,
+                .x = BufferSlice.whole(&x_rot),
+                .w = BufferSlice.whole(&w_i8),
+                .ws = BufferSlice.whole(&w_s),
+                .out = BufferSlice.whole(&out_buf),
+                .n = sh.n,
+                .k = sh.k,
+            }, ops, bytes, 4, 2, 9);
+            std.debug.print(
+                "\n[HINT8-1 M=1 GEMV {d}x{d}] {d:.1}us ({d:.1} GB/s)\n",
+                .{ sh.n, sh.k, res.median_us, res.gb_s },
+            );
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "HINT8-2: Layout-S W8A8 NAX GEMM vs Layout-C and CPU FP64 oracle parity + 27B TOP/s" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var lib = try int8.Int8KernelLib.init(&device);
+    defer lib.deinit();
+
+    if (!lib.hasW8A8LayoutS()) return;
+
+    const Shape = struct { m: usize, n: usize, k: usize, bias: bool };
+    const shapes = [_]Shape{
+        .{ .m = 64, .n = 256, .k = 512, .bias = true },
+        .{ .m = 77, .n = 259, .k = 512, .bias = true },
+        .{ .m = 128, .n = 512, .k = 1024, .bias = false },
+        .{ .m = 256, .n = 1024, .k = 1024, .bias = true },
+    };
+
+    for (shapes, 0..) |sh, idx| {
+        const x = try allocator.alloc(f32, sh.m * sh.k);
+        defer allocator.free(x);
+        const w = try allocator.alloc(f32, sh.n * sh.k);
+        defer allocator.free(w);
+        const bias = try allocator.alloc(f32, sh.n);
+        defer allocator.free(bias);
+        const ref_out = try allocator.alloc(f32, sh.m * sh.n);
+        defer allocator.free(ref_out);
+        const out_c = try allocator.alloc(f32, sh.m * sh.n);
+        defer allocator.free(out_c);
+        const out_s = try allocator.alloc(f32, sh.m * sh.n);
+        defer allocator.free(out_s);
+
+        fillDeterministicF32(x, 0xA100 + idx, 0.4);
+        fillDeterministicF32(w, 0xA200 + idx, 0.4);
+        fillDeterministicF32(bias, 0xA300 + idx, 0.25);
+
+        const b_opt: ?[]const f32 = if (sh.bias) bias else null;
+        matmulF32Ref(x, w, b_opt, ref_out, sh.m, sh.n, sh.k);
+
+        var packed_w = try int8.packWeightsW8A8HadamardB256(allocator, w, sh.n, sh.k, int8.default_hadamard_seed);
+        defer packed_w.deinit();
+        var dev_w = try int8.MetalW8A8HadamardMatrix.upload(&device, &packed_w, .shared);
+        defer dev_w.deinit();
+
+        var x_buf = try allocAndUploadF32(&device, x);
+        defer x_buf.deinit();
+        var x_i8_buf = try device.allocShared(sh.m * sh.k * @sizeOf(i8));
+        defer x_i8_buf.deinit();
+        var x_s_buf = try device.allocShared((sh.k / 256) * sh.m * @sizeOf(f32));
+        defer x_s_buf.deinit();
+        var b_buf = try allocAndUploadF32(&device, bias);
+        defer b_buf.deinit();
+        var out_c_buf = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+        defer out_c_buf.deinit();
+        var out_s_buf = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+        defer out_s_buf.deinit();
+
+        const b_slice: ?BufferSlice = if (sh.bias) BufferSlice.whole(&b_buf) else null;
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try lib.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), sh.m, sh.k, int8.default_hadamard_seed);
+        enc.memoryBarrier();
+        try lib.encodeMatmulI8W8A8HadamardB256LayoutC(&enc, BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_c_buf), sh.m, sh.n, sh.k);
+        try lib.encodeMatmulI8W8A8HadamardB256LayoutS(&enc, BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_s_buf), sh.m, sh.n, sh.k);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "hint8_2_layouts_parity");
+
+        try out_c_buf.readSlice(f32, out_c);
+        try out_s_buf.readSlice(f32, out_s);
+
+        try testing.expect(maxAbsDiff(out_c, out_s) <= 1e-4);
+        try testing.expect(relRmsError(ref_out, out_s) < 0.015);
+        try testing.expect(cosineSimilarity(ref_out, out_s) > 0.9998);
+    }
+
+    // Live Qwen3.8-27B prefill shape check (M=256, N=17408, K=5120 and M=256, N=5120, K=17408)
+    const BenchShape = struct { m: usize, n: usize, k: usize };
+    const q27b_shapes = [_]BenchShape{
+        .{ .m = 256, .n = 17408, .k = 5120 },
+        .{ .m = 256, .n = 5120, .k = 17408 },
+    };
+    for (q27b_shapes) |sh| {
+        var x_i8 = try device.allocPrivate(sh.m * sh.k * @sizeOf(i8));
+        defer x_i8.deinit();
+        var x_s = try device.allocPrivate((sh.k / 256) * sh.m * @sizeOf(f32));
+        defer x_s.deinit();
+        var w_i8 = try device.allocPrivate(sh.n * sh.k * @sizeOf(i8));
+        defer w_i8.deinit();
+        var w_s = try device.allocPrivate((sh.k / 256) * sh.n * @sizeOf(f32));
+        defer w_s.deinit();
+        var out_buf = try device.allocPrivate(sh.m * sh.n * @sizeOf(f32));
+        defer out_buf.deinit();
+
+        const ops: u64 = 2 * @as(u64, sh.m) * @as(u64, sh.n) * @as(u64, sh.k);
+        const bytes: u64 = @as(u64, sh.m) * sh.k + @as(u64, sh.n) * sh.k + @as(u64, sh.m) * sh.n * 4;
+
+        const res_c = try runBench(&device, struct {
+            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                try c.lib.encodeMatmulI8W8A8HadamardB256LayoutC(enc, c.x, c.xs, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+            }
+        }.f, .{
+            .lib = &lib,
+            .x = BufferSlice.whole(&x_i8),
+            .xs = BufferSlice.whole(&x_s),
+            .w = BufferSlice.whole(&w_i8),
+            .ws = BufferSlice.whole(&w_s),
+            .out = BufferSlice.whole(&out_buf),
+            .m = sh.m,
+            .n = sh.n,
+            .k = sh.k,
+        }, ops, bytes, 4, 2, 9);
+
+        const res_s = try runBench(&device, struct {
+            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                try c.lib.encodeMatmulI8W8A8HadamardB256LayoutS(enc, c.x, c.xs, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+            }
+        }.f, .{
+            .lib = &lib,
+            .x = BufferSlice.whole(&x_i8),
+            .xs = BufferSlice.whole(&x_s),
+            .w = BufferSlice.whole(&w_i8),
+            .ws = BufferSlice.whole(&w_s),
+            .out = BufferSlice.whole(&out_buf),
+            .m = sh.m,
+            .n = sh.n,
+            .k = sh.k,
+        }, ops, bytes, 4, 2, 9);
+
+        std.debug.print(
+            "\n[HINT8-2 {d}x{d}x{d}] Layout-C={d:.1}us ({d:.2} TOP/s) | Layout-S={d:.1}us ({d:.2} TOP/s, {d:.2}x)\n",
+            .{ sh.m, sh.n, sh.k, res_c.median_us, res_c.tops, res_s.median_us, res_s.tops, res_c.median_us / res_s.median_us },
+        );
+        try testing.expect(res_s.tops > 0.0);
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "HINT8-3: Narrow Split-K W8A8 NAX GEMM (M=2..32) + inline-FWHT NAX parity and M=8 verify speedup" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var lib = try int8.Int8KernelLib.init(&device);
+    defer lib.deinit();
+
+    if (!lib.hasW8A8Narrow()) return;
+
+    const Shape = struct { m: usize, n: usize, k: usize, bias: bool };
+    const shapes = [_]Shape{
+        .{ .m = 2, .n = 128, .k = 256, .bias = true },
+        .{ .m = 4, .n = 259, .k = 512, .bias = true },
+        .{ .m = 8, .n = 512, .k = 1024, .bias = false },
+        .{ .m = 13, .n = 77, .k = 1024, .bias = true },
+        .{ .m = 16, .n = 512, .k = 2048, .bias = true },
+        .{ .m = 32, .n = 320, .k = 1024, .bias = false },
+    };
+
+    for (shapes, 0..) |sh, idx| {
+        const x = try allocator.alloc(f32, sh.m * sh.k);
+        defer allocator.free(x);
+        const w = try allocator.alloc(f32, sh.n * sh.k);
+        defer allocator.free(w);
+        const bias = try allocator.alloc(f32, sh.n);
+        defer allocator.free(bias);
+        const ref_out = try allocator.alloc(f32, sh.m * sh.n);
+        defer allocator.free(ref_out);
+        const got_narrow = try allocator.alloc(f32, sh.m * sh.n);
+        defer allocator.free(got_narrow);
+        const got_inline = try allocator.alloc(f32, sh.m * sh.n);
+        defer allocator.free(got_inline);
+        const got_inline_f16 = try allocator.alloc(f32, sh.m * sh.n);
+        defer allocator.free(got_inline_f16);
+
+        fillDeterministicF32(x, 0xB100 + idx, 0.4);
+        fillDeterministicF32(w, 0xB200 + idx, 0.4);
+        fillDeterministicF32(bias, 0xB300 + idx, 0.25);
+
+        const b_opt: ?[]const f32 = if (sh.bias) bias else null;
+        matmulF32Ref(x, w, b_opt, ref_out, sh.m, sh.n, sh.k);
+
+        var packed_w = try int8.packWeightsW8A8HadamardB256(allocator, w, sh.n, sh.k, int8.default_hadamard_seed);
+        defer packed_w.deinit();
+        var dev_w = try int8.MetalW8A8HadamardMatrix.upload(&device, &packed_w, .shared);
+        defer dev_w.deinit();
+
+        var x_buf = try allocAndUploadF32(&device, x);
+        defer x_buf.deinit();
+        var x_f16_buf = try device.allocShared(sh.m * sh.k * @sizeOf(f16));
+        defer x_f16_buf.deinit();
+        var x_i8_buf = try device.allocShared(sh.m * sh.k * @sizeOf(i8));
+        defer x_i8_buf.deinit();
+        var x_s_buf = try device.allocShared((sh.k / 256) * sh.m * @sizeOf(f32));
+        defer x_s_buf.deinit();
+        var b_buf = try allocAndUploadF32(&device, bias);
+        defer b_buf.deinit();
+        var out_narrow_buf = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+        defer out_narrow_buf.deinit();
+        var out_inline_buf = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+        defer out_inline_buf.deinit();
+        var out_inline_f16_buf = try device.allocShared(sh.m * sh.n * @sizeOf(f32));
+        defer out_inline_f16_buf.deinit();
+
+        const b_slice: ?BufferSlice = if (sh.bias) BufferSlice.whole(&b_buf) else null;
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try lib.encodeCastF32ToF16(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_f16_buf), sh.m * sh.k);
+        try lib.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), sh.m, sh.k, int8.default_hadamard_seed);
+        enc.memoryBarrier();
+        try lib.encodeMatmulI8W8A8HadamardB256Narrow(&enc, BufferSlice.whole(&x_i8_buf), BufferSlice.whole(&x_s_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_narrow_buf), sh.m, sh.n, sh.k);
+        if (lib.hasHint8InlineNax()) {
+            try lib.encodeMatmulI8Hint8Inline(&enc, BufferSlice.whole(&x_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_inline_buf), sh.m, sh.n, sh.k, int8.default_hadamard_seed);
+            try lib.encodeMatmulI8Hint8InlineF16In(&enc, BufferSlice.whole(&x_f16_buf), dev_w.weightsSlice(), dev_w.scalesSlice(), b_slice, BufferSlice.whole(&out_inline_f16_buf), sh.m, sh.n, sh.k, int8.default_hadamard_seed);
+        }
+        enc.end();
+        _ = try cmd.commitAndWait(null, "hint8_3_narrow_parity");
+
+        try out_narrow_buf.readSlice(f32, got_narrow);
+        try testing.expect(relRmsError(ref_out, got_narrow) < 0.015);
+        try testing.expect(cosineSimilarity(ref_out, got_narrow) > 0.9998);
+
+        if (lib.hasHint8InlineNax()) {
+            try out_inline_buf.readSlice(f32, got_inline);
+            try out_inline_f16_buf.readSlice(f32, got_inline_f16);
+            try testing.expect(maxAbsDiff(got_narrow, got_inline) <= 2e-4);
+            try testing.expect(relRmsError(ref_out, got_inline_f16) < 0.015);
+            try testing.expect(cosineSimilarity(ref_out, got_inline_f16) > 0.9998);
+        }
+    }
+
+    // M=8 verify timing comparison: Narrow W8A8 vs W8A16 on Qwen3.8-27B MLP (N=17408, K=5120)
+    if (lib.hasNaxF16()) {
+        const m: usize = 8;
+        const n: usize = 17408;
+        const k: usize = 5120;
+        var x_f16 = try device.allocPrivate(m * k * @sizeOf(f16));
+        defer x_f16.deinit();
+        var x_i8 = try device.allocPrivate(m * k * @sizeOf(i8));
+        defer x_i8.deinit();
+        var x_s = try device.allocPrivate((k / 256) * m * @sizeOf(f32));
+        defer x_s.deinit();
+        var w_i8 = try device.allocPrivate(n * k * @sizeOf(i8));
+        defer w_i8.deinit();
+        var w_s_row = try device.allocPrivate(n * @sizeOf(f32));
+        defer w_s_row.deinit();
+        var w_s_blk = try device.allocPrivate((k / 256) * n * @sizeOf(f32));
+        defer w_s_blk.deinit();
+        var out_buf = try device.allocPrivate(m * n * @sizeOf(f32));
+        defer out_buf.deinit();
+
+        const ops: u64 = 2 * @as(u64, m) * @as(u64, n) * @as(u64, k);
+        const bytes_w8a8: u64 = @as(u64, m) * k + @as(u64, n) * k + @as(u64, m) * n * 4;
+        const bytes_w8a16: u64 = @as(u64, m) * k * 2 + @as(u64, n) * k + @as(u64, m) * n * 4;
+
+        const res_w8a16 = try runBench(&device, struct {
+            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                try c.lib.encodeMatmulNaxPerRowF16(enc, c.x, c.w, c.s, null, c.out, c.m, c.n, c.k);
+            }
+        }.f, .{
+            .lib = &lib,
+            .x = BufferSlice.whole(&x_f16),
+            .w = BufferSlice.whole(&w_i8),
+            .s = BufferSlice.whole(&w_s_row),
+            .out = BufferSlice.whole(&out_buf),
+            .m = m,
+            .n = n,
+            .k = k,
+        }, ops, bytes_w8a16, 4, 2, 9);
+
+        const res_narrow = try runBench(&device, struct {
+            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                try c.lib.encodeMatmulI8W8A8HadamardB256Narrow(enc, c.x, c.xs, c.w, c.ws, null, c.out, c.m, c.n, c.k);
+            }
+        }.f, .{
+            .lib = &lib,
+            .x = BufferSlice.whole(&x_i8),
+            .xs = BufferSlice.whole(&x_s),
+            .w = BufferSlice.whole(&w_i8),
+            .ws = BufferSlice.whole(&w_s_blk),
+            .out = BufferSlice.whole(&out_buf),
+            .m = m,
+            .n = n,
+            .k = k,
+        }, ops, bytes_w8a8, 4, 2, 9);
+
+        std.debug.print(
+            "\n[HINT8-3 M=8 N={d} K={d}] W8A16={d:.1}us ({d:.1} GB/s) | Narrow-W8A8={d:.1}us ({d:.1} GB/s, {d:.2}x)\n",
+            .{ n, k, res_w8a16.median_us, res_w8a16.gb_s, res_narrow.median_us, res_narrow.gb_s, res_w8a16.median_us / res_narrow.median_us },
+        );
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "HINT8-4: Fused rmsnorm_fwht_quantize_i8_b256_f32 parity + zero/subnormal NaN-free check" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var photon_lib = try metal.PhotonKernelLib.init(&device);
+    defer photon_lib.deinit();
+    var lib = try int8.Int8KernelLib.init(&device);
+    defer lib.deinit();
+
+    {
+        const m: usize = 37;
+        const k: usize = 1024;
+        const num_blocks = k / 256;
+        const eps: f32 = 1e-6;
+        const seed = int8.default_hadamard_seed;
+
+        const x = try allocator.alloc(f32, m * k);
+        defer allocator.free(x);
+        const b_res = try allocator.alloc(f32, m * k);
+        defer allocator.free(b_res);
+        const norm_w = try allocator.alloc(f32, k);
+        defer allocator.free(norm_w);
+
+        fillDeterministicF32(x, 0xC100, 0.8);
+        fillDeterministicF32(b_res, 0xC200, 0.5);
+        fillDeterministicF32(norm_w, 0xC300, 0.9);
+        @memset(x[0..k], 0.0);
+        @memset(x[k .. 2 * k], 1e-35);
+        @memset(b_res[0..k], 0.0);
+
+        var x_buf = try allocAndUploadF32(&device, x);
+        defer x_buf.deinit();
+        var b_buf = try allocAndUploadF32(&device, b_res);
+        defer b_buf.deinit();
+        var nw_buf = try allocAndUploadF32(&device, norm_w);
+        defer nw_buf.deinit();
+
+        var normed_ref = try device.allocShared(m * k * @sizeOf(f32));
+        defer normed_ref.deinit();
+        var q_unfused = try device.allocShared(m * k * @sizeOf(i8));
+        defer q_unfused.deinit();
+        var s_unfused = try device.allocShared(num_blocks * m * @sizeOf(f32));
+        defer s_unfused.deinit();
+        var q_fused = try device.allocShared(m * k * @sizeOf(i8));
+        defer q_fused.deinit();
+        var s_fused = try device.allocShared(num_blocks * m * @sizeOf(f32));
+        defer s_fused.deinit();
+
+        var res_unfused = try device.allocShared(m * k * @sizeOf(f32));
+        defer res_unfused.deinit();
+        var res_fused = try device.allocShared(m * k * @sizeOf(f32));
+        defer res_fused.deinit();
+        var rq_unfused = try device.allocShared(m * k * @sizeOf(i8));
+        defer rq_unfused.deinit();
+        var rs_unfused = try device.allocShared(num_blocks * m * @sizeOf(f32));
+        defer rs_unfused.deinit();
+        var rq_fused = try device.allocShared(m * k * @sizeOf(i8));
+        defer rq_fused.deinit();
+        var rs_fused = try device.allocShared(num_blocks * m * @sizeOf(f32));
+        defer rs_fused.deinit();
+        var rot_unfused = try device.allocShared(m * k * @sizeOf(f32));
+        defer rot_unfused.deinit();
+        var rot_fused = try device.allocShared(m * k * @sizeOf(f32));
+        defer rot_fused.deinit();
+        var silu_q = try device.allocShared(m * k * @sizeOf(i8));
+        defer silu_q.deinit();
+        var silu_s = try device.allocShared(num_blocks * m * @sizeOf(f32));
+        defer silu_s.deinit();
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try photon_lib.encodeRmsNorm(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&normed_ref), m, k, eps);
+        enc.memoryBarrier();
+        try lib.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&normed_ref), BufferSlice.whole(&q_unfused), BufferSlice.whole(&s_unfused), m, k, seed);
+        try lib.encodeRotateHint8B256(&enc, BufferSlice.whole(&normed_ref), BufferSlice.whole(&rot_unfused), m, k, seed);
+        try lib.encodeRmsNormFwhtQuantizeI8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&q_fused), BufferSlice.whole(&s_fused), m, k, eps, seed);
+        try lib.encodeRmsNormRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&rot_fused), m, k, eps, seed);
+        try photon_lib.encodeResidualAddRmsNorm(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&res_unfused), BufferSlice.whole(&normed_ref), m, k, eps);
+        enc.memoryBarrier();
+        try lib.encodeFwhtQuantizeI8B256(&enc, BufferSlice.whole(&normed_ref), BufferSlice.whole(&rq_unfused), BufferSlice.whole(&rs_unfused), m, k, seed);
+        try lib.encodeResidualAddRmsNormFwhtI8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&nw_buf), BufferSlice.whole(&res_fused), BufferSlice.whole(&rq_fused), BufferSlice.whole(&rs_fused), m, k, eps, seed);
+        try lib.encodeSiluMulFwhtI8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&b_buf), BufferSlice.whole(&silu_q), BufferSlice.whole(&silu_s), m, k, seed);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "hint8_4_fused_quant");
+
+        const hu_q = try allocator.alloc(i8, m * k);
+        defer allocator.free(hu_q);
+        const hf_q = try allocator.alloc(i8, m * k);
+        defer allocator.free(hf_q);
+        const hu_s = try allocator.alloc(f32, num_blocks * m);
+        defer allocator.free(hu_s);
+        const hf_s = try allocator.alloc(f32, num_blocks * m);
+        defer allocator.free(hf_s);
+
+        try q_unfused.readSlice(i8, hu_q);
+        try q_fused.readSlice(i8, hf_q);
+        try s_unfused.readSlice(f32, hu_s);
+        try s_fused.readSlice(f32, hf_s);
+
+        try testing.expect(maxAbsDiff(hu_s, hf_s) <= 1e-5);
+        for (hf_s) |v| try testing.expect(std.math.isFinite(v));
+        var max_q_diff: i32 = 0;
+        for (hu_q, hf_q) |a, b| {
+            const d: i32 = @intCast(@abs(@as(i32, a) - @as(i32, b)));
+            if (d > max_q_diff) max_q_diff = d;
+        }
+        try testing.expect(max_q_diff <= 1);
+        for (0..num_blocks) |g| try testing.expectEqual(@as(f32, 0.0), hf_s[g * m]);
+        for (0..k) |j| try testing.expectEqual(@as(i8, 0), hf_q[j]);
+
+        const hrot_u = try allocator.alloc(f32, m * k);
+        defer allocator.free(hrot_u);
+        const hrot_f = try allocator.alloc(f32, m * k);
+        defer allocator.free(hrot_f);
+        try rot_unfused.readSlice(f32, hrot_u);
+        try rot_fused.readSlice(f32, hrot_f);
+        try testing.expect(maxAbsDiff(hrot_u, hrot_f) <= 1e-5);
+
+        const hres_u = try allocator.alloc(f32, m * k);
+        defer allocator.free(hres_u);
+        const hres_f = try allocator.alloc(f32, m * k);
+        defer allocator.free(hres_f);
+        try res_unfused.readSlice(f32, hres_u);
+        try res_fused.readSlice(f32, hres_f);
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(hres_u, hres_f));
+
+        try rq_unfused.readSlice(i8, hu_q);
+        try rq_fused.readSlice(i8, hf_q);
+        try rs_unfused.readSlice(f32, hu_s);
+        try rs_fused.readSlice(f32, hf_s);
+        try testing.expect(maxAbsDiff(hu_s, hf_s) <= 1e-5);
+        for (hu_q, hf_q) |a, b| {
+            const d: i32 = @intCast(@abs(@as(i32, a) - @as(i32, b)));
+            try testing.expect(d <= 1);
+        }
+
+        try silu_s.readSlice(f32, hf_s);
+        try silu_q.readSlice(i8, hf_q);
+        for (hf_s) |v| try testing.expect(std.math.isFinite(v));
+        for (0..num_blocks) |g| try testing.expectEqual(@as(f32, 0.0), hf_s[g * m]);
+        for (0..k) |j| try testing.expectEqual(@as(i8, 0), hf_q[j]);
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+}
+
+test "HINT8-5: Stacked QMV ([gate; up], [q; k; v], [qkv; z; a; b]) bit-exact parity + Qwen3.5 greedy parity" {
+    const allocator = testing.allocator;
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    var photon_lib = try metal.PhotonKernelLib.init(&device);
+    defer photon_lib.deinit();
+    var qwen38_lib = try qwen38.Qwen38KernelLib.init(&device);
+    defer qwen38_lib.deinit();
+    var lib = try int8.Int8KernelLib.init(&device);
+    defer lib.deinit();
+
+    if (!lib.hasHint8Decode()) return;
+
+    // Part A: Stacked [gate; up], [q; k; v], and [qkv; z; a; b] vs separate gemv_hint8_prerotated (bit-exact!)
+    {
+        const k: usize = 512;
+        const n_q: usize = 256;
+        const n_kv: usize = 128;
+        const n_ff: usize = 384;
+        const n_ab: usize = 32;
+        const seed = int8.default_hadamard_seed;
+
+        const x = try allocator.alloc(f32, k);
+        defer allocator.free(x);
+        const wq = try allocator.alloc(f32, n_q * k);
+        defer allocator.free(wq);
+        const wk = try allocator.alloc(f32, n_kv * k);
+        defer allocator.free(wk);
+        const wv = try allocator.alloc(f32, n_kv * k);
+        defer allocator.free(wv);
+        const wa = try allocator.alloc(f32, n_ab * k);
+        defer allocator.free(wa);
+        const wg = try allocator.alloc(f32, n_ff * k);
+        defer allocator.free(wg);
+        const wu = try allocator.alloc(f32, n_ff * k);
+        defer allocator.free(wu);
+
+        fillDeterministicF32(x, 0xD100, 0.4);
+        fillDeterministicF32(wq, 0xD200, 0.35);
+        fillDeterministicF32(wk, 0xD300, 0.35);
+        fillDeterministicF32(wv, 0xD400, 0.35);
+        fillDeterministicF32(wa, 0xD500, 0.35);
+        fillDeterministicF32(wg, 0xD600, 0.35);
+        fillDeterministicF32(wu, 0xD700, 0.35);
+
+        var pq = try int8.packWeightsW8A8HadamardB256(allocator, wq, n_q, k, seed);
+        defer pq.deinit();
+        var pk = try int8.packWeightsW8A8HadamardB256(allocator, wk, n_kv, k, seed);
+        defer pk.deinit();
+        var pv = try int8.packWeightsW8A8HadamardB256(allocator, wv, n_kv, k, seed);
+        defer pv.deinit();
+        var pa = try int8.packWeightsW8A8HadamardB256(allocator, wa, n_ab, k, seed);
+        defer pa.deinit();
+        var pg = try int8.packWeightsW8A8HadamardB256(allocator, wg, n_ff, k, seed);
+        defer pg.deinit();
+        var pu = try int8.packWeightsW8A8HadamardB256(allocator, wu, n_ff, k, seed);
+        defer pu.deinit();
+
+        var qkv_bank = try qwen38.gdn_metal.StackedHint8Bank.uploadFromHostPacked(&device, &.{ &pq, &pk, &pv }, .private);
+        defer qkv_bank.deinit();
+        var gdn4_bank = try qwen38.gdn_metal.StackedHint8Bank.uploadFromHostPacked(&device, &.{ &pq, &pk, &pv, &pa }, .private);
+        defer gdn4_bank.deinit();
+        var gu_bank = try qwen38.gdn_metal.StackedHint8Bank.uploadFromHostPacked(&device, &.{ &pg, &pu }, .private);
+        defer gu_bank.deinit();
+
+        var x_buf = try allocAndUploadF32(&device, x);
+        defer x_buf.deinit();
+        var x_rot = try device.allocShared(k * @sizeOf(f32));
+        defer x_rot.deinit();
+
+        var sep_q = try device.allocShared(n_q * @sizeOf(f32));
+        defer sep_q.deinit();
+        var sep_k = try device.allocShared(n_kv * @sizeOf(f32));
+        defer sep_k.deinit();
+        var sep_v = try device.allocShared(n_kv * @sizeOf(f32));
+        defer sep_v.deinit();
+        var sep_a = try device.allocShared(n_ab * @sizeOf(f32));
+        defer sep_a.deinit();
+        var sep_g = try device.allocShared(n_ff * @sizeOf(f32));
+        defer sep_g.deinit();
+        var sep_u = try device.allocShared(n_ff * @sizeOf(f32));
+        defer sep_u.deinit();
+
+        var stk_q = try device.allocShared(n_q * @sizeOf(f32));
+        defer stk_q.deinit();
+        var stk_k = try device.allocShared(n_kv * @sizeOf(f32));
+        defer stk_k.deinit();
+        var stk_v = try device.allocShared(n_kv * @sizeOf(f32));
+        defer stk_v.deinit();
+        var stk_a = try device.allocShared(n_ab * @sizeOf(f32));
+        defer stk_a.deinit();
+        var stk_g = try device.allocShared(n_ff * @sizeOf(f32));
+        defer stk_g.deinit();
+        var stk_u = try device.allocShared(n_ff * @sizeOf(f32));
+        defer stk_u.deinit();
+        var stk_swiglu = try device.allocShared(n_ff * @sizeOf(f32));
+        defer stk_swiglu.deinit();
+        var stk_contig = try device.allocShared((n_q + 2 * n_kv) * @sizeOf(f32));
+        defer stk_contig.deinit();
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoder();
+        try lib.encodeRotateHint8B256(&enc, BufferSlice.whole(&x_buf), BufferSlice.whole(&x_rot), 1, k, seed);
+        enc.memoryBarrier();
+
+        const wq_v = qkv_bank.sliceAsW8A8(0);
+        const wk_v = qkv_bank.sliceAsW8A8(1);
+        const wv_v = qkv_bank.sliceAsW8A8(2);
+        const wa_v = gdn4_bank.sliceAsW8A8(3);
+        const wg_v = gu_bank.sliceAsW8A8(0);
+        const wu_v = gu_bank.sliceAsW8A8(1);
+
+        try lib.encodeGemvHint8PreRotated(&enc, BufferSlice.whole(&x_rot), wq_v.weightsSlice(), wq_v.scalesSlice(), null, BufferSlice.whole(&sep_q), 1, n_q, k);
+        try lib.encodeGemvHint8PreRotated(&enc, BufferSlice.whole(&x_rot), wk_v.weightsSlice(), wk_v.scalesSlice(), null, BufferSlice.whole(&sep_k), 1, n_kv, k);
+        try lib.encodeGemvHint8PreRotated(&enc, BufferSlice.whole(&x_rot), wv_v.weightsSlice(), wv_v.scalesSlice(), null, BufferSlice.whole(&sep_v), 1, n_kv, k);
+        try lib.encodeGemvHint8PreRotated(&enc, BufferSlice.whole(&x_rot), wa_v.weightsSlice(), wa_v.scalesSlice(), null, BufferSlice.whole(&sep_a), 1, n_ab, k);
+        try lib.encodeGemvHint8PreRotated(&enc, BufferSlice.whole(&x_rot), wg_v.weightsSlice(), wg_v.scalesSlice(), null, BufferSlice.whole(&sep_g), 1, n_ff, k);
+        try lib.encodeGemvHint8PreRotated(&enc, BufferSlice.whole(&x_rot), wu_v.weightsSlice(), wu_v.scalesSlice(), null, BufferSlice.whole(&sep_u), 1, n_ff, k);
+
+        try qwen38.gdn_metal.encodeGdnInStacked(&lib, &enc, BufferSlice.whole(&x_rot), &gdn4_bank, BufferSlice.whole(&stk_q), BufferSlice.whole(&stk_k), BufferSlice.whole(&stk_v), BufferSlice.whole(&stk_a), 1);
+        try qwen38.gdn_metal.encodeGateUpStacked(&lib, &enc, BufferSlice.whole(&x_rot), &gu_bank, BufferSlice.whole(&stk_g), BufferSlice.whole(&stk_u), 1);
+        try qwen38.gdn_metal.encodeGateUpSwiGluStacked(&lib, &enc, BufferSlice.whole(&x_rot), &gu_bank, BufferSlice.whole(&stk_swiglu), 1);
+        try qkv_bank.encodePreRotatedStacked(&lib, &enc, BufferSlice.whole(&x_rot), BufferSlice.whole(&stk_contig), null, null, null, 1, true);
+        enc.end();
+        _ = try cmd.commitAndWait(null, "hint8_5_stacked");
+
+        const h_sep_q = try sep_q.asSliceConst(f32);
+        const h_sep_k = try sep_k.asSliceConst(f32);
+        const h_sep_v = try sep_v.asSliceConst(f32);
+        const h_sep_a = try sep_a.asSliceConst(f32);
+        const h_sep_g = try sep_g.asSliceConst(f32);
+        const h_sep_u = try sep_u.asSliceConst(f32);
+
+        const h_stk_q = try stk_q.asSliceConst(f32);
+        const h_stk_k = try stk_k.asSliceConst(f32);
+        const h_stk_v = try stk_v.asSliceConst(f32);
+        const h_stk_a = try stk_a.asSliceConst(f32);
+        const h_stk_g = try stk_g.asSliceConst(f32);
+        const h_stk_u = try stk_u.asSliceConst(f32);
+        const h_stk_sw = try stk_swiglu.asSliceConst(f32);
+        const h_stk_c = try stk_contig.asSliceConst(f32);
+
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_q, h_stk_q));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_k, h_stk_k));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_v, h_stk_v));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_a, h_stk_a));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_g, h_stk_g));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_u, h_stk_u));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_q, h_stk_c[0..n_q]));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_k, h_stk_c[n_q .. n_q + n_kv]));
+        try testing.expectEqual(@as(f64, 0.0), maxAbsDiff(h_sep_v, h_stk_c[n_q + n_kv .. n_q + 2 * n_kv]));
+
+        var sw_ref: [n_ff]f32 = undefined;
+        for (0..n_ff) |i| {
+            const g = h_sep_g[i];
+            sw_ref[i] = (g / (1.0 + @exp(-g))) * h_sep_u[i];
+        }
+        try testing.expect(maxAbsDiff(&sw_ref, h_stk_sw) <= 1e-5);
+    }
+
+    // Part A2: 27B M=1 Stacked QMV vs Separate GEMVs benchmark ([gate; up] and [q; k; v])
+    {
+        const k: usize = 5120;
+        const n_ff: usize = 17408;
+        const nb = k / 256;
+        var x_rot = try device.allocPrivate(k * @sizeOf(f32));
+        defer x_rot.deinit();
+        var w_gu = try device.allocPrivate(2 * n_ff * k * @sizeOf(i8));
+        defer w_gu.deinit();
+        var s_gu = try device.allocPrivate(2 * nb * n_ff * @sizeOf(f32));
+        defer s_gu.deinit();
+        var out_g = try device.allocPrivate(n_ff * @sizeOf(f32));
+        defer out_g.deinit();
+        var out_u = try device.allocPrivate(n_ff * @sizeOf(f32));
+        defer out_u.deinit();
+
+        const w_stride = n_ff * k;
+        const s_stride_bytes = nb * n_ff * @sizeOf(f32);
+        const bytes: u64 = 2 * @as(u64, n_ff) * k + 2 * @as(u64, nb) * n_ff * 4 + k * 4 + 2 * n_ff * 4;
+        const ops: u64 = 4 * @as(u64, n_ff) * k;
+
+        const res_sep = try runBench(&device, struct {
+            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                try c.lib.encodeGemvHint8PreRotated(enc, c.x, c.wg, c.sg, null, c.og, 1, c.n, c.k);
+                try c.lib.encodeGemvHint8PreRotated(enc, c.x, c.wu, c.su, null, c.ou, 1, c.n, c.k);
+            }
+        }.f, .{
+            .lib = &lib,
+            .x = BufferSlice.whole(&x_rot),
+            .wg = BufferSlice.at(&w_gu, 0),
+            .sg = BufferSlice.at(&s_gu, 0),
+            .wu = BufferSlice.at(&w_gu, w_stride),
+            .su = BufferSlice.at(&s_gu, s_stride_bytes),
+            .og = BufferSlice.whole(&out_g),
+            .ou = BufferSlice.whole(&out_u),
+            .n = n_ff,
+            .k = k,
+        }, ops, bytes, 4, 2, 9);
+
+        const res_stk = try runBench(&device, struct {
+            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                try c.lib.encodeGemvHint8PreRotatedStacked(enc, c.x, c.w, c.s, c.og, c.ou, null, null, 1, c.k, 2, .{ c.n, c.n, 0, 0 }, .{ 0, c.sc_off, 0, 0 }, false);
+            }
+        }.f, .{
+            .lib = &lib,
+            .x = BufferSlice.whole(&x_rot),
+            .w = BufferSlice.whole(&w_gu),
+            .s = BufferSlice.whole(&s_gu),
+            .og = BufferSlice.whole(&out_g),
+            .ou = BufferSlice.whole(&out_u),
+            .n = n_ff,
+            .k = k,
+            .sc_off = nb * n_ff,
+        }, ops, bytes, 4, 2, 9);
+
+        const res_sw = try runBench(&device, struct {
+            fn f(enc: *metal.ComputeEncoder, c: anytype) !void {
+                try c.lib.encodeGemvHint8PreRotatedSwiGlu(enc, c.x, c.wg, c.sg, c.wu, c.su, c.og, 1, c.n, c.k);
+            }
+        }.f, .{
+            .lib = &lib,
+            .x = BufferSlice.whole(&x_rot),
+            .wg = BufferSlice.at(&w_gu, 0),
+            .sg = BufferSlice.at(&s_gu, 0),
+            .wu = BufferSlice.at(&w_gu, w_stride),
+            .su = BufferSlice.at(&s_gu, s_stride_bytes),
+            .og = BufferSlice.whole(&out_g),
+            .n = n_ff,
+            .k = k,
+        }, ops, bytes, 4, 2, 9);
+
+        std.debug.print(
+            "\n[HINT8-5 M=1 27B gate+up (2x17408x5120)] sep={d:.1}us ({d:.1} GB/s) | stacked={d:.1}us ({d:.1} GB/s) | fused-swiglu={d:.1}us ({d:.1} GB/s)\n",
+            .{ res_sep.median_us, res_sep.gb_s, res_stk.median_us, res_stk.gb_s, res_sw.median_us, res_sw.gb_s },
+        );
+    }
+
+    // Part B: Live Qwen3.5-0.8B 16/16 greedy parity (when local checkpoint is present) + single-store VRAM check!
+    {
+        const io = testing.io;
+        const q38p_path = "zig-out/models/qwen35-0.8b-photon-i8.q38p";
+        const tok_path = "zig-out/hf-cache/Qwen3.5-0.8B/tokenizer.json";
+        const has_model = blk: {
+            std.Io.Dir.cwd().access(io, q38p_path, .{}) catch break :blk false;
+            std.Io.Dir.cwd().access(io, tok_path, .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (has_model) {
+            var loaded = try qwen38.loadQ38pToMetal(allocator, io, &device, q38p_path, .{
+                .verify_checksum = false,
+                .load_hybrid_coarse = false,
+                .load_mtp = false,
+            });
+            defer loaded.deinit();
+
+            const tok_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tok_path, allocator, .limited(32 * 1024 * 1024));
+            defer allocator.free(tok_bytes);
+            var tok = try refract.model.BpeTokenizer.initFromJsonBytes(allocator, tok_bytes);
+            defer tok.deinit();
+
+            const prompt = try tok.encode(allocator, "The capital of France is Paris. Explain why in one sentence:");
+            defer allocator.free(prompt);
+            const gen_len: usize = 16;
+
+            var base_toks: [gen_len]u32 = undefined;
+            {
+                var s_base = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_lib, &qwen38_lib, &lib, &loaded.weights, .{
+                    .max_seq = prompt.len + gen_len + 16,
+                    .max_prefill_chunk = 256,
+                    .kv_precision = .i8,
+                    .use_wy_prefill = true,
+                });
+                defer s_base.deinit();
+                var cur = try s_base.prefillGreedy(prompt);
+                base_toks[0] = cur;
+                for (1..gen_len) |i| {
+                    cur = try s_base.decodeGreedy(cur);
+                    base_toks[i] = cur;
+                }
+            }
+
+            const before_bytes = device.accounting.totalAllocatedBytes();
+            try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_lib);
+            const after_bytes = device.accounting.totalAllocatedBytes();
+            try testing.expect(@as(f64, @floatFromInt(after_bytes)) / @as(f64, @floatFromInt(before_bytes)) < 1.15);
+
+            var hint_toks: [gen_len]u32 = undefined;
+            {
+                var s_hint = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_lib, &qwen38_lib, &lib, &loaded.weights, .{
+                    .max_seq = prompt.len + gen_len + 16,
+                    .max_prefill_chunk = 256,
+                    .kv_precision = .i8,
+                    .use_wy_prefill = true,
+                });
+                defer s_hint.deinit();
+                var cur = try s_hint.prefillGreedy(prompt);
+                hint_toks[0] = cur;
+                for (1..gen_len) |i| {
+                    cur = try s_hint.decodeGreedy(cur);
+                    hint_toks[i] = cur;
+                }
+            }
+
+            var matches: usize = 0;
+            for (0..gen_len) |i| {
+                if (base_toks[i] == hint_toks[i]) matches += 1;
+            }
+            std.debug.print("\n[HINT8-5 LIVE Qwen3.5-0.8B] {d}/{d} greedy match | VRAM before={d} MiB -> after={d} MiB\n", .{
+                matches,
+                gen_len,
+                before_bytes / (1024 * 1024),
+                after_bytes / (1024 * 1024),
+            });
+            try testing.expectEqual(gen_len, matches);
         }
     }
 

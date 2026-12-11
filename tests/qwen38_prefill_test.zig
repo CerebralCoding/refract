@@ -769,11 +769,15 @@ test "QWEN38-PREFILL-3: live Qwen/Qwen3.5-0.8B M=256 prefill parity (16/16 greed
     const m256_tps = (@as(f64, @floatFromInt(prompt_len)) * 1e9) / @as(f64, @floatFromInt(@max(hyb_m256_ns, 1)));
     const speedup = m256_tps / @max(m16_tps, 1e-6);
 
-    // 3. On-GPU W8A8 Block-Hadamard (b=256) prefill check on live Qwen3.5-0.8B (0 leaks!)
+    // 3. On-GPU unified single-store HINT8 (`I8-H256-B256F`) prefill + decode check on live Qwen3.5-0.8B (0 leaks!)
     var w8a8_tps: f64 = 0.0;
     var w8a8_matches: usize = 0;
     if (int8_kernels.hasW8A8Nax()) {
+        const vram_before_hint8 = device.accounting.totalAllocatedBytes();
         try loaded.weights.prepareW8A8PrefillWeights(&device, &qwen38_kernels);
+        const vram_after_hint8 = device.accounting.totalAllocatedBytes();
+        // Single-store HINT8 releases original per-row weights in-place (must stay well below 1.15x, not 2x!).
+        try testing.expect(@as(f64, @floatFromInt(vram_after_hint8)) / @as(f64, @floatFromInt(vram_before_hint8)) < 1.15);
         var hyb_w8 = try qwen38.Qwen38HybridPhotonSession.initDirectWithPrefillChunk(
             allocator,
             &device,

@@ -30,6 +30,7 @@ comptime {
     _ = @import("perf_batch_test.zig");
     _ = @import("serve_test.zig");
     _ = @import("serve_harden_test.zig");
+    _ = @import("q38p_serve_test.zig");
     _ = @import("jinja_test.zig");
     _ = @import("smollm3_test.zig");
     _ = @import("model_families_test.zig");
@@ -38,6 +39,7 @@ comptime {
     _ = @import("qwen38_test.zig");
     _ = @import("qwen38_drafter_test.zig");
     _ = @import("qwen38_prefill_test.zig");
+    _ = @import("qwen38_exact_recall_test.zig");
     _ = @import("dflash2_suffix_test.zig");
     _ = @import("wsp_compiler_test.zig");
 }

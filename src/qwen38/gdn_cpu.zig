@@ -425,9 +425,31 @@ pub const Qwen38CpuSession = struct {
             rmsNormF64(slice, w.k_norm, slice, cfg.rms_norm_eps);
         }
 
-        // 4. Partial half-split RoPE on [0..rotary_dim), leaving [rotary_dim..head_dim) untouched
-        applyPartialRopeInPlace(self.q_buf, n_heads, hd, rdim, self.pos, cfg.rope_theta);
-        applyPartialRopeInPlace(self.k_buf, n_kv, hd, rdim, self.pos, cfg.rope_theta);
+        // 4. Partial half-split RoPE (with optional 1M YaRN scaling) on [0..rotary_dim)
+        applyPartialRopeYarnInPlace(
+            self.q_buf,
+            n_heads,
+            hd,
+            rdim,
+            self.pos,
+            cfg.rope_theta,
+            cfg.rope_yarn_factor,
+            cfg.rope_yarn_orig_max_pos,
+            cfg.rope_yarn_beta_fast,
+            cfg.rope_yarn_beta_slow,
+        );
+        applyPartialRopeYarnInPlace(
+            self.k_buf,
+            n_kv,
+            hd,
+            rdim,
+            self.pos,
+            cfg.rope_theta,
+            cfg.rope_yarn_factor,
+            cfg.rope_yarn_orig_max_pos,
+            cfg.rope_yarn_beta_fast,
+            cfg.rope_yarn_beta_slow,
+        );
 
         // 5. Append K, V to cache
         const cache_off = self.pos * kv_dim;
@@ -589,19 +611,75 @@ pub fn applyPartialRopeInPlace(
     pos: usize,
     rope_theta: f32,
 ) void {
+    applyPartialRopeYarnInPlace(data, n_heads, head_dim, rotary_dim, pos, rope_theta, 1.0, 262144, 32.0, 1.0);
+}
+
+/// Exact FP64 partial half-split RoPE with optional HuggingFace Qwen YaRN wavelength ramp
+/// and `mscale = 0.1 * ln(factor) + 1.0`. Fast path when `yarn_factor <= 1.0` is bit-identical
+/// to native `256K` partial RoPE.
+pub fn applyPartialRopeYarnInPlace(
+    data: []f32,
+    n_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    pos: usize,
+    rope_theta: f32,
+    yarn_factor: f32,
+    yarn_orig_max_pos: usize,
+    yarn_beta_fast: f32,
+    yarn_beta_slow: f32,
+) void {
     const half_rot = rotary_dim / 2;
     const pos_f: f64 = @floatFromInt(pos);
     const theta_f: f64 = @as(f64, rope_theta);
     const rdim_f: f64 = @floatFromInt(rotary_dim);
 
+    if (yarn_factor <= 1.0) {
+        for (0..n_heads) |h| {
+            const base = h * head_dim;
+            for (0..half_rot) |i| {
+                const exponent = (2.0 * @as(f64, @floatFromInt(i))) / rdim_f;
+                const inv_freq = 1.0 / std.math.pow(f64, theta_f, exponent);
+                const angle = pos_f * inv_freq;
+                const c = @cos(angle);
+                const s = @sin(angle);
+                const x0: f64 = data[base + i];
+                const x1: f64 = data[base + i + half_rot];
+                data[base + i] = @floatCast(x0 * c - x1 * s);
+                data[base + i + half_rot] = @floatCast(x1 * c + x0 * s);
+            }
+        }
+        return;
+    }
+
+    const factor: f64 = @as(f64, yarn_factor);
+    const orig_max: f64 = @floatFromInt(yarn_orig_max_pos);
+    const two_pi: f64 = 2.0 * std.math.pi;
+    const log_theta: f64 = @log(theta_f);
+    const mscale: f64 = 0.1 * @log(factor) + 1.0;
+
+    // HuggingFace YaRN correction range:
+    // find_correction_dim(r) = (dim * ln(orig_max_pos / (r * 2 * pi))) / (2 * ln(base))
+    const raw_low = (rdim_f * @log(orig_max / (@as(f64, yarn_beta_fast) * two_pi))) / (2.0 * log_theta);
+    const raw_high = (rdim_f * @log(orig_max / (@as(f64, yarn_beta_slow) * two_pi))) / (2.0 * log_theta);
+    const low: f64 = @max(@floor(raw_low), 0.0);
+    var high: f64 = @min(@ceil(raw_high), rdim_f - 1.0);
+    if (high <= low) high = low + 0.001;
+    const inv_span = 1.0 / (high - low);
+
     for (0..n_heads) |h| {
         const base = h * head_dim;
         for (0..half_rot) |i| {
             const exponent = (2.0 * @as(f64, @floatFromInt(i))) / rdim_f;
-            const inv_freq = 1.0 / std.math.pow(f64, theta_f, exponent);
+            const inv_freq_extrap = 1.0 / std.math.pow(f64, theta_f, exponent);
+            const inv_freq_interp = inv_freq_extrap / factor;
+            const ramp = std.math.clamp((@as(f64, @floatFromInt(i)) - low) * inv_span, 0.0, 1.0);
+            const extrap_weight = 1.0 - ramp;
+            const inv_freq = inv_freq_interp * ramp + inv_freq_extrap * extrap_weight;
+
             const angle = pos_f * inv_freq;
-            const c = @cos(angle);
-            const s = @sin(angle);
+            const c = @cos(angle) * mscale;
+            const s = @sin(angle) * mscale;
             const x0: f64 = data[base + i];
             const x1: f64 = data[base + i + half_rot];
             data[base + i] = @floatCast(x0 * c - x1 * s);

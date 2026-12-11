@@ -56,12 +56,35 @@ pub const StreamDelta = struct {
     }
 };
 
+pub const ParamSchemaType = enum {
+    any,
+    string,
+    boolean,
+    integer,
+    number,
+    object,
+    array,
+};
+
+const ToolParamSchema = struct {
+    tool_name: []u8,
+    param_name: []u8,
+    param_type: ParamSchemaType,
+
+    fn deinit(self: *ToolParamSchema, allocator: std.mem.Allocator) void {
+        allocator.free(self.tool_name);
+        allocator.free(self.param_name);
+    }
+};
+
 pub const StreamParserOptions = struct {
     user_stops: []const []const u8 = &.{},
     include_chat_stops: bool = true,
     parse_tool_calls: bool = false,
     /// Declared tool names for validation when `parse_tool_calls == true` (empty = accept any valid name).
     declared_tools: []const []const u8 = &.{},
+    /// Optional declared tool schemas for schema-aware XML parameter coercion.
+    tool_schemas: []const template.ToolDefinition = &.{},
     /// Seed `in_think_block` strictly from `formatted.prompt_opened_think` (NEVER from request `enable_thinking`).
     prompt_opened_think: bool = false,
     /// Enables O(N) `<think>` / `<think:...>` / `<|channel>thought` reasoning separation.
@@ -102,6 +125,7 @@ pub const StreamParser = struct {
     chat_stops: [][]u8,
     user_stops: [][]u8,
     declared_tools: [][]u8,
+    param_schemas: []ToolParamSchema = &.{},
     parse_tool_calls: bool,
     parse_reasoning: bool,
     enable_repetition_guard: bool,
@@ -174,11 +198,21 @@ pub const StreamParser = struct {
             if (t.len > 0) try appendUniqueString(allocator, &dtools, t);
         }
 
+        var pschemas: std.ArrayList(ToolParamSchema) = .empty;
+        errdefer {
+            for (pschemas.items) |*ps| ps.deinit(allocator);
+            pschemas.deinit(allocator);
+        }
+        for (opts.tool_schemas) |td| {
+            try collectToolParamSchemas(allocator, td, &pschemas);
+        }
+
         return .{
             .allocator = allocator,
             .chat_stops = try cstops.toOwnedSlice(allocator),
             .user_stops = try ustops.toOwnedSlice(allocator),
             .declared_tools = try dtools.toOwnedSlice(allocator),
+            .param_schemas = try pschemas.toOwnedSlice(allocator),
             .parse_tool_calls = opts.parse_tool_calls,
             .parse_reasoning = opts.parse_reasoning,
             .enable_repetition_guard = opts.enable_repetition_guard,
@@ -194,6 +228,8 @@ pub const StreamParser = struct {
         self.allocator.free(self.user_stops);
         for (self.declared_tools) |s| self.allocator.free(s);
         self.allocator.free(self.declared_tools);
+        for (self.param_schemas) |*ps| ps.deinit(self.allocator);
+        if (self.param_schemas.len > 0) self.allocator.free(self.param_schemas);
         self.holdback.deinit(self.allocator);
         self.think_holdback.deinit(self.allocator);
         self.tool_buf.deinit(self.allocator);
@@ -202,6 +238,7 @@ pub const StreamParser = struct {
         self.chat_stops = &.{};
         self.user_stops = &.{};
         self.declared_tools = &.{};
+        self.param_schemas = &.{};
         self.matched_stop = null;
     }
 
@@ -977,6 +1014,15 @@ pub const StreamParser = struct {
         return false;
     }
 
+    fn lookupParamSchemaType(self: *const StreamParser, tool_name: []const u8, param_name: []const u8) ParamSchemaType {
+        for (self.param_schemas) |ps| {
+            if (std.mem.eql(u8, ps.tool_name, tool_name) and std.mem.eql(u8, ps.param_name, param_name)) {
+                return ps.param_type;
+            }
+        }
+        return .any;
+    }
+
     fn emitValidatedCall(
         self: *StreamParser,
         out_calls: *std.ArrayList(ParsedToolCall),
@@ -1102,7 +1148,8 @@ pub const StreamParser = struct {
                     if (param_idx > 0) try args_json.append(self.allocator, ',');
                     try template.appendJsonQuotedString(&args_json, self.allocator, key);
                     try args_json.append(self.allocator, ':');
-                    try appendXmlParamValueAsJson(self.allocator, &args_json, raw_val);
+                    const expected_type = self.lookupParamSchemaType(fn_name, key);
+                    try appendXmlParamValueAsJson(self.allocator, &args_json, raw_val, expected_type);
                     param_idx += 1;
                 }
 
@@ -1341,27 +1388,198 @@ fn stripSingleFramingNewlines(raw: []const u8) []const u8 {
     return s;
 }
 
-fn appendXmlParamValueAsJson(
+fn parseJsonSchemaTypeName(type_str: []const u8) ParamSchemaType {
+    if (std.mem.eql(u8, type_str, "string")) return .string;
+    if (std.mem.eql(u8, type_str, "boolean")) return .boolean;
+    if (std.mem.eql(u8, type_str, "integer")) return .integer;
+    if (std.mem.eql(u8, type_str, "number")) return .number;
+    if (std.mem.eql(u8, type_str, "object")) return .object;
+    if (std.mem.eql(u8, type_str, "array")) return .array;
+    return .any;
+}
+
+fn collectToolParamSchemas(
+    allocator: std.mem.Allocator,
+    tool: template.ToolDefinition,
+    out: *std.ArrayList(ToolParamSchema),
+) std.mem.Allocator.Error!void {
+    if (tool.name.len == 0) return;
+    const trimmed = std.mem.trim(u8, tool.parameters_json, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{') return;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return;
+    const props_v = parsed.value.object.get("properties") orelse return;
+    if (props_v != .object) return;
+
+    var it = props_v.object.iterator();
+    while (it.next()) |kv| {
+        const param_name = kv.key_ptr.*;
+        if (param_name.len == 0 or kv.value_ptr.* != .object) continue;
+        const type_v = kv.value_ptr.*.object.get("type") orelse continue;
+        const param_type: ParamSchemaType = switch (type_v) {
+            .string => |s| parseJsonSchemaTypeName(s),
+            .array => |arr| blk: {
+                for (arr.items) |elem| {
+                    if (elem == .string and !std.mem.eql(u8, elem.string, "null")) {
+                        const t = parseJsonSchemaTypeName(elem.string);
+                        if (t != .any) break :blk t;
+                    }
+                }
+                break :blk .any;
+            },
+            else => .any,
+        };
+        if (param_type == .any) continue;
+
+        const owned_tool = try allocator.dupe(u8, tool.name);
+        errdefer allocator.free(owned_tool);
+        const owned_param = try allocator.dupe(u8, param_name);
+        errdefer allocator.free(owned_param);
+        try out.append(allocator, .{
+            .tool_name = owned_tool,
+            .param_name = owned_param,
+            .param_type = param_type,
+        });
+    }
+}
+
+fn stripMatchingQuotes(s: []const u8) []const u8 {
+    if (s.len >= 2 and ((s[0] == '"' and s[s.len - 1] == '"') or (s[0] == '\'' and s[s.len - 1] == '\''))) {
+        return std.mem.trim(u8, s[1 .. s.len - 1], " \t\r\n");
+    }
+    return s;
+}
+
+fn parseSchemaBoolLiteral(s: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "yes") or std.mem.eql(u8, s, "1")) {
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "no") or std.mem.eql(u8, s, "0")) {
+        return false;
+    }
+    return null;
+}
+
+pub fn appendXmlParamValueAsJson(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     raw_val: []const u8,
+    expected_type: ParamSchemaType,
 ) std.mem.Allocator.Error!void {
     const trimmed = std.mem.trim(u8, raw_val, " \t\r\n");
-    // Only parse structured/primitive JSON if there is no leading/trailing whitespace significance
-    // and the entire value is a clean JSON object, array, boolean, null, or finite number.
-    if (trimmed.len > 0 and trimmed.len == raw_val.len and
-        (trimmed[0] == '{' or trimmed[0] == '[' or
+
+    switch (expected_type) {
+        .string => {
+            try template.appendJsonQuotedString(out, allocator, raw_val);
+            return;
+        },
+        .boolean => {
+            const unq = stripMatchingQuotes(trimmed);
+            if (parseSchemaBoolLiteral(unq)) |b| {
+                try out.appendSlice(allocator, if (b) "true" else "false");
+                return;
+            }
+            if (std.ascii.eqlIgnoreCase(unq, "null") or std.ascii.eqlIgnoreCase(unq, "none")) {
+                try out.appendSlice(allocator, "null");
+                return;
+            }
+            try template.appendJsonQuotedString(out, allocator, raw_val);
+            return;
+        },
+        .integer => {
+            const unq = stripMatchingQuotes(trimmed);
+            if (unq.len > 0) {
+                const num_slice = if (unq[0] == '+') unq[1..] else unq;
+                if (std.fmt.parseInt(i64, num_slice, 10)) |iv| {
+                    var nbuf: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&nbuf, "{d}", .{iv}) catch unreachable;
+                    try out.appendSlice(allocator, s);
+                    return;
+                } else |_| {}
+            }
+            if (std.ascii.eqlIgnoreCase(unq, "null") or std.ascii.eqlIgnoreCase(unq, "none")) {
+                try out.appendSlice(allocator, "null");
+                return;
+            }
+            try template.appendJsonQuotedString(out, allocator, raw_val);
+            return;
+        },
+        .number => {
+            const unq = stripMatchingQuotes(trimmed);
+            if (unq.len > 0) {
+                const num_slice = if (unq[0] == '+') unq[1..] else unq;
+                if (std.json.parseFromSlice(std.json.Value, allocator, num_slice, .{})) |p| {
+                    var mp = p;
+                    defer mp.deinit();
+                    switch (mp.value) {
+                        .integer, .float, .number_string => {
+                            try serializeJsonValue(out, allocator, mp.value);
+                            return;
+                        },
+                        else => {},
+                    }
+                } else |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                }
+            }
+            if (std.ascii.eqlIgnoreCase(unq, "null") or std.ascii.eqlIgnoreCase(unq, "none")) {
+                try out.appendSlice(allocator, "null");
+                return;
+            }
+            try template.appendJsonQuotedString(out, allocator, raw_val);
+            return;
+        },
+        .object, .array => {
+            const want_open: u8 = if (expected_type == .object) '{' else '[';
+            if (trimmed.len >= 2 and trimmed[0] == want_open) {
+                if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |p| {
+                    var mp = p;
+                    defer mp.deinit();
+                    try serializeJsonValue(out, allocator, mp.value);
+                    return;
+                } else |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                }
+            }
+            try template.appendJsonQuotedString(out, allocator, raw_val);
+            return;
+        },
+        .any => {},
+    }
+
+    // Schema-unspecified fallback: parse structured JSON or exact boolean/Python/null primitives.
+    if (trimmed.len > 0 and trimmed.len == raw_val.len) {
+        if (std.mem.eql(u8, trimmed, "True")) {
+            try out.appendSlice(allocator, "true");
+            return;
+        }
+        if (std.mem.eql(u8, trimmed, "False")) {
+            try out.appendSlice(allocator, "false");
+            return;
+        }
+        if (std.mem.eql(u8, trimmed, "None")) {
+            try out.appendSlice(allocator, "null");
+            return;
+        }
+        if (trimmed[0] == '{' or trimmed[0] == '[' or
             std.mem.eql(u8, trimmed, "true") or
             std.mem.eql(u8, trimmed, "false") or
-            std.mem.eql(u8, trimmed, "null")))
-    {
-        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |p| {
-            var mp = p;
-            defer mp.deinit();
-            try serializeJsonValue(out, allocator, mp.value);
-            return;
-        } else |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.mem.eql(u8, trimmed, "null"))
+        {
+            if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |p| {
+                var mp = p;
+                defer mp.deinit();
+                try serializeJsonValue(out, allocator, mp.value);
+                return;
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
         }
     }
     try template.appendJsonQuotedString(out, allocator, raw_val);
