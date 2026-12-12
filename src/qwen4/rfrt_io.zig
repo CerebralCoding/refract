@@ -27,7 +27,6 @@ pub const Q4_IO_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub const Q4_MAX_NAME_LEN: usize = 87;
 
 pub const FLAG_Q4_HAS_PLE: u32 = 1 << 0;
-pub const FLAG_Q4_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_Q4_HAS_VISION: u32 = 1 << 2;
 pub const FLAG_Q4_TIED_EMBEDDINGS: u32 = 1 << 3;
 pub const FLAG_Q4_HINT8: u32 = 1 << 4;
@@ -35,7 +34,6 @@ const OBSOLETE_FLAG_Q4_MOE_HINT4L: u32 = 1 << 5;
 pub const FLAG_Q4_HAS_DFLASH2: u32 = 1 << 6;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_PLE |
-    FLAG_Q4_HAS_MTP |
     FLAG_Q4_HAS_VISION |
     FLAG_Q4_TIED_EMBEDDINGS |
     FLAG_Q4_HINT8 |
@@ -263,8 +261,7 @@ pub fn encodeHeaderAndMeta(
     std.mem.writeInt(u64, m[172..180], cfg.ngram_vocab_size_base, .little);
     std.mem.writeInt(u64, m[180..188], cfg.ple_seed, .little);
 
-    // MTP + Vision [188..248]
-    std.mem.writeInt(u32, m[188..192], @intCast(cfg.mtp_num_hidden_layers), .little);
+    // Vision [192..248] (bytes [188..192] reserved)
     std.mem.writeInt(u32, m[192..196], @intCast(cfg.vision_config.depth), .little);
     std.mem.writeInt(u32, m[196..200], @intCast(cfg.vision_config.hidden_size), .little);
     std.mem.writeInt(u32, m[200..204], @intCast(cfg.vision_config.intermediate_size), .little);
@@ -298,10 +295,6 @@ pub const Q4HeaderInfo = struct {
 
     pub fn deinit(self: *Q4HeaderInfo) void {
         self.config.deinit();
-    }
-
-    pub fn hasMtp(self: *const Q4HeaderInfo) bool {
-        return (self.flags & FLAG_Q4_HAS_MTP) != 0;
     }
 
     pub fn hasDFlash2(self: *const Q4HeaderInfo) bool {
@@ -396,11 +389,6 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
         .heads_per_ngram = std.mem.readInt(u32, m[168..172], .little),
         .ngram_vocab_size_base = std.mem.readInt(u64, m[172..180], .little),
         .ple_seed = std.mem.readInt(u64, m[180..188], .little),
-        .has_mtp = (flags & FLAG_Q4_HAS_MTP) != 0,
-        .mtp_num_hidden_layers = blk: {
-            const v: usize = std.mem.readInt(u32, m[188..192], .little);
-            break :blk if (v > 0) v else 1;
-        },
         .has_dflash2 = (flags & FLAG_Q4_HAS_DFLASH2) != 0,
         .has_vision = (flags & FLAG_Q4_HAS_VISION) != 0,
         .vision_config = .{
@@ -995,14 +983,6 @@ pub fn writeHostWeightsWithDFlash2ToRfrt(
     if (weights.lm_head) |*lm| {
         try Helper.addHint8(allocator, &list, "lm_head", lm);
     }
-    if (weights.mtp) |*mtp| {
-        try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_emb", .gpu, &.{mtp.pre_fc_norm_embedding.len}, mtp.pre_fc_norm_embedding);
-        try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_hid", .gpu, &.{mtp.pre_fc_norm_hidden.len}, mtp.pre_fc_norm_hidden);
-        try Helper.addHint8(allocator, &list, "mtp.fc_emb", &mtp.fc_embedding);
-        try Helper.addHint8(allocator, &list, "mtp.fc_hid", &mtp.fc_hidden);
-        try Helper.addLayer(allocator, &list, "mtp.L0", cfg, &mtp.layer);
-        try Helper.addHc(allocator, &list, "mtp.hc_mixer", &mtp.hc_mixer);
-    }
     if (dflash2_opt) |df| {
         const dfc = &df.config;
         try dfc.validate();
@@ -1111,7 +1091,6 @@ pub fn writeHostWeightsWithDFlash2ToRfrt(
 
     var flags: u32 = FLAG_Q4_HINT8;
     if (weights.ple != null) flags |= FLAG_Q4_HAS_PLE;
-    if (weights.mtp != null) flags |= FLAG_Q4_HAS_MTP;
     if (weights.vision != null) flags |= FLAG_Q4_HAS_VISION;
     if (cfg.tie_word_embeddings) flags |= FLAG_Q4_TIED_EMBEDDINGS;
     if (dflash2_opt != null) flags |= FLAG_Q4_HAS_DFLASH2;

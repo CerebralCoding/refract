@@ -266,13 +266,6 @@ const SharedSwiGluParams = extern struct {
     num_blocks: u32,
 };
 
-const MtpBridgeParams = extern struct {
-    hc_dim: u32,
-    draft_tok: u32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-};
-
 const QsaSdpaParams = extern struct {
     q_len: u32,
     kv_len: u32,
@@ -419,14 +412,10 @@ pub const Qwen4KernelLib = struct {
     qsa_sdpa_splitk_i8: Pipeline,
     qsa_sdpa_dense_splitk_i8: Pipeline,
     qsa_sdpa_splitk_merge: Pipeline,
-    mtp_combine: Pipeline,
     argmax_f32: Pipeline,
-    argmax_with_prob_f32: Pipeline,
     apply_penalties_verify_f32: Pipeline,
     topk_splitv_stage1_f32: Pipeline,
     topk_splitv_stage2_f32: Pipeline,
-    mtp_prepare_m2_from_verify: Pipeline,
-    mtp_select_row_hyper: Pipeline,
     has_nax: bool,
 
     pub fn init(device: *Device) MetalError!Qwen4KernelLib {
@@ -671,21 +660,13 @@ pub const Qwen4KernelLib = struct {
         errdefer qsa_dsi8.deinit();
         var qsa_sm = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge");
         errdefer qsa_sm.deinit();
-        var mtp_c = try Pipeline.init(device, &library, "qwen4_mtp_combine");
-        errdefer mtp_c.deinit();
         var argmax_p = try Pipeline.init(device, &library, "qwen4_argmax_f32");
         errdefer argmax_p.deinit();
-        var argmax_prob_p = try Pipeline.init(device, &library, "qwen4_argmax_with_prob_f32");
-        errdefer argmax_prob_p.deinit();
         var apply_pen_p = try Pipeline.init(device, &library, "qwen4_apply_penalties_verify_f32");
         errdefer apply_pen_p.deinit();
         var topk_s1_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stage1_f32");
         errdefer topk_s1_p.deinit();
-        var topk_s2_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stage2_f32");
-        errdefer topk_s2_p.deinit();
-        var mtp_prep_p = try Pipeline.init(device, &library, "qwen4_mtp_prepare_m2_from_verify");
-        errdefer mtp_prep_p.deinit();
-        const mtp_sel_p = try Pipeline.init(device, &library, "qwen4_mtp_select_row_hyper");
+        const topk_s2_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stage2_f32");
 
         return .{
             .library = library,
@@ -785,14 +766,10 @@ pub const Qwen4KernelLib = struct {
             .qsa_sdpa_splitk_i8 = qsa_si8,
             .qsa_sdpa_dense_splitk_i8 = qsa_dsi8,
             .qsa_sdpa_splitk_merge = qsa_sm,
-            .mtp_combine = mtp_c,
             .argmax_f32 = argmax_p,
-            .argmax_with_prob_f32 = argmax_prob_p,
             .apply_penalties_verify_f32 = apply_pen_p,
             .topk_splitv_stage1_f32 = topk_s1_p,
             .topk_splitv_stage2_f32 = topk_s2_p,
-            .mtp_prepare_m2_from_verify = mtp_prep_p,
-            .mtp_select_row_hyper = mtp_sel_p,
             .has_nax = supports_nax and moe_grp_gu_nax != null and moe_grp_dn_nax != null,
         };
     }
@@ -802,14 +779,10 @@ pub const Qwen4KernelLib = struct {
     }
 
     pub fn deinit(self: *Qwen4KernelLib) void {
-        self.mtp_select_row_hyper.deinit();
-        self.mtp_prepare_m2_from_verify.deinit();
         self.topk_splitv_stage2_f32.deinit();
         self.topk_splitv_stage1_f32.deinit();
         self.apply_penalties_verify_f32.deinit();
-        self.argmax_with_prob_f32.deinit();
         self.argmax_f32.deinit();
-        self.mtp_combine.deinit();
         self.qsa_sdpa_splitk_merge.deinit();
         self.qsa_sdpa_dense_splitk_i8.deinit();
         self.qsa_sdpa_splitk_i8.deinit();
@@ -4035,77 +4008,6 @@ pub const Qwen4KernelLib = struct {
         }
     }
 
-    pub fn encodeMtpCombine(
-        self: *const Qwen4KernelLib,
-        enc: *ComputeEncoder,
-        fc_hid: BufferSlice,
-        fc_emb: BufferSlice,
-        hyper_out: BufferSlice,
-        seq_len: usize,
-        d: usize,
-        hc_count: usize,
-    ) MetalError!void {
-        const params = HcMixParams{
-            .seq_len = @intCast(seq_len),
-            .d = @intCast(d),
-            .hc_count = @intCast(hc_count),
-        };
-        const tg_x: u64 = @min(@as(u64, @intCast(d)), 256);
-        try enc.dispatchThreads(
-            &self.mtp_combine,
-            .{ @intCast(d), @intCast(seq_len), 1 },
-            .{ tg_x, 1, 1 },
-            &.{ fc_hid.binding(0), fc_emb.binding(1), hyper_out.binding(2) },
-            &.{BytesBinding.fromValue(HcMixParams, &params, 3)},
-        );
-    }
-
-    pub fn encodeMtpPrepareM2FromVerify(
-        self: *const Qwen4KernelLib,
-        enc: *ComputeEncoder,
-        argmax_buf: BufferSlice,
-        tok_buf: BufferSlice,
-        hyper_buf: BufferSlice,
-        last_hyper: BufferSlice,
-        hc_dim: usize,
-        draft_tok: u32,
-    ) MetalError!void {
-        const params = MtpBridgeParams{
-            .hc_dim = @intCast(hc_dim),
-            .draft_tok = draft_tok,
-        };
-        const tg_x: u64 = @min(@as(u64, @intCast(hc_dim)), 256);
-        try enc.dispatchThreads(
-            &self.mtp_prepare_m2_from_verify,
-            .{ @intCast(hc_dim), 1, 1 },
-            .{ tg_x, 1, 1 },
-            &.{ argmax_buf.binding(0), tok_buf.binding(1), hyper_buf.binding(2), last_hyper.binding(3) },
-            &.{BytesBinding.fromValue(MtpBridgeParams, &params, 4)},
-        );
-    }
-
-    pub fn encodeMtpSelectRowHyper(
-        self: *const Qwen4KernelLib,
-        enc: *ComputeEncoder,
-        argmax_buf: BufferSlice,
-        hyper_buf: BufferSlice,
-        mtp_prev_hyper: BufferSlice,
-        hc_dim: usize,
-    ) MetalError!void {
-        const params = MtpBridgeParams{
-            .hc_dim = @intCast(hc_dim),
-            .draft_tok = 0,
-        };
-        const tg_x: u64 = @min(@as(u64, @intCast(hc_dim)), 256);
-        try enc.dispatchThreads(
-            &self.mtp_select_row_hyper,
-            .{ @intCast(hc_dim), 1, 1 },
-            .{ tg_x, 1, 1 },
-            &.{ argmax_buf.binding(0), hyper_buf.binding(1), mtp_prev_hyper.binding(2) },
-            &.{BytesBinding.fromValue(MtpBridgeParams, &params, 3)},
-        );
-    }
-
     pub fn encodeArgmaxF32(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -4124,28 +4026,6 @@ pub const Qwen4KernelLib = struct {
             .{ 256, 1, 1 },
             &.{ logits.binding(0), out_tokens.binding(1) },
             &.{BytesBinding.fromValue(ArgmaxParams, &params, 2)},
-        );
-    }
-
-    pub fn encodeArgmaxWithProbF32(
-        self: *const Qwen4KernelLib,
-        enc: *ComputeEncoder,
-        logits: BufferSlice,
-        out_tokens: BufferSlice,
-        out_probs: BufferSlice,
-        vocab_size: usize,
-        m: usize,
-    ) MetalError!void {
-        const params = ArgmaxParams{
-            .vocab_size = @intCast(vocab_size),
-            .m = @intCast(m),
-        };
-        try enc.dispatchThreadgroups(
-            &self.argmax_with_prob_f32,
-            .{ @intCast(m), 1, 1 },
-            .{ 256, 1, 1 },
-            &.{ logits.binding(0), out_tokens.binding(1), out_probs.binding(2) },
-            &.{BytesBinding.fromValue(ArgmaxParams, &params, 3)},
         );
     }
 

@@ -599,7 +599,7 @@ test "QWEN4-5: Qwen4ServeEngine multi-turn prefix cache reuse, bundled SAM+DFlas
         var cancel = std.atomic.Value(bool).init(false);
         var stop_srv = std.atomic.Value(bool).init(false);
 
-        // Turn 1: fresh prefill + MTP cascade decode
+        // Turn 1: fresh prefill + cascade decode
         var sink1 = Sink{ .alloc = allocator };
         defer sink1.toks.deinit(allocator);
         const prompt1 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
@@ -639,7 +639,7 @@ test "QWEN4-5: Qwen4ServeEngine multi-turn prefix cache reuse, bundled SAM+DFlas
         try testing.expect(out2.cached_prompt_tokens >= prompt1.len);
         try testing.expectEqual(@as(usize, 4), out2.tokens_emitted);
 
-        // Turn 3: Multimodal request with preprocessed image -> ViT + 3D M-RoPE + MTP cascade!
+        // Turn 3: Multimodal request with preprocessed image -> ViT + 3D M-RoPE + cascade!
         const w: usize = 32;
         const h: usize = 32;
         const rgba = try allocator.alloc(u8, w * h * 4);
@@ -2428,8 +2428,8 @@ test "QWEN4-11: Prefill Acceleration Parity (BQ=4 QSA Block-Union NAX, Group-64 
                     defer allocator.free(gpu_copy);
 
                     try gpu.reset();
-                    _ = try gpu.prefillChunkOverlapped(prompt[0..64], false, false, false, prompt[64..96]);
-                    const ov_logits = (try gpu.prefillChunkOverlapped(prompt[64..96], true, false, true, null)).?;
+                    _ = try gpu.prefillChunkOverlapped(prompt[0..64], false, false, prompt[64..96]);
+                    const ov_logits = (try gpu.prefillChunkOverlapped(prompt[64..96], true, true, null)).?;
                     try testing.expect(cosineSimilarity(gpu_copy, ov_logits) >= 0.999999);
                     try testing.expectEqual(argmaxF32(gpu_copy), argmaxF32(ov_logits));
                 }
@@ -2558,205 +2558,6 @@ test "QWEN4-12: Part B M=1,2,3,4,5,8 Verify Cliff Fix Parity & Ping-Pong Rollbac
             const cos_post = cosineSimilarity(cl_post, gl_post);
             try testing.expect(cos_post >= min_cos);
             if (m <= 4) try testing.expectEqual(argmaxF32(cl_post), argmaxF32(gl_post));
-        }
-    }
-    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
-}
-
-test "QWEN4-13: Native Multi-Step Qwen4 MTP (FLAG_Q4_HAS_MTP + FLAG_Q4_HAS_DFLASH2 RFRT, K=1..6, mtpIngestBatch, Argmax+Prob, TopK, Rollback & Checkpoint, 0 leaks)" {
-    const allocator = testing.allocator;
-    const io = testing.io;
-    const dir = std.Io.Dir.cwd();
-
-    var device = metal.Device.initDefault() catch return error.SkipZigTest;
-    defer device.deinit();
-    const live_before = device.accounting.live_buffer_count;
-
-    {
-        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
-        defer q4_k.deinit();
-        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
-        defer q38_k.deinit();
-
-        var cfg = try makeTinyQwen4Config(allocator);
-        cfg.has_mtp = true;
-        cfg.mtp_num_hidden_layers = 1;
-        defer cfg.deinit();
-
-        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x1313_0006);
-        defer host.deinit();
-        try testing.expect(host.mtp != null);
-
-        var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, makeTinyDFlash2Config(&cfg), 0x1313_DF02);
-        defer df_host.deinit();
-
-        // 1. Dual-flag `.rfrt` round-trip with BOTH `FLAG_Q4_HAS_MTP` AND `FLAG_Q4_HAS_DFLASH2`!
-        const tmp_path = "zig-out/test-qwen4-mtp-dflash2.rfrt";
-        try qwen4.rfrt_io.writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, tmp_path, &host, &df_host);
-        defer dir.deleteFile(io, tmp_path) catch {};
-
-        {
-            var rf = try qwen4.Q4RfrtFile.open(allocator, dir, io, tmp_path);
-            defer rf.deinit();
-            try testing.expect(rf.header.hasMtp());
-            try testing.expect(rf.header.hasDFlash2());
-            try testing.expect(rf.header.config.has_mtp);
-            try testing.expect(rf.header.config.has_dflash2);
-            try testing.expect(rf.find("mtp.L0.moe.exp_down.weight") != null);
-            try testing.expect(rf.find("dflash2.config.json") != null);
-
-            var df_loaded = try qwen38.dflash2.DFlash2MetalWeights.loadFromQ4Rfrt(allocator, &device, &rf, .private);
-            defer df_loaded.deinit();
-            try testing.expectEqual(df_host.config.hidden_size, df_loaded.config.hidden_size);
-        }
-
-        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
-        defer mw.deinit();
-        try testing.expect(mw.mtp != null);
-        try testing.expect(mw.engram_mmap != null);
-        try testing.expect(mw.vision != null);
-
-        var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host, 256);
-        defer cpu.deinit();
-        var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
-            .max_seq = 256,
-            .max_prefill_chunk = 64, // Prompt of 68 tokens exercises FP16 HC chunk 0 (M=64) + chunk 1 (M=4) MTP sync!
-            .max_verify_tokens = 8,
-            .kv_precision = .i8,
-            .use_wy64_prefill = false,
-        });
-        defer gpu.deinit();
-
-        // 2. Prefill with MTP sync across FP16 HC chunk boundary (`64 + 4 = 68`) & verify CPU-vs-Metal MTP parity!
-        var prompt: [68]u32 = undefined;
-        for (&prompt, 0..) |*p, i| p.* = @intCast((i * 11 + 7) % 115);
-
-        const cpu_p = try cpu.prefill(&prompt);
-        // Sync CPU MTP across prompt[1..67]
-        // (CPU oracle `prefill` runs `decodeStep` internally; sync CPU MTP from scratch via clean short prompt too!)
-        const gpu_p = try gpu.prefillWithMtp(&prompt);
-        try testing.expectEqual(@as(usize, 68), gpu.pos);
-        try testing.expectEqual(@as(usize, 67), gpu.mtp_pos);
-        try testing.expect(cosineSimilarity(cpu_p, gpu_p) >= 0.995);
-
-        // Save prefix checkpoint with MTP state (saved_last_hyper + saved_mtp_pos = 67)
-        try gpu.savePrefixCheckpoint(0);
-
-        // 3. Verify `mtpDraftStepGreedy` (`encodeArgmaxWithProbF32`) & `mtpDraftStepTopK` (`encodeTopkSplitVF32`)
-        //    against full `mtpStepFromLastHidden` logits!
-        const first_tok = argmaxF32(gpu_p);
-        const saved_mtp_pos = gpu.mtp_pos;
-        const full_mtp_logits = try allocator.dupe(f32, try gpu.mtpStepFromLastHidden(first_tok));
-        defer allocator.free(full_mtp_logits);
-
-        // Compute exact CPU argmax + softmax prob on `full_mtp_logits`
-        const exp_tok = argmaxF32(full_mtp_logits);
-        const max_l: f64 = full_mtp_logits[exp_tok];
-        var sum_exp: f64 = 0.0;
-        for (full_mtp_logits) |v| sum_exp += @exp(@as(f64, v) - max_l);
-        const exp_prob: f32 = @floatCast(1.0 / sum_exp);
-
-        // O(1) rollback via `setMtpPos` and run `mtpDraftStepGreedy`
-        gpu.setMtpPos(saved_mtp_pos);
-        const greedy_res = try gpu.mtpDraftStepGreedy(&.{}, first_tok, false);
-        try testing.expectEqual(exp_tok, greedy_res.token_id);
-        try testing.expect(@abs(greedy_res.prob - exp_prob) < 1e-4);
-
-        // O(1) rollback via `setMtpPos` and run `mtpDraftStepTopK(top_k = 16)`
-        gpu.setMtpPos(saved_mtp_pos);
-        const topk_res = try gpu.mtpDraftStepTopK(&.{}, first_tok, false, 16);
-        try testing.expectEqual(@as(usize, 16), topk_res.ids.len);
-        try testing.expectEqual(exp_tok, topk_res.ids[0]);
-        try testing.expect(@abs(topk_res.vals[0] - full_mtp_logits[exp_tok]) < 1e-5);
-        for (1..16) |k| {
-            try testing.expect(topk_res.vals[k - 1] >= topk_res.vals[k]);
-            try testing.expect(@abs(topk_res.vals[k] - full_mtp_logits[topk_res.ids[k]]) < 1e-5);
-        }
-
-        // 4. Multi-step `mtpDraftMultiStepGreedy` (`K = 6`) vs sequential `mtpStepFromLastHidden` + 5x `mtpStepChained`!
-        gpu.setMtpPos(saved_mtp_pos);
-        var seq_toks: [6]u32 = undefined;
-        var cur_t = first_tok;
-        for (0..6) |k| {
-            const lg = if (k == 0) try gpu.mtpStepFromLastHidden(cur_t) else try gpu.mtpStepChained(cur_t);
-            seq_toks[k] = argmaxF32(lg);
-            cur_t = seq_toks[k];
-        }
-        try testing.expectEqual(saved_mtp_pos + 6, gpu.mtp_pos);
-
-        gpu.setMtpPos(saved_mtp_pos);
-        var ms_toks: [6]u32 = undefined;
-        var ms_probs: [6]f32 = undefined;
-        const n_full = try gpu.mtpDraftMultiStepGreedy(&.{}, first_tok, 6, 0.0, 0.0, &ms_toks, &ms_probs);
-        try testing.expectEqual(@as(usize, 6), n_full);
-        try testing.expectEqualSlices(u32, &seq_toks, &ms_toks);
-        for (ms_probs) |pr| try testing.expect(pr > 0.0 and pr <= 1.0);
-
-        // Confidence-gated early stop: `min_step_prob = 0.99` stops immediately after step 0!
-        gpu.setMtpPos(saved_mtp_pos);
-        const n_early = try gpu.mtpDraftMultiStepGreedy(&.{}, first_tok, 6, 0.99, 0.99, &ms_toks, &ms_probs);
-        try testing.expectEqual(@as(usize, 1), n_early);
-        try testing.expectEqual(seq_toks[0], ms_toks[0]);
-        try testing.expectEqual(saved_mtp_pos + 1, gpu.mtp_pos);
-
-        // 5. `PrefixCheckpoint` restores `saved_last_hyper` + `saved_mtp_pos` bit-for-bit!
-        try gpu.restorePrefixCheckpoint(0);
-        try testing.expectEqual(@as(usize, 68), gpu.pos);
-        try testing.expectEqual(@as(usize, 67), gpu.mtp_pos);
-        const after_ckpt_logits = try gpu.mtpStepFromLastHidden(first_tok);
-        try testing.expect(cosineSimilarity(full_mtp_logits, after_ckpt_logits) >= 0.999999);
-        try testing.expectEqual(exp_tok, argmaxF32(after_ckpt_logits));
-
-        // 6. `mtpIngestBatch` (single CB) vs serial `mtpIngestVerifiedRow` parity!
-        try gpu.restorePrefixCheckpoint(0);
-        const v_batch = [_]u32{ first_tok, ms_toks[0], ms_toks[1], ms_toks[2] };
-        try gpu.snapshotState();
-        _ = try gpu.verifyDraftTokens(&v_batch);
-        try gpu.restoreStateTo(4);
-
-        const base_mtp = gpu.mtp_pos;
-        const ingest_toks = [_]u32{ v_batch[1], v_batch[2], v_batch[3] };
-        try gpu.mtpIngestBatch(0, &ingest_toks, false);
-        try testing.expectEqual(base_mtp + 3, gpu.mtp_pos);
-        const batch_next = try allocator.dupe(f32, try gpu.mtpStepFromLastHidden(77));
-        defer allocator.free(batch_next);
-
-        gpu.setMtpPos(base_mtp);
-        for (ingest_toks, 0..) |it, ri| {
-            try gpu.mtpIngestVerifiedRow(ri, it);
-        }
-        const serial_next = try gpu.mtpStepFromLastHidden(77);
-        try testing.expect(cosineSimilarity(batch_next, serial_next) >= 0.999999);
-        try testing.expectEqual(argmaxF32(batch_next), argmaxF32(serial_next));
-
-        // 7. `verifyAndMtpStepM2Greedy` (accept + reject) & pure CPU-vs-Metal MTP oracle parity on short prompt!
-        {
-            cpu.reset();
-            try gpu.reset();
-            const short_p = [_]u32{ 5, 11, 17, 23, 29 };
-            var cpu_last_lg: []const f32 = undefined;
-            for (short_p, 0..) |pt, i| {
-                if (i > 0) _ = try cpu.mtpStep(cpu.last_pre_mixer_hyper, pt);
-                cpu_last_lg = try cpu.decodeStep(pt);
-            }
-            const gpu_short_lg = try gpu.prefillWithMtp(&short_p);
-            try testing.expect(cosineSimilarity(cpu_last_lg, gpu_short_lg) >= 0.995);
-
-            const t_next = argmaxF32(cpu_last_lg);
-            const cpu_mtp_lg = try cpu.mtpStep(cpu.last_pre_mixer_hyper, t_next);
-            const gpu_mtp_lg = try gpu.mtpStepFromLastHidden(t_next);
-            try testing.expect(cosineSimilarity(cpu_mtp_lg, gpu_mtp_lg) >= 0.995);
-
-            // Reset & test fused `verifyAndMtpStepM2Greedy` on BOTH reject (wrong draft) and accept (exact draft)!
-            try gpu.reset();
-            const lg0 = try gpu.prefillWithMtp(&short_p);
-            const t0 = argmaxF32(lg0);
-            const d0 = (try gpu.mtpDraftStepGreedy(&.{}, t0, false)).token_id;
-            const wrong_d: u32 = (d0 + 1) % @as(u32, @intCast(cfg.vocab_size));
-            const rej = try gpu.verifyAndMtpStepM2Greedy(t0, wrong_d);
-            try testing.expectEqual(@as(usize, if (rej.accepted) short_p.len + 2 else short_p.len + 1), gpu.pos);
-            try testing.expectEqual(gpu.pos, gpu.mtp_pos);
-            try testing.expect(rej.next_draft < cfg.vocab_size);
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);

@@ -8605,30 +8605,7 @@ kernel void qwen4_qsa_sdpa_splitk_merge(
 }
 
 // ============================================================================
-// 7. MTP Combine Helper (`hyper[m, c, d] = fc_hid[m, c, d] + fc_emb[m, d]`)
-// ============================================================================
-
-kernel void qwen4_mtp_combine(
-    device const float* fc_hid [[buffer(0)]],
-    device const float* fc_emb [[buffer(1)]],
-    device float* hyper_out    [[buffer(2)]],
-    constant HcMixParams& p    [[buffer(3)]],
-    uint2 gid                  [[thread_position_in_grid]])
-{
-    const uint col = gid.x;
-    const uint m = gid.y;
-    if (col >= p.d || m >= p.seq_len) return;
-
-    const float ev = fc_emb[(ulong)m * (ulong)p.d + (ulong)col];
-    const ulong base = (ulong)m * (ulong)(p.hc_count * p.d);
-    for (uint c = 0u; c < p.hc_count; ++c) {
-        const ulong idx = base + (ulong)c * (ulong)p.d + (ulong)col;
-        hyper_out[idx] = fc_hid[idx] + ev;
-    }
-}
-
-// ============================================================================
-// 8. GPU Argmax (+ Softmax Max-Prob), Penalties, Split-V Top-K & MTP Bridges
+// 7. GPU Argmax, Penalties & Split-V Top-K
 // ============================================================================
 
 struct ArgmaxParams {
@@ -8689,80 +8666,6 @@ kernel void qwen4_argmax_f32(
         if (simd_lane == 0u) {
             out_tokens[row] = (gi == 0xffffffffu) ? 0u : gi;
         }
-    }
-}
-
-// Vectorized GPU Argmax + exact softmax probability `(argmax_id: u32, max_prob: f32)` in 8 bytes/row!
-// Enables confidence-gated multi-step MTP drafting (`P_cum < 0.40` / `p_dk < 0.55`) with ZERO 1 MB CPU scans!
-kernel void qwen4_argmax_with_prob_f32(
-    device const float* logits [[buffer(0)]],
-    device uint* out_tokens    [[buffer(1)]],
-    device float* out_probs    [[buffer(2)]],
-    constant ArgmaxParams& p   [[buffer(3)]],
-    uint row                   [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint simd_lane             [[thread_index_in_simdgroup]],
-    uint simd_id               [[simdgroup_index_in_threadgroup]])
-{
-    if (row >= p.m) return;
-    device const float* src = logits + (ulong)row * (ulong)p.vocab_size;
-
-    float best_v = -FLT_MAX;
-    uint best_i = 0u;
-    const uint n4 = p.vocab_size >> 2;
-    device const float4* src4 = reinterpret_cast<device const float4*>(src);
-    for (uint i = tid; i < n4; i += 256u) {
-        const float4 v = src4[i];
-        const uint base = i << 2;
-        if (v.x > best_v) { best_v = v.x; best_i = base + 0u; }
-        if (v.y > best_v) { best_v = v.y; best_i = base + 1u; }
-        if (v.z > best_v) { best_v = v.z; best_i = base + 2u; }
-        if (v.w > best_v) { best_v = v.w; best_i = base + 3u; }
-    }
-    for (uint i = (n4 << 2) + tid; i < p.vocab_size; i += 256u) {
-        const float v = src[i];
-        if (v > best_v) { best_v = v; best_i = i; }
-    }
-
-    const float sg_max = simd_max(best_v);
-    const uint sg_idx = simd_min((best_v == sg_max) ? best_i : 0xffffffffu);
-
-    threadgroup float tg_v[8];
-    threadgroup uint tg_i[8];
-    if (simd_lane == 0u) {
-        tg_v[simd_id] = sg_max;
-        tg_i[simd_id] = sg_idx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (simd_id == 0u) {
-        const float lv = (simd_lane < 8u) ? tg_v[simd_lane] : -FLT_MAX;
-        const uint li = (simd_lane < 8u) ? tg_i[simd_lane] : 0xffffffffu;
-        const float gm = simd_max(lv);
-        const uint gi = simd_min((lv == gm) ? li : 0xffffffffu);
-        if (simd_lane == 0u) {
-            out_tokens[row] = (gi == 0xffffffffu) ? 0u : gi;
-            tg_v[0] = gm;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float gmax = tg_v[0];
-    float local_sum = 0.0f;
-    for (uint i = tid; i < n4; i += 256u) {
-        const float4 v = src4[i] - float4(gmax);
-        local_sum += exp(v.x) + exp(v.y) + exp(v.z) + exp(v.w);
-    }
-    for (uint i = (n4 << 2) + tid; i < p.vocab_size; i += 256u) {
-        local_sum += exp(src[i] - gmax);
-    }
-    const float sg_sum = simd_sum(local_sum);
-    if (simd_lane == 0u) tg_v[simd_id] = sg_sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (simd_id == 0u && simd_lane == 0u) {
-        const float total_sum = (tg_v[0] + tg_v[1]) + (tg_v[2] + tg_v[3]) + (tg_v[4] + tg_v[5]) + (tg_v[6] + tg_v[7]);
-        out_probs[row] = (total_sum > 0.0f && isfinite(total_sum)) ? (1.0f / total_sum) : 0.0f;
     }
 }
 
@@ -9085,47 +8988,4 @@ kernel void qwen4_topk_splitv_stage2_f32(
         if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
         if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
     }
-}
-
-struct MtpBridgeParams {
-    uint hc_dim;
-    uint draft_tok;
-    uint _pad0;
-    uint _pad1;
-};
-
-kernel void qwen4_mtp_prepare_m2_from_verify(
-    device uint* argmax_buf          [[buffer(0)]],
-    device uint* tok_buf             [[buffer(1)]],
-    device const float* hyper_buf    [[buffer(2)]],
-    device float* last_hyper         [[buffer(3)]],
-    constant MtpBridgeParams& p      [[buffer(4)]],
-    uint gid                         [[thread_position_in_grid]])
-{
-    const uint t0 = argmax_buf[0];
-    const uint acc = (t0 == p.draft_tok) ? 1u : 0u;
-    if (gid == 0u) {
-        tok_buf[0] = t0;
-        tok_buf[1] = argmax_buf[1];
-        argmax_buf[3] = acc;
-    }
-    if (gid < p.hc_dim) {
-        last_hyper[gid] = hyper_buf[(ulong)acc * (ulong)p.hc_dim + (ulong)gid];
-    }
-}
-
-kernel void qwen4_mtp_select_row_hyper(
-    device const uint* argmax_buf    [[buffer(0)]],
-    device float* hyper_buf          [[buffer(1)]],
-    device float* mtp_prev_hyper     [[buffer(2)]],
-    constant MtpBridgeParams& p      [[buffer(3)]],
-    uint gid                         [[thread_position_in_grid]])
-{
-    if (gid >= p.hc_dim) return;
-    const uint acc = argmax_buf[3];
-    const float v = hyper_buf[(ulong)acc * (ulong)p.hc_dim + (ulong)gid];
-    if (acc != 0u) {
-        hyper_buf[gid] = v;
-    }
-    mtp_prev_hyper[gid] = v;
 }
