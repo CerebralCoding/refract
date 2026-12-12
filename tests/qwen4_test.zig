@@ -585,7 +585,7 @@ test "QWEN4-5: Qwen4ServeEngine multi-turn prefix cache reuse, bundled SAM+DFlas
         defer engine.destroy();
         try testing.expect(engine.hasDFlash2());
         try testing.expect(engine.hasVision());
-        try testing.expectEqualStrings("hint8+hint4l-moe", engine.quantName());
+        try testing.expectEqualStrings("hint8", engine.quantName());
 
         const Sink = struct {
             alloc: std.mem.Allocator,
@@ -1096,7 +1096,7 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
 
-test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete checkpoint rejection, M=1/2/4/8 dedup, & M=128 W4A8 NAX (0 leaks)" {
+test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HINT4L rejection, M=1/2/4/8 dedup, & M=128 W8A8 NAX (0 leaks)" {
     const allocator = testing.allocator;
     const io = testing.io;
     const dir = std.Io.Dir.cwd();
@@ -1113,7 +1113,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
         var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
         defer int8_k.deinit();
 
-        // Part A: GPU converter `qwen4_a8g64_to_hint4l_b256` & `qwen4_bf16_to_hint4l_b256` vs CPU `Hint4lHostMatrix.quantizeFromF32`
+        // Part A: GPU converter `qwen4_a8g64_to_hint8_b256` & `qwen4_bf16_to_hint8_b256` vs CPU `Hint8HostMatrix.quantizeFromF32`
         {
             const n_exp: usize = 4;
             const rows_e: usize = 512;
@@ -1127,15 +1127,15 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             defer allocator.free(raw_f32);
             for (raw_f32) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.25;
 
-            // A1. Affine-U8-G64 -> HINT4L GPU vs CPU
+            // A1. Affine-U8-G64 -> HINT8-B256 GPU vs CPU
             var aff = try qwen4.AffineG64HostMatrix.quantizeFromF32(allocator, raw_f32, total_rows, cols);
             defer aff.deinit(allocator);
             const deq_f32 = try allocator.alloc(f32, total_rows * cols);
             defer allocator.free(deq_f32);
             for (0..total_rows) |r| aff.dequantizeRow(r, deq_f32[r * cols ..][0..cols]);
 
-            var cpu_h4l = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, deq_f32, n_exp, rows_e, cols);
-            defer cpu_h4l.deinit(allocator);
+            var cpu_h8 = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, deq_f32, n_exp, rows_e, cols);
+            defer cpu_h8.deinit(allocator);
 
             var sw_buf = try device.allocShared(aff.weight.len);
             defer sw_buf.deinit();
@@ -1146,7 +1146,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             var sb_buf = try device.allocShared(aff.biases.len * 2);
             defer sb_buf.deinit();
             @memcpy(try sb_buf.asBytesMut(), std.mem.sliceAsBytes(aff.biases));
-            var dw_buf = try device.allocShared(total_rows * (cols / 2));
+            var dw_buf = try device.allocShared(total_rows * cols);
             defer dw_buf.deinit();
             var ds_buf = try device.allocShared(n_exp * num_blocks * rows_e * @sizeOf(f32));
             defer ds_buf.deinit();
@@ -1156,7 +1156,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             {
                 var enc = try cmd.beginComputeEncoder();
                 defer enc.end();
-                try q4_k.encodeConvertA8G64ToHint4l(
+                try q4_k.encodeConvertA8G64ToHint8(
                     &enc,
                     metal.BufferSlice.whole(&sw_buf),
                     metal.BufferSlice.whole(&ss_buf),
@@ -1168,13 +1168,14 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                     cols,
                 );
             }
-            _ = try cmd.commitAndWait(null, "qwen4_8_conv_a8g64_h4l");
+            _ = try cmd.commitAndWait(null, "qwen4_8_conv_a8g64_h8");
 
-            const gpu_h4l = qwen4.Hint4lHostMatrix{
+            const gpu_w_i8: []i8 = @ptrCast(try dw_buf.asBytesMut());
+            const gpu_h8 = qwen4.Hint8HostMatrix{
                 .num_experts = n_exp,
                 .rows_per_expert = rows_e,
                 .cols = cols,
-                .weight = try dw_buf.asBytesMut(),
+                .weight = gpu_w_i8,
                 .scales = try ds_buf.asSliceMut(f32),
             };
             const x_probe = try allocator.alloc(f32, cols);
@@ -1185,20 +1186,20 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             const y_gpu = try allocator.alloc(f32, rows_e);
             defer allocator.free(y_gpu);
             for (0..n_exp) |e| {
-                cpu_h4l.matvecExpertF64(e, x_probe, y_cpu);
-                gpu_h4l.matvecExpertF64(e, x_probe, y_gpu);
+                cpu_h8.matvecExpertF64(e, x_probe, y_cpu);
+                gpu_h8.matvecExpertF64(e, x_probe, y_gpu);
                 try testing.expect(cosineSimilarity(y_cpu, y_gpu) >= 0.99999);
             }
 
-            // A2. BF16 -> HINT4L GPU vs CPU
+            // A2. BF16 -> HINT8-B256 GPU vs CPU
             const bf16_vals = try allocator.alloc(u16, total_rows * cols);
             defer allocator.free(bf16_vals);
             for (raw_f32, 0..) |v, i| {
                 bf16_vals[i] = qwen4.config.f32ToBf16(v);
                 deq_f32[i] = qwen4.config.bf16ToF32(bf16_vals[i]);
             }
-            var cpu_bf_h4l = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, deq_f32, n_exp, rows_e, cols);
-            defer cpu_bf_h4l.deinit(allocator);
+            var cpu_bf_h8 = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, deq_f32, n_exp, rows_e, cols);
+            defer cpu_bf_h8.deinit(allocator);
 
             var bf_buf = try device.allocShared(bf16_vals.len * 2);
             defer bf_buf.deinit();
@@ -1209,7 +1210,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             {
                 var enc = try cmd2.beginComputeEncoder();
                 defer enc.end();
-                try q4_k.encodeConvertBf16ToHint4l(
+                try q4_k.encodeConvertBf16ToHint8(
                     &enc,
                     metal.BufferSlice.whole(&bf_buf),
                     metal.BufferSlice.whole(&dw_buf),
@@ -1219,23 +1220,23 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                     cols,
                 );
             }
-            _ = try cmd2.commitAndWait(null, "qwen4_8_conv_bf16_h4l");
+            _ = try cmd2.commitAndWait(null, "qwen4_8_conv_bf16_h8");
 
             for (0..n_exp) |e| {
-                cpu_bf_h4l.matvecExpertF64(e, x_probe, y_cpu);
-                gpu_h4l.matvecExpertF64(e, x_probe, y_gpu);
+                cpu_bf_h8.matvecExpertF64(e, x_probe, y_cpu);
+                gpu_h8.matvecExpertF64(e, x_probe, y_gpu);
                 try testing.expect(cosineSimilarity(y_cpu, y_gpu) >= 0.99999);
             }
         }
 
-        // Part B: RFRT manifest dtype check (`u4_nf4` for routed MoE ONLY) + obsolete non-HINT4L rejection
+        // Part B: RFRT manifest dtype check (`i8` for ALL linear + routed MoE weights) + obsolete HINT4L rejection
         {
             var cfg = try makeTinyQwen4Config(allocator);
             defer cfg.deinit();
             var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x4F4E_4444);
             defer host.deinit();
 
-            const tmp_path = "zig-out/test-qwen4-hint4l-flags.rfrt";
+            const tmp_path = "zig-out/test-qwen4-hint8-flags.rfrt";
             try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host);
             defer dir.deleteFile(io, tmp_path) catch {};
 
@@ -1243,11 +1244,11 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                 var rf = try qwen4.Q4RfrtFile.open(allocator, dir, io, tmp_path);
                 defer rf.deinit();
                 try testing.expect((rf.header.flags & qwen4.rfrt_io.FLAG_Q4_HINT8) != 0);
-                try testing.expect((rf.header.flags & qwen4.rfrt_io.FLAG_Q4_MOE_HINT4L) != 0);
-                // Routed MoE MUST be u4_nf4 with packed half-byte size!
+                try testing.expect((rf.header.flags & (@as(u32, 1) << 5)) == 0);
+                // Routed MoE MUST be pure 8-bit `i8` with full byte size!
                 const eg = try rf.require("L0.moe.exp_gate.weight");
-                try testing.expectEqual(qwen4.rfrt_io.Q4DType.u4_nf4, eg.dtype);
-                try testing.expectEqual(@as(u64, cfg.num_experts * cfg.moe_intermediate_size * (cfg.hidden_size / 2)), eg.byte_len);
+                try testing.expectEqual(qwen4.rfrt_io.Q4DType.i8, eg.dtype);
+                try testing.expectEqual(@as(u64, cfg.num_experts * cfg.moe_intermediate_size * cfg.hidden_size), eg.byte_len);
                 // Shared expert & dense weights MUST remain i8!
                 try testing.expectEqual(qwen4.rfrt_io.Q4DType.i8, (try rf.require("L0.moe.sh_gate.weight")).dtype);
                 try testing.expectEqual(qwen4.rfrt_io.Q4DType.i8, (try rf.require("L0.gdn.qkv.weight")).dtype);
@@ -1255,36 +1256,46 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                 try testing.expect(rf.find("mtp.L0.moe.exp_down.weight") == null);
             }
 
-            // Clear FLAG_Q4_MOE_HINT4L + recompute SHA-256 trailer -> MUST fail cleanly!
+            // Obsolete dtype tag 5 (`u4_nf4`) MUST fail cleanly with ObsoleteCheckpointRequiresReconvert!
+            try testing.expectError(
+                error.ObsoleteCheckpointRequiresReconvert,
+                qwen4.rfrt_io.Q4DType.fromTag(5),
+            );
+
+            // Set obsolete HINT4L flag bit (1 << 5) + recompute SHA-256 trailer -> MUST fail cleanly!
             const raw = try dir.readFileAlloc(io, tmp_path, allocator, .limited(64 * 1024 * 1024));
             defer allocator.free(raw);
             const orig_flags = std.mem.readInt(u32, raw[8..12], .little);
-            std.mem.writeInt(u32, raw[8..12], orig_flags & ~qwen4.rfrt_io.FLAG_Q4_MOE_HINT4L, .little);
             const t_count = std.mem.readInt(u64, raw[64..72], .little);
             const table_end: usize = qwen4.rfrt_io.Q4_HEADER_BYTES + @as(usize, @intCast(t_count)) * qwen4.rfrt_io.Q4_ENTRY_BYTES;
-            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            hasher.update(raw[0..table_end]);
-            var digest: [32]u8 = undefined;
-            hasher.final(&digest);
-            @memcpy(raw[raw.len - 32 ..], &digest);
 
-            const bad_path = "zig-out/test-qwen4-obsolete-h8.rfrt";
-            {
-                var f = try dir.createFile(io, bad_path, .{ .truncate = true });
-                defer f.close(io);
-                try qwen4.rfrt_io.writeExactAt(&f, io, 0, raw);
-            }
+            const bad_path = "zig-out/test-qwen4-obsolete-h4l.rfrt";
             defer dir.deleteFile(io, bad_path) catch {};
 
-            try testing.expectError(
-                error.ObsoleteCheckpointRequiresReconvert,
-                qwen4.Q4RfrtFile.open(allocator, dir, io, bad_path),
-            );
+            for ([_]u32{ orig_flags | (@as(u32, 1) << 5), orig_flags & ~qwen4.rfrt_io.FLAG_Q4_HINT8 }) |bad_flags| {
+                std.mem.writeInt(u32, raw[8..12], bad_flags, .little);
+                var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+                hasher.update(raw[0..table_end]);
+                var digest: [32]u8 = undefined;
+                hasher.final(&digest);
+                @memcpy(raw[raw.len - 32 ..], &digest);
+
+                {
+                    var f = try dir.createFile(io, bad_path, .{ .truncate = true });
+                    defer f.close(io);
+                    try qwen4.rfrt_io.writeExactAt(&f, io, 0, raw);
+                }
+
+                try testing.expectError(
+                    error.ObsoleteCheckpointRequiresReconvert,
+                    qwen4.Q4RfrtFile.open(allocator, dir, io, bad_path),
+                );
+            }
         }
 
-        // Part C: Standalone HINT4L MoE Kernel Parity (D=1024, moe_ff=512, shared_ff=512, E=16, top_k=8)
-        // Exercises `d_blocks=4`, `ff_blocks=2` paired-expert fast paths, 64-bit `unique_masks` at M=8,
-        // W4A8 NAX at M=128, AND non-NAX fallback at M=128!
+        // Part C: Standalone Pure 8-Bit HINT8-B256 MoE Kernel Parity (D=1024, moe_ff=512, shared_ff=512, E=16, top_k=8)
+        // Exercises `d_blocks=4`, `ff_blocks=2` paired-expert fast paths, 64-bit `unique_masks` indirect dedup at M=2/4/8,
+        // W8A8 NAX at M=128, AND non-NAX fallback at M=128!
         {
             const d: usize = 1024;
             const moe_ff: usize = 512;
@@ -1314,13 +1325,13 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             const tmp_g = try allocator.alloc(f32, n_exp * moe_ff * d);
             defer allocator.free(tmp_g);
             randF(rand, tmp_g, 0.08);
-            var h_eg = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, moe_ff, d);
+            var h_eg = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, moe_ff, d);
             defer h_eg.deinit(allocator);
             randF(rand, tmp_g, 0.08);
-            var h_eu = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, moe_ff, d);
+            var h_eu = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, moe_ff, d);
             defer h_eu.deinit(allocator);
             randF(rand, tmp_g, 0.08);
-            var h_ed = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, d, moe_ff);
+            var h_ed = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, d, moe_ff);
             defer h_ed.deinit(allocator);
 
             const tmp_sh = try allocator.alloc(f32, sh_ff * d);
@@ -1336,11 +1347,11 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             defer h_sd.deinit(allocator);
 
             // Upload weights to GPU
-            var m_eg = try qwen4.MetalHint4lWeight.uploadFromHost(&device, &h_eg);
+            var m_eg = try qwen4.MetalHint8Weight.uploadFromHost(&device, &h_eg);
             defer m_eg.deinit();
-            var m_eu = try qwen4.MetalHint4lWeight.uploadFromHost(&device, &h_eu);
+            var m_eu = try qwen4.MetalHint8Weight.uploadFromHost(&device, &h_eu);
             defer m_eu.deinit();
-            var m_ed = try qwen4.MetalHint4lWeight.uploadFromHost(&device, &h_ed);
+            var m_ed = try qwen4.MetalHint8Weight.uploadFromHost(&device, &h_ed);
             defer m_ed.deinit();
             var m_sgu = try qwen4.metal_weights.StackedHint8Bank.uploadFromHost(&device, &.{ &h_sg, &h_su });
             defer m_sgu.deinit();
@@ -1505,18 +1516,18 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                     try int8_k.encodeGemvHint8PreRotatedSwiGlu(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), m, sh_ff, d);
                     enc.memoryBarrier();
                     if (m == 1) {
-                        try q4_k.encodeMoeGateUpSiluH4l(&enc, bs(&b_x_rot), bs(&b_topk_i), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), 1, d, moe_ff, top_k, n_exp);
+                        try q4_k.encodeMoeGateUpSiluH8(&enc, bs(&b_x_rot), bs(&b_topk_i), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), 1, d, moe_ff, top_k, n_exp);
                     } else {
-                        try q4_k.encodeMoeGateUpSiluDedupH4l(&enc, bs(&b_x_rot), bs(&b_exp_off), bs(&b_slots), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), m, d, moe_ff, top_k, n_exp);
+                        try q4_k.encodeMoeGateUpSiluDedupH8(&enc, bs(&b_x_rot), bs(&b_exp_off), bs(&b_slots), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), m, d, moe_ff, top_k, n_exp);
                     }
                     try int8_k.encodeRotateHint8B256(&enc, bs(&b_sh_act), bs(&b_sh_rot), m, sh_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
                     try int8_k.encodeRotateHint8B256(&enc, bs(&b_act), bs(&b_act_rot), m * top_k, moe_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
                     if (m == 1) {
-                        try q4_k.encodeMoeDownInjectH4l(&enc, bs(&b_act_rot), bs(&b_topk_i), bs(&b_topk_w), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sh_rot), bs(&b_sh_gate), m_sd.weightsSlice(), m_sd.scalesSlice(), bs(&b_hc_inj), bs(&b_hyper), d, moe_ff, sh_ff, top_k, n_exp, hc_count);
+                        try q4_k.encodeMoeDownInjectH8(&enc, bs(&b_act_rot), bs(&b_topk_i), bs(&b_topk_w), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sh_rot), bs(&b_sh_gate), m_sd.weightsSlice(), m_sd.scalesSlice(), bs(&b_hc_inj), bs(&b_hyper), d, moe_ff, sh_ff, top_k, n_exp, hc_count);
                     } else {
-                        try q4_k.encodeMoeDownInjectDedupH4l(&enc, bs(&b_act_rot), bs(&b_exp_off), bs(&b_slots), bs(&b_topk_w), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sh_rot), bs(&b_sh_gate), m_sd.weightsSlice(), m_sd.scalesSlice(), bs(&b_hc_inj), bs(&b_hyper), m, d, moe_ff, sh_ff, top_k, n_exp, hc_count);
+                        try q4_k.encodeMoeDownInjectDedupH8(&enc, bs(&b_act_rot), bs(&b_exp_off), bs(&b_slots), bs(&b_topk_w), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sh_rot), bs(&b_sh_gate), m_sd.weightsSlice(), m_sd.scalesSlice(), bs(&b_hc_inj), bs(&b_hyper), m, d, moe_ff, sh_ff, top_k, n_exp, hc_count);
                     }
                 }
                 _ = try cmd.commitAndWait(null, "qwen4_8_moe_smallm");
@@ -1530,7 +1541,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                 try testing.expect(cos_m >= 0.9999);
             }
 
-            // Test M = 128 W4A8 NAX grouped MoE -> cos >= 0.995
+            // Test M = 128 W8A8 NAX grouped MoE -> cos >= 0.995
             if (q4_k.has_nax and int8_k.hasW8A8Nax()) {
                 const hyp_slice = try b_hyper.asSliceMut(f32);
                 @memset(hyp_slice, 0.0);
@@ -1548,25 +1559,25 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                     try q4_k.encodeMoeGatherXI8(&enc, bs(&b_x_i8), bs(&b_x_sc), bs(&b_slots), bs(&b_sx_i8), bs(&b_sx_sc), max_m, d, top_k, n_exp);
                     try int8_k.encodeSiluMulFwhtI8B256(&enc, bs(&b_sh_act), bs(&b_sh_up), bs(&b_sh_i8), bs(&b_sh_sc), max_m, sh_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
-                    try q4_k.encodeMoeGroupedGateUpSiluW4A8Nax(&enc, bs(&b_sx_i8), bs(&b_sx_sc), bs(&b_exp_off), bs(&b_worklist), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
+                    try q4_k.encodeMoeGroupedGateUpSiluW8A8Nax(&enc, bs(&b_sx_i8), bs(&b_sx_sc), bs(&b_exp_off), bs(&b_worklist), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
                     try int8_k.encodeMatmulI8W8A8HadamardB256(&enc, bs(&b_sh_i8), bs(&b_sh_sc), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
                     enc.memoryBarrier();
                     try int8_k.encodeFwhtQuantizeI8B256(&enc, bs(&b_act), bs(&b_sact_i8), bs(&b_sact_sc), max_m * top_k, moe_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
-                    try q4_k.encodeMoeGroupedDownW4A8Nax(&enc, bs(&b_sact_i8), bs(&b_sact_sc), bs(&b_exp_off), bs(&b_worklist), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
+                    try q4_k.encodeMoeGroupedDownW8A8Nax(&enc, bs(&b_sact_i8), bs(&b_sact_sc), bs(&b_exp_off), bs(&b_worklist), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeGatherReduceHcInjectF16(&enc, bs(&b_sdown), bs(&b_s2s), bs(&b_topk_w), bs(&b_sh_down), bs(&b_sh_gate), bs(&b_hc_inj), bs(&b_hyper), max_m, d, top_k, hc_count);
                 }
-                _ = try cmd.commitAndWait(null, "qwen4_8_moe_w4a8_nax");
+                _ = try cmd.commitAndWait(null, "qwen4_8_moe_w8a8_nax");
 
                 const cos_nax = cosineSimilarity(cpu_hyper_ref, hyp_slice);
                 if (cos_nax < 0.995) {
-                    std.debug.print("\n[QWEN4-8 DEBUG] W4A8 NAX M=128 cos={d:.6} diff={d:.6}\n", .{ cos_nax, maxAbsDiff(cpu_hyper_ref, hyp_slice) });
+                    std.debug.print("\n[QWEN4-8 DEBUG] W8A8 NAX M=128 cos={d:.6} diff={d:.6}\n", .{ cos_nax, maxAbsDiff(cpu_hyper_ref, hyp_slice) });
                 }
                 try testing.expect(cos_nax >= 0.995);
             }
 
-            // Test M = 128 non-NAX HINT4L grouped fallback -> cos >= 0.9999
+            // Test M = 128 non-NAX HINT8 grouped fallback -> cos >= 0.9999
             {
                 const hyp_slice = try b_hyper.asSliceMut(f32);
                 @memset(hyp_slice, 0.0);
@@ -1581,17 +1592,17 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                     try q4_k.encodeMoeBucketSort(&enc, bs(&b_topk_i), bs(&b_exp_off), bs(&b_slots), bs(&b_s2s), bs(&b_worklist), max_m, n_exp, top_k);
                     try int8_k.encodeGemvHint8PreRotatedSwiGlu(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), max_m, sh_ff, d);
                     enc.memoryBarrier();
-                    try q4_k.encodeMoeGroupedGateUpSiluH4lFallback(&enc, bs(&b_x_rot), bs(&b_exp_off), bs(&b_slots), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
+                    try q4_k.encodeMoeGroupedGateUpSiluH8Fallback(&enc, bs(&b_x_rot), bs(&b_exp_off), bs(&b_slots), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
                     try int8_k.encodeRotateHint8B256(&enc, bs(&b_sh_act), bs(&b_sh_rot), max_m, sh_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
                     try int8_k.encodeRotateHint8B256(&enc, bs(&b_act), bs(&b_act_rot), max_m * top_k, moe_ff, qwen4.config.HINT8_SEED);
                     try int8_k.encodeGemvHint8PreRotated(&enc, bs(&b_sh_rot), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
                     enc.memoryBarrier();
-                    try q4_k.encodeMoeGroupedDownH4lFallback(&enc, bs(&b_act_rot), bs(&b_exp_off), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
+                    try q4_k.encodeMoeGroupedDownH8Fallback(&enc, bs(&b_act_rot), bs(&b_exp_off), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeGatherReduceHcInjectF16(&enc, bs(&b_sdown), bs(&b_s2s), bs(&b_topk_w), bs(&b_sh_down), bs(&b_sh_gate), bs(&b_hc_inj), bs(&b_hyper), max_m, d, top_k, hc_count);
                 }
-                _ = try cmd.commitAndWait(null, "qwen4_8_moe_h4l_fallback");
+                _ = try cmd.commitAndWait(null, "qwen4_8_moe_h8_fallback");
 
                 const cos_fb = cosineSimilarity(cpu_hyper_ref, hyp_slice);
                 if (cos_fb < 0.9999) {
@@ -1627,7 +1638,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             try testing.expect(cosineSimilarity(cl1, gl1) >= 0.9999);
             try testing.expectEqual(argmaxF32(cl1), argmaxF32(gl1));
 
-            // M=2 verify (specialized dedup_m2_h4l)
+            // M=2 verify (specialized dedup_m2_h8)
             const d2 = [_]u32{ 11, 22 };
             try gpu.snapshotState();
             const vl2 = try gpu.verifyDraftTokens(&d2);
@@ -1639,7 +1650,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             }
             try gpu.restoreStateTo(d2.len);
 
-            // M=4 verify (general dedup_h4l)
+            // M=4 verify (general dedup_h8)
             const d4 = [_]u32{ 33, 44, 55, 66 };
             try gpu.snapshotState();
             const vl4 = try gpu.verifyDraftTokens(&d4);
@@ -1651,7 +1662,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             }
             try gpu.restoreStateTo(d4.len);
 
-            // M=8 verify (general dedup_h4l + W8A8 NAX narrow dense layers)
+            // M=8 verify (general dedup_h8 + W8A8 NAX narrow dense layers)
             const d8 = [_]u32{ 7, 14, 21, 28, 35, 42, 49, 56 };
             try gpu.snapshotState();
             const vl8 = try gpu.verifyDraftTokens(&d8);

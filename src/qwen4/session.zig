@@ -3315,8 +3315,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 3: Routed experts gate+up+SiLU (HINT4L) || rotate shared expert activation concurrently!
-            try self.qwen4_kernels.encodeMoeGateUpSiluH4l(
+            // Wave 3: Routed experts gate+up+SiLU (HINT8) || rotate shared expert activation concurrently!
+            try self.qwen4_kernels.encodeMoeGateUpSiluH8(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
                 BufferSlice.whole(&self.moe_topk_idx),
@@ -3352,8 +3352,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 5: Fused HINT4L routed down + HINT8 shared down + HC inject
-            try self.qwen4_kernels.encodeMoeDownInjectH4l(
+            // Wave 5: Fused HINT8 routed down + HINT8 shared down + HC inject
+            try self.qwen4_kernels.encodeMoeDownInjectH8(
                 enc,
                 BufferSlice.whole(&self.moe_act_rot),
                 BufferSlice.whole(&self.moe_topk_idx),
@@ -3421,8 +3421,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 3: Deduplicated HINT4L routed gate+up+SiLU || rotate shared expert activation concurrently!
-            try self.qwen4_kernels.encodeMoeGateUpSiluDedupH4l(
+            // Wave 3: Deduplicated HINT8 routed gate+up+SiLU || rotate shared expert activation concurrently!
+            try self.qwen4_kernels.encodeMoeGateUpSiluDedupH8(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
                 BufferSlice.whole(&self.moe_exp_offsets),
@@ -3459,7 +3459,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            try self.qwen4_kernels.encodeMoeDownInjectDedupH4l(
+            try self.qwen4_kernels.encodeMoeDownInjectDedupH8(
                 enc,
                 BufferSlice.whole(&self.moe_act_rot),
                 BufferSlice.whole(&self.moe_exp_offsets),
@@ -3485,7 +3485,7 @@ pub const Qwen4MetalSession = struct {
             return;
         }
 
-        // Prefill MoE (M >= 9): native int8xint8->int32 W4A8 NAX Grouped MoE on Apple10+, or HINT4L fallback
+        // Prefill MoE (M >= 9): native int8xint8->int32 W8A8 NAX Grouped MoE on Apple10+, or HINT8 fallback
         if (self.qwen4_kernels.has_nax and self.int8_kernels.hasW8A8Nax()) {
             try self.int8_kernels.encodeFwhtQuantizeI8B256(
                 enc,
@@ -3568,8 +3568,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Worklist-balanced Grouped W4A8 NAX routed gate+up+SiLU (single cT!) || W8A8 NAX shared expert down
-            try self.qwen4_kernels.encodeMoeGroupedGateUpSiluW4A8Nax(
+            // Worklist-balanced Grouped W8A8 NAX routed gate+up+SiLU (single cT!) || W8A8 NAX shared expert down
+            try self.qwen4_kernels.encodeMoeGroupedGateUpSiluW8A8Nax(
                 enc,
                 BufferSlice.whole(&self.moe_sorted_x_i8),
                 BufferSlice.whole(&self.moe_sorted_x_scales),
@@ -3612,8 +3612,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Worklist-balanced Grouped W4A8 NAX routed down -> FP16 `moe_sorted_down`!
-            try self.qwen4_kernels.encodeMoeGroupedDownW4A8Nax(
+            // Worklist-balanced Grouped W8A8 NAX routed down -> FP16 `moe_sorted_down`!
+            try self.qwen4_kernels.encodeMoeGroupedDownW8A8Nax(
                 enc,
                 BufferSlice.whole(&self.moe_sorted_act_i8),
                 BufferSlice.whole(&self.moe_sorted_act_scales),
@@ -3630,7 +3630,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
         } else {
-            // Non-NAX HINT4L grouped prefill fallback
+            // Non-NAX HINT8 grouped prefill fallback
             try self.int8_kernels.encodeRotateHint8B256(enc, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.x_rot_buf), seq_len, d, HINT8_SEED);
             try self.qwen4_kernels.encodeMoeRouter(
                 enc,
@@ -3673,7 +3673,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH4lFallback(
+            try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH8Fallback(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
                 BufferSlice.whole(&self.moe_exp_offsets),
@@ -3720,7 +3720,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            try self.qwen4_kernels.encodeMoeGroupedDownH4lFallback(
+            try self.qwen4_kernels.encodeMoeGroupedDownH8Fallback(
                 enc,
                 BufferSlice.whole(&self.moe_act_rot),
                 BufferSlice.whole(&self.moe_exp_offsets),

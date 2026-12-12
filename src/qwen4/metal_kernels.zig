@@ -293,8 +293,6 @@ pub const Qwen4KernelLib = struct {
     library: Library,
     a8g64_to_hint8_b256: Pipeline,
     bf16_to_hint8_b256: Pipeline,
-    a8g64_to_hint4l_b256: Pipeline,
-    bf16_to_hint4l_b256: Pipeline,
     embed_tile_a8g64: Pipeline,
     embed_tile_multimodal_a8g64: Pipeline,
     group_rmsnorm_bf16: Pipeline,
@@ -343,19 +341,19 @@ pub const Qwen4KernelLib = struct {
     moe_router_proj_bf16_nax: ?Pipeline,
     moe_router_topk_select: Pipeline,
     moe_router_topk_dedup_smallm: Pipeline,
-    moe_gate_up_silu_h4l: Pipeline,
-    moe_down_inject_h4l: Pipeline,
-    moe_gate_up_silu_single_h4l: Pipeline,
-    moe_gate_up_silu_dedup_h4l: Pipeline,
-    moe_gate_up_silu_dedup_m2_h4l: Pipeline,
-    moe_down_inject_dedup_h4l: Pipeline,
-    moe_down_inject_dedup_m2_h4l: Pipeline,
+    moe_gate_up_silu_h8: Pipeline,
+    moe_down_inject_h8: Pipeline,
+    moe_gate_up_silu_single_h8: Pipeline,
+    moe_gate_up_silu_dedup_h8: Pipeline,
+    moe_gate_up_silu_dedup_m2_h8: Pipeline,
+    moe_down_inject_dedup_h8: Pipeline,
+    moe_down_inject_dedup_m2_h8: Pipeline,
     moe_bucket_sort: Pipeline,
     moe_gather_x_i8: Pipeline,
-    moe_grouped_gate_up_silu_w4a8_nax: ?Pipeline,
-    moe_grouped_down_w4a8_nax: ?Pipeline,
-    moe_grouped_gate_up_silu_h4l: Pipeline,
-    moe_grouped_down_h4l: Pipeline,
+    moe_grouped_gate_up_silu_w8a8_nax: ?Pipeline,
+    moe_grouped_down_w8a8_nax: ?Pipeline,
+    moe_grouped_gate_up_silu_h8: Pipeline,
+    moe_grouped_down_h8: Pipeline,
     moe_gather_reduce_hc_inject_f16: Pipeline,
     qsa_prep_q_bf16: Pipeline,
     qsa_prep_k_bf16: Pipeline,
@@ -383,10 +381,6 @@ pub const Qwen4KernelLib = struct {
         errdefer a8g64_to_hint8.deinit();
         var bf16_to_hint8 = try Pipeline.init(device, &library, "qwen4_bf16_to_hint8_b256");
         errdefer bf16_to_hint8.deinit();
-        var a8g64_to_hint4l = try Pipeline.init(device, &library, "qwen4_a8g64_to_hint4l_b256");
-        errdefer a8g64_to_hint4l.deinit();
-        var bf16_to_hint4l = try Pipeline.init(device, &library, "qwen4_bf16_to_hint4l_b256");
-        errdefer bf16_to_hint4l.deinit();
         var embed_tile = try Pipeline.init(device, &library, "qwen4_embed_tile_a8g64");
         errdefer embed_tile.deinit();
         var embed_tile_mm = try Pipeline.init(device, &library, "qwen4_embed_tile_multimodal_a8g64");
@@ -493,19 +487,19 @@ pub const Qwen4KernelLib = struct {
         errdefer moe_rt.deinit();
         var moe_rt_dedup = try Pipeline.init(device, &library, "qwen4_moe_router_topk_dedup_smallm");
         errdefer moe_rt_dedup.deinit();
-        var moe_gu = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_h4l");
+        var moe_gu = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_h8");
         errdefer moe_gu.deinit();
-        var moe_di = try Pipeline.init(device, &library, "qwen4_moe_down_inject_h4l");
+        var moe_di = try Pipeline.init(device, &library, "qwen4_moe_down_inject_h8");
         errdefer moe_di.deinit();
-        var moe_gu_single = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_single_h4l");
+        var moe_gu_single = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_single_h8");
         errdefer moe_gu_single.deinit();
-        var moe_gu_dedup = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_h4l");
+        var moe_gu_dedup = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_h8");
         errdefer moe_gu_dedup.deinit();
-        var moe_gu_dedup_m2 = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_m2_h4l");
+        var moe_gu_dedup_m2 = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_m2_h8");
         errdefer moe_gu_dedup_m2.deinit();
-        var moe_di_dedup = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_h4l");
+        var moe_di_dedup = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_h8");
         errdefer moe_di_dedup.deinit();
-        var moe_di_dedup_m2 = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_m2_h4l");
+        var moe_di_dedup_m2 = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_m2_h8");
         errdefer moe_di_dedup_m2.deinit();
         var moe_bs = try Pipeline.init(device, &library, "qwen4_moe_bucket_sort");
         errdefer moe_bs.deinit();
@@ -513,19 +507,19 @@ pub const Qwen4KernelLib = struct {
         errdefer moe_gx.deinit();
 
         var moe_grp_gu_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_w4a8_nax") catch null
+            Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_w8a8_nax") catch null
         else
             null;
         errdefer if (moe_grp_gu_nax) |*p| p.deinit();
         var moe_grp_dn_nax: ?Pipeline = if (supports_nax)
-            Pipeline.init(device, &library, "qwen4_moe_grouped_down_w4a8_nax") catch null
+            Pipeline.init(device, &library, "qwen4_moe_grouped_down_w8a8_nax") catch null
         else
             null;
         errdefer if (moe_grp_dn_nax) |*p| p.deinit();
 
-        var moe_grp_gu = try Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_h4l");
+        var moe_grp_gu = try Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_h8");
         errdefer moe_grp_gu.deinit();
-        var moe_grp_dn = try Pipeline.init(device, &library, "qwen4_moe_grouped_down_h4l");
+        var moe_grp_dn = try Pipeline.init(device, &library, "qwen4_moe_grouped_down_h8");
         errdefer moe_grp_dn.deinit();
         var moe_gr_inj = try Pipeline.init(device, &library, "qwen4_moe_gather_reduce_hc_inject_f16");
         errdefer moe_gr_inj.deinit();
@@ -575,8 +569,6 @@ pub const Qwen4KernelLib = struct {
             .library = library,
             .a8g64_to_hint8_b256 = a8g64_to_hint8,
             .bf16_to_hint8_b256 = bf16_to_hint8,
-            .a8g64_to_hint4l_b256 = a8g64_to_hint4l,
-            .bf16_to_hint4l_b256 = bf16_to_hint4l,
             .embed_tile_a8g64 = embed_tile,
             .embed_tile_multimodal_a8g64 = embed_tile_mm,
             .group_rmsnorm_bf16 = group_rms,
@@ -625,19 +617,19 @@ pub const Qwen4KernelLib = struct {
             .moe_router_proj_bf16_nax = moe_rp_nax,
             .moe_router_topk_select = moe_rt,
             .moe_router_topk_dedup_smallm = moe_rt_dedup,
-            .moe_gate_up_silu_h4l = moe_gu,
-            .moe_down_inject_h4l = moe_di,
-            .moe_gate_up_silu_single_h4l = moe_gu_single,
-            .moe_gate_up_silu_dedup_h4l = moe_gu_dedup,
-            .moe_gate_up_silu_dedup_m2_h4l = moe_gu_dedup_m2,
-            .moe_down_inject_dedup_h4l = moe_di_dedup,
-            .moe_down_inject_dedup_m2_h4l = moe_di_dedup_m2,
+            .moe_gate_up_silu_h8 = moe_gu,
+            .moe_down_inject_h8 = moe_di,
+            .moe_gate_up_silu_single_h8 = moe_gu_single,
+            .moe_gate_up_silu_dedup_h8 = moe_gu_dedup,
+            .moe_gate_up_silu_dedup_m2_h8 = moe_gu_dedup_m2,
+            .moe_down_inject_dedup_h8 = moe_di_dedup,
+            .moe_down_inject_dedup_m2_h8 = moe_di_dedup_m2,
             .moe_bucket_sort = moe_bs,
             .moe_gather_x_i8 = moe_gx,
-            .moe_grouped_gate_up_silu_w4a8_nax = moe_grp_gu_nax,
-            .moe_grouped_down_w4a8_nax = moe_grp_dn_nax,
-            .moe_grouped_gate_up_silu_h4l = moe_grp_gu,
-            .moe_grouped_down_h4l = moe_grp_dn,
+            .moe_grouped_gate_up_silu_w8a8_nax = moe_grp_gu_nax,
+            .moe_grouped_down_w8a8_nax = moe_grp_dn_nax,
+            .moe_grouped_gate_up_silu_h8 = moe_grp_gu,
+            .moe_grouped_down_h8 = moe_grp_dn,
             .moe_gather_reduce_hc_inject_f16 = moe_gr_inj,
             .qsa_prep_q_bf16 = qsa_pq,
             .qsa_prep_k_bf16 = qsa_pk,
@@ -677,19 +669,19 @@ pub const Qwen4KernelLib = struct {
         self.qsa_prep_k_bf16.deinit();
         self.qsa_prep_q_bf16.deinit();
         self.moe_gather_reduce_hc_inject_f16.deinit();
-        self.moe_grouped_down_h4l.deinit();
-        self.moe_grouped_gate_up_silu_h4l.deinit();
-        if (self.moe_grouped_down_w4a8_nax) |*p| p.deinit();
-        if (self.moe_grouped_gate_up_silu_w4a8_nax) |*p| p.deinit();
+        self.moe_grouped_down_h8.deinit();
+        self.moe_grouped_gate_up_silu_h8.deinit();
+        if (self.moe_grouped_down_w8a8_nax) |*p| p.deinit();
+        if (self.moe_grouped_gate_up_silu_w8a8_nax) |*p| p.deinit();
         self.moe_gather_x_i8.deinit();
         self.moe_bucket_sort.deinit();
-        self.moe_down_inject_dedup_m2_h4l.deinit();
-        self.moe_down_inject_dedup_h4l.deinit();
-        self.moe_gate_up_silu_dedup_m2_h4l.deinit();
-        self.moe_gate_up_silu_dedup_h4l.deinit();
-        self.moe_gate_up_silu_single_h4l.deinit();
-        self.moe_down_inject_h4l.deinit();
-        self.moe_gate_up_silu_h4l.deinit();
+        self.moe_down_inject_dedup_m2_h8.deinit();
+        self.moe_down_inject_dedup_h8.deinit();
+        self.moe_gate_up_silu_dedup_m2_h8.deinit();
+        self.moe_gate_up_silu_dedup_h8.deinit();
+        self.moe_gate_up_silu_single_h8.deinit();
+        self.moe_down_inject_h8.deinit();
+        self.moe_gate_up_silu_h8.deinit();
         self.moe_router_topk_dedup_smallm.deinit();
         self.moe_router_topk_select.deinit();
         if (self.moe_router_proj_bf16_nax) |*p| p.deinit();
@@ -738,8 +730,6 @@ pub const Qwen4KernelLib = struct {
         self.group_rmsnorm_bf16.deinit();
         self.embed_tile_multimodal_a8g64.deinit();
         self.embed_tile_a8g64.deinit();
-        self.bf16_to_hint4l_b256.deinit();
-        self.a8g64_to_hint4l_b256.deinit();
         self.bf16_to_hint8_b256.deinit();
         self.a8g64_to_hint8_b256.deinit();
         self.library.deinit();
@@ -798,66 +788,6 @@ pub const Qwen4KernelLib = struct {
         };
         try enc.dispatchThreadgroups(
             &self.bf16_to_hint8_b256,
-            .{ @intCast(num_blocks), @intCast((total_rows + 3) / 4), 1 },
-            .{ 128, 1, 1 },
-            &.{ src_bf16.binding(0), dst_w.binding(1), dst_s.binding(2) },
-            &.{BytesBinding.fromValue(ConvertHint8Params, &params, 3)},
-        );
-    }
-
-    pub fn encodeConvertA8G64ToHint4l(
-        self: *const Qwen4KernelLib,
-        enc: *ComputeEncoder,
-        src_w: BufferSlice,
-        src_s: BufferSlice,
-        src_b: BufferSlice,
-        dst_w: BufferSlice,
-        dst_s: BufferSlice,
-        num_experts: usize,
-        rows_per_expert: usize,
-        cols: usize,
-    ) MetalError!void {
-        const total_rows = num_experts * rows_per_expert;
-        const num_blocks = cols / config_mod.HINT8_BLOCK_SIZE;
-        const params = ConvertHint8Params{
-            .num_experts = @intCast(num_experts),
-            .rows_per_expert = @intCast(rows_per_expert),
-            .cols = @intCast(cols),
-            .num_blocks = @intCast(num_blocks),
-            .groups = @intCast(cols / config_mod.AFFINE_GROUP_SIZE),
-            .seed = config_mod.HINT8_SEED,
-        };
-        try enc.dispatchThreadgroups(
-            &self.a8g64_to_hint4l_b256,
-            .{ @intCast(num_blocks), @intCast((total_rows + 3) / 4), 1 },
-            .{ 128, 1, 1 },
-            &.{ src_w.binding(0), src_s.binding(1), src_b.binding(2), dst_w.binding(3), dst_s.binding(4) },
-            &.{BytesBinding.fromValue(ConvertHint8Params, &params, 5)},
-        );
-    }
-
-    pub fn encodeConvertBf16ToHint4l(
-        self: *const Qwen4KernelLib,
-        enc: *ComputeEncoder,
-        src_bf16: BufferSlice,
-        dst_w: BufferSlice,
-        dst_s: BufferSlice,
-        num_experts: usize,
-        rows_per_expert: usize,
-        cols: usize,
-    ) MetalError!void {
-        const total_rows = num_experts * rows_per_expert;
-        const num_blocks = cols / config_mod.HINT8_BLOCK_SIZE;
-        const params = ConvertHint8Params{
-            .num_experts = @intCast(num_experts),
-            .rows_per_expert = @intCast(rows_per_expert),
-            .cols = @intCast(cols),
-            .num_blocks = @intCast(num_blocks),
-            .groups = @intCast(cols / config_mod.AFFINE_GROUP_SIZE),
-            .seed = config_mod.HINT8_SEED,
-        };
-        try enc.dispatchThreadgroups(
-            &self.bf16_to_hint4l_b256,
             .{ @intCast(num_blocks), @intCast((total_rows + 3) / 4), 1 },
             .{ 128, 1, 1 },
             &.{ src_bf16.binding(0), dst_w.binding(1), dst_s.binding(2) },
@@ -2313,7 +2243,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeGateUpSiluH4l(
+    pub fn encodeMoeGateUpSiluH8(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         x_rot: BufferSlice,
@@ -2341,7 +2271,7 @@ pub const Qwen4KernelLib = struct {
             .sh_ff_blocks = 0,
         };
         try enc.dispatchThreadgroups(
-            &self.moe_gate_up_silu_h4l,
+            &self.moe_gate_up_silu_h8,
             .{ @intCast((moe_ff + 7) / 8), @intCast(top_k), @intCast(m) },
             .{ 128, 1, 1 },
             &.{
@@ -2357,7 +2287,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeDownInjectH4l(
+    pub fn encodeMoeDownInjectH8(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         moe_act_rot: BufferSlice,
@@ -2391,7 +2321,7 @@ pub const Qwen4KernelLib = struct {
             .hc_count = @intCast(hc_count),
         };
         try enc.dispatchThreadgroups(
-            &self.moe_down_inject_h4l,
+            &self.moe_down_inject_h8,
             .{ @intCast((d + 7) / 8), 1, 1 },
             .{ 128, 1, 1 },
             &.{
@@ -2411,7 +2341,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeGateUpSiluDedupH4l(
+    pub fn encodeMoeGateUpSiluDedupH8(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         x_rot: BufferSlice,
@@ -2441,7 +2371,7 @@ pub const Qwen4KernelLib = struct {
         };
         if (m == 2) {
             try enc.dispatchThreadgroupsIndirect(
-                &self.moe_gate_up_silu_dedup_m2_h4l,
+                &self.moe_gate_up_silu_dedup_m2_h8,
                 unique_meta.buffer,
                 unique_meta.offset + 148 * @sizeOf(u32),
                 .{ 128, 1, 1 },
@@ -2459,9 +2389,9 @@ pub const Qwen4KernelLib = struct {
             );
             return;
         }
-        // Dispatch ultra-lean 2-row/SG single-slot (~80% of experts, ~32 regs!) CONCURRENTLY with multi-slot!
+        // Dispatch ultra-lean 2-row/SG single-slot (~80% of experts) CONCURRENTLY with multi-slot!
         try enc.dispatchThreadgroupsIndirect(
-            &self.moe_gate_up_silu_single_h4l,
+            &self.moe_gate_up_silu_single_h8,
             unique_meta.buffer,
             unique_meta.offset + 140 * @sizeOf(u32),
             .{ 128, 1, 1 },
@@ -2477,7 +2407,7 @@ pub const Qwen4KernelLib = struct {
             &.{BytesBinding.fromValue(MoeExpertParams, &params, 7)},
         );
         try enc.dispatchThreadgroupsIndirect(
-            &self.moe_gate_up_silu_dedup_h4l,
+            &self.moe_gate_up_silu_dedup_h8,
             unique_meta.buffer,
             unique_meta.offset + 144 * @sizeOf(u32),
             .{ 128, 1, 1 },
@@ -2495,7 +2425,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeDownInjectDedupH4l(
+    pub fn encodeMoeDownInjectDedupH8(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         moe_act_rot: BufferSlice,
@@ -2531,7 +2461,7 @@ pub const Qwen4KernelLib = struct {
             .hc_count = @intCast(hc_count),
         };
         const is_m2 = (m == 2);
-        const pipe = if (is_m2) &self.moe_down_inject_dedup_m2_h4l else &self.moe_down_inject_dedup_h4l;
+        const pipe = if (is_m2) &self.moe_down_inject_dedup_m2_h8 else &self.moe_down_inject_dedup_h8;
         const grid_x: u64 = if (is_m2) @intCast((d + 7) / 8) else @intCast((d + 3) / 4);
         try enc.dispatchThreadgroups(
             pipe,
@@ -2623,7 +2553,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeGroupedGateUpSiluW4A8Nax(
+    pub fn encodeMoeGroupedGateUpSiluW8A8Nax(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         sorted_x_i8: BufferSlice,
@@ -2641,7 +2571,7 @@ pub const Qwen4KernelLib = struct {
         top_k: usize,
         num_experts: usize,
     ) MetalError!void {
-        const pipe = &(self.moe_grouped_gate_up_silu_w4a8_nax orelse return error.Metal4Unavailable);
+        const pipe = &(self.moe_grouped_gate_up_silu_w8a8_nax orelse return error.Metal4Unavailable);
         const params = MoeExpertParams{
             .m = @intCast(m),
             .d = @intCast(d),
@@ -2673,7 +2603,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeGroupedDownW4A8Nax(
+    pub fn encodeMoeGroupedDownW8A8Nax(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         sorted_act_i8: BufferSlice,
@@ -2689,7 +2619,7 @@ pub const Qwen4KernelLib = struct {
         top_k: usize,
         num_experts: usize,
     ) MetalError!void {
-        const pipe = &(self.moe_grouped_down_w4a8_nax orelse return error.Metal4Unavailable);
+        const pipe = &(self.moe_grouped_down_w8a8_nax orelse return error.Metal4Unavailable);
         const params = MoeExpertParams{
             .m = @intCast(m),
             .d = @intCast(d),
@@ -2719,7 +2649,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeGroupedGateUpSiluH4lFallback(
+    pub fn encodeMoeGroupedGateUpSiluH8Fallback(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         x_rot: BufferSlice,
@@ -2748,7 +2678,7 @@ pub const Qwen4KernelLib = struct {
             .sh_ff_blocks = 0,
         };
         try enc.dispatchThreadgroups(
-            &self.moe_grouped_gate_up_silu_h4l,
+            &self.moe_grouped_gate_up_silu_h8,
             .{ @intCast((moe_ff + 3) / 4), @intCast(num_experts), 1 },
             .{ 128, 1, 1 },
             &.{
@@ -2765,7 +2695,7 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
-    pub fn encodeMoeGroupedDownH4lFallback(
+    pub fn encodeMoeGroupedDownH8Fallback(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         sorted_act_rot: BufferSlice,
@@ -2791,7 +2721,7 @@ pub const Qwen4KernelLib = struct {
             .sh_ff_blocks = 0,
         };
         try enc.dispatchThreadgroups(
-            &self.moe_grouped_down_h4l,
+            &self.moe_grouped_down_h8,
             .{ @intCast((d + 3) / 4), @intCast(num_experts), 1 },
             .{ 128, 1, 1 },
             &.{

@@ -309,7 +309,7 @@ pub const Qwen4ServeEngine = struct {
 
     pub fn quantName(self: *const Qwen4ServeEngine) []const u8 {
         _ = self;
-        return "hint8+hint4l-moe";
+        return "hint8";
     }
 
     pub fn kvQuantName(self: *const Qwen4ServeEngine) []const u8 {
