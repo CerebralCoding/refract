@@ -298,6 +298,38 @@ pub const ComputeEncoder = struct {
     }
 };
 
+pub const BlitEncoder = struct {
+    cmd: *CommandBuffer,
+    handle: c.BlitEncoderHandle,
+
+    pub fn copy(
+        self: *BlitEncoder,
+        src: *const Buffer,
+        src_offset: u64,
+        dst: *const Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) MetalError!void {
+        if (self.handle == null) return error.CommandEncoderCreationFailed;
+        if (size == 0) return error.InvalidTransferRange;
+        if (src.handle == null or dst.handle == null) return error.InvalidBufferBinding;
+        const src_end = std.math.add(u64, src_offset, size) catch return error.InvalidTransferRange;
+        const dst_end = std.math.add(u64, dst_offset, size) catch return error.InvalidTransferRange;
+        if (src_end > src.logical_bytes or dst_end > dst.logical_bytes) {
+            return error.InvalidTransferRange;
+        }
+        if (!c.refract_metal_blit_copy(self.handle, src.handle, src_offset, dst.handle, dst_offset, size)) {
+            return error.CommandEncoderCreationFailed;
+        }
+    }
+
+    pub fn end(self: *BlitEncoder) void {
+        if (self.handle == null) return;
+        c.refract_metal_blit_end(self.handle);
+        self.handle = null;
+    }
+};
+
 pub const CommandBuffer = struct {
     device: *Device,
     handle: c.CommandBufferHandle,
@@ -347,6 +379,15 @@ pub const CommandBuffer = struct {
             .cmd = self,
             .handle = enc,
             .is_concurrent = true,
+        };
+    }
+
+    pub fn beginBlitEncoder(self: *CommandBuffer) MetalError!BlitEncoder {
+        const enc = c.refract_metal_cmd_begin_blit(self.handle) orelse
+            return error.CommandEncoderCreationFailed;
+        return .{
+            .cmd = self,
+            .handle = enc,
         };
     }
 

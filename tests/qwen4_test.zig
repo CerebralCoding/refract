@@ -2662,3 +2662,145 @@ test "QWEN4-13: 2-deep async pipelined multi-chunk prefill parity vs single-chun
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-14: Single-encoder BlitEncoder batching, DEFAULT_PREFILL_CHUNK=4096, and 3-CB PLE overlap parity (ple_layer_idx=1 & 0, 0 leaks)" {
+    const allocator = testing.allocator;
+    try testing.expectEqual(@as(usize, 4096), qwen4.session.DEFAULT_PREFILL_CHUNK);
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    // 1. Single-encoder BlitEncoder batching across 61 buffers (matches 30 GDN conv + 30 SSM + 1 PLE conv)
+    {
+        const n_bufs: usize = 61;
+        const elem_count: usize = 256;
+        const byte_len: usize = elem_count * @sizeOf(u32);
+        var srcs: [n_bufs]metal.Buffer = undefined;
+        var dsts: [n_bufs]metal.Buffer = undefined;
+        var built: usize = 0;
+        defer {
+            for (0..built) |i| {
+                dsts[i].deinit();
+                srcs[i].deinit();
+            }
+        }
+        for (0..n_bufs) |i| {
+            srcs[i] = try device.allocShared(byte_len);
+            errdefer srcs[i].deinit();
+            dsts[i] = try device.allocShared(byte_len);
+            built += 1;
+            const s = try srcs[i].asSliceMut(u32);
+            const d = try dsts[i].asSliceMut(u32);
+            for (0..elem_count) |j| {
+                s[j] = @intCast((i + 1) * 1009 + j * 17);
+                d[j] = 0;
+            }
+        }
+
+        var cmd = try device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            for (0..n_bufs) |i| {
+                try blit.copy(&srcs[i], 0, &dsts[i], 0, byte_len);
+            }
+            blit.end();
+        }
+        _ = try cmd.commitAndWait(null, "test_single_encoder_blit_61");
+
+        for (0..n_bufs) |i| {
+            const s = try srcs[i].asSliceConst(u32);
+            const d = try dsts[i].asSliceConst(u32);
+            try testing.expectEqualSlices(u32, s, d);
+        }
+    }
+
+    // 2. 8-layer Qwen4 (`num_hidden_layers > 6`) verifying 3-CB decode/greedy/verify + CB1 PLE overlap
+    //    for `ple_layer_idx = 1` AND non-overlapped fallback for `ple_layer_idx = 0`, plus `max_prefill_chunk = 4096`.
+    const ple_indices = [_]usize{ 1, 0 };
+    for (ple_indices) |ple_idx| {
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 8, 4);
+        var cfg = try makeTinyQwen4Config(allocator);
+        allocator.free(cfg.layer_types);
+        cfg.num_hidden_layers = 8;
+        cfg.layer_types = lts;
+        cfg.ple_layer_idx = ple_idx;
+        cfg.has_vision = false;
+        defer cfg.deinit();
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0xCB14_0001 + @as(u64, ple_idx));
+        defer host.deinit();
+        var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw.deinit();
+
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        var cpu_sess = try qwen4.Qwen4CpuSession.init(allocator, &host, 64);
+        defer cpu_sess.deinit();
+
+        // Exercise default `max_prefill_chunk = DEFAULT_PREFILL_CHUNK (4096)` + tap buffer allocation on ple_idx=1.
+        var gpu_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 64,
+            .max_prefill_chunk = if (ple_idx == 1) qwen4.session.DEFAULT_PREFILL_CHUNK else 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer gpu_sess.deinit();
+        if (ple_idx == 1) {
+            try gpu_sess.setHiddenTapLayers(&.{ 1, 3, 5, 7 });
+        }
+
+        const prompt = [_]u32{ 5, 19, 42, 7, 101, 33, 64, 12 };
+        const cpu_p = try cpu_sess.prefill(&prompt);
+        const gpu_p = try gpu_sess.prefill(&prompt);
+        try testing.expect(cosineSimilarity(cpu_p, gpu_p) >= 0.9999);
+        try testing.expectEqual(argmaxF32(cpu_p), argmaxF32(gpu_p));
+
+        // M=1 `decodeStep` (3-CB with overlapped PLE when `ple_idx == 1`)
+        const cpu_d1 = try cpu_sess.decodeStep(23);
+        const gpu_d1 = try gpu_sess.decodeStep(23);
+        try testing.expect(cosineSimilarity(cpu_d1, gpu_d1) >= 0.9999);
+        try testing.expectEqual(argmaxF32(cpu_d1), argmaxF32(gpu_d1));
+
+        // M=1 `decodeStepGreedy` (3-CB greedy path with overlapped PLE when `ple_idx == 1`)
+        const cpu_d2 = try cpu_sess.decodeStep(77);
+        const gpu_g2 = try gpu_sess.decodeStepGreedy(77);
+        try testing.expectEqual(argmaxF32(cpu_d2), gpu_g2);
+
+        // M=4 `verifyDraftTokens` -> partial accept `restoreStateTo(2)` -> follow-up `decodeStep`
+        // (exercises deferred GDN/PLE pending replay inside CB1 + overlapped PLE lookup!)
+        const verify_toks = [_]u32{ 11, 29, 88, 3 };
+        try gpu_sess.snapshotState();
+        const gpu_v = try gpu_sess.verifyDraftTokens(&verify_toks);
+        const v_size = cfg.vocab_size;
+        for (verify_toks[0..2], 0..) |vt, vi| {
+            const cpu_vi = try cpu_sess.decodeStep(vt);
+            const gpu_vi = gpu_v[vi * v_size ..][0..v_size];
+            try testing.expect(cosineSimilarity(cpu_vi, gpu_vi) >= 0.9999);
+            try testing.expectEqual(argmaxF32(cpu_vi), argmaxF32(gpu_vi));
+        }
+        try gpu_sess.restoreStateTo(2);
+
+        const cpu_after = try cpu_sess.decodeStep(51);
+        const gpu_after = try gpu_sess.decodeStep(51);
+        try testing.expect(cosineSimilarity(cpu_after, gpu_after) >= 0.9999);
+        try testing.expectEqual(argmaxF32(cpu_after), argmaxF32(gpu_after));
+
+        // Prefix checkpoint save/restore via single-encoder BlitEncoder
+        try gpu_sess.savePrefixCheckpoint(0);
+        _ = try gpu_sess.decodeStep(90);
+        try gpu_sess.restorePrefixCheckpoint(0);
+        const cpu_post_ckpt = try cpu_sess.decodeStep(63);
+        const gpu_post_ckpt = try gpu_sess.decodeStep(63);
+        try testing.expect(cosineSimilarity(cpu_post_ckpt, gpu_post_ckpt) >= 0.9999);
+        try testing.expectEqual(argmaxF32(cpu_post_ckpt), argmaxF32(gpu_post_ckpt));
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

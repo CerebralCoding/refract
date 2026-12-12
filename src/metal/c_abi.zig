@@ -5,6 +5,7 @@ pub const LibraryHandle = ?*anyopaque;
 pub const PipelineHandle = ?*anyopaque;
 pub const CommandBufferHandle = ?*anyopaque;
 pub const ComputeEncoderHandle = ?*anyopaque;
+pub const BlitEncoderHandle = ?*anyopaque;
 
 pub const StorageMode = enum(c_int) {
     shared = 0,
@@ -165,6 +166,17 @@ pub extern "c" fn refract_metal_compute_dispatch_threadgroups_indirect(
     bytes_count: usize,
 ) void;
 pub extern "c" fn refract_metal_compute_end(encoder: ComputeEncoderHandle) void;
+
+pub extern "c" fn refract_metal_cmd_begin_blit(cmd: CommandBufferHandle) BlitEncoderHandle;
+pub extern "c" fn refract_metal_blit_copy(
+    encoder: BlitEncoderHandle,
+    src: BufferHandle,
+    src_offset: u64,
+    dst: BufferHandle,
+    dst_offset: u64,
+    size: u64,
+) bool;
+pub extern "c" fn refract_metal_blit_end(encoder: BlitEncoderHandle) void;
 
 pub extern "c" fn refract_metal_cmd_encode_blit_copy(
     cmd: CommandBufferHandle,

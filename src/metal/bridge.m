@@ -526,6 +526,71 @@ void refract_metal_compute_end(RefractMetalComputeEncoder encoder) {
     }
 }
 
+static void encode_blit_copy_chunks(
+    id<MTLBlitCommandEncoder> blit,
+    id<MTLBuffer> src,
+    uint64_t src_offset,
+    id<MTLBuffer> dst,
+    uint64_t dst_offset,
+    uint64_t size
+) {
+    const uint64_t max_chunk = 256ULL * 1024ULL * 1024ULL;
+    uint64_t copied = 0;
+    while (copied < size) {
+        uint64_t rem = size - copied;
+        uint64_t chunk = rem > max_chunk ? max_chunk : rem;
+        [blit copyFromBuffer:src
+                sourceOffset:(NSUInteger)(src_offset + copied)
+                    toBuffer:dst
+           destinationOffset:(NSUInteger)(dst_offset + copied)
+                        size:(NSUInteger)chunk];
+        copied += chunk;
+    }
+}
+
+RefractMetalBlitEncoder refract_metal_cmd_begin_blit(RefractMetalCommandBuffer cmd) {
+    if (cmd == NULL) {
+        return NULL;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd;
+        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+        if (enc == nil) {
+            return NULL;
+        }
+        return (RefractMetalBlitEncoder)CFBridgingRetain(enc);
+    }
+}
+
+bool refract_metal_blit_copy(
+    RefractMetalBlitEncoder encoder,
+    RefractMetalBuffer src,
+    uint64_t src_offset,
+    RefractMetalBuffer dst,
+    uint64_t dst_offset,
+    uint64_t size
+) {
+    if (encoder == NULL || src == NULL || dst == NULL || size == 0) {
+        return false;
+    }
+    id<MTLBlitCommandEncoder> blit = (__bridge id<MTLBlitCommandEncoder>)encoder;
+    id<MTLBuffer> s = (__bridge id<MTLBuffer>)src;
+    id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
+    encode_blit_copy_chunks(blit, s, src_offset, d, dst_offset, size);
+    return true;
+}
+
+void refract_metal_blit_end(RefractMetalBlitEncoder encoder) {
+    if (encoder == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        id<MTLBlitCommandEncoder> enc =
+            (id<MTLBlitCommandEncoder>)CFBridgingRelease(encoder);
+        [enc endEncoding];
+    }
+}
+
 bool refract_metal_cmd_encode_blit_copy(
     RefractMetalCommandBuffer cmd,
     RefractMetalBuffer src,
@@ -545,18 +610,7 @@ bool refract_metal_cmd_encode_blit_copy(
         if (blit == nil) {
             return false;
         }
-        const uint64_t max_chunk = 256ULL * 1024ULL * 1024ULL;
-        uint64_t copied = 0;
-        while (copied < size) {
-            uint64_t rem = size - copied;
-            uint64_t chunk = rem > max_chunk ? max_chunk : rem;
-            [blit copyFromBuffer:s
-                    sourceOffset:(NSUInteger)(src_offset + copied)
-                        toBuffer:d
-               destinationOffset:(NSUInteger)(dst_offset + copied)
-                            size:(NSUInteger)chunk];
-            copied += chunk;
-        }
+        encode_blit_copy_chunks(blit, s, src_offset, d, dst_offset, size);
         [blit endEncoding];
         return true;
     }

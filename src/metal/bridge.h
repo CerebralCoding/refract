@@ -16,6 +16,7 @@ typedef void *RefractMetalLibrary;
 typedef void *RefractMetalPipeline;
 typedef void *RefractMetalCommandBuffer;
 typedef void *RefractMetalComputeEncoder;
+typedef void *RefractMetalBlitEncoder;
 
 typedef enum RefractMetalStorageMode {
     REFRACT_METAL_STORAGE_SHARED = 0,
@@ -182,6 +183,17 @@ void refract_metal_compute_dispatch_threadgroups_indirect(
     size_t bytes_count
 );
 void refract_metal_compute_end(RefractMetalComputeEncoder encoder);
+
+RefractMetalBlitEncoder refract_metal_cmd_begin_blit(RefractMetalCommandBuffer cmd);
+bool refract_metal_blit_copy(
+    RefractMetalBlitEncoder encoder,
+    RefractMetalBuffer src,
+    uint64_t src_offset,
+    RefractMetalBuffer dst,
+    uint64_t dst_offset,
+    uint64_t size
+);
+void refract_metal_blit_end(RefractMetalBlitEncoder encoder);
 
 bool refract_metal_cmd_encode_blit_copy(
     RefractMetalCommandBuffer cmd,

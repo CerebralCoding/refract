@@ -23,6 +23,7 @@ pub const Pipeline = pipeline.Pipeline;
 pub const CommandQueue = pipeline.CommandQueue;
 pub const CommandBuffer = pipeline.CommandBuffer;
 pub const ComputeEncoder = pipeline.ComputeEncoder;
+pub const BlitEncoder = pipeline.BlitEncoder;
 pub const BufferBinding = pipeline.BufferBinding;
 pub const BytesBinding = pipeline.BytesBinding;
 

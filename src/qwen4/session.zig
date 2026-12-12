@@ -24,7 +24,7 @@ const StackedHint8Bank = metal_weights.StackedHint8Bank;
 const Qwen38KernelLib = qwen38.Qwen38KernelLib;
 const Qwen38FastKernelLib = qwen38.Qwen38FastKernelLib;
 
-pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
+pub const DEFAULT_PREFILL_CHUNK: usize = 4096;
 pub const INITIAL_QSA_KV_CAP: usize = 32768;
 pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
 pub const MAX_TAP_LAYERS: usize = qwen38.dflash2.MAX_DFLASH2_TAPS;
@@ -1173,7 +1173,7 @@ pub const Qwen4MetalSession = struct {
     }
 
     fn copyQsaStatePrefix(
-        cmd: *metal.CommandBuffer,
+        blit: *metal.BlitEncoder,
         cfg: *const Qwen4Config,
         old: *const QsaLayerState,
         new: *const QsaLayerState,
@@ -1191,24 +1191,24 @@ pub const Qwen4MetalSession = struct {
         for (0..cfg.num_key_value_heads) |h| {
             const old_off = @as(u64, h) * old_head_stride;
             const new_off = @as(u64, h) * new_head_stride;
-            try cmd.encodeBlitCopy(&old.k_cache, old_off, &new.k_cache, new_off, row_bytes);
-            try cmd.encodeBlitCopy(&old.v_cache, old_off, &new.v_cache, new_off, row_bytes);
+            try blit.copy(&old.k_cache, old_off, &new.k_cache, new_off, row_bytes);
+            try blit.copy(&old.v_cache, old_off, &new.v_cache, new_off, row_bytes);
             if (old.kv_precision == .i8) {
                 const sc_bytes: u64 = @as(u64, copy_len) * n_kv_groups * @sizeOf(f16);
                 const old_sc_off: u64 = @as(u64, h) * @as(u64, old.padded_seq) * n_kv_groups * @sizeOf(f16);
                 const new_sc_off: u64 = @as(u64, h) * @as(u64, new.padded_seq) * n_kv_groups * @sizeOf(f16);
-                try cmd.encodeBlitCopy(&old.k_scales.?, old_sc_off, &new.k_scales.?, new_sc_off, sc_bytes);
-                try cmd.encodeBlitCopy(&old.v_scales.?, old_sc_off, &new.v_scales.?, new_sc_off, sc_bytes);
+                try blit.copy(&old.k_scales.?, old_sc_off, &new.k_scales.?, new_sc_off, sc_bytes);
+                try blit.copy(&old.v_scales.?, old_sc_off, &new.v_scales.?, new_sc_off, sc_bytes);
             }
         }
 
         const raw_k_bytes: u64 = @as(u64, copy_len) * @as(u64, cfg.indexer_head_dim) * @sizeOf(f16);
-        try cmd.encodeBlitCopy(&old.idx_raw_k, 0, &new.idx_raw_k, 0, raw_k_bytes);
+        try blit.copy(&old.idx_raw_k, 0, &new.idx_raw_k, 0, raw_k_bytes);
 
         const used_blks = copy_len / cfg.indexer_compress_ratio;
         if (used_blks > 0) {
             const blk_k_bytes: u64 = @as(u64, used_blks) * @as(u64, cfg.indexer_head_dim) * @sizeOf(f16);
-            try cmd.encodeBlitCopy(&old.idx_block_k, 0, &new.idx_block_k, 0, blk_k_bytes);
+            try blit.copy(&old.idx_block_k, 0, &new.idx_block_k, 0, blk_k_bytes);
         }
     }
 
@@ -1254,12 +1254,17 @@ pub const Qwen4MetalSession = struct {
         if (live_main_pos > 0) {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
-            var qi: usize = 0;
-            for (self.layer_states) |*st| {
-                if (st.* == .full_attention) {
-                    try copyQsaStatePrefix(&cmd, cfg, &st.full_attention, &new_qsa[qi], live_main_pos);
-                    qi += 1;
+            {
+                var blit = try cmd.beginBlitEncoder();
+                errdefer blit.end();
+                var qi: usize = 0;
+                for (self.layer_states) |*st| {
+                    if (st.* == .full_attention) {
+                        try copyQsaStatePrefix(&blit, cfg, &st.full_attention, &new_qsa[qi], live_main_pos);
+                        qi += 1;
+                    }
                 }
+                blit.end();
             }
             _ = try cmd.commitAndWait(null, "qwen4_grow_qsa_kv");
         }
@@ -1405,19 +1410,27 @@ pub const Qwen4MetalSession = struct {
         const tok_buf = self.curTokBuf();
         const tok_dst = try tok_buf.asSliceMut(u32);
         tok_dst[0] = token_id;
-        if (cfg.has_ple) {
-            const hist_len = cfg.ngram_size - 1;
-            const emb_dst = (try self.curPleEmb().?.asSliceMut(f32))[0..cfg.ple_embed_dim];
-            self.weights.lookupEngramBatch(tok_dst[0..1], self.ple_prev[0..hist_len], emb_dst);
-        }
 
         const main_rope_pos = qwen38.gdn_cpu.effectiveRopePos(self.pos, self.mrope_pos_offset);
         const split_layer: usize = if (cfg.num_hidden_layers > 6) 6 else 0;
+        const overlap_ple_cb1: bool = cfg.has_ple and cfg.ple_layer_idx > 0;
+        if (cfg.has_ple and !overlap_ple_cb1) {
+            const hist_len = cfg.ngram_size - 1;
+            const emb_dst = (try self.curPleEmb().?.asSliceMut(f32))[0..cfg.ple_embed_dim];
+            self.weights.lookupEngramBatch(&.{token_id}, self.ple_prev[0..hist_len], emb_dst);
+        }
 
-        // 2-CB CPU-GPU overlap: commit Layers 0..5 immediately so GPU starts running while CPU encodes Layers 6..39 + LM head!
+        const cb1_end: usize = if (overlap_ple_cb1) cfg.ple_layer_idx else split_layer;
+        const cb2_end: usize = if (overlap_ple_cb1 and split_layer > cfg.ple_layer_idx) split_layer else cb1_end;
+
+        // Multi-CB CPU-GPU overlap:
+        // - CB1 commits deferred replay + embed + Layers 0..cb1_end-1 immediately so GPU starts running.
+        // - When `ple_layer_idx > 0`, CPU runs 20 GB mmap `lookupEngramBatch` while GPU executes CB1!
+        // - CB2 (if `cb2_end > cb1_end`) commits PLE + Layers ple_layer_idx..split_layer-1 so GPU keeps
+        //   running while CPU encodes Layers split_layer..N-1 + hc_mixer + LM head + GPU argmax!
         var cmd1: ?metal.CommandBuffer = null;
         defer if (cmd1) |*c| c.deinit();
-        if (split_layer > 0) {
+        if (cb1_end > 0) {
             var c1 = try self.device.beginCommandBuffer();
             errdefer c1.deinit();
             var enc = try c1.beginComputeEncoderConcurrent();
@@ -1436,7 +1449,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
             self.finishPendingReplayStateSwap();
-            for (0..split_layer) |li| {
+            for (0..cb1_end) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
                     try self.encodePleLayer(&enc, 1, .none, null, false);
                 }
@@ -1459,6 +1472,42 @@ pub const Qwen4MetalSession = struct {
             cmd1 = c1;
         }
 
+        if (overlap_ple_cb1) {
+            const hist_len = cfg.ngram_size - 1;
+            const emb_dst = (try self.curPleEmb().?.asSliceMut(f32))[0..cfg.ple_embed_dim];
+            self.weights.lookupEngramBatch(&.{token_id}, self.ple_prev[0..hist_len], emb_dst);
+        }
+
+        var cmd2: ?metal.CommandBuffer = null;
+        defer if (cmd2) |*c| c.deinit();
+        if (cb2_end > cb1_end) {
+            var c2 = try self.device.beginCommandBuffer();
+            errdefer c2.deinit();
+            var enc = try c2.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            for (cb1_end..cb2_end) |li| {
+                if (cfg.has_ple and li == cfg.ple_layer_idx) {
+                    try self.encodePleLayer(&enc, 1, .none, null, false);
+                }
+                try self.encodeDecoderLayer(
+                    &enc,
+                    &self.weights.layers[li],
+                    &self.layer_states[li],
+                    li,
+                    1,
+                    self.pos,
+                    main_rope_pos,
+                    .{},
+                    null,
+                    .none,
+                    false,
+                );
+            }
+            enc.end();
+            try c2.commit();
+            cmd2 = c2;
+        }
+
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
 
@@ -1466,7 +1515,7 @@ pub const Qwen4MetalSession = struct {
             var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
-            if (split_layer == 0) {
+            if (cb1_end == 0) {
                 try self.encodePendingReplayCompute(&enc);
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
@@ -1483,7 +1532,7 @@ pub const Qwen4MetalSession = struct {
                 self.finishPendingReplayStateSwap();
             }
 
-            for (split_layer..cfg.num_hidden_layers) |li| {
+            for (cb2_end..cfg.num_hidden_layers) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
                     try self.encodePleLayer(&enc, 1, .none, null, false);
                 }
@@ -1840,21 +1889,26 @@ pub const Qwen4MetalSession = struct {
         const ck = &self.prefix_ckpts[slot].?;
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-        var gi: usize = 0;
-        for (self.layer_states) |*st| {
-            if (st.* == .linear_attention) {
-                const g = &st.linear_attention;
-                const cur_c = g.curConv();
-                const cur_s = g.curSsm();
-                try cmd.encodeBlitCopy(cur_c, 0, &ck.saved_conv[gi], 0, cur_c.logical_bytes);
-                try cmd.encodeBlitCopy(cur_s, 0, &ck.saved_ssm[gi], 0, cur_s.logical_bytes);
-                gi += 1;
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            var gi: usize = 0;
+            for (self.layer_states) |*st| {
+                if (st.* == .linear_attention) {
+                    const g = &st.linear_attention;
+                    const cur_c = g.curConv();
+                    const cur_s = g.curSsm();
+                    try blit.copy(cur_c, 0, &ck.saved_conv[gi], 0, cur_c.logical_bytes);
+                    try blit.copy(cur_s, 0, &ck.saved_ssm[gi], 0, cur_s.logical_bytes);
+                    gi += 1;
+                }
             }
-        }
-        if (self.curPleConv()) |ps| {
-            if (ck.saved_ple_conv) |*dst| {
-                try cmd.encodeBlitCopy(ps, 0, dst, 0, ps.logical_bytes);
+            if (self.curPleConv()) |ps| {
+                if (ck.saved_ple_conv) |*dst| {
+                    try blit.copy(ps, 0, dst, 0, ps.logical_bytes);
+                }
             }
+            blit.end();
         }
         _ = try cmd.commitAndWait(null, "qwen4_save_prefix");
         ck.saved_ple_prev = self.ple_prev;
@@ -1870,21 +1924,26 @@ pub const Qwen4MetalSession = struct {
         if (!ck.valid) return error.InvalidConfig;
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-        var gi: usize = 0;
-        for (self.layer_states) |*st| {
-            if (st.* == .linear_attention) {
-                const g = &st.linear_attention;
-                const cur_c = g.curConv();
-                const cur_s = g.curSsm();
-                try cmd.encodeBlitCopy(&ck.saved_conv[gi], 0, cur_c, 0, cur_c.logical_bytes);
-                try cmd.encodeBlitCopy(&ck.saved_ssm[gi], 0, cur_s, 0, cur_s.logical_bytes);
-                gi += 1;
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            var gi: usize = 0;
+            for (self.layer_states) |*st| {
+                if (st.* == .linear_attention) {
+                    const g = &st.linear_attention;
+                    const cur_c = g.curConv();
+                    const cur_s = g.curSsm();
+                    try blit.copy(&ck.saved_conv[gi], 0, cur_c, 0, cur_c.logical_bytes);
+                    try blit.copy(&ck.saved_ssm[gi], 0, cur_s, 0, cur_s.logical_bytes);
+                    gi += 1;
+                }
             }
-        }
-        if (self.curPleConv()) |ps| {
-            if (ck.saved_ple_conv) |*src| {
-                try cmd.encodeBlitCopy(src, 0, ps, 0, ps.logical_bytes);
+            if (self.curPleConv()) |ps| {
+                if (ck.saved_ple_conv) |*src| {
+                    try blit.copy(src, 0, ps, 0, ps.logical_bytes);
+                }
             }
+            blit.end();
         }
         _ = try cmd.commitAndWait(null, "qwen4_restore_prefix");
         self.ple_prev = ck.saved_ple_prev;
@@ -1937,11 +1996,21 @@ pub const Qwen4MetalSession = struct {
             (verify_mode == .none) and
             !all_logits;
 
+        const split_layer: usize = if (cfg.num_hidden_layers > 6 and seq_len <= 8 and next_ple_tokens == null and !async_submit)
+            6
+        else
+            0;
+        const overlap_ple_cb1: bool = cfg.has_ple and !ple_preloaded and
+            cfg.ple_layer_idx > 0 and seq_len <= 8 and next_ple_tokens == null and !async_submit;
+        if (overlap_ple_cb1) {
+            try self.waitInFlightPrefill();
+        }
+
         const tok_buf = self.curTokBuf();
         const tok_dst = try tok_buf.asSliceMut(u32);
         @memcpy(tok_dst[0..seq_len], tokens);
 
-        if (cfg.has_ple and !ple_preloaded) {
+        if (cfg.has_ple and !ple_preloaded and !overlap_ple_cb1) {
             const hist_len = cfg.ngram_size - 1;
             const emb_dst = (try self.curPleEmb().?.asSliceMut(f32))[0 .. seq_len * cfg.ple_embed_dim];
             self.weights.lookupEngramBatch(tokens, self.ple_prev[0..hist_len], emb_dst);
@@ -1957,17 +2026,18 @@ pub const Qwen4MetalSession = struct {
         else
             qwen38.gdn_cpu.effectiveRopePos(self.pos, self.mrope_pos_offset);
 
-        // 2-CB CPU-GPU encoding overlap for small-M decode & verify (`split_layer = 6`):
-        // commits deferred replay + embed + Layers 0..5 immediately so GPU begins running while
-        // CPU finishes encoding Layers 6..39 + hc_mixer + lm_head + GPU argmax/top-K!
-        const split_layer: usize = if (cfg.num_hidden_layers > 6 and seq_len <= 8 and next_ple_tokens == null and !async_submit)
-            6
-        else
-            0;
+        // Multi-CB CPU-GPU overlap for small-M decode & verify:
+        // - CB1 commits deferred replay + embed + Layers 0..cb1_end-1 immediately so GPU begins running.
+        // - When `overlap_ple_cb1` (`ple_layer_idx > 0`), CPU runs 20 GB mmap `lookupEngramBatch` while GPU
+        //   executes CB1 (`embed + Layer 0`), completely hiding PLE lookup latency!
+        // - CB2 (if `cb2_end > cb1_end`) commits PLE + Layers ple_layer_idx..split_layer-1 so GPU keeps
+        //   running while CPU encodes Layers split_layer..N-1 + hc_mixer + lm_head + GPU argmax/top-K!
+        const cb1_end: usize = if (overlap_ple_cb1) cfg.ple_layer_idx else split_layer;
+        const cb2_end: usize = if (overlap_ple_cb1 and split_layer > cfg.ple_layer_idx) split_layer else cb1_end;
 
         var cmd1: ?metal.CommandBuffer = null;
         defer if (cmd1) |*c| c.deinit();
-        if (split_layer > 0) {
+        if (cb1_end > 0) {
             var c1 = try self.device.beginCommandBuffer();
             errdefer c1.deinit();
             var enc = try c1.beginComputeEncoderConcurrent();
@@ -2002,7 +2072,7 @@ pub const Qwen4MetalSession = struct {
             }
             enc.memoryBarrier();
             self.finishPendingReplayStateSwap();
-            for (0..split_layer) |li| {
+            for (0..cb1_end) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
                     try self.encodePleLayer(&enc, seq_len, verify_mode, verify_snap, false);
                 }
@@ -2025,6 +2095,42 @@ pub const Qwen4MetalSession = struct {
             cmd1 = c1;
         }
 
+        if (overlap_ple_cb1) {
+            const hist_len = cfg.ngram_size - 1;
+            const emb_dst = (try self.curPleEmb().?.asSliceMut(f32))[0 .. seq_len * cfg.ple_embed_dim];
+            self.weights.lookupEngramBatch(tokens, self.ple_prev[0..hist_len], emb_dst);
+        }
+
+        var cmd2: ?metal.CommandBuffer = null;
+        defer if (cmd2) |*c| c.deinit();
+        if (cb2_end > cb1_end) {
+            var c2 = try self.device.beginCommandBuffer();
+            errdefer c2.deinit();
+            var enc = try c2.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+            for (cb1_end..cb2_end) |li| {
+                if (cfg.has_ple and li == cfg.ple_layer_idx) {
+                    try self.encodePleLayer(&enc, seq_len, verify_mode, verify_snap, false);
+                }
+                try self.encodeDecoderLayer(
+                    &enc,
+                    &self.weights.layers[li],
+                    &self.layer_states[li],
+                    li,
+                    seq_len,
+                    self.pos,
+                    main_rope_pos,
+                    main_mrope,
+                    verify_snap,
+                    verify_mode,
+                    false,
+                );
+            }
+            enc.end();
+            try c2.commit();
+            cmd2 = c2;
+        }
+
         var cmd = try self.device.beginCommandBuffer();
         var cmd_owned = true;
         defer if (cmd_owned) cmd.deinit();
@@ -2033,7 +2139,7 @@ pub const Qwen4MetalSession = struct {
             var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
-            if (split_layer == 0) {
+            if (cb1_end == 0) {
                 try self.encodePendingReplayCompute(&enc);
 
                 // 1. Embedding lookup (text or multimodal visual injection) tiled across `hc_count` streams
@@ -2097,7 +2203,7 @@ pub const Qwen4MetalSession = struct {
             }
 
             // 2. Decoder layers (with PLE injection before `ple_layer_idx`)
-            for (split_layer..cfg.num_hidden_layers) |li| {
+            for (cb2_end..cfg.num_hidden_layers) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
                     try self.encodePleLayer(&enc, seq_len, verify_mode, verify_snap, use_f16_hyper);
                 }
