@@ -1066,7 +1066,10 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             });
             try testing.expectEqual(@as(usize, 520), out_m3.cached_prompt_tokens);
             for (engine.prefix_slots) |sl| {
-                if (sl.valid) try testing.expect(sl.tokens.items.len <= 524);
+                if (sl.valid) {
+                    try testing.expect(sl.tokens.items.len <= engine.active_tokens.items.len);
+                    try testing.expect(sl.tokens.items.len < 528);
+                }
             }
 
             // Full reset on large disjoint prompt (`300 * 2 > 524` -> bypasses GuestScope, resets main):
@@ -1088,7 +1091,10 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             try testing.expect(!out_rst.used_guest_scope);
             try testing.expectEqual(@as(usize, 0), out_rst.cached_prompt_tokens);
             for (engine.prefix_slots) |sl| {
-                if (sl.valid) try testing.expectEqual(@as(usize, 300), sl.tokens.items.len);
+                if (sl.valid) {
+                    try testing.expect(sl.tokens.items.len >= 300);
+                    try testing.expect(sl.tokens.items.len <= engine.active_tokens.items.len);
+                }
             }
         }
     }
@@ -1843,12 +1849,15 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
     const io = testing.io;
     const dir = std.Io.Dir.cwd();
 
-    // Unit-check MoE-aware adaptive verify truncation thresholds
-    try testing.expectEqual(@as(usize, 4), refract.serve.q4_backend.adaptiveDFlash2VerifyK(1.8, 7));
-    try testing.expectEqual(@as(usize, 5), refract.serve.q4_backend.adaptiveDFlash2VerifyK(2.2, 7));
-    try testing.expectEqual(@as(usize, 6), refract.serve.q4_backend.adaptiveDFlash2VerifyK(3.0, 7));
-    try testing.expectEqual(@as(usize, 7), refract.serve.q4_backend.adaptiveDFlash2VerifyK(4.2, 7));
-    try testing.expectEqual(@as(usize, 3), refract.serve.q4_backend.adaptiveDFlash2VerifyK(4.2, 3));
+    // Unit-check MoE-aware adaptive verify truncation thresholds (`K in 1..7`)
+    try testing.expectEqual(@as(usize, 1), refract.serve.q4_backend.adaptiveDFlash2VerifyK(1.2, 7));
+    try testing.expectEqual(@as(usize, 2), refract.serve.q4_backend.adaptiveDFlash2VerifyK(1.8, 7));
+    try testing.expectEqual(@as(usize, 3), refract.serve.q4_backend.adaptiveDFlash2VerifyK(2.2, 7));
+    try testing.expectEqual(@as(usize, 4), refract.serve.q4_backend.adaptiveDFlash2VerifyK(3.0, 7));
+    try testing.expectEqual(@as(usize, 5), refract.serve.q4_backend.adaptiveDFlash2VerifyK(3.8, 7));
+    try testing.expectEqual(@as(usize, 6), refract.serve.q4_backend.adaptiveDFlash2VerifyK(4.6, 7));
+    try testing.expectEqual(@as(usize, 7), refract.serve.q4_backend.adaptiveDFlash2VerifyK(5.2, 7));
+    try testing.expectEqual(@as(usize, 3), refract.serve.q4_backend.adaptiveDFlash2VerifyK(5.2, 3));
 
     var device = metal.Device.initDefault() catch return error.SkipZigTest;
     defer device.deinit();

@@ -21,6 +21,9 @@ const AdaptiveSpecController = q38p_backend.AdaptiveSpecController;
 pub const DEFAULT_QWEN4_MAX_CONTEXT: usize = 32768;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
+pub const MTP_MAX_DRAFT_K: usize = 6;
+pub const MTP_MIN_STEP_PROB: f32 = 0.55;
+pub const MTP_MIN_CUM_PROB: f32 = 0.40;
 
 pub const Qwen4ServeConfig = struct {
     max_context_tokens: usize = DEFAULT_QWEN4_MAX_CONTEXT,
@@ -109,7 +112,7 @@ pub const Qwen4ServeEngine = struct {
         rfrt_path: []const u8,
         cfg: Qwen4ServeConfig,
     ) !*Qwen4ServeEngine {
-        if (cfg.draft_mode != .cascade and cfg.draft_mode != .none) {
+        if (cfg.draft_mode != .cascade and cfg.draft_mode != .mtp and cfg.draft_mode != .none) {
             return error.InvalidConfig;
         }
 
@@ -125,7 +128,11 @@ pub const Qwen4ServeEngine = struct {
         errdefer weights.deinit();
 
         const want_dflash2 = (cfg.draft_mode == .cascade);
+        const want_mtp = (cfg.draft_mode == .mtp);
         if (want_dflash2 and cfg.dflash2_dir == null and !weights.config.has_dflash2) {
+            return error.InvalidConfig;
+        }
+        if (want_mtp and weights.mtp == null) {
             return error.InvalidConfig;
         }
 
@@ -338,6 +345,10 @@ pub const Qwen4ServeEngine = struct {
 
     pub fn hasDFlash2(self: *const Qwen4ServeEngine) bool {
         return self.dflash2_session != null;
+    }
+
+    pub fn hasMtp(self: *const Qwen4ServeEngine) bool {
+        return self.weights.mtp != null;
     }
 
     pub fn hasPle(self: *const Qwen4ServeEngine) bool {
@@ -575,9 +586,11 @@ pub const Qwen4ServeEngine = struct {
         }
 
         // 2. Find best matching prefix across active session and 4 saved checkpoints (text-only requests)
+        const want_mtp = (self.config.draft_mode == .mtp and self.weights.mtp != null);
         const live_valid = !has_images and
             self.active_tokens.items.len > 0 and
-            self.session.pos == self.active_tokens.items.len;
+            self.session.pos == self.active_tokens.items.len and
+            (!want_mtp or self.session.mtp_pos + 1 == self.session.pos);
         const live_lcp = if (live_valid) longestCommonPrefix(self.active_tokens.items, req.prompt) else 0;
         var best_len: usize = if (live_valid and live_lcp == self.active_tokens.items.len and live_lcp < req.prompt.len) live_lcp else 0;
         var best_slot: ?usize = null; // null = live active session if best_len > 0
@@ -666,11 +679,13 @@ pub const Qwen4ServeEngine = struct {
             }
         }
         const keep_dflash2_synced = df_opt != null and self.dflash2_synced;
-        const use_spec = keep_dflash2_synced and
+        const keep_mtp_synced = !is_guest and self.config.draft_mode == .mtp and self.weights.mtp != null;
+        const use_spec = (keep_dflash2_synced or keep_mtp_synced) and
             req.mask == null and
             !req.return_logprobs and
             req.think_budget == null;
-        const can_use_dflash2 = use_spec;
+        const can_use_dflash2 = use_spec and keep_dflash2_synced;
+        const can_use_mtp = use_spec and keep_mtp_synced;
         const can_use_suffix = use_spec;
 
         var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
@@ -736,9 +751,10 @@ pub const Qwen4ServeEngine = struct {
                 try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
                 taps_enabled = true;
             }
-            const prefill_logits = try sess.prefillMultimodalWithDFlash2(
+            const prefill_logits = try sess.prefillMultimodalWithMtp(
                 req.prompt,
                 img_spans.items,
+                keep_mtp_synced,
                 if (keep_dflash2_synced) df_opt else null,
             );
             @memcpy(self.logits_scratch, prefill_logits);
@@ -746,31 +762,51 @@ pub const Qwen4ServeEngine = struct {
             const df = df_opt.?;
             const df_win_start: usize = if (uncached.len > df.ring_cap) uncached.len - df.ring_cap else 0;
             var off: usize = 0;
+            var ple_preloaded = false;
             // Skip DFlash-2 tap copies for early tokens strictly outside `sliding_window` (`ring_cap`),
-            // using `sess.prefill(...)` so PLE Engram CPU lookups overlap asynchronously with GPU!
-            if (df_win_start > 0) {
-                try sess.setHiddenTapLayers(&.{});
-                taps_enabled = false;
-                _ = try sess.prefill(uncached[0..df_win_start]);
-                df.advanceContextLen(df_win_start);
-                off = df_win_start;
-            }
-            if (!taps_enabled) {
-                try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
-                taps_enabled = true;
-            }
+            // while overlapping PLE Engram CPU lookups with GPU across EVERY chunk (including tapped chunks!).
             while (off < uncached.len) {
-                const take = @min(sess.scfg.max_prefill_chunk, uncached.len - off);
+                const in_window = (off >= df_win_start);
+                if (!in_window and taps_enabled) {
+                    try sess.setHiddenTapLayers(&.{});
+                    taps_enabled = false;
+                } else if (in_window and !taps_enabled) {
+                    try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
+                    taps_enabled = true;
+                }
+                const limit = if (in_window) uncached.len else df_win_start;
+                const take = @min(sess.scfg.max_prefill_chunk, limit - off);
                 const next_off = off + take;
                 const is_last = (next_off == uncached.len);
-                const lg_opt = try sess.prefillChunk(uncached[off..next_off], is_last);
-                const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
-                try df.ingestTargetContextGpu(tap_range, take, false);
+                const next_tokens: ?[]const u32 = if (!is_last) blk: {
+                    const next_lim = if (next_off >= df_win_start) uncached.len else df_win_start;
+                    const next_take = @min(sess.scfg.max_prefill_chunk, next_lim - next_off);
+                    break :blk uncached[next_off .. next_off + next_take];
+                } else null;
+
+                const lg_opt = try sess.prefillChunkOverlapped(
+                    uncached[off..next_off],
+                    is_last,
+                    false,
+                    ple_preloaded,
+                    next_tokens,
+                );
+                ple_preloaded = (next_tokens != null);
+
+                if (in_window) {
+                    const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, take, false);
+                } else {
+                    df.advanceContextLen(take);
+                }
                 if (is_last) {
                     @memcpy(self.logits_scratch, lg_opt.?);
                 }
                 off = next_off;
             }
+        } else if (keep_mtp_synced) {
+            const prefill_logits = try sess.prefillWithMtp(uncached);
+            @memcpy(self.logits_scratch, prefill_logits);
         } else {
             const prefill_logits = try sess.prefill(uncached);
             @memcpy(self.logits_scratch, prefill_logits);
@@ -779,6 +815,9 @@ pub const Qwen4ServeEngine = struct {
         if (!is_guest and !has_images) {
             try self.active_tokens.appendSlice(self.allocator, uncached);
             std.debug.assert(sess.pos == self.active_tokens.items.len);
+            if (keep_mtp_synced and self.active_tokens.items.len > 0) {
+                std.debug.assert(sess.mtp_pos + 1 == sess.pos);
+            }
             // Save prefill boundary checkpoint so multi-turn Jinja re-renders (e.g. stripped <think> or
             // reformatted tool_calls) still get an exact prefix-cache hit on the full prior prompt!
             prefill_slot_idx = try self.saveActiveCheckpoint(self.active_slot_idx);
@@ -888,6 +927,8 @@ pub const Qwen4ServeEngine = struct {
             null;
         var df_ema_acc: f32 = 2.0;
         var pending_df_ingest_n: usize = 0;
+        var pending_mtp_acc: [8]u32 = undefined;
+        var pending_mtp_len: usize = 0;
         // Declared after `defer sess.setHiddenTapLayers(&.{})` so LIFO flushes pending taps
         // into DFlash-2 before disabling taps — keeping `df.ctx_len == active_tokens.items.len`!
         defer if (pending_df_ingest_n > 0) {
@@ -901,6 +942,10 @@ pub const Qwen4ServeEngine = struct {
                 }
             }
             pending_df_ingest_n = 0;
+        };
+        defer if (keep_mtp_synced and pending_mtp_len > 0) {
+            sess.mtpIngestBatch(0, pending_mtp_acc[0..pending_mtp_len], false) catch {};
+            pending_mtp_len = 0;
         };
 
         while (have_next and emitted < req.max_new_tokens) {
@@ -923,6 +968,15 @@ pub const Qwen4ServeEngine = struct {
                         try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
                         pending_df_ingest_n = 0;
                     }
+                    if (keep_mtp_synced) {
+                        var mtp_flush_buf: [9]u32 = undefined;
+                        if (pending_mtp_len > 0) {
+                            @memcpy(mtp_flush_buf[0..pending_mtp_len], pending_mtp_acc[0..pending_mtp_len]);
+                        }
+                        mtp_flush_buf[pending_mtp_len] = next_tok;
+                        try sess.mtpIngestBatch(0, mtp_flush_buf[0 .. pending_mtp_len + 1], true);
+                        pending_mtp_len = 0;
+                    }
                     _ = try sess.decodeStep(next_tok);
                     if (keep_dflash2_synced) {
                         const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
@@ -939,6 +993,10 @@ pub const Qwen4ServeEngine = struct {
                         emitted += 1;
                         self.total_tokens_emitted += 1;
                         next_tok = ct;
+                        if (keep_mtp_synced) {
+                            const ct_slice = [_]u32{ct};
+                            try sess.mtpIngestBatch(0, &ct_slice, true);
+                        }
                         const lg = try sess.decodeStep(ct);
                         if (keep_dflash2_synced) {
                             const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
@@ -973,10 +1031,14 @@ pub const Qwen4ServeEngine = struct {
             if (use_spec and max_k >= 1) {
                 var draft_buf: [8]u32 = undefined;
                 var df_sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                var mtp_topk_ids: [MTP_MAX_DRAFT_K][qwen4.metal_kernels.TOPK_SPLITV_MAX_K]u32 = undefined;
+                var mtp_topk_probs: [MTP_MAX_DRAFT_K][qwen4.metal_kernels.TOPK_SPLITV_MAX_K]f64 = undefined;
+                var mtp_sparse_dists: [MTP_MAX_DRAFT_K]speculative.SparseDraftDist = undefined;
                 var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
                 var draft_len: usize = 0;
                 var used_suffix = false;
                 var used_dflash2 = false;
+                var used_mtp = false;
 
                 // 1. Try fast zero-cost SAM suffix match first (up to K=7)
                 if (can_use_suffix) {
@@ -993,10 +1055,20 @@ pub const Qwen4ServeEngine = struct {
                             try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
                             pending_df_ingest_n = 0;
                         }
+                        // Batched MTP ingest of pending accepted rows + `next_tok` in 1 CB before verify overwrites hidden states!
+                        if (keep_mtp_synced) {
+                            var mtp_flush_buf: [9]u32 = undefined;
+                            if (pending_mtp_len > 0) {
+                                @memcpy(mtp_flush_buf[0..pending_mtp_len], pending_mtp_acc[0..pending_mtp_len]);
+                            }
+                            mtp_flush_buf[pending_mtp_len] = next_tok;
+                            try sess.mtpIngestBatch(0, mtp_flush_buf[0 .. pending_mtp_len + 1], true);
+                            pending_mtp_len = 0;
+                        }
                     }
                 }
 
-                // 2. Tier-2 DFlash-2-Agent (fused post-verify tap ingest + single-pass B=8 draft + MoE-aware adaptive truncation!)
+                // 2a. Tier-2 DFlash-2-Agent (fused post-verify tap ingest + single-pass B=8 draft + MoE-aware adaptive truncation!)
                 if (draft_len == 0 and can_use_dflash2) {
                     const df = df_opt.?;
                     const greedy = req.sampling.mode == .greedy;
@@ -1040,6 +1112,70 @@ pub const Qwen4ServeEngine = struct {
                     }
                 }
 
+                // 2b. Tier-2 Confidence-Gated Multi-Step Native Qwen4 MTP (`K in 1..6`, O(1) `setMtpPos` rollback!)
+                if (draft_len == 0 and can_use_mtp) {
+                    const mtp_k_cap = @min(max_k, @min(@max(@as(usize, 1), self.config.draft_k), MTP_MAX_DRAFT_K));
+                    const greedy = req.sampling.mode == .greedy;
+                    var mtp_pos_after_step0: usize = sess.mtp_pos;
+                    var cum_prob: f32 = 1.0;
+                    var cur_draft_in = next_tok;
+
+                    if (greedy) {
+                        for (0..mtp_k_cap) |k| {
+                            const res = if (k == 0) blk: {
+                                const r = try sess.mtpDraftStepGreedy(pending_mtp_acc[0..pending_mtp_len], cur_draft_in, false);
+                                pending_mtp_len = 0;
+                                mtp_pos_after_step0 = sess.mtp_pos;
+                                break :blk r;
+                            } else try sess.mtpDraftStepGreedy(&.{}, cur_draft_in, true);
+                            draft_buf[draft_len] = res.token_id;
+                            draft_len += 1;
+                            cum_prob *= res.prob;
+                            cur_draft_in = res.token_id;
+                            if (res.prob < MTP_MIN_STEP_PROB or cum_prob < MTP_MIN_CUM_PROB) break;
+                        }
+                    } else {
+                        const mtp_top_k: usize = if (req.sampling.top_k) |tk|
+                            @max(@as(usize, 1), @min(tk, qwen4.metal_kernels.TOPK_SPLITV_MAX_K))
+                        else
+                            @min(@as(usize, 32), qwen4.metal_kernels.TOPK_SPLITV_MAX_K);
+                        const inv_temp: f64 = 1.0 / @as(f64, @floatCast(req.sampling.temperature));
+                        for (0..mtp_k_cap) |k| {
+                            const tk_res = if (k == 0) blk: {
+                                const r = try sess.mtpDraftStepTopK(pending_mtp_acc[0..pending_mtp_len], cur_draft_in, false, mtp_top_k);
+                                pending_mtp_len = 0;
+                                mtp_pos_after_step0 = sess.mtp_pos;
+                                break :blk r;
+                            } else try sess.mtpDraftStepTopK(&.{}, cur_draft_in, true, mtp_top_k);
+                            if ((tk_res.flags[0] & 1) != 0) return error.NonFiniteLogits;
+
+                            const sampled = sampleMtpDraftFromTopK(
+                                tk_res.ids,
+                                tk_res.vals,
+                                req.sampling,
+                                if (has_penalties) &penalty_state else null,
+                                draft_buf[0..draft_len],
+                                inv_temp,
+                                &sampler.rng,
+                                &mtp_topk_ids[draft_len],
+                                &mtp_topk_probs[draft_len],
+                            );
+                            mtp_sparse_dists[draft_len] = .{
+                                .ids = mtp_topk_ids[draft_len][0..sampled.keep_n],
+                                .probs = mtp_topk_probs[draft_len][0..sampled.keep_n],
+                            };
+                            draft_buf[draft_len] = sampled.token_id;
+                            draft_len += 1;
+                            cum_prob *= sampled.prob;
+                            cur_draft_in = sampled.token_id;
+                            if (sampled.prob < MTP_MIN_STEP_PROB or cum_prob < MTP_MIN_CUM_PROB) break;
+                        }
+                    }
+                    // O(1) rollback of speculative chained MTP steps (`k >= 1`), keeping exact step-0 KV!
+                    sess.setMtpPos(mtp_pos_after_step0);
+                    used_mtp = (draft_len > 0);
+                }
+
                 if (draft_len > 0) {
                     var verify_in: [9]u32 = undefined;
                     verify_in[0] = next_tok;
@@ -1052,6 +1188,8 @@ pub const Qwen4ServeEngine = struct {
                     // eliminating up to 8 MB CPU logit scans per step!)
                     const sparse_dists_opt: ?[]const speculative.SparseDraftDist = if (used_dflash2 and req.sampling.mode == .stochastic and step_df_res.top_k > 0)
                         df_sparse_dists[0..draft_len]
+                    else if (used_mtp and req.sampling.mode == .stochastic)
+                        mtp_sparse_dists[0..draft_len]
                     else
                         null;
 
@@ -1210,6 +1348,14 @@ pub const Qwen4ServeEngine = struct {
                     if (keep_dflash2_synced) {
                         pending_df_ingest_n = consumed;
                     }
+                    if (keep_mtp_synced) {
+                        if (consumed > 1) {
+                            @memcpy(pending_mtp_acc[0 .. consumed - 1], verify_in[1..consumed]);
+                            pending_mtp_len = consumed - 1;
+                        } else {
+                            pending_mtp_len = 0;
+                        }
+                    }
 
                     if (stop_idx != null) {
                         stop_reason = .eos;
@@ -1231,11 +1377,20 @@ pub const Qwen4ServeEngine = struct {
                 }
             }
 
-            // Flush any deferred DFlash-2 taps before M=1 fallback
+            // Flush any deferred DFlash-2 taps / pending MTP rows before M=1 fallback
             if (keep_dflash2_synced and pending_df_ingest_n > 0) {
                 const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
                 try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
                 pending_df_ingest_n = 0;
+            }
+            if (keep_mtp_synced) {
+                var mtp_flush_buf: [9]u32 = undefined;
+                if (pending_mtp_len > 0) {
+                    @memcpy(mtp_flush_buf[0..pending_mtp_len], pending_mtp_acc[0..pending_mtp_len]);
+                }
+                mtp_flush_buf[pending_mtp_len] = next_tok;
+                try sess.mtpIngestBatch(0, mtp_flush_buf[0 .. pending_mtp_len + 1], true);
+                pending_mtp_len = 0;
             }
 
             // Standard M=1 decode step
@@ -1275,15 +1430,22 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
-        // Explicitly flush any deferred DFlash-2 taps BEFORE saving the decode-end checkpoint
-        // (keeping the `defer` above as an error-only fallback!).
+        // Explicitly flush any deferred DFlash-2 taps / pending MTP rows BEFORE saving the decode-end checkpoint
+        // (keeping the `defer`s above as error-only fallbacks!).
         if (keep_dflash2_synced and pending_df_ingest_n > 0) {
             const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
             try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
             pending_df_ingest_n = 0;
         }
+        if (keep_mtp_synced and pending_mtp_len > 0) {
+            try sess.mtpIngestBatch(0, pending_mtp_acc[0..pending_mtp_len], false);
+            pending_mtp_len = 0;
+        }
         if (!is_guest and !has_images and stop_reason != .cancelled and self.active_tokens.items.len > cached_tokens + uncached.len) {
             std.debug.assert(sess.pos == self.active_tokens.items.len);
+            if (keep_mtp_synced) {
+                std.debug.assert(sess.mtp_pos + 1 == sess.pos);
+            }
             // Save decode-end checkpoint without evicting the current turn's prefill-end fallback slot!
             _ = try self.saveActiveCheckpoint(prefill_slot_idx);
         }
@@ -1598,4 +1760,126 @@ fn packVerifyPenalties(
             }
         }
     }
+}
+
+const MtpTopKSampleResult = struct {
+    token_id: u32,
+    prob: f32,
+    keep_n: usize,
+};
+
+fn sampleMtpDraftFromTopK(
+    ids: []const u32,
+    vals: []const f32,
+    sc: generation.SamplingConfig,
+    penalty_state: ?*const generation.TokenPenaltyState,
+    prev_drafts: []const u32,
+    inv_temp: f64,
+    rng: *generation.SplitMix64,
+    out_ids: *[qwen4.metal_kernels.TOPK_SPLITV_MAX_K]u32,
+    out_probs: *[qwen4.metal_kernels.TOPK_SPLITV_MAX_K]f64,
+) MtpTopKSampleResult {
+    const n = ids.len;
+    const Cand = struct {
+        id: u32,
+        score: f64,
+        p: f64,
+    };
+    var cands: [qwen4.metal_kernels.TOPK_SPLITV_MAX_K]Cand = undefined;
+    const do_rep = penalty_state != null and sc.repetition_penalty != 1.0;
+    const do_pres = penalty_state != null and sc.presence_penalty != 0.0;
+    const do_freq = penalty_state != null and sc.frequency_penalty != 0.0;
+
+    for (0..n) |i| {
+        const tid = ids[i];
+        var v: f32 = vals[i];
+        if (penalty_state) |ps| {
+            var draft_hits: u32 = 0;
+            for (prev_drafts) |pd| {
+                if (pd == tid) draft_hits += 1;
+            }
+            const gen_cnt: u32 = (ps.generated_counts.get(tid) orelse 0) +| draft_hits;
+            if (do_rep and (gen_cnt > 0 or ps.prompt_seen.contains(tid))) {
+                if (v > 0.0) {
+                    v /= sc.repetition_penalty;
+                } else {
+                    v *= sc.repetition_penalty;
+                }
+            }
+            if (gen_cnt > 0) {
+                if (do_pres) v -= sc.presence_penalty;
+                if (do_freq) v -= sc.frequency_penalty * @as(f32, @floatFromInt(gen_cnt));
+            }
+        }
+        cands[i] = .{ .id = tid, .score = @floatCast(v), .p = 0.0 };
+    }
+
+    for (1..n) |i| {
+        const cur = cands[i];
+        var pos: usize = i;
+        while (pos > 0 and (cur.score > cands[pos - 1].score or
+            (cur.score == cands[pos - 1].score and cur.id < cands[pos - 1].id))) : (pos -= 1)
+        {
+            cands[pos] = cands[pos - 1];
+        }
+        cands[pos] = cur;
+    }
+
+    var keep_n: usize = if (sc.top_k) |tk| @min(tk, n) else n;
+    if (keep_n == 0) keep_n = 1;
+
+    const max_score = cands[0].score;
+    for (0..keep_n) |i| {
+        cands[i].p = @exp((cands[i].score - max_score) * inv_temp);
+    }
+
+    if (sc.min_p > 0.0 and keep_n > 1) {
+        const thresh = @as(f64, @floatCast(sc.min_p)) * cands[0].p;
+        var m_keep: usize = 1;
+        while (m_keep < keep_n and cands[m_keep].p >= thresh) : (m_keep += 1) {}
+        keep_n = m_keep;
+    }
+
+    if (sc.top_p < 1.0 and keep_n > 1) {
+        var pre_mass: f64 = 0.0;
+        for (0..keep_n) |i| pre_mass += cands[i].p;
+        const tp = @as(f64, @floatCast(sc.top_p)) * pre_mass;
+        var cum_p: f64 = 0.0;
+        var p_keep: usize = 0;
+        while (p_keep < keep_n) : (p_keep += 1) {
+            cum_p += cands[p_keep].p;
+            if (cum_p >= tp) {
+                p_keep += 1;
+                break;
+            }
+        }
+        keep_n = @max(@as(usize, 1), @min(p_keep, keep_n));
+    }
+
+    var renorm: f64 = 0.0;
+    for (0..keep_n) |i| renorm += cands[i].p;
+    const inv_renorm: f64 = if (renorm > 0.0) 1.0 / renorm else 0.0;
+    for (0..keep_n) |i| {
+        out_ids[i] = cands[i].id;
+        out_probs[i] = if (renorm > 0.0)
+            cands[i].p * inv_renorm
+        else
+            (if (i == 0) 1.0 else 0.0);
+    }
+
+    const u = rng.nextUnitF64();
+    var cum: f64 = 0.0;
+    var picked: usize = keep_n - 1;
+    for (0..keep_n) |i| {
+        cum += out_probs[i];
+        if (u < cum) {
+            picked = i;
+            break;
+        }
+    }
+    return .{
+        .token_id = cands[picked].id,
+        .prob = @floatCast(out_probs[picked]),
+        .keep_n = keep_n,
+    };
 }

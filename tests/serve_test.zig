@@ -1315,3 +1315,277 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "SERVE-10: Qwen4 SAM + Confidence-Gated Multi-Step MTP (K=1..6) greedy & stochastic serve + decode-end prefix reuse (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        const qwen4 = refract.qwen4;
+
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 4, 4);
+        var q4_cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 256,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 512,
+            .bos_token_id = 126,
+            .eos_token_id = 126,
+            .stop_token_ids = .{ 127, 126, 0, 0 },
+            .stop_token_count = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 4, 2, 2 },
+            .indexer_n_heads = 2,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 16,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 64,
+            .linear_value_head_dim = 64,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 4,
+            .layer_types = lts,
+            .num_experts = 8,
+            .num_experts_per_tok = 2,
+            .moe_intermediate_size = 256,
+            .shared_expert_intermediate_size = 256,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = true,
+            .ple_layer_idx = 1,
+            .ple_embed_dim = 256,
+            .ple_conv_kernel_size = 4,
+            .ngram_size = 3,
+            .heads_per_ngram = 2,
+            .ngram_vocab_size_base = 64,
+            .ple_seed = 4321,
+            .has_mtp = true,
+            .mtp_num_hidden_layers = 1,
+            .has_vision = false,
+        };
+        defer q4_cfg.deinit();
+
+        var q4_host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, q4_cfg, 0x5E20_A101);
+        defer q4_host.deinit();
+
+        const tmp_path = "zig-out/test-serve-q4-mtp.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &q4_host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var engine = try serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 32,
+            .kv_precision = .i8,
+            .draft_mode = .mtp,
+            .draft_k = 6,
+            .use_wy64_prefill = false,
+        });
+        defer engine.destroy();
+        try testing.expect(engine.hasMtp());
+        try testing.expect(!engine.hasDFlash2());
+
+        var ref_engine = try serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 256,
+            .prefill_chunk = 32,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+            .use_wy64_prefill = false,
+        });
+        defer ref_engine.destroy();
+
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        // 1. Greedy Turn 1: SAM + Multi-Step MTP matches `.none` token-for-token and saves decode-end checkpoint!
+        var p1: [40]u32 = undefined;
+        for (&p1, 0..) |*dst, i| dst.* = @intCast((i * 5 + 11) % 105);
+
+        var sink1 = Sink{ .alloc = allocator };
+        defer sink1.toks.deinit(allocator);
+        var sink1_ref = Sink{ .alloc = allocator };
+        defer sink1_ref.toks.deinit(allocator);
+
+        const out1 = try engine.runRequest(.{
+            .prompt = &p1,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink1), .push_fn = Sink.push },
+            .io = io,
+        });
+        _ = try ref_engine.runRequest(.{
+            .prompt = &p1,
+            .max_new_tokens = 12,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink1_ref), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), out1.tokens_emitted);
+        try testing.expectEqualSlices(u32, sink1_ref.toks.items, sink1.toks.items);
+        try testing.expect(engine.statsSnapshot().total_spec_proposed > 0);
+        try testing.expectEqual(engine.session.pos, engine.active_tokens.items.len);
+        try testing.expectEqual(engine.session.pos, engine.session.mtp_pos + 1);
+        try testing.expect(engine.statsSnapshot().cached_prefix_slots >= 2);
+
+        const t1_decode_len = engine.active_tokens.items.len;
+        const t1_decode_tokens = try allocator.dupe(u32, engine.active_tokens.items);
+        defer allocator.free(t1_decode_tokens);
+
+        // 2. Turn 2a: Exact prompt + output continuation -> 100% live reuse & greedy parity!
+        var p2 = try allocator.alloc(u32, t1_decode_len + 4);
+        defer allocator.free(p2);
+        @memcpy(p2[0..t1_decode_len], t1_decode_tokens);
+        p2[t1_decode_len + 0] = 61;
+        p2[t1_decode_len + 1] = 62;
+        p2[t1_decode_len + 2] = 63;
+        p2[t1_decode_len + 3] = 64;
+
+        var sink2 = Sink{ .alloc = allocator };
+        defer sink2.toks.deinit(allocator);
+        var sink2_ref = Sink{ .alloc = allocator };
+        defer sink2_ref.toks.deinit(allocator);
+
+        const out2 = try engine.runRequest(.{
+            .prompt = p2,
+            .max_new_tokens = 10,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink2), .push_fn = Sink.push },
+            .io = io,
+        });
+        _ = try ref_engine.runRequest(.{
+            .prompt = p2,
+            .max_new_tokens = 10,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink2_ref), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(t1_decode_len, out2.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, sink2_ref.toks.items, sink2.toks.items);
+        try testing.expectEqual(engine.session.pos, engine.session.mtp_pos + 1);
+
+        // 3. Turn 2b: Diverge right after Turn-1 prompt -> restores prefill-end checkpoint (`saved_mtp_pos` + `saved_last_hyper`)!
+        var p_branch = try allocator.alloc(u32, p1.len + 3);
+        defer allocator.free(p_branch);
+        @memcpy(p_branch[0..p1.len], &p1);
+        p_branch[p1.len + 0] = 91;
+        p_branch[p1.len + 1] = 92;
+        p_branch[p1.len + 2] = 93;
+
+        var sink_br = Sink{ .alloc = allocator };
+        defer sink_br.toks.deinit(allocator);
+        var sink_br_ref = Sink{ .alloc = allocator };
+        defer sink_br_ref.toks.deinit(allocator);
+
+        const out_br = try engine.runRequest(.{
+            .prompt = p_branch,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_br), .push_fn = Sink.push },
+            .io = io,
+        });
+        _ = try ref_engine.runRequest(.{
+            .prompt = p_branch,
+            .max_new_tokens = 8,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_br_ref), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(p1.len, out_br.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, sink_br_ref.toks.items, sink_br.toks.items);
+        try testing.expectEqual(engine.session.pos, engine.session.mtp_pos + 1);
+
+        // 4. Stochastic Leviathan verification (`mtpDraftStepTopK` + `verifyDraftTokensTopK` + penalties + SAM) + decode-end reuse!
+        const stoch_cfg = generation.SamplingConfig{
+            .mode = .stochastic,
+            .temperature = 0.7,
+            .top_k = 16,
+            .top_p = 0.95,
+            .presence_penalty = 1.2,
+            .repetition_penalty = 1.1,
+            .seed = 0xCAFE_BEEF,
+        };
+        var sink_s1 = Sink{ .alloc = allocator };
+        defer sink_s1.toks.deinit(allocator);
+        const out_s1 = try engine.runRequest(.{
+            .prompt = p2,
+            .max_new_tokens = 12,
+            .sampling = stoch_cfg,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_s1), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 12), out_s1.tokens_emitted);
+        for (sink_s1.toks.items) |tk| try testing.expect(tk < q4_cfg.vocab_size);
+        try testing.expectEqual(engine.session.pos, engine.active_tokens.items.len);
+        try testing.expectEqual(engine.session.pos, engine.session.mtp_pos + 1);
+
+        const s1_len = engine.active_tokens.items.len;
+        var p_s2 = try allocator.alloc(u32, s1_len + 3);
+        defer allocator.free(p_s2);
+        @memcpy(p_s2[0..s1_len], engine.active_tokens.items);
+        p_s2[s1_len + 0] = 44;
+        p_s2[s1_len + 1] = 45;
+        p_s2[s1_len + 2] = 46;
+
+        var sink_s2 = Sink{ .alloc = allocator };
+        defer sink_s2.toks.deinit(allocator);
+        const out_s2 = try engine.runRequest(.{
+            .prompt = p_s2,
+            .max_new_tokens = 8,
+            .sampling = stoch_cfg,
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_s2), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(s1_len, out_s2.cached_prompt_tokens);
+        try testing.expectEqual(@as(usize, 8), out_s2.tokens_emitted);
+        try testing.expectEqual(engine.session.pos, engine.session.mtp_pos + 1);
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
