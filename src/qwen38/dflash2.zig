@@ -263,6 +263,13 @@ pub const DFlash2ConcatTapsParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const DFlash2EmbedA8G64Params = extern struct {
+    seq_len: u32,
+    d: u32,
+    groups: u32,
+    _pad: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(DFlash2DynConv2Params) == 32);
     std.debug.assert(@sizeOf(DFlash2KvRingParams) == 32);
@@ -270,6 +277,7 @@ comptime {
     std.debug.assert(@sizeOf(DFlash2SwaSplitCombineParams) == 16);
     std.debug.assert(@sizeOf(DFlash2TopKParams) == 16);
     std.debug.assert(@sizeOf(DFlash2ConcatTapsParams) == 16);
+    std.debug.assert(@sizeOf(DFlash2EmbedA8G64Params) == 16);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -288,6 +296,7 @@ pub const DFlash2KernelLib = struct {
     noncausal_swa_sdpa_split_combine_f32: Pipeline,
     topk_f32: Pipeline,
     concat_taps_f32: Pipeline,
+    embed_lookup_a8g64: Pipeline,
     device_supports_nax: bool,
 
     fn createOptionalPipeline(library: *const Library, name: [:0]const u8) MetalError!?Pipeline {
@@ -339,6 +348,9 @@ pub const DFlash2KernelLib = struct {
         var concat_taps_f32 = try library.createPipeline("dflash2_concat_taps_f32");
         errdefer concat_taps_f32.deinit();
 
+        var embed_lookup_a8g64 = try library.createPipeline("dflash2_embed_lookup_a8g64");
+        errdefer embed_lookup_a8g64.deinit();
+
         return .{
             .library = library,
             .dyn_conv2_f32 = dyn_conv2_f32,
@@ -351,11 +363,13 @@ pub const DFlash2KernelLib = struct {
             .noncausal_swa_sdpa_split_combine_f32 = noncausal_swa_sdpa_split_combine_f32,
             .topk_f32 = topk_f32,
             .concat_taps_f32 = concat_taps_f32,
+            .embed_lookup_a8g64 = embed_lookup_a8g64,
             .device_supports_nax = hw_nax,
         };
     }
 
     pub fn deinit(self: *DFlash2KernelLib) void {
+        self.embed_lookup_a8g64.deinit();
         self.concat_taps_f32.deinit();
         self.topk_f32.deinit();
         self.noncausal_swa_sdpa_split_combine_f32.deinit();
@@ -680,6 +694,33 @@ pub const DFlash2KernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{ taps.binding(0), out.binding(1) },
             &.{BytesBinding.fromValue(DFlash2ConcatTapsParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeEmbedLookupA8G64(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        tokens: BufferSlice,
+        w: BufferSlice,
+        scales: BufferSlice,
+        biases: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        d: usize,
+    ) MetalError!void {
+        if (seq_len == 0 or d == 0) return;
+        const params = DFlash2EmbedA8G64Params{
+            .seq_len = try checkedU32(seq_len),
+            .d = try checkedU32(d),
+            .groups = try checkedU32(d / 64),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d)), @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.embed_lookup_a8g64,
+            .{ @intCast(d), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ tokens.binding(0), w.binding(1), scales.binding(2), biases.binding(3), out.binding(4) },
+            &.{BytesBinding.fromValue(DFlash2EmbedA8G64Params, &params, 5)},
         );
     }
 };
@@ -2475,6 +2516,11 @@ fn extractTopKCpu(logits: []const f32, out_ids: []u32, out_vals: []f32, top_k: u
 pub const TargetEmbedRef = union(enum) {
     f32: BufferSlice,
     f16: BufferSlice,
+    affine_u8_g64: struct {
+        weight: BufferSlice,
+        scales: BufferSlice,
+        biases: BufferSlice,
+    },
 };
 
 pub const TargetSharedRef = struct {
@@ -2585,6 +2631,9 @@ pub const DFlash2MetalSession = struct {
     ffn_gate_buf: Buffer, // private [B, FF] f32
     ffn_up_buf: Buffer, // private [B, FF] f32
     logits_buf: ?Buffer, // shared [B - 1, vocab_size] f32 (optional)
+    lm_x_rot: ?Buffer, // private [B - 1, D] f32 (pre-rotated HINT8 lm_head scratch)
+    lm_x_i8: ?Buffer, // private [align16(B - 1), D] i8 (W8A8 NAX HINT8 lm_head scratch)
+    lm_x_scales: ?Buffer, // private [D / 256, align16(B - 1)] f32
     topk_ids_buf: Buffer, // shared [B - 1, top_k] u32
     topk_vals_buf: Buffer, // shared [B - 1, top_k] f32
     sel_h_buf: Buffer, // shared [B - 1, selector_rank] f32
@@ -2698,6 +2747,26 @@ pub const DFlash2MetalSession = struct {
             null;
         errdefer if (logits_buf) |*lb| lb.deinit();
 
+        const has_hint8_scratch = opts.allocate_logits_buffer and
+            (d % metal.int8_kernels.w8a8_hadamard_block_size) == 0 and
+            int8_kernels != null;
+        const padded_dl = std.mem.alignForward(usize, dl, 16);
+        var lm_x_rot: ?Buffer = if (has_hint8_scratch)
+            try device.allocPrivate(dl * d * @sizeOf(f32))
+        else
+            null;
+        errdefer if (lm_x_rot) |*buf| buf.deinit();
+        var lm_x_i8: ?Buffer = if (has_hint8_scratch and int8_kernels.?.hasW8A8Nax())
+            try device.allocPrivate(padded_dl * d * @sizeOf(i8))
+        else
+            null;
+        errdefer if (lm_x_i8) |*buf| buf.deinit();
+        var lm_x_scales: ?Buffer = if (has_hint8_scratch and int8_kernels.?.hasW8A8Nax())
+            try device.allocPrivate((d / metal.int8_kernels.w8a8_hadamard_block_size) * padded_dl * @sizeOf(f32))
+        else
+            null;
+        errdefer if (lm_x_scales) |*buf| buf.deinit();
+
         var topk_ids_buf = try device.allocShared(dl * cfg.selector_top_k * @sizeOf(u32));
         errdefer topk_ids_buf.deinit();
         var topk_vals_buf = try device.allocShared(dl * cfg.selector_top_k * @sizeOf(f32));
@@ -2739,6 +2808,9 @@ pub const DFlash2MetalSession = struct {
             .ffn_gate_buf = ffn_gate_buf,
             .ffn_up_buf = ffn_up_buf,
             .logits_buf = logits_buf,
+            .lm_x_rot = lm_x_rot,
+            .lm_x_i8 = lm_x_i8,
+            .lm_x_scales = lm_x_scales,
             .topk_ids_buf = topk_ids_buf,
             .topk_vals_buf = topk_vals_buf,
             .sel_h_buf = sel_h_buf,
@@ -2749,6 +2821,9 @@ pub const DFlash2MetalSession = struct {
         self.sel_h_buf.deinit();
         self.topk_vals_buf.deinit();
         self.topk_ids_buf.deinit();
+        if (self.lm_x_scales) |*b| b.deinit();
+        if (self.lm_x_i8) |*b| b.deinit();
+        if (self.lm_x_rot) |*b| b.deinit();
         if (self.logits_buf) |*lb| lb.deinit();
         self.ffn_up_buf.deinit();
         self.ffn_gate_buf.deinit();
@@ -3717,6 +3792,16 @@ pub const DFlash2MetalSession = struct {
                 cfg.vocab_size,
                 d,
             ),
+            .affine_u8_g64 => |emb| try self.dflash2_kernels.encodeEmbedLookupA8G64(
+                enc,
+                BufferSlice.whole(&self.tok_buf),
+                emb.weight,
+                emb.scales,
+                emb.biases,
+                BufferSlice.whole(&self.x_buf),
+                b,
+                d,
+            ),
         }
         enc.memoryBarrier();
 
@@ -3734,7 +3819,68 @@ pub const DFlash2MetalSession = struct {
         else
             null;
         if (target_shared.lm_head) |lm_h| {
-            if (noise_f16_slice != null and lm_h.* == .i8 and !lm_h.i8.is_hint8 and lm_h.i8.scheme == .per_row) {
+            if (lm_h.* == .i8 and lm_h.i8.is_hint8) {
+                const ik = self.int8_kernels orelse return error.Metal4Unavailable;
+                if (dl > Int8KernelLib.hint8_small_m_route_max and ik.hasW8A8Nax() and self.lm_x_i8 != null and self.lm_x_scales != null) {
+                    try ik.encodeFwhtQuantizeI8B256(
+                        enc,
+                        BufferSlice.at(&self.normed_buf, noise_off),
+                        BufferSlice.whole(&self.lm_x_i8.?),
+                        BufferSlice.whole(&self.lm_x_scales.?),
+                        dl,
+                        d,
+                        lm_h.i8.hint8_seed,
+                    );
+                    enc.memoryBarrier();
+                    try ik.encodeMatmulI8W8A8HadamardB256(
+                        enc,
+                        BufferSlice.whole(&self.lm_x_i8.?),
+                        BufferSlice.whole(&self.lm_x_scales.?),
+                        lm_h.i8.weightsSlice(),
+                        lm_h.i8.scalesSlice(),
+                        null,
+                        BufferSlice.whole(logits_b),
+                        dl,
+                        cfg.vocab_size,
+                        d,
+                    );
+                } else if (ik.hasHint8Decode() and self.lm_x_rot != null) {
+                    try ik.encodeRotateHint8B256(
+                        enc,
+                        BufferSlice.at(&self.normed_buf, noise_off),
+                        BufferSlice.whole(&self.lm_x_rot.?),
+                        dl,
+                        d,
+                        lm_h.i8.hint8_seed,
+                    );
+                    enc.memoryBarrier();
+                    try ik.encodeGemvHint8PreRotated(
+                        enc,
+                        BufferSlice.whole(&self.lm_x_rot.?),
+                        lm_h.i8.weightsSlice(),
+                        lm_h.i8.scalesSlice(),
+                        null,
+                        BufferSlice.whole(logits_b),
+                        dl,
+                        cfg.vocab_size,
+                        d,
+                    );
+                } else {
+                    try gdn_metal.encodeLinearDispatch(
+                        self.photon_kernels,
+                        self.qwen38_kernels,
+                        self.int8_kernels,
+                        enc,
+                        BufferSlice.at(&self.normed_buf, noise_off),
+                        noise_f16_slice,
+                        lm_h,
+                        BufferSlice.whole(logits_b),
+                        dl,
+                        cfg.vocab_size,
+                        d,
+                    );
+                }
+            } else if (noise_f16_slice != null and lm_h.* == .i8 and !lm_h.i8.is_hint8 and lm_h.i8.scheme == .per_row) {
                 try self.int8_kernels.?.encodeMatmulNaxPerRowF16(
                     enc,
                     noise_f16_slice.?,
@@ -3772,7 +3918,7 @@ pub const DFlash2MetalSession = struct {
                 cfg.vocab_size,
                 d,
             ),
-            .f16 => return error.InvalidConfig,
+            .f16, .affine_u8_g64 => return error.InvalidConfig,
         }
         enc.memoryBarrier();
 

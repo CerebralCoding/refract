@@ -187,6 +187,28 @@ pub const MetalHint8Weight = struct {
         return BufferSlice.whole(&self.scales);
     }
 
+    /// Returns a non-owning `qwen38.MetalLinearWeight` view for sharing this HINT8 weight
+    /// (e.g. `lm_head`) with `DFlash2MetalSession` with zero VRAM duplication.
+    pub fn asLinearWeightView(self: *const MetalHint8Weight) qwen38.gdn_metal.MetalLinearWeight {
+        std.debug.assert(self.num_experts == 1);
+        return .{
+            .i8 = .{
+                .weights = self.weight,
+                .scales = self.scales,
+                .rows = self.rows_per_expert,
+                .cols = self.cols,
+                .scheme = .per_group,
+                .group_size = HINT8_BLOCK_SIZE,
+                .num_groups_per_row = self.numBlocks(),
+                .weights_offset = 0,
+                .scales_offset = 0,
+                .owns_buffers = false,
+                .is_hint8 = true,
+                .hint8_seed = self.seed,
+            },
+        };
+    }
+
     pub fn uploadFromHost(device: *Device, mat: *const Hint8HostMatrix) MetalError!MetalHint8Weight {
         var w = try allocSharedCopy(device, std.mem.sliceAsBytes(mat.weight));
         errdefer w.deinit();

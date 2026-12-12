@@ -27,9 +27,16 @@ const Qwen38FastKernelLib = qwen38.Qwen38FastKernelLib;
 pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
 pub const INITIAL_QSA_KV_CAP: usize = 32768;
 pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
+pub const MAX_TAP_LAYERS: usize = qwen38.dflash2.MAX_DFLASH2_TAPS;
 const QSA_DECODE_SPLITS: usize = 8;
 const HINT8_SEED: u32 = config_mod.HINT8_SEED;
 const HINT8_BLOCK_SIZE: usize = config_mod.HINT8_BLOCK_SIZE;
+
+const VerifyMode = enum {
+    none,
+    ping_pong_m2,
+    ping_pong_multi,
+};
 
 pub const Qwen4SessionConfig = struct {
     max_seq: usize = 32768,
@@ -172,21 +179,18 @@ const VerifySnapshot = struct {
     allocator: std.mem.Allocator,
     num_gdn: usize,
     layer_to_gdn: []?usize,
-    saved_conv: []Buffer,
-    saved_ssm: []Buffer,
     capture_qkv_in: []Buffer, // [max_verify, conv_dim] f32
-    capture_qkv_conv: []Buffer, // [max_verify, conv_dim] f32
-    capture_a: []Buffer, // [max_verify, n_v] f32
-    capture_b: []Buffer, // [max_verify, n_v] f32
-    saved_ple_conv: ?Buffer = null,
+    capture_sk: []Buffer, // [max_verify, n_k, dk] f32
+    capture_delta: []Buffer, // [max_verify, n_v, dv] f32
+    capture_decay: []Buffer, // [max_verify, n_v] f32
     capture_ple_conv_in: ?Buffer = null,
     saved_ple_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0),
     verify_tokens: [16]u32 = @splat(0),
     saved_pos: usize = 0,
     last_verify_m: usize = 0,
     valid: bool = false,
-    needs_gpu_copy: bool = false,
     ping_pong_m2: bool = false,
+    ping_pong_multi: bool = false,
 
     fn init(allocator: std.mem.Allocator, device: *Device, cfg: *const Qwen4Config, max_verify: usize) !VerifySnapshot {
         const map = try allocator.alloc(?usize, cfg.num_hidden_layers);
@@ -201,57 +205,43 @@ const VerifySnapshot = struct {
             }
         }
 
-        const saved_conv = try allocator.alloc(Buffer, num_gdn);
-        errdefer allocator.free(saved_conv);
-        const saved_ssm = try allocator.alloc(Buffer, num_gdn);
-        errdefer allocator.free(saved_ssm);
         const cap_qkv_in = try allocator.alloc(Buffer, num_gdn);
         errdefer allocator.free(cap_qkv_in);
-        const cap_qkv = try allocator.alloc(Buffer, num_gdn);
-        errdefer allocator.free(cap_qkv);
-        const cap_a = try allocator.alloc(Buffer, num_gdn);
-        errdefer allocator.free(cap_a);
-        const cap_b = try allocator.alloc(Buffer, num_gdn);
-        errdefer allocator.free(cap_b);
+        const cap_sk = try allocator.alloc(Buffer, num_gdn);
+        errdefer allocator.free(cap_sk);
+        const cap_delta = try allocator.alloc(Buffer, num_gdn);
+        errdefer allocator.free(cap_delta);
+        const cap_decay = try allocator.alloc(Buffer, num_gdn);
+        errdefer allocator.free(cap_decay);
 
         var built: usize = 0;
         errdefer {
             for (0..built) |i| {
-                cap_b[i].deinit();
-                cap_a[i].deinit();
-                cap_qkv[i].deinit();
+                cap_decay[i].deinit();
+                cap_delta[i].deinit();
+                cap_sk[i].deinit();
                 cap_qkv_in[i].deinit();
-                saved_ssm[i].deinit();
-                saved_conv[i].deinit();
             }
         }
 
-        const conv_bytes = cfg.linear_conv_kernel_dim * cfg.gdnConvDim() * @sizeOf(f32);
-        const ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32);
         const qkv_bytes = max_verify * cfg.gdnConvDim() * @sizeOf(f32);
-        const ab_bytes = max_verify * cfg.linear_num_value_heads * @sizeOf(f32);
+        const sk_bytes = max_verify * cfg.gdnKeyDim() * @sizeOf(f32);
+        const delta_bytes = max_verify * cfg.gdnValueDim() * @sizeOf(f32);
+        const decay_bytes = max_verify * cfg.linear_num_value_heads * @sizeOf(f32);
 
         for (0..num_gdn) |i| {
-            saved_conv[i] = try device.allocPrivate(conv_bytes);
-            errdefer saved_conv[i].deinit();
-            saved_ssm[i] = try device.allocPrivate(ssm_bytes);
-            errdefer saved_ssm[i].deinit();
             cap_qkv_in[i] = try device.allocPrivate(qkv_bytes);
             errdefer cap_qkv_in[i].deinit();
-            cap_qkv[i] = try device.allocPrivate(qkv_bytes);
-            errdefer cap_qkv[i].deinit();
-            cap_a[i] = try device.allocPrivate(ab_bytes);
-            errdefer cap_a[i].deinit();
-            cap_b[i] = try device.allocPrivate(ab_bytes);
+            cap_sk[i] = try device.allocPrivate(sk_bytes);
+            errdefer cap_sk[i].deinit();
+            cap_delta[i] = try device.allocPrivate(delta_bytes);
+            errdefer cap_delta[i].deinit();
+            cap_decay[i] = try device.allocPrivate(decay_bytes);
             built += 1;
         }
 
-        var saved_ple: ?Buffer = null;
-        errdefer if (saved_ple) |*b| b.deinit();
         var cap_ple_in: ?Buffer = null;
-        errdefer if (cap_ple_in) |*b| b.deinit();
         if (cfg.has_ple) {
-            saved_ple = try device.allocPrivate(cfg.pleConvStateLen() * cfg.hcDim() * @sizeOf(f32));
             cap_ple_in = try device.allocPrivate(max_verify * cfg.hcDim() * @sizeOf(f32));
         }
 
@@ -259,34 +249,26 @@ const VerifySnapshot = struct {
             .allocator = allocator,
             .num_gdn = num_gdn,
             .layer_to_gdn = map,
-            .saved_conv = saved_conv,
-            .saved_ssm = saved_ssm,
             .capture_qkv_in = cap_qkv_in,
-            .capture_qkv_conv = cap_qkv,
-            .capture_a = cap_a,
-            .capture_b = cap_b,
-            .saved_ple_conv = saved_ple,
+            .capture_sk = cap_sk,
+            .capture_delta = cap_delta,
+            .capture_decay = cap_decay,
             .capture_ple_conv_in = cap_ple_in,
         };
     }
 
     fn deinit(self: *VerifySnapshot) void {
         if (self.capture_ple_conv_in) |*b| b.deinit();
-        if (self.saved_ple_conv) |*b| b.deinit();
         for (0..self.num_gdn) |i| {
-            self.capture_b[i].deinit();
-            self.capture_a[i].deinit();
-            self.capture_qkv_conv[i].deinit();
+            self.capture_decay[i].deinit();
+            self.capture_delta[i].deinit();
+            self.capture_sk[i].deinit();
             self.capture_qkv_in[i].deinit();
-            self.saved_ssm[i].deinit();
-            self.saved_conv[i].deinit();
         }
-        self.allocator.free(self.capture_b);
-        self.allocator.free(self.capture_a);
-        self.allocator.free(self.capture_qkv_conv);
+        self.allocator.free(self.capture_decay);
+        self.allocator.free(self.capture_delta);
+        self.allocator.free(self.capture_sk);
         self.allocator.free(self.capture_qkv_in);
-        self.allocator.free(self.saved_ssm);
-        self.allocator.free(self.saved_conv);
         self.allocator.free(self.layer_to_gdn);
     }
 };
@@ -451,6 +433,16 @@ pub const Qwen4MetalSession = struct {
     // Speculative & prefix state
     verify_snap: ?VerifySnapshot = null,
     prefix_ckpts: [MAX_PREFIX_CHECKPOINTS]?PrefixCheckpoint = @splat(null),
+
+    // DFlash-2 hidden-state tap capture (lazily allocated via `setHiddenTapLayers`)
+    // Captures `self.mixed_buf` right after `next_layer.attn_hc` (`tap_next_layer_hc == true`)
+    // — NEVER `hyper_buf.mean()`!
+    tap_hidden_buf: ?Buffer = null, // private [max_batch, num_taps * D] f32
+    tap_buf_num_taps: usize = 0,
+    tap_layers: [MAX_TAP_LAYERS]u16 = @splat(0),
+    num_tap_layers: usize = 0,
+    tap_last_rows: usize = 0,
+    tap_next_layer_hc: bool = true,
 
     // MTP scratch (sized for `max_batch` so prefill can ingest the full prompt into MTP KV in 1 pass!)
     mtp_emb_buf: ?Buffer = null, // [max_batch, D] f32
@@ -817,6 +809,7 @@ pub const Qwen4MetalSession = struct {
     }
 
     pub fn deinit(self: *Qwen4MetalSession) void {
+        if (self.tap_hidden_buf) |*b| b.deinit();
         for (&self.prefix_ckpts) |*slot| {
             if (slot.*) |*ck| ck.deinit(self.allocator);
         }
@@ -939,10 +932,12 @@ pub const Qwen4MetalSession = struct {
         self.ple_active = 0;
         self.ple_emb_idx = 0;
         self.last_hyper_override_row0 = false;
+        self.tap_last_rows = 0;
         @memset(&self.ple_prev, self.weights.config.eos_token_id);
         if (self.verify_snap) |*vs| {
             vs.valid = false;
             vs.ping_pong_m2 = false;
+            vs.ping_pong_multi = false;
         }
 
         for (self.layer_states) |*st| {
@@ -963,6 +958,84 @@ pub const Qwen4MetalSession = struct {
             @memset(try arr[0].asBytesMut(), 0);
             @memset(try arr[1].asBytesMut(), 0);
         }
+    }
+
+    /// Configures Qwen4 hidden-state tapping for DFlash-2 (e.g. `[19, 23, 27, 31, 35]`).
+    /// Taps `self.mixed_buf` right after `layer[L + 1].attn_hc` (the learned collapsed HC mix —
+    /// NEVER `hyper_buf.mean()`!). Lazily allocates `[max_batch, num_taps * D] f32`.
+    pub fn setHiddenTapLayers(self: *Qwen4MetalSession, layer_indices: []const u16) !void {
+        if (layer_indices.len > MAX_TAP_LAYERS) return error.InvalidConfig;
+        const num_layers = self.weights.config.num_hidden_layers;
+        for (layer_indices) |li| {
+            if (li >= num_layers) return error.InvalidConfig;
+        }
+        const needed = layer_indices.len;
+        if (needed > 0 and (self.tap_hidden_buf == null or self.tap_buf_num_taps < needed)) {
+            const bytes = self.max_batch * needed * self.weights.config.hidden_size * @sizeOf(f32);
+            const new_buf = try self.device.allocPrivate(bytes);
+            if (self.tap_hidden_buf) |*old| old.deinit();
+            self.tap_hidden_buf = new_buf;
+            self.tap_buf_num_taps = needed;
+        }
+        if (needed > 0) {
+            @memcpy(self.tap_layers[0..needed], layer_indices);
+        }
+        self.num_tap_layers = needed;
+        self.tap_last_rows = 0;
+    }
+
+    /// Returns a GPU `BufferSlice` covering `[count, num_taps * D]` FP32 tapped hidden states
+    /// from the most recent chunk/decode/verify pass, or `null` if disabled/out of range.
+    pub fn tappedHiddenRange(self: *const Qwen4MetalSession, count: usize) ?BufferSlice {
+        if (self.num_tap_layers == 0 or count == 0 or count > self.tap_last_rows) return null;
+        const buf = &(self.tap_hidden_buf orelse return null);
+        return BufferSlice.whole(buf);
+    }
+
+    /// Returns a GPU `BufferSlice` covering the last `tail_count` rows of the most recent pass.
+    pub fn tappedHiddenTailRange(self: *const Qwen4MetalSession, tail_count: usize) ?BufferSlice {
+        if (self.num_tap_layers == 0 or tail_count == 0 or tail_count > self.tap_last_rows) return null;
+        const buf = &(self.tap_hidden_buf orelse return null);
+        const start_row = self.tap_last_rows - tail_count;
+        const row_bytes: u64 = @intCast(self.num_tap_layers * self.weights.config.hidden_size * @sizeOf(f32));
+        return BufferSlice.at(buf, @as(u64, @intCast(start_row)) * row_bytes);
+    }
+
+    /// Returns a zero-VRAM-duplication `TargetSharedRef` sharing Qwen4's Affine-U8-G64 `embed_tokens`
+    /// and HINT8-B256 `lm_head` with `DFlash2MetalSession`.
+    pub fn sharedDFlash2Ref(
+        self: *const Qwen4MetalSession,
+        lm_head_view_storage: *qwen38.gdn_metal.MetalLinearWeight,
+    ) !qwen38.dflash2.TargetSharedRef {
+        const lm = &(self.weights.lm_head orelse return error.InvalidConfig);
+        lm_head_view_storage.* = lm.asLinearWeightView();
+        return .{
+            .embed_tokens = .{
+                .affine_u8_g64 = .{
+                    .weight = BufferSlice.whole(&self.weights.embed_tokens.weight),
+                    .scales = BufferSlice.whole(&self.weights.embed_tokens.scales),
+                    .biases = BufferSlice.whole(&self.weights.embed_tokens.biases),
+                },
+            },
+            .lm_head = lm_head_view_storage,
+        };
+    }
+
+    /// Runs a single prefill chunk (size `<= max_prefill_chunk`) so callers can stream
+    /// hidden-state taps into `DFlash2MetalSession` chunk-by-chunk (skipping tokens outside
+    /// DFlash-2's sliding window!).
+    pub fn prefillChunk(
+        self: *Qwen4MetalSession,
+        tokens: []const u32,
+        compute_logits: bool,
+        sync_mtp: bool,
+    ) !?[]const f32 {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (tokens.len > self.max_batch) return error.ContextLengthExceeded;
+        try self.ensureQsaCapacity(self.pos + tokens.len);
+        try self.runChunkInternal(tokens, compute_logits, false, null, sync_mtp and self.weights.mtp != null, null, false, null);
+        if (!compute_logits) return null;
+        return (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size];
     }
 
     pub fn prefill(self: *Qwen4MetalSession, tokens: []const u32) ![]const f32 {
@@ -1134,6 +1207,18 @@ pub const Qwen4MetalSession = struct {
         images: []const qwen38.gdn_cpu.MultimodalImageSpan,
         sync_mtp: bool,
     ) ![]const f32 {
+        return self.prefillMultimodalWithDFlash2(prompt_tokens, images, sync_mtp, null);
+    }
+
+    /// Multimodal prefill that optionally streams the final `<= ring_cap` hidden-state taps
+    /// into a `DFlash2MetalSession` chunk-by-chunk.
+    pub fn prefillMultimodalWithDFlash2(
+        self: *Qwen4MetalSession,
+        prompt_tokens: []const u32,
+        images: []const qwen38.gdn_cpu.MultimodalImageSpan,
+        sync_mtp: bool,
+        df_opt: ?*qwen38.dflash2.DFlash2MetalSession,
+    ) ![]const f32 {
         if (prompt_tokens.len == 0) return error.EmptyPrompt;
         if (self.pos != 0) return error.InvalidConfig;
         const cfg = &self.weights.config;
@@ -1168,6 +1253,10 @@ pub const Qwen4MetalSession = struct {
         }
 
         const want_mtp = sync_mtp and self.weights.mtp != null;
+        const df_win_start: usize = if (df_opt) |df|
+            (if (expanded.tokens.len > df.ring_cap) expanded.tokens.len - df.ring_cap else 0)
+        else
+            0;
         var off: usize = 0;
         var ple_preloaded = false;
         while (off < expanded.tokens.len) {
@@ -1190,6 +1279,20 @@ pub const Qwen4MetalSession = struct {
                 .mtp_pos_thw = BufferSlice.at(pos_buf, @as(u64, mtp_pos_start) * 3 * @sizeOf(u32)),
             };
             try self.runChunkInternal(expanded.tokens[off..next_off], is_last, false, null, want_mtp, mm_spec, ple_preloaded, next_tokens);
+            if (df_opt) |df| {
+                if (next_off <= df_win_start) {
+                    df.advanceContextLen(chunk_len);
+                } else if (off < df_win_start) {
+                    const skip_in_chunk = df_win_start - off;
+                    df.advanceContextLen(skip_in_chunk);
+                    const keep_tail = chunk_len - skip_in_chunk;
+                    const tap_tail = self.tappedHiddenTailRange(keep_tail) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_tail, keep_tail, false);
+                } else {
+                    const tap_range = self.tappedHiddenRange(chunk_len) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, chunk_len, false);
+                }
+            }
             ple_preloaded = (next_tokens != null);
             off = next_off;
         }
@@ -1257,18 +1360,19 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
             for (0..split_layer) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
-                    try self.encodePleLayer(&enc, 1, false);
+                    try self.encodePleLayer(&enc, 1, .none, null);
                 }
                 try self.encodeDecoderLayer(
                     &enc,
                     &self.weights.layers[li],
                     &self.layer_states[li],
+                    li,
                     1,
                     self.pos,
                     main_rope_pos,
                     .{},
                     null,
-                    false,
+                    .none,
                 );
             }
             enc.end();
@@ -1300,22 +1404,24 @@ pub const Qwen4MetalSession = struct {
 
             for (split_layer..cfg.num_hidden_layers) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
-                    try self.encodePleLayer(&enc, 1, false);
+                    try self.encodePleLayer(&enc, 1, .none, null);
                 }
                 try self.encodeDecoderLayer(
                     &enc,
                     &self.weights.layers[li],
                     &self.layer_states[li],
+                    li,
                     1,
                     self.pos,
                     main_rope_pos,
                     .{},
                     null,
-                    false,
+                    .none,
                 );
             }
 
             try self.encodeHcForward(&enc, &self.weights.hc_mixer, 1);
+            try self.encodeFinalLayerTapIfNeeded(&enc, 1);
             try self.encodeHint8Linear(&enc, lm, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.logits_buf), 1);
             enc.memoryBarrier();
             try self.qwen4_kernels.encodeArgmaxF32(
@@ -1331,6 +1437,7 @@ pub const Qwen4MetalSession = struct {
 
         _ = try cmd.commitAndWait(null, "qwen4_decode_greedy");
         self.last_hyper_override_row0 = false;
+        self.tap_last_rows = if (self.num_tap_layers > 0) 1 else 0;
         self.pos += 1;
         return (try self.argmax_buf.asSliceConst(u32))[0];
     }
@@ -1392,18 +1499,19 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
             for (0..split_layer) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
-                    try self.encodePleLayer(&enc, 2, true);
+                    try self.encodePleLayer(&enc, 2, .ping_pong_m2, null);
                 }
                 try self.encodeDecoderLayer(
                     &enc,
                     &self.weights.layers[li],
                     &self.layer_states[li],
+                    li,
                     2,
                     self.pos,
                     main_rope_pos,
                     .{},
                     null,
-                    true,
+                    .ping_pong_m2,
                 );
             }
             enc.end();
@@ -1436,18 +1544,19 @@ pub const Qwen4MetalSession = struct {
 
             for (split_layer..cfg.num_hidden_layers) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
-                    try self.encodePleLayer(&enc, 2, true);
+                    try self.encodePleLayer(&enc, 2, .ping_pong_m2, null);
                 }
                 try self.encodeDecoderLayer(
                     &enc,
                     &self.weights.layers[li],
                     &self.layer_states[li],
+                    li,
                     2,
                     self.pos,
                     main_rope_pos,
                     .{},
                     null,
-                    true,
+                    .ping_pong_m2,
                 );
             }
 
@@ -1533,7 +1642,7 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
 
             var st_union = LayerState{ .full_attention = qsa_st.* };
-            try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, 2, self.mtp_pos, mtp_rope_pos, .{}, null, false);
+            try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, null, 2, self.mtp_pos, mtp_rope_pos, .{}, null, .none);
             qsa_st.* = st_union.full_attention;
 
             // 4. Select row `accepted ? 1 : 0` into hyper_buf[0] -> single-row hc_mixer + lm_head + GPU Argmax!
@@ -1616,7 +1725,7 @@ pub const Qwen4MetalSession = struct {
         }
     }
 
-    /// Marks the session state for zero-sync fused GPU snapshot at the start of `verifyDraftTokens`.
+    /// Marks the session state for zero-sync ping-pong speculative verify (`M = 1..8`).
     pub fn snapshotState(self: *Qwen4MetalSession) !void {
         try self.ensureSpeculativeBuffers();
         const snap = &self.verify_snap.?;
@@ -1624,13 +1733,13 @@ pub const Qwen4MetalSession = struct {
         snap.saved_ple_prev = self.ple_prev;
         snap.last_verify_m = 0;
         snap.valid = true;
-        snap.needs_gpu_copy = true;
         snap.ping_pong_m2 = false;
+        snap.ping_pong_multi = false;
     }
 
     pub fn verifyDraftTokens(self: *Qwen4MetalSession, tokens: []const u32) ![]const f32 {
         if (tokens.len == 0) return error.EmptyPrompt;
-        if (tokens.len > self.scfg.max_verify_tokens) return error.ContextLengthExceeded;
+        if (tokens.len > self.scfg.max_verify_tokens or tokens.len > 8) return error.ContextLengthExceeded;
         if (self.pos + tokens.len > self.scfg.max_seq) return error.ContextLengthExceeded;
         try self.ensureSpeculativeBuffers();
         const snap = &self.verify_snap.?;
@@ -1638,14 +1747,17 @@ pub const Qwen4MetalSession = struct {
             try self.snapshotState();
         }
         @memcpy(snap.verify_tokens[0..tokens.len], tokens);
-        // Zero-blit Ping-Pong fast path for M = 2 (standard draft_k=1 MTP verify):
-        // Step t=0 writes into `cur` (accepted_count == 1) and step t=1 writes into `alt` (accepted_count == 2),
-        // eliminating 61 snapshot blits (134 MB), 120 GDN capture copies, and the entire restoreStateTo CB!
+        // Zero-blit Ping-Pong fast paths:
+        // - M == 2: step t=0 writes `cur` (acc=1) and t=1 writes `alt` (acc=2), O(1) restore for both!
+        // - M in {1, 3..8}: single-read multi-token kernel reads `cur` (S_base) ONCE and writes `alt` (S_cur) ONCE,
+        //   caching tiny `(sk, delta, decay)` (~5.8 MB). Full accept swaps in O(1); partial accept runs
+        //   single-pass `gdn_commit_replay` (zero 63 MB blits, bit-exact rollback!).
         if (tokens.len == 2) {
             snap.ping_pong_m2 = true;
-            snap.needs_gpu_copy = false;
+            snap.ping_pong_multi = false;
         } else {
             snap.ping_pong_m2 = false;
+            snap.ping_pong_multi = true;
         }
         try self.runChunkInternal(tokens, true, true, snap, false, null, false, null);
         snap.last_verify_m = tokens.len;
@@ -1701,105 +1813,121 @@ pub const Qwen4MetalSession = struct {
             return error.InvalidConfig;
         }
 
-        if (accepted_count == snap.last_verify_m and snap.last_verify_m > 0) {
+        // Zero-blit Ping-Pong restore for M in {1, 3..8} verify:
+        // - Full accept (`accepted_count == M`): O(1) buffer-index swap, ZERO GPU work!
+        // - Zero accept (`accepted_count == 0`): `cur` still holds exact base state, O(1), ZERO GPU work!
+        // - Partial accept (`0 < acc < M`): single-pass `gdn_commit_replay` + `gdn_conv_commit_replay` +
+        //   `ple_conv_commit_replay` reading `cur` ONCE -> `alt` ONCE, then swap!
+        if (snap.ping_pong_multi) {
+            if (accepted_count == snap.last_verify_m and snap.last_verify_m > 0) {
+                for (self.layer_states) |*st| {
+                    if (st.* == .linear_attention) {
+                        const g = &st.linear_attention;
+                        g.ssm_active ^= 1;
+                        g.conv_active = (g.conv_active + 1) % 3;
+                    }
+                }
+                if (cfg.has_ple) self.ple_active ^= 1;
+                self.last_hyper_override_row0 = false;
+                snap.valid = false;
+                snap.ping_pong_multi = false;
+                return;
+            }
+
+            if (accepted_count == 0) {
+                self.ple_prev = snap.saved_ple_prev;
+                self.pos = snap.saved_pos;
+                self.last_hyper_override_row0 = false;
+                snap.valid = false;
+                snap.ping_pong_multi = false;
+                return;
+            }
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+
+            if (self.verify_pre_mixer_hyper) |*vh| {
+                const row_bytes: u64 = hc_dim * @sizeOf(f32);
+                try cmd.encodeBlitCopy(vh, @as(u64, accepted_count - 1) * row_bytes, &self.last_pre_mixer_hyper, 0, row_bytes);
+            }
+
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+
+                if (cfg.has_ple) {
+                    if (self.curPleConv()) |p_base| {
+                        if (self.altPleConv()) |p_alt| {
+                            try self.qwen4_kernels.encodePleConvCommitReplay(
+                                &enc,
+                                BufferSlice.whole(&snap.capture_ple_conv_in.?),
+                                BufferSlice.whole(p_base),
+                                BufferSlice.whole(p_alt),
+                                accepted_count,
+                                hc_dim,
+                                cfg.ple_conv_kernel_size,
+                                cfg.ngram_size,
+                            );
+                        }
+                    }
+                }
+
+                for (self.layer_states, 0..) |*st, li| {
+                    if (snap.layer_to_gdn[li]) |gi| {
+                        const g = &st.linear_attention;
+                        try self.qwen4_kernels.encodeGdnConvCommitReplay(
+                            &enc,
+                            BufferSlice.whole(&snap.capture_qkv_in[gi]),
+                            BufferSlice.whole(g.curConv()),
+                            BufferSlice.whole(g.nextConv1()),
+                            accepted_count,
+                            cfg.gdnConvDim(),
+                            cfg.linear_conv_kernel_dim,
+                        );
+                        try self.qwen4_kernels.encodeGdnCommitReplay(
+                            &enc,
+                            BufferSlice.whole(g.curSsm()),
+                            BufferSlice.whole(g.altSsm()),
+                            BufferSlice.whole(&snap.capture_sk[gi]),
+                            BufferSlice.whole(&snap.capture_delta[gi]),
+                            BufferSlice.whole(&snap.capture_decay[gi]),
+                            accepted_count,
+                            cfg.linear_num_key_heads,
+                            cfg.linear_num_value_heads,
+                            cfg.linear_key_head_dim,
+                            cfg.linear_value_head_dim,
+                        );
+                    }
+                }
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_gdn_commit_replay");
+
+            for (self.layer_states) |*st| {
+                if (st.* == .linear_attention) {
+                    const g = &st.linear_attention;
+                    g.ssm_active ^= 1;
+                    g.conv_active = (g.conv_active + 1) % 3;
+                }
+            }
+            if (cfg.has_ple) self.ple_active ^= 1;
+
+            self.ple_prev = snap.saved_ple_prev;
+            if (cfg.has_ple) {
+                const hist_len = cfg.ngram_size - 1;
+                for (0..accepted_count) |i| {
+                    for (0..hist_len - 1) |j| self.ple_prev[j] = self.ple_prev[j + 1];
+                    self.ple_prev[hist_len - 1] = snap.verify_tokens[i];
+                }
+            }
+            self.pos = snap.saved_pos + accepted_count;
+            self.last_hyper_override_row0 = false;
             snap.valid = false;
+            snap.ping_pong_multi = false;
             return;
         }
 
-        // Restore saved GDN & PLE states and fast-replay only the `accepted_count` accepted tokens (zero matmuls!).
-        var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
-
-        {
-            for (self.layer_states, 0..) |*st, li| {
-                if (snap.layer_to_gdn[li]) |gi| {
-                    const g = &st.linear_attention;
-                    const cur_c = g.curConv();
-                    const cur_s = g.curSsm();
-                    try cmd.encodeBlitCopy(&snap.saved_conv[gi], 0, cur_c, 0, cur_c.logical_bytes);
-                    try cmd.encodeBlitCopy(&snap.saved_ssm[gi], 0, cur_s, 0, cur_s.logical_bytes);
-                }
-            }
-            if (self.curPleConv()) |ps| {
-                if (snap.saved_ple_conv) |*src| {
-                    try cmd.encodeBlitCopy(src, 0, ps, 0, ps.logical_bytes);
-                }
-            }
-            if (accepted_count > 0) {
-                if (self.verify_pre_mixer_hyper) |*vh| {
-                    const row_bytes: u64 = hc_dim * @sizeOf(f32);
-                    try cmd.encodeBlitCopy(vh, @as(u64, accepted_count - 1) * row_bytes, &self.last_pre_mixer_hyper, 0, row_bytes);
-                }
-            }
-        }
-
-        if (accepted_count > 0) {
-            var enc = try cmd.beginComputeEncoderConcurrent();
-            errdefer enc.end();
-
-            if (self.weights.ple) |*ple_w| {
-                if (self.curPleConv()) |ps| {
-                    try self.qwen4_kernels.encodePleDilatedConv1dAdd(
-                        &enc,
-                        BufferSlice.whole(&self.hyper_buf),
-                        BufferSlice.whole(&self.ple_gated.?),
-                        BufferSlice.whole(&snap.capture_ple_conv_in.?),
-                        BufferSlice.whole(&ple_w.conv1d_weight),
-                        BufferSlice.whole(ps),
-                        accepted_count,
-                        hc_dim,
-                        cfg.ple_conv_kernel_size,
-                        cfg.ngram_size,
-                    );
-                }
-            }
-
-            for (self.layer_states, 0..) |*st, li| {
-                if (snap.layer_to_gdn[li]) |gi| {
-                    const g = &st.linear_attention;
-                    const gw = &self.weights.layers[li].attn.linear_attention;
-                    try self.qwen38_kernels.encodeGdnConv1dSilu(
-                        &enc,
-                        BufferSlice.whole(&snap.capture_qkv_in[gi]),
-                        BufferSlice.whole(&gw.conv1d_weight),
-                        BufferSlice.whole(g.curConv()),
-                        BufferSlice.whole(&self.gdn_qkv_conv),
-                        accepted_count,
-                        cfg.gdnConvDim(),
-                        cfg.linear_conv_kernel_dim,
-                    );
-                    try self.qwen38_kernels.encodeGdnReplayState(
-                        &enc,
-                        BufferSlice.whole(&snap.capture_qkv_conv[gi]),
-                        BufferSlice.whole(&snap.capture_a[gi]),
-                        BufferSlice.whole(&snap.capture_b[gi]),
-                        BufferSlice.whole(&gw.a_log),
-                        BufferSlice.whole(&gw.dt_bias),
-                        BufferSlice.whole(g.curSsm()),
-                        accepted_count,
-                        cfg.linear_num_key_heads,
-                        cfg.linear_num_value_heads,
-                        cfg.linear_key_head_dim,
-                        cfg.linear_value_head_dim,
-                        cfg.rms_norm_eps,
-                    );
-                }
-            }
-            enc.end();
-        }
-        _ = try cmd.commitAndWait(null, "qwen4_restore_state");
-
-        self.ple_prev = snap.saved_ple_prev;
-        if (cfg.has_ple) {
-            const hist_len = cfg.ngram_size - 1;
-            for (0..accepted_count) |i| {
-                for (0..hist_len - 1) |j| self.ple_prev[j] = self.ple_prev[j + 1];
-                self.ple_prev[hist_len - 1] = snap.verify_tokens[i];
-            }
-        }
-        self.pos = snap.saved_pos + accepted_count;
-        self.last_hyper_override_row0 = false;
-        snap.valid = false;
+        return error.InvalidConfig;
     }
 
     pub fn savePrefixCheckpoint(self: *Qwen4MetalSession, slot: usize) !void {
@@ -1866,9 +1994,11 @@ pub const Qwen4MetalSession = struct {
         self.mtp_pos = ck.saved_mtp_pos;
         self.mrope_pos_offset = ck.saved_mrope_pos_offset;
         self.last_hyper_override_row0 = false;
+        self.tap_last_rows = 0;
         if (self.verify_snap) |*vs| {
             vs.valid = false;
             vs.ping_pong_m2 = false;
+            vs.ping_pong_multi = false;
         }
     }
 
@@ -1987,7 +2117,7 @@ pub const Qwen4MetalSession = struct {
             // 2. Run MTP 1-layer full-attention + MoE decoder layer across `m_mtp` rows
             const mtp_rope_pos = qwen38.gdn_cpu.effectiveRopePos(self.mtp_pos, self.mrope_pos_offset);
             var st_union = LayerState{ .full_attention = qsa_st.* };
-            try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, m_mtp, self.mtp_pos, mtp_rope_pos, .{}, null, false);
+            try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, null, m_mtp, self.mtp_pos, mtp_rope_pos, .{}, null, .none);
             qsa_st.* = st_union.full_attention;
 
             // 3. Run MTP hc_mixer ONLY on final row `m_mtp - 1` -> lm_head -> logits_buf
@@ -2076,7 +2206,7 @@ pub const Qwen4MetalSession = struct {
 
         const mtp_rope_pos = qwen38.gdn_cpu.effectiveRopePos(self.mtp_pos, self.mrope_pos_offset);
         var st_union = LayerState{ .full_attention = qsa_st.* };
-        try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, 1, self.mtp_pos, mtp_rope_pos, .{}, null, false);
+        try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, null, 1, self.mtp_pos, mtp_rope_pos, .{}, null, .none);
         qsa_st.* = st_union.full_attention;
         enc.end();
         _ = try cmd.commitAndWait(null, "qwen4_mtp_ingest");
@@ -2101,7 +2231,15 @@ pub const Qwen4MetalSession = struct {
         const hc = cfg.hc_count;
         const hc_dim = cfg.hcDim();
         const row_bytes: u64 = @as(u64, hc_dim) * @sizeOf(f32);
-        const use_ping_pong_m2 = (verify_snap != null and verify_snap.?.ping_pong_m2 and seq_len == 2);
+        const verify_mode: VerifyMode = if (verify_snap) |vs|
+            (if (vs.ping_pong_m2 and seq_len == 2)
+                .ping_pong_m2
+            else if (vs.ping_pong_multi and seq_len <= 8)
+                .ping_pong_multi
+            else
+                .none)
+        else
+            .none;
 
         const tok_dst = try self.tok_buf.asSliceMut(u32);
         @memcpy(tok_dst[0..seq_len], tokens);
@@ -2127,26 +2265,6 @@ pub const Qwen4MetalSession = struct {
 
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-
-        if (verify_snap) |vs| {
-            if (vs.needs_gpu_copy and !use_ping_pong_m2) {
-                for (self.layer_states, 0..) |*st, li| {
-                    if (vs.layer_to_gdn[li]) |gi| {
-                        const g = &st.linear_attention;
-                        const cur_c = g.curConv();
-                        const cur_s = g.curSsm();
-                        try cmd.encodeBlitCopy(cur_c, 0, &vs.saved_conv[gi], 0, cur_c.logical_bytes);
-                        try cmd.encodeBlitCopy(cur_s, 0, &vs.saved_ssm[gi], 0, cur_s.logical_bytes);
-                    }
-                }
-                if (self.curPleConv()) |ps| {
-                    if (vs.saved_ple_conv) |*dst| {
-                        try cmd.encodeBlitCopy(ps, 0, dst, 0, ps.logical_bytes);
-                    }
-                }
-                vs.needs_gpu_copy = false;
-            }
-        }
 
         if (do_mtp_sync and self.pos > 0) {
             try cmd.encodeBlitCopy(self.activeLastHyper(), 0, &self.mtp_prev_hyper.?, 0, row_bytes);
@@ -2189,33 +2307,45 @@ pub const Qwen4MetalSession = struct {
             // 2. Decoder layers (with PLE injection before `ple_layer_idx`)
             for (0..cfg.num_hidden_layers) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
-                    try self.encodePleLayer(&enc, seq_len, use_ping_pong_m2);
+                    try self.encodePleLayer(&enc, seq_len, verify_mode, verify_snap);
                 }
-                const gdn_cap_idx: ?usize = if (!use_ping_pong_m2) (if (verify_snap) |vs| vs.layer_to_gdn[li] else null) else null;
                 try self.encodeDecoderLayer(
                     &enc,
                     &self.weights.layers[li],
                     &self.layer_states[li],
+                    li,
                     seq_len,
                     self.pos,
                     main_rope_pos,
                     main_mrope,
-                    if (gdn_cap_idx != null) verify_snap else null,
-                    use_ping_pong_m2,
+                    verify_snap,
+                    verify_mode,
                 );
             }
 
-            // 3. Final hyper-connection mixer + LM head
+            // 3. Final hyper-connection mixer + optional final-layer tap + LM head
+            const needs_final_tap = self.needsFinalLayerTap();
             if (compute_logits) {
                 const lm = &(self.weights.lm_head orelse return error.InvalidConfig);
                 if (all_logits) {
                     try self.encodeHcForward(&enc, &self.weights.hc_mixer, seq_len);
+                    if (needs_final_tap) try self.encodeFinalLayerTapIfNeeded(&enc, seq_len);
                     try self.encodeHint8Linear(&enc, lm, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.verify_logits_buf.?), seq_len);
                 } else {
-                    const last_hyper = BufferSlice.at(&self.hyper_buf, @as(u64, seq_len - 1) * row_bytes);
-                    try self.encodeHcForwardAt(&enc, &self.weights.hc_mixer, last_hyper, 1);
-                    try self.encodeHint8Linear(&enc, lm, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.logits_buf), 1);
+                    if (needs_final_tap) {
+                        try self.encodeHcForward(&enc, &self.weights.hc_mixer, seq_len);
+                        try self.encodeFinalLayerTapIfNeeded(&enc, seq_len);
+                        const last_mixed = BufferSlice.at(&self.mixed_buf, @as(u64, seq_len - 1) * @as(u64, d) * @sizeOf(f32));
+                        try self.encodeHint8Linear(&enc, lm, last_mixed, BufferSlice.whole(&self.logits_buf), 1);
+                    } else {
+                        const last_hyper = BufferSlice.at(&self.hyper_buf, @as(u64, seq_len - 1) * row_bytes);
+                        try self.encodeHcForwardAt(&enc, &self.weights.hc_mixer, last_hyper, 1);
+                        try self.encodeHint8Linear(&enc, lm, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.logits_buf), 1);
+                    }
                 }
+            } else if (needs_final_tap) {
+                try self.encodeHcForward(&enc, &self.weights.hc_mixer, seq_len);
+                try self.encodeFinalLayerTapIfNeeded(&enc, seq_len);
             }
 
             enc.end();
@@ -2226,15 +2356,6 @@ pub const Qwen4MetalSession = struct {
             if (all_logits) {
                 if (self.verify_pre_mixer_hyper) |*vh| {
                     try cmd.encodeBlitCopy(&self.hyper_buf, 0, vh, 0, @as(u64, seq_len) * row_bytes);
-                }
-            }
-            if (!use_ping_pong_m2) {
-                if (verify_snap) |vs| {
-                    if (self.ple_conv_in) |*pci| {
-                        if (vs.capture_ple_conv_in) |*dst| {
-                            try cmd.encodeBlitCopy(pci, 0, dst, 0, @as(u64, seq_len) * @as(u64, hc_dim) * @sizeOf(f32));
-                        }
-                    }
                 }
             }
         }
@@ -2350,7 +2471,7 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
 
             var st_union = LayerState{ .full_attention = qsa_st.* };
-            try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, m_mtp, mtp_pos_start, mtp_rope_pos, mtp_mrope, null, false);
+            try self.encodeDecoderLayer(&enc, &mtp.layer, &st_union, null, m_mtp, mtp_pos_start, mtp_rope_pos, mtp_mrope, null, .none);
             qsa_st.* = st_union.full_attention;
             enc.end();
             mtp_added = m_mtp;
@@ -2369,11 +2490,41 @@ pub const Qwen4MetalSession = struct {
         }
         _ = try cmd.wait(null, if (seq_len == 1) "qwen4_decode" else "qwen4_prefill");
         self.last_hyper_override_row0 = false;
+        self.tap_last_rows = if (self.num_tap_layers > 0) seq_len else 0;
         self.pos += seq_len;
     }
 
+    fn needsFinalLayerTap(self: *const Qwen4MetalSession) bool {
+        if (self.num_tap_layers == 0 or !self.tap_next_layer_hc) return false;
+        const last_li = self.weights.config.num_hidden_layers - 1;
+        for (0..self.num_tap_layers) |ti| {
+            if (self.tap_layers[ti] == last_li) return true;
+        }
+        return false;
+    }
+
+    fn encodeFinalLayerTapIfNeeded(self: *const Qwen4MetalSession, enc: *ComputeEncoder, seq_len: usize) MetalError!void {
+        if (self.num_tap_layers == 0 or !self.tap_next_layer_hc) return;
+        const tb = &(self.tap_hidden_buf orelse return);
+        const last_li = self.weights.config.num_hidden_layers - 1;
+        for (0..self.num_tap_layers) |ti| {
+            if (self.tap_layers[ti] == last_li) {
+                try self.qwen38_kernels.encodeTapHiddenCopy(
+                    enc,
+                    BufferSlice.whole(&self.mixed_buf),
+                    BufferSlice.whole(tb),
+                    seq_len,
+                    self.weights.config.hidden_size,
+                    self.num_tap_layers,
+                    ti,
+                    0,
+                );
+            }
+        }
+    }
+
     inline fn useW8A8Nax(self: *const Qwen4MetalSession, m: usize) bool {
-        return m > Int8KernelLib.hint8_small_m_route_max and self.int8_kernels.hasW8A8Nax();
+        return m > Int8KernelLib.hint8_small_m_max and self.int8_kernels.hasW8A8Nax();
     }
 
     fn encodeHint8Prepare(
@@ -2583,8 +2734,8 @@ pub const Qwen4MetalSession = struct {
             return;
         }
 
-        if (seq_len <= 4 and cfg.hc_lowrank == HINT8_BLOCK_SIZE) {
-            // Fused Small-M (M = 2..4) HINT8 HC path for speculative verify (260-TG Split-K + M=2 specialized!)
+        if (seq_len <= 8 and cfg.hc_lowrank == HINT8_BLOCK_SIZE) {
+            // Fused Small-M (M = 2..8) HINT8 HC path for speculative verify (130-TG Split-K, single weight read!)
             try self.qwen4_kernels.encodeGroupRmsNormRotateH8Bf16(
                 enc,
                 hyper_slice,
@@ -2743,7 +2894,7 @@ pub const Qwen4MetalSession = struct {
         enc.memoryBarrier();
     }
 
-    fn encodePleLayer(self: *Qwen4MetalSession, enc: *ComputeEncoder, seq_len: usize, use_ping_pong_m2: bool) MetalError!void {
+    fn encodePleLayer(self: *Qwen4MetalSession, enc: *ComputeEncoder, seq_len: usize, verify_mode: VerifyMode, verify_snap: ?*VerifySnapshot) MetalError!void {
         const ple_w = &(self.weights.ple orelse return);
         const cfg = &self.weights.config;
         const d = cfg.hidden_size;
@@ -2812,32 +2963,51 @@ pub const Qwen4MetalSession = struct {
         );
         enc.memoryBarrier();
 
-        if (use_ping_pong_m2) {
-            try self.qwen4_kernels.encodePleDilatedConv1dAddM2PingPong(
-                enc,
-                BufferSlice.whole(&self.hyper_buf),
-                BufferSlice.whole(&self.ple_gated.?),
-                BufferSlice.whole(&self.ple_conv_in.?),
-                BufferSlice.whole(&ple_w.conv1d_weight),
-                BufferSlice.whole(self.curPleConv().?),
-                BufferSlice.whole(self.altPleConv().?),
-                hc_dim,
-                cfg.ple_conv_kernel_size,
-                cfg.ngram_size,
-            );
-        } else {
-            try self.qwen4_kernels.encodePleDilatedConv1dAdd(
-                enc,
-                BufferSlice.whole(&self.hyper_buf),
-                BufferSlice.whole(&self.ple_gated.?),
-                BufferSlice.whole(&self.ple_conv_in.?),
-                BufferSlice.whole(&ple_w.conv1d_weight),
-                BufferSlice.whole(self.curPleConv().?),
-                seq_len,
-                hc_dim,
-                cfg.ple_conv_kernel_size,
-                cfg.ngram_size,
-            );
+        switch (verify_mode) {
+            .ping_pong_m2 => {
+                try self.qwen4_kernels.encodePleDilatedConv1dAddM2PingPong(
+                    enc,
+                    BufferSlice.whole(&self.hyper_buf),
+                    BufferSlice.whole(&self.ple_gated.?),
+                    BufferSlice.whole(&self.ple_conv_in.?),
+                    BufferSlice.whole(&ple_w.conv1d_weight),
+                    BufferSlice.whole(self.curPleConv().?),
+                    BufferSlice.whole(self.altPleConv().?),
+                    hc_dim,
+                    cfg.ple_conv_kernel_size,
+                    cfg.ngram_size,
+                );
+            },
+            .ping_pong_multi => {
+                try self.qwen4_kernels.encodePleDilatedConv1dAddPingPong(
+                    enc,
+                    BufferSlice.whole(&self.hyper_buf),
+                    BufferSlice.whole(&self.ple_gated.?),
+                    BufferSlice.whole(&self.ple_conv_in.?),
+                    BufferSlice.whole(&ple_w.conv1d_weight),
+                    BufferSlice.whole(self.curPleConv().?),
+                    BufferSlice.whole(self.altPleConv().?),
+                    BufferSlice.whole(&verify_snap.?.capture_ple_conv_in.?),
+                    seq_len,
+                    hc_dim,
+                    cfg.ple_conv_kernel_size,
+                    cfg.ngram_size,
+                );
+            },
+            .none => {
+                try self.qwen4_kernels.encodePleDilatedConv1dAdd(
+                    enc,
+                    BufferSlice.whole(&self.hyper_buf),
+                    BufferSlice.whole(&self.ple_gated.?),
+                    BufferSlice.whole(&self.ple_conv_in.?),
+                    BufferSlice.whole(&ple_w.conv1d_weight),
+                    BufferSlice.whole(self.curPleConv().?),
+                    seq_len,
+                    hc_dim,
+                    cfg.ple_conv_kernel_size,
+                    cfg.ngram_size,
+                );
+            },
         }
         enc.memoryBarrier();
     }
@@ -2870,7 +3040,7 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
             return;
         }
-        if (seq_len <= 4) {
+        if (seq_len <= 8) {
             try self.int8_kernels.encodeRotateHint8B256(enc, src, BufferSlice.whole(&self.x_rot_buf), seq_len, out_w.cols, HINT8_SEED);
             enc.memoryBarrier();
             try self.qwen4_kernels.encodeH8SmallMHcInject(
@@ -2908,12 +3078,13 @@ pub const Qwen4MetalSession = struct {
         enc: *ComputeEncoder,
         lw: *const MetalLayerWeights,
         st: *LayerState,
+        layer_idx: ?usize,
         seq_len: usize,
         pos_offset: usize,
         rope_pos_offset: usize,
         mrope: MropeSpec,
         verify_snap: ?*VerifySnapshot,
-        use_ping_pong_m2: bool,
+        verify_mode: VerifyMode,
     ) MetalError!void {
         const cfg = &self.weights.config;
         const d = cfg.hidden_size;
@@ -2921,6 +3092,32 @@ pub const Qwen4MetalSession = struct {
 
         // 1. Attention hyper-connection
         try self.encodeHcForward(enc, &lw.attn_hc, seq_len);
+
+        // Optional DFlash-2 hidden-state tap (runs concurrently with attention input prep, zero barrier!)
+        if (self.num_tap_layers > 0) {
+            if (layer_idx) |li| {
+                if (self.tap_hidden_buf) |*tb| {
+                    for (0..self.num_tap_layers) |ti| {
+                        const match = if (self.tap_next_layer_hc)
+                            (@as(usize, self.tap_layers[ti]) + 1 == li)
+                        else
+                            (@as(usize, self.tap_layers[ti]) == li);
+                        if (match) {
+                            try self.qwen38_kernels.encodeTapHiddenCopy(
+                                enc,
+                                BufferSlice.whole(&self.mixed_buf),
+                                BufferSlice.whole(tb),
+                                seq_len,
+                                d,
+                                self.num_tap_layers,
+                                ti,
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // 2. GDN or QSA Full/Sparse Attention -> fused out_proj + HC inject
         switch (lw.attn) {
@@ -2942,7 +3139,7 @@ pub const Qwen4MetalSession = struct {
 
                 const gate_mode: u32 = if (cfg.output_gate_type == .sigmoid) 1 else 0;
                 const can_fuse_gdn_hd128 = (cfg.linear_key_head_dim == 128 and cfg.linear_value_head_dim == 128 and cfg.linear_conv_kernel_dim == 4);
-                if (use_ping_pong_m2) {
+                if (verify_mode == .ping_pong_m2) {
                     if (can_fuse_gdn_hd128) {
                         // Fused Conv1d(K=4)+SiLU + 2-Pass `S_cur` Ping-Pong GDN Step (kills 30 barriers + -120 MB DRAM!)
                         try self.qwen4_kernels.encodeGdnConvStepM2PingPongHd128(
@@ -2998,7 +3195,74 @@ pub const Qwen4MetalSession = struct {
                             gate_mode,
                         );
                     }
-                } else if (seq_len == 1 and verify_snap == null and can_fuse_gdn_hd128) {
+                } else if (verify_mode == .ping_pong_multi) {
+                    const vs = verify_snap.?;
+                    const gi = vs.layer_to_gdn[layer_idx.?].?;
+                    if (can_fuse_gdn_hd128) {
+                        try self.qwen4_kernels.encodeGdnConvStepMultiPingPongHd128(
+                            enc,
+                            BufferSlice.whole(&self.gdn_qkv),
+                            BufferSlice.whole(&gw.conv1d_weight),
+                            BufferSlice.whole(gs.curConv()),
+                            BufferSlice.whole(gs.nextConv1()),
+                            BufferSlice.whole(&self.gdn_z),
+                            BufferSlice.whole(&self.gdn_a),
+                            BufferSlice.whole(&self.gdn_b),
+                            BufferSlice.whole(&gw.a_log),
+                            BufferSlice.whole(&gw.dt_bias),
+                            BufferSlice.whole(&gw.norm_weight),
+                            BufferSlice.whole(gs.curSsm()),
+                            BufferSlice.whole(gs.altSsm()),
+                            BufferSlice.whole(&self.gdn_out),
+                            BufferSlice.whole(&vs.capture_qkv_in[gi]),
+                            BufferSlice.whole(&vs.capture_sk[gi]),
+                            BufferSlice.whole(&vs.capture_delta[gi]),
+                            BufferSlice.whole(&vs.capture_decay[gi]),
+                            seq_len,
+                            cfg.linear_num_key_heads,
+                            cfg.linear_num_value_heads,
+                            cfg.rms_norm_eps,
+                            gate_mode,
+                        );
+                    } else {
+                        try self.qwen4_kernels.encodeGdnConv1dSiluMultiPingPong(
+                            enc,
+                            BufferSlice.whole(&self.gdn_qkv),
+                            BufferSlice.whole(&gw.conv1d_weight),
+                            BufferSlice.whole(gs.curConv()),
+                            BufferSlice.whole(gs.nextConv1()),
+                            BufferSlice.whole(&self.gdn_qkv_conv),
+                            BufferSlice.whole(&vs.capture_qkv_in[gi]),
+                            seq_len,
+                            cfg.gdnConvDim(),
+                            cfg.linear_conv_kernel_dim,
+                        );
+                        enc.memoryBarrier();
+                        try self.qwen4_kernels.encodeGdnStepMultiPingPong(
+                            enc,
+                            BufferSlice.whole(&self.gdn_qkv_conv),
+                            BufferSlice.whole(&self.gdn_z),
+                            BufferSlice.whole(&self.gdn_a),
+                            BufferSlice.whole(&self.gdn_b),
+                            BufferSlice.whole(&gw.a_log),
+                            BufferSlice.whole(&gw.dt_bias),
+                            BufferSlice.whole(&gw.norm_weight),
+                            BufferSlice.whole(gs.curSsm()),
+                            BufferSlice.whole(gs.altSsm()),
+                            BufferSlice.whole(&self.gdn_out),
+                            BufferSlice.whole(&vs.capture_sk[gi]),
+                            BufferSlice.whole(&vs.capture_delta[gi]),
+                            BufferSlice.whole(&vs.capture_decay[gi]),
+                            seq_len,
+                            cfg.linear_num_key_heads,
+                            cfg.linear_num_value_heads,
+                            cfg.linear_key_head_dim,
+                            cfg.linear_value_head_dim,
+                            cfg.rms_norm_eps,
+                            gate_mode,
+                        );
+                    }
+                } else if (seq_len == 1 and can_fuse_gdn_hd128) {
                     // Fused M=1 Conv1d(K=4)+SiLU + GDN Step (race-free curConv -> nextConv1, kills 30 barriers!)
                     try self.qwen4_kernels.encodeGdnConvStepM1Hd128(
                         enc,
@@ -3045,20 +3309,6 @@ pub const Qwen4MetalSession = struct {
                         );
                     }
                     enc.memoryBarrier();
-
-                    if (verify_snap) |vs| {
-                        const base_ptr = @intFromPtr(self.weights.layers.ptr);
-                        const cur_ptr = @intFromPtr(lw);
-                        if (cur_ptr >= base_ptr and cur_ptr < base_ptr + self.weights.layers.len * @sizeOf(MetalLayerWeights)) {
-                            const li = (cur_ptr - base_ptr) / @sizeOf(MetalLayerWeights);
-                            if (vs.layer_to_gdn[li]) |gi| {
-                                try self.qwen38_kernels.encodeCopyF32(enc, BufferSlice.whole(&self.gdn_qkv), BufferSlice.whole(&vs.capture_qkv_in[gi]), seq_len * cfg.gdnConvDim());
-                                try self.qwen38_kernels.encodeCopyF32(enc, BufferSlice.whole(&self.gdn_qkv_conv), BufferSlice.whole(&vs.capture_qkv_conv[gi]), seq_len * cfg.gdnConvDim());
-                                try self.qwen38_kernels.encodeCopyF32(enc, BufferSlice.whole(&self.gdn_a), BufferSlice.whole(&vs.capture_a[gi]), seq_len * cfg.linear_num_value_heads);
-                                try self.qwen38_kernels.encodeCopyF32(enc, BufferSlice.whole(&self.gdn_b), BufferSlice.whole(&vs.capture_b[gi]), seq_len * cfg.linear_num_value_heads);
-                            }
-                        }
-                    }
 
                     const use_wy64 = self.scfg.use_wy64_prefill and seq_len >= 16 and
                         cfg.linear_key_head_dim == 128 and cfg.linear_value_head_dim == 128;
@@ -3242,7 +3492,7 @@ pub const Qwen4MetalSession = struct {
                     );
                     enc.memoryBarrier();
 
-                    if (seq_len >= 8 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNax(
+                    if (seq_len > 8 and self.qwen4_kernels.canUseQsaSdpaPrefillGqaNax(
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
@@ -3295,7 +3545,7 @@ pub const Qwen4MetalSession = struct {
                             splits,
                         );
                     }
-                } else if (seq_len >= 8) {
+                } else if (seq_len > 8) {
                     if (qs.kv_precision == .i8) {
                         try self.fast_kernels.encodeDenseSdpaPrefillFastI8(
                             enc,
@@ -3378,7 +3628,7 @@ pub const Qwen4MetalSession = struct {
                 }
                 enc.memoryBarrier();
 
-                if (seq_len <= 4 and (cfg.qDim() % HINT8_BLOCK_SIZE) == 0) {
+                if (seq_len <= 8 and (cfg.qDim() % HINT8_BLOCK_SIZE) == 0) {
                     // Fused `attn_out * sigmoid(gate)` + FWHT-256 -> `x_rot_buf` (kills 11 dispatches + 11 barriers!)
                     try self.qwen4_kernels.encodeAttnSigmoidGateRotateH8(
                         enc,

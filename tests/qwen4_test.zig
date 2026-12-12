@@ -1731,3 +1731,404 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-9: M=2..8 linear-chain verify & ping-pong rollback parity vs sequential M=1 (hd128 + dk64, acc=1,3,5,8, 0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        // Test BOTH `hd128` (production fused `qwen4_gdn_conv_step_multi_pingpong_hd128_f32` + `qwen4_gdn_commit_replay_hd128_f32`)
+        // AND generic `dk=dv=64` (`qwen4_gdn_step_multi_pingpong_f32` + `qwen4_gdn_commit_replay_f32`).
+        for ([_]bool{ true, false }) |use_hd128| {
+            var cfg = try makeTinyQwen4Config(allocator);
+            defer cfg.deinit();
+            if (use_hd128) {
+                cfg.linear_key_head_dim = 128;
+                cfg.linear_value_head_dim = 128;
+                cfg.linear_num_key_heads = 2;
+                cfg.linear_num_value_heads = 4;
+                cfg.head_dim = 64;
+            }
+            var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, if (use_hd128) 0x9999_1280 else 0x9999_0064);
+            defer host.deinit();
+            var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+            defer mw.deinit();
+
+            const prompt = [_]u32{ 3, 9, 17, 25, 33, 41, 49, 57, 65, 73 };
+            const verify_toks = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };
+            const follow_toks = [_]u32{ 19, 38, 57 };
+
+            // Exact rollback tests across `acc in {1, 3, 5, 8}` (covering partial replay AND O(1) full-accept swap!)
+            for ([_]usize{ 1, 3, 5, 8 }) |acc| {
+                var spec = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                    .max_seq = 128,
+                    .max_prefill_chunk = 32,
+                    .max_verify_tokens = 8,
+                    .kv_precision = .i8,
+                    .use_wy64_prefill = false,
+                });
+                defer spec.deinit();
+
+                var ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                    .max_seq = 128,
+                    .max_prefill_chunk = 32,
+                    .max_verify_tokens = 8,
+                    .kv_precision = .i8,
+                    .use_wy64_prefill = false,
+                });
+                defer ref.deinit();
+
+                _ = try spec.prefill(&prompt);
+                _ = try ref.prefill(&prompt);
+
+                // Verify all M=8 tokens in one linear-chain pass
+                try spec.snapshotState();
+                const ver_logits = try spec.verifyDraftTokens(&verify_toks);
+
+                // Compare every row 0..7 against sequential M=1 reference (running ref only up to `acc` after checking)
+                var ref_all = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                    .max_seq = 128,
+                    .max_prefill_chunk = 32,
+                    .max_verify_tokens = 8,
+                    .kv_precision = .i8,
+                    .use_wy64_prefill = false,
+                });
+                defer ref_all.deinit();
+                _ = try ref_all.prefill(&prompt);
+                for (verify_toks, 0..) |vt, ri| {
+                    const rlg = try ref_all.decodeStep(vt);
+                    const vlg = ver_logits[ri * cfg.vocab_size ..][0..cfg.vocab_size];
+                    const cos = cosineSimilarity(rlg, vlg);
+                    const diff = maxAbsDiff(rlg, vlg);
+                    if (cos < 0.99995 or diff > 5e-3) {
+                        std.debug.print("\n[QWEN4-9 VERIFY] hd128={} acc={d} row={d} cos={d:.6} diff={d:.6}\n", .{ use_hd128, acc, ri, cos, diff });
+                    }
+                    try testing.expect(cos >= 0.99995);
+                    try testing.expect(diff <= 5e-3);
+                    try testing.expectEqual(argmaxF32(rlg), argmaxF32(vlg));
+                }
+
+                // Roll back spec to `acc`, advance ref by `verify_toks[0..acc]` sequentially
+                try spec.restoreStateTo(acc);
+                for (verify_toks[0..acc]) |vt| {
+                    _ = try ref.decodeStep(vt);
+                }
+                try testing.expectEqual(ref.pos, spec.pos);
+
+                // Run 3 follow-up M=1 decode steps on BOTH and assert bit-tight parity!
+                for (follow_toks, 0..) |ft, fi| {
+                    const rlg = try ref.decodeStep(ft);
+                    const slg = try spec.decodeStep(ft);
+                    const cos = cosineSimilarity(rlg, slg);
+                    const diff = maxAbsDiff(rlg, slg);
+                    if (cos < 0.99995 or diff > 5e-3) {
+                        std.debug.print("\n[QWEN4-9 FOLLOW] hd128={} acc={d} step={d} cos={d:.6} diff={d:.6}\n", .{ use_hd128, acc, fi, cos, diff });
+                    }
+                    try testing.expect(cos >= 0.99995);
+                    try testing.expect(diff <= 5e-3);
+                    try testing.expectEqual(argmaxF32(rlg), argmaxF32(slg));
+                }
+            }
+
+            // Also verify M=5 partial rollback (acc=2) followed immediately by M=3 full accept (acc=3)
+            // to confirm ping-pong slot alternation stays exact across consecutive multi-token cycles!
+            {
+                var spec = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                    .max_seq = 128,
+                    .max_prefill_chunk = 32,
+                    .max_verify_tokens = 8,
+                    .kv_precision = .i8,
+                    .use_wy64_prefill = false,
+                });
+                defer spec.deinit();
+                var ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                    .max_seq = 128,
+                    .max_prefill_chunk = 32,
+                    .max_verify_tokens = 8,
+                    .kv_precision = .i8,
+                    .use_wy64_prefill = false,
+                });
+                defer ref.deinit();
+
+                _ = try spec.prefill(&prompt);
+                _ = try ref.prefill(&prompt);
+
+                const b1 = [_]u32{ 5, 10, 15, 20, 25 };
+                try spec.snapshotState();
+                _ = try spec.verifyDraftTokens(&b1);
+                try spec.restoreStateTo(2);
+                for (b1[0..2]) |t| _ = try ref.decodeStep(t);
+
+                const b2 = [_]u32{ 30, 35, 40 };
+                try spec.snapshotState();
+                const vl2 = try spec.verifyDraftTokens(&b2);
+                try spec.restoreStateTo(3);
+                for (b2, 0..) |t, ri| {
+                    const rlg = try ref.decodeStep(t);
+                    const vlg = vl2[ri * cfg.vocab_size ..][0..cfg.vocab_size];
+                    try testing.expect(cosineSimilarity(rlg, vlg) >= 0.99995);
+                    try testing.expectEqual(argmaxF32(rlg), argmaxF32(vlg));
+                }
+
+                const tail_r = try ref.decodeStep(45);
+                const tail_s = try spec.decodeStep(45);
+                try testing.expect(cosineSimilarity(tail_r, tail_s) >= 0.99995);
+                try testing.expectEqual(argmaxF32(tail_r), argmaxF32(tail_s));
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_head, adaptive K, & serve multi-turn sync (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    // Unit-check MoE-aware adaptive verify truncation thresholds
+    try testing.expectEqual(@as(usize, 4), refract.serve.q4_backend.adaptiveDFlash2VerifyK(1.8, 7));
+    try testing.expectEqual(@as(usize, 5), refract.serve.q4_backend.adaptiveDFlash2VerifyK(2.2, 7));
+    try testing.expectEqual(@as(usize, 6), refract.serve.q4_backend.adaptiveDFlash2VerifyK(3.0, 7));
+    try testing.expectEqual(@as(usize, 7), refract.serve.q4_backend.adaptiveDFlash2VerifyK(4.2, 7));
+    try testing.expectEqual(@as(usize, 3), refract.serve.q4_backend.adaptiveDFlash2VerifyK(4.2, 3));
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var photon_k = try metal.PhotonKernelLib.init(&device);
+        defer photon_k.deinit();
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+        var df_k = try qwen38.dflash2.DFlash2KernelLib.init(&device);
+        defer df_k.deinit();
+
+        var q4_cfg = try makeTinyQwen4Config(allocator);
+        q4_cfg.max_position_embeddings = 512;
+        defer q4_cfg.deinit();
+
+        var q4_host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, q4_cfg, 0xDF10_4004);
+        defer q4_host.deinit();
+
+        const df_cfg = qwen38.dflash2.DFlash2Config{
+            .hidden_size = q4_cfg.hidden_size,
+            .intermediate_size = 512,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .vocab_size = q4_cfg.vocab_size,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 64,
+            .block_size = 8,
+            .conv_kernel_size = 2,
+            .conv_group_size = 16,
+            .selector_rank = 32,
+            .selector_top_k = 8,
+            .mask_token_id = 125,
+            .target_layer_ids = .{ 0, 2, 0, 0, 0, 0, 0, 0 },
+            .num_target_taps = 2,
+            .num_target_layers = q4_cfg.num_hidden_layers,
+        };
+        var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, 0xDF10_2026);
+        defer df_host.deinit();
+
+        // Part A: Direct `Qwen4MetalSession` tap capture + shared Affine-U8-G64 embed / HINT8 lm_head + `DFlash2MetalSession`
+        {
+            var q4_mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &q4_host);
+            defer q4_mw.deinit();
+            var df_mw = try qwen38.dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &df_host, .i8, .private);
+            defer df_mw.deinit();
+
+            var sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &q4_mw, .{
+                .max_seq = 256,
+                .max_prefill_chunk = 32,
+                .max_verify_tokens = 8,
+                .kv_precision = .i8,
+                .use_wy64_prefill = false,
+            });
+            defer sess.deinit();
+
+            var df_sess = try qwen38.dflash2.DFlash2MetalSession.init(
+                allocator,
+                &device,
+                &photon_k,
+                &q38_k,
+                &int8_k,
+                &df_k,
+                &df_mw,
+                .{
+                    .max_ctx_chunk = 64,
+                    .allocate_logits_buffer = true,
+                },
+            );
+            defer df_sess.deinit();
+
+            try sess.setHiddenTapLayers(&.{ 0, 2 });
+            const prompt = [_]u32{ 4, 8, 12, 16, 20, 24, 28, 32 };
+            const lg_opt = try sess.prefillChunk(&prompt, true, false);
+            try testing.expect(lg_opt != null);
+            try testing.expectEqual(prompt.len, sess.tap_last_rows);
+
+            const tap_range = sess.tappedHiddenRange(prompt.len) orelse return error.InvalidConfig;
+            try df_sess.ingestTargetContextGpu(tap_range, prompt.len, false);
+            try testing.expectEqual(prompt.len, df_sess.ctx_len);
+
+            var lm_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
+            const target_ref = try sess.sharedDFlash2Ref(&lm_view);
+            try testing.expect(target_ref.embed_tokens == .affine_u8_g64);
+
+            const cur_tok = argmaxF32(lg_opt.?);
+            const d1 = try df_sess.draftStep(cur_tok, target_ref, null, null);
+            try testing.expectEqual(@as(usize, 7), d1.len);
+            for (d1.slice()) |dt| try testing.expect(dt < q4_cfg.vocab_size);
+
+            // Verify + partial rollback + fused `ingestAndDraftStep`
+            var vin: [8]u32 = undefined;
+            vin[0] = cur_tok;
+            @memcpy(vin[1..8], d1.slice()[0..7]);
+            try sess.snapshotState();
+            const vlg = try sess.verifyDraftTokens(&vin);
+            const ver = try refract.generation.speculative.verifyGreedy(d1.slice()[0..7], vlg, q4_cfg.vocab_size);
+            const consumed = 1 + ver.accepted_count;
+            try sess.restoreStateTo(consumed);
+
+            const tr_acc = sess.tappedHiddenRange(consumed) orelse return error.InvalidConfig;
+            const d2 = try df_sess.ingestAndDraftStep(tr_acc, consumed, ver.next_token, target_ref, null, null);
+            try testing.expectEqual(@as(usize, 7), d2.len);
+            try testing.expectEqual(prompt.len + consumed, df_sess.ctx_len);
+        }
+
+        // Part B: End-to-end `Qwen4ServeEngine` with DFlash-2 attached (greedy bit-exact parity, stochastic + penalties, multi-turn prefix cache)
+        {
+            const tmp_path = "zig-out/test-qwen4-serve-dflash2.rfrt";
+            try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &q4_host);
+            defer dir.deleteFile(io, tmp_path) catch {};
+
+            var engine = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 256,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .use_wy64_prefill = false,
+            });
+            defer engine.destroy();
+
+            const df_mw = try qwen38.dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &df_host, .i8, .private);
+            try engine.attachDFlash2Weights(df_mw, .cascade);
+
+            // Reference M=1 engine on the exact same checkpoint
+            var ref_engine = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+                .max_context_tokens = 256,
+                .prefill_chunk = 32,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .use_wy64_prefill = false,
+            });
+            defer ref_engine.destroy();
+
+            const Sink = struct {
+                alloc: std.mem.Allocator,
+                toks: std.ArrayList(u32) = .empty,
+                fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    try self.toks.append(self.alloc, tok);
+                }
+            };
+            var cancel = std.atomic.Value(bool).init(false);
+            var stop_srv = std.atomic.Value(bool).init(false);
+
+            // Turn 1: Greedy parity (`cascade` with DFlash-2 MUST match M=1 token-for-token!)
+            const p1 = [_]u32{ 5, 11, 17, 23, 29, 35, 41, 47, 53, 59 };
+            var sink_df1 = Sink{ .alloc = allocator };
+            defer sink_df1.toks.deinit(allocator);
+            var sink_ref1 = Sink{ .alloc = allocator };
+            defer sink_ref1.toks.deinit(allocator);
+
+            const out_df1 = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_df1), .push_fn = Sink.push },
+                .io = io,
+            });
+            _ = try ref_engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 12,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_ref1), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 12), out_df1.tokens_emitted);
+            try testing.expectEqualSlices(u32, sink_ref1.toks.items, sink_df1.toks.items);
+            try testing.expect(engine.statsSnapshot().total_spec_proposed > 0);
+            try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
+
+            // Turn 2: Prefix-cache hit + stochastic Leviathan verify with penalties!
+            var p2: [16]u32 = undefined;
+            @memcpy(p2[0..10], &p1);
+            for (p2[10..], 0..) |*dst, i| dst.* = @intCast(70 + i);
+            var sink_df2 = Sink{ .alloc = allocator };
+            defer sink_df2.toks.deinit(allocator);
+            const out_df2 = try engine.runRequest(.{
+                .prompt = &p2,
+                .max_new_tokens = 12,
+                .sampling = .{
+                    .mode = .stochastic,
+                    .temperature = 0.9,
+                    .top_p = 0.95,
+                    .top_k = 16,
+                    .presence_penalty = 1.5,
+                    .seed = 4242,
+                },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_df2), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 10), out_df2.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 12), out_df2.tokens_emitted);
+            try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
+
+            // Turn 3: Disjoint prompt resets both main session and DFlash-2 KV ring cleanly
+            const p3 = [_]u32{ 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105 };
+            var sink_df3 = Sink{ .alloc = allocator };
+            defer sink_df3.toks.deinit(allocator);
+            const out_df3 = try engine.runRequest(.{
+                .prompt = &p3,
+                .max_new_tokens = 8,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_df3), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 0), out_df3.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 8), out_df3.tokens_emitted);
+            try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

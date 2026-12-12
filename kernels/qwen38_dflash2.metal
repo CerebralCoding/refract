@@ -67,6 +67,13 @@ struct DFlash2ConcatTapsParams {
     uint _pad;
 };
 
+struct DFlash2EmbedA8G64Params {
+    uint seq_len;
+    uint d;
+    uint groups;
+    uint _pad;
+};
+
 // ---------------------------------------------------------------------------
 // 1. Two-Tap Grouped Dynamic Causal Convolution (k=2, g=16)
 //    - x:           [seq_len, hidden_size] FP32
@@ -902,4 +909,32 @@ kernel void dflash2_concat_taps_f32(
     const size_t src_idx = ((size_t)tap * (size_t)p.count + (size_t)row) * (size_t)p.hidden_size + (size_t)d;
     const size_t dst_idx = (size_t)row * (size_t)total_d + (size_t)col;
     out[dst_idx] = taps[src_idx];
+}
+
+// ---------------------------------------------------------------------------
+// 6. Qwen4 Affine-U8 Group-64 Shared `embed_tokens` Lookup:
+//    dequantizes `w[tok, col] * bf16(scales[tok, col >> 6]) + bf16(biases[tok, col >> 6])` -> FP32
+// ---------------------------------------------------------------------------
+static inline float dflash2_bf16_to_f32(ushort bits) {
+    return as_type<float>((uint)bits << 16);
+}
+
+kernel void dflash2_embed_lookup_a8g64(
+    device const uint* tokens [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]],
+    device const ushort* biases [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant DFlash2EmbedA8G64Params& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint col = gid.x;
+    const uint m = gid.y;
+    if (col >= p.d || m >= p.seq_len) return;
+    const uint tok = tokens[m];
+    const uint g = col >> 6;
+    const float wv = (float)w[(size_t)tok * (size_t)p.d + (size_t)col];
+    const float s = dflash2_bf16_to_f32(scales[(size_t)tok * (size_t)p.groups + (size_t)g]);
+    const float b = dflash2_bf16_to_f32(biases[(size_t)tok * (size_t)p.groups + (size_t)g]);
+    out[(size_t)m * (size_t)p.d + (size_t)col] = wv * s + b;
 }

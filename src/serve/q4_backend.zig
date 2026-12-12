@@ -28,8 +28,26 @@ pub const Qwen4ServeConfig = struct {
     kv_precision: KvPrecision = .i8,
     draft_mode: DraftMode = .cascade,
     draft_k: usize = 1,
+    dflash2_dir: ?[]const u8 = null,
     use_wy64_prefill: bool = true,
 };
+
+/// MoE-aware adaptive verify truncation for Qwen4 DFlash-2 (`K in 4..7`):
+/// always drafts full block (`K=7`) in 1 GPU pass, then truncates target verify
+/// to `K=4..5` when recent accepted EMA `< 2.5` (saving unique routed MoE experts)
+/// and ramps up to `K=7` when `EMA >= 3.5`.
+pub fn adaptiveDFlash2VerifyK(ema_accepted: f32, max_k: usize) usize {
+    if (max_k == 0) return 0;
+    const target_k: usize = if (ema_accepted < 2.0)
+        4
+    else if (ema_accepted < 2.5)
+        5
+    else if (ema_accepted < 3.5)
+        6
+    else
+        7;
+    return @min(max_k, target_k);
+}
 
 const PrefixSlot = struct {
     tokens: std.ArrayList(u32) = .empty,
@@ -47,7 +65,12 @@ pub const Qwen4ServeEngine = struct {
     qwen4_kernels: qwen4.Qwen4KernelLib,
     qwen38_kernels: qwen38.Qwen38KernelLib,
     photon_kernels: ?metal.PhotonKernelLib = null,
+    int8_kernels: ?metal.int8_kernels.Int8KernelLib = null,
     vision_kernels: ?qwen38.Qwen38VisionKernelLib = null,
+    dflash2_kernels: ?qwen38.dflash2.DFlash2KernelLib = null,
+    dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null,
+    dflash2_session: ?qwen38.dflash2.DFlash2MetalSession = null,
+    dflash2_synced: bool = false,
     weights: qwen4.Qwen4MetalWeights,
     session: qwen4.Qwen4MetalSession,
     guest_session: ?qwen4.Qwen4MetalSession = null,
@@ -91,13 +114,50 @@ pub const Qwen4ServeEngine = struct {
         var weights = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, device, dir, io, rfrt_path);
         errdefer weights.deinit();
 
+        const want_dflash2 = (cfg.dflash2_dir != null) and
+            (cfg.draft_mode == .dflash2 or cfg.draft_mode == .cascade);
+        if (cfg.draft_mode == .dflash2 and cfg.dflash2_dir == null) {
+            return error.InvalidConfig;
+        }
+
         var photon_kernels: ?metal.PhotonKernelLib = null;
         errdefer if (photon_kernels) |*pk| pk.deinit();
+        var int8_kernels: ?metal.int8_kernels.Int8KernelLib = null;
+        errdefer if (int8_kernels) |*ik| ik.deinit();
         var vision_kernels: ?qwen38.Qwen38VisionKernelLib = null;
         errdefer if (vision_kernels) |*vk| vk.deinit();
-        if (weights.vision != null) {
+        var dflash2_kernels: ?qwen38.dflash2.DFlash2KernelLib = null;
+        errdefer if (dflash2_kernels) |*dk| dk.deinit();
+        var dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null;
+        errdefer if (dflash2_weights) |*dw| dw.deinit();
+
+        if (weights.vision != null or want_dflash2) {
             photon_kernels = try metal.PhotonKernelLib.init(device);
+        }
+        if (weights.vision != null) {
             vision_kernels = try qwen38.Qwen38VisionKernelLib.init(device);
+        }
+        if (want_dflash2) {
+            int8_kernels = try metal.int8_kernels.Int8KernelLib.init(device);
+            dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(device);
+            var dw = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
+                allocator,
+                io,
+                device,
+                cfg.dflash2_dir.?,
+                .i8,
+                .private,
+            );
+            errdefer dw.deinit();
+            if (dw.config.hidden_size != weights.config.hidden_size or
+                dw.config.vocab_size != weights.config.vocab_size)
+            {
+                return error.InvalidConfig;
+            }
+            for (dw.config.targetLayers()) |tid| {
+                if (tid >= weights.config.num_hidden_layers) return error.InvalidConfig;
+            }
+            dflash2_weights = dw;
         }
 
         const max_verify: usize = 8;
@@ -106,7 +166,9 @@ pub const Qwen4ServeEngine = struct {
         const logits_scratch = try allocator.alloc(f32, vocab_size);
         errdefer allocator.free(logits_scratch);
 
-        var suffix_drafter = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, .{ .max_draft = 3 });
+        var suffix_drafter = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, .{
+            .max_draft = if (want_dflash2) 7 else 3,
+        });
         errdefer suffix_drafter.deinit();
 
         var spec_ctrl = AdaptiveSpecController.init(@max(@as(usize, 1), @min(cfg.draft_k, max_verify - 1)));
@@ -119,7 +181,12 @@ pub const Qwen4ServeEngine = struct {
             .qwen4_kernels = q4_kernels,
             .qwen38_kernels = q38_kernels,
             .photon_kernels = photon_kernels,
+            .int8_kernels = int8_kernels,
             .vision_kernels = vision_kernels,
+            .dflash2_kernels = dflash2_kernels,
+            .dflash2_weights = dflash2_weights,
+            .dflash2_session = null,
+            .dflash2_synced = false,
             .weights = weights,
             .session = undefined,
             .guest_session = null,
@@ -144,18 +211,84 @@ pub const Qwen4ServeEngine = struct {
         );
         errdefer self.session.deinit();
 
+        if (want_dflash2) {
+            self.dflash2_session = try qwen38.dflash2.DFlash2MetalSession.init(
+                allocator,
+                device,
+                &self.photon_kernels.?,
+                &self.qwen38_kernels,
+                &self.int8_kernels.?,
+                &self.dflash2_kernels.?,
+                &self.dflash2_weights.?,
+                .{
+                    .max_ctx_chunk = 256,
+                    .allocate_logits_buffer = true,
+                },
+            );
+        }
+
         return self;
     }
 
+    /// Attaches pre-loaded/synthetic DFlash-2 Metal weights to an initialized engine (transfers ownership of `dw`).
+    pub fn attachDFlash2Weights(
+        self: *Qwen4ServeEngine,
+        dw: qwen38.dflash2.DFlash2MetalWeights,
+        draft_mode: DraftMode,
+    ) !void {
+        if (dw.config.hidden_size != self.weights.config.hidden_size or
+            dw.config.vocab_size != self.weights.config.vocab_size)
+        {
+            return error.InvalidConfig;
+        }
+        if (self.photon_kernels == null) {
+            self.photon_kernels = try metal.PhotonKernelLib.init(self.device);
+        }
+        if (self.int8_kernels == null) {
+            self.int8_kernels = try metal.int8_kernels.Int8KernelLib.init(self.device);
+        }
+        if (self.dflash2_kernels == null) {
+            self.dflash2_kernels = try qwen38.dflash2.DFlash2KernelLib.init(self.device);
+        }
+        if (self.dflash2_session) |*ds| {
+            ds.deinit();
+            self.dflash2_session = null;
+        }
+        if (self.dflash2_weights) |*old_w| {
+            old_w.deinit();
+            self.dflash2_weights = null;
+        }
+        self.dflash2_weights = dw;
+        self.dflash2_session = try qwen38.dflash2.DFlash2MetalSession.init(
+            self.allocator,
+            self.device,
+            &self.photon_kernels.?,
+            &self.qwen38_kernels,
+            &self.int8_kernels.?,
+            &self.dflash2_kernels.?,
+            &self.dflash2_weights.?,
+            .{
+                .max_ctx_chunk = 256,
+                .allocate_logits_buffer = true,
+            },
+        );
+        self.config.draft_mode = draft_mode;
+        self.dflash2_synced = (self.session.pos == 0);
+    }
+
     pub fn destroy(self: *Qwen4ServeEngine) void {
+        if (self.dflash2_session) |*ds| ds.deinit();
         if (self.guest_session) |*gs| gs.deinit();
         self.session.deinit();
         for (&self.prefix_slots) |*sl| sl.tokens.deinit(self.allocator);
         self.active_tokens.deinit(self.allocator);
         self.suffix_drafter.deinit();
         self.allocator.free(self.logits_scratch);
+        if (self.dflash2_weights) |*dw| dw.deinit();
+        if (self.dflash2_kernels) |*dk| dk.deinit();
         self.weights.deinit();
         if (self.vision_kernels) |*vk| vk.deinit();
+        if (self.int8_kernels) |*ik| ik.deinit();
         if (self.photon_kernels) |*pk| pk.deinit();
         self.qwen38_kernels.deinit();
         self.qwen4_kernels.deinit();
@@ -180,7 +313,13 @@ pub const Qwen4ServeEngine = struct {
     }
 
     pub fn weightsGpuBytes(self: *const Qwen4ServeEngine) u64 {
-        return self.weights.gpuBytes();
+        var total = self.weights.gpuBytes();
+        if (self.dflash2_weights) |*dw| total += dw.gpuByteLen();
+        return total;
+    }
+
+    pub fn hasDFlash2(self: *const Qwen4ServeEngine) bool {
+        return self.dflash2_session != null;
     }
 
     pub fn hasMtp(self: *const Qwen4ServeEngine) bool {
@@ -327,6 +466,11 @@ pub const Qwen4ServeEngine = struct {
         }
         const slot_idx = self.selectSlotForSave();
         try self.session.savePrefixCheckpoint(slot_idx);
+        if (self.dflash2_session) |*df| {
+            if (self.dflash2_synced and df.ctx_len == self.active_tokens.items.len) {
+                _ = try df.savePrefixCheckpointAt(slot_idx);
+            }
+        }
         const sl = &self.prefix_slots[slot_idx];
         sl.tokens.clearRetainingCapacity();
         try sl.tokens.appendSlice(self.allocator, self.active_tokens.items);
@@ -438,6 +582,22 @@ pub const Qwen4ServeEngine = struct {
                 self.prefix_use_counter += 1;
                 self.prefix_slots[si].last_used_seq = self.prefix_use_counter;
                 self.active_slot_idx = si;
+                if (self.dflash2_session) |*df| {
+                    if (df.prefixCheckpointPosAt(si) == self.prefix_slots[si].tokens.items.len) {
+                        try df.restorePrefixCheckpointAt(si);
+                        self.dflash2_synced = true;
+                    } else {
+                        df.reset();
+                        self.dflash2_synced = false;
+                    }
+                }
+            } else {
+                if (self.dflash2_session) |*df| {
+                    if (!self.dflash2_synced or df.ctx_len != self.active_tokens.items.len) {
+                        df.reset();
+                        self.dflash2_synced = false;
+                    }
+                }
             }
             cached_tokens = best_len;
             self.prefix_reuse_hits += 1;
@@ -446,6 +606,8 @@ pub const Qwen4ServeEngine = struct {
             try self.session.reset();
             self.active_tokens.clearRetainingCapacity();
             self.invalidateAllPrefixSlots();
+            if (self.dflash2_session) |*df| df.reset();
+            self.dflash2_synced = (!has_images and self.dflash2_session != null);
             self.prefix_reuse_misses += 1;
         }
 
@@ -469,19 +631,44 @@ pub const Qwen4ServeEngine = struct {
         }
 
         const has_penalties = req.sampling.hasPenalties();
+        const has_images = req.preprocessed_images.len > 0;
         const use_spec = !is_guest and
             self.config.draft_mode != .none and
             req.mask == null and
             !req.return_logprobs and
             req.think_budget == null;
+        const df_opt: ?*qwen38.dflash2.DFlash2MetalSession = if (!is_guest and self.dflash2_session != null and
+            (self.config.draft_mode == .dflash2 or self.config.draft_mode == .cascade))
+            &self.dflash2_session.?
+        else
+            null;
+        if (has_images) {
+            if (df_opt) |df| {
+                df.reset();
+                self.dflash2_synced = true;
+            }
+        }
+        const keep_dflash2_synced = df_opt != null and self.dflash2_synced;
+        const can_use_dflash2 = use_spec and keep_dflash2_synced;
         const keep_mtp_synced = !is_guest and
             self.weights.mtp != null and
+            df_opt == null and
             (self.config.draft_mode == .mtp or self.config.draft_mode == .cascade);
         const can_use_mtp = use_spec and keep_mtp_synced;
         const can_use_suffix = use_spec and
             (self.config.draft_mode == .suffix or self.config.draft_mode == .cascade);
 
-        const has_images = req.preprocessed_images.len > 0;
+        if (keep_dflash2_synced) {
+            const df = df_opt.?;
+            const tids = df.weights.config.targetLayers();
+            var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
+            for (tids, 0..) |tid, ti| tap_u16[ti] = @intCast(tid);
+            try sess.setHiddenTapLayers(tap_u16[0..tids.len]);
+        }
+        defer if (keep_dflash2_synced) {
+            sess.setHiddenTapLayers(&.{}) catch {};
+        };
+
         var encoded_imgs: std.ArrayList(qwen38.EncodedImageResult) = .empty;
         defer {
             for (encoded_imgs.items) |*ei| ei.deinit();
@@ -524,13 +711,47 @@ pub const Qwen4ServeEngine = struct {
         }
 
         // Prefill uncached prompt suffix (or multimodal prompt with 3D M-RoPE + ViT embeddings)
-        const prefill_logits = if (has_images)
-            try sess.prefillMultimodal(req.prompt, img_spans.items, keep_mtp_synced)
-        else if (keep_mtp_synced)
-            try sess.prefillWithMtp(uncached)
-        else
-            try sess.prefill(uncached);
-        @memcpy(self.logits_scratch, prefill_logits);
+        if (has_images) {
+            const prefill_logits = try sess.prefillMultimodalWithDFlash2(
+                req.prompt,
+                img_spans.items,
+                keep_mtp_synced,
+                if (keep_dflash2_synced) df_opt else null,
+            );
+            @memcpy(self.logits_scratch, prefill_logits);
+        } else if (keep_dflash2_synced) {
+            const df = df_opt.?;
+            const df_win_start: usize = if (uncached.len > df.ring_cap) uncached.len - df.ring_cap else 0;
+            var off: usize = 0;
+            while (off < uncached.len) {
+                const take = @min(sess.scfg.max_prefill_chunk, uncached.len - off);
+                const next_off = off + take;
+                const is_last = (next_off == uncached.len);
+                const lg_opt = try sess.prefillChunk(uncached[off..next_off], is_last, false);
+                if (next_off <= df_win_start) {
+                    df.advanceContextLen(take);
+                } else if (off < df_win_start) {
+                    const skip_in_chunk = df_win_start - off;
+                    df.advanceContextLen(skip_in_chunk);
+                    const keep_tail = take - skip_in_chunk;
+                    const tap_tail = sess.tappedHiddenTailRange(keep_tail) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_tail, keep_tail, false);
+                } else {
+                    const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, take, false);
+                }
+                if (is_last) {
+                    @memcpy(self.logits_scratch, lg_opt.?);
+                }
+                off = next_off;
+            }
+        } else {
+            const prefill_logits = if (keep_mtp_synced)
+                try sess.prefillWithMtp(uncached)
+            else
+                try sess.prefill(uncached);
+            @memcpy(self.logits_scratch, prefill_logits);
+        }
         if (!is_guest and !has_images) {
             try self.active_tokens.appendSlice(self.allocator, uncached);
             // Save prefill boundary checkpoint so multi-turn Jinja re-renders (e.g. stripped <think> or
@@ -648,6 +869,28 @@ pub const Qwen4ServeEngine = struct {
         var pending_mtp_len: usize = 0;
         var have_verify_hyper: bool = false;
 
+        var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
+        const target_shared: ?qwen38.dflash2.TargetSharedRef = if (can_use_dflash2)
+            try sess.sharedDFlash2Ref(&lm_head_view)
+        else
+            null;
+        var df_ema_acc: f32 = 3.5;
+        var pending_df_ingest_n: usize = 0;
+        // Declared after `defer sess.setHiddenTapLayers(&.{})` so LIFO flushes pending taps
+        // into DFlash-2 before disabling taps — keeping `df.ctx_len == active_tokens.items.len`!
+        defer if (pending_df_ingest_n > 0) {
+            if (df_opt) |df| {
+                if (sess.tappedHiddenRange(pending_df_ingest_n)) |tap_range| {
+                    df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false) catch {
+                        self.dflash2_synced = false;
+                    };
+                } else {
+                    self.dflash2_synced = false;
+                }
+            }
+            pending_df_ingest_n = 0;
+        };
+
         while (have_next and emitted < req.max_new_tokens) {
             if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
                 stop_reason = .cancelled;
@@ -663,6 +906,11 @@ pub const Qwen4ServeEngine = struct {
                 if (in_think and think_tokens_emitted >= tb.max_thinking_tokens and tb.close_tokens.len > 0) {
                     in_think = false;
                     think_forced_close = true;
+                    if (keep_dflash2_synced and pending_df_ingest_n > 0) {
+                        const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                        try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                        pending_df_ingest_n = 0;
+                    }
                     if (keep_mtp_synced and pending_mtp_len > 0) {
                         for (0..pending_mtp_len) |ai| {
                             try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
@@ -673,6 +921,10 @@ pub const Qwen4ServeEngine = struct {
                         try sess.prefillWithMtp(&.{next_tok})
                     else
                         try sess.decodeStep(next_tok);
+                    if (keep_dflash2_synced) {
+                        const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
+                        try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
+                    }
                     if (keep_mtp_synced) have_verify_hyper = false;
                     if (!is_guest and !has_images) try self.active_tokens.append(self.allocator, next_tok);
                     for (tb.close_tokens) |ct| {
@@ -686,6 +938,10 @@ pub const Qwen4ServeEngine = struct {
                             try sess.prefillWithMtp(&.{ct})
                         else
                             try sess.decodeStep(ct);
+                        if (keep_dflash2_synced) {
+                            const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
+                            try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
+                        }
                         if (keep_mtp_synced) have_verify_hyper = false;
                         if (!is_guest and !has_images) try self.active_tokens.append(self.allocator, ct);
                         @memcpy(self.logits_scratch, lg);
@@ -705,7 +961,7 @@ pub const Qwen4ServeEngine = struct {
                 }
             }
 
-            // Speculative decoding path (Suffix -> MTP cascade)
+            // Speculative decoding path (Suffix -> DFlash-2 or Suffix -> MTP cascade)
             const avail_ctx = sess.scfg.max_seq - sess.pos - 1;
             const avail_out = req.max_new_tokens - emitted;
             const max_k = @min(@min(avail_ctx, avail_out), sess.scfg.max_verify_tokens - 1);
@@ -713,18 +969,28 @@ pub const Qwen4ServeEngine = struct {
             if (use_spec and max_k >= 1) {
                 var draft_buf: [8]u32 = undefined;
                 var mtp_sparse_dists: [8]speculative.SparseDraftDist = undefined;
+                var df_sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
+                var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
                 var draft_len: usize = 0;
                 var used_suffix = false;
+                var used_dflash2 = false;
                 var mtp_pos_after_step0 = sess.mtp_pos;
 
-                // 1. Try fast zero-cost suffix match first (capped at `max_k = 3` so M <= 4 stays on fast small-M MoE kernel)
+                // 1. Try fast zero-cost suffix match first (up to K=7 with DFlash-2, K=3 with MTP)
                 if (can_use_suffix) {
-                    const prop = self.suffix_drafter.propose(@min(max_k, 3));
+                    const max_suf_k: usize = if (can_use_dflash2) @min(max_k, 7) else @min(max_k, 3);
+                    const prop = self.suffix_drafter.propose(max_suf_k);
                     if (prop.shouldUse() and prop.len >= 2 and self.spec_ctrl.allowSuffixProposal(prop.len)) {
                         const sl = prop.slice();
                         @memcpy(draft_buf[0..sl.len], sl);
                         draft_len = sl.len;
                         used_suffix = true;
+                        // Flush deferred DFlash-2 taps before `verifyDraftTokens` overwrites `tap_hidden_buf`!
+                        if (keep_dflash2_synced and pending_df_ingest_n > 0) {
+                            const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                            try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                            pending_df_ingest_n = 0;
+                        }
                         // Ingest deferred accepted rows + `(H_{pos-1}, next_tok)` BEFORE `verifyDraftTokens`
                         // overwrites `verify_pre_mixer_hyper` and `last_pre_mixer_hyper`.
                         if (keep_mtp_synced) {
@@ -743,7 +1009,51 @@ pub const Qwen4ServeEngine = struct {
                     }
                 }
 
-                // 2. Otherwise propose with Qwen4's native 1-layer MTP head (fused ingest + draft!)
+                // 2a. Tier-2 DFlash-2 (fused post-verify tap ingest + single-pass B=8 draft + MoE-aware adaptive truncation!)
+                if (draft_len == 0 and can_use_dflash2) {
+                    const df = df_opt.?;
+                    const greedy = req.sampling.mode == .greedy;
+                    if (pending_df_ingest_n > 0) {
+                        const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                        const df_ctx_before = df.ctx_len;
+                        errdefer if (df.ctx_len != df_ctx_before) {
+                            pending_df_ingest_n = 0;
+                        };
+                        step_df_res = try df.ingestAndDraftStep(
+                            tap_range,
+                            pending_df_ingest_n,
+                            next_tok,
+                            target_shared.?,
+                            if (greedy) null else req.sampling,
+                            if (greedy) null else &sampler.rng,
+                        );
+                        pending_df_ingest_n = 0;
+                    } else {
+                        step_df_res = try df.draftStep(
+                            next_tok,
+                            target_shared.?,
+                            if (greedy) null else req.sampling,
+                            if (greedy) null else &sampler.rng,
+                        );
+                    }
+                    const k_cap = if (self.config.draft_k > 1) @min(max_k, self.config.draft_k) else max_k;
+                    const k_adapt = adaptiveDFlash2VerifyK(df_ema_acc, k_cap);
+                    draft_len = @min(step_df_res.len, k_adapt);
+                    if (draft_len > 0) {
+                        @memcpy(draft_buf[0..draft_len], step_df_res.slice()[0..draft_len]);
+                        used_dflash2 = true;
+                        if (!greedy and step_df_res.top_k > 0) {
+                            for (0..draft_len) |j| {
+                                df_sparse_dists[j] = .{
+                                    .ids = step_df_res.topk_ids[j][0..step_df_res.top_k],
+                                    .probs = step_df_res.topk_probs[j][0..step_df_res.top_k],
+                                };
+                            }
+                        }
+                    }
+                }
+
+                // 2b. Otherwise propose with Qwen4's native 1-layer MTP head (fused ingest + draft!)
                 if (draft_len == 0 and can_use_mtp) {
                     const rec_k = self.spec_ctrl.recommendNonSuffixDraftK(@min(max_k, 3));
                     if (rec_k >= 1) {
@@ -799,7 +1109,9 @@ pub const Qwen4ServeEngine = struct {
                     const ver_lg = try sess.verifyDraftTokens(verify_in[0..m]);
 
                     // Exact lossless verification (greedy or Leviathan stochastic, with optional penalties, zero-copy)
-                    const sparse_dists_opt: ?[]const speculative.SparseDraftDist = if (!used_suffix and req.sampling.mode == .stochastic)
+                    const sparse_dists_opt: ?[]const speculative.SparseDraftDist = if (used_dflash2 and req.sampling.mode == .stochastic and step_df_res.top_k > 0)
+                        df_sparse_dists[0..draft_len]
+                    else if (!used_suffix and !used_dflash2 and req.sampling.mode == .stochastic)
                         mtp_sparse_dists[0..draft_len]
                     else
                         null;
@@ -861,12 +1173,18 @@ pub const Qwen4ServeEngine = struct {
                     self.total_spec_accepted += accepted;
                     self.spec_ctrl.recordStep(draft_len, accepted, used_suffix);
                     if (used_suffix) self.suffix_drafter.recordOutcome(draft_len, accepted);
+                    if (used_dflash2) {
+                        df_ema_acc = 0.75 * df_ema_acc + 0.25 * @as(f32, @floatFromInt(accepted));
+                    }
 
                     // Restore trunk to exact accepted count (`1 + accepted` tokens consumed: `next_tok` + `accepted` drafts)
                     const consumed = 1 + accepted;
                     try sess.restoreStateTo(consumed);
                     if (!is_guest and !has_images) {
                         try self.active_tokens.appendSlice(self.allocator, verify_in[0..consumed]);
+                    }
+                    if (keep_dflash2_synced) {
+                        pending_df_ingest_n = consumed;
                     }
 
                     // Keep MTP KV position cleanly synced for BOTH MTP and Suffix verify steps:
@@ -901,7 +1219,12 @@ pub const Qwen4ServeEngine = struct {
                 }
             }
 
-            // Flush any deferred MTP accepted rows before M=1 fallback
+            // Flush any deferred DFlash-2 taps or MTP accepted rows before M=1 fallback
+            if (keep_dflash2_synced and pending_df_ingest_n > 0) {
+                const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                pending_df_ingest_n = 0;
+            }
             if (keep_mtp_synced and pending_mtp_len > 0) {
                 for (0..pending_mtp_len) |ai| {
                     try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
@@ -914,6 +1237,10 @@ pub const Qwen4ServeEngine = struct {
                 try sess.prefillWithMtp(&.{next_tok})
             else
                 try sess.decodeStep(next_tok);
+            if (keep_dflash2_synced) {
+                const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
+                try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
+            }
             if (keep_mtp_synced) have_verify_hyper = false;
             if (!is_guest and !has_images) try self.active_tokens.append(self.allocator, next_tok);
             @memcpy(self.logits_scratch, lg);

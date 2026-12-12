@@ -154,6 +154,21 @@ const GdnM2StepParams = extern struct {
     gate_mode: u32,
 };
 
+const GdnMultiStepParams = extern struct {
+    seq_len: u32,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    key_head_dim: u32,
+    val_head_dim: u32,
+    eps: f32,
+    norm_eps: f32,
+    q_scale: f32,
+    gate_mode: u32,
+    conv_kernel_size: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 const GdnGateNormParams = extern struct {
     seq_len: u32,
     n_v: u32,
@@ -278,13 +293,21 @@ pub const Qwen4KernelLib = struct {
     ple_gate: Pipeline,
     ple_dilated_conv1d_add: Pipeline,
     ple_dilated_conv1d_add_m2_pingpong: Pipeline,
+    ple_dilated_conv1d_add_pingpong: Pipeline,
+    ple_conv_commit_replay: Pipeline,
     gdn_conv1d_silu_m2_pingpong: Pipeline,
     gdn_conv1d_silu_prefill: Pipeline,
     gdn_conv1d_state_update: Pipeline,
+    gdn_conv_commit_replay: Pipeline,
+    gdn_conv1d_silu_multi_pingpong: Pipeline,
     gdn_conv_step_m1_hd128: Pipeline,
     gdn_conv_step_m2_pingpong_hd128: Pipeline,
+    gdn_conv_step_multi_pingpong_hd128: Pipeline,
+    gdn_commit_replay_hd128: Pipeline,
     gdn_step_m2_pingpong_hd128: Pipeline,
     gdn_step_m2_pingpong: Pipeline,
+    gdn_step_multi_pingpong: Pipeline,
+    gdn_commit_replay: Pipeline,
     gdn_rms_norm_gated_bf16: Pipeline,
     attn_sigmoid_gate: Pipeline,
     attn_sigmoid_gate_rotate_h8: Pipeline,
@@ -388,20 +411,36 @@ pub const Qwen4KernelLib = struct {
         errdefer ple_c.deinit();
         var ple_c_m2 = try Pipeline.init(device, &library, "qwen4_ple_dilated_conv1d_add_m2_pingpong");
         errdefer ple_c_m2.deinit();
+        var ple_c_pp = try Pipeline.init(device, &library, "qwen4_ple_dilated_conv1d_add_pingpong");
+        errdefer ple_c_pp.deinit();
+        var ple_c_rep = try Pipeline.init(device, &library, "qwen4_ple_conv_commit_replay");
+        errdefer ple_c_rep.deinit();
         var gdn_c_m2 = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_silu_m2_pingpong_f32");
         errdefer gdn_c_m2.deinit();
         var gdn_c_prefill = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_silu_prefill_f32");
         errdefer gdn_c_prefill.deinit();
         var gdn_c_st_upd = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_state_update_f32");
         errdefer gdn_c_st_upd.deinit();
+        var gdn_c_rep = try Pipeline.init(device, &library, "qwen4_gdn_conv_commit_replay_f32");
+        errdefer gdn_c_rep.deinit();
+        var gdn_c_multi = try Pipeline.init(device, &library, "qwen4_gdn_conv1d_silu_multi_pingpong_f32");
+        errdefer gdn_c_multi.deinit();
         var gdn_cs_m1 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m1_hd128_f32");
         errdefer gdn_cs_m1.deinit();
         var gdn_cs_m2 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m2_pingpong_hd128_f32");
         errdefer gdn_cs_m2.deinit();
+        var gdn_cs_multi = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_multi_pingpong_hd128_f32");
+        errdefer gdn_cs_multi.deinit();
+        var gdn_rep_hd128 = try Pipeline.init(device, &library, "qwen4_gdn_commit_replay_hd128_f32");
+        errdefer gdn_rep_hd128.deinit();
         var gdn_s_m2_hd128 = try Pipeline.init(device, &library, "qwen4_gdn_step_m2_pingpong_hd128_f32");
         errdefer gdn_s_m2_hd128.deinit();
         var gdn_s_m2 = try Pipeline.init(device, &library, "qwen4_gdn_step_m2_pingpong_f32");
         errdefer gdn_s_m2.deinit();
+        var gdn_s_multi = try Pipeline.init(device, &library, "qwen4_gdn_step_multi_pingpong_f32");
+        errdefer gdn_s_multi.deinit();
+        var gdn_rep = try Pipeline.init(device, &library, "qwen4_gdn_commit_replay_f32");
+        errdefer gdn_rep.deinit();
         var gdn_norm = try Pipeline.init(device, &library, "qwen4_gdn_rms_norm_gated_bf16");
         errdefer gdn_norm.deinit();
         var attn_sg = try Pipeline.init(device, &library, "qwen4_attn_sigmoid_gate");
@@ -528,13 +567,21 @@ pub const Qwen4KernelLib = struct {
             .ple_gate = ple_g,
             .ple_dilated_conv1d_add = ple_c,
             .ple_dilated_conv1d_add_m2_pingpong = ple_c_m2,
+            .ple_dilated_conv1d_add_pingpong = ple_c_pp,
+            .ple_conv_commit_replay = ple_c_rep,
             .gdn_conv1d_silu_m2_pingpong = gdn_c_m2,
             .gdn_conv1d_silu_prefill = gdn_c_prefill,
             .gdn_conv1d_state_update = gdn_c_st_upd,
+            .gdn_conv_commit_replay = gdn_c_rep,
+            .gdn_conv1d_silu_multi_pingpong = gdn_c_multi,
             .gdn_conv_step_m1_hd128 = gdn_cs_m1,
             .gdn_conv_step_m2_pingpong_hd128 = gdn_cs_m2,
+            .gdn_conv_step_multi_pingpong_hd128 = gdn_cs_multi,
+            .gdn_commit_replay_hd128 = gdn_rep_hd128,
             .gdn_step_m2_pingpong_hd128 = gdn_s_m2_hd128,
             .gdn_step_m2_pingpong = gdn_s_m2,
+            .gdn_step_multi_pingpong = gdn_s_multi,
+            .gdn_commit_replay = gdn_rep,
             .gdn_rms_norm_gated_bf16 = gdn_norm,
             .attn_sigmoid_gate = attn_sg,
             .attn_sigmoid_gate_rotate_h8 = attn_sgr,
@@ -614,13 +661,21 @@ pub const Qwen4KernelLib = struct {
         self.attn_sigmoid_gate_rotate_h8.deinit();
         self.attn_sigmoid_gate.deinit();
         self.gdn_rms_norm_gated_bf16.deinit();
+        self.gdn_commit_replay.deinit();
+        self.gdn_step_multi_pingpong.deinit();
         self.gdn_step_m2_pingpong.deinit();
         self.gdn_step_m2_pingpong_hd128.deinit();
+        self.gdn_commit_replay_hd128.deinit();
+        self.gdn_conv_step_multi_pingpong_hd128.deinit();
         self.gdn_conv_step_m2_pingpong_hd128.deinit();
         self.gdn_conv_step_m1_hd128.deinit();
+        self.gdn_conv1d_silu_multi_pingpong.deinit();
+        self.gdn_conv_commit_replay.deinit();
         self.gdn_conv1d_state_update.deinit();
         self.gdn_conv1d_silu_prefill.deinit();
         self.gdn_conv1d_silu_m2_pingpong.deinit();
+        self.ple_conv_commit_replay.deinit();
+        self.ple_dilated_conv1d_add_pingpong.deinit();
         self.ple_dilated_conv1d_add_m2_pingpong.deinit();
         self.ple_dilated_conv1d_add.deinit();
         self.ple_gate.deinit();
@@ -1434,6 +1489,74 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
+    pub fn encodePleDilatedConv1dAddPingPong(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        hyper: BufferSlice,
+        gated: BufferSlice,
+        conv_in: BufferSlice,
+        conv_w: BufferSlice,
+        conv_state_base: BufferSlice,
+        conv_state_alt: BufferSlice,
+        cap_conv_in: BufferSlice,
+        seq_len: usize,
+        hc_dim: usize,
+        k_size: usize,
+        dilation: usize,
+    ) MetalError!void {
+        const params = PleConvParams{
+            .seq_len = @intCast(seq_len),
+            .hc_dim = @intCast(hc_dim),
+            .k_size = @intCast(k_size),
+            .dilation = @intCast(dilation),
+            .state_len = @intCast((k_size - 1) * dilation),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(hc_dim)), 256);
+        try enc.dispatchThreads(
+            &self.ple_dilated_conv1d_add_pingpong,
+            .{ @intCast(hc_dim), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                hyper.binding(0),
+                gated.binding(1),
+                conv_in.binding(2),
+                conv_w.binding(3),
+                conv_state_base.binding(4),
+                conv_state_alt.binding(5),
+                cap_conv_in.binding(6),
+            },
+            &.{BytesBinding.fromValue(PleConvParams, &params, 7)},
+        );
+    }
+
+    pub fn encodePleConvCommitReplay(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        cap_conv_in: BufferSlice,
+        conv_state_base: BufferSlice,
+        conv_state_alt: BufferSlice,
+        acc_count: usize,
+        hc_dim: usize,
+        k_size: usize,
+        dilation: usize,
+    ) MetalError!void {
+        const params = PleConvParams{
+            .seq_len = @intCast(acc_count),
+            .hc_dim = @intCast(hc_dim),
+            .k_size = @intCast(k_size),
+            .dilation = @intCast(dilation),
+            .state_len = @intCast((k_size - 1) * dilation),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(hc_dim)), 256);
+        try enc.dispatchThreads(
+            &self.ple_conv_commit_replay,
+            .{ @intCast(hc_dim), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ cap_conv_in.binding(0), conv_state_base.binding(1), conv_state_alt.binding(2) },
+            &.{BytesBinding.fromValue(PleConvParams, &params, 3)},
+        );
+    }
+
     pub fn encodeGdnConv1dSiluM2PingPong(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -1659,6 +1782,235 @@ pub const Qwen4KernelLib = struct {
                 out.binding(13),
             },
             &.{BytesBinding.fromValue(GdnM2StepParams, &params, 14)},
+        );
+    }
+
+    pub fn encodeGdnConvCommitReplay(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        cap_qkv_in: BufferSlice,
+        conv_base: BufferSlice,
+        conv_alt: BufferSlice,
+        acc_count: usize,
+        conv_dim: usize,
+        kernel_size: usize,
+    ) MetalError!void {
+        const params = GdnPrefillConvParams{
+            .conv_dim = @intCast(conv_dim),
+            .seq_len = @intCast(acc_count),
+            .kernel_size = @intCast(kernel_size),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(conv_dim)), 256);
+        try enc.dispatchThreads(
+            &self.gdn_conv_commit_replay,
+            .{ @intCast(conv_dim), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ cap_qkv_in.binding(0), conv_base.binding(1), conv_alt.binding(2) },
+            &.{BytesBinding.fromValue(GdnPrefillConvParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeGdnConv1dSiluMultiPingPong(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        qkv_in: BufferSlice,
+        conv_w: BufferSlice,
+        conv_base: BufferSlice,
+        conv_alt: BufferSlice,
+        qkv_out: BufferSlice,
+        cap_qkv_in: BufferSlice,
+        seq_len: usize,
+        conv_dim: usize,
+        kernel_size: usize,
+    ) MetalError!void {
+        const params = GdnPrefillConvParams{
+            .conv_dim = @intCast(conv_dim),
+            .seq_len = @intCast(seq_len),
+            .kernel_size = @intCast(kernel_size),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(conv_dim)), 256);
+        try enc.dispatchThreads(
+            &self.gdn_conv1d_silu_multi_pingpong,
+            .{ @intCast(conv_dim), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                qkv_in.binding(0),
+                conv_w.binding(1),
+                conv_base.binding(2),
+                conv_alt.binding(3),
+                qkv_out.binding(4),
+                cap_qkv_in.binding(5),
+            },
+            &.{BytesBinding.fromValue(GdnPrefillConvParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeGdnConvStepMultiPingPongHd128(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        qkv_in: BufferSlice,
+        conv_w: BufferSlice,
+        conv_base: BufferSlice,
+        conv_alt: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state_base: BufferSlice,
+        state_alt: BufferSlice,
+        out: BufferSlice,
+        cap_qkv_in: BufferSlice,
+        cap_sk: BufferSlice,
+        cap_delta: BufferSlice,
+        cap_decay: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rms_norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
+        const params = GdnMultiStepParams{
+            .seq_len = @intCast(seq_len),
+            .num_k_heads = @intCast(num_k_heads),
+            .num_v_heads = @intCast(num_v_heads),
+            .key_head_dim = 128,
+            .val_head_dim = 128,
+            .eps = 1e-6,
+            .norm_eps = rms_norm_eps,
+            .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            .gate_mode = gate_mode,
+            .conv_kernel_size = 4,
+        };
+        try enc.dispatchThreadgroups(
+            &self.gdn_conv_step_multi_pingpong_hd128,
+            .{ @intCast(num_v_heads), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                qkv_in.binding(0),
+                conv_w.binding(1),
+                conv_base.binding(2),
+                conv_alt.binding(3),
+                z_in.binding(4),
+                a_in.binding(5),
+                b_in.binding(6),
+                a_log.binding(7),
+                dt_bias.binding(8),
+                norm_w.binding(9),
+                state_base.binding(10),
+                state_alt.binding(11),
+                out.binding(12),
+                cap_qkv_in.binding(13),
+                cap_sk.binding(14),
+                cap_delta.binding(15),
+                cap_decay.binding(16),
+            },
+            &.{BytesBinding.fromValue(GdnMultiStepParams, &params, 17)},
+        );
+    }
+
+    pub fn encodeGdnStepMultiPingPong(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state_base: BufferSlice,
+        state_alt: BufferSlice,
+        out: BufferSlice,
+        cap_sk: BufferSlice,
+        cap_delta: BufferSlice,
+        cap_decay: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+        rms_norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
+        const params = GdnMultiStepParams{
+            .seq_len = @intCast(seq_len),
+            .num_k_heads = @intCast(num_k_heads),
+            .num_v_heads = @intCast(num_v_heads),
+            .key_head_dim = @intCast(key_head_dim),
+            .val_head_dim = @intCast(val_head_dim),
+            .eps = 1e-6,
+            .norm_eps = rms_norm_eps,
+            .q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(key_head_dim))),
+            .gate_mode = gate_mode,
+            .conv_kernel_size = 4,
+        };
+        const tg_x: u64 = @min(@as(u64, 128), @max(@as(u64, 32), @as(u64, @intCast(val_head_dim))));
+        try enc.dispatchThreadgroups(
+            &self.gdn_step_multi_pingpong,
+            .{ @intCast(num_v_heads), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                qkv_conv.binding(0),
+                z_in.binding(1),
+                a_in.binding(2),
+                b_in.binding(3),
+                a_log.binding(4),
+                dt_bias.binding(5),
+                norm_w.binding(6),
+                state_base.binding(7),
+                state_alt.binding(8),
+                out.binding(9),
+                cap_sk.binding(10),
+                cap_delta.binding(11),
+                cap_decay.binding(12),
+            },
+            &.{BytesBinding.fromValue(GdnMultiStepParams, &params, 13)},
+        );
+    }
+
+    pub fn encodeGdnCommitReplay(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        state_base: BufferSlice,
+        state_alt: BufferSlice,
+        cap_sk: BufferSlice,
+        cap_delta: BufferSlice,
+        cap_decay: BufferSlice,
+        acc_count: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+    ) MetalError!void {
+        const params = GdnMultiStepParams{
+            .seq_len = @intCast(acc_count),
+            .num_k_heads = @intCast(num_k_heads),
+            .num_v_heads = @intCast(num_v_heads),
+            .key_head_dim = @intCast(key_head_dim),
+            .val_head_dim = @intCast(val_head_dim),
+            .eps = 1e-6,
+            .norm_eps = 1e-6,
+            .q_scale = 1.0,
+            .gate_mode = 0,
+            .conv_kernel_size = 4,
+        };
+        const use_hd128 = (key_head_dim == 128 and val_head_dim == 128);
+        const pipe = if (use_hd128) &self.gdn_commit_replay_hd128 else &self.gdn_commit_replay;
+        const tg_x: u64 = if (use_hd128) 128 else @min(@as(u64, 128), @max(@as(u64, 32), @as(u64, @intCast(val_head_dim))));
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(num_v_heads), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                state_base.binding(0),
+                state_alt.binding(1),
+                cap_sk.binding(2),
+                cap_delta.binding(3),
+                cap_decay.binding(4),
+            },
+            &.{BytesBinding.fromValue(GdnMultiStepParams, &params, 5)},
         );
     }
 
