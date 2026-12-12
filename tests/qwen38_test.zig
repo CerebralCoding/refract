@@ -609,3 +609,651 @@ test "QWEN38-3: live real Apache-2.0 Qwen/Qwen3.5-0.8B CPU-vs-Metal parity, i8-n
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+fn cosineSim(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |x, y| {
+        const xf: f64 = x;
+        const yf: f64 = y;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    if (denom == 0.0) return 1.0;
+    return dot / denom;
+}
+
+fn uploadF32(device: *metal.Device, data: []const f32) !metal.Buffer {
+    var buf = try device.allocShared(data.len * @sizeOf(f32));
+    errdefer buf.deinit();
+    const dst = try buf.asSliceMut(f32);
+    @memcpy(dst[0..data.len], data);
+    return buf;
+}
+
+test "QWEN38-GDN-NAX: 3-stage parallel WY-64 Metal 4 NAX prefill parity & 30L T=2048 speedup" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_device_before = device.accounting.live_buffer_count;
+
+    {
+        var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+        defer qwen38_kernels.deinit();
+        var fast_kernels = try qwen38.Qwen38FastKernelLib.init(&device);
+        defer fast_kernels.deinit();
+
+        const live_before = device.accounting.live_buffer_count;
+        {
+            // Qwen4 GDN geometry: H_k=16, H_v=32, d_k=128, d_v=128
+            const hk: usize = 16;
+            const hv: usize = 32;
+            const dk: usize = 128;
+            const dv: usize = 128;
+            const key_dim = hk * dk;
+            const val_dim = hv * dv;
+            const conv_dim = 2 * key_dim + val_dim;
+            const norm_eps: f32 = 1e-6;
+
+            var prng = std.Random.DefaultPrng.init(0x94_6D4_001);
+            const rand = prng.random();
+
+            const seq_lens = [_]usize{ 64, 128, 300, 512, 1659, 2048 };
+            for (seq_lens, 0..) |seq_len, case_idx| {
+                const gate_mode: u32 = if ((case_idx & 1) == 0) 1 else 0; // test both Qwen4 sigmoid & Qwen3.8 silu!
+
+                const qkv_host = try allocator.alloc(f32, seq_len * conv_dim);
+                defer allocator.free(qkv_host);
+                const z_host = try allocator.alloc(f32, seq_len * val_dim);
+                defer allocator.free(z_host);
+                const a_host = try allocator.alloc(f32, seq_len * hv);
+                defer allocator.free(a_host);
+                const b_host = try allocator.alloc(f32, seq_len * hv);
+                defer allocator.free(b_host);
+                const a_log_host = try allocator.alloc(f32, hv);
+                defer allocator.free(a_log_host);
+                const dt_bias_host = try allocator.alloc(f32, hv);
+                defer allocator.free(dt_bias_host);
+                const norm_w_host = try allocator.alloc(f32, dv);
+                defer allocator.free(norm_w_host);
+                const init_state = try allocator.alloc(f32, hv * dk * dv);
+                defer allocator.free(init_state);
+
+                for (qkv_host) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 0.6;
+                for (z_host) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.1;
+                for (a_host) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 1.0 - 0.5;
+                for (b_host) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 2.0 - 0.5;
+                for (a_log_host) |*x| x.* = -2.5 + rand.float(f32) * 2.0;
+                for (dt_bias_host) |*x| x.* = -2.0 + rand.float(f32) * 1.5;
+                for (norm_w_host) |*x| x.* = 0.8 + rand.float(f32) * 0.4;
+                for (init_state) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 0.15;
+
+                var qkv_buf = try uploadF32(&device, qkv_host);
+                defer qkv_buf.deinit();
+                var z_buf = try uploadF32(&device, z_host);
+                defer z_buf.deinit();
+                var a_buf = try uploadF32(&device, a_host);
+                defer a_buf.deinit();
+                var b_buf = try uploadF32(&device, b_host);
+                defer b_buf.deinit();
+                var a_log_buf = try uploadF32(&device, a_log_host);
+                defer a_log_buf.deinit();
+                var dt_bias_buf = try uploadF32(&device, dt_bias_host);
+                defer dt_bias_buf.deinit();
+                var norm_w_buf = try uploadF32(&device, norm_w_host);
+                defer norm_w_buf.deinit();
+
+                var st_ref = try uploadF32(&device, init_state);
+                defer st_ref.deinit();
+                var st_par4 = try uploadF32(&device, init_state);
+                defer st_par4.deinit();
+                var st_par2 = try uploadF32(&device, init_state);
+                defer st_par2.deinit();
+                var st_disp = try uploadF32(&device, init_state);
+                defer st_disp.deinit();
+
+                var out_ref = try device.allocShared(seq_len * val_dim * @sizeOf(f32));
+                defer out_ref.deinit();
+                var out_par4 = try device.allocShared(seq_len * val_dim * @sizeOf(f32));
+                defer out_par4.deinit();
+                var out_par2 = try device.allocShared(seq_len * val_dim * @sizeOf(f32));
+                defer out_par2.deinit();
+                var out_disp = try device.allocShared(seq_len * val_dim * @sizeOf(f32));
+                defer out_disp.deinit();
+
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    errdefer enc.end();
+                    try qwen38_kernels.encodeGdnStepOrPrefillWithGate(
+                        &enc,
+                        metal.BufferSlice.whole(&qkv_buf),
+                        metal.BufferSlice.whole(&z_buf),
+                        metal.BufferSlice.whole(&a_buf),
+                        metal.BufferSlice.whole(&b_buf),
+                        metal.BufferSlice.whole(&a_log_buf),
+                        metal.BufferSlice.whole(&dt_bias_buf),
+                        metal.BufferSlice.whole(&norm_w_buf),
+                        metal.BufferSlice.whole(&st_ref),
+                        metal.BufferSlice.whole(&out_ref),
+                        seq_len,
+                        hk,
+                        hv,
+                        dk,
+                        dv,
+                        norm_eps,
+                        false,
+                        gate_mode,
+                    );
+                    if (fast_kernels.has_nax) {
+                        try fast_kernels.encodeGdnPrefillWy64ParallelHd128(
+                            &enc,
+                            metal.BufferSlice.whole(&qkv_buf),
+                            metal.BufferSlice.whole(&z_buf),
+                            metal.BufferSlice.whole(&a_buf),
+                            metal.BufferSlice.whole(&b_buf),
+                            metal.BufferSlice.whole(&a_log_buf),
+                            metal.BufferSlice.whole(&dt_bias_buf),
+                            metal.BufferSlice.whole(&norm_w_buf),
+                            metal.BufferSlice.whole(&st_par4),
+                            metal.BufferSlice.whole(&out_par4),
+                            seq_len,
+                            hk,
+                            hv,
+                            norm_eps,
+                            gate_mode,
+                            false,
+                            4,
+                        );
+                        enc.memoryBarrier();
+                        try fast_kernels.encodeGdnPrefillWy64ParallelHd128(
+                            &enc,
+                            metal.BufferSlice.whole(&qkv_buf),
+                            metal.BufferSlice.whole(&z_buf),
+                            metal.BufferSlice.whole(&a_buf),
+                            metal.BufferSlice.whole(&b_buf),
+                            metal.BufferSlice.whole(&a_log_buf),
+                            metal.BufferSlice.whole(&dt_bias_buf),
+                            metal.BufferSlice.whole(&norm_w_buf),
+                            metal.BufferSlice.whole(&st_par2),
+                            metal.BufferSlice.whole(&out_par2),
+                            seq_len,
+                            hk,
+                            hv,
+                            norm_eps,
+                            gate_mode,
+                            false,
+                            2,
+                        );
+                        enc.memoryBarrier();
+                    }
+                    try fast_kernels.encodeGdnPrefillWy64Hd128F32WithGate(
+                        &enc,
+                        metal.BufferSlice.whole(&qkv_buf),
+                        metal.BufferSlice.whole(&z_buf),
+                        metal.BufferSlice.whole(&a_buf),
+                        metal.BufferSlice.whole(&b_buf),
+                        metal.BufferSlice.whole(&a_log_buf),
+                        metal.BufferSlice.whole(&dt_bias_buf),
+                        metal.BufferSlice.whole(&norm_w_buf),
+                        metal.BufferSlice.whole(&st_disp),
+                        metal.BufferSlice.whole(&out_disp),
+                        seq_len,
+                        hk,
+                        hv,
+                        norm_eps,
+                        gate_mode,
+                    );
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "gdn_nax_par_parity");
+                }
+
+                const ref_o = (try out_ref.asSliceConst(f32))[0 .. seq_len * val_dim];
+                const ref_s = (try st_ref.asSliceConst(f32))[0 .. hv * dk * dv];
+                const disp_o = (try out_disp.asSliceConst(f32))[0 .. seq_len * val_dim];
+                const disp_s = (try st_disp.asSliceConst(f32))[0 .. hv * dk * dv];
+
+                const disp_o_diff = maxAbsDiff(ref_o, disp_o);
+                const disp_o_cos = cosineSim(ref_o, disp_o);
+                const disp_s_diff = maxAbsDiff(ref_s, disp_s);
+                const disp_s_cos = cosineSim(ref_s, disp_s);
+
+                try testing.expect(disp_o_cos >= 0.9999);
+                try testing.expect(disp_s_cos >= 0.9999);
+                try testing.expect(disp_o_diff <= 5e-3);
+                try testing.expect(disp_s_diff <= 5e-3);
+
+                if (fast_kernels.has_nax) {
+                    const p4_o = (try out_par4.asSliceConst(f32))[0 .. seq_len * val_dim];
+                    const p4_s = (try st_par4.asSliceConst(f32))[0 .. hv * dk * dv];
+                    const p2_o = (try out_par2.asSliceConst(f32))[0 .. seq_len * val_dim];
+                    const p2_s = (try st_par2.asSliceConst(f32))[0 .. hv * dk * dv];
+
+                    const p4_o_diff = maxAbsDiff(ref_o, p4_o);
+                    const p4_o_cos = cosineSim(ref_o, p4_o);
+                    const p4_s_diff = maxAbsDiff(ref_s, p4_s);
+                    const p4_s_cos = cosineSim(ref_s, p4_s);
+                    const p2_o_diff = maxAbsDiff(ref_o, p2_o);
+                    const p2_o_cos = cosineSim(ref_o, p2_o);
+                    const p2_s_diff = maxAbsDiff(ref_s, p2_s);
+                    const p2_s_cos = cosineSim(ref_s, p2_s);
+
+                    std.debug.print(
+                        "\n[GDN-PAR T={d:4} gate={d}] dv4: o_diff={e:.2} cos={d:.6} s_diff={e:.2} cos={d:.6} | dv2: o_diff={e:.2} cos={d:.6} s_diff={e:.2} cos={d:.6}",
+                        .{ seq_len, gate_mode, p4_o_diff, p4_o_cos, p4_s_diff, p4_s_cos, p2_o_diff, p2_o_cos, p2_s_diff, p2_s_cos },
+                    );
+
+                    try testing.expect(p4_o_cos >= 0.9999);
+                    try testing.expect(p4_s_cos >= 0.9999);
+                    try testing.expect(p4_o_diff <= 5e-3);
+                    try testing.expect(p4_s_diff <= 5e-3);
+                    try testing.expect(p2_o_cos >= 0.9999);
+                    try testing.expect(p2_s_cos >= 0.9999);
+                    try testing.expect(p2_o_diff <= 5e-3);
+                    try testing.expect(p2_s_diff <= 5e-3);
+                }
+
+                // 30-layer Qwen4 T=2048 GPU timing comparison!
+                if (seq_len == 2048 and fast_kernels.has_nax) {
+                    var st_bench = try device.allocPrivate(hv * dk * dv * @sizeOf(f32));
+                    defer st_bench.deinit();
+                    var out_bench = try device.allocPrivate(seq_len * val_dim * @sizeOf(f32));
+                    defer out_bench.deinit();
+
+                    // Warmup all 3 variants
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        try fast_kernels.encodeGdnPrefillWy64SingleTgHd128F32WithGate(&enc, metal.BufferSlice.whole(&qkv_buf), metal.BufferSlice.whole(&z_buf), metal.BufferSlice.whole(&a_buf), metal.BufferSlice.whole(&b_buf), metal.BufferSlice.whole(&a_log_buf), metal.BufferSlice.whole(&dt_bias_buf), metal.BufferSlice.whole(&norm_w_buf), metal.BufferSlice.whole(&st_bench), metal.BufferSlice.whole(&out_bench), seq_len, hk, hv, norm_eps, 1);
+                        enc.memoryBarrier();
+                        try fast_kernels.encodeGdnPrefillWy64ParallelHd128(&enc, metal.BufferSlice.whole(&qkv_buf), metal.BufferSlice.whole(&z_buf), metal.BufferSlice.whole(&a_buf), metal.BufferSlice.whole(&b_buf), metal.BufferSlice.whole(&a_log_buf), metal.BufferSlice.whole(&dt_bias_buf), metal.BufferSlice.whole(&norm_w_buf), metal.BufferSlice.whole(&st_bench), metal.BufferSlice.whole(&out_bench), seq_len, hk, hv, norm_eps, 1, false, 4);
+                        enc.memoryBarrier();
+                        try fast_kernels.encodeGdnPrefillWy64ParallelHd128(&enc, metal.BufferSlice.whole(&qkv_buf), metal.BufferSlice.whole(&z_buf), metal.BufferSlice.whole(&a_buf), metal.BufferSlice.whole(&b_buf), metal.BufferSlice.whole(&a_log_buf), metal.BufferSlice.whole(&dt_bias_buf), metal.BufferSlice.whole(&norm_w_buf), metal.BufferSlice.whole(&st_bench), metal.BufferSlice.whole(&out_bench), seq_len, hk, hv, norm_eps, 1, false, 2);
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "gdn_30l_warmup");
+                    }
+
+                    const t0 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..30) |_| {
+                            try fast_kernels.encodeGdnPrefillWy64SingleTgHd128F32WithGate(&enc, metal.BufferSlice.whole(&qkv_buf), metal.BufferSlice.whole(&z_buf), metal.BufferSlice.whole(&a_buf), metal.BufferSlice.whole(&b_buf), metal.BufferSlice.whole(&a_log_buf), metal.BufferSlice.whole(&dt_bias_buf), metal.BufferSlice.whole(&norm_w_buf), metal.BufferSlice.whole(&st_bench), metal.BufferSlice.whole(&out_bench), seq_len, hk, hv, norm_eps, 1);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "gdn_30l_single_tg");
+                    }
+                    const single_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0)) / 1_000_000.0;
+
+                    const t1 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..30) |_| {
+                            try fast_kernels.encodeGdnPrefillWy64ParallelHd128(&enc, metal.BufferSlice.whole(&qkv_buf), metal.BufferSlice.whole(&z_buf), metal.BufferSlice.whole(&a_buf), metal.BufferSlice.whole(&b_buf), metal.BufferSlice.whole(&a_log_buf), metal.BufferSlice.whole(&dt_bias_buf), metal.BufferSlice.whole(&norm_w_buf), metal.BufferSlice.whole(&st_bench), metal.BufferSlice.whole(&out_bench), seq_len, hk, hv, norm_eps, 1, false, 4);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "gdn_30l_par_dv4");
+                    }
+                    const par4_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t1)) / 1_000_000.0;
+
+                    const t2 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..30) |_| {
+                            try fast_kernels.encodeGdnPrefillWy64ParallelHd128(&enc, metal.BufferSlice.whole(&qkv_buf), metal.BufferSlice.whole(&z_buf), metal.BufferSlice.whole(&a_buf), metal.BufferSlice.whole(&b_buf), metal.BufferSlice.whole(&a_log_buf), metal.BufferSlice.whole(&dt_bias_buf), metal.BufferSlice.whole(&norm_w_buf), metal.BufferSlice.whole(&st_bench), metal.BufferSlice.whole(&out_bench), seq_len, hk, hv, norm_eps, 1, false, 2);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "gdn_30l_par_dv2");
+                    }
+                    const par2_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t2)) / 1_000_000.0;
+
+                    std.debug.print(
+                        "\n[GDN-PAR 30L Qwen4 T=2048 H_v=32 d=128 (win=16, 32.5 MiB SLC)] singleTG={d:.2}ms | par3_dv4={d:.2}ms ({d:.2}x, 5-chunk~{d:.1}ms) | par3_dv2={d:.2}ms ({d:.2}x, 5-chunk~{d:.1}ms)\n",
+                        .{ single_ms, par4_ms, single_ms / @max(par4_ms, 0.001), par4_ms * 4.81, par2_ms, single_ms / @max(par2_ms, 0.001), par2_ms * 4.81 },
+                    );
+
+                    // Stage-by-stage breakdown (30L T=2048 = 2 SLC-resident windows of 16 chunks)
+                    const scratch = &(fast_kernels.gdn_wy64_scratch.?);
+                    const gfd = qwen38.gdn_fast_dispatch;
+                    const u_sl = metal.BufferSlice.at(scratch, gfd.GDN_WY64_OFF_U);
+                    const nw_sl = metal.BufferSlice.at(scratch, gfd.GDN_WY64_OFF_NEGW);
+                    const oi_sl = metal.BufferSlice.at(scratch, gfd.GDN_WY64_OFF_OINTER);
+                    const kn_sl = metal.BufferSlice.at(scratch, gfd.GDN_WY64_OFF_KNORM);
+                    const qn_sl = metal.BufferSlice.at(scratch, gfd.GDN_WY64_OFF_QNORM);
+                    const mt_sl = metal.BufferSlice.at(scratch, gfd.GDN_WY64_OFF_META);
+                    const bp = gfd.GdnWy64ParParams{
+                        .seq_len = 2048,
+                        .num_k_heads = 16,
+                        .num_v_heads = 32,
+                        .tok_offset = 0,
+                        .num_chunks = 16,
+                        .gate_mode = 1,
+                        .dv_splits = 4,
+                        .eps = 1e-6,
+                        .norm_eps = norm_eps,
+                        .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+                    };
+
+                    const ts1 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..60) |_| {
+                            try enc.dispatchThreadgroups(&(fast_kernels.gdn_wy64_par_stage1_nax.?), .{ 16, 32, 1 }, .{ 256, 1, 1 }, &.{
+                                metal.BufferSlice.whole(&qkv_buf).binding(0),
+                                metal.BufferSlice.whole(&a_buf).binding(1),
+                                metal.BufferSlice.whole(&b_buf).binding(2),
+                                metal.BufferSlice.whole(&a_log_buf).binding(3),
+                                metal.BufferSlice.whole(&dt_bias_buf).binding(4),
+                                u_sl.binding(5),
+                                nw_sl.binding(6),
+                                kn_sl.binding(7),
+                                qn_sl.binding(8),
+                                mt_sl.binding(9),
+                            }, &.{metal.BytesBinding.fromValue(gfd.GdnWy64ParParams, &bp, 10)});
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "gdn_30l_s1");
+                    }
+                    const s1_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| ts1)) / 1_000_000.0;
+
+                    const ts2_4 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..60) |_| {
+                            try enc.dispatchThreadgroups(&(fast_kernels.gdn_wy64_par_stage2_dv32_nax.?), .{ 32, 4, 1 }, .{ 128, 1, 1 }, &.{
+                                metal.BufferSlice.whole(&st_bench).binding(0),
+                                u_sl.binding(1),
+                                nw_sl.binding(2),
+                                oi_sl.binding(3),
+                                kn_sl.binding(4),
+                                qn_sl.binding(5),
+                                mt_sl.binding(6),
+                            }, &.{metal.BytesBinding.fromValue(gfd.GdnWy64ParParams, &bp, 7)});
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "gdn_30l_s2_dv4");
+                    }
+                    const s2_dv4_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| ts2_4)) / 1_000_000.0;
+
+                    const ts3 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..60) |_| {
+                            try enc.dispatchThreadgroups(&(fast_kernels.gdn_wy64_par_stage3_nax_f32.?), .{ 16, 32, 1 }, .{ 256, 1, 1 }, &.{
+                                qn_sl.binding(0),
+                                kn_sl.binding(1),
+                                u_sl.binding(2),
+                                oi_sl.binding(3),
+                                mt_sl.binding(4),
+                                metal.BufferSlice.whole(&z_buf).binding(5),
+                                metal.BufferSlice.whole(&norm_w_buf).binding(6),
+                                metal.BufferSlice.whole(&out_bench).binding(7),
+                            }, &.{metal.BytesBinding.fromValue(gfd.GdnWy64ParParams, &bp, 8)});
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "gdn_30l_s3");
+                    }
+                    const s3_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| ts3)) / 1_000_000.0;
+
+                    std.debug.print(
+                        "[GDN-PAR 30L BREAKDOWN (win=16)] S1={d:.2}ms | S2_dv4={d:.2}ms | S3={d:.2}ms\n",
+                        .{ s1_ms, s2_dv4_ms, s3_ms },
+                    );
+                }
+            }
+        }
+        try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+    }
+    try testing.expectEqual(live_device_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN38-GDN-SDPA-GQA: GQA-grouped 16-row NAX dense SDPA parity (F32 & I8) & 10L Chunk-0 T=2048 speedup" {
+    const allocator = testing.allocator;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_device_before = device.accounting.live_buffer_count;
+
+    {
+        var fast_kernels = try qwen38.Qwen38FastKernelLib.init(&device);
+        defer fast_kernels.deinit();
+        if (!fast_kernels.has_nax or fast_kernels.dense_sdpa_prefill_gqa_nax_i8 == null) return;
+
+        const live_before = device.accounting.live_buffer_count;
+        {
+            // Qwen4 QSA geometry: 16Q / 2KV (gqa=8), head_dim=256
+            const n_heads: usize = 16;
+            const n_kv: usize = 2;
+            const hd: usize = 256;
+
+            var prng = std.Random.DefaultPrng.init(0x5D9A_60A8);
+            const rand = prng.random();
+
+            // Test both non-multiple tail (q_len=195, pos_offset=64) and full Chunk 0 (q_len=2048, pos_offset=0)
+            for ([_]struct { q_len: usize, pos_off: usize }{
+                .{ .q_len = 195, .pos_off = 64 },
+                .{ .q_len = 2048, .pos_off = 0 },
+            }) |tc| {
+                const q_len = tc.q_len;
+                const pos_off = tc.pos_off;
+                const kv_len = pos_off + q_len;
+                const max_seq = kv_len;
+
+                const q_host = try allocator.alloc(f32, q_len * n_heads * hd);
+                defer allocator.free(q_host);
+                const k_f32_host = try allocator.alloc(f32, n_kv * max_seq * hd);
+                defer allocator.free(k_f32_host);
+                const v_f32_host = try allocator.alloc(f32, n_kv * max_seq * hd);
+                defer allocator.free(v_f32_host);
+                const k_i8_host = try allocator.alloc(i8, n_kv * max_seq * hd);
+                defer allocator.free(k_i8_host);
+                const v_i8_host = try allocator.alloc(i8, n_kv * max_seq * hd);
+                defer allocator.free(v_i8_host);
+                const k_sc_host = try allocator.alloc(f32, n_kv * max_seq);
+                defer allocator.free(k_sc_host);
+                const v_sc_host = try allocator.alloc(f32, n_kv * max_seq);
+                defer allocator.free(v_sc_host);
+
+                for (q_host) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * 0.5;
+                for (0..n_kv * max_seq) |tok| {
+                    const ks = 0.004 + rand.float(f32) * 0.006;
+                    const vs = 0.004 + rand.float(f32) * 0.006;
+                    k_sc_host[tok] = ks;
+                    v_sc_host[tok] = vs;
+                    for (0..hd) |d| {
+                        const ki: i8 = @intCast(@as(i32, @intCast(rand.uintLessThan(u32, 201))) - 100);
+                        const vi: i8 = @intCast(@as(i32, @intCast(rand.uintLessThan(u32, 201))) - 100);
+                        k_i8_host[tok * hd + d] = ki;
+                        v_i8_host[tok * hd + d] = vi;
+                        k_f32_host[tok * hd + d] = @as(f32, @floatFromInt(ki)) * ks;
+                        v_f32_host[tok * hd + d] = @as(f32, @floatFromInt(vi)) * vs;
+                    }
+                }
+
+                var q_buf = try uploadF32(&device, q_host);
+                defer q_buf.deinit();
+                var kf32_buf = try uploadF32(&device, k_f32_host);
+                defer kf32_buf.deinit();
+                var vf32_buf = try uploadF32(&device, v_f32_host);
+                defer vf32_buf.deinit();
+                var ki8_buf = try device.allocShared(k_i8_host.len);
+                defer ki8_buf.deinit();
+                @memcpy((try ki8_buf.asSliceMut(i8))[0..k_i8_host.len], k_i8_host);
+                var vi8_buf = try device.allocShared(v_i8_host.len);
+                defer vi8_buf.deinit();
+                @memcpy((try vi8_buf.asSliceMut(i8))[0..v_i8_host.len], v_i8_host);
+                var ksc_buf = try uploadF32(&device, k_sc_host);
+                defer ksc_buf.deinit();
+                var vsc_buf = try uploadF32(&device, v_sc_host);
+                defer vsc_buf.deinit();
+
+                var out_old_f32 = try device.allocShared(q_len * n_heads * hd * @sizeOf(f32));
+                defer out_old_f32.deinit();
+                var out_gqa_f32 = try device.allocShared(q_len * n_heads * hd * @sizeOf(f32));
+                defer out_gqa_f32.deinit();
+                var out_old_i8 = try device.allocShared(q_len * n_heads * hd * @sizeOf(f32));
+                defer out_old_i8.deinit();
+                var out_gqa_i8 = try device.allocShared(q_len * n_heads * hd * @sizeOf(f32));
+                defer out_gqa_i8.deinit();
+
+                const sp = qwen38.gdn_metal.BlockSparseSdpaParams{
+                    .q_len = @intCast(q_len),
+                    .kv_len = @intCast(kv_len),
+                    .n_heads = @intCast(n_heads),
+                    .n_kv_heads = @intCast(n_kv),
+                    .head_dim = @intCast(hd),
+                    .q_pos_offset = @intCast(pos_off),
+                    .block_size = 32,
+                    .max_seq = @intCast(max_seq),
+                    .max_selected = 0,
+                    .num_groups = 8,
+                    .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+                };
+                const old_q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+
+                {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    var enc = try cmd.beginComputeEncoder();
+                    errdefer enc.end();
+                    // Baseline 16-row dense SDPA (F32 & I8)
+                    try enc.dispatchThreadgroups(&fast_kernels.dense_sdpa_prefill_fast_f32, .{ n_heads, old_q_tiles, 1 }, .{ 128, 1, 1 }, &.{
+                        metal.BufferSlice.whole(&q_buf).binding(0),
+                        metal.BufferSlice.whole(&kf32_buf).binding(1),
+                        metal.BufferSlice.whole(&vf32_buf).binding(2),
+                        metal.BufferSlice.whole(&out_old_f32).binding(3),
+                    }, &.{metal.BytesBinding.fromValue(qwen38.gdn_metal.BlockSparseSdpaParams, &sp, 4)});
+                    try enc.dispatchThreadgroups(&fast_kernels.dense_sdpa_prefill_fast_i8, .{ n_heads, old_q_tiles, 1 }, .{ 128, 1, 1 }, &.{
+                        metal.BufferSlice.whole(&q_buf).binding(0),
+                        metal.BufferSlice.whole(&ki8_buf).binding(1),
+                        metal.BufferSlice.whole(&vi8_buf).binding(2),
+                        metal.BufferSlice.whole(&ksc_buf).binding(3),
+                        metal.BufferSlice.whole(&vsc_buf).binding(4),
+                        metal.BufferSlice.whole(&out_old_i8).binding(5),
+                    }, &.{metal.BytesBinding.fromValue(qwen38.gdn_metal.BlockSparseSdpaParams, &sp, 6)});
+                    // New GQA-grouped 32-row NAX dense SDPA (dispatched via public API!)
+                    try fast_kernels.encodeDenseSdpaPrefillFastF32(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&kf32_buf), metal.BufferSlice.whole(&vf32_buf), metal.BufferSlice.whole(&out_gqa_f32), q_len, kv_len, n_heads, n_kv, hd, pos_off, 32, max_seq);
+                    try fast_kernels.encodeDenseSdpaPrefillFastI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&ki8_buf), metal.BufferSlice.whole(&vi8_buf), metal.BufferSlice.whole(&ksc_buf), metal.BufferSlice.whole(&vsc_buf), metal.BufferSlice.whole(&out_gqa_i8), q_len, kv_len, n_heads, n_kv, hd, pos_off, 32, max_seq);
+                    enc.end();
+                    _ = try cmd.commitAndWait(null, "sdpa_gqa_parity");
+                }
+
+                const n_elem = q_len * n_heads * hd;
+                const old_f = (try out_old_f32.asSliceConst(f32))[0..n_elem];
+                const gqa_f = (try out_gqa_f32.asSliceConst(f32))[0..n_elem];
+                const old_i = (try out_old_i8.asSliceConst(f32))[0..n_elem];
+                const gqa_i = (try out_gqa_i8.asSliceConst(f32))[0..n_elem];
+
+                const f_diff = maxAbsDiff(old_f, gqa_f);
+                const f_cos = cosineSim(old_f, gqa_f);
+                const i_diff = maxAbsDiff(old_i, gqa_i);
+                const i_cos = cosineSim(old_i, gqa_i);
+
+                try testing.expect(f_diff <= 1e-4);
+                try testing.expect(f_cos >= 0.999999);
+                try testing.expect(i_diff <= 1e-4);
+                try testing.expect(i_cos >= 0.999999);
+
+                if (q_len == 2048) {
+                    var out_bench = try device.allocPrivate(n_elem * @sizeOf(f32));
+                    defer out_bench.deinit();
+
+                    // Warmup
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        try enc.dispatchThreadgroups(&fast_kernels.dense_sdpa_prefill_fast_i8, .{ n_heads, old_q_tiles, 1 }, .{ 128, 1, 1 }, &.{
+                            metal.BufferSlice.whole(&q_buf).binding(0),
+                            metal.BufferSlice.whole(&ki8_buf).binding(1),
+                            metal.BufferSlice.whole(&vi8_buf).binding(2),
+                            metal.BufferSlice.whole(&ksc_buf).binding(3),
+                            metal.BufferSlice.whole(&vsc_buf).binding(4),
+                            metal.BufferSlice.whole(&out_bench).binding(5),
+                        }, &.{metal.BytesBinding.fromValue(qwen38.gdn_metal.BlockSparseSdpaParams, &sp, 6)});
+                        enc.memoryBarrier();
+                        try fast_kernels.encodeDenseSdpaPrefillFastI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&ki8_buf), metal.BufferSlice.whole(&vi8_buf), metal.BufferSlice.whole(&ksc_buf), metal.BufferSlice.whole(&vsc_buf), metal.BufferSlice.whole(&out_bench), q_len, kv_len, n_heads, n_kv, hd, pos_off, 32, max_seq);
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "sdpa_gqa_warmup");
+                    }
+
+                    const t0 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..10) |_| {
+                            try enc.dispatchThreadgroups(&fast_kernels.dense_sdpa_prefill_fast_i8, .{ n_heads, old_q_tiles, 1 }, .{ 128, 1, 1 }, &.{
+                                metal.BufferSlice.whole(&q_buf).binding(0),
+                                metal.BufferSlice.whole(&ki8_buf).binding(1),
+                                metal.BufferSlice.whole(&vi8_buf).binding(2),
+                                metal.BufferSlice.whole(&ksc_buf).binding(3),
+                                metal.BufferSlice.whole(&vsc_buf).binding(4),
+                                metal.BufferSlice.whole(&out_bench).binding(5),
+                            }, &.{metal.BytesBinding.fromValue(qwen38.gdn_metal.BlockSparseSdpaParams, &sp, 6)});
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "sdpa_10l_old_i8");
+                    }
+                    const old_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t0)) / 1_000_000.0;
+
+                    const t1 = metal.profiler.hostTimeNs();
+                    {
+                        var cmd = try device.beginCommandBuffer();
+                        defer cmd.deinit();
+                        var enc = try cmd.beginComputeEncoder();
+                        errdefer enc.end();
+                        for (0..10) |_| {
+                            try fast_kernels.encodeDenseSdpaPrefillFastI8(&enc, metal.BufferSlice.whole(&q_buf), metal.BufferSlice.whole(&ki8_buf), metal.BufferSlice.whole(&vi8_buf), metal.BufferSlice.whole(&ksc_buf), metal.BufferSlice.whole(&vsc_buf), metal.BufferSlice.whole(&out_bench), q_len, kv_len, n_heads, n_kv, hd, pos_off, 32, max_seq);
+                            enc.memoryBarrier();
+                        }
+                        enc.end();
+                        _ = try cmd.commitAndWait(null, "sdpa_10l_gqa_i8");
+                    }
+                    const gqa_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t1)) / 1_000_000.0;
+
+                    std.debug.print(
+                        "\n[SDPA-GQA 10L Qwen4 Chunk-0 T=2048 16Q/2KV hd=256 I8] f32_diff={e:.2} i8_diff={e:.2} | old16={d:.2}ms vs gqa16={d:.2}ms ({d:.2}x)\n",
+                        .{ f_diff, i_diff, old_ms, gqa_ms, old_ms / @max(gqa_ms, 0.001) },
+                    );
+                }
+            }
+        }
+        try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+    }
+    try testing.expectEqual(live_device_before, device.accounting.live_buffer_count);
+}

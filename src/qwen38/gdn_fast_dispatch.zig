@@ -5,6 +5,7 @@ const gdn_metal = @import("gdn_metal.zig");
 
 const MetalError = core.MetalError;
 const Device = metal.Device;
+const Buffer = metal.Buffer;
 const Library = metal.Library;
 const Pipeline = metal.Pipeline;
 const ComputeEncoder = metal.ComputeEncoder;
@@ -14,6 +15,33 @@ const BufferSlice = metal.BufferSlice;
 const GdnStepParams = gdn_metal.GdnStepParams;
 const BlockSparseSelectParams = gdn_metal.BlockSparseSelectParams;
 const BlockSparseSdpaParams = gdn_metal.BlockSparseSdpaParams;
+
+pub const GdnWy64ParParams = extern struct {
+    seq_len: u32,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    tok_offset: u32,
+    num_chunks: u32,
+    gate_mode: u32 = 0,
+    dv_splits: u32 = 4,
+    _pad0: u32 = 0,
+    eps: f32,
+    norm_eps: f32,
+    q_scale: f32,
+    _pad1: f32 = 0.0,
+};
+
+pub const GDN_WY64_PAR_MAX_V_SLOTS: usize = 512; // 16 chunks * 32 heads -> 32.5 MiB total (100% M5 Max SLC-resident!)
+pub const GDN_WY64_PAR_MAX_K_SLOTS: usize = 256; // 16 chunks * 16 k-heads
+const GDN_WY64_TILE_BYTES: usize = 64 * 128 * @sizeOf(f16);
+const GDN_WY64_META_BYTES: usize = 1024;
+pub const GDN_WY64_OFF_U: u64 = 0;
+pub const GDN_WY64_OFF_NEGW: u64 = GDN_WY64_OFF_U + GDN_WY64_PAR_MAX_V_SLOTS * GDN_WY64_TILE_BYTES;
+pub const GDN_WY64_OFF_OINTER: u64 = GDN_WY64_OFF_NEGW + GDN_WY64_PAR_MAX_V_SLOTS * GDN_WY64_TILE_BYTES;
+pub const GDN_WY64_OFF_KNORM: u64 = GDN_WY64_OFF_OINTER + GDN_WY64_PAR_MAX_V_SLOTS * GDN_WY64_TILE_BYTES;
+pub const GDN_WY64_OFF_QNORM: u64 = GDN_WY64_OFF_KNORM + GDN_WY64_PAR_MAX_K_SLOTS * GDN_WY64_TILE_BYTES;
+pub const GDN_WY64_OFF_META: u64 = GDN_WY64_OFF_QNORM + GDN_WY64_PAR_MAX_K_SLOTS * GDN_WY64_TILE_BYTES;
+const GDN_WY64_SCRATCH_BYTES: usize = @intCast(GDN_WY64_OFF_META + GDN_WY64_PAR_MAX_V_SLOTS * GDN_WY64_META_BYTES);
 
 pub const SPLIT_KV_DECODE_SPLITS: usize = 4;
 pub const SPLIT_KV_PREFILL_SPLITS: usize = 8;
@@ -30,8 +58,15 @@ fn checkedU32(val: usize) MetalError!u32 {
 /// - Split-KV (`S=4`) Block-Sparse SDPA decode (`f32`/`i8`/`q4`) + online-softmax merge
 pub const Qwen38FastKernelLib = struct {
     library: Library,
+    has_nax: bool,
     gdn_prefill_wy64_hd128_f32: Pipeline,
     gdn_prefill_wy64_hd128_f16out: Pipeline,
+    gdn_wy64_par_stage1_nax: ?Pipeline,
+    gdn_wy64_par_stage2_dv32_nax: ?Pipeline,
+    gdn_wy64_par_stage2_dv64_nax: ?Pipeline,
+    gdn_wy64_par_stage3_nax_f32: ?Pipeline,
+    gdn_wy64_par_stage3_nax_f16out: ?Pipeline,
+    gdn_wy64_scratch: ?Buffer,
     block_sparse_score_decode: Pipeline,
     block_sparse_score_prefill: Pipeline,
     block_sparse_radix_topk: Pipeline,
@@ -45,6 +80,8 @@ pub const Qwen38FastKernelLib = struct {
     block_sparse_sdpa_decode_splitk_q4: Pipeline,
     dense_sdpa_prefill_fast_f32: Pipeline,
     dense_sdpa_prefill_fast_i8: Pipeline,
+    dense_sdpa_prefill_gqa_nax_f32: ?Pipeline,
+    dense_sdpa_prefill_gqa_nax_i8: ?Pipeline,
     dense_sdpa_prefill_fast_q4: Pipeline,
     dense_sdpa_prefill_fast_splitk_f32: Pipeline,
     dense_sdpa_prefill_fast_splitk_i8: Pipeline,
@@ -131,10 +168,49 @@ pub const Qwen38FastKernelLib = struct {
         var block_sparse_splitk_merge = try library.createPipeline("qwen38_block_sparse_splitk_merge");
         errdefer block_sparse_splitk_merge.deinit();
 
+        const hw_nax = device.info.supports_apple10 and device.info.supports_metal4;
+        var gdn_wy64_par_stage1_nax: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage1_nax") catch null else null;
+        errdefer if (gdn_wy64_par_stage1_nax) |*p| p.deinit();
+
+        var gdn_wy64_par_stage2_dv32_nax: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage2_dv32_nax") catch null else null;
+        errdefer if (gdn_wy64_par_stage2_dv32_nax) |*p| p.deinit();
+
+        var gdn_wy64_par_stage2_dv64_nax: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage2_dv64_nax") catch null else null;
+        errdefer if (gdn_wy64_par_stage2_dv64_nax) |*p| p.deinit();
+
+        var gdn_wy64_par_stage3_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage3_nax_f32") catch null else null;
+        errdefer if (gdn_wy64_par_stage3_nax_f32) |*p| p.deinit();
+
+        var gdn_wy64_par_stage3_nax_f16out: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_gdn_wy64_par_stage3_nax_f16out") catch null else null;
+        errdefer if (gdn_wy64_par_stage3_nax_f16out) |*p| p.deinit();
+
+        var dense_sdpa_prefill_gqa_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa_nax_f32") catch null else null;
+        errdefer if (dense_sdpa_prefill_gqa_nax_f32) |*p| p.deinit();
+
+        var dense_sdpa_prefill_gqa_nax_i8: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa_nax_i8") catch null else null;
+        errdefer if (dense_sdpa_prefill_gqa_nax_i8) |*p| p.deinit();
+
+        const has_par_nax = hw_nax and
+            gdn_wy64_par_stage1_nax != null and
+            gdn_wy64_par_stage2_dv32_nax != null and
+            gdn_wy64_par_stage2_dv64_nax != null and
+            gdn_wy64_par_stage3_nax_f32 != null and
+            gdn_wy64_par_stage3_nax_f16out != null;
+
+        var gdn_wy64_scratch: ?Buffer = if (has_par_nax) try device.allocPrivate(GDN_WY64_SCRATCH_BYTES) else null;
+        errdefer if (gdn_wy64_scratch) |*b| b.deinit();
+
         return .{
             .library = library,
+            .has_nax = has_par_nax,
             .gdn_prefill_wy64_hd128_f32 = gdn_prefill_wy64_hd128_f32,
             .gdn_prefill_wy64_hd128_f16out = gdn_prefill_wy64_hd128_f16out,
+            .gdn_wy64_par_stage1_nax = gdn_wy64_par_stage1_nax,
+            .gdn_wy64_par_stage2_dv32_nax = gdn_wy64_par_stage2_dv32_nax,
+            .gdn_wy64_par_stage2_dv64_nax = gdn_wy64_par_stage2_dv64_nax,
+            .gdn_wy64_par_stage3_nax_f32 = gdn_wy64_par_stage3_nax_f32,
+            .gdn_wy64_par_stage3_nax_f16out = gdn_wy64_par_stage3_nax_f16out,
+            .gdn_wy64_scratch = gdn_wy64_scratch,
             .block_sparse_score_decode = block_sparse_score_decode,
             .block_sparse_score_prefill = block_sparse_score_prefill,
             .block_sparse_radix_topk = block_sparse_radix_topk,
@@ -148,6 +224,8 @@ pub const Qwen38FastKernelLib = struct {
             .block_sparse_sdpa_decode_splitk_q4 = block_sparse_sdpa_decode_splitk_q4,
             .dense_sdpa_prefill_fast_f32 = dense_sdpa_prefill_fast_f32,
             .dense_sdpa_prefill_fast_i8 = dense_sdpa_prefill_fast_i8,
+            .dense_sdpa_prefill_gqa_nax_f32 = dense_sdpa_prefill_gqa_nax_f32,
+            .dense_sdpa_prefill_gqa_nax_i8 = dense_sdpa_prefill_gqa_nax_i8,
             .dense_sdpa_prefill_fast_q4 = dense_sdpa_prefill_fast_q4,
             .dense_sdpa_prefill_fast_splitk_f32 = dense_sdpa_prefill_fast_splitk_f32,
             .dense_sdpa_prefill_fast_splitk_i8 = dense_sdpa_prefill_fast_splitk_i8,
@@ -160,6 +238,14 @@ pub const Qwen38FastKernelLib = struct {
     }
 
     pub fn deinit(self: *Qwen38FastKernelLib) void {
+        if (self.dense_sdpa_prefill_gqa_nax_i8) |*p| p.deinit();
+        if (self.dense_sdpa_prefill_gqa_nax_f32) |*p| p.deinit();
+        if (self.gdn_wy64_scratch) |*b| b.deinit();
+        if (self.gdn_wy64_par_stage3_nax_f16out) |*p| p.deinit();
+        if (self.gdn_wy64_par_stage3_nax_f32) |*p| p.deinit();
+        if (self.gdn_wy64_par_stage2_dv64_nax) |*p| p.deinit();
+        if (self.gdn_wy64_par_stage2_dv32_nax) |*p| p.deinit();
+        if (self.gdn_wy64_par_stage1_nax) |*p| p.deinit();
         self.block_sparse_splitk_merge.deinit();
         self.dense_sdpa_decode_splitk_q4.deinit();
         self.dense_sdpa_decode_splitk_i8.deinit();
@@ -222,7 +308,7 @@ pub const Qwen38FastKernelLib = struct {
         );
     }
 
-    pub fn encodeGdnPrefillWy64Hd128F32WithGate(
+    pub fn encodeGdnPrefillWy64SingleTgHd128F32WithGate(
         self: *const Qwen38FastKernelLib,
         enc: *ComputeEncoder,
         qkv_conv: BufferSlice,
@@ -272,6 +358,192 @@ pub const Qwen38FastKernelLib = struct {
         );
     }
 
+    pub fn encodeGdnPrefillWy64ParallelHd128(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        norm_eps: f32,
+        gate_mode: u32,
+        f16_out: bool,
+        dv_splits: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        const scratch = &(self.gdn_wy64_scratch orelse return error.PipelineCreationFailed);
+        const s1_pipe = &(self.gdn_wy64_par_stage1_nax orelse return error.PipelineCreationFailed);
+        const use_dv64 = (dv_splits == 2);
+        const s2_pipe = &(if (use_dv64)
+            (self.gdn_wy64_par_stage2_dv64_nax orelse return error.PipelineCreationFailed)
+        else
+            (self.gdn_wy64_par_stage2_dv32_nax orelse return error.PipelineCreationFailed));
+        const s3_pipe = &(if (f16_out) (self.gdn_wy64_par_stage3_nax_f16out orelse return error.PipelineCreationFailed) else (self.gdn_wy64_par_stage3_nax_f32 orelse return error.PipelineCreationFailed));
+
+        const max_chunks_v = GDN_WY64_PAR_MAX_V_SLOTS / num_v_heads;
+        const max_chunks_k = GDN_WY64_PAR_MAX_K_SLOTS / num_k_heads;
+        const win_chunks_cap = @min(max_chunks_v, max_chunks_k);
+        if (win_chunks_cap == 0) return error.InvalidThreadgroupSize;
+
+        const u_slice = BufferSlice.at(scratch, GDN_WY64_OFF_U);
+        const negw_slice = BufferSlice.at(scratch, GDN_WY64_OFF_NEGW);
+        const ointer_slice = BufferSlice.at(scratch, GDN_WY64_OFF_OINTER);
+        const knorm_slice = BufferSlice.at(scratch, GDN_WY64_OFF_KNORM);
+        const qnorm_slice = BufferSlice.at(scratch, GDN_WY64_OFF_QNORM);
+        const meta_slice = BufferSlice.at(scratch, GDN_WY64_OFF_META);
+
+        const q_scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+        const total_chunks: usize = (seq_len + 63) / 64;
+        const eff_splits: u32 = if (use_dv64) 2 else 4;
+        const s2_threads: u64 = if (use_dv64) 256 else 128;
+
+        var chunk_off: usize = 0;
+        while (chunk_off < total_chunks) {
+            if (chunk_off > 0) enc.memoryBarrier();
+            const win_chunks = @min(win_chunks_cap, total_chunks - chunk_off);
+            const params = GdnWy64ParParams{
+                .seq_len = try checkedU32(seq_len),
+                .num_k_heads = try checkedU32(num_k_heads),
+                .num_v_heads = try checkedU32(num_v_heads),
+                .tok_offset = try checkedU32(chunk_off * 64),
+                .num_chunks = try checkedU32(win_chunks),
+                .gate_mode = gate_mode,
+                .dv_splits = eff_splits,
+                .eps = 1e-6,
+                .norm_eps = norm_eps,
+                .q_scale = q_scale,
+            };
+
+            // Stage 1: Parallel Intra-Chunk WY-64 (Grid = (win_chunks, num_v_heads, 1))
+            try enc.dispatchThreadgroups(
+                s1_pipe,
+                .{ @intCast(win_chunks), @intCast(num_v_heads), 1 },
+                .{ 256, 1, 1 },
+                &.{
+                    qkv_conv.binding(0),
+                    a_in.binding(1),
+                    b_in.binding(2),
+                    a_log.binding(3),
+                    dt_bias.binding(4),
+                    u_slice.binding(5),
+                    negw_slice.binding(6),
+                    knorm_slice.binding(7),
+                    qnorm_slice.binding(8),
+                    meta_slice.binding(9),
+                },
+                &.{BytesBinding.fromValue(GdnWy64ParParams, &params, 10)},
+            );
+            enc.memoryBarrier();
+
+            // Stage 2: Resident-State Inter-Chunk Recurrence (Grid = (num_v_heads, eff_splits, 1))
+            try enc.dispatchThreadgroups(
+                s2_pipe,
+                .{ @intCast(num_v_heads), @intCast(eff_splits), 1 },
+                .{ s2_threads, 1, 1 },
+                &.{
+                    state.binding(0),
+                    u_slice.binding(1),
+                    negw_slice.binding(2),
+                    ointer_slice.binding(3),
+                    knorm_slice.binding(4),
+                    qnorm_slice.binding(5),
+                    meta_slice.binding(6),
+                },
+                &.{BytesBinding.fromValue(GdnWy64ParParams, &params, 7)},
+            );
+            enc.memoryBarrier();
+
+            // Stage 3: Parallel Output NAX GEMM + Fused Gated RMSNorm (Grid = (win_chunks, num_v_heads, 1))
+            try enc.dispatchThreadgroups(
+                s3_pipe,
+                .{ @intCast(win_chunks), @intCast(num_v_heads), 1 },
+                .{ 256, 1, 1 },
+                &.{
+                    qnorm_slice.binding(0),
+                    knorm_slice.binding(1),
+                    u_slice.binding(2),
+                    ointer_slice.binding(3),
+                    meta_slice.binding(4),
+                    z_in.binding(5),
+                    norm_w.binding(6),
+                    out.binding(7),
+                },
+                &.{BytesBinding.fromValue(GdnWy64ParParams, &params, 8)},
+            );
+
+            chunk_off += win_chunks;
+        }
+    }
+
+    pub fn encodeGdnPrefillWy64Hd128F32WithGate(
+        self: *const Qwen38FastKernelLib,
+        enc: *ComputeEncoder,
+        qkv_conv: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        state: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
+        if (seq_len == 0) return;
+        if (self.has_nax and seq_len > 64 and num_k_heads > 0 and num_v_heads > 0 and
+            num_v_heads <= GDN_WY64_PAR_MAX_V_SLOTS and num_k_heads <= GDN_WY64_PAR_MAX_K_SLOTS)
+        {
+            return self.encodeGdnPrefillWy64ParallelHd128(
+                enc,
+                qkv_conv,
+                z_in,
+                a_in,
+                b_in,
+                a_log,
+                dt_bias,
+                norm_w,
+                state,
+                out,
+                seq_len,
+                num_k_heads,
+                num_v_heads,
+                norm_eps,
+                gate_mode,
+                false,
+                4,
+            );
+        }
+        return self.encodeGdnPrefillWy64SingleTgHd128F32WithGate(
+            enc,
+            qkv_conv,
+            z_in,
+            a_in,
+            b_in,
+            a_log,
+            dt_bias,
+            norm_w,
+            state,
+            out,
+            seq_len,
+            num_k_heads,
+            num_v_heads,
+            norm_eps,
+            gate_mode,
+        );
+    }
+
     pub fn encodeGdnPrefillWy64Hd128F16Out(
         self: *const Qwen38FastKernelLib,
         enc: *ComputeEncoder,
@@ -290,6 +562,29 @@ pub const Qwen38FastKernelLib = struct {
         norm_eps: f32,
     ) MetalError!void {
         if (seq_len == 0) return;
+        if (self.has_nax and seq_len > 64 and num_k_heads > 0 and num_v_heads > 0 and
+            num_v_heads <= GDN_WY64_PAR_MAX_V_SLOTS and num_k_heads <= GDN_WY64_PAR_MAX_K_SLOTS)
+        {
+            return self.encodeGdnPrefillWy64ParallelHd128(
+                enc,
+                qkv_conv,
+                z_in,
+                a_in,
+                b_in,
+                a_log,
+                dt_bias,
+                norm_w,
+                state,
+                out_f16,
+                seq_len,
+                num_k_heads,
+                num_v_heads,
+                norm_eps,
+                0,
+                true,
+                4,
+            );
+        }
         const q_scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
         const params = GdnStepParams{
             .seq_len = try checkedU32(seq_len),
@@ -973,6 +1268,22 @@ pub const Qwen38FastKernelLib = struct {
             .num_groups = try checkedU32((head_dim + 31) / 32),
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
+        if (self.dense_sdpa_prefill_gqa_nax_f32) |*gqa_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and q_len >= 16) {
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 8 or gqa == 4 or gqa == 2) gqa else if ((gqa % 2) == 0) 2 else 1;
+                const toks_per_tg: usize = 16 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
+                return enc.dispatchThreadgroups(
+                    gqa_pipe,
+                    .{ h_groups, q_tiles, 1 },
+                    .{ 128, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), out.binding(3) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 4)},
+                );
+            }
+        }
         const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
         try enc.dispatchThreadgroups(
             &self.dense_sdpa_prefill_fast_f32,
@@ -1015,6 +1326,22 @@ pub const Qwen38FastKernelLib = struct {
             .num_groups = try checkedU32((head_dim + 31) / 32),
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
+        if (self.dense_sdpa_prefill_gqa_nax_i8) |*gqa_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and q_len >= 16) {
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 8 or gqa == 4 or gqa == 2) gqa else if ((gqa % 2) == 0) 2 else 1;
+                const toks_per_tg: usize = 16 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
+                return enc.dispatchThreadgroups(
+                    gqa_pipe,
+                    .{ h_groups, q_tiles, 1 },
+                    .{ 128, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), out.binding(5) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 6)},
+                );
+            }
+        }
         const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
         try enc.dispatchThreadgroups(
             &self.dense_sdpa_prefill_fast_i8,
