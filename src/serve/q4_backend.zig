@@ -45,6 +45,8 @@ pub const Qwen4ServeEngine = struct {
 
     qwen4_kernels: qwen4.Qwen4KernelLib,
     qwen38_kernels: qwen38.Qwen38KernelLib,
+    photon_kernels: ?metal.PhotonKernelLib = null,
+    vision_kernels: ?qwen38.Qwen38VisionKernelLib = null,
     weights: qwen4.Qwen4MetalWeights,
     session: qwen4.Qwen4MetalSession,
     guest_session: ?qwen4.Qwen4MetalSession = null,
@@ -89,6 +91,15 @@ pub const Qwen4ServeEngine = struct {
         var weights = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, device, dir, io, rfrt_path);
         errdefer weights.deinit();
 
+        var photon_kernels: ?metal.PhotonKernelLib = null;
+        errdefer if (photon_kernels) |*pk| pk.deinit();
+        var vision_kernels: ?qwen38.Qwen38VisionKernelLib = null;
+        errdefer if (vision_kernels) |*vk| vk.deinit();
+        if (weights.vision != null) {
+            photon_kernels = try metal.PhotonKernelLib.init(device);
+            vision_kernels = try qwen38.Qwen38VisionKernelLib.init(device);
+        }
+
         const max_verify: usize = 8;
         const vocab_size = weights.config.vocab_size;
 
@@ -106,6 +117,8 @@ pub const Qwen4ServeEngine = struct {
             .config = cfg,
             .qwen4_kernels = q4_kernels,
             .qwen38_kernels = q38_kernels,
+            .photon_kernels = photon_kernels,
+            .vision_kernels = vision_kernels,
             .weights = weights,
             .session = undefined,
             .guest_session = null,
@@ -143,6 +156,8 @@ pub const Qwen4ServeEngine = struct {
         self.allocator.free(self.verify_logits_scratch);
         self.allocator.free(self.logits_scratch);
         self.weights.deinit();
+        if (self.vision_kernels) |*vk| vk.deinit();
+        if (self.photon_kernels) |*pk| pk.deinit();
         self.qwen38_kernels.deinit();
         self.qwen4_kernels.deinit();
         self.allocator.destroy(self);
@@ -150,7 +165,7 @@ pub const Qwen4ServeEngine = struct {
 
     pub fn quantName(self: *const Qwen4ServeEngine) []const u8 {
         _ = self;
-        return "affine-u8-g64";
+        return "hint8-b256";
     }
 
     pub fn kvQuantName(self: *const Qwen4ServeEngine) []const u8 {
@@ -175,6 +190,35 @@ pub const Qwen4ServeEngine = struct {
 
     pub fn hasPle(self: *const Qwen4ServeEngine) bool {
         return self.weights.ple != null;
+    }
+
+    pub fn hasVision(self: *const Qwen4ServeEngine) bool {
+        return self.weights.vision != null and self.photon_kernels != null and self.vision_kernels != null;
+    }
+
+    pub fn visionConfig(self: *const Qwen4ServeEngine) ?qwen38.VisionMetadata {
+        if (self.weights.vision) |*vw| return vw.config;
+        return null;
+    }
+
+    pub fn modelConfig(self: *const Qwen4ServeEngine) *const qwen4.Qwen4Config {
+        return &self.weights.config;
+    }
+
+    pub fn smartResizeOptions(self: *const Qwen4ServeEngine) qwen38.SmartResizeOptions {
+        if (self.weights.vision) |*vw| {
+            const vm = vw.config;
+            if (vm.num_position_embeddings > 0 and vm.num_position_embeddings < 256) {
+                const factor = vm.spatialFactor();
+                const grid_side = std.math.sqrt(vm.num_position_embeddings);
+                const max_side = @max(factor, grid_side * vm.patch_size);
+                return .{
+                    .min_pixels = factor * factor,
+                    .max_pixels = @min(qwen38.vision.DEFAULT_MAX_PIXELS, max_side * max_side),
+                };
+            }
+        }
+        return .{};
     }
 
     pub fn statsSnapshot(self: *const Qwen4ServeEngine) Q38pStatsSnapshot {
@@ -236,6 +280,7 @@ pub const Qwen4ServeEngine = struct {
     }
 
     fn shouldUseGuestScope(self: *const Qwen4ServeEngine, req: Q38pRunRequest, best_match: usize) bool {
+        if (req.preprocessed_images.len > 0) return false;
         if (self.active_tokens.items.len < q38p_backend.GUEST_MIN_MAIN_PREFIX) return false;
         if (req.prompt.len > q38p_backend.GUEST_MAX_PROMPT_TOKENS) return false;
         if (req.max_new_tokens > q38p_backend.GUEST_MAX_NEW_TOKENS) return false;
@@ -281,20 +326,23 @@ pub const Qwen4ServeEngine = struct {
         for (req.prompt) |tok| {
             if (tok >= vocab_size) return error.InvalidTokenId;
         }
-        if (req.prompt.len >= self.config.max_context_tokens) return error.ContextLengthExceeded;
+        const has_images = req.preprocessed_images.len > 0;
+        if (!has_images and req.prompt.len >= self.config.max_context_tokens) return error.ContextLengthExceeded;
 
-        // 1. Find best matching prefix across active session and 4 saved checkpoints
-        const live_lcp = longestCommonPrefix(self.active_tokens.items, req.prompt);
-        var best_len: usize = if (live_lcp == self.active_tokens.items.len and live_lcp > 0 and live_lcp < req.prompt.len) live_lcp else 0;
+        // 1. Find best matching prefix across active session and 4 saved checkpoints (text-only requests)
+        const live_lcp = if (has_images) 0 else longestCommonPrefix(self.active_tokens.items, req.prompt);
+        var best_len: usize = if (!has_images and live_lcp == self.active_tokens.items.len and live_lcp > 0 and live_lcp < req.prompt.len) live_lcp else 0;
         var best_slot: ?usize = null; // null = live active session if best_len > 0
 
-        for (self.prefix_slots, 0..) |sl, si| {
-            if (!sl.valid or sl.tokens.items.len == 0) continue;
-            const lcp = longestCommonPrefix(sl.tokens.items, req.prompt);
-            // Exact checkpoint match (strictly shorter than prompt so >= 1 token is evaluated for logits!)
-            if (lcp == sl.tokens.items.len and lcp < req.prompt.len and lcp > best_len) {
-                best_len = lcp;
-                best_slot = si;
+        if (!has_images) {
+            for (self.prefix_slots, 0..) |sl, si| {
+                if (!sl.valid or sl.tokens.items.len == 0) continue;
+                const lcp = longestCommonPrefix(sl.tokens.items, req.prompt);
+                // Exact checkpoint match (strictly shorter than prompt so >= 1 token is evaluated for logits!)
+                if (lcp == sl.tokens.items.len and lcp < req.prompt.len and lcp > best_len) {
+                    best_len = lcp;
+                    best_slot = si;
+                }
             }
         }
 
@@ -328,8 +376,10 @@ pub const Qwen4ServeEngine = struct {
         }
 
         const outcome = try self.runGenerationOnSession(&self.session, req, cached_tokens, false);
-        // Save post-generation checkpoint so the next multi-turn request hits prefix cache!
-        try self.saveActiveCheckpoint();
+        // Save post-generation checkpoint for text-only requests so next multi-turn hits prefix cache
+        if (!has_images) {
+            try self.saveActiveCheckpoint();
+        }
         return outcome;
     }
 
@@ -356,13 +406,57 @@ pub const Qwen4ServeEngine = struct {
         const can_use_suffix = use_spec and
             (self.config.draft_mode == .suffix or self.config.draft_mode == .cascade);
 
-        // Prefill uncached prompt suffix (syncing MTP KV cache in the same GPU pass when MTP is active!)
-        const prefill_logits = if (can_use_mtp)
+        const has_images = req.preprocessed_images.len > 0;
+        var encoded_imgs: std.ArrayList(qwen38.EncodedImageResult) = .empty;
+        defer {
+            for (encoded_imgs.items) |*ei| ei.deinit();
+            encoded_imgs.deinit(self.allocator);
+        }
+        var img_spans: std.ArrayList(qwen38.gdn_cpu.MultimodalImageSpan) = .empty;
+        defer img_spans.deinit(self.allocator);
+
+        if (has_images) {
+            if (!self.hasVision()) return error.InvalidConfig;
+            try encoded_imgs.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
+            try img_spans.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
+            for (req.preprocessed_images) |*pre| {
+                if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
+                    return .{
+                        .stop_reason = .cancelled,
+                        .cached_prompt_tokens = 0,
+                        .tokens_emitted = 0,
+                        .used_guest_scope = is_guest,
+                    };
+                }
+                var enc = try qwen38.encodePatchesMetal(
+                    self.allocator,
+                    self.device,
+                    &self.photon_kernels.?,
+                    &self.vision_kernels.?,
+                    &self.weights.vision.?,
+                    pre,
+                );
+                errdefer enc.deinit();
+                encoded_imgs.appendAssumeCapacity(enc);
+                const stored = &encoded_imgs.items[encoded_imgs.items.len - 1];
+                img_spans.appendAssumeCapacity(.{
+                    .embeddings = stored.embeddings,
+                    .grid_t = stored.grid_t,
+                    .grid_h_merged = stored.grid_h_merged,
+                    .grid_w_merged = stored.grid_w_merged,
+                });
+            }
+        }
+
+        // Prefill uncached prompt suffix (or multimodal prompt with 3D M-RoPE + ViT embeddings)
+        const prefill_logits = if (has_images)
+            try sess.prefillMultimodal(req.prompt, img_spans.items, can_use_mtp)
+        else if (can_use_mtp)
             try sess.prefillWithMtp(uncached)
         else
             try sess.prefill(uncached);
         @memcpy(self.logits_scratch, prefill_logits);
-        if (!is_guest) {
+        if (!is_guest and !has_images) {
             try self.active_tokens.appendSlice(self.allocator, uncached);
             // Save prefill boundary checkpoint so multi-turn Jinja re-renders (e.g. stripped <think> or
             // reformatted tool_calls) still get an exact prefix-cache hit on the full prior prompt!

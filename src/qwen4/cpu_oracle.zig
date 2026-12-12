@@ -1,4 +1,5 @@
 const std = @import("std");
+const qwen38 = @import("../qwen38/mod.zig");
 const config_mod = @import("config.zig");
 
 const Qwen4Config = config_mod.Qwen4Config;
@@ -10,7 +11,6 @@ const GdnHostWeights = config_mod.GdnHostWeights;
 const QsaAttnHostWeights = config_mod.QsaAttnHostWeights;
 const MoeHostWeights = config_mod.MoeHostWeights;
 const EngramHashSpec = config_mod.EngramHashSpec;
-const AFFINE_GROUP_SIZE = config_mod.AFFINE_GROUP_SIZE;
 
 fn sigmoidF64(x: f64) f64 {
     return 1.0 / (1.0 + @exp(-x));
@@ -152,6 +152,7 @@ pub const Qwen4CpuSession = struct {
     max_seq: usize,
     pos: usize = 0,
     mtp_pos: usize = 0,
+    mrope_pos_offset: i64 = 0,
     layer_states: []CpuLayerState,
     mtp_qsa: ?CpuQsaState = null,
     ple_hash: ?EngramHashSpec = null,
@@ -251,6 +252,7 @@ pub const Qwen4CpuSession = struct {
     pub fn reset(self: *Qwen4CpuSession) void {
         self.pos = 0;
         self.mtp_pos = 0;
+        self.mrope_pos_offset = 0;
         for (self.layer_states) |*st| st.reset();
         if (self.mtp_qsa) |*q| q.reset();
         @memset(self.ple_conv_state, 0.0);
@@ -265,14 +267,67 @@ pub const Qwen4CpuSession = struct {
         return self.logits;
     }
 
+    /// Multimodal prefill with 3D interleaved M-RoPE and visual embedding injection.
+    pub fn prefillMultimodal(
+        self: *Qwen4CpuSession,
+        prompt_tokens: []const u32,
+        images: []const qwen38.gdn_cpu.MultimodalImageSpan,
+    ) ![]const f32 {
+        if (prompt_tokens.len == 0) return error.EmptyPrompt;
+        if (self.pos != 0) return error.InvalidConfig;
+        const cfg = &self.weights.config;
+        var expanded = try qwen38.gdn_cpu.expandMultimodalTokens(self.allocator, prompt_tokens, cfg.image_token_id, images);
+        defer expanded.deinit();
+        try qwen38.gdn_cpu.validateMultimodalPrompt(&expanded, images, cfg.hidden_size, cfg.vocab_size);
+
+        var span_idx: usize = 0;
+        for (expanded.tokens, 0..) |tok, ti| {
+            while (span_idx < expanded.image_spans.len and
+                ti >= expanded.image_spans[span_idx].start_token + expanded.image_spans[span_idx].num_tokens)
+            {
+                span_idx += 1;
+            }
+            var custom_embed: ?[]const f32 = null;
+            if (span_idx < expanded.image_spans.len) {
+                const sp = expanded.image_spans[span_idx];
+                if (ti >= sp.start_token and ti < sp.start_token + sp.num_tokens) {
+                    const local_i = ti - sp.start_token;
+                    custom_embed = images[sp.image_index].embeddings[local_i * cfg.hidden_size ..][0..cfg.hidden_size];
+                }
+            }
+            const pos_thw = [3]usize{
+                expanded.pos_thw[ti * 3 + 0],
+                expanded.pos_thw[ti * 3 + 1],
+                expanded.pos_thw[ti * 3 + 2],
+            };
+            _ = try self.decodeStepWithEmbedAndPos(tok, custom_embed, pos_thw);
+        }
+        self.mrope_pos_offset = expanded.mropePositionDelta();
+        return self.logits;
+    }
+
     pub fn decodeStep(self: *Qwen4CpuSession, token_id: u32) ![]const f32 {
+        const eff_pos = qwen38.gdn_cpu.effectiveRopePos(self.pos, self.mrope_pos_offset);
+        return self.decodeStepWithEmbedAndPos(token_id, null, .{ eff_pos, eff_pos, eff_pos });
+    }
+
+    fn decodeStepWithEmbedAndPos(
+        self: *Qwen4CpuSession,
+        token_id: u32,
+        custom_embed: ?[]const f32,
+        pos_thw: [3]usize,
+    ) ![]const f32 {
         const cfg = &self.weights.config;
         if (self.pos >= self.max_seq) return error.ContextLengthExceeded;
-        if (token_id >= cfg.vocab_size) return error.InvalidConfig;
+        if (custom_embed == null and token_id >= cfg.vocab_size) return error.InvalidConfig;
 
         const d = cfg.hidden_size;
-        // 1. Token embedding -> tile across hc_count streams
-        self.weights.embed_tokens.dequantizeRow(token_id, self.mixed);
+        // 1. Token embedding (or visual embedding) -> tile across hc_count streams
+        if (custom_embed) |ce| {
+            @memcpy(self.mixed, ce);
+        } else {
+            self.weights.embed_tokens.dequantizeRow(token_id, self.mixed);
+        }
         for (0..cfg.hc_count) |c| {
             @memcpy(self.hyper[c * d ..][0..d], self.mixed);
         }
@@ -282,7 +337,7 @@ pub const Qwen4CpuSession = struct {
             if (cfg.has_ple and li == cfg.ple_layer_idx) {
                 try self.runPleStep(token_id);
             }
-            try self.runDecoderLayer(&self.weights.layers[li], &self.layer_states[li], self.pos);
+            try self.runDecoderLayer(&self.weights.layers[li], &self.layer_states[li], self.pos, pos_thw);
         }
 
         // Save pre-mixer 4-stream hidden state for MTP
@@ -330,7 +385,8 @@ pub const Qwen4CpuSession = struct {
         }
 
         var st_union = CpuLayerState{ .full_attention = qsa_st.* };
-        try self.runDecoderLayer(&mtp.layer, &st_union, self.mtp_pos);
+        const eff_mtp_pos = qwen38.gdn_cpu.effectiveRopePos(self.mtp_pos, self.mrope_pos_offset);
+        try self.runDecoderLayer(&mtp.layer, &st_union, self.mtp_pos, .{ eff_mtp_pos, eff_mtp_pos, eff_mtp_pos });
         qsa_st.* = st_union.full_attention;
 
         var dummy_inject: [config_mod.MAX_HC_COUNT]f32 = @splat(0.0);
@@ -477,12 +533,12 @@ pub const Qwen4CpuSession = struct {
         @memcpy(self.ple_conv_state[(state_len - 1) * hc_dim ..][0..hc_dim], conv_in);
     }
 
-    fn runDecoderLayer(self: *Qwen4CpuSession, lw: *const Qwen4LayerHostWeights, st: *CpuLayerState, pos: usize) !void {
+    fn runDecoderLayer(self: *Qwen4CpuSession, lw: *const Qwen4LayerHostWeights, st: *CpuLayerState, pos: usize, pos_thw: [3]usize) !void {
         var inject: [config_mod.MAX_HC_COUNT]f32 = @splat(0.0);
         self.runHcForward(&lw.attn_hc, self.hyper, self.mixed, &inject);
         switch (lw.attn) {
             .linear_attention => |*gw| try self.runGdnStep(gw, &st.linear_attention),
-            .full_attention => |*aw| try self.runQsaStep(aw, &st.full_attention, pos),
+            .full_attention => |*aw| try self.runQsaStep(aw, &st.full_attention, pos, pos_thw),
         }
         self.runHcInject(self.sub_out, &inject);
 
@@ -609,7 +665,7 @@ pub const Qwen4CpuSession = struct {
         gw.out_proj.matvecF64(gdn_out, self.sub_out);
     }
 
-    fn runQsaStep(self: *Qwen4CpuSession, aw: *const QsaAttnHostWeights, st: *CpuQsaState, pos: usize) !void {
+    fn runQsaStep(self: *Qwen4CpuSession, aw: *const QsaAttnHostWeights, st: *CpuQsaState, pos: usize, pos_thw: [3]usize) !void {
         const cfg = &self.weights.config;
         const n_h = cfg.num_attention_heads;
         const n_kv = cfg.num_key_value_heads;
@@ -617,6 +673,11 @@ pub const Qwen4CpuSession = struct {
         const rdim = cfg.rotaryDim();
         const gqa = n_h / n_kv;
         const kv_len = pos + 1;
+        const mrope_sec = [3]u32{
+            @intCast(cfg.mrope_section[0]),
+            @intCast(cfg.mrope_section[1]),
+            @intCast(cfg.mrope_section[2]),
+        };
 
         const q_gate = try self.allocator.alloc(f32, cfg.qProjOutDim());
         defer self.allocator.free(q_gate);
@@ -643,8 +704,8 @@ pub const Qwen4CpuSession = struct {
         }
         aw.v_proj.matvecF64(self.mixed, v_cur);
 
-        applyPartialRopeInPlace(q, n_h, hd, rdim, pos, cfg.rope_theta);
-        applyPartialRopeInPlace(k_cur, n_kv, hd, rdim, pos, cfg.rope_theta);
+        qwen38.gdn_cpu.applyPartialMropeInPlace(q, n_h, hd, rdim, pos_thw, cfg.rope_theta, mrope_sec, cfg.mrope_interleaved);
+        qwen38.gdn_cpu.applyPartialMropeInPlace(k_cur, n_kv, hd, rdim, pos_thw, cfg.rope_theta, mrope_sec, cfg.mrope_interleaved);
 
         @memcpy(st.k_cache[pos * cfg.kvDim() ..][0..cfg.kvDim()], k_cur);
         @memcpy(st.v_cache[pos * cfg.kvDim() ..][0..cfg.kvDim()], v_cur);
@@ -689,7 +750,7 @@ pub const Qwen4CpuSession = struct {
             for (0..idx_nh) |h| {
                 rmsNormF64(iq[h * idx_hd ..][0..idx_hd], aw.indexer_q_norm, iq[h * idx_hd ..][0..idx_hd], cfg.rms_norm_eps);
             }
-            applyPartialRopeInPlace(iq, idx_nh, idx_hd, rdim, pos, cfg.rope_theta);
+            qwen38.gdn_cpu.applyPartialMropeInPlace(iq, idx_nh, idx_hd, rdim, pos_thw, cfg.rope_theta, mrope_sec, cfg.mrope_interleaved);
 
             const n_complete = kv_len / r;
             const ScoredBlk = struct { blk: usize, score: f64 };
@@ -817,38 +878,14 @@ pub const Qwen4CpuSession = struct {
         const d_buf = try self.allocator.alloc(f32, d);
         defer self.allocator.free(d_buf);
 
-        const g_groups = d / AFFINE_GROUP_SIZE;
-        const d_groups = moe_ff / AFFINE_GROUP_SIZE;
-
         for (0..top_k) |i| {
             const e = router[i].idx;
-            const eg_view = config_mod.AffineG64HostMatrix{
-                .rows = moe_ff,
-                .cols = d,
-                .weight = mw.experts_gate.weight[e * moe_ff * d ..][0 .. moe_ff * d],
-                .scales = mw.experts_gate.scales[e * moe_ff * g_groups ..][0 .. moe_ff * g_groups],
-                .biases = mw.experts_gate.biases[e * moe_ff * g_groups ..][0 .. moe_ff * g_groups],
-            };
-            const eu_view = config_mod.AffineG64HostMatrix{
-                .rows = moe_ff,
-                .cols = d,
-                .weight = mw.experts_up.weight[e * moe_ff * d ..][0 .. moe_ff * d],
-                .scales = mw.experts_up.scales[e * moe_ff * g_groups ..][0 .. moe_ff * g_groups],
-                .biases = mw.experts_up.biases[e * moe_ff * g_groups ..][0 .. moe_ff * g_groups],
-            };
-            const ed_view = config_mod.AffineG64HostMatrix{
-                .rows = d,
-                .cols = moe_ff,
-                .weight = mw.experts_down.weight[e * d * moe_ff ..][0 .. d * moe_ff],
-                .scales = mw.experts_down.scales[e * d * d_groups ..][0 .. d * d_groups],
-                .biases = mw.experts_down.biases[e * d * d_groups ..][0 .. d * d_groups],
-            };
-            eg_view.matvecF64(self.mixed, g_buf);
-            eu_view.matvecF64(self.mixed, u_buf);
+            mw.experts_gate.matvecExpertF64(e, self.mixed, g_buf);
+            mw.experts_up.matvecExpertF64(e, self.mixed, u_buf);
             for (0..moe_ff) |j| {
                 g_buf[j] = @floatCast(siluF64(@as(f64, g_buf[j])) * @as(f64, u_buf[j]));
             }
-            ed_view.matvecF64(g_buf, d_buf);
+            mw.experts_down.matvecExpertF64(e, g_buf, d_buf);
             const wt = top_w[i];
             for (0..d) |j| acc_f64[j] += wt * @as(f64, d_buf[j]);
         }

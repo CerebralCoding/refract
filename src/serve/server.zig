@@ -2342,8 +2342,73 @@ pub const RefractServer = struct {
 
                     extra_visual_ctx = total_vis_tokens -| q38p_imgs.items.len;
                 },
-                .qwen4 => {
-                    return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Qwen4 multimodal image inputs are not yet wired in serve mode");
+                .qwen4 => |eng| {
+                    if (!eng.hasVision()) {
+                        return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Model checkpoint does not include a vision encoder");
+                    }
+                    const vis_meta = eng.visionConfig().?;
+                    const resize_opts = eng.smartResizeOptions();
+                    const cfg = eng.modelConfig();
+
+                    var total_vis_tokens: usize = 0;
+                    for (formatted.image_data_uris) |uri| {
+                        const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+                        var pre: qwen38.PreprocessedImage = undefined;
+                        if (trimmed.len >= 5 and std.ascii.startsWithIgnoreCase(trimmed, "data:")) {
+                            const raw_img = template.decodeBase64DataUri(self.allocator, trimmed) catch {
+                                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported image_url (expected base64 data URI)");
+                            };
+                            defer self.allocator.free(raw_img);
+                            pre = qwen38.preprocessImageBytesForQwen38(self.allocator, raw_img, vis_meta, resize_opts) catch {
+                                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to decode base64 image via Apple ImageIO");
+                            };
+                        } else if (trimmed.len > 0 and trimmed[0] == '/') {
+                            pre = qwen38.preprocessImageFileForQwen38(self.allocator, trimmed, vis_meta, resize_opts) catch {
+                                return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Failed to decode local image path via Apple ImageIO");
+                            };
+                        } else {
+                            return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Invalid or unsupported image_url (expected base64 data URI or local image path)");
+                        }
+                        total_vis_tokens += pre.num_tokens;
+                        q38p_imgs.append(self.allocator, pre) catch {
+                            pre.deinit();
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                    }
+
+                    var placeholder_count: usize = 0;
+                    for (prompt_ids) |tid| {
+                        if (tid == cfg.image_token_id) placeholder_count += 1;
+                    }
+                    if (placeholder_count == 0) {
+                        const use_vis_delims = cfg.vision_start_token_id < cfg.vocab_size and
+                            cfg.vision_end_token_id < cfg.vocab_size and
+                            (cfg.vision_start_token_id != 0 or cfg.vision_end_token_id != 0);
+                        const per_img_markers: usize = if (use_vis_delims) 3 else 1;
+                        const prefix_len = q38p_imgs.items.len * per_img_markers;
+                        const new_prompt = self.allocator.alloc(u32, prefix_len + prompt_ids.len) catch {
+                            return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
+                        };
+                        var pos: usize = 0;
+                        for (0..q38p_imgs.items.len) |_| {
+                            if (use_vis_delims) {
+                                new_prompt[pos] = cfg.vision_start_token_id;
+                                new_prompt[pos + 1] = cfg.image_token_id;
+                                new_prompt[pos + 2] = cfg.vision_end_token_id;
+                                pos += 3;
+                            } else {
+                                new_prompt[pos] = cfg.image_token_id;
+                                pos += 1;
+                            }
+                        }
+                        @memcpy(new_prompt[pos..], prompt_ids);
+                        self.allocator.free(prompt_ids);
+                        prompt_ids = new_prompt;
+                    } else if (placeholder_count != q38p_imgs.items.len) {
+                        return self.sendErrorJson(request, .bad_request, "invalid_request_error", "Image count does not match <|image_pad|> placeholders in prompt");
+                    }
+
+                    extra_visual_ctx = total_vis_tokens -| q38p_imgs.items.len;
                 },
             }
         }

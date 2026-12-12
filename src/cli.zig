@@ -266,6 +266,8 @@ pub const GenerateQwen4Opts = struct {
     chat_template_path: ?[]const u8 = null,
     prompt: []const u8,
     prompt_file: ?[]const u8 = null,
+    image_paths: [MAX_CLI_IMAGES][]const u8 = @splat(""),
+    image_count: usize = 0,
     use_chat_template: bool = false,
     max_tokens: usize = 64,
     max_context: usize = 32768,
@@ -275,6 +277,10 @@ pub const GenerateQwen4Opts = struct {
     draft_k: usize = 1,
     ignore_eos: bool = false,
     stats: bool = true,
+
+    pub fn images(self: *const GenerateQwen4Opts) []const []const u8 {
+        return self.image_paths[0..self.image_count];
+    }
 };
 
 pub const Command = union(enum) {
@@ -814,6 +820,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 if (img_path.len == 0 or opts.image_count >= MAX_CLI_IMAGES) return error.InvalidArgument;
                 opts.image_paths[opts.image_count] = img_path;
                 opts.image_count += 1;
+            } else if (std.mem.eql(u8, flag, "--image")) {
+                const img_path = try nextValue(args, &i);
+                if (img_path.len == 0 or opts.image_count >= MAX_CLI_IMAGES) return error.InvalidArgument;
+                opts.image_paths[opts.image_count] = img_path;
+                opts.image_count += 1;
             } else if (std.mem.eql(u8, flag, "--mode")) {
                 const raw = try nextValue(args, &i);
                 if (std.mem.eql(u8, raw, "photon")) {
@@ -1045,6 +1056,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const pf = try nextValue(args, &i);
                 if (pf.len == 0) return error.InvalidArgument;
                 opts.prompt_file = pf;
+            } else if (std.mem.eql(u8, flag, "--image")) {
+                const img_path = try nextValue(args, &i);
+                if (img_path.len == 0 or opts.image_count >= MAX_CLI_IMAGES) return error.InvalidArgument;
+                opts.image_paths[opts.image_count] = img_path;
+                opts.image_count += 1;
             } else if (std.mem.eql(u8, flag, "--max-tokens")) {
                 const raw = try nextValue(args, &i);
                 opts.max_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -1140,7 +1156,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\  refract convert-qwen4 --source <mlx_8bit_dir> --output <path.rfrt>
-        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--mtp] [--draft-k 2] [--ignore-eos]
+        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--mtp] [--draft-k 2] [--ignore-eos]
         \\
         \\Generate options:
         \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
@@ -2864,7 +2880,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, mtp={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, mtp={}, vision={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -2874,6 +2890,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             effective_prefill_chunk,
             effective_draft_mode.name(),
             engine.hasMtp(),
+            engine.hasVision(),
             engine.hasPle(),
             engine.kvQuantName(),
             load_ms,
@@ -2899,12 +2916,15 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
 pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
-    try out.print("Converting Qwen4-MoE MLX-8bit directory {s} -> {s} ...\n", .{ opts.source_dir, opts.out_path });
+    try out.print("Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8_b256) ...\n", .{ opts.source_dir, opts.out_path });
     try out.flush();
 
-    const report = try qwen4.convertMlxDirToRfrt(alloc, Io.Dir.cwd(), io, opts.source_dir, opts.out_path);
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    const report = try qwen4.convertMlxDirToRfrt(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path);
     try out.print(
-        "Done in {d:.2} s: tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, mtp={}, vision={}, mtp_norms_folded={}\n",
+        "Done in {d:.2} s: quant=hint8_b256, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, mtp={}, vision={}, mtp_norms_folded={}\n",
         .{
             report.elapsed_ms / 1000.0,
             report.total_tensors,
@@ -2953,11 +2973,25 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         break :blk buf;
     } else opts.prompt;
 
+    const cli_images = opts.images();
+    var chat_prompt_owned: ?[]u8 = null;
+    defer if (chat_prompt_owned) |cp| alloc.free(cp);
     var prompt_ids: []u32 = undefined;
     if (opts.use_chat_template) {
         var chat_tmpl = try resolveChatTemplate(alloc, Io.Dir.cwd(), io, opts.chat_template_path, opts.tokenizer_path);
         defer if (chat_tmpl) |*ct| ct.deinit();
-        const msgs = [_]serve.ChatMessage{.{ .role = .user, .content = raw_prompt }};
+        var user_content: []const u8 = raw_prompt;
+        if (cli_images.len > 0 and std.mem.indexOf(u8, raw_prompt, "<|image_pad|>") == null) {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(alloc);
+            for (0..cli_images.len) |_| {
+                try buf.appendSlice(alloc, "<|vision_start|><|image_pad|><|vision_end|>");
+            }
+            try buf.appendSlice(alloc, raw_prompt);
+            chat_prompt_owned = try buf.toOwnedSlice(alloc);
+            user_content = chat_prompt_owned.?;
+        }
+        const msgs = [_]serve.ChatMessage{.{ .role = .user, .content = user_content }};
         var formatted = try serve.renderChatPrompt(alloc, &msgs, &.{}, .auto, .{
             .chat_template = if (chat_tmpl) |*ct| ct else null,
         });
@@ -2969,8 +3003,116 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     defer alloc.free(prompt_ids);
     if (prompt_ids.len == 0) return error.InvalidArgument;
 
+    // Optional multimodal image preprocessing & Metal GPU ViT encoding for `--image`
+    var encoded_imgs: std.ArrayList(qwen38.EncodedImageResult) = .empty;
+    defer {
+        for (encoded_imgs.items) |*ei| ei.deinit();
+        encoded_imgs.deinit(alloc);
+    }
+    var img_spans: std.ArrayList(qwen38.gdn_cpu.MultimodalImageSpan) = .empty;
+    defer img_spans.deinit(alloc);
+    var prepended_prompt: ?[]u32 = null;
+    defer if (prepended_prompt) |pp| alloc.free(pp);
+
+    var effective_prompt: []const u32 = prompt_ids;
+    var effective_prompt_len: usize = prompt_ids.len;
+
+    if (cli_images.len > 0) {
+        if (weights.vision == null) {
+            try out.print("Error: checkpoint '{s}' does not contain an embedded vision tower (required for --image)\n", .{opts.model_path});
+            try out.flush();
+            return error.InvalidArgument;
+        }
+        const cfg = &weights.config;
+        var photon_kernels = try metal.PhotonKernelLib.init(&device);
+        defer photon_kernels.deinit();
+        var vis_kernels = try qwen38.Qwen38VisionKernelLib.init(&device);
+        defer vis_kernels.deinit();
+
+        const vm = weights.vision.?.config;
+        const resize_opts: qwen38.SmartResizeOptions = if (vm.num_position_embeddings > 0 and vm.num_position_embeddings < 256) blk: {
+            const factor = vm.spatialFactor();
+            const grid_side = std.math.sqrt(vm.num_position_embeddings);
+            const max_side = @max(factor, grid_side * vm.patch_size);
+            break :blk .{
+                .min_pixels = factor * factor,
+                .max_pixels = @min(qwen38.vision.DEFAULT_MAX_PIXELS, max_side * max_side),
+            };
+        } else .{};
+
+        try encoded_imgs.ensureTotalCapacity(alloc, cli_images.len);
+        try img_spans.ensureTotalCapacity(alloc, cli_images.len);
+
+        const vis_t0 = metal.profiler.hostTimeNs();
+        var total_merged_tokens: usize = 0;
+        for (cli_images) |img_path| {
+            var pre = try qwen38.vision.preprocessImageFileForQwen38(alloc, img_path, vm, resize_opts);
+            defer pre.deinit();
+            var enc = try qwen38.vision.encodePatchesMetal(
+                alloc,
+                &device,
+                &photon_kernels,
+                &vis_kernels,
+                &weights.vision.?,
+                &pre,
+            );
+            errdefer enc.deinit();
+            total_merged_tokens += enc.num_tokens;
+            encoded_imgs.appendAssumeCapacity(enc);
+            const stored = &encoded_imgs.items[encoded_imgs.items.len - 1];
+            img_spans.appendAssumeCapacity(.{
+                .embeddings = stored.embeddings,
+                .grid_t = stored.grid_t,
+                .grid_h_merged = stored.grid_h_merged,
+                .grid_w_merged = stored.grid_w_merged,
+            });
+        }
+        const vis_ms = formatMs(metal.profiler.hostTimeNs() -| vis_t0);
+        try out.print("[qwen4 vision] images={d} merged_tokens={d} encode_ms={d:.1}\n", .{
+            cli_images.len,
+            total_merged_tokens,
+            vis_ms,
+        });
+        try out.flush();
+
+        var placeholder_count: usize = 0;
+        for (prompt_ids) |tid| {
+            if (tid == cfg.image_token_id) placeholder_count += 1;
+        }
+        if (placeholder_count == 0) {
+            const use_delims = cfg.vision_start_token_id < cfg.vocab_size and
+                cfg.vision_end_token_id < cfg.vocab_size and
+                (cfg.vision_start_token_id != 0 or cfg.vision_end_token_id != 0);
+            const per_img: usize = if (use_delims) 3 else 1;
+            const buf = try alloc.alloc(u32, cli_images.len * per_img + prompt_ids.len);
+            prepended_prompt = buf;
+            var pos: usize = 0;
+            for (0..cli_images.len) |_| {
+                if (use_delims) {
+                    buf[pos] = cfg.vision_start_token_id;
+                    buf[pos + 1] = cfg.image_token_id;
+                    buf[pos + 2] = cfg.vision_end_token_id;
+                    pos += 3;
+                } else {
+                    buf[pos] = cfg.image_token_id;
+                    pos += 1;
+                }
+            }
+            @memcpy(buf[pos..], prompt_ids);
+            effective_prompt = buf;
+        } else if (placeholder_count != cli_images.len) {
+            try out.print("Error: prompt contains {d} <|image_pad|> tokens but {d} --image arguments were provided\n", .{
+                placeholder_count,
+                cli_images.len,
+            });
+            try out.flush();
+            return error.InvalidArgument;
+        }
+        effective_prompt_len = effective_prompt.len + (total_merged_tokens -| cli_images.len);
+    }
+
     const max_verify: usize = if (opts.use_mtp and weights.mtp != null) @max(@as(usize, 2), opts.draft_k + 1) else 1;
-    const req_max_seq = @max(opts.max_context, prompt_ids.len + opts.max_tokens + 16);
+    const req_max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
         .max_seq = req_max_seq,
         .max_prefill_chunk = opts.prefill_chunk,
@@ -3006,7 +3148,12 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
 
     const mtp_active = opts.use_mtp and weights.mtp != null;
     const t_pref0 = metal.profiler.hostTimeNs();
-    const pre_lg = if (mtp_active) try sess.prefillWithMtp(prompt_ids) else try sess.prefill(prompt_ids);
+    const pre_lg = if (img_spans.items.len > 0)
+        try sess.prefillMultimodal(effective_prompt, img_spans.items, mtp_active)
+    else if (mtp_active)
+        try sess.prefillWithMtp(effective_prompt)
+    else
+        try sess.prefill(effective_prompt);
     const prefill_ns = metal.profiler.hostTimeNs() -| t_pref0;
 
     var generated: std.ArrayList(u32) = .empty;
@@ -3094,7 +3241,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     try out.print("{s}\n", .{decoded_text});
 
     if (opts.stats) {
-        const prefill_tps = (@as(f64, @floatFromInt(prompt_ids.len)) * 1e9) / @as(f64, @floatFromInt(@max(prefill_ns, 1)));
+        const prefill_tps = (@as(f64, @floatFromInt(effective_prompt_len)) * 1e9) / @as(f64, @floatFromInt(@max(prefill_ns, 1)));
         const dec_toks: usize = if (generated.items.len > 1) generated.items.len - 1 else 0;
         const decode_tps = if (dec_toks > 0)
             (@as(f64, @floatFromInt(dec_toks)) * 1e9) / @as(f64, @floatFromInt(@max(decode_ns, 1)))
@@ -3109,7 +3256,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             "\n[qwen4 stats] load={d:.1} ms | prompt={d} tok ({d:.1} tok/s, {d:.1} ms) | decode={d} tok ({d:.1} tok/s, {d:.1} ms) | mtp={s} (accepted={d}/{d}, {d:.1}%) | gpu_vram={d:.2} GiB | kv={s}\n",
             .{
                 load_ms,
-                prompt_ids.len,
+                effective_prompt_len,
                 prefill_tps,
                 formatMs(prefill_ns),
                 generated.items.len,

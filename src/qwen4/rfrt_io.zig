@@ -10,7 +10,9 @@ const OutputGateType = config_mod.OutputGateType;
 const EngramHashSpec = config_mod.EngramHashSpec;
 const Qwen4HostWeights = config_mod.Qwen4HostWeights;
 const AffineG64HostMatrix = config_mod.AffineG64HostMatrix;
+const Hint8HostMatrix = config_mod.Hint8HostMatrix;
 const AFFINE_GROUP_SIZE = config_mod.AFFINE_GROUP_SIZE;
+const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
 
 pub const Q4_FORMAT_VERSION: u32 = model.FORMAT_VERSION;
 pub const Q4_META_BYTES: usize = 512;
@@ -27,11 +29,13 @@ pub const FLAG_Q4_HAS_PLE: u32 = 1 << 0;
 pub const FLAG_Q4_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_Q4_HAS_VISION: u32 = 1 << 2;
 pub const FLAG_Q4_TIED_EMBEDDINGS: u32 = 1 << 3;
+pub const FLAG_Q4_HINT8: u32 = 1 << 4;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_PLE |
     FLAG_Q4_HAS_MTP |
     FLAG_Q4_HAS_VISION |
-    FLAG_Q4_TIED_EMBEDDINGS;
+    FLAG_Q4_TIED_EMBEDDINGS |
+    FLAG_Q4_HINT8;
 
 pub const Q4IoError = error{
     InvalidMagic,
@@ -56,12 +60,13 @@ pub const Q4DType = enum(u8) {
     f16 = 1,
     bf16 = 2,
     u8 = 3,
+    i8 = 4,
 
     pub fn byteSize(self: Q4DType) usize {
         return switch (self) {
             .f32 => 4,
             .f16, .bf16 => 2,
-            .u8 => 1,
+            .u8, .i8 => 1,
         };
     }
 
@@ -71,6 +76,7 @@ pub const Q4DType = enum(u8) {
             1 => .f16,
             2 => .bf16,
             3 => .u8,
+            4 => .i8,
             else => error.CorruptTensorTable,
         };
     }
@@ -300,6 +306,7 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
 
     const flags = std.mem.readInt(u32, raw[8..12], .little);
     if ((flags & ~Q4_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
+    if ((flags & FLAG_Q4_HINT8) == 0) return error.UnsupportedFlags;
     const hdr_bytes = std.mem.readInt(u32, raw[12..16], .little);
     if (hdr_bytes != Q4_HEADER_BYTES) return error.CorruptHeader;
 
@@ -791,6 +798,34 @@ pub fn writeHostWeightsToRfrt(
             try addBytes(alloc, arr, name, .bf16, res, dims, buf, true);
         }
 
+        fn addF32AsF16(
+            alloc: std.mem.Allocator,
+            arr: *std.ArrayList(PendingTensor),
+            name: []const u8,
+            res: Q4Residency,
+            dims: []const usize,
+            vals: []const f32,
+        ) !void {
+            const buf = try alloc.alloc(u8, vals.len * 2);
+            errdefer alloc.free(buf);
+            for (vals, 0..) |v, i| {
+                const h: f16 = @floatCast(v);
+                std.mem.writeInt(u16, buf[i * 2 ..][0..2], @bitCast(h), .little);
+            }
+            try addBytes(alloc, arr, name, .f16, res, dims, buf, true);
+        }
+
+        fn addF32(
+            alloc: std.mem.Allocator,
+            arr: *std.ArrayList(PendingTensor),
+            name: []const u8,
+            res: Q4Residency,
+            dims: []const usize,
+            vals: []const f32,
+        ) !void {
+            try addBytes(alloc, arr, name, .f32, res, dims, std.mem.sliceAsBytes(vals), false);
+        }
+
         fn addAffine(
             alloc: std.mem.Allocator,
             arr: *std.ArrayList(PendingTensor),
@@ -807,6 +842,23 @@ pub fn writeHostWeightsToRfrt(
             try addBytes(alloc, arr, bn, .bf16, res, &.{ mat.rows, mat.groupsPerRow() }, std.mem.sliceAsBytes(mat.biases), false);
         }
 
+        fn addHint8(
+            alloc: std.mem.Allocator,
+            arr: *std.ArrayList(PendingTensor),
+            prefix: []const u8,
+            mat: *const Hint8HostMatrix,
+        ) !void {
+            var nb: [Q4_MAX_NAME_LEN + 1]u8 = undefined;
+            const wn = std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch return error.CorruptTensorTable;
+            try addBytes(alloc, arr, wn, .i8, .gpu, &.{ mat.totalRows(), mat.cols }, std.mem.sliceAsBytes(mat.weight), false);
+            const sn = std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch return error.CorruptTensorTable;
+            if (mat.num_experts == 1) {
+                try addBytes(alloc, arr, sn, .f32, .gpu, &.{ mat.numBlocks(), mat.rows_per_expert }, std.mem.sliceAsBytes(mat.scales), false);
+            } else {
+                try addBytes(alloc, arr, sn, .f32, .gpu, &.{ mat.num_experts, mat.numBlocks(), mat.rows_per_expert }, std.mem.sliceAsBytes(mat.scales), false);
+            }
+        }
+
         fn addHc(
             alloc: std.mem.Allocator,
             arr: *std.ArrayList(PendingTensor),
@@ -817,9 +869,9 @@ pub fn writeHostWeightsToRfrt(
             const nn = std.fmt.bufPrint(&nb, "{s}.hc_norm", .{prefix}) catch return error.CorruptTensorTable;
             try addF32AsBf16(alloc, arr, nn, .gpu, &.{hc.hc_norm.len}, hc.hc_norm);
             const dn = std.fmt.bufPrint(&nb, "{s}.down", .{prefix}) catch return error.CorruptTensorTable;
-            try addAffine(alloc, arr, dn, .gpu, &hc.input_mix_weight_down);
+            try addHint8(alloc, arr, dn, &hc.input_mix_weight_down);
             const un = std.fmt.bufPrint(&nb, "{s}.up", .{prefix}) catch return error.CorruptTensorTable;
-            try addAffine(alloc, arr, un, .gpu, &hc.input_mix_weight_up);
+            try addHint8(alloc, arr, un, &hc.input_mix_weight_up);
         }
 
         fn addLayer(
@@ -833,36 +885,36 @@ pub fn writeHostWeightsToRfrt(
             try addHc(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn_hc", .{prefix}) catch return error.CorruptTensorTable, &lw.attn_hc);
             switch (lw.attn) {
                 .linear_attention => |*gw| {
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.qkv", .{prefix}) catch return error.CorruptTensorTable, .gpu, &gw.in_proj_qkv);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.z", .{prefix}) catch return error.CorruptTensorTable, .gpu, &gw.in_proj_z);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.b", .{prefix}) catch return error.CorruptTensorTable, .gpu, &gw.in_proj_b);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.a", .{prefix}) catch return error.CorruptTensorTable, .gpu, &gw.in_proj_a);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.qkv", .{prefix}) catch return error.CorruptTensorTable, &gw.in_proj_qkv);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.z", .{prefix}) catch return error.CorruptTensorTable, &gw.in_proj_z);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.b", .{prefix}) catch return error.CorruptTensorTable, &gw.in_proj_b);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.a", .{prefix}) catch return error.CorruptTensorTable, &gw.in_proj_a);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.conv1d", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{ c.gdnConvDim(), c.linear_conv_kernel_dim }, gw.conv1d_weight);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.dt_bias", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{gw.dt_bias.len}, gw.dt_bias);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.a_log", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{gw.a_log.len}, gw.a_log);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.norm", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{gw.norm_weight.len}, gw.norm_weight);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.out", .{prefix}) catch return error.CorruptTensorTable, .gpu, &gw.out_proj);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.gdn.out", .{prefix}) catch return error.CorruptTensorTable, &gw.out_proj);
                 },
                 .full_attention => |*aw| {
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.q", .{prefix}) catch return error.CorruptTensorTable, .gpu, &aw.q_proj);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.k", .{prefix}) catch return error.CorruptTensorTable, .gpu, &aw.k_proj);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.v", .{prefix}) catch return error.CorruptTensorTable, .gpu, &aw.v_proj);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.o", .{prefix}) catch return error.CorruptTensorTable, .gpu, &aw.o_proj);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.q", .{prefix}) catch return error.CorruptTensorTable, &aw.q_proj);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.k", .{prefix}) catch return error.CorruptTensorTable, &aw.k_proj);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.v", .{prefix}) catch return error.CorruptTensorTable, &aw.v_proj);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.o", .{prefix}) catch return error.CorruptTensorTable, &aw.o_proj);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.q_norm", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{aw.q_norm.len}, aw.q_norm);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.k_norm", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{aw.k_norm.len}, aw.k_norm);
-                    try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.idx_qk", .{prefix}) catch return error.CorruptTensorTable, .gpu, &aw.indexer_qk_proj);
+                    try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.idx_qk", .{prefix}) catch return error.CorruptTensorTable, &aw.indexer_qk_proj);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.idx_qn", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{aw.indexer_q_norm.len}, aw.indexer_q_norm);
                     try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.attn.idx_kn", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{aw.indexer_k_norm.len}, aw.indexer_k_norm);
                 },
             }
             try addHc(alloc, arr, std.fmt.bufPrint(&nb, "{s}.mlp_hc", .{prefix}) catch return error.CorruptTensorTable, &lw.mlp_hc);
             try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.gate", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{ c.num_experts, c.hidden_size }, lw.moe.router_gate);
-            try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch return error.CorruptTensorTable, .gpu, &lw.moe.experts_gate);
-            try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch return error.CorruptTensorTable, .gpu, &lw.moe.experts_up);
-            try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch return error.CorruptTensorTable, .gpu, &lw.moe.experts_down);
-            try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_gate", .{prefix}) catch return error.CorruptTensorTable, .gpu, &lw.moe.shared_gate);
-            try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_up", .{prefix}) catch return error.CorruptTensorTable, .gpu, &lw.moe.shared_up);
-            try addAffine(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_down", .{prefix}) catch return error.CorruptTensorTable, .gpu, &lw.moe.shared_down);
+            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_gate);
+            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_up);
+            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_down);
+            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_gate", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.shared_gate);
+            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_up", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.shared_up);
+            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_down", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.shared_down);
             try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_egate", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{c.hidden_size}, lw.moe.shared_expert_gate);
         }
     };
@@ -875,8 +927,8 @@ pub fn writeHostWeightsToRfrt(
         try Helper.addLayer(allocator, &list, pfx, cfg, lw);
     }
     if (weights.ple) |*ple| {
-        try Helper.addAffine(allocator, &list, "ple.key_proj", .gpu, &ple.key_proj);
-        try Helper.addAffine(allocator, &list, "ple.value_proj", .gpu, &ple.value_proj);
+        try Helper.addHint8(allocator, &list, "ple.key_proj", &ple.key_proj);
+        try Helper.addHint8(allocator, &list, "ple.value_proj", &ple.value_proj);
         try Helper.addF32AsBf16(allocator, &list, "ple.norm_key", .gpu, &.{ple.norm_key.len}, ple.norm_key);
         try Helper.addF32AsBf16(allocator, &list, "ple.norm_query", .gpu, &.{ple.norm_query.len}, ple.norm_query);
         try Helper.addF32AsBf16(allocator, &list, "ple.norm_conv", .gpu, &.{ple.norm_conv.len}, ple.norm_conv);
@@ -884,15 +936,46 @@ pub fn writeHostWeightsToRfrt(
     }
     try Helper.addHc(allocator, &list, "hc_mixer", &weights.hc_mixer);
     if (weights.lm_head) |*lm| {
-        try Helper.addAffine(allocator, &list, "lm_head", .gpu, lm);
+        try Helper.addHint8(allocator, &list, "lm_head", lm);
     }
     if (weights.mtp) |*mtp| {
         try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_emb", .gpu, &.{mtp.pre_fc_norm_embedding.len}, mtp.pre_fc_norm_embedding);
         try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_hid", .gpu, &.{mtp.pre_fc_norm_hidden.len}, mtp.pre_fc_norm_hidden);
-        try Helper.addAffine(allocator, &list, "mtp.fc_emb", .gpu, &mtp.fc_embedding);
-        try Helper.addAffine(allocator, &list, "mtp.fc_hid", .gpu, &mtp.fc_hidden);
+        try Helper.addHint8(allocator, &list, "mtp.fc_emb", &mtp.fc_embedding);
+        try Helper.addHint8(allocator, &list, "mtp.fc_hid", &mtp.fc_hidden);
         try Helper.addLayer(allocator, &list, "mtp.L0", cfg, &mtp.layer);
         try Helper.addHc(allocator, &list, "mtp.hc_mixer", &mtp.hc_mixer);
+    }
+    if (weights.vision) |*vis| {
+        const vc = vis.config;
+        const vd = vc.hidden_size;
+        const vff = vc.intermediate_size;
+        const patch_in = vc.patchInputDim();
+        const merge_dim = vc.mergedHiddenSize();
+        try Helper.addF32AsF16(allocator, &list, "vision.patch_embed.w", .gpu, &.{ vd, patch_in }, vis.patch_embed_weight);
+        try Helper.addF32(allocator, &list, "vision.patch_embed.b", .gpu, &.{vd}, vis.patch_embed_bias);
+        try Helper.addF32(allocator, &list, "vision.pos_embed", .gpu, &.{ vc.num_position_embeddings, vd }, vis.pos_embed);
+        var vb: [Q4_MAX_NAME_LEN + 1]u8 = undefined;
+        for (vis.blocks, 0..) |*blk, bi| {
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.n1.w", .{bi}) catch unreachable, .gpu, &.{vd}, blk.norm1_weight);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.n1.b", .{bi}) catch unreachable, .gpu, &.{vd}, blk.norm1_bias);
+            try Helper.addF32AsF16(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.qkv.w", .{bi}) catch unreachable, .gpu, &.{ 3 * vd, vd }, blk.qkv_weight);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.qkv.b", .{bi}) catch unreachable, .gpu, &.{3 * vd}, blk.qkv_bias);
+            try Helper.addF32AsF16(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.proj.w", .{bi}) catch unreachable, .gpu, &.{ vd, vd }, blk.proj_weight);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.proj.b", .{bi}) catch unreachable, .gpu, &.{vd}, blk.proj_bias);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.n2.w", .{bi}) catch unreachable, .gpu, &.{vd}, blk.norm2_weight);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.n2.b", .{bi}) catch unreachable, .gpu, &.{vd}, blk.norm2_bias);
+            try Helper.addF32AsF16(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.fc1.w", .{bi}) catch unreachable, .gpu, &.{ vff, vd }, blk.fc1_weight);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.fc1.b", .{bi}) catch unreachable, .gpu, &.{vff}, blk.fc1_bias);
+            try Helper.addF32AsF16(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.fc2.w", .{bi}) catch unreachable, .gpu, &.{ vd, vff }, blk.fc2_weight);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&vb, "vision.B{d}.fc2.b", .{bi}) catch unreachable, .gpu, &.{vd}, blk.fc2_bias);
+        }
+        try Helper.addF32(allocator, &list, "vision.merger.norm.w", .gpu, &.{vd}, vis.merger_norm_weight);
+        try Helper.addF32(allocator, &list, "vision.merger.norm.b", .gpu, &.{vd}, vis.merger_norm_bias);
+        try Helper.addF32AsF16(allocator, &list, "vision.merger.fc1.w", .gpu, &.{ merge_dim, merge_dim }, vis.merger_fc1_weight);
+        try Helper.addF32(allocator, &list, "vision.merger.fc1.b", .gpu, &.{merge_dim}, vis.merger_fc1_bias);
+        try Helper.addF32AsF16(allocator, &list, "vision.merger.fc2.w", .gpu, &.{ vc.out_hidden_size, merge_dim }, vis.merger_fc2_weight);
+        try Helper.addF32(allocator, &list, "vision.merger.fc2.b", .gpu, &.{vc.out_hidden_size}, vis.merger_fc2_bias);
     }
 
     // Zone 1: CPU-mmap Engram tables (placed at the end of the file, 4KB page aligned!)
@@ -922,9 +1005,10 @@ pub fn writeHostWeightsToRfrt(
     const trailer_offset = alignUp(cur_off, Q4_TENSOR_ALIGN);
     const file_size = trailer_offset + Q4_TRAILER_BYTES;
 
-    var flags: u32 = 0;
+    var flags: u32 = FLAG_Q4_HINT8;
     if (weights.ple != null) flags |= FLAG_Q4_HAS_PLE;
     if (weights.mtp != null) flags |= FLAG_Q4_HAS_MTP;
+    if (weights.vision != null) flags |= FLAG_Q4_HAS_VISION;
     if (cfg.tie_word_embeddings) flags |= FLAG_Q4_TIED_EMBEDDINGS;
 
     var hdr_raw: [Q4_HEADER_BYTES]u8 = undefined;

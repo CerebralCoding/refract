@@ -1,10 +1,13 @@
 const std = @import("std");
 const Io = std.Io;
+const metal = @import("../metal/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 
 pub const Qwen4VisionConfig = qwen38.vision.VisionMetadata;
 
 pub const AFFINE_GROUP_SIZE: usize = 64;
+pub const HINT8_BLOCK_SIZE: usize = metal.int8_kernels.w8a8_hadamard_block_size;
+pub const HINT8_SEED: u32 = metal.int8_kernels.default_hadamard_seed;
 pub const MAX_NGRAM_SIZE: usize = 4;
 pub const MAX_NGRAM_HEADS: usize = 32;
 pub const MAX_HC_COUNT: usize = 8;
@@ -204,9 +207,9 @@ pub const Qwen4Config = struct {
         if (self.vocab_size == 0 or self.hidden_size == 0 or self.num_hidden_layers == 0) return error.InvalidConfig;
         if (self.layer_types.len != self.num_hidden_layers) return error.InvalidConfig;
         if (self.quant_bits != 8 or self.quant_group_size != AFFINE_GROUP_SIZE) return error.UnsupportedQuantization;
-        if (self.hidden_size % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
+        if (self.hidden_size % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
         if (self.hc_count == 0 or self.hc_count > MAX_HC_COUNT) return error.InvalidConfig;
-        if (self.hc_lowrank == 0 or self.hc_lowrank % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
+        if (self.hc_lowrank == 0 or self.hc_lowrank % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
         if (self.num_attention_heads == 0 or self.num_key_value_heads == 0) return error.InvalidConfig;
         if (self.num_attention_heads % self.num_key_value_heads != 0) return error.InvalidConfig;
         if (self.head_dim == 0 or self.head_dim % 2 != 0 or self.head_dim > 256) return error.InvalidConfig;
@@ -219,16 +222,16 @@ pub const Qwen4Config = struct {
         if (self.linear_num_value_heads % self.linear_num_key_heads != 0) return error.InvalidConfig;
         if (self.linear_key_head_dim == 0 or self.linear_value_head_dim == 0) return error.InvalidConfig;
         if (self.linear_conv_kernel_dim < 2 or self.linear_conv_kernel_dim > 8) return error.InvalidConfig;
-        if (self.gdnValueDim() % AFFINE_GROUP_SIZE != 0 or self.qDim() % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
+        if (self.gdnValueDim() % HINT8_BLOCK_SIZE != 0 or self.qDim() % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
         if (self.num_experts == 0 or self.num_experts_per_tok == 0 or self.num_experts_per_tok > self.num_experts) return error.InvalidConfig;
-        if (self.moe_intermediate_size == 0 or self.moe_intermediate_size % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
-        if (self.shared_expert_intermediate_size == 0 or self.shared_expert_intermediate_size % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
+        if (self.moe_intermediate_size == 0 or self.moe_intermediate_size % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
+        if (self.shared_expert_intermediate_size == 0 or self.shared_expert_intermediate_size % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
         if (self.has_ple) {
             if (self.ple_layer_idx >= self.num_hidden_layers) return error.InvalidConfig;
             if (self.ngram_size < 2 or self.ngram_size > MAX_NGRAM_SIZE) return error.InvalidConfig;
             if (self.heads_per_ngram == 0 or self.ngramHeads() > MAX_NGRAM_HEADS) return error.InvalidConfig;
             if (self.ple_embed_dim == 0 or self.ple_embed_dim % self.ngramHeads() != 0) return error.InvalidConfig;
-            if (self.ple_embed_dim % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
+            if (self.ple_embed_dim % HINT8_BLOCK_SIZE != 0) return error.InvalidConfig;
             if (self.ngramHeadDim() % AFFINE_GROUP_SIZE != 0) return error.InvalidConfig;
             if (self.ple_conv_kernel_size < 2 or self.ple_conv_kernel_size > 8) return error.InvalidConfig;
         }
@@ -706,13 +709,149 @@ pub const AffineG64HostMatrix = struct {
 };
 
 // ============================================================================
+// Native HINT8 Block-256 Host Matrix (Signed FWHT-256 INT8 + Block-Major F32 Scales)
+// ============================================================================
+
+/// Canonical Qwen4 quantized linear / MoE expert weight matrix:
+/// - `weight`: `[num_experts * rows_per_expert, cols]` signed `i8` (rotated by `H_256 * D(seed)`)
+/// - `scales`: `[num_experts, cols / 256, rows_per_expert]` FP32 (per-expert block-major!)
+pub const Hint8HostMatrix = struct {
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    weight: []i8,
+    scales: []f32,
+    seed: u32 = HINT8_SEED,
+
+    pub fn totalRows(self: *const Hint8HostMatrix) usize {
+        return self.num_experts * self.rows_per_expert;
+    }
+
+    pub fn numBlocks(self: *const Hint8HostMatrix) usize {
+        return self.cols / HINT8_BLOCK_SIZE;
+    }
+
+    pub fn deinit(self: *Hint8HostMatrix, allocator: std.mem.Allocator) void {
+        allocator.free(self.weight);
+        allocator.free(self.scales);
+        self.* = .{
+            .num_experts = 0,
+            .rows_per_expert = 0,
+            .cols = 0,
+            .weight = &.{},
+            .scales = &.{},
+        };
+    }
+
+    pub fn quantizeFromF32(
+        allocator: std.mem.Allocator,
+        src: []const f32,
+        num_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+    ) !Hint8HostMatrix {
+        std.debug.assert(num_experts > 0 and rows_per_expert > 0 and cols > 0);
+        std.debug.assert(cols % HINT8_BLOCK_SIZE == 0);
+        const total_rows = num_experts * rows_per_expert;
+        std.debug.assert(src.len == total_rows * cols);
+
+        const num_blocks = cols / HINT8_BLOCK_SIZE;
+        const weight = try allocator.alloc(i8, total_rows * cols);
+        errdefer allocator.free(weight);
+        const scales = try allocator.alloc(f32, num_experts * num_blocks * rows_per_expert);
+        errdefer allocator.free(scales);
+
+        var block: [HINT8_BLOCK_SIZE]f32 = undefined;
+        for (0..num_experts) |e| {
+            const s_exp_base = e * num_blocks * rows_per_expert;
+            for (0..rows_per_expert) |r| {
+                const abs_row = e * rows_per_expert + r;
+                const row_base = abs_row * cols;
+                for (0..num_blocks) |g| {
+                    const col_base = g * HINT8_BLOCK_SIZE;
+                    for (0..HINT8_BLOCK_SIZE) |j| {
+                        const col_u32: u32 = @intCast(col_base + j);
+                        block[j] = src[row_base + col_base + j] * metal.int8_kernels.hadamardSignF32(col_u32, HINT8_SEED);
+                    }
+                    metal.int8_kernels.fwht256InPlace(&block);
+
+                    var amax: f32 = 0.0;
+                    for (block) |v| {
+                        const av = @abs(v);
+                        if (av > amax) amax = av;
+                    }
+                    const scale: f32 = amax / 127.0;
+                    const inv_scale: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                    scales[s_exp_base + g * rows_per_expert + r] = scale;
+
+                    for (0..HINT8_BLOCK_SIZE) |j| {
+                        const clamped = std.math.clamp(block[j] * inv_scale, -127.0, 127.0);
+                        weight[row_base + col_base + j] = @intFromFloat(@round(clamped));
+                    }
+                }
+            }
+        }
+
+        return .{
+            .num_experts = num_experts,
+            .rows_per_expert = rows_per_expert,
+            .cols = cols,
+            .weight = weight,
+            .scales = scales,
+            .seed = HINT8_SEED,
+        };
+    }
+
+    pub fn matvecExpertF64(self: *const Hint8HostMatrix, expert_idx: usize, x: []const f32, out: []f32) void {
+        std.debug.assert(expert_idx < self.num_experts);
+        std.debug.assert(x.len == self.cols);
+        std.debug.assert(out.len == self.rows_per_expert);
+        const num_blocks = self.numBlocks();
+
+        // Pre-rotate `x` once into the HINT8 Hadamard domain
+        var x_rot_blocks: [64][HINT8_BLOCK_SIZE]f32 = undefined;
+        std.debug.assert(num_blocks <= 64);
+        for (0..num_blocks) |g| {
+            const col_base = g * HINT8_BLOCK_SIZE;
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                const col_u32: u32 = @intCast(col_base + j);
+                x_rot_blocks[g][j] = x[col_base + j] * metal.int8_kernels.hadamardSignF32(col_u32, self.seed);
+            }
+            metal.int8_kernels.fwht256InPlace(&x_rot_blocks[g]);
+        }
+
+        const w_exp_base = expert_idx * self.rows_per_expert * self.cols;
+        const s_exp_base = expert_idx * num_blocks * self.rows_per_expert;
+        for (0..self.rows_per_expert) |r| {
+            const w_row = self.weight[w_exp_base + r * self.cols ..][0..self.cols];
+            var acc: f64 = 0.0;
+            for (0..num_blocks) |g| {
+                const sc: f64 = self.scales[s_exp_base + g * self.rows_per_expert + r];
+                const base = g * HINT8_BLOCK_SIZE;
+                var blk_dot: f64 = 0.0;
+                for (0..HINT8_BLOCK_SIZE) |j| {
+                    blk_dot += @as(f64, @floatFromInt(w_row[base + j])) * @as(f64, x_rot_blocks[g][j]);
+                }
+                acc += blk_dot * sc;
+            }
+            out[r] = @floatCast(acc);
+        }
+    }
+
+    pub fn matvecF64(self: *const Hint8HostMatrix, x: []const f32, out: []f32) void {
+        std.debug.assert(self.num_experts == 1);
+        self.matvecExpertF64(0, x, out);
+    }
+};
+
+// ============================================================================
 // Synthetic Host Weights for End-to-End CPU Oracle & Metal Parity Tests
 // ============================================================================
 
 pub const HcHostWeights = struct {
     hc_norm: []f32, // [hc_dim] (already folded 1+w)
-    input_mix_weight_down: AffineG64HostMatrix, // [lowrank + (hc if combine else 0), hc_dim]
-    input_mix_weight_up: AffineG64HostMatrix, // [hc_dim, lowrank]
+    input_mix_weight_down: Hint8HostMatrix, // [lowrank + (hc if combine else 0), hc_dim]
+    input_mix_weight_up: Hint8HostMatrix, // [hc_dim, lowrank]
     use_combine: bool,
 
     pub fn deinit(self: *HcHostWeights, allocator: std.mem.Allocator) void {
@@ -723,15 +862,15 @@ pub const HcHostWeights = struct {
 };
 
 pub const GdnHostWeights = struct {
-    in_proj_qkv: AffineG64HostMatrix, // [conv_dim, D]
-    in_proj_z: AffineG64HostMatrix, // [val_dim, D]
-    in_proj_b: AffineG64HostMatrix, // [n_v, D]
-    in_proj_a: AffineG64HostMatrix, // [n_v, D]
+    in_proj_qkv: Hint8HostMatrix, // [conv_dim, D]
+    in_proj_z: Hint8HostMatrix, // [val_dim, D]
+    in_proj_b: Hint8HostMatrix, // [n_v, D]
+    in_proj_a: Hint8HostMatrix, // [n_v, D]
     conv1d_weight: []f32, // [conv_dim, K]
     dt_bias: []f32, // [n_v]
     a_log: []f32, // [n_v]
     norm_weight: []f32, // [dv] (NOT +1 folded)
-    out_proj: AffineG64HostMatrix, // [D, val_dim]
+    out_proj: Hint8HostMatrix, // [D, val_dim]
 
     pub fn deinit(self: *GdnHostWeights, allocator: std.mem.Allocator) void {
         self.in_proj_qkv.deinit(allocator);
@@ -747,13 +886,13 @@ pub const GdnHostWeights = struct {
 };
 
 pub const QsaAttnHostWeights = struct {
-    q_proj: AffineG64HostMatrix, // [2 * q_dim, D]
-    k_proj: AffineG64HostMatrix, // [kv_dim, D]
-    v_proj: AffineG64HostMatrix, // [kv_dim, D]
-    o_proj: AffineG64HostMatrix, // [D, q_dim]
+    q_proj: Hint8HostMatrix, // [2 * q_dim, D]
+    k_proj: Hint8HostMatrix, // [kv_dim, D]
+    v_proj: Hint8HostMatrix, // [kv_dim, D]
+    o_proj: Hint8HostMatrix, // [D, q_dim]
     q_norm: []f32, // [hd] (folded 1+w)
     k_norm: []f32, // [hd] (folded 1+w)
-    indexer_qk_proj: AffineG64HostMatrix, // [(idx_nh + 1) * idx_hd, D]
+    indexer_qk_proj: Hint8HostMatrix, // [(idx_nh + 1) * idx_hd, D]
     indexer_q_norm: []f32, // [idx_hd] (folded 1+w)
     indexer_k_norm: []f32, // [idx_hd] (folded 1+w)
 
@@ -772,13 +911,13 @@ pub const QsaAttnHostWeights = struct {
 
 pub const MoeHostWeights = struct {
     router_gate: []f32, // [num_experts, D] (stored BF16 on disk)
-    // Stacked [num_experts * out, in] contiguous per-expert matrices
-    experts_gate: AffineG64HostMatrix, // [num_experts * moe_ff, D]
-    experts_up: AffineG64HostMatrix, // [num_experts * moe_ff, D]
-    experts_down: AffineG64HostMatrix, // [num_experts * D, moe_ff]
-    shared_gate: AffineG64HostMatrix, // [shared_ff, D]
-    shared_up: AffineG64HostMatrix, // [shared_ff, D]
-    shared_down: AffineG64HostMatrix, // [D, shared_ff]
+    // Stacked [num_experts, out, in] contiguous per-expert HINT8 matrices
+    experts_gate: Hint8HostMatrix, // [num_experts, moe_ff, D]
+    experts_up: Hint8HostMatrix, // [num_experts, moe_ff, D]
+    experts_down: Hint8HostMatrix, // [num_experts, D, moe_ff]
+    shared_gate: Hint8HostMatrix, // [shared_ff, D]
+    shared_up: Hint8HostMatrix, // [shared_ff, D]
+    shared_down: Hint8HostMatrix, // [D, shared_ff]
     shared_expert_gate: []f32, // [D]
 
     pub fn deinit(self: *MoeHostWeights, allocator: std.mem.Allocator) void {
@@ -795,8 +934,8 @@ pub const MoeHostWeights = struct {
 
 pub const PleHostWeights = struct {
     tables: []AffineG64HostMatrix, // [ngram_heads], each [prime_h, ngram_head_dim]
-    key_proj: AffineG64HostMatrix, // [hc_dim, ple_embed_dim]
-    value_proj: AffineG64HostMatrix, // [D, ple_embed_dim]
+    key_proj: Hint8HostMatrix, // [hc_dim, ple_embed_dim]
+    value_proj: Hint8HostMatrix, // [D, ple_embed_dim]
     norm_key: []f32, // [hc_dim]
     norm_query: []f32, // [hc_dim]
     norm_conv: []f32, // [hc_dim]
@@ -843,8 +982,8 @@ pub const Qwen4LayerHostWeights = struct {
 pub const Qwen4MtpHostWeights = struct {
     pre_fc_norm_embedding: []f32, // [D]
     pre_fc_norm_hidden: []f32, // [hc_dim]
-    fc_embedding: AffineG64HostMatrix, // [D, D]
-    fc_hidden: AffineG64HostMatrix, // [D, D]
+    fc_embedding: Hint8HostMatrix, // [D, D]
+    fc_hidden: Hint8HostMatrix, // [D, D]
     layer: Qwen4LayerHostWeights, // full_attention + MoE
     hc_mixer: HcHostWeights, // use_combine=false
 
@@ -865,8 +1004,9 @@ pub const Qwen4HostWeights = struct {
     layers: []Qwen4LayerHostWeights,
     ple: ?PleHostWeights = null,
     hc_mixer: HcHostWeights, // use_combine=false
-    lm_head: ?AffineG64HostMatrix = null, // [V, D] when !tie_word_embeddings
+    lm_head: ?Hint8HostMatrix = null, // [V, D] when !tie_word_embeddings
     mtp: ?Qwen4MtpHostWeights = null,
+    vision: ?qwen38.vision.Qwen38VisionHostWeights = null,
 
     pub fn deinit(self: *Qwen4HostWeights) void {
         self.embed_tokens.deinit(self.allocator);
@@ -876,6 +1016,7 @@ pub const Qwen4HostWeights = struct {
         self.hc_mixer.deinit(self.allocator);
         if (self.lm_head) |*lm| lm.deinit(self.allocator);
         if (self.mtp) |*m| m.deinit(self.allocator);
+        if (self.vision) |*v| v.deinit();
         self.config.deinit();
     }
 
@@ -922,9 +1063,9 @@ pub const Qwen4HostWeights = struct {
                 tables[h] = try randAffineG64(allocator, rand, rows, hdim, 0.2);
                 t_built += 1;
             }
-            var kp = try randAffineG64(allocator, rand, hc_dim, cfg.ple_embed_dim, 0.08);
+            var kp = try randHint8(allocator, rand, 1, hc_dim, cfg.ple_embed_dim, 0.08);
             errdefer kp.deinit(allocator);
-            var vp = try randAffineG64(allocator, rand, d, cfg.ple_embed_dim, 0.08);
+            var vp = try randHint8(allocator, rand, 1, d, cfg.ple_embed_dim, 0.08);
             errdefer vp.deinit(allocator);
             const nk = try randNormF32(allocator, rand, hc_dim);
             errdefer allocator.free(nk);
@@ -948,10 +1089,10 @@ pub const Qwen4HostWeights = struct {
         var hc_mixer = try initSyntheticHc(allocator, rand, &cfg, false);
         errdefer hc_mixer.deinit(allocator);
 
-        var lm_head: ?AffineG64HostMatrix = null;
+        var lm_head: ?Hint8HostMatrix = null;
         errdefer if (lm_head) |*lm| lm.deinit(allocator);
         if (!cfg.tie_word_embeddings) {
-            lm_head = try randAffineG64(allocator, rand, cfg.vocab_size, d, 0.12);
+            lm_head = try randHint8(allocator, rand, 1, cfg.vocab_size, d, 0.12);
         }
 
         var mtp: ?Qwen4MtpHostWeights = null;
@@ -961,9 +1102,9 @@ pub const Qwen4HostWeights = struct {
             errdefer allocator.free(pne);
             const pnh = try randNormF32(allocator, rand, hc_dim);
             errdefer allocator.free(pnh);
-            var fe = try randAffineG64(allocator, rand, d, d, 0.1);
+            var fe = try randHint8(allocator, rand, 1, d, d, 0.1);
             errdefer fe.deinit(allocator);
-            var fh = try randAffineG64(allocator, rand, d, d, 0.1);
+            var fh = try randHint8(allocator, rand, 1, d, d, 0.1);
             errdefer fh.deinit(allocator);
             var mtp_layer = try initSyntheticLayer(allocator, rand, &cfg, .full_attention);
             errdefer mtp_layer.deinit(allocator);
@@ -979,6 +1120,12 @@ pub const Qwen4HostWeights = struct {
             };
         }
 
+        var vis: ?qwen38.vision.Qwen38VisionHostWeights = null;
+        errdefer if (vis) |*v| v.deinit();
+        if (cfg.has_vision) {
+            vis = try qwen38.vision.Qwen38VisionHostWeights.initSynthetic(allocator, cfg.vision_config, seed ^ 0x5150_7171);
+        }
+
         return .{
             .allocator = allocator,
             .config = cfg,
@@ -988,6 +1135,7 @@ pub const Qwen4HostWeights = struct {
             .hc_mixer = hc_mixer,
             .lm_head = lm_head,
             .mtp = mtp,
+            .vision = vis,
         };
     }
 };
@@ -997,9 +1145,9 @@ fn initSyntheticHc(allocator: std.mem.Allocator, rand: std.Random, cfg: *const Q
     const down_rows = cfg.hc_lowrank + (if (use_combine) cfg.hc_count else 0);
     const hc_norm = try randNormF32(allocator, rand, hc_dim);
     errdefer allocator.free(hc_norm);
-    var down = try randAffineG64(allocator, rand, down_rows, hc_dim, 0.08);
+    var down = try randHint8(allocator, rand, 1, down_rows, hc_dim, 0.08);
     errdefer down.deinit(allocator);
-    var up = try randAffineG64(allocator, rand, hc_dim, cfg.hc_lowrank, 0.08);
+    var up = try randHint8(allocator, rand, 1, hc_dim, cfg.hc_lowrank, 0.08);
     errdefer up.deinit(allocator);
     return .{
         .hc_norm = hc_norm,
@@ -1016,13 +1164,13 @@ fn initSyntheticLayer(allocator: std.mem.Allocator, rand: std.Random, cfg: *cons
 
     var attn: LayerAttnHostWeights = switch (lt) {
         .linear_attention => blk: {
-            var qkv = try randAffineG64(allocator, rand, cfg.gdnConvDim(), d, 0.08);
+            var qkv = try randHint8(allocator, rand, 1, cfg.gdnConvDim(), d, 0.08);
             errdefer qkv.deinit(allocator);
-            var z = try randAffineG64(allocator, rand, cfg.gdnValueDim(), d, 0.08);
+            var z = try randHint8(allocator, rand, 1, cfg.gdnValueDim(), d, 0.08);
             errdefer z.deinit(allocator);
-            var b = try randAffineG64(allocator, rand, cfg.linear_num_value_heads, d, 0.08);
+            var b = try randHint8(allocator, rand, 1, cfg.linear_num_value_heads, d, 0.08);
             errdefer b.deinit(allocator);
-            var a = try randAffineG64(allocator, rand, cfg.linear_num_value_heads, d, 0.08);
+            var a = try randHint8(allocator, rand, 1, cfg.linear_num_value_heads, d, 0.08);
             errdefer a.deinit(allocator);
             const conv_w = try randF32(allocator, rand, cfg.gdnConvDim() * cfg.linear_conv_kernel_dim, 0.2);
             errdefer allocator.free(conv_w);
@@ -1033,7 +1181,7 @@ fn initSyntheticLayer(allocator: std.mem.Allocator, rand: std.Random, cfg: *cons
             for (a_log) |*x| x.* = -1.5 + rand.float(f32) * 1.0;
             const norm_w = try randNormF32(allocator, rand, cfg.linear_value_head_dim);
             errdefer allocator.free(norm_w);
-            var out_proj = try randAffineG64(allocator, rand, d, cfg.gdnValueDim(), 0.08);
+            var out_proj = try randHint8(allocator, rand, 1, d, cfg.gdnValueDim(), 0.08);
             errdefer out_proj.deinit(allocator);
             break :blk .{ .linear_attention = .{
                 .in_proj_qkv = qkv,
@@ -1048,19 +1196,19 @@ fn initSyntheticLayer(allocator: std.mem.Allocator, rand: std.Random, cfg: *cons
             } };
         },
         .full_attention => blk: {
-            var qp = try randAffineG64(allocator, rand, cfg.qProjOutDim(), d, 0.08);
+            var qp = try randHint8(allocator, rand, 1, cfg.qProjOutDim(), d, 0.08);
             errdefer qp.deinit(allocator);
-            var kp = try randAffineG64(allocator, rand, cfg.kvDim(), d, 0.08);
+            var kp = try randHint8(allocator, rand, 1, cfg.kvDim(), d, 0.08);
             errdefer kp.deinit(allocator);
-            var vp = try randAffineG64(allocator, rand, cfg.kvDim(), d, 0.08);
+            var vp = try randHint8(allocator, rand, 1, cfg.kvDim(), d, 0.08);
             errdefer vp.deinit(allocator);
-            var op = try randAffineG64(allocator, rand, d, cfg.qDim(), 0.08);
+            var op = try randHint8(allocator, rand, 1, d, cfg.qDim(), 0.08);
             errdefer op.deinit(allocator);
             const qn = try randNormF32(allocator, rand, cfg.head_dim);
             errdefer allocator.free(qn);
             const kn = try randNormF32(allocator, rand, cfg.head_dim);
             errdefer allocator.free(kn);
-            var iqk = try randAffineG64(allocator, rand, cfg.indexerProjOutDim(), d, 0.12);
+            var iqk = try randHint8(allocator, rand, 1, cfg.indexerProjOutDim(), d, 0.12);
             errdefer iqk.deinit(allocator);
             const iqn = try randNormF32(allocator, rand, cfg.indexer_head_dim);
             errdefer allocator.free(iqn);
@@ -1086,17 +1234,17 @@ fn initSyntheticLayer(allocator: std.mem.Allocator, rand: std.Random, cfg: *cons
 
     const router_gate = try randF32(allocator, rand, cfg.num_experts * d, 0.2);
     errdefer allocator.free(router_gate);
-    var eg = try randAffineG64(allocator, rand, cfg.num_experts * cfg.moe_intermediate_size, d, 0.08);
+    var eg = try randHint8(allocator, rand, cfg.num_experts, cfg.moe_intermediate_size, d, 0.08);
     errdefer eg.deinit(allocator);
-    var eu = try randAffineG64(allocator, rand, cfg.num_experts * cfg.moe_intermediate_size, d, 0.08);
+    var eu = try randHint8(allocator, rand, cfg.num_experts, cfg.moe_intermediate_size, d, 0.08);
     errdefer eu.deinit(allocator);
-    var ed = try randAffineG64(allocator, rand, cfg.num_experts * d, cfg.moe_intermediate_size, 0.08);
+    var ed = try randHint8(allocator, rand, cfg.num_experts, d, cfg.moe_intermediate_size, 0.08);
     errdefer ed.deinit(allocator);
-    var sg = try randAffineG64(allocator, rand, cfg.shared_expert_intermediate_size, d, 0.08);
+    var sg = try randHint8(allocator, rand, 1, cfg.shared_expert_intermediate_size, d, 0.08);
     errdefer sg.deinit(allocator);
-    var su = try randAffineG64(allocator, rand, cfg.shared_expert_intermediate_size, d, 0.08);
+    var su = try randHint8(allocator, rand, 1, cfg.shared_expert_intermediate_size, d, 0.08);
     errdefer su.deinit(allocator);
-    var sd = try randAffineG64(allocator, rand, d, cfg.shared_expert_intermediate_size, 0.08);
+    var sd = try randHint8(allocator, rand, 1, d, cfg.shared_expert_intermediate_size, 0.08);
     errdefer sd.deinit(allocator);
     const s_gate = try randF32(allocator, rand, d, 0.15);
     errdefer allocator.free(s_gate);
@@ -1135,6 +1283,13 @@ fn randAffineG64(allocator: std.mem.Allocator, rand: std.Random, rows: usize, co
     defer allocator.free(tmp);
     for (tmp) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * scale;
     return AffineG64HostMatrix.quantizeFromF32(allocator, tmp, rows, cols);
+}
+
+fn randHint8(allocator: std.mem.Allocator, rand: std.Random, num_experts: usize, rows_per_expert: usize, cols: usize, scale: f32) !Hint8HostMatrix {
+    const tmp = try allocator.alloc(f32, num_experts * rows_per_expert * cols);
+    defer allocator.free(tmp);
+    for (tmp) |*x| x.* = (rand.float(f32) * 2.0 - 1.0) * scale;
+    return Hint8HostMatrix.quantizeFromF32(allocator, tmp, num_experts, rows_per_expert, cols);
 }
 
 fn reqUsize(obj: std.json.ObjectMap, key: []const u8) Qwen4Error!usize {

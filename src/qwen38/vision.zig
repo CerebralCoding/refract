@@ -1460,7 +1460,7 @@ fn writeMatrixSlice(dst_bytes: []u8, offset: u64, src: []const f32, precision: Q
     }
 }
 
-const VisionBlockOffsets = struct {
+pub const VisionBlockOffsets = struct {
     norm1_weight: u64,
     norm1_bias: u64,
     qkv_weight: u64,
@@ -1496,6 +1496,81 @@ pub const Qwen38VisionMetalWeights = struct {
     merger_fc1_bias_off: u64,
     merger_fc2_weight_off: u64,
     merger_fc2_bias_off: u64,
+
+    /// Allocates a single shared GPU buffer and computes exact tensor byte offsets so callers
+    /// (e.g. `Qwen4MetalWeights.loadFromRfrt`) can stream tensors straight into GPU memory in parallel.
+    pub fn allocEmptyShared(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        meta: VisionMetadata,
+        precision: Qwen38VisionWeightPrecision,
+    ) VisionError!Qwen38VisionMetalWeights {
+        try meta.validate();
+
+        const d = meta.hidden_size;
+        const ff = meta.intermediate_size;
+        const merged_d = meta.mergedHiddenSize();
+        const out_d = meta.out_hidden_size;
+        const patch_in = meta.patchInputDim();
+
+        var planner = PackPlanner{};
+        const patch_w_off = try planner.reserveMatrix(d * patch_in, precision);
+        const patch_b_off = try planner.reserveF32(d);
+        const pos_off = try planner.reserveF32(meta.num_position_embeddings * d);
+
+        const block_offsets = try allocator.alloc(VisionBlockOffsets, meta.depth);
+        errdefer allocator.free(block_offsets);
+
+        for (0..meta.depth) |bi| {
+            block_offsets[bi] = .{
+                .norm1_weight = try planner.reserveF32(d),
+                .norm1_bias = try planner.reserveF32(d),
+                .qkv_weight = try planner.reserveMatrix(3 * d * d, precision),
+                .qkv_bias = try planner.reserveF32(3 * d),
+                .proj_weight = try planner.reserveMatrix(d * d, precision),
+                .proj_bias = try planner.reserveF32(d),
+                .norm2_weight = try planner.reserveF32(d),
+                .norm2_bias = try planner.reserveF32(d),
+                .fc1_weight = try planner.reserveMatrix(ff * d, precision),
+                .fc1_bias = try planner.reserveF32(ff),
+                .fc2_weight = try planner.reserveMatrix(d * ff, precision),
+                .fc2_bias = try planner.reserveF32(d),
+            };
+        }
+
+        const mn_w_off = try planner.reserveF32(d);
+        const mn_b_off = try planner.reserveF32(d);
+        const mfc1_w_off = try planner.reserveMatrix(merged_d * merged_d, precision);
+        const mfc1_b_off = try planner.reserveF32(merged_d);
+        const mfc2_w_off = try planner.reserveMatrix(out_d * merged_d, precision);
+        const mfc2_b_off = try planner.reserveF32(out_d);
+
+        const total_bytes = planner.totalBytes();
+        var buf = try device.allocShared(total_bytes);
+        errdefer buf.deinit();
+        const dst_bytes = try buf.asBytesMut();
+        @memset(dst_bytes, 0);
+
+        return .{
+            .allocator = allocator,
+            .device = device,
+            .config = meta,
+            .precision = precision,
+            .storage_mode = .shared,
+            .buf = buf,
+            .tensor_bytes = planner.tensor_bytes,
+            .patch_embed_weight_off = patch_w_off,
+            .patch_embed_bias_off = patch_b_off,
+            .pos_embed_off = pos_off,
+            .block_offsets = block_offsets,
+            .merger_norm_weight_off = mn_w_off,
+            .merger_norm_bias_off = mn_b_off,
+            .merger_fc1_weight_off = mfc1_w_off,
+            .merger_fc1_bias_off = mfc1_b_off,
+            .merger_fc2_weight_off = mfc2_w_off,
+            .merger_fc2_bias_off = mfc2_b_off,
+        };
+    }
 
     pub fn uploadFromHost(
         allocator: std.mem.Allocator,
