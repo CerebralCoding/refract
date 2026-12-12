@@ -168,6 +168,19 @@ void refract_metal_compute_dispatch_threadgroups(
     const RefractMetalBytesBinding *bytes_bindings,
     size_t bytes_count
 );
+void refract_metal_compute_dispatch_threadgroups_indirect(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    RefractMetalBuffer indirect_buffer,
+    uint64_t indirect_offset,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalBufferBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+);
 void refract_metal_compute_end(RefractMetalComputeEncoder encoder);
 
 bool refract_metal_cmd_encode_blit_copy(

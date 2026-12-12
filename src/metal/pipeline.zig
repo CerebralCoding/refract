@@ -253,6 +253,37 @@ pub const ComputeEncoder = struct {
         self.cmd.dispatch_count += 1;
     }
 
+    pub fn dispatchThreadgroupsIndirect(
+        self: *ComputeEncoder,
+        pipeline: *const Pipeline,
+        indirect_buf: *const Buffer,
+        indirect_offset: u64,
+        tg: [3]u64,
+        buffers: []const BufferBinding,
+        bytes_bindings: []const BytesBinding,
+    ) MetalError!void {
+        try self.validateThreadgroup(pipeline, tg);
+
+        var c_bufs: [max_bindings]c.BufferBinding = undefined;
+        var c_bytes: [max_bindings]c.BytesBinding = undefined;
+        try packBindings(buffers, bytes_bindings, &c_bufs, &c_bytes);
+
+        c.refract_metal_compute_dispatch_threadgroups_indirect(
+            self.handle,
+            pipeline.handle,
+            indirect_buf.handle,
+            indirect_offset,
+            tg[0],
+            tg[1],
+            tg[2],
+            if (buffers.len > 0) &c_bufs else null,
+            buffers.len,
+            if (bytes_bindings.len > 0) &c_bytes else null,
+            bytes_bindings.len,
+        );
+        self.cmd.dispatch_count += 1;
+    }
+
     /// Inserts a buffer-scope memory barrier when encoding into a concurrent compute encoder.
     /// No-op for standard serial compute encoders.
     pub fn memoryBarrier(self: *ComputeEncoder) void {

@@ -1437,7 +1437,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
             defer b_topk_w.deinit();
             var b_sh_gate = try device.allocPrivate(max_m * @sizeOf(f32));
             defer b_sh_gate.deinit();
-            var b_exp_off = try device.allocPrivate(@as(usize, @max(n_exp + 2, 1 + 8 * top_k)) * @sizeOf(u32));
+            var b_exp_off = try device.allocPrivate(@as(usize, @max(n_exp + 2, @max(@as(usize, 160), 1 + 8 * top_k))) * @sizeOf(u32));
             defer b_exp_off.deinit();
             var b_worklist = try device.allocPrivate(((max_pairs / 32) + n_exp + 1) * 2 * @sizeOf(u32));
             defer b_worklist.deinit();
@@ -1561,7 +1561,7 @@ test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete che
                     if (m == 1) {
                         try q4_k.encodeMoeRouterTopkOnly(&enc, bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), 1, d, n_exp, top_k);
                     } else {
-                        try q4_k.encodeMoeRouterTopkDedupSmallMOnly(&enc, bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_exp_off), bs(&b_slots), m, d, n_exp, top_k);
+                        try q4_k.encodeMoeRouterTopkDedupSmallMOnly(&enc, bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_exp_off), bs(&b_slots), m, moe_ff, n_exp, top_k);
                     }
                     try int8_k.encodeGemvHint8PreRotatedSwiGlu(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), m, sh_ff, d);
                     enc.memoryBarrier();
@@ -1997,13 +1997,72 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
             try testing.expectEqual(@as(usize, 7), d1.len);
             for (d1.slice()) |dt| try testing.expect(dt < q4_cfg.vocab_size);
 
-            // Verify + partial rollback + fused `ingestAndDraftStep`
+            // Verify + partial rollback + fused `ingestAndDraftStep` + GPU Argmax & Split-V Top-K bit-exact parity!
             var vin: [8]u32 = undefined;
             vin[0] = cur_tok;
             @memcpy(vin[1..8], d1.slice()[0..7]);
             try sess.snapshotState();
             const vlg = try sess.verifyDraftTokens(&vin);
-            const ver = try refract.generation.speculative.verifyGreedy(d1.slice()[0..7], vlg, q4_cfg.vocab_size);
+            const vlg_copy = try allocator.dupe(f32, vlg);
+            defer allocator.free(vlg_copy);
+            const ver = try refract.generation.speculative.verifyGreedy(d1.slice()[0..7], vlg_copy, q4_cfg.vocab_size);
+            try sess.restoreStateTo(0);
+
+            // GPU multi-row argmax MUST match CPU `verifyGreedy` bit-for-bit!
+            try sess.snapshotState();
+            const gpu_argmax = try sess.verifyDraftTokensGreedy(&vin);
+            for (0..8) |r| {
+                const row = vlg_copy[r * q4_cfg.vocab_size ..][0..q4_cfg.vocab_size];
+                try testing.expectEqual(argmaxF32(row), gpu_argmax[r]);
+            }
+            try sess.restoreStateTo(0);
+
+            // GPU Split-V Top-K + `verifySparseStochasticFromTopK` MUST match CPU `verifySparseStochastic` bit-for-bit!
+            try sess.snapshotState();
+            const topk_res = try sess.verifyDraftTokensTopK(&vin, 16, null);
+            const sc = refract.generation.SamplingConfig{
+                .mode = .stochastic,
+                .temperature = 0.85,
+                .top_p = 0.95,
+                .top_k = 16,
+                .min_p = 0.05,
+                .seed = 9001,
+            };
+            var d_ids: [7][2]u32 = undefined;
+            var d_probs: [7][2]f64 = undefined;
+            var s_dists: [7]refract.generation.speculative.SparseDraftDist = undefined;
+            for (0..7) |j| {
+                d_ids[j] = .{ d1.slice()[j], (d1.slice()[j] + 1) % @as(u32, @intCast(q4_cfg.vocab_size)) };
+                d_probs[j] = .{ 0.7, 0.3 };
+                s_dists[j] = .{ .ids = &d_ids[j], .probs = &d_probs[j] };
+            }
+            var rng_cpu = refract.generation.SplitMix64.init(7777);
+            var rng_gpu = refract.generation.SplitMix64.init(7777);
+            const st_cpu = try refract.generation.speculative.verifySparseStochastic(
+                allocator,
+                d1.slice()[0..7],
+                &s_dists,
+                vlg_copy,
+                q4_cfg.vocab_size,
+                sc,
+                &rng_cpu,
+            );
+            const st_gpu = try refract.generation.speculative.verifySparseStochasticFromTopK(
+                allocator,
+                d1.slice()[0..7],
+                &s_dists,
+                topk_res.ids,
+                topk_res.vals,
+                topk_res.flags,
+                topk_res.top_k,
+                topk_res.logits,
+                q4_cfg.vocab_size,
+                sc,
+                &rng_gpu,
+            );
+            try testing.expectEqual(st_cpu.accepted_count, st_gpu.accepted_count);
+            try testing.expectEqual(st_cpu.next_token, st_gpu.next_token);
+
             const consumed = 1 + ver.accepted_count;
             try sess.restoreStateTo(consumed);
 

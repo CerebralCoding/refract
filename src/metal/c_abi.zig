@@ -151,6 +151,19 @@ pub extern "c" fn refract_metal_compute_dispatch_threadgroups(
     bytes_bindings: ?[*]const BytesBinding,
     bytes_count: usize,
 ) void;
+pub extern "c" fn refract_metal_compute_dispatch_threadgroups_indirect(
+    encoder: ComputeEncoderHandle,
+    pipeline: PipelineHandle,
+    indirect_buffer: BufferHandle,
+    indirect_offset: u64,
+    tg_x: u64,
+    tg_y: u64,
+    tg_z: u64,
+    buffers: ?[*]const BufferBinding,
+    buffer_count: usize,
+    bytes_bindings: ?[*]const BytesBinding,
+    bytes_count: usize,
+) void;
 pub extern "c" fn refract_metal_compute_end(encoder: ComputeEncoderHandle) void;
 
 pub extern "c" fn refract_metal_cmd_encode_blit_copy(

@@ -263,6 +263,39 @@ const QsaSdpaParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const PenEntry = extern struct {
+    token_id: u32,
+    count_and_prompt: u32,
+};
+
+pub const DraftPenEntry = extern struct {
+    row: u32,
+    token_id: u32,
+    count_and_prompt: u32,
+    _pad: u32 = 0,
+};
+
+const ApplyPenaltiesParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    num_base: u32,
+    num_draft: u32,
+    rep_penalty: f32,
+    pres_penalty: f32,
+    freq_penalty: f32,
+    _pad: u32 = 0,
+};
+
+const TopKSplitVParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    top_k: u32,
+    num_splits: u32 = 8,
+};
+
+pub const TOPK_SPLITV_SPLITS: usize = 8;
+pub const TOPK_SPLITV_MAX_K: usize = 64;
+
 pub const Qwen4KernelLib = struct {
     library: Library,
     a8g64_to_hint8_b256: Pipeline,
@@ -281,6 +314,7 @@ pub const Qwen4KernelLib = struct {
     hc_down_act: Pipeline,
     hc_down_act_fwht_i8_b256: Pipeline,
     hc_up_mix_w8a8_nax: ?Pipeline,
+    hc_up_mix_w8a8_nax_narrow: ?Pipeline,
     hc_mix_reduce: Pipeline,
     hc_inject: Pipeline,
     gemv_hint8_inline_stacked_m1: Pipeline,
@@ -318,6 +352,7 @@ pub const Qwen4KernelLib = struct {
     moe_router_topk_dedup_smallm: Pipeline,
     moe_gate_up_silu_h4l: Pipeline,
     moe_down_inject_h4l: Pipeline,
+    moe_gate_up_silu_single_h4l: Pipeline,
     moe_gate_up_silu_dedup_h4l: Pipeline,
     moe_gate_up_silu_dedup_m2_h4l: Pipeline,
     moe_down_inject_dedup_h4l: Pipeline,
@@ -343,6 +378,9 @@ pub const Qwen4KernelLib = struct {
     qsa_sdpa_splitk_merge: Pipeline,
     mtp_combine: Pipeline,
     argmax_f32: Pipeline,
+    apply_penalties_verify_f32: Pipeline,
+    topk_splitv_stage1_f32: Pipeline,
+    topk_splitv_stage2_f32: Pipeline,
     mtp_prepare_m2_from_verify: Pipeline,
     mtp_select_row_hyper: Pipeline,
     has_nax: bool,
@@ -387,6 +425,11 @@ pub const Qwen4KernelLib = struct {
         else
             null;
         errdefer if (hc_up_mix_nax) |*p| p.deinit();
+        var hc_up_mix_nax_narrow: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_hc_up_mix_w8a8_nax_narrow") catch null
+        else
+            null;
+        errdefer if (hc_up_mix_nax_narrow) |*p| p.deinit();
         var hc_mix = try Pipeline.init(device, &library, "qwen4_hc_mix_reduce");
         errdefer hc_mix.deinit();
         var hc_inj = try Pipeline.init(device, &library, "qwen4_hc_inject");
@@ -464,6 +507,8 @@ pub const Qwen4KernelLib = struct {
         errdefer moe_gu.deinit();
         var moe_di = try Pipeline.init(device, &library, "qwen4_moe_down_inject_h4l");
         errdefer moe_di.deinit();
+        var moe_gu_single = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_single_h4l");
+        errdefer moe_gu_single.deinit();
         var moe_gu_dedup = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_h4l");
         errdefer moe_gu_dedup.deinit();
         var moe_gu_dedup_m2 = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_m2_h4l");
@@ -532,6 +577,12 @@ pub const Qwen4KernelLib = struct {
         errdefer mtp_c.deinit();
         var argmax_p = try Pipeline.init(device, &library, "qwen4_argmax_f32");
         errdefer argmax_p.deinit();
+        var apply_pen_p = try Pipeline.init(device, &library, "qwen4_apply_penalties_verify_f32");
+        errdefer apply_pen_p.deinit();
+        var topk_s1_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stage1_f32");
+        errdefer topk_s1_p.deinit();
+        var topk_s2_p = try Pipeline.init(device, &library, "qwen4_topk_splitv_stage2_f32");
+        errdefer topk_s2_p.deinit();
         var mtp_prep = try Pipeline.init(device, &library, "qwen4_mtp_prepare_m2_from_verify");
         errdefer mtp_prep.deinit();
         var mtp_sel = try Pipeline.init(device, &library, "qwen4_mtp_select_row_hyper");
@@ -555,6 +606,7 @@ pub const Qwen4KernelLib = struct {
             .hc_down_act = hc_down_act,
             .hc_down_act_fwht_i8_b256 = hc_down_act_i8,
             .hc_up_mix_w8a8_nax = hc_up_mix_nax,
+            .hc_up_mix_w8a8_nax_narrow = hc_up_mix_nax_narrow,
             .hc_mix_reduce = hc_mix,
             .hc_inject = hc_inj,
             .gemv_hint8_inline_stacked_m1 = stacked_m1,
@@ -592,6 +644,7 @@ pub const Qwen4KernelLib = struct {
             .moe_router_topk_dedup_smallm = moe_rt_dedup,
             .moe_gate_up_silu_h4l = moe_gu,
             .moe_down_inject_h4l = moe_di,
+            .moe_gate_up_silu_single_h4l = moe_gu_single,
             .moe_gate_up_silu_dedup_h4l = moe_gu_dedup,
             .moe_gate_up_silu_dedup_m2_h4l = moe_gu_dedup_m2,
             .moe_down_inject_dedup_h4l = moe_di_dedup,
@@ -617,6 +670,9 @@ pub const Qwen4KernelLib = struct {
             .qsa_sdpa_splitk_merge = qsa_sm,
             .mtp_combine = mtp_c,
             .argmax_f32 = argmax_p,
+            .apply_penalties_verify_f32 = apply_pen_p,
+            .topk_splitv_stage1_f32 = topk_s1_p,
+            .topk_splitv_stage2_f32 = topk_s2_p,
             .mtp_prepare_m2_from_verify = mtp_prep,
             .mtp_select_row_hyper = mtp_sel,
             .has_nax = supports_nax and moe_grp_gu_nax != null and moe_grp_dn_nax != null,
@@ -626,6 +682,9 @@ pub const Qwen4KernelLib = struct {
     pub fn deinit(self: *Qwen4KernelLib) void {
         self.mtp_select_row_hyper.deinit();
         self.mtp_prepare_m2_from_verify.deinit();
+        self.topk_splitv_stage2_f32.deinit();
+        self.topk_splitv_stage1_f32.deinit();
+        self.apply_penalties_verify_f32.deinit();
         self.argmax_f32.deinit();
         self.mtp_combine.deinit();
         self.qsa_sdpa_splitk_merge.deinit();
@@ -651,6 +710,7 @@ pub const Qwen4KernelLib = struct {
         self.moe_down_inject_dedup_h4l.deinit();
         self.moe_gate_up_silu_dedup_m2_h4l.deinit();
         self.moe_gate_up_silu_dedup_h4l.deinit();
+        self.moe_gate_up_silu_single_h4l.deinit();
         self.moe_down_inject_h4l.deinit();
         self.moe_gate_up_silu_h4l.deinit();
         self.moe_router_topk_dedup_smallm.deinit();
@@ -688,6 +748,7 @@ pub const Qwen4KernelLib = struct {
         self.gemv_hint8_inline_stacked_m1.deinit();
         self.hc_inject.deinit();
         self.hc_mix_reduce.deinit();
+        if (self.hc_up_mix_w8a8_nax_narrow) |*p| p.deinit();
         if (self.hc_up_mix_w8a8_nax) |*p| p.deinit();
         self.hc_down_act_fwht_i8_b256.deinit();
         self.hc_down_act.deinit();
@@ -1186,6 +1247,41 @@ pub const Qwen4KernelLib = struct {
         try enc.dispatchThreadgroups(
             pipe,
             .{ @intCast((d + 127) / 128), @intCast((seq_len + 63) / 64), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x_i8.binding(0),
+                x_scales.binding(1),
+                w_up.binding(2),
+                s_up.binding(3),
+                normed.binding(4),
+                mixed.binding(5),
+            },
+            &.{BytesBinding.fromValue(HcMixParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeHcUpMixW8A8NaxNarrow(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        normed: BufferSlice,
+        mixed: BufferSlice,
+        seq_len: usize,
+        d: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const pipe = &(self.hc_up_mix_w8a8_nax_narrow orelse return error.FunctionNotFound);
+        const params = HcMixParams{
+            .seq_len = @intCast(seq_len),
+            .d = @intCast(d),
+            .hc_count = @intCast(hc_count),
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast((d + 31) / 32), @intCast((seq_len + 15) / 16), 1 },
             .{ 128, 1, 1 },
             &.{
                 x_i8.binding(0),
@@ -2157,13 +2253,13 @@ pub const Qwen4KernelLib = struct {
         unique_meta: BufferSlice,
         unique_masks: BufferSlice,
         m: usize,
-        d: usize,
+        moe_ff: usize,
         num_experts: usize,
         top_k: usize,
     ) MetalError!void {
         const params = MoeRouterParams{
             .m = @intCast(m),
-            .d = @intCast(d),
+            .d = @intCast(moe_ff),
             .num_experts = @intCast(num_experts),
             .top_k = @intCast(top_k),
         };
@@ -2366,12 +2462,47 @@ pub const Qwen4KernelLib = struct {
             .ff_blocks = @intCast(moe_ff / config_mod.HINT8_BLOCK_SIZE),
             .sh_ff_blocks = 0,
         };
-        const is_m2 = (m == 2);
-        const pipe = if (is_m2) &self.moe_gate_up_silu_dedup_m2_h4l else &self.moe_gate_up_silu_dedup_h4l;
-        const grid_x: u64 = if (is_m2) @intCast((moe_ff + 7) / 8) else @intCast((moe_ff + 3) / 4);
-        try enc.dispatchThreadgroups(
-            pipe,
-            .{ grid_x, @intCast(m * top_k), 1 },
+        if (m == 2) {
+            try enc.dispatchThreadgroupsIndirect(
+                &self.moe_gate_up_silu_dedup_m2_h4l,
+                unique_meta.buffer,
+                unique_meta.offset + 148 * @sizeOf(u32),
+                .{ 128, 1, 1 },
+                &.{
+                    x_rot.binding(0),
+                    unique_meta.binding(1),
+                    unique_masks.binding(2),
+                    gate_w.binding(3),
+                    gate_s.binding(4),
+                    up_w.binding(5),
+                    up_s.binding(6),
+                    act_out.binding(7),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &params, 8)},
+            );
+            return;
+        }
+        // Dispatch ultra-lean 2-row/SG single-slot (~80% of experts, ~32 regs!) CONCURRENTLY with multi-slot!
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_gate_up_silu_single_h4l,
+            unique_meta.buffer,
+            unique_meta.offset + 140 * @sizeOf(u32),
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                unique_meta.binding(1),
+                gate_w.binding(2),
+                gate_s.binding(3),
+                up_w.binding(4),
+                up_s.binding(5),
+                act_out.binding(6),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 7)},
+        );
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_gate_up_silu_dedup_h4l,
+            unique_meta.buffer,
+            unique_meta.offset + 144 * @sizeOf(u32),
             .{ 128, 1, 1 },
             &.{
                 x_rot.binding(0),
@@ -3182,6 +3313,86 @@ pub const Qwen4KernelLib = struct {
             .{ 256, 1, 1 },
             &.{ logits.binding(0), out_tokens.binding(1) },
             &.{BytesBinding.fromValue(ArgmaxParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeApplyPenaltiesVerifyF32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        base_entries: BufferSlice,
+        draft_entries: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        num_base: usize,
+        num_draft: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    ) MetalError!void {
+        const work = @max(num_base * m, num_draft);
+        if (work == 0) return;
+        const params = ApplyPenaltiesParams{
+            .m = @intCast(m),
+            .vocab_size = @intCast(vocab_size),
+            .num_base = @intCast(num_base),
+            .num_draft = @intCast(num_draft),
+            .rep_penalty = rep_penalty,
+            .pres_penalty = pres_penalty,
+            .freq_penalty = freq_penalty,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(work)), 256);
+        try enc.dispatchThreads(
+            &self.apply_penalties_verify_f32,
+            .{ @intCast(work), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ logits.binding(0), base_entries.binding(1), draft_entries.binding(2) },
+            &.{BytesBinding.fromValue(ApplyPenaltiesParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeTopkSplitVF32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        part_flags: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const params = TopKSplitVParams{
+            .m = @intCast(m),
+            .vocab_size = @intCast(vocab_size),
+            .top_k = @intCast(top_k),
+            .num_splits = @intCast(TOPK_SPLITV_SPLITS),
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage1_f32,
+            .{ @intCast(TOPK_SPLITV_SPLITS), @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{ logits.binding(0), part_ids.binding(1), part_vals.binding(2), part_flags.binding(3) },
+            &.{BytesBinding.fromValue(TopKSplitVParams, &params, 4)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage2_f32,
+            .{ 1, @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                part_ids.binding(0),
+                part_vals.binding(1),
+                part_flags.binding(2),
+                out_ids.binding(3),
+                out_vals.binding(4),
+                out_flags.binding(5),
+            },
+            &.{BytesBinding.fromValue(TopKSplitVParams, &params, 6)},
         );
     }
 

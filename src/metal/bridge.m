@@ -494,6 +494,27 @@ void refract_metal_compute_dispatch_threadgroups(
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
+void refract_metal_compute_dispatch_threadgroups_indirect(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    RefractMetalBuffer indirect_buffer,
+    uint64_t indirect_offset,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalBufferBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
+    id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
+    id<MTLBuffer> ibuf = (__bridge id<MTLBuffer>)indirect_buffer;
+    bind_compute_args(enc, pipe, buffers, buffer_count, bytes_bindings, bytes_count);
+    MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
+    [enc dispatchThreadgroupsWithIndirectBuffer:ibuf indirectBufferOffset:(NSUInteger)indirect_offset threadsPerThreadgroup:tg];
+}
+
 void refract_metal_compute_end(RefractMetalComputeEncoder encoder) {
     if (encoder == NULL) {
         return;

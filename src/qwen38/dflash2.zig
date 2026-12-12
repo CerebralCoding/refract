@@ -249,11 +249,13 @@ pub const DFlash2SwaSplitCombineParams = extern struct {
 
 pub const MAX_DFLASH2_SWA_SPLITS: usize = 16;
 
+pub const MAX_DFLASH2_TOPK_SPLITS: usize = 8;
+
 pub const DFlash2TopKParams = extern struct {
     rows: u32,
     vocab_size: u32,
     top_k: u32,
-    _pad: u32 = 0,
+    num_splits: u32 = 1,
 };
 
 pub const DFlash2ConcatTapsParams = extern struct {
@@ -295,6 +297,8 @@ pub const DFlash2KernelLib = struct {
     noncausal_swa_sdpa_f16kv_nax_hd128: ?Pipeline,
     noncausal_swa_sdpa_split_combine_f32: Pipeline,
     topk_f32: Pipeline,
+    topk_splitv_stage1_f32: Pipeline,
+    topk_splitv_stage2_f32: Pipeline,
     concat_taps_f32: Pipeline,
     embed_lookup_a8g64: Pipeline,
     device_supports_nax: bool,
@@ -345,6 +349,12 @@ pub const DFlash2KernelLib = struct {
         var topk_f32 = try library.createPipeline("dflash2_topk_f32");
         errdefer topk_f32.deinit();
 
+        var topk_splitv_stage1_f32 = try library.createPipeline("dflash2_topk_splitv_stage1_f32");
+        errdefer topk_splitv_stage1_f32.deinit();
+
+        var topk_splitv_stage2_f32 = try library.createPipeline("dflash2_topk_splitv_stage2_f32");
+        errdefer topk_splitv_stage2_f32.deinit();
+
         var concat_taps_f32 = try library.createPipeline("dflash2_concat_taps_f32");
         errdefer concat_taps_f32.deinit();
 
@@ -362,6 +372,8 @@ pub const DFlash2KernelLib = struct {
             .noncausal_swa_sdpa_f16kv_nax_hd128 = noncausal_swa_sdpa_f16kv_nax_hd128,
             .noncausal_swa_sdpa_split_combine_f32 = noncausal_swa_sdpa_split_combine_f32,
             .topk_f32 = topk_f32,
+            .topk_splitv_stage1_f32 = topk_splitv_stage1_f32,
+            .topk_splitv_stage2_f32 = topk_splitv_stage2_f32,
             .concat_taps_f32 = concat_taps_f32,
             .embed_lookup_a8g64 = embed_lookup_a8g64,
             .device_supports_nax = hw_nax,
@@ -371,6 +383,8 @@ pub const DFlash2KernelLib = struct {
     pub fn deinit(self: *DFlash2KernelLib) void {
         self.embed_lookup_a8g64.deinit();
         self.concat_taps_f32.deinit();
+        self.topk_splitv_stage2_f32.deinit();
+        self.topk_splitv_stage1_f32.deinit();
         self.topk_f32.deinit();
         self.noncausal_swa_sdpa_split_combine_f32.deinit();
         if (self.noncausal_swa_sdpa_f16kv_nax_hd128) |*p| p.deinit();
@@ -661,6 +675,7 @@ pub const DFlash2KernelLib = struct {
             .rows = try checkedU32(rows),
             .vocab_size = try checkedU32(vocab_size),
             .top_k = try checkedU32(top_k),
+            .num_splits = 1,
         };
         try enc.dispatchThreadgroups(
             &self.topk_f32,
@@ -668,6 +683,43 @@ pub const DFlash2KernelLib = struct {
             .{ 256, 1, 1 },
             &.{ logits.binding(0), out_ids.binding(1), out_vals.binding(2) },
             &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeTopKSplitV(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const num_splits: usize = MAX_DFLASH2_TOPK_SPLITS;
+        const params = DFlash2TopKParams{
+            .rows = try checkedU32(rows),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_splits = @intCast(num_splits),
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage1_f32,
+            .{ @intCast(num_splits), @intCast(rows), 1 },
+            .{ 256, 1, 1 },
+            &.{ logits.binding(0), part_ids.binding(1), part_vals.binding(2) },
+            &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 3)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage2_f32,
+            .{ @intCast(rows), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ part_ids.binding(0), part_vals.binding(1), out_ids.binding(2), out_vals.binding(3) },
+            &.{BytesBinding.fromValue(DFlash2TopKParams, &params, 4)},
         );
     }
 
@@ -2634,6 +2686,8 @@ pub const DFlash2MetalSession = struct {
     lm_x_rot: ?Buffer, // private [B - 1, D] f32 (pre-rotated HINT8 lm_head scratch)
     lm_x_i8: ?Buffer, // private [align16(B - 1), D] i8 (W8A8 NAX HINT8 lm_head scratch)
     lm_x_scales: ?Buffer, // private [D / 256, align16(B - 1)] f32
+    topk_part_ids_buf: Buffer, // private [B - 1, MAX_DFLASH2_TOPK_SPLITS, top_k] u32
+    topk_part_vals_buf: Buffer, // private [B - 1, MAX_DFLASH2_TOPK_SPLITS, top_k] f32
     topk_ids_buf: Buffer, // shared [B - 1, top_k] u32
     topk_vals_buf: Buffer, // shared [B - 1, top_k] f32
     sel_h_buf: Buffer, // shared [B - 1, selector_rank] f32
@@ -2767,6 +2821,10 @@ pub const DFlash2MetalSession = struct {
             null;
         errdefer if (lm_x_scales) |*buf| buf.deinit();
 
+        var topk_part_ids_buf = try device.allocPrivate(dl * MAX_DFLASH2_TOPK_SPLITS * cfg.selector_top_k * @sizeOf(u32));
+        errdefer topk_part_ids_buf.deinit();
+        var topk_part_vals_buf = try device.allocPrivate(dl * MAX_DFLASH2_TOPK_SPLITS * cfg.selector_top_k * @sizeOf(f32));
+        errdefer topk_part_vals_buf.deinit();
         var topk_ids_buf = try device.allocShared(dl * cfg.selector_top_k * @sizeOf(u32));
         errdefer topk_ids_buf.deinit();
         var topk_vals_buf = try device.allocShared(dl * cfg.selector_top_k * @sizeOf(f32));
@@ -2811,6 +2869,8 @@ pub const DFlash2MetalSession = struct {
             .lm_x_rot = lm_x_rot,
             .lm_x_i8 = lm_x_i8,
             .lm_x_scales = lm_x_scales,
+            .topk_part_ids_buf = topk_part_ids_buf,
+            .topk_part_vals_buf = topk_part_vals_buf,
             .topk_ids_buf = topk_ids_buf,
             .topk_vals_buf = topk_vals_buf,
             .sel_h_buf = sel_h_buf,
@@ -2821,6 +2881,8 @@ pub const DFlash2MetalSession = struct {
         self.sel_h_buf.deinit();
         self.topk_vals_buf.deinit();
         self.topk_ids_buf.deinit();
+        self.topk_part_vals_buf.deinit();
+        self.topk_part_ids_buf.deinit();
         if (self.lm_x_scales) |*b| b.deinit();
         if (self.lm_x_i8) |*b| b.deinit();
         if (self.lm_x_rot) |*b| b.deinit();
@@ -3922,15 +3984,29 @@ pub const DFlash2MetalSession = struct {
         }
         enc.memoryBarrier();
 
-        try self.dflash2_kernels.encodeTopK(
-            enc,
-            BufferSlice.whole(logits_b),
-            BufferSlice.whole(&self.topk_ids_buf),
-            BufferSlice.whole(&self.topk_vals_buf),
-            dl,
-            cfg.vocab_size,
-            cfg.selector_top_k,
-        );
+        if (cfg.vocab_size >= 4096 and cfg.selector_top_k <= 32) {
+            try self.dflash2_kernels.encodeTopKSplitV(
+                enc,
+                BufferSlice.whole(logits_b),
+                BufferSlice.whole(&self.topk_part_ids_buf),
+                BufferSlice.whole(&self.topk_part_vals_buf),
+                BufferSlice.whole(&self.topk_ids_buf),
+                BufferSlice.whole(&self.topk_vals_buf),
+                dl,
+                cfg.vocab_size,
+                cfg.selector_top_k,
+            );
+        } else {
+            try self.dflash2_kernels.encodeTopK(
+                enc,
+                BufferSlice.whole(logits_b),
+                BufferSlice.whole(&self.topk_ids_buf),
+                BufferSlice.whole(&self.topk_vals_buf),
+                dl,
+                cfg.vocab_size,
+                cfg.selector_top_k,
+            );
+        }
     }
 
     fn finishDraftSelector(
@@ -3990,7 +4066,7 @@ pub const DFlash2MetalSession = struct {
         {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
+            var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
             try self.encodeDraftBody(&enc, target_shared, logits_b);
@@ -4040,7 +4116,7 @@ pub const DFlash2MetalSession = struct {
         {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
+            var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
             try self.encodeIngestTargetContextChunk(&enc, taps_slice, count, false);

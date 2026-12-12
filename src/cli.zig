@@ -3243,7 +3243,6 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     });
     defer sess.deinit();
 
-    const vocab_size = weights.config.vocab_size;
     const isStop = struct {
         fn check(cfg: *const qwen4.Qwen4Config, t: u32, ignore_eos: bool) bool {
             if (ignore_eos) return false;
@@ -3400,8 +3399,22 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
 
                 const t_v0 = metal.profiler.hostTimeNs();
                 try sess.snapshotState();
-                const ver_lg = try sess.verifyDraftTokens(verify_in[0 .. 1 + draft_len]);
-                const ver = try generation.speculative.verifyGreedy(draft_buf[0..draft_len], ver_lg, vocab_size);
+                const argmax_toks = try sess.verifyDraftTokensGreedy(verify_in[0 .. 1 + draft_len]);
+                var ver = generation.speculative.VerifyOutcome{
+                    .accepted_count = draft_len,
+                    .next_token = argmax_toks[draft_len],
+                    .all_accepted = true,
+                };
+                for (0..draft_len) |di| {
+                    if (draft_buf[di] != argmax_toks[di]) {
+                        ver = .{
+                            .accepted_count = di,
+                            .next_token = argmax_toks[di],
+                            .all_accepted = false,
+                        };
+                        break;
+                    }
+                }
                 const consumed = 1 + ver.accepted_count;
                 try sess.restoreStateTo(consumed);
                 spec_verify_ns += metal.profiler.hostTimeNs() -| t_v0;
@@ -3545,8 +3558,22 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
 
                 const t_v0 = metal.profiler.hostTimeNs();
                 try sess.snapshotState();
-                const ver_lg = try sess.verifyDraftTokens(verify_in[0..m]);
-                const ver = try generation.speculative.verifyGreedy(draft_buf[0..draft_len], ver_lg, vocab_size);
+                const argmax_toks = try sess.verifyDraftTokensGreedy(verify_in[0..m]);
+                var ver = generation.speculative.VerifyOutcome{
+                    .accepted_count = draft_len,
+                    .next_token = argmax_toks[draft_len],
+                    .all_accepted = true,
+                };
+                for (0..draft_len) |di| {
+                    if (draft_buf[di] != argmax_toks[di]) {
+                        ver = .{
+                            .accepted_count = di,
+                            .next_token = argmax_toks[di],
+                            .all_accepted = false,
+                        };
+                        break;
+                    }
+                }
                 try sess.restoreStateTo(1 + ver.accepted_count);
                 spec_verify_ns += metal.profiler.hostTimeNs() -| t_v0;
 

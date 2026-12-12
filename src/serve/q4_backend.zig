@@ -1106,51 +1106,130 @@ pub const Qwen4ServeEngine = struct {
                     const m = 1 + draft_len;
 
                     try sess.snapshotState();
-                    const ver_lg = try sess.verifyDraftTokens(verify_in[0..m]);
 
-                    // Exact lossless verification (greedy or Leviathan stochastic, with optional penalties, zero-copy)
+                    // Exact lossless verification (GPU argmax / GPU Split-V Top-K with optional GPU penalties,
+                    // eliminating up to 8 MB CPU logit scans per step!)
                     const sparse_dists_opt: ?[]const speculative.SparseDraftDist = if (used_dflash2 and req.sampling.mode == .stochastic and step_df_res.top_k > 0)
                         df_sparse_dists[0..draft_len]
                     else if (!used_suffix and !used_dflash2 and req.sampling.mode == .stochastic)
                         mtp_sparse_dists[0..draft_len]
                     else
                         null;
-                    const ver_out = if (has_penalties) blk: {
-                        if (req.sampling.mode == .greedy) {
-                            break :blk try verifyGreedyWithPenalties(
+
+                    const can_gpu_greedy = (req.sampling.mode == .greedy and !has_penalties);
+                    const gpu_topk_k: usize = if (req.sampling.mode == .stochastic)
+                        (req.sampling.top_k orelse 0)
+                    else
+                        0;
+                    const gpu_pen_active = has_penalties and hasActivePenaltyEntries(&penalty_state, req.sampling);
+                    const can_gpu_topk = (gpu_topk_k >= 2 and gpu_topk_k <= qwen4.metal_kernels.TOPK_SPLITV_MAX_K and
+                        (!gpu_pen_active or ((if (req.sampling.repetition_penalty != 1.0) penalty_state.prompt_seen.count() else 0) +
+                            penalty_state.generated_counts.count() <= qwen4.session.MAX_GPU_PENALTY_BASE)));
+
+                    const ver_out: speculative.VerifyOutcome = if (can_gpu_greedy) blk: {
+                        const argmax_toks = try sess.verifyDraftTokensGreedy(verify_in[0..m]);
+                        var out_v = speculative.VerifyOutcome{
+                            .accepted_count = draft_len,
+                            .next_token = argmax_toks[draft_len],
+                            .all_accepted = true,
+                        };
+                        for (0..draft_len) |di| {
+                            if (draft_buf[di] != argmax_toks[di]) {
+                                out_v = .{
+                                    .accepted_count = di,
+                                    .next_token = argmax_toks[di],
+                                    .all_accepted = false,
+                                };
+                                break;
+                            }
+                        }
+                        break :blk out_v;
+                    } else if (can_gpu_topk) blk: {
+                        var base_pen_list: std.ArrayList(qwen4.metal_kernels.PenEntry) = .empty;
+                        defer base_pen_list.deinit(self.allocator);
+                        var draft_pen_buf: [qwen4.session.MAX_GPU_PENALTY_DRAFT]qwen4.metal_kernels.DraftPenEntry = undefined;
+                        var draft_pen_len: usize = 0;
+
+                        const pen_spec_opt: ?qwen4.session.VerifyPenaltySpec = if (has_penalties) pblk: {
+                            try packVerifyPenalties(
                                 self.allocator,
-                                draft_buf[0..draft_len],
-                                ver_lg,
-                                vocab_size,
-                                req.sampling,
                                 &penalty_state,
-                                pen_row,
+                                req.sampling,
+                                draft_buf[0..draft_len],
+                                m,
+                                &base_pen_list,
+                                &draft_pen_buf,
+                                &draft_pen_len,
                             );
+                            break :pblk .{
+                                .base_entries = base_pen_list.items,
+                                .draft_entries = draft_pen_buf[0..draft_pen_len],
+                                .rep_penalty = req.sampling.repetition_penalty,
+                                .pres_penalty = req.sampling.presence_penalty,
+                                .freq_penalty = req.sampling.frequency_penalty,
+                            };
+                        } else null;
+
+                        const tk_res = try sess.verifyDraftTokensTopK(verify_in[0..m], gpu_topk_k, pen_spec_opt);
+                        const out_v = try speculative.verifySparseStochasticFromTopK(
+                            self.allocator,
+                            draft_buf[0..draft_len],
+                            sparse_dists_opt,
+                            tk_res.ids,
+                            tk_res.vals,
+                            tk_res.flags,
+                            tk_res.top_k,
+                            tk_res.logits,
+                            vocab_size,
+                            req.sampling,
+                            &sampler.rng,
+                        );
+                        if (has_penalties) {
+                            for (0..out_v.accepted_count) |ai| {
+                                try penalty_state.recordGeneratedToken(self.allocator, draft_buf[ai]);
+                            }
+                        }
+                        break :blk out_v;
+                    } else blk: {
+                        const ver_lg = try sess.verifyDraftTokens(verify_in[0..m]);
+                        if (has_penalties) {
+                            if (req.sampling.mode == .greedy) {
+                                break :blk try verifyGreedyWithPenalties(
+                                    self.allocator,
+                                    draft_buf[0..draft_len],
+                                    ver_lg,
+                                    vocab_size,
+                                    req.sampling,
+                                    &penalty_state,
+                                    pen_row,
+                                );
+                            } else {
+                                break :blk try verifySparseStochasticWithPenalties(
+                                    self.allocator,
+                                    draft_buf[0..draft_len],
+                                    sparse_dists_opt,
+                                    ver_lg,
+                                    vocab_size,
+                                    req.sampling,
+                                    &penalty_state,
+                                    pen_row,
+                                    &sampler.rng,
+                                );
+                            }
+                        } else if (req.sampling.mode == .greedy) {
+                            break :blk try speculative.verifyGreedy(draft_buf[0..draft_len], ver_lg, vocab_size);
                         } else {
-                            break :blk try verifySparseStochasticWithPenalties(
+                            break :blk try speculative.verifySparseStochastic(
                                 self.allocator,
                                 draft_buf[0..draft_len],
                                 sparse_dists_opt,
                                 ver_lg,
                                 vocab_size,
                                 req.sampling,
-                                &penalty_state,
-                                pen_row,
                                 &sampler.rng,
                             );
                         }
-                    } else if (req.sampling.mode == .greedy)
-                        try speculative.verifyGreedy(draft_buf[0..draft_len], ver_lg, vocab_size)
-                    else
-                        try speculative.verifySparseStochastic(
-                            self.allocator,
-                            draft_buf[0..draft_len],
-                            sparse_dists_opt,
-                            ver_lg,
-                            vocab_size,
-                            req.sampling,
-                            &sampler.rng,
-                        );
+                    };
                     const accepted = ver_out.accepted_count;
                     const final_tok = ver_out.next_token;
                     var hit_stop = false;
@@ -1578,4 +1657,92 @@ fn verifySparseStochasticWithPenalties(
         .next_token = bonus_tok,
         .all_accepted = true,
     };
+}
+
+fn packVerifyPenalties(
+    allocator: std.mem.Allocator,
+    penalty_state: *const generation.TokenPenaltyState,
+    cfg: generation.SamplingConfig,
+    draft_tokens: []const u32,
+    m: usize,
+    base_out: *std.ArrayList(qwen4.metal_kernels.PenEntry),
+    draft_out: *[qwen4.session.MAX_GPU_PENALTY_DRAFT]qwen4.metal_kernels.DraftPenEntry,
+    draft_len_out: *usize,
+) !void {
+    const do_rep = cfg.repetition_penalty != 1.0;
+    const do_pres = cfg.presence_penalty != 0.0;
+    const do_freq = cfg.frequency_penalty != 0.0;
+    draft_len_out.* = 0;
+    if (!do_rep and !do_pres and !do_freq) return;
+
+    var uniq_draft: [8]u32 = undefined;
+    var n_ud: usize = 0;
+    for (draft_tokens) |dt| {
+        var exists = false;
+        for (uniq_draft[0..n_ud]) |u| {
+            if (u == dt) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            uniq_draft[n_ud] = dt;
+            n_ud += 1;
+        }
+    }
+
+    if (do_rep) {
+        var pit = penalty_state.prompt_seen.keyIterator();
+        while (pit.next()) |tok_ptr| {
+            const tok = tok_ptr.*;
+            if (penalty_state.generated_counts.contains(tok)) continue;
+            var in_d = false;
+            for (uniq_draft[0..n_ud]) |u| {
+                if (u == tok) {
+                    in_d = true;
+                    break;
+                }
+            }
+            if (in_d) continue;
+            try base_out.append(allocator, .{ .token_id = tok, .count_and_prompt = 0x8000_0000 });
+        }
+    }
+
+    var git = penalty_state.generated_counts.iterator();
+    while (git.next()) |entry| {
+        const tok = entry.key_ptr.*;
+        const cnt = entry.value_ptr.*;
+        if (cnt == 0) continue;
+        var in_d = false;
+        for (uniq_draft[0..n_ud]) |u| {
+            if (u == tok) {
+                in_d = true;
+                break;
+            }
+        }
+        if (in_d) continue;
+        const in_p: u32 = if (do_rep and penalty_state.prompt_seen.contains(tok)) 0x8000_0000 else 0;
+        try base_out.append(allocator, .{
+            .token_id = tok,
+            .count_and_prompt = in_p | @min(cnt, 0x7fff_ffff),
+        });
+    }
+
+    for (uniq_draft[0..n_ud]) |dtok| {
+        var cnt: u32 = penalty_state.generated_counts.get(dtok) orelse 0;
+        const in_p: u32 = if (do_rep and penalty_state.prompt_seen.contains(dtok)) 0x8000_0000 else 0;
+        for (0..m) |row| {
+            if (row > 0 and draft_tokens[row - 1] == dtok) {
+                cnt +|= 1;
+            }
+            if (cnt > 0 or in_p != 0) {
+                draft_out[draft_len_out.*] = .{
+                    .row = @intCast(row),
+                    .token_id = dtok,
+                    .count_and_prompt = in_p | @min(cnt, 0x7fff_ffff),
+                };
+                draft_len_out.* += 1;
+            }
+        }
+    }
 }
