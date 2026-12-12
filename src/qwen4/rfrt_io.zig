@@ -11,6 +11,7 @@ const EngramHashSpec = config_mod.EngramHashSpec;
 const Qwen4HostWeights = config_mod.Qwen4HostWeights;
 const AffineG64HostMatrix = config_mod.AffineG64HostMatrix;
 const Hint8HostMatrix = config_mod.Hint8HostMatrix;
+const Hint4lHostMatrix = config_mod.Hint4lHostMatrix;
 const AFFINE_GROUP_SIZE = config_mod.AFFINE_GROUP_SIZE;
 const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
 
@@ -30,17 +31,20 @@ pub const FLAG_Q4_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_Q4_HAS_VISION: u32 = 1 << 2;
 pub const FLAG_Q4_TIED_EMBEDDINGS: u32 = 1 << 3;
 pub const FLAG_Q4_HINT8: u32 = 1 << 4;
+pub const FLAG_Q4_MOE_HINT4L: u32 = 1 << 5;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_PLE |
     FLAG_Q4_HAS_MTP |
     FLAG_Q4_HAS_VISION |
     FLAG_Q4_TIED_EMBEDDINGS |
-    FLAG_Q4_HINT8;
+    FLAG_Q4_HINT8 |
+    FLAG_Q4_MOE_HINT4L;
 
 pub const Q4IoError = error{
     InvalidMagic,
     UnsupportedVersion,
     UnsupportedFlags,
+    ObsoleteCheckpointRequiresReconvert,
     UnsupportedArchitecture,
     TruncatedFile,
     CorruptHeader,
@@ -61,12 +65,17 @@ pub const Q4DType = enum(u8) {
     bf16 = 2,
     u8 = 3,
     i8 = 4,
+    u4_nf4 = 5,
 
-    pub fn byteSize(self: Q4DType) usize {
+    pub fn tensorByteLen(self: Q4DType, numel: u64) Q4IoError!u64 {
         return switch (self) {
-            .f32 => 4,
-            .f16, .bf16 => 2,
-            .u8, .i8 => 1,
+            .f32 => std.math.mul(u64, numel, 4) catch return error.ByteSizeOverflow,
+            .f16, .bf16 => std.math.mul(u64, numel, 2) catch return error.ByteSizeOverflow,
+            .u8, .i8 => numel,
+            .u4_nf4 => blk: {
+                if ((numel & 1) != 0) return error.TensorShapeMismatch;
+                break :blk numel / 2;
+            },
         };
     }
 
@@ -77,6 +86,7 @@ pub const Q4DType = enum(u8) {
             2 => .bf16,
             3 => .u8,
             4 => .i8,
+            5 => .u4_nf4,
             else => error.CorruptTensorTable,
         };
     }
@@ -172,7 +182,7 @@ pub const Q4TensorEntry = struct {
             entry.dims[i] = d;
             numel = std.math.mul(u64, numel, d) catch return error.ByteSizeOverflow;
         }
-        const expected = std.math.mul(u64, numel, dtype.byteSize()) catch return error.ByteSizeOverflow;
+        const expected = try dtype.tensorByteLen(numel);
         if (expected != entry.byte_len) return error.TensorShapeMismatch;
         return entry;
     }
@@ -306,7 +316,9 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
 
     const flags = std.mem.readInt(u32, raw[8..12], .little);
     if ((flags & ~Q4_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
-    if ((flags & FLAG_Q4_HINT8) == 0) return error.UnsupportedFlags;
+    if ((flags & FLAG_Q4_HINT8) == 0 or (flags & FLAG_Q4_MOE_HINT4L) == 0) {
+        return error.ObsoleteCheckpointRequiresReconvert;
+    }
     const hdr_bytes = std.mem.readInt(u32, raw[12..16], .little);
     if (hdr_bytes != Q4_HEADER_BYTES) return error.CorruptHeader;
 
@@ -862,6 +874,19 @@ pub fn writeHostWeightsToRfrt(
             }
         }
 
+        fn addHint4l(
+            alloc: std.mem.Allocator,
+            arr: *std.ArrayList(PendingTensor),
+            prefix: []const u8,
+            mat: *const Hint4lHostMatrix,
+        ) !void {
+            var nb: [Q4_MAX_NAME_LEN + 1]u8 = undefined;
+            const wn = std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch return error.CorruptTensorTable;
+            try addBytes(alloc, arr, wn, .u4_nf4, .gpu, &.{ mat.totalRows(), mat.cols }, mat.weight, false);
+            const sn = std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch return error.CorruptTensorTable;
+            try addBytes(alloc, arr, sn, .f32, .gpu, &.{ mat.num_experts, mat.numBlocks(), mat.rows_per_expert }, std.mem.sliceAsBytes(mat.scales), false);
+        }
+
         fn addHc(
             alloc: std.mem.Allocator,
             arr: *std.ArrayList(PendingTensor),
@@ -912,9 +937,9 @@ pub fn writeHostWeightsToRfrt(
             }
             try addHc(alloc, arr, std.fmt.bufPrint(&nb, "{s}.mlp_hc", .{prefix}) catch return error.CorruptTensorTable, &lw.mlp_hc);
             try addF32AsBf16(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.gate", .{prefix}) catch return error.CorruptTensorTable, .gpu, &.{ c.num_experts, c.hidden_size }, lw.moe.router_gate);
-            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_gate);
-            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_up);
-            try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_down);
+            try addHint4l(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_gate);
+            try addHint4l(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_up);
+            try addHint4l(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.experts_down);
             try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_gate", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.shared_gate);
             try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_up", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.shared_up);
             try addHint8(alloc, arr, std.fmt.bufPrint(&nb, "{s}.moe.sh_down", .{prefix}) catch return error.CorruptTensorTable, &lw.moe.shared_down);
@@ -1008,7 +1033,7 @@ pub fn writeHostWeightsToRfrt(
     const trailer_offset = alignUp(cur_off, Q4_TENSOR_ALIGN);
     const file_size = trailer_offset + Q4_TRAILER_BYTES;
 
-    var flags: u32 = FLAG_Q4_HINT8;
+    var flags: u32 = FLAG_Q4_HINT8 | FLAG_Q4_MOE_HINT4L;
     if (weights.ple != null) flags |= FLAG_Q4_HAS_PLE;
     if (weights.mtp != null) flags |= FLAG_Q4_HAS_MTP;
     if (weights.vision != null) flags |= FLAG_Q4_HAS_VISION;

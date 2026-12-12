@@ -14,6 +14,7 @@ const Qwen4Config = config_mod.Qwen4Config;
 const Qwen4HostWeights = config_mod.Qwen4HostWeights;
 const AffineG64HostMatrix = config_mod.AffineG64HostMatrix;
 const Hint8HostMatrix = config_mod.Hint8HostMatrix;
+const Hint4lHostMatrix = config_mod.Hint4lHostMatrix;
 const Q4RfrtFile = rfrt_io.Q4RfrtFile;
 const Qwen4EngramMmap = rfrt_io.Qwen4EngramMmap;
 const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
@@ -216,7 +217,8 @@ pub const MetalHint8Weight = struct {
 
         var s = try device.allocShared(num_blocks * padded_rows * @sizeOf(f32));
         errdefer s.deinit();
-        const s_dst = try s.asSliceMut(f32);
+        const s_bytes = try s.asBytesMut();
+        const s_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_bytes));
         @memset(s_dst, 0);
         for (0..num_blocks) |g| {
             const src_off = g * mat.rows_per_expert;
@@ -227,6 +229,61 @@ pub const MetalHint8Weight = struct {
         return .{
             .num_experts = 1,
             .rows_per_expert = padded_rows,
+            .cols = mat.cols,
+            .weight = w,
+            .scales = s,
+            .seed = mat.seed,
+        };
+    }
+};
+
+/// Canonical device-resident Qwen4 HINT4L (`NF4_I8` B256, `4.125 bpw`) routed MoE weight matrix:
+/// - `weight`: `[num_experts * rows_per_expert, cols / 2]` packed `u8` (2 nibbles/byte)
+/// - `scales`: `[num_experts, cols / 256, rows_per_expert]` FP32 (per-expert block-major!)
+pub const MetalHint4lWeight = struct {
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    weight: Buffer,
+    scales: Buffer,
+    seed: u32 = HINT8_SEED,
+
+    pub fn totalRows(self: *const MetalHint4lWeight) usize {
+        return self.num_experts * self.rows_per_expert;
+    }
+
+    pub fn packedCols(self: *const MetalHint4lWeight) usize {
+        return self.cols / 2;
+    }
+
+    pub fn numBlocks(self: *const MetalHint4lWeight) usize {
+        return self.cols / HINT8_BLOCK_SIZE;
+    }
+
+    pub fn deinit(self: *MetalHint4lWeight) void {
+        self.scales.deinit();
+        self.weight.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalHint4lWeight) u64 {
+        return self.weight.logical_bytes + self.scales.logical_bytes;
+    }
+
+    pub fn weightsSlice(self: *const MetalHint4lWeight) BufferSlice {
+        return BufferSlice.whole(&self.weight);
+    }
+
+    pub fn scalesSlice(self: *const MetalHint4lWeight) BufferSlice {
+        return BufferSlice.whole(&self.scales);
+    }
+
+    pub fn uploadFromHost(device: *Device, mat: *const Hint4lHostMatrix) MetalError!MetalHint4lWeight {
+        var w = try allocSharedCopy(device, mat.weight);
+        errdefer w.deinit();
+        const s = try allocSharedCopy(device, std.mem.sliceAsBytes(mat.scales));
+        return .{
+            .num_experts = mat.num_experts,
+            .rows_per_expert = mat.rows_per_expert,
             .cols = mat.cols,
             .weight = w,
             .scales = s,
@@ -301,9 +358,9 @@ pub const MetalQsaWeights = struct {
 
 pub const MetalMoeWeights = struct {
     router_gate: Buffer, // [num_experts, D] bf16
-    experts_gate: MetalHint8Weight, // [E, moe_ff, D]
-    experts_up: MetalHint8Weight, // [E, moe_ff, D]
-    experts_down: MetalHint8Weight, // [E, D, moe_ff]
+    experts_gate: MetalHint4lWeight, // [E, moe_ff, D] packed NF4_I8
+    experts_up: MetalHint4lWeight, // [E, moe_ff, D] packed NF4_I8
+    experts_down: MetalHint4lWeight, // [E, D, moe_ff] packed NF4_I8
     shared_gate_up_bank: StackedHint8Bank, // [shared_gate; shared_up]
     shared_down: MetalHint8Weight, // [D, shared_ff]
     shared_expert_gate: Buffer, // [D] bf16
@@ -675,6 +732,32 @@ pub const Qwen4MetalWeights = struct {
                 };
             }
 
+            fn queueHint4l(self: *@This(), prefix: []const u8, num_experts: usize, rows_per_expert: usize, cols: usize) !MetalHint4lWeight {
+                var nb: [128]u8 = undefined;
+                const w_name = std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable;
+                const we = try self.file.require(w_name);
+                if (we.dtype != .u4_nf4) return error.TensorDTypeMismatch;
+                if (we.byte_len != @as(u64, num_experts) * @as(u64, rows_per_expert) * @as(u64, cols / 2)) {
+                    return error.TensorShapeMismatch;
+                }
+                var w = try self.queueBuf(w_name, .u4_nf4);
+                errdefer w.deinit();
+                const s_name = std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable;
+                const se = try self.file.require(s_name);
+                if (se.dtype != .f32) return error.TensorDTypeMismatch;
+                if (se.byte_len != @as(u64, num_experts) * @as(u64, cols / HINT8_BLOCK_SIZE) * @as(u64, rows_per_expert) * @sizeOf(f32)) {
+                    return error.TensorShapeMismatch;
+                }
+                const s = try self.queueBuf(s_name, .f32);
+                return .{
+                    .num_experts = num_experts,
+                    .rows_per_expert = rows_per_expert,
+                    .cols = cols,
+                    .weight = w,
+                    .scales = s,
+                };
+            }
+
             fn queueHint8Padded(self: *@This(), prefix: []const u8, logical_rows: usize, padded_rows: usize, cols: usize) !MetalHint8Weight {
                 if (padded_rows == logical_rows) {
                     return self.queueHint8(prefix, 1, logical_rows, cols);
@@ -872,11 +955,11 @@ pub const Qwen4MetalWeights = struct {
 
                 var gate = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.moe.gate", .{prefix}) catch unreachable, .bf16);
                 errdefer gate.deinit();
-                var eg = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                var eg = try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
                 errdefer eg.deinit();
-                var eu = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                var eu = try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
                 errdefer eu.deinit();
-                var ed = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
+                var ed = try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
                 errdefer ed.deinit();
 
                 var sp0: [128]u8 = undefined;
@@ -1139,7 +1222,8 @@ fn allocSharedCopy(device: *Device, src: []const u8) MetalError!Buffer {
 fn allocSharedBf16FromF32(device: *Device, src: []const f32) MetalError!Buffer {
     var buf = try device.allocShared(src.len * @sizeOf(u16));
     errdefer buf.deinit();
-    const dst = try buf.asSliceMut(u16);
+    const dst_bytes = try buf.asBytesMut();
+    const dst: []u16 = @alignCast(std.mem.bytesAsSlice(u16, dst_bytes));
     for (src, 0..) |v, i| dst[i] = config_mod.f32ToBf16(v);
     return buf;
 }
@@ -1226,11 +1310,11 @@ fn uploadLayerFromHost(device: *Device, hl: *const config_mod.Qwen4LayerHostWeig
 
     var gate = try allocSharedBf16FromF32(device, hl.moe.router_gate);
     errdefer gate.deinit();
-    var eg = try MetalHint8Weight.uploadFromHost(device, &hl.moe.experts_gate);
+    var eg = try MetalHint4lWeight.uploadFromHost(device, &hl.moe.experts_gate);
     errdefer eg.deinit();
-    var eu = try MetalHint8Weight.uploadFromHost(device, &hl.moe.experts_up);
+    var eu = try MetalHint4lWeight.uploadFromHost(device, &hl.moe.experts_up);
     errdefer eu.deinit();
-    var ed = try MetalHint8Weight.uploadFromHost(device, &hl.moe.experts_down);
+    var ed = try MetalHint4lWeight.uploadFromHost(device, &hl.moe.experts_down);
     errdefer ed.deinit();
     var sh_gu = try StackedHint8Bank.uploadFromHost(device, &.{ &hl.moe.shared_gate, &hl.moe.shared_up });
     errdefer sh_gu.deinit();

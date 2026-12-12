@@ -571,7 +571,7 @@ test "QWEN4-5: Qwen4ServeEngine multi-turn prefix cache reuse, MTP cascade, & mu
         });
         defer engine.destroy();
         try testing.expect(engine.hasVision());
-        try testing.expectEqualStrings("hint8-b256", engine.quantName());
+        try testing.expectEqualStrings("hint8+hint4l-moe", engine.quantName());
 
         const Sink = struct {
             alloc: std.mem.Allocator,
@@ -1154,5 +1154,580 @@ test "QWEN4-7: Stochastic MTP SparseDraftDist, Cascade Suffix->MTP KV sync, Pena
         }
     }
     // (d) 0 GPU buffer leaks across all sessions, guest sessions, checkpoints, and resets!
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-8: Canonical HINT4L (NF4_I8 B256) MoE converter parity, obsolete checkpoint rejection, M=1/2/4/8 dedup, & M=128 W4A8 NAX (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+
+        // Part A: GPU converter `qwen4_a8g64_to_hint4l_b256` & `qwen4_bf16_to_hint4l_b256` vs CPU `Hint4lHostMatrix.quantizeFromF32`
+        {
+            const n_exp: usize = 4;
+            const rows_e: usize = 512;
+            const cols: usize = 1024;
+            const total_rows = n_exp * rows_e;
+            const num_blocks = cols / qwen4.config.HINT8_BLOCK_SIZE;
+
+            var prng = std.Random.DefaultPrng.init(0x414E_7404);
+            const rand = prng.random();
+            const raw_f32 = try allocator.alloc(f32, total_rows * cols);
+            defer allocator.free(raw_f32);
+            for (raw_f32) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.25;
+
+            // A1. Affine-U8-G64 -> HINT4L GPU vs CPU
+            var aff = try qwen4.AffineG64HostMatrix.quantizeFromF32(allocator, raw_f32, total_rows, cols);
+            defer aff.deinit(allocator);
+            const deq_f32 = try allocator.alloc(f32, total_rows * cols);
+            defer allocator.free(deq_f32);
+            for (0..total_rows) |r| aff.dequantizeRow(r, deq_f32[r * cols ..][0..cols]);
+
+            var cpu_h4l = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, deq_f32, n_exp, rows_e, cols);
+            defer cpu_h4l.deinit(allocator);
+
+            var sw_buf = try device.allocShared(aff.weight.len);
+            defer sw_buf.deinit();
+            @memcpy(try sw_buf.asBytesMut(), aff.weight);
+            var ss_buf = try device.allocShared(aff.scales.len * 2);
+            defer ss_buf.deinit();
+            @memcpy(try ss_buf.asBytesMut(), std.mem.sliceAsBytes(aff.scales));
+            var sb_buf = try device.allocShared(aff.biases.len * 2);
+            defer sb_buf.deinit();
+            @memcpy(try sb_buf.asBytesMut(), std.mem.sliceAsBytes(aff.biases));
+            var dw_buf = try device.allocShared(total_rows * (cols / 2));
+            defer dw_buf.deinit();
+            var ds_buf = try device.allocShared(n_exp * num_blocks * rows_e * @sizeOf(f32));
+            defer ds_buf.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeConvertA8G64ToHint4l(
+                    &enc,
+                    metal.BufferSlice.whole(&sw_buf),
+                    metal.BufferSlice.whole(&ss_buf),
+                    metal.BufferSlice.whole(&sb_buf),
+                    metal.BufferSlice.whole(&dw_buf),
+                    metal.BufferSlice.whole(&ds_buf),
+                    n_exp,
+                    rows_e,
+                    cols,
+                );
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_8_conv_a8g64_h4l");
+
+            const gpu_h4l = qwen4.Hint4lHostMatrix{
+                .num_experts = n_exp,
+                .rows_per_expert = rows_e,
+                .cols = cols,
+                .weight = try dw_buf.asBytesMut(),
+                .scales = try ds_buf.asSliceMut(f32),
+            };
+            const x_probe = try allocator.alloc(f32, cols);
+            defer allocator.free(x_probe);
+            for (x_probe) |*v| v.* = (rand.float(f32) * 2.0 - 1.0);
+            const y_cpu = try allocator.alloc(f32, rows_e);
+            defer allocator.free(y_cpu);
+            const y_gpu = try allocator.alloc(f32, rows_e);
+            defer allocator.free(y_gpu);
+            for (0..n_exp) |e| {
+                cpu_h4l.matvecExpertF64(e, x_probe, y_cpu);
+                gpu_h4l.matvecExpertF64(e, x_probe, y_gpu);
+                try testing.expect(cosineSimilarity(y_cpu, y_gpu) >= 0.99999);
+            }
+
+            // A2. BF16 -> HINT4L GPU vs CPU
+            const bf16_vals = try allocator.alloc(u16, total_rows * cols);
+            defer allocator.free(bf16_vals);
+            for (raw_f32, 0..) |v, i| {
+                bf16_vals[i] = qwen4.config.f32ToBf16(v);
+                deq_f32[i] = qwen4.config.bf16ToF32(bf16_vals[i]);
+            }
+            var cpu_bf_h4l = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, deq_f32, n_exp, rows_e, cols);
+            defer cpu_bf_h4l.deinit(allocator);
+
+            var bf_buf = try device.allocShared(bf16_vals.len * 2);
+            defer bf_buf.deinit();
+            @memcpy(try bf_buf.asBytesMut(), std.mem.sliceAsBytes(bf16_vals));
+
+            var cmd2 = try device.beginCommandBuffer();
+            defer cmd2.deinit();
+            {
+                var enc = try cmd2.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeConvertBf16ToHint4l(
+                    &enc,
+                    metal.BufferSlice.whole(&bf_buf),
+                    metal.BufferSlice.whole(&dw_buf),
+                    metal.BufferSlice.whole(&ds_buf),
+                    n_exp,
+                    rows_e,
+                    cols,
+                );
+            }
+            _ = try cmd2.commitAndWait(null, "qwen4_8_conv_bf16_h4l");
+
+            for (0..n_exp) |e| {
+                cpu_bf_h4l.matvecExpertF64(e, x_probe, y_cpu);
+                gpu_h4l.matvecExpertF64(e, x_probe, y_gpu);
+                try testing.expect(cosineSimilarity(y_cpu, y_gpu) >= 0.99999);
+            }
+        }
+
+        // Part B: RFRT manifest dtype check (`u4_nf4` for routed MoE ONLY) + obsolete non-HINT4L rejection
+        {
+            var cfg = try makeTinyQwen4Config(allocator);
+            defer cfg.deinit();
+            var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x4F4E_4444);
+            defer host.deinit();
+
+            const tmp_path = "zig-out/test-qwen4-hint4l-flags.rfrt";
+            try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host);
+            defer dir.deleteFile(io, tmp_path) catch {};
+
+            {
+                var rf = try qwen4.Q4RfrtFile.open(allocator, dir, io, tmp_path);
+                defer rf.deinit();
+                try testing.expect((rf.header.flags & qwen4.rfrt_io.FLAG_Q4_HINT8) != 0);
+                try testing.expect((rf.header.flags & qwen4.rfrt_io.FLAG_Q4_MOE_HINT4L) != 0);
+                // Routed MoE (trunk + MTP) MUST be u4_nf4 with packed half-byte size!
+                const eg = try rf.require("L0.moe.exp_gate.weight");
+                try testing.expectEqual(qwen4.rfrt_io.Q4DType.u4_nf4, eg.dtype);
+                try testing.expectEqual(@as(u64, cfg.num_experts * cfg.moe_intermediate_size * (cfg.hidden_size / 2)), eg.byte_len);
+                const mtp_ed = try rf.require("mtp.L0.moe.exp_down.weight");
+                try testing.expectEqual(qwen4.rfrt_io.Q4DType.u4_nf4, mtp_ed.dtype);
+                // Shared expert & dense weights MUST remain i8!
+                try testing.expectEqual(qwen4.rfrt_io.Q4DType.i8, (try rf.require("L0.moe.sh_gate.weight")).dtype);
+                try testing.expectEqual(qwen4.rfrt_io.Q4DType.i8, (try rf.require("L0.gdn.qkv.weight")).dtype);
+            }
+
+            // Clear FLAG_Q4_MOE_HINT4L + recompute SHA-256 trailer -> MUST fail cleanly!
+            const raw = try dir.readFileAlloc(io, tmp_path, allocator, .limited(64 * 1024 * 1024));
+            defer allocator.free(raw);
+            const orig_flags = std.mem.readInt(u32, raw[8..12], .little);
+            std.mem.writeInt(u32, raw[8..12], orig_flags & ~qwen4.rfrt_io.FLAG_Q4_MOE_HINT4L, .little);
+            const t_count = std.mem.readInt(u64, raw[64..72], .little);
+            const table_end: usize = qwen4.rfrt_io.Q4_HEADER_BYTES + @as(usize, @intCast(t_count)) * qwen4.rfrt_io.Q4_ENTRY_BYTES;
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update(raw[0..table_end]);
+            var digest: [32]u8 = undefined;
+            hasher.final(&digest);
+            @memcpy(raw[raw.len - 32 ..], &digest);
+
+            const bad_path = "zig-out/test-qwen4-obsolete-h8.rfrt";
+            {
+                var f = try dir.createFile(io, bad_path, .{ .truncate = true });
+                defer f.close(io);
+                try qwen4.rfrt_io.writeExactAt(&f, io, 0, raw);
+            }
+            defer dir.deleteFile(io, bad_path) catch {};
+
+            try testing.expectError(
+                error.ObsoleteCheckpointRequiresReconvert,
+                qwen4.Q4RfrtFile.open(allocator, dir, io, bad_path),
+            );
+        }
+
+        // Part C: Standalone HINT4L MoE Kernel Parity (D=1024, moe_ff=512, shared_ff=512, E=16, top_k=8)
+        // Exercises `d_blocks=4`, `ff_blocks=2` paired-expert fast paths, 64-bit `unique_masks` at M=8,
+        // W4A8 NAX at M=128, AND non-NAX fallback at M=128!
+        {
+            const d: usize = 1024;
+            const moe_ff: usize = 512;
+            const sh_ff: usize = 512;
+            const n_exp: usize = 16;
+            const top_k: usize = 8;
+            const hc_count: usize = 4;
+            const max_m: usize = 128;
+
+            var prng = std.Random.DefaultPrng.init(0x4444_8888);
+            const rand = prng.random();
+
+            const randF = struct {
+                fn fill(r: std.Random, buf: []f32, sc: f32) void {
+                    for (buf) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * sc;
+                }
+            }.fill;
+
+            const router_w = try allocator.alloc(f32, n_exp * d);
+            defer allocator.free(router_w);
+            for (router_w) |*v| v.* = qwen4.config.bf16ToF32(qwen4.config.f32ToBf16((rand.float(f32) * 2.0 - 1.0) * 0.2));
+
+            const sh_egate_w = try allocator.alloc(f32, d);
+            defer allocator.free(sh_egate_w);
+            for (sh_egate_w) |*v| v.* = qwen4.config.bf16ToF32(qwen4.config.f32ToBf16((rand.float(f32) * 2.0 - 1.0) * 0.15));
+
+            const tmp_g = try allocator.alloc(f32, n_exp * moe_ff * d);
+            defer allocator.free(tmp_g);
+            randF(rand, tmp_g, 0.08);
+            var h_eg = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, moe_ff, d);
+            defer h_eg.deinit(allocator);
+            randF(rand, tmp_g, 0.08);
+            var h_eu = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, moe_ff, d);
+            defer h_eu.deinit(allocator);
+            randF(rand, tmp_g, 0.08);
+            var h_ed = try qwen4.Hint4lHostMatrix.quantizeFromF32(allocator, tmp_g, n_exp, d, moe_ff);
+            defer h_ed.deinit(allocator);
+
+            const tmp_sh = try allocator.alloc(f32, sh_ff * d);
+            defer allocator.free(tmp_sh);
+            randF(rand, tmp_sh, 0.08);
+            var h_sg = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, tmp_sh, 1, sh_ff, d);
+            defer h_sg.deinit(allocator);
+            randF(rand, tmp_sh, 0.08);
+            var h_su = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, tmp_sh, 1, sh_ff, d);
+            defer h_su.deinit(allocator);
+            randF(rand, tmp_sh, 0.08);
+            var h_sd = try qwen4.Hint8HostMatrix.quantizeFromF32(allocator, tmp_sh, 1, d, sh_ff);
+            defer h_sd.deinit(allocator);
+
+            // Upload weights to GPU
+            var m_eg = try qwen4.MetalHint4lWeight.uploadFromHost(&device, &h_eg);
+            defer m_eg.deinit();
+            var m_eu = try qwen4.MetalHint4lWeight.uploadFromHost(&device, &h_eu);
+            defer m_eu.deinit();
+            var m_ed = try qwen4.MetalHint4lWeight.uploadFromHost(&device, &h_ed);
+            defer m_ed.deinit();
+            var m_sgu = try qwen4.metal_weights.StackedHint8Bank.uploadFromHost(&device, &.{ &h_sg, &h_su });
+            defer m_sgu.deinit();
+            var m_sd = try qwen4.MetalHint8Weight.uploadFromHost(&device, &h_sd);
+            defer m_sd.deinit();
+
+            var b_router_w = try device.allocShared(router_w.len * 2);
+            defer b_router_w.deinit();
+            for (router_w, 0..) |v, i| (try b_router_w.asSliceMut(u16))[i] = qwen4.config.f32ToBf16(v);
+            var b_sh_egate = try device.allocShared(sh_egate_w.len * 2);
+            defer b_sh_egate.deinit();
+            for (sh_egate_w, 0..) |v, i| (try b_sh_egate.asSliceMut(u16))[i] = qwen4.config.f32ToBf16(v);
+
+            // Allocate GPU scratch buffers for up to M=128
+            const max_pairs = max_m * top_k;
+            var b_x = try device.allocShared(max_m * d * @sizeOf(f32));
+            defer b_x.deinit();
+            var b_x_rot = try device.allocPrivate(max_m * d * @sizeOf(f32));
+            defer b_x_rot.deinit();
+            var b_x_i8 = try device.allocPrivate(std.mem.alignForward(usize, max_m, 16) * d);
+            defer b_x_i8.deinit();
+            var b_x_sc = try device.allocPrivate((d / 256) * max_m * @sizeOf(f32));
+            defer b_x_sc.deinit();
+            var b_hc_inj = try device.allocShared(max_m * hc_count * @sizeOf(f32));
+            defer b_hc_inj.deinit();
+            var b_hyper = try device.allocShared(max_m * hc_count * d * @sizeOf(f32));
+            defer b_hyper.deinit();
+            var b_rlogits = try device.allocPrivate(max_m * n_exp * @sizeOf(f32));
+            defer b_rlogits.deinit();
+            var b_topk_i = try device.allocPrivate(max_pairs * @sizeOf(u32));
+            defer b_topk_i.deinit();
+            var b_topk_w = try device.allocPrivate(max_pairs * @sizeOf(f32));
+            defer b_topk_w.deinit();
+            var b_sh_gate = try device.allocPrivate(max_m * @sizeOf(f32));
+            defer b_sh_gate.deinit();
+            var b_exp_off = try device.allocPrivate(@as(usize, @max(n_exp + 2, 1 + 8 * top_k)) * @sizeOf(u32));
+            defer b_exp_off.deinit();
+            var b_worklist = try device.allocPrivate(((max_pairs / 32) + n_exp + 1) * 2 * @sizeOf(u32));
+            defer b_worklist.deinit();
+            var b_slots = try device.allocPrivate(@max(max_pairs * @sizeOf(u32), 8 * top_k * @sizeOf(u64)));
+            defer b_slots.deinit();
+            var b_s2s = try device.allocPrivate(max_pairs * @sizeOf(u32));
+            defer b_s2s.deinit();
+            var b_sx_i8 = try device.allocPrivate((max_pairs + 32) * d);
+            defer b_sx_i8.deinit();
+            var b_sx_sc = try device.allocPrivate((d / 256) * (max_pairs + 32) * @sizeOf(f32));
+            defer b_sx_sc.deinit();
+            var b_act = try device.allocPrivate(max_pairs * moe_ff * @sizeOf(f32));
+            defer b_act.deinit();
+            var b_act_rot = try device.allocPrivate(max_pairs * moe_ff * @sizeOf(f32));
+            defer b_act_rot.deinit();
+            var b_sact_i8 = try device.allocPrivate((max_pairs + 32) * moe_ff);
+            defer b_sact_i8.deinit();
+            var b_sact_sc = try device.allocPrivate((moe_ff / 256) * (max_pairs + 32) * @sizeOf(f32));
+            defer b_sact_sc.deinit();
+            var b_sdown = try device.allocPrivate(max_pairs * d * @sizeOf(f16));
+            defer b_sdown.deinit();
+            var b_sh_act = try device.allocPrivate(max_m * sh_ff * @sizeOf(f32));
+            defer b_sh_act.deinit();
+            var b_sh_up = try device.allocPrivate(max_m * sh_ff * @sizeOf(f32));
+            defer b_sh_up.deinit();
+            var b_sh_rot = try device.allocPrivate(max_m * sh_ff * @sizeOf(f32));
+            defer b_sh_rot.deinit();
+            var b_sh_i8 = try device.allocPrivate(std.mem.alignForward(usize, max_m, 16) * sh_ff);
+            defer b_sh_i8.deinit();
+            var b_sh_sc = try device.allocPrivate((sh_ff / 256) * max_m * @sizeOf(f32));
+            defer b_sh_sc.deinit();
+            var b_sh_down = try device.allocPrivate(max_m * d * @sizeOf(f32));
+            defer b_sh_down.deinit();
+
+            const x_host = try b_x.asSliceMut(f32);
+            randF(rand, x_host, 0.5);
+            const hc_inj_host = try b_hc_inj.asSliceMut(f32);
+            for (hc_inj_host) |*v| v.* = 0.7 + rand.float(f32) * 0.6;
+
+            // Compute FP64 CPU reference for all 128 tokens once
+            const cpu_hyper_ref = try allocator.alloc(f32, max_m * hc_count * d);
+            defer allocator.free(cpu_hyper_ref);
+            const g_buf = try allocator.alloc(f32, moe_ff);
+            defer allocator.free(g_buf);
+            const u_buf = try allocator.alloc(f32, moe_ff);
+            defer allocator.free(u_buf);
+            const d_buf = try allocator.alloc(f32, d);
+            defer allocator.free(d_buf);
+            const sg_buf = try allocator.alloc(f32, sh_ff);
+            defer allocator.free(sg_buf);
+            const su_buf = try allocator.alloc(f32, sh_ff);
+            defer allocator.free(su_buf);
+
+            for (0..max_m) |mi| {
+                const xm = x_host[mi * d ..][0..d];
+                const RItem = struct { idx: usize, val: f64 };
+                var r_arr: [n_exp]RItem = undefined;
+                for (0..n_exp) |e| {
+                    var dot: f64 = 0.0;
+                    for (0..d) |j| dot += @as(f64, router_w[e * d + j]) * @as(f64, xm[j]);
+                    r_arr[e] = .{ .idx = e, .val = dot };
+                }
+                std.mem.sort(RItem, &r_arr, {}, struct {
+                    fn gt(_: void, a: RItem, b: RItem) bool {
+                        if (a.val != b.val) return a.val > b.val;
+                        return a.idx < b.idx;
+                    }
+                }.gt);
+                var sum_e: f64 = 0.0;
+                var tw: [top_k]f64 = undefined;
+                for (0..top_k) |k| {
+                    tw[k] = @exp(r_arr[k].val - r_arr[0].val);
+                    sum_e += tw[k];
+                }
+                for (0..top_k) |k| tw[k] /= sum_e;
+
+                var acc: [d]f64 = @splat(0.0);
+                for (0..top_k) |k| {
+                    const e = r_arr[k].idx;
+                    h_eg.matvecExpertF64(e, xm, g_buf);
+                    h_eu.matvecExpertF64(e, xm, u_buf);
+                    for (0..moe_ff) |j| {
+                        const gv: f64 = g_buf[j];
+                        g_buf[j] = @floatCast((gv / (1.0 + @exp(-gv))) * @as(f64, u_buf[j]));
+                    }
+                    h_ed.matvecExpertF64(e, g_buf, d_buf);
+                    for (0..d) |j| acc[j] += tw[k] * @as(f64, d_buf[j]);
+                }
+
+                h_sg.matvecF64(xm, sg_buf);
+                h_su.matvecF64(xm, su_buf);
+                for (0..sh_ff) |j| {
+                    const gv: f64 = sg_buf[j];
+                    sg_buf[j] = @floatCast((gv / (1.0 + @exp(-gv))) * @as(f64, su_buf[j]));
+                }
+                h_sd.matvecF64(sg_buf, d_buf);
+                var sg_dot: f64 = 0.0;
+                for (0..d) |j| sg_dot += @as(f64, sh_egate_w[j]) * @as(f64, xm[j]);
+                const sh_sig = 1.0 / (1.0 + @exp(-sg_dot));
+                for (0..hc_count) |c| {
+                    const iv: f64 = hc_inj_host[mi * hc_count + c];
+                    const dst = cpu_hyper_ref[(mi * hc_count + c) * d ..][0..d];
+                    for (0..d) |j| dst[j] = @floatCast(iv * (acc[j] + sh_sig * @as(f64, d_buf[j])));
+                }
+            }
+
+            const bs = metal.BufferSlice.whole;
+            // Test M = 1, 2, 4, 8 (dedup!) -> cos >= 0.9999
+            for ([_]usize{ 1, 2, 4, 8 }) |m| {
+                const hyp_slice = try b_hyper.asSliceMut(f32);
+                @memset(hyp_slice[0 .. m * hc_count * d], 0.0);
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    try int8_k.encodeRotateHint8B256(&enc, bs(&b_x), bs(&b_x_rot), m, d, qwen4.config.HINT8_SEED);
+                    try q4_k.encodeMoeRouterProjOnly(&enc, bs(&b_x), bs(&b_router_w), bs(&b_sh_egate), bs(&b_rlogits), bs(&b_sh_gate), m, d, n_exp, top_k);
+                    enc.memoryBarrier();
+                    if (m == 1) {
+                        try q4_k.encodeMoeRouterTopkOnly(&enc, bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), 1, d, n_exp, top_k);
+                    } else {
+                        try q4_k.encodeMoeRouterTopkDedupSmallMOnly(&enc, bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_exp_off), bs(&b_slots), m, d, n_exp, top_k);
+                    }
+                    try int8_k.encodeGemvHint8PreRotatedSwiGlu(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), m, sh_ff, d);
+                    enc.memoryBarrier();
+                    if (m == 1) {
+                        try q4_k.encodeMoeGateUpSiluH4l(&enc, bs(&b_x_rot), bs(&b_topk_i), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), 1, d, moe_ff, top_k, n_exp);
+                    } else {
+                        try q4_k.encodeMoeGateUpSiluDedupH4l(&enc, bs(&b_x_rot), bs(&b_exp_off), bs(&b_slots), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), m, d, moe_ff, top_k, n_exp);
+                    }
+                    try int8_k.encodeRotateHint8B256(&enc, bs(&b_sh_act), bs(&b_sh_rot), m, sh_ff, qwen4.config.HINT8_SEED);
+                    enc.memoryBarrier();
+                    try int8_k.encodeRotateHint8B256(&enc, bs(&b_act), bs(&b_act_rot), m * top_k, moe_ff, qwen4.config.HINT8_SEED);
+                    enc.memoryBarrier();
+                    if (m == 1) {
+                        try q4_k.encodeMoeDownInjectH4l(&enc, bs(&b_act_rot), bs(&b_topk_i), bs(&b_topk_w), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sh_rot), bs(&b_sh_gate), m_sd.weightsSlice(), m_sd.scalesSlice(), bs(&b_hc_inj), bs(&b_hyper), d, moe_ff, sh_ff, top_k, n_exp, hc_count);
+                    } else {
+                        try q4_k.encodeMoeDownInjectDedupH4l(&enc, bs(&b_act_rot), bs(&b_exp_off), bs(&b_slots), bs(&b_topk_w), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sh_rot), bs(&b_sh_gate), m_sd.weightsSlice(), m_sd.scalesSlice(), bs(&b_hc_inj), bs(&b_hyper), m, d, moe_ff, sh_ff, top_k, n_exp, hc_count);
+                    }
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_8_moe_smallm");
+
+                const cos_m = cosineSimilarity(cpu_hyper_ref[0 .. m * hc_count * d], hyp_slice[0 .. m * hc_count * d]);
+                if (cos_m < 0.9999) {
+                    std.debug.print("\n[QWEN4-8 DEBUG] standalone M={d} cos={d:.6} diff={d:.6}\n", .{
+                        m, cos_m, maxAbsDiff(cpu_hyper_ref[0 .. m * hc_count * d], hyp_slice[0 .. m * hc_count * d]),
+                    });
+                }
+                try testing.expect(cos_m >= 0.9999);
+            }
+
+            // Test M = 128 W4A8 NAX grouped MoE -> cos >= 0.995
+            if (q4_k.has_nax and int8_k.hasW8A8Nax()) {
+                const hyp_slice = try b_hyper.asSliceMut(f32);
+                @memset(hyp_slice, 0.0);
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    try int8_k.encodeFwhtQuantizeI8B256(&enc, bs(&b_x), bs(&b_x_i8), bs(&b_x_sc), max_m, d, qwen4.config.HINT8_SEED);
+                    try q4_k.encodeMoeRouter(&enc, bs(&b_x), bs(&b_router_w), bs(&b_sh_egate), bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_sh_gate), max_m, d, n_exp, top_k);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeBucketSort(&enc, bs(&b_topk_i), bs(&b_exp_off), bs(&b_slots), bs(&b_s2s), bs(&b_worklist), max_m, n_exp, top_k);
+                    try int8_k.encodeMatmulI8W8A8HadamardB256Stacked4(&enc, bs(&b_x_i8), bs(&b_x_sc), m_sgu.weightsSlice(), m_sgu.scalesSlice(), bs(&b_sh_act), bs(&b_sh_up), null, null, max_m, d, m_sgu.num_slices, m_sgu.slice_rows, m_sgu.scale_elem_offsets, false);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGatherXI8(&enc, bs(&b_x_i8), bs(&b_x_sc), bs(&b_slots), bs(&b_sx_i8), bs(&b_sx_sc), max_m, d, top_k, n_exp);
+                    try int8_k.encodeSiluMulFwhtI8B256(&enc, bs(&b_sh_act), bs(&b_sh_up), bs(&b_sh_i8), bs(&b_sh_sc), max_m, sh_ff, qwen4.config.HINT8_SEED);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedGateUpSiluW4A8Nax(&enc, bs(&b_sx_i8), bs(&b_sx_sc), bs(&b_exp_off), bs(&b_worklist), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
+                    try int8_k.encodeMatmulI8W8A8HadamardB256(&enc, bs(&b_sh_i8), bs(&b_sh_sc), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
+                    enc.memoryBarrier();
+                    try int8_k.encodeFwhtQuantizeI8B256(&enc, bs(&b_act), bs(&b_sact_i8), bs(&b_sact_sc), max_m * top_k, moe_ff, qwen4.config.HINT8_SEED);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedDownW4A8Nax(&enc, bs(&b_sact_i8), bs(&b_sact_sc), bs(&b_exp_off), bs(&b_worklist), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGatherReduceHcInjectF16(&enc, bs(&b_sdown), bs(&b_s2s), bs(&b_topk_w), bs(&b_sh_down), bs(&b_sh_gate), bs(&b_hc_inj), bs(&b_hyper), max_m, d, top_k, hc_count);
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_8_moe_w4a8_nax");
+
+                const cos_nax = cosineSimilarity(cpu_hyper_ref, hyp_slice);
+                if (cos_nax < 0.995) {
+                    std.debug.print("\n[QWEN4-8 DEBUG] W4A8 NAX M=128 cos={d:.6} diff={d:.6}\n", .{ cos_nax, maxAbsDiff(cpu_hyper_ref, hyp_slice) });
+                }
+                try testing.expect(cos_nax >= 0.995);
+            }
+
+            // Test M = 128 non-NAX HINT4L grouped fallback -> cos >= 0.9999
+            {
+                const hyp_slice = try b_hyper.asSliceMut(f32);
+                @memset(hyp_slice, 0.0);
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    try int8_k.encodeRotateHint8B256(&enc, bs(&b_x), bs(&b_x_rot), max_m, d, qwen4.config.HINT8_SEED);
+                    try q4_k.encodeMoeRouter(&enc, bs(&b_x), bs(&b_router_w), bs(&b_sh_egate), bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_sh_gate), max_m, d, n_exp, top_k);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeBucketSort(&enc, bs(&b_topk_i), bs(&b_exp_off), bs(&b_slots), bs(&b_s2s), bs(&b_worklist), max_m, n_exp, top_k);
+                    try int8_k.encodeGemvHint8PreRotatedSwiGlu(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), max_m, sh_ff, d);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedGateUpSiluH4lFallback(&enc, bs(&b_x_rot), bs(&b_exp_off), bs(&b_slots), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
+                    try int8_k.encodeRotateHint8B256(&enc, bs(&b_sh_act), bs(&b_sh_rot), max_m, sh_ff, qwen4.config.HINT8_SEED);
+                    enc.memoryBarrier();
+                    try int8_k.encodeRotateHint8B256(&enc, bs(&b_act), bs(&b_act_rot), max_m * top_k, moe_ff, qwen4.config.HINT8_SEED);
+                    try int8_k.encodeGemvHint8PreRotated(&enc, bs(&b_sh_rot), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGroupedDownH4lFallback(&enc, bs(&b_act_rot), bs(&b_exp_off), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
+                    enc.memoryBarrier();
+                    try q4_k.encodeMoeGatherReduceHcInjectF16(&enc, bs(&b_sdown), bs(&b_s2s), bs(&b_topk_w), bs(&b_sh_down), bs(&b_sh_gate), bs(&b_hc_inj), bs(&b_hyper), max_m, d, top_k, hc_count);
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_8_moe_h4l_fallback");
+
+                const cos_fb = cosineSimilarity(cpu_hyper_ref, hyp_slice);
+                if (cos_fb < 0.9999) {
+                    std.debug.print("\n[QWEN4-8 DEBUG] fallback M=128 cos={d:.6} diff={d:.6}\n", .{ cos_fb, maxAbsDiff(cpu_hyper_ref, hyp_slice) });
+                }
+                try testing.expect(cos_fb >= 0.9999);
+            }
+        }
+
+        // Part D: Full-Session End-to-End Parity for M=1, M=2, M=4, and M=8 verifyDraftTokens
+        {
+            var cfg = try makeTinyQwen4Config(allocator);
+            defer cfg.deinit();
+            var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x8888_414E);
+            defer host.deinit();
+            var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+            defer mw.deinit();
+
+            var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host, 128);
+            defer cpu.deinit();
+            var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 128,
+                .max_prefill_chunk = 32,
+                .max_verify_tokens = 8,
+                .kv_precision = .f32,
+                .use_wy64_prefill = false,
+            });
+            defer gpu.deinit();
+
+            // M=1 decode
+            const cl1 = try cpu.decodeStep(5);
+            const gl1 = try gpu.decodeStep(5);
+            try testing.expect(cosineSimilarity(cl1, gl1) >= 0.9999);
+            try testing.expectEqual(argmaxF32(cl1), argmaxF32(gl1));
+
+            // M=2 verify (specialized dedup_m2_h4l)
+            const d2 = [_]u32{ 11, 22 };
+            try gpu.snapshotState();
+            const vl2 = try gpu.verifyDraftTokens(&d2);
+            for (d2, 0..) |dt, ri| {
+                const cr = try cpu.decodeStep(dt);
+                const gr = vl2[ri * cfg.vocab_size ..][0..cfg.vocab_size];
+                try testing.expect(cosineSimilarity(cr, gr) >= 0.9999);
+                try testing.expectEqual(argmaxF32(cr), argmaxF32(gr));
+            }
+            try gpu.restoreStateTo(d2.len);
+
+            // M=4 verify (general dedup_h4l)
+            const d4 = [_]u32{ 33, 44, 55, 66 };
+            try gpu.snapshotState();
+            const vl4 = try gpu.verifyDraftTokens(&d4);
+            for (d4, 0..) |dt, ri| {
+                const cr = try cpu.decodeStep(dt);
+                const gr = vl4[ri * cfg.vocab_size ..][0..cfg.vocab_size];
+                try testing.expect(cosineSimilarity(cr, gr) >= 0.9999);
+                try testing.expectEqual(argmaxF32(cr), argmaxF32(gr));
+            }
+            try gpu.restoreStateTo(d4.len);
+
+            // M=8 verify (general dedup_h4l + W8A8 NAX narrow dense layers)
+            const d8 = [_]u32{ 7, 14, 21, 28, 35, 42, 49, 56 };
+            try gpu.snapshotState();
+            const vl8 = try gpu.verifyDraftTokens(&d8);
+            for (d8, 0..) |dt, ri| {
+                const cr = try cpu.decodeStep(dt);
+                const gr = vl8[ri * cfg.vocab_size ..][0..cfg.vocab_size];
+                const cos8 = cosineSimilarity(cr, gr);
+                if (cos8 < 0.998) {
+                    std.debug.print("\n[QWEN4-8 DEBUG] full-session M=8[{d}] cos={d:.6} diff={d:.6}\n", .{ ri, cos8, maxAbsDiff(cr, gr) });
+                }
+                try testing.expect(cos8 >= 0.998);
+                try expectArgmaxOrCloseMargin(cr, gr, 0.15);
+            }
+            try gpu.restoreStateTo(d8.len);
+        }
+    }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }

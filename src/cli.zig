@@ -2840,13 +2840,22 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     defer device.deinit();
 
     const t_load0 = metal.profiler.hostTimeNs();
-    var engine = try serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
+    var engine = serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
         .max_context_tokens = effective_max_ctx,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .draft_mode = effective_draft_mode,
         .draft_k = if (opts.draft_mode_explicit) @min(opts.draft_k, @as(usize, 3)) else 1,
-    });
+    }) catch |err| {
+        if (err == error.ObsoleteCheckpointRequiresReconvert) {
+            try out.print(
+                "Error: '{s}' is an obsolete non-HINT4L Qwen4 checkpoint. Re-run `refract convert-qwen4` to build a canonical HINT4L MoE checkpoint.\n",
+                .{opts.model_path},
+            );
+            try out.flush();
+        }
+        return err;
+    };
     defer engine.destroy();
     const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
 
@@ -2916,7 +2925,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
 pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
-    try out.print("Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8_b256) ...\n", .{ opts.source_dir, opts.out_path });
+    try out.print("Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8+hint4l-moe) ...\n", .{ opts.source_dir, opts.out_path });
     try out.flush();
 
     var device = try metal.Device.initDefault();
@@ -2924,7 +2933,7 @@ pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
 
     const report = try qwen4.convertMlxDirToRfrt(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path);
     try out.print(
-        "Done in {d:.2} s: quant=hint8_b256, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, mtp={}, vision={}, mtp_norms_folded={}\n",
+        "Done in {d:.2} s: quant=hint8+hint4l-moe, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, mtp={}, vision={}, mtp_norms_folded={}\n",
         .{
             report.elapsed_ms / 1000.0,
             report.total_tensors,
@@ -2954,7 +2963,16 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
     defer q38_kernels.deinit();
 
-    var weights = try qwen4.Qwen4MetalWeights.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path);
+    var weights = qwen4.Qwen4MetalWeights.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path) catch |err| {
+        if (err == error.ObsoleteCheckpointRequiresReconvert) {
+            try out.print(
+                "Error: '{s}' is an obsolete non-HINT4L Qwen4 checkpoint. Re-run `refract convert-qwen4` to build a canonical HINT4L MoE checkpoint.\n",
+                .{opts.model_path},
+            );
+            try out.flush();
+        }
+        return err;
+    };
     defer weights.deinit();
     const load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
 
