@@ -2562,3 +2562,86 @@ test "QWEN4-12: Part B M=1,2,3,4,5,8 Verify Cliff Fix Parity & Ping-Pong Rollbac
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-13: 2-deep async pipelined multi-chunk prefill parity vs single-chunk (0 leaks)" {
+    const allocator = testing.allocator;
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0xA51C_0013);
+        defer host.deinit();
+        var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw.deinit();
+
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        var single = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 128,
+            .max_prefill_chunk = 64,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer single.deinit();
+
+        var chunked = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 128,
+            .max_prefill_chunk = 8,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer chunked.deinit();
+
+        var sync_chunked = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 128,
+            .max_prefill_chunk = 8,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer sync_chunked.deinit();
+
+        // 36 tokens = 5 chunks (4 async + 1 final sync of len 4 <= 8!) exercising double-buffered tok_bufs + ple_emb_bufs!
+        var prompt: [36]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 5) % cfg.vocab_size);
+
+        const lg_single = try single.prefill(&prompt);
+        const lg_chunked = try chunked.prefill(&prompt);
+
+        // Synchronous chunk-by-chunk reference with identical chunk boundaries (8,8,8,8,4): must be bit-exact!
+        var lg_sync: []const f32 = &.{};
+        var off: usize = 0;
+        while (off < prompt.len) {
+            const take = @min(@as(usize, 8), prompt.len - off);
+            const is_last = (off + take == prompt.len);
+            if (try sync_chunked.prefillChunk(prompt[off .. off + take], is_last)) |lg| {
+                lg_sync = lg;
+            }
+            off += take;
+        }
+
+        try testing.expectEqual(sync_chunked.pos, chunked.pos);
+        try testing.expect(cosineSimilarity(lg_sync, lg_chunked) >= 0.999999);
+        try testing.expect(maxAbsDiff(lg_sync, lg_chunked) <= 1e-5);
+        try testing.expectEqual(argmaxF32(lg_sync), argmaxF32(lg_chunked));
+
+        // Single-chunk W8A8 NAX (36) vs chunked FP32 (8) parity
+        try testing.expectEqual(single.pos, chunked.pos);
+        try testing.expect(cosineSimilarity(lg_single, lg_chunked) >= 0.995);
+
+        // Follow-up decode step must match sync chunked bit-tightly (verifying PLE & GDN state across async chunk boundaries)
+        const d_sync = try sync_chunked.decodeStep(42);
+        const d_chunked = try chunked.decodeStep(42);
+        try testing.expect(cosineSimilarity(d_sync, d_chunked) >= 0.999999);
+        try testing.expect(maxAbsDiff(d_sync, d_chunked) <= 1e-5);
+        try testing.expectEqual(argmaxF32(d_sync), argmaxF32(d_chunked));
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

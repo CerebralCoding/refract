@@ -744,11 +744,13 @@ pub const Qwen4ServeEngine = struct {
             @memcpy(self.logits_scratch, prefill_logits);
         } else if (keep_dflash2_synced) {
             const df = df_opt.?;
+            try sess.ensureQsaCapacity(sess.pos + uncached.len);
+            errdefer sess.waitInFlightPrefill() catch {};
             const df_win_start: usize = if (uncached.len > df.ring_cap) uncached.len - df.ring_cap else 0;
             var off: usize = 0;
             var ple_preloaded = false;
             // Skip DFlash-2 tap copies for early tokens strictly outside `sliding_window` (`ring_cap`),
-            // while overlapping PLE Engram CPU lookups with GPU across EVERY chunk (including tapped chunks!).
+            // asynchronously pipelining non-window chunks while overlapping PLE Engram CPU lookups!
             while (off < uncached.len) {
                 const in_window = (off >= df_win_start);
                 if (!in_window and taps_enabled) {
@@ -768,22 +770,32 @@ pub const Qwen4ServeEngine = struct {
                     break :blk uncached[next_off .. next_off + next_take];
                 } else null;
 
-                const lg_opt = try sess.prefillChunkOverlapped(
-                    uncached[off..next_off],
-                    is_last,
-                    ple_preloaded,
-                    next_tokens,
-                );
-                ple_preloaded = (next_tokens != null);
-
-                if (in_window) {
-                    const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
-                    try df.ingestTargetContextGpu(tap_range, take, false);
-                } else {
+                if (!in_window and !is_last) {
+                    try sess.prefillChunkAsync(
+                        uncached[off..next_off],
+                        ple_preloaded,
+                        next_tokens,
+                    );
+                    ple_preloaded = (next_tokens != null);
                     df.advanceContextLen(take);
-                }
-                if (is_last) {
-                    @memcpy(self.logits_scratch, lg_opt.?);
+                } else {
+                    const lg_opt = try sess.prefillChunkOverlapped(
+                        uncached[off..next_off],
+                        is_last,
+                        ple_preloaded,
+                        next_tokens,
+                    );
+                    ple_preloaded = (next_tokens != null);
+
+                    if (in_window) {
+                        const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                        try df.ingestTargetContextGpu(tap_range, take, false);
+                    } else {
+                        df.advanceContextLen(take);
+                    }
+                    if (is_last) {
+                        @memcpy(self.logits_scratch, lg_opt.?);
+                    }
                 }
                 off = next_off;
             }

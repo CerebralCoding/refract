@@ -429,7 +429,9 @@ pub const Qwen4MetalSession = struct {
 
     // Scratch buffers sized for `max_batch = @max(max_prefill_chunk, max_verify_tokens)`
     max_batch: usize,
-    tok_buf: Buffer, // [max_batch] u32 shared
+    tok_bufs: [2]Buffer, // double-buffered [max_batch] u32 shared for async pipelined prefill
+    tok_buf_idx: u1 = 0,
+    in_flight_prefill_cmd: ?metal.CommandBuffer = null,
     hyper_buf: Buffer, // [max_batch, hc_dim] f32
     hc_normed: Buffer, // [max_batch, hc_dim] f32
     hc_down: Buffer, // [max_batch, hc_lowrank + hc_count] f32
@@ -581,8 +583,11 @@ pub const Qwen4MetalSession = struct {
         var final_hyper_f32 = try device.allocPrivate(hc_dim * @sizeOf(f32));
         errdefer final_hyper_f32.deinit();
 
-        var tok_buf = try device.allocShared(max_batch * @sizeOf(u32));
-        errdefer tok_buf.deinit();
+        var tok_buf0 = try device.allocShared(max_batch * @sizeOf(u32));
+        errdefer tok_buf0.deinit();
+        var tok_buf1 = try device.allocShared(max_batch * @sizeOf(u32));
+        errdefer tok_buf1.deinit();
+        const tok_bufs: [2]Buffer = .{ tok_buf0, tok_buf1 };
         var hyper_buf = try device.allocPrivate(max_batch * hc_dim * @sizeOf(f32));
         errdefer hyper_buf.deinit();
         var hc_normed = try device.allocPrivate(max_batch * hc_dim * @sizeOf(f32));
@@ -792,7 +797,7 @@ pub const Qwen4MetalSession = struct {
             .ple_conv_state = ple_conv_state,
             .final_hyper_f32 = final_hyper_f32,
             .max_batch = max_batch,
-            .tok_buf = tok_buf,
+            .tok_bufs = tok_bufs,
             .hyper_buf = hyper_buf,
             .hc_normed = hc_normed,
             .hc_down = hc_down,
@@ -861,6 +866,7 @@ pub const Qwen4MetalSession = struct {
     }
 
     pub fn deinit(self: *Qwen4MetalSession) void {
+        self.waitInFlightPrefill() catch {};
         if (self.tap_hidden_buf) |*b| b.deinit();
         for (&self.prefix_ckpts) |*slot| {
             if (slot.*) |*ck| ck.deinit(self.allocator);
@@ -936,7 +942,8 @@ pub const Qwen4MetalSession = struct {
         self.hc_down.deinit();
         self.hc_normed.deinit();
         self.hyper_buf.deinit();
-        self.tok_buf.deinit();
+        self.tok_bufs[1].deinit();
+        self.tok_bufs[0].deinit();
         self.final_hyper_f32.deinit();
         if (self.ple_conv_state) |*arr| {
             arr[1].deinit();
@@ -968,11 +975,28 @@ pub const Qwen4MetalSession = struct {
         return null;
     }
 
+    inline fn curTokBuf(self: *Qwen4MetalSession) *Buffer {
+        return &self.tok_bufs[self.tok_buf_idx];
+    }
+
+    /// Waits for any in-flight asynchronously submitted prefill command buffer to complete.
+    pub fn waitInFlightPrefill(self: *Qwen4MetalSession) MetalError!void {
+        if (self.in_flight_prefill_cmd) |*prev| {
+            defer {
+                prev.deinit();
+                self.in_flight_prefill_cmd = null;
+            }
+            _ = try prev.wait(null, "qwen4_prefill_async");
+        }
+    }
+
     pub fn reset(self: *Qwen4MetalSession) MetalError!void {
+        try self.waitInFlightPrefill();
         self.pos = 0;
         self.mrope_pos_offset = 0;
         self.ple_active = 0;
         self.ple_emb_idx = 0;
+        self.tok_buf_idx = 0;
         self.tap_last_rows = 0;
         self.pending_commit_replay = null;
         @memset(&self.ple_prev, self.weights.config.eos_token_id);
@@ -1095,14 +1119,41 @@ pub const Qwen4MetalSession = struct {
             ple_preloaded,
             next_ple_tokens,
             .none,
+            false,
         );
         if (!compute_logits) return null;
         return (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size];
     }
 
+    /// Submits a non-final, non-tapped prefill chunk asynchronously (2-deep double-buffered
+    /// pipeline) so the next chunk's PLE lookup & CB encoding overlap with GPU execution and
+    /// consecutive chunks execute back-to-back with zero CPU-GPU sync bubbles.
+    pub fn prefillChunkAsync(
+        self: *Qwen4MetalSession,
+        tokens: []const u32,
+        ple_preloaded: bool,
+        next_ple_tokens: ?[]const u32,
+    ) !void {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (tokens.len > self.max_batch) return error.ContextLengthExceeded;
+        try self.ensureQsaCapacity(self.pos + tokens.len);
+        try self.runChunkInternal(
+            tokens,
+            false,
+            false,
+            null,
+            null,
+            ple_preloaded,
+            next_ple_tokens,
+            .none,
+            true,
+        );
+    }
+
     pub fn prefill(self: *Qwen4MetalSession, tokens: []const u32) ![]const f32 {
         if (tokens.len == 0) return error.EmptyPrompt;
         try self.ensureQsaCapacity(self.pos + tokens.len);
+        errdefer self.waitInFlightPrefill() catch {};
 
         var off: usize = 0;
         var ple_preloaded = false;
@@ -1114,7 +1165,7 @@ pub const Qwen4MetalSession = struct {
                 tokens[next_off .. next_off + @min(self.scfg.max_prefill_chunk, tokens.len - next_off)]
             else
                 null;
-            try self.runChunkInternal(tokens[off..next_off], is_last, false, null, null, ple_preloaded, next_tokens, .none);
+            try self.runChunkInternal(tokens[off..next_off], is_last, false, null, null, ple_preloaded, next_tokens, .none, !is_last);
             ple_preloaded = (next_tokens != null);
             off = next_off;
         }
@@ -1163,9 +1214,10 @@ pub const Qwen4MetalSession = struct {
 
     /// Grows all QSA KV caches, indexer caches, and `idx_scores_buf` on demand up to `scfg.max_seq`
     /// (up to 1M tokens) while preserving all active tokens and saved prefix checkpoints bit-for-bit.
-    fn ensureQsaCapacity(self: *Qwen4MetalSession, needed_seq: usize) !void {
+    pub fn ensureQsaCapacity(self: *Qwen4MetalSession, needed_seq: usize) !void {
         if (needed_seq > self.scfg.max_seq) return error.ContextLengthExceeded;
         if (needed_seq <= self.kv_cap) return;
+        try self.waitInFlightPrefill();
 
         const cfg = &self.weights.config;
         const max_padded = ((self.scfg.max_seq + 31) / 32) * 32;
@@ -1294,6 +1346,7 @@ pub const Qwen4MetalSession = struct {
             0;
         var off: usize = 0;
         var ple_preloaded = false;
+        errdefer self.waitInFlightPrefill() catch {};
         while (off < expanded.tokens.len) {
             const chunk_len = @min(self.scfg.max_prefill_chunk, expanded.tokens.len - off);
             const next_off = off + chunk_len;
@@ -1307,7 +1360,8 @@ pub const Qwen4MetalSession = struct {
                 .img_embeds = BufferSlice.whole(embeds_buf),
                 .pos_thw = BufferSlice.at(pos_buf, @as(u64, off) * 3 * @sizeOf(u32)),
             };
-            try self.runChunkInternal(expanded.tokens[off..next_off], is_last, false, null, mm_spec, ple_preloaded, next_tokens, .none);
+            const async_mm = !is_last and (df_opt == null or next_off <= df_win_start);
+            try self.runChunkInternal(expanded.tokens[off..next_off], is_last, false, null, mm_spec, ple_preloaded, next_tokens, .none, async_mm);
             if (df_opt) |df| {
                 if (next_off <= df_win_start) {
                     df.advanceContextLen(chunk_len);
@@ -1333,7 +1387,7 @@ pub const Qwen4MetalSession = struct {
     pub fn decodeStep(self: *Qwen4MetalSession, token_id: u32) ![]const f32 {
         if (self.pos + 1 > self.scfg.max_seq) return error.ContextLengthExceeded;
         const tok = [_]u32{token_id};
-        try self.runChunkInternal(&tok, true, false, null, null, false, null, .none);
+        try self.runChunkInternal(&tok, true, false, null, null, false, null, .none, false);
         return (try self.logits_buf.asSliceConst(f32))[0..self.weights.config.vocab_size];
     }
 
@@ -1341,13 +1395,15 @@ pub const Qwen4MetalSession = struct {
     /// so the CPU reads 4 bytes instead of scanning a 1 MB logit vector!
     pub fn decodeStepGreedy(self: *Qwen4MetalSession, token_id: u32) !u32 {
         if (self.pos + 1 > self.scfg.max_seq) return error.ContextLengthExceeded;
+        try self.waitInFlightPrefill();
         const cfg = &self.weights.config;
         const lm = &(self.weights.lm_head orelse return error.InvalidConfig);
         try self.ensureQsaCapacity(self.pos + 1);
         const d = cfg.hidden_size;
         const hc = cfg.hc_count;
 
-        const tok_dst = try self.tok_buf.asSliceMut(u32);
+        const tok_buf = self.curTokBuf();
+        const tok_dst = try tok_buf.asSliceMut(u32);
         tok_dst[0] = token_id;
         if (cfg.has_ple) {
             const hist_len = cfg.ngram_size - 1;
@@ -1369,7 +1425,7 @@ pub const Qwen4MetalSession = struct {
             try self.encodePendingReplayCompute(&enc);
             try self.qwen4_kernels.encodeEmbedTile(
                 &enc,
-                BufferSlice.whole(&self.tok_buf),
+                BufferSlice.whole(tok_buf),
                 BufferSlice.whole(&self.weights.embed_tokens.weight),
                 BufferSlice.whole(&self.weights.embed_tokens.scales),
                 BufferSlice.whole(&self.weights.embed_tokens.biases),
@@ -1414,7 +1470,7 @@ pub const Qwen4MetalSession = struct {
                 try self.encodePendingReplayCompute(&enc);
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
-                    BufferSlice.whole(&self.tok_buf),
+                    BufferSlice.whole(tok_buf),
                     BufferSlice.whole(&self.weights.embed_tokens.weight),
                     BufferSlice.whole(&self.weights.embed_tokens.scales),
                     BufferSlice.whole(&self.weights.embed_tokens.biases),
@@ -1523,7 +1579,7 @@ pub const Qwen4MetalSession = struct {
 
     pub fn verifyDraftTokens(self: *Qwen4MetalSession, tokens: []const u32) ![]const f32 {
         const snap = try self.prepareVerifyPingPong(tokens);
-        try self.runChunkInternal(tokens, true, true, snap, null, false, null, .none);
+        try self.runChunkInternal(tokens, true, true, snap, null, false, null, .none, false);
         snap.last_verify_m = tokens.len;
         const total = tokens.len * self.weights.config.vocab_size;
         return (try self.verify_logits_buf.?.asSliceConst(f32))[0..total];
@@ -1533,7 +1589,7 @@ pub const Qwen4MetalSession = struct {
     /// so CPU reads `M * 4 <= 32` bytes instead of scanning up to 8 MB of FP32 logits!
     pub fn verifyDraftTokensGreedy(self: *Qwen4MetalSession, tokens: []const u32) ![]const u32 {
         const snap = try self.prepareVerifyPingPong(tokens);
-        try self.runChunkInternal(tokens, true, true, snap, null, false, null, .argmax);
+        try self.runChunkInternal(tokens, true, true, snap, null, false, null, .argmax, false);
         snap.last_verify_m = tokens.len;
         return (try self.argmax_buf.asSliceConst(u32))[0..tokens.len];
     }
@@ -1581,7 +1637,7 @@ pub const Qwen4MetalSession = struct {
             post_op.topk.freq_penalty = pen.freq_penalty;
         }
 
-        try self.runChunkInternal(tokens, true, true, snap, null, false, null, post_op);
+        try self.runChunkInternal(tokens, true, true, snap, null, false, null, post_op, false);
         snap.last_verify_m = tokens.len;
         const m = tokens.len;
         const total = m * self.weights.config.vocab_size;
@@ -1758,6 +1814,7 @@ pub const Qwen4MetalSession = struct {
     /// Automatically invoked before prefix-cache checkpoints; normal forward/verify
     /// steps fuse the replay directly at the start of their own CommandBuffer (zero extra sync!).
     pub fn flushPendingReplay(self: *Qwen4MetalSession) !void {
+        try self.waitInFlightPrefill();
         if (self.pending_commit_replay == null) return;
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
@@ -1806,6 +1863,7 @@ pub const Qwen4MetalSession = struct {
     }
 
     pub fn restorePrefixCheckpoint(self: *Qwen4MetalSession, slot: usize) !void {
+        try self.waitInFlightPrefill();
         if (slot >= MAX_PREFIX_CHECKPOINTS) return error.InvalidConfig;
         const ck = &(self.prefix_ckpts[slot] orelse return error.InvalidConfig);
         if (!ck.valid) return error.InvalidConfig;
@@ -1850,6 +1908,7 @@ pub const Qwen4MetalSession = struct {
         ple_preloaded: bool,
         next_ple_tokens: ?[]const u32,
         post_op: PostVerifyOp,
+        async_submit: bool,
     ) !void {
         const cfg = &self.weights.config;
         const seq_len = tokens.len;
@@ -1877,7 +1936,8 @@ pub const Qwen4MetalSession = struct {
             (verify_mode == .none) and
             !all_logits;
 
-        const tok_dst = try self.tok_buf.asSliceMut(u32);
+        const tok_buf = self.curTokBuf();
+        const tok_dst = try tok_buf.asSliceMut(u32);
         @memcpy(tok_dst[0..seq_len], tokens);
 
         if (cfg.has_ple and !ple_preloaded) {
@@ -1899,7 +1959,7 @@ pub const Qwen4MetalSession = struct {
         // 2-CB CPU-GPU encoding overlap for small-M decode & verify (`split_layer = 6`):
         // commits deferred replay + embed + Layers 0..5 immediately so GPU begins running while
         // CPU finishes encoding Layers 6..39 + hc_mixer + lm_head + GPU argmax/top-K!
-        const split_layer: usize = if (cfg.num_hidden_layers > 6 and seq_len <= 8 and next_ple_tokens == null)
+        const split_layer: usize = if (cfg.num_hidden_layers > 6 and seq_len <= 8 and next_ple_tokens == null and !async_submit)
             6
         else
             0;
@@ -1915,7 +1975,7 @@ pub const Qwen4MetalSession = struct {
             if (mm_opt) |mm| {
                 try self.qwen4_kernels.encodeEmbedTileMultimodal(
                     &enc,
-                    BufferSlice.whole(&self.tok_buf),
+                    BufferSlice.whole(tok_buf),
                     mm.img_slots,
                     mm.img_embeds,
                     BufferSlice.whole(&self.weights.embed_tokens.weight),
@@ -1929,7 +1989,7 @@ pub const Qwen4MetalSession = struct {
             } else {
                 try self.qwen4_kernels.encodeEmbedTile(
                     &enc,
-                    BufferSlice.whole(&self.tok_buf),
+                    BufferSlice.whole(tok_buf),
                     BufferSlice.whole(&self.weights.embed_tokens.weight),
                     BufferSlice.whole(&self.weights.embed_tokens.scales),
                     BufferSlice.whole(&self.weights.embed_tokens.biases),
@@ -1965,7 +2025,8 @@ pub const Qwen4MetalSession = struct {
         }
 
         var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
+        var cmd_owned = true;
+        defer if (cmd_owned) cmd.deinit();
 
         {
             var enc = try cmd.beginComputeEncoderConcurrent();
@@ -1979,7 +2040,7 @@ pub const Qwen4MetalSession = struct {
                     if (mm_opt) |mm| {
                         try self.qwen4_kernels.encodeEmbedTileMultimodalF16(
                             &enc,
-                            BufferSlice.whole(&self.tok_buf),
+                            BufferSlice.whole(tok_buf),
                             mm.img_slots,
                             mm.img_embeds,
                             BufferSlice.whole(&self.weights.embed_tokens.weight),
@@ -1993,7 +2054,7 @@ pub const Qwen4MetalSession = struct {
                     } else {
                         try self.qwen4_kernels.encodeEmbedTileF16(
                             &enc,
-                            BufferSlice.whole(&self.tok_buf),
+                            BufferSlice.whole(tok_buf),
                             BufferSlice.whole(&self.weights.embed_tokens.weight),
                             BufferSlice.whole(&self.weights.embed_tokens.scales),
                             BufferSlice.whole(&self.weights.embed_tokens.biases),
@@ -2006,7 +2067,7 @@ pub const Qwen4MetalSession = struct {
                 } else if (mm_opt) |mm| {
                     try self.qwen4_kernels.encodeEmbedTileMultimodal(
                         &enc,
-                        BufferSlice.whole(&self.tok_buf),
+                        BufferSlice.whole(tok_buf),
                         mm.img_slots,
                         mm.img_embeds,
                         BufferSlice.whole(&self.weights.embed_tokens.weight),
@@ -2020,7 +2081,7 @@ pub const Qwen4MetalSession = struct {
                 } else {
                     try self.qwen4_kernels.encodeEmbedTile(
                         &enc,
-                        BufferSlice.whole(&self.tok_buf),
+                        BufferSlice.whole(tok_buf),
                         BufferSlice.whole(&self.weights.embed_tokens.weight),
                         BufferSlice.whole(&self.weights.embed_tokens.scales),
                         BufferSlice.whole(&self.weights.embed_tokens.biases),
@@ -2137,8 +2198,13 @@ pub const Qwen4MetalSession = struct {
             enc.end();
         }
 
-        // Async double-buffered Engram CPU/GPU overlap: commit GPU chunk now, prefetch next chunk's Engram rows on CPU!
+        // 2-deep async pipelined prefill + double-buffered Engram CPU/GPU overlap:
+        // 1. Commit `cmd` immediately so GPU rolls straight from `prev` -> `cmd` with 0 ms bubble.
+        // 2. Wait for `prev` (if any) so the alternate `(tok_buf, ple_emb)` slot is guaranteed free.
+        // 3. Prefetch next chunk's PLE Engram rows on CPU into `altPleEmb()` while GPU runs `cmd`.
+        // 4. For `async_submit`, keep `cmd` in flight and flip double-buffer slots immediately!
         try cmd.commit();
+        try self.waitInFlightPrefill();
         if (cfg.has_ple) {
             if (next_ple_tokens) |ntoks| {
                 const hist_len = cfg.ngram_size - 1;
@@ -2147,7 +2213,13 @@ pub const Qwen4MetalSession = struct {
                 self.ple_emb_idx ^= 1;
             }
         }
-        _ = try cmd.wait(null, if (seq_len == 1) "qwen4_decode" else "qwen4_prefill");
+        if (async_submit) {
+            self.in_flight_prefill_cmd = cmd;
+            cmd_owned = false;
+            self.tok_buf_idx ^= 1;
+        } else {
+            _ = try cmd.wait(null, if (seq_len == 1) "qwen4_decode" else "qwen4_prefill");
+        }
         self.tap_last_rows = if (self.num_tap_layers > 0) seq_len else 0;
         self.pos += seq_len;
     }

@@ -3324,6 +3324,8 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         );
     } else if (cascade_active) {
         const df = &df_sess.?;
+        try sess.ensureQsaCapacity(sess.pos + effective_prompt.len);
+        errdefer sess.waitInFlightPrefill() catch {};
         const df_win_start: usize = if (effective_prompt.len > df.ring_cap) effective_prompt.len - df.ring_cap else 0;
         var off: usize = 0;
         var ple_preloaded = false;
@@ -3345,20 +3347,30 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 const next_take = @min(sess.scfg.max_prefill_chunk, next_lim - next_off);
                 break :blk effective_prompt[next_off .. next_off + next_take];
             } else null;
-            const lg_opt = try sess.prefillChunkOverlapped(
-                effective_prompt[off..next_off],
-                is_last,
-                ple_preloaded,
-                next_tokens,
-            );
-            ple_preloaded = (next_tokens != null);
-            if (in_window) {
-                const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
-                try df.ingestTargetContextGpu(tap_range, take, false);
-            } else {
+            if (!in_window and !is_last) {
+                try sess.prefillChunkAsync(
+                    effective_prompt[off..next_off],
+                    ple_preloaded,
+                    next_tokens,
+                );
+                ple_preloaded = (next_tokens != null);
                 df.advanceContextLen(take);
+            } else {
+                const lg_opt = try sess.prefillChunkOverlapped(
+                    effective_prompt[off..next_off],
+                    is_last,
+                    ple_preloaded,
+                    next_tokens,
+                );
+                ple_preloaded = (next_tokens != null);
+                if (in_window) {
+                    const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                    try df.ingestTargetContextGpu(tap_range, take, false);
+                } else {
+                    df.advanceContextLen(take);
+                }
+                if (is_last) pre_lg = lg_opt.?;
             }
-            if (is_last) pre_lg = lg_opt.?;
             off = next_off;
         }
     } else {

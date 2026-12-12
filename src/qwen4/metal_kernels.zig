@@ -2095,7 +2095,7 @@ pub const Qwen4KernelLib = struct {
         try enc.dispatchThreadgroups(
             &self.gdn_conv_step_m1_hd128,
             .{ @intCast(num_v_heads), 1, 1 },
-            .{ 128, 1, 1 },
+            .{ 512, 1, 1 },
             &.{
                 qkv_in.binding(0),
                 conv_w.binding(1),
