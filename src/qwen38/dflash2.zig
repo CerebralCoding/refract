@@ -105,6 +105,48 @@ pub const DFlash2Config = struct {
         return 6 + 15 * self.num_hidden_layers;
     }
 
+    pub fn expectedQ4RfrtTensorCount(self: DFlash2Config) usize {
+        // 1 config.json + 2 global norms + 4 global (i8 + scales) + L * (6 f32 + 9 * 2 i8/scales)
+        return 11 + 24 * self.num_hidden_layers;
+    }
+
+    pub fn toConfigJson(self: *const DFlash2Config, allocator: std.mem.Allocator) (DFlash2Error || std.mem.Allocator.Error)![]u8 {
+        try self.validate();
+        var ids_buf: [128]u8 = undefined;
+        var ids_len: usize = 0;
+        for (self.targetLayers(), 0..) |tid, i| {
+            const piece = if (i == 0)
+                std.fmt.bufPrint(ids_buf[ids_len..], "{d}", .{tid}) catch return error.InvalidConfig
+            else
+                std.fmt.bufPrint(ids_buf[ids_len..], ",{d}", .{tid}) catch return error.InvalidConfig;
+            ids_len += piece.len;
+        }
+        return try std.fmt.allocPrint(
+            allocator,
+            "{{\"vocab_size\":{d},\"hidden_size\":{d},\"intermediate_size\":{d},\"num_hidden_layers\":{d},\"num_attention_heads\":{d},\"num_key_value_heads\":{d},\"head_dim\":{d},\"rms_norm_eps\":{e},\"rope_theta\":{e},\"sliding_window\":{d},\"num_target_layers\":{d},\"dflash_config\":{{\"block_size\":{d},\"conv_group_size\":{d},\"conv_kernel_size\":{d},\"mask_token_id\":{d},\"selector_rank\":{d},\"selector_top_k\":{d},\"target_layer_ids\":[{s}]}}}}",
+            .{
+                self.vocab_size,
+                self.hidden_size,
+                self.intermediate_size,
+                self.num_hidden_layers,
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                self.rms_norm_eps,
+                self.rope_theta,
+                self.sliding_window,
+                self.num_target_layers,
+                self.block_size,
+                self.conv_group_size,
+                self.conv_kernel_size,
+                self.mask_token_id,
+                self.selector_rank,
+                self.selector_top_k,
+                ids_buf[0..ids_len],
+            },
+        );
+    }
+
     pub fn validate(self: DFlash2Config) DFlash2Error!void {
         if (self.vocab_size == 0 or self.hidden_size == 0 or self.intermediate_size == 0) return error.InvalidConfig;
         if (self.num_hidden_layers == 0) return error.InvalidConfig;
@@ -1677,7 +1719,251 @@ pub const DFlash2MetalWeights = struct {
             .total_params = total_params,
         };
     }
+
+    /// Loads pre-quantized per-row INT8 DFlash-2 drafter weights (`dflash2.*` + `dflash2.config.json`)
+    /// directly from an open Qwen4 `.rfrt` file (`Q4RfrtFile`) with zero load-time quantization!
+    pub fn loadFromQ4Rfrt(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        rfrt: anytype,
+        mode: StorageMode,
+    ) !DFlash2MetalWeights {
+        if (!rfrt.header.hasDFlash2()) return error.InvalidConfig;
+
+        const cfg_entry = try rfrt.require("dflash2.config.json");
+        if (cfg_entry.dtype != .u8 or cfg_entry.rank != 1 or cfg_entry.byte_len == 0 or cfg_entry.byte_len > 4 * 1024 * 1024) {
+            return error.InvalidConfig;
+        }
+        const cfg_bytes = try allocator.alloc(u8, @intCast(cfg_entry.byte_len));
+        defer allocator.free(cfg_bytes);
+        try rfrt.readEntryInto(cfg_entry, cfg_bytes);
+        const cfg = try DFlash2Config.parseFromConfigJson(allocator, cfg_bytes);
+
+        var drafter_tensors: usize = 0;
+        var total_params: usize = 0;
+        for (rfrt.entries) |*e| {
+            if (std.mem.startsWith(u8, e.name(), "dflash2.")) {
+                drafter_tensors += 1;
+                if (e.dtype != .u8 and !std.mem.endsWith(u8, e.name(), ".scales")) {
+                    var elems: usize = 1;
+                    for (0..e.rank) |ri| elems *= e.dims[ri];
+                    total_params += elems;
+                }
+            }
+        }
+        if (drafter_tensors != cfg.expectedQ4RfrtTensorCount()) return error.TensorCountMismatch;
+
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const q_dim = cfg.qDim();
+        const kv_dim = cfg.kvDim();
+        const hd = cfg.head_dim;
+        const r = cfg.selector_rank;
+        const cproj = cfg.convProjOutDim();
+
+        var fc = try readQ4LinearI8(allocator, device, rfrt, "dflash2.fc.weight", d, cfg.fcInDim(), mode);
+        errdefer fc.deinit();
+        var hidden_norm = try readQ4F321d(allocator, device, rfrt, "dflash2.hidden_norm.weight", d, mode);
+        errdefer hidden_norm.deinit();
+        var norm = try readQ4F321d(allocator, device, rfrt, "dflash2.norm.weight", d, mode);
+        errdefer norm.deinit();
+        var selector_hidden_proj = try readQ4LinearI8(
+            allocator,
+            device,
+            rfrt,
+            "dflash2.candidate_selector.hidden_projection.weight",
+            r,
+            d,
+            mode,
+        );
+        errdefer selector_hidden_proj.deinit();
+        var pred_cb = try readQ4CodebookI8(allocator, rfrt, "dflash2.candidate_selector.predecessor_codebook", cfg.vocab_size, r);
+        errdefer pred_cb.deinit(allocator);
+        var succ_cb = try readQ4CodebookI8(allocator, rfrt, "dflash2.candidate_selector.successor_codebook", cfg.vocab_size, r);
+        errdefer succ_cb.deinit(allocator);
+
+        const layers = try allocator.alloc(DFlash2LayerMetalWeights, cfg.num_hidden_layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*lw| lw.deinit();
+            allocator.free(layers);
+        }
+
+        var name_buf: [128]u8 = undefined;
+        for (0..cfg.num_hidden_layers) |li| {
+            var input_ln = try readQ4F321d(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.input_layernorm.weight", .{li}), d, mode);
+            errdefer input_ln.deinit();
+            var post_ln = try readQ4F321d(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.post_attention_layernorm.weight", .{li}), d, mode);
+            errdefer post_ln.deinit();
+            var attn_cb = try readQ4ConvBase3d(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.attention_conv.base_kernel", .{li}), d, mode);
+            errdefer attn_cb.deinit();
+            var attn_cp = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.attention_conv.kernel_projection.weight", .{li}), cproj, d, mode);
+            errdefer attn_cp.deinit();
+            var q_p = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.q_proj.weight", .{li}), q_dim, d, mode);
+            errdefer q_p.deinit();
+            var k_p = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.k_proj.weight", .{li}), kv_dim, d, mode);
+            errdefer k_p.deinit();
+            var v_p = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.v_proj.weight", .{li}), kv_dim, d, mode);
+            errdefer v_p.deinit();
+            var o_p = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.o_proj.weight", .{li}), d, q_dim, mode);
+            errdefer o_p.deinit();
+            var q_n = try readQ4F321d(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.q_norm.weight", .{li}), hd, mode);
+            errdefer q_n.deinit();
+            var k_n = try readQ4F321d(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.self_attn.k_norm.weight", .{li}), hd, mode);
+            errdefer k_n.deinit();
+            var mlp_cb = try readQ4ConvBase3d(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.mlp_conv.base_kernel", .{li}), d, mode);
+            errdefer mlp_cb.deinit();
+            var mlp_cp = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.mlp_conv.kernel_projection.weight", .{li}), cproj, d, mode);
+            errdefer mlp_cp.deinit();
+            var gate_p = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.mlp.gate_proj.weight", .{li}), ff, d, mode);
+            errdefer gate_p.deinit();
+            var up_p = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.mlp.up_proj.weight", .{li}), ff, d, mode);
+            errdefer up_p.deinit();
+            const down_p = try readQ4LinearI8(allocator, device, rfrt, fmtName(&name_buf, "dflash2.layers.{d}.mlp.down_proj.weight", .{li}), d, ff, mode);
+
+            layers[li] = .{
+                .input_layernorm = input_ln,
+                .post_attention_layernorm = post_ln,
+                .attn_conv_base = attn_cb,
+                .attn_conv_proj = attn_cp,
+                .q_proj = q_p,
+                .k_proj = k_p,
+                .v_proj = v_p,
+                .o_proj = o_p,
+                .q_norm = q_n,
+                .k_norm = k_n,
+                .mlp_conv_base = mlp_cb,
+                .mlp_conv_proj = mlp_cp,
+                .gate_proj = gate_p,
+                .up_proj = up_p,
+                .down_proj = down_p,
+            };
+            built += 1;
+        }
+
+        return .{
+            .allocator = allocator,
+            .config = cfg,
+            .precision = .i8,
+            .fc = fc,
+            .hidden_norm = hidden_norm,
+            .norm = norm,
+            .selector_hidden_proj = selector_hidden_proj,
+            .predecessor_codebook = pred_cb,
+            .successor_codebook = succ_cb,
+            .layers = layers,
+            .loaded_tensor_count = drafter_tensors,
+            .total_params = total_params,
+        };
+    }
 };
+
+/// Quantizes `rows x cols` FP32 values into symmetric per-row INT8 (`[-127, 127]`) + FP32 row scales.
+pub fn quantizeRowsToI8(src: []const f32, rows: usize, cols: usize, q_dst: []i8, scales_dst: []f32) void {
+    std.debug.assert(src.len == rows * cols and q_dst.len == rows * cols and scales_dst.len == rows);
+    for (0..rows) |ri| {
+        const row_src = src[ri * cols ..][0..cols];
+        const row_dst = q_dst[ri * cols ..][0..cols];
+        var amax: f32 = 0.0;
+        for (row_src) |v| {
+            const av = @abs(v);
+            if (av > amax) amax = av;
+        }
+        const scale: f32 = amax / 127.0;
+        const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+        scales_dst[ri] = scale;
+        for (row_src, 0..) |v, ci| {
+            const scaled = std.math.clamp(v * inv, -127.0, 127.0);
+            row_dst[ci] = @intFromFloat(@round(scaled));
+        }
+    }
+}
+
+fn readQ4F321d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    rfrt: anytype,
+    name: []const u8,
+    expected_len: usize,
+    mode: StorageMode,
+) !Buffer {
+    const e = try rfrt.require(name);
+    if (e.dtype != .f32) return error.TensorDTypeMismatch;
+    if (e.rank != 1 or e.dims[0] != expected_len) return error.TensorShapeMismatch;
+    const data = try allocator.alloc(f32, expected_len);
+    defer allocator.free(data);
+    try rfrt.readEntryInto(e, std.mem.sliceAsBytes(data));
+    return try gdn_metal.uploadF32Buffer(device, data, mode);
+}
+
+fn readQ4ConvBase3d(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    rfrt: anytype,
+    name: []const u8,
+    d: usize,
+    mode: StorageMode,
+) !Buffer {
+    const e = try rfrt.require(name);
+    if (e.dtype != .f32) return error.TensorDTypeMismatch;
+    if (e.rank != 3 or e.dims[0] != 2 or e.dims[1] != 2 or e.dims[2] != d) return error.TensorShapeMismatch;
+    const data = try allocator.alloc(f32, 4 * d);
+    defer allocator.free(data);
+    try rfrt.readEntryInto(e, std.mem.sliceAsBytes(data));
+    return try gdn_metal.uploadF32Buffer(device, data, mode);
+}
+
+fn readQ4LinearI8(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    rfrt: anytype,
+    name: []const u8,
+    rows: usize,
+    cols: usize,
+    mode: StorageMode,
+) !MetalLinearWeight {
+    const we = try rfrt.require(name);
+    if (we.dtype != .i8) return error.TensorDTypeMismatch;
+    if (we.rank != 2 or we.dims[0] != rows or we.dims[1] != cols) return error.TensorShapeMismatch;
+    var sb: [128]u8 = undefined;
+    const sname = std.fmt.bufPrint(&sb, "{s}.scales", .{name}) catch return error.InvalidConfig;
+    const se = try rfrt.require(sname);
+    if (se.dtype != .f32) return error.TensorDTypeMismatch;
+    if (se.rank != 1 or se.dims[0] != rows) return error.TensorShapeMismatch;
+
+    const q_data = try allocator.alloc(i8, rows * cols);
+    defer allocator.free(q_data);
+    const scales = try allocator.alloc(f32, rows);
+    defer allocator.free(scales);
+    try rfrt.readEntryInto(we, std.mem.sliceAsBytes(q_data));
+    try rfrt.readEntryInto(se, std.mem.sliceAsBytes(scales));
+    return try MetalLinearWeight.uploadRawI8(device, q_data, scales, rows, cols, mode);
+}
+
+fn readQ4CodebookI8(
+    allocator: std.mem.Allocator,
+    rfrt: anytype,
+    name: []const u8,
+    rows: usize,
+    cols: usize,
+) !CodebookTable {
+    const we = try rfrt.require(name);
+    if (we.dtype != .i8) return error.TensorDTypeMismatch;
+    if (we.rank != 2 or we.dims[0] != rows or we.dims[1] != cols) return error.TensorShapeMismatch;
+    var sb: [128]u8 = undefined;
+    const sname = std.fmt.bufPrint(&sb, "{s}.scales", .{name}) catch return error.InvalidConfig;
+    const se = try rfrt.require(sname);
+    if (se.dtype != .f32) return error.TensorDTypeMismatch;
+    if (se.rank != 1 or se.dims[0] != rows) return error.TensorShapeMismatch;
+
+    const q_data = try allocator.alloc(i8, rows * cols);
+    errdefer allocator.free(q_data);
+    const scales = try allocator.alloc(f32, rows);
+    errdefer allocator.free(scales);
+    try rfrt.readEntryInto(we, std.mem.sliceAsBytes(q_data));
+    try rfrt.readEntryInto(se, std.mem.sliceAsBytes(scales));
+    return .{ .i8 = .{ .data = q_data, .scales = scales, .rows = rows, .cols = cols } };
+}
 
 fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch unreachable;

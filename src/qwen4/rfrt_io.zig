@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const model = @import("../model/mod.zig");
+const qwen38 = @import("../qwen38/mod.zig");
 const config_mod = @import("config.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -27,18 +28,18 @@ pub const Q4_IO_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub const Q4_MAX_NAME_LEN: usize = 87;
 
 pub const FLAG_Q4_HAS_PLE: u32 = 1 << 0;
-pub const FLAG_Q4_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_Q4_HAS_VISION: u32 = 1 << 2;
 pub const FLAG_Q4_TIED_EMBEDDINGS: u32 = 1 << 3;
 pub const FLAG_Q4_HINT8: u32 = 1 << 4;
 pub const FLAG_Q4_MOE_HINT4L: u32 = 1 << 5;
+pub const FLAG_Q4_HAS_DFLASH2: u32 = 1 << 6;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_PLE |
-    FLAG_Q4_HAS_MTP |
     FLAG_Q4_HAS_VISION |
     FLAG_Q4_TIED_EMBEDDINGS |
     FLAG_Q4_HINT8 |
-    FLAG_Q4_MOE_HINT4L;
+    FLAG_Q4_MOE_HINT4L |
+    FLAG_Q4_HAS_DFLASH2;
 
 pub const Q4IoError = error{
     InvalidMagic,
@@ -267,8 +268,7 @@ pub fn encodeHeaderAndMeta(
     std.mem.writeInt(u64, m[172..180], cfg.ngram_vocab_size_base, .little);
     std.mem.writeInt(u64, m[180..188], cfg.ple_seed, .little);
 
-    // MTP + Vision [188..248]
-    std.mem.writeInt(u32, m[188..192], @intCast(cfg.mtp_num_hidden_layers), .little);
+    // Vision [192..248] (m[188..192] reserved zero)
     std.mem.writeInt(u32, m[192..196], @intCast(cfg.vision_config.depth), .little);
     std.mem.writeInt(u32, m[196..200], @intCast(cfg.vision_config.hidden_size), .little);
     std.mem.writeInt(u32, m[200..204], @intCast(cfg.vision_config.intermediate_size), .little);
@@ -302,6 +302,10 @@ pub const Q4HeaderInfo = struct {
 
     pub fn deinit(self: *Q4HeaderInfo) void {
         self.config.deinit();
+    }
+
+    pub fn hasDFlash2(self: *const Q4HeaderInfo) bool {
+        return (self.flags & FLAG_Q4_HAS_DFLASH2) != 0;
     }
 };
 
@@ -392,8 +396,7 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
         .heads_per_ngram = std.mem.readInt(u32, m[168..172], .little),
         .ngram_vocab_size_base = std.mem.readInt(u64, m[172..180], .little),
         .ple_seed = std.mem.readInt(u64, m[180..188], .little),
-        .has_mtp = (flags & FLAG_Q4_HAS_MTP) != 0,
-        .mtp_num_hidden_layers = std.mem.readInt(u32, m[188..192], .little),
+        .has_dflash2 = (flags & FLAG_Q4_HAS_DFLASH2) != 0,
         .has_vision = (flags & FLAG_Q4_HAS_VISION) != 0,
         .vision_config = .{
             .depth = std.mem.readInt(u32, m[192..196], .little),
@@ -767,6 +770,19 @@ pub fn writeHostWeightsToRfrt(
     out_path: []const u8,
     weights: *const Qwen4HostWeights,
 ) !void {
+    return writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, out_path, weights, null);
+}
+
+/// Writes an in-memory `Qwen4HostWeights` fixture (with optional embedded pre-quantized INT8
+/// `DFlash2HostWeights` + `dflash2.config.json`) to a single canonical `.rfrt` v1 file.
+pub fn writeHostWeightsWithDFlash2ToRfrt(
+    allocator: std.mem.Allocator,
+    dir: Io.Dir,
+    io: Io,
+    out_path: []const u8,
+    weights: *const Qwen4HostWeights,
+    dflash2_opt: ?*const qwen38.dflash2.DFlash2HostWeights,
+) !void {
     const cfg = &weights.config;
 
     const PendingTensor = struct {
@@ -887,6 +903,27 @@ pub fn writeHostWeightsToRfrt(
             try addBytes(alloc, arr, sn, .f32, .gpu, &.{ mat.num_experts, mat.numBlocks(), mat.rows_per_expert }, std.mem.sliceAsBytes(mat.scales), false);
         }
 
+        fn addDFlash2I8(
+            alloc: std.mem.Allocator,
+            arr: *std.ArrayList(PendingTensor),
+            name: []const u8,
+            rows: usize,
+            cols: usize,
+            vals: []const f32,
+        ) !void {
+            const q_bytes = try alloc.alloc(u8, rows * cols);
+            errdefer alloc.free(q_bytes);
+            const s_bytes = try alloc.alloc(u8, rows * @sizeOf(f32));
+            errdefer alloc.free(s_bytes);
+            const q_slice: []i8 = @ptrCast(q_bytes);
+            const s_slice: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_bytes));
+            qwen38.dflash2.quantizeRowsToI8(vals, rows, cols, q_slice, s_slice);
+            try addBytes(alloc, arr, name, .i8, .gpu, &.{ rows, cols }, q_bytes, true);
+            var sb: [Q4_MAX_NAME_LEN + 1]u8 = undefined;
+            const sn = std.fmt.bufPrint(&sb, "{s}.scales", .{name}) catch return error.CorruptTensorTable;
+            try addBytes(alloc, arr, sn, .f32, .gpu, &.{rows}, s_bytes, true);
+        }
+
         fn addHc(
             alloc: std.mem.Allocator,
             arr: *std.ArrayList(PendingTensor),
@@ -966,13 +1003,52 @@ pub fn writeHostWeightsToRfrt(
     if (weights.lm_head) |*lm| {
         try Helper.addHint8(allocator, &list, "lm_head", lm);
     }
-    if (weights.mtp) |*mtp| {
-        try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_emb", .gpu, &.{mtp.pre_fc_norm_embedding.len}, mtp.pre_fc_norm_embedding);
-        try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_hid", .gpu, &.{mtp.pre_fc_norm_hidden.len}, mtp.pre_fc_norm_hidden);
-        try Helper.addHint8(allocator, &list, "mtp.fc_emb", &mtp.fc_embedding);
-        try Helper.addHint8(allocator, &list, "mtp.fc_hid", &mtp.fc_hidden);
-        try Helper.addLayer(allocator, &list, "mtp.L0", cfg, &mtp.layer);
-        try Helper.addHc(allocator, &list, "mtp.hc_mixer", &mtp.hc_mixer);
+    if (dflash2_opt) |df| {
+        const dfc = &df.config;
+        try dfc.validate();
+        if (dfc.hidden_size != cfg.hidden_size or dfc.vocab_size != cfg.vocab_size) {
+            return error.TensorShapeMismatch;
+        }
+        for (dfc.targetLayers()) |tid| {
+            if (tid >= cfg.num_hidden_layers) return error.TensorShapeMismatch;
+        }
+        const df_json = try dfc.toConfigJson(allocator);
+        errdefer allocator.free(df_json);
+        try Helper.addBytes(allocator, &list, "dflash2.config.json", .u8, .gpu, &.{df_json.len}, df_json, true);
+
+        const dd = dfc.hidden_size;
+        const dff = dfc.intermediate_size;
+        const dq_dim = dfc.qDim();
+        const dkv_dim = dfc.kvDim();
+        const dhd = dfc.head_dim;
+        const dr = dfc.selector_rank;
+        const dcproj = dfc.convProjOutDim();
+
+        try Helper.addDFlash2I8(allocator, &list, "dflash2.fc.weight", dd, dfc.fcInDim(), df.fc);
+        try Helper.addF32(allocator, &list, "dflash2.hidden_norm.weight", .gpu, &.{dd}, df.hidden_norm);
+        try Helper.addF32(allocator, &list, "dflash2.norm.weight", .gpu, &.{dd}, df.norm);
+        try Helper.addDFlash2I8(allocator, &list, "dflash2.candidate_selector.hidden_projection.weight", dr, dd, df.selector_hidden_proj);
+        try Helper.addDFlash2I8(allocator, &list, "dflash2.candidate_selector.predecessor_codebook", dfc.vocab_size, dr, df.predecessor_codebook);
+        try Helper.addDFlash2I8(allocator, &list, "dflash2.candidate_selector.successor_codebook", dfc.vocab_size, dr, df.successor_codebook);
+
+        var db: [Q4_MAX_NAME_LEN + 1]u8 = undefined;
+        for (df.layers, 0..) |*dl, li| {
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.input_layernorm.weight", .{li}) catch unreachable, .gpu, &.{dd}, dl.input_layernorm);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.post_attention_layernorm.weight", .{li}) catch unreachable, .gpu, &.{dd}, dl.post_attention_layernorm);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.attention_conv.base_kernel", .{li}) catch unreachable, .gpu, &.{ 2, 2, dd }, dl.attn_conv_base);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.attention_conv.kernel_projection.weight", .{li}) catch unreachable, dcproj, dd, dl.attn_conv_proj);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.self_attn.q_proj.weight", .{li}) catch unreachable, dq_dim, dd, dl.q_proj);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.self_attn.k_proj.weight", .{li}) catch unreachable, dkv_dim, dd, dl.k_proj);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.self_attn.v_proj.weight", .{li}) catch unreachable, dkv_dim, dd, dl.v_proj);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.self_attn.o_proj.weight", .{li}) catch unreachable, dd, dq_dim, dl.o_proj);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.self_attn.q_norm.weight", .{li}) catch unreachable, .gpu, &.{dhd}, dl.q_norm);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.self_attn.k_norm.weight", .{li}) catch unreachable, .gpu, &.{dhd}, dl.k_norm);
+            try Helper.addF32(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.mlp_conv.base_kernel", .{li}) catch unreachable, .gpu, &.{ 2, 2, dd }, dl.mlp_conv_base);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.mlp_conv.kernel_projection.weight", .{li}) catch unreachable, dcproj, dd, dl.mlp_conv_proj);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.mlp.gate_proj.weight", .{li}) catch unreachable, dff, dd, dl.gate_proj);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.mlp.up_proj.weight", .{li}) catch unreachable, dff, dd, dl.up_proj);
+            try Helper.addDFlash2I8(allocator, &list, std.fmt.bufPrint(&db, "dflash2.layers.{d}.mlp.down_proj.weight", .{li}) catch unreachable, dd, dff, dl.down_proj);
+        }
     }
     if (weights.vision) |*vis| {
         const vc = vis.config;
@@ -1035,9 +1111,9 @@ pub fn writeHostWeightsToRfrt(
 
     var flags: u32 = FLAG_Q4_HINT8 | FLAG_Q4_MOE_HINT4L;
     if (weights.ple != null) flags |= FLAG_Q4_HAS_PLE;
-    if (weights.mtp != null) flags |= FLAG_Q4_HAS_MTP;
     if (weights.vision != null) flags |= FLAG_Q4_HAS_VISION;
     if (cfg.tie_word_embeddings) flags |= FLAG_Q4_TIED_EMBEDDINGS;
+    if (dflash2_opt != null) flags |= FLAG_Q4_HAS_DFLASH2;
 
     var hdr_raw: [Q4_HEADER_BYTES]u8 = undefined;
     encodeHeaderAndMeta(cfg, flags, list.items.len, data_offset, file_size, &hdr_raw);

@@ -128,6 +128,7 @@ pub const ServeOpts = struct {
     draft_mode_explicit: bool = false,
     dflash2_model_path: ?[]const u8 = null,
     draft_k: usize = 4,
+    draft_k_explicit: bool = false,
     prefill_w8a8: bool = true,
     verify_checksum: bool = false,
 };
@@ -258,6 +259,7 @@ pub const BenchQwen38Opts = struct {
 pub const ConvertQwen4Opts = struct {
     source_dir: []const u8,
     out_path: []const u8,
+    dflash2_dir: ?[]const u8 = null,
 };
 
 pub const GenerateQwen4Opts = struct {
@@ -273,11 +275,10 @@ pub const GenerateQwen4Opts = struct {
     max_context: usize = 32768,
     prefill_chunk: usize = qwen4.session.DEFAULT_PREFILL_CHUNK,
     kv_quant: metal.KvPrecision = .i8,
-    use_mtp: bool = false,
-    draft_mode: qwen38.DraftMode = .none,
+    draft_mode: qwen38.DraftMode = .cascade,
     draft_mode_explicit: bool = false,
     dflash2_dir: ?[]const u8 = null,
-    draft_k: usize = 1,
+    draft_k: usize = 7,
     draft_k_explicit: bool = false,
     ignore_eos: bool = false,
     stats: bool = true,
@@ -640,6 +641,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
                 if (val == 0 or val > 7) return error.InvalidArgument;
                 opts.draft_k = val;
+                opts.draft_k_explicit = true;
             } else if (std.mem.eql(u8, flag, "--prefill-w8a8")) {
                 opts.prefill_w8a8 = true;
             } else if (std.mem.eql(u8, flag, "--no-prefill-w8a8")) {
@@ -1019,6 +1021,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
     if (std.mem.eql(u8, sub, "convert-qwen4")) {
         var source_dir: ?[]const u8 = null;
         var out_path: ?[]const u8 = null;
+        var dflash2_dir: ?[]const u8 = null;
 
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
@@ -1027,6 +1030,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 source_dir = try nextValue(args, &i);
             } else if (std.mem.eql(u8, flag, "--out") or std.mem.eql(u8, flag, "--output")) {
                 out_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
+                const df_path = try nextValue(args, &i);
+                if (df_path.len == 0) return error.InvalidArgument;
+                dflash2_dir = df_path;
             } else {
                 return error.InvalidArgument;
             }
@@ -1034,6 +1041,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         return .{ .convert_qwen4 = .{
             .source_dir = source_dir orelse return error.MissingArgument,
             .out_path = out_path orelse return error.MissingArgument,
+            .dflash2_dir = dflash2_dir,
         } };
     }
     if (std.mem.eql(u8, sub, "generate-qwen4")) {
@@ -1080,12 +1088,6 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.prefill_chunk = val;
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
                 opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
-            } else if (std.mem.eql(u8, flag, "--mtp")) {
-                opts.use_mtp = true;
-                if (!opts.draft_mode_explicit) opts.draft_mode = .mtp;
-            } else if (std.mem.eql(u8, flag, "--no-mtp")) {
-                opts.use_mtp = false;
-                if (!opts.draft_mode_explicit) opts.draft_mode = .none;
             } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
@@ -1094,13 +1096,6 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const raw = try nextValue(args, &i);
                 if (std.mem.eql(u8, raw, "none")) {
                     opts.draft_mode = .none;
-                } else if (std.mem.eql(u8, raw, "mtp")) {
-                    opts.draft_mode = .mtp;
-                    opts.use_mtp = true;
-                } else if (std.mem.eql(u8, raw, "suffix")) {
-                    opts.draft_mode = .suffix;
-                } else if (std.mem.eql(u8, raw, "dflash2")) {
-                    opts.draft_mode = .dflash2;
                 } else if (std.mem.eql(u8, raw, "cascade")) {
                     opts.draft_mode = .cascade;
                 } else {
@@ -1183,8 +1178,8 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--coarse-layers 4] [--gptq]
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
-        \\  refract convert-qwen4 --source <mlx_8bit_dir> --output <path.rfrt>
-        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--mtp] [--dflash2-dir <dir>] [--draft-mode none|mtp|suffix|dflash2|cascade] [--draft-k 7] [--ignore-eos]
+        \\  refract convert-qwen4 --source <mlx_8bit_dir> --output <path.rfrt> [--dflash2-dir <dir>]
+        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
         \\
         \\Generate options:
         \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
@@ -2835,7 +2830,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
     var reader = try qwen4.Q4RfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path);
     const vocab_size: u32 = @intCast(reader.header.config.vocab_size);
-    const has_mtp_in_file = reader.header.config.has_mtp;
+    const has_dflash2_in_file = reader.header.hasDFlash2();
     reader.deinit();
 
     const effective_max_ctx: usize = if (opts.max_context_explicit)
@@ -2852,12 +2847,28 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         qwen4.session.DEFAULT_PREFILL_CHUNK;
     const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
     const has_dflash2_dir = opts.dflash2_model_path != null;
+    if (opts.draft_mode_explicit and opts.draft_mode != .cascade and opts.draft_mode != .none) {
+        try out.print(
+            "Error: Qwen4 only supports --draft-mode cascade (SAM + DFlash-2-Agent) or none; '{s}' is not supported.\n",
+            .{opts.draft_mode.name()},
+        );
+        try out.flush();
+        return error.InvalidArgument;
+    }
     const effective_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
         opts.draft_mode
-    else if (has_dflash2_dir or has_mtp_in_file)
+    else if (has_dflash2_dir or has_dflash2_in_file)
         .cascade
     else
-        .suffix;
+        .none;
+    if (effective_draft_mode == .cascade and !has_dflash2_dir and !has_dflash2_in_file) {
+        try out.print(
+            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2 in '{s}' or --dflash2-dir <path>.\n",
+            .{opts.model_path},
+        );
+        try out.flush();
+        return error.InvalidArgument;
+    }
 
     var tok = try resolveTokenizerForCheckpoint(alloc, io, opts.tokenizer_path, vocab_size, out);
     defer tok.deinit();
@@ -2874,12 +2885,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .draft_mode = effective_draft_mode,
-        .draft_k = if (has_dflash2_dir)
-            (if (opts.draft_mode_explicit) @min(opts.draft_k, @as(usize, 7)) else 7)
-        else if (opts.draft_mode_explicit)
-            @min(opts.draft_k, @as(usize, 3))
-        else
-            1,
+        .draft_k = if (opts.draft_k_explicit) @min(opts.draft_k, @as(usize, 7)) else 7,
         .dflash2_dir = opts.dflash2_model_path,
     }) catch |err| {
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
@@ -2924,7 +2930,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, mtp={}, vision={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, vision={}, ple_mmap={}, kv_quant={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -2934,7 +2940,6 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             effective_prefill_chunk,
             effective_draft_mode.name(),
             engine.hasDFlash2(),
-            engine.hasMtp(),
             engine.hasVision(),
             engine.hasPle(),
             engine.kvQuantName(),
@@ -2961,15 +2966,18 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
 pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
-    try out.print("Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8+hint4l-moe) ...\n", .{ opts.source_dir, opts.out_path });
+    try out.print(
+        "Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8+hint4l-moe, dflash2={s}) ...\n",
+        .{ opts.source_dir, opts.out_path, opts.dflash2_dir orelse "none" },
+    );
     try out.flush();
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
 
-    const report = try qwen4.convertMlxDirToRfrt(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path);
+    const report = try qwen4.convertMlxDirToRfrt(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, opts.dflash2_dir);
     try out.print(
-        "Done in {d:.2} s: quant=hint8+hint4l-moe, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, mtp={}, vision={}, mtp_norms_folded={}\n",
+        "Done in {d:.2} s: quant=hint8+hint4l-moe, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
         .{
             report.elapsed_ms / 1000.0,
             report.total_tensors,
@@ -2979,9 +2987,10 @@ pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
             formatGiB(report.host_mmap_bytes),
             formatGiB(report.file_size),
             report.has_ple,
-            report.has_mtp,
             report.has_vision,
-            report.mtp_norms_folded,
+            report.has_dflash2,
+            report.dflash2_tensors,
+            @as(f64, @floatFromInt(report.dflash2_bytes)) / (1024.0 * 1024.0),
         },
     );
     try out.flush();
@@ -3165,20 +3174,32 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         effective_prompt_len = effective_prompt.len + (total_merged_tokens -| cli_images.len);
     }
 
+    if (opts.draft_mode_explicit and opts.draft_mode != .cascade and opts.draft_mode != .none) {
+        try out.print(
+            "Error: Qwen4 only supports --draft-mode cascade (SAM + DFlash-2-Agent) or none; '{s}' is not supported.\n",
+            .{opts.draft_mode.name()},
+        );
+        try out.flush();
+        return error.InvalidArgument;
+    }
+
     const eff_draft_mode: qwen38.DraftMode = if (opts.draft_mode_explicit)
         opts.draft_mode
-    else if (opts.dflash2_dir != null)
-        .dflash2
-    else if (opts.use_mtp)
-        .mtp
+    else if (opts.dflash2_dir != null or weights.config.has_dflash2)
+        .cascade
     else
         .none;
 
-    const dflash2_active = (opts.dflash2_dir != null) and
-        (eff_draft_mode == .dflash2 or eff_draft_mode == .cascade);
-    if (eff_draft_mode == .dflash2 and opts.dflash2_dir == null) {
+    if (eff_draft_mode == .cascade and opts.dflash2_dir == null and !weights.config.has_dflash2) {
+        try out.print(
+            "Error: Qwen4 --draft-mode cascade requires embedded DFlash-2 in '{s}' or --dflash2-dir <path>.\n",
+            .{opts.model_path},
+        );
+        try out.flush();
         return error.InvalidArgument;
     }
+
+    const cascade_active = (eff_draft_mode == .cascade);
 
     var df_photon_kernels: ?metal.PhotonKernelLib = null;
     defer if (df_photon_kernels) |*pk| pk.deinit();
@@ -3191,18 +3212,36 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var df_sess: ?qwen38.dflash2.DFlash2MetalSession = null;
     defer if (df_sess) |*ds| ds.deinit();
 
-    if (dflash2_active) {
+    if (cascade_active) {
         df_photon_kernels = try metal.PhotonKernelLib.init(&device);
         df_int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
         df_kernels = try qwen38.dflash2.DFlash2KernelLib.init(&device);
-        df_weights = try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
-            alloc,
-            io,
-            &device,
-            opts.dflash2_dir.?,
-            .i8,
-            .private,
-        );
+        var dw = if (opts.dflash2_dir) |df_dir|
+            try qwen38.dflash2.DFlash2MetalWeights.loadFromSafetensorsDir(
+                alloc,
+                io,
+                &device,
+                df_dir,
+                .i8,
+                .private,
+            )
+        else if (weights.engram_rfrt) |*rf|
+            try qwen38.dflash2.DFlash2MetalWeights.loadFromQ4Rfrt(alloc, &device, rf, .private)
+        else blk: {
+            var rf = try qwen4.Q4RfrtFile.open(alloc, Io.Dir.cwd(), io, opts.model_path);
+            defer rf.deinit();
+            break :blk try qwen38.dflash2.DFlash2MetalWeights.loadFromQ4Rfrt(alloc, &device, &rf, .private);
+        };
+        errdefer dw.deinit();
+        if (dw.config.hidden_size != weights.config.hidden_size or
+            dw.config.vocab_size != weights.config.vocab_size)
+        {
+            return error.InvalidArgument;
+        }
+        for (dw.config.targetLayers()) |tid| {
+            if (tid >= weights.config.num_hidden_layers) return error.InvalidArgument;
+        }
+        df_weights = dw;
         df_sess = try qwen38.dflash2.DFlash2MetalSession.init(
             alloc,
             &device,
@@ -3218,21 +3257,13 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         );
     }
 
-    const mtp_active = !dflash2_active and weights.mtp != null and
-        (eff_draft_mode == .mtp or eff_draft_mode == .cascade);
-    const suffix_active = (eff_draft_mode == .suffix or eff_draft_mode == .cascade);
-    var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (suffix_active)
-        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = if (dflash2_active) 7 else 3 })
+    var suffix_drafter: ?generation.AdaptiveSuffixDrafter = if (cascade_active)
+        try generation.AdaptiveSuffixDrafter.init(alloc, .{ .max_draft = 7 })
     else
         null;
     defer if (suffix_drafter) |*sd| sd.deinit();
 
-    const max_verify: usize = if (dflash2_active or suffix_active)
-        8
-    else if (mtp_active)
-        @max(@as(usize, 2), opts.draft_k + 1)
-    else
-        1;
+    const max_verify: usize = if (cascade_active) 8 else 1;
     const req_max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
         .max_seq = req_max_seq,
@@ -3266,7 +3297,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         }
     }.call;
 
-    if (dflash2_active) {
+    if (cascade_active) {
         const tids = df_weights.?.config.targetLayers();
         var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
         for (tids, 0..) |tid, ti| tap_u16[ti] = @intCast(tid);
@@ -3282,10 +3313,9 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         pre_lg = try sess.prefillMultimodalWithDFlash2(
             effective_prompt,
             img_spans.items,
-            mtp_active,
-            if (dflash2_active) &df_sess.? else null,
+            if (cascade_active) &df_sess.? else null,
         );
-    } else if (dflash2_active) {
+    } else if (cascade_active) {
         const df = &df_sess.?;
         const df_win_start: usize = if (effective_prompt.len > df.ring_cap) effective_prompt.len - df.ring_cap else 0;
         var off: usize = 0;
@@ -3293,7 +3323,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             const take = @min(sess.scfg.max_prefill_chunk, effective_prompt.len - off);
             const next_off = off + take;
             const is_last = (next_off == effective_prompt.len);
-            const lg_opt = try sess.prefillChunk(effective_prompt[off..next_off], is_last, false);
+            const lg_opt = try sess.prefillChunk(effective_prompt[off..next_off], is_last);
             if (next_off <= df_win_start) {
                 df.advanceContextLen(take);
             } else if (off < df_win_start) {
@@ -3309,8 +3339,6 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             if (is_last) pre_lg = lg_opt.?;
             off = next_off;
         }
-    } else if (mtp_active) {
-        pre_lg = try sess.prefillWithMtp(effective_prompt);
     } else {
         pre_lg = try sess.prefill(effective_prompt);
     }
@@ -3332,7 +3360,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         if (suffix_drafter) |*sd| try sd.appendToken(first_tok);
 
         var cur_tok = first_tok;
-        if (dflash2_active) {
+        if (cascade_active) {
             const df = &df_sess.?;
             var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
             const target_shared = try sess.sharedDFlash2Ref(&lm_head_view);
@@ -3445,168 +3473,12 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 if (suffix_drafter) |*sd| try sd.appendToken(ver.next_token);
                 cur_tok = ver.next_token;
             }
-        } else if (mtp_active and !suffix_active and opts.draft_k == 1 and generated.items.len < opts.max_tokens) {
-            // Single-CB fused `draft_k == 1` greedy speculative loop (1 commitAndWait per verify+draft cycle!)
-            const mtp_lg0 = try sess.mtpIngestAndStep(&.{}, cur_tok);
-            var cur_draft = argmaxF32(mtp_lg0);
-            while (generated.items.len < opts.max_tokens) {
-                if (sess.pos + 2 > sess.scfg.max_seq or sess.mtp_pos + 2 > sess.scfg.max_seq) {
-                    const nt = try sess.decodeStepGreedy(cur_tok);
-                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
-                    try generated.append(alloc, nt);
-                    cur_tok = nt;
-                    break;
-                }
-                const step = try sess.verifyAndMtpStepM2Greedy(cur_tok, cur_draft);
-                spec_proposed += 1;
-                spec_steps += 1;
-                if (step.accepted) {
-                    spec_accepted += 1;
-                    if (isStop(&weights.config, cur_draft, opts.ignore_eos)) break;
-                    try generated.append(alloc, cur_draft);
-                    if (generated.items.len >= opts.max_tokens) break;
-                    if (isStop(&weights.config, step.tok1, opts.ignore_eos)) break;
-                    try generated.append(alloc, step.tok1);
-                    cur_tok = step.tok1;
-                } else {
-                    if (isStop(&weights.config, step.tok0, opts.ignore_eos)) break;
-                    try generated.append(alloc, step.tok0);
-                    cur_tok = step.tok0;
-                }
-                cur_draft = step.next_draft;
-            }
         } else {
-            var pending_mtp_acc: [8]u32 = undefined;
-            var pending_mtp_len: usize = 0;
-            var have_verify_hyper = false;
-            while (generated.items.len < opts.max_tokens) {
-                const remain = opts.max_tokens - generated.items.len;
-                const avail_ctx = sess.scfg.max_seq - sess.pos - 1;
-                const max_k = @min(@min(remain, avail_ctx), sess.scfg.max_verify_tokens - 1);
-                if (max_k == 0 or (!mtp_active and !suffix_active)) {
-                    const nt = try sess.decodeStepGreedy(cur_tok);
-                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
-                    try generated.append(alloc, nt);
-                    if (suffix_drafter) |*sd| try sd.appendToken(nt);
-                    cur_tok = nt;
-                    continue;
-                }
-
-                var draft_buf: [8]u32 = undefined;
-                var draft_len: usize = 0;
-                var used_suffix = false;
-                var mtp_pos_after_step0: usize = sess.mtp_pos;
-
-                const t_d0 = metal.profiler.hostTimeNs();
-                if (suffix_drafter) |*sd| {
-                    const prop = sd.propose(@min(max_k, if (mtp_active) @as(usize, 3) else @as(usize, 7)));
-                    if (prop.shouldUse() and prop.len >= 2) {
-                        @memcpy(draft_buf[0..prop.len], prop.slice());
-                        draft_len = prop.len;
-                        used_suffix = true;
-                        if (mtp_active) {
-                            if (have_verify_hyper) {
-                                for (0..pending_mtp_len) |ai| {
-                                    try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
-                                }
-                                try sess.mtpIngestVerifiedRow(pending_mtp_len, cur_tok);
-                                pending_mtp_len = 0;
-                            } else {
-                                _ = try sess.mtpIngestAndStep(&.{}, cur_tok);
-                            }
-                            mtp_pos_after_step0 = sess.mtp_pos;
-                        }
-                    }
-                }
-                if (draft_len == 0 and mtp_active) {
-                    const k = @min(opts.draft_k, max_k);
-                    var d_cur = cur_tok;
-                    for (0..k) |dk| {
-                        const mtp_lg = if (dk == 0) blk: {
-                            const lg = try sess.mtpIngestAndStep(pending_mtp_acc[0..pending_mtp_len], d_cur);
-                            pending_mtp_len = 0;
-                            mtp_pos_after_step0 = sess.mtp_pos;
-                            break :blk lg;
-                        } else try sess.mtpStepChained(d_cur);
-                        const dt = argmaxF32(mtp_lg);
-                        draft_buf[dk] = dt;
-                        draft_len = dk + 1;
-                        d_cur = dt;
-                        if (isStop(&weights.config, dt, opts.ignore_eos)) break;
-                    }
-                }
-                spec_draft_ns += metal.profiler.hostTimeNs() -| t_d0;
-
-                if (draft_len == 0) {
-                    if (mtp_active and pending_mtp_len > 0) {
-                        for (0..pending_mtp_len) |ai| try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
-                        pending_mtp_len = 0;
-                    }
-                    const nt = if (mtp_active) argmaxF32(try sess.prefillWithMtp(&.{cur_tok})) else try sess.decodeStepGreedy(cur_tok);
-                    have_verify_hyper = false;
-                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
-                    try generated.append(alloc, nt);
-                    if (suffix_drafter) |*sd| try sd.appendToken(nt);
-                    cur_tok = nt;
-                    continue;
-                }
-
-                var verify_in: [9]u32 = undefined;
-                verify_in[0] = cur_tok;
-                @memcpy(verify_in[1 .. 1 + draft_len], draft_buf[0..draft_len]);
-                const m = 1 + draft_len;
-
-                const t_v0 = metal.profiler.hostTimeNs();
-                try sess.snapshotState();
-                const argmax_toks = try sess.verifyDraftTokensGreedy(verify_in[0..m]);
-                var ver = generation.speculative.VerifyOutcome{
-                    .accepted_count = draft_len,
-                    .next_token = argmax_toks[draft_len],
-                    .all_accepted = true,
-                };
-                for (0..draft_len) |di| {
-                    if (draft_buf[di] != argmax_toks[di]) {
-                        ver = .{
-                            .accepted_count = di,
-                            .next_token = argmax_toks[di],
-                            .all_accepted = false,
-                        };
-                        break;
-                    }
-                }
-                try sess.restoreStateTo(1 + ver.accepted_count);
-                spec_verify_ns += metal.profiler.hostTimeNs() -| t_v0;
-
-                spec_proposed += draft_len;
-                spec_accepted += ver.accepted_count;
-                spec_steps += 1;
-                if (used_suffix) {
-                    if (suffix_drafter) |*sd| sd.recordOutcome(draft_len, ver.accepted_count);
-                }
-                if (mtp_active) {
-                    sess.setMtpPos(mtp_pos_after_step0);
-                    if (ver.accepted_count > 0) {
-                        @memcpy(pending_mtp_acc[0..ver.accepted_count], draft_buf[0..ver.accepted_count]);
-                    }
-                    pending_mtp_len = ver.accepted_count;
-                    have_verify_hyper = true;
-                }
-
-                var hit_stop = false;
-                for (0..ver.accepted_count) |ai| {
-                    if (isStop(&weights.config, draft_buf[ai], opts.ignore_eos)) {
-                        hit_stop = true;
-                        break;
-                    }
-                    try generated.append(alloc, draft_buf[ai]);
-                    if (suffix_drafter) |*sd| try sd.appendToken(draft_buf[ai]);
-                    if (generated.items.len >= opts.max_tokens) break;
-                }
-                if (hit_stop or generated.items.len >= opts.max_tokens) break;
-                if (isStop(&weights.config, ver.next_token, opts.ignore_eos)) break;
-                try generated.append(alloc, ver.next_token);
-                if (suffix_drafter) |*sd| try sd.appendToken(ver.next_token);
-                cur_tok = ver.next_token;
+            while (generated.items.len < opts.max_tokens and sess.pos < sess.scfg.max_seq) {
+                const nt = try sess.decodeStepGreedy(cur_tok);
+                if (isStop(&weights.config, nt, opts.ignore_eos)) break;
+                try generated.append(alloc, nt);
+                cur_tok = nt;
             }
         }
     }
@@ -3632,12 +3504,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         else
             1.0;
         const driver_gib = formatGiB(device.driverCurrentAllocatedBytes());
-        const draft_label: []const u8 = if (dflash2_active or suffix_active)
-            eff_draft_mode.name()
-        else if (mtp_active)
-            "mtp"
-        else
-            "off";
+        const draft_label: []const u8 = if (cascade_active) "cascade" else "none";
         try out.print(
             "\n[qwen4 stats] load={d:.1} ms | prompt={d} tok ({d:.1} tok/s, {d:.1} ms) | decode={d} tok ({d:.1} tok/s, {d:.1} ms) | draft={s} (accepted={d}/{d}, {d:.1}%, tok/step={d:.2}, steps={d}, draft={d:.1}ms, verify={d:.1}ms) | gpu_vram={d:.2} GiB | kv={s}\n",
             .{

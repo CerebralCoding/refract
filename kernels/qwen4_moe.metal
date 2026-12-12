@@ -7552,30 +7552,7 @@ kernel void qwen4_qsa_sdpa_splitk_merge(
 }
 
 // ============================================================================
-// 7. MTP Combine Helper (`hyper[m, c, d] = fc_hid[m, c, d] + fc_emb[m, d]`)
-// ============================================================================
-
-kernel void qwen4_mtp_combine(
-    device const float* fc_hid [[buffer(0)]],
-    device const float* fc_emb [[buffer(1)]],
-    device float* hyper_out    [[buffer(2)]],
-    constant HcMixParams& p    [[buffer(3)]],
-    uint2 gid                  [[thread_position_in_grid]])
-{
-    const uint col = gid.x;
-    const uint m = gid.y;
-    if (col >= p.d || m >= p.seq_len) return;
-
-    const float ev = fc_emb[(ulong)m * (ulong)p.d + (ulong)col];
-    const ulong base = (ulong)m * (ulong)(p.hc_count * p.d);
-    for (uint c = 0u; c < p.hc_count; ++c) {
-        const ulong idx = base + (ulong)c * (ulong)p.d + (ulong)col;
-        hyper_out[idx] = fc_hid[idx] + ev;
-    }
-}
-
-// ============================================================================
-// 8. GPU Argmax & Single-CB M = 2 Verify-to-MTP Bridge Kernels
+// 7. GPU Argmax, Penalties, & Split-V Top-K Kernels
 // ============================================================================
 
 struct ArgmaxParams {
@@ -7586,7 +7563,7 @@ struct ArgmaxParams {
 };
 
 // Vectorized GPU Argmax (`m` rows, 1 TG of 256 threads per row).
-// Eliminates 1-2 MB scalar CPU logit scans and enables single-CB Verify+MTP!
+// Eliminates 1-8 MB scalar CPU logit scans during greedy decode and verify!
 kernel void qwen4_argmax_f32(
     device const float* logits [[buffer(0)]],
     device uint* out_tokens    [[buffer(1)]],
@@ -7958,51 +7935,4 @@ kernel void qwen4_topk_splitv_stage2_f32(
         if (ci0 == w) { cv0 = -INFINITY; ci0 = 0xffffffffu; }
         if (ci1 == w) { cv1 = -INFINITY; ci1 = 0xffffffffu; }
     }
-}
-
-struct MtpBridgeParams {
-    uint hc_dim;
-    uint draft_tok;
-    uint _pad0;
-    uint _pad1;
-};
-
-// Bridges Verify(M=2)+Argmax -> MTP(M=2) inside a SINGLE compute encoder:
-// - Writes `tok_buf[0] = argmax[0]`, `tok_buf[1] = argmax[1]`, `argmax[3] = (argmax[0] == draft_tok ? 1 : 0)`
-// - Saves `last_pre_mixer_hyper` from `hyper_buf[accepted]` so session state remains 100% consistent!
-kernel void qwen4_mtp_prepare_m2_from_verify(
-    device uint* argmax_buf          [[buffer(0)]], // [4]: [0]=tok0, [1]=tok1, [2]=next_draft, [3]=accepted
-    device uint* tok_buf             [[buffer(1)]], // [2]
-    device const float* hyper_buf    [[buffer(2)]], // [2, hc_dim]
-    device float* last_hyper         [[buffer(3)]], // [hc_dim]
-    constant MtpBridgeParams& p      [[buffer(4)]],
-    uint gid                         [[thread_position_in_grid]])
-{
-    const uint t0 = argmax_buf[0];
-    const uint acc = (t0 == p.draft_tok) ? 1u : 0u;
-    if (gid == 0u) {
-        tok_buf[0] = t0;
-        tok_buf[1] = argmax_buf[1];
-        argmax_buf[3] = acc;
-    }
-    if (gid < p.hc_dim) {
-        last_hyper[gid] = hyper_buf[(ulong)acc * (ulong)p.hc_dim + (ulong)gid];
-    }
-}
-
-// Selects MTP output row `accepted ? 1 : 0` into `hyper_buf[0]` and `mtp_prev_hyper` before single-row `mtp.hc_mixer`!
-kernel void qwen4_mtp_select_row_hyper(
-    device const uint* argmax_buf    [[buffer(0)]], // [4]: [3]=accepted
-    device float* hyper_buf          [[buffer(1)]], // [2, hc_dim]
-    device float* mtp_prev_hyper     [[buffer(2)]], // [hc_dim]
-    constant MtpBridgeParams& p      [[buffer(3)]],
-    uint gid                         [[thread_position_in_grid]])
-{
-    if (gid >= p.hc_dim) return;
-    const uint acc = argmax_buf[3];
-    const float v = hyper_buf[(ulong)acc * (ulong)p.hc_dim + (ulong)gid];
-    if (acc != 0u) {
-        hyper_buf[gid] = v;
-    }
-    mtp_prev_hyper[gid] = v;
 }

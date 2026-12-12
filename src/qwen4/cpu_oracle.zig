@@ -151,17 +151,14 @@ pub const Qwen4CpuSession = struct {
     weights: *const Qwen4HostWeights,
     max_seq: usize,
     pos: usize = 0,
-    mtp_pos: usize = 0,
     mrope_pos_offset: i64 = 0,
     layer_states: []CpuLayerState,
-    mtp_qsa: ?CpuQsaState = null,
     ple_hash: ?EngramHashSpec = null,
     ple_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0),
     ple_conv_state: []f32, // [ple_conv_state_len * hc_dim]
 
     // Scratch buffers
     hyper: []f32, // [hc_dim]
-    last_pre_mixer_hyper: []f32, // [hc_dim] saved for MTP
     hc_normed: []f32, // [hc_dim]
     hc_down: []f32, // [hc_lowrank + hc_count]
     hc_up: []f32, // [hc_dim]
@@ -185,12 +182,6 @@ pub const Qwen4CpuSession = struct {
             built += 1;
         }
 
-        var mtp_qsa: ?CpuQsaState = null;
-        errdefer if (mtp_qsa) |*q| q.deinit(allocator);
-        if (weights.mtp != null) {
-            mtp_qsa = try CpuQsaState.init(allocator, cfg, max_seq);
-        }
-
         const ple_state_len = if (cfg.has_ple) cfg.pleConvStateLen() * cfg.hcDim() else 0;
         const ple_conv_state = try allocator.alloc(f32, ple_state_len);
         errdefer allocator.free(ple_conv_state);
@@ -198,8 +189,6 @@ pub const Qwen4CpuSession = struct {
 
         const hyper = try allocator.alloc(f32, cfg.hcDim());
         errdefer allocator.free(hyper);
-        const last_pre_mixer_hyper = try allocator.alloc(f32, cfg.hcDim());
-        errdefer allocator.free(last_pre_mixer_hyper);
         const hc_normed = try allocator.alloc(f32, cfg.hcDim());
         errdefer allocator.free(hc_normed);
         const hc_down = try allocator.alloc(f32, cfg.hcDownDim());
@@ -218,11 +207,9 @@ pub const Qwen4CpuSession = struct {
             .weights = weights,
             .max_seq = max_seq,
             .layer_states = states,
-            .mtp_qsa = mtp_qsa,
             .ple_hash = if (cfg.has_ple) EngramHashSpec.init(cfg, 0) else null,
             .ple_conv_state = ple_conv_state,
             .hyper = hyper,
-            .last_pre_mixer_hyper = last_pre_mixer_hyper,
             .hc_normed = hc_normed,
             .hc_down = hc_down,
             .hc_up = hc_up,
@@ -241,20 +228,16 @@ pub const Qwen4CpuSession = struct {
         self.allocator.free(self.hc_up);
         self.allocator.free(self.hc_down);
         self.allocator.free(self.hc_normed);
-        self.allocator.free(self.last_pre_mixer_hyper);
         self.allocator.free(self.hyper);
         self.allocator.free(self.ple_conv_state);
-        if (self.mtp_qsa) |*q| q.deinit(self.allocator);
         for (self.layer_states) |*st| st.deinit(self.allocator);
         self.allocator.free(self.layer_states);
     }
 
     pub fn reset(self: *Qwen4CpuSession) void {
         self.pos = 0;
-        self.mtp_pos = 0;
         self.mrope_pos_offset = 0;
         for (self.layer_states) |*st| st.reset();
-        if (self.mtp_qsa) |*q| q.reset();
         @memset(self.ple_conv_state, 0.0);
         @memset(&self.ple_prev, self.weights.config.eos_token_id);
     }
@@ -340,9 +323,6 @@ pub const Qwen4CpuSession = struct {
             try self.runDecoderLayer(&self.weights.layers[li], &self.layer_states[li], self.pos, pos_thw);
         }
 
-        // Save pre-mixer 4-stream hidden state for MTP
-        @memcpy(self.last_pre_mixer_hyper, self.hyper);
-
         // 3. Final hyper-connection mixer (no separate final norm)
         var dummy_inject: [config_mod.MAX_HC_COUNT]f32 = @splat(0.0);
         self.runHcForward(&self.weights.hc_mixer, self.hyper, self.mixed, &dummy_inject);
@@ -355,50 +335,6 @@ pub const Qwen4CpuSession = struct {
         }
 
         self.pos += 1;
-        return self.logits;
-    }
-
-    /// Runs the 1-layer Qwen4 MTP head given `prev_pre_mixer_hyper` (`[hc_dim]`) and `next_token_id`.
-    pub fn mtpStep(self: *Qwen4CpuSession, prev_pre_mixer_hyper: []const f32, next_token_id: u32) ![]const f32 {
-        const mtp = &(self.weights.mtp orelse return error.InvalidConfig);
-        const qsa_st = &(self.mtp_qsa orelse return error.InvalidConfig);
-        const cfg = &self.weights.config;
-        if (self.mtp_pos >= self.max_seq) return error.ContextLengthExceeded;
-
-        const d = cfg.hidden_size;
-        const hc = cfg.hc_count;
-
-        // norm_e = rms_norm(embed(next_tok), pre_fc_norm_embedding); fe = fc_embedding(norm_e)
-        self.weights.embed_tokens.dequantizeRow(next_token_id, self.mixed);
-        rmsNormF64(self.mixed, mtp.pre_fc_norm_embedding, self.sub_out, cfg.rms_norm_eps);
-        const fe = try self.allocator.alloc(f32, d);
-        defer self.allocator.free(fe);
-        mtp.fc_embedding.matvecF64(self.sub_out, fe);
-
-        // norm_h = group_rms_norm(prev_hyper, pre_fc_norm_hidden); per stream c: h[c] = fc_hidden(norm_h[c]) + fe
-        groupRmsNormF64(prev_pre_mixer_hyper, mtp.pre_fc_norm_hidden, self.hc_normed, hc, d, cfg.rms_norm_eps);
-        for (0..hc) |c| {
-            mtp.fc_hidden.matvecF64(self.hc_normed[c * d ..][0..d], self.mixed);
-            for (0..d) |j| {
-                self.hyper[c * d + j] = self.mixed[j] + fe[j];
-            }
-        }
-
-        var st_union = CpuLayerState{ .full_attention = qsa_st.* };
-        const eff_mtp_pos = qwen38.gdn_cpu.effectiveRopePos(self.mtp_pos, self.mrope_pos_offset);
-        try self.runDecoderLayer(&mtp.layer, &st_union, self.mtp_pos, .{ eff_mtp_pos, eff_mtp_pos, eff_mtp_pos });
-        qsa_st.* = st_union.full_attention;
-
-        var dummy_inject: [config_mod.MAX_HC_COUNT]f32 = @splat(0.0);
-        self.runHcForward(&mtp.hc_mixer, self.hyper, self.mixed, &dummy_inject);
-
-        if (self.weights.lm_head) |*lm| {
-            lm.matvecF64(self.mixed, self.logits);
-        } else {
-            self.weights.embed_tokens.matvecF64(self.mixed, self.logits);
-        }
-
-        self.mtp_pos += 1;
         return self.logits;
     }
 
