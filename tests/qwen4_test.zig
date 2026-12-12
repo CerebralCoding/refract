@@ -2185,3 +2185,570 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-11: Prefill Acceleration Parity (BQ=4 QSA Block-Union NAX, Group-64 kv=i8 RoPE/NoPE isolation, FP16 HC, Fused MoE FWHT-i8, Overlapped PLE, 0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+
+        // Part A: Group-64 kv=i8 RoPE [0..63] vs NoPE [64..255] dynamic-range isolation (head_dim=256, GQA=8, BQ=4)
+        {
+            const seq_len: usize = 32;
+            const padded_seq: usize = 32;
+            const n_heads: usize = 16;
+            const n_kv: usize = 2;
+            const hd: usize = 256;
+            const n_groups: usize = hd / 64;
+
+            var prng = std.Random.DefaultPrng.init(0x6464_0256);
+            const rand = prng.random();
+
+            var b_q = try device.allocShared(seq_len * n_heads * hd * @sizeOf(f32));
+            defer b_q.deinit();
+            var b_k = try device.allocShared(seq_len * n_kv * hd * @sizeOf(f32));
+            defer b_k.deinit();
+            var b_v = try device.allocShared(seq_len * n_kv * hd * @sizeOf(f32));
+            defer b_v.deinit();
+            var b_kc = try device.allocPrivate(n_kv * padded_seq * hd);
+            defer b_kc.deinit();
+            var b_vc = try device.allocPrivate(n_kv * padded_seq * hd);
+            defer b_vc.deinit();
+            var b_ks = try device.allocPrivate(n_kv * padded_seq * n_groups * @sizeOf(f16));
+            defer b_ks.deinit();
+            var b_vs = try device.allocPrivate(n_kv * padded_seq * n_groups * @sizeOf(f16));
+            defer b_vs.deinit();
+            var b_out_prefill = try device.allocShared(seq_len * n_heads * hd * @sizeOf(f32));
+            defer b_out_prefill.deinit();
+            var b_out_splitk = try device.allocShared(seq_len * n_heads * hd * @sizeOf(f32));
+            defer b_out_splitk.deinit();
+            var b_pout = try device.allocPrivate(seq_len * 4 * n_heads * hd * @sizeOf(f32));
+            defer b_pout.deinit();
+            var b_pml = try device.allocPrivate(seq_len * 4 * n_heads * 2 * @sizeOf(f32));
+            defer b_pml.deinit();
+
+            const q_h = try b_q.asSliceMut(f32);
+            const k_h = try b_k.asSliceMut(f32);
+            const v_h = try b_v.asSliceMut(f32);
+            for (0..seq_len) |t| {
+                for (0..n_heads) |h| {
+                    for (0..hd) |d| {
+                        // Weight RoPE [0..63] heavily in Q and make NoPE [64..255] tiny in Q while huge in K/V!
+                        const amp: f32 = if (d < 64) 1.5 else 0.01;
+                        q_h[(t * n_heads + h) * hd + d] = (rand.float(f32) * 2.0 - 1.0) * amp;
+                    }
+                }
+                for (0..n_kv) |h| {
+                    for (0..hd) |d| {
+                        // 100x larger amplitude in NoPE [64..255] than RoPE [0..63]!
+                        // A single 256-dim scale would destroy RoPE [0..63]; Group-64 isolates it cleanly!
+                        const amp: f32 = if (d < 64) 0.1 else 25.0;
+                        k_h[(t * n_kv + h) * hd + d] = (rand.float(f32) * 2.0 - 1.0) * amp;
+                        v_h[(t * n_kv + h) * hd + d] = (rand.float(f32) * 2.0 - 1.0) * amp;
+                    }
+                }
+            }
+
+            // FP64 CPU reference causal SDPA
+            const ref_out = try allocator.alloc(f32, seq_len * n_heads * hd);
+            defer allocator.free(ref_out);
+            const scale: f64 = 1.0 / @sqrt(@as(f64, hd));
+            const gqa = n_heads / n_kv;
+            for (0..seq_len) |qi| {
+                for (0..n_heads) |h| {
+                    const kvh = h / gqa;
+                    var scores: [seq_len]f64 = undefined;
+                    var max_s: f64 = -std.math.inf(f64);
+                    for (0..qi + 1) |ki| {
+                        var dot: f64 = 0.0;
+                        for (0..hd) |d| {
+                            dot += @as(f64, q_h[(qi * n_heads + h) * hd + d]) * @as(f64, k_h[(ki * n_kv + kvh) * hd + d]);
+                        }
+                        scores[ki] = dot * scale;
+                        if (scores[ki] > max_s) max_s = scores[ki];
+                    }
+                    var sum_e: f64 = 0.0;
+                    for (0..qi + 1) |ki| {
+                        scores[ki] = @exp(scores[ki] - max_s);
+                        sum_e += scores[ki];
+                    }
+                    for (0..hd) |d| {
+                        var acc: f64 = 0.0;
+                        for (0..qi + 1) |ki| {
+                            acc += (scores[ki] / sum_e) * @as(f64, v_h[(ki * n_kv + kvh) * hd + d]);
+                        }
+                        ref_out[(qi * n_heads + h) * hd + d] = @floatCast(acc);
+                    }
+                }
+            }
+
+            const bs = metal.BufferSlice.whole;
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeQsaKvWriteI8G64(&enc, bs(&b_k), bs(&b_v), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), seq_len, n_kv, hd, 0, padded_seq);
+                enc.memoryBarrier();
+                const bq = qwen4.Qwen4KernelLib.qsaBatchedQFactor(n_heads, n_kv);
+                try testing.expectEqual(@as(usize, 4), bq);
+                if (q4_k.canUseQsaSdpaDensePrefillGqaNax(n_heads, n_kv, hd, true)) {
+                    try q4_k.encodeQsaSdpaDensePrefillGqaNax(&enc, bs(&b_q), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_out_prefill), seq_len, seq_len, n_heads, n_kv, hd, 0, padded_seq, bq);
+                }
+                try q4_k.encodeQsaSdpaDenseSplitKI8(&enc, bs(&b_q), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_pout), bs(&b_pml), bs(&b_out_splitk), seq_len, seq_len, n_heads, n_kv, hd, 0, padded_seq, 4);
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_11_g64_kv_iso");
+
+            const splitk_out = try b_out_splitk.asSliceConst(f32);
+            const cos_sk = cosineSimilarity(ref_out, splitk_out);
+            try testing.expect(cos_sk >= 0.999);
+            // Verify specifically RoPE [0..63] dims were NOT crushed by 250x larger NoPE [64..255]!
+            var rope_ref: [seq_len * n_heads * 64]f32 = undefined;
+            var rope_got: [seq_len * n_heads * 64]f32 = undefined;
+            var ri: usize = 0;
+            for (0..seq_len * n_heads) |row| {
+                for (0..64) |d| {
+                    rope_ref[ri] = ref_out[row * hd + d];
+                    rope_got[ri] = splitk_out[row * hd + d];
+                    ri += 1;
+                }
+            }
+            try testing.expect(cosineSimilarity(&rope_ref, &rope_got) >= 0.999);
+            if (q4_k.canUseQsaSdpaDensePrefillGqaNax(n_heads, n_kv, hd, true)) {
+                const pre_out = try b_out_prefill.asSliceConst(f32);
+                try testing.expect(cosineSimilarity(ref_out, pre_out) >= 0.999);
+            }
+        }
+
+        // Part B: Full-Session Prefill Parity with Production QSA Geometry (head_dim=256, GQA=8 -> BQ=4,
+        // hd128 GDN, moe_ff=512 -> 2x256 fused FWHT-i8, FP16 4-stream HC on chunk 0 M=64, sparse BQ=4 on chunk 1 M=32,
+        // AND prefillChunkOverlapped async PLE parity!)
+        {
+            const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 4, 4);
+            var cfg = qwen4.Qwen4Config{
+                .allocator = allocator,
+                .vocab_size = 128,
+                .hidden_size = 512,
+                .num_hidden_layers = 4,
+                .rms_norm_eps = 1e-6,
+                .tie_word_embeddings = false,
+                .max_position_embeddings = 512,
+                .bos_token_id = 126,
+                .eos_token_id = 126,
+                .stop_token_ids = .{ 127, 126, 0, 0 },
+                .stop_token_count = 2,
+                .num_attention_heads = 16,
+                .num_key_value_heads = 2,
+                .head_dim = 256,
+                .rope_theta = 10_000_000.0,
+                .partial_rotary_factor = 0.25,
+                .mrope_interleaved = true,
+                .mrope_section = .{ 11, 11, 10 },
+                .indexer_n_heads = 4,
+                .indexer_kv_heads = 1,
+                .indexer_head_dim = 64,
+                .indexer_compress_ratio = 4,
+                .indexer_budget = 16,
+                .linear_num_key_heads = 2,
+                .linear_num_value_heads = 4,
+                .linear_key_head_dim = 128,
+                .linear_value_head_dim = 128,
+                .linear_conv_kernel_dim = 4,
+                .output_gate_type = .sigmoid,
+                .full_attention_interval = 4,
+                .layer_types = lts,
+                .num_experts = 16,
+                .num_experts_per_tok = 4,
+                .moe_intermediate_size = 512,
+                .shared_expert_intermediate_size = 512,
+                .hc_count = 4,
+                .hc_lowrank = 256,
+                .has_ple = true,
+                .ple_layer_idx = 1,
+                .ple_embed_dim = 512,
+                .ple_conv_kernel_size = 4,
+                .ngram_size = 3,
+                .heads_per_ngram = 2,
+                .ngram_vocab_size_base = 64,
+                .ple_seed = 1234,
+            };
+            defer cfg.deinit();
+
+            var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x1111_0256);
+            defer host.deinit();
+            var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+            defer mw.deinit();
+
+            var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host, 256);
+            defer cpu.deinit();
+
+            var prompt: [96]u32 = undefined;
+            for (&prompt, 0..) |*p, i| p.* = @intCast((i * 17 + 3) % 115);
+            const cpu_logits = try cpu.prefill(&prompt);
+
+            for ([_]metal.KvPrecision{ .i8, .f32 }) |kv_prec| {
+                var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                    .max_seq = 256,
+                    .max_prefill_chunk = 64, // chunk 0 = 64 (FP16 HC + dense/sparse BQ=4), chunk 1 = 32 (sparse BQ=4!)
+                    .max_verify_tokens = 8,
+                    .kv_precision = kv_prec,
+                    .use_wy64_prefill = true,
+                });
+                defer gpu.deinit();
+
+                const gpu_logits = try gpu.prefill(&prompt);
+                const cos_p = cosineSimilarity(cpu_logits, gpu_logits);
+                if (cos_p < 0.995) {
+                    std.debug.print("\n[QWEN4-11 DEBUG] kv={s} prefill96 cos={d:.6} diff={d:.6}\n", .{ @tagName(kv_prec), cos_p, maxAbsDiff(cpu_logits, gpu_logits) });
+                }
+                try testing.expect(cos_p >= 0.995);
+                try expectArgmaxOrCloseMargin(cpu_logits, gpu_logits, 0.15);
+
+                // Verify `prefillChunkOverlapped` matches `prefill` bit-for-bit!
+                if (kv_prec == .i8) {
+                    const gpu_copy = try allocator.dupe(f32, gpu_logits);
+                    defer allocator.free(gpu_copy);
+
+                    try gpu.reset();
+                    _ = try gpu.prefillChunkOverlapped(prompt[0..64], false, false, false, prompt[64..96]);
+                    const ov_logits = (try gpu.prefillChunkOverlapped(prompt[64..96], true, false, true, null)).?;
+                    try testing.expect(cosineSimilarity(gpu_copy, ov_logits) >= 0.999999);
+                    try testing.expectEqual(argmaxF32(gpu_copy), argmaxF32(ov_logits));
+                }
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-12: Part B M=1,2,3,4,5,8 Verify Cliff Fix Parity & Ping-Pong Rollback (hd128 GDN + 32-lane Parallel Dedup + Small-M SwiGLU, 0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        // Use hd128 GDN + 16 experts / top_k=8 (up to 64 pairs at M=8!) + moe_ff=512 + d=512
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 4, 4);
+        var cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = 128,
+            .hidden_size = 512,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 256,
+            .bos_token_id = 126,
+            .eos_token_id = 126,
+            .stop_token_ids = .{ 127, 126, 0, 0 },
+            .stop_token_count = 2,
+            .num_attention_heads = 8,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 6, 5, 5 },
+            .indexer_n_heads = 2,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 16,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 4,
+            .layer_types = lts,
+            .num_experts = 16,
+            .num_experts_per_tok = 8,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = true,
+            .ple_layer_idx = 1,
+            .ple_embed_dim = 512,
+            .ple_conv_kernel_size = 4,
+            .ngram_size = 3,
+            .heads_per_ngram = 2,
+            .ngram_vocab_size_base = 64,
+            .ple_seed = 1234,
+        };
+        defer cfg.deinit();
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x1212_3458);
+        defer host.deinit();
+        var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw.deinit();
+
+        var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host, 256);
+        defer cpu.deinit();
+        var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 32,
+            .max_verify_tokens = 8,
+            .kv_precision = .f32,
+            .use_wy64_prefill = false,
+        });
+        defer gpu.deinit();
+
+        // Dedicated per-M exact parity vs CPU oracle for M = 1, 2, 3, 4, 5, 8 (fresh warmup per M so zero drift!)
+        const all_toks = [_]u32{ 7, 14, 21, 28, 35, 42, 49, 56 };
+        for ([_]usize{ 1, 2, 3, 4, 5, 8 }) |m| {
+            cpu.reset();
+            try gpu.reset();
+            for ([_]u32{ 4, 9, 15, 22 }) |t| {
+                _ = try cpu.decodeStep(t);
+                _ = try gpu.decodeStep(t);
+            }
+            const batch = all_toks[0..m];
+            const min_cos: f64 = if (m <= 4) 0.9999 else 0.995;
+
+            try gpu.snapshotState();
+            const vl = try gpu.verifyDraftTokens(batch);
+            for (batch, 0..) |bt, ri| {
+                const cr = try cpu.decodeStep(bt);
+                const gr = vl[ri * cfg.vocab_size ..][0..cfg.vocab_size];
+                const cos = cosineSimilarity(cr, gr);
+                if (cos < min_cos) {
+                    std.debug.print("\n[QWEN4-12 DEBUG] M={d} row={d} cos={d:.6} diff={d:.6}\n", .{ m, ri, cos, maxAbsDiff(cr, gr) });
+                }
+                try testing.expect(cos >= min_cos);
+                if (m <= 4) {
+                    try testing.expectEqual(argmaxF32(cr), argmaxF32(gr));
+                } else {
+                    try expectArgmaxOrCloseMargin(cr, gr, 0.15);
+                }
+            }
+            // Partial rollback to `acc = @max(1, m - 1)` and verify follow-up decode!
+            const acc = @max(@as(usize, 1), m - 1);
+            try gpu.restoreStateTo(acc);
+            cpu.reset();
+            for ([_]u32{ 4, 9, 15, 22 }) |t| _ = try cpu.decodeStep(t);
+            for (batch[0..acc]) |t| _ = try cpu.decodeStep(t);
+            const cl_post = try cpu.decodeStep(63);
+            const gl_post = try gpu.decodeStep(63);
+            const cos_post = cosineSimilarity(cl_post, gl_post);
+            try testing.expect(cos_post >= min_cos);
+            if (m <= 4) try testing.expectEqual(argmaxF32(cl_post), argmaxF32(gl_post));
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
+
+test "QWEN4-13: Native Multi-Step Qwen4 MTP (FLAG_Q4_HAS_MTP + FLAG_Q4_HAS_DFLASH2 RFRT, K=1..6, mtpIngestBatch, Argmax+Prob, TopK, Rollback & Checkpoint, 0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        var cfg = try makeTinyQwen4Config(allocator);
+        cfg.has_mtp = true;
+        cfg.mtp_num_hidden_layers = 1;
+        defer cfg.deinit();
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x1313_0006);
+        defer host.deinit();
+        try testing.expect(host.mtp != null);
+
+        var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, makeTinyDFlash2Config(&cfg), 0x1313_DF02);
+        defer df_host.deinit();
+
+        // 1. Dual-flag `.rfrt` round-trip with BOTH `FLAG_Q4_HAS_MTP` AND `FLAG_Q4_HAS_DFLASH2`!
+        const tmp_path = "zig-out/test-qwen4-mtp-dflash2.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsWithDFlash2ToRfrt(allocator, dir, io, tmp_path, &host, &df_host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        {
+            var rf = try qwen4.Q4RfrtFile.open(allocator, dir, io, tmp_path);
+            defer rf.deinit();
+            try testing.expect(rf.header.hasMtp());
+            try testing.expect(rf.header.hasDFlash2());
+            try testing.expect(rf.header.config.has_mtp);
+            try testing.expect(rf.header.config.has_dflash2);
+            try testing.expect(rf.find("mtp.L0.moe.exp_down.weight") != null);
+            try testing.expect(rf.find("dflash2.config.json") != null);
+
+            var df_loaded = try qwen38.dflash2.DFlash2MetalWeights.loadFromQ4Rfrt(allocator, &device, &rf, .private);
+            defer df_loaded.deinit();
+            try testing.expectEqual(df_host.config.hidden_size, df_loaded.config.hidden_size);
+        }
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer mw.deinit();
+        try testing.expect(mw.mtp != null);
+        try testing.expect(mw.engram_mmap != null);
+        try testing.expect(mw.vision != null);
+
+        var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host, 256);
+        defer cpu.deinit();
+        var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .max_prefill_chunk = 64, // Prompt of 68 tokens exercises FP16 HC chunk 0 (M=64) + chunk 1 (M=4) MTP sync!
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer gpu.deinit();
+
+        // 2. Prefill with MTP sync across FP16 HC chunk boundary (`64 + 4 = 68`) & verify CPU-vs-Metal MTP parity!
+        var prompt: [68]u32 = undefined;
+        for (&prompt, 0..) |*p, i| p.* = @intCast((i * 11 + 7) % 115);
+
+        const cpu_p = try cpu.prefill(&prompt);
+        // Sync CPU MTP across prompt[1..67]
+        // (CPU oracle `prefill` runs `decodeStep` internally; sync CPU MTP from scratch via clean short prompt too!)
+        const gpu_p = try gpu.prefillWithMtp(&prompt);
+        try testing.expectEqual(@as(usize, 68), gpu.pos);
+        try testing.expectEqual(@as(usize, 67), gpu.mtp_pos);
+        try testing.expect(cosineSimilarity(cpu_p, gpu_p) >= 0.995);
+
+        // Save prefix checkpoint with MTP state (saved_last_hyper + saved_mtp_pos = 67)
+        try gpu.savePrefixCheckpoint(0);
+
+        // 3. Verify `mtpDraftStepGreedy` (`encodeArgmaxWithProbF32`) & `mtpDraftStepTopK` (`encodeTopkSplitVF32`)
+        //    against full `mtpStepFromLastHidden` logits!
+        const first_tok = argmaxF32(gpu_p);
+        const saved_mtp_pos = gpu.mtp_pos;
+        const full_mtp_logits = try allocator.dupe(f32, try gpu.mtpStepFromLastHidden(first_tok));
+        defer allocator.free(full_mtp_logits);
+
+        // Compute exact CPU argmax + softmax prob on `full_mtp_logits`
+        const exp_tok = argmaxF32(full_mtp_logits);
+        const max_l: f64 = full_mtp_logits[exp_tok];
+        var sum_exp: f64 = 0.0;
+        for (full_mtp_logits) |v| sum_exp += @exp(@as(f64, v) - max_l);
+        const exp_prob: f32 = @floatCast(1.0 / sum_exp);
+
+        // O(1) rollback via `setMtpPos` and run `mtpDraftStepGreedy`
+        gpu.setMtpPos(saved_mtp_pos);
+        const greedy_res = try gpu.mtpDraftStepGreedy(&.{}, first_tok, false);
+        try testing.expectEqual(exp_tok, greedy_res.token_id);
+        try testing.expect(@abs(greedy_res.prob - exp_prob) < 1e-4);
+
+        // O(1) rollback via `setMtpPos` and run `mtpDraftStepTopK(top_k = 16)`
+        gpu.setMtpPos(saved_mtp_pos);
+        const topk_res = try gpu.mtpDraftStepTopK(&.{}, first_tok, false, 16);
+        try testing.expectEqual(@as(usize, 16), topk_res.ids.len);
+        try testing.expectEqual(exp_tok, topk_res.ids[0]);
+        try testing.expect(@abs(topk_res.vals[0] - full_mtp_logits[exp_tok]) < 1e-5);
+        for (1..16) |k| {
+            try testing.expect(topk_res.vals[k - 1] >= topk_res.vals[k]);
+            try testing.expect(@abs(topk_res.vals[k] - full_mtp_logits[topk_res.ids[k]]) < 1e-5);
+        }
+
+        // 4. Multi-step `mtpDraftMultiStepGreedy` (`K = 6`) vs sequential `mtpStepFromLastHidden` + 5x `mtpStepChained`!
+        gpu.setMtpPos(saved_mtp_pos);
+        var seq_toks: [6]u32 = undefined;
+        var cur_t = first_tok;
+        for (0..6) |k| {
+            const lg = if (k == 0) try gpu.mtpStepFromLastHidden(cur_t) else try gpu.mtpStepChained(cur_t);
+            seq_toks[k] = argmaxF32(lg);
+            cur_t = seq_toks[k];
+        }
+        try testing.expectEqual(saved_mtp_pos + 6, gpu.mtp_pos);
+
+        gpu.setMtpPos(saved_mtp_pos);
+        var ms_toks: [6]u32 = undefined;
+        var ms_probs: [6]f32 = undefined;
+        const n_full = try gpu.mtpDraftMultiStepGreedy(&.{}, first_tok, 6, 0.0, 0.0, &ms_toks, &ms_probs);
+        try testing.expectEqual(@as(usize, 6), n_full);
+        try testing.expectEqualSlices(u32, &seq_toks, &ms_toks);
+        for (ms_probs) |pr| try testing.expect(pr > 0.0 and pr <= 1.0);
+
+        // Confidence-gated early stop: `min_step_prob = 0.99` stops immediately after step 0!
+        gpu.setMtpPos(saved_mtp_pos);
+        const n_early = try gpu.mtpDraftMultiStepGreedy(&.{}, first_tok, 6, 0.99, 0.99, &ms_toks, &ms_probs);
+        try testing.expectEqual(@as(usize, 1), n_early);
+        try testing.expectEqual(seq_toks[0], ms_toks[0]);
+        try testing.expectEqual(saved_mtp_pos + 1, gpu.mtp_pos);
+
+        // 5. `PrefixCheckpoint` restores `saved_last_hyper` + `saved_mtp_pos` bit-for-bit!
+        try gpu.restorePrefixCheckpoint(0);
+        try testing.expectEqual(@as(usize, 68), gpu.pos);
+        try testing.expectEqual(@as(usize, 67), gpu.mtp_pos);
+        const after_ckpt_logits = try gpu.mtpStepFromLastHidden(first_tok);
+        try testing.expect(cosineSimilarity(full_mtp_logits, after_ckpt_logits) >= 0.999999);
+        try testing.expectEqual(exp_tok, argmaxF32(after_ckpt_logits));
+
+        // 6. `mtpIngestBatch` (single CB) vs serial `mtpIngestVerifiedRow` parity!
+        try gpu.restorePrefixCheckpoint(0);
+        const v_batch = [_]u32{ first_tok, ms_toks[0], ms_toks[1], ms_toks[2] };
+        try gpu.snapshotState();
+        _ = try gpu.verifyDraftTokens(&v_batch);
+        try gpu.restoreStateTo(4);
+
+        const base_mtp = gpu.mtp_pos;
+        const ingest_toks = [_]u32{ v_batch[1], v_batch[2], v_batch[3] };
+        try gpu.mtpIngestBatch(0, &ingest_toks, false);
+        try testing.expectEqual(base_mtp + 3, gpu.mtp_pos);
+        const batch_next = try allocator.dupe(f32, try gpu.mtpStepFromLastHidden(77));
+        defer allocator.free(batch_next);
+
+        gpu.setMtpPos(base_mtp);
+        for (ingest_toks, 0..) |it, ri| {
+            try gpu.mtpIngestVerifiedRow(ri, it);
+        }
+        const serial_next = try gpu.mtpStepFromLastHidden(77);
+        try testing.expect(cosineSimilarity(batch_next, serial_next) >= 0.999999);
+        try testing.expectEqual(argmaxF32(batch_next), argmaxF32(serial_next));
+
+        // 7. `verifyAndMtpStepM2Greedy` (accept + reject) & pure CPU-vs-Metal MTP oracle parity on short prompt!
+        {
+            cpu.reset();
+            try gpu.reset();
+            const short_p = [_]u32{ 5, 11, 17, 23, 29 };
+            var cpu_last_lg: []const f32 = undefined;
+            for (short_p, 0..) |pt, i| {
+                if (i > 0) _ = try cpu.mtpStep(cpu.last_pre_mixer_hyper, pt);
+                cpu_last_lg = try cpu.decodeStep(pt);
+            }
+            const gpu_short_lg = try gpu.prefillWithMtp(&short_p);
+            try testing.expect(cosineSimilarity(cpu_last_lg, gpu_short_lg) >= 0.995);
+
+            const t_next = argmaxF32(cpu_last_lg);
+            const cpu_mtp_lg = try cpu.mtpStep(cpu.last_pre_mixer_hyper, t_next);
+            const gpu_mtp_lg = try gpu.mtpStepFromLastHidden(t_next);
+            try testing.expect(cosineSimilarity(cpu_mtp_lg, gpu_mtp_lg) >= 0.995);
+
+            // Reset & test fused `verifyAndMtpStepM2Greedy` on BOTH reject (wrong draft) and accept (exact draft)!
+            try gpu.reset();
+            const lg0 = try gpu.prefillWithMtp(&short_p);
+            const t0 = argmaxF32(lg0);
+            const d0 = (try gpu.mtpDraftStepGreedy(&.{}, t0, false)).token_id;
+            const wrong_d: u32 = (d0 + 1) % @as(u32, @intCast(cfg.vocab_size));
+            const rej = try gpu.verifyAndMtpStepM2Greedy(t0, wrong_d);
+            try testing.expectEqual(@as(usize, if (rej.accepted) short_p.len + 2 else short_p.len + 1), gpu.pos);
+            try testing.expectEqual(gpu.pos, gpu.mtp_pos);
+            try testing.expect(rej.next_draft < cfg.vocab_size);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

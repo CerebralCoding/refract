@@ -31,6 +31,8 @@ pub const ConvertReport = struct {
     host_mmap_bytes: u64,
     file_size: u64,
     has_ple: bool,
+    has_mtp: bool = false,
+    mtp_norms_folded: bool = false,
     has_dflash2: bool,
     dflash2_tensors: usize,
     dflash2_bytes: u64,
@@ -203,6 +205,14 @@ const StreamingSafetensorsIndex = struct {
             const full = try std.fs.path.join(allocator, &.{ dir_path, sf });
             defer allocator.free(full);
             try idx.addSafetensorsFile(dir, full);
+        }
+        if (!seen.contains("model-mtp.safetensors")) {
+            const mtp_path = try std.fs.path.join(allocator, &.{ dir_path, "model-mtp.safetensors" });
+            defer allocator.free(mtp_path);
+            idx.addSafetensorsFile(dir, mtp_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
         }
         return idx;
     }
@@ -581,10 +591,29 @@ pub fn convertMlxDirToRfrt(
     var idx = try StreamingSafetensorsIndex.openMlxDir(allocator, dir, io, src_dir);
     defer idx.deinit();
 
+    const has_mtp_weights = idx.get("mtp.fc_hidden.weight") != null;
+    cfg.has_mtp = has_mtp_weights;
     const has_vision_weights = idx.get("model.vision_tower.patch_embed.proj.weight") != null;
     cfg.has_vision = has_vision_weights;
     const has_ple_weights = cfg.has_ple and (idx.get("model.layers.1.ple.key_proj.weight") != null);
     cfg.has_ple = has_ple_weights;
+
+    var mtp_fold_one = false;
+    if (has_mtp_weights) {
+        const probe_name = if (idx.get("mtp.layers.0.self_attn.q_norm.weight") != null)
+            "mtp.layers.0.self_attn.q_norm.weight"
+        else
+            "mtp.layers.0.attn_hyper_connection.hc_norm.weight";
+        if (idx.get(probe_name)) |loc| {
+            const raw = try idx.readAlloc(loc);
+            defer allocator.free(raw);
+            const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            var sum: f64 = 0.0;
+            for (u16s) |b| sum += config_mod.bf16ToF32(b);
+            const mean = sum / @as(f64, @floatFromInt(u16s.len));
+            mtp_fold_one = mean < 0.5;
+        }
+    }
 
     var df_cfg_opt: ?qwen38.dflash2.DFlash2Config = null;
     var df_cfg_json_opt: ?[]u8 = null;
@@ -1103,6 +1132,15 @@ pub fn convertMlxDirToRfrt(
         try p.addHint8("lm_head", "lm_head", 1, cfg.vocab_size, cfg.hidden_size);
     }
 
+    if (cfg.has_mtp) {
+        try p.addNormBf16("mtp.pre_fc_norm_emb", "mtp.pre_fc_norm_embedding.weight", cfg.hidden_size, mtp_fold_one);
+        try p.addNormBf16("mtp.pre_fc_norm_hid", "mtp.pre_fc_norm_hidden.weight", cfg.hcDim(), mtp_fold_one);
+        try p.addHint8("mtp.fc_emb", "mtp.fc_embedding", 1, cfg.hidden_size, cfg.hidden_size);
+        try p.addHint8("mtp.fc_hid", "mtp.fc_hidden", 1, cfg.hidden_size, cfg.hidden_size);
+        try p.addLayer("mtp.L0", "mtp.layers.0", &cfg, .full_attention, mtp_fold_one);
+        try p.addHc("mtp.hc_mixer", "mtp.hyper_connection_mixer", &cfg, false, mtp_fold_one);
+    }
+
     var dflash2_tensors: usize = 0;
     var dflash2_bytes: u64 = 0;
     if (df_cfg_opt) |df_cfg| {
@@ -1239,6 +1277,7 @@ pub fn convertMlxDirToRfrt(
 
     var flags: u32 = rfrt_io.FLAG_Q4_HINT8;
     if (cfg.has_ple) flags |= rfrt_io.FLAG_Q4_HAS_PLE;
+    if (cfg.has_mtp) flags |= rfrt_io.FLAG_Q4_HAS_MTP;
     if (cfg.has_dflash2) flags |= rfrt_io.FLAG_Q4_HAS_DFLASH2;
     if (cfg.has_vision) flags |= rfrt_io.FLAG_Q4_HAS_VISION;
     if (cfg.tie_word_embeddings) flags |= rfrt_io.FLAG_Q4_TIED_EMBEDDINGS;
@@ -1330,6 +1369,8 @@ pub fn convertMlxDirToRfrt(
         .host_mmap_bytes = host_bytes,
         .file_size = file_size,
         .has_ple = cfg.has_ple,
+        .has_mtp = cfg.has_mtp,
+        .mtp_norms_folded = mtp_fold_one,
         .has_dflash2 = cfg.has_dflash2,
         .dflash2_tensors = dflash2_tensors,
         .dflash2_bytes = dflash2_bytes,
