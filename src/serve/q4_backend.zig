@@ -32,17 +32,195 @@ pub const Qwen4ServeConfig = struct {
     use_wy64_prefill: bool = true,
 };
 
+/// Measured Apple M5 Max pure-8-bit (`HINT8-B256`) Qwen4-35B-A3B verify step latencies (ms)
+/// indexed by `M - 1` (`M = 1 + k` for `k in 0..7`).
+pub const VERIFY_STEP_TIME_MS = [8]f64{ 9.5, 12.8, 15.5, 18.1, 18.6, 20.0, 21.3, 22.6 };
+
+/// Ex-ante confidence- and MoE-cost-aware optimal verify width `K* in 0..min(slot_probs.len, 7)`.
+/// Maximizes expected token throughput `(1.0 + E[A(k)]) / T_hat(1 + k)` where
+/// `E[A(k)] = sum_{i=0..k-1} prod_{t=0..i} slot_probs[t]`, returning `0` for fast `M=1` early-exit
+/// when verifying even 1 draft token has lower expected throughput than `decodeStep`.
+pub fn selectOptimalVerifyK(slot_probs: []const f32) usize {
+    const max_k = @min(slot_probs.len, VERIFY_STEP_TIME_MS.len - 1);
+    var best_k: usize = 0;
+    var best_rate: f64 = 1.0 / VERIFY_STEP_TIME_MS[0];
+
+    var cum_accept: f64 = 0.0;
+    var prefix_prob: f64 = 1.0;
+    for (0..max_k) |i| {
+        const raw_p = slot_probs[i];
+        const p: f64 = if (std.math.isFinite(raw_p)) std.math.clamp(@as(f64, raw_p), 0.0, 1.0) else 0.0;
+        prefix_prob *= p;
+        cum_accept += prefix_prob;
+        const k = i + 1;
+        const rate = (1.0 + cum_accept) / VERIFY_STEP_TIME_MS[k];
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
+/// Computes the next chunk size to split `remaining` tokens into `ceil(remaining / max_chunk)`
+/// balanced 64-token-aligned chunks (matching WY-64 GDN, QSA-64, and NAX tile alignment),
+/// avoiding tiny fragmented tail chunks that waste full MoE weight sweeps.
+pub fn nextBalancedChunkLen(remaining: usize, max_chunk: usize) usize {
+    if (remaining == 0) return 0;
+    const cap = @max(@as(usize, 1), max_chunk);
+    if (remaining <= cap) return remaining;
+    const n_chunks = (remaining + cap - 1) / cap;
+    const raw = (remaining + n_chunks - 1) / n_chunks;
+    if (cap >= 64) {
+        const aligned = std.mem.alignForward(usize, raw, 64);
+        return @min(cap, @min(remaining, aligned));
+    }
+    return raw;
+}
+
+/// Returns true when splitting `[0..seg_len)` at `df_win_start` adds zero extra chunks
+/// (`ceil(df_win_start / max_chunk) + ceil((seg_len - df_win_start) / max_chunk) == ceil(seg_len / max_chunk)`),
+/// keeping all pre-window chunks 100% async (taps OFF) and confining DFlash-2 tap writes/ingest
+/// to the minimal final chunk(s) with zero tiny-chunk fragmentation.
+pub fn shouldSplitAtDfWindow(seg_len: usize, df_win_start: usize, max_chunk: usize) bool {
+    if (df_win_start == 0 or df_win_start >= seg_len) return false;
+    const cap = @max(@as(usize, 1), max_chunk);
+    const n_total = (seg_len + cap - 1) / cap;
+    const n_pre = (df_win_start + cap - 1) / cap;
+    const n_win = ((seg_len - df_win_start) + cap - 1) / cap;
+    return (n_pre + n_win) == n_total;
+}
+
+/// Chooses an optional tail prefix-cache checkpoint offset inside `uncached` (`< uncached.len`)
+///
+/// Priority:
+/// 1. Semantic chat-turn boundary: scans backwards inside `[10..min(256, max_margin_cap)]` tokens
+///    from the end for the penultimate stop/turn-end token (e.g. Qwen4 `<|im_end|>`), checkpointing
+///    right after the system/document message even when the user question exceeds 64 tokens.
+/// 2. Tight fallback tail margin (`40` tokens, clamped to `ring_cap / 2`), snapping down by up to
+///    `24` tokens (total margin `<= 64`) when `split` barely overflows a `max_prefill_chunk` boundary.
+pub fn computeTailSplitOffset(
+    uncached: []const u32,
+    stop_tokens: []const u32,
+    df_ring_cap: ?usize,
+    max_prefill_chunk: usize,
+) ?usize {
+    if (uncached.len < 256) return null;
+
+    const max_margin_cap: usize = if (df_ring_cap) |rc|
+        @max(@as(usize, 1), rc / 2)
+    else
+        256;
+
+    const min_sem_margin: usize = 10;
+    const max_sem_margin: usize = @min(@as(usize, 256), max_margin_cap);
+    if (stop_tokens.len > 0 and max_sem_margin >= min_sem_margin and uncached.len > min_sem_margin) {
+        const hi_split = uncached.len - min_sem_margin;
+        const lo_split = if (uncached.len > max_sem_margin) uncached.len - max_sem_margin else 1;
+        var split: usize = hi_split;
+        while (split >= lo_split) : (split -= 1) {
+            const tok = uncached[split - 1];
+            for (stop_tokens) |st| {
+                if (tok == st) return split;
+            }
+            if (split == lo_split) break;
+        }
+    }
+
+    const raw_margin: usize = 40;
+    const margin: usize = @min(raw_margin, max_margin_cap);
+    if (margin == 0 or uncached.len <= margin) return null;
+    var split = uncached.len - margin;
+    if (max_prefill_chunk >= 256 and split > max_prefill_chunk) {
+        const rem = split % max_prefill_chunk;
+        const snap_cap = @min(@as(usize, 64), max_margin_cap);
+        if (rem > 0 and rem <= 24 and margin + rem <= snap_cap) {
+            split -= rem;
+        }
+    }
+    return split;
+}
+
 /// Trap-free MoE-aware adaptive verify truncation controller for Qwen4 DFlash-2 (`K in 1..7`).
-/// DFlash-2 always drafts a full block (`K=7`) in 1 GPU pass; this controller scales target
-/// verify width (`M = 1 + K`) using all-accepted `+2` ramping and `+1` headroom so it never
-/// gets trapped at low `K` when transitioning from hard `<think>` prose into code/JSON/echo.
+/// Controls DFlash-2's active `lm_head`/`TopK` draft limit (`eff_dl`) using all-accepted `+2`
+/// ramping and `+1` headroom, paired with ex-ante confidence truncation (`selectOptimalVerifyK`).
 pub const DFlash2VerifyKController = struct {
+    pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
+
     cur_k: usize = 4,
     consecutive_zeros: usize = 0,
+    early_exit_streak: usize = 0,
 
     pub fn currentK(self: DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
         return @min(max_k, @max(@as(usize, 1), self.cur_k));
+    }
+
+    /// Active `lm_head` + `TopK` draft row limit (`eff_dl`) for DFlash-2, keeping a floor of `2`
+    /// (when `max_k >= 2`) so confidence early-exits never starve lookahead or slow ramp-up.
+    pub fn draftLimit(self: DFlash2VerifyKController, max_k: usize) usize {
+        if (max_k == 0) return 0;
+        return @min(max_k, @max(@as(usize, 2), self.cur_k));
+    }
+
+    /// Combines ex-ante confidence `K* = selectOptimalVerifyK(slot_probs)` with a bounded
+    /// periodic `K = 1` (`M = 2` ping-pong) probe after `EARLY_EXIT_PROBE_INTERVAL` consecutive
+    /// `K* == 0` early-exits so miscalibrated/high-temperature regimes never stall at `K = 0`.
+    pub fn resolveVerifyK(self: *DFlash2VerifyKController, slot_probs: []const f32, max_k: usize) usize {
+        const avail = @min(slot_probs.len, max_k);
+        if (avail == 0) return 0;
+        const k_star = @min(avail, selectOptimalVerifyK(slot_probs[0..avail]));
+        if (k_star > 0) {
+            self.early_exit_streak = 0;
+            return k_star;
+        }
+        if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
+            self.early_exit_streak = 0;
+            return 1;
+        }
+        self.early_exit_streak += 1;
+        return 0;
+    }
+
+    pub fn recordEarlyExit(self: *DFlash2VerifyKController, max_k: usize) void {
+        if (max_k == 0) return;
+        self.consecutive_zeros += 1;
+        const clamped_k = @min(max_k, @max(@as(usize, 1), self.cur_k));
+        const floor: usize = @min(max_k, 2);
+        self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
+    }
+
+    pub fn recordVerifiedStep(
+        self: *DFlash2VerifyKController,
+        eff_dl: usize,
+        draft_len: usize,
+        accepted: usize,
+        max_k: usize,
+    ) void {
+        if (max_k == 0) return;
+        if (draft_len == 0) {
+            self.recordEarlyExit(max_k);
+            return;
+        }
+        const clamped_k = @min(max_k, @max(@as(usize, 1), self.cur_k));
+        if (accepted >= eff_dl and eff_dl > 0) {
+            self.consecutive_zeros = 0;
+            self.cur_k = @min(max_k, clamped_k + 2);
+        } else if (accepted >= draft_len) {
+            self.consecutive_zeros = 0;
+            const headroom = @max(@as(usize, 2), accepted + 2);
+            const blended = (clamped_k + accepted + 1) / 2;
+            self.cur_k = @min(max_k, @max(headroom, blended));
+        } else if (accepted == 0) {
+            self.consecutive_zeros += 1;
+            const floor: usize = @min(max_k, 2);
+            self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
+        } else {
+            self.consecutive_zeros = 0;
+            const headroom = @max(@as(usize, 2), accepted + 1);
+            const blended = (clamped_k + accepted + 1) / 2;
+            self.cur_k = @min(max_k, @max(headroom, blended));
+        }
     }
 
     pub fn recordStep(self: *DFlash2VerifyKController, draft_len: usize, accepted: usize, max_k: usize) void {
@@ -832,17 +1010,18 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
-        // For long uncached prompts, save a tail-64 checkpoint before the final user question
-        // so follow-up questions against the same document reuse ~99.4% of KV/GDN state.
-        const tail_split_opt: ?usize = if (!is_guest and !has_images and uncached.len >= 256) blk: {
-            const raw_margin: usize = 64;
-            const margin: usize = if (keep_dflash2_synced)
-                @min(raw_margin, @max(@as(usize, 1), df_opt.?.ring_cap / 2))
-            else
-                raw_margin;
-            if (margin > 0 and uncached.len > margin) break :blk uncached.len - margin;
-            break :blk null;
-        } else null;
+        // For long uncached prompts, save a semantic chat-boundary or tight tail checkpoint
+        // so follow-up questions against the same document reuse ~99.6% of KV/GDN state.
+        const stop_slice = self.weights.config.stop_token_ids[0..self.weights.config.stop_token_count];
+        const tail_split_opt: ?usize = if (!is_guest and !has_images)
+            computeTailSplitOffset(
+                uncached,
+                stop_slice,
+                if (keep_dflash2_synced) df_opt.?.ring_cap else null,
+                sess.scfg.max_prefill_chunk,
+            )
+        else
+            null;
         var tail_slot_idx: ?usize = if (!is_guest and !has_images) self.findDeepestStrictAncestorSlot(cached_tokens) else null;
         var appended_uncached_off: usize = 0;
 
@@ -864,49 +1043,68 @@ pub const Qwen4ServeEngine = struct {
                 try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
                 taps_enabled = true;
             }
-        } else if (keep_dflash2_synced) {
-            const df = df_opt.?;
+        } else {
             try sess.ensureQsaCapacity(sess.pos + uncached.len);
             errdefer sess.waitInFlightPrefill() catch {};
-            const df_win_start: usize = if (uncached.len > df.ring_cap) uncached.len - df.ring_cap else 0;
+            const df_win_start: usize = if (keep_dflash2_synced) blk: {
+                const df = df_opt.?;
+                const win_anchor = tail_split_opt orelse uncached.len;
+                break :blk if (win_anchor > df.ring_cap) win_anchor - df.ring_cap else 0;
+            } else uncached.len;
+            const win_anchor = tail_split_opt orelse uncached.len;
+            const split_at_df_win = keep_dflash2_synced and shouldSplitAtDfWindow(
+                win_anchor,
+                df_win_start,
+                sess.scfg.max_prefill_chunk,
+            );
             var off: usize = 0;
             var ple_preloaded = false;
-            // Skip DFlash-2 tap copies for early tokens strictly outside `sliding_window` (`ring_cap`),
-            // asynchronously pipelining non-window chunks while overlapping PLE Engram CPU lookups!
+            // Split each segment into balanced chunks (`ceil(len / max_prefill_chunk)`) to eliminate
+            // tiny fragmented pre-window chunks. When splitting at `df_win_start` adds zero extra
+            // chunks, keep pre-window chunks strictly before `df_win_start` (100% async, taps OFF);
+            // otherwise balance across the full segment and ingest only the in-window tail.
             while (off < uncached.len) {
-                const in_window = (off >= df_win_start);
-                if (!in_window and taps_enabled) {
-                    try sess.setHiddenTapLayers(&.{});
-                    taps_enabled = false;
-                } else if (in_window and !taps_enabled) {
-                    try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
-                    taps_enabled = true;
+                var seg_limit = if (tail_split_opt) |ts|
+                    (if (off < ts) ts else uncached.len)
+                else
+                    uncached.len;
+                if (split_at_df_win and off < df_win_start and df_win_start < seg_limit) {
+                    seg_limit = df_win_start;
                 }
-                var limit = if (in_window) uncached.len else df_win_start;
-                if (tail_split_opt) |ts| {
-                    if (off < ts and ts < limit) limit = ts;
-                }
-                const take = @min(sess.scfg.max_prefill_chunk, limit - off);
+                const take = nextBalancedChunkLen(seg_limit - off, sess.scfg.max_prefill_chunk);
                 const next_off = off + take;
                 const is_last = (next_off == uncached.len);
                 const is_tail_split = (tail_split_opt != null and next_off == tail_split_opt.?);
-                const next_tokens: ?[]const u32 = if (!is_last and !is_tail_split) blk: {
-                    var next_lim = if (next_off >= df_win_start) uncached.len else df_win_start;
-                    if (tail_split_opt) |ts| {
-                        if (next_off < ts and ts < next_lim) next_lim = ts;
+                const overlaps_window = keep_dflash2_synced and (next_off > df_win_start);
+                if (keep_dflash2_synced) {
+                    if (!overlaps_window and taps_enabled) {
+                        try sess.setHiddenTapLayers(&.{});
+                        taps_enabled = false;
+                    } else if (overlaps_window and !taps_enabled) {
+                        try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
+                        taps_enabled = true;
                     }
-                    const next_take = @min(sess.scfg.max_prefill_chunk, next_lim - next_off);
+                }
+                const next_tokens: ?[]const u32 = if (!is_last and !is_tail_split) blk: {
+                    var next_lim = if (tail_split_opt) |ts|
+                        (if (next_off < ts) ts else uncached.len)
+                    else
+                        uncached.len;
+                    if (split_at_df_win and next_off < df_win_start and df_win_start < next_lim) {
+                        next_lim = df_win_start;
+                    }
+                    const next_take = nextBalancedChunkLen(next_lim - next_off, sess.scfg.max_prefill_chunk);
                     break :blk uncached[next_off .. next_off + next_take];
                 } else null;
 
-                if (!in_window and !is_last and !is_tail_split) {
+                if (!overlaps_window and !is_last and !is_tail_split) {
                     try sess.prefillChunkAsync(
                         uncached[off..next_off],
                         ple_preloaded,
                         next_tokens,
                     );
                     ple_preloaded = (next_tokens != null);
-                    df.advanceContextLen(take);
+                    if (keep_dflash2_synced) df_opt.?.advanceContextLen(take);
                 } else {
                     const lg_opt = try sess.prefillChunkOverlapped(
                         uncached[off..next_off],
@@ -916,11 +1114,22 @@ pub const Qwen4ServeEngine = struct {
                     );
                     ple_preloaded = (next_tokens != null);
 
-                    if (in_window) {
-                        const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
-                        try df.ingestTargetContextGpu(tap_range, take, false);
-                    } else {
-                        df.advanceContextLen(take);
+                    if (keep_dflash2_synced) {
+                        const df = df_opt.?;
+                        if (overlaps_window) {
+                            if (off < df_win_start) {
+                                const skip_n = df_win_start - off;
+                                const ingest_n = next_off - df_win_start;
+                                df.advanceContextLen(skip_n);
+                                const tap_range = sess.tappedHiddenTailRange(ingest_n) orelse return error.InvalidConfig;
+                                try df.ingestTargetContextGpu(tap_range, ingest_n, false);
+                            } else {
+                                const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                                try df.ingestTargetContextGpu(tap_range, take, false);
+                            }
+                        } else {
+                            df.advanceContextLen(take);
+                        }
                     }
                     if (is_tail_split) {
                         try self.active_tokens.appendSlice(self.allocator, uncached[appended_uncached_off..next_off]);
@@ -933,19 +1142,6 @@ pub const Qwen4ServeEngine = struct {
                     }
                 }
                 off = next_off;
-            }
-        } else {
-            if (tail_split_opt) |ts| {
-                _ = try sess.prefill(uncached[0..ts]);
-                try self.active_tokens.appendSlice(self.allocator, uncached[0..ts]);
-                appended_uncached_off = ts;
-                std.debug.assert(sess.pos == self.active_tokens.items.len);
-                tail_slot_idx = try self.saveActiveCheckpoint(self.active_slot_idx, null, null);
-                const prefill_logits = try sess.prefill(uncached[ts..]);
-                @memcpy(self.logits_scratch, prefill_logits);
-            } else {
-                const prefill_logits = try sess.prefill(uncached);
-                @memcpy(self.logits_scratch, prefill_logits);
             }
         }
         var prefill_slot_idx: ?usize = null;
@@ -1151,6 +1347,7 @@ pub const Qwen4ServeEngine = struct {
                 var df_sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
                 var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
                 var draft_len: usize = 0;
+                var df_eff_dl: usize = 0;
                 var used_suffix = false;
                 var used_dflash2 = false;
 
@@ -1172,36 +1369,40 @@ pub const Qwen4ServeEngine = struct {
                     }
                 }
 
-                // 2. Tier-2 DFlash-2-Agent (fused post-verify tap ingest + single-pass B=8 draft + MoE-aware adaptive truncation!)
+                // 2. Tier-2 DFlash-2-Agent (fused post-verify tap ingest + dynamic `eff_dl` lm_head + ex-ante K* truncation!)
                 if (draft_len == 0 and can_use_dflash2) {
                     const df = df_opt.?;
                     const greedy = req.sampling.mode == .greedy;
+                    const k_cap = @min(max_k, @max(@as(usize, 1), self.config.draft_k));
+                    const eff_dl = df_k_ctrl.draftLimit(k_cap);
+                    df_eff_dl = eff_dl;
                     if (pending_df_ingest_n > 0) {
                         const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
                         const df_ctx_before = df.ctx_len;
                         errdefer if (df.ctx_len != df_ctx_before) {
                             pending_df_ingest_n = 0;
                         };
-                        step_df_res = try df.ingestAndDraftStep(
+                        step_df_res = try df.ingestAndDraftStepWithLimit(
                             tap_range,
                             pending_df_ingest_n,
                             next_tok,
                             target_shared.?,
                             if (greedy) null else req.sampling,
                             if (greedy) null else &sampler.rng,
+                            eff_dl,
                         );
                         pending_df_ingest_n = 0;
                     } else {
-                        step_df_res = try df.draftStep(
+                        step_df_res = try df.draftStepWithLimit(
                             next_tok,
                             target_shared.?,
                             if (greedy) null else req.sampling,
                             if (greedy) null else &sampler.rng,
+                            eff_dl,
                         );
                     }
-                    const k_cap = @min(max_k, @max(@as(usize, 1), self.config.draft_k));
-                    const k_adapt = df_k_ctrl.currentK(k_cap);
-                    draft_len = @min(step_df_res.len, k_adapt);
+                    const avail_df = @min(step_df_res.len, eff_dl);
+                    draft_len = df_k_ctrl.resolveVerifyK(step_df_res.slot_probs[0..avail_df], avail_df);
                     if (draft_len > 0) {
                         @memcpy(draft_buf[0..draft_len], step_df_res.slice()[0..draft_len]);
                         used_dflash2 = true;
@@ -1213,6 +1414,8 @@ pub const Qwen4ServeEngine = struct {
                                 };
                             }
                         }
+                    } else {
+                        df_k_ctrl.recordEarlyExit(k_cap);
                     }
                 }
 
@@ -1371,7 +1574,7 @@ pub const Qwen4ServeEngine = struct {
                     if (used_suffix) suf_drafter_opt.?.recordOutcome(draft_len, accepted);
                     if (used_dflash2) {
                         const k_cap = @min(max_k, @max(@as(usize, 1), self.config.draft_k));
-                        df_k_ctrl.recordStep(draft_len, accepted, k_cap);
+                        df_k_ctrl.recordVerifiedStep(df_eff_dl, draft_len, accepted, k_cap);
                     }
 
                     // Restore trunk to exact committed count:
@@ -1415,19 +1618,32 @@ pub const Qwen4ServeEngine = struct {
                 pending_df_ingest_n = 0;
             }
 
-            // Standard M=1 decode step
-            const lg = try sess.decodeStep(next_tok);
-            if (keep_dflash2_synced) {
-                const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
-                try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
-            }
-            if (!is_guest and !has_images) {
-                try self.active_tokens.append(self.allocator, next_tok);
-                std.debug.assert(sess.pos == self.active_tokens.items.len);
-            }
-            @memcpy(self.logits_scratch, lg);
-
-            const step = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
+            // Standard M=1 decode step (GPU argmax fast path when greedy without penalties/mask/logprobs;
+            // defer 1-token DFlash-2 tap ingest so the next step fuses it into `ingestAndDraftStepWithLimit`).
+            const can_fast_m1_greedy = (req.sampling.mode == .greedy and !has_penalties and !req.return_logprobs and req.mask == null);
+            const step: struct { tok: u32, lp: ?generation.TokenLogprob } = if (can_fast_m1_greedy) blk: {
+                const tok = try sess.decodeStepGreedy(next_tok);
+                if (keep_dflash2_synced) {
+                    pending_df_ingest_n = 1;
+                }
+                if (!is_guest and !has_images) {
+                    try self.active_tokens.append(self.allocator, next_tok);
+                    std.debug.assert(sess.pos == self.active_tokens.items.len);
+                }
+                break :blk .{ .tok = tok, .lp = null };
+            } else blk: {
+                const lg = try sess.decodeStep(next_tok);
+                if (keep_dflash2_synced) {
+                    pending_df_ingest_n = 1;
+                }
+                if (!is_guest and !has_images) {
+                    try self.active_tokens.append(self.allocator, next_tok);
+                    std.debug.assert(sess.pos == self.active_tokens.items.len);
+                }
+                @memcpy(self.logits_scratch, lg);
+                const s = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
+                break :blk .{ .tok = s.tok, .lp = s.lp };
+            };
             if (self.isStopToken(step.tok, req)) {
                 stop_reason = .eos;
                 break;

@@ -1405,3 +1405,229 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic eff_dl parity, & balanced semantic prefill chunking" {
+    const allocator = testing.allocator;
+    const q4b = serve.q4_backend;
+    const qwen38 = refract.qwen38;
+
+    // 1. Ex-ante confidence & MoE-cost-aware K* selection (`selectOptimalVerifyK`)
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{}));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ 0.20, 0.20, 0.20, 0.20 }));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ 0.34, 0.20, 0.20 }));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ std.math.nan(f32), 0.99 }));
+    try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(&.{ 0.50, 0.20, 0.20, 0.20 }));
+    try testing.expectEqual(@as(usize, 2), q4b.selectOptimalVerifyK(&.{ 0.95, 0.95, 0.15, 0.10, 0.10 }));
+    try testing.expectEqual(@as(usize, 7), q4b.selectOptimalVerifyK(&.{ 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95 }));
+    try testing.expectEqual(@as(usize, 4), q4b.selectOptimalVerifyK(&.{ 0.99, 0.99, 0.99, 0.99 }));
+
+    // 2. Confidence-aware `DFlash2VerifyKController` never stalls at K=1 after K=0 early-exits
+    {
+        var ctrl = q4b.DFlash2VerifyKController{};
+        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
+        ctrl.recordEarlyExit(7);
+        try testing.expectEqual(@as(usize, 3), ctrl.draftLimit(7));
+        ctrl.recordEarlyExit(7);
+        try testing.expectEqual(@as(usize, 2), ctrl.draftLimit(7));
+        ctrl.recordEarlyExit(7);
+        try testing.expectEqual(@as(usize, 2), ctrl.draftLimit(7));
+        // Resuming predictable tokens immediately ramps 2 -> 4 -> 6 -> 7
+        ctrl.recordVerifiedStep(2, 2, 2, 7);
+        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
+        ctrl.recordVerifiedStep(4, 4, 4, 7);
+        try testing.expectEqual(@as(usize, 6), ctrl.draftLimit(7));
+        ctrl.recordVerifiedStep(6, 6, 6, 7);
+        try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
+        // Truncated K* < eff_dl all-accepted cools gently instead of staying stuck at 7
+        ctrl.recordVerifiedStep(7, 2, 2, 7);
+        try testing.expectEqual(@as(usize, 5), ctrl.draftLimit(7));
+        try testing.expectEqual(@as(usize, 1), ctrl.draftLimit(1));
+        try testing.expectEqual(@as(usize, 0), ctrl.draftLimit(0));
+
+        // Periodic M=2 probe after EARLY_EXIT_PROBE_INTERVAL consecutive K*=0 early-exits
+        var probe_ctrl = q4b.DFlash2VerifyKController{};
+        const low_p = [_]f32{ 0.12, 0.12 };
+        for (0..q4b.DFlash2VerifyKController.EARLY_EXIT_PROBE_INTERVAL) |_| {
+            try testing.expectEqual(@as(usize, 0), probe_ctrl.resolveVerifyK(&low_p, 2));
+        }
+        try testing.expectEqual(@as(usize, 1), probe_ctrl.resolveVerifyK(&low_p, 2));
+        try testing.expectEqual(@as(usize, 0), probe_ctrl.resolveVerifyK(&low_p, 2));
+    }
+
+    // 3. Balanced prefill chunking eliminates tiny fragmented chunks across 4.3K / 8.2K / 10.4K
+    {
+        const cases = [_]struct { total: usize, max_chunk: usize, expect_chunks: usize, min_chunk: usize }{
+            .{ .total = 4224, .max_chunk = 2048, .expect_chunks = 3, .min_chunk = 1408 },
+            .{ .total = 10378, .max_chunk = 2048, .expect_chunks = 6, .min_chunk = 1674 },
+            .{ .total = 10378, .max_chunk = 4096, .expect_chunks = 3, .min_chunk = 3402 },
+            .{ .total = 8192, .max_chunk = 2048, .expect_chunks = 4, .min_chunk = 2048 },
+        };
+        for (cases) |tc| {
+            var rem = tc.total;
+            var n_chunks: usize = 0;
+            var smallest: usize = std.math.maxInt(usize);
+            while (rem > 0) {
+                const take = q4b.nextBalancedChunkLen(rem, tc.max_chunk);
+                try testing.expect(take > 0 and take <= tc.max_chunk and take <= rem);
+                if (rem > take and tc.max_chunk >= 64) {
+                    try testing.expectEqual(@as(usize, 0), take % 64);
+                }
+                if (take < smallest) smallest = take;
+                rem -= take;
+                n_chunks += 1;
+            }
+            try testing.expectEqual(tc.expect_chunks, n_chunks);
+            try testing.expectEqual(tc.min_chunk, smallest);
+        }
+        // Zero-extra-chunk window split keeps pre-window chunks 100% async at chunk=2048,
+        // while avoiding an extra chunk when max_chunk=4096 > ring_cap=2048 (10378 = 3x3459, not 4!).
+        try testing.expect(q4b.shouldSplitAtDfWindow(4224, 2176, 2048));
+        try testing.expect(q4b.shouldSplitAtDfWindow(10378, 8330, 2048));
+        try testing.expect(!q4b.shouldSplitAtDfWindow(10378, 8330, 4096));
+    }
+
+    // 4. Semantic chat-boundary & tight fallback tail-split selection
+    {
+        const stops = [_]u32{ 248046, 248044 };
+        // Multi-message prompt with penultimate `<|im_end|>` 85 tokens from end (beyond old 64-tok cap)
+        // and final closing `<|im_end|>` 4 tokens from end -> must checkpoint at `N - 84`!
+        const n_chat: usize = 512;
+        const chat_prompt = try allocator.alloc(u32, n_chat);
+        defer allocator.free(chat_prompt);
+        for (chat_prompt, 0..) |*t, i| t.* = @intCast((i % 1000) + 10);
+        chat_prompt[n_chat - 85] = 248046; // end of system/doc message
+        chat_prompt[n_chat - 4] = 248046; // final user message closing <|im_end|>
+        try testing.expectEqual(@as(?usize, n_chat - 84), q4b.computeTailSplitOffset(chat_prompt, &stops, 2048, 2048));
+
+        // Single-message 10.4K prompt (no penultimate `<|im_end|>` in tail window) -> tight N - 40 margin
+        const p_10k = try allocator.alloc(u32, 10418);
+        defer allocator.free(p_10k);
+        @memset(p_10k, 42);
+        p_10k[10414] = 248046;
+        try testing.expectEqual(@as(?usize, 10378), q4b.computeTailSplitOffset(p_10k, &stops, 2048, 2048));
+
+        // 8248 tokens barely overflows 4*2048 by 16 tokens -> snaps cleanly to 8192 (margin 56 <= 64)
+        const p_8k = try allocator.alloc(u32, 8248);
+        defer allocator.free(p_8k);
+        @memset(p_8k, 42);
+        try testing.expectEqual(@as(?usize, 8192), q4b.computeTailSplitOffset(p_8k, &stops, 2048, 2048));
+        try testing.expectEqual(@as(?usize, 8192), q4b.computeTailSplitOffset(p_8k, &stops, 2048, 4096));
+
+        // Short prompt (< 256) skips tail split
+        try testing.expectEqual(@as(?usize, null), q4b.computeTailSplitOffset(p_8k[0..200], &stops, 2048, 2048));
+    }
+
+    // 5. `runPairwisePathSelector` calibrated `slot_probs` (peaked vs flat)
+    {
+        var zeros_cb: [16 * 2]f32 = @splat(0.0);
+        const cb = qwen38.dflash2.CodebookTable{ .f32 = .{ .data = &zeros_cb, .rows = 16, .cols = 2 } };
+        const sel_h: [3 * 2]f32 = @splat(0.0);
+        const ids = [_]u32{
+            1, 2, 3, 4, // slot 0: peaked
+            5, 6, 7, 8, // slot 1: flat
+            9, 10, 11, 12, // slot 2: moderate
+        };
+        const vals = [_]f32{
+            10.0, 0.0, 0.0, 0.0, // p_0 ≈ 0.99986
+            1.0, 1.0, 1.0, 1.0, // p_1 = 0.25
+            2.0, 1.0, 0.0, -1.0, // p_2 ≈ 0.6439
+        };
+        const res = try qwen38.dflash2.runPairwisePathSelector(
+            allocator,
+            0,
+            3,
+            4,
+            2,
+            &ids,
+            &vals,
+            &sel_h,
+            &cb,
+            &cb,
+            null,
+            null,
+        );
+        try testing.expectEqual(@as(usize, 3), res.len);
+        try testing.expect(res.slot_probs[0] > 0.99);
+        try testing.expect(@abs(res.slot_probs[1] - 0.25) < 1e-5);
+        try testing.expect(res.slot_probs[2] > 0.60 and res.slot_probs[2] < 0.70);
+        // High slot 0 followed by flat slot 1 -> optimal verify K* == 1 (M=2)!
+        try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(res.slotProbs()));
+    }
+
+    // 6. GPU `draftStepWithLimit` exact prefix parity across `eff_dl in {1, 2, 4, 7}` (0 leaks)
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var photon_k = try metal.PhotonKernelLib.init(&device);
+        defer photon_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+        var df_k = try qwen38.dflash2.DFlash2KernelLib.init(&device);
+        defer df_k.deinit();
+
+        const df_cfg = qwen38.dflash2.DFlash2Config{
+            .hidden_size = 256,
+            .intermediate_size = 512,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .vocab_size = 128,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 10_000_000.0,
+            .sliding_window = 32,
+            .block_size = 8,
+            .conv_kernel_size = 2,
+            .conv_group_size = 16,
+            .selector_rank = 32,
+            .selector_top_k = 8,
+            .mask_token_id = 125,
+            .target_layer_ids = .{ 0, 1, 0, 0, 0, 0, 0, 0 },
+            .num_target_taps = 2,
+            .num_target_layers = 4,
+        };
+        var df_host = try qwen38.dflash2.DFlash2HostWeights.initSynthetic(allocator, df_cfg, 0x5E10_BEEF);
+        defer df_host.deinit();
+        var df_w = try qwen38.dflash2.DFlash2MetalWeights.uploadFromHost(allocator, &device, &df_host, .f32, .private);
+        defer df_w.deinit();
+        var df_sess = try qwen38.dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_k,
+            &q38_k,
+            &i8_k,
+            &df_k,
+            &df_w,
+            .{ .max_ctx_chunk = 32, .allocate_logits_buffer = true },
+        );
+        defer df_sess.deinit();
+
+        const emb_host = try allocator.alloc(f32, df_cfg.vocab_size * df_cfg.hidden_size);
+        defer allocator.free(emb_host);
+        for (emb_host, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.05;
+        var emb_buf = try device.allocShared(emb_host.len * @sizeOf(f32));
+        defer emb_buf.deinit();
+        @memcpy(try emb_buf.asSliceMut(f32), emb_host);
+
+        const target_shared = qwen38.dflash2.TargetSharedRef{
+            .embed_tokens = .{ .f32 = metal.BufferSlice.whole(&emb_buf) },
+            .lm_head = null,
+        };
+
+        const full = try df_sess.draftStep(7, target_shared, null, null);
+        try testing.expectEqual(@as(usize, 7), full.len);
+        for ([_]usize{ 1, 2, 4, 7 }) |lim| {
+            const sub = try df_sess.draftStepWithLimit(7, target_shared, null, null, lim);
+            try testing.expectEqual(lim, sub.len);
+            try testing.expectEqualSlices(u32, full.slice()[0..lim], sub.slice());
+            for (sub.slotProbs(), 0..) |p, j| {
+                try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0);
+                try testing.expect(@abs(p - full.slot_probs[j]) < 1e-5);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

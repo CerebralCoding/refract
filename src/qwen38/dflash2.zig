@@ -2167,6 +2167,7 @@ pub const DFlash2DraftResult = struct {
     tokens: [MAX_DFLASH2_BLOCK]u32 = @splat(0),
     len: usize = 0,
     scores: [MAX_DFLASH2_BLOCK]f32 = @splat(0.0),
+    slot_probs: [MAX_DFLASH2_BLOCK]f32 = @splat(0.0),
     top_k: usize = 0,
     topk_ids: [MAX_DFLASH2_BLOCK][MAX_DFLASH2_TOP_K]u32 = @splat(@splat(0)),
     topk_probs: [MAX_DFLASH2_BLOCK][MAX_DFLASH2_TOP_K]f64 = @splat(@splat(0.0)),
@@ -2175,6 +2176,10 @@ pub const DFlash2DraftResult = struct {
 
     pub fn slice(self: *const DFlash2DraftResult) []const u32 {
         return self.tokens[0..self.len];
+    }
+
+    pub fn slotProbs(self: *const DFlash2DraftResult) []const f32 {
+        return self.slot_probs[0..self.len];
     }
 };
 
@@ -2244,8 +2249,14 @@ pub fn runPairwisePathSelector(
         }
 
         if (!stochastic) {
+            var denom: f64 = 0.0;
+            for (0..top_k) |k| {
+                denom += @exp(step_scores[k] - best_score);
+            }
+            const best_prob: f64 = if (denom > 0.0 and std.math.isFinite(denom)) 1.0 / denom else 0.0;
             out.tokens[j] = best_tok;
             out.scores[j] = @floatCast(best_score);
+            out.slot_probs[j] = @floatCast(std.math.clamp(best_prob, 0.0, 1.0));
             prev_tok = best_tok;
         } else {
             const sc = sampling.?;
@@ -2334,6 +2345,7 @@ pub fn runPairwisePathSelector(
             }
             out.tokens[j] = cands[picked].id;
             out.scores[j] = @floatCast(cands[picked].score);
+            out.slot_probs[j] = @floatCast(std.math.clamp(out.topk_probs[j][picked], 0.0, 1.0));
             prev_tok = cands[picked].id;
         }
     }
@@ -3687,7 +3699,7 @@ pub const DFlash2MetalSession = struct {
 
     /// Encodes the 5-layer DFlash-2 stack + final `norm` + `candidate_selector.hidden_projection`
     /// onto an active `ComputeEncoder` assuming `self.x_buf` holds `[B, D]` initial embeddings.
-    fn encodeCoreStack(self: *DFlash2MetalSession, enc: *ComputeEncoder) MetalError!void {
+    fn encodeCoreStack(self: *DFlash2MetalSession, enc: *ComputeEncoder, eff_dl: usize) MetalError!void {
         const cfg = self.weights.config;
         const b = cfg.block_size;
         const d = cfg.hidden_size;
@@ -4071,10 +4083,10 @@ pub const DFlash2MetalSession = struct {
         );
         enc.memoryBarrier();
 
-        // candidate_selector.hidden_projection over noise rows [1..B-1] -> sel_h_buf ([B - 1, r]).
-        // When NAX FP16 is active, cast noise rows [1..B-1] once into `core_f16` so both
+        // candidate_selector.hidden_projection over noise rows [1..eff_dl] -> sel_h_buf ([eff_dl, r]).
+        // When NAX FP16 is active, cast noise rows [1..eff_dl] once into `core_f16` so both
         // `selector_hidden_proj` and `draftStep`'s `lm_head` share the FP16 buffer without recasting.
-        const dl = cfg.draftLen();
+        const dl = @max(@as(usize, 1), @min(eff_dl, cfg.draftLen()));
         const noise_off: u64 = @intCast(d * @sizeOf(f32));
         const use_noise_f16 = self.weights.precision == .i8 and
             dl >= Int8KernelLib.nax_f16_min_m and
@@ -4106,7 +4118,7 @@ pub const DFlash2MetalSession = struct {
         );
     }
 
-    /// Encodes embed lookup -> 5-layer core stack -> batched `lm_head` (`M = B - 1`) -> GPU `top_k`
+    /// Encodes embed lookup -> 5-layer core stack -> batched `lm_head` (`M = eff_dl`) -> GPU `top_k`
     /// onto an active `ComputeEncoder` assuming `self.tok_buf` holds `[anchor_tok, mask, ..., mask]`
     /// and `self.ctx_len` reflects all ingested context tokens.
     fn encodeDraftBody(
@@ -4114,11 +4126,12 @@ pub const DFlash2MetalSession = struct {
         enc: *ComputeEncoder,
         target_shared: TargetSharedRef,
         logits_b: *const Buffer,
+        eff_dl: usize,
     ) DFlash2Error!void {
         const cfg = self.weights.config;
         const b = cfg.block_size;
         const d = cfg.hidden_size;
-        const dl = cfg.draftLen();
+        const dl = @max(@as(usize, 1), @min(eff_dl, cfg.draftLen()));
 
         // 1. Target embed_tokens lookup [anchor, mask, ..., mask]
         switch (target_shared.embed_tokens) {
@@ -4154,7 +4167,7 @@ pub const DFlash2MetalSession = struct {
         enc.memoryBarrier();
 
         // 2. 5-layer DFlash-2 core stack + final norm + selector hidden_projection
-        try self.encodeCoreStack(enc);
+        try self.encodeCoreStack(enc, dl);
 
         // 3. Shared target lm_head batched over B - 1 noise positions + GPU top_k
         const noise_off: u64 = @intCast(d * @sizeOf(f32));
@@ -4298,15 +4311,16 @@ pub const DFlash2MetalSession = struct {
     fn finishDraftSelector(
         self: *DFlash2MetalSession,
         anchor_tok: u32,
+        eff_dl: usize,
         gpu_ns: u64,
         sampling: ?SamplingConfig,
         rng: ?*SplitMix64,
     ) DFlash2Error!DFlash2DraftResult {
         const cfg = self.weights.config;
-        const dl = cfg.draftLen();
-        const topk_ids = try self.topk_ids_buf.asSliceConst(u32);
-        const topk_vals = try self.topk_vals_buf.asSliceConst(f32);
-        const sel_h = try self.sel_h_buf.asSliceConst(f32);
+        const dl = @max(@as(usize, 1), @min(eff_dl, cfg.draftLen()));
+        const topk_ids = (try self.topk_ids_buf.asSliceConst(u32))[0 .. dl * cfg.selector_top_k];
+        const topk_vals = (try self.topk_vals_buf.asSliceConst(f32))[0 .. dl * cfg.selector_top_k];
+        const sel_h = (try self.sel_h_buf.asSliceConst(f32))[0 .. dl * cfg.selector_rank];
 
         const t0_sel = metal.profiler.hostTimeNs();
         var res = try runPairwisePathSelector(
@@ -4339,9 +4353,23 @@ pub const DFlash2MetalSession = struct {
         sampling: ?SamplingConfig,
         rng: ?*SplitMix64,
     ) DFlash2Error!DFlash2DraftResult {
+        return self.draftStepWithLimit(anchor_tok, target_shared, sampling, rng, self.weights.config.draftLen());
+    }
+
+    /// Like `draftStep`, but limits shared `lm_head` + `TopK` + pairwise path walk to
+    /// `eff_dl = clamp(max_draft_len, 1, B - 1)` rows (keeping full `B = 8` core block context).
+    pub fn draftStepWithLimit(
+        self: *DFlash2MetalSession,
+        anchor_tok: u32,
+        target_shared: TargetSharedRef,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+        max_draft_len: usize,
+    ) DFlash2Error!DFlash2DraftResult {
         const cfg = self.weights.config;
         if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
         const logits_b = &(self.logits_buf orelse return error.InvalidConfig);
+        const eff_dl = @max(@as(usize, 1), @min(max_draft_len, cfg.draftLen()));
 
         const b = cfg.block_size;
         const tok_slice = try self.tok_buf.asSliceMut(u32);
@@ -4355,7 +4383,7 @@ pub const DFlash2MetalSession = struct {
             var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
-            try self.encodeDraftBody(&enc, target_shared, logits_b);
+            try self.encodeDraftBody(&enc, target_shared, logits_b, eff_dl);
 
             enc.end();
             _ = try cmd.commitAndWait(null, "dflash2_draft_step");
@@ -4363,7 +4391,7 @@ pub const DFlash2MetalSession = struct {
         const t1_gpu = metal.profiler.hostTimeNs();
         const gpu_ns = if (t1_gpu >= t0_gpu) t1_gpu - t0_gpu else 0;
 
-        return self.finishDraftSelector(anchor_tok, gpu_ns, sampling, rng);
+        return self.finishDraftSelector(anchor_tok, eff_dl, gpu_ns, sampling, rng);
     }
 
     /// Fuses post-verify `ingestTargetContextGpu(taps_slice, count, false)` + `draftStep()`
@@ -4377,15 +4405,39 @@ pub const DFlash2MetalSession = struct {
         sampling: ?SamplingConfig,
         rng: ?*SplitMix64,
     ) DFlash2Error!DFlash2DraftResult {
+        return self.ingestAndDraftStepWithLimit(
+            taps_slice,
+            count,
+            anchor_tok,
+            target_shared,
+            sampling,
+            rng,
+            self.weights.config.draftLen(),
+        );
+    }
+
+    /// Like `ingestAndDraftStep`, but limits shared `lm_head` + `TopK` + pairwise path walk to
+    /// `eff_dl = clamp(max_draft_len, 1, B - 1)` rows.
+    pub fn ingestAndDraftStepWithLimit(
+        self: *DFlash2MetalSession,
+        taps_slice: BufferSlice,
+        count: usize,
+        anchor_tok: u32,
+        target_shared: TargetSharedRef,
+        sampling: ?SamplingConfig,
+        rng: ?*SplitMix64,
+        max_draft_len: usize,
+    ) DFlash2Error!DFlash2DraftResult {
+        const cfg = self.weights.config;
+        const eff_dl = @max(@as(usize, 1), @min(max_draft_len, cfg.draftLen()));
         if (count == 0) {
-            return self.draftStep(anchor_tok, target_shared, sampling, rng);
+            return self.draftStepWithLimit(anchor_tok, target_shared, sampling, rng, eff_dl);
         }
         if (count > self.max_ctx_chunk or count > self.ring_cap) {
             try self.ingestTargetContextGpu(taps_slice, count, false);
-            return self.draftStep(anchor_tok, target_shared, sampling, rng);
+            return self.draftStepWithLimit(anchor_tok, target_shared, sampling, rng, eff_dl);
         }
 
-        const cfg = self.weights.config;
         if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
         const logits_b = &(self.logits_buf orelse return error.InvalidConfig);
 
@@ -4417,7 +4469,7 @@ pub const DFlash2MetalSession = struct {
                 self.undo_count = prev_undo_count;
             }
 
-            try self.encodeDraftBody(&enc, target_shared, logits_b);
+            try self.encodeDraftBody(&enc, target_shared, logits_b, eff_dl);
 
             enc.end();
             _ = try cmd.commitAndWait(null, "dflash2_ingest_and_draft_step");
@@ -4425,7 +4477,7 @@ pub const DFlash2MetalSession = struct {
         const t1_gpu = metal.profiler.hostTimeNs();
         const gpu_ns = if (t1_gpu >= t0_gpu) t1_gpu - t0_gpu else 0;
 
-        return self.finishDraftSelector(anchor_tok, gpu_ns, sampling, rng);
+        return self.finishDraftSelector(anchor_tok, eff_dl, gpu_ns, sampling, rng);
     }
 
     /// Standalone single-pass `B = 8` forward from caller-provided `[B, D]` initial block embeddings
@@ -4443,7 +4495,7 @@ pub const DFlash2MetalSession = struct {
         var enc = try cmd.beginComputeEncoder();
         errdefer enc.end();
 
-        try self.encodeCoreStack(&enc);
+        try self.encodeCoreStack(&enc, cfg.draftLen());
 
         enc.end();
         _ = try cmd.commitAndWait(null, "dflash2_core_forward");

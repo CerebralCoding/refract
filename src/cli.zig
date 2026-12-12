@@ -3327,27 +3327,32 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         try sess.ensureQsaCapacity(sess.pos + effective_prompt.len);
         errdefer sess.waitInFlightPrefill() catch {};
         const df_win_start: usize = if (effective_prompt.len > df.ring_cap) effective_prompt.len - df.ring_cap else 0;
+        const split_at_df_win = serve.q4_backend.shouldSplitAtDfWindow(
+            effective_prompt.len,
+            df_win_start,
+            sess.scfg.max_prefill_chunk,
+        );
         var off: usize = 0;
         var ple_preloaded = false;
         while (off < effective_prompt.len) {
-            const in_window = (off >= df_win_start);
-            if (!in_window and taps_enabled) {
+            const seg_limit = if (split_at_df_win and off < df_win_start) df_win_start else effective_prompt.len;
+            const take = serve.q4_backend.nextBalancedChunkLen(seg_limit - off, sess.scfg.max_prefill_chunk);
+            const next_off = off + take;
+            const is_last = (next_off == effective_prompt.len);
+            const overlaps_window = (next_off > df_win_start);
+            if (!overlaps_window and taps_enabled) {
                 try sess.setHiddenTapLayers(&.{});
                 taps_enabled = false;
-            } else if (in_window and !taps_enabled) {
+            } else if (overlaps_window and !taps_enabled) {
                 try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
                 taps_enabled = true;
             }
-            const limit = if (in_window) effective_prompt.len else df_win_start;
-            const take = @min(sess.scfg.max_prefill_chunk, limit - off);
-            const next_off = off + take;
-            const is_last = (next_off == effective_prompt.len);
             const next_tokens: ?[]const u32 = if (!is_last) blk: {
-                const next_lim = if (next_off >= df_win_start) effective_prompt.len else df_win_start;
-                const next_take = @min(sess.scfg.max_prefill_chunk, next_lim - next_off);
+                const next_lim = if (split_at_df_win and next_off < df_win_start) df_win_start else effective_prompt.len;
+                const next_take = serve.q4_backend.nextBalancedChunkLen(next_lim - next_off, sess.scfg.max_prefill_chunk);
                 break :blk effective_prompt[next_off .. next_off + next_take];
             } else null;
-            if (!in_window and !is_last) {
+            if (!overlaps_window and !is_last) {
                 try sess.prefillChunkAsync(
                     effective_prompt[off..next_off],
                     ple_preloaded,
@@ -3363,9 +3368,17 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     next_tokens,
                 );
                 ple_preloaded = (next_tokens != null);
-                if (in_window) {
-                    const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
-                    try df.ingestTargetContextGpu(tap_range, take, false);
+                if (overlaps_window) {
+                    if (off < df_win_start) {
+                        const skip_n = df_win_start - off;
+                        const ingest_n = next_off - df_win_start;
+                        df.advanceContextLen(skip_n);
+                        const tap_range = sess.tappedHiddenTailRange(ingest_n) orelse return error.InvalidConfig;
+                        try df.ingestTargetContextGpu(tap_range, ingest_n, false);
+                    } else {
+                        const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                        try df.ingestTargetContextGpu(tap_range, take, false);
+                    }
                 } else {
                     df.advanceContextLen(take);
                 }
@@ -3374,7 +3387,36 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             off = next_off;
         }
     } else {
-        pre_lg = try sess.prefill(effective_prompt);
+        try sess.ensureQsaCapacity(sess.pos + effective_prompt.len);
+        errdefer sess.waitInFlightPrefill() catch {};
+        var off: usize = 0;
+        var ple_preloaded = false;
+        while (off < effective_prompt.len) {
+            const take = serve.q4_backend.nextBalancedChunkLen(effective_prompt.len - off, sess.scfg.max_prefill_chunk);
+            const next_off = off + take;
+            const is_last = (next_off == effective_prompt.len);
+            const next_tokens: ?[]const u32 = if (!is_last) blk: {
+                const next_take = serve.q4_backend.nextBalancedChunkLen(effective_prompt.len - next_off, sess.scfg.max_prefill_chunk);
+                break :blk effective_prompt[next_off .. next_off + next_take];
+            } else null;
+            if (!is_last) {
+                try sess.prefillChunkAsync(
+                    effective_prompt[off..next_off],
+                    ple_preloaded,
+                    next_tokens,
+                );
+                ple_preloaded = (next_tokens != null);
+            } else {
+                const lg_opt = try sess.prefillChunkOverlapped(
+                    effective_prompt[off..next_off],
+                    true,
+                    ple_preloaded,
+                    null,
+                );
+                pre_lg = lg_opt.?;
+            }
+            off = next_off;
+        }
     }
     const prefill_ns = metal.profiler.hostTimeNs() -| t_pref0;
 
@@ -3421,6 +3463,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
 
                 var draft_buf: [8]u32 = undefined;
                 var draft_len: usize = 0;
+                var df_eff_dl: usize = 0;
                 var used_suffix = false;
 
                 const t_d0 = metal.profiler.hostTimeNs();
@@ -3438,22 +3481,42 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     }
                 }
                 if (draft_len == 0) {
+                    const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
+                    const eff_dl = if (opts.draft_k_explicit) k_cap else df_k_ctrl.draftLimit(k_cap);
+                    df_eff_dl = eff_dl;
                     const df_res = if (pending_df_ingest_n > 0) blk: {
                         const tr = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-                        const r = try df.ingestAndDraftStep(tr, pending_df_ingest_n, cur_tok, target_shared, null, null);
+                        const r = try df.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, target_shared, null, null, eff_dl);
                         pending_df_ingest_n = 0;
                         break :blk r;
-                    } else try df.draftStep(cur_tok, target_shared, null, null);
+                    } else try df.draftStepWithLimit(cur_tok, target_shared, null, null, eff_dl);
 
-                    const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
+                    const avail_df = @min(df_res.len, eff_dl);
                     const k_eff = if (opts.draft_k_explicit)
-                        @min(df_res.len, k_cap)
+                        avail_df
                     else
-                        @min(df_res.len, df_k_ctrl.currentK(k_cap));
+                        df_k_ctrl.resolveVerifyK(df_res.slot_probs[0..avail_df], avail_df);
                     draft_len = k_eff;
-                    @memcpy(draft_buf[0..draft_len], df_res.slice()[0..draft_len]);
+                    if (draft_len > 0) {
+                        @memcpy(draft_buf[0..draft_len], df_res.slice()[0..draft_len]);
+                    } else {
+                        df_k_ctrl.recordEarlyExit(k_cap);
+                    }
                 }
                 spec_draft_ns += metal.profiler.hostTimeNs() -| t_d0;
+
+                if (draft_len == 0) {
+                    const t_v0 = metal.profiler.hostTimeNs();
+                    const nt = try sess.decodeStepGreedy(cur_tok);
+                    spec_verify_ns += metal.profiler.hostTimeNs() -| t_v0;
+                    spec_steps += 1;
+                    pending_df_ingest_n = 1;
+                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
+                    try generated.append(alloc, nt);
+                    if (suffix_drafter) |*sd| try sd.appendToken(nt);
+                    cur_tok = nt;
+                    continue;
+                }
 
                 var verify_in: [9]u32 = undefined;
                 verify_in[0] = cur_tok;
@@ -3488,7 +3551,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     if (suffix_drafter) |*sd| sd.recordOutcome(draft_len, ver.accepted_count);
                 } else {
                     const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
-                    df_k_ctrl.recordStep(draft_len, ver.accepted_count, k_cap);
+                    df_k_ctrl.recordVerifiedStep(df_eff_dl, draft_len, ver.accepted_count, k_cap);
                 }
                 pending_df_ingest_n = consumed;
 
