@@ -70,6 +70,7 @@ pub const ToolDefinition = struct {
     name: []const u8,
     description: []const u8 = "",
     parameters_json: []const u8 = "{}",
+    raw_json: ?[]const u8 = null,
 };
 
 pub const ToolChoice = union(enum) {
@@ -802,6 +803,16 @@ fn renderTemplateOnce(
         const tool_list = try ca.create(jinja.JList);
         tool_list.* = .{};
         for (tools) |tool| {
+            if (tool.raw_json) |raw| {
+                const trimmed_raw = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed_raw.len > 0) {
+                    if (std.json.parseFromSlice(std.json.Value, ca, trimmed_raw, .{})) |parsed_raw| {
+                        try tool_list.items.append(ca, try jinja.valueFromJson(ca, parsed_raw.value, .input));
+                        continue;
+                    } else |_| {}
+                }
+            }
+
             const td = try ca.create(jinja.JDict);
             td.* = .{};
             try td.putStr(ca, "type", .{ .string = jinja.JString.fromLiteral("function") });
@@ -926,6 +937,14 @@ fn appendToolPromptBlock(
 
     try sb.appendSlice("You have access to the following tools:\n", .template);
     for (tools) |tool| {
+        if (tool.raw_json) |raw| {
+            const trimmed_raw = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed_raw.len > 0) {
+                try sb.appendSlice(trimmed_raw, .input);
+                try sb.appendByte('\n', .template);
+                continue;
+            }
+        }
         try sb.appendSlice("{\"type\":\"function\",\"function\":{\"name\":", .template);
         try sb.appendJsonQuoted(tool.name, .input);
         try sb.appendSlice(",\"description\":", .template);

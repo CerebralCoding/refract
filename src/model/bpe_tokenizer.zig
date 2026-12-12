@@ -1064,10 +1064,12 @@ pub const BpeTokenizer = struct {
         return ids.toOwnedSlice(allocator);
     }
 
-    /// Encodes `text` using byte-origin provenance `spans`. Adjacent spans sharing
-    /// special-token eligibility (`.template` vs non-`.template`) are coalesced so
-    /// template-emitted control tags match cleanly while `.input`/`.assistant` bytes
-    /// never activate special/added control tokens.
+    /// Encodes `text` using byte-origin provenance `spans`. Only `.template` spans are
+    /// scanned for `added_tokens` (true special-token boundaries); all non-special bytes
+    /// across `.template`, `.input`, and `.assistant` spans are coalesced into contiguous
+    /// `encodePlainSegment` runs so cross-boundary BPE merges (e.g. `<function=read`,
+    /// `.\n`, `path>`, JSON `"key"`) stay bit-exact while `.input`/`.assistant` bytes
+    /// can never activate special/added control tokens.
     pub fn encodeWithSpans(
         self: *const BpeTokenizer,
         allocator: std.mem.Allocator,
@@ -1097,34 +1099,82 @@ pub const BpeTokenizer = struct {
             try ids.append(allocator, bos);
         }
 
+        var plain_start: ?usize = null;
+        var plain_end: usize = 0;
+
         var idx: usize = 0;
         while (idx < spans.len) {
             const first = spans[idx];
             if (first.start > text.len or first.len > text.len - first.start) {
                 return error.UnknownToken;
             }
-            const allow_special = (first.origin == .template);
-            const run_start = first.start;
-            var run_end = first.start + first.len;
             idx += 1;
+            if (first.len == 0) continue;
 
+            if (plain_start) |ps| {
+                if (first.start != plain_end) {
+                    try self.encodePlainSegment(allocator, text[ps..plain_end], &ids, &work, cache_ptr);
+                    plain_start = null;
+                }
+            }
+
+            if (first.origin != .template or self.added_tokens.len == 0) {
+                if (plain_start == null) {
+                    plain_start = first.start;
+                }
+                plain_end = first.start + first.len;
+                continue;
+            }
+
+            // Coalesce contiguous `.template` spans so added tokens emitted across
+            // adjacent template writes still match cleanly without crossing `.input`/`.assistant`.
+            const tmpl_start = first.start;
+            var tmpl_end = first.start + first.len;
             while (idx < spans.len) {
                 const next = spans[idx];
                 if (next.start > text.len or next.len > text.len - next.start) {
                     return error.UnknownToken;
                 }
-                if ((next.origin == .template) != allow_special or next.start != run_end) break;
-                run_end += next.len;
+                if (next.origin != .template or next.start != tmpl_end) break;
+                tmpl_end += next.len;
                 idx += 1;
             }
 
-            if (run_end > run_start) {
-                const slice = text[run_start..run_end];
-                if (allow_special) {
-                    try self.encodeWithAddedTokens(allocator, slice, &ids, &work, cache_ptr);
-                } else {
-                    try self.encodePlainSegment(allocator, slice, &ids, &work, cache_ptr);
+            var scan: usize = tmpl_start;
+            while (scan < tmpl_end) {
+                const bucket = self.added_buckets[text[scan]];
+                var matched: ?AddedToken = null;
+                if (bucket.len > 0) {
+                    const rem = text[scan..tmpl_end];
+                    for (self.added_tokens[bucket.start .. bucket.start + bucket.len]) |tok| {
+                        if (rem.len >= tok.content.len and std.mem.eql(u8, rem[1..tok.content.len], tok.content[1..])) {
+                            matched = tok;
+                            break;
+                        }
+                    }
                 }
+                if (matched) |tok| {
+                    if (plain_start) |ps| {
+                        if (scan > ps) {
+                            try self.encodePlainSegment(allocator, text[ps..scan], &ids, &work, cache_ptr);
+                        }
+                        plain_start = null;
+                    }
+                    try ids.append(allocator, tok.id);
+                    scan += tok.content.len;
+                } else {
+                    if (plain_start == null) {
+                        plain_start = scan;
+                    }
+                    scan += 1;
+                    plain_end = scan;
+                }
+            }
+        }
+
+        if (plain_start) |ps| {
+            if (plain_end > ps) {
+                try self.encodePlainSegment(allocator, text[ps..plain_end], &ids, &work, cache_ptr);
             }
         }
 

@@ -1159,13 +1159,17 @@ pub const RefractServer = struct {
         }
     }
 
-    const ParsedTemplateOpts = struct {
+    pub const ParsedTemplateOpts = struct {
         enable_thinking: ?bool = null,
         reasoning_effort: ?[]const u8 = null,
         preserve_thinking: ?bool = null,
     };
 
-    fn parseTemplateOptions(obj: std.json.ObjectMap) !ParsedTemplateOpts {
+    fn normalizeReasoningEffort(s: []const u8) []const u8 {
+        return if (std.ascii.eqlIgnoreCase(s, "none")) "off" else s;
+    }
+
+    pub fn parseTemplateOptions(obj: std.json.ObjectMap) !ParsedTemplateOpts {
         var opts = ParsedTemplateOpts{};
         if (obj.get("enable_thinking")) |v| {
             switch (v) {
@@ -1177,7 +1181,7 @@ pub const RefractServer = struct {
         if (obj.get("reasoning_effort")) |v| {
             switch (v) {
                 .null => {},
-                .string => |s| opts.reasoning_effort = s,
+                .string => |s| opts.reasoning_effort = normalizeReasoningEffort(s),
                 else => return error.InvalidTemplateOption,
             }
         }
@@ -1205,7 +1209,7 @@ pub const RefractServer = struct {
                         if (ko.get("reasoning_effort")) |v| {
                             switch (v) {
                                 .null => {},
-                                .string => |s| opts.reasoning_effort = s,
+                                .string => |s| opts.reasoning_effort = normalizeReasoningEffort(s),
                                 else => return error.InvalidTemplateOption,
                             }
                         }
@@ -1247,7 +1251,7 @@ pub const RefractServer = struct {
         };
     }
 
-    fn parseSamplingParams(
+    pub fn parseSamplingParams(
         obj: std.json.ObjectMap,
     ) !struct {
         sampling: generation.SamplingConfig,
@@ -1292,8 +1296,10 @@ pub const RefractServer = struct {
             switch (kv) {
                 .null => {},
                 .integer => |n| {
-                    if (n <= 0) return error.InvalidSamplingParam;
-                    top_k = std.math.cast(usize, n) orelse return error.InvalidSamplingParam;
+                    if (n < 0) return error.InvalidSamplingParam;
+                    if (n > 0) {
+                        top_k = std.math.cast(usize, n) orelse return error.InvalidSamplingParam;
+                    }
                 },
                 else => return error.InvalidSamplingParam,
             }
@@ -1311,7 +1317,13 @@ pub const RefractServer = struct {
         }
 
         var repetition_penalty: f32 = 1.0;
-        if (obj.get("repetition_penalty")) |rpv| {
+        const rep_val_opt = blk: {
+            if (obj.get("repetition_penalty")) |v| {
+                if (v != .null) break :blk v;
+            }
+            break :blk obj.get("repeat_penalty");
+        };
+        if (rep_val_opt) |rpv| {
             switch (rpv) {
                 .null => {},
                 .float => |f| repetition_penalty = @floatCast(f),
@@ -1398,7 +1410,8 @@ pub const RefractServer = struct {
             }
         }
 
-        const use_stochastic = (temp_set and temp > 0.0) or (top_k != null) or (top_p != null and top_p.? < 1.0) or (min_p > 0.0);
+        const explicit_greedy = temp_set and temp == 0.0;
+        const use_stochastic = !explicit_greedy and ((temp_set and temp > 0.0) or (top_k != null) or (top_p != null and top_p.? < 1.0) or (min_p > 0.0));
         const sampling: generation.SamplingConfig = if (!use_stochastic) .{
             .mode = .greedy,
             .seed = seed,
@@ -3689,7 +3702,7 @@ fn dupParsedToolCall(allocator: std.mem.Allocator, tc: tool_parser.ParsedToolCal
     return .{ .id = id, .name = name, .arguments = args };
 }
 
-fn parseChatMessages(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template.ChatMessage {
+pub fn parseChatMessages(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template.ChatMessage {
     const mv = obj.get("messages") orelse return error.MissingMessages;
     const arr = switch (mv) {
         .array => |a| a,
@@ -3794,7 +3807,15 @@ fn parseChatMessages(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]templ
 
         const tc_id: ?[]const u8 = if (mobj.get("tool_call_id")) |v| if (v == .string) v.string else null else null;
         const msg_name: ?[]const u8 = if (mobj.get("name")) |v| if (v == .string) v.string else null else null;
-        const reasoning_content: ?[]const u8 = if (mobj.get("reasoning_content")) |v| if (v == .string) v.string else null else null;
+        const reasoning_content: ?[]const u8 = blk: {
+            if (mobj.get("reasoning_content")) |v| {
+                if (v == .string) break :blk v.string;
+            }
+            if (mobj.get("reasoning")) |v| {
+                if (v == .string) break :blk v.string;
+            }
+            break :blk null;
+        };
 
         out[i] = .{
             .role = role,
@@ -3809,7 +3830,7 @@ fn parseChatMessages(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]templ
     return out;
 }
 
-fn parseTools(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template.ToolDefinition {
+pub fn parseTools(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template.ToolDefinition {
     const tv = obj.get("tools") orelse return &.{};
     if (tv == .null) return &.{};
     const arr = switch (tv) {
@@ -3841,10 +3862,14 @@ fn parseTools(arena: std.mem.Allocator, obj: std.json.ObjectMap) ![]template.Too
             try tool_parser.serializeJsonValue(&pbuf, arena, pv);
             params_json = try pbuf.toOwnedSlice(arena);
         }
+        var raw_buf: std.ArrayList(u8) = .empty;
+        try tool_parser.serializeJsonValue(&raw_buf, arena, item);
+        const raw_json = try raw_buf.toOwnedSlice(arena);
         try list.append(arena, .{
             .name = name,
             .description = desc,
             .parameters_json = params_json,
+            .raw_json = raw_json,
         });
     }
     return list.toOwnedSlice(arena);

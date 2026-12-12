@@ -32,17 +32,23 @@ pub const Qwen4ServeConfig = struct {
     use_wy64_prefill: bool = true,
 };
 
-/// MoE-aware adaptive verify truncation for Qwen4 DFlash-2 (`K in 4..7`):
-/// always drafts full block (`K=7`) in 1 GPU pass, then truncates target verify
-/// to `K=4..5` when recent accepted EMA `< 2.5` (saving unique routed MoE experts)
-/// and ramps up to `K=7` when `EMA >= 3.5`.
+/// MoE-aware adaptive verify truncation for Qwen4 DFlash-2 (`K in 1..7`):
+/// always drafts full block (`K=7`) in 1 GPU pass, then scales target verify
+/// from `K=1` on low-acceptance hard prose up to `K=7` on high-acceptance code/JSON
+/// so pure-8-bit MoE verify never wastes routed expert bandwidth.
 pub fn adaptiveDFlash2VerifyK(ema_accepted: f32, max_k: usize) usize {
     if (max_k == 0) return 0;
-    const target_k: usize = if (ema_accepted < 2.0)
+    const target_k: usize = if (ema_accepted < 1.6)
+        1
+    else if (ema_accepted < 2.1)
+        2
+    else if (ema_accepted < 2.7)
+        3
+    else if (ema_accepted < 3.4)
         4
-    else if (ema_accepted < 2.5)
+    else if (ema_accepted < 4.2)
         5
-    else if (ema_accepted < 3.5)
+    else if (ema_accepted < 5.0)
         6
     else
         7;
@@ -397,19 +403,23 @@ pub const Qwen4ServeEngine = struct {
         return i;
     }
 
-    fn selectSlotForSave(self: *const Qwen4ServeEngine) usize {
+    fn selectSlotForSave(self: *const Qwen4ServeEngine, protected_slot: ?usize) usize {
         for (self.prefix_slots, 0..) |sl, i| {
             if (!sl.valid) return i;
         }
         var oldest_idx: usize = 0;
-        var oldest_seq: u64 = self.prefix_slots[0].last_used_seq;
-        for (self.prefix_slots[1..], 1..) |sl, i| {
-            if (sl.last_used_seq < oldest_seq) {
+        var oldest_seq: u64 = std.math.maxInt(u64);
+        var found_non_protected = false;
+        for (self.prefix_slots, 0..) |sl, i| {
+            if (protected_slot != null and i == protected_slot.?) continue;
+            if (!found_non_protected or sl.last_used_seq < oldest_seq) {
                 oldest_seq = sl.last_used_seq;
                 oldest_idx = i;
+                found_non_protected = true;
             }
         }
-        return oldest_idx;
+        if (found_non_protected) return oldest_idx;
+        return 0;
     }
 
     fn invalidateAllPrefixSlots(self: *Qwen4ServeEngine) void {
@@ -464,15 +474,16 @@ pub const Qwen4ServeEngine = struct {
         return best;
     }
 
-    fn saveActiveCheckpoint(self: *Qwen4ServeEngine) !void {
-        if (self.active_tokens.items.len == 0) return;
+    fn saveActiveCheckpoint(self: *Qwen4ServeEngine, protected_slot: ?usize) !?usize {
+        if (self.active_tokens.items.len == 0) return null;
+        std.debug.assert(self.session.pos == self.active_tokens.items.len);
         if (self.findExactPrefixSlot(self.active_tokens.items)) |existing_idx| {
             self.prefix_use_counter += 1;
             self.prefix_slots[existing_idx].last_used_seq = self.prefix_use_counter;
             self.active_slot_idx = existing_idx;
-            return;
+            return existing_idx;
         }
-        const slot_idx = self.selectSlotForSave();
+        const slot_idx = self.selectSlotForSave(protected_slot);
         try self.session.savePrefixCheckpoint(slot_idx);
         if (self.dflash2_session) |*df| {
             if (self.dflash2_synced and df.ctx_len == self.active_tokens.items.len) {
@@ -486,6 +497,7 @@ pub const Qwen4ServeEngine = struct {
         self.prefix_use_counter += 1;
         sl.last_used_seq = self.prefix_use_counter;
         self.active_slot_idx = slot_idx;
+        return slot_idx;
     }
 
     fn shouldUseGuestScope(self: *const Qwen4ServeEngine, req: Q38pRunRequest) bool {
@@ -563,8 +575,11 @@ pub const Qwen4ServeEngine = struct {
         }
 
         // 2. Find best matching prefix across active session and 4 saved checkpoints (text-only requests)
-        const live_lcp = if (has_images) 0 else longestCommonPrefix(self.active_tokens.items, req.prompt);
-        var best_len: usize = if (!has_images and live_lcp == self.active_tokens.items.len and live_lcp > 0 and live_lcp < req.prompt.len) live_lcp else 0;
+        const live_valid = !has_images and
+            self.active_tokens.items.len > 0 and
+            self.session.pos == self.active_tokens.items.len;
+        const live_lcp = if (live_valid) longestCommonPrefix(self.active_tokens.items, req.prompt) else 0;
+        var best_len: usize = if (live_valid and live_lcp == self.active_tokens.items.len and live_lcp < req.prompt.len) live_lcp else 0;
         var best_slot: ?usize = null; // null = live active session if best_len > 0
 
         if (!has_images) {
@@ -658,12 +673,17 @@ pub const Qwen4ServeEngine = struct {
         const can_use_dflash2 = use_spec;
         const can_use_suffix = use_spec;
 
+        var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
+        var tap_count: usize = 0;
+        var taps_enabled = false;
         if (keep_dflash2_synced) {
             const df = df_opt.?;
             const tids = df.weights.config.targetLayers();
-            var tap_u16: [qwen4.session.MAX_TAP_LAYERS]u16 = undefined;
+            if (tids.len == 0 or tids.len > qwen4.session.MAX_TAP_LAYERS) {
+                return error.InvalidConfig;
+            }
+            tap_count = tids.len;
             for (tids, 0..) |tid, ti| tap_u16[ti] = @intCast(tid);
-            try sess.setHiddenTapLayers(tap_u16[0..tids.len]);
         }
         defer if (keep_dflash2_synced) {
             sess.setHiddenTapLayers(&.{}) catch {};
@@ -712,6 +732,10 @@ pub const Qwen4ServeEngine = struct {
 
         // Prefill uncached prompt suffix (or multimodal prompt with 3D M-RoPE + ViT embeddings)
         if (has_images) {
+            if (keep_dflash2_synced and !taps_enabled) {
+                try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
+                taps_enabled = true;
+            }
             const prefill_logits = try sess.prefillMultimodalWithDFlash2(
                 req.prompt,
                 img_spans.items,
@@ -722,23 +746,26 @@ pub const Qwen4ServeEngine = struct {
             const df = df_opt.?;
             const df_win_start: usize = if (uncached.len > df.ring_cap) uncached.len - df.ring_cap else 0;
             var off: usize = 0;
+            // Skip DFlash-2 tap copies for early tokens strictly outside `sliding_window` (`ring_cap`),
+            // using `sess.prefill(...)` so PLE Engram CPU lookups overlap asynchronously with GPU!
+            if (df_win_start > 0) {
+                try sess.setHiddenTapLayers(&.{});
+                taps_enabled = false;
+                _ = try sess.prefill(uncached[0..df_win_start]);
+                df.advanceContextLen(df_win_start);
+                off = df_win_start;
+            }
+            if (!taps_enabled) {
+                try sess.setHiddenTapLayers(tap_u16[0..tap_count]);
+                taps_enabled = true;
+            }
             while (off < uncached.len) {
                 const take = @min(sess.scfg.max_prefill_chunk, uncached.len - off);
                 const next_off = off + take;
                 const is_last = (next_off == uncached.len);
                 const lg_opt = try sess.prefillChunk(uncached[off..next_off], is_last);
-                if (next_off <= df_win_start) {
-                    df.advanceContextLen(take);
-                } else if (off < df_win_start) {
-                    const skip_in_chunk = df_win_start - off;
-                    df.advanceContextLen(skip_in_chunk);
-                    const keep_tail = take - skip_in_chunk;
-                    const tap_tail = sess.tappedHiddenTailRange(keep_tail) orelse return error.InvalidConfig;
-                    try df.ingestTargetContextGpu(tap_tail, keep_tail, false);
-                } else {
-                    const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
-                    try df.ingestTargetContextGpu(tap_range, take, false);
-                }
+                const tap_range = sess.tappedHiddenRange(take) orelse return error.InvalidConfig;
+                try df.ingestTargetContextGpu(tap_range, take, false);
                 if (is_last) {
                     @memcpy(self.logits_scratch, lg_opt.?);
                 }
@@ -748,11 +775,13 @@ pub const Qwen4ServeEngine = struct {
             const prefill_logits = try sess.prefill(uncached);
             @memcpy(self.logits_scratch, prefill_logits);
         }
+        var prefill_slot_idx: ?usize = null;
         if (!is_guest and !has_images) {
             try self.active_tokens.appendSlice(self.allocator, uncached);
+            std.debug.assert(sess.pos == self.active_tokens.items.len);
             // Save prefill boundary checkpoint so multi-turn Jinja re-renders (e.g. stripped <think> or
             // reformatted tool_calls) still get an exact prefix-cache hit on the full prior prompt!
-            try self.saveActiveCheckpoint();
+            prefill_slot_idx = try self.saveActiveCheckpoint(self.active_slot_idx);
         }
 
         // Maintain cross-turn suffix history & optional diff/JSON shadow views only when suffix drafting is active.
@@ -857,7 +886,7 @@ pub const Qwen4ServeEngine = struct {
             try sess.sharedDFlash2Ref(&lm_head_view)
         else
             null;
-        var df_ema_acc: f32 = 3.5;
+        var df_ema_acc: f32 = 2.0;
         var pending_df_ingest_n: usize = 0;
         // Declared after `defer sess.setHiddenTapLayers(&.{})` so LIFO flushes pending taps
         // into DFlash-2 before disabling taps — keeping `df.ctx_len == active_tokens.items.len`!
@@ -899,7 +928,10 @@ pub const Qwen4ServeEngine = struct {
                         const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
                         try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
                     }
-                    if (!is_guest and !has_images) try self.active_tokens.append(self.allocator, next_tok);
+                    if (!is_guest and !has_images) {
+                        try self.active_tokens.append(self.allocator, next_tok);
+                        std.debug.assert(sess.pos == self.active_tokens.items.len);
+                    }
                     for (tb.close_tokens) |ct| {
                         if (emitted >= req.max_new_tokens or sess.pos + 1 >= sess.scfg.max_seq) break;
                         try req.emitter.push(ct, null);
@@ -912,7 +944,10 @@ pub const Qwen4ServeEngine = struct {
                             const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
                             try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
                         }
-                        if (!is_guest and !has_images) try self.active_tokens.append(self.allocator, ct);
+                        if (!is_guest and !has_images) {
+                            try self.active_tokens.append(self.allocator, ct);
+                            std.debug.assert(sess.pos == self.active_tokens.items.len);
+                        }
                         @memcpy(self.logits_scratch, lg);
                     }
                     const post = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
@@ -1136,18 +1171,20 @@ pub const Qwen4ServeEngine = struct {
                     };
                     const accepted = ver_out.accepted_count;
                     const final_tok = ver_out.next_token;
-                    var hit_stop = false;
+                    var stop_idx: ?usize = null;
+                    var emitted_drafts: usize = 0;
 
                     for (0..accepted) |di| {
                         const tok = draft_buf[di];
                         if (self.isStopToken(tok, req)) {
-                            hit_stop = true;
+                            stop_idx = di;
                             break;
                         }
                         try req.emitter.push(tok, null);
                         try generated.append(self.allocator, tok);
                         if (can_use_suffix) try self.suffix_drafter.appendToken(tok);
                         emitted += 1;
+                        emitted_drafts += 1;
                         self.total_tokens_emitted += 1;
                         if (emitted >= req.max_new_tokens) break;
                     }
@@ -1160,17 +1197,21 @@ pub const Qwen4ServeEngine = struct {
                         df_ema_acc = 0.75 * df_ema_acc + 0.25 * @as(f32, @floatFromInt(accepted));
                     }
 
-                    // Restore trunk to exact accepted count (`1 + accepted` tokens consumed: `next_tok` + `accepted` drafts)
-                    const consumed = 1 + accepted;
+                    // Restore trunk to exact committed count:
+                    // - If `draft_buf[stop_idx]` hit a stop token (`<|im_end|>`), commit ONLY up through
+                    //   that stop token (`1 + stop_idx + 1`), never any post-stop draft tokens!
+                    // - Otherwise commit `1 + emitted_drafts` (`next_tok` + emitted accepted drafts).
+                    const consumed = if (stop_idx) |si| (1 + si + 1) else (1 + emitted_drafts);
                     try sess.restoreStateTo(consumed);
                     if (!is_guest and !has_images) {
                         try self.active_tokens.appendSlice(self.allocator, verify_in[0..consumed]);
+                        std.debug.assert(sess.pos == self.active_tokens.items.len);
                     }
                     if (keep_dflash2_synced) {
                         pending_df_ingest_n = consumed;
                     }
 
-                    if (hit_stop) {
+                    if (stop_idx != null) {
                         stop_reason = .eos;
                         break;
                     }
@@ -1203,7 +1244,10 @@ pub const Qwen4ServeEngine = struct {
                 const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
                 try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
             }
-            if (!is_guest and !has_images) try self.active_tokens.append(self.allocator, next_tok);
+            if (!is_guest and !has_images) {
+                try self.active_tokens.append(self.allocator, next_tok);
+                std.debug.assert(sess.pos == self.active_tokens.items.len);
+            }
             @memcpy(self.logits_scratch, lg);
 
             const step = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
@@ -1229,6 +1273,19 @@ pub const Qwen4ServeEngine = struct {
                 }
                 if (in_think) think_tokens_emitted += 1;
             }
+        }
+
+        // Explicitly flush any deferred DFlash-2 taps BEFORE saving the decode-end checkpoint
+        // (keeping the `defer` above as an error-only fallback!).
+        if (keep_dflash2_synced and pending_df_ingest_n > 0) {
+            const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+            try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+            pending_df_ingest_n = 0;
+        }
+        if (!is_guest and !has_images and stop_reason != .cancelled and self.active_tokens.items.len > cached_tokens + uncached.len) {
+            std.debug.assert(sess.pos == self.active_tokens.items.len);
+            // Save decode-end checkpoint without evicting the current turn's prefill-end fallback slot!
+            _ = try self.saveActiveCheckpoint(prefill_slot_idx);
         }
 
         return .{
