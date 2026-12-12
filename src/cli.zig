@@ -3399,7 +3399,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
             var lm_head_view: qwen38.gdn_metal.MetalLinearWeight = undefined;
             const target_shared = try sess.sharedDFlash2Ref(&lm_head_view);
             var pending_df_ingest_n: usize = 0;
-            var df_ema_acc: f32 = 2.0;
+            var df_k_ctrl = serve.q4_backend.DFlash2VerifyKController{};
 
             while (generated.items.len < opts.max_tokens) {
                 const remain = opts.max_tokens - generated.items.len;
@@ -3449,7 +3449,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     const k_eff = if (opts.draft_k_explicit)
                         @min(df_res.len, k_cap)
                     else
-                        @min(df_res.len, serve.q4_backend.adaptiveDFlash2VerifyK(df_ema_acc, k_cap));
+                        @min(df_res.len, df_k_ctrl.currentK(k_cap));
                     draft_len = k_eff;
                     @memcpy(draft_buf[0..draft_len], df_res.slice()[0..draft_len]);
                 }
@@ -3487,7 +3487,8 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 if (used_suffix) {
                     if (suffix_drafter) |*sd| sd.recordOutcome(draft_len, ver.accepted_count);
                 } else {
-                    df_ema_acc = 0.75 * df_ema_acc + 0.25 * @as(f32, @floatFromInt(ver.accepted_count));
+                    const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
+                    df_k_ctrl.recordStep(draft_len, ver.accepted_count, k_cap);
                 }
                 pending_df_ingest_n = consumed;
 

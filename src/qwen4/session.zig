@@ -1829,6 +1829,7 @@ pub const Qwen4MetalSession = struct {
     }
 
     pub fn savePrefixCheckpoint(self: *Qwen4MetalSession, slot: usize) !void {
+        try self.waitInFlightPrefill();
         if (slot >= MAX_PREFIX_CHECKPOINTS) return error.InvalidConfig;
         try self.flushPendingReplay();
         const cfg = &self.weights.config;

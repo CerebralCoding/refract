@@ -848,7 +848,7 @@ test "SERVE-8: Sampling, thinking, and raw tool JSON parity with mlx-serve" {
         try testing.expectError(error.InvalidSamplingParam, serve.server.RefractServer.parseSamplingParams(p_bad.value.object));
     }
 
-    // 2. `reasoning_effort: "none"` normalized to `"off"` (both top-level and `chat_template_kwargs`)
+    // 2. `reasoning_effort` normalization: `"none" -> "off"`, `"minimal" -> "low"`, `"medium" -> "high"`
     {
         var p_top = try std.json.parseFromSlice(std.json.Value, allocator,
             \\{"reasoning_effort": "none"}
@@ -856,6 +856,20 @@ test "SERVE-8: Sampling, thinking, and raw tool JSON parity with mlx-serve" {
         defer p_top.deinit();
         const o_top = try serve.server.RefractServer.parseTemplateOptions(p_top.value.object);
         try testing.expectEqualStrings("off", o_top.reasoning_effort.?);
+
+        var p_med = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"reasoning_effort": "medium"}
+        , .{});
+        defer p_med.deinit();
+        const o_med = try serve.server.RefractServer.parseTemplateOptions(p_med.value.object);
+        try testing.expectEqualStrings("high", o_med.reasoning_effort.?);
+
+        var p_min = try std.json.parseFromSlice(std.json.Value, allocator,
+            \\{"reasoning_effort": "minimal"}
+        , .{});
+        defer p_min.deinit();
+        const o_min = try serve.server.RefractServer.parseTemplateOptions(p_min.value.object);
+        try testing.expectEqualStrings("low", o_min.reasoning_effort.?);
 
         var p_kw = try std.json.parseFromSlice(
             std.json.Value,
@@ -947,17 +961,25 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
     const io = testing.io;
     const dir = std.Io.Dir.cwd();
 
-    // 1. Unit-check pure-8-bit `adaptiveDFlash2VerifyK` across full K in 1..7 ramp
-    try testing.expectEqual(@as(usize, 0), serve.q4_backend.adaptiveDFlash2VerifyK(5.0, 0));
-    try testing.expectEqual(@as(usize, 1), serve.q4_backend.adaptiveDFlash2VerifyK(1.2, 7));
-    try testing.expectEqual(@as(usize, 2), serve.q4_backend.adaptiveDFlash2VerifyK(1.8, 7));
-    try testing.expectEqual(@as(usize, 2), serve.q4_backend.adaptiveDFlash2VerifyK(2.0, 7));
-    try testing.expectEqual(@as(usize, 3), serve.q4_backend.adaptiveDFlash2VerifyK(2.4, 7));
-    try testing.expectEqual(@as(usize, 4), serve.q4_backend.adaptiveDFlash2VerifyK(3.0, 7));
-    try testing.expectEqual(@as(usize, 5), serve.q4_backend.adaptiveDFlash2VerifyK(3.8, 7));
-    try testing.expectEqual(@as(usize, 6), serve.q4_backend.adaptiveDFlash2VerifyK(4.6, 7));
-    try testing.expectEqual(@as(usize, 7), serve.q4_backend.adaptiveDFlash2VerifyK(5.2, 7));
-    try testing.expectEqual(@as(usize, 3), serve.q4_backend.adaptiveDFlash2VerifyK(5.2, 3));
+    // 1. Unit-check trap-free `DFlash2VerifyKController` across full K in 1..7 ramp, cooldown, and headroom
+    {
+        var ctrl = serve.q4_backend.DFlash2VerifyKController{};
+        try testing.expectEqual(@as(usize, 0), ctrl.currentK(0));
+        try testing.expectEqual(@as(usize, 4), ctrl.currentK(7));
+        ctrl.recordStep(4, 2, 7); // partial accept keeps +1 headroom (`3`)
+        try testing.expectEqual(@as(usize, 3), ctrl.currentK(7));
+        ctrl.recordStep(3, 0, 7); // single zero-accept steps down to floor 2
+        try testing.expectEqual(@as(usize, 2), ctrl.currentK(7));
+        ctrl.recordStep(2, 0, 7); // second consecutive zero-accept cools down to 1
+        try testing.expectEqual(@as(usize, 1), ctrl.currentK(7));
+        ctrl.recordStep(1, 1, 7); // all-accepted jumps 1 -> 3 -> 5 -> 7
+        try testing.expectEqual(@as(usize, 3), ctrl.currentK(7));
+        ctrl.recordStep(3, 3, 7);
+        try testing.expectEqual(@as(usize, 5), ctrl.currentK(7));
+        ctrl.recordStep(5, 5, 7);
+        try testing.expectEqual(@as(usize, 7), ctrl.currentK(7));
+        try testing.expectEqual(@as(usize, 3), ctrl.currentK(3));
+    }
 
     var device = metal.Device.initDefault() catch return error.SkipZigTest;
     defer device.deinit();
@@ -1050,7 +1072,7 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
         defer dir.deleteFile(io, tmp_path) catch {};
 
         var engine = try serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
-            .max_context_tokens = 256,
+            .max_context_tokens = 384,
             .prefill_chunk = 32,
             .kv_precision = .i8,
             .draft_mode = .cascade,
@@ -1061,7 +1083,7 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
         defer engine.destroy();
 
         var ref_engine = try serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
-            .max_context_tokens = 256,
+            .max_context_tokens = 384,
             .prefill_chunk = 32,
             .kv_precision = .i8,
             .draft_mode = .none,
@@ -1205,10 +1227,92 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
         });
         try testing.expectEqual(long_p.len, out_t2c.cached_prompt_tokens);
 
+        // 5b. Exact repeat (`long_p` again) -> MUST hit 100% (`cached_prompt_tokens == long_p.len`) with bit-exact output!
+        var sink_repeat = Sink{ .alloc = allocator };
+        defer sink_repeat.toks.deinit(allocator);
+        const out_repeat = try engine.runRequest(.{
+            .prompt = &long_p,
+            .max_new_tokens = 10,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_repeat), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(long_p.len, out_repeat.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, sink_long_ref.toks.items, sink_repeat.toks.items);
+        try testing.expectEqual(engine.session.pos, engine.active_tokens.items.len);
+        try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
+
+        // 5c. Tail-margin checkpoint (`>= 256` tokens): warm exact repeat (`280/280`) + "another question"
+        //     differing only in the final 10 tokens -> MUST reuse tail checkpoint (`280 - 16 = 264` tokens)!
+        var doc_q1: [280]u32 = undefined;
+        for (&doc_q1, 0..) |*dst, i| dst.* = @intCast((i * 11 + 5) % 110);
+        var doc_q2: [280]u32 = doc_q1;
+        for (doc_q2[270..]) |*dst| dst.* = (dst.* + 17) % 110;
+
+        var sink_q1 = Sink{ .alloc = allocator };
+        defer sink_q1.toks.deinit(allocator);
+        _ = try engine.runRequest(.{
+            .prompt = &doc_q1,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_q1), .push_fn = Sink.push },
+            .io = io,
+        });
+
+        var sink_q1_rep = Sink{ .alloc = allocator };
+        defer sink_q1_rep.toks.deinit(allocator);
+        const out_q1_rep = try engine.runRequest(.{
+            .prompt = &doc_q1,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_q1_rep), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(doc_q1.len, out_q1_rep.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, sink_q1.toks.items, sink_q1_rep.toks.items);
+
+        var sink_q2 = Sink{ .alloc = allocator };
+        defer sink_q2.toks.deinit(allocator);
+        var sink_q2_ref = Sink{ .alloc = allocator };
+        defer sink_q2_ref.toks.deinit(allocator);
+        const out_q2 = try engine.runRequest(.{
+            .prompt = &doc_q2,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_q2), .push_fn = Sink.push },
+            .io = io,
+        });
+        _ = try ref_engine.runRequest(.{
+            .prompt = &doc_q2,
+            .max_new_tokens = 6,
+            .sampling = .{ .mode = .greedy },
+            .ignore_eos = true,
+            .cancel_requested = &cancel,
+            .server_stopping = &stop_srv,
+            .emitter = .{ .ctx = @ptrCast(&sink_q2_ref), .push_fn = Sink.push },
+            .io = io,
+        });
+        try testing.expectEqual(@as(usize, 264), out_q2.cached_prompt_tokens);
+        try testing.expectEqualSlices(u32, sink_q2_ref.toks.items, sink_q2.toks.items);
+        try testing.expectEqual(engine.session.pos, engine.active_tokens.items.len);
+        try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
+
         // 6. Speculative stop-token rollback (`stop_idx < accepted`):
         //    Seed SAM suffix drafter with exact greedy output of `p_stop` (`ignore_eos = true`),
-        //    then re-run `p_stop` with `eos_token_id = expected[3]` so SAM proposes all 7 tokens
-        //    and hits stop at `di = 2 < accepted = 7`. Verify ZERO post-stop overshoot!
+        //    then re-run `p_stop` (exact-repeat hit with SAM hot!) with `eos_token_id = expected[stop_pos]`
+        //    so SAM proposes all 7 tokens and hits stop at `di < accepted`. Verify ZERO post-stop overshoot!
         const p_stop = [_]u32{ 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24 };
         var sink_seed = Sink{ .alloc = allocator };
         defer sink_seed.toks.deinit(allocator);
@@ -1238,21 +1342,6 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
         }
         const chosen_eos = sink_seed.toks.items[stop_pos];
 
-        // Force clean prompt-prefix run (different prefix first) so `p_stop` runs fresh with SAM history hot!
-        const p_reset = [_]u32{ 111, 112, 113, 114 };
-        var sink_rst = Sink{ .alloc = allocator };
-        defer sink_rst.toks.deinit(allocator);
-        _ = try engine.runRequest(.{
-            .prompt = &p_reset,
-            .max_new_tokens = 1,
-            .sampling = .{ .mode = .greedy },
-            .ignore_eos = true,
-            .cancel_requested = &cancel,
-            .server_stopping = &stop_srv,
-            .emitter = .{ .ctx = @ptrCast(&sink_rst), .push_fn = Sink.push },
-            .io = io,
-        });
-
         var sink_stop = Sink{ .alloc = allocator };
         defer sink_stop.toks.deinit(allocator);
         const out_stop = try engine.runRequest(.{
@@ -1266,6 +1355,7 @@ test "SERVE-9: Qwen4 DFlash-2 adaptive K (1..7), tap-skip > sliding_window, deco
             .emitter = .{ .ctx = @ptrCast(&sink_stop), .push_fn = Sink.push },
             .io = io,
         });
+        try testing.expectEqual(p_stop.len, out_stop.cached_prompt_tokens);
         try testing.expectEqual(generation.StopReason.eos, out_stop.stop_reason);
         try testing.expectEqual(stop_pos, out_stop.tokens_emitted);
         try testing.expectEqualSlices(u32, sink_seed.toks.items[0..stop_pos], sink_stop.toks.items);

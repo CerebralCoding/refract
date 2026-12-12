@@ -550,6 +550,14 @@ pub const RefractServer = struct {
                 stream.close(self.io);
                 break;
             }
+            const nodelay_one: c_int = 1;
+            _ = std.c.setsockopt(
+                stream.socket.handle,
+                std.posix.IPPROTO.TCP,
+                std.posix.TCP.NODELAY,
+                &nodelay_one,
+                @sizeOf(c_int),
+            );
 
             const ctx = self.allocator.create(ConnCtx) catch {
                 stream.close(self.io);
@@ -1165,8 +1173,25 @@ pub const RefractServer = struct {
         preserve_thinking: ?bool = null,
     };
 
+    fn flushSse(bw: *http.BodyWriter) !void {
+        try bw.writer.flush();
+        if (!bw.isEliding()) {
+            switch (bw.state) {
+                .chunk_len => |len| if (len == 2) {
+                    try bw.http_protocol_output.writeAll("\r\n");
+                    bw.state = .{ .chunk_len = 0 };
+                },
+                else => {},
+            }
+        }
+        try bw.flush();
+    }
+
     fn normalizeReasoningEffort(s: []const u8) []const u8 {
-        return if (std.ascii.eqlIgnoreCase(s, "none")) "off" else s;
+        if (std.ascii.eqlIgnoreCase(s, "none")) return "off";
+        if (std.ascii.eqlIgnoreCase(s, "minimal")) return "low";
+        if (std.ascii.eqlIgnoreCase(s, "medium")) return "high";
+        return s;
     }
 
     pub fn parseTemplateOptions(obj: std.json.ObjectMap) !ParsedTemplateOpts {
@@ -1800,7 +1825,7 @@ pub const RefractServer = struct {
                     self.notifyCancel(job);
                     return false;
                 };
-                bw.flush() catch {
+                flushSse(&bw) catch {
                     self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
@@ -1856,7 +1881,7 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        bw.flush() catch {
+                        flushSse(&bw) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
                             return false;
@@ -1883,7 +1908,7 @@ pub const RefractServer = struct {
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
             self.appendCompletionSseChunk(&chunk_buf, resp_id, final_delta.content, lp_slice, null, null) catch return false;
             bw.writer.writeAll(chunk_buf.items) catch return false;
-            bw.flush() catch return false;
+            flushSse(&bw) catch return false;
         }
         if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 
@@ -2916,7 +2941,7 @@ pub const RefractServer = struct {
             self.notifyCancel(job);
             return false;
         };
-        bw.flush() catch {
+        flushSse(&bw) catch {
             self.metrics.recordCancelled();
             self.notifyCancel(job);
             return false;
@@ -2943,7 +2968,7 @@ pub const RefractServer = struct {
                     self.notifyCancel(job);
                     return false;
                 };
-                bw.flush() catch {
+                flushSse(&bw) catch {
                     self.metrics.recordCancelled();
                     self.notifyCancel(job);
                     return false;
@@ -2991,7 +3016,7 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        bw.flush() catch {
+                        flushSse(&bw) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
                             return false;
@@ -3017,7 +3042,7 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        bw.flush() catch {
+                        flushSse(&bw) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
                             return false;
@@ -3039,7 +3064,7 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        bw.flush() catch {
+                        flushSse(&bw) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
                             return false;
@@ -3061,21 +3086,21 @@ pub const RefractServer = struct {
             chunk_buf.clearRetainingCapacity();
             self.appendChatSseReasoningChunk(&chunk_buf, resp_id, final_delta.reasoning_content) catch return false;
             bw.writer.writeAll(chunk_buf.items) catch return false;
-            bw.flush() catch return false;
+            flushSse(&bw) catch return false;
         }
         if (final_delta.content.len > 0) {
             chunk_buf.clearRetainingCapacity();
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
             self.appendChatSseContentChunk(&chunk_buf, resp_id, final_delta.content, lp_slice) catch return false;
             bw.writer.writeAll(chunk_buf.items) catch return false;
-            bw.flush() catch return false;
+            flushSse(&bw) catch return false;
         }
         for (final_delta.tool_calls) |tc| {
             chunk_buf.clearRetainingCapacity();
             self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch return false;
             emitted_tool_idx += 1;
             bw.writer.writeAll(chunk_buf.items) catch return false;
-            bw.flush() catch return false;
+            flushSse(&bw) catch return false;
         }
         if (parser.wasRepetitionStopped()) self.metrics.recordRepetitionStopped();
 

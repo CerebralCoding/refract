@@ -521,6 +521,8 @@ pub const Qwen4EngramMmap = struct {
     weight_offs: [config_mod.MAX_NGRAM_HEADS]usize = @splat(0),
     scales_offs: [config_mod.MAX_NGRAM_HEADS]usize = @splat(0),
     biases_offs: [config_mod.MAX_NGRAM_HEADS]usize = @splat(0),
+    warm_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    warm_thread: ?std.Thread = null,
 
     pub fn init(rfrt: *const Q4RfrtFile) !Qwen4EngramMmap {
         const cfg = &rfrt.header.config;
@@ -591,7 +593,46 @@ pub const Qwen4EngramMmap = struct {
         return res;
     }
 
+    /// Sequentially populates OS page cache for large (`>= 64 MiB`) mmap Engram tables
+    /// in a low-priority background thread while the server is already accepting requests.
+    /// Caller must ensure `self` sits at a stable heap address until `deinit()`.
+    pub fn startBackgroundWarmup(self: *Qwen4EngramMmap) void {
+        if (self.mapping.len < 64 * 1024 * 1024 or self.warm_thread != null) return;
+        self.warm_stop.store(false, .release);
+        self.warm_thread = std.Thread.spawn(.{}, warmWorker, .{self}) catch null;
+    }
+
+    pub fn stopBackgroundWarmup(self: *Qwen4EngramMmap) void {
+        self.warm_stop.store(true, .release);
+        if (self.warm_thread) |t| {
+            t.join();
+            self.warm_thread = null;
+        }
+    }
+
+    fn warmWorker(self: *Qwen4EngramMmap) void {
+        const ptr = @constCast(self.mapping.ptr);
+        const len = self.mapping.len;
+        const page_sz = std.heap.pageSize();
+        const check_stride = page_sz * 4096; // 64 MiB between stop checks
+        _ = std.c.madvise(ptr, len, std.c.MADV.SEQUENTIAL);
+        var sink: u8 = 0;
+        var off: usize = 0;
+        while (off < len and !self.warm_stop.load(.acquire)) {
+            const end = @min(len, off + check_stride);
+            var p = off;
+            while (p < end) : (p += page_sz) {
+                const vp: *const volatile u8 = @ptrCast(&self.mapping[p]);
+                sink ^= vp.*;
+            }
+            off = end;
+        }
+        std.mem.doNotOptimizeAway(&sink);
+        _ = std.c.madvise(ptr, len, std.c.MADV.RANDOM);
+    }
+
     pub fn deinit(self: *Qwen4EngramMmap) void {
+        self.stopBackgroundWarmup();
         if (self.mapping.len > 0) {
             std.posix.munmap(self.mapping);
             self.mapping = &.{};

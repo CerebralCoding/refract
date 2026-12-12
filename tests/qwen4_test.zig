@@ -919,7 +919,7 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             try testing.expect(engine.statsSnapshot().total_spec_proposed > prop_before_pen);
         }
 
-        // (b) `.cascade` cross-turn SAM suffix hit followed by DFlash-2: bit-exact parity & synced `ctx_len`!
+        // (b) `.cascade` cross-turn SAM suffix hit (same conversation) + disjoint-conversation SAM isolation!
         {
             const prompt_a = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
             var sink_a1 = Sink{ .alloc = allocator };
@@ -936,22 +936,7 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             });
             try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
 
-            // Disjoint short turn forces main session reset (clearing prefix cache while keeping SAM cross-turn archive).
-            const prompt_flush = [_]u32{ 90, 91, 92, 93, 94, 95 };
-            var sink_flush = Sink{ .alloc = allocator };
-            defer sink_flush.toks.deinit(allocator);
-            _ = try engine.runRequest(.{
-                .prompt = &prompt_flush,
-                .max_new_tokens = 2,
-                .sampling = .{ .mode = .greedy },
-                .ignore_eos = true,
-                .cancel_requested = &cancel,
-                .server_stopping = &stop_srv,
-                .emitter = .{ .ctx = @ptrCast(&sink_flush), .push_fn = Sink.push },
-                .io = io,
-            });
-
-            // Re-run `prompt_a` for 14 tokens: cross-turn SAM matches first 8 tokens,
+            // Re-run `prompt_a` for 14 tokens: exact-repeat prefix cache hit + cross-turn SAM matches first 8 tokens,
             // then defers to DFlash-2 for the remaining novel tokens!
             const suf_hits_before = engine.suffix_drafter.stats.hits;
             const suf_acc_before = engine.suffix_drafter.stats.tokens_accepted;
@@ -967,12 +952,29 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
                 .emitter = .{ .ctx = @ptrCast(&sink_a2), .push_fn = Sink.push },
                 .io = io,
             });
-            try testing.expectEqual(@as(usize, 0), out_a2.cached_prompt_tokens);
+            try testing.expectEqual(prompt_a.len, out_a2.cached_prompt_tokens);
             try testing.expectEqual(@as(usize, 14), out_a2.tokens_emitted);
             try testing.expectEqualSlices(u32, sink_a1.toks.items, sink_a2.toks.items[0..sink_a1.toks.items.len]);
             try testing.expect(engine.suffix_drafter.stats.hits > suf_hits_before);
             try testing.expect(engine.suffix_drafter.stats.tokens_accepted >= suf_acc_before + 2);
             try testing.expectEqual(engine.session.pos, engine.dflash2_session.?.ctx_len);
+
+            // Disjoint new conversation (`best_len == 0`) MUST reset SAM archive so prior requests never leak.
+            const prompt_flush = [_]u32{ 90, 91, 92, 93, 94, 95 };
+            var sink_flush = Sink{ .alloc = allocator };
+            defer sink_flush.toks.deinit(allocator);
+            const out_flush = try engine.runRequest(.{
+                .prompt = &prompt_flush,
+                .max_new_tokens = 2,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&sink_flush), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 0), out_flush.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 0), engine.suffix_drafter.stats.hits);
         }
 
         // (c) GuestScope triggers for `max_new_tokens = 131_072` without disturbing main prefix cache or DFlash-2,
@@ -1092,8 +1094,8 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
             try testing.expectEqual(@as(usize, 0), out_rst.cached_prompt_tokens);
             for (engine.prefix_slots) |sl| {
                 if (sl.valid) {
-                    try testing.expect(sl.tokens.items.len >= 300);
                     try testing.expect(sl.tokens.items.len <= engine.active_tokens.items.len);
+                    try testing.expectEqualSlices(u32, engine.active_tokens.items[0..sl.tokens.items.len], sl.tokens.items);
                 }
             }
         }
@@ -1849,15 +1851,30 @@ test "QWEN4-10: Synthetic Qwen4 DFlash-2 load, HC tap capture, shared embed/lm_h
     const io = testing.io;
     const dir = std.Io.Dir.cwd();
 
-    // Unit-check MoE-aware adaptive verify truncation thresholds (`K in 1..7`)
-    try testing.expectEqual(@as(usize, 1), refract.serve.q4_backend.adaptiveDFlash2VerifyK(1.2, 7));
-    try testing.expectEqual(@as(usize, 2), refract.serve.q4_backend.adaptiveDFlash2VerifyK(1.8, 7));
-    try testing.expectEqual(@as(usize, 3), refract.serve.q4_backend.adaptiveDFlash2VerifyK(2.2, 7));
-    try testing.expectEqual(@as(usize, 4), refract.serve.q4_backend.adaptiveDFlash2VerifyK(3.0, 7));
-    try testing.expectEqual(@as(usize, 5), refract.serve.q4_backend.adaptiveDFlash2VerifyK(3.8, 7));
-    try testing.expectEqual(@as(usize, 6), refract.serve.q4_backend.adaptiveDFlash2VerifyK(4.6, 7));
-    try testing.expectEqual(@as(usize, 7), refract.serve.q4_backend.adaptiveDFlash2VerifyK(5.2, 7));
-    try testing.expectEqual(@as(usize, 3), refract.serve.q4_backend.adaptiveDFlash2VerifyK(5.2, 3));
+    // Unit-check trap-free MoE-aware DFlash-2 verify K controller (`K in 1..7`)
+    {
+        var ctrl = refract.serve.q4_backend.DFlash2VerifyKController{};
+        try testing.expectEqual(@as(usize, 0), ctrl.currentK(0));
+        try testing.expectEqual(@as(usize, 4), ctrl.currentK(7));
+        // All-accepted ramps aggressively: 4 -> 6 -> 7
+        ctrl.recordStep(4, 4, 7);
+        try testing.expectEqual(@as(usize, 6), ctrl.currentK(7));
+        ctrl.recordStep(6, 6, 7);
+        try testing.expectEqual(@as(usize, 7), ctrl.currentK(7));
+        try testing.expectEqual(@as(usize, 3), ctrl.currentK(3));
+        // Consecutive zero-accepts cool down to K=1, then all-accepted recovers 1 -> 3 -> 5 -> 7 (zero trap!)
+        ctrl.cur_k = 2;
+        ctrl.recordStep(2, 0, 7);
+        try testing.expectEqual(@as(usize, 2), ctrl.currentK(7));
+        ctrl.recordStep(2, 0, 7);
+        try testing.expectEqual(@as(usize, 1), ctrl.currentK(7));
+        ctrl.recordStep(1, 1, 7);
+        try testing.expectEqual(@as(usize, 3), ctrl.currentK(7));
+        ctrl.recordStep(3, 3, 7);
+        try testing.expectEqual(@as(usize, 5), ctrl.currentK(7));
+        ctrl.recordStep(5, 5, 7);
+        try testing.expectEqual(@as(usize, 7), ctrl.currentK(7));
+    }
 
     var device = metal.Device.initDefault() catch return error.SkipZigTest;
     defer device.deinit();
