@@ -34,6 +34,8 @@ const HcDownMvParams = extern struct {
     lowrank: u32,
     hc_count: u32,
     use_combine: u32,
+    m: u32 = 1,
+    _pad: u32 = 0,
 };
 
 const HcUpMixMvParams = extern struct {
@@ -41,6 +43,8 @@ const HcUpMixMvParams = extern struct {
     lowrank: u32,
     groups: u32,
     hc_count: u32,
+    m: u32 = 1,
+    _pad: u32 = 0,
 };
 
 const EmbedTileParams = extern struct {
@@ -154,17 +158,23 @@ pub const Qwen4KernelLib = struct {
     a8g64_mv: Pipeline,
     a8g64_mv2: Pipeline,
     a8g64_mv_hc_inject: Pipeline,
+    a8g64_smallm_hc_inject: Pipeline,
     a8g64_mv_splitk: Pipeline,
     a8g64_m2: Pipeline,
+    a8g64_m2_2row: Pipeline,
     a8g64_m3: Pipeline,
     a8g64_m4: Pipeline,
     a8g64_smallm: Pipeline,
     a8g64_gemm_prefill: Pipeline,
+    a8g64_gemm_prefill_nax64: ?Pipeline,
+    a8g64_gemm_prefill_nax128: ?Pipeline,
     embed_tile_a8g64: Pipeline,
     group_rmsnorm_bf16: Pipeline,
     hc_down_act: Pipeline,
     hc_down_act_mv: Pipeline,
+    hc_down_act_smallm: Pipeline,
     hc_up_mix_mv: Pipeline,
+    hc_up_mix_smallm: Pipeline,
     hc_mix_reduce: Pipeline,
     hc_inject: Pipeline,
     ple_gate: Pipeline,
@@ -175,13 +185,21 @@ pub const Qwen4KernelLib = struct {
     moe_router_topk_select: Pipeline,
     moe_gate_up_silu: Pipeline,
     shared_gate_up_silu: Pipeline,
+    shared_gate_up_silu_smallm: Pipeline,
+    shared_gate_up_silu_nax: ?Pipeline,
     moe_down_reduce: Pipeline,
     moe_down_inject: Pipeline,
+    moe_down_inject_smallm: Pipeline,
+    moe_smallm_dedup: Pipeline,
+    moe_gate_up_silu_dedup: Pipeline,
+    moe_down_inject_dedup: Pipeline,
     moe_bucket_sort: Pipeline,
     moe_grouped_gate_up_silu: Pipeline,
     moe_grouped_down: Pipeline,
     moe_grouped_gate_up_silu_nax: ?Pipeline,
+    moe_grouped_gate_up_silu_nax64: ?Pipeline,
     moe_grouped_down_nax: ?Pipeline,
+    moe_grouped_down_nax64: ?Pipeline,
     moe_gather_reduce: Pipeline,
     qsa_prep_q_bf16: Pipeline,
     qsa_prep_k_bf16: Pipeline,
@@ -204,10 +222,14 @@ pub const Qwen4KernelLib = struct {
         errdefer a8g64_mv2.deinit();
         var a8g64_mv_hc_inject = try Pipeline.init(device, &library, "qwen4_a8g64_mv_hc_inject_f32");
         errdefer a8g64_mv_hc_inject.deinit();
+        var a8g64_smallm_hc_inject = try Pipeline.init(device, &library, "qwen4_a8g64_smallm_hc_inject_f32");
+        errdefer a8g64_smallm_hc_inject.deinit();
         var a8g64_mv_splitk = try Pipeline.init(device, &library, "qwen4_a8g64_mv_splitk_f32");
         errdefer a8g64_mv_splitk.deinit();
         var a8g64_m2 = try Pipeline.init(device, &library, "qwen4_a8g64_m2_f32");
         errdefer a8g64_m2.deinit();
+        var a8g64_m2_2row = try Pipeline.init(device, &library, "qwen4_a8g64_m2_2row_f32");
+        errdefer a8g64_m2_2row.deinit();
         var a8g64_m3 = try Pipeline.init(device, &library, "qwen4_a8g64_m3_f32");
         errdefer a8g64_m3.deinit();
         var a8g64_m4 = try Pipeline.init(device, &library, "qwen4_a8g64_m4_f32");
@@ -216,6 +238,16 @@ pub const Qwen4KernelLib = struct {
         errdefer a8g64_smallm.deinit();
         var a8g64_gemm_prefill = try Pipeline.init(device, &library, "qwen4_a8g64_gemm_prefill");
         errdefer a8g64_gemm_prefill.deinit();
+        var a8g64_gemm_prefill_nax64: ?Pipeline = if (device.info.supports_apple10 and device.info.supports_metal4)
+            (Pipeline.init(device, &library, "qwen4_a8g64_gemm_prefill_nax64") catch null)
+        else
+            null;
+        errdefer if (a8g64_gemm_prefill_nax64) |*p| p.deinit();
+        var a8g64_gemm_prefill_nax128: ?Pipeline = if (device.info.supports_apple10 and device.info.supports_metal4)
+            (Pipeline.init(device, &library, "qwen4_a8g64_gemm_prefill_nax128") catch null)
+        else
+            null;
+        errdefer if (a8g64_gemm_prefill_nax128) |*p| p.deinit();
         var embed_tile_a8g64 = try Pipeline.init(device, &library, "qwen4_embed_tile_a8g64");
         errdefer embed_tile_a8g64.deinit();
         var group_rmsnorm_bf16 = try Pipeline.init(device, &library, "qwen4_group_rmsnorm_bf16");
@@ -224,8 +256,12 @@ pub const Qwen4KernelLib = struct {
         errdefer hc_down_act.deinit();
         var hc_down_act_mv = try Pipeline.init(device, &library, "qwen4_hc_down_act_mv_f32");
         errdefer hc_down_act_mv.deinit();
+        var hc_down_act_smallm = try Pipeline.init(device, &library, "qwen4_hc_down_act_smallm_f32");
+        errdefer hc_down_act_smallm.deinit();
         var hc_up_mix_mv = try Pipeline.init(device, &library, "qwen4_hc_up_mix_mv_f32");
         errdefer hc_up_mix_mv.deinit();
+        var hc_up_mix_smallm = try Pipeline.init(device, &library, "qwen4_hc_up_mix_smallm_f32");
+        errdefer hc_up_mix_smallm.deinit();
         var hc_mix_reduce = try Pipeline.init(device, &library, "qwen4_hc_mix_reduce");
         errdefer hc_mix_reduce.deinit();
         var hc_inject = try Pipeline.init(device, &library, "qwen4_hc_inject");
@@ -246,10 +282,25 @@ pub const Qwen4KernelLib = struct {
         errdefer moe_gate_up_silu.deinit();
         var shared_gate_up_silu = try Pipeline.init(device, &library, "qwen4_shared_gate_up_silu_a8g64");
         errdefer shared_gate_up_silu.deinit();
+        var shared_gate_up_silu_smallm = try Pipeline.init(device, &library, "qwen4_shared_gate_up_silu_smallm_a8g64");
+        errdefer shared_gate_up_silu_smallm.deinit();
+        var shared_gate_up_silu_nax: ?Pipeline = if (device.info.supports_apple10 and device.info.supports_metal4)
+            (Pipeline.init(device, &library, "qwen4_shared_gate_up_silu_nax") catch null)
+        else
+            null;
+        errdefer if (shared_gate_up_silu_nax) |*p| p.deinit();
         var moe_down_reduce = try Pipeline.init(device, &library, "qwen4_moe_down_reduce_a8g64");
         errdefer moe_down_reduce.deinit();
         var moe_down_inject = try Pipeline.init(device, &library, "qwen4_moe_down_inject_a8g64");
         errdefer moe_down_inject.deinit();
+        var moe_down_inject_smallm = try Pipeline.init(device, &library, "qwen4_moe_down_inject_smallm_a8g64");
+        errdefer moe_down_inject_smallm.deinit();
+        var moe_smallm_dedup = try Pipeline.init(device, &library, "qwen4_moe_smallm_dedup");
+        errdefer moe_smallm_dedup.deinit();
+        var moe_gate_up_silu_dedup = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_dedup_a8g64");
+        errdefer moe_gate_up_silu_dedup.deinit();
+        var moe_down_inject_dedup = try Pipeline.init(device, &library, "qwen4_moe_down_inject_dedup_a8g64");
+        errdefer moe_down_inject_dedup.deinit();
         var moe_bucket_sort = try Pipeline.init(device, &library, "qwen4_moe_bucket_sort");
         errdefer moe_bucket_sort.deinit();
         var moe_grouped_gate_up_silu = try Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_a8g64");
@@ -261,11 +312,21 @@ pub const Qwen4KernelLib = struct {
         else
             null;
         errdefer if (moe_grouped_gate_up_silu_nax) |*p| p.deinit();
+        var moe_grouped_gate_up_silu_nax64: ?Pipeline = if (device.info.supports_apple10 and device.info.supports_metal4)
+            (Pipeline.init(device, &library, "qwen4_moe_grouped_gate_up_silu_nax64") catch null)
+        else
+            null;
+        errdefer if (moe_grouped_gate_up_silu_nax64) |*p| p.deinit();
         var moe_grouped_down_nax: ?Pipeline = if (device.info.supports_apple10 and device.info.supports_metal4)
             (Pipeline.init(device, &library, "qwen4_moe_grouped_down_nax") catch null)
         else
             null;
         errdefer if (moe_grouped_down_nax) |*p| p.deinit();
+        var moe_grouped_down_nax64: ?Pipeline = if (device.info.supports_apple10 and device.info.supports_metal4)
+            (Pipeline.init(device, &library, "qwen4_moe_grouped_down_nax64") catch null)
+        else
+            null;
+        errdefer if (moe_grouped_down_nax64) |*p| p.deinit();
         var moe_gather_reduce = try Pipeline.init(device, &library, "qwen4_moe_gather_reduce");
         errdefer moe_gather_reduce.deinit();
         var qsa_prep_q_bf16 = try Pipeline.init(device, &library, "qwen4_qsa_prep_q_bf16");
@@ -294,17 +355,23 @@ pub const Qwen4KernelLib = struct {
             .a8g64_mv = a8g64_mv,
             .a8g64_mv2 = a8g64_mv2,
             .a8g64_mv_hc_inject = a8g64_mv_hc_inject,
+            .a8g64_smallm_hc_inject = a8g64_smallm_hc_inject,
             .a8g64_mv_splitk = a8g64_mv_splitk,
             .a8g64_m2 = a8g64_m2,
+            .a8g64_m2_2row = a8g64_m2_2row,
             .a8g64_m3 = a8g64_m3,
             .a8g64_m4 = a8g64_m4,
             .a8g64_smallm = a8g64_smallm,
             .a8g64_gemm_prefill = a8g64_gemm_prefill,
+            .a8g64_gemm_prefill_nax64 = a8g64_gemm_prefill_nax64,
+            .a8g64_gemm_prefill_nax128 = a8g64_gemm_prefill_nax128,
             .embed_tile_a8g64 = embed_tile_a8g64,
             .group_rmsnorm_bf16 = group_rmsnorm_bf16,
             .hc_down_act = hc_down_act,
             .hc_down_act_mv = hc_down_act_mv,
+            .hc_down_act_smallm = hc_down_act_smallm,
             .hc_up_mix_mv = hc_up_mix_mv,
+            .hc_up_mix_smallm = hc_up_mix_smallm,
             .hc_mix_reduce = hc_mix_reduce,
             .hc_inject = hc_inject,
             .ple_gate = ple_gate,
@@ -315,13 +382,21 @@ pub const Qwen4KernelLib = struct {
             .moe_router_topk_select = moe_router_topk_select,
             .moe_gate_up_silu = moe_gate_up_silu,
             .shared_gate_up_silu = shared_gate_up_silu,
+            .shared_gate_up_silu_smallm = shared_gate_up_silu_smallm,
+            .shared_gate_up_silu_nax = shared_gate_up_silu_nax,
             .moe_down_reduce = moe_down_reduce,
             .moe_down_inject = moe_down_inject,
+            .moe_down_inject_smallm = moe_down_inject_smallm,
+            .moe_smallm_dedup = moe_smallm_dedup,
+            .moe_gate_up_silu_dedup = moe_gate_up_silu_dedup,
+            .moe_down_inject_dedup = moe_down_inject_dedup,
             .moe_bucket_sort = moe_bucket_sort,
             .moe_grouped_gate_up_silu = moe_grouped_gate_up_silu,
             .moe_grouped_down = moe_grouped_down,
             .moe_grouped_gate_up_silu_nax = moe_grouped_gate_up_silu_nax,
+            .moe_grouped_gate_up_silu_nax64 = moe_grouped_gate_up_silu_nax64,
             .moe_grouped_down_nax = moe_grouped_down_nax,
+            .moe_grouped_down_nax64 = moe_grouped_down_nax64,
             .moe_gather_reduce = moe_gather_reduce,
             .qsa_prep_q_bf16 = qsa_prep_q_bf16,
             .qsa_prep_k_bf16 = qsa_prep_k_bf16,
@@ -348,13 +423,21 @@ pub const Qwen4KernelLib = struct {
         self.qsa_prep_k_bf16.deinit();
         self.qsa_prep_q_bf16.deinit();
         self.moe_gather_reduce.deinit();
+        if (self.moe_grouped_down_nax64) |*p| p.deinit();
         if (self.moe_grouped_down_nax) |*p| p.deinit();
+        if (self.moe_grouped_gate_up_silu_nax64) |*p| p.deinit();
         if (self.moe_grouped_gate_up_silu_nax) |*p| p.deinit();
         self.moe_grouped_down.deinit();
         self.moe_grouped_gate_up_silu.deinit();
         self.moe_bucket_sort.deinit();
+        self.moe_down_inject_dedup.deinit();
+        self.moe_gate_up_silu_dedup.deinit();
+        self.moe_smallm_dedup.deinit();
+        self.moe_down_inject_smallm.deinit();
         self.moe_down_inject.deinit();
         self.moe_down_reduce.deinit();
+        if (self.shared_gate_up_silu_nax) |*p| p.deinit();
+        self.shared_gate_up_silu_smallm.deinit();
         self.shared_gate_up_silu.deinit();
         self.moe_gate_up_silu.deinit();
         self.moe_router_topk_select.deinit();
@@ -365,17 +448,23 @@ pub const Qwen4KernelLib = struct {
         self.ple_gate.deinit();
         self.hc_inject.deinit();
         self.hc_mix_reduce.deinit();
+        self.hc_up_mix_smallm.deinit();
         self.hc_up_mix_mv.deinit();
+        self.hc_down_act_smallm.deinit();
         self.hc_down_act_mv.deinit();
         self.hc_down_act.deinit();
         self.group_rmsnorm_bf16.deinit();
         self.embed_tile_a8g64.deinit();
+        if (self.a8g64_gemm_prefill_nax128) |*p| p.deinit();
+        if (self.a8g64_gemm_prefill_nax64) |*p| p.deinit();
         self.a8g64_gemm_prefill.deinit();
         self.a8g64_smallm.deinit();
         self.a8g64_m4.deinit();
         self.a8g64_m3.deinit();
+        self.a8g64_m2_2row.deinit();
         self.a8g64_m2.deinit();
         self.a8g64_mv_splitk.deinit();
+        self.a8g64_smallm_hc_inject.deinit();
         self.a8g64_mv_hc_inject.deinit();
         self.a8g64_mv2.deinit();
         self.a8g64_mv.deinit();
@@ -409,7 +498,7 @@ pub const Qwen4KernelLib = struct {
                     &.{ x.binding(0), w.binding(1), scales.binding(2), biases.binding(3), out.binding(4) },
                     &.{BytesBinding.fromValue(AffineLinearParams, &params, 5)},
                 );
-            } else if (n >= 2048) {
+            } else if (n >= 1024) {
                 try enc.dispatchThreadgroups(
                     &self.a8g64_mv2,
                     .{ @intCast((n + 7) / 8), 1, 1 },
@@ -427,16 +516,42 @@ pub const Qwen4KernelLib = struct {
                 );
             }
         } else if (m <= 8) {
-            const pipe: *const Pipeline = switch (m) {
-                2 => &self.a8g64_m2,
-                3 => &self.a8g64_m3,
-                4 => &self.a8g64_m4,
-                else => &self.a8g64_smallm,
-            };
+            if (m == 2 and n >= 2048) {
+                try enc.dispatchThreadgroups(
+                    &self.a8g64_m2_2row,
+                    .{ @intCast((n + 7) / 8), 1, 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x.binding(0), w.binding(1), scales.binding(2), biases.binding(3), out.binding(4) },
+                    &.{BytesBinding.fromValue(AffineLinearParams, &params, 5)},
+                );
+            } else {
+                const pipe: *const Pipeline = switch (m) {
+                    2 => &self.a8g64_m2,
+                    3 => &self.a8g64_m3,
+                    4 => &self.a8g64_m4,
+                    else => &self.a8g64_smallm,
+                };
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast((n + 3) / 4), 1, 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x.binding(0), w.binding(1), scales.binding(2), biases.binding(3), out.binding(4) },
+                    &.{BytesBinding.fromValue(AffineLinearParams, &params, 5)},
+                );
+            }
+        } else if (m >= 64 and n > 512 and self.a8g64_gemm_prefill_nax128 != null) {
             try enc.dispatchThreadgroups(
-                pipe,
-                .{ @intCast((n + 3) / 4), 1, 1 },
-                .{ 128, 1, 1 },
+                &self.a8g64_gemm_prefill_nax128.?,
+                .{ @intCast((n + 63) / 64), @intCast((m + 127) / 128), 1 },
+                .{ 256, 1, 1 },
+                &.{ x.binding(0), w.binding(1), scales.binding(2), biases.binding(3), out.binding(4) },
+                &.{BytesBinding.fromValue(AffineLinearParams, &params, 5)},
+            );
+        } else if (m >= 32 and self.a8g64_gemm_prefill_nax64 != null) {
+            try enc.dispatchThreadgroups(
+                &self.a8g64_gemm_prefill_nax64.?,
+                .{ @intCast((n + 63) / 64), @intCast((m + 63) / 64), 1 },
+                .{ 256, 1, 1 },
                 &.{ x.binding(0), w.binding(1), scales.binding(2), biases.binding(3), out.binding(4) },
                 &.{BytesBinding.fromValue(AffineLinearParams, &params, 5)},
             );
@@ -479,6 +594,35 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
+    pub fn encodeLinearA8G64SmallMHcInject(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        w: BufferSlice,
+        scales: BufferSlice,
+        biases: BufferSlice,
+        inject: BufferSlice,
+        hyper: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = MvHcInjectParams{
+            .n = @intCast(n),
+            .k = @intCast(k),
+            .groups = @intCast(k / config_mod.AFFINE_GROUP_SIZE),
+            .hc_count = @intCast((m << 16) | hc_count),
+        };
+        try enc.dispatchThreadgroups(
+            &self.a8g64_smallm_hc_inject,
+            .{ @intCast((n + 3) / 4), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ x.binding(0), w.binding(1), scales.binding(2), biases.binding(3), inject.binding(4), hyper.binding(5) },
+            &.{BytesBinding.fromValue(MvHcInjectParams, &params, 6)},
+        );
+    }
+
     pub fn encodeHcDownActMv(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -501,9 +645,44 @@ pub const Qwen4KernelLib = struct {
             .lowrank = @intCast(lowrank),
             .hc_count = @intCast(hc_count),
             .use_combine = if (use_combine) 1 else 0,
+            .m = 1,
         };
         try enc.dispatchThreadgroups(
             &self.hc_down_act_mv,
+            .{ @intCast((down_rows + 1) / 2), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ normed.binding(0), w.binding(1), scales.binding(2), biases.binding(3), low_out.binding(4), inject_out.binding(5) },
+            &.{BytesBinding.fromValue(HcDownMvParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeHcDownActSmallM(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        normed: BufferSlice,
+        w: BufferSlice,
+        scales: BufferSlice,
+        biases: BufferSlice,
+        low_out: BufferSlice,
+        inject_out: BufferSlice,
+        m: usize,
+        hc_dim: usize,
+        lowrank: usize,
+        hc_count: usize,
+        use_combine: bool,
+    ) MetalError!void {
+        const down_rows = lowrank + (if (use_combine) hc_count else 0);
+        const params = HcDownMvParams{
+            .down_rows = @intCast(down_rows),
+            .hc_dim = @intCast(hc_dim),
+            .groups = @intCast(hc_dim / config_mod.AFFINE_GROUP_SIZE),
+            .lowrank = @intCast(lowrank),
+            .hc_count = @intCast(hc_count),
+            .use_combine = if (use_combine) 1 else 0,
+            .m = @intCast(m),
+        };
+        try enc.dispatchThreadgroups(
+            &self.hc_down_act_smallm,
             .{ @intCast(down_rows), 1, 1 },
             .{ 128, 1, 1 },
             &.{ normed.binding(0), w.binding(1), scales.binding(2), biases.binding(3), low_out.binding(4), inject_out.binding(5) },
@@ -529,9 +708,40 @@ pub const Qwen4KernelLib = struct {
             .lowrank = @intCast(lowrank),
             .groups = @intCast(lowrank / config_mod.AFFINE_GROUP_SIZE),
             .hc_count = @intCast(hc_count),
+            .m = 1,
         };
         try enc.dispatchThreadgroups(
             &self.hc_up_mix_mv,
+            .{ @intCast((d + 7) / 8), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{ low.binding(0), normed.binding(1), w.binding(2), scales.binding(3), biases.binding(4), mixed_out.binding(5) },
+            &.{BytesBinding.fromValue(HcUpMixMvParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeHcUpMixSmallM(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        low: BufferSlice,
+        normed: BufferSlice,
+        w: BufferSlice,
+        scales: BufferSlice,
+        biases: BufferSlice,
+        mixed_out: BufferSlice,
+        m: usize,
+        d: usize,
+        lowrank: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = HcUpMixMvParams{
+            .d = @intCast(d),
+            .lowrank = @intCast(lowrank),
+            .groups = @intCast(lowrank / config_mod.AFFINE_GROUP_SIZE),
+            .hc_count = @intCast(hc_count),
+            .m = @intCast(m),
+        };
+        try enc.dispatchThreadgroups(
+            &self.hc_up_mix_smallm,
             .{ @intCast((d + 3) / 4), 1, 1 },
             .{ 128, 1, 1 },
             &.{ low.binding(0), normed.binding(1), w.binding(2), scales.binding(3), biases.binding(4), mixed_out.binding(5) },
@@ -590,7 +800,7 @@ pub const Qwen4KernelLib = struct {
 
         try enc.dispatchThreadgroups(
             &self.moe_gate_up_silu,
-            .{ @intCast((moe_ff + 3) / 4), @intCast(top_k), 1 },
+            .{ @intCast((moe_ff + 7) / 8), @intCast(top_k), 1 },
             .{ 128, 1, 1 },
             &.{
                 x.binding(0),          topk_idx.binding(1),
@@ -616,6 +826,155 @@ pub const Qwen4KernelLib = struct {
 
         try enc.dispatchThreadgroups(
             &self.moe_down_inject,
+            .{ @intCast((d + 7) / 8), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                moe_act.binding(0),    topk_idx.binding(1),       topk_w.binding(2),
+                exp_down_w.binding(3), exp_down_s.binding(4),     exp_down_b.binding(5),
+                sh_act.binding(6),     sh_gate_scalar.binding(7), sh_down_w.binding(8),
+                sh_down_s.binding(9),  sh_down_b.binding(10),     hc_inject.binding(11),
+                hyper.binding(12),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 13)},
+        );
+    }
+
+    pub fn encodeMoeSmallMInject(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        topk_idx: BufferSlice,
+        topk_w: BufferSlice,
+        sh_gate_scalar: BufferSlice,
+        exp_gate_w: BufferSlice,
+        exp_gate_s: BufferSlice,
+        exp_gate_b: BufferSlice,
+        exp_up_w: BufferSlice,
+        exp_up_s: BufferSlice,
+        exp_up_b: BufferSlice,
+        exp_down_w: BufferSlice,
+        exp_down_s: BufferSlice,
+        exp_down_b: BufferSlice,
+        sh_gate_w: BufferSlice,
+        sh_gate_s: BufferSlice,
+        sh_gate_b: BufferSlice,
+        sh_up_w: BufferSlice,
+        sh_up_s: BufferSlice,
+        sh_up_b: BufferSlice,
+        sh_down_w: BufferSlice,
+        sh_down_s: BufferSlice,
+        sh_down_b: BufferSlice,
+        unique_meta: BufferSlice,
+        unique_masks: BufferSlice,
+        moe_act: BufferSlice,
+        sh_act: BufferSlice,
+        hc_inject: BufferSlice,
+        hyper: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        shared_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = MoeExpertParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = @intCast(shared_ff),
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_groups = @intCast(d / config_mod.AFFINE_GROUP_SIZE),
+            .ff_groups = @intCast(moe_ff / config_mod.AFFINE_GROUP_SIZE),
+            .sh_ff_groups = @intCast(shared_ff / config_mod.AFFINE_GROUP_SIZE),
+            ._pad = @intCast(hc_count),
+        };
+
+        if (m * top_k <= 32) {
+            const rparams = MoeRouterParams{
+                .m = @intCast(m),
+                .d = @intCast(d),
+                .num_experts = @intCast(num_experts),
+                .top_k = @intCast(top_k),
+            };
+            try enc.dispatchThreadgroups(
+                &self.moe_smallm_dedup,
+                .{ 1, 1, 1 },
+                .{ 32, 1, 1 },
+                &.{ topk_idx.binding(0), unique_meta.binding(1), unique_masks.binding(2) },
+                &.{BytesBinding.fromValue(MoeRouterParams, &rparams, 3)},
+            );
+            try enc.dispatchThreadgroups(
+                &self.shared_gate_up_silu_smallm,
+                .{ @intCast((shared_ff + 3) / 4), 1, 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    x.binding(0),       sh_gate_w.binding(1), sh_gate_s.binding(2), sh_gate_b.binding(3),
+                    sh_up_w.binding(4), sh_up_s.binding(5),   sh_up_b.binding(6),   sh_act.binding(7),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &params, 8)},
+            );
+            enc.memoryBarrier();
+
+            try enc.dispatchThreadgroups(
+                &self.moe_gate_up_silu_dedup,
+                .{ @intCast((moe_ff + 7) / 8), @intCast(m * top_k), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    x.binding(0),          unique_meta.binding(1), unique_masks.binding(2),
+                    exp_gate_w.binding(3), exp_gate_s.binding(4),  exp_gate_b.binding(5),
+                    exp_up_w.binding(6),   exp_up_s.binding(7),    exp_up_b.binding(8),
+                    moe_act.binding(9),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &params, 10)},
+            );
+            enc.memoryBarrier();
+
+            try enc.dispatchThreadgroups(
+                &self.moe_down_inject_dedup,
+                .{ @intCast((d + 7) / 8), 1, 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    moe_act.binding(0),    unique_meta.binding(1), unique_masks.binding(2),
+                    topk_w.binding(3),     exp_down_w.binding(4),  exp_down_s.binding(5),
+                    exp_down_b.binding(6), sh_act.binding(7),      sh_gate_scalar.binding(8),
+                    sh_down_w.binding(9),  sh_down_s.binding(10),  sh_down_b.binding(11),
+                    hc_inject.binding(12), hyper.binding(13),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &params, 14)},
+            );
+            return;
+        }
+
+        try enc.dispatchThreadgroups(
+            &self.moe_gate_up_silu,
+            .{ @intCast((moe_ff + 7) / 8), @intCast(top_k), @intCast(m) },
+            .{ 128, 1, 1 },
+            &.{
+                x.binding(0),          topk_idx.binding(1),
+                exp_gate_w.binding(2), exp_gate_s.binding(3),
+                exp_gate_b.binding(4), exp_up_w.binding(5),
+                exp_up_s.binding(6),   exp_up_b.binding(7),
+                moe_act.binding(8),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 9)},
+        );
+
+        try enc.dispatchThreadgroups(
+            &self.shared_gate_up_silu_smallm,
+            .{ @intCast((shared_ff + 3) / 4), 1, 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x.binding(0),       sh_gate_w.binding(1), sh_gate_s.binding(2), sh_gate_b.binding(3),
+                sh_up_w.binding(4), sh_up_s.binding(5),   sh_up_b.binding(6),   sh_act.binding(7),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 8)},
+        );
+        enc.memoryBarrier();
+
+        try enc.dispatchThreadgroups(
+            &self.moe_down_inject_smallm,
             .{ @intCast((d + 3) / 4), 1, 1 },
             .{ 128, 1, 1 },
             &.{
@@ -918,7 +1277,7 @@ pub const Qwen4KernelLib = struct {
 
         try enc.dispatchThreadgroups(
             &self.moe_gate_up_silu,
-            .{ @intCast((moe_ff + 3) / 4), @intCast(top_k), @intCast(m) },
+            .{ @intCast((moe_ff + 7) / 8), @intCast(top_k), @intCast(m) },
             .{ 128, 1, 1 },
             &.{
                 x.binding(0),          topk_idx.binding(1),
@@ -1029,30 +1388,62 @@ pub const Qwen4KernelLib = struct {
             &.{BytesBinding.fromValue(MoeRouterParams, &rparams, 4)},
         );
 
-        try enc.dispatchThreadgroups(
-            &self.shared_gate_up_silu,
-            .{ @intCast((shared_ff + 3) / 4), @intCast(m), 1 },
-            .{ 128, 1, 1 },
-            &.{
-                x.binding(0),
-                sh_gate_w.binding(1),
-                sh_gate_s.binding(2),
-                sh_gate_b.binding(3),
-                sh_up_w.binding(4),
-                sh_up_s.binding(5),
-                sh_up_b.binding(6),
-                sh_act.binding(7),
-            },
-            &.{BytesBinding.fromValue(MoeExpertParams, &eparams, 8)},
-        );
+        if (m >= 32 and self.shared_gate_up_silu_nax != null) {
+            try enc.dispatchThreadgroups(
+                &self.shared_gate_up_silu_nax.?,
+                .{ @intCast((shared_ff + 63) / 64), @intCast((m + 63) / 64), 1 },
+                .{ 256, 1, 1 },
+                &.{
+                    x.binding(0),
+                    sh_gate_w.binding(1),
+                    sh_gate_s.binding(2),
+                    sh_gate_b.binding(3),
+                    sh_up_w.binding(4),
+                    sh_up_s.binding(5),
+                    sh_up_b.binding(6),
+                    sh_act.binding(7),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &eparams, 8)},
+            );
+        } else {
+            try enc.dispatchThreadgroups(
+                &self.shared_gate_up_silu,
+                .{ @intCast((shared_ff + 3) / 4), @intCast(m), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    x.binding(0),
+                    sh_gate_w.binding(1),
+                    sh_gate_s.binding(2),
+                    sh_gate_b.binding(3),
+                    sh_up_w.binding(4),
+                    sh_up_s.binding(5),
+                    sh_up_b.binding(6),
+                    sh_act.binding(7),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &eparams, 8)},
+            );
+        }
 
         enc.memoryBarrier();
 
-        if (m >= 64 and self.moe_grouped_gate_up_silu_nax != null) {
+        if (m >= 512 and self.moe_grouped_gate_up_silu_nax64 != null) {
+            try enc.dispatchThreadgroups(
+                &self.moe_grouped_gate_up_silu_nax64.?,
+                .{ @intCast((moe_ff + 63) / 64), @intCast(num_experts), 1 },
+                .{ 256, 1, 1 },
+                &.{
+                    x.binding(0),          exp_offsets.binding(1), sorted_slots.binding(2),
+                    exp_gate_w.binding(3), exp_gate_s.binding(4),  exp_gate_b.binding(5),
+                    exp_up_w.binding(6),   exp_up_s.binding(7),    exp_up_b.binding(8),
+                    sorted_act.binding(9),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &eparams, 10)},
+            );
+        } else if (m >= 128 and self.moe_grouped_gate_up_silu_nax != null) {
             try enc.dispatchThreadgroups(
                 &self.moe_grouped_gate_up_silu_nax.?,
                 .{ @intCast((moe_ff + 63) / 64), @intCast(num_experts), 1 },
-                .{ 128, 1, 1 },
+                .{ 256, 1, 1 },
                 &.{
                     x.binding(0),          exp_offsets.binding(1), sorted_slots.binding(2),
                     exp_gate_w.binding(3), exp_gate_s.binding(4),  exp_gate_b.binding(5),
@@ -1080,11 +1471,23 @@ pub const Qwen4KernelLib = struct {
 
         enc.memoryBarrier();
 
-        if (m >= 64 and self.moe_grouped_down_nax != null) {
+        if (m >= 512 and self.moe_grouped_down_nax64 != null) {
+            try enc.dispatchThreadgroups(
+                &self.moe_grouped_down_nax64.?,
+                .{ @intCast((d + 63) / 64), @intCast(num_experts), 1 },
+                .{ 256, 1, 1 },
+                &.{
+                    sorted_act.binding(0), exp_offsets.binding(1),
+                    exp_down_w.binding(2), exp_down_s.binding(3),
+                    exp_down_b.binding(4), sorted_down.binding(5),
+                },
+                &.{BytesBinding.fromValue(MoeExpertParams, &eparams, 6)},
+            );
+        } else if (m >= 128 and self.moe_grouped_down_nax != null) {
             try enc.dispatchThreadgroups(
                 &self.moe_grouped_down_nax.?,
                 .{ @intCast((d + 63) / 64), @intCast(num_experts), 1 },
-                .{ 128, 1, 1 },
+                .{ 256, 1, 1 },
                 &.{
                     sorted_act.binding(0), exp_offsets.binding(1),
                     exp_down_w.binding(2), exp_down_s.binding(3),

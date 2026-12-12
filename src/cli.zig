@@ -3021,19 +3021,23 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         try generated.append(alloc, first_tok);
 
         var cur_tok = first_tok;
+        var pending_mtp_acc: [8]u32 = undefined;
+        var pending_mtp_len: usize = 0;
         while (generated.items.len < opts.max_tokens) {
             if (mtp_active) {
                 const remain = opts.max_tokens - generated.items.len;
                 const k = @min(opts.draft_k, remain);
-                const mtp_pos_before = sess.mtp_pos;
                 var draft_buf: [8]u32 = undefined;
                 var draft_len: usize = 0;
                 var d_cur = cur_tok;
+                var mtp_pos_after_step0: usize = sess.mtp_pos;
                 for (0..k) |dk| {
-                    const mtp_lg = if (dk == 0)
-                        try sess.mtpStepFromLastHidden(d_cur)
-                    else
-                        try sess.mtpStepChained(d_cur);
+                    const mtp_lg = if (dk == 0) blk: {
+                        const lg = try sess.mtpIngestAndStep(pending_mtp_acc[0..pending_mtp_len], d_cur);
+                        pending_mtp_len = 0;
+                        mtp_pos_after_step0 = sess.mtp_pos;
+                        break :blk lg;
+                    } else try sess.mtpStepChained(d_cur);
                     const dt = argmaxF32(mtp_lg);
                     draft_buf[dk] = dt;
                     draft_len = dk + 1;
@@ -3054,10 +3058,12 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 spec_accepted += ver.accepted_count;
 
                 try sess.restoreStateTo(1 + ver.accepted_count);
-                sess.setMtpPos(mtp_pos_before + 1);
-                for (0..ver.accepted_count) |ai| {
-                    try sess.mtpIngestVerifiedRow(ai, draft_buf[ai]);
+                sess.setMtpPos(mtp_pos_after_step0);
+                // Defer accepted draft ingestion to the next step's fused `mtpIngestAndStep` (1 GPU pass instead of 2!)
+                if (ver.accepted_count > 0) {
+                    @memcpy(pending_mtp_acc[0..ver.accepted_count], draft_buf[0..ver.accepted_count]);
                 }
+                pending_mtp_len = ver.accepted_count;
 
                 var hit_stop = false;
                 for (0..ver.accepted_count) |ai| {

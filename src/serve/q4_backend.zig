@@ -452,6 +452,9 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
+        var pending_mtp_acc: [8]u32 = undefined;
+        var pending_mtp_len: usize = 0;
+
         while (have_next and emitted < req.max_new_tokens) {
             if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
                 stop_reason = .cancelled;
@@ -513,26 +516,40 @@ pub const Qwen4ServeEngine = struct {
                         @memcpy(draft_buf[0..sl.len], sl);
                         draft_len = sl.len;
                         used_suffix = true;
+                        // Flush any deferred MTP accepted rows before switching to suffix
+                        if (can_use_mtp and pending_mtp_len > 0) {
+                            for (0..pending_mtp_len) |ai| {
+                                try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
+                            }
+                            pending_mtp_len = 0;
+                        }
                     }
                 }
 
-                // 2. Otherwise propose with Qwen4's native 1-layer MTP head!
-                const mtp_pos_before = sess.mtp_pos;
+                // 2. Otherwise propose with Qwen4's native 1-layer MTP head (fused ingest + draft!)
+                var mtp_pos_after_step0 = sess.mtp_pos;
                 if (draft_len == 0 and can_use_mtp) {
                     const rec_k = self.spec_ctrl.recommendNonSuffixDraftK(@min(max_k, 3));
                     if (rec_k >= 1) {
                         var cur_tok = next_tok;
                         for (0..rec_k) |dk| {
-                            const mtp_lg = if (dk == 0)
-                                try sess.mtpStepFromLastHidden(cur_tok)
-                            else
-                                try sess.mtpStepChained(cur_tok);
+                            const mtp_lg = if (dk == 0) blk: {
+                                const lg = try sess.mtpIngestAndStep(pending_mtp_acc[0..pending_mtp_len], cur_tok);
+                                pending_mtp_len = 0;
+                                mtp_pos_after_step0 = sess.mtp_pos;
+                                break :blk lg;
+                            } else try sess.mtpStepChained(cur_tok);
                             const dtok = argmaxSlice(mtp_lg);
                             draft_buf[dk] = dtok;
                             draft_len = dk + 1;
                             cur_tok = dtok;
                             if (self.isStopToken(dtok, req)) break;
                         }
+                    } else if (pending_mtp_len > 0) {
+                        for (0..pending_mtp_len) |ai| {
+                            try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
+                        }
+                        pending_mtp_len = 0;
                     }
                 }
 
@@ -584,17 +601,16 @@ pub const Qwen4ServeEngine = struct {
                     try sess.restoreStateTo(consumed);
                     try self.active_tokens.appendSlice(self.allocator, verify_in[0..consumed]);
 
-                    // Keep MTP KV position cleanly synced
+                    // Keep MTP KV position cleanly synced (defer accepted draft ingestion to next fused step!)
                     if (can_use_mtp) {
                         if (used_suffix) {
-                            sess.setMtpPos(mtp_pos_before);
+                            sess.setMtpPos(mtp_pos_after_step0);
                         } else {
-                            // Step 0 of MTP already processed `(H[saved_pos-1], next_tok)` at `mtp_pos_before`
-                            sess.setMtpPos(mtp_pos_before + 1);
-                            // Ingest any accepted draft rows `1..accepted` so MTP KV matches trunk!
-                            for (0..accepted) |ai| {
-                                try sess.mtpIngestVerifiedRow(ai, draft_buf[ai]);
+                            sess.setMtpPos(mtp_pos_after_step0);
+                            if (accepted > 0) {
+                                @memcpy(pending_mtp_acc[0..accepted], draft_buf[0..accepted]);
                             }
+                            pending_mtp_len = accepted;
                         }
                     }
 
@@ -615,6 +631,14 @@ pub const Qwen4ServeEngine = struct {
                     next_tok = final_tok;
                     continue;
                 }
+            }
+
+            // Flush any deferred MTP accepted rows before raw M=1 fallback
+            if (can_use_mtp and pending_mtp_len > 0) {
+                for (0..pending_mtp_len) |ai| {
+                    try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
+                }
+                pending_mtp_len = 0;
             }
 
             // Standard M=1 decode step
@@ -645,6 +669,13 @@ pub const Qwen4ServeEngine = struct {
                 }
                 if (in_think) think_tokens_emitted += 1;
             }
+        }
+
+        if (!is_guest and can_use_mtp and pending_mtp_len > 0) {
+            for (0..pending_mtp_len) |ai| {
+                try sess.mtpIngestVerifiedRow(ai, pending_mtp_acc[ai]);
+            }
+            pending_mtp_len = 0;
         }
 
         return .{

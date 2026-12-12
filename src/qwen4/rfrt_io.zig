@@ -590,35 +590,127 @@ pub const Qwen4EngramMmap = struct {
     ) void {
         const n_heads = self.hash_spec.ngram_heads;
         const hdim = self.head_dim;
-        const groups = self.groups_per_row;
         const ple_dim = n_heads * hdim;
         const hist_len = self.hash_spec.ngram_size - 1;
         std.debug.assert(prev_tokens.len == hist_len);
         std.debug.assert(out_f32.len == tokens.len * ple_dim);
 
-        var rows: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
-        for (tokens, 0..) |tok, ti| {
-            self.hash_spec.hashStep(tok, prev_tokens, rows[0..n_heads]);
-            for (0..hist_len - 1) |i| prev_tokens[i] = prev_tokens[i + 1];
-            prev_tokens[hist_len - 1] = tok;
+        if (tokens.len == 0) return;
 
-            const dst_tok = out_f32[ti * ple_dim ..][0..ple_dim];
-            for (0..n_heads) |h| {
-                const row_idx: usize = @intCast(rows[h]);
-                const w_ptr = self.mapping[self.weight_offs[h] + row_idx * hdim ..][0..hdim];
-                const s_bytes = self.mapping[self.scales_offs[h] + row_idx * groups * 2 ..][0 .. groups * 2];
-                const b_bytes = self.mapping[self.biases_offs[h] + row_idx * groups * 2 ..][0 .. groups * 2];
-                const dst_h = dst_tok[h * hdim ..][0..hdim];
+        // Fast single-threaded path for small batches (decode/verify)
+        if (tokens.len < 64) {
+            var rows: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
+            for (tokens, 0..) |tok, ti| {
+                self.hash_spec.hashStep(tok, prev_tokens, rows[0..n_heads]);
+                for (0..hist_len - 1) |i| prev_tokens[i] = prev_tokens[i + 1];
+                prev_tokens[hist_len - 1] = tok;
+                self.dequantizeTokenRows(rows[0..n_heads], out_f32[ti * ple_dim ..][0..ple_dim]);
+            }
+            return;
+        }
 
-                for (0..groups) |g| {
-                    const s_u16 = std.mem.readInt(u16, s_bytes[g * 2 ..][0..2], .little);
-                    const b_u16 = std.mem.readInt(u16, b_bytes[g * 2 ..][0..2], .little);
-                    const s = config_mod.bf16ToF32(s_u16);
-                    const b = config_mod.bf16ToF32(b_u16);
-                    const base = g * AFFINE_GROUP_SIZE;
-                    for (0..AFFINE_GROUP_SIZE) |j| {
-                        dst_h[base + j] = @as(f32, @floatFromInt(w_ptr[base + j])) * s + b;
+        // Parallel NVMe/page-cache gather for prefill chunks (>= 64 tokens):
+        // Each worker computes its own initial `hist_len` window in O(1) directly from `prev_tokens` + `tokens`!
+        var init_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0);
+        @memcpy(init_prev[0..hist_len], prev_tokens);
+
+        // Advance `prev_tokens` to end-of-batch state now
+        if (tokens.len >= hist_len) {
+            @memcpy(prev_tokens, tokens[tokens.len - hist_len ..]);
+        } else {
+            const keep = hist_len - tokens.len;
+            for (0..keep) |i| prev_tokens[i] = prev_tokens[i + tokens.len];
+            @memcpy(prev_tokens[keep..], tokens);
+        }
+
+        const Worker = struct {
+            mm: *const Qwen4EngramMmap,
+            tokens: []const u32,
+            init_prev: []const u32,
+            out_f32: []f32,
+            start: usize,
+            end: usize,
+
+            fn run(ctx: @This()) void {
+                const nh = ctx.mm.hash_spec.ngram_heads;
+                const pd = nh * ctx.mm.head_dim;
+                const hl = ctx.mm.hash_spec.ngram_size - 1;
+                var local_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0);
+                // Reconstruct history immediately before `ctx.start`
+                for (0..hl) |i| {
+                    const offset_from_start = hl - i;
+                    if (ctx.start >= offset_from_start) {
+                        local_prev[i] = ctx.tokens[ctx.start - offset_from_start];
+                    } else {
+                        local_prev[i] = ctx.init_prev[i + ctx.start];
                     }
+                }
+                var rows: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
+                var ti = ctx.start;
+                while (ti < ctx.end) : (ti += 1) {
+                    const tok = ctx.tokens[ti];
+                    ctx.mm.hash_spec.hashStep(tok, local_prev[0..hl], rows[0..nh]);
+                    for (0..hl - 1) |i| local_prev[i] = local_prev[i + 1];
+                    local_prev[hl - 1] = tok;
+                    ctx.mm.dequantizeTokenRows(rows[0..nh], ctx.out_f32[ti * pd ..][0..pd]);
+                }
+            }
+        };
+
+        const n_workers: usize = @min(@as(usize, 8), (tokens.len + 31) / 32);
+        const chunk = (tokens.len + n_workers - 1) / n_workers;
+        var threads: [8]?std.Thread = @splat(null);
+        var w_idx: usize = 1;
+        while (w_idx < n_workers) : (w_idx += 1) {
+            const s = w_idx * chunk;
+            if (s >= tokens.len) break;
+            const e = @min(tokens.len, s + chunk);
+            const ctx = Worker{
+                .mm = self,
+                .tokens = tokens,
+                .init_prev = init_prev[0..hist_len],
+                .out_f32 = out_f32,
+                .start = s,
+                .end = e,
+            };
+            threads[w_idx] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
+                Worker.run(ctx);
+                break :blk null;
+            };
+        }
+
+        Worker.run(.{
+            .mm = self,
+            .tokens = tokens,
+            .init_prev = init_prev[0..hist_len],
+            .out_f32 = out_f32,
+            .start = 0,
+            .end = @min(tokens.len, chunk),
+        });
+
+        for (threads) |t_opt| {
+            if (t_opt) |t| t.join();
+        }
+    }
+
+    inline fn dequantizeTokenRows(self: *const Qwen4EngramMmap, rows: []const u64, dst_tok: []f32) void {
+        const hdim = self.head_dim;
+        const groups = self.groups_per_row;
+        for (rows, 0..) |r_u64, h| {
+            const row_idx: usize = @intCast(r_u64);
+            const w_ptr = self.mapping[self.weight_offs[h] + row_idx * hdim ..][0..hdim];
+            const s_bytes = self.mapping[self.scales_offs[h] + row_idx * groups * 2 ..][0 .. groups * 2];
+            const b_bytes = self.mapping[self.biases_offs[h] + row_idx * groups * 2 ..][0 .. groups * 2];
+            const dst_h = dst_tok[h * hdim ..][0..hdim];
+
+            for (0..groups) |g| {
+                const s_u16 = std.mem.readInt(u16, s_bytes[g * 2 ..][0..2], .little);
+                const b_u16 = std.mem.readInt(u16, b_bytes[g * 2 ..][0..2], .little);
+                const s = config_mod.bf16ToF32(s_u16);
+                const b = config_mod.bf16ToF32(b_u16);
+                const base = g * AFFINE_GROUP_SIZE;
+                for (0..AFFINE_GROUP_SIZE) |j| {
+                    dst_h[base + j] = @as(f32, @floatFromInt(w_ptr[base + j])) * s + b;
                 }
             }
         }

@@ -345,7 +345,7 @@ test "QWEN4-3: i8 KV + WY-64 GDN (dk=dv=128) + prefillWithMtp parity vs CPU orac
         try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
         defer dir.deleteFile(io, tmp_path) catch {};
 
-        var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host_w, 128);
+        var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host_w, 256);
         defer cpu.deinit();
 
         var q4_k = try qwen4.Qwen4KernelLib.init(&device);
@@ -356,23 +356,24 @@ test "QWEN4-3: i8 KV + WY-64 GDN (dk=dv=128) + prefillWithMtp parity vs CPU orac
         defer metal_w.deinit();
 
         var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &metal_w, .{
-            .max_seq = 128,
-            .max_prefill_chunk = 32,
+            .max_seq = 256,
+            .max_prefill_chunk = 128,
             .max_verify_tokens = 4,
             .kv_precision = .i8,
             .use_wy64_prefill = true,
         });
         defer gpu.deinit();
 
-        // 24 tokens exercises WY-64 GDN prefill (>=16), i8 QSA sparse (>16), AND batched MTP prompt sync!
-        var prompt: [24]u32 = undefined;
+        // 128 tokens exercises nax64/nax128, shared_gate_up_silu_nax, moe_grouped_*_nax,
+        // parallel Engram gather (>=64), WY-64 GDN prefill, i8 QSA sparse, AND batched MTP sync!
+        var prompt: [128]u32 = undefined;
         for (&prompt, 0..) |*p, i| p.* = @intCast((i * 11 + 5) % 120);
 
         const cpu_pre = try cpu.prefill(&prompt);
         const gpu_pre = try gpu.prefillWithMtp(&prompt);
         try testing.expect(cosineSimilarity(cpu_pre, gpu_pre) >= 0.999);
         try testing.expectEqual(argmaxF32(cpu_pre), argmaxF32(gpu_pre));
-        try testing.expectEqual(@as(usize, 23), gpu.mtp_pos);
+        try testing.expectEqual(@as(usize, 127), gpu.mtp_pos);
 
         var tok = argmaxF32(cpu_pre);
         for (0..4) |_| {

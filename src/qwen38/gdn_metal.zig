@@ -279,6 +279,8 @@ pub const Qwen38KernelLib = struct {
     library: Library,
     gdn_conv1d_silu_f32: Pipeline,
     gdn_step_f32: Pipeline,
+    gdn_step_hd128_f32: Pipeline,
+    gdn_smallm_hd128_f32: Pipeline,
     gdn_prefill_f32: Pipeline,
     gdn_prefill_wy_f32: Pipeline,
     gdn_prefill_wy_f16out: Pipeline,
@@ -331,6 +333,12 @@ pub const Qwen38KernelLib = struct {
 
         var gdn_step_f32 = try library.createPipeline("qwen38_gdn_step_f32");
         errdefer gdn_step_f32.deinit();
+
+        var gdn_step_hd128_f32 = try library.createPipeline("qwen38_gdn_step_hd128_f32");
+        errdefer gdn_step_hd128_f32.deinit();
+
+        var gdn_smallm_hd128_f32 = try library.createPipeline("qwen38_gdn_smallm_hd128_f32");
+        errdefer gdn_smallm_hd128_f32.deinit();
 
         var gdn_prefill_f32 = try library.createPipeline("qwen38_gdn_prefill_f32");
         errdefer gdn_prefill_f32.deinit();
@@ -450,6 +458,8 @@ pub const Qwen38KernelLib = struct {
             .library = library,
             .gdn_conv1d_silu_f32 = gdn_conv1d_silu_f32,
             .gdn_step_f32 = gdn_step_f32,
+            .gdn_step_hd128_f32 = gdn_step_hd128_f32,
+            .gdn_smallm_hd128_f32 = gdn_smallm_hd128_f32,
             .gdn_prefill_f32 = gdn_prefill_f32,
             .gdn_prefill_wy_f32 = gdn_prefill_wy_f32,
             .gdn_prefill_wy_f16out = gdn_prefill_wy_f16out,
@@ -530,6 +540,8 @@ pub const Qwen38KernelLib = struct {
         self.gdn_prefill_wy_f16out.deinit();
         self.gdn_prefill_wy_f32.deinit();
         self.gdn_prefill_f32.deinit();
+        self.gdn_smallm_hd128_f32.deinit();
+        self.gdn_step_hd128_f32.deinit();
         self.gdn_step_f32.deinit();
         self.gdn_conv1d_silu_f32.deinit();
         self.library.deinit();
@@ -639,18 +651,23 @@ pub const Qwen38KernelLib = struct {
             .q_scale = q_scale,
             .gate_mode = gate_mode,
         };
-        const pipe: *const Pipeline = if (seq_len == 1)
+        const use_hd128_fast = (seq_len == 1 and key_head_dim == 128 and val_head_dim == 128);
+        const use_hd128_smallm = (seq_len >= 2 and seq_len <= 8 and key_head_dim == 128 and val_head_dim == 128 and !use_wy_prefill);
+        const pipe: *const Pipeline = if (use_hd128_fast)
+            &self.gdn_step_hd128_f32
+        else if (use_hd128_smallm)
+            &self.gdn_smallm_hd128_f32
+        else if (seq_len == 1)
             &self.gdn_step_f32
         else if (use_wy_prefill and key_head_dim <= 128 and val_head_dim <= 128)
             &self.gdn_prefill_wy_f32
         else
             &self.gdn_prefill_f32;
 
-        const tg_x: u64 = 128;
         try enc.dispatchThreadgroups(
             pipe,
             .{ @intCast(num_v_heads), 1, 1 },
-            .{ tg_x, 1, 1 },
+            .{ 128, 1, 1 },
             &.{
                 qkv_conv.binding(0),
                 z_in.binding(1),
