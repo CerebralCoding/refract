@@ -3168,69 +3168,99 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         try generated.append(alloc, first_tok);
 
         var cur_tok = first_tok;
-        var pending_mtp_acc: [8]u32 = undefined;
-        var pending_mtp_len: usize = 0;
-        while (generated.items.len < opts.max_tokens) {
-            if (mtp_active) {
-                const remain = opts.max_tokens - generated.items.len;
-                const k = @min(opts.draft_k, remain);
-                var draft_buf: [8]u32 = undefined;
-                var draft_len: usize = 0;
-                var d_cur = cur_tok;
-                var mtp_pos_after_step0: usize = sess.mtp_pos;
-                for (0..k) |dk| {
-                    const mtp_lg = if (dk == 0) blk: {
-                        const lg = try sess.mtpIngestAndStep(pending_mtp_acc[0..pending_mtp_len], d_cur);
-                        pending_mtp_len = 0;
-                        mtp_pos_after_step0 = sess.mtp_pos;
-                        break :blk lg;
-                    } else try sess.mtpStepChained(d_cur);
-                    const dt = argmaxF32(mtp_lg);
-                    draft_buf[dk] = dt;
-                    draft_len = dk + 1;
-                    d_cur = dt;
-                    if (isStop(&weights.config, dt, opts.ignore_eos)) break;
+        if (mtp_active and opts.draft_k == 1 and generated.items.len < opts.max_tokens) {
+            // Single-CB fused `draft_k == 1` greedy speculative loop (1 commitAndWait per verify+draft cycle!)
+            const mtp_lg0 = try sess.mtpIngestAndStep(&.{}, cur_tok);
+            var cur_draft = argmaxF32(mtp_lg0);
+            while (generated.items.len < opts.max_tokens) {
+                if (sess.pos + 2 > sess.scfg.max_seq or sess.mtp_pos + 2 > sess.scfg.max_seq) {
+                    const nt = try sess.decodeStepGreedy(cur_tok);
+                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
+                    try generated.append(alloc, nt);
+                    cur_tok = nt;
+                    break;
                 }
-
-                var verify_in: [9]u32 = undefined;
-                verify_in[0] = cur_tok;
-                @memcpy(verify_in[1 .. 1 + draft_len], draft_buf[0..draft_len]);
-                const m = 1 + draft_len;
-
-                try sess.snapshotState();
-                const ver_lg = try sess.verifyDraftTokens(verify_in[0..m]);
-                const ver = try generation.speculative.verifyGreedy(draft_buf[0..draft_len], ver_lg, vocab_size);
-
-                spec_proposed += draft_len;
-                spec_accepted += ver.accepted_count;
-
-                try sess.restoreStateTo(1 + ver.accepted_count);
-                sess.setMtpPos(mtp_pos_after_step0);
-                // Defer accepted draft ingestion to the next step's fused `mtpIngestAndStep` (1 GPU pass instead of 2!)
-                if (ver.accepted_count > 0) {
-                    @memcpy(pending_mtp_acc[0..ver.accepted_count], draft_buf[0..ver.accepted_count]);
-                }
-                pending_mtp_len = ver.accepted_count;
-
-                var hit_stop = false;
-                for (0..ver.accepted_count) |ai| {
-                    if (isStop(&weights.config, draft_buf[ai], opts.ignore_eos)) {
-                        hit_stop = true;
-                        break;
-                    }
-                    try generated.append(alloc, draft_buf[ai]);
+                const step = try sess.verifyAndMtpStepM2Greedy(cur_tok, cur_draft);
+                spec_proposed += 1;
+                if (step.accepted) {
+                    spec_accepted += 1;
+                    if (isStop(&weights.config, cur_draft, opts.ignore_eos)) break;
+                    try generated.append(alloc, cur_draft);
                     if (generated.items.len >= opts.max_tokens) break;
+                    if (isStop(&weights.config, step.tok1, opts.ignore_eos)) break;
+                    try generated.append(alloc, step.tok1);
+                    cur_tok = step.tok1;
+                } else {
+                    if (isStop(&weights.config, step.tok0, opts.ignore_eos)) break;
+                    try generated.append(alloc, step.tok0);
+                    cur_tok = step.tok0;
                 }
-                if (hit_stop or generated.items.len >= opts.max_tokens) break;
-                if (isStop(&weights.config, ver.next_token, opts.ignore_eos)) break;
-                try generated.append(alloc, ver.next_token);
-                cur_tok = ver.next_token;
-            } else {
-                const lg = try sess.decodeStep(cur_tok);
-                const nt = argmaxF32(lg);
-                if (isStop(&weights.config, nt, opts.ignore_eos)) break;
-                try generated.append(alloc, nt);
-                cur_tok = nt;
+                cur_draft = step.next_draft;
+            }
+        } else {
+            var pending_mtp_acc: [8]u32 = undefined;
+            var pending_mtp_len: usize = 0;
+            while (generated.items.len < opts.max_tokens) {
+                if (mtp_active) {
+                    const remain = opts.max_tokens - generated.items.len;
+                    const k = @min(opts.draft_k, remain);
+                    var draft_buf: [8]u32 = undefined;
+                    var draft_len: usize = 0;
+                    var d_cur = cur_tok;
+                    var mtp_pos_after_step0: usize = sess.mtp_pos;
+                    for (0..k) |dk| {
+                        const mtp_lg = if (dk == 0) blk: {
+                            const lg = try sess.mtpIngestAndStep(pending_mtp_acc[0..pending_mtp_len], d_cur);
+                            pending_mtp_len = 0;
+                            mtp_pos_after_step0 = sess.mtp_pos;
+                            break :blk lg;
+                        } else try sess.mtpStepChained(d_cur);
+                        const dt = argmaxF32(mtp_lg);
+                        draft_buf[dk] = dt;
+                        draft_len = dk + 1;
+                        d_cur = dt;
+                        if (isStop(&weights.config, dt, opts.ignore_eos)) break;
+                    }
+
+                    var verify_in: [9]u32 = undefined;
+                    verify_in[0] = cur_tok;
+                    @memcpy(verify_in[1 .. 1 + draft_len], draft_buf[0..draft_len]);
+                    const m = 1 + draft_len;
+
+                    try sess.snapshotState();
+                    const ver_lg = try sess.verifyDraftTokens(verify_in[0..m]);
+                    const ver = try generation.speculative.verifyGreedy(draft_buf[0..draft_len], ver_lg, vocab_size);
+
+                    spec_proposed += draft_len;
+                    spec_accepted += ver.accepted_count;
+
+                    try sess.restoreStateTo(1 + ver.accepted_count);
+                    sess.setMtpPos(mtp_pos_after_step0);
+                    // Defer accepted draft ingestion to the next step's fused `mtpIngestAndStep` (1 GPU pass instead of 2!)
+                    if (ver.accepted_count > 0) {
+                        @memcpy(pending_mtp_acc[0..ver.accepted_count], draft_buf[0..ver.accepted_count]);
+                    }
+                    pending_mtp_len = ver.accepted_count;
+
+                    var hit_stop = false;
+                    for (0..ver.accepted_count) |ai| {
+                        if (isStop(&weights.config, draft_buf[ai], opts.ignore_eos)) {
+                            hit_stop = true;
+                            break;
+                        }
+                        try generated.append(alloc, draft_buf[ai]);
+                        if (generated.items.len >= opts.max_tokens) break;
+                    }
+                    if (hit_stop or generated.items.len >= opts.max_tokens) break;
+                    if (isStop(&weights.config, ver.next_token, opts.ignore_eos)) break;
+                    try generated.append(alloc, ver.next_token);
+                    cur_tok = ver.next_token;
+                } else {
+                    const nt = try sess.decodeStepGreedy(cur_tok);
+                    if (isStop(&weights.config, nt, opts.ignore_eos)) break;
+                    try generated.append(alloc, nt);
+                    cur_tok = nt;
+                }
             }
         }
     }

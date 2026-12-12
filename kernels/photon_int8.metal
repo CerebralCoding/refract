@@ -2378,7 +2378,21 @@ kernel void gemv_hint8_prerotated_small_m_f32(
     const float b1 = (has_n1 && params.has_bias != 0u) ? bias[n1] : 0.0f;
     const size_t n_stride = (size_t)params.n;
 
-    if (m_cnt <= 4u) {
+    if (m_cnt == 2u) {
+        float acc0[2], acc1[2];
+        dot_hint8_prerotated_2rows_m<2, true>(
+            x_rot, w_row0, w_row1, w_scales + n0, has_n1 ? (w_scales + n1) : (w_scales + n0),
+            params.n, params.n, has_n1, 2u, params.k, params.num_blocks, simd_lane, acc0, acc1);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const float t0 = simd_reduce_sum_xor(acc0[r]);
+            if (simd_lane == 0u) out[(size_t)r * n_stride + (size_t)n0] = t0 + b0;
+            if (has_n1) {
+                const float t1 = simd_reduce_sum_xor(acc1[r]);
+                if (simd_lane == 0u) out[(size_t)r * n_stride + (size_t)n1] = t1 + b1;
+            }
+        }
+    } else if (m_cnt <= 4u) {
         float acc0[4], acc1[4];
         dot_hint8_prerotated_2rows_m<4, false>(
             x_rot, w_row0, w_row1, w_scales + n0, has_n1 ? (w_scales + n1) : (w_scales + n0),
@@ -2452,7 +2466,22 @@ kernel void gemv_hint8_prerotated_add_residual_small_m_f32(
     const float b1 = (has_n1 && params.has_bias != 0u) ? bias[n1] : 0.0f;
     const size_t n_stride = (size_t)params.n;
 
-    if (m_cnt <= 4u) {
+    if (m_cnt == 2u) {
+        float acc0[2], acc1[2];
+        dot_hint8_prerotated_2rows_m<2, true>(
+            x_rot, w_row0, w_row1, w_scales + n0, has_n1 ? (w_scales + n1) : (w_scales + n0),
+            params.n, params.n, has_n1, 2u, params.k, params.num_blocks, simd_lane, acc0, acc1);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const size_t row_off = (size_t)r * n_stride;
+            const float t0 = simd_reduce_sum_xor(acc0[r]) + b0;
+            if (simd_lane == 0u) out[row_off + (size_t)n0] = residual[row_off + (size_t)n0] + t0;
+            if (has_n1) {
+                const float t1 = simd_reduce_sum_xor(acc1[r]) + b1;
+                if (simd_lane == 0u) out[row_off + (size_t)n1] = residual[row_off + (size_t)n1] + t1;
+            }
+        }
+    } else if (m_cnt <= 4u) {
         float acc0[4], acc1[4];
         dot_hint8_prerotated_2rows_m<4, false>(
             x_rot, w_row0, w_row1, w_scales + n0, has_n1 ? (w_scales + n1) : (w_scales + n0),
@@ -2527,7 +2556,20 @@ kernel void gemv_hint8_prerotated_swiglu_small_m_f32(
     device const char* wg = w_gate + (size_t)n0 * k_stride;
     device const char* wu = w_up + (size_t)n0 * k_stride;
 
-    if (m_cnt <= 4u) {
+    if (m_cnt == 2u) {
+        float ag[2], au[2];
+        dot_hint8_prerotated_2rows_m<2, true>(
+            x_rot, wg, wu, s_gate + n0, s_up + n0,
+            params.n, params.n, true, 2u, params.k, params.num_blocks, simd_lane, ag, au);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const float g0 = simd_reduce_sum_xor(ag[r]);
+            const float u0 = simd_reduce_sum_xor(au[r]);
+            if (simd_lane == 0u) {
+                out[(size_t)r * n_stride + (size_t)n0] = precise::divide(g0, 1.0f + exp(-g0)) * u0;
+            }
+        }
+    } else if (m_cnt <= 4u) {
         float ag[4], au[4];
         dot_hint8_prerotated_2rows_m<4, false>(
             x_rot, wg, wu, s_gate + n0, s_up + n0,
@@ -2637,7 +2679,21 @@ kernel void gemv_hint8_prerotated_stacked_small_m_f32(
     device const char* w_row0 = w_stacked + (size_t)r0 * (size_t)params.k;
     device const char* w_row1 = has_r1 ? (w_stacked + (size_t)r1 * (size_t)params.k) : w_row0;
 
-    if (m_cnt <= 4u) {
+    if (m_cnt == 2u) {
+        float acc0[2], acc1[2];
+        dot_hint8_prerotated_2rows_m<2, true>(
+            x_rot, w_row0, w_row1, s_base0, s_base1, s_stride0, s_stride1,
+            has_r1, 2u, params.k, params.num_blocks, simd_lane, acc0, acc1);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const float t0 = simd_reduce_sum_xor(acc0[r]);
+            if (simd_lane == 0u) dst_base0[(size_t)r * dst_stride0] = t0;
+            if (has_r1) {
+                const float t1 = simd_reduce_sum_xor(acc1[r]);
+                if (simd_lane == 0u) dst_base1[(size_t)r * dst_stride1] = t1;
+            }
+        }
+    } else if (m_cnt <= 4u) {
         float acc0[4], acc1[4];
         dot_hint8_prerotated_2rows_m<4, false>(
             x_rot, w_row0, w_row1, s_base0, s_base1, s_stride0, s_stride1,

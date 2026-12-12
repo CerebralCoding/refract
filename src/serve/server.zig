@@ -114,6 +114,8 @@ const GenerationJob = struct {
     image_tensors: []core.HostTensor = &.{},
     multimodal_segments: []vision.PromptSegment = &.{},
     q38p_images: []qwen38.PreprocessedImage = &.{},
+    // Optional prompt text tail for Qwen4 suffix diff/JSON shadow indexing.
+    shadow_prompt_tail: []u8 = &.{},
 
     // Synchronization between HTTP connection handler (consumer) and GPU worker (producer).
     mutex: Io.Mutex = .init,
@@ -148,6 +150,7 @@ const GenerationJob = struct {
         if (self.image_tensors.len > 0) self.allocator.free(self.image_tensors);
         for (self.q38p_images) |*qi| qi.deinit();
         if (self.q38p_images.len > 0) self.allocator.free(self.q38p_images);
+        if (self.shadow_prompt_tail.len > 0) self.allocator.free(self.shadow_prompt_tail);
         if (self.prompt.len > 0) self.allocator.free(self.prompt);
         self.tokens.deinit(self.allocator);
     }
@@ -2601,6 +2604,24 @@ pub const RefractServer = struct {
             } else |_| {}
         }
 
+        var shadow_prompt_tail: []u8 = &.{};
+        var shadow_tail_transferred = false;
+        defer if (!shadow_tail_transferred and shadow_prompt_tail.len > 0) self.allocator.free(shadow_prompt_tail);
+        if (self.backend == .qwen4) {
+            const q4_eng = self.backend.qwen4;
+            if ((q4_eng.config.draft_mode == .suffix or q4_eng.config.draft_mode == .cascade) and formatted.text.len > 0) {
+                const max_shadow_bytes: usize = 4096;
+                var tail = formatted.text;
+                if (tail.len > max_shadow_bytes) {
+                    tail = tail[tail.len - max_shadow_bytes ..];
+                    if (std.mem.indexOfScalar(u8, tail, '\n')) |nl| {
+                        if (nl + 1 < tail.len) tail = tail[nl + 1 ..];
+                    }
+                }
+                shadow_prompt_tail = self.allocator.dupe(u8, tail) catch &.{};
+            }
+        }
+
         const job = self.allocator.create(GenerationJob) catch {
             return self.sendErrorJson(request, .internal_server_error, "server_error", "Out of memory");
         };
@@ -2618,6 +2639,7 @@ pub const RefractServer = struct {
             .image_tensors = owned_img_tensors,
             .multimodal_segments = owned_segments,
             .q38p_images = owned_q38p_imgs,
+            .shadow_prompt_tail = shadow_prompt_tail,
             .session_config = .{
                 .mode = mode,
                 .max_context_tokens = req_ctx,
@@ -2636,6 +2658,7 @@ pub const RefractServer = struct {
         q38p_imgs_transferred = true;
         mask_transferred = true;
         think_close_transferred = true;
+        shadow_tail_transferred = true;
 
         var submitted = false;
         defer {
@@ -2728,8 +2751,10 @@ pub const RefractServer = struct {
                         self.notifyCancel(job);
                         break;
                     }
-                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
-                    defer self.allocator.free(raw);
+                    const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
+                        self.vocab_table.tokenBytes(tok)
+                    else
+                        continue;
 
                     const started_in_think = parser.isInThinkBlock();
                     var delta = parser.pushTokenBytes(raw) catch break;
@@ -2935,8 +2960,10 @@ pub const RefractServer = struct {
                         self.notifyCancel(job);
                         break;
                     }
-                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = false }) catch continue;
-                    defer self.allocator.free(raw);
+                    const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
+                        self.vocab_table.tokenBytes(tok)
+                    else
+                        continue;
 
                     const started_in_think = parser.isInThinkBlock();
                     var delta = parser.pushTokenBytes(raw) catch break;
@@ -3268,7 +3295,7 @@ pub const RefractServer = struct {
 
             self.updateHealthEngine(1, pending.items.len, total_served, engine);
 
-            const res = engine.runRequest(.{
+            const run_req: q38p_backend.Q38pRunRequest = .{
                 .prompt = job.prompt,
                 .preprocessed_images = job.q38p_images,
                 .max_new_tokens = job.max_new_tokens,
@@ -3288,7 +3315,11 @@ pub const RefractServer = struct {
                 },
                 .io = self.io,
                 .test_tick_delay_ms = self.config.test_tick_delay_ms,
-            });
+            };
+            const res = if (@TypeOf(engine) == *q4_backend.Qwen4ServeEngine and job.shadow_prompt_tail.len > 0)
+                engine.runRequestWithShadow(run_req, self.tokenizer, job.shadow_prompt_tail)
+            else
+                engine.runRequest(run_req);
 
             if (res) |outcome| {
                 total_served += 1;

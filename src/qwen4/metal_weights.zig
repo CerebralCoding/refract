@@ -47,6 +47,109 @@ pub const MetalAffineG64Weight = struct {
     }
 };
 
+const SLICE_ALIGN_BYTES: usize = 256;
+
+fn alignUp(val: usize, alignment: usize) usize {
+    return (val + alignment - 1) & ~(alignment - 1);
+}
+
+/// Contiguous stacked HINT8 (`I8-H256-B256F`) weight bank holding 1..4 projections sharing
+/// the same input dimension `K` (`[qkv; z; b; a]`, `[q; k; v; idx_qk]`, `[sh_gate; sh_up]`, `[ple_k; ple_v]`).
+/// ZERO duplicate bytes, ZERO `.rfrt` on-disk change (`pread` reads each tensor directly into its slice offset!).
+pub const StackedHint8Bank = struct {
+    weights: Buffer,
+    scales: Buffer,
+    num_slices: usize,
+    cols: usize,
+    num_blocks: usize,
+    seed: u32 = HINT8_SEED,
+    slice_rows: [4]usize = .{ 0, 0, 0, 0 },
+    weight_offsets: [4]u64 = .{ 0, 0, 0, 0 },
+    scale_offsets: [4]u64 = .{ 0, 0, 0, 0 },
+    scale_elem_offsets: [4]usize = .{ 0, 0, 0, 0 },
+
+    pub fn deinit(self: *StackedHint8Bank) void {
+        self.scales.deinit();
+        self.weights.deinit();
+    }
+
+    pub fn gpuBytes(self: *const StackedHint8Bank) u64 {
+        return self.weights.logical_bytes + self.scales.logical_bytes;
+    }
+
+    pub fn weightsSlice(self: *const StackedHint8Bank) BufferSlice {
+        return BufferSlice.whole(&self.weights);
+    }
+
+    pub fn scalesSlice(self: *const StackedHint8Bank) BufferSlice {
+        return BufferSlice.whole(&self.scales);
+    }
+
+    pub fn sliceWeightSlice(self: *const StackedHint8Bank, idx: usize) BufferSlice {
+        return BufferSlice.at(&self.weights, self.weight_offsets[idx]);
+    }
+
+    pub fn sliceScaleSlice(self: *const StackedHint8Bank, idx: usize) BufferSlice {
+        return BufferSlice.at(&self.scales, self.scale_offsets[idx]);
+    }
+
+    pub fn uploadFromHost(device: *Device, srcs: []const *const Hint8HostMatrix) MetalError!StackedHint8Bank {
+        std.debug.assert(srcs.len > 0 and srcs.len <= 4);
+        const cols = srcs[0].cols;
+        const num_blocks = cols / HINT8_BLOCK_SIZE;
+        const seed = srcs[0].seed;
+
+        var slice_rows: [4]usize = .{ 0, 0, 0, 0 };
+        var weight_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+        var scale_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+        var scale_elem_offsets: [4]usize = .{ 0, 0, 0, 0 };
+
+        var total_w_bytes: usize = 0;
+        var total_s_bytes: usize = 0;
+        for (srcs, 0..) |src, i| {
+            std.debug.assert(src.num_experts == 1 and src.cols == cols);
+            slice_rows[i] = src.rows_per_expert;
+            weight_offsets[i] = @intCast(total_w_bytes);
+            total_w_bytes += src.rows_per_expert * cols * @sizeOf(i8);
+
+            const s_off = alignUp(total_s_bytes, SLICE_ALIGN_BYTES);
+            scale_offsets[i] = @intCast(s_off);
+            scale_elem_offsets[i] = s_off / @sizeOf(f32);
+            total_s_bytes = s_off + num_blocks * src.rows_per_expert * @sizeOf(f32);
+        }
+
+        var w_buf = try device.allocShared(total_w_bytes);
+        errdefer w_buf.deinit();
+        var s_buf = try device.allocShared(total_s_bytes);
+        errdefer s_buf.deinit();
+
+        const w_dst = try w_buf.asBytesMut();
+        const s_dst = try s_buf.asBytesMut();
+        @memset(s_dst, 0);
+        for (srcs, 0..) |src, i| {
+            const w_off: usize = @intCast(weight_offsets[i]);
+            const s_off: usize = @intCast(scale_offsets[i]);
+            const w_src = std.mem.sliceAsBytes(src.weight);
+            const s_src = std.mem.sliceAsBytes(src.scales);
+            @memcpy(w_dst[w_off .. w_off + w_src.len], w_src);
+            @memcpy(s_dst[s_off .. s_off + s_src.len], s_src);
+        }
+
+        return .{
+            .weights = w_buf,
+            .scales = s_buf,
+            .num_slices = srcs.len,
+            .cols = cols,
+            .num_blocks = num_blocks,
+            .seed = seed,
+            .slice_rows = slice_rows,
+            .weight_offsets = weight_offsets,
+            .scale_offsets = scale_offsets,
+            .scale_elem_offsets = scale_elem_offsets,
+        };
+    }
+};
+
 /// Canonical device-resident Qwen4 HINT8-B256 weight matrix (dense `num_experts=1` or MoE `num_experts=E`):
 /// - `weight`: `[num_experts * rows_per_expert, cols]` signed `i8`
 /// - `scales`: `[num_experts, cols / 256, rows_per_expert]` FP32 (per-expert block-major!)
@@ -96,11 +199,46 @@ pub const MetalHint8Weight = struct {
             .seed = mat.seed,
         };
     }
+
+    /// Uploads a dense (`num_experts == 1`) HINT8 matrix padded to `padded_rows` (>= `mat.rows_per_expert`)
+    /// so W8A8 NAX `SG_N=64` tiles hit 100% interior fast paths.
+    pub fn uploadFromHostPadded(device: *Device, mat: *const Hint8HostMatrix, padded_rows: usize) MetalError!MetalHint8Weight {
+        std.debug.assert(mat.num_experts == 1 and padded_rows >= mat.rows_per_expert);
+        if (padded_rows == mat.rows_per_expert) return uploadFromHost(device, mat);
+
+        const num_blocks = mat.cols / HINT8_BLOCK_SIZE;
+        var w = try device.allocShared(padded_rows * mat.cols * @sizeOf(i8));
+        errdefer w.deinit();
+        const w_dst = try w.asBytesMut();
+        const w_src = std.mem.sliceAsBytes(mat.weight);
+        @memcpy(w_dst[0..w_src.len], w_src);
+        @memset(w_dst[w_src.len..], 0);
+
+        var s = try device.allocShared(num_blocks * padded_rows * @sizeOf(f32));
+        errdefer s.deinit();
+        const s_dst = try s.asSliceMut(f32);
+        @memset(s_dst, 0);
+        for (0..num_blocks) |g| {
+            const src_off = g * mat.rows_per_expert;
+            const dst_off = g * padded_rows;
+            @memcpy(s_dst[dst_off .. dst_off + mat.rows_per_expert], mat.scales[src_off .. src_off + mat.rows_per_expert]);
+        }
+
+        return .{
+            .num_experts = 1,
+            .rows_per_expert = padded_rows,
+            .cols = mat.cols,
+            .weight = w,
+            .scales = s,
+            .seed = mat.seed,
+        };
+    }
 };
 
 pub const MetalHcWeights = struct {
     hc_norm: Buffer, // [hc_dim] bf16
-    down: MetalHint8Weight,
+    down: MetalHint8Weight, // padded to multiple of 64 rows for 100% interior W8A8 NAX tiles
+    logical_down_rows: usize, // unpadded logical rows (`hc_lowrank + (use_combine ? hc_count : 0)`)
     up: MetalHint8Weight,
     use_combine: bool,
 
@@ -116,10 +254,7 @@ pub const MetalHcWeights = struct {
 };
 
 pub const MetalGdnWeights = struct {
-    in_proj_qkv: MetalHint8Weight,
-    in_proj_z: MetalHint8Weight,
-    in_proj_b: MetalHint8Weight,
-    in_proj_a: MetalHint8Weight,
+    in_proj_bank: StackedHint8Bank, // [in_proj_qkv; in_proj_z; in_proj_b; in_proj_a]
     conv1d_weight: Buffer, // [conv_dim, K] f32
     dt_bias: Buffer, // [n_v] f32
     a_log: Buffer, // [n_v] f32
@@ -132,46 +267,35 @@ pub const MetalGdnWeights = struct {
         self.a_log.deinit();
         self.dt_bias.deinit();
         self.conv1d_weight.deinit();
-        self.in_proj_a.deinit();
-        self.in_proj_b.deinit();
-        self.in_proj_z.deinit();
-        self.in_proj_qkv.deinit();
+        self.in_proj_bank.deinit();
     }
 
     pub fn gpuBytes(self: *const MetalGdnWeights) u64 {
-        return self.in_proj_qkv.gpuBytes() + self.in_proj_z.gpuBytes() + self.in_proj_b.gpuBytes() +
-            self.in_proj_a.gpuBytes() + self.conv1d_weight.logical_bytes + self.dt_bias.logical_bytes +
+        return self.in_proj_bank.gpuBytes() + self.conv1d_weight.logical_bytes + self.dt_bias.logical_bytes +
             self.a_log.logical_bytes + self.norm_weight.logical_bytes + self.out_proj.gpuBytes();
     }
 };
 
 pub const MetalQsaWeights = struct {
-    q_proj: MetalHint8Weight,
-    k_proj: MetalHint8Weight,
-    v_proj: MetalHint8Weight,
+    qkv_idx_bank: StackedHint8Bank, // [q_proj; k_proj; v_proj; indexer_qk_proj]
     o_proj: MetalHint8Weight,
     q_norm: Buffer, // [hd] bf16
     k_norm: Buffer, // [hd] bf16
-    indexer_qk_proj: MetalHint8Weight,
     indexer_q_norm: Buffer, // [idx_hd] bf16
     indexer_k_norm: Buffer, // [idx_hd] bf16
 
     pub fn deinit(self: *MetalQsaWeights) void {
         self.indexer_k_norm.deinit();
         self.indexer_q_norm.deinit();
-        self.indexer_qk_proj.deinit();
         self.k_norm.deinit();
         self.q_norm.deinit();
         self.o_proj.deinit();
-        self.v_proj.deinit();
-        self.k_proj.deinit();
-        self.q_proj.deinit();
+        self.qkv_idx_bank.deinit();
     }
 
     pub fn gpuBytes(self: *const MetalQsaWeights) u64 {
-        return self.q_proj.gpuBytes() + self.k_proj.gpuBytes() + self.v_proj.gpuBytes() +
-            self.o_proj.gpuBytes() + self.q_norm.logical_bytes + self.k_norm.logical_bytes +
-            self.indexer_qk_proj.gpuBytes() + self.indexer_q_norm.logical_bytes + self.indexer_k_norm.logical_bytes;
+        return self.qkv_idx_bank.gpuBytes() + self.o_proj.gpuBytes() + self.q_norm.logical_bytes +
+            self.k_norm.logical_bytes + self.indexer_q_norm.logical_bytes + self.indexer_k_norm.logical_bytes;
     }
 };
 
@@ -180,16 +304,14 @@ pub const MetalMoeWeights = struct {
     experts_gate: MetalHint8Weight, // [E, moe_ff, D]
     experts_up: MetalHint8Weight, // [E, moe_ff, D]
     experts_down: MetalHint8Weight, // [E, D, moe_ff]
-    shared_gate: MetalHint8Weight, // [shared_ff, D]
-    shared_up: MetalHint8Weight, // [shared_ff, D]
+    shared_gate_up_bank: StackedHint8Bank, // [shared_gate; shared_up]
     shared_down: MetalHint8Weight, // [D, shared_ff]
     shared_expert_gate: Buffer, // [D] bf16
 
     pub fn deinit(self: *MetalMoeWeights) void {
         self.shared_expert_gate.deinit();
         self.shared_down.deinit();
-        self.shared_up.deinit();
-        self.shared_gate.deinit();
+        self.shared_gate_up_bank.deinit();
         self.experts_down.deinit();
         self.experts_up.deinit();
         self.experts_gate.deinit();
@@ -198,14 +320,13 @@ pub const MetalMoeWeights = struct {
 
     pub fn gpuBytes(self: *const MetalMoeWeights) u64 {
         return self.router_gate.logical_bytes + self.experts_gate.gpuBytes() + self.experts_up.gpuBytes() +
-            self.experts_down.gpuBytes() + self.shared_gate.gpuBytes() + self.shared_up.gpuBytes() +
+            self.experts_down.gpuBytes() + self.shared_gate_up_bank.gpuBytes() +
             self.shared_down.gpuBytes() + self.shared_expert_gate.logical_bytes;
     }
 };
 
 pub const MetalPleWeights = struct {
-    key_proj: MetalHint8Weight,
-    value_proj: MetalHint8Weight,
+    kv_bank: StackedHint8Bank, // [key_proj; value_proj]
     norm_key: Buffer, // [hc_dim] bf16
     norm_query: Buffer, // [hc_dim] bf16
     norm_conv: Buffer, // [hc_dim] bf16
@@ -216,12 +337,11 @@ pub const MetalPleWeights = struct {
         self.norm_conv.deinit();
         self.norm_query.deinit();
         self.norm_key.deinit();
-        self.value_proj.deinit();
-        self.key_proj.deinit();
+        self.kv_bank.deinit();
     }
 
     pub fn gpuBytes(self: *const MetalPleWeights) u64 {
-        return self.key_proj.gpuBytes() + self.value_proj.gpuBytes() + self.norm_key.logical_bytes +
+        return self.kv_bank.gpuBytes() + self.norm_key.logical_bytes +
             self.norm_query.logical_bytes + self.norm_conv.logical_bytes + self.conv1d_weight.logical_bytes;
     }
 };
@@ -380,10 +500,8 @@ pub const Qwen4MetalWeights = struct {
         var ple: ?MetalPleWeights = null;
         errdefer if (ple) |*p| p.deinit();
         if (host.ple) |*hp| {
-            var kp = try MetalHint8Weight.uploadFromHost(device, &hp.key_proj);
-            errdefer kp.deinit();
-            var vp = try MetalHint8Weight.uploadFromHost(device, &hp.value_proj);
-            errdefer vp.deinit();
+            var kv_bank = try StackedHint8Bank.uploadFromHost(device, &.{ &hp.key_proj, &hp.value_proj });
+            errdefer kv_bank.deinit();
             var nk = try allocSharedBf16FromF32(device, hp.norm_key);
             errdefer nk.deinit();
             var nq = try allocSharedBf16FromF32(device, hp.norm_query);
@@ -392,8 +510,7 @@ pub const Qwen4MetalWeights = struct {
             errdefer nc.deinit();
             const cw = try allocSharedBf16FromF32(device, hp.conv1d_weight);
             ple = .{
-                .key_proj = kp,
-                .value_proj = vp,
+                .kv_bank = kv_bank,
                 .norm_key = nk,
                 .norm_query = nq,
                 .norm_conv = nc,
@@ -477,6 +594,9 @@ pub const Qwen4MetalWeights = struct {
             byte_len: usize,
             convert_bf16_to_f32: bool = false,
             dst_f32_ptr: ?[*]f32 = null,
+            pad_scales_blocks: usize = 0,
+            pad_scales_src_rows: usize = 0,
+            pad_scales_dst_rows: usize = 0,
         };
         var jobs: std.ArrayList(ReadJob) = .empty;
         defer jobs.deinit(allocator);
@@ -555,16 +675,120 @@ pub const Qwen4MetalWeights = struct {
                 };
             }
 
+            fn queueHint8Padded(self: *@This(), prefix: []const u8, logical_rows: usize, padded_rows: usize, cols: usize) !MetalHint8Weight {
+                if (padded_rows == logical_rows) {
+                    return self.queueHint8(prefix, 1, logical_rows, cols);
+                }
+                var nb: [128]u8 = undefined;
+                const w_name = std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable;
+                const we = try self.file.require(w_name);
+                if (we.dtype != .i8) return error.TensorDTypeMismatch;
+                if (we.byte_len != logical_rows * cols) return error.TensorShapeMismatch;
+
+                var w_buf = try self.dev.allocShared(padded_rows * cols);
+                errdefer w_buf.deinit();
+                const w_bytes = try w_buf.asBytesMut();
+                @memset(w_bytes[logical_rows * cols ..], 0);
+                try self.jobs.append(self.alloc, .{
+                    .file_offset = we.data_offset,
+                    .dst_ptr = w_bytes.ptr,
+                    .byte_len = @intCast(we.byte_len),
+                });
+
+                const s_name = std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable;
+                const se = try self.file.require(s_name);
+                if (se.dtype != .f32) return error.TensorDTypeMismatch;
+                const num_blocks = cols / HINT8_BLOCK_SIZE;
+                if (se.byte_len != num_blocks * logical_rows * @sizeOf(f32)) return error.TensorShapeMismatch;
+
+                var s_buf = try self.dev.allocShared(num_blocks * padded_rows * @sizeOf(f32));
+                errdefer s_buf.deinit();
+                const s_f32 = try s_buf.asSliceMut(f32);
+                try self.jobs.append(self.alloc, .{
+                    .file_offset = se.data_offset,
+                    .dst_ptr = @ptrCast(s_f32.ptr),
+                    .byte_len = @intCast(se.byte_len),
+                    .dst_f32_ptr = s_f32.ptr,
+                    .pad_scales_blocks = num_blocks,
+                    .pad_scales_src_rows = logical_rows,
+                    .pad_scales_dst_rows = padded_rows,
+                });
+
+                return .{
+                    .num_experts = 1,
+                    .rows_per_expert = padded_rows,
+                    .cols = cols,
+                    .weight = w_buf,
+                    .scales = s_buf,
+                };
+            }
+
+            fn queueStackedHint8(self: *@This(), prefixes: []const []const u8, rows_list: []const usize, cols: usize) !StackedHint8Bank {
+                std.debug.assert(prefixes.len > 0 and prefixes.len <= 4 and prefixes.len == rows_list.len);
+                const num_blocks = cols / HINT8_BLOCK_SIZE;
+                var slice_rows: [4]usize = .{ 0, 0, 0, 0 };
+                var weight_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+                var scale_offsets: [4]u64 = .{ 0, 0, 0, 0 };
+                var scale_elem_offsets: [4]usize = .{ 0, 0, 0, 0 };
+
+                var total_w_bytes: usize = 0;
+                var total_s_bytes: usize = 0;
+                for (rows_list, 0..) |r, i| {
+                    slice_rows[i] = r;
+                    weight_offsets[i] = @intCast(total_w_bytes);
+                    total_w_bytes += r * cols * @sizeOf(i8);
+
+                    const s_off = alignUp(total_s_bytes, SLICE_ALIGN_BYTES);
+                    scale_offsets[i] = @intCast(s_off);
+                    scale_elem_offsets[i] = s_off / @sizeOf(f32);
+                    total_s_bytes = s_off + num_blocks * r * @sizeOf(f32);
+                }
+
+                var w_buf = try self.dev.allocShared(total_w_bytes);
+                errdefer w_buf.deinit();
+                var s_buf = try self.dev.allocShared(total_s_bytes);
+                errdefer s_buf.deinit();
+
+                const w_bytes = try w_buf.asBytesMut();
+                const s_bytes = try s_buf.asBytesMut();
+                @memset(s_bytes, 0);
+
+                var nb: [128]u8 = undefined;
+                for (prefixes, 0..) |pfx, i| {
+                    try self.queueIntoPtr(std.fmt.bufPrint(&nb, "{s}.weight", .{pfx}) catch unreachable, .i8, w_bytes, weight_offsets[i]);
+                    try self.queueIntoPtr(std.fmt.bufPrint(&nb, "{s}.scales", .{pfx}) catch unreachable, .f32, s_bytes, scale_offsets[i]);
+                }
+
+                return .{
+                    .weights = w_buf,
+                    .scales = s_buf,
+                    .num_slices = prefixes.len,
+                    .cols = cols,
+                    .num_blocks = num_blocks,
+                    .slice_rows = slice_rows,
+                    .weight_offsets = weight_offsets,
+                    .scale_offsets = scale_offsets,
+                    .scale_elem_offsets = scale_elem_offsets,
+                };
+            }
+
             fn queueHc(self: *@This(), prefix: []const u8, c: *const Qwen4Config, use_combine: bool) !MetalHcWeights {
                 var nb: [128]u8 = undefined;
                 const hc_dim = c.hcDim();
                 const down_rows = c.hc_lowrank + (if (use_combine) c.hc_count else 0);
+                const padded_down_rows = alignUp(down_rows, 64);
                 var norm = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.hc_norm", .{prefix}) catch unreachable, .bf16);
                 errdefer norm.deinit();
-                var down = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.down", .{prefix}) catch unreachable, 1, down_rows, hc_dim);
+                var down = try self.queueHint8Padded(std.fmt.bufPrint(&nb, "{s}.down", .{prefix}) catch unreachable, down_rows, padded_down_rows, hc_dim);
                 errdefer down.deinit();
                 const up = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.up", .{prefix}) catch unreachable, 1, hc_dim, c.hc_lowrank);
-                return .{ .hc_norm = norm, .down = down, .up = up, .use_combine = use_combine };
+                return .{
+                    .hc_norm = norm,
+                    .down = down,
+                    .logical_down_rows = down_rows,
+                    .up = up,
+                    .use_combine = use_combine,
+                };
             }
 
             fn queueLayer(self: *@This(), prefix: []const u8, c: *const Qwen4Config, lt: config_mod.LayerType) !MetalLayerWeights {
@@ -575,14 +799,20 @@ pub const Qwen4MetalWeights = struct {
 
                 var attn: MetalLayerAttnWeights = switch (lt) {
                     .linear_attention => blk: {
-                        var qkv = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.gdn.qkv", .{prefix}) catch unreachable, 1, c.gdnConvDim(), d);
-                        errdefer qkv.deinit();
-                        var z = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.gdn.z", .{prefix}) catch unreachable, 1, c.gdnValueDim(), d);
-                        errdefer z.deinit();
-                        var b = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.gdn.b", .{prefix}) catch unreachable, 1, c.linear_num_value_heads, d);
-                        errdefer b.deinit();
-                        var a = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.gdn.a", .{prefix}) catch unreachable, 1, c.linear_num_value_heads, d);
-                        errdefer a.deinit();
+                        var p0: [128]u8 = undefined;
+                        var p1: [128]u8 = undefined;
+                        var p2: [128]u8 = undefined;
+                        var p3: [128]u8 = undefined;
+                        const s0 = std.fmt.bufPrint(&p0, "{s}.gdn.qkv", .{prefix}) catch unreachable;
+                        const s1 = std.fmt.bufPrint(&p1, "{s}.gdn.z", .{prefix}) catch unreachable;
+                        const s2 = std.fmt.bufPrint(&p2, "{s}.gdn.b", .{prefix}) catch unreachable;
+                        const s3 = std.fmt.bufPrint(&p3, "{s}.gdn.a", .{prefix}) catch unreachable;
+                        var in_bank = try self.queueStackedHint8(
+                            &.{ s0, s1, s2, s3 },
+                            &.{ c.gdnConvDim(), c.gdnValueDim(), c.linear_num_value_heads, c.linear_num_value_heads },
+                            d,
+                        );
+                        errdefer in_bank.deinit();
                         var conv1d = try self.queueBf16AsF32(std.fmt.bufPrint(&nb, "{s}.gdn.conv1d", .{prefix}) catch unreachable);
                         errdefer conv1d.deinit();
                         var dt_bias = try self.queueBf16AsF32(std.fmt.bufPrint(&nb, "{s}.gdn.dt_bias", .{prefix}) catch unreachable);
@@ -593,10 +823,7 @@ pub const Qwen4MetalWeights = struct {
                         errdefer norm.deinit();
                         const out = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.gdn.out", .{prefix}) catch unreachable, 1, d, c.gdnValueDim());
                         break :blk .{ .linear_attention = .{
-                            .in_proj_qkv = qkv,
-                            .in_proj_z = z,
-                            .in_proj_b = b,
-                            .in_proj_a = a,
+                            .in_proj_bank = in_bank,
                             .conv1d_weight = conv1d,
                             .dt_bias = dt_bias,
                             .a_log = a_log,
@@ -605,31 +832,34 @@ pub const Qwen4MetalWeights = struct {
                         } };
                     },
                     .full_attention => blk: {
-                        var q = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.attn.q", .{prefix}) catch unreachable, 1, c.qProjOutDim(), d);
-                        errdefer q.deinit();
-                        var k = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.attn.k", .{prefix}) catch unreachable, 1, c.kvDim(), d);
-                        errdefer k.deinit();
-                        var v = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.attn.v", .{prefix}) catch unreachable, 1, c.kvDim(), d);
-                        errdefer v.deinit();
+                        var p0: [128]u8 = undefined;
+                        var p1: [128]u8 = undefined;
+                        var p2: [128]u8 = undefined;
+                        var p3: [128]u8 = undefined;
+                        const s0 = std.fmt.bufPrint(&p0, "{s}.attn.q", .{prefix}) catch unreachable;
+                        const s1 = std.fmt.bufPrint(&p1, "{s}.attn.k", .{prefix}) catch unreachable;
+                        const s2 = std.fmt.bufPrint(&p2, "{s}.attn.v", .{prefix}) catch unreachable;
+                        const s3 = std.fmt.bufPrint(&p3, "{s}.attn.idx_qk", .{prefix}) catch unreachable;
+                        var qkv_bank = try self.queueStackedHint8(
+                            &.{ s0, s1, s2, s3 },
+                            &.{ c.qProjOutDim(), c.kvDim(), c.kvDim(), c.indexerProjOutDim() },
+                            d,
+                        );
+                        errdefer qkv_bank.deinit();
                         var o = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.attn.o", .{prefix}) catch unreachable, 1, d, c.qDim());
                         errdefer o.deinit();
                         var qn = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.attn.q_norm", .{prefix}) catch unreachable, .bf16);
                         errdefer qn.deinit();
                         var kn = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.attn.k_norm", .{prefix}) catch unreachable, .bf16);
                         errdefer kn.deinit();
-                        var iqk = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.attn.idx_qk", .{prefix}) catch unreachable, 1, c.indexerProjOutDim(), d);
-                        errdefer iqk.deinit();
                         var iqn = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.attn.idx_qn", .{prefix}) catch unreachable, .bf16);
                         errdefer iqn.deinit();
                         const ikn = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.attn.idx_kn", .{prefix}) catch unreachable, .bf16);
                         break :blk .{ .full_attention = .{
-                            .q_proj = q,
-                            .k_proj = k,
-                            .v_proj = v,
+                            .qkv_idx_bank = qkv_bank,
                             .o_proj = o,
                             .q_norm = qn,
                             .k_norm = kn,
-                            .indexer_qk_proj = iqk,
                             .indexer_q_norm = iqn,
                             .indexer_k_norm = ikn,
                         } };
@@ -648,10 +878,17 @@ pub const Qwen4MetalWeights = struct {
                 errdefer eu.deinit();
                 var ed = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
                 errdefer ed.deinit();
-                var sg = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.sh_gate", .{prefix}) catch unreachable, 1, c.shared_expert_intermediate_size, d);
-                errdefer sg.deinit();
-                var su = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.sh_up", .{prefix}) catch unreachable, 1, c.shared_expert_intermediate_size, d);
-                errdefer su.deinit();
+
+                var sp0: [128]u8 = undefined;
+                var sp1: [128]u8 = undefined;
+                const sh_g = std.fmt.bufPrint(&sp0, "{s}.moe.sh_gate", .{prefix}) catch unreachable;
+                const sh_u = std.fmt.bufPrint(&sp1, "{s}.moe.sh_up", .{prefix}) catch unreachable;
+                var sh_gu = try self.queueStackedHint8(
+                    &.{ sh_g, sh_u },
+                    &.{ c.shared_expert_intermediate_size, c.shared_expert_intermediate_size },
+                    d,
+                );
+                errdefer sh_gu.deinit();
                 var sd = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.sh_down", .{prefix}) catch unreachable, 1, d, c.shared_expert_intermediate_size);
                 errdefer sd.deinit();
                 const seg = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.moe.sh_egate", .{prefix}) catch unreachable, .bf16);
@@ -665,8 +902,7 @@ pub const Qwen4MetalWeights = struct {
                         .experts_gate = eg,
                         .experts_up = eu,
                         .experts_down = ed,
-                        .shared_gate = sg,
-                        .shared_up = su,
+                        .shared_gate_up_bank = sh_gu,
                         .shared_down = sd,
                         .shared_expert_gate = seg,
                     },
@@ -695,10 +931,12 @@ pub const Qwen4MetalWeights = struct {
         var ple: ?MetalPleWeights = null;
         errdefer if (ple) |*p| p.deinit();
         if (cfg.has_ple) {
-            var kp = try loader.queueHint8("ple.key_proj", 1, cfg.hcDim(), cfg.ple_embed_dim);
-            errdefer kp.deinit();
-            var vp = try loader.queueHint8("ple.value_proj", 1, cfg.hidden_size, cfg.ple_embed_dim);
-            errdefer vp.deinit();
+            var kv_bank = try loader.queueStackedHint8(
+                &.{ "ple.key_proj", "ple.value_proj" },
+                &.{ cfg.hcDim(), cfg.hidden_size },
+                cfg.ple_embed_dim,
+            );
+            errdefer kv_bank.deinit();
             var nk = try loader.queueBuf("ple.norm_key", .bf16);
             errdefer nk.deinit();
             var nq = try loader.queueBuf("ple.norm_query", .bf16);
@@ -707,8 +945,7 @@ pub const Qwen4MetalWeights = struct {
             errdefer nc.deinit();
             const cw = try loader.queueBuf("ple.conv1d", .bf16);
             ple = .{
-                .key_proj = kp,
-                .value_proj = vp,
+                .kv_bank = kv_bank,
                 .norm_key = nk,
                 .norm_query = nq,
                 .norm_conv = nc,
@@ -811,6 +1048,22 @@ pub const Qwen4MetalWeights = struct {
                         for (0..numel) |i| {
                             f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
                         }
+                    } else if (job.pad_scales_dst_rows > job.pad_scales_src_rows) {
+                        preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {
+                            ctx.failed.store(true, .monotonic);
+                            return;
+                        };
+                        const f32_ptr = job.dst_f32_ptr.?;
+                        const src_r = job.pad_scales_src_rows;
+                        const dst_r = job.pad_scales_dst_rows;
+                        var g = job.pad_scales_blocks;
+                        while (g > 0) {
+                            g -= 1;
+                            const src_off = g * src_r;
+                            const dst_off = g * dst_r;
+                            std.mem.copyBackwards(f32, f32_ptr[dst_off .. dst_off + src_r], f32_ptr[src_off .. src_off + src_r]);
+                            @memset(f32_ptr[dst_off + src_r .. dst_off + dst_r], 0.0);
+                        }
                     } else {
                         preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {
                             ctx.failed.store(true, .monotonic);
@@ -894,10 +1147,18 @@ fn allocSharedBf16FromF32(device: *Device, src: []const f32) MetalError!Buffer {
 fn uploadHcFromHost(device: *Device, hc: *const config_mod.HcHostWeights) MetalError!MetalHcWeights {
     var norm = try allocSharedBf16FromF32(device, hc.hc_norm);
     errdefer norm.deinit();
-    var down = try MetalHint8Weight.uploadFromHost(device, &hc.input_mix_weight_down);
+    const logical_down = hc.input_mix_weight_down.rows_per_expert;
+    const padded_down = alignUp(logical_down, 64);
+    var down = try MetalHint8Weight.uploadFromHostPadded(device, &hc.input_mix_weight_down, padded_down);
     errdefer down.deinit();
     const up = try MetalHint8Weight.uploadFromHost(device, &hc.input_mix_weight_up);
-    return .{ .hc_norm = norm, .down = down, .up = up, .use_combine = hc.use_combine };
+    return .{
+        .hc_norm = norm,
+        .down = down,
+        .logical_down_rows = logical_down,
+        .up = up,
+        .use_combine = hc.use_combine,
+    };
 }
 
 fn uploadLayerFromHost(device: *Device, hl: *const config_mod.Qwen4LayerHostWeights) MetalError!MetalLayerWeights {
@@ -906,14 +1167,13 @@ fn uploadLayerFromHost(device: *Device, hl: *const config_mod.Qwen4LayerHostWeig
 
     var attn: MetalLayerAttnWeights = switch (hl.attn) {
         .linear_attention => |*gw| blk: {
-            var qkv = try MetalHint8Weight.uploadFromHost(device, &gw.in_proj_qkv);
-            errdefer qkv.deinit();
-            var z = try MetalHint8Weight.uploadFromHost(device, &gw.in_proj_z);
-            errdefer z.deinit();
-            var b = try MetalHint8Weight.uploadFromHost(device, &gw.in_proj_b);
-            errdefer b.deinit();
-            var a = try MetalHint8Weight.uploadFromHost(device, &gw.in_proj_a);
-            errdefer a.deinit();
+            var in_bank = try StackedHint8Bank.uploadFromHost(device, &.{
+                &gw.in_proj_qkv,
+                &gw.in_proj_z,
+                &gw.in_proj_b,
+                &gw.in_proj_a,
+            });
+            errdefer in_bank.deinit();
             var conv1d = try allocSharedCopy(device, std.mem.sliceAsBytes(gw.conv1d_weight));
             errdefer conv1d.deinit();
             var dt_bias = try allocSharedCopy(device, std.mem.sliceAsBytes(gw.dt_bias));
@@ -924,10 +1184,7 @@ fn uploadLayerFromHost(device: *Device, hl: *const config_mod.Qwen4LayerHostWeig
             errdefer norm.deinit();
             const out = try MetalHint8Weight.uploadFromHost(device, &gw.out_proj);
             break :blk .{ .linear_attention = .{
-                .in_proj_qkv = qkv,
-                .in_proj_z = z,
-                .in_proj_b = b,
-                .in_proj_a = a,
+                .in_proj_bank = in_bank,
                 .conv1d_weight = conv1d,
                 .dt_bias = dt_bias,
                 .a_log = a_log,
@@ -936,31 +1193,27 @@ fn uploadLayerFromHost(device: *Device, hl: *const config_mod.Qwen4LayerHostWeig
             } };
         },
         .full_attention => |*aw| blk: {
-            var q = try MetalHint8Weight.uploadFromHost(device, &aw.q_proj);
-            errdefer q.deinit();
-            var k = try MetalHint8Weight.uploadFromHost(device, &aw.k_proj);
-            errdefer k.deinit();
-            var v = try MetalHint8Weight.uploadFromHost(device, &aw.v_proj);
-            errdefer v.deinit();
+            var qkv_bank = try StackedHint8Bank.uploadFromHost(device, &.{
+                &aw.q_proj,
+                &aw.k_proj,
+                &aw.v_proj,
+                &aw.indexer_qk_proj,
+            });
+            errdefer qkv_bank.deinit();
             var o = try MetalHint8Weight.uploadFromHost(device, &aw.o_proj);
             errdefer o.deinit();
             var qn = try allocSharedBf16FromF32(device, aw.q_norm);
             errdefer qn.deinit();
             var kn = try allocSharedBf16FromF32(device, aw.k_norm);
             errdefer kn.deinit();
-            var iqk = try MetalHint8Weight.uploadFromHost(device, &aw.indexer_qk_proj);
-            errdefer iqk.deinit();
             var iqn = try allocSharedBf16FromF32(device, aw.indexer_q_norm);
             errdefer iqn.deinit();
             const ikn = try allocSharedBf16FromF32(device, aw.indexer_k_norm);
             break :blk .{ .full_attention = .{
-                .q_proj = q,
-                .k_proj = k,
-                .v_proj = v,
+                .qkv_idx_bank = qkv_bank,
                 .o_proj = o,
                 .q_norm = qn,
                 .k_norm = kn,
-                .indexer_qk_proj = iqk,
                 .indexer_q_norm = iqn,
                 .indexer_k_norm = ikn,
             } };
@@ -979,10 +1232,8 @@ fn uploadLayerFromHost(device: *Device, hl: *const config_mod.Qwen4LayerHostWeig
     errdefer eu.deinit();
     var ed = try MetalHint8Weight.uploadFromHost(device, &hl.moe.experts_down);
     errdefer ed.deinit();
-    var sg = try MetalHint8Weight.uploadFromHost(device, &hl.moe.shared_gate);
-    errdefer sg.deinit();
-    var su = try MetalHint8Weight.uploadFromHost(device, &hl.moe.shared_up);
-    errdefer su.deinit();
+    var sh_gu = try StackedHint8Bank.uploadFromHost(device, &.{ &hl.moe.shared_gate, &hl.moe.shared_up });
+    errdefer sh_gu.deinit();
     var sd = try MetalHint8Weight.uploadFromHost(device, &hl.moe.shared_down);
     errdefer sd.deinit();
     const seg = try allocSharedBf16FromF32(device, hl.moe.shared_expert_gate);
@@ -996,8 +1247,7 @@ fn uploadLayerFromHost(device: *Device, hl: *const config_mod.Qwen4LayerHostWeig
             .experts_gate = eg,
             .experts_up = eu,
             .experts_down = ed,
-            .shared_gate = sg,
-            .shared_up = su,
+            .shared_gate_up_bank = sh_gu,
             .shared_down = sd,
             .shared_expert_gate = seg,
         },

@@ -565,6 +565,9 @@ pub const Qwen4EngramMmap = struct {
             @intCast(aligned_base),
         ) catch return error.MmapFailed;
 
+        // Disable OS sequential read-ahead on random-access 20 GB Engram tables (prevents APFS page-fault amplification).
+        _ = std.c.madvise(@constCast(raw_map.ptr), raw_map.len, std.c.MADV.RANDOM);
+
         var res = Qwen4EngramMmap{
             .mapping = raw_map,
             .base_file_offset = aligned_base,
