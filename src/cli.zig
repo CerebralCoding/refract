@@ -1178,7 +1178,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\Serve options (OpenAI HTTP/1.1 + SSE + Tool Calling; auto-detects RFRT v1 arch_tag):
         \\  --tokenizer <path> --chat-template <path> --host <addr> (default: 127.0.0.1) --port <N> (default: 8080)
         \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
-        \\  --max-concurrency <N> --max-context <N> (default: 4096 dense / 32768 qwen38-hybrid-photon, up to 262144)
+        \\  --max-concurrency <N> --max-context <N> (default: 4096 dense / 32768 qwen38 & qwen4, up to 262144 qwen38 / 1048576 qwen4)
         \\  --prefill-chunk <tokens> --prefix-cache-entries <N> --keep-lower-encoders --sparse-recall-k <K>
         \\  --qwen38-mode <photon|vanilla> --draft-mode <none|mtp|suffix|dflash2|cascade> --dflash2-model <dir>
         \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for qwen38-hybrid-photon) --draft-k <1..7> --verify-checksum

@@ -663,3 +663,103 @@ test "QWEN4-5: Qwen4ServeEngine multi-turn prefix cache reuse, MTP cascade, & mu
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-6: 1M context & 128K output limits + dynamic QSA KV/indexer growth preserves state & checkpoints (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    try testing.expectEqual(@as(usize, 1_048_576), refract.serve.q4_backend.MAX_QWEN4_CONTEXT);
+    try testing.expectEqual(@as(usize, 131_072), refract.serve.server.MAX_ALLOWED_MAX_TOKENS);
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x1048_5760);
+        defer host_w.deinit();
+
+        const tmp_path = "zig-out/test-qwen4-grow-kv.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer mw.deinit();
+
+        // Session A starts tiny (`initial_kv_cap = 32`) and grows 32 -> 64 -> 128 dynamically.
+        var grow_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 128,
+            .initial_kv_cap = 32,
+            .max_prefill_chunk = 16,
+            .max_verify_tokens = 4,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer grow_sess.deinit();
+        try testing.expectEqual(@as(usize, 32), grow_sess.kv_cap);
+
+        // Session B preallocates full `128` as exact GPU reference.
+        var ref_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 128,
+            .initial_kv_cap = 128,
+            .max_prefill_chunk = 16,
+            .max_verify_tokens = 4,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer ref_sess.deinit();
+
+        var p0: [24]u32 = undefined;
+        for (&p0, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % 115);
+
+        const g0 = try grow_sess.prefillWithMtp(&p0);
+        const r0 = try ref_sess.prefillWithMtp(&p0);
+        try testing.expect(cosineSimilarity(g0, r0) >= 0.999999);
+        try testing.expectEqual(@as(usize, 32), grow_sess.kv_cap);
+
+        // Save prefix checkpoint BEFORE growth
+        try grow_sess.savePrefixCheckpoint(0);
+        try ref_sess.savePrefixCheckpoint(0);
+
+        // Decode 12 tokens: crosses 32 -> grows to 64 mid-decode!
+        var tok = argmaxF32(r0);
+        for (0..12) |_| {
+            const gl = try grow_sess.decodeStep(tok);
+            const rl = try ref_sess.decodeStep(tok);
+            try testing.expect(cosineSimilarity(gl, rl) >= 0.999999);
+            try testing.expectEqual(argmaxF32(rl), argmaxF32(gl));
+            tok = argmaxF32(rl);
+        }
+        try testing.expectEqual(@as(usize, 64), grow_sess.kv_cap);
+
+        // Prefill 40 more tokens (`pos = 36 -> 76`): crosses 64 -> grows to 128!
+        var p1: [40]u32 = undefined;
+        for (&p1, 0..) |*t, i| t.* = @intCast((i * 11 + 19) % 115);
+        const g1 = try grow_sess.prefillWithMtp(&p1);
+        const r1 = try ref_sess.prefillWithMtp(&p1);
+        try testing.expect(cosineSimilarity(g1, r1) >= 0.999999);
+        try testing.expectEqual(argmaxF32(r1), argmaxF32(g1));
+        try testing.expectEqual(@as(usize, 128), grow_sess.kv_cap);
+
+        // MTP step after two growths matches reference identically!
+        const gm = try grow_sess.mtpStepFromLastHidden(argmaxF32(r1));
+        const rm = try ref_sess.mtpStepFromLastHidden(argmaxF32(r1));
+        try testing.expect(cosineSimilarity(gm, rm) >= 0.999999);
+
+        // Restore prefix checkpoint saved at pos=24 (before growths) -> must remain bit-exact!
+        try grow_sess.restorePrefixCheckpoint(0);
+        try ref_sess.restorePrefixCheckpoint(0);
+        const gb = try grow_sess.decodeStep(55);
+        const rb = try ref_sess.decodeStep(55);
+        try testing.expect(cosineSimilarity(gb, rb) >= 0.999999);
+        try testing.expectEqual(argmaxF32(rb), argmaxF32(gb));
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

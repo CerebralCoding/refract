@@ -24,6 +24,7 @@ const Qwen38KernelLib = qwen38.Qwen38KernelLib;
 const Qwen38FastKernelLib = qwen38.Qwen38FastKernelLib;
 
 pub const DEFAULT_PREFILL_CHUNK: usize = 1024;
+pub const INITIAL_QSA_KV_CAP: usize = 32768;
 pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
 const QSA_DECODE_SPLITS: usize = 8;
 const HINT8_SEED: u32 = config_mod.HINT8_SEED;
@@ -31,6 +32,7 @@ const HINT8_BLOCK_SIZE: usize = config_mod.HINT8_BLOCK_SIZE;
 
 pub const Qwen4SessionConfig = struct {
     max_seq: usize = 32768,
+    initial_kv_cap: ?usize = null,
     max_prefill_chunk: usize = DEFAULT_PREFILL_CHUNK,
     max_verify_tokens: usize = 8,
     kv_precision: KvPrecision = .i8,
@@ -316,6 +318,7 @@ pub const Qwen4MetalSession = struct {
 
     pos: usize = 0,
     mtp_pos: usize = 0,
+    kv_cap: usize = 0,
     mrope_pos_offset: i64 = 0,
     ple_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0),
 
@@ -437,6 +440,9 @@ pub const Qwen4MetalSession = struct {
         var int8_kernels = try Int8KernelLib.init(device);
         errdefer int8_kernels.deinit();
 
+        const init_raw = @min(scfg.max_seq, scfg.initial_kv_cap orelse INITIAL_QSA_KV_CAP);
+        const init_kv_cap = @max(@as(usize, 32), ((init_raw + 31) / 32) * 32);
+
         const layer_states = try allocator.alloc(LayerState, cfg.num_hidden_layers);
         var built: usize = 0;
         errdefer {
@@ -446,7 +452,7 @@ pub const Qwen4MetalSession = struct {
         for (0..cfg.num_hidden_layers) |li| {
             layer_states[li] = switch (cfg.layer_types[li]) {
                 .linear_attention => .{ .linear_attention = try GdnLayerState.init(device, cfg) },
-                .full_attention => .{ .full_attention = try QsaLayerState.init(device, cfg, scfg.max_seq, scfg.kv_precision) },
+                .full_attention => .{ .full_attention = try QsaLayerState.init(device, cfg, init_kv_cap, scfg.kv_precision) },
             };
             built += 1;
         }
@@ -460,7 +466,7 @@ pub const Qwen4MetalSession = struct {
         var mtp_qsa_state: ?QsaLayerState = null;
         errdefer if (mtp_qsa_state) |*q| q.deinit();
         if (weights.mtp != null) {
-            mtp_qsa_state = try QsaLayerState.init(device, cfg, scfg.max_seq, scfg.kv_precision);
+            mtp_qsa_state = try QsaLayerState.init(device, cfg, init_kv_cap, scfg.kv_precision);
         }
 
         var last_pre_mixer = try device.allocPrivate(hc_dim * @sizeOf(f32));
@@ -559,7 +565,7 @@ pub const Qwen4MetalSession = struct {
         var gdn_out = try device.allocPrivate(max_batch * cfg.gdnValueDim() * @sizeOf(f32));
         errdefer gdn_out.deinit();
 
-        const padded_seq = ((scfg.max_seq + 31) / 32) * 32;
+        const padded_seq = init_kv_cap;
         const max_blocks = @max(@as(usize, 1), (padded_seq + cfg.indexer_compress_ratio - 1) / cfg.indexer_compress_ratio);
         const max_sel = cfg.indexerBlockTopK() + 1;
 
@@ -671,6 +677,7 @@ pub const Qwen4MetalSession = struct {
             .int8_kernels = int8_kernels,
             .weights = weights,
             .scfg = scfg,
+            .kv_cap = init_kv_cap,
             .layer_states = layer_states,
             .ple_conv_state = ple_conv_state,
             .mtp_qsa_state = mtp_qsa_state,
@@ -859,9 +866,130 @@ pub const Qwen4MetalSession = struct {
         return self.prefillInternal(tokens, self.weights.mtp != null);
     }
 
+    fn copyQsaStatePrefix(
+        cmd: *metal.CommandBuffer,
+        cfg: *const Qwen4Config,
+        old: *const QsaLayerState,
+        new: *const QsaLayerState,
+        used_pos: usize,
+    ) MetalError!void {
+        const copy_len = @min(used_pos, old.padded_seq);
+        if (copy_len == 0) return;
+
+        const elem_bytes: usize = if (old.kv_precision == .i8) 1 else @sizeOf(f32);
+        const row_bytes: u64 = @as(u64, copy_len) * @as(u64, cfg.head_dim) * @as(u64, elem_bytes);
+        const old_head_stride: u64 = @as(u64, old.padded_seq) * @as(u64, cfg.head_dim) * @as(u64, elem_bytes);
+        const new_head_stride: u64 = @as(u64, new.padded_seq) * @as(u64, cfg.head_dim) * @as(u64, elem_bytes);
+
+        for (0..cfg.num_key_value_heads) |h| {
+            const old_off = @as(u64, h) * old_head_stride;
+            const new_off = @as(u64, h) * new_head_stride;
+            try cmd.encodeBlitCopy(&old.k_cache, old_off, &new.k_cache, new_off, row_bytes);
+            try cmd.encodeBlitCopy(&old.v_cache, old_off, &new.v_cache, new_off, row_bytes);
+            if (old.kv_precision == .i8) {
+                const sc_bytes: u64 = @as(u64, copy_len) * @sizeOf(f32);
+                const old_sc_off: u64 = @as(u64, h) * @as(u64, old.padded_seq) * @sizeOf(f32);
+                const new_sc_off: u64 = @as(u64, h) * @as(u64, new.padded_seq) * @sizeOf(f32);
+                try cmd.encodeBlitCopy(&old.k_scales.?, old_sc_off, &new.k_scales.?, new_sc_off, sc_bytes);
+                try cmd.encodeBlitCopy(&old.v_scales.?, old_sc_off, &new.v_scales.?, new_sc_off, sc_bytes);
+            }
+        }
+
+        const raw_k_bytes: u64 = @as(u64, copy_len) * @as(u64, cfg.indexer_head_dim) * @sizeOf(f16);
+        try cmd.encodeBlitCopy(&old.idx_raw_k, 0, &new.idx_raw_k, 0, raw_k_bytes);
+
+        const used_blks = copy_len / cfg.indexer_compress_ratio;
+        if (used_blks > 0) {
+            const blk_k_bytes: u64 = @as(u64, used_blks) * @as(u64, cfg.indexer_head_dim) * @sizeOf(f16);
+            try cmd.encodeBlitCopy(&old.idx_block_k, 0, &new.idx_block_k, 0, blk_k_bytes);
+        }
+    }
+
+    /// Grows all QSA KV caches, indexer caches, and `idx_scores_buf` on demand up to `scfg.max_seq`
+    /// (up to 1M tokens) while preserving all active tokens and saved prefix checkpoints bit-for-bit.
+    fn ensureQsaCapacity(self: *Qwen4MetalSession, needed_seq: usize) !void {
+        if (needed_seq > self.scfg.max_seq) return error.ContextLengthExceeded;
+        if (needed_seq <= self.kv_cap) return;
+
+        const cfg = &self.weights.config;
+        const max_padded = ((self.scfg.max_seq + 31) / 32) * 32;
+        var target = @max(self.kv_cap * 2, needed_seq);
+        target = ((target + 31) / 32) * 32;
+        if (target > max_padded) target = max_padded;
+
+        // Preserve both current live positions and all saved prefix checkpoints.
+        var live_main_pos = self.pos;
+        var live_mtp_pos = self.mtp_pos;
+        for (self.prefix_ckpts) |slot| {
+            if (slot) |ck| {
+                if (ck.valid) {
+                    if (ck.saved_pos > live_main_pos) live_main_pos = ck.saved_pos;
+                    if (ck.saved_mtp_pos > live_mtp_pos) live_mtp_pos = ck.saved_mtp_pos;
+                }
+            }
+        }
+
+        const num_qsa = cfg.numFullAttnLayers();
+        const new_qsa = try self.allocator.alloc(QsaLayerState, num_qsa);
+        defer self.allocator.free(new_qsa);
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |i| new_qsa[i].deinit();
+        }
+        for (0..num_qsa) |i| {
+            new_qsa[i] = try QsaLayerState.init(self.device, cfg, target, self.scfg.kv_precision);
+            built += 1;
+        }
+
+        var new_mtp: ?QsaLayerState = null;
+        errdefer if (new_mtp) |*q| q.deinit();
+        if (self.mtp_qsa_state != null) {
+            new_mtp = try QsaLayerState.init(self.device, cfg, target, self.scfg.kv_precision);
+        }
+
+        const new_max_blocks = @max(@as(usize, 1), (target + cfg.indexer_compress_ratio - 1) / cfg.indexer_compress_ratio);
+        var new_scores = try self.device.allocPrivate(self.max_batch * new_max_blocks * @sizeOf(f32));
+        errdefer new_scores.deinit();
+
+        if (live_main_pos > 0 or live_mtp_pos > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var qi: usize = 0;
+            for (self.layer_states) |*st| {
+                if (st.* == .full_attention) {
+                    try copyQsaStatePrefix(&cmd, cfg, &st.full_attention, &new_qsa[qi], live_main_pos);
+                    qi += 1;
+                }
+            }
+            if (self.mtp_qsa_state) |*old_mtp| {
+                if (new_mtp) |*nm| {
+                    try copyQsaStatePrefix(&cmd, cfg, old_mtp, nm, live_mtp_pos);
+                }
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_grow_qsa_kv");
+        }
+
+        // Commit swap (infallible past this point)
+        var qi: usize = 0;
+        for (self.layer_states) |*st| {
+            if (st.* == .full_attention) {
+                st.full_attention.deinit();
+                st.full_attention = new_qsa[qi];
+                qi += 1;
+            }
+        }
+        if (self.mtp_qsa_state) |*old_mtp| {
+            old_mtp.deinit();
+            self.mtp_qsa_state = new_mtp;
+        }
+        self.idx_scores_buf.deinit();
+        self.idx_scores_buf = new_scores;
+        self.kv_cap = target;
+    }
+
     fn prefillInternal(self: *Qwen4MetalSession, tokens: []const u32, sync_mtp: bool) ![]const f32 {
         if (tokens.len == 0) return error.EmptyPrompt;
-        if (self.pos + tokens.len > self.scfg.max_seq) return error.ContextLengthExceeded;
+        try self.ensureQsaCapacity(self.pos + tokens.len);
 
         var off: usize = 0;
         while (off < tokens.len) {
@@ -899,7 +1027,7 @@ pub const Qwen4MetalSession = struct {
         var expanded = try qwen38.gdn_cpu.expandMultimodalTokens(self.allocator, prompt_tokens, cfg.image_token_id, images);
         defer expanded.deinit();
         try qwen38.gdn_cpu.validateMultimodalPrompt(&expanded, images, cfg.hidden_size, cfg.vocab_size);
-        if (expanded.tokens.len > self.scfg.max_seq) return error.ContextLengthExceeded;
+        try self.ensureQsaCapacity(expanded.tokens.len);
 
         var total_img_tokens: usize = 0;
         for (expanded.image_spans) |sp| total_img_tokens += sp.num_tokens;
@@ -1188,12 +1316,12 @@ pub const Qwen4MetalSession = struct {
         from_chained: bool,
     ) ![]const f32 {
         const mtp = &(self.weights.mtp orelse return error.InvalidConfig);
-        const qsa_st = &(self.mtp_qsa_state orelse return error.InvalidConfig);
         const lm = &(self.weights.lm_head orelse return error.InvalidConfig);
         const cfg = &self.weights.config;
         const m_mtp = accepted_drafts.len + 1;
         if (m_mtp > self.max_batch) return error.ContextLengthExceeded;
-        if (self.mtp_pos + m_mtp > self.scfg.max_seq) return error.ContextLengthExceeded;
+        try self.ensureQsaCapacity(self.mtp_pos + m_mtp);
+        const qsa_st = &(self.mtp_qsa_state orelse return error.InvalidConfig);
 
         const d = cfg.hidden_size;
         const hc = cfg.hc_count;
@@ -1297,10 +1425,11 @@ pub const Qwen4MetalSession = struct {
 
     pub fn mtpIngestVerifiedRow(self: *Qwen4MetalSession, verify_row_idx: usize, next_token_id: u32) !void {
         const mtp = &(self.weights.mtp orelse return);
-        const qsa_st = &(self.mtp_qsa_state orelse return);
         const vh = &(self.verify_pre_mixer_hyper orelse return);
         const cfg = &self.weights.config;
         if (self.mtp_pos >= self.scfg.max_seq) return;
+        try self.ensureQsaCapacity(self.mtp_pos + 1);
+        const qsa_st = &(self.mtp_qsa_state orelse return);
 
         const d = cfg.hidden_size;
         const hc = cfg.hc_count;
@@ -1382,6 +1511,7 @@ pub const Qwen4MetalSession = struct {
     ) !void {
         const cfg = &self.weights.config;
         const seq_len = tokens.len;
+        try self.ensureQsaCapacity(self.pos + seq_len);
         const d = cfg.hidden_size;
         const hc = cfg.hc_count;
         const hc_dim = cfg.hcDim();

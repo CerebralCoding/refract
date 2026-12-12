@@ -18,7 +18,7 @@ const Q38pRunOutcome = q38p_backend.Q38pRunOutcome;
 const AdaptiveSpecController = q38p_backend.AdaptiveSpecController;
 
 pub const DEFAULT_QWEN4_MAX_CONTEXT: usize = 32768;
-pub const MAX_QWEN4_CONTEXT: usize = 262144;
+pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
 
 pub const Qwen4ServeConfig = struct {
