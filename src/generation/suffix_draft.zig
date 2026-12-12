@@ -5,7 +5,11 @@ const tokenizer_mod = @import("../model/tokenizer.zig");
 pub const SENTINEL_TOKEN: u32 = std.math.maxInt(u32);
 pub const MAX_SUFFIX_DRAFT: usize = 32;
 pub const WARM_CURSOR_SCORE_BONUS: usize = 16;
+
 const NONE_INDEX: u32 = std.math.maxInt(u32);
+const INLINE_EDGES: usize = 4;
+const MAX_LINK_PROPAGATE: usize = 16;
+const MAX_CONSENSUS_HOPS: usize = 32;
 
 pub const SuffixError = error{
     InvalidConfig,
@@ -18,15 +22,15 @@ pub const MatchSource = enum {
 };
 
 pub const SuffixConfig = struct {
-    /// Minimum exact trailing n-gram length required to trigger a lookup.
+    /// Minimum exact trailing suffix length required to trigger a lookup.
     min_match: usize = 3,
-    /// Maximum backward extension length checked per candidate match.
+    /// Maximum matched suffix length considered for confidence and draft-length scaling.
     max_match: usize = 64,
     /// Minimum continuation tokens required to accept a suffix proposal instead of deferring.
     min_draft: usize = 2,
-    /// Maximum continuation tokens emitted in a single suffix proposal (`8..16` recommended).
+    /// Maximum continuation tokens emitted in a single suffix proposal (`7..16` recommended).
     max_draft: usize = 12,
-    /// Maximum prior occurrences scanned along the hash chain (strictly bounds worst-case latency).
+    /// Retained for config compatibility (SAM resolves the exact longest suffix in O(1) without chain truncation).
     max_candidates: usize = 64,
     /// Minimum calibrated confidence in `[0, 1]` required to fire instead of deferring.
     min_confidence: f32 = 0.55,
@@ -38,8 +42,8 @@ pub const SuffixConfig = struct {
     draft_length_multiplier: f32 = 2.0,
     /// Keep recent prior turns (separated by `SENTINEL_TOKEN`) for cross-turn RAG/tool loops.
     enable_cross_turn: bool = true,
-    /// Maximum total tokens retained across archived turns + current turn before compaction.
-    max_total_tokens: usize = 65_536,
+    /// Maximum total tokens retained across archived turns + current turn before sliding compaction.
+    max_total_tokens: usize = 131_072,
 
     pub fn validate(self: SuffixConfig) SuffixError!void {
         if (self.min_match == 0 or self.min_match > self.max_match) return error.InvalidConfig;
@@ -81,6 +85,13 @@ pub const SuffixProposal = struct {
     }
 };
 
+pub const SuffixMatchInfo = struct {
+    match_len: usize = 0,
+    endpos: ?usize = null,
+    occ_count: usize = 0,
+    consensus: usize = 0,
+};
+
 pub const SuffixStats = struct {
     queries: usize = 0,
     hits: usize = 0,
@@ -116,40 +127,161 @@ fn monotonicNs() u64 {
     return sec * 1_000_000_000 + nsec;
 }
 
-inline fn mix64(x_in: u64) u64 {
-    var x = x_in;
-    x ^= x >> 30;
-    x *%= 0xbf58476d1ce4e5b9;
-    x ^= x >> 27;
-    x *%= 0x94d049bb133111eb;
-    x ^= x >> 31;
-    return x;
+/// 64-byte cache-friendly Suffix Automaton state.
+/// States with <= 4 outgoing transitions stay 100% inline (covering >95% of states);
+/// high-degree hub states spill into `SpillEdge` + `SpillMap`.
+const SamState = struct {
+    len: u32 = 0,
+    link: u32 = NONE_INDEX,
+    /// Most recent confirmed continuable endpos (guaranteed `tokens[endpos + 1] != SENTINEL_TOKEN`).
+    endpos: u32 = NONE_INDEX,
+    /// Second most recent confirmed continuable endpos (fallback when `endpos` is near tail/sentinel).
+    prev_endpos: u32 = NONE_INDEX,
+    /// Total confirmed continuable occurrences observed for this equivalence class.
+    occ_count: u32 = 0,
+    /// Head index into `spill_pool` for transitions beyond `INLINE_EDGES` (`NONE_INDEX` if none).
+    spill_head: u32 = NONE_INDEX,
+    /// Continuation token observed at `endpos + 1`.
+    last_next_tok: u32 = SENTINEL_TOKEN,
+    /// Consecutive recent occurrences agreeing on `last_next_tok` (saturating).
+    next_agree_count: u16 = 0,
+    inline_len: u8 = 0,
+    _pad: u8 = 0,
+    inline_keys: [INLINE_EDGES]u32 = @splat(0),
+    inline_vals: [INLINE_EDGES]u32 = @splat(0),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(SamState) == 64);
 }
 
-fn hashNgramEndingAt(tokens: []const u32, end_idx: usize, n: usize) ?u64 {
-    if (end_idx + 1 < n) return null;
-    const start = end_idx + 1 - n;
-    var h: u64 = 0x9e3779b97f4a7c15 ^ @as(u64, @intCast(n));
-    for (tokens[start .. end_idx + 1]) |tok| {
-        if (tok == SENTINEL_TOKEN) return null;
-        h = mix64(h ^ @as(u64, tok) ^ (h << 7) ^ (h >> 3));
+const SpillEdge = struct {
+    tok: u32,
+    next_state: u32,
+    next_edge: u32,
+};
+
+const SpillSlot = struct {
+    state: u32 = NONE_INDEX,
+    tok: u32 = 0,
+    pool_idx: u32 = 0,
+};
+
+inline fn hashEdgeKey(state: u32, tok: u32) usize {
+    const k: u64 = (@as(u64, state) << 32) | @as(u64, tok);
+    var h = k *% 0x9e3779b97f4a7c15;
+    h ^= h >> 32;
+    h *%= 0xbf58476d1ce4e5b9;
+    h ^= h >> 32;
+    return @truncate(h);
+}
+
+/// Flat open-addressed hash table mapping `(state_id, tok) -> spill_pool index`.
+/// Uses linear probing with <= 62.5% load factor and zero per-state heap allocations.
+const SpillMap = struct {
+    slots: []SpillSlot = &.{},
+    count: usize = 0,
+
+    fn deinit(self: *SpillMap, allocator: std.mem.Allocator) void {
+        if (self.slots.len > 0) {
+            allocator.free(self.slots);
+        }
+        self.* = .{};
     }
-    return h;
-}
 
-/// Zero-weight, Metal-free Adaptive SuffixDecoding / PLD+ speculative drafter.
+    fn clearRetainingCapacity(self: *SpillMap) void {
+        if (self.slots.len > 0) {
+            @memset(self.slots, .{});
+        }
+        self.count = 0;
+    }
+
+    inline fn get(self: *const SpillMap, state: u32, tok: u32) ?u32 {
+        if (self.slots.len == 0) return null;
+        const mask = self.slots.len - 1;
+        var idx = hashEdgeKey(state, tok) & mask;
+        while (true) {
+            const slot = self.slots[idx];
+            if (slot.state == NONE_INDEX) return null;
+            if (slot.state == state and slot.tok == tok) return slot.pool_idx;
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn put(self: *SpillMap, allocator: std.mem.Allocator, state: u32, tok: u32, pool_idx: u32) std.mem.Allocator.Error!void {
+        if (self.slots.len == 0 or (self.count + 1) * 8 > self.slots.len * 5) {
+            const new_cap: usize = if (self.slots.len == 0) 256 else self.slots.len * 2;
+            try self.grow(allocator, new_cap);
+        }
+        self.putAssumeCapacity(state, tok, pool_idx);
+    }
+
+    fn ensureCapacityFor(self: *SpillMap, allocator: std.mem.Allocator, expected_entries: usize) std.mem.Allocator.Error!void {
+        if (expected_entries == 0) return;
+        const needed_slots = (expected_entries * 8 + 4) / 5;
+        var cap: usize = 256;
+        while (cap < needed_slots) : (cap *= 2) {}
+        if (cap > self.slots.len) {
+            try self.grow(allocator, cap);
+        }
+    }
+
+    fn putAssumeCapacity(self: *SpillMap, state: u32, tok: u32, pool_idx: u32) void {
+        std.debug.assert(self.slots.len > 0 and self.count < self.slots.len);
+        const mask = self.slots.len - 1;
+        var idx = hashEdgeKey(state, tok) & mask;
+        while (true) {
+            const slot = &self.slots[idx];
+            if (slot.state == NONE_INDEX) {
+                slot.* = .{ .state = state, .tok = tok, .pool_idx = pool_idx };
+                self.count += 1;
+                return;
+            }
+            if (slot.state == state and slot.tok == tok) {
+                slot.pool_idx = pool_idx;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(self: *SpillMap, allocator: std.mem.Allocator, new_cap: usize) std.mem.Allocator.Error!void {
+        std.debug.assert(std.math.isPowerOfTwo(new_cap));
+        const new_slots = try allocator.alloc(SpillSlot, new_cap);
+        @memset(new_slots, .{});
+        const mask = new_cap - 1;
+        for (self.slots) |old| {
+            if (old.state == NONE_INDEX) continue;
+            var idx = hashEdgeKey(old.state, old.tok) & mask;
+            while (new_slots[idx].state != NONE_INDEX) {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = old;
+        }
+        if (self.slots.len > 0) {
+            allocator.free(self.slots);
+        }
+        self.slots = new_slots;
+    }
+};
+
+/// Zero-weight, Metal-free Adaptive SuffixDecoding / PLD+ speculative drafter backed by an
+/// online Generalized Suffix Automaton (SAM) over `u32` token IDs.
 ///
-/// Maintains an O(1)-insert hash-chained suffix index over the current turn (prompt + generated)
-/// plus an optional cross-turn recent corpus separated by `SENTINEL_TOKEN`. Queries execute in
-/// bounded O(max_candidates) time (`< 0.05 ms` typical, `< 0.2 ms` worst-case) and apply adaptive
-/// match-length and confidence/hit-rate gating so strong prompt/code/JSON/RAG/tool repetitions
-/// fire immediately while novel text cleanly defers to a neural drafter (`DFlash-2` / `MTP`).
+/// Supports O(1)-amortized token ingestion (`<= 2*N` states, compact 64-byte states with 4 inline
+/// transitions + flat open-addressed spillover for high-degree hubs), exact longest-suffix lookup
+/// with zero n-gram bucket eviction, 1-token delayed continuable `endpos` tracking, bounded sliding
+/// compaction (`max_total_tokens` default `131_072`), and confidence-calibrated adaptive `K` up to
+/// `MAX_SUFFIX_DRAFT` (including `max_k = 7` for DFlash-2 cascade).
 pub const AdaptiveSuffixDrafter = struct {
     allocator: std.mem.Allocator,
     config: SuffixConfig,
     tokens: std.ArrayList(u32) = .empty,
-    prev: std.ArrayList(u32) = .empty,
-    head: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    states: std.ArrayList(SamState) = .empty,
+    spill_pool: std.ArrayList(SpillEdge) = .empty,
+    spill_map: SpillMap = .{},
+    sam_last: u32 = 0,
+    prev_sam_state: u32 = NONE_INDEX,
     turn_start: usize = 0,
     last_proposed_pos: ?usize = null,
     warm_cursor_pos: ?usize = null,
@@ -164,16 +296,20 @@ pub const AdaptiveSuffixDrafter = struct {
     }
 
     pub fn deinit(self: *AdaptiveSuffixDrafter) void {
-        self.head.deinit(self.allocator);
-        self.prev.deinit(self.allocator);
+        self.spill_map.deinit(self.allocator);
+        self.spill_pool.deinit(self.allocator);
+        self.states.deinit(self.allocator);
         self.tokens.deinit(self.allocator);
     }
 
     /// Clears both the current turn and any archived cross-turn corpus plus statistics.
     pub fn resetAll(self: *AdaptiveSuffixDrafter) void {
         self.tokens.clearRetainingCapacity();
-        self.prev.clearRetainingCapacity();
-        self.head.clearRetainingCapacity();
+        self.states.clearRetainingCapacity();
+        self.spill_pool.clearRetainingCapacity();
+        self.spill_map.clearRetainingCapacity();
+        self.sam_last = 0;
+        self.prev_sam_state = NONE_INDEX;
         self.turn_start = 0;
         self.last_proposed_pos = null;
         self.warm_cursor_pos = null;
@@ -181,7 +317,7 @@ pub const AdaptiveSuffixDrafter = struct {
     }
 
     /// Begins a new generation turn. When `config.enable_cross_turn` is true, retains the previous
-    /// turn in the suffix index separated by `SENTINEL_TOKEN` (compacting if capacity is exceeded);
+    /// turn in the suffix automaton separated by `SENTINEL_TOKEN` (compacting if capacity is exceeded);
     /// otherwise clears the current turn cleanly.
     pub fn startNewTurn(self: *AdaptiveSuffixDrafter) SuffixError!void {
         self.last_proposed_pos = null;
@@ -209,51 +345,54 @@ pub const AdaptiveSuffixDrafter = struct {
         return self.tokens.items.len;
     }
 
-    /// O(1) append of one committed token (prompt or generated) to the suffix index.
+    pub fn samStateCount(self: *const AdaptiveSuffixDrafter) usize {
+        return self.states.items.len;
+    }
+
+    pub fn samSpillEdgeCount(self: *const AdaptiveSuffixDrafter) usize {
+        return self.spill_pool.items.len;
+    }
+
+    /// O(1) amortized append of one committed token (prompt or generated) to the suffix automaton.
     pub fn appendToken(self: *AdaptiveSuffixDrafter, token: u32) SuffixError!void {
         if (token == SENTINEL_TOKEN) return;
         try self.appendRawToken(token);
     }
 
-    /// O(N) append of a slice of committed tokens (e.g. prompt or accepted draft span).
+    /// O(N) amortized append of a slice of committed tokens (e.g. prompt or accepted draft span).
     pub fn appendTokens(self: *AdaptiveSuffixDrafter, toks: []const u32) SuffixError!void {
         if (toks.len == 0) return;
-        try self.tokens.ensureUnusedCapacity(self.allocator, toks.len);
-        try self.prev.ensureUnusedCapacity(self.allocator, toks.len);
+        const reserve_n = @min(toks.len, self.config.max_total_tokens);
+        if (self.tokens.items.len < self.config.max_total_tokens) {
+            const room = self.config.max_total_tokens - self.tokens.items.len;
+            const add = @min(reserve_n, room + 1);
+            try self.tokens.ensureUnusedCapacity(self.allocator, add);
+            try self.states.ensureUnusedCapacity(self.allocator, add * 2 + 1);
+            if (add >= 256) {
+                const est_spill = add / 2;
+                try self.spill_pool.ensureUnusedCapacity(self.allocator, est_spill);
+                try self.spill_map.ensureCapacityFor(self.allocator, self.spill_map.count + est_spill);
+            }
+        }
         for (toks) |tok| {
             if (tok == SENTINEL_TOKEN) continue;
             try self.appendRawToken(tok);
         }
     }
 
-    /// Exact O(removed) rollback of the current turn to `new_turn_len` tokens.
+    /// Exact rollback of the current turn to `new_turn_len` tokens.
+    /// Infallible: replaying an exact prefix of `tokens` uses <= the already-allocated SAM capacity.
     pub fn truncateCurrentTurn(self: *AdaptiveSuffixDrafter, new_turn_len: usize) void {
         if (new_turn_len >= self.currentTurnLen()) return;
         const target_total = self.turn_start + new_turn_len;
-
-        while (self.tokens.items.len > target_total) {
-            const idx = self.tokens.items.len - 1;
-            const prev_idx = self.prev.items[idx];
-            if (hashNgramEndingAt(self.tokens.items, idx, self.config.min_match)) |h| {
-                if (self.head.get(h)) |cur_head| {
-                    if (cur_head == @as(u32, @intCast(idx))) {
-                        if (prev_idx == NONE_INDEX) {
-                            _ = self.head.remove(h);
-                        } else {
-                            self.head.putAssumeCapacity(h, prev_idx);
-                        }
-                    }
-                }
-            }
-            _ = self.tokens.pop();
-            _ = self.prev.pop();
-        }
+        self.tokens.shrinkRetainingCapacity(target_total);
         if (self.last_proposed_pos) |lp| {
             if (lp >= target_total) self.last_proposed_pos = null;
         }
         if (self.warm_cursor_pos) |wp| {
             if (wp >= target_total) self.warm_cursor_pos = null;
         }
+        self.rebuildSamFromPrefixAssumeCapacity();
     }
 
     /// Indexes an auxiliary shadow token sequence (e.g., unified-diff `+`/` ` prefixed lines
@@ -272,8 +411,13 @@ pub const AdaptiveSuffixDrafter = struct {
         if (self.tokens.items.len > 0 and self.tokens.items[self.tokens.items.len - 1] != SENTINEL_TOKEN) {
             try self.appendRawToken(SENTINEL_TOKEN);
         }
-        try self.tokens.ensureUnusedCapacity(self.allocator, shadow_toks.len + 1);
-        try self.prev.ensureUnusedCapacity(self.allocator, shadow_toks.len + 1);
+        const reserve_n = @min(shadow_toks.len + 1, self.config.max_total_tokens);
+        if (self.tokens.items.len < self.config.max_total_tokens) {
+            const room = self.config.max_total_tokens - self.tokens.items.len;
+            const add = @min(reserve_n, room + 1);
+            try self.tokens.ensureUnusedCapacity(self.allocator, add);
+            try self.states.ensureUnusedCapacity(self.allocator, add * 2 + 1);
+        }
         for (shadow_toks) |tok| {
             if (tok == SENTINEL_TOKEN) continue;
             try self.appendRawToken(tok);
@@ -346,7 +490,41 @@ pub const AdaptiveSuffixDrafter = struct {
         }
     }
 
-    /// Queries the suffix index for the current turn's trailing context.
+    /// Read-only inspection of the current longest continuable suffix match in the SAM
+    /// without mutating drafter statistics or cursor state.
+    pub fn longestSuffixMatch(self: *const AdaptiveSuffixDrafter) SuffixMatchInfo {
+        const toks = self.tokens.items;
+        const turn_len = self.currentTurnLen();
+        if (turn_len < self.config.min_match or self.states.items.len == 0 or self.sam_last == 0) {
+            return .{};
+        }
+        const last_idx = toks.len - 1;
+        var v = self.sam_last;
+        while (v != 0) {
+            const st = self.states.items[v];
+            if (st.len < self.config.min_match) break;
+            const mlen = @min(@as(usize, st.len), @min(turn_len, self.config.max_match));
+            const cands = [2]u32{ st.endpos, st.prev_endpos };
+            for (cands) |cand_u32| {
+                if (cand_u32 == NONE_INDEX) continue;
+                const c: usize = cand_u32;
+                if (c >= last_idx or c + 1 >= toks.len) continue;
+                if (toks[c + 1] == SENTINEL_TOKEN) continue;
+                if (!hasEnoughContinuation(toks, last_idx, self.turn_start, c, mlen, self.config.min_draft)) continue;
+                const cons = self.collectConsensus(v, toks[c + 1], self.config.min_match);
+                return .{
+                    .match_len = mlen,
+                    .endpos = c,
+                    .occ_count = st.occ_count,
+                    .consensus = cons,
+                };
+            }
+            v = st.link;
+        }
+        return .{};
+    }
+
+    /// Queries the suffix automaton for the current turn's trailing context.
     /// Returns a proposal with `len > 0` iff a high-confidence match passes adaptive gating;
     /// otherwise returns `len == 0` so callers cleanly defer to `DFlash-2` / `MTP`.
     pub fn propose(self: *AdaptiveSuffixDrafter, max_draft_override: ?usize) SuffixProposal {
@@ -368,10 +546,7 @@ pub const AdaptiveSuffixDrafter = struct {
 
         const toks = self.tokens.items;
         const turn_len = self.currentTurnLen();
-        if (turn_len < self.config.min_match) return out;
-
-        const last_idx = toks.len - 1;
-        const query_hash = hashNgramEndingAt(toks, last_idx, self.config.min_match) orelse return out;
+        if (turn_len < self.config.min_match or self.states.items.len == 0 or self.sam_last == 0) return out;
 
         // Adaptive minimum match length tightens when rolling acceptance is poor or misses stack up.
         var extra_match: usize = 0;
@@ -382,78 +557,86 @@ pub const AdaptiveSuffixDrafter = struct {
             extra_match += @min(self.stats.consecutive_zero_accepts - 1, @as(usize, 3));
         }
         const effective_min_match: usize = @min(self.config.min_match + extra_match, self.config.max_match);
+        if (turn_len < effective_min_match) return out;
 
-        var cand_idx = self.head.get(query_hash) orelse return out;
-        // Skip the live tail entry itself (which sits at `head` right after `appendToken`).
-        if (cand_idx == @as(u32, @intCast(last_idx))) {
-            cand_idx = self.prev.items[last_idx];
-        }
-
+        const last_idx = toks.len - 1;
         var best_pos: usize = 0;
         var best_match_len: usize = 0;
         var best_score: usize = 0;
         var best_next_tok: u32 = SENTINEL_TOKEN;
         var best_is_current: bool = false;
         var best_is_warm: bool = false;
-        var scanned: usize = 0;
+        var best_state: u32 = NONE_INDEX;
 
-        // Track up to 8 distinct candidate next-tokens to measure continuation consensus.
-        var agree_toks: [8]u32 = @splat(SENTINEL_TOKEN);
-        var agree_cnts: [8]usize = @splat(0);
-        var agree_used: usize = 0;
+        // 1. Check warm-cursor continuation directly (+16 ranking bonus) in O(max_match).
+        if (self.warm_cursor_pos) |wp| {
+            const warm_cands = [2]usize{ wp, wp +| 1 };
+            for (warm_cands) |c| {
+                if (c >= last_idx or c + 1 >= toks.len) continue;
+                const next_tok = toks[c + 1];
+                if (next_tok == SENTINEL_TOKEN) continue;
 
-        while (cand_idx != NONE_INDEX and scanned < self.config.max_candidates) : (scanned += 1) {
-            const c: usize = cand_idx;
-            cand_idx = self.prev.items[c];
+                const max_back_q: usize = last_idx - self.turn_start + 1;
+                const max_back_c: usize = c + 1;
+                const max_ext: usize = @min(self.config.max_match, @min(max_back_q, max_back_c));
+                var mlen: usize = 0;
+                while (mlen < max_ext) : (mlen += 1) {
+                    const q_tok = toks[last_idx - mlen];
+                    const c_tok = toks[c - mlen];
+                    if (q_tok == SENTINEL_TOKEN or c_tok == SENTINEL_TOKEN or q_tok != c_tok) break;
+                }
+                if (mlen < effective_min_match) continue;
+                if (!hasEnoughContinuation(toks, last_idx, self.turn_start, c, mlen, self.config.min_draft)) continue;
 
-            if (c >= last_idx) continue;
-            if (c + 1 >= toks.len) continue;
-            const next_tok = toks[c + 1];
-            if (next_tok == SENTINEL_TOKEN) continue;
-
-            // Verify exact n-gram equality to guard against hash collisions.
-            if (!exactSuffixMatches(toks, last_idx, c, self.config.min_match)) continue;
-
-            // Extend backwards up to `config.max_match` without crossing `SENTINEL_TOKEN` or turn start.
-            const max_back_q: usize = last_idx - self.turn_start + 1;
-            const max_back_c: usize = c + 1;
-            const max_ext: usize = @min(self.config.max_match, @min(max_back_q, max_back_c));
-            var mlen: usize = self.config.min_match;
-            while (mlen < max_ext) : (mlen += 1) {
-                const q_tok = toks[last_idx - mlen];
-                const c_tok = toks[c - mlen];
-                if (q_tok == SENTINEL_TOKEN or c_tok == SENTINEL_TOKEN or q_tok != c_tok) break;
-            }
-
-            if (mlen < effective_min_match) continue;
-
-            // Record continuation consensus for the first predicted token.
-            var found_slot = false;
-            for (0..agree_used) |s| {
-                if (agree_toks[s] == next_tok) {
-                    agree_cnts[s] += 1;
-                    found_slot = true;
-                    break;
+                const score = mlen + WARM_CURSOR_SCORE_BONUS;
+                if (score > best_score) {
+                    best_score = score;
+                    best_match_len = mlen;
+                    best_pos = c;
+                    best_next_tok = next_tok;
+                    best_is_current = (c >= self.turn_start);
+                    best_is_warm = true;
+                    best_state = NONE_INDEX;
                 }
             }
-            if (!found_slot and agree_used < agree_toks.len) {
-                agree_toks[agree_used] = next_tok;
-                agree_cnts[agree_used] = 1;
-                agree_used += 1;
-            }
+        }
 
-            // Prefer candidates continuing the warm cursor (+16 ranking bonus) and longer matches;
-            // ties keep the most recent candidate (first visited).
-            const is_warm = if (self.warm_cursor_pos) |wp| (c == wp or c == wp + 1) else false;
-            const score: usize = mlen + (if (is_warm) WARM_CURSOR_SCORE_BONUS else 0);
-            if (score > best_score) {
-                best_score = score;
-                best_match_len = mlen;
-                best_pos = c;
-                best_next_tok = next_tok;
-                best_is_current = (c >= self.turn_start);
-                best_is_warm = is_warm;
+        // 2. Walk the SAM suffix-link chain from `sam_last`: the first state with a continuable
+        //    endpos is guaranteed to be the exact longest suffix match across the entire indexed
+        //    history (zero n-gram hash-bucket eviction).
+        var v = self.sam_last;
+        while (v != 0) {
+            const st = self.states.items[v];
+            if (st.len < effective_min_match) break;
+            const mlen = @min(@as(usize, st.len), @min(turn_len, self.config.max_match));
+
+            var matched_in_state = false;
+            const cands = [2]u32{ st.endpos, st.prev_endpos };
+            for (cands) |cand_u32| {
+                if (cand_u32 == NONE_INDEX) continue;
+                const c: usize = cand_u32;
+                if (c >= last_idx or c + 1 >= toks.len) continue;
+                const next_tok = toks[c + 1];
+                if (next_tok == SENTINEL_TOKEN) continue;
+                std.debug.assert(exactSuffixMatches(toks, last_idx, c, mlen));
+                if (!hasEnoughContinuation(toks, last_idx, self.turn_start, c, mlen, self.config.min_draft)) continue;
+
+                const is_warm = if (self.warm_cursor_pos) |wp| (c == wp or c == wp + 1) else false;
+                const score: usize = mlen + (if (is_warm) WARM_CURSOR_SCORE_BONUS else 0);
+                if (score > best_score) {
+                    best_score = score;
+                    best_match_len = mlen;
+                    best_pos = c;
+                    best_next_tok = next_tok;
+                    best_is_current = (c >= self.turn_start);
+                    best_is_warm = is_warm;
+                    best_state = v;
+                }
+                matched_in_state = true;
+                break;
             }
+            if (matched_in_state) break;
+            v = st.link;
         }
 
         if (best_match_len < effective_min_match) {
@@ -461,17 +644,11 @@ pub const AdaptiveSuffixDrafter = struct {
             return out;
         }
 
-        // Count how many qualifying candidates agreed with the best match's next token.
-        var consensus: usize = 1;
-        for (0..agree_used) |s| {
-            if (agree_toks[s] == best_next_tok) {
-                consensus = agree_cnts[s];
-                break;
-            }
-        }
+        const consensus_start = if (best_state != NONE_INDEX) best_state else self.sam_last;
+        const consensus = self.collectConsensus(consensus_start, best_next_tok, effective_min_match);
 
-        // Calibrated confidence in [0, 1]: increases smoothly with match length and consensus,
-        // modulated by rolling empirical acceptance rate.
+        // Calibrated confidence in [0, 1]: increases smoothly with match length and continuation
+        // consensus, modulated by rolling empirical acceptance rate.
         const excess: f32 = @floatFromInt(best_match_len - effective_min_match);
         var base_conf: f32 = 1.0 - 0.35 * @exp(-0.55 * excess);
         if (consensus > 1) {
@@ -484,7 +661,10 @@ pub const AdaptiveSuffixDrafter = struct {
 
         if (confidence < self.config.min_confidence) return out;
 
-        // Adaptive draft length scales with match length and acceptance rate.
+        // Confidence-calibrated adaptive draft length:
+        // - Short matches (`match_len < 6`, low consensus) stay conservative (`2..4` tokens).
+        // - Long / high-confidence matches (`match_len >= 6` or strong consensus/warm cursor)
+        //   scale smoothly up to `max_cap` (including `K=7` for Phase 3 DFlash-2 cascade).
         const cap_cfg: usize = if (max_draft_override) |ov|
             @min(ov, MAX_SUFFIX_DRAFT)
         else
@@ -496,12 +676,16 @@ pub const AdaptiveSuffixDrafter = struct {
         const raw_target_f = std.math.clamp(
             @as(f32, @floatFromInt(best_match_len)) *
                 self.config.draft_length_multiplier *
-                (0.50 + 0.50 * ema_clamped),
+                (0.50 + 0.50 * confidence),
             1.0,
             max_cap_f,
         );
-        const raw_target: usize = @intFromFloat(@round(raw_target_f));
-        const desired_len: usize = @max(self.config.min_draft, @min(max_cap, raw_target));
+        var desired_len: usize = @intFromFloat(@round(raw_target_f));
+        if (best_match_len < 6 and confidence < 0.65 and consensus < 3 and !best_is_warm and self.config.draft_length_multiplier <= 2.0) {
+            const short_cap: usize = if (best_match_len <= self.config.min_match) 3 else 4;
+            desired_len = @min(desired_len, short_cap);
+        }
+        desired_len = @max(self.config.min_draft, @min(max_cap, desired_len));
 
         // Gather continuation tokens starting at `best_pos + 1`.
         // For tight periodic loops (`stride = last_idx - best_pos`, `best_match_len >= stride`),
@@ -542,40 +726,389 @@ pub const AdaptiveSuffixDrafter = struct {
         return out;
     }
 
-    fn appendRawToken(self: *AdaptiveSuffixDrafter, token: u32) SuffixError!void {
-        // Pre-reserve both arrays before mutating `head` so an OOM cannot leave a dangling hash head.
-        try self.tokens.ensureUnusedCapacity(self.allocator, 1);
-        try self.prev.ensureUnusedCapacity(self.allocator, 1);
-        const idx = self.tokens.items.len;
-        self.tokens.appendAssumeCapacity(token);
-        errdefer _ = self.tokens.pop();
+    fn collectConsensus(
+        self: *const AdaptiveSuffixDrafter,
+        start_state: u32,
+        next_tok: u32,
+        min_len: usize,
+    ) usize {
+        var consensus: usize = 1;
+        var u = start_state;
+        var hops: usize = 0;
+        while (u != 0 and hops < MAX_CONSENSUS_HOPS) : (hops += 1) {
+            const st = self.states.items[u];
+            if (st.len < min_len) break;
+            if (st.last_next_tok == next_tok) {
+                consensus = @max(consensus, @as(usize, st.next_agree_count));
+                if (consensus >= 16) break;
+            }
+            u = st.link;
+        }
+        return consensus;
+    }
 
-        var prev_idx: u32 = NONE_INDEX;
-        if (token != SENTINEL_TOKEN) {
-            if (hashNgramEndingAt(self.tokens.items, idx, self.config.min_match)) |h| {
-                const gop = try self.head.getOrPut(self.allocator, h);
-                if (gop.found_existing) {
-                    prev_idx = gop.value_ptr.*;
-                }
-                gop.value_ptr.* = @intCast(idx);
+    inline fn getEdge(self: *const AdaptiveSuffixDrafter, state_id: u32, tok: u32) u32 {
+        const st = &self.states.items[state_id];
+        const n: usize = st.inline_len;
+        for (0..n) |i| {
+            if (st.inline_keys[i] == tok) return st.inline_vals[i];
+        }
+        if (st.spill_head == NONE_INDEX) return NONE_INDEX;
+        const pool_idx = self.spill_map.get(state_id, tok) orelse return NONE_INDEX;
+        return self.spill_pool.items[pool_idx].next_state;
+    }
+
+    fn setEdge(self: *AdaptiveSuffixDrafter, state_id: u32, tok: u32, target: u32) std.mem.Allocator.Error!void {
+        const st = &self.states.items[state_id];
+        const n: usize = st.inline_len;
+        for (0..n) |i| {
+            if (st.inline_keys[i] == tok) {
+                st.inline_vals[i] = target;
+                return;
             }
         }
-        self.prev.appendAssumeCapacity(prev_idx);
+        if (n < INLINE_EDGES) {
+            st.inline_keys[n] = tok;
+            st.inline_vals[n] = target;
+            st.inline_len = @intCast(n + 1);
+            return;
+        }
+        if (self.spill_map.get(state_id, tok)) |pool_idx| {
+            self.spill_pool.items[pool_idx].next_state = target;
+            return;
+        }
+        const new_pool_idx: u32 = @intCast(self.spill_pool.items.len);
+        try self.spill_pool.append(self.allocator, .{
+            .tok = tok,
+            .next_state = target,
+            .next_edge = self.states.items[state_id].spill_head,
+        });
+        errdefer _ = self.spill_pool.pop();
+        try self.spill_map.put(self.allocator, state_id, tok, new_pool_idx);
+        self.states.items[state_id].spill_head = new_pool_idx;
+    }
+
+    fn setEdgeAssumeCapacity(self: *AdaptiveSuffixDrafter, state_id: u32, tok: u32, target: u32) void {
+        const st = &self.states.items[state_id];
+        const n: usize = st.inline_len;
+        for (0..n) |i| {
+            if (st.inline_keys[i] == tok) {
+                st.inline_vals[i] = target;
+                return;
+            }
+        }
+        if (n < INLINE_EDGES) {
+            st.inline_keys[n] = tok;
+            st.inline_vals[n] = target;
+            st.inline_len = @intCast(n + 1);
+            return;
+        }
+        if (self.spill_map.get(state_id, tok)) |pool_idx| {
+            self.spill_pool.items[pool_idx].next_state = target;
+            return;
+        }
+        const new_pool_idx: u32 = @intCast(self.spill_pool.items.len);
+        self.spill_pool.appendAssumeCapacity(.{
+            .tok = tok,
+            .next_state = target,
+            .next_edge = self.states.items[state_id].spill_head,
+        });
+        self.spill_map.putAssumeCapacity(state_id, tok, new_pool_idx);
+        self.states.items[state_id].spill_head = new_pool_idx;
+    }
+
+    fn cloneState(self: *AdaptiveSuffixDrafter, q: u32, new_len: u32) std.mem.Allocator.Error!u32 {
+        const clone_id: u32 = @intCast(self.states.items.len);
+        const q_copy = self.states.items[q];
+        try self.states.append(self.allocator, .{
+            .len = new_len,
+            .link = q_copy.link,
+            .endpos = q_copy.endpos,
+            .prev_endpos = q_copy.prev_endpos,
+            .occ_count = q_copy.occ_count,
+            .spill_head = NONE_INDEX,
+            .last_next_tok = q_copy.last_next_tok,
+            .next_agree_count = q_copy.next_agree_count,
+            .inline_len = q_copy.inline_len,
+            .inline_keys = q_copy.inline_keys,
+            .inline_vals = q_copy.inline_vals,
+        });
+        var e = q_copy.spill_head;
+        while (e != NONE_INDEX) {
+            const edge = self.spill_pool.items[e];
+            const new_pool_idx: u32 = @intCast(self.spill_pool.items.len);
+            try self.spill_pool.append(self.allocator, .{
+                .tok = edge.tok,
+                .next_state = edge.next_state,
+                .next_edge = self.states.items[clone_id].spill_head,
+            });
+            errdefer _ = self.spill_pool.pop();
+            try self.spill_map.put(self.allocator, clone_id, edge.tok, new_pool_idx);
+            self.states.items[clone_id].spill_head = new_pool_idx;
+            e = edge.next_edge;
+        }
+        return clone_id;
+    }
+
+    fn cloneStateAssumeCapacity(self: *AdaptiveSuffixDrafter, q: u32, new_len: u32) u32 {
+        const clone_id: u32 = @intCast(self.states.items.len);
+        const q_copy = self.states.items[q];
+        self.states.appendAssumeCapacity(.{
+            .len = new_len,
+            .link = q_copy.link,
+            .endpos = q_copy.endpos,
+            .prev_endpos = q_copy.prev_endpos,
+            .occ_count = q_copy.occ_count,
+            .spill_head = NONE_INDEX,
+            .last_next_tok = q_copy.last_next_tok,
+            .next_agree_count = q_copy.next_agree_count,
+            .inline_len = q_copy.inline_len,
+            .inline_keys = q_copy.inline_keys,
+            .inline_vals = q_copy.inline_vals,
+        });
+        var e = q_copy.spill_head;
+        while (e != NONE_INDEX) {
+            const edge = self.spill_pool.items[e];
+            const new_pool_idx: u32 = @intCast(self.spill_pool.items.len);
+            self.spill_pool.appendAssumeCapacity(.{
+                .tok = edge.tok,
+                .next_state = edge.next_state,
+                .next_edge = self.states.items[clone_id].spill_head,
+            });
+            self.spill_map.putAssumeCapacity(clone_id, edge.tok, new_pool_idx);
+            self.states.items[clone_id].spill_head = new_pool_idx;
+            e = edge.next_edge;
+        }
+        return clone_id;
+    }
+
+    /// Marks `pos_prev` as a confirmed continuable endpos (followed by non-sentinel `next_tok`)
+    /// along the suffix-link chain of `start_state`. Bounded to `MAX_LINK_PROPAGATE` hops for
+    /// already-initialized states; walks past the cap only while initializing `endpos == NONE_INDEX`
+    /// (at most once per state lifetime, preserving O(1) amortized ingest).
+    fn confirmContinuable(self: *AdaptiveSuffixDrafter, start_state: u32, pos_prev: u32, next_tok: u32) void {
+        var u = start_state;
+        var hops: usize = 0;
+        while (u != 0 and u != NONE_INDEX) {
+            const st = &self.states.items[u];
+            const was_unset = (st.endpos == NONE_INDEX);
+            if (hops >= MAX_LINK_PROPAGATE and !was_unset) break;
+
+            if (st.endpos != pos_prev) {
+                if (!was_unset) {
+                    st.prev_endpos = st.endpos;
+                }
+                st.endpos = pos_prev;
+                st.occ_count +|= 1;
+                if (st.last_next_tok == next_tok) {
+                    st.next_agree_count +|= 1;
+                } else {
+                    st.last_next_tok = next_tok;
+                    st.next_agree_count = 1;
+                }
+            }
+            u = st.link;
+            hops += 1;
+        }
+    }
+
+    /// Standard online Generalized Suffix Automaton extension for one non-sentinel token.
+    fn samExtend(self: *AdaptiveSuffixDrafter, tok: u32) std.mem.Allocator.Error!void {
+        if (self.states.items.len == 0) {
+            try self.states.append(self.allocator, .{});
+            self.sam_last = 0;
+        }
+
+        const last = self.sam_last;
+        const next_len = self.states.items[last].len + 1;
+
+        // Generalized SAM reuse case: transition from `last` already exists (cross-turn prefix replay).
+        const existing_q = self.getEdge(last, tok);
+        if (existing_q != NONE_INDEX) {
+            if (self.states.items[existing_q].len == next_len) {
+                self.sam_last = existing_q;
+                return;
+            }
+            const clone_id = try self.cloneState(existing_q, next_len);
+            var p: u32 = last;
+            while (p != NONE_INDEX and self.getEdge(p, tok) == existing_q) {
+                try self.setEdge(p, tok, clone_id);
+                p = self.states.items[p].link;
+            }
+            self.states.items[existing_q].link = clone_id;
+            self.sam_last = clone_id;
+            return;
+        }
+
+        const cur_id: u32 = @intCast(self.states.items.len);
+        try self.states.append(self.allocator, .{
+            .len = next_len,
+            .link = NONE_INDEX,
+        });
+
+        var p: u32 = last;
+        while (p != NONE_INDEX and self.getEdge(p, tok) == NONE_INDEX) {
+            try self.setEdge(p, tok, cur_id);
+            p = self.states.items[p].link;
+        }
+
+        if (p == NONE_INDEX) {
+            self.states.items[cur_id].link = 0;
+        } else {
+            const q = self.getEdge(p, tok);
+            if (self.states.items[p].len + 1 == self.states.items[q].len) {
+                self.states.items[cur_id].link = q;
+            } else {
+                const clone_id = try self.cloneState(q, self.states.items[p].len + 1);
+                while (p != NONE_INDEX and self.getEdge(p, tok) == q) {
+                    try self.setEdge(p, tok, clone_id);
+                    p = self.states.items[p].link;
+                }
+                self.states.items[q].link = clone_id;
+                self.states.items[cur_id].link = clone_id;
+            }
+        }
+        self.sam_last = cur_id;
+    }
+
+    fn samExtendAssumeCapacity(self: *AdaptiveSuffixDrafter, tok: u32) void {
+        if (self.states.items.len == 0) {
+            self.states.appendAssumeCapacity(.{});
+            self.sam_last = 0;
+        }
+
+        const last = self.sam_last;
+        const next_len = self.states.items[last].len + 1;
+
+        const existing_q = self.getEdge(last, tok);
+        if (existing_q != NONE_INDEX) {
+            if (self.states.items[existing_q].len == next_len) {
+                self.sam_last = existing_q;
+                return;
+            }
+            const clone_id = self.cloneStateAssumeCapacity(existing_q, next_len);
+            var p: u32 = last;
+            while (p != NONE_INDEX and self.getEdge(p, tok) == existing_q) {
+                self.setEdgeAssumeCapacity(p, tok, clone_id);
+                p = self.states.items[p].link;
+            }
+            self.states.items[existing_q].link = clone_id;
+            self.sam_last = clone_id;
+            return;
+        }
+
+        const cur_id: u32 = @intCast(self.states.items.len);
+        self.states.appendAssumeCapacity(.{
+            .len = next_len,
+            .link = NONE_INDEX,
+        });
+
+        var p: u32 = last;
+        while (p != NONE_INDEX and self.getEdge(p, tok) == NONE_INDEX) {
+            self.setEdgeAssumeCapacity(p, tok, cur_id);
+            p = self.states.items[p].link;
+        }
+
+        if (p == NONE_INDEX) {
+            self.states.items[cur_id].link = 0;
+        } else {
+            const q = self.getEdge(p, tok);
+            if (self.states.items[p].len + 1 == self.states.items[q].len) {
+                self.states.items[cur_id].link = q;
+            } else {
+                const clone_id = self.cloneStateAssumeCapacity(q, self.states.items[p].len + 1);
+                while (p != NONE_INDEX and self.getEdge(p, tok) == q) {
+                    self.setEdgeAssumeCapacity(p, tok, clone_id);
+                    p = self.states.items[p].link;
+                }
+                self.states.items[q].link = clone_id;
+                self.states.items[cur_id].link = clone_id;
+            }
+        }
+        self.sam_last = cur_id;
+    }
+
+    fn appendRawToken(self: *AdaptiveSuffixDrafter, token: u32) SuffixError!void {
+        try self.tokens.ensureUnusedCapacity(self.allocator, 1);
+        const idx = self.tokens.items.len;
+
+        if (token == SENTINEL_TOKEN) {
+            self.tokens.appendAssumeCapacity(SENTINEL_TOKEN);
+            self.sam_last = 0;
+            self.prev_sam_state = NONE_INDEX;
+            return;
+        }
+
+        // Confirm the previous token's state only now that a non-sentinel continuation exists.
+        if (self.prev_sam_state != NONE_INDEX) {
+            self.confirmContinuable(self.prev_sam_state, @intCast(idx - 1), token);
+        }
+        try self.samExtend(token);
+        self.prev_sam_state = self.sam_last;
+        self.tokens.appendAssumeCapacity(token);
+
+        if (self.tokens.items.len > self.config.max_total_tokens) {
+            try self.compactArchive();
+        }
+    }
+
+    fn rebuildSamFromPrefixAssumeCapacity(self: *AdaptiveSuffixDrafter) void {
+        self.states.clearRetainingCapacity();
+        self.spill_pool.clearRetainingCapacity();
+        self.spill_map.clearRetainingCapacity();
+        self.sam_last = 0;
+        self.prev_sam_state = NONE_INDEX;
+
+        for (self.tokens.items, 0..) |tok, idx| {
+            if (tok == SENTINEL_TOKEN) {
+                self.sam_last = 0;
+                self.prev_sam_state = NONE_INDEX;
+                continue;
+            }
+            if (self.prev_sam_state != NONE_INDEX) {
+                self.confirmContinuable(self.prev_sam_state, @intCast(idx - 1), tok);
+            }
+            self.samExtendAssumeCapacity(tok);
+            self.prev_sam_state = self.sam_last;
+        }
+    }
+
+    fn rebuildSamFromTokens(self: *AdaptiveSuffixDrafter) SuffixError!void {
+        self.states.clearRetainingCapacity();
+        self.spill_pool.clearRetainingCapacity();
+        self.spill_map.clearRetainingCapacity();
+        self.sam_last = 0;
+        self.prev_sam_state = NONE_INDEX;
+
+        if (self.tokens.items.len > 0) {
+            try self.states.ensureTotalCapacity(self.allocator, self.tokens.items.len * 2 + 1);
+        }
+        for (self.tokens.items, 0..) |tok, idx| {
+            if (tok == SENTINEL_TOKEN) {
+                self.sam_last = 0;
+                self.prev_sam_state = NONE_INDEX;
+                continue;
+            }
+            if (self.prev_sam_state != NONE_INDEX) {
+                self.confirmContinuable(self.prev_sam_state, @intCast(idx - 1), tok);
+            }
+            try self.samExtend(tok);
+            self.prev_sam_state = self.sam_last;
+        }
     }
 
     fn compactArchive(self: *AdaptiveSuffixDrafter) SuffixError!void {
         const keep_target: usize = self.config.max_total_tokens / 2;
         if (self.tokens.items.len <= keep_target) return;
 
-        var drop = self.tokens.items.len - keep_target;
-        // Never drop tokens belonging to the active turn.
-        if (drop > self.turn_start) drop = self.turn_start;
-        if (drop == 0) return;
-
+        const drop = self.tokens.items.len - keep_target;
         const kept_len = self.tokens.items.len - drop;
         std.mem.copyForwards(u32, self.tokens.items[0..kept_len], self.tokens.items[drop..]);
         self.tokens.shrinkRetainingCapacity(kept_len);
-        self.turn_start -= drop;
+
+        // Slide turn_start cleanly; if a single turn alone exceeded max_total_tokens (e.g. 1M context),
+        // retain the most recent `keep_target` tokens of that active turn so RAM stays strictly bounded.
+        self.turn_start = if (self.turn_start >= drop) self.turn_start - drop else 0;
         if (self.last_proposed_pos) |lp| {
             self.last_proposed_pos = if (lp >= drop) lp - drop else null;
         }
@@ -583,23 +1116,7 @@ pub const AdaptiveSuffixDrafter = struct {
             self.warm_cursor_pos = if (wp >= drop) wp - drop else null;
         }
 
-        // Rebuild O(kept_len) hash chain cleanly.
-        self.head.clearRetainingCapacity();
-        self.prev.clearRetainingCapacity();
-        try self.prev.ensureTotalCapacity(self.allocator, kept_len);
-        for (0..kept_len) |idx| {
-            var p: u32 = NONE_INDEX;
-            if (self.tokens.items[idx] != SENTINEL_TOKEN) {
-                if (hashNgramEndingAt(self.tokens.items, idx, self.config.min_match)) |h| {
-                    const gop = try self.head.getOrPut(self.allocator, h);
-                    if (gop.found_existing) {
-                        p = gop.value_ptr.*;
-                    }
-                    gop.value_ptr.* = @intCast(idx);
-                }
-            }
-            self.prev.appendAssumeCapacity(p);
-        }
+        try self.rebuildSamFromTokens();
     }
 };
 
@@ -654,6 +1171,35 @@ pub fn buildShadowJsonEscaped(
         }
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn hasEnoughContinuation(
+    tokens: []const u32,
+    last_idx: usize,
+    turn_start: usize,
+    pos: usize,
+    match_len: usize,
+    min_draft: usize,
+) bool {
+    if (pos >= last_idx or pos + 1 >= tokens.len) return false;
+    const stride = last_idx - pos;
+    const periodic = (pos >= turn_start and stride >= 2 and match_len >= stride);
+
+    var avail: usize = 0;
+    var cursor: usize = pos + 1;
+    while (avail < min_draft) {
+        if (cursor >= tokens.len) {
+            if (periodic) {
+                cursor = pos + 1 + ((cursor - (pos + 1)) % stride);
+            } else {
+                break;
+            }
+        }
+        if (tokens[cursor] == SENTINEL_TOKEN) break;
+        avail += 1;
+        cursor += 1;
+    }
+    return avail >= min_draft;
 }
 
 fn exactSuffixMatches(tokens: []const u32, end_a: usize, end_b: usize, n: usize) bool {

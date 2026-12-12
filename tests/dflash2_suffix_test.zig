@@ -265,6 +265,294 @@ test "DFLASH2-1: AdaptiveSuffixDrafter prompt-lookup, code/JSON loops, gating fa
     }
 }
 
+test "suffix SAM: longest-suffix match immune to thousands of 3-gram distractors and hub spills" {
+    const allocator = testing.allocator;
+
+    var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+        .min_match = 3,
+        .min_draft = 2,
+        .max_draft = 12,
+        .min_confidence = 0.55,
+    });
+    defer drafter.deinit();
+
+    // Unique 14-token Zig-like signature followed by a distinct 8-token body.
+    const target_sig = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 42, 43, 44 };
+    const target_body = [_]u32{ 700, 701, 702, 703, 704, 705, 706, 707 };
+    try drafter.appendTokens(&target_sig);
+    try drafter.appendTokens(&target_body);
+
+    // Flood the corpus with 2,500 distractor occurrences sharing the exact same trailing
+    // 3-gram [42, 43, 44] (and high-degree hub transitions after 44) that would completely
+    // evict a 64-entry 3-gram hash chain.
+    var d: u32 = 0;
+    while (d < 2500) : (d += 1) {
+        const distractor = [_]u32{
+            10_000 + d,
+            42,
+            43,
+            44,
+            20_000 + (d % 32), // 32 distinct outgoing transitions -> exercises spill + clone
+            30_000 + d,
+        };
+        try drafter.appendTokens(&distractor);
+    }
+
+    // Re-emit the full 14-token signature: SAM must jump straight to the exact 14-token match!
+    try drafter.appendTokens(&target_sig);
+
+    const queries_before = drafter.stats.queries;
+    const info = drafter.longestSuffixMatch();
+    try testing.expectEqual(queries_before, drafter.stats.queries);
+    try testing.expectEqual(@as(usize, target_sig.len), info.match_len);
+    try testing.expect(info.endpos != null);
+
+    const prop = drafter.propose(7);
+    try testing.expect(prop.shouldUse());
+    try testing.expectEqual(@as(usize, target_sig.len), prop.match_len);
+    try testing.expectEqual(@as(usize, 7), prop.len);
+    try testing.expectEqualSlices(u32, target_body[0..7], prop.slice());
+    try testing.expect(prop.confidence >= 0.75);
+
+    // Verify SAM state count bound (<= 2*N + 1) and that spillover edges were actively used.
+    try testing.expect(drafter.samStateCount() <= 2 * drafter.totalIndexedTokens() + 1);
+    try testing.expect(drafter.samSpillEdgeCount() > 0);
+}
+
+test "suffix SAM: high-confidence K=7 scaling vs conservative short matches and EMA backoff" {
+    const allocator = testing.allocator;
+
+    var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+        .min_match = 3,
+        .min_draft = 2,
+        .max_draft = 12,
+        .min_confidence = 0.55,
+        .min_hit_rate = 0.25,
+    });
+    defer drafter.deinit();
+
+    // Seed three disjoint patterns with >= 8 continuation tokens each.
+    const short_pat = [_]u32{ 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111 };
+    const med_pat = [_]u32{ 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212 };
+    const long_pat = [_]u32{ 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315 };
+    try drafter.appendTokens(&short_pat);
+    try drafter.appendTokens(&.{9901});
+    try drafter.appendTokens(&med_pat);
+    try drafter.appendTokens(&.{9902});
+    try drafter.appendTokens(&long_pat);
+    try drafter.appendTokens(&.{9903});
+
+    // 1. Short 3-token match -> conservative draft length (2..3 tokens) even when max_k=7.
+    try drafter.appendTokens(&.{ 101, 102, 103 });
+    const p_short = drafter.propose(7);
+    try testing.expect(p_short.shouldUse());
+    try testing.expectEqual(@as(usize, 3), p_short.match_len);
+    try testing.expect(p_short.len >= 2 and p_short.len <= 3);
+    try testing.expectEqualSlices(u32, short_pat[3 .. 3 + p_short.len], p_short.slice());
+
+    // 2. Medium 4-token match under moderate acceptance (confidence < 0.65) -> conservative <= 4 tokens.
+    drafter.recordOutcome(4, 0); // drops EMA from 0.75 -> 0.60 (confidence ~ 0.607 < 0.65)
+    try drafter.appendTokens(&.{ 9904, 201, 202, 203, 204 });
+    const p_med = drafter.propose(7);
+    try testing.expect(p_med.shouldUse());
+    try testing.expectEqual(@as(usize, 4), p_med.match_len);
+    try testing.expect(p_med.len >= 3 and p_med.len <= 4);
+    try testing.expectEqualSlices(u32, med_pat[4 .. 4 + p_med.len], p_med.slice());
+
+    // 3. Long 6-token match -> full high-confidence K=7 emission even at moderate EMA.
+    try drafter.appendTokens(&.{ 9905, 301, 302, 303, 304, 305, 306 });
+    const p_long = drafter.propose(7);
+    try testing.expect(p_long.shouldUse());
+    try testing.expectEqual(@as(usize, 6), p_long.match_len);
+    try testing.expectEqual(@as(usize, 7), p_long.len);
+    try testing.expectEqualSlices(u32, long_pat[6..13], p_long.slice());
+    try testing.expect(p_long.confidence > p_med.confidence);
+
+    // 4. Low-confidence EMA backoff: repeated 0-accepts tighten effective_min_match and gate short matches.
+    for (0..4) |_| {
+        drafter.recordOutcome(7, 0);
+    }
+    try drafter.appendTokens(&.{ 9906, 201, 202, 203, 204 });
+    const p_backed_off = drafter.propose(7);
+    try testing.expect(!p_backed_off.shouldUse());
+
+    // 5. Recovery after high acceptance restores full K=7 emission.
+    for (0..5) |_| {
+        drafter.recordOutcome(7, 7);
+    }
+    try drafter.appendTokens(&.{ 9907, 301, 302, 303, 304, 305, 306, 307 });
+    const p_recovered = drafter.propose(7);
+    try testing.expect(p_recovered.shouldUse());
+    try testing.expectEqual(@as(usize, 7), p_recovered.len);
+    try testing.expectEqualSlices(u32, long_pat[7..14], p_recovered.slice());
+}
+
+test "suffix SAM: multi-turn sentinel isolation, prev_endpos fallback, resetAll, and sliding compaction" {
+    const allocator = testing.allocator;
+
+    // 1. Multi-turn recall, sentinel boundary isolation, and prev_endpos fallback.
+    {
+        var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 8,
+            .enable_cross_turn = true,
+        });
+        defer drafter.deinit();
+
+        // Turn 1: pattern [10..15] has valid continuation [20..25] and ends with [30, 31, 32].
+        try drafter.appendTokens(&.{ 10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 30, 31, 32 });
+        try drafter.startNewTurn();
+
+        // Turn 2 starts with [40, 41, 42] then ends with [10..15] followed by only 1 token (999) before sentinel.
+        try drafter.appendTokens(&.{ 40, 41, 42, 10, 11, 12, 13, 14, 15, 999 });
+        try drafter.startNewTurn();
+
+        // Verify cross-sentinel concatenation [30, 31, 32, 40, 41] does NOT bridge the turn boundary:
+        // only [40, 41] (len 2 < min_match 3) exists in Turn 2, so it must defer.
+        try drafter.appendTokens(&.{ 30, 31, 32, 40, 41 });
+        const cross_boundary_short = drafter.propose(7);
+        try testing.expect(!cross_boundary_short.shouldUse());
+
+        // Appending 42 completes Turn 2's [40, 41, 42] (len 3), still strictly NOT bridging [30, 31, 32]!
+        try drafter.appendToken(42);
+        const cross_boundary_exact = drafter.propose(7);
+        try testing.expect(cross_boundary_exact.shouldUse());
+        try testing.expectEqual(@as(usize, 3), cross_boundary_exact.match_len);
+
+        // Turn 3 emits [10..15]: Turn 2's endpos only has 1 token (999 < min_draft=2), so SAM falls back
+        // to `prev_endpos` in Turn 1 and drafts [20, 21, 22, 23, 24, 25]!
+        try drafter.startNewTurn();
+        try drafter.appendTokens(&.{ 10, 11, 12, 13, 14, 15 });
+        const p_fallback = drafter.propose(6);
+        try testing.expect(p_fallback.shouldUse());
+        try testing.expectEqual(generation.MatchSource.cross_turn, p_fallback.source);
+        try testing.expectEqual(@as(usize, 6), p_fallback.match_len);
+        try testing.expectEqualSlices(u32, &.{ 20, 21, 22, 23, 24, 25 }, p_fallback.slice());
+
+        // resetAll clears everything cleanly and allows reuse without stale matches.
+        drafter.resetAll();
+        try testing.expectEqual(@as(usize, 0), drafter.totalIndexedTokens());
+        try testing.expectEqual(@as(usize, 0), drafter.currentTurnLen());
+        try testing.expectEqual(@as(usize, 0), drafter.samStateCount());
+        try testing.expectEqual(@as(usize, 0), drafter.samSpillEdgeCount());
+        try testing.expectEqual(@as(usize, 0), drafter.stats.queries);
+
+        try drafter.appendTokens(&.{ 10, 11, 12, 13, 14, 15 });
+        try testing.expect(!drafter.propose(6).shouldUse());
+
+        try drafter.appendTokens(&.{ 500, 501, 502, 503, 504, 505, 506, 10, 11, 12, 13, 14, 15 });
+        const p_reused = drafter.propose(7);
+        try testing.expect(p_reused.shouldUse());
+        try testing.expectEqual(@as(usize, 7), p_reused.len);
+        try testing.expectEqualSlices(u32, &.{ 500, 501, 502, 503, 504, 505, 506 }, p_reused.slice());
+    }
+
+    // 2. Bounded sliding compaction (multi-turn AND single-turn > max_total_tokens).
+    {
+        var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+            .min_match = 3,
+            .min_draft = 2,
+            .max_draft = 8,
+            .max_total_tokens = 256,
+            .enable_cross_turn = true,
+        });
+        defer drafter.deinit();
+
+        // Feed 1,200 tokens in a single turn (simulating 1M-context single-turn overflow).
+        for (0..1200) |i| {
+            try drafter.appendToken(@intCast(1000 + i));
+            try testing.expect(drafter.totalIndexedTokens() <= 256);
+            try testing.expect(drafter.samStateCount() <= 2 * 256 + 1);
+        }
+
+        // Insert a fresh 6-token + 7-token block inside the retained window and verify recall.
+        const fresh = [_]u32{ 50, 51, 52, 53, 54, 55, 60, 61, 62, 63, 64, 65, 66 };
+        try drafter.appendTokens(&fresh);
+        try drafter.appendTokens(&.{ 7777, 50, 51, 52, 53, 54, 55 });
+
+        const p = drafter.propose(7);
+        try testing.expect(p.shouldUse());
+        try testing.expectEqual(@as(usize, 6), p.match_len);
+        try testing.expectEqual(@as(usize, 7), p.len);
+        try testing.expectEqualSlices(u32, &.{ 60, 61, 62, 63, 64, 65, 66 }, p.slice());
+
+        // Truncate rollback after sliding compaction must remain exact and infallible.
+        const saved = drafter.currentTurnLen();
+        try drafter.appendTokens(&.{ 8881, 8882, 8883 });
+        drafter.truncateCurrentTurn(saved);
+        try testing.expectEqual(saved, drafter.currentTurnLen());
+        const p2 = drafter.propose(7);
+        try testing.expect(p2.shouldUse());
+        try testing.expectEqualSlices(u32, p.slice(), p2.slice());
+    }
+}
+
+test "suffix SAM: 16384-token ingest speed sanity check and zero memory leaks" {
+    const builtin = @import("builtin");
+    const allocator = testing.allocator;
+
+    const n_tokens: usize = 16_384;
+    const corpus = try allocator.alloc(u32, n_tokens);
+    defer allocator.free(corpus);
+
+    // Realistic code-like distribution: common keywords/indent tokens + unique identifiers + repeated blocks.
+    const common_block = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    for (corpus, 0..) |*slot, i| {
+        if ((i & 127) < common_block.len) {
+            slot.* = common_block[i & 127];
+        } else if ((i & 7) == 0) {
+            slot.* = @intCast(20 + (i % 64));
+        } else {
+            slot.* = @intCast(1000 + (i % 4096));
+        }
+    }
+    // Embed a unique 12-token signature + 7-token continuation early in the 16K stream.
+    const sig = [_]u32{ 90_001, 90_002, 90_003, 90_004, 90_005, 90_006, 90_007, 90_008, 90_009, 90_010, 90_011, 90_012 };
+    const cont = [_]u32{ 91_001, 91_002, 91_003, 91_004, 91_005, 91_006, 91_007 };
+    @memcpy(corpus[128 .. 128 + sig.len], &sig);
+    @memcpy(corpus[128 + sig.len .. 128 + sig.len + cont.len], &cont);
+
+    var drafter = try AdaptiveSuffixDrafter.init(allocator, .{
+        .min_match = 3,
+        .min_draft = 2,
+        .max_draft = 12,
+        .max_total_tokens = 131_072,
+    });
+    defer drafter.deinit();
+
+    const t0 = metal.profiler.hostTimeNs();
+    try drafter.appendTokens(corpus);
+    const t1 = metal.profiler.hostTimeNs();
+    const ingest_ms: f64 = @as(f64, @floatFromInt(if (t1 >= t0) t1 - t0 else 0)) / 1_000_000.0;
+
+    try testing.expectEqual(n_tokens, drafter.totalIndexedTokens());
+    try testing.expect(drafter.samStateCount() <= 2 * n_tokens + 1);
+
+    // Query the embedded 12-token signature and check both exactness and latency.
+    try drafter.appendTokens(&sig);
+    var total_query_ns: u64 = 0;
+    const iters: usize = 100;
+    for (0..iters) |_| {
+        const prop = drafter.propose(7);
+        try testing.expect(prop.shouldUse());
+        try testing.expectEqual(@as(usize, sig.len), prop.match_len);
+        try testing.expectEqual(@as(usize, 7), prop.len);
+        try testing.expectEqualSlices(u32, &cont, prop.slice());
+        total_query_ns += prop.query_ns;
+    }
+    const mean_query_us: f64 = (@as(f64, @floatFromInt(total_query_ns)) / @as(f64, @floatFromInt(iters))) / 1_000.0;
+
+    std.debug.print(
+        "\n[SAM 16K bench ({s})] ingest={d:.3}ms states={d} spill_edges={d} mean_query={d:.2}us\n",
+        .{ @tagName(builtin.mode), ingest_ms, drafter.samStateCount(), drafter.samSpillEdgeCount(), mean_query_us },
+    );
+
+    const max_ingest_ms: f64 = if (builtin.mode == .debug) 150.0 else 5.0;
+    try testing.expect(ingest_ms < max_ingest_ms);
+    try testing.expect(mean_query_us < 200.0);
+}
+
 // ============================================================================
 // DFLASH2-2: Synthetic DFlash-2 Exact FP32 CPU-vs-Metal Parity (<= 1e-4, 0 leaks)
 //            (fc(5D->D)+hidden_norm, 5L SWA non-causal [ctx, noise], 2-tap grouped
