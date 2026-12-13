@@ -2982,12 +2982,90 @@ kernel void gemv_hint8_inline_swiglu_f32(
 //      in-TG FWHT+i8 quantize + native W8A8 NAX with zero external scratch buffer!
 // ---------------------------------------------------------------------------
 
+// Apple10 NAX cooperative_tensor canonical layout check for `execution_simdgroup` (SG_M in {16, 32}, SG_N in {32, 64}).
+// Verified once before the K-loop so Metal JIT constant-folds to `true` on M5 while keeping a 100% portable fallback.
+template <int MR, int NC, typename CoopT>
+static inline bool nax_is_canonical_ct_layout(thread const CoopT& cT, uint simd_lane) {
+    constexpr uint16_t EXPECTED_CAP = static_cast<uint16_t>(MR * NC * 8);
+    if (cT.get_capacity() != EXPECTED_CAP) return false;
+    const uint r0 = ((simd_lane >> 1) & 3u) | ((simd_lane >> 2) & 4u);
+    const uint c0 = ((simd_lane & 1u) << 2) | (simd_lane & 8u);
+    bool ok = true;
+    #pragma clang loop unroll(full)
+    for (uint16_t mr = 0; mr < MR; ++mr) {
+        #pragma clang loop unroll(full)
+        for (uint16_t nc = 0; nc < NC; ++nc) {
+            #pragma clang loop unroll(full)
+            for (uint16_t rh = 0; rh < 2; ++rh) {
+                const uint er = r0 + static_cast<uint>(mr) * 16u + static_cast<uint>(rh) * 8u;
+                const uint ec_base = c0 + static_cast<uint>(nc) * 16u;
+                const uint16_t base = ((mr * NC + nc) * 2u + rh) * 4u;
+                #pragma clang loop unroll(full)
+                for (uint16_t q = 0; q < 4; ++q) {
+                    const uint16_t idx_i = base + q;
+                    auto idx = cT.get_multidimensional_index(idx_i);
+                    ok = ok && cT.is_valid_element(idx_i) &&
+                         (static_cast<uint>(idx[1]) == er) &&
+                         (static_cast<uint>(idx[0]) == ec_base + q);
+                }
+            }
+        }
+    }
+    return simd_all(ok);
+}
+
+static inline float4 load_scale_f4(device const float* p) {
+    return float4(p[0], p[1], p[2], p[3]);
+}
+
+static inline void store_f4_aligned(device float* p, float4 v) {
+    *reinterpret_cast<device float4*>(p) = v;
+}
+
+static inline void store_f4_unaligned(device float* p, float4 v) {
+    p[0] = v.x;
+    p[1] = v.y;
+    p[2] = v.z;
+    p[3] = v.w;
+}
+
+template <typename CoopT>
+static inline void nax_accum_32x64_canonical(
+    thread float (&acc)[64],
+    thread const CoopT& cT,
+    float xs_lane,
+    float ws_lo,
+    float ws_hi,
+    ushort r0,
+    ushort c0
+) {
+    const float xs0 = simd_shuffle(xs_lane, r0);
+    const float xs1 = simd_shuffle(xs_lane, r0 + 8u);
+    const float xs2 = simd_shuffle(xs_lane, r0 + 16u);
+    const float xs3 = simd_shuffle(xs_lane, r0 + 24u);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t nc = 0u; nc < 4u; ++nc) {
+        const float ws_src = (nc < 2u) ? ws_lo : ws_hi;
+        const ushort col_base = c0 + static_cast<ushort>((nc & 1u) * 16u);
+        const uint16_t b0 = nc * 8u;
+        const uint16_t b1 = 32u + nc * 8u;
+        #pragma clang loop unroll(full)
+        for (uint16_t q = 0u; q < 4u; ++q) {
+            const float w = simd_shuffle(ws_src, col_base + q);
+            acc[b0 + q]      = fma(float(cT[b0 + q]),      xs0 * w, acc[b0 + q]);
+            acc[b0 + 4u + q] = fma(float(cT[b0 + 4u + q]), xs1 * w, acc[b0 + 4u + q]);
+            acc[b1 + q]      = fma(float(cT[b1 + q]),      xs2 * w, acc[b1 + q]);
+            acc[b1 + 4u + q] = fma(float(cT[b1 + 4u + q]), xs3 * w, acc[b1 + 4u + q]);
+        }
+    }
+}
+
 // Layout-S Native W8A8 (`int8_t x int8_t -> int32_t`) Block-256 NAX GEMM:
 //   Tile: 64x128 across 4 independent SIMD-groups (2x2 grid of 32x64 per-SG `execution_simdgroup`
 //   `matmul2d` tiles with static K=256 `mode::multiply`) + 8x8 L2 tile swizzle.
-//   ZERO threadgroup memory and ZERO barriers: 25% less A/B traffic than 32x32x8, +33% per-SG
-//   arithmetic intensity, half TG thread footprint (128 threads), and 1-cycle `simd_shuffle`
-//   scale broadcast overlapped with `op.run`.
+//   ZERO threadgroup memory, ZERO barriers, and hoisted canonical Apple10 cooperative-tensor
+//   dequant (reducing 192 -> 20 `simd_shuffle`s and eliminating inner-loop coordinate queries).
 kernel void matmul_i8_w8a8_nax_b256_layouts_f32(
     device const int8_t* x_i8 [[buffer(0)]],
     device const float* x_scales [[buffer(1)]],
@@ -3053,6 +3131,81 @@ kernel void matmul_i8_w8a8_nax_b256_layouts_f32(
         auto sA0 = tA.template slice<BLOCK_K, SG_M>(0, block_m);
         auto sB0 = tB.template slice<BLOCK_K, SG_N>(0, block_n);
         auto cT = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int32_t>();
+
+        if (nax_is_canonical_ct_layout<2, 4>(cT, simd_lane)) {
+            const ushort r0 = static_cast<ushort>(((simd_lane >> 1) & 3u) | ((simd_lane >> 2) & 4u));
+            const ushort c0 = static_cast<ushort>(((simd_lane & 1u) << 2) | (simd_lane & 8u));
+            const size_t x_stride = (size_t)params.m;
+            const size_t w_stride = (size_t)params.n;
+            device const float* xs_lane_ptr = x_scales + (size_t)(block_m + static_cast<int>(simd_lane));
+            device const float* ws_lane_ptr = w_scales + (size_t)(block_n + static_cast<int>(simd_lane));
+
+            for (uint g = 0u; g < params.num_blocks; ++g) {
+                const float xs_lane = *xs_lane_ptr;
+                const float ws_lo = ws_lane_ptr[0];
+                const float ws_hi = ws_lane_ptr[32];
+                xs_lane_ptr += x_stride;
+                ws_lane_ptr += w_stride;
+
+                const int k0 = static_cast<int>(g * static_cast<uint>(BLOCK_K));
+                auto sA = tA.template slice<BLOCK_K, SG_M>(k0, block_m);
+                auto sB = tB.template slice<BLOCK_K, SG_N>(k0, block_n);
+                op.run(sA, sB, cT);
+
+                nax_accum_32x64_canonical(acc, cT, xs_lane, ws_lo, ws_hi, r0, c0);
+            }
+
+            float4 b0 = float4(0.0f), b1 = float4(0.0f), b2 = float4(0.0f), b3 = float4(0.0f);
+            if (params.has_bias != 0u) {
+                device const float* bp = bias + (size_t)(block_n + static_cast<int>(c0));
+                b0 = load_scale_f4(bp);
+                b1 = load_scale_f4(bp + 16);
+                b2 = load_scale_f4(bp + 32);
+                b3 = load_scale_f4(bp + 48);
+            }
+            const size_t n_u = (size_t)params.n;
+            device float* out_r0 = out + (size_t)(block_m + static_cast<int>(r0)) * n_u + (size_t)(block_n + static_cast<int>(c0));
+            device float* out_r1 = out_r0 + 8u * n_u;
+            device float* out_r2 = out_r0 + 16u * n_u;
+            device float* out_r3 = out_r0 + 24u * n_u;
+            if ((params.n & 3u) == 0u) {
+                store_f4_aligned(out_r0,      float4(acc[ 0], acc[ 1], acc[ 2], acc[ 3]) + b0);
+                store_f4_aligned(out_r1,      float4(acc[ 4], acc[ 5], acc[ 6], acc[ 7]) + b0);
+                store_f4_aligned(out_r0 + 16, float4(acc[ 8], acc[ 9], acc[10], acc[11]) + b1);
+                store_f4_aligned(out_r1 + 16, float4(acc[12], acc[13], acc[14], acc[15]) + b1);
+                store_f4_aligned(out_r0 + 32, float4(acc[16], acc[17], acc[18], acc[19]) + b2);
+                store_f4_aligned(out_r1 + 32, float4(acc[20], acc[21], acc[22], acc[23]) + b2);
+                store_f4_aligned(out_r0 + 48, float4(acc[24], acc[25], acc[26], acc[27]) + b3);
+                store_f4_aligned(out_r1 + 48, float4(acc[28], acc[29], acc[30], acc[31]) + b3);
+                store_f4_aligned(out_r2,      float4(acc[32], acc[33], acc[34], acc[35]) + b0);
+                store_f4_aligned(out_r3,      float4(acc[36], acc[37], acc[38], acc[39]) + b0);
+                store_f4_aligned(out_r2 + 16, float4(acc[40], acc[41], acc[42], acc[43]) + b1);
+                store_f4_aligned(out_r3 + 16, float4(acc[44], acc[45], acc[46], acc[47]) + b1);
+                store_f4_aligned(out_r2 + 32, float4(acc[48], acc[49], acc[50], acc[51]) + b2);
+                store_f4_aligned(out_r3 + 32, float4(acc[52], acc[53], acc[54], acc[55]) + b2);
+                store_f4_aligned(out_r2 + 48, float4(acc[56], acc[57], acc[58], acc[59]) + b3);
+                store_f4_aligned(out_r3 + 48, float4(acc[60], acc[61], acc[62], acc[63]) + b3);
+            } else {
+                store_f4_unaligned(out_r0,      float4(acc[ 0], acc[ 1], acc[ 2], acc[ 3]) + b0);
+                store_f4_unaligned(out_r1,      float4(acc[ 4], acc[ 5], acc[ 6], acc[ 7]) + b0);
+                store_f4_unaligned(out_r0 + 16, float4(acc[ 8], acc[ 9], acc[10], acc[11]) + b1);
+                store_f4_unaligned(out_r1 + 16, float4(acc[12], acc[13], acc[14], acc[15]) + b1);
+                store_f4_unaligned(out_r0 + 32, float4(acc[16], acc[17], acc[18], acc[19]) + b2);
+                store_f4_unaligned(out_r1 + 32, float4(acc[20], acc[21], acc[22], acc[23]) + b2);
+                store_f4_unaligned(out_r0 + 48, float4(acc[24], acc[25], acc[26], acc[27]) + b3);
+                store_f4_unaligned(out_r1 + 48, float4(acc[28], acc[29], acc[30], acc[31]) + b3);
+                store_f4_unaligned(out_r2,      float4(acc[32], acc[33], acc[34], acc[35]) + b0);
+                store_f4_unaligned(out_r3,      float4(acc[36], acc[37], acc[38], acc[39]) + b0);
+                store_f4_unaligned(out_r2 + 16, float4(acc[40], acc[41], acc[42], acc[43]) + b1);
+                store_f4_unaligned(out_r3 + 16, float4(acc[44], acc[45], acc[46], acc[47]) + b1);
+                store_f4_unaligned(out_r2 + 32, float4(acc[48], acc[49], acc[50], acc[51]) + b2);
+                store_f4_unaligned(out_r3 + 32, float4(acc[52], acc[53], acc[54], acc[55]) + b2);
+                store_f4_unaligned(out_r2 + 48, float4(acc[56], acc[57], acc[58], acc[59]) + b3);
+                store_f4_unaligned(out_r3 + 48, float4(acc[60], acc[61], acc[62], acc[63]) + b3);
+            }
+            return;
+        }
+
         const uint16_t cap = cT.get_capacity();
         const uint16_t fast_cap = min(cap, MAX_COOP_CAP);
 
@@ -3655,6 +3808,77 @@ kernel void matmul_i8_w8a8_nax_b256_layouts_stacked4_f32(
         auto sA0 = tA.template slice<BLOCK_K, SG_M>(0, block_m);
         auto sB0 = tB.template slice<BLOCK_K, SG_N>(0, block_n);
         auto cT = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int32_t>();
+
+        if (nax_is_canonical_ct_layout<2, 4>(cT, simd_lane)) {
+            const ushort r0 = static_cast<ushort>(((simd_lane >> 1) & 3u) | ((simd_lane >> 2) & 4u));
+            const ushort c0 = static_cast<ushort>(((simd_lane & 1u) << 2) | (simd_lane & 8u));
+            const size_t x_stride = (size_t)params.m;
+            const size_t w_stride = (size_t)slice_n;
+            device const float* xs_lane_ptr = x_scales + (size_t)(block_m + static_cast<int>(simd_lane));
+            device const float* ws_lane_ptr = ws_slice + (size_t)simd_lane;
+
+            for (uint g = 0u; g < params.num_blocks; ++g) {
+                const float xs_lane = *xs_lane_ptr;
+                const float ws_lo = ws_lane_ptr[0];
+                const float ws_hi = ws_lane_ptr[32];
+                xs_lane_ptr += x_stride;
+                ws_lane_ptr += w_stride;
+
+                const int k0 = static_cast<int>(g * static_cast<uint>(BLOCK_K));
+                auto sA = tA.template slice<BLOCK_K, SG_M>(k0, block_m);
+                auto sB = tB.template slice<BLOCK_K, SG_N>(k0, block_n);
+                op.run(sA, sB, cT);
+
+                nax_accum_32x64_canonical(acc, cT, xs_lane, ws_lo, ws_hi, r0, c0);
+            }
+
+            device float* dst = (params.out_mode != 0u)
+                ? out0
+                : ((s_idx == 0u) ? out0 : ((s_idx == 1u) ? out1 : ((s_idx == 2u) ? out2 : out3)));
+            const uint dst_col_base = (params.out_mode != 0u) ? u_block_n : local_block_n;
+            const size_t dst_stride = (size_t)((params.out_mode != 0u) ? total_n : slice_n);
+            device float* out_r0 = dst + (size_t)(block_m + static_cast<int>(r0)) * dst_stride + (size_t)(dst_col_base + (uint)c0);
+            device float* out_r1 = out_r0 + 8u * dst_stride;
+            device float* out_r2 = out_r0 + 16u * dst_stride;
+            device float* out_r3 = out_r0 + 24u * dst_stride;
+            if ((dst_stride & 3u) == 0u && ((dst_col_base & 3u) == 0u)) {
+                store_f4_aligned(out_r0,      float4(acc[ 0], acc[ 1], acc[ 2], acc[ 3]));
+                store_f4_aligned(out_r1,      float4(acc[ 4], acc[ 5], acc[ 6], acc[ 7]));
+                store_f4_aligned(out_r0 + 16, float4(acc[ 8], acc[ 9], acc[10], acc[11]));
+                store_f4_aligned(out_r1 + 16, float4(acc[12], acc[13], acc[14], acc[15]));
+                store_f4_aligned(out_r0 + 32, float4(acc[16], acc[17], acc[18], acc[19]));
+                store_f4_aligned(out_r1 + 32, float4(acc[20], acc[21], acc[22], acc[23]));
+                store_f4_aligned(out_r0 + 48, float4(acc[24], acc[25], acc[26], acc[27]));
+                store_f4_aligned(out_r1 + 48, float4(acc[28], acc[29], acc[30], acc[31]));
+                store_f4_aligned(out_r2,      float4(acc[32], acc[33], acc[34], acc[35]));
+                store_f4_aligned(out_r3,      float4(acc[36], acc[37], acc[38], acc[39]));
+                store_f4_aligned(out_r2 + 16, float4(acc[40], acc[41], acc[42], acc[43]));
+                store_f4_aligned(out_r3 + 16, float4(acc[44], acc[45], acc[46], acc[47]));
+                store_f4_aligned(out_r2 + 32, float4(acc[48], acc[49], acc[50], acc[51]));
+                store_f4_aligned(out_r3 + 32, float4(acc[52], acc[53], acc[54], acc[55]));
+                store_f4_aligned(out_r2 + 48, float4(acc[56], acc[57], acc[58], acc[59]));
+                store_f4_aligned(out_r3 + 48, float4(acc[60], acc[61], acc[62], acc[63]));
+            } else {
+                store_f4_unaligned(out_r0,      float4(acc[ 0], acc[ 1], acc[ 2], acc[ 3]));
+                store_f4_unaligned(out_r1,      float4(acc[ 4], acc[ 5], acc[ 6], acc[ 7]));
+                store_f4_unaligned(out_r0 + 16, float4(acc[ 8], acc[ 9], acc[10], acc[11]));
+                store_f4_unaligned(out_r1 + 16, float4(acc[12], acc[13], acc[14], acc[15]));
+                store_f4_unaligned(out_r0 + 32, float4(acc[16], acc[17], acc[18], acc[19]));
+                store_f4_unaligned(out_r1 + 32, float4(acc[20], acc[21], acc[22], acc[23]));
+                store_f4_unaligned(out_r0 + 48, float4(acc[24], acc[25], acc[26], acc[27]));
+                store_f4_unaligned(out_r1 + 48, float4(acc[28], acc[29], acc[30], acc[31]));
+                store_f4_unaligned(out_r2,      float4(acc[32], acc[33], acc[34], acc[35]));
+                store_f4_unaligned(out_r3,      float4(acc[36], acc[37], acc[38], acc[39]));
+                store_f4_unaligned(out_r2 + 16, float4(acc[40], acc[41], acc[42], acc[43]));
+                store_f4_unaligned(out_r3 + 16, float4(acc[44], acc[45], acc[46], acc[47]));
+                store_f4_unaligned(out_r2 + 32, float4(acc[48], acc[49], acc[50], acc[51]));
+                store_f4_unaligned(out_r3 + 32, float4(acc[52], acc[53], acc[54], acc[55]));
+                store_f4_unaligned(out_r2 + 48, float4(acc[56], acc[57], acc[58], acc[59]));
+                store_f4_unaligned(out_r3 + 48, float4(acc[60], acc[61], acc[62], acc[63]));
+            }
+            return;
+        }
+
         const uint16_t cap = cT.get_capacity();
         const uint16_t fast_cap = min(cap, MAX_COOP_CAP);
 

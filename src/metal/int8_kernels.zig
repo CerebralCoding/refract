@@ -469,9 +469,10 @@ pub const Int8KernelLib = struct {
     /// (`M = 1` -> 1-token GEMV, `M = 2..8` -> register-tiled small-M GEMV, `M > 8` -> W8A8 NAX).
     /// Maximum `M` supported by the register-tiled pre-rotated HINT8 small-M GEMV kernels.
     pub const hint8_small_m_max: usize = 8;
-    /// Empirically optimal `M` cutoff on Apple10 NAX (`M = 1..4` -> register-tiled pre-rotated HINT8 at 510-589 GB/s;
-    /// `M >= 5` -> static-slice fused Narrow W8A8 NAX). Non-NAX hardware uses `hint8_small_m_max`.
-    pub const hint8_small_m_route_max: usize = 4;
+    /// Empirically optimal `M` cutoff on Apple10 NAX (`M = 1..2` -> register-tiled pre-rotated HINT8;
+    /// `M >= 3` -> static-slice fused Narrow W8A8 NAX, saving ~0.4-1.0 ms/step on Qwen4 M=3..4 verify).
+    /// Non-NAX hardware uses `hint8_small_m_max`.
+    pub const hint8_small_m_route_max: usize = 2;
 
     library: Library,
     matvec_i8_per_row_f32: Pipeline,
