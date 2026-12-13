@@ -13,8 +13,7 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 > Refract is an **experimental research inference engine** under active development and is **not production-ready**. CLI flags, HTTP/SSE serving endpoints, internal Zig/Metal APIs, and the `RFRT v1` binary checkpoint format may change without notice prior to `1.0`.
 >
 > - **Independent research implementation:** Refract has no official affiliation with, endorsement by, or compatibility certification from Fujitsu Limited, Qwen / Alibaba Cloud, or Apple, and makes no claim of patent clearance or compatibility with unpublished proprietary weights or conversion pipelines.
-> - **No bundled weights in git:** Model checkpoints (`.rfrt`) are never committed to this repository and live locally in gitignored `zig-out/models/`.
-> - **Honest quality & training-budget caveats:** Local single-machine `SmolPHOTON-{135M,360M,1.7B,3B}` distillations (`10.13M–84.60M` tokens) reach strong `2K–16K` NIAH recall (`45%–75%` `2K`, `35%` `16K` on `3B`) via Lightning-Indexer routing, but still trail dense 2T–11T-token teachers on general WikiText-2 PPL; `SmolVLM-PHOTON-256M/500M` are zero-shot multimodal grafts.
+> - **No bundled weights in git:** Model checkpoints (`.rfrt`) are never committed to this repository and live locally in gitignored `zig-out/models/` (pre-converted checkpoints are published on Hugging Face, starting with [CerebralCoding/Qwen4-35B-A3B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen4-35B-A3B-Refract-HINT8)).
 
 ## Requirements
 
@@ -47,26 +46,20 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `prefill_chunk = 
 | Context scaling `16K` (decode / prefill / spec) | **`137.6`** / **`6,271`** / **`310.4 tok/s`** | `127.5` / `5,811` / `160.7 tok/s` | **`+7.9%`** / **`+7.9%`** / **`+93.2%`** |
 | Load stability (`loadDrift`) | **`-0.2%`** (`steady`) | `+4.8%` (`steady`) | — |
 
-### 2. `Qwen3.8-27B` Pure 8-Bit `HINT8-PC` + Vision + `DFlash-2` (`llmprobe`, Apple M5 Max 128 GiB)
+### 2. `Qwen3.8-27B` Pure 8-Bit Showdown (`llmprobe`, Apple M5 Max 128 GiB)
 
-Single-file `RFRT v1` (`qwen38-hybrid-photon`) bundle (`26.90B` LM + `1.49B` coarse + Vision + `DFlash-2` / `MTP-1`) built via Streaming WSP Stage A (`46.0 s`, `639 MiB` peak GPU). Head-to-head `llmprobe` v2 comparison against `mlx-serve 26.12.2` (8-bit):
+Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`) comparing **Refract (`HINT8-PC` + embedded Vision + `DFlash-2` block-16 + SuffixDecoding cascade, `28.88 GiB` GPU weights, zero-blit ping-pong GDN verify & 32-row GQA NAX SDPA)** against **`mlx-serve 26.12.2` (8-bit + `DFlash-2`)**:
 
-- **Short-Prompt Decode (median):** **`252.2 tok/s`** vs `mlx-serve` `97.4 tok/s` (**`2.59×`**)
-- **Prefill Throughput:** **`1,463.7 tok/s`** (`10.4K` prompt) / **`1,567.5 tok/s`** (`6.9K` unseen) vs `mlx-serve` `1,193.0` / `1,201.5 tok/s` (**`+22.7%`** / **`+30.5%`**)
-- **Concurrent Batching (`2 / 4 / 6 / 8` streams agg.):** **`161.2 / 169.8 / 166.0 / 160.5 tok/s`** vs `mlx-serve` `98.3 / 95.7 / 67.4 / 74.8 tok/s` (**`1.64×–2.46×`**)
-- **Long-Context & Speculative Parity:** `100%` lossless greedy match across `none` / `suffix` / `mtp` / `external` / `dflash2` / `cascade`, with `6.4×` smaller `32K` and `11.0×` smaller `64K` KV state (`202 MiB` vs `2,232 MiB`).
-
-### 3. Hierarchical `SmolPHOTON` Scaling Matrix (`135M → 3B` & `SmolVLM-256M/500M`)
-
-Serialized live Apple M5 Max results (`RecGen` + `i8-nax16` + `kv-i8` + physical lower-encoder release, `0` lower-encoder decode dispatches); full breakdowns in [benchmarks/PERF_PASS.md](benchmarks/PERF_PASS.md), [benchmarks/VS_VANILLA.md](benchmarks/VS_VANILLA.md), [benchmarks/LONG_CONTEXT.md](benchmarks/LONG_CONTEXT.md), [benchmarks/SMOLLM3_3B.md](benchmarks/SMOLLM3_3B.md), and [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md):
-
-| Model (`zig-out/models/`, `is_synthetic_fixture=false`) | Total Params (`RecGen` Res.) | Distill Tokens | `val_ppl_512` `K=4` (Teacher) | Distant Needle Recall (`K=4`) | Live M5 Max `i8-nax16` Decode (`short` / `2K+` `K=4`) | Post-Release GPU |
-|---|---:|---:|---:|---|---|---:|
-| **`SmolPHOTON-135M`** (`28L` U-Net) | `165.6M` (`133.8M`) | `84.60M` | `35.379` (`14.7`) | `45%` `2K` / `25%` `4K` / `75%` `2K` Multi | **`1,881`** / **`1,624`** tok/s (`19.2K` `c=32` `8K`) | `214–219 MB` |
-| **`SmolPHOTON-360M`** (`32L` zero-drop) | `428.4M` (`338.0M`) | `23.52M` | `34.387` (`11.7`) | `65%` `2K` / `40%` `4K` / `75%` `2K` Multi | **`1,146`** / **`1,025`** tok/s (`12.7K` `c=32` `8K`) | `466–475 MB` |
-| **`SmolPHOTON-1.7B`** (`24L` zero-drop) | `1,871.3M` (`1,443.5M`) | `27.42M` | `25.533` (`8.4`) | `75%` `2K` / `20%` `4K` / `81.3%` `2K` Multi | **`566`** / **`543`** tok/s (`24.6×` vs Vanilla `c=16` `8K`) | `1,696–1,806 MB` |
-| **`SmolPHOTON-3B`** (`36L` `SmolLM3`, `64K`) | `3,437.5M` (`2,668.8M`) | `10.13M` | `43.514` (`9.9`) | `65%` `2K` / `45%` `4K` / `40%` `8K` / `35%` `16K` | **`285`** / **`262`** tok/s (`9.0×` at `32K`, `21.5×` `c=16`) | `3,314–3,353 MB` |
-| **`SmolVLM-PHOTON-256M` / `500M`** | `259.3M` / `526.9M` | Zero-shot graft | — | `64×` patch-to-KV compression | `22.2 ms` SigLIP, **`1,122`** / **`1,022`** tok/s (`500M`) | `224` / `465 MB` |
+| Metric | Refract (`HINT8-PC` + `DFlash-2` cascade) | `mlx-serve` (`8-bit` + `DFlash-2`) | Delta |
+|---|---:|---:|---:|
+| Short-prompt decode (median) | **`252.2 tok/s`** | `97.4 tok/s` | **`2.59×` faster** |
+| Short-prompt TTFT (median) | **`141 ms`** | `197 ms` | **`1.40×` faster** |
+| Prefill (`10.4K` prompt, median) | **`1,463.7 tok/s`** | `1,193.0 tok/s` | **`+22.7%`** |
+| Unseen prefill (`6.9K` prompt, median) | **`1,567.5 tok/s`** | `1,201.5 tok/s` | **`+30.5%`** |
+| Speculative decode (predictable / novel) | **`229.7`** / **`233.0 tok/s`** | `185.1` / `63.1 tok/s` | **`1.24×`** / **`3.69×`** |
+| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`77 ms`** (`94.3×`) / **`231 ms`** (`31.8×`) | `106 ms` / `313 ms` | **`1.38×`** / **`1.35×`** |
+| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`161.2`** / **`169.8`** / **`166.0`** / **`160.5 tok/s`** | `98.3` / `95.7` / `67.4` / `74.8 tok/s` | **`1.64×–2.46×`** |
+| Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,869`** / **`1,628`** / **`1,540`** / **`1,296 tok/s`** | `1,067` / `1,253` / `1,187` / `1,141 tok/s` | **`1.14×–1.75×`** |
 
 ## Build, Test & Standalone CLI
 
@@ -119,16 +112,9 @@ zig build test --summary all
   --tokenizer /path/to/tokenizer.json \
   --prompt "Write a Zig ring buffer:" --draft-mode cascade --stats
 
-# Inspect, verify parity, generate, or chat with dense/multimodal PHOTON checkpoints
-./zig-out/bin/refract inspect --model zig-out/models/smolphoton-1.7b.rfrt
-./zig-out/bin/refract generate \
-  --model zig-out/models/smolphoton-1.7b.rfrt \
-  --tokenizer zig-out/hf-cache/SmolLM2-1.7B/tokenizer.json \
-  --prompt "The history of science is" --max-tokens 64 --stats
-./zig-out/bin/refract chat \
-  --model zig-out/models/smolphoton-3b.rfrt \
-  --tokenizer zig-out/hf-cache/SmolLM3-3B/tokenizer.json \
-  --demo-tools --max-tokens 96
+# Inspect any RFRT v1 checkpoint (header metadata, tensor count, SHA-256 validation)
+./zig-out/bin/refract inspect --model zig-out/models/qwen4-35b-a3b-hint8.rfrt
+./zig-out/bin/refract inspect --model zig-out/models/qwen38-27b-hint8.rfrt
 ```
 
 ## Repository Layout
