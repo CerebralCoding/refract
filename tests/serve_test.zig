@@ -1411,50 +1411,68 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
     const q4b = serve.q4_backend;
     const qwen38 = refract.qwen38;
 
-    // 1. Ex-ante confidence & MoE-cost-aware K* selection (`selectOptimalVerifyK` with sunk `DRAFT_STEP_OVERHEAD_MS`)
+    // 1. Ex-ante confidence & MoE-cost-aware K* selection (`selectOptimalVerifyK` / `selectOptimalVerifyKForContext`)
     try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{}));
     try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ 0.20, 0.20, 0.20, 0.20 }));
     try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ 0.25, 0.20, 0.20 }));
     try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ std.math.nan(f32), 0.99 }));
-    // With sunk T_draft in denominator, p_0=0.34 beats M=1 early-exit instead of over-truncating!
-    try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(&.{ 0.34, 0.20, 0.20 }));
+    // With sunk T_draft=2.15 and true W2 M=1/M=2 (8.74/11.64 ms), p_0=0.30 beats M=1 early-exit!
+    try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(&.{ 0.30, 0.20, 0.20 }));
     try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(&.{ 0.50, 0.20, 0.20, 0.20 }));
+    // True W2 M=2->M=3 jump (+3.36 ms) keeps medium-low 2-slot confidence on fast M=2 instead of over-verifying M=3!
+    try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(&.{ 0.60, 0.40, 0.10 }));
     try testing.expectEqual(@as(usize, 2), q4b.selectOptimalVerifyK(&.{ 0.95, 0.95, 0.15, 0.10, 0.10 }));
     // Medium-confidence long-context profile verifies K >= 3 instead of truncating at K=2
     try testing.expect(q4b.selectOptimalVerifyK(&.{ 0.70, 0.68, 0.65, 0.63, 0.63, 0.61, 0.60 }) >= 3);
+    try testing.expect(q4b.selectOptimalVerifyKForContext(&.{ 0.70, 0.68, 0.65, 0.63, 0.63, 0.61, 0.60 }, 16384) >=
+        q4b.selectOptimalVerifyKForContext(&.{ 0.70, 0.68, 0.65, 0.63, 0.63, 0.61, 0.60 }, 0));
     try testing.expectEqual(@as(usize, 7), q4b.selectOptimalVerifyK(&.{ 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95 }));
     try testing.expectEqual(@as(usize, 4), q4b.selectOptimalVerifyK(&.{ 0.99, 0.99, 0.99, 0.99 }));
 
-    // 2. Confidence-aware `DFlash2VerifyKController` keeps GEMV-tier floor=4 and ramps 4 -> 7 in 1 step
+    // 2. Full-lookahead `DFlash2VerifyKController` (`DRAFT_LIMIT_FLOOR=7`) + strict consecutive K*=0 novel-streak skip
     {
         var ctrl = q4b.DFlash2VerifyKController{};
-        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
-        ctrl.recordEarlyExit(7);
-        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
-        // Resuming predictable tokens ramps 4 -> 7 in a single verified step
-        ctrl.recordVerifiedStep(4, 4, 4, 7);
         try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
-        // Single hard token cools gently (7 -> 6 -> 5 -> 4) instead of collapsing lookahead
+        try testing.expect(!ctrl.shouldSkipDraft());
+        // Single K*=0 early-exit keeps full lookahead and does NOT skip yet
         ctrl.recordEarlyExit(7);
-        try testing.expectEqual(@as(usize, 6), ctrl.draftLimit(7));
-        ctrl.recordVerifiedStep(6, 2, 0, 7);
-        try testing.expectEqual(@as(usize, 5), ctrl.draftLimit(7));
-        ctrl.recordVerifiedStep(5, 2, 0, 7);
-        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
-        // Truncated K* >= 2 all-accepted still ramps back to 7 cleanly
-        ctrl.recordVerifiedStep(4, 2, 2, 7);
         try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
+        try testing.expect(!ctrl.shouldSkipDraft());
+        // Second consecutive K*=0 early-exit arms exactly 1 pure-M=1 skip step
+        ctrl.recordEarlyExit(7);
+        try testing.expect(ctrl.shouldSkipDraft());
+        try testing.expect(!ctrl.shouldSkipDraft());
+        // Any verified step (even accepted=0) immediately resets the hard-novel skip streak
+        ctrl.recordVerifiedStep(7, 1, 0, 7);
+        try testing.expect(!ctrl.shouldSkipDraft());
+        ctrl.recordEarlyExit(7);
+        try testing.expect(!ctrl.shouldSkipDraft());
+        ctrl.recordVerifiedStep(7, 4, 4, 7);
+        try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
+        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(4));
         try testing.expectEqual(@as(usize, 2), ctrl.draftLimit(2));
         try testing.expectEqual(@as(usize, 1), ctrl.draftLimit(1));
         try testing.expectEqual(@as(usize, 0), ctrl.draftLimit(0));
 
-        // Periodic M=2 probe after EARLY_EXIT_PROBE_INTERVAL consecutive K*=0 early-exits
+        // Periodic M=2 probe after EARLY_EXIT_PROBE_INTERVAL consecutive unprobed steps (even with draft skips!)
         var probe_ctrl = q4b.DFlash2VerifyKController{};
         const low_p = [_]f32{ 0.12, 0.12 };
-        for (0..q4b.DFlash2VerifyKController.EARLY_EXIT_PROBE_INTERVAL) |_| {
-            try testing.expectEqual(@as(usize, 0), probe_ctrl.resolveVerifyK(&low_p, 2));
+        var skipped_steps: usize = 0;
+        var probed_k: usize = 0;
+        for (0..q4b.DFlash2VerifyKController.EARLY_EXIT_PROBE_INTERVAL + 1) |_| {
+            if (probe_ctrl.shouldSkipDraft()) {
+                skipped_steps += 1;
+                continue;
+            }
+            const k = probe_ctrl.resolveVerifyK(&low_p, 2);
+            if (k == 0) {
+                probe_ctrl.recordEarlyExit(2);
+            } else {
+                probed_k = k;
+            }
         }
-        try testing.expectEqual(@as(usize, 1), probe_ctrl.resolveVerifyK(&low_p, 2));
+        try testing.expectEqual(@as(usize, 1), skipped_steps);
+        try testing.expectEqual(@as(usize, 1), probed_k);
         try testing.expectEqual(@as(usize, 0), probe_ctrl.resolveVerifyK(&low_p, 2));
     }
 
@@ -1696,6 +1714,31 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
         try testing.expectEqualSlices(u32, ref_out.slice(), fused_out.slice());
         for (fused_out.slotProbs(), 0..) |p, j| {
             try testing.expect(@abs(p - ref_out.slot_probs[j]) < 1e-4);
+        }
+
+        // 8. Deferred tap stashing (`stashTargetContextGpu` + overlapped `ingestAndDraftStepWithLimit`)
+        //    preserves exact chronological order and matches sequential `ingestTargetContextGpu` bit-for-bit!
+        const row_bytes: u64 = @intCast(df_cfg.fcInDim() * @sizeOf(f32));
+        try df_sess_ref.ingestTargetContextGpu(metal.BufferSlice.whole(&tap_buf), 3, false);
+        const ref_stash_out = try df_sess_ref.draftStepWithLimit(13, target_shared, null, null, 7);
+
+        try df_sess.stashTargetContextGpu(metal.BufferSlice.at(&tap_buf, 0), 1);
+        try df_sess.stashTargetContextGpu(metal.BufferSlice.at(&tap_buf, row_bytes), 1);
+        try testing.expectEqual(@as(usize, 2), df_sess.stashed_tap_count);
+        const stashed_out = try df_sess.ingestAndDraftStepWithLimit(
+            metal.BufferSlice.at(&tap_buf, 2 * row_bytes),
+            1,
+            13,
+            target_shared,
+            null,
+            null,
+            7,
+        );
+        try testing.expectEqual(@as(usize, 0), df_sess.stashed_tap_count);
+        try testing.expectEqual(df_sess_ref.ctx_len, df_sess.ctx_len);
+        try testing.expectEqualSlices(u32, ref_stash_out.slice(), stashed_out.slice());
+        for (stashed_out.slotProbs(), 0..) |p, j| {
+            try testing.expect(@abs(p - ref_stash_out.slot_probs[j]) < 1e-5);
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);

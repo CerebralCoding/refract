@@ -3448,6 +3448,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 const avail_ctx = sess.scfg.max_seq - sess.pos - 1;
                 const max_k = @min(@min(remain, avail_ctx), sess.scfg.max_verify_tokens - 1);
                 if (max_k == 0) {
+                    if (df.stashed_tap_count > 0) try df.flushStashedTargetContextGpu();
                     if (pending_df_ingest_n > 0) {
                         const tr = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
                         try df.ingestTargetContextGpu(tr, pending_df_ingest_n, false);
@@ -3473,6 +3474,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                         @memcpy(draft_buf[0..prop.len], prop.slice());
                         draft_len = prop.len;
                         used_suffix = true;
+                        if (df.stashed_tap_count > 0) try df.flushStashedTargetContextGpu();
                         if (pending_df_ingest_n > 0) {
                             const tr = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
                             try df.ingestTargetContextGpu(tr, pending_df_ingest_n, false);
@@ -3481,26 +3483,37 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                     }
                 }
                 if (draft_len == 0) {
-                    const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
-                    const eff_dl = if (opts.draft_k_explicit) k_cap else df_k_ctrl.draftLimit(k_cap);
-                    df_eff_dl = eff_dl;
-                    const df_res = if (pending_df_ingest_n > 0) blk: {
-                        const tr = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-                        const r = try df.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, target_shared, null, null, eff_dl);
-                        pending_df_ingest_n = 0;
-                        break :blk r;
-                    } else try df.draftStepWithLimit(cur_tok, target_shared, null, null, eff_dl);
-
-                    const avail_df = @min(df_res.len, eff_dl);
-                    const k_eff = if (opts.draft_k_explicit)
-                        avail_df
-                    else
-                        df_k_ctrl.resolveVerifyK(df_res.slot_probs[0..avail_df], avail_df);
-                    draft_len = k_eff;
-                    if (draft_len > 0) {
-                        @memcpy(draft_buf[0..draft_len], df_res.slice()[0..draft_len]);
+                    if (!opts.draft_k_explicit and df_k_ctrl.shouldSkipDraft()) {
+                        if (pending_df_ingest_n > 0) {
+                            const tr = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                            try df.stashTargetContextGpu(tr, pending_df_ingest_n);
+                            pending_df_ingest_n = 0;
+                        }
                     } else {
-                        df_k_ctrl.recordEarlyExit(k_cap);
+                        const k_cap = if (opts.draft_k_explicit) @min(max_k, opts.draft_k) else max_k;
+                        const eff_dl = if (opts.draft_k_explicit) k_cap else df_k_ctrl.draftLimit(k_cap);
+                        df_eff_dl = eff_dl;
+                        const df_res = if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) blk: {
+                            const tr = if (pending_df_ingest_n > 0)
+                                (sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
+                            else
+                                metal.BufferSlice.whole(&df.ctx_taps_buf);
+                            const r = try df.ingestAndDraftStepWithLimit(tr, pending_df_ingest_n, cur_tok, target_shared, null, null, eff_dl);
+                            pending_df_ingest_n = 0;
+                            break :blk r;
+                        } else try df.draftStepWithLimit(cur_tok, target_shared, null, null, eff_dl);
+
+                        const avail_df = @min(df_res.len, eff_dl);
+                        const k_eff = if (opts.draft_k_explicit)
+                            avail_df
+                        else
+                            df_k_ctrl.resolveVerifyKForContext(df_res.slot_probs[0..avail_df], avail_df, sess.pos);
+                        draft_len = k_eff;
+                        if (draft_len > 0) {
+                            @memcpy(draft_buf[0..draft_len], df_res.slice()[0..draft_len]);
+                        } else {
+                            df_k_ctrl.recordEarlyExit(k_cap);
+                        }
                     }
                 }
                 spec_draft_ns += metal.profiler.hostTimeNs() -| t_d0;

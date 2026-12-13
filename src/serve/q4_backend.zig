@@ -33,23 +33,29 @@ pub const Qwen4ServeConfig = struct {
     use_wy64_prefill: bool = true,
 };
 
-/// Measured Apple M5 Max pure-8-bit (`HINT8-B256`) Qwen4-35B-A3B post-W8A8-NAX verify step
-/// latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..7`).
-pub const VERIFY_STEP_TIME_MS = [8]f64{ 9.5, 12.8, 15.0, 16.9, 18.5, 19.8, 21.0, 22.1 };
+/// Measured Apple M5 Max pure-8-bit (`HINT8-B256`) Qwen4-35B-A3B post-Wave-2 (Metal 4 +
+/// fused FWHT + W8A8 NAX) short-context verify step latencies (ms) indexed by `M - 1`
+/// (`M = 1 + k` for `k in 0..7`).
+pub const VERIFY_STEP_TIME_MS = [8]f64{ 8.74, 11.64, 15.00, 16.60, 17.81, 19.34, 20.42, 21.40 };
 
-/// Sunk DFlash-2 draft step overhead (ms) already paid before `selectOptimalVerifyK` runs.
+/// Sunk post-Wave-3A fused DFlash-2 draft step overhead (ms) already paid before
+/// `selectOptimalVerifyK` runs (`ingestAndDraft` ~2.12 ms + ~0.03 ms selector).
 /// Must be included in the denominator `(1 + E[A(k)]) / (DRAFT_STEP_OVERHEAD_MS + T_verify(1 + k))`
 /// so `k = 0` early-exit (`M = 1`) does not look artificially cheap and over-truncate `K*`.
-pub const DRAFT_STEP_OVERHEAD_MS: f64 = 2.0;
+pub const DRAFT_STEP_OVERHEAD_MS: f64 = 2.15;
 
-/// Ex-ante confidence- and MoE-cost-aware optimal verify width `K* in 0..min(slot_probs.len, 7)`.
-/// Maximizes expected token throughput `(1.0 + E[A(k)]) / (DRAFT_STEP_OVERHEAD_MS + T_hat(1 + k))`
-/// where `E[A(k)] = sum_{i=0..k-1} prod_{t=0..i} slot_probs[t]`, returning `0` for fast `M=1`
-/// early-exit when verifying even 1 draft token has lower expected throughput than `decodeStep`.
-pub fn selectOptimalVerifyK(slot_probs: []const f32) usize {
+/// Measured linear QSA KV-scan verify latency slope per 1024 context tokens on M5 Max
+/// (`+0.85 ms` across `M = 1..8` from `ctx = 64` to `ctx = 16384`), capped at `+4.0 ms`.
+pub const VERIFY_CTX_COST_MS_PER_1K: f64 = 0.052;
+
+/// Ex-ante confidence- and MoE-cost-aware optimal verify width `K* in 0..min(slot_probs.len, 7)`
+/// adjusted for live context length `ctx_len`.
+pub fn selectOptimalVerifyKForContext(slot_probs: []const f32, ctx_len: usize) usize {
     const max_k = @min(slot_probs.len, VERIFY_STEP_TIME_MS.len - 1);
+    const ctx_extra_ms: f64 = @min(4.0, (@as(f64, @floatFromInt(ctx_len)) / 1024.0) * VERIFY_CTX_COST_MS_PER_1K);
+    const base_overhead = DRAFT_STEP_OVERHEAD_MS + ctx_extra_ms;
     var best_k: usize = 0;
-    var best_rate: f64 = 1.0 / (DRAFT_STEP_OVERHEAD_MS + VERIFY_STEP_TIME_MS[0]);
+    var best_rate: f64 = 1.0 / (base_overhead + VERIFY_STEP_TIME_MS[0]);
 
     var cum_accept: f64 = 0.0;
     var prefix_prob: f64 = 1.0;
@@ -59,13 +65,21 @@ pub fn selectOptimalVerifyK(slot_probs: []const f32) usize {
         prefix_prob *= p;
         cum_accept += prefix_prob;
         const k = i + 1;
-        const rate = (1.0 + cum_accept) / (DRAFT_STEP_OVERHEAD_MS + VERIFY_STEP_TIME_MS[k]);
+        const rate = (1.0 + cum_accept) / (base_overhead + VERIFY_STEP_TIME_MS[k]);
         if (rate > best_rate) {
             best_rate = rate;
             best_k = k;
         }
     }
     return best_k;
+}
+
+/// Ex-ante confidence- and MoE-cost-aware optimal verify width `K* in 0..min(slot_probs.len, 7)`.
+/// Maximizes expected token throughput `(1.0 + E[A(k)]) / (DRAFT_STEP_OVERHEAD_MS + T_hat(1 + k))`
+/// where `E[A(k)] = sum_{i=0..k-1} prod_{t=0..i} slot_probs[t]`, returning `0` for fast `M=1`
+/// early-exit when verifying even 1 draft token has lower expected throughput than `decodeStep`.
+pub fn selectOptimalVerifyK(slot_probs: []const f32) usize {
+    return selectOptimalVerifyKForContext(slot_probs, 0);
 }
 
 /// Computes the next chunk size to split `remaining` tokens into `ceil(remaining / max_chunk)`
@@ -153,11 +167,28 @@ pub fn computeTailSplitOffset(
 /// savings) and fast `+3` ramping (`4 -> 7` in 1 step), paired with ex-ante confidence truncation.
 pub const DFlash2VerifyKController = struct {
     pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
-    pub const DRAFT_LIMIT_FLOOR: usize = 4;
+    pub const DRAFT_LIMIT_FLOOR: usize = 7;
+    pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 2;
+    pub const NOVEL_SKIP_STEPS: usize = 1;
 
     cur_k: usize = 4,
     consecutive_zeros: usize = 0,
     early_exit_streak: usize = 0,
+    novel_miss_streak: usize = 0,
+    skip_draft_remaining: usize = 0,
+
+    /// Consumes one deferred `M=1` skip slot during sustained hard-novel streaks so we pay only
+    /// `~8.8 ms` (`113+ tok/s`) instead of `~10.9 ms` (`92 tok/s`), keeping DFlash-2 synced via tap stash.
+    /// Respects `EARLY_EXIT_PROBE_INTERVAL` so periodic `K=1` calibration probes are never starved.
+    pub fn shouldSkipDraft(self: *DFlash2VerifyKController) bool {
+        if (self.skip_draft_remaining > 0 and self.early_exit_streak < EARLY_EXIT_PROBE_INTERVAL) {
+            self.skip_draft_remaining -= 1;
+            self.early_exit_streak += 1;
+            return true;
+        }
+        self.skip_draft_remaining = 0;
+        return false;
+    }
 
     pub fn currentK(self: DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
@@ -165,21 +196,21 @@ pub const DFlash2VerifyKController = struct {
     }
 
     /// Active `lm_head` + `TopK` draft row limit (`eff_dl`) for DFlash-2, keeping a floor of
-    /// `min(max_k, DRAFT_LIMIT_FLOOR)` (`4`) so `selectOptimalVerifyK` always has full GEMV-tier
-    /// lookahead and never starves long-context or bursty predictable streams.
+    /// `min(max_k, DRAFT_LIMIT_FLOOR)` (`7`) so `selectOptimalVerifyKForContext` always has full
+    /// lookahead and never truncates bursts on predictable, code, or long-context streams.
     pub fn draftLimit(self: DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
         const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
         return @min(max_k, @max(floor, self.cur_k));
     }
 
-    /// Combines ex-ante confidence `K* = selectOptimalVerifyK(slot_probs)` with a bounded
-    /// periodic `K = 1` (`M = 2` ping-pong) probe after `EARLY_EXIT_PROBE_INTERVAL` consecutive
-    /// `K* == 0` early-exits so miscalibrated/high-temperature regimes never stall at `K = 0`.
-    pub fn resolveVerifyK(self: *DFlash2VerifyKController, slot_probs: []const f32, max_k: usize) usize {
+    /// Combines ex-ante confidence `K* = selectOptimalVerifyKForContext(slot_probs, ctx_len)` with a
+    /// bounded periodic `K = 1` (`M = 2` ping-pong) probe after `EARLY_EXIT_PROBE_INTERVAL`
+    /// consecutive `K* == 0` early-exits so miscalibrated/high-temperature regimes never stall at `K = 0`.
+    pub fn resolveVerifyKForContext(self: *DFlash2VerifyKController, slot_probs: []const f32, max_k: usize, ctx_len: usize) usize {
         const avail = @min(slot_probs.len, max_k);
         if (avail == 0) return 0;
-        const k_star = @min(avail, selectOptimalVerifyK(slot_probs[0..avail]));
+        const k_star = @min(avail, selectOptimalVerifyKForContext(slot_probs[0..avail], ctx_len));
         if (k_star > 0) {
             self.early_exit_streak = 0;
             return k_star;
@@ -192,9 +223,18 @@ pub const DFlash2VerifyKController = struct {
         return 0;
     }
 
+    pub fn resolveVerifyK(self: *DFlash2VerifyKController, slot_probs: []const f32, max_k: usize) usize {
+        return self.resolveVerifyKForContext(slot_probs, max_k, 0);
+    }
+
     pub fn recordEarlyExit(self: *DFlash2VerifyKController, max_k: usize) void {
         if (max_k == 0) return;
         self.consecutive_zeros += 1;
+        self.novel_miss_streak += 1;
+        if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
+            self.skip_draft_remaining = NOVEL_SKIP_STEPS;
+            self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
+        }
         const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
         self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
@@ -212,6 +252,8 @@ pub const DFlash2VerifyKController = struct {
             self.recordEarlyExit(max_k);
             return;
         }
+        self.novel_miss_streak = 0;
+        self.skip_draft_remaining = 0;
         const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
         if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
@@ -1270,16 +1312,23 @@ pub const Qwen4ServeEngine = struct {
             null;
         var df_k_ctrl = DFlash2VerifyKController{};
         var pending_df_ingest_n: usize = 0;
-        // Declared after `defer sess.setHiddenTapLayers(&.{})` so LIFO flushes pending taps
+        // Declared after `defer sess.setHiddenTapLayers(&.{})` so LIFO flushes pending/stashed taps
         // into DFlash-2 before disabling taps — keeping `df.ctx_len == active_tokens.items.len`!
-        defer if (pending_df_ingest_n > 0) {
+        defer if (keep_dflash2_synced) {
             if (df_opt) |df| {
-                if (sess.tappedHiddenRange(pending_df_ingest_n)) |tap_range| {
-                    df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false) catch {
+                if (df.stashed_tap_count > 0) {
+                    df.flushStashedTargetContextGpu() catch {
                         if (!is_guest) self.dflash2_synced = false;
                     };
-                } else {
-                    if (!is_guest) self.dflash2_synced = false;
+                }
+                if (pending_df_ingest_n > 0) {
+                    if (sess.tappedHiddenRange(pending_df_ingest_n)) |tap_range| {
+                        df.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false) catch {
+                            if (!is_guest) self.dflash2_synced = false;
+                        };
+                    } else {
+                        if (!is_guest) self.dflash2_synced = false;
+                    }
                 }
             }
             pending_df_ingest_n = 0;
@@ -1300,10 +1349,13 @@ pub const Qwen4ServeEngine = struct {
                 if (in_think and think_tokens_emitted >= tb.max_thinking_tokens and tb.close_tokens.len > 0) {
                     in_think = false;
                     think_forced_close = true;
-                    if (keep_dflash2_synced and pending_df_ingest_n > 0) {
-                        const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-                        try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
-                        pending_df_ingest_n = 0;
+                    if (keep_dflash2_synced) {
+                        if (df_opt.?.stashed_tap_count > 0) try df_opt.?.flushStashedTargetContextGpu();
+                        if (pending_df_ingest_n > 0) {
+                            const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                            try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                            pending_df_ingest_n = 0;
+                        }
                     }
                     _ = try sess.decodeStep(next_tok);
                     if (keep_dflash2_synced) {
@@ -1370,11 +1422,14 @@ pub const Qwen4ServeEngine = struct {
                         @memcpy(draft_buf[0..sl.len], sl);
                         draft_len = sl.len;
                         used_suffix = true;
-                        // Flush deferred DFlash-2 taps before `verifyDraftTokens` overwrites `tap_hidden_buf`!
-                        if (keep_dflash2_synced and pending_df_ingest_n > 0) {
-                            const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-                            try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
-                            pending_df_ingest_n = 0;
+                        // Flush deferred/stashed DFlash-2 taps before `verifyDraftTokens` overwrites `tap_hidden_buf`!
+                        if (keep_dflash2_synced) {
+                            if (df_opt.?.stashed_tap_count > 0) try df_opt.?.flushStashedTargetContextGpu();
+                            if (pending_df_ingest_n > 0) {
+                                const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                                try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                                pending_df_ingest_n = 0;
+                            }
                         }
                     }
                 }
@@ -1382,50 +1437,62 @@ pub const Qwen4ServeEngine = struct {
                 // 2. Tier-2 DFlash-2-Agent (fused post-verify tap ingest + dynamic `eff_dl` lm_head + ex-ante K* truncation!)
                 if (draft_len == 0 and can_use_dflash2) {
                     const df = df_opt.?;
-                    const greedy = req.sampling.mode == .greedy;
-                    const k_cap = @min(max_k, @max(@as(usize, 1), self.config.draft_k));
-                    const eff_dl = df_k_ctrl.draftLimit(k_cap);
-                    df_eff_dl = eff_dl;
-                    if (pending_df_ingest_n > 0) {
-                        const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-                        const df_ctx_before = df.ctx_len;
-                        errdefer if (df.ctx_len != df_ctx_before) {
+                    if (df_k_ctrl.shouldSkipDraft()) {
+                        // Sustained hard-novel streak: stash pending tap (40 KB GPU blit) and run pure M=1 (~8.8 ms)!
+                        if (pending_df_ingest_n > 0) {
+                            const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                            try df.stashTargetContextGpu(tap_range, pending_df_ingest_n);
                             pending_df_ingest_n = 0;
-                        };
-                        step_df_res = try df.ingestAndDraftStepWithLimit(
-                            tap_range,
-                            pending_df_ingest_n,
-                            next_tok,
-                            target_shared.?,
-                            if (greedy) null else req.sampling,
-                            if (greedy) null else &sampler.rng,
-                            eff_dl,
-                        );
-                        pending_df_ingest_n = 0;
-                    } else {
-                        step_df_res = try df.draftStepWithLimit(
-                            next_tok,
-                            target_shared.?,
-                            if (greedy) null else req.sampling,
-                            if (greedy) null else &sampler.rng,
-                            eff_dl,
-                        );
-                    }
-                    const avail_df = @min(step_df_res.len, eff_dl);
-                    draft_len = df_k_ctrl.resolveVerifyK(step_df_res.slot_probs[0..avail_df], avail_df);
-                    if (draft_len > 0) {
-                        @memcpy(draft_buf[0..draft_len], step_df_res.slice()[0..draft_len]);
-                        used_dflash2 = true;
-                        if (!greedy and step_df_res.top_k > 0) {
-                            for (0..draft_len) |j| {
-                                df_sparse_dists[j] = .{
-                                    .ids = step_df_res.topk_ids[j][0..step_df_res.top_k],
-                                    .probs = step_df_res.topk_probs[j][0..step_df_res.top_k],
-                                };
-                            }
                         }
                     } else {
-                        df_k_ctrl.recordEarlyExit(k_cap);
+                        const greedy = req.sampling.mode == .greedy;
+                        const k_cap = @min(max_k, @max(@as(usize, 1), self.config.draft_k));
+                        const eff_dl = df_k_ctrl.draftLimit(k_cap);
+                        df_eff_dl = eff_dl;
+                        if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) {
+                            const tap_range = if (pending_df_ingest_n > 0)
+                                (sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
+                            else
+                                metal.BufferSlice.whole(&df.ctx_taps_buf);
+                            const df_ctx_before = df.ctx_len;
+                            errdefer if (df.ctx_len != df_ctx_before) {
+                                pending_df_ingest_n = 0;
+                            };
+                            step_df_res = try df.ingestAndDraftStepWithLimit(
+                                tap_range,
+                                pending_df_ingest_n,
+                                next_tok,
+                                target_shared.?,
+                                if (greedy) null else req.sampling,
+                                if (greedy) null else &sampler.rng,
+                                eff_dl,
+                            );
+                            pending_df_ingest_n = 0;
+                        } else {
+                            step_df_res = try df.draftStepWithLimit(
+                                next_tok,
+                                target_shared.?,
+                                if (greedy) null else req.sampling,
+                                if (greedy) null else &sampler.rng,
+                                eff_dl,
+                            );
+                        }
+                        const avail_df = @min(step_df_res.len, eff_dl);
+                        draft_len = df_k_ctrl.resolveVerifyKForContext(step_df_res.slot_probs[0..avail_df], avail_df, sess.pos);
+                        if (draft_len > 0) {
+                            @memcpy(draft_buf[0..draft_len], step_df_res.slice()[0..draft_len]);
+                            used_dflash2 = true;
+                            if (!greedy and step_df_res.top_k > 0) {
+                                for (0..draft_len) |j| {
+                                    df_sparse_dists[j] = .{
+                                        .ids = step_df_res.topk_ids[j][0..step_df_res.top_k],
+                                        .probs = step_df_res.topk_probs[j][0..step_df_res.top_k],
+                                    };
+                                }
+                            }
+                        } else {
+                            df_k_ctrl.recordEarlyExit(k_cap);
+                        }
                     }
                 }
 
@@ -1621,8 +1688,9 @@ pub const Qwen4ServeEngine = struct {
                 }
             }
 
-            // Flush any deferred DFlash-2 taps before M=1 fallback
+            // Flush any deferred DFlash-2 taps before non-speculative M=1 fallback
             if (keep_dflash2_synced and pending_df_ingest_n > 0) {
+                if (df_opt.?.stashed_tap_count > 0) try df_opt.?.flushStashedTargetContextGpu();
                 const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
                 try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
                 pending_df_ingest_n = 0;
@@ -1678,12 +1746,17 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
-        // Explicitly flush any deferred DFlash-2 taps BEFORE saving the decode-end checkpoint
+        // Explicitly flush any stashed + deferred DFlash-2 taps BEFORE saving the decode-end checkpoint
         // (keeping the `defer` above as an error-only fallback!).
-        if (keep_dflash2_synced and pending_df_ingest_n > 0) {
-            const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-            try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
-            pending_df_ingest_n = 0;
+        if (keep_dflash2_synced) {
+            if (df_opt.?.stashed_tap_count > 0) {
+                try df_opt.?.flushStashedTargetContextGpu();
+            }
+            if (pending_df_ingest_n > 0) {
+                const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                pending_df_ingest_n = 0;
+            }
         }
         if (!is_guest and !has_images and stop_reason != .cancelled and self.active_tokens.items.len > cached_tokens + uncached.len) {
             std.debug.assert(sess.pos == self.active_tokens.items.len);
