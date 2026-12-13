@@ -883,7 +883,11 @@ pub const Qwen4MetalSession = struct {
         const padded_hc_down_dim = std.mem.alignForward(usize, cfg.hcDownDim(), 64);
         var hc_down = try device.allocPrivate(max_batch * padded_hc_down_dim * @sizeOf(f32));
         errdefer hc_down.deinit();
-        var hc_low = try device.allocPrivate(max_batch * cfg.hc_lowrank * @sizeOf(f32));
+        const hc_low_bytes: usize = @max(
+            max_batch * cfg.hc_lowrank * @sizeOf(f32),
+            std.mem.alignForward(usize, max_batch, 64) * cfg.hc_lowrank,
+        );
+        var hc_low = try device.allocPrivate(hc_low_bytes);
         errdefer hc_low.deinit();
         var hc_inject = try device.allocPrivate(max_batch * hc * @sizeOf(f32));
         errdefer hc_inject.deinit();
@@ -4418,6 +4422,15 @@ pub const Qwen4MetalSession = struct {
 
         // Prefill W8A8 NAX (or non-NAX fallback) HC path with 64-aligned `hc.down` (100% interior NAX tiles!)
         if (self.useW8A8Nax(seq_len)) {
+            const min_down_stride: usize = if (hc_w.use_combine) 320 else 256;
+            const can_fuse_hc_down = (seq_len >= 64) and
+                (cfg.hc_lowrank == HINT8_BLOCK_SIZE) and
+                ((hc_w.down.cols % HINT8_BLOCK_SIZE) == 0) and
+                ((hc_w.down.rows_per_expert % 64) == 0) and
+                (hc_w.down.rows_per_expert >= min_down_stride) and
+                (cfg.hc_count <= 64) and
+                (self.qwen4_kernels.hc_down_act_fwht_i8_w8a8_nax != null);
+
             if (use_f16_hyper) {
                 try self.qwen4_kernels.encodeGroupRmsNormFwhtI8Bf16F16(
                     enc,
@@ -4432,6 +4445,60 @@ pub const Qwen4MetalSession = struct {
                     cfg.rms_norm_eps,
                 );
                 enc.memoryBarrier();
+
+                if (can_fuse_hc_down) {
+                    // Fused `hc.down` NAX + `inv_hc` + `silu` + `hc_inject` + `FWHT-256` INT8 quantize (4 -> 3 dispatches, 0-ULP bit-exact!)
+                    // Uses non-aliasing `hc_low` (i8) + `hc_down` (scales) scratch so `x_i8_buf` is never overwritten in-flight.
+                    if (seq_len > 1024 and self.qwen4_kernels.hc_down_act_fwht_i8_w8a8_nax_m32 != null) {
+                        try self.qwen4_kernels.encodeHcDownActFwhtI8W8A8NaxM32(
+                            enc,
+                            BufferSlice.whole(&self.x_i8_buf),
+                            BufferSlice.whole(&self.x_scales_buf),
+                            hc_w.down.weightsSlice(),
+                            hc_w.down.scalesSlice(),
+                            BufferSlice.whole(&self.hc_low),
+                            BufferSlice.whole(&self.hc_down),
+                            BufferSlice.whole(&self.hc_inject),
+                            seq_len,
+                            hc_w.down.cols,
+                            cfg.hc_count,
+                            hc_w.down.rows_per_expert,
+                            hc_w.use_combine,
+                        );
+                    } else {
+                        try self.qwen4_kernels.encodeHcDownActFwhtI8W8A8Nax(
+                            enc,
+                            BufferSlice.whole(&self.x_i8_buf),
+                            BufferSlice.whole(&self.x_scales_buf),
+                            hc_w.down.weightsSlice(),
+                            hc_w.down.scalesSlice(),
+                            BufferSlice.whole(&self.hc_low),
+                            BufferSlice.whole(&self.hc_down),
+                            BufferSlice.whole(&self.hc_inject),
+                            seq_len,
+                            hc_w.down.cols,
+                            cfg.hc_count,
+                            hc_w.down.rows_per_expert,
+                            hc_w.use_combine,
+                        );
+                    }
+                    enc.memoryBarrier();
+
+                    try self.qwen4_kernels.encodeHcUpMixW8A8NaxF16Norm(
+                        enc,
+                        BufferSlice.whole(&self.hc_low),
+                        BufferSlice.whole(&self.hc_down),
+                        hc_w.up.weightsSlice(),
+                        hc_w.up.scalesSlice(),
+                        BufferSlice.whole(&self.hc_normed),
+                        BufferSlice.whole(&self.mixed_buf),
+                        seq_len,
+                        cfg.hidden_size,
+                        cfg.hc_count,
+                    );
+                    enc.memoryBarrier();
+                    return;
+                }
 
                 try self.encodeHint8LinearPrepared(enc, &hc_w.down, BufferSlice.whole(&self.hc_down), seq_len);
                 enc.memoryBarrier();
@@ -4478,6 +4545,58 @@ pub const Qwen4MetalSession = struct {
                 cfg.rms_norm_eps,
             );
             enc.memoryBarrier();
+
+            if (can_fuse_hc_down and (cfg.hidden_size % 64) == 0 and self.qwen4_kernels.hc_up_mix_w8a8_nax != null) {
+                if (seq_len > 1024 and self.qwen4_kernels.hc_down_act_fwht_i8_w8a8_nax_m32 != null) {
+                    try self.qwen4_kernels.encodeHcDownActFwhtI8W8A8NaxM32(
+                        enc,
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_scales_buf),
+                        hc_w.down.weightsSlice(),
+                        hc_w.down.scalesSlice(),
+                        BufferSlice.whole(&self.hc_low),
+                        BufferSlice.whole(&self.hc_down),
+                        BufferSlice.whole(&self.hc_inject),
+                        seq_len,
+                        hc_w.down.cols,
+                        cfg.hc_count,
+                        hc_w.down.rows_per_expert,
+                        hc_w.use_combine,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeHcDownActFwhtI8W8A8Nax(
+                        enc,
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_scales_buf),
+                        hc_w.down.weightsSlice(),
+                        hc_w.down.scalesSlice(),
+                        BufferSlice.whole(&self.hc_low),
+                        BufferSlice.whole(&self.hc_down),
+                        BufferSlice.whole(&self.hc_inject),
+                        seq_len,
+                        hc_w.down.cols,
+                        cfg.hc_count,
+                        hc_w.down.rows_per_expert,
+                        hc_w.use_combine,
+                    );
+                }
+                enc.memoryBarrier();
+
+                try self.qwen4_kernels.encodeHcUpMixW8A8Nax(
+                    enc,
+                    BufferSlice.whole(&self.hc_low),
+                    BufferSlice.whole(&self.hc_down),
+                    hc_w.up.weightsSlice(),
+                    hc_w.up.scalesSlice(),
+                    BufferSlice.whole(&self.hc_normed),
+                    BufferSlice.whole(&self.mixed_buf),
+                    seq_len,
+                    cfg.hidden_size,
+                    cfg.hc_count,
+                );
+                enc.memoryBarrier();
+                return;
+            }
 
             try self.encodeHint8LinearPrepared(enc, &hc_w.down, BufferSlice.whole(&self.hc_down), seq_len);
             enc.memoryBarrier();
@@ -8173,7 +8292,7 @@ pub const Qwen4MetalSession = struct {
             );
             var sh_off: usize = 0;
             while (sh_off < seq_len) : (sh_off += 8) {
-                const chunk = @min(@as(usize, 8), seq_len - sh_off);
+                const chunk: usize = @min(@as(usize, 8), seq_len - sh_off);
                 try self.qwen4_kernels.encodeSharedSwiGluSmallMH8(
                     enc,
                     BufferSlice.at(&self.x_rot_buf, @intCast(sh_off * d * @sizeOf(f32))),
