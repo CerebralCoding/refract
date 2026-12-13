@@ -441,18 +441,21 @@ bool refract_metal_device_query_info(RefractMetalDevice device, RefractMetalDevi
         NSArray<id<MTLDevice>> *all_devices = MTLCopyAllDevices();
         out_info->device_count = (uint32_t)[all_devices count];
 
+        /* MTLGPUFamilyApple11 = 1011 (macOS 27+ SDK); literal keeps macOS 26 SDK builds working. */
+        const MTLGPUFamily apple11_family = (MTLGPUFamily)1011;
+
         out_info->supports_apple7 = [dev supportsFamily:MTLGPUFamilyApple7];
         out_info->supports_apple8 = [dev supportsFamily:MTLGPUFamilyApple8];
         out_info->supports_apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
         out_info->supports_apple10 = [dev supportsFamily:MTLGPUFamilyApple10];
-        out_info->supports_apple11 = [dev supportsFamily:MTLGPUFamilyApple11];
+        out_info->supports_apple11 = [dev supportsFamily:apple11_family];
 
         uint32_t highest = 0;
         const MTLGPUFamily apple_families[11] = {
             MTLGPUFamilyApple1,  MTLGPUFamilyApple2,  MTLGPUFamilyApple3,
             MTLGPUFamilyApple4,  MTLGPUFamilyApple5,  MTLGPUFamilyApple6,
             MTLGPUFamilyApple7,  MTLGPUFamilyApple8,  MTLGPUFamilyApple9,
-            MTLGPUFamilyApple10, MTLGPUFamilyApple11,
+            MTLGPUFamilyApple10, apple11_family,
         };
         for (uint32_t i = 0; i < 11; i++) {
             if ([dev supportsFamily:apple_families[i]]) {
