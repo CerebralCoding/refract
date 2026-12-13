@@ -48,6 +48,7 @@ pub const PipelineInfo = extern struct {
 
 pub const BufferBinding = extern struct {
     buffer: BufferHandle,
+    gpu_address: u64,
     offset: u64,
     index: u32,
     _pad: u32 = 0,
@@ -85,6 +86,7 @@ pub extern "c" fn refract_metal_buffer_create(
     storage_mode: StorageMode,
 ) BufferHandle;
 pub extern "c" fn refract_metal_buffer_release(buffer: BufferHandle) void;
+pub extern "c" fn refract_metal_buffer_release_on_device(device: DeviceHandle, buffer: BufferHandle) void;
 pub extern "c" fn refract_metal_buffer_contents(buffer: BufferHandle) ?*anyopaque;
 pub extern "c" fn refract_metal_buffer_length(buffer: BufferHandle) u64;
 pub extern "c" fn refract_metal_buffer_allocated_size(buffer: BufferHandle) u64;
@@ -156,6 +158,7 @@ pub extern "c" fn refract_metal_compute_dispatch_threadgroups_indirect(
     encoder: ComputeEncoderHandle,
     pipeline: PipelineHandle,
     indirect_buffer: BufferHandle,
+    indirect_gpu_address: u64,
     indirect_offset: u64,
     tg_x: u64,
     tg_y: u64,

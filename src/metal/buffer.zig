@@ -63,7 +63,7 @@ pub const Buffer = struct {
 
     pub fn deinit(self: *Buffer) void {
         if (self.handle == null) return;
-        c.refract_metal_buffer_release(self.handle);
+        c.refract_metal_buffer_release_on_device(self.device.handle, self.handle);
         self.handle = null;
         self.device.recordBufferFree(self.storage_mode, self.logical_bytes, self.allocated_bytes);
     }

@@ -136,3 +136,210 @@ test "metal probe vec_add and dot reduction CPU/GPU numerical parity across edge
     try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
     try testing.expectEqual(@as(u64, 0), device.accounting.totalAllocatedBytes());
 }
+
+test "metal bridge stress: 830-dispatch 685-barrier concurrent chain, cross-CB ordering, and deferred buffer release" {
+    var device = try refract.metal.Device.initDefault();
+    defer device.deinit();
+
+    var lib = try device.loadLibraryFromData(refract.metal.probe_metallib_bytes);
+    defer lib.deinit();
+
+    var pipe_add = try lib.createPipeline("probe_vec_add_f32");
+    defer pipe_add.deinit();
+
+    const driver_before = device.driverCurrentAllocatedBytes();
+
+    const Params = extern struct { count: u32 };
+    const n: usize = 256;
+    const byte_len: usize = n * @sizeOf(f32);
+    const params = Params{ .count = n };
+
+    // 1. Cross-CB async chain test (CB1 -> CB2 -> CB3 on same queue without waiting in between).
+    //    Also tests freeing a temporary buffer while CB1 is still open/in-flight (train_kernels pattern).
+    {
+        var a = try device.allocShared(byte_len);
+        defer a.deinit();
+        var ones = try device.allocPrivate(byte_len);
+        defer ones.deinit();
+        var mid1 = try device.allocPrivate(byte_len);
+        defer mid1.deinit();
+        var mid2 = try device.allocPrivate(byte_len);
+        defer mid2.deinit();
+        var out = try device.allocShared(byte_len);
+        defer out.deinit();
+
+        const a_slice = try a.asSliceMut(f32);
+        for (a_slice, 0..) |*v, i| v.* = @floatFromInt(i);
+
+        // Upload `ones` via staging buffer + blit, then run 3 chained CBs without CPU wait.
+        var ones_stage = try device.allocShared(byte_len);
+        defer ones_stage.deinit();
+        @memset(try ones_stage.asSliceMut(f32), 1.0);
+
+        var cb1 = try device.beginCommandBuffer();
+        defer cb1.deinit();
+        try cb1.encodeBlitCopy(&ones_stage, 0, &ones, 0, byte_len);
+        {
+            var enc = try cb1.beginComputeEncoderConcurrent();
+            defer enc.end();
+            // Allocate and immediately free a scratch buffer while CB1 is open (must stay alive until GPU finishes!).
+            var ephemeral = try device.allocPrivate(byte_len);
+            defer ephemeral.deinit();
+            try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &a, .index = 0 },
+                .{ .buffer = &ones, .index = 1 },
+                .{ .buffer = &ephemeral, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+            enc.memoryBarrier();
+            try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &ephemeral, .index = 0 },
+                .{ .buffer = &ones, .index = 1 },
+                .{ .buffer = &mid1, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+        try cb1.commit();
+
+        var cb2 = try device.beginCommandBuffer();
+        defer cb2.deinit();
+        {
+            var enc = try cb2.beginComputeEncoderConcurrent();
+            defer enc.end();
+            try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &mid1, .index = 0 },
+                .{ .buffer = &ones, .index = 1 },
+                .{ .buffer = &mid2, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+        try cb2.commit();
+
+        var cb3 = try device.beginCommandBuffer();
+        defer cb3.deinit();
+        {
+            var enc = try cb3.beginComputeEncoderConcurrent();
+            defer enc.end();
+            try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                .{ .buffer = &mid2, .index = 0 },
+                .{ .buffer = &ones, .index = 1 },
+                .{ .buffer = &out, .index = 2 },
+            }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+        }
+        _ = try cb3.commitAndWait(null, "cross_cb_chain");
+
+        const out_slice = try out.asSliceConst(f32);
+        for (out_slice, 0..) |v, i| {
+            const expected: f32 = @as(f32, @floatFromInt(i)) + 4.0;
+            try testing.expectEqual(expected, v);
+        }
+    }
+
+    // 2. 830-dispatch, 685-barrier, 1024-buffer dispatch-storm correctness & microbenchmark.
+    {
+        const num_weights: usize = 1024;
+        const weights = try testing.allocator.alloc(refract.metal.Buffer, num_weights);
+        defer testing.allocator.free(weights);
+
+        var stage = try device.allocShared(byte_len);
+        defer stage.deinit();
+        @memset(try stage.asSliceMut(f32), 1.0);
+
+        var init_count: usize = 0;
+        errdefer for (weights[0..init_count]) |*w| w.deinit();
+        for (weights) |*w| {
+            w.* = try device.allocPrivate(byte_len);
+            init_count += 1;
+        }
+        defer for (weights) |*w| w.deinit();
+
+        // Populate all 1024 private weight buffers with 1.0 via a single batched blit encoder.
+        {
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            var blit = try cb.beginBlitEncoder();
+            errdefer blit.end();
+            for (weights) |*w| {
+                try blit.copy(&stage, 0, w, 0, byte_len);
+            }
+            blit.end();
+            _ = try cb.commitAndWait(null, "upload_1024_weights");
+        }
+
+        var ping = try device.allocShared(byte_len);
+        defer ping.deinit();
+        var pong = try device.allocShared(byte_len);
+        defer pong.deinit();
+
+        // Verify 830-dispatch / 685-barrier concurrent chain across 1024 resident private buffers.
+        for (0..3) |_| {
+            @memset(try ping.asSliceMut(f32), 0.0);
+            @memset(try pong.asSliceMut(f32), 0.0);
+
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            {
+                var enc = try cb.beginComputeEncoderConcurrent();
+                defer enc.end();
+
+                var d: usize = 0;
+                while (d < 685) : (d += 1) {
+                    const src = if ((d & 1) == 0) &ping else &pong;
+                    const dst = if ((d & 1) == 0) &pong else &ping;
+                    try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                        .{ .buffer = src, .index = 0 },
+                        .{ .buffer = &weights[d % num_weights], .index = 1 },
+                        .{ .buffer = dst, .index = 2 },
+                    }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+                    enc.memoryBarrier();
+                }
+                var extra: usize = 0;
+                while (extra < 145) : (extra += 1) {
+                    const w_idx = (685 + extra) % num_weights;
+                    try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                        .{ .buffer = &pong, .index = 0 },
+                        .{ .buffer = &weights[w_idx], .index = 1 },
+                        .{ .buffer = &ping, .index = 2 },
+                    }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+                }
+            }
+            const sample = try cb.commitAndWait(null, "dispatch_storm_830");
+            try testing.expect(sample.gpu_timestamps_valid);
+            try testing.expect(sample.gpu_duration_ns > 0);
+            const final_vals = try ping.asSliceConst(f32);
+            try testing.expectEqual(@as(f32, 686.0), final_vals[0]);
+            try testing.expectEqual(@as(f32, 686.0), final_vals[n - 1]);
+        }
+
+        // 3. Serial encoder (no explicit memoryBarrier) multi-dispatch chain parity.
+        {
+            @memset(try ping.asSliceMut(f32), 0.0);
+            @memset(try pong.asSliceMut(f32), 0.0);
+
+            var cb = try device.beginCommandBuffer();
+            defer cb.deinit();
+            {
+                var enc = try cb.beginComputeEncoder();
+                defer enc.end();
+
+                var d: usize = 0;
+                while (d < 16) : (d += 1) {
+                    const src = if ((d & 1) == 0) &ping else &pong;
+                    const dst = if ((d & 1) == 0) &pong else &ping;
+                    try enc.dispatchThreads(&pipe_add, .{ n, 1, 1 }, .{ n, 1, 1 }, &.{
+                        .{ .buffer = src, .index = 0 },
+                        .{ .buffer = &weights[d], .index = 1 },
+                        .{ .buffer = dst, .index = 2 },
+                    }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
+                }
+            }
+            _ = try cb.commitAndWait(null, "serial_chain_16");
+            const final_vals = try ping.asSliceConst(f32);
+            try testing.expectEqual(@as(f32, 16.0), final_vals[0]);
+            try testing.expectEqual(@as(f32, 16.0), final_vals[n - 1]);
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
+    try testing.expectEqual(@as(u64, 0), device.accounting.totalAllocatedBytes());
+    const driver_after = device.driverCurrentAllocatedBytes();
+    // Allow small internal driver/pool overhead (<= 2 MiB), zero weight/scratch buffer leaks!
+    try testing.expect(driver_after <= driver_before + 2 * 1024 * 1024);
+}

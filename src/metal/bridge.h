@@ -59,6 +59,7 @@ typedef struct RefractMetalPipelineInfo {
 
 typedef struct RefractMetalBufferBinding {
     RefractMetalBuffer buffer;
+    uint64_t gpu_address;
     uint64_t offset;
     uint32_t index;
     uint32_t _pad;
@@ -100,6 +101,7 @@ RefractMetalBuffer refract_metal_buffer_create(
     RefractMetalStorageMode storage_mode
 );
 void refract_metal_buffer_release(RefractMetalBuffer buffer);
+void refract_metal_buffer_release_on_device(RefractMetalDevice device, RefractMetalBuffer buffer);
 void *refract_metal_buffer_contents(RefractMetalBuffer buffer);
 uint64_t refract_metal_buffer_length(RefractMetalBuffer buffer);
 uint64_t refract_metal_buffer_allocated_size(RefractMetalBuffer buffer);
@@ -173,6 +175,7 @@ void refract_metal_compute_dispatch_threadgroups_indirect(
     RefractMetalComputeEncoder encoder,
     RefractMetalPipeline pipeline,
     RefractMetalBuffer indirect_buffer,
+    uint64_t indirect_gpu_address,
     uint64_t indirect_offset,
     uint64_t tg_x,
     uint64_t tg_y,

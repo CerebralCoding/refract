@@ -175,6 +175,7 @@ pub const ComputeEncoder = struct {
             if (b.offset >= b.buffer.logical_bytes) return error.InvalidBufferBinding;
             c_bufs[i] = .{
                 .buffer = b.buffer.handle,
+                .gpu_address = b.buffer.gpu_address + b.offset,
                 .offset = b.offset,
                 .index = b.index,
             };
@@ -272,6 +273,7 @@ pub const ComputeEncoder = struct {
             self.handle,
             pipeline.handle,
             indirect_buf.handle,
+            indirect_buf.gpu_address + indirect_offset,
             indirect_offset,
             tg[0],
             tg[1],
