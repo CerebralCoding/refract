@@ -44,8 +44,10 @@ pub const ConvertOptions = struct {
     /// `null` automatically enables native on-disk `hint8_b256` whenever `canUseHint8Backbone(&cfg)` holds.
     use_hint8: ?bool = null,
     /// When true (with `hint8_b256` enabled and `calib_tokens > 0`), uses streaming 1-layer-at-a-time
-    /// Hessian-guided GPTQ rounding in the rotated `H_256` basis via `core.quant.packHint8B256GptqCpu`.
+    /// Hessian-guided GPTQ rounding in the rotated `H_256` basis via `core.quant.packHint8PcGptqWithPlanCpu`.
     use_gptq: bool = false,
+    /// Optional calibration corpus file (plain text or HuggingFace dataset-server JSON with `rows[].row.text`).
+    calib_file: ?[]const u8 = null,
     gptq_damp_ratio: f64 = 0.01,
     ridge_lambda: f64 = 10.0,
     zero_shock_alpha: f32 = 0.05,
@@ -120,10 +122,54 @@ fn parseBosTokenId(allocator: std.mem.Allocator, json_bytes: []const u8, vocab_s
     return 0;
 }
 
+/// Extracts calibration text from a local file: supports plain text or HuggingFace
+/// dataset-server JSON (`{"rows":[{"row":{"text":"..."}}]}`).
+pub fn readCalibrationCorpusText(
+    allocator: std.mem.Allocator,
+    io: Io,
+    calib_file: []const u8,
+) ![]u8 {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, calib_file, allocator, .limited(32 * 1024 * 1024));
+    errdefer allocator.free(raw);
+
+    // Detect HuggingFace wikitext JSON format (`{"rows":[{"row":{"text":...}}]}`)
+    const trimmed = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return raw;
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("rows")) |rows_val| {
+                if (rows_val == .array) {
+                    var buf: std.ArrayList(u8) = .empty;
+                    errdefer buf.deinit(allocator);
+                    for (rows_val.array.items) |item| {
+                        if (item != .object) continue;
+                        const row_v = item.object.get("row") orelse continue;
+                        if (row_v != .object) continue;
+                        const txt_v = row_v.object.get("text") orelse continue;
+                        if (txt_v != .string or txt_v.string.len == 0) continue;
+                        try buf.appendSlice(allocator, txt_v.string);
+                        if (txt_v.string[txt_v.string.len - 1] != '\n') {
+                            try buf.append(allocator, '\n');
+                        }
+                    }
+                    if (buf.items.len > 0) {
+                        allocator.free(raw);
+                        return try buf.toOwnedSlice(allocator);
+                    }
+                    buf.deinit(allocator);
+                }
+            }
+        }
+    }
+    return raw;
+}
+
 fn buildCalibrationTokens(
     allocator: std.mem.Allocator,
     io: Io,
     teacher_dir: []const u8,
+    calib_file: ?[]const u8,
     vocab_size: usize,
     bos_id: u32,
     t_cal: usize,
@@ -131,6 +177,13 @@ fn buildCalibrationTokens(
     const out = try allocator.alloc(u32, t_cal);
     errdefer allocator.free(out);
     if (t_cal == 0) return out;
+
+    var custom_text_opt: ?[]u8 = null;
+    defer if (custom_text_opt) |t| allocator.free(t);
+    if (calib_file) |cf| {
+        custom_text_opt = try readCalibrationCorpusText(allocator, io, cf);
+    }
+    const corpus_text: []const u8 = custom_text_opt orelse CALIB_CORPUS_TEXT;
 
     // Try loading tokenizer.json from teacher_dir for realistic calibration tokens
     var dir = try Io.Dir.cwd().openDir(io, teacher_dir, .{});
@@ -142,7 +195,7 @@ fn buildCalibrationTokens(
         var tok_opt: ?model.BpeTokenizer = model.BpeTokenizer.initFromJsonBytes(allocator, tok_bytes) catch null;
         if (tok_opt) |*tok| {
             defer tok.deinit();
-            const encoded = tok.encode(allocator, CALIB_CORPUS_TEXT) catch null;
+            const encoded = tok.encode(allocator, corpus_text) catch null;
             if (encoded) |ids| {
                 defer allocator.free(ids);
                 if (ids.len > 0) {
@@ -395,60 +448,7 @@ fn accumulateRotatedHessians(
     cols: usize,
     hessians_out: []f64,
 ) ConvertError!void {
-    const B = core.quant.HINT8_BLOCK_SIZE;
-    const num_blocks = cols / B;
-    const block_h_elems = B * B;
-    std.debug.assert(x_host.len == n_samples * cols);
-    std.debug.assert(hessians_out.len == num_blocks * block_h_elems);
-
-    @memset(hessians_out, 0.0);
-    if (n_samples == 0) return;
-
-    const x_rot_block = try allocator.alloc(f64, n_samples * B);
-    defer allocator.free(x_rot_block);
-
-    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(n_samples));
-    const V = 8;
-    const VecF64 = @Vector(V, f64);
-    var rot_f32: [B]f32 = undefined;
-
-    for (0..num_blocks) |g| {
-        const col_base = g * B;
-        for (0..n_samples) |s| {
-            const src_ptr: *const [B]f32 = x_host[s * cols + col_base ..][0..B];
-            core.quant.rotateHint8BlockForward(src_ptr, &rot_f32, col_base, core.quant.HINT8_DEFAULT_SEED);
-            const dst_row = x_rot_block[s * B ..][0..B];
-            for (0..B) |j| dst_row[j] = @as(f64, rot_f32[j]);
-        }
-
-        const h_blk = hessians_out[g * block_h_elems .. (g + 1) * block_h_elems];
-        for (0..n_samples) |s| {
-            const xr = x_rot_block[s * B ..][0..B];
-            for (0..B) |i| {
-                const xi_scaled = xr[i] * inv_n;
-                const h_row = h_blk[i * B ..][0..B];
-                const vxi: VecF64 = @splat(xi_scaled);
-                var j: usize = i;
-                while (j < B and (j & (V - 1)) != 0) : (j += 1) {
-                    h_row[j] += xi_scaled * xr[j];
-                }
-                while (j + V <= B) : (j += V) {
-                    const vxj: VecF64 = xr[j..][0..V].*;
-                    const vh: VecF64 = h_row[j..][0..V].*;
-                    h_row[j..][0..V].* = vh + vxi * vxj;
-                }
-                while (j < B) : (j += 1) {
-                    h_row[j] += xi_scaled * xr[j];
-                }
-            }
-        }
-        // Mirror upper triangle to lower triangle
-        for (0..B) |i| {
-            for (i + 1..B) |j| {
-                h_blk[j * B + i] = h_blk[i * B + j];
-            }
-        }
-    }
+    try core.quant.accumulateRotatedHessiansCpu(allocator, x_host, n_samples, cols, core.quant.HINT8_DEFAULT_SEED, hessians_out);
 }
 
 fn uploadHint8PackedToMetalLinear(
@@ -485,6 +485,38 @@ fn uploadHint8PackedToMetalLinear(
     } };
 }
 
+fn streamAndPackGptqLinearWithPlan(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    st: *const StreamingSafetensors,
+    src_name: []const u8,
+    writer: *q38p_io.Q38pStreamWriter,
+    dst_name: []const u8,
+    plan: *const core.quant.Hint8GptqPlan,
+    rows: usize,
+    cols: usize,
+    need_gpu_weight: bool,
+) ConvertError!?MetalLinearWeight {
+    const data = try allocator.alloc(f32, rows * cols);
+    defer allocator.free(data);
+    try st.readTensorAsF32(src_name, data);
+
+    const packed_bytes = try core.quant.packHint8PcGptqWithPlanCpu(
+        allocator,
+        plan,
+        data,
+        rows,
+        cols,
+        core.quant.HINT8_DEFAULT_SEED,
+    );
+    defer allocator.free(packed_bytes);
+
+    try writer.writeTensorBytes(dst_name, packed_bytes);
+
+    if (!need_gpu_weight) return null;
+    return try uploadHint8PackedToMetalLinear(allocator, device, packed_bytes, rows, cols);
+}
+
 fn streamAndPackGptqLinear(
     allocator: std.mem.Allocator,
     device: *Device,
@@ -498,25 +530,9 @@ fn streamAndPackGptqLinear(
     damp_ratio: f64,
     need_gpu_weight: bool,
 ) ConvertError!?MetalLinearWeight {
-    const data = try allocator.alloc(f32, rows * cols);
-    defer allocator.free(data);
-    try st.readTensorAsF32(src_name, data);
-
-    const packed_bytes = try core.quant.packHint8PcGptqCpu(
-        allocator,
-        data,
-        hessians,
-        rows,
-        cols,
-        core.quant.HINT8_DEFAULT_SEED,
-        damp_ratio,
-    );
-    defer allocator.free(packed_bytes);
-
-    try writer.writeTensorBytes(dst_name, packed_bytes);
-
-    if (!need_gpu_weight) return null;
-    return try uploadHint8PackedToMetalLinear(allocator, device, packed_bytes, rows, cols);
+    var plan = try core.quant.Hint8GptqPlan.init(allocator, hessians, cols, damp_ratio);
+    defer plan.deinit(allocator);
+    return streamAndPackGptqLinearWithPlan(allocator, device, st, src_name, writer, dst_name, &plan, rows, cols, need_gpu_weight);
 }
 
 /// Streams all backbone layers 1 layer at a time with per-group Hessian-guided GPTQ rounding
@@ -640,16 +656,18 @@ fn streamBackboneWithGptq(
         }
         const h_d = hessian_scratch[0 .. (d / B) * B * B];
         try accumulateRotatedHessians(allocator, try normed.asSliceConst(f32), t_cal, d, h_d);
+        var plan_in = try core.quant.Hint8GptqPlan.init(allocator, h_d, d, damp_ratio);
+        defer plan_in.deinit(allocator);
 
         switch (cfg.layer_types[li]) {
             .linear_attention => {
-                var in_qkv = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_qkv.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, h_d, conv_dim, d, damp_ratio, true)).?;
+                var in_qkv = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_qkv.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_qkv", .{li}) catch return error.CorruptTensorTable, &plan_in, conv_dim, d, true)).?;
                 defer in_qkv.deinit();
-                var in_z = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_z.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, h_d, val_dim, d, damp_ratio, true)).?;
+                var in_z = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_z.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_z", .{li}) catch return error.CorruptTensorTable, &plan_in, val_dim, d, true)).?;
                 defer in_z.deinit();
-                var in_a = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_a.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, h_d, hv, d, damp_ratio, true)).?;
+                var in_a = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_a.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_a", .{li}) catch return error.CorruptTensorTable, &plan_in, hv, d, true)).?;
                 defer in_a.deinit();
-                var in_b = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_b.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, h_d, hv, d, damp_ratio, true)).?;
+                var in_b = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.in_proj_b.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.in_b", .{li}) catch return error.CorruptTensorTable, &plan_in, hv, d, true)).?;
                 defer in_b.deinit();
 
                 const conv1d_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.linear_attn.conv1d.weight", .{ prefix, li }) catch return error.InvalidConfig, conv_dim * ck, false);
@@ -717,11 +735,11 @@ fn streamBackboneWithGptq(
                 }
             },
             .full_attention => {
-                var q_proj = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, h_d, q_proj_out, d, damp_ratio, true)).?;
+                var q_proj = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.q_proj", .{li}) catch return error.CorruptTensorTable, &plan_in, q_proj_out, d, true)).?;
                 defer q_proj.deinit();
-                var k_proj = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, h_d, kv_dim, d, damp_ratio, true)).?;
+                var k_proj = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.k_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.k_proj", .{li}) catch return error.CorruptTensorTable, &plan_in, kv_dim, d, true)).?;
                 defer k_proj.deinit();
-                var v_proj = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.v_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, h_d, kv_dim, d, damp_ratio, true)).?;
+                var v_proj = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.v_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.v_proj", .{li}) catch return error.CorruptTensorTable, &plan_in, kv_dim, d, true)).?;
                 defer v_proj.deinit();
 
                 const q_norm_h = try readTensorFolded(allocator, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.self_attn.q_norm.weight", .{ prefix, li }) catch return error.InvalidConfig, hd, true);
@@ -794,9 +812,11 @@ fn streamBackboneWithGptq(
 
         // Group 3: MLP gate & up projections
         try accumulateRotatedHessians(allocator, try normed.asSliceConst(f32), t_cal, d, h_d);
-        var mlp_gate = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.gate_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, h_d, ff, d, damp_ratio, true)).?;
+        var plan_mlp = try core.quant.Hint8GptqPlan.init(allocator, h_d, d, damp_ratio);
+        defer plan_mlp.deinit(allocator);
+        var mlp_gate = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.gate_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_gate", .{li}) catch return error.CorruptTensorTable, &plan_mlp, ff, d, true)).?;
         defer mlp_gate.deinit();
-        var mlp_up = (try streamAndPackGptqLinear(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.up_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, h_d, ff, d, damp_ratio, true)).?;
+        var mlp_up = (try streamAndPackGptqLinearWithPlan(allocator, device, st, std.fmt.bufPrint(&snb, "{s}layers.{d}.mlp.up_proj.weight", .{ prefix, li }) catch return error.InvalidConfig, writer, std.fmt.bufPrint(&dnb, "L{d}.mlp_up", .{li}) catch return error.CorruptTensorTable, &plan_mlp, ff, d, true)).?;
         defer mlp_up.deinit();
 
         // Compute Group 4 activations (`ffn_gate = SiLU(gate) * up [t_cal, ff]`)
@@ -1840,7 +1860,7 @@ pub fn convertQwen38Streaming(
     };
 
     // 2. Streaming 1-layer-at-a-time calibration pass
-    const cal_tokens = try buildCalibrationTokens(allocator, io, teacher_dir, cfg.vocab_size, bos_id, opts.calib_tokens);
+    const cal_tokens = try buildCalibrationTokens(allocator, io, teacher_dir, opts.calib_file, cfg.vocab_size, bos_id, opts.calib_tokens);
     defer allocator.free(cal_tokens);
 
     var selected_coarse: [16]u32 = @splat(0);
