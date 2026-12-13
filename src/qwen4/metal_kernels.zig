@@ -319,6 +319,48 @@ const QsaPrepKKvWriteParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const QsaBatchPrepSlotDesc = extern struct {
+    k_cache_addr: u64,
+    v_cache_addr: u64,
+    k_scales_addr: u64,
+    v_scales_addr: u64,
+    idx_raw_k_addr: u64,
+    pos_offset: u32,
+    max_seq: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const QsaBatchSdpaSlotDesc = extern struct {
+    k_cache_addr: u64,
+    v_cache_addr: u64,
+    k_scales_addr: u64,
+    v_scales_addr: u64,
+    pos_offset: u32,
+    kv_len: u32,
+    max_seq: u32,
+    num_splits: u32,
+    is_sparse: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const QsaBatchSdpaParams = extern struct {
+    batch_size: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    compress_ratio: u32,
+    max_selected: u32,
+    slot_max_splits: u32,
+    seed: u32 = config_mod.HINT8_SEED,
+    scale: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
 const GatherLastRowsParams = extern struct {
     n_rows: u32,
     row_elems: u32,
@@ -550,6 +592,14 @@ pub const Qwen4KernelLib = struct {
     qsa_sdpa_splitk_merge: Pipeline,
     qsa_sdpa_splitk_merge_gate_fwht: Pipeline,
     qsa_sdpa_splitk_merge_gate_fwht_i8: Pipeline,
+    qsa_prep_q_batch_bf16: Pipeline,
+    qsa_prep_k_kv_write_batch_i8_g64: Pipeline,
+    qsa_indexer_prep_batch: Pipeline,
+    qsa_sdpa_splitk_batch_gqa2_i8: Pipeline,
+    qsa_sdpa_splitk_batch_gqa4_i8: Pipeline,
+    qsa_sdpa_splitk_batch_gqa8_i8: Pipeline,
+    qsa_sdpa_splitk_merge_gate_fwht_batch: Pipeline,
+    qsa_sdpa_splitk_merge_gate_fwht_i8_batch: Pipeline,
     mtp_combine: Pipeline,
     gather_last_rows_f32: Pipeline,
     argmax_f32: Pipeline,
@@ -873,6 +923,22 @@ pub const Qwen4KernelLib = struct {
         errdefer qsa_sm_gf.deinit();
         var qsa_sm_gfi8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht_i8");
         errdefer qsa_sm_gfi8.deinit();
+        var qsa_pq_batch = try Pipeline.init(device, &library, "qwen4_qsa_prep_q_batch_bf16");
+        errdefer qsa_pq_batch.deinit();
+        var qsa_pk_kv_batch = try Pipeline.init(device, &library, "qwen4_qsa_prep_k_kv_write_batch_i8_g64");
+        errdefer qsa_pk_kv_batch.deinit();
+        var qsa_ip_batch = try Pipeline.init(device, &library, "qwen4_qsa_indexer_prep_batch");
+        errdefer qsa_ip_batch.deinit();
+        var qsa_sg2_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa2_i8");
+        errdefer qsa_sg2_batch.deinit();
+        var qsa_sg4_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa4_i8");
+        errdefer qsa_sg4_batch.deinit();
+        var qsa_sg8_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa8_i8");
+        errdefer qsa_sg8_batch.deinit();
+        var qsa_sm_gf_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht_batch");
+        errdefer qsa_sm_gf_batch.deinit();
+        var qsa_sm_gfi8_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht_i8_batch");
+        errdefer qsa_sm_gfi8_batch.deinit();
         var mtp_comb_p = try Pipeline.init(device, &library, "qwen4_mtp_combine");
         errdefer mtp_comb_p.deinit();
         var gather_last_p = try Pipeline.init(device, &library, "qwen4_gather_last_rows_f32");
@@ -1027,6 +1093,14 @@ pub const Qwen4KernelLib = struct {
             .qsa_sdpa_splitk_merge = qsa_sm,
             .qsa_sdpa_splitk_merge_gate_fwht = qsa_sm_gf,
             .qsa_sdpa_splitk_merge_gate_fwht_i8 = qsa_sm_gfi8,
+            .qsa_prep_q_batch_bf16 = qsa_pq_batch,
+            .qsa_prep_k_kv_write_batch_i8_g64 = qsa_pk_kv_batch,
+            .qsa_indexer_prep_batch = qsa_ip_batch,
+            .qsa_sdpa_splitk_batch_gqa2_i8 = qsa_sg2_batch,
+            .qsa_sdpa_splitk_batch_gqa4_i8 = qsa_sg4_batch,
+            .qsa_sdpa_splitk_batch_gqa8_i8 = qsa_sg8_batch,
+            .qsa_sdpa_splitk_merge_gate_fwht_batch = qsa_sm_gf_batch,
+            .qsa_sdpa_splitk_merge_gate_fwht_i8_batch = qsa_sm_gfi8_batch,
             .mtp_combine = mtp_comb_p,
             .gather_last_rows_f32 = gather_last_p,
             .argmax_f32 = argmax_p,
@@ -1060,6 +1134,14 @@ pub const Qwen4KernelLib = struct {
         self.argmax_f32.deinit();
         self.gather_last_rows_f32.deinit();
         self.mtp_combine.deinit();
+        self.qsa_sdpa_splitk_merge_gate_fwht_i8_batch.deinit();
+        self.qsa_sdpa_splitk_merge_gate_fwht_batch.deinit();
+        self.qsa_sdpa_splitk_batch_gqa8_i8.deinit();
+        self.qsa_sdpa_splitk_batch_gqa4_i8.deinit();
+        self.qsa_sdpa_splitk_batch_gqa2_i8.deinit();
+        self.qsa_indexer_prep_batch.deinit();
+        self.qsa_prep_k_kv_write_batch_i8_g64.deinit();
+        self.qsa_prep_q_batch_bf16.deinit();
         self.qsa_sdpa_splitk_merge_gate_fwht_i8.deinit();
         self.qsa_sdpa_splitk_merge_gate_fwht.deinit();
         self.qsa_sdpa_splitk_merge.deinit();
@@ -5771,6 +5853,277 @@ pub const Qwen4KernelLib = struct {
                 partial_ml.binding(6),
             },
             &.{BytesBinding.fromValue(QsaSdpaParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeQsaPrepQBatch(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q_gate: BufferSlice,
+        q_norm: BufferSlice,
+        q_out: BufferSlice,
+        gate_out: BufferSlice,
+        slots: []const QsaBatchPrepSlotDesc,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        eps: f32,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = QsaPrepParams{
+            .seq_len = @intCast(slots.len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = 0,
+            .head_dim = @intCast(head_dim),
+            .rotary_dim = @intCast(rotary_dim),
+            .pos_offset = 0,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(QsaBatchPrepSlotDesc)),
+            .index = 5,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_prep_q_batch_bf16,
+            .{ @intCast(n_heads), @intCast(slots.len), 1 },
+            .{ 32, 1, 1 },
+            &.{ q_gate.binding(0), q_norm.binding(1), q_out.binding(2), gate_out.binding(3) },
+            &.{ BytesBinding.fromValue(QsaPrepParams, &params, 4), slots_binding },
+        );
+    }
+
+    pub fn encodeQsaPrepKKvWriteBatchI8G64(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_norm: BufferSlice,
+        slots: []const QsaBatchPrepSlotDesc,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        eps: f32,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = QsaPrepKKvWriteParams{
+            .seq_len = @intCast(slots.len),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .rotary_dim = @intCast(rotary_dim),
+            .kv_pos_offset = 0,
+            .rope_pos_offset = 0,
+            .max_seq = 0,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(QsaBatchPrepSlotDesc)),
+            .index = 4,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_prep_k_kv_write_batch_i8_g64,
+            .{ @intCast(n_kv_heads), @intCast(slots.len), 1 },
+            .{ 128, 1, 1 },
+            &.{ k_in.binding(0), v_in.binding(1), k_norm.binding(2) },
+            &.{ BytesBinding.fromValue(QsaPrepKKvWriteParams, &params, 3), slots_binding },
+        );
+    }
+
+    pub fn encodeQsaIndexerPrepBatch(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        idx_qk: BufferSlice,
+        q_norm: BufferSlice,
+        iq_out: BufferSlice,
+        slots: []const QsaBatchPrepSlotDesc,
+        idx_n_heads: usize,
+        idx_head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        eps: f32,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = QsaIndexerParams{
+            .seq_len = @intCast(slots.len),
+            .idx_n_heads = @intCast(idx_n_heads),
+            .idx_head_dim = @intCast(idx_head_dim),
+            .rotary_dim = @intCast(rotary_dim),
+            .compress_ratio = 0,
+            .block_topk = 0,
+            .pos_offset = 0,
+            .kv_len = 0,
+            .first_blk = 0,
+            .num_new_blks = 0,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(QsaBatchPrepSlotDesc)),
+            .index = 4,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_indexer_prep_batch,
+            .{ @intCast(idx_n_heads + 1), @intCast(slots.len), 1 },
+            .{ 32, 1, 1 },
+            &.{ idx_qk.binding(0), q_norm.binding(1), iq_out.binding(2) },
+            &.{ BytesBinding.fromValue(QsaIndexerParams, &params, 3), slots_binding },
+        );
+    }
+
+    pub fn encodeQsaSdpaSplitKBatchGqaI8Stage1(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        sel_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        attn_out: BufferSlice,
+        slots: []const QsaBatchSdpaSlotDesc,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        compress_ratio: usize,
+        max_selected: usize,
+        slot_max_splits: usize,
+        grid_max_splits: usize,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = QsaBatchSdpaParams{
+            .batch_size = @intCast(slots.len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .compress_ratio = @intCast(compress_ratio),
+            .max_selected = @intCast(max_selected),
+            .slot_max_splits = @intCast(slot_max_splits),
+            .seed = config_mod.HINT8_SEED,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(QsaBatchSdpaSlotDesc)),
+            .index = 7,
+        };
+        const gqa = n_heads / n_kv_heads;
+        const pipe = if (gqa >= 8 and (gqa % 8) == 0)
+            &self.qsa_sdpa_splitk_batch_gqa8_i8
+        else if (gqa >= 4 and (gqa % 4) == 0)
+            &self.qsa_sdpa_splitk_batch_gqa4_i8
+        else
+            &self.qsa_sdpa_splitk_batch_gqa2_i8;
+        const group_h: usize = if (gqa >= 8 and (gqa % 8) == 0) 8 else if (gqa >= 4 and (gqa % 4) == 0) 4 else 2;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(n_heads / group_h), @intCast(grid_max_splits), @intCast(slots.len) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                sel_blocks.binding(1),
+                num_selected.binding(2),
+                partial_out.binding(3),
+                partial_ml.binding(4),
+                attn_out.binding(5),
+            },
+            &.{ BytesBinding.fromValue(QsaBatchSdpaParams, &params, 6), slots_binding },
+        );
+    }
+
+    pub fn encodeQsaSdpaSplitKMergeGateFwhtBatch(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        attn_out: BufferSlice,
+        gate: BufferSlice,
+        x_rot_out: BufferSlice,
+        slots: []const QsaBatchSdpaSlotDesc,
+        n_heads: usize,
+        head_dim: usize,
+        slot_max_splits: usize,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = QsaBatchSdpaParams{
+            .batch_size = @intCast(slots.len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = 0,
+            .head_dim = @intCast(head_dim),
+            .compress_ratio = 0,
+            .max_selected = 0,
+            .slot_max_splits = @intCast(slot_max_splits),
+            .seed = config_mod.HINT8_SEED,
+            .scale = 1.0,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(QsaBatchSdpaSlotDesc)),
+            .index = 6,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_sdpa_splitk_merge_gate_fwht_batch,
+            .{ @intCast(n_heads), @intCast(slots.len), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                partial_out.binding(0),
+                partial_ml.binding(1),
+                attn_out.binding(2),
+                gate.binding(3),
+                x_rot_out.binding(4),
+            },
+            &.{ BytesBinding.fromValue(QsaBatchSdpaParams, &params, 5), slots_binding },
+        );
+    }
+
+    pub fn encodeQsaSdpaSplitKMergeGateFwhtI8Batch(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        attn_out: BufferSlice,
+        gate: BufferSlice,
+        x_i8_out: BufferSlice,
+        x_scales_out: BufferSlice,
+        slots: []const QsaBatchSdpaSlotDesc,
+        n_heads: usize,
+        head_dim: usize,
+        slot_max_splits: usize,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = QsaBatchSdpaParams{
+            .batch_size = @intCast(slots.len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = 0,
+            .head_dim = @intCast(head_dim),
+            .compress_ratio = 0,
+            .max_selected = 0,
+            .slot_max_splits = @intCast(slot_max_splits),
+            .seed = config_mod.HINT8_SEED,
+            .scale = 1.0,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(QsaBatchSdpaSlotDesc)),
+            .index = 7,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_sdpa_splitk_merge_gate_fwht_i8_batch,
+            .{ @intCast(slots.len), 1, 1 },
+            .{ @intCast(n_heads * 32), 1, 1 },
+            &.{
+                partial_out.binding(0),
+                partial_ml.binding(1),
+                attn_out.binding(2),
+                gate.binding(3),
+                x_i8_out.binding(4),
+                x_scales_out.binding(5),
+            },
+            &.{ BytesBinding.fromValue(QsaBatchSdpaParams, &params, 6), slots_binding },
         );
     }
 

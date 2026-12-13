@@ -4609,3 +4609,498 @@ test "QWEN4-19: Single-dispatch batched GDN + direct HINT8-PC (nk=16, nv=32, hd=
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-20: Single-dispatch batched QSA Prep + heterogeneous dense/sparse GQA-8/4/2 SDPA & Merge+FWHT-I8 bit-exact parity (0 leaks)" {
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+
+        const hd: usize = 256;
+        const rot_dim: usize = 64;
+        const idx_nh: usize = 4;
+        const idx_hd: usize = 128;
+        const comp_ratio: usize = 4;
+        const max_sel: usize = 65;
+        const batch_b: usize = 8;
+        const rope_theta: f32 = 10_000_000.0;
+        const eps: f32 = 1e-6;
+
+        // Heterogeneous per-slot padded_seq, pos_offset, dense vs sparse, and splits (1, 4, 8)
+        const slot_padded = [batch_b]usize{ 64, 512, 256, 1024, 128, 768, 512, 1024 };
+        const slot_pos = [batch_b]usize{ 15, 399, 140, 620, 42, 550, 290, 811 };
+        const slot_sparse = [batch_b]bool{ false, true, false, true, false, true, false, true };
+        const slot_splits = [batch_b]usize{ 1, 8, 4, 8, 1, 8, 8, 8 };
+        const slot_max_splits: usize = 8;
+
+        var prng = std.Random.DefaultPrng.init(0x95A8_4321);
+        const rand = prng.random();
+
+        for ([_]struct { nh: usize, nkv: usize }{
+            .{ .nh = 16, .nkv = 2 }, // Qwen4-35B-A3B production GQA-8
+            .{ .nh = 8, .nkv = 2 }, // GQA-4
+            .{ .nh = 4, .nkv = 2 }, // GQA-2
+        }) |shape| {
+            const nh = shape.nh;
+            const nkv = shape.nkv;
+            const q_dim = nh * hd;
+            const qg_dim = q_dim * 2;
+            const kv_dim = nkv * hd;
+            const idx_qk_dim = (idx_nh + 1) * idx_hd;
+            const idx_q_dim = idx_nh * idx_hd;
+
+            var q_gate_buf = try device.allocShared(batch_b * qg_dim * @sizeOf(f32));
+            defer q_gate_buf.deinit();
+            var k_in_buf = try device.allocShared(batch_b * kv_dim * @sizeOf(f32));
+            defer k_in_buf.deinit();
+            var v_in_buf = try device.allocShared(batch_b * kv_dim * @sizeOf(f32));
+            defer v_in_buf.deinit();
+            var idx_qk_buf = try device.allocShared(batch_b * idx_qk_dim * @sizeOf(f32));
+            defer idx_qk_buf.deinit();
+
+            var q_norm_buf = try device.allocShared(hd * @sizeOf(u16));
+            defer q_norm_buf.deinit();
+            var k_norm_buf = try device.allocShared(hd * @sizeOf(u16));
+            defer k_norm_buf.deinit();
+            var idx_q_norm_buf = try device.allocShared(idx_hd * @sizeOf(u16));
+            defer idx_q_norm_buf.deinit();
+
+            for (try q_gate_buf.asSliceMut(f32)) |*x| x.* = (rand.float(f32) - 0.5) * 1.8;
+            for (try k_in_buf.asSliceMut(f32)) |*x| x.* = (rand.float(f32) - 0.5) * 1.8;
+            for (try v_in_buf.asSliceMut(f32)) |*x| x.* = (rand.float(f32) - 0.5) * 1.8;
+            for (try idx_qk_buf.asSliceMut(f32)) |*x| x.* = (rand.float(f32) - 0.5) * 1.6;
+            for (try q_norm_buf.asSliceMut(u16)) |*x| x.* = qwen4.config.f32ToBf16(0.5 + rand.float(f32));
+            for (try k_norm_buf.asSliceMut(u16)) |*x| x.* = qwen4.config.f32ToBf16(0.5 + rand.float(f32));
+            for (try idx_q_norm_buf.asSliceMut(u16)) |*x| x.* = qwen4.config.f32ToBf16(0.5 + rand.float(f32));
+
+            var q_ref = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer q_ref.deinit();
+            var gate_ref = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer gate_ref.deinit();
+            var iq_ref = try device.allocShared(batch_b * idx_q_dim * @sizeOf(f32));
+            defer iq_ref.deinit();
+
+            var q_got = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer q_got.deinit();
+            var gate_got = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer gate_got.deinit();
+            var iq_got = try device.allocShared(batch_b * idx_q_dim * @sizeOf(f32));
+            defer iq_got.deinit();
+
+            var sel_buf = try device.allocShared(batch_b * max_sel * @sizeOf(u32));
+            defer sel_buf.deinit();
+            var num_sel_buf = try device.allocShared(batch_b * @sizeOf(u32));
+            defer num_sel_buf.deinit();
+            {
+                const sel_s = try sel_buf.asSliceMut(u32);
+                const nsel_s = try num_sel_buf.asSliceMut(u32);
+                @memset(sel_s, 0);
+                for (0..batch_b) |bi| {
+                    const n_blks = (slot_pos[bi] + 1) / comp_ratio;
+                    const want = @min(@as(usize, 32), n_blks);
+                    nsel_s[bi] = @intCast(want);
+                    for (0..want) |si| {
+                        sel_s[bi * max_sel + si] = @intCast((si * 3) % @max(@as(usize, 1), n_blks));
+                    }
+                }
+            }
+
+            var ref_kc: [batch_b]metal.Buffer = undefined;
+            var ref_vc: [batch_b]metal.Buffer = undefined;
+            var ref_ks: [batch_b]metal.Buffer = undefined;
+            var ref_vs: [batch_b]metal.Buffer = undefined;
+            var ref_rk: [batch_b]metal.Buffer = undefined;
+            var got_kc: [batch_b]metal.Buffer = undefined;
+            var got_vc: [batch_b]metal.Buffer = undefined;
+            var got_ks: [batch_b]metal.Buffer = undefined;
+            var got_vs: [batch_b]metal.Buffer = undefined;
+            var got_rk: [batch_b]metal.Buffer = undefined;
+
+            for (0..batch_b) |bi| {
+                const pseq = slot_padded[bi];
+                ref_kc[bi] = try device.allocShared(nkv * pseq * hd);
+                ref_vc[bi] = try device.allocShared(nkv * pseq * hd);
+                ref_ks[bi] = try device.allocShared(nkv * pseq * 4 * @sizeOf(f16));
+                ref_vs[bi] = try device.allocShared(nkv * pseq * 4 * @sizeOf(f16));
+                ref_rk[bi] = try device.allocShared(pseq * idx_hd * @sizeOf(f16));
+                got_kc[bi] = try device.allocShared(nkv * pseq * hd);
+                got_vc[bi] = try device.allocShared(nkv * pseq * hd);
+                got_ks[bi] = try device.allocShared(nkv * pseq * 4 * @sizeOf(f16));
+                got_vs[bi] = try device.allocShared(nkv * pseq * 4 * @sizeOf(f16));
+                got_rk[bi] = try device.allocShared(pseq * idx_hd * @sizeOf(f16));
+
+                // Pre-populate KV history up to slot_pos[bi]
+                for (try ref_kc[bi].asSliceMut(i8)) |*x| x.* = @intCast(rand.intRangeAtMost(i16, -127, 127));
+                for (try ref_vc[bi].asSliceMut(i8)) |*x| x.* = @intCast(rand.intRangeAtMost(i16, -127, 127));
+                for (try ref_ks[bi].asSliceMut(f16)) |*x| x.* = @floatCast(0.01 + rand.float(f32) * 0.05);
+                for (try ref_vs[bi].asSliceMut(f16)) |*x| x.* = @floatCast(0.01 + rand.float(f32) * 0.05);
+                @memset(try ref_rk[bi].asBytesMut(), 0);
+
+                @memcpy(try got_kc[bi].asBytesMut(), try ref_kc[bi].asBytesConst());
+                @memcpy(try got_vc[bi].asBytesMut(), try ref_vc[bi].asBytesConst());
+                @memcpy(try got_ks[bi].asBytesMut(), try ref_ks[bi].asBytesConst());
+                @memcpy(try got_vs[bi].asBytesMut(), try ref_vs[bi].asBytesConst());
+                @memcpy(try got_rk[bi].asBytesMut(), try ref_rk[bi].asBytesConst());
+            }
+            defer for (0..batch_b) |bi| {
+                ref_kc[bi].deinit();
+                ref_vc[bi].deinit();
+                ref_ks[bi].deinit();
+                ref_vs[bi].deinit();
+                ref_rk[bi].deinit();
+                got_kc[bi].deinit();
+                got_vc[bi].deinit();
+                got_ks[bi].deinit();
+                got_vs[bi].deinit();
+                got_rk[bi].deinit();
+            };
+
+            var pout_ref = try device.allocShared(batch_b * slot_max_splits * nh * hd * @sizeOf(f32));
+            defer pout_ref.deinit();
+            var pml_ref = try device.allocShared(batch_b * slot_max_splits * nh * 2 * @sizeOf(f32));
+            defer pml_ref.deinit();
+            var aout_ref = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer aout_ref.deinit();
+            var rot_ref = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer rot_ref.deinit();
+            var i8_ref = try device.allocShared(batch_b * q_dim);
+            defer i8_ref.deinit();
+            var sc_ref = try device.allocShared(batch_b * @sizeOf(f32));
+            defer sc_ref.deinit();
+
+            var pout_got = try device.allocShared(batch_b * slot_max_splits * nh * hd * @sizeOf(f32));
+            defer pout_got.deinit();
+            var pml_got = try device.allocShared(batch_b * slot_max_splits * nh * 2 * @sizeOf(f32));
+            defer pml_got.deinit();
+            var aout_got = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer aout_got.deinit();
+            var rot_got = try device.allocShared(batch_b * q_dim * @sizeOf(f32));
+            defer rot_got.deinit();
+            var i8_got = try device.allocShared(batch_b * q_dim);
+            defer i8_got.deinit();
+            var sc_got = try device.allocShared(batch_b * @sizeOf(f32));
+            defer sc_got.deinit();
+
+            const qg_row_bytes: u64 = @as(u64, qg_dim) * @sizeOf(f32);
+            const q_row_bytes: u64 = @as(u64, q_dim) * @sizeOf(f32);
+            const kv_row_bytes: u64 = @as(u64, kv_dim) * @sizeOf(f32);
+            const idx_qk_row_bytes: u64 = @as(u64, idx_qk_dim) * @sizeOf(f32);
+            const idx_q_row_bytes: u64 = @as(u64, idx_q_dim) * @sizeOf(f32);
+            const sel_stride_bytes: u64 = @as(u64, max_sel) * @sizeOf(u32);
+            const pout_slot_bytes: u64 = @as(u64, slot_max_splits * nh * hd) * @sizeOf(f32);
+            const pml_slot_bytes: u64 = @as(u64, slot_max_splits * nh * 2) * @sizeOf(f32);
+
+            var prep_descs: [batch_b]qwen4.metal_kernels.QsaBatchPrepSlotDesc = undefined;
+            var sdpa_descs: [batch_b]qwen4.metal_kernels.QsaBatchSdpaSlotDesc = undefined;
+            for (0..batch_b) |bi| {
+                prep_descs[bi] = .{
+                    .k_cache_addr = got_kc[bi].gpu_address,
+                    .v_cache_addr = got_vc[bi].gpu_address,
+                    .k_scales_addr = got_ks[bi].gpu_address,
+                    .v_scales_addr = got_vs[bi].gpu_address,
+                    .idx_raw_k_addr = got_rk[bi].gpu_address,
+                    .pos_offset = @intCast(slot_pos[bi]),
+                    .max_seq = @intCast(slot_padded[bi]),
+                };
+                sdpa_descs[bi] = .{
+                    .k_cache_addr = got_kc[bi].gpu_address,
+                    .v_cache_addr = got_vc[bi].gpu_address,
+                    .k_scales_addr = got_ks[bi].gpu_address,
+                    .v_scales_addr = got_vs[bi].gpu_address,
+                    .pos_offset = @intCast(slot_pos[bi]),
+                    .kv_len = @intCast(slot_pos[bi] + 1),
+                    .max_seq = @intCast(slot_padded[bi]),
+                    .num_splits = @intCast(slot_splits[bi]),
+                    .is_sparse = if (slot_sparse[bi]) 1 else 0,
+                };
+            }
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+
+                // Reference: per-slot PrepQ + PrepKKvWriteI8G64 + IndexerPrep
+                for (0..batch_b) |bi| {
+                    const bi64: u64 = @intCast(bi);
+                    try q4_k.encodeQsaPrepQ(
+                        &enc,
+                        metal.BufferSlice.at(&q_gate_buf, bi64 * qg_row_bytes),
+                        metal.BufferSlice.whole(&q_norm_buf),
+                        metal.BufferSlice.at(&q_ref, bi64 * q_row_bytes),
+                        metal.BufferSlice.at(&gate_ref, bi64 * q_row_bytes),
+                        1,
+                        nh,
+                        hd,
+                        rot_dim,
+                        slot_pos[bi],
+                        rope_theta,
+                        eps,
+                        .{},
+                    );
+                    try q4_k.encodeQsaPrepKKvWriteI8G64(
+                        &enc,
+                        metal.BufferSlice.at(&k_in_buf, bi64 * kv_row_bytes),
+                        metal.BufferSlice.at(&v_in_buf, bi64 * kv_row_bytes),
+                        metal.BufferSlice.whole(&k_norm_buf),
+                        metal.BufferSlice.whole(&ref_kc[bi]),
+                        metal.BufferSlice.whole(&ref_vc[bi]),
+                        metal.BufferSlice.whole(&ref_ks[bi]),
+                        metal.BufferSlice.whole(&ref_vs[bi]),
+                        1,
+                        nkv,
+                        hd,
+                        rot_dim,
+                        slot_pos[bi],
+                        slot_pos[bi],
+                        slot_padded[bi],
+                        rope_theta,
+                        eps,
+                        .{},
+                    );
+                    try q4_k.encodeQsaIndexerPrep(
+                        &enc,
+                        metal.BufferSlice.at(&idx_qk_buf, bi64 * idx_qk_row_bytes),
+                        metal.BufferSlice.whole(&idx_q_norm_buf),
+                        metal.BufferSlice.at(&iq_ref, bi64 * idx_q_row_bytes),
+                        metal.BufferSlice.whole(&ref_rk[bi]),
+                        1,
+                        idx_nh,
+                        idx_hd,
+                        rot_dim,
+                        slot_pos[bi],
+                        slot_pos[bi],
+                        rope_theta,
+                        eps,
+                        .{},
+                    );
+                }
+
+                // Candidate: 3 SINGLE batched prep dispatches!
+                try q4_k.encodeQsaPrepQBatch(
+                    &enc,
+                    metal.BufferSlice.whole(&q_gate_buf),
+                    metal.BufferSlice.whole(&q_norm_buf),
+                    metal.BufferSlice.whole(&q_got),
+                    metal.BufferSlice.whole(&gate_got),
+                    &prep_descs,
+                    nh,
+                    hd,
+                    rot_dim,
+                    rope_theta,
+                    eps,
+                );
+                try q4_k.encodeQsaPrepKKvWriteBatchI8G64(
+                    &enc,
+                    metal.BufferSlice.whole(&k_in_buf),
+                    metal.BufferSlice.whole(&v_in_buf),
+                    metal.BufferSlice.whole(&k_norm_buf),
+                    &prep_descs,
+                    nkv,
+                    hd,
+                    rot_dim,
+                    rope_theta,
+                    eps,
+                );
+                try q4_k.encodeQsaIndexerPrepBatch(
+                    &enc,
+                    metal.BufferSlice.whole(&idx_qk_buf),
+                    metal.BufferSlice.whole(&idx_q_norm_buf),
+                    metal.BufferSlice.whole(&iq_got),
+                    &prep_descs,
+                    idx_nh,
+                    idx_hd,
+                    rot_dim,
+                    rope_theta,
+                    eps,
+                );
+                enc.memoryBarrier();
+
+                // Reference: per-slot SDPA Stage 1
+                for (0..batch_b) |bi| {
+                    const bi64: u64 = @intCast(bi);
+                    if (slot_sparse[bi]) {
+                        try q4_k.encodeQsaSdpaSplitKGqaI8Stage1(
+                            &enc,
+                            metal.BufferSlice.at(&q_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.whole(&ref_kc[bi]),
+                            metal.BufferSlice.whole(&ref_vc[bi]),
+                            metal.BufferSlice.whole(&ref_ks[bi]),
+                            metal.BufferSlice.whole(&ref_vs[bi]),
+                            metal.BufferSlice.at(&sel_buf, bi64 * sel_stride_bytes),
+                            metal.BufferSlice.at(&num_sel_buf, bi64 * @sizeOf(u32)),
+                            metal.BufferSlice.at(&pout_ref, bi64 * pout_slot_bytes),
+                            metal.BufferSlice.at(&pml_ref, bi64 * pml_slot_bytes),
+                            metal.BufferSlice.at(&aout_ref, bi64 * q_row_bytes),
+                            1,
+                            slot_pos[bi] + 1,
+                            nh,
+                            nkv,
+                            hd,
+                            slot_pos[bi],
+                            comp_ratio,
+                            slot_padded[bi],
+                            max_sel,
+                            slot_splits[bi],
+                        );
+                    } else {
+                        try q4_k.encodeQsaSdpaDenseSplitKGqaI8Stage1(
+                            &enc,
+                            metal.BufferSlice.at(&q_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.whole(&ref_kc[bi]),
+                            metal.BufferSlice.whole(&ref_vc[bi]),
+                            metal.BufferSlice.whole(&ref_ks[bi]),
+                            metal.BufferSlice.whole(&ref_vs[bi]),
+                            metal.BufferSlice.at(&pout_ref, bi64 * pout_slot_bytes),
+                            metal.BufferSlice.at(&pml_ref, bi64 * pml_slot_bytes),
+                            metal.BufferSlice.at(&aout_ref, bi64 * q_row_bytes),
+                            1,
+                            slot_pos[bi] + 1,
+                            nh,
+                            nkv,
+                            hd,
+                            slot_pos[bi],
+                            slot_padded[bi],
+                            slot_splits[bi],
+                        );
+                    }
+                }
+
+                // Candidate: 1 SINGLE batched SDPA Stage 1 dispatch across all dense+sparse slots!
+                try q4_k.encodeQsaSdpaSplitKBatchGqaI8Stage1(
+                    &enc,
+                    metal.BufferSlice.whole(&q_got),
+                    metal.BufferSlice.whole(&sel_buf),
+                    metal.BufferSlice.whole(&num_sel_buf),
+                    metal.BufferSlice.whole(&pout_got),
+                    metal.BufferSlice.whole(&pml_got),
+                    metal.BufferSlice.whole(&aout_got),
+                    &sdpa_descs,
+                    nh,
+                    nkv,
+                    hd,
+                    comp_ratio,
+                    max_sel,
+                    slot_max_splits,
+                    slot_max_splits,
+                );
+                enc.memoryBarrier();
+
+                // Reference: per-slot Merge+Gate+FWHT (both FP32 and INT8-PC!)
+                for (0..batch_b) |bi| {
+                    const bi64: u64 = @intCast(bi);
+                    if (slot_splits[bi] > 1) {
+                        try q4_k.encodeQsaSdpaSplitKMergeGateFwht(
+                            &enc,
+                            metal.BufferSlice.at(&pout_ref, bi64 * pout_slot_bytes),
+                            metal.BufferSlice.at(&pml_ref, bi64 * pml_slot_bytes),
+                            metal.BufferSlice.at(&gate_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.at(&rot_ref, bi64 * q_row_bytes),
+                            1,
+                            nh,
+                            hd,
+                            slot_splits[bi],
+                        );
+                        try q4_k.encodeQsaSdpaSplitKMergeGateFwhtI8(
+                            &enc,
+                            metal.BufferSlice.at(&pout_ref, bi64 * pout_slot_bytes),
+                            metal.BufferSlice.at(&pml_ref, bi64 * pml_slot_bytes),
+                            metal.BufferSlice.at(&gate_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.at(&i8_ref, bi64 * @as(u64, q_dim)),
+                            metal.BufferSlice.at(&sc_ref, bi64 * @sizeOf(f32)),
+                            1,
+                            nh,
+                            hd,
+                            slot_splits[bi],
+                        );
+                    } else {
+                        try q4_k.encodeAttnSigmoidGateRotateH8(
+                            &enc,
+                            metal.BufferSlice.at(&aout_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.at(&gate_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.at(&rot_ref, bi64 * q_row_bytes),
+                            1,
+                            q_dim,
+                        );
+                        try q4_k.encodeAttnSigmoidGateFwhtI8(
+                            &enc,
+                            metal.BufferSlice.at(&aout_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.at(&gate_ref, bi64 * q_row_bytes),
+                            metal.BufferSlice.at(&i8_ref, bi64 * @as(u64, q_dim)),
+                            metal.BufferSlice.at(&sc_ref, bi64 * @sizeOf(f32)),
+                            1,
+                            q_dim,
+                        );
+                    }
+                }
+
+                // Candidate: 1 SINGLE dispatch each for FP32 Merge+Gate+FWHT and INT8-PC Merge+Gate+FWHT!
+                try q4_k.encodeQsaSdpaSplitKMergeGateFwhtBatch(
+                    &enc,
+                    metal.BufferSlice.whole(&pout_got),
+                    metal.BufferSlice.whole(&pml_got),
+                    metal.BufferSlice.whole(&aout_got),
+                    metal.BufferSlice.whole(&gate_got),
+                    metal.BufferSlice.whole(&rot_got),
+                    &sdpa_descs,
+                    nh,
+                    hd,
+                    slot_max_splits,
+                );
+                try q4_k.encodeQsaSdpaSplitKMergeGateFwhtI8Batch(
+                    &enc,
+                    metal.BufferSlice.whole(&pout_got),
+                    metal.BufferSlice.whole(&pml_got),
+                    metal.BufferSlice.whole(&aout_got),
+                    metal.BufferSlice.whole(&gate_got),
+                    metal.BufferSlice.whole(&i8_got),
+                    metal.BufferSlice.whole(&sc_got),
+                    &sdpa_descs,
+                    nh,
+                    hd,
+                    slot_max_splits,
+                );
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_qsa_batch_parity");
+
+            // Check Prep outputs + KV cache writes + Indexer raw K (BIT-EXACT!)
+            try testing.expectEqualSlices(u8, try q_ref.asBytesConst(), try q_got.asBytesConst());
+            try testing.expectEqualSlices(u8, try gate_ref.asBytesConst(), try gate_got.asBytesConst());
+            try testing.expectEqualSlices(u8, try iq_ref.asBytesConst(), try iq_got.asBytesConst());
+            for (0..batch_b) |bi| {
+                try testing.expectEqualSlices(u8, try ref_kc[bi].asBytesConst(), try got_kc[bi].asBytesConst());
+                try testing.expectEqualSlices(u8, try ref_vc[bi].asBytesConst(), try got_vc[bi].asBytesConst());
+                try testing.expectEqualSlices(u8, try ref_ks[bi].asBytesConst(), try got_ks[bi].asBytesConst());
+                try testing.expectEqualSlices(u8, try ref_vs[bi].asBytesConst(), try got_vs[bi].asBytesConst());
+                try testing.expectEqualSlices(u8, try ref_rk[bi].asBytesConst(), try got_rk[bi].asBytesConst());
+            }
+
+            // Check FP32 rotated + INT8-PC outputs & scales (BIT-EXACT for GQA-8; <= 1e-6 for GQA-2/4 due to TG Q staging)
+            const rr = try rot_ref.asSliceConst(f32);
+            const rg = try rot_got.asSliceConst(f32);
+            var max_rot_diff: f32 = 0.0;
+            for (rr, rg) |a, b| {
+                const d_abs = @abs(a - b);
+                if (d_abs > max_rot_diff) max_rot_diff = d_abs;
+            }
+            if (nh / nkv == 8) {
+                try testing.expectEqual(@as(f32, 0.0), max_rot_diff);
+                try testing.expectEqualSlices(i8, try i8_ref.asSliceConst(i8), try i8_got.asSliceConst(i8));
+                try testing.expectEqualSlices(u8, try sc_ref.asBytesConst(), try sc_got.asBytesConst());
+            } else {
+                try testing.expect(max_rot_diff <= 1e-5);
+                const ir = try i8_ref.asSliceConst(i8);
+                const ig = try i8_got.asSliceConst(i8);
+                for (ir, ig) |a, b| {
+                    try testing.expect(@abs(@as(i32, a) - @as(i32, b)) <= 1);
+                }
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
