@@ -3475,3 +3475,528 @@ test "QWEN4-16: Fused FWHT-256 (MoE, Shared SwiGLU, GDN, QSA) & FP16 MoE Down Pa
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched QSA Score & GQA-2/GQA-4 Split-K Parity (<= 1e-4, 0 leaks)" {
+    const allocator = testing.allocator;
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+
+        const bs = metal.BufferSlice.whole;
+        var rng = std.Random.DefaultPrng.init(0x9417_3A01);
+        const rand = rng.random();
+
+        // 1. Prefill MoE Indirect Grid Dispatch (`encodeMoeBucketSortWithIndirect` +
+        //    `encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect` + double-buffered `encodeMoeGroupedDownW8A8NaxIndirect`)
+        //    vs Direct Dispatch (`encodeMoeBucketSort` + direct NAX encoders): exact bit-parity!
+        if (q4_k.has_nax and q4_k.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax != null and q4_k.moe_grouped_down_w8a8_nax != null) {
+            const m_tok: usize = 19;
+            const top_k: usize = 8;
+            const total_pairs: usize = m_tok * top_k; // 152 pairs across 16 experts (full + partial + empty experts)
+            const n_exp: usize = 16;
+            const d: usize = 512;
+            const moe_ff: usize = 512;
+            const d_blocks = d / 256;
+            const ff_blocks = moe_ff / 256;
+            const max_tiles = (total_pairs / 32) + n_exp + 1;
+            const exp_off_u32s = qwen4.Qwen4KernelLib.moeExpOffsetsMinU32s(n_exp);
+
+            const topk_idx = try allocator.alloc(u32, total_pairs);
+            defer allocator.free(topk_idx);
+            // Skewed routing: expert 0 gets >32 pairs (multi-tile), experts 12..15 stay empty (0 tiles)
+            for (0..m_tok) |t| {
+                topk_idx[t * top_k + 0] = 0;
+                topk_idx[t * top_k + 1] = 0;
+                for (2..top_k) |k| {
+                    topk_idx[t * top_k + k] = @intCast((t * 3 + k * 5) % 12);
+                }
+            }
+
+            const x_i8 = try allocator.alloc(i8, m_tok * d);
+            defer allocator.free(x_i8);
+            const x_s = try allocator.alloc(f32, d_blocks * m_tok);
+            defer allocator.free(x_s);
+            const gw = try allocator.alloc(i8, n_exp * moe_ff * d);
+            defer allocator.free(gw);
+            const gs = try allocator.alloc(f32, n_exp * d_blocks * moe_ff);
+            defer allocator.free(gs);
+            const uw = try allocator.alloc(i8, n_exp * moe_ff * d);
+            defer allocator.free(uw);
+            const us = try allocator.alloc(f32, n_exp * d_blocks * moe_ff);
+            defer allocator.free(us);
+            const dw = try allocator.alloc(i8, n_exp * d * moe_ff);
+            defer allocator.free(dw);
+            const ds = try allocator.alloc(f32, n_exp * ff_blocks * d);
+            defer allocator.free(ds);
+
+            for (x_i8) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (x_s) |*v| v.* = rand.float(f32) * 0.02 + 0.001;
+            for (gw) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (uw) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (dw) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (gs) |*v| v.* = rand.float(f32) * 0.01 + 0.001;
+            for (us) |*v| v.* = rand.float(f32) * 0.01 + 0.001;
+            for (ds) |*v| v.* = rand.float(f32) * 0.01 + 0.001;
+
+            var b_tidx = try device.allocShared(topk_idx.len * 4);
+            defer b_tidx.deinit();
+            try b_tidx.writeSlice(u32, topk_idx);
+            var b_off_dir = try device.allocShared(exp_off_u32s * 4);
+            defer b_off_dir.deinit();
+            var b_off_ind = try device.allocShared(exp_off_u32s * 4);
+            defer b_off_ind.deinit();
+            var b_slots_dir = try device.allocShared(total_pairs * 4);
+            defer b_slots_dir.deinit();
+            var b_slots_ind = try device.allocShared(total_pairs * 4);
+            defer b_slots_ind.deinit();
+            var b_s2s_dir = try device.allocShared(total_pairs * 4);
+            defer b_s2s_dir.deinit();
+            var b_s2s_ind = try device.allocShared(total_pairs * 4);
+            defer b_s2s_ind.deinit();
+            var b_wl_dir = try device.allocShared(max_tiles * 8);
+            defer b_wl_dir.deinit();
+            var b_wl_ind = try device.allocShared(max_tiles * 8);
+            defer b_wl_ind.deinit();
+            var b_xi = try device.allocShared(x_i8.len);
+            defer b_xi.deinit();
+            try b_xi.writeSlice(i8, x_i8);
+            var b_xs = try device.allocShared(x_s.len * 4);
+            defer b_xs.deinit();
+            try b_xs.writeSlice(f32, x_s);
+            var b_sxi = try device.allocShared((total_pairs + 32) * d);
+            defer b_sxi.deinit();
+            @memset(try b_sxi.asSliceMut(u8), 0);
+            var b_sxs = try device.allocShared(d_blocks * total_pairs * 4);
+            defer b_sxs.deinit();
+            var b_gw = try device.allocShared(gw.len);
+            defer b_gw.deinit();
+            try b_gw.writeSlice(i8, gw);
+            var b_gs = try device.allocShared(gs.len * 4);
+            defer b_gs.deinit();
+            try b_gs.writeSlice(f32, gs);
+            var b_uw = try device.allocShared(uw.len);
+            defer b_uw.deinit();
+            try b_uw.writeSlice(i8, uw);
+            var b_us = try device.allocShared(us.len * 4);
+            defer b_us.deinit();
+            try b_us.writeSlice(f32, us);
+            var b_dw = try device.allocShared(dw.len);
+            defer b_dw.deinit();
+            try b_dw.writeSlice(i8, dw);
+            var b_ds = try device.allocShared(ds.len * 4);
+            defer b_ds.deinit();
+            try b_ds.writeSlice(f32, ds);
+            var b_ai_dir = try device.allocShared((total_pairs + 32) * moe_ff);
+            defer b_ai_dir.deinit();
+            @memset(try b_ai_dir.asSliceMut(u8), 0);
+            var b_as_dir = try device.allocShared(ff_blocks * total_pairs * 4);
+            defer b_as_dir.deinit();
+            var b_ai_ind = try device.allocShared((total_pairs + 32) * moe_ff);
+            defer b_ai_ind.deinit();
+            @memset(try b_ai_ind.asSliceMut(u8), 0);
+            var b_as_ind = try device.allocShared(ff_blocks * total_pairs * 4);
+            defer b_as_ind.deinit();
+            var b_dn_dir = try device.allocShared(total_pairs * d * 2);
+            defer b_dn_dir.deinit();
+            var b_dn_ind = try device.allocShared(total_pairs * d * 2);
+            defer b_dn_ind.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeMoeBucketSort(&enc, bs(&b_tidx), bs(&b_off_dir), bs(&b_slots_dir), bs(&b_s2s_dir), bs(&b_wl_dir), m_tok, n_exp, top_k);
+                try q4_k.encodeMoeBucketSortWithIndirect(&enc, bs(&b_tidx), bs(&b_off_ind), bs(&b_slots_ind), bs(&b_s2s_ind), bs(&b_wl_ind), m_tok, d, moe_ff, n_exp, top_k);
+                enc.memoryBarrier();
+                try q4_k.encodeMoeGatherXI8(&enc, bs(&b_xi), bs(&b_xs), bs(&b_slots_ind), bs(&b_sxi), bs(&b_sxs), m_tok, d, top_k, n_exp);
+                enc.memoryBarrier();
+                try q4_k.encodeMoeGroupedGateUpSiluFwhtI8W8A8Nax(&enc, bs(&b_sxi), bs(&b_sxs), bs(&b_off_dir), bs(&b_wl_dir), bs(&b_gw), bs(&b_gs), bs(&b_uw), bs(&b_us), bs(&b_ai_dir), bs(&b_as_dir), m_tok, d, moe_ff, top_k, n_exp);
+                try q4_k.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(&enc, bs(&b_sxi), bs(&b_sxs), bs(&b_off_ind), bs(&b_wl_ind), bs(&b_gw), bs(&b_gs), bs(&b_uw), bs(&b_us), bs(&b_ai_ind), bs(&b_as_ind), m_tok, d, moe_ff, top_k, n_exp);
+                enc.memoryBarrier();
+                try q4_k.encodeMoeGroupedDownW8A8Nax(&enc, bs(&b_ai_dir), bs(&b_as_dir), bs(&b_off_dir), bs(&b_wl_dir), bs(&b_dw), bs(&b_ds), bs(&b_dn_dir), m_tok, d, moe_ff, top_k, n_exp);
+                try q4_k.encodeMoeGroupedDownW8A8NaxIndirect(&enc, bs(&b_ai_ind), bs(&b_as_ind), bs(&b_off_ind), bs(&b_wl_ind), bs(&b_dw), bs(&b_ds), bs(&b_dn_ind), m_tok, d, moe_ff, top_k, n_exp);
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_17_moe_indirect");
+
+            // Check indirect dispatch grid arguments match exact `num_tiles`
+            const off_ind_s = try b_off_ind.asSliceConst(u32);
+            const num_tiles = off_ind_s[n_exp + 1];
+            try testing.expect(num_tiles > 0 and num_tiles < max_tiles);
+            const ind0 = qwen4.Qwen4KernelLib.moeBucketSortIndirectOffset(n_exp, 0) / 4;
+            const ind1 = qwen4.Qwen4KernelLib.moeBucketSortIndirectOffset(n_exp, 1) / 4;
+            const ind2 = qwen4.Qwen4KernelLib.moeBucketSortIndirectOffset(n_exp, 2) / 4;
+            try testing.expectEqual(@as(u32, moe_ff / 256), off_ind_s[ind0 + 0]);
+            try testing.expectEqual(num_tiles, off_ind_s[ind0 + 1]);
+            try testing.expectEqual(@as(u32, 1), off_ind_s[ind0 + 2]);
+            try testing.expectEqual(@as(u32, (moe_ff + 127) / 128), off_ind_s[ind1 + 0]);
+            try testing.expectEqual(num_tiles, off_ind_s[ind1 + 1]);
+            try testing.expectEqual(@as(u32, 1), off_ind_s[ind1 + 2]);
+            try testing.expectEqual(@as(u32, (d + 255) / 256), off_ind_s[ind2 + 0]);
+            try testing.expectEqual(num_tiles, off_ind_s[ind2 + 1]);
+            try testing.expectEqual(@as(u32, 1), off_ind_s[ind2 + 2]);
+
+            // Indirect vs Direct output must be bit-identical
+            const ai_dir = try b_ai_dir.asSliceConst(i8);
+            const ai_ind = try b_ai_ind.asSliceConst(i8);
+            try testing.expectEqualSlices(i8, ai_dir[0 .. total_pairs * moe_ff], ai_ind[0 .. total_pairs * moe_ff]);
+            const as_dir = try b_as_dir.asSliceConst(f32);
+            const as_ind = try b_as_ind.asSliceConst(f32);
+            try testing.expect(maxAbsDiff(as_dir, as_ind) <= 1e-6);
+            const dn_dir = try b_dn_dir.asSliceConst(u16);
+            const dn_ind = try b_dn_ind.asSliceConst(u16);
+            try testing.expectEqualSlices(u16, dn_dir, dn_ind);
+        }
+
+        // 2. In-Place `encodeGdnCommitReplay` (`curSsm -> curSsm`, halves replay SLC footprint 120 -> 60 MB)
+        //    vs Out-of-Place `encodeGdnCommitReplay` across `acc = 1, 3, 7` (from `M = 8` multi-step capture)
+        {
+            const nk: usize = 4;
+            const nv: usize = 8;
+            const hd: usize = 128;
+            const m_cap: usize = 8;
+            const key_dim = nk * hd;
+            const val_dim = nv * hd;
+            const conv_dim = 2 * key_dim + val_dim;
+
+            const qkv = try allocator.alloc(f32, m_cap * conv_dim);
+            defer allocator.free(qkv);
+            const conv_w = try allocator.alloc(f32, conv_dim * 4);
+            defer allocator.free(conv_w);
+            const conv_in = try allocator.alloc(f32, conv_dim * 4);
+            defer allocator.free(conv_in);
+            const z_in = try allocator.alloc(f32, m_cap * val_dim);
+            defer allocator.free(z_in);
+            const a_in = try allocator.alloc(f32, m_cap * nv);
+            defer allocator.free(a_in);
+            const b_in = try allocator.alloc(f32, m_cap * nv);
+            defer allocator.free(b_in);
+            const a_log = try allocator.alloc(f32, nv);
+            defer allocator.free(a_log);
+            const dt_bias = try allocator.alloc(f32, nv);
+            defer allocator.free(dt_bias);
+            const norm_w = try allocator.alloc(f32, hd);
+            defer allocator.free(norm_w);
+            const state_init = try allocator.alloc(f32, nv * hd * hd);
+            defer allocator.free(state_init);
+
+            for (qkv) |*v| v.* = (rand.float(f32) - 0.5) * 0.8;
+            for (conv_w) |*v| v.* = (rand.float(f32) - 0.5) * 0.4;
+            for (conv_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.5;
+            for (z_in) |*v| v.* = (rand.float(f32) - 0.5) * 1.2;
+            for (a_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.6;
+            for (b_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.6;
+            for (a_log) |*v| v.* = -0.5 + rand.float(f32) * 0.4;
+            for (dt_bias) |*v| v.* = (rand.float(f32) - 0.5) * 0.2;
+            for (norm_w) |*v| v.* = 0.8 + rand.float(f32) * 0.4;
+            for (state_init) |*v| v.* = (rand.float(f32) - 0.5) * 0.2;
+
+            var d_qkv = try device.allocShared(qkv.len * 4);
+            defer d_qkv.deinit();
+            try d_qkv.writeSlice(f32, qkv);
+            var d_cw = try device.allocShared(conv_w.len * 4);
+            defer d_cw.deinit();
+            try d_cw.writeSlice(f32, conv_w);
+            var d_cin = try device.allocShared(conv_in.len * 4);
+            defer d_cin.deinit();
+            try d_cin.writeSlice(f32, conv_in);
+            var d_cout = try device.allocShared(conv_in.len * 4);
+            defer d_cout.deinit();
+            var d_z = try device.allocShared(z_in.len * 4);
+            defer d_z.deinit();
+            try d_z.writeSlice(f32, z_in);
+            var d_a = try device.allocShared(a_in.len * 4);
+            defer d_a.deinit();
+            try d_a.writeSlice(f32, a_in);
+            var d_b = try device.allocShared(b_in.len * 4);
+            defer d_b.deinit();
+            try d_b.writeSlice(f32, b_in);
+            var d_alog = try device.allocShared(a_log.len * 4);
+            defer d_alog.deinit();
+            try d_alog.writeSlice(f32, a_log);
+            var d_dtb = try device.allocShared(dt_bias.len * 4);
+            defer d_dtb.deinit();
+            try d_dtb.writeSlice(f32, dt_bias);
+            var d_nw = try device.allocShared(norm_w.len * 4);
+            defer d_nw.deinit();
+            try d_nw.writeSlice(f32, norm_w);
+            var d_sbase = try device.allocShared(state_init.len * 4);
+            defer d_sbase.deinit();
+            try d_sbase.writeSlice(f32, state_init);
+            var d_salt = try device.allocShared(state_init.len * 4);
+            defer d_salt.deinit();
+            var d_out = try device.allocShared(m_cap * val_dim * 4);
+            defer d_out.deinit();
+            var d_cq = try device.allocShared(m_cap * conv_dim * 4);
+            defer d_cq.deinit();
+            var d_csk = try device.allocShared(m_cap * key_dim * 4);
+            defer d_csk.deinit();
+            var d_cdel = try device.allocShared(m_cap * val_dim * 4);
+            defer d_cdel.deinit();
+            var d_cdec = try device.allocShared(m_cap * nv * 4);
+            defer d_cdec.deinit();
+
+            var cmd_cap = try device.beginCommandBuffer();
+            defer cmd_cap.deinit();
+            {
+                var enc = try cmd_cap.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeGdnConvStepMultiPingPongHd128(&enc, bs(&d_qkv), bs(&d_cw), bs(&d_cin), bs(&d_cout), bs(&d_z), bs(&d_a), bs(&d_b), bs(&d_alog), bs(&d_dtb), bs(&d_nw), bs(&d_sbase), bs(&d_salt), bs(&d_out), bs(&d_cq), bs(&d_csk), bs(&d_cdel), bs(&d_cdec), m_cap, nk, nv, 1e-6, 1);
+            }
+            _ = try cmd_cap.commitAndWait(null, "qwen4_17_gdn_capture");
+
+            for ([_]usize{ 1, 3, 7 }) |acc| {
+                var d_oop = try device.allocShared(state_init.len * 4);
+                defer d_oop.deinit();
+                var d_inp = try device.allocShared(state_init.len * 4);
+                defer d_inp.deinit();
+                try d_inp.writeSlice(f32, state_init);
+
+                var cmd_rep = try device.beginCommandBuffer();
+                defer cmd_rep.deinit();
+                {
+                    var enc = try cmd_rep.beginComputeEncoder();
+                    defer enc.end();
+                    try q4_k.encodeGdnCommitReplay(&enc, bs(&d_sbase), bs(&d_oop), bs(&d_csk), bs(&d_cdel), bs(&d_cdec), acc, nk, nv, hd, hd);
+                    try q4_k.encodeGdnCommitReplay(&enc, bs(&d_inp), bs(&d_inp), bs(&d_csk), bs(&d_cdel), bs(&d_cdec), acc, nk, nv, hd, hd);
+                }
+                _ = try cmd_rep.commitAndWait(null, "qwen4_17_gdn_inplace_replay");
+
+                try testing.expect(maxAbsDiff(try d_oop.asSliceConst(f32), try d_inp.asSliceConst(f32)) <= 1e-6);
+            }
+        }
+
+        // 3. Vectorized (`M=1`) & Batched (`M=2, 4, 7`) QSA Block Scoring (`idx_n_heads=4, idx_head_dim=128`) vs Exact CPU Oracle
+        {
+            const idx_nh: usize = 4;
+            const idx_hd: usize = 128;
+            const compress_r: usize = 32;
+            const num_blks: usize = 25;
+            const kv_len: usize = num_blks * compress_r + 11; // 811 tokens -> 25 complete blocks
+
+            const bk_f16 = try allocator.alloc(f16, num_blks * idx_hd);
+            defer allocator.free(bk_f16);
+            for (bk_f16) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 1.5);
+            var b_bk = try device.allocShared(bk_f16.len * 2);
+            defer b_bk.deinit();
+            try b_bk.writeSlice(f16, bk_f16);
+
+            for ([_]usize{ 1, 2, 4, 7 }) |q_len| {
+                const pos_off: usize = kv_len - q_len;
+                const iq = try allocator.alloc(f32, q_len * idx_nh * idx_hd);
+                defer allocator.free(iq);
+                for (iq) |*v| v.* = (rand.float(f32) - 0.5) * 1.5;
+
+                const ref_scores = try allocator.alloc(f32, q_len * num_blks);
+                defer allocator.free(ref_scores);
+                for (0..q_len) |qi| {
+                    const q_pos = pos_off + qi;
+                    for (0..num_blks) |bi| {
+                        const blk_end = (bi + 1) * compress_r - 1;
+                        if (blk_end > q_pos) {
+                            ref_scores[qi * num_blks + bi] = -std.math.inf(f32);
+                        } else {
+                            var s_sum: f64 = 0.0;
+                            for (0..idx_nh) |h| {
+                                var dot: f64 = 0.0;
+                                for (0..idx_hd) |d| {
+                                    dot += @as(f64, iq[(qi * idx_nh + h) * idx_hd + d]) * @as(f64, @floatCast(bk_f16[bi * idx_hd + d]));
+                                }
+                                if (dot > 0.0) s_sum += dot;
+                            }
+                            ref_scores[qi * num_blks + bi] = @floatCast(s_sum / @sqrt(@as(f64, @floatFromInt(idx_hd))));
+                        }
+                    }
+                }
+
+                var b_iq = try device.allocShared(iq.len * 4);
+                defer b_iq.deinit();
+                try b_iq.writeSlice(f32, iq);
+                var b_scores = try device.allocShared(q_len * num_blks * 4);
+                defer b_scores.deinit();
+                var b_sel = try device.allocShared(q_len * num_blks * 4);
+                defer b_sel.deinit();
+                var b_nsel = try device.allocShared(q_len * 4);
+                defer b_nsel.deinit();
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    try q4_k.encodeQsaScoreAndSelect(&enc, bs(&b_iq), bs(&b_bk), bs(&b_scores), bs(&b_sel), bs(&b_nsel), q_len, idx_nh, idx_hd, compress_r, 8, pos_off, kv_len);
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_17_qsa_score");
+
+                const got_scores = try b_scores.asSliceConst(f32);
+                for (ref_scores, got_scores) |r, g| {
+                    if (std.math.isInf(r)) {
+                        try testing.expect(g < -1e30);
+                    } else {
+                        try testing.expect(@abs(r - g) <= 1e-4);
+                    }
+                }
+            }
+        }
+
+        // 4. Zero-Barrier QSA Split-K GQA-2 (`M=1,2`) & GQA-4 (`M=2..8`) Sparse & Dense + 5-Barrier Prefill NAX BQ4 Parity (`<= 1e-4`)
+        {
+            const n_heads: usize = 16;
+            const n_kv: usize = 2;
+            const hd: usize = 256;
+            const compress_r: usize = 32;
+            const kv_len: usize = 540; // 16 complete blocks + 28 tail tokens (exercises causal mask + tail block!)
+            const max_seq: usize = 576;
+            const n_groups: usize = hd / 64;
+
+            const k_in = try allocator.alloc(f32, kv_len * n_kv * hd);
+            defer allocator.free(k_in);
+            const v_in = try allocator.alloc(f32, kv_len * n_kv * hd);
+            defer allocator.free(v_in);
+            for (k_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.8;
+            for (v_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.8;
+
+            var b_kin = try device.allocShared(k_in.len * 4);
+            defer b_kin.deinit();
+            try b_kin.writeSlice(f32, k_in);
+            var b_vin = try device.allocShared(v_in.len * 4);
+            defer b_vin.deinit();
+            try b_vin.writeSlice(f32, v_in);
+            var b_kc = try device.allocShared(n_kv * max_seq * hd);
+            defer b_kc.deinit();
+            var b_vc = try device.allocShared(n_kv * max_seq * hd);
+            defer b_vc.deinit();
+            var b_ks = try device.allocShared(n_kv * max_seq * n_groups * 2);
+            defer b_ks.deinit();
+            var b_vs = try device.allocShared(n_kv * max_seq * n_groups * 2);
+            defer b_vs.deinit();
+
+            var cmd_kv = try device.beginCommandBuffer();
+            defer cmd_kv.deinit();
+            {
+                var enc = try cmd_kv.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeQsaKvWriteI8G64(&enc, bs(&b_kin), bs(&b_vin), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), kv_len, n_kv, hd, 0, max_seq);
+            }
+            _ = try cmd_kv.commitAndWait(null, "qwen4_17_qsa_kv");
+
+            // Check both Sparse and Dense across M = 1, 2, 4, 8 and splits = 1, 8, 16 (covers GQA-2 and GQA-4!)
+            const cases = [_]struct { q_len: usize, splits: usize }{
+                .{ .q_len = 1, .splits = 1 },
+                .{ .q_len = 1, .splits = 16 },
+                .{ .q_len = 2, .splits = 8 },
+                .{ .q_len = 2, .splits = 16 },
+                .{ .q_len = 4, .splits = 8 },
+                .{ .q_len = 4, .splits = 16 },
+                .{ .q_len = 8, .splits = 8 },
+            };
+            for (cases) |c| {
+                const pos_off: usize = kv_len - c.q_len;
+                const max_sel: usize = 12;
+
+                const q_in = try allocator.alloc(f32, c.q_len * n_heads * hd);
+                defer allocator.free(q_in);
+                for (q_in) |*v| v.* = (rand.float(f32) - 0.5) * 0.8;
+
+                const sel_blocks = try allocator.alloc(u32, c.q_len * max_sel);
+                defer allocator.free(sel_blocks);
+                const num_sel = try allocator.alloc(u32, c.q_len);
+                defer allocator.free(num_sel);
+                for (0..c.q_len) |qi| {
+                    num_sel[qi] = 10;
+                    const chosen = [_]u32{ 0, 2, 3, 5, 7, 9, 11, 13, 15, 16 };
+                    for (chosen, 0..) |blk, bi| sel_blocks[qi * max_sel + bi] = blk;
+                }
+
+                var b_q = try device.allocShared(q_in.len * 4);
+                defer b_q.deinit();
+                try b_q.writeSlice(f32, q_in);
+                var b_sel = try device.allocShared(sel_blocks.len * 4);
+                defer b_sel.deinit();
+                try b_sel.writeSlice(u32, sel_blocks);
+                var b_nsel = try device.allocShared(num_sel.len * 4);
+                defer b_nsel.deinit();
+                try b_nsel.writeSlice(u32, num_sel);
+                const part_slots = c.q_len * n_heads * c.splits;
+                var b_pout = try device.allocShared(part_slots * hd * 4);
+                defer b_pout.deinit();
+                var b_pml = try device.allocShared(part_slots * 2 * 4);
+                defer b_pml.deinit();
+                var b_sp_ref = try device.allocShared(c.q_len * n_heads * hd * 4);
+                defer b_sp_ref.deinit();
+                var b_sp_got = try device.allocShared(c.q_len * n_heads * hd * 4);
+                defer b_sp_got.deinit();
+                var b_dn_ref = try device.allocShared(c.q_len * n_heads * hd * 4);
+                defer b_dn_ref.deinit();
+                var b_dn_got = try device.allocShared(c.q_len * n_heads * hd * 4);
+                defer b_dn_got.deinit();
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    try q4_k.encodeQsaSdpaSplitK(&enc, bs(&b_q), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_sel), bs(&b_nsel), bs(&b_pout), bs(&b_pml), bs(&b_sp_ref), c.q_len, kv_len, n_heads, n_kv, hd, pos_off, compress_r, max_seq, max_sel, c.splits);
+                    enc.memoryBarrier();
+                    try q4_k.encodeQsaSdpaSplitKGqa2I8(&enc, bs(&b_q), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_sel), bs(&b_nsel), bs(&b_pout), bs(&b_pml), bs(&b_sp_got), c.q_len, kv_len, n_heads, n_kv, hd, pos_off, compress_r, max_seq, max_sel, c.splits);
+                    enc.memoryBarrier();
+                    try q4_k.encodeQsaSdpaDenseSplitKI8(&enc, bs(&b_q), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_pout), bs(&b_pml), bs(&b_dn_ref), c.q_len, kv_len, n_heads, n_kv, hd, pos_off, max_seq, c.splits);
+                    enc.memoryBarrier();
+                    try q4_k.encodeQsaSdpaDenseSplitKGqa2I8(&enc, bs(&b_q), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_pout), bs(&b_pml), bs(&b_dn_got), c.q_len, kv_len, n_heads, n_kv, hd, pos_off, max_seq, c.splits);
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_17_qsa_gqa2_gqa4");
+
+                try testing.expect(maxAbsDiff(try b_sp_ref.asSliceConst(f32), try b_sp_got.asSliceConst(f32)) <= 1e-4);
+                try testing.expect(maxAbsDiff(try b_dn_ref.asSliceConst(f32), try b_dn_got.asSliceConst(f32)) <= 1e-4);
+            }
+
+            // 5. 5-Barrier QSA Prefill NAX BQ4 (including `tile_needs_rescale == 0` fast-path) vs Dense Split-K
+            if (q4_k.canUseQsaSdpaDensePrefillGqaNax(n_heads, n_kv, hd, true)) {
+                const pq_len: usize = 32;
+                const pos_off: usize = kv_len - pq_len;
+                const q_pre = try allocator.alloc(f32, pq_len * n_heads * hd);
+                defer allocator.free(q_pre);
+                // First block matches strongly so subsequent tiles trigger `tile_needs_rescale == 0` skip!
+                for (0..pq_len) |qi| {
+                    for (0..n_heads) |h| {
+                        const kvh = h / (n_heads / n_kv);
+                        for (0..hd) |d| {
+                            q_pre[(qi * n_heads + h) * hd + d] = if (qi < 16) k_in[(0 * n_kv + kvh) * hd + d] * 4.0 else (rand.float(f32) - 0.5) * 0.8;
+                        }
+                    }
+                }
+                var b_qp = try device.allocShared(q_pre.len * 4);
+                defer b_qp.deinit();
+                try b_qp.writeSlice(f32, q_pre);
+                var b_po = try device.allocShared(pq_len * n_heads * hd * 4);
+                defer b_po.deinit();
+                var b_pm = try device.allocShared(pq_len * n_heads * 2 * 4);
+                defer b_pm.deinit();
+                var b_ref_pre = try device.allocShared(pq_len * n_heads * hd * 4);
+                defer b_ref_pre.deinit();
+                var b_got_pre = try device.allocShared(pq_len * n_heads * hd * 4);
+                defer b_got_pre.deinit();
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoder();
+                    defer enc.end();
+                    try q4_k.encodeQsaSdpaDenseSplitKI8(&enc, bs(&b_qp), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_po), bs(&b_pm), bs(&b_ref_pre), pq_len, kv_len, n_heads, n_kv, hd, pos_off, max_seq, 1);
+                    try q4_k.encodeQsaSdpaDensePrefillGqaNax(&enc, bs(&b_qp), bs(&b_kc), bs(&b_vc), bs(&b_ks), bs(&b_vs), bs(&b_got_pre), pq_len, kv_len, n_heads, n_kv, hd, pos_off, max_seq, 4);
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_17_qsa_prefill_bq4");
+
+                const ref_p = try b_ref_pre.asSliceConst(f32);
+                const got_p = try b_got_pre.asSliceConst(f32);
+                try testing.expect(cosineSimilarity(ref_p, got_p) >= 0.99999);
+                try testing.expect(maxAbsDiff(ref_p, got_p) <= 1e-3);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

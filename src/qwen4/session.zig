@@ -754,7 +754,7 @@ pub const Qwen4MetalSession = struct {
         errdefer moe_sh_act_i8.deinit();
         var moe_sh_act_scales = try device.allocPrivate((cfg.shared_expert_intermediate_size / HINT8_BLOCK_SIZE) * max_batch * @sizeOf(f32));
         errdefer moe_sh_act_scales.deinit();
-        const exp_off_len = @max(cfg.num_experts + 2, @max(@as(usize, 160), 1 + 8 * cfg.num_experts_per_tok));
+        const exp_off_len = @max(metal_kernels.Qwen4KernelLib.moeExpOffsetsMinU32s(cfg.num_experts), @max(@as(usize, 160), 1 + 8 * cfg.num_experts_per_tok));
         var moe_exp_offsets = try device.allocPrivate(exp_off_len * @sizeOf(u32));
         errdefer moe_exp_offsets.deinit();
         const max_moe_tiles = (max_pairs / 32) + cfg.num_experts + 1;
@@ -1615,7 +1615,7 @@ pub const Qwen4MetalSession = struct {
         // - M == 2: step t=0 writes `cur` (acc=1) and t=1 writes `alt` (acc=2), O(1) restore for both!
         // - M in {1, 3..8}: single-read multi-token kernel reads `cur` (S_base) ONCE and writes `alt` (S_cur) ONCE,
         //   caching tiny `(sk, delta, decay)` (~5.8 MB). Full accept swaps in O(1); partial accept defers
-        //   single-pass `gdn_commit_replay` to the start of the NEXT step's CB (zero extra `commitAndWait`!).
+        //   in-place `gdn_commit_replay` to the start of the NEXT step's CB (zero extra `commitAndWait`!).
         if (tokens.len == 2) {
             snap.ping_pong_m2 = true;
             snap.ping_pong_multi = false;
@@ -1829,10 +1829,11 @@ pub const Qwen4MetalSession = struct {
                     cfg.gdnConvDim(),
                     cfg.linear_conv_kernel_dim,
                 );
+                // In-place SSM commit replay (`curSsm -> curSsm`): halves SLC working set (60 MB vs 120 MB)!
                 try self.qwen4_kernels.encodeGdnCommitReplay(
                     enc,
                     BufferSlice.whole(g.curSsm()),
-                    BufferSlice.whole(g.altSsm()),
+                    BufferSlice.whole(g.curSsm()),
                     BufferSlice.whole(&snap.capture_sk[gi]),
                     BufferSlice.whole(&snap.capture_delta[gi]),
                     BufferSlice.whole(&snap.capture_decay[gi]),
@@ -1851,7 +1852,7 @@ pub const Qwen4MetalSession = struct {
         for (self.layer_states) |*st| {
             if (st.* == .linear_attention) {
                 const g = &st.linear_attention;
-                g.ssm_active ^= 1;
+                // `curSsm()` was updated in-place; only advance `conv_active`!
                 g.conv_active = (g.conv_active + 1) % 3;
             }
         }
@@ -3593,6 +3594,36 @@ pub const Qwen4MetalSession = struct {
                             qs.padded_seq,
                             max_sel,
                         );
+                    } else if (seq_len >= 2 and seq_len <= 8 and Qwen4KernelLib.canUseQsaSdpaSplitKGqa2I8(
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        qs.kv_precision == .i8,
+                    )) {
+                        const splits: usize = if (seq_len <= 4) 16 else QSA_DECODE_SPLITS;
+                        try self.qwen4_kernels.encodeQsaSdpaSplitKGqa2I8(
+                            enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&qs.k_cache),
+                            BufferSlice.whole(&qs.v_cache),
+                            BufferSlice.whole(&qs.k_scales.?),
+                            BufferSlice.whole(&qs.v_scales.?),
+                            BufferSlice.whole(&self.idx_sel_buf),
+                            BufferSlice.whole(&self.idx_num_sel_buf),
+                            BufferSlice.whole(&self.sdpa_partial_out),
+                            BufferSlice.whole(&self.sdpa_partial_ml),
+                            BufferSlice.whole(&self.attn_out),
+                            seq_len,
+                            kv_len,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            pos_offset,
+                            cfg.indexer_compress_ratio,
+                            qs.padded_seq,
+                            max_sel,
+                            splits,
+                        );
                     } else {
                         const splits: usize = if (seq_len <= 8) QSA_DECODE_SPLITS else 1;
                         try self.qwen4_kernels.encodeQsaSdpaSplitK(
@@ -3683,8 +3714,33 @@ pub const Qwen4MetalSession = struct {
                     }
                 } else {
                     const total_blks = (kv_len + 31) / 32;
-                    const splits: usize = if (total_blks >= 16) QSA_DECODE_SPLITS else if (total_blks >= 4) 4 else 1;
-                    if (qs.kv_precision == .i8) {
+                    const splits: usize = if (seq_len >= 2 and seq_len <= 4 and total_blks >= 32) 16 else if (total_blks >= 16) QSA_DECODE_SPLITS else if (total_blks >= 4) 4 else 1;
+                    if (seq_len >= 2 and splits >= 8 and Qwen4KernelLib.canUseQsaSdpaSplitKGqa2I8(
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                        qs.kv_precision == .i8,
+                    )) {
+                        try self.qwen4_kernels.encodeQsaSdpaDenseSplitKGqa2I8(
+                            enc,
+                            BufferSlice.whole(&self.q_buf),
+                            BufferSlice.whole(&qs.k_cache),
+                            BufferSlice.whole(&qs.v_cache),
+                            BufferSlice.whole(&qs.k_scales.?),
+                            BufferSlice.whole(&qs.v_scales.?),
+                            BufferSlice.whole(&self.sdpa_partial_out),
+                            BufferSlice.whole(&self.sdpa_partial_ml),
+                            BufferSlice.whole(&self.attn_out),
+                            seq_len,
+                            kv_len,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            pos_offset,
+                            qs.padded_seq,
+                            splits,
+                        );
+                    } else if (qs.kv_precision == .i8) {
                         try self.qwen4_kernels.encodeQsaSdpaDenseSplitKI8(
                             enc,
                             BufferSlice.whole(&self.q_buf),
@@ -4041,8 +4097,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Bucket-sort routed slots (+ flattened tile worklist) || Single-dispatch Stacked Shared `[gate; up]`!
-            try self.qwen4_kernels.encodeMoeBucketSort(
+            // Bucket-sort routed slots (+ flattened tile worklist + indirect dispatch args) || Single-dispatch Stacked Shared `[gate; up]`!
+            try self.qwen4_kernels.encodeMoeBucketSortWithIndirect(
                 enc,
                 BufferSlice.whole(&self.moe_topk_idx),
                 BufferSlice.whole(&self.moe_exp_offsets),
@@ -4050,6 +4106,8 @@ pub const Qwen4MetalSession = struct {
                 BufferSlice.whole(&self.moe_slot_to_sorted),
                 BufferSlice.whole(&self.moe_worklist),
                 seq_len,
+                d,
+                cfg.moe_intermediate_size,
                 cfg.num_experts,
                 cfg.num_experts_per_tok,
             );
@@ -4097,11 +4155,11 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Worklist-balanced Fused Grouped W8A8 NAX routed gate+up+SiLU+FWHT-256+i8 || W8A8 NAX shared expert down
+            // Indirect-grid Fused Grouped W8A8 NAX routed gate+up+SiLU+FWHT-256+i8 || W8A8 NAX shared expert down
             const use_fused_moe_gu_fwht = self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax != null and
                 (cfg.moe_intermediate_size % HINT8_BLOCK_SIZE) == 0;
             if (use_fused_moe_gu_fwht) {
-                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluFwhtI8W8A8Nax(
+                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(
                     enc,
                     BufferSlice.whole(&self.moe_sorted_x_i8),
                     BufferSlice.whole(&self.moe_sorted_x_scales),
@@ -4120,7 +4178,7 @@ pub const Qwen4MetalSession = struct {
                     cfg.num_experts,
                 );
             } else {
-                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluW8A8Nax(
+                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluW8A8NaxIndirect(
                     enc,
                     BufferSlice.whole(&self.moe_sorted_x_i8),
                     BufferSlice.whole(&self.moe_sorted_x_scales),
@@ -4166,8 +4224,8 @@ pub const Qwen4MetalSession = struct {
                 enc.memoryBarrier();
             }
 
-            // Worklist-balanced Grouped W8A8 NAX routed down -> FP16 `moe_sorted_down`!
-            try self.qwen4_kernels.encodeMoeGroupedDownW8A8Nax(
+            // Indirect-grid Grouped W8A8 NAX routed down -> FP16 `moe_sorted_down`!
+            try self.qwen4_kernels.encodeMoeGroupedDownW8A8NaxIndirect(
                 enc,
                 BufferSlice.whole(&self.moe_sorted_act_i8),
                 BufferSlice.whole(&self.moe_sorted_act_scales),
