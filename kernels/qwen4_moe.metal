@@ -2204,6 +2204,325 @@ kernel void qwen4_hc_up_mix_w8a8_nax_narrow(
     }
 }
 
+struct HcDownActFwhtNaxParams {
+    uint seq_len;
+    uint hc_dim;
+    uint hc_count;
+    uint down_stride;
+    uint use_combine;
+    uint seed;
+    uint _pad0;
+    uint _pad1;
+};
+
+// Direct-Device Fused `hc.down` W8A8 NAX + `inv_hc` + `fast_silu` + `hc_inject` + `FWHT-256` INT8 Quantize!
+// ZERO TG staging in K-loop, ZERO K-loop barriers!
+// 10 SGs (320 threads): 2x in-TG Split-K over `hc_dim` across 5 N-tiles of `16x64` (4x lowrank + 1x inject),
+// followed by 8-SG parallel row epilogue (2 rows/SG) + SG 8 writing `inject_out`.
+// 0-ULP bit-exact vs separate `matmul_i8_w8a8_pc` + `hc_down_act_fwht_i8_b256`!
+// Requires: lowrank == 256, (hc_dim % 256) == 0, (down_stride % 64) == 0, down_stride >= (use_combine ? 320 : 256).
+// Grid: (1, ceil(M / 16), 1), TG: (320, 1, 1).
+kernel void qwen4_hc_down_act_fwht_i8_w8a8_nax(
+    device const int8_t* x_i8             [[buffer(0)]], // [M_pad, hc_dim]
+    device const float* x_scales          [[buffer(1)]], // [M]
+    device const int8_t* down_w           [[buffer(2)]], // [down_stride, hc_dim]
+    device const float* down_s            [[buffer(3)]], // [down_stride]
+    device int8_t* out_i8                 [[buffer(4)]], // [M_pad, 256] (non-aliasing with x_i8!)
+    device float* out_scales              [[buffer(5)]], // [M] (non-aliasing with x_scales!)
+    device float* inject_out              [[buffer(6)]], // [M, hc_count]
+    constant HcDownActFwhtNaxParams& p    [[buffer(7)]],
+    uint2 tg_id                           [[threadgroup_position_in_grid]],
+    uint simd_lane                        [[thread_index_in_simdgroup]],
+    uint simd_id                          [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int SG_M = 16;
+    constexpr int SG_N = 64;
+
+    const uint m_base = tg_id.y * 16u;
+    if (m_base >= p.seq_len) return;
+
+    const uint k_half = simd_id / 5u; // 0 or 1
+    const uint n_slot = simd_id % 5u; // 0..3 = lowrank 64-col slices, 4 = inject 64-col slice
+    const int M_pad = (int)(((p.seq_len + 15u) / 16u) * 16u);
+    const uint total_kb = p.hc_dim >> 8; // number of 256-elem K blocks
+    const uint half_kb = (total_kb + 1u) >> 1;
+    const uint kb_start = (k_half == 0u) ? 0u : half_kb;
+    const uint kb_end   = (k_half == 0u) ? half_kb : total_kb;
+
+    threadgroup int32_t tg_low[5][16 * 64]; // 20 KiB (4 lowrank + 1 inject)
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>((int)p.hc_dim, M_pad));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(down_w), dextents<int32_t, 2>((int)p.hc_dim, (int)p.down_stride));
+
+    constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, 256, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_mac = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, 256, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroup> op_mul;
+    mpp::tensor_ops::matmul2d<desc_mac, execution_simdgroup> op_mac;
+
+    const bool active_n = (n_slot < 4u) || (p.use_combine != 0u);
+    const int sg_n = active_n ? (int)(n_slot * 64u) : 0;
+    auto sA0 = tA.template slice<256, SG_M>(0, (int)m_base);
+    auto sB0 = tB.template slice<256, SG_N>(0, sg_n);
+    auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int32_t>();
+
+    const bool has_work = active_n && (kb_start < kb_end);
+    if (has_work) {
+        auto sAf = tA.template slice<256, SG_M>((int)(kb_start << 8), (int)m_base);
+        auto sBf = tB.template slice<256, SG_N>((int)(kb_start << 8), sg_n);
+        op_mul.run(sAf, sBf, cT);
+        for (uint kb = kb_start + 1u; kb < kb_end; ++kb) {
+            auto sAk = tA.template slice<256, SG_M>((int)(kb << 8), (int)m_base);
+            auto sBk = tB.template slice<256, SG_N>((int)(kb << 8), sg_n);
+            op_mac.run(sAk, sBk, cT);
+        }
+    }
+
+    if (k_half == 0u && has_work) {
+        auto tPart = tensor<threadgroup int32_t, extents<int32_t, SG_N, SG_M>, tensor_inline>(
+            tg_low[n_slot], extents<int32_t, SG_N, SG_M>());
+        cT.store(tPart);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (k_half == 1u && has_work) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                tg_low[n_slot][(uint)idx[1] * 64u + (uint)idx[0]] += cT[i];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Epilogue: 8 SGs (simd_id 0..7) each activate + FWHT-256 + INT8-quantize 2 rows -> `out_i8` / `out_scales`;
+    // SG 8 writes `inject_out` in parallel!
+    const float inv_hc = 1.0f / (float)p.hc_count;
+    if (simd_id < 8u) {
+        const uint lane8 = simd_lane * 8u;
+        const uint src_sg = lane8 >> 6;
+        const uint src_col = lane8 & 63u;
+        const float4 ws0 = *reinterpret_cast<device const float4*>(down_s + lane8);
+        const float4 ws1 = *reinterpret_cast<device const float4*>(down_s + lane8 + 4u);
+
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint r = simd_id + pass * 8u;
+            const uint gm = m_base + r;
+            const ulong dst_off = (ulong)gm * 256ul + (ulong)lane8;
+            if (gm < p.seq_len) {
+                const float row_sc = x_scales[gm];
+                const int4 i0 = *reinterpret_cast<threadgroup const int4*>(&tg_low[src_sg][r * 64u + src_col]);
+                const int4 i1 = *reinterpret_cast<threadgroup const int4*>(&tg_low[src_sg][r * 64u + src_col + 4u]);
+                const float4 a4 = (float4(i0) * (row_sc * ws0)) * inv_hc;
+                const float4 b4 = (float4(i1) * (row_sc * ws1)) * inv_hc;
+                float v[8] = {
+                    fast_silu(a4.x) * hadamard_sign_f32(lane8 + 0u, p.seed),
+                    fast_silu(a4.y) * hadamard_sign_f32(lane8 + 1u, p.seed),
+                    fast_silu(a4.z) * hadamard_sign_f32(lane8 + 2u, p.seed),
+                    fast_silu(a4.w) * hadamard_sign_f32(lane8 + 3u, p.seed),
+                    fast_silu(b4.x) * hadamard_sign_f32(lane8 + 4u, p.seed),
+                    fast_silu(b4.y) * hadamard_sign_f32(lane8 + 5u, p.seed),
+                    fast_silu(b4.z) * hadamard_sign_f32(lane8 + 6u, p.seed),
+                    fast_silu(b4.w) * hadamard_sign_f32(lane8 + 7u, p.seed),
+                };
+                fwht256_in_register(v, simd_lane);
+                float amax = max(max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))),
+                                 max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7]))));
+                amax = simd_max(amax);
+                const float scale = amax / 127.0f;
+                const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                *reinterpret_cast<device char4*>(out_i8 + dst_off) = char4(
+                    (char)clamp(rint(v[0] * inv_scale), -127.0f, 127.0f),
+                    (char)clamp(rint(v[1] * inv_scale), -127.0f, 127.0f),
+                    (char)clamp(rint(v[2] * inv_scale), -127.0f, 127.0f),
+                    (char)clamp(rint(v[3] * inv_scale), -127.0f, 127.0f));
+                *reinterpret_cast<device char4*>(out_i8 + dst_off + 4u) = char4(
+                    (char)clamp(rint(v[4] * inv_scale), -127.0f, 127.0f),
+                    (char)clamp(rint(v[5] * inv_scale), -127.0f, 127.0f),
+                    (char)clamp(rint(v[6] * inv_scale), -127.0f, 127.0f),
+                    (char)clamp(rint(v[7] * inv_scale), -127.0f, 127.0f));
+                if (simd_lane == 0u) out_scales[gm] = scale;
+            } else {
+                *reinterpret_cast<device char4*>(out_i8 + dst_off) = char4(0);
+                *reinterpret_cast<device char4*>(out_i8 + dst_off + 4u) = char4(0);
+            }
+        }
+    } else if (simd_id == 8u && p.use_combine != 0u) {
+        for (uint idx = simd_lane; idx < 16u * p.hc_count; idx += 32u) {
+            const uint r = idx / p.hc_count;
+            const uint c = idx - r * p.hc_count;
+            const uint gm = m_base + r;
+            if (gm < p.seq_len) {
+                const float iv = (float(tg_low[4][r * 64u + c]) * (x_scales[gm] * down_s[256u + c])) * inv_hc;
+                inject_out[(ulong)gm * (ulong)p.hc_count + (ulong)c] = 2.0f * fast_sigmoid(iv);
+            }
+        }
+    }
+}
+
+// Large-M Direct-Device Fused `hc.down` W8A8 NAX (`BM=32`, `dynamic_extent` K = full `hc_dim`, ZERO K-loop!)
+// + `inv_hc` + `fast_silu` + `hc_inject` + `FWHT-256` INT8 Quantize!
+// 5 SGs (160 threads): SGs 0..3 compute 32x64 lowrank tiles (256 cols), SG 4 computes 32x64 inject tile in parallel.
+// Uses only 16 KiB TG SRAM (`tg_low[4][16*64]`) via 2-wave row epilogue (rows 0..15, then 16..31) for 2-TG/core residency!
+// 0-ULP bit-exact vs separate `matmul_i8_w8a8_pc` + `hc_down_act_fwht_i8_b256`!
+// Grid: (1, ceil(M / 32), 1), TG: (160, 1, 1).
+kernel void qwen4_hc_down_act_fwht_i8_w8a8_nax_m32(
+    device const int8_t* x_i8             [[buffer(0)]], // [M_pad, hc_dim]
+    device const float* x_scales          [[buffer(1)]], // [M]
+    device const int8_t* down_w           [[buffer(2)]], // [down_stride, hc_dim]
+    device const float* down_s            [[buffer(3)]], // [down_stride]
+    device int8_t* out_i8                 [[buffer(4)]], // [M_pad, 256] (non-aliasing with x_i8!)
+    device float* out_scales              [[buffer(5)]], // [M] (non-aliasing with x_scales!)
+    device float* inject_out              [[buffer(6)]], // [M, hc_count]
+    constant HcDownActFwhtNaxParams& p    [[buffer(7)]],
+    uint2 tg_id                           [[threadgroup_position_in_grid]],
+    uint simd_lane                        [[thread_index_in_simdgroup]],
+    uint simd_id                          [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int SG_M = 32;
+    constexpr int SG_N = 64;
+
+    const uint m_base = tg_id.y * 32u;
+    if (m_base >= p.seq_len) return;
+
+    const int M_pad = (int)(((p.seq_len + 31u) / 32u) * 32u);
+    threadgroup int32_t tg_low[4][16 * 64]; // 16 KiB
+
+    constexpr auto desc_full = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_full, execution_simdgroup> op_full;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(x_i8), dextents<int32_t, 2>((int)p.hc_dim, M_pad));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(down_w), dextents<int32_t, 2>((int)p.hc_dim, (int)p.down_stride));
+
+    const bool active_sg = (simd_id < 4u) || (p.use_combine != 0u);
+    const int sg_n = active_sg ? (int)(simd_id * 64u) : 0;
+    auto sA = tA.template slice<dynamic_extent, SG_M>(0, (int)m_base);
+    auto sB = tB.template slice<dynamic_extent, SG_N>(0, sg_n);
+    auto cT = op_full.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), int32_t>();
+    if (active_sg) {
+        op_full.run(sA, sB, cT);
+    }
+
+    const float inv_hc = 1.0f / (float)p.hc_count;
+    // SG 4 writes `inject_out` directly from `cT` (zero TG memory!).
+    if (simd_id == 4u && p.use_combine != 0u) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint c = (uint)idx[0];
+                const uint gm = m_base + r;
+                if (gm < p.seq_len && c < p.hc_count) {
+                    const float iv = (float(cT[i]) * (x_scales[gm] * down_s[256u + c])) * inv_hc;
+                    inject_out[(ulong)gm * (ulong)p.hc_count + (ulong)c] = 2.0f * fast_sigmoid(iv);
+                }
+            }
+        }
+    }
+
+    const bool is_canon = (simd_id < 4u) && q4_nax_is_canonical_ct<2, 4>(cT, simd_lane);
+    const uint r0_c = ((simd_lane >> 1) & 3u) | ((simd_lane >> 2) & 4u);
+    const uint c0_c = ((simd_lane & 1u) << 2) | (simd_lane & 8u);
+    const uint lane8 = simd_lane * 8u;
+    const uint src_sg = lane8 >> 6;
+    const uint src_col = lane8 & 63u;
+    const float4 ws0 = *reinterpret_cast<device const float4*>(down_s + lane8);
+    const float4 ws1 = *reinterpret_cast<device const float4*>(down_s + lane8 + 4u);
+
+    // Two 16-row epilogue waves reusing 16 KiB `tg_low`.
+    #pragma clang loop unroll(full)
+    for (uint wave = 0u; wave < 2u; ++wave) {
+        const uint row_off = wave * 16u;
+        if (simd_id < 4u) {
+            if (is_canon) {
+                const uint16_t wbase = (uint16_t)(wave * 32u);
+                #pragma clang loop unroll(full)
+                for (uint16_t nc = 0u; nc < 4u; ++nc) {
+                    const uint16_t b = wbase + nc * 8u;
+                    const uint col = c0_c + (uint)nc * 16u;
+                    *reinterpret_cast<threadgroup int4*>(&tg_low[simd_id][r0_c * 64u + col]) =
+                        int4(cT[b + 0u], cT[b + 1u], cT[b + 2u], cT[b + 3u]);
+                    *reinterpret_cast<threadgroup int4*>(&tg_low[simd_id][(r0_c + 8u) * 64u + col]) =
+                        int4(cT[b + 4u], cT[b + 5u], cT[b + 6u], cT[b + 7u]);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const uint r = (uint)idx[1];
+                        if (r >= row_off && r < row_off + 16u) {
+                            tg_low[simd_id][(r - row_off) * 64u + (uint)idx[0]] = cT[i];
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_id < 4u) {
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < 4u; ++rr) {
+                const uint lr = simd_id * 4u + rr;
+                const uint gm = m_base + row_off + lr;
+                const ulong dst_off = (ulong)gm * 256ul + (ulong)lane8;
+                if (gm < p.seq_len) {
+                    const float row_sc = x_scales[gm];
+                    const int4 i0 = *reinterpret_cast<threadgroup const int4*>(&tg_low[src_sg][lr * 64u + src_col]);
+                    const int4 i1 = *reinterpret_cast<threadgroup const int4*>(&tg_low[src_sg][lr * 64u + src_col + 4u]);
+                    const float4 a4 = (float4(i0) * (row_sc * ws0)) * inv_hc;
+                    const float4 b4 = (float4(i1) * (row_sc * ws1)) * inv_hc;
+                    float v[8] = {
+                        fast_silu(a4.x) * hadamard_sign_f32(lane8 + 0u, p.seed),
+                        fast_silu(a4.y) * hadamard_sign_f32(lane8 + 1u, p.seed),
+                        fast_silu(a4.z) * hadamard_sign_f32(lane8 + 2u, p.seed),
+                        fast_silu(a4.w) * hadamard_sign_f32(lane8 + 3u, p.seed),
+                        fast_silu(b4.x) * hadamard_sign_f32(lane8 + 4u, p.seed),
+                        fast_silu(b4.y) * hadamard_sign_f32(lane8 + 5u, p.seed),
+                        fast_silu(b4.z) * hadamard_sign_f32(lane8 + 6u, p.seed),
+                        fast_silu(b4.w) * hadamard_sign_f32(lane8 + 7u, p.seed),
+                    };
+                    fwht256_in_register(v, simd_lane);
+                    float amax = max(max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))),
+                                     max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7]))));
+                    amax = simd_max(amax);
+                    const float scale = amax / 127.0f;
+                    const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                    *reinterpret_cast<device char4*>(out_i8 + dst_off) = char4(
+                        (char)clamp(rint(v[0] * inv_scale), -127.0f, 127.0f),
+                        (char)clamp(rint(v[1] * inv_scale), -127.0f, 127.0f),
+                        (char)clamp(rint(v[2] * inv_scale), -127.0f, 127.0f),
+                        (char)clamp(rint(v[3] * inv_scale), -127.0f, 127.0f));
+                    *reinterpret_cast<device char4*>(out_i8 + dst_off + 4u) = char4(
+                        (char)clamp(rint(v[4] * inv_scale), -127.0f, 127.0f),
+                        (char)clamp(rint(v[5] * inv_scale), -127.0f, 127.0f),
+                        (char)clamp(rint(v[6] * inv_scale), -127.0f, 127.0f),
+                        (char)clamp(rint(v[7] * inv_scale), -127.0f, 127.0f));
+                    if (simd_lane == 0u) out_scales[gm] = scale;
+                } else {
+                    *reinterpret_cast<device char4*>(out_i8 + dst_off) = char4(0);
+                    *reinterpret_cast<device char4*>(out_i8 + dst_off + 4u) = char4(0);
+                }
+            }
+        }
+        if (wave == 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 struct NarrowHcInjectParams {
     uint m;
     uint n;

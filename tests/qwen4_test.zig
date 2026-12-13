@@ -4785,3 +4785,123 @@ test "QWEN4-19: Small-M Split-N NAX MoE Router (M=9..256) & Descending Bucket-So
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-20: Hyper-Connection Fused hc.down NAX + Act + Inject + FWHT-256 i8 Bit-Exact Parity (0 leaks)" {
+    const allocator = testing.allocator;
+    var device = metal.Device.initDefault() catch return;
+    defer device.deinit();
+
+    const live_before = device.accounting.live_buffer_count;
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var int8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer int8_k.deinit();
+
+        if (!q4_k.has_nax or !int8_k.hasW8A8Nax()) return;
+        try testing.expect(q4_k.hc_down_act_fwht_i8_w8a8_nax != null);
+        try testing.expect(q4_k.hc_down_act_fwht_i8_w8a8_nax_m32 != null);
+
+        const bs = metal.BufferSlice.whole;
+        var rng = std.Random.DefaultPrng.init(0x9420_B001);
+        const rand = rng.random();
+
+        // 1. 0-ULP bit-exact parity of `encodeHcDownActFwhtI8W8A8Nax` (BM=16, 4x Split-K)
+        //    and `encodeHcDownActFwhtI8W8A8NaxM32` (BM=32, dynamic_extent K) vs unfused
+        //    `encodeMatmulI8W8A8Pc` + `encodeHcDownActFwhtI8B256` across varied M, hc_dim, hc_count, combine!
+        const cases = [_]struct { m: usize, d: usize, hc: usize, combine: bool }{
+            .{ .m = 3, .d = 256, .hc = 2, .combine = true },   // hc_dim=512 (2 blocks < 4 Split-K!)
+            .{ .m = 8, .d = 512, .hc = 4, .combine = true },   // hc_dim=2048 (8 blocks)
+            .{ .m = 19, .d = 2048, .hc = 4, .combine = true }, // hc_dim=8192 (32 blocks, non-mult of 16)
+            .{ .m = 33, .d = 2048, .hc = 4, .combine = false }, // use_combine=false (down_stride=256!)
+            .{ .m = 64, .d = 2048, .hc = 4, .combine = true },
+            .{ .m = 97, .d = 2048, .hc = 4, .combine = true },
+        };
+        for (cases) |tc| {
+            const hc_dim = tc.hc * tc.d;
+            const down_stride: usize = if (tc.combine) 320 else 256;
+            const m_pad = std.mem.alignForward(usize, tc.m, 64);
+
+            const x_i8 = try allocator.alloc(i8, m_pad * hc_dim);
+            defer allocator.free(x_i8);
+            @memset(x_i8, 0);
+            const x_s = try allocator.alloc(f32, tc.m);
+            defer allocator.free(x_s);
+            const down_w = try allocator.alloc(i8, down_stride * hc_dim);
+            defer allocator.free(down_w);
+            const down_s = try allocator.alloc(f32, down_stride);
+            defer allocator.free(down_s);
+
+            for (x_i8[0 .. tc.m * hc_dim]) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (x_s) |*v| v.* = rand.float(f32) * 0.02 + 0.001;
+            for (down_w) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (down_s) |*v| v.* = rand.float(f32) * 0.02 + 0.001;
+
+            var b_xi = try device.allocShared(x_i8.len);
+            defer b_xi.deinit();
+            try b_xi.writeSlice(i8, x_i8);
+            var b_xs = try device.allocShared(x_s.len * 4);
+            defer b_xs.deinit();
+            try b_xs.writeSlice(f32, x_s);
+            var b_dw = try device.allocShared(down_w.len);
+            defer b_dw.deinit();
+            try b_dw.writeSlice(i8, down_w);
+            var b_ds = try device.allocShared(down_s.len * 4);
+            defer b_ds.deinit();
+            try b_ds.writeSlice(f32, down_s);
+
+            var b_down_tmp = try device.allocShared(tc.m * down_stride * 4);
+            defer b_down_tmp.deinit();
+
+            var b_oi_ref = try device.allocShared(m_pad * 256);
+            defer b_oi_ref.deinit();
+            @memset(try b_oi_ref.asSliceMut(u8), 0);
+            var b_os_ref = try device.allocShared(tc.m * 4);
+            defer b_os_ref.deinit();
+            var b_inj_ref = try device.allocShared(tc.m * tc.hc * 4);
+            defer b_inj_ref.deinit();
+            @memset(try b_inj_ref.asSliceMut(u8), 0);
+
+            var b_oi_m16 = try device.allocShared(m_pad * 256);
+            defer b_oi_m16.deinit();
+            @memset(try b_oi_m16.asSliceMut(u8), 0);
+            var b_os_m16 = try device.allocShared(tc.m * 4);
+            defer b_os_m16.deinit();
+            var b_inj_m16 = try device.allocShared(tc.m * tc.hc * 4);
+            defer b_inj_m16.deinit();
+            @memset(try b_inj_m16.asSliceMut(u8), 0);
+
+            var b_oi_m32 = try device.allocShared(m_pad * 256);
+            defer b_oi_m32.deinit();
+            @memset(try b_oi_m32.asSliceMut(u8), 0);
+            var b_os_m32 = try device.allocShared(tc.m * 4);
+            defer b_os_m32.deinit();
+            var b_inj_m32 = try device.allocShared(tc.m * tc.hc * 4);
+            defer b_inj_m32.deinit();
+            @memset(try b_inj_m32.asSliceMut(u8), 0);
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try int8_k.encodeMatmulI8W8A8Pc(&enc, bs(&b_xi), bs(&b_xs), bs(&b_dw), bs(&b_ds), null, bs(&b_down_tmp), tc.m, down_stride, hc_dim);
+                enc.memoryBarrier();
+                try q4_k.encodeHcDownActFwhtI8B256(&enc, bs(&b_down_tmp), bs(&b_oi_ref), bs(&b_os_ref), bs(&b_inj_ref), tc.m, tc.hc, tc.combine, down_stride);
+                enc.memoryBarrier();
+                try q4_k.encodeHcDownActFwhtI8W8A8Nax(&enc, bs(&b_xi), bs(&b_xs), bs(&b_dw), bs(&b_ds), bs(&b_oi_m16), bs(&b_os_m16), bs(&b_inj_m16), tc.m, hc_dim, tc.hc, down_stride, tc.combine);
+                try q4_k.encodeHcDownActFwhtI8W8A8NaxM32(&enc, bs(&b_xi), bs(&b_xs), bs(&b_dw), bs(&b_ds), bs(&b_oi_m32), bs(&b_os_m32), bs(&b_inj_m32), tc.m, hc_dim, tc.hc, down_stride, tc.combine);
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_20_hc_down_bitexact");
+
+            const ref_oi = (try b_oi_ref.asSliceConst(i8))[0 .. tc.m * 256];
+            try testing.expectEqualSlices(i8, ref_oi, (try b_oi_m16.asSliceConst(i8))[0 .. tc.m * 256]);
+            try testing.expectEqualSlices(i8, ref_oi, (try b_oi_m32.asSliceConst(i8))[0 .. tc.m * 256]);
+            try testing.expectEqualSlices(u32, try b_os_ref.asSliceConst(u32), try b_os_m16.asSliceConst(u32));
+            try testing.expectEqualSlices(u32, try b_os_ref.asSliceConst(u32), try b_os_m32.asSliceConst(u32));
+            try testing.expectEqualSlices(u32, try b_inj_ref.asSliceConst(u32), try b_inj_m16.asSliceConst(u32));
+            try testing.expectEqualSlices(u32, try b_inj_ref.asSliceConst(u32), try b_inj_m32.asSliceConst(u32));
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
