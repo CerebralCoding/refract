@@ -262,6 +262,7 @@ pub const ConvertQwen4Opts = struct {
     source_dir: []const u8,
     out_path: []const u8,
     dflash2_dir: ?[]const u8 = null,
+    include_mtp: ?bool = null,
     use_gptq: bool = false,
     calib_tokens: usize = 512,
     calib_file: ?[]const u8 = null,
@@ -1059,6 +1060,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
                 opts.dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--no-mtp")) {
+                opts.include_mtp = false;
+            } else if (std.mem.eql(u8, flag, "--include-mtp")) {
+                opts.include_mtp = true;
             } else if (std.mem.eql(u8, flag, "--gptq")) {
                 opts.use_gptq = true;
             } else if (std.mem.eql(u8, flag, "--calib-tokens")) {
@@ -1261,7 +1266,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--calib-file <path>] [--coarse-layers 4] [--gptq] [--gptq-damp 0.01]
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
-        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--gptq] [--gptq-scope trunk|all] [--calib-tokens 512] [--calib-file <path>] [--gptq-damp 0.01]
+        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-mtp|--include-mtp] [--gptq] [--gptq-scope trunk|all] [--calib-tokens 512] [--calib-file <path>] [--gptq-damp 0.01]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
         \\  refract eval-ppl --model <path.rfrt> --tokenizer <tok.json> --text-file <path> [--max-tokens 512] [--kv-quant i8|f32]
         \\
@@ -3134,6 +3139,7 @@ pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
 
     const report = try qwen4.convert.convertMlxDirToRfrtWithOpts(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, .{
         .dflash2_dir = opts.dflash2_dir,
+        .include_mtp = opts.include_mtp,
         .use_gptq = opts.use_gptq,
         .calib_tokens = opts.calib_tokens,
         .calib_file = opts.calib_file,

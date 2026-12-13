@@ -831,3 +831,507 @@ test "GPTQ-HINT8-3: streaming convert-qwen4 --gptq reduces MSE vs RTN, preserves
         },
     );
 }
+
+test "GPTQ-HINT8-4: native official HF BF16 Qwen4 conversion (sharded Engram, fused experts, block_inject, norm fold, multi-domain GPTQ, 0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    // 2-layer official HF BF16 Qwen4-MoE with PLE (layer 1, 4 heads x 64 dim sharded into 4 shards),
+    // fused `experts.gate_up_proj` + `experts.down_proj`, separate `block_inject_weight`,
+    // zero-centered RMSNorms (`mean ~ 0.0`), `model.language_model.*`, `model.visual.*`, `mtp.*`,
+    // and `generation_config.json` stop tokens.
+    const vocab: usize = 512;
+    const d: usize = 256;
+    const hc: usize = 2;
+    const hc_dim: usize = hc * d; // 512
+    const lr: usize = 256;
+    const n_exp: usize = 4;
+    const moe_ff: usize = 256;
+    const sh_ff: usize = 256;
+    const gdn_nk: usize = 2;
+    const gdn_nv: usize = 4;
+    const gdn_dk: usize = 64;
+    const gdn_dv: usize = 64;
+    const gdn_ck: usize = 4;
+    const gdn_conv_dim: usize = 2 * (gdn_nk * gdn_dk) + (gdn_nv * gdn_dv); // 512
+    const gdn_val_dim: usize = gdn_nv * gdn_dv; // 256
+    const n_h: usize = 4;
+    const n_kv: usize = 2;
+    const hd: usize = 64;
+    const q_dim: usize = n_h * hd; // 256
+    const q_proj_out: usize = 2 * q_dim; // 512
+    const kv_dim: usize = n_kv * hd; // 128
+    const idx_nh: usize = 2;
+    const idx_hd: usize = 64;
+    const idx_out: usize = (idx_nh + 1) * idx_hd; // 192
+    const ple_dim: usize = 256;
+    const ple_ck: usize = 4;
+    const ngram_heads: usize = 4; // (ngram_size=3 - 1) * heads_per_ngram=2
+    const ngram_hdim: usize = ple_dim / ngram_heads; // 64
+    const vis_d: usize = 64;
+    const vis_ff: usize = 128;
+    const vis_patch_in: usize = 3 * 2 * 8 * 8;
+    const vis_merge_dim: usize = vis_d * 4;
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "tie_word_embeddings": false,
+        \\  "image_token_id": 500,
+        \\  "video_token_id": 501,
+        \\  "vision_start_token_id": 502,
+        \\  "vision_end_token_id": 503,
+        \\  "text_config": {
+        \\    "model_type": "qwen4_moe_text",
+        \\    "dtype": "bfloat16",
+        \\    "vocab_size": 512,
+        \\    "hidden_size": 256,
+        \\    "num_hidden_layers": 2,
+        \\    "num_attention_heads": 4,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 64,
+        \\    "linear_num_key_heads": 2,
+        \\    "linear_num_value_heads": 4,
+        \\    "linear_key_head_dim": 64,
+        \\    "linear_value_head_dim": 64,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "layer_types": ["linear_attention", "full_attention"],
+        \\    "output_gate_type": "sigmoid",
+        \\    "hc_count": 2,
+        \\    "hc_lowrank": 256,
+        \\    "num_experts": 4,
+        \\    "num_experts_per_tok": 2,
+        \\    "moe_intermediate_size": 256,
+        \\    "shared_expert_intermediate_size": 256,
+        \\    "indexer_n_heads": 2,
+        \\    "indexer_kv_heads": 1,
+        \\    "indexer_head_dim": 64,
+        \\    "indexer_compress_ratio": 4,
+        \\    "indexer_budget": 128,
+        \\    "ple_layer_ids": [2],
+        \\    "ple_embed_dim": 256,
+        \\    "ple_conv_kernel_size": 4,
+        \\    "ngram_size": 3,
+        \\    "heads_per_ngram": 2,
+        \\    "ngram_vocab_size_base": 64,
+        \\    "mtp_num_hidden_layers": 1,
+        \\    "bos_token_id": 1,
+        \\    "eos_token_id": 2,
+        \\    "rms_norm_eps": 1e-6,
+        \\    "partial_rotary_factor": 0.25,
+        \\    "rope_theta": 1000000.0
+        \\  },
+        \\  "vision_config": {
+        \\    "depth": 1,
+        \\    "hidden_size": 64,
+        \\    "intermediate_size": 128,
+        \\    "num_heads": 4,
+        \\    "in_channels": 3,
+        \\    "patch_size": 8,
+        \\    "spatial_merge_size": 2,
+        \\    "temporal_patch_size": 2,
+        \\    "out_hidden_size": 256,
+        \\    "num_position_embeddings": 16
+        \\  }
+        \\}
+    ;
+
+    var parsed_cfg = try qwen4.Qwen4Config.parseFromJson(allocator, cfg_json);
+    defer parsed_cfg.deinit();
+    const hash_spec = qwen4.EngramHashSpec.init(&parsed_cfg, 0);
+
+    var prng = std.Random.DefaultPrng.init(0xBF16_4004);
+    const rng = prng.random();
+
+    var specs: std.ArrayList(SyntheticTensorSpec) = .empty;
+    var owned_names: std.ArrayList([]u8) = .empty;
+    var owned_shapes: std.ArrayList([]usize) = .empty;
+    defer {
+        for (specs.items) |sp| allocator.free(sp.bytes);
+        specs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+        for (owned_shapes.items) |sh| allocator.free(sh);
+        owned_shapes.deinit(allocator);
+    }
+
+    const Builder = struct {
+        alloc: std.mem.Allocator,
+        rng: std.Random,
+        specs: *std.ArrayList(SyntheticTensorSpec),
+        names: *std.ArrayList([]u8),
+        shapes: *std.ArrayList([]usize),
+
+        fn addRaw(self: *@This(), name: []const u8, dtype: []const u8, shape: []const usize, raw: []u8) !void {
+            errdefer self.alloc.free(raw);
+            const ncopy = try self.alloc.dupe(u8, name);
+            errdefer self.alloc.free(ncopy);
+            const shcopy = try self.alloc.dupe(usize, shape);
+            errdefer self.alloc.free(shcopy);
+            try self.names.append(self.alloc, ncopy);
+            try self.shapes.append(self.alloc, shcopy);
+            try self.specs.append(self.alloc, .{ .name = ncopy, .dtype = dtype, .shape = shcopy, .bytes = raw });
+        }
+
+        fn addBf16Const(self: *@This(), name: []const u8, shape: []const usize, val: f32) !void {
+            var numel: usize = 1;
+            for (shape) |x| numel *= x;
+            const raw = try self.alloc.alloc(u8, numel * 2);
+            const b = qwen4.config.f32ToBf16(val);
+            for (0..numel) |i| std.mem.writeInt(u16, raw[i * 2 ..][0..2], b, .little);
+            try self.addRaw(name, "BF16", shape, raw);
+        }
+
+        fn addF32Const(self: *@This(), name: []const u8, shape: []const usize, val: f32) !void {
+            var numel: usize = 1;
+            for (shape) |x| numel *= x;
+            const raw = try self.alloc.alloc(u8, numel * 4);
+            const bits: u32 = @bitCast(val);
+            for (0..numel) |i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], bits, .little);
+            try self.addRaw(name, "F32", shape, raw);
+        }
+
+        fn addI64Slice(self: *@This(), name: []const u8, vals: []const i64) !void {
+            const raw = try self.alloc.alloc(u8, vals.len * 8);
+            for (vals, 0..) |v, i| std.mem.writeInt(i64, raw[i * 8 ..][0..8], v, .little);
+            try self.addRaw(name, "I64", &.{vals.len}, raw);
+        }
+
+        fn addBf16Rand(self: *@This(), name: []const u8, shape: []const usize, scale: f32) ![]f32 {
+            var numel: usize = 1;
+            for (shape) |x| numel *= x;
+            const f32s = try self.alloc.alloc(f32, numel);
+            errdefer self.alloc.free(f32s);
+            const raw = try self.alloc.alloc(u8, numel * 2);
+            const cols = shape[shape.len - 1];
+            for (0..numel) |i| {
+                const col = i % cols;
+                const row = i / cols;
+                const amp: f32 = if ((col / 64) == (row % 4)) scale * 4.0 else scale;
+                const v = (self.rng.float(f32) * 2.0 - 1.0) * amp;
+                const b = qwen4.config.f32ToBf16(v);
+                std.mem.writeInt(u16, raw[i * 2 ..][0..2], b, .little);
+                f32s[i] = qwen4.config.bf16ToF32(b);
+            }
+            try self.addRaw(name, "BF16", shape, raw);
+            return f32s;
+        }
+    };
+
+    var b = Builder{
+        .alloc = allocator,
+        .rng = rng,
+        .specs = &specs,
+        .names = &owned_names,
+        .shapes = &owned_shapes,
+    };
+
+    // 1. BF16 `embed_tokens.weight` (low-rank correlated so GPTQ Hessians are structured)
+    const emb_basis = try allocator.alloc(f32, 8 * d);
+    defer allocator.free(emb_basis);
+    for (emb_basis) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.6;
+    const emb_raw = try allocator.alloc(u8, vocab * d * 2);
+    const emb_f32 = try allocator.alloc(f32, vocab * d);
+    defer allocator.free(emb_f32);
+    for (0..vocab) |ti| {
+        var z: [8]f32 = undefined;
+        for (&z) |*zv| zv.* = rng.float(f32) * 2.0 - 1.0;
+        for (0..d) |c| {
+            var acc: f32 = (rng.float(f32) * 2.0 - 1.0) * 0.02;
+            for (0..8) |l| acc += z[l] * emb_basis[l * d + c];
+            const bv = qwen4.config.f32ToBf16(acc);
+            std.mem.writeInt(u16, emb_raw[(ti * d + c) * 2 ..][0..2], bv, .little);
+            emb_f32[ti * d + c] = qwen4.config.bf16ToF32(bv);
+        }
+    }
+    try b.addRaw("model.language_model.embed_tokens.weight", "BF16", &.{ vocab, d }, emb_raw);
+
+    // 2. Two layers (L0=GDN, L1=QSA) with zero-centered RMSNorms (`0.05` -> folded `1.05`),
+    //    separate `block_inject_weight`, and fused BF16 `experts.{gate_up_proj,down_proj}`!
+    var l0_hc_down_ref = try allocator.alloc(f32, (lr + hc) * hc_dim);
+    defer allocator.free(l0_hc_down_ref);
+
+    for (0..2) |li| {
+        var pfx_buf: [64]u8 = undefined;
+        const pfx = std.fmt.bufPrint(&pfx_buf, "model.language_model.layers.{d}", .{li}) catch unreachable;
+        var nb: [192]u8 = undefined;
+
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.hc_norm.weight", .{pfx}) catch unreachable, &.{hc_dim}, 0.05);
+        const ahc_down = try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.input_mix_weight_down.weight", .{pfx}) catch unreachable, &.{ lr, hc_dim }, 0.08);
+        defer allocator.free(ahc_down);
+        const ahc_inj = try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.block_inject_weight.weight", .{pfx}) catch unreachable, &.{ hc, hc_dim }, 0.08);
+        defer allocator.free(ahc_inj);
+        if (li == 0) {
+            @memcpy(l0_hc_down_ref[0 .. lr * hc_dim], ahc_down);
+            @memcpy(l0_hc_down_ref[lr * hc_dim ..], ahc_inj);
+        }
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.input_mix_weight_up.weight", .{pfx}) catch unreachable, &.{ hc_dim, lr }, 0.08));
+
+        if (li == 0) {
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.linear_attn.in_proj_qkv.weight", .{pfx}) catch unreachable, &.{ gdn_conv_dim, d }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.linear_attn.in_proj_z.weight", .{pfx}) catch unreachable, &.{ gdn_val_dim, d }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.linear_attn.in_proj_b.weight", .{pfx}) catch unreachable, &.{ gdn_nv, d }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.linear_attn.in_proj_a.weight", .{pfx}) catch unreachable, &.{ gdn_nv, d }, 0.08));
+            try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.linear_attn.conv1d.weight", .{pfx}) catch unreachable, &.{ gdn_conv_dim, 1, gdn_ck }, 0.1);
+            try b.addF32Const(std.fmt.bufPrint(&nb, "{s}.linear_attn.dt_bias", .{pfx}) catch unreachable, &.{gdn_nv}, 0.0);
+            try b.addF32Const(std.fmt.bufPrint(&nb, "{s}.linear_attn.A_log", .{pfx}) catch unreachable, &.{gdn_nv}, -1.0);
+            try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.linear_attn.norm.weight", .{pfx}) catch unreachable, &.{gdn_dv}, 1.0);
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.linear_attn.out_proj.weight", .{pfx}) catch unreachable, &.{ d, gdn_val_dim }, 0.08));
+        } else {
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.q_proj.weight", .{pfx}) catch unreachable, &.{ q_proj_out, d }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.k_proj.weight", .{pfx}) catch unreachable, &.{ kv_dim, d }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.v_proj.weight", .{pfx}) catch unreachable, &.{ kv_dim, d }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.o_proj.weight", .{pfx}) catch unreachable, &.{ d, q_dim }, 0.08));
+            try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.q_norm.weight", .{pfx}) catch unreachable, &.{hd}, 0.05);
+            try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.k_norm.weight", .{pfx}) catch unreachable, &.{hd}, 0.05);
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.index_qk_proj.weight", .{pfx}) catch unreachable, &.{ idx_out, d }, 0.08));
+            try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{pfx}) catch unreachable, &.{idx_hd}, 0.05);
+            try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.k_layernorm.weight", .{pfx}) catch unreachable, &.{idx_hd}, 0.05);
+        }
+
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.hc_norm.weight", .{pfx}) catch unreachable, &.{hc_dim}, 0.05);
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.input_mix_weight_down.weight", .{pfx}) catch unreachable, &.{ lr, hc_dim }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.block_inject_weight.weight", .{pfx}) catch unreachable, &.{ hc, hc_dim }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.input_mix_weight_up.weight", .{pfx}) catch unreachable, &.{ hc_dim, lr }, 0.08));
+
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.gate.weight", .{pfx}) catch unreachable, &.{ n_exp, d }, 0.1));
+        // L0 uses `[E, 2*ff, D]` / `[E, D, ff]`; L1 tests transposed `[E, D, 2*ff]` / `[E, ff, D]`!
+        if (li == 0) {
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj", .{pfx}) catch unreachable, &.{ n_exp, 2 * moe_ff, d }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj", .{pfx}) catch unreachable, &.{ n_exp, d, moe_ff }, 0.08));
+        } else {
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj", .{pfx}) catch unreachable, &.{ n_exp, d, 2 * moe_ff }, 0.08));
+            allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj", .{pfx}) catch unreachable, &.{ n_exp, moe_ff, d }, 0.08));
+        }
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert.gate_proj.weight", .{pfx}) catch unreachable, &.{ sh_ff, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert.up_proj.weight", .{pfx}) catch unreachable, &.{ sh_ff, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert.down_proj.weight", .{pfx}) catch unreachable, &.{ d, sh_ff }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert_gate.weight", .{pfx}) catch unreachable, &.{ 1, d }, 0.1));
+    }
+
+    // 3. PLE with sharded BF16 `ngram_embedding.shard_0..3.weight` + I64 metadata
+    {
+        const ple_pfx = "model.language_model.layers.1.ple";
+        var nb: [192]u8 = undefined;
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.key_proj.weight", .{ple_pfx}) catch unreachable, &.{ hc_dim, ple_dim }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.value_proj.weight", .{ple_pfx}) catch unreachable, &.{ d, ple_dim }, 0.08));
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.norm_key.weight", .{ple_pfx}) catch unreachable, &.{hc_dim}, 0.05);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.norm_query.weight", .{ple_pfx}) catch unreachable, &.{hc_dim}, 0.05);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.norm_conv.weight", .{ple_pfx}) catch unreachable, &.{hc_dim}, 0.05);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.conv1d.weight", .{ple_pfx}) catch unreachable, &.{ hc_dim, 1, ple_ck }, 0.1);
+
+        var head_offs: [ngram_heads]i64 = undefined;
+        var head_vszs: [ngram_heads]i64 = undefined;
+        var total_ng_rows: usize = 0;
+        for (0..ngram_heads) |h| {
+            head_offs[h] = @intCast(total_ng_rows);
+            head_vszs[h] = @intCast(hash_spec.head_vocab_sizes[h]);
+            total_ng_rows += @intCast(hash_spec.head_vocab_sizes[h]);
+        }
+        var muls: [3]i64 = undefined;
+        for (0..3) |i| muls[i] = @intCast(hash_spec.multipliers[i]);
+
+        try b.addI64Slice(std.fmt.bufPrint(&nb, "{s}.ple_embedding.layer_multipliers", .{ple_pfx}) catch unreachable, &muls);
+        try b.addI64Slice(std.fmt.bufPrint(&nb, "{s}.ple_embedding.ngram_heads_offsets", .{ple_pfx}) catch unreachable, &head_offs);
+        try b.addI64Slice(std.fmt.bufPrint(&nb, "{s}.ple_embedding.ngram_heads_vocab_sizes", .{ple_pfx}) catch unreachable, &head_vszs);
+
+        // Split total rows across 4 shards (with padding on last shard, just like Qwen4's 128-part split!)
+        const num_shards: usize = 4;
+        const rows_per_shard = (total_ng_rows + num_shards - 1) / num_shards;
+        for (0..num_shards) |si| {
+            allocator.free(try b.addBf16Rand(
+                std.fmt.bufPrint(&nb, "{s}.ple_embedding.ngram_embedding.shard_{d}.weight", .{ ple_pfx, si }) catch unreachable,
+                &.{ rows_per_shard, ngram_hdim },
+                0.2,
+            ));
+        }
+    }
+
+    // 4. Final hc_mixer, lm_head, MTP (with fused experts), and `model.visual.*`
+    try b.addBf16Const("model.language_model.hyper_connection_mixer.hc_norm.weight", &.{hc_dim}, 0.05);
+    allocator.free(try b.addBf16Rand("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &.{ lr, hc_dim }, 0.08));
+    allocator.free(try b.addBf16Rand("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &.{ hc_dim, lr }, 0.08));
+    allocator.free(try b.addBf16Rand("lm_head.weight", &.{ vocab, d }, 0.08));
+
+    // MTP
+    {
+        var nb: [192]u8 = undefined;
+        try b.addBf16Const("mtp.pre_fc_norm_embedding.weight", &.{d}, 0.05);
+        try b.addBf16Const("mtp.pre_fc_norm_hidden.weight", &.{hc_dim}, 0.05);
+        allocator.free(try b.addBf16Rand("mtp.fc_embedding.weight", &.{ d, d }, 0.08));
+        allocator.free(try b.addBf16Rand("mtp.fc_hidden.weight", &.{ d, d }, 0.08));
+        const mp = "mtp.layers.0";
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.hc_norm.weight", .{mp}) catch unreachable, &.{hc_dim}, 0.05);
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.input_mix_weight_down.weight", .{mp}) catch unreachable, &.{ lr, hc_dim }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.block_inject_weight.weight", .{mp}) catch unreachable, &.{ hc, hc_dim }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.attn_hyper_connection.input_mix_weight_up.weight", .{mp}) catch unreachable, &.{ hc_dim, lr }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.q_proj.weight", .{mp}) catch unreachable, &.{ q_proj_out, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.k_proj.weight", .{mp}) catch unreachable, &.{ kv_dim, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.v_proj.weight", .{mp}) catch unreachable, &.{ kv_dim, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.o_proj.weight", .{mp}) catch unreachable, &.{ d, q_dim }, 0.08));
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.q_norm.weight", .{mp}) catch unreachable, &.{hd}, 0.05);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.k_norm.weight", .{mp}) catch unreachable, &.{hd}, 0.05);
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.index_qk_proj.weight", .{mp}) catch unreachable, &.{ idx_out, d }, 0.08));
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{mp}) catch unreachable, &.{idx_hd}, 0.05);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.k_layernorm.weight", .{mp}) catch unreachable, &.{idx_hd}, 0.05);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.hc_norm.weight", .{mp}) catch unreachable, &.{hc_dim}, 0.05);
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.input_mix_weight_down.weight", .{mp}) catch unreachable, &.{ lr, hc_dim }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.block_inject_weight.weight", .{mp}) catch unreachable, &.{ hc, hc_dim }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.input_mix_weight_up.weight", .{mp}) catch unreachable, &.{ hc_dim, lr }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.gate.weight", .{mp}) catch unreachable, &.{ n_exp, d }, 0.1));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj", .{mp}) catch unreachable, &.{ n_exp, 2 * moe_ff, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj", .{mp}) catch unreachable, &.{ n_exp, d, moe_ff }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert.gate_proj.weight", .{mp}) catch unreachable, &.{ sh_ff, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert.up_proj.weight", .{mp}) catch unreachable, &.{ sh_ff, d }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert.down_proj.weight", .{mp}) catch unreachable, &.{ d, sh_ff }, 0.08));
+        allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert_gate.weight", .{mp}) catch unreachable, &.{ 1, d }, 0.1));
+        try b.addBf16Const("mtp.hyper_connection_mixer.hc_norm.weight", &.{hc_dim}, 0.05);
+        allocator.free(try b.addBf16Rand("mtp.hyper_connection_mixer.input_mix_weight_down.weight", &.{ lr, hc_dim }, 0.08));
+        allocator.free(try b.addBf16Rand("mtp.hyper_connection_mixer.input_mix_weight_up.weight", &.{ hc_dim, lr }, 0.08));
+    }
+
+    // Vision (`model.visual.*`)
+    {
+        allocator.free(try b.addBf16Rand("model.visual.patch_embed.proj.weight", &.{ vis_d, 3, 2, 8, 8 }, 0.05));
+        try b.addBf16Const("model.visual.patch_embed.proj.bias", &.{vis_d}, 0.0);
+        allocator.free(try b.addBf16Rand("model.visual.pos_embed.weight", &.{ 16, vis_d }, 0.05));
+        try b.addBf16Const("model.visual.blocks.0.norm1.weight", &.{vis_d}, 1.0);
+        try b.addBf16Const("model.visual.blocks.0.norm1.bias", &.{vis_d}, 0.0);
+        allocator.free(try b.addBf16Rand("model.visual.blocks.0.attn.qkv.weight", &.{ 3 * vis_d, vis_d }, 0.05));
+        try b.addBf16Const("model.visual.blocks.0.attn.qkv.bias", &.{3 * vis_d}, 0.0);
+        allocator.free(try b.addBf16Rand("model.visual.blocks.0.attn.proj.weight", &.{ vis_d, vis_d }, 0.05));
+        try b.addBf16Const("model.visual.blocks.0.attn.proj.bias", &.{vis_d}, 0.0);
+        try b.addBf16Const("model.visual.blocks.0.norm2.weight", &.{vis_d}, 1.0);
+        try b.addBf16Const("model.visual.blocks.0.norm2.bias", &.{vis_d}, 0.0);
+        allocator.free(try b.addBf16Rand("model.visual.blocks.0.mlp.linear_fc1.weight", &.{ vis_ff, vis_d }, 0.05));
+        try b.addBf16Const("model.visual.blocks.0.mlp.linear_fc1.bias", &.{vis_ff}, 0.0);
+        allocator.free(try b.addBf16Rand("model.visual.blocks.0.mlp.linear_fc2.weight", &.{ vis_d, vis_ff }, 0.05));
+        try b.addBf16Const("model.visual.blocks.0.mlp.linear_fc2.bias", &.{vis_d}, 0.0);
+        try b.addBf16Const("model.visual.merger.norm.weight", &.{vis_d}, 1.0);
+        try b.addBf16Const("model.visual.merger.norm.bias", &.{vis_d}, 0.0);
+        allocator.free(try b.addBf16Rand("model.visual.merger.linear_fc1.weight", &.{ vis_merge_dim, vis_merge_dim }, 0.05));
+        try b.addBf16Const("model.visual.merger.linear_fc1.bias", &.{vis_merge_dim}, 0.0);
+        allocator.free(try b.addBf16Rand("model.visual.merger.linear_fc2.weight", &.{ d, vis_merge_dim }, 0.05));
+        try b.addBf16Const("model.visual.merger.linear_fc2.bias", &.{d}, 0.0);
+        _ = vis_patch_in;
+    }
+
+    const src_dir = "zig-out/test_q4_bf16_hf_src";
+    const rtn_path = "zig-out/test_q4_bf16_hf_rtn.rfrt";
+    const gptq_path = "zig-out/test_q4_bf16_hf_gptq.rfrt";
+    defer {
+        Io.Dir.cwd().deleteTree(io, src_dir) catch {};
+        Io.Dir.cwd().deleteFile(io, rtn_path) catch {};
+        Io.Dir.cwd().deleteFile(io, gptq_path) catch {};
+    }
+
+    try writeSyntheticSafetensorsDir(allocator, io, src_dir, cfg_json, specs.items);
+    {
+        var sdir = try Io.Dir.cwd().openDir(io, src_dir, .{});
+        defer sdir.close(io);
+        var gf = try sdir.createFile(io, "generation_config.json", .{ .truncate = true });
+        defer gf.close(io);
+        try gf.writeStreamingAll(io, "{\"eos_token_id\": [510, 2]}");
+    }
+
+    const rep_rtn = try qwen4.convert.convertMlxDirToRfrtWithOpts(allocator, &device, Io.Dir.cwd(), io, src_dir, rtn_path, .{
+        .use_gptq = false,
+    });
+    try testing.expect(rep_rtn.has_ple);
+    try testing.expect(rep_rtn.has_mtp);
+    try testing.expect(rep_rtn.has_vision);
+    try testing.expect(rep_rtn.mtp_norms_folded);
+    try testing.expectEqual(@as(usize, ngram_heads * 3), rep_rtn.host_mmap_tensors);
+
+    const t_cal: usize = 64;
+    const rep_gptq = try qwen4.convert.convertMlxDirToRfrtWithOpts(allocator, &device, Io.Dir.cwd(), io, src_dir, gptq_path, .{
+        .use_gptq = true,
+        .calib_tokens = t_cal,
+        .gptq_scope = .trunk,
+    });
+    try testing.expect(rep_gptq.use_gptq);
+    try testing.expectEqual(rep_rtn.file_size, rep_gptq.file_size);
+    try testing.expectEqual(rep_rtn.total_tensors, rep_gptq.total_tensors);
+
+    // Verify `generation_config.json` stop tokens & auto-folded norms (`0.05 -> 1.05`)
+    {
+        var rfrt = try qwen4.Q4RfrtFile.open(allocator, Io.Dir.cwd(), io, gptq_path);
+        defer rfrt.deinit();
+        try testing.expectEqual(@as(usize, 2), rfrt.header.config.stop_token_count);
+        try testing.expectEqual(@as(u32, 510), rfrt.header.config.stop_token_ids[0]);
+        try testing.expectEqual(@as(u32, 2), rfrt.header.config.stop_token_ids[1]);
+        try testing.expectEqual(@as(u32, 2), rfrt.header.config.eos_token_id);
+
+        const norm_ent = rfrt.find("L0.attn_hc.hc_norm") orelse return error.MissingTensor;
+        const norm_raw = try allocator.alloc(u8, @intCast(norm_ent.byte_len));
+        defer allocator.free(norm_raw);
+        try rfrt.readEntryInto(norm_ent, norm_raw);
+        const norm_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, norm_raw));
+        try testing.expectApproxEqAbs(@as(f32, 1.05), qwen4.config.bf16ToF32(norm_u16[0]), 0.02);
+    }
+
+    // Verify GPTQ strictly beats RTN on L0.attn_hc.down (folded norm `1.05` + BF16 embed_tokens)
+    const x_hc0 = try allocator.alloc(f32, t_cal * hc_dim);
+    defer allocator.free(x_hc0);
+    const norm_folded = try allocator.alloc(f32, hc_dim);
+    defer allocator.free(norm_folded);
+    @memset(norm_folded, 1.05);
+    const hyp_row = try allocator.alloc(f32, hc_dim);
+    defer allocator.free(hyp_row);
+    for (0..t_cal) |ti| {
+        const tok: usize = if (ti == 0) 1 else (ti * 131 + 17) % vocab;
+        for (0..hc) |c| @memcpy(hyp_row[c * d ..][0..d], emb_f32[tok * d ..][0..d]);
+        qwen4.cpu_oracle.groupRmsNormF64(hyp_row, norm_folded, x_hc0[ti * hc_dim ..][0..hc_dim], hc, d, 1e-6);
+    }
+
+    var rfrt_rtn = try qwen4.Q4RfrtFile.open(allocator, Io.Dir.cwd(), io, rtn_path);
+    defer rfrt_rtn.deinit();
+    var rfrt_gptq = try qwen4.Q4RfrtFile.open(allocator, Io.Dir.cwd(), io, gptq_path);
+    defer rfrt_gptq.deinit();
+
+    const w_hc_rtn = try readQ4Hint8TensorDequant(allocator, &rfrt_rtn, "L0.attn_hc.down", lr + hc, hc_dim);
+    defer allocator.free(w_hc_rtn);
+    const w_hc_gptq = try readQ4Hint8TensorDequant(allocator, &rfrt_gptq, "L0.attn_hc.down", lr + hc, hc_dim);
+    defer allocator.free(w_hc_gptq);
+
+    const mse_rtn = evalOutputMse(x_hc0, l0_hc_down_ref, w_hc_rtn, t_cal, lr + hc, hc_dim);
+    const mse_gptq = evalOutputMse(x_hc0, l0_hc_down_ref, w_hc_gptq, t_cal, lr + hc, hc_dim);
+    try testing.expect(mse_rtn > 0.0 and std.math.isFinite(mse_gptq));
+    try testing.expect(mse_gptq < mse_rtn);
+
+    // Load converted `.rfrt` (with sharded-Engram mmap, fused experts, MTP, vision) into Metal & run prefill+decode!
+    {
+        var q4_kernels = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_kernels.deinit();
+        var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_kernels.deinit();
+        var weights = try qwen4.metal_weights.Qwen4MetalWeights.loadFromRfrt(allocator, &device, Io.Dir.cwd(), io, gptq_path);
+        defer weights.deinit();
+        try testing.expect(weights.engram_mmap != null);
+        try testing.expect(weights.vision != null);
+        try testing.expect(weights.mtp != null);
+
+        var sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_kernels, &q38_kernels, &weights, .{
+            .max_seq = 64,
+            .kv_precision = .i8,
+        });
+        defer sess.deinit();
+
+        const prompt = [_]u32{ 1, 17, 42, 99, 123 };
+        const logits0 = try sess.prefill(&prompt);
+        try testing.expectEqual(vocab, logits0.len);
+        for (logits0) |v| try testing.expect(std.math.isFinite(v));
+        const next_tok = try sess.decodeStepGreedy(42);
+        try testing.expect(next_tok < vocab);
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+    std.debug.print(
+        "\n[GPTQ-HINT8-4] Native HF BF16 Qwen4 (sharded Engram + fused experts + MTP + vision): mse_rtn={e:.4} mse_gptq={e:.4} ratio={d:.3}x (-{d:.1}% MSE)\n",
+        .{ mse_rtn, mse_gptq, mse_gptq / mse_rtn, (1.0 - mse_gptq / mse_rtn) * 100.0 },
+    );
+}
