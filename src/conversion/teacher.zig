@@ -676,7 +676,7 @@ pub fn linearForwardParallel(
     if (rows == 0 or out_dim == 0) return;
 
     const total_macs = @as(u64, rows) * @as(u64, in_dim) * @as(u64, out_dim);
-    const n_threads = @min(num_threads, @min(16, (out_dim + 63) / 64));
+    const n_threads: usize = @min(num_threads, @min(16, (out_dim + 63) / 64));
     if (n_threads <= 1 or total_macs < 2_000_000) {
         linearForwardRange(x, weight, bias, rows, in_dim, out_dim, 0, out_dim, out);
         return;

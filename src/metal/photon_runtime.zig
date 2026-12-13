@@ -5245,7 +5245,7 @@ pub const MetalSession = struct {
                     const nf = q_counts[lvl + 1];
                     if (nf == 0) continue;
                     const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
-                    const elems = @min(nf, ENC_PREFILL_CHUNK_ROWS) * flat_in;
+                    const elems: usize = @as(usize, @min(nf, ENC_PREFILL_CHUNK_ROWS)) * flat_in;
                     if (elems > max_chunk_norm_elems) max_chunk_norm_elems = elems;
                     prefill_enc_offs[lvl] = try planner.reserveFloats(nf * d_model);
                 }
@@ -6362,7 +6362,7 @@ pub const MetalSession = struct {
             for (0..num_levels) |lvl| {
                 const nr = chunk_toks / self.cum_strides[lvl + 1];
                 const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
-                const elems = @min(nr, ENC_PREFILL_CHUNK_ROWS) * flat_in;
+                const elems: usize = @as(usize, @min(nr, ENC_PREFILL_CHUNK_ROWS)) * flat_in;
                 if (elems > max_chunk_norm_elems) max_chunk_norm_elems = elems;
             }
             const chunk_normed_off = try planner.reserveFloats(max_chunk_norm_elems);
@@ -6605,7 +6605,7 @@ pub const MetalSession = struct {
                     const rem_rows = q_counts[lvl + 1] - row_begin;
                     if (rem_rows == 0) continue;
                     const flat_in = cfg.chunk_sizes[lvl] * cfg.chunkerInputDim(lvl);
-                    const elems = @min(rem_rows, ENC_PREFILL_CHUNK_ROWS) * flat_in;
+                    const elems: usize = @as(usize, @min(rem_rows, ENC_PREFILL_CHUNK_ROWS)) * flat_in;
                     if (elems > max_chunk_norm_elems) max_chunk_norm_elems = elems;
                 }
                 prefill_chunk_normed_off = try planner.reserveFloats(max_chunk_norm_elems);
@@ -10682,7 +10682,7 @@ pub const MetalBatchedRecGenExecutor = struct {
         emitted_out: []u32,
     ) RuntimeError!struct { steps: usize, sample: TimingSample } {
         const c = sessions.len;
-        const max_steps = @min(planned_steps, MAX_FUSED_STEPS);
+        const max_steps: usize = @min(planned_steps, MAX_FUSED_STEPS);
         std.debug.assert(c >= 2 and c <= self.max_batch and max_steps >= 1 and emitted_out.len >= max_steps * c);
 
         const cfg = &self.weights.config;

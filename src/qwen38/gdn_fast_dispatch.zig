@@ -727,7 +727,7 @@ pub const Qwen38FastKernelLib = struct {
         const last_blk = (q_pos_offset + q_len - 1) / block_size;
         const local_start_max = last_blk -| local_blocks;
         const max_cand = local_start_max -| 1;
-        const eff_top_k = @min(top_k, @as(usize, 64));
+        const eff_top_k: usize = @min(top_k, @as(usize, 64));
         if (eff_top_k > 0 and max_cand > eff_top_k) {
             const blk_groups: u64 = (@as(u64, @intCast(max_cand)) + 15) / 16;
             try enc.dispatchThreadgroups(
@@ -790,7 +790,7 @@ pub const Qwen38FastKernelLib = struct {
         const first_blk_last = last_tile_first_pos / block_size;
         const local_start_max = first_blk_last -| local_blocks;
         const max_cand = local_start_max -| 1;
-        const eff_top_k = @min(top_k, @as(usize, 64));
+        const eff_top_k: usize = @min(top_k, @as(usize, 64));
         if (eff_top_k > 0 and max_cand > eff_top_k) {
             const blk_groups: u64 = (@as(u64, @intCast(max_cand)) + 31) / 32;
             const q_tile_groups: u64 = (q_tiles + 3) / 4;

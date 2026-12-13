@@ -3572,11 +3572,11 @@ pub const RefractServer = struct {
             // Tiny burst-coalescing window (<= 2 ms) ONLY when >= 2 HTTP generation requests are
             // actively in flight right now (0.000 ms overhead for single-stream requests!).
             if (!self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < q4_backend.MAX_BATCH_SLOTS) {
-                const target_init = @min(self.in_flight_gen_requests.load(.acquire), q4_backend.MAX_BATCH_SLOTS);
+                const target_init: usize = @min(self.in_flight_gen_requests.load(.acquire), q4_backend.MAX_BATCH_SLOTS);
                 if (target_init > pending.items.len) {
                     const deadline_ns = self.monotonicNs() + 2 * std.time.ns_per_ms;
                     while (!self.stopping.load(.acquire)) {
-                        const target_now = @min(self.in_flight_gen_requests.load(.acquire), q4_backend.MAX_BATCH_SLOTS);
+                        const target_now: usize = @min(self.in_flight_gen_requests.load(.acquire), q4_backend.MAX_BATCH_SLOTS);
                         if (pending.items.len >= target_now) break;
                         const now_ns = self.monotonicNs();
                         if (now_ns >= deadline_ns) break;

@@ -926,7 +926,7 @@ pub const MetalTeacherRunner = struct {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        const top_k = @min(top_k_req, @min(@as(usize, 64), cfg.vocab_size));
+        const top_k: usize = @min(top_k_req, @min(@as(usize, 64), cfg.vocab_size));
         const capture_ba = block_attn_stride > 0 and seq_len >= block_attn_stride;
         const ba_metas: usize = if (capture_ba) (seq_len + block_attn_stride - 1) / block_attn_stride else 0;
 
@@ -1095,7 +1095,7 @@ pub const MetalTeacherRunner = struct {
             for (0..batch_size) |bi| {
                 var pos_start: usize = 0;
                 while (pos_start < valid_pos) {
-                    const chunk = @min(TEACHER_TOPK_CHUNK_ROWS, valid_pos - pos_start);
+                    const chunk: usize = @min(TEACHER_TOPK_CHUNK_ROWS, valid_pos - pos_start);
                     const src_row = bi * seq_len + pos_start;
                     if (self.precision == .bf16_nax) {
                         const ab = act_bf16.?.slice;
@@ -2709,7 +2709,7 @@ const MetalDiffAdamW = struct {
             var enc = try cmd.beginComputeEncoderConcurrent();
             var off: usize = 0;
             for (self.entries) |e| {
-                const n_tgs = @max(1, @min(divCeil(e.param.data.len, 256), MAX_GRAD_NORM_TGS_PER_TENSOR));
+                const n_tgs: usize = @max(1, @min(divCeil(e.param.data.len, 256), MAX_GRAD_NORM_TGS_PER_TENSOR));
                 const dst_slice = BufferSlice.at(self.partial_sums.slice.buffer, self.partial_sums.slice.offset + @as(u64, @intCast(off * @sizeOf(f32))));
                 try self.train_kernels.encodeGradNormSq(&enc, e.grad.slice, dst_slice, e.param.data.len, n_tgs);
                 off += n_tgs;

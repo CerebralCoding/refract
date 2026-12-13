@@ -35,7 +35,7 @@ pub fn readFileAllocChunked(
     errdefer allocator.free(buf);
     var off: usize = 0;
     while (off < total) {
-        const want = @min(IO_CHUNK_BYTES, total - off);
+        const want: usize = @min(IO_CHUNK_BYTES, total - off);
         const got = try file.readPositional(io, &.{buf[off .. off + want]}, @intCast(off));
         if (got == 0) break;
         off += got;
@@ -54,7 +54,7 @@ pub fn writeFileChunked(
     defer file.close(io);
     var off: usize = 0;
     while (off < bytes.len) {
-        const want = @min(IO_CHUNK_BYTES, bytes.len - off);
+        const want: usize = @min(IO_CHUNK_BYTES, bytes.len - off);
         const written = try file.writePositional(io, &.{bytes[off .. off + want]}, @intCast(off));
         if (written == 0) return error.InputOutput;
         off += written;
