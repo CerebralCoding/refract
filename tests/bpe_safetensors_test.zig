@@ -607,7 +607,7 @@ test "C2-LOADER-4: CLI --tokenizer argument parsing, vocab validation & BPE gene
 
     // 2. --help documents --tokenizer
     {
-        var help_buf: [4096]u8 = undefined;
+        var help_buf: [16384]u8 = undefined;
         var w = std.Io.Writer.fixed(&help_buf);
         try cli.printUsage(&w);
         try testing.expect(std.mem.indexOf(u8, w.buffered(), "--tokenizer") != null);
