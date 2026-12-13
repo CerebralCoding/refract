@@ -19,12 +19,13 @@ const Q38pRunOutcome = q38p_backend.Q38pRunOutcome;
 const AdaptiveSpecController = q38p_backend.AdaptiveSpecController;
 
 pub const DEFAULT_QWEN4_MAX_CONTEXT: usize = 32768;
+pub const DEFAULT_QWEN4_PREFILL_CHUNK: usize = 8192;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
 
 pub const Qwen4ServeConfig = struct {
     max_context_tokens: usize = DEFAULT_QWEN4_MAX_CONTEXT,
-    prefill_chunk: usize = qwen4.session.DEFAULT_PREFILL_CHUNK,
+    prefill_chunk: usize = DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_precision: KvPrecision = .i8,
     draft_mode: DraftMode = .cascade,
     draft_k: usize = 7,
@@ -32,18 +33,23 @@ pub const Qwen4ServeConfig = struct {
     use_wy64_prefill: bool = true,
 };
 
-/// Measured Apple M5 Max pure-8-bit (`HINT8-B256`) Qwen4-35B-A3B verify step latencies (ms)
-/// indexed by `M - 1` (`M = 1 + k` for `k in 0..7`).
-pub const VERIFY_STEP_TIME_MS = [8]f64{ 9.5, 12.8, 15.5, 18.1, 18.6, 20.0, 21.3, 22.6 };
+/// Measured Apple M5 Max pure-8-bit (`HINT8-B256`) Qwen4-35B-A3B post-W8A8-NAX verify step
+/// latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..7`).
+pub const VERIFY_STEP_TIME_MS = [8]f64{ 9.5, 12.8, 15.0, 16.9, 18.5, 19.8, 21.0, 22.1 };
+
+/// Sunk DFlash-2 draft step overhead (ms) already paid before `selectOptimalVerifyK` runs.
+/// Must be included in the denominator `(1 + E[A(k)]) / (DRAFT_STEP_OVERHEAD_MS + T_verify(1 + k))`
+/// so `k = 0` early-exit (`M = 1`) does not look artificially cheap and over-truncate `K*`.
+pub const DRAFT_STEP_OVERHEAD_MS: f64 = 2.0;
 
 /// Ex-ante confidence- and MoE-cost-aware optimal verify width `K* in 0..min(slot_probs.len, 7)`.
-/// Maximizes expected token throughput `(1.0 + E[A(k)]) / T_hat(1 + k)` where
-/// `E[A(k)] = sum_{i=0..k-1} prod_{t=0..i} slot_probs[t]`, returning `0` for fast `M=1` early-exit
-/// when verifying even 1 draft token has lower expected throughput than `decodeStep`.
+/// Maximizes expected token throughput `(1.0 + E[A(k)]) / (DRAFT_STEP_OVERHEAD_MS + T_hat(1 + k))`
+/// where `E[A(k)] = sum_{i=0..k-1} prod_{t=0..i} slot_probs[t]`, returning `0` for fast `M=1`
+/// early-exit when verifying even 1 draft token has lower expected throughput than `decodeStep`.
 pub fn selectOptimalVerifyK(slot_probs: []const f32) usize {
     const max_k = @min(slot_probs.len, VERIFY_STEP_TIME_MS.len - 1);
     var best_k: usize = 0;
-    var best_rate: f64 = 1.0 / VERIFY_STEP_TIME_MS[0];
+    var best_rate: f64 = 1.0 / (DRAFT_STEP_OVERHEAD_MS + VERIFY_STEP_TIME_MS[0]);
 
     var cum_accept: f64 = 0.0;
     var prefix_prob: f64 = 1.0;
@@ -53,7 +59,7 @@ pub fn selectOptimalVerifyK(slot_probs: []const f32) usize {
         prefix_prob *= p;
         cum_accept += prefix_prob;
         const k = i + 1;
-        const rate = (1.0 + cum_accept) / VERIFY_STEP_TIME_MS[k];
+        const rate = (1.0 + cum_accept) / (DRAFT_STEP_OVERHEAD_MS + VERIFY_STEP_TIME_MS[k]);
         if (rate > best_rate) {
             best_rate = rate;
             best_k = k;
@@ -142,10 +148,12 @@ pub fn computeTailSplitOffset(
 }
 
 /// Trap-free MoE-aware adaptive verify truncation controller for Qwen4 DFlash-2 (`K in 1..7`).
-/// Controls DFlash-2's active `lm_head`/`TopK` draft limit (`eff_dl`) using all-accepted `+2`
-/// ramping and `+1` headroom, paired with ex-ante confidence truncation (`selectOptimalVerifyK`).
+/// Controls DFlash-2's active `lm_head`/`TopK` draft limit (`eff_dl`) with a floor of `4`
+/// (matching the pre-rotated HINT8 GEMV sweet spot so lookahead is never starved for <0.05 ms
+/// savings) and fast `+3` ramping (`4 -> 7` in 1 step), paired with ex-ante confidence truncation.
 pub const DFlash2VerifyKController = struct {
     pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
+    pub const DRAFT_LIMIT_FLOOR: usize = 4;
 
     cur_k: usize = 4,
     consecutive_zeros: usize = 0,
@@ -156,11 +164,13 @@ pub const DFlash2VerifyKController = struct {
         return @min(max_k, @max(@as(usize, 1), self.cur_k));
     }
 
-    /// Active `lm_head` + `TopK` draft row limit (`eff_dl`) for DFlash-2, keeping a floor of `2`
-    /// (when `max_k >= 2`) so confidence early-exits never starve lookahead or slow ramp-up.
+    /// Active `lm_head` + `TopK` draft row limit (`eff_dl`) for DFlash-2, keeping a floor of
+    /// `min(max_k, DRAFT_LIMIT_FLOOR)` (`4`) so `selectOptimalVerifyK` always has full GEMV-tier
+    /// lookahead and never starves long-context or bursty predictable streams.
     pub fn draftLimit(self: DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
-        return @min(max_k, @max(@as(usize, 2), self.cur_k));
+        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        return @min(max_k, @max(floor, self.cur_k));
     }
 
     /// Combines ex-ante confidence `K* = selectOptimalVerifyK(slot_probs)` with a bounded
@@ -185,8 +195,8 @@ pub const DFlash2VerifyKController = struct {
     pub fn recordEarlyExit(self: *DFlash2VerifyKController, max_k: usize) void {
         if (max_k == 0) return;
         self.consecutive_zeros += 1;
-        const clamped_k = @min(max_k, @max(@as(usize, 1), self.cur_k));
-        const floor: usize = @min(max_k, 2);
+        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const clamped_k = @min(max_k, @max(floor, self.cur_k));
         self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
     }
 
@@ -202,23 +212,23 @@ pub const DFlash2VerifyKController = struct {
             self.recordEarlyExit(max_k);
             return;
         }
-        const clamped_k = @min(max_k, @max(@as(usize, 1), self.cur_k));
-        if (accepted >= eff_dl and eff_dl > 0) {
+        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const clamped_k = @min(max_k, @max(floor, self.cur_k));
+        if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
             self.consecutive_zeros = 0;
-            self.cur_k = @min(max_k, clamped_k + 2);
+            self.cur_k = @min(max_k, clamped_k + 3);
         } else if (accepted >= draft_len) {
             self.consecutive_zeros = 0;
-            const headroom = @max(@as(usize, 2), accepted + 2);
-            const blended = (clamped_k + accepted + 1) / 2;
+            const headroom = @max(floor, accepted + 2);
+            const blended = (clamped_k + accepted + 2) / 2;
             self.cur_k = @min(max_k, @max(headroom, blended));
         } else if (accepted == 0) {
             self.consecutive_zeros += 1;
-            const floor: usize = @min(max_k, 2);
             self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
         } else {
             self.consecutive_zeros = 0;
-            const headroom = @max(@as(usize, 2), accepted + 1);
-            const blended = (clamped_k + accepted + 1) / 2;
+            const headroom = @max(floor, accepted + 2);
+            const blended = (clamped_k + accepted + 2) / 2;
             self.cur_k = @min(max_k, @max(headroom, blended));
         }
     }

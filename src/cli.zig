@@ -273,7 +273,7 @@ pub const GenerateQwen4Opts = struct {
     use_chat_template: bool = false,
     max_tokens: usize = 64,
     max_context: usize = 32768,
-    prefill_chunk: usize = qwen4.session.DEFAULT_PREFILL_CHUNK,
+    prefill_chunk: usize = serve.q4_backend.DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_quant: metal.KvPrecision = .i8,
     draft_mode: qwen38.DraftMode = .cascade,
     draft_mode_explicit: bool = false,
@@ -2844,7 +2844,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const effective_prefill_chunk: usize = if (opts.prefill_chunk_explicit and opts.prefill_chunk_tokens > 0)
         opts.prefill_chunk_tokens
     else
-        qwen4.session.DEFAULT_PREFILL_CHUNK;
+        serve.q4_backend.DEFAULT_QWEN4_PREFILL_CHUNK;
     const effective_kv_quant: metal.KvPrecision = opts.kv_quant orelse .i8;
     const has_dflash2_dir = opts.dflash2_model_path != null;
     if (opts.draft_mode_explicit and opts.draft_mode != .cascade and opts.draft_mode != .none) {

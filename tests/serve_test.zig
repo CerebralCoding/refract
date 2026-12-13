@@ -1411,36 +1411,40 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
     const q4b = serve.q4_backend;
     const qwen38 = refract.qwen38;
 
-    // 1. Ex-ante confidence & MoE-cost-aware K* selection (`selectOptimalVerifyK`)
+    // 1. Ex-ante confidence & MoE-cost-aware K* selection (`selectOptimalVerifyK` with sunk `DRAFT_STEP_OVERHEAD_MS`)
     try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{}));
     try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ 0.20, 0.20, 0.20, 0.20 }));
-    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ 0.34, 0.20, 0.20 }));
+    try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ 0.25, 0.20, 0.20 }));
     try testing.expectEqual(@as(usize, 0), q4b.selectOptimalVerifyK(&.{ std.math.nan(f32), 0.99 }));
+    // With sunk T_draft in denominator, p_0=0.34 beats M=1 early-exit instead of over-truncating!
+    try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(&.{ 0.34, 0.20, 0.20 }));
     try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(&.{ 0.50, 0.20, 0.20, 0.20 }));
     try testing.expectEqual(@as(usize, 2), q4b.selectOptimalVerifyK(&.{ 0.95, 0.95, 0.15, 0.10, 0.10 }));
+    // Medium-confidence long-context profile verifies K >= 3 instead of truncating at K=2
+    try testing.expect(q4b.selectOptimalVerifyK(&.{ 0.70, 0.68, 0.65, 0.63, 0.63, 0.61, 0.60 }) >= 3);
     try testing.expectEqual(@as(usize, 7), q4b.selectOptimalVerifyK(&.{ 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95 }));
     try testing.expectEqual(@as(usize, 4), q4b.selectOptimalVerifyK(&.{ 0.99, 0.99, 0.99, 0.99 }));
 
-    // 2. Confidence-aware `DFlash2VerifyKController` never stalls at K=1 after K=0 early-exits
+    // 2. Confidence-aware `DFlash2VerifyKController` keeps GEMV-tier floor=4 and ramps 4 -> 7 in 1 step
     {
         var ctrl = q4b.DFlash2VerifyKController{};
         try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
         ctrl.recordEarlyExit(7);
-        try testing.expectEqual(@as(usize, 3), ctrl.draftLimit(7));
-        ctrl.recordEarlyExit(7);
-        try testing.expectEqual(@as(usize, 2), ctrl.draftLimit(7));
-        ctrl.recordEarlyExit(7);
-        try testing.expectEqual(@as(usize, 2), ctrl.draftLimit(7));
-        // Resuming predictable tokens immediately ramps 2 -> 4 -> 6 -> 7
-        ctrl.recordVerifiedStep(2, 2, 2, 7);
         try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
+        // Resuming predictable tokens ramps 4 -> 7 in a single verified step
         ctrl.recordVerifiedStep(4, 4, 4, 7);
-        try testing.expectEqual(@as(usize, 6), ctrl.draftLimit(7));
-        ctrl.recordVerifiedStep(6, 6, 6, 7);
         try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
-        // Truncated K* < eff_dl all-accepted cools gently instead of staying stuck at 7
-        ctrl.recordVerifiedStep(7, 2, 2, 7);
+        // Single hard token cools gently (7 -> 6 -> 5 -> 4) instead of collapsing lookahead
+        ctrl.recordEarlyExit(7);
+        try testing.expectEqual(@as(usize, 6), ctrl.draftLimit(7));
+        ctrl.recordVerifiedStep(6, 2, 0, 7);
         try testing.expectEqual(@as(usize, 5), ctrl.draftLimit(7));
+        ctrl.recordVerifiedStep(5, 2, 0, 7);
+        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
+        // Truncated K* >= 2 all-accepted still ramps back to 7 cleanly
+        ctrl.recordVerifiedStep(4, 2, 2, 7);
+        try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
+        try testing.expectEqual(@as(usize, 2), ctrl.draftLimit(2));
         try testing.expectEqual(@as(usize, 1), ctrl.draftLimit(1));
         try testing.expectEqual(@as(usize, 0), ctrl.draftLimit(0));
 
@@ -1454,13 +1458,16 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
         try testing.expectEqual(@as(usize, 0), probe_ctrl.resolveVerifyK(&low_p, 2));
     }
 
-    // 3. Balanced prefill chunking eliminates tiny fragmented chunks across 4.3K / 8.2K / 10.4K
+    // 3. Balanced prefill chunking eliminates tiny fragmented chunks across 4.3K / 8.2K / 10.4K / 16.3K
     {
         const cases = [_]struct { total: usize, max_chunk: usize, expect_chunks: usize, min_chunk: usize }{
             .{ .total = 4224, .max_chunk = 2048, .expect_chunks = 3, .min_chunk = 1408 },
             .{ .total = 10378, .max_chunk = 2048, .expect_chunks = 6, .min_chunk = 1674 },
             .{ .total = 10378, .max_chunk = 4096, .expect_chunks = 3, .min_chunk = 3402 },
+            .{ .total = 10378, .max_chunk = 8192, .expect_chunks = 2, .min_chunk = 5130 },
+            .{ .total = 16253, .max_chunk = 8192, .expect_chunks = 2, .min_chunk = 8125 },
             .{ .total = 8192, .max_chunk = 2048, .expect_chunks = 4, .min_chunk = 2048 },
+            .{ .total = 8192, .max_chunk = 8192, .expect_chunks = 1, .min_chunk = 8192 },
         };
         for (cases) |tc| {
             var rem = tc.total;
@@ -1506,12 +1513,13 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
         p_10k[10414] = 248046;
         try testing.expectEqual(@as(?usize, 10378), q4b.computeTailSplitOffset(p_10k, &stops, 2048, 2048));
 
-        // 8248 tokens barely overflows 4*2048 by 16 tokens -> snaps cleanly to 8192 (margin 56 <= 64)
+        // 8248 tokens barely overflows 4*2048 or 1*8192 by 16 tokens -> snaps cleanly to 8192 (margin 56 <= 64)
         const p_8k = try allocator.alloc(u32, 8248);
         defer allocator.free(p_8k);
         @memset(p_8k, 42);
         try testing.expectEqual(@as(?usize, 8192), q4b.computeTailSplitOffset(p_8k, &stops, 2048, 2048));
         try testing.expectEqual(@as(?usize, 8192), q4b.computeTailSplitOffset(p_8k, &stops, 2048, 4096));
+        try testing.expectEqual(@as(?usize, 8192), q4b.computeTailSplitOffset(p_8k, &stops, 2048, 8192));
 
         // Short prompt (< 256) skips tail split
         try testing.expectEqual(@as(?usize, null), q4b.computeTailSplitOffset(p_8k[0..200], &stops, 2048, 2048));
@@ -1552,6 +1560,30 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
         try testing.expect(res.slot_probs[2] > 0.60 and res.slot_probs[2] < 0.70);
         // High slot 0 followed by flat slot 1 -> optimal verify K* == 1 (M=2)!
         try testing.expectEqual(@as(usize, 1), q4b.selectOptimalVerifyK(res.slotProbs()));
+
+        // Stochastic mode uses smooth overlap confidence rather than collapsing to raw `topk_probs[picked]`
+        var rng = refract.generation.SplitMix64.init(42);
+        const s_cfg = refract.generation.SamplingConfig{
+            .mode = .stochastic,
+            .temperature = 1.0,
+        };
+        const s_res = try qwen38.dflash2.runPairwisePathSelector(
+            allocator,
+            0,
+            3,
+            4,
+            2,
+            &ids,
+            &vals,
+            &sel_h,
+            &cb,
+            &cb,
+            s_cfg,
+            &rng,
+        );
+        try testing.expect(s_res.slot_probs[0] > 0.99);
+        try testing.expect(s_res.slot_probs[1] >= 0.50);
+        try testing.expect(q4b.selectOptimalVerifyK(s_res.slotProbs()) >= 1);
     }
 
     // 6. GPU `draftStepWithLimit` exact prefix parity across `eff_dl in {1, 2, 4, 7}` (0 leaks)
@@ -1627,6 +1659,43 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
                 try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0);
                 try testing.expect(@abs(p - full.slot_probs[j]) < 1e-5);
             }
+        }
+
+        // 7. Overlapped `ingestAndDraftStepWithLimit` exact parity vs sequential `ingestTargetContextGpu` + `draftStepWithLimit`
+        var df_sess_ref = try qwen38.dflash2.DFlash2MetalSession.init(
+            allocator,
+            &device,
+            &photon_k,
+            &q38_k,
+            &i8_k,
+            &df_k,
+            &df_w,
+            .{ .max_ctx_chunk = 32, .allocate_logits_buffer = true },
+        );
+        defer df_sess_ref.deinit();
+
+        const tap_n: usize = 6;
+        const tap_elems = tap_n * df_cfg.fcInDim();
+        var tap_buf = try device.allocShared(tap_elems * @sizeOf(f32));
+        defer tap_buf.deinit();
+        const tap_slice_mut = try tap_buf.asSliceMut(f32);
+        for (tap_slice_mut, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 37)) - 18)) * 0.04;
+
+        try df_sess_ref.ingestTargetContextGpu(metal.BufferSlice.whole(&tap_buf), tap_n, false);
+        const ref_out = try df_sess_ref.draftStepWithLimit(11, target_shared, null, null, 7);
+        const fused_out = try df_sess.ingestAndDraftStepWithLimit(
+            metal.BufferSlice.whole(&tap_buf),
+            tap_n,
+            11,
+            target_shared,
+            null,
+            null,
+            7,
+        );
+        try testing.expectEqual(df_sess_ref.ctx_len, df_sess.ctx_len);
+        try testing.expectEqualSlices(u32, ref_out.slice(), fused_out.slice());
+        for (fused_out.slotProbs(), 0..) |p, j| {
+            try testing.expect(@abs(p - ref_out.slot_probs[j]) < 1e-4);
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
