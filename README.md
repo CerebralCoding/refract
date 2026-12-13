@@ -69,10 +69,13 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, 
 | Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,882`** / **`1,625`** / **`1,540`** / **`1,298 tok/s`** | `1,064` / `1,254` / `1,176` / `1,135 tok/s` | **`1.14×–1.77×`** |
 | Load stability (`loadDrift`) | **`-0.2%`** (`steady`) | `-4.8%` (`steady`) | Steady |
 
-## Build, Test & Standalone CLI
+## Install, Build & Standalone CLI
 
 ```sh
-# Build standalone release binary (macOS 26.0+ arm64, embedded MSL 4.0 / AIR 2.8 metallibs)
+# Install pre-built Apple Silicon binary via Homebrew (macOS 26.0+ / Metal 4)
+brew install CerebralCoding/tap/refract
+
+# Or build standalone release binary from source (macOS 26.0+ arm64, embedded MSL 4.0 / AIR 2.8 metallibs)
 zig build -Doptimize=ReleaseFast
 
 # Optional: select Metal Shading Language target explicitly

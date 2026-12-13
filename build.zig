@@ -301,11 +301,18 @@ pub fn build(b: *std.Build) void {
     const install_qwen4_metallib = b.addInstallFile(qwen4_moe_metallib, "share/refract/qwen4_moe.metallib");
     b.getInstallStep().dependOn(&install_qwen4_metallib.step);
 
+    const default_version: []const u8 = @import("build.zig.zon").version;
+    const refract_version = b.option(
+        []const u8,
+        "version",
+        "Override release version string (default: build.zig.zon version)",
+    ) orelse default_version;
+
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "metal_std", metal_std);
     build_options.addOption([]const u8, "macos_min_version", macos_min_ver);
     build_options.addOption([]const u8, "metal_min_version", metal_min_ver);
-    build_options.addOption([]const u8, "refract_version", "0.1.0-experimental");
+    build_options.addOption([]const u8, "refract_version", refract_version);
     const build_options_mod = build_options.createModule();
 
     // Static library for the minimal Objective-C Metal ABI bridge.

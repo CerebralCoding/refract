@@ -1,0 +1,307 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump level (first release starts at v0.1.0-experimental)"
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - none
+      prerelease_suffix:
+        description: "Optional pre-release suffix (e.g. -experimental; leave blank for stable)"
+        type: string
+        default: "-experimental"
+      version:
+        description: "Optional explicit version override without leading v (e.g. 0.1.0-experimental)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare-version:
+    name: Prepare Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve or bump version tag
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_SUFFIX: ${{ inputs.prerelease_suffix }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+            VERSION="${TAG#v}"
+            REF="$(git rev-parse HEAD)"
+          else
+            SUFFIX="$INPUT_SUFFIX"
+            if [[ -n "$SUFFIX" && "$SUFFIX" != -* ]]; then
+              SUFFIX="-${SUFFIX}"
+            fi
+
+            if [[ -n "$INPUT_VERSION" ]]; then
+              VERSION="${INPUT_VERSION#v}"
+              if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "Invalid explicit version: $VERSION" >&2
+                exit 1
+              fi
+            else
+              LATEST_TAG="$(git -c versionsort.suffix=- tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+              if [[ -z "$LATEST_TAG" ]]; then
+                VERSION="0.1.0${SUFFIX}"
+              else
+                BASE="${LATEST_TAG#v}"
+                BASE="${BASE%%-*}"
+                IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE"
+                case "$INPUT_BUMP" in
+                  patch)
+                    PATCH=$((PATCH + 1))
+                    ;;
+                  minor)
+                    MINOR=$((MINOR + 1))
+                    PATCH=0
+                    ;;
+                  major)
+                    MAJOR=$((MAJOR + 1))
+                    MINOR=0
+                    PATCH=0
+                    ;;
+                  none)
+                    ;;
+                  *)
+                    echo "Unsupported bump level: $INPUT_BUMP" >&2
+                    exit 1
+                    ;;
+                esac
+                VERSION="${MAJOR}.${MINOR}.${PATCH}${SUFFIX}"
+              fi
+            fi
+
+            TAG="v${VERSION}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists." >&2
+              exit 1
+            fi
+
+            sed -i -E "s|^([[:space:]]*\.version[[:space:]]*=[[:space:]]*)\"[^\"]+\"(,)|\1\"${VERSION}\"\2|" build.zig.zon
+            grep -q "\.version = \"${VERSION}\"," build.zig.zon
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            if ! git diff --quiet build.zig.zon; then
+              git add build.zig.zon
+              git commit -m "Bump version to ${TAG} [skip ci]"
+              git tag -a "${TAG}" -m "Refract ${TAG}"
+              git push origin "HEAD:${REF_NAME}" "refs/tags/${TAG}"
+            else
+              git tag -a "${TAG}" -m "Refract ${TAG}"
+              git push origin "refs/tags/${TAG}"
+            fi
+
+            REF="$(git rev-parse HEAD)"
+          fi
+
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG} version=${VERSION} ref=${REF} prerelease=${PRERELEASE}"
+
+  build-release:
+    name: Build & Publish macOS arm64 Release
+    needs: prepare-version
+    runs-on: macos-26
+    outputs:
+      asset_name: ${{ steps.package.outputs.asset_name }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-version.outputs.ref }}
+
+      - name: Inspect build host & Metal toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          xcodebuild -version
+          if ! xcrun --toolchain Metal metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun --toolchain Metal metal --version
+          fi
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build standalone release binary
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=ReleaseFast -Dversion="${VERSION}"
+
+      - name: Verify standalone binary and dynamic dependencies
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="zig-out/bin/refract"
+          test -x "$BIN"
+          file "$BIN" | grep -q "arm64"
+          VERSION_OUT="$("$BIN" --version)"
+          echo "$VERSION_OUT"
+          grep -q "refract ${VERSION}" <<< "$VERSION_OUT"
+          "$BIN" --help >/dev/null
+
+          otool -L "$BIN"
+          NON_SYSTEM_LIBS="$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/Library/Frameworks/|/usr/lib/)' || true)"
+          if [[ -n "$NON_SYSTEM_LIBS" ]]; then
+            echo "Unexpected non-system dynamic libraries linked:" >&2
+            echo "$NON_SYSTEM_LIBS" >&2
+            exit 1
+          fi
+
+          codesign -dv --verbose=2 "$BIN"
+
+      - name: Package release archive and SHA-256 checksum
+        id: package
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          PKG_DIR="refract-${TAG}-macos-arm64"
+          ASSET_NAME="${PKG_DIR}.tar.gz"
+
+          rm -rf dist
+          mkdir -p "dist/${PKG_DIR}"
+          cp zig-out/bin/refract "dist/${PKG_DIR}/refract"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "dist/${PKG_DIR}/"
+          chmod 0755 "dist/${PKG_DIR}/refract"
+
+          tar -C dist -czf "dist/${ASSET_NAME}" "${PKG_DIR}"
+          (
+            cd dist
+            shasum -a 256 "${ASSET_NAME}" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+
+          echo "asset_name=${ASSET_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-version.outputs.tag }}
+          name: Refract ${{ needs.prepare-version.outputs.tag }}
+          prerelease: ${{ needs.prepare-version.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.package.outputs.asset_name }}
+            dist/SHA256SUMS.txt
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap Formula
+    needs: [prepare-version, build-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Homebrew tap token
+        id: check_token
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping CerebralCoding/homebrew-tap update."
+          fi
+
+      - name: Checkout CerebralCoding/homebrew-tap
+        if: steps.check_token.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: CerebralCoding/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Bump Formula/refract.rb and push
+        if: steps.check_token.outputs.enabled == 'true'
+        shell: bash
+        working-directory: homebrew-tap
+        env:
+          TAG: ${{ needs.prepare-version.outputs.tag }}
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+          ASSET_NAME: ${{ needs.build-release.outputs.asset_name }}
+          SHA256: ${{ needs.build-release.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          FORMULA="Formula/refract.rb"
+          URL="https://github.com/CerebralCoding/refract/releases/download/${TAG}/${ASSET_NAME}"
+
+          sed -i -E "s|^([[:space:]]*url[[:space:]]+)\"[^\"]+\"|\1\"${URL}\"|" "$FORMULA"
+          sed -i -E "s|^([[:space:]]*sha256[[:space:]]+)\"[^\"]+\"|\1\"${SHA256}\"|" "$FORMULA"
+          if grep -qE '^[[:space:]]*version[[:space:]]+"' "$FORMULA"; then
+            sed -i -E "s|^([[:space:]]*version[[:space:]]+)\"[^\"]+\"|\1\"${VERSION}\"|" "$FORMULA"
+          fi
+
+          grep -qF "\"${URL}\"" "$FORMULA"
+          grep -qF "\"${SHA256}\"" "$FORMULA"
+          ruby -c "$FORMULA"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git diff --quiet "$FORMULA"; then
+            echo "Formula/refract.rb is already up to date."
+            exit 0
+          fi
+
+          git add "$FORMULA"
+          git commit -m "refract ${VERSION}"
+          git push origin HEAD:main
