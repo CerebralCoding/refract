@@ -22,6 +22,510 @@ pub const DEFAULT_QWEN4_MAX_CONTEXT: usize = 32768;
 pub const DEFAULT_QWEN4_PREFILL_CHUNK: usize = 8192;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
+pub const MAX_BATCH_SLOTS: usize = qwen4.session.MAX_BATCH_SLOTS;
+pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 512;
+
+/// Handover state emitted when a single-stream request yields mid-decode so it can seamlessly
+/// continue in Batch Slot 0 alongside newly arrived concurrent requests.
+pub const BatchHandoverState = struct {
+    slot_idx: usize,
+    req: Q38pRunRequest,
+    sampler: generation.Sampler,
+    penalty_state: generation.TokenPenaltyState,
+    cached_tokens: usize,
+    emitted: usize,
+    next_tok: u32,
+    think_forced_close: bool,
+    in_think: bool,
+    think_tokens_emitted: usize,
+    used_guest_scope: bool,
+
+    pub fn deinit(self: *BatchHandoverState, allocator: std.mem.Allocator) void {
+        self.penalty_state.deinit(allocator);
+    }
+};
+
+pub const RunOrHandover = union(enum) {
+    completed: Q38pRunOutcome,
+    handed_over: BatchHandoverState,
+};
+
+pub const BatchStepFinished = struct {
+    slot_idx: usize,
+    user_ctx: *anyopaque,
+    outcome: Q38pRunOutcome,
+};
+
+/// Continuous batched MoE decode + interleaved chunked prefill coordinator for `Qwen4ServeEngine`.
+/// Operates exclusively on `Qwen4MetalSession`'s lazy `BatchSlotPool` (`0..MAX_BATCH_SLOTS-1`),
+/// preserving the main session's prefix cache & DFlash-2 state completely untouched.
+pub const Qwen4ContinuousBatch = struct {
+    const Phase = enum {
+        empty,
+        prefilling,
+        decoding,
+    };
+
+    const Slot = struct {
+        phase: Phase = .empty,
+        user_ctx: ?*anyopaque = null,
+        req: Q38pRunRequest = undefined,
+        sampler: generation.Sampler = undefined,
+        penalty_state: generation.TokenPenaltyState = .{},
+        cached_tokens: usize = 0,
+        prefill_off: usize = 0,
+        emitted: usize = 0,
+        next_tok: u32 = 0,
+        think_forced_close: bool = false,
+        in_think: bool = false,
+        think_tokens_emitted: usize = 0,
+        used_guest_scope: bool = false,
+    };
+
+    engine: *Qwen4ServeEngine,
+    slots: [MAX_BATCH_SLOTS]Slot = @splat(.{}),
+    active_count: usize = 0,
+
+    pub fn init(engine: *Qwen4ServeEngine) Qwen4ContinuousBatch {
+        return .{ .engine = engine };
+    }
+
+    pub fn deinit(self: *Qwen4ContinuousBatch) void {
+        for (0..MAX_BATCH_SLOTS) |si| {
+            if (self.slots[si].phase != .empty) {
+                self.releaseSlot(si);
+            }
+        }
+    }
+
+    pub fn hasFreeSlot(self: *const Qwen4ContinuousBatch) bool {
+        return self.active_count < MAX_BATCH_SLOTS;
+    }
+
+    pub fn hasDecodingSlots(self: *const Qwen4ContinuousBatch) bool {
+        for (self.slots) |sl| {
+            if (sl.phase == .decoding) return true;
+        }
+        return false;
+    }
+
+    pub fn nextPrefillingSlot(self: *const Qwen4ContinuousBatch) ?usize {
+        for (self.slots, 0..) |sl, si| {
+            if (sl.phase == .prefilling) return si;
+        }
+        return null;
+    }
+
+    fn releaseSlot(self: *Qwen4ContinuousBatch, slot_idx: usize) void {
+        const sl = &self.slots[slot_idx];
+        if (sl.phase == .empty) return;
+        sl.penalty_state.deinit(self.engine.allocator);
+        sl.penalty_state = .{};
+        sl.phase = .empty;
+        sl.user_ctx = null;
+        self.engine.session.releaseBatchSlot(slot_idx);
+        self.active_count -= 1;
+    }
+
+    pub fn failSlot(self: *Qwen4ContinuousBatch, slot_idx: usize) ?*anyopaque {
+        if (slot_idx >= MAX_BATCH_SLOTS or self.slots[slot_idx].phase == .empty) return null;
+        const ctx = self.slots[slot_idx].user_ctx;
+        self.releaseSlot(slot_idx);
+        return ctx;
+    }
+
+    pub fn failAllActive(self: *Qwen4ContinuousBatch, out_ctxs: *[MAX_BATCH_SLOTS]*anyopaque) usize {
+        var n: usize = 0;
+        for (0..MAX_BATCH_SLOTS) |si| {
+            if (self.failSlot(si)) |ctx| {
+                out_ctxs[n] = ctx;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// Adopts a single-stream request handed over mid-decode into `handover.slot_idx`.
+    /// Transfers ownership of `handover.penalty_state` into the batch slot.
+    pub fn adoptHandover(self: *Qwen4ContinuousBatch, handover: *BatchHandoverState, user_ctx: *anyopaque) !usize {
+        const si = handover.slot_idx;
+        if (si >= MAX_BATCH_SLOTS or self.slots[si].phase != .empty) return error.InvalidConfig;
+        self.slots[si] = .{
+            .phase = .decoding,
+            .user_ctx = user_ctx,
+            .req = handover.req,
+            .sampler = handover.sampler,
+            .penalty_state = handover.penalty_state,
+            .cached_tokens = handover.cached_tokens,
+            .prefill_off = handover.req.prompt.len,
+            .emitted = handover.emitted,
+            .next_tok = handover.next_tok,
+            .think_forced_close = handover.think_forced_close,
+            .in_think = handover.in_think,
+            .think_tokens_emitted = handover.think_tokens_emitted,
+            .used_guest_scope = handover.used_guest_scope,
+        };
+        handover.penalty_state = .{};
+        self.active_count += 1;
+        return si;
+    }
+
+    /// Validates and admits a text-only request into the first free batch slot (phase = `.prefilling`).
+    pub fn admitRequest(self: *Qwen4ContinuousBatch, req: Q38pRunRequest, user_ctx: *anyopaque) !usize {
+        if (req.prompt.len == 0) return error.EmptyPrompt;
+        if (req.preprocessed_images.len > 0) return error.InvalidConfig;
+        const vocab_size = self.engine.weights.config.vocab_size;
+        for (req.prompt) |tok| {
+            if (tok >= vocab_size) return error.InvalidTokenId;
+        }
+        if (req.prompt.len >= self.engine.config.max_context_tokens) return error.ContextLengthExceeded;
+
+        var free_si: ?usize = null;
+        for (self.slots, 0..) |sl, si| {
+            if (sl.phase == .empty) {
+                free_si = si;
+                break;
+            }
+        }
+        const si = free_si orelse return error.InvalidConfig;
+
+        const sampler = try generation.Sampler.init(req.sampling);
+        var pen_state = generation.TokenPenaltyState{};
+        errdefer pen_state.deinit(self.engine.allocator);
+        if (req.sampling.hasPenalties()) {
+            try pen_state.recordPromptTokens(self.engine.allocator, req.prompt);
+        }
+
+        try self.engine.session.resetBatchSlot(si);
+        errdefer self.engine.session.releaseBatchSlot(si);
+
+        self.slots[si] = .{
+            .phase = .prefilling,
+            .user_ctx = user_ctx,
+            .req = req,
+            .sampler = sampler,
+            .penalty_state = pen_state,
+            .cached_tokens = 0,
+            .prefill_off = 0,
+            .emitted = 0,
+            .next_tok = 0,
+            .think_forced_close = false,
+            .in_think = if (req.think_budget) |tb| tb.prompt_opened_think else false,
+            .think_tokens_emitted = 0,
+            .used_guest_scope = false,
+        };
+        self.active_count += 1;
+        return si;
+    }
+
+    fn sampleSlotFromLogits(
+        self: *Qwen4ContinuousBatch,
+        sl: *Slot,
+        logits: []const f32,
+    ) !struct { tok: u32, lp: ?generation.TokenLogprob } {
+        const proc_opt: ?generation.LogitProcessor = if (sl.req.mask) |m| m.logitProcessor() else null;
+        const tok = try sl.sampler.sampleFull(self.engine.allocator, logits, &sl.penalty_state, proc_opt);
+        const lp: ?generation.TokenLogprob = if (sl.req.return_logprobs)
+            try generation.computeTokenLogprobs(logits, tok, sl.req.top_logprobs)
+        else
+            null;
+        return .{ .tok = tok, .lp = lp };
+    }
+
+    fn finishSlot(self: *Qwen4ContinuousBatch, slot_idx: usize, stop_reason: generation.StopReason) BatchStepFinished {
+        const sl = self.slots[slot_idx];
+        const ctx = sl.user_ctx.?;
+        const out = Q38pRunOutcome{
+            .stop_reason = stop_reason,
+            .cached_prompt_tokens = sl.cached_tokens,
+            .tokens_emitted = sl.emitted,
+            .used_guest_scope = sl.used_guest_scope,
+            .think_budget_forced_close = sl.think_forced_close,
+        };
+        self.releaseSlot(slot_idx);
+        return .{
+            .slot_idx = slot_idx,
+            .user_ctx = ctx,
+            .outcome = out,
+        };
+    }
+
+    fn recordEmittedToken(self: *Qwen4ContinuousBatch, sl: *Slot, tok: u32, lp: ?generation.TokenLogprob) !void {
+        try sl.req.emitter.push(tok, lp);
+        if (sl.req.sampling.hasPenalties()) {
+            try sl.penalty_state.recordGeneratedToken(self.engine.allocator, tok);
+        }
+        if (sl.req.mask) |m| m.advanceToken(tok);
+        sl.emitted += 1;
+        self.engine.total_tokens_emitted += 1;
+        sl.next_tok = tok;
+        if (sl.req.think_budget) |tb| {
+            if (tb.think_open_token_id) |oid| {
+                if (tok == oid) sl.in_think = true;
+            }
+            if (tb.think_close_token_id) |cid| {
+                if (tok == cid) sl.in_think = false;
+            }
+            if (sl.in_think) sl.think_tokens_emitted += 1;
+        }
+    }
+
+    /// Advances one chunk of prefill for `slot_idx`. On the final chunk, samples and immediately
+    /// emits token 0 so TTFT is minimized, then promotes the slot to `.decoding` (or finishes it).
+    pub fn stepPrefillChunk(self: *Qwen4ContinuousBatch, slot_idx: usize, chunk_limit: usize) !?BatchStepFinished {
+        const sl = &self.slots[slot_idx];
+        if (sl.phase != .prefilling) return null;
+        if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+            return self.finishSlot(slot_idx, .cancelled);
+        }
+
+        const sess = &self.engine.session;
+        const cap = @max(@as(usize, 1), @min(chunk_limit, sess.scfg.max_prefill_chunk));
+        const remaining = sl.req.prompt.len - sl.prefill_off;
+        const take = nextBalancedChunkLen(remaining, cap);
+        const next_off = sl.prefill_off + take;
+        const is_last = (next_off == sl.req.prompt.len);
+
+        const lg_opt = try sess.prefillSlotChunk(slot_idx, sl.req.prompt[sl.prefill_off..next_off], is_last);
+        sl.prefill_off = next_off;
+        if (!is_last) return null;
+
+        if (sl.req.max_new_tokens == 0) {
+            return self.finishSlot(slot_idx, .max_tokens);
+        }
+        if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+            return self.finishSlot(slot_idx, .cancelled);
+        }
+
+        const first = try self.sampleSlotFromLogits(sl, lg_opt.?);
+        if (self.engine.isStopToken(first.tok, sl.req)) {
+            return self.finishSlot(slot_idx, .eos);
+        }
+        try self.recordEmittedToken(sl, first.tok, first.lp);
+        if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(slot_idx) + 1 >= sess.scfg.max_seq) {
+            return self.finishSlot(slot_idx, .max_tokens);
+        }
+        sl.phase = .decoding;
+        return null;
+    }
+
+    /// Packed multi-slot prefill step: when `>= 2` slots are `.prefilling`, concatenates their
+    /// chunks into ONE `prefillBatchSlots` forward pass so all 35 GiB of MoE/dense weights and
+    /// `lm_head` are read ONCE across all concurrent prompts! Immediately emits token 0 for every
+    /// prompt that finishes in this step.
+    pub fn stepPrefillBatch(
+        self: *Qwen4ContinuousBatch,
+        total_budget: usize,
+        finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished,
+    ) !usize {
+        var fin_count: usize = 0;
+        var slot_ids: [MAX_BATCH_SLOTS]usize = undefined;
+        var n_pref: usize = 0;
+        var sum_rem: usize = 0;
+
+        for (0..MAX_BATCH_SLOTS) |si| {
+            const sl = &self.slots[si];
+            if (sl.phase != .prefilling) continue;
+            if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+                finished_out[fin_count] = self.finishSlot(si, .cancelled);
+                fin_count += 1;
+                continue;
+            }
+            slot_ids[n_pref] = si;
+            sum_rem += (sl.req.prompt.len - sl.prefill_off);
+            n_pref += 1;
+        }
+        if (n_pref == 0) return fin_count;
+        if (n_pref == 1) {
+            if (try self.stepPrefillChunk(slot_ids[0], total_budget)) |fin| {
+                finished_out[fin_count] = fin;
+                fin_count += 1;
+            }
+            return fin_count;
+        }
+
+        const sess = &self.engine.session;
+        const vocab_size = self.engine.weights.config.vocab_size;
+        const budget = @max(n_pref, @min(total_budget, sess.max_batch));
+
+        var tok_slices: [MAX_BATCH_SLOTS][]const u32 = undefined;
+        var comp_lg: [MAX_BATCH_SLOTS]bool = undefined;
+        var used_m: usize = 0;
+        const fair_share = @max(@as(usize, 1), budget / n_pref);
+
+        for (0..n_pref) |bi| {
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
+            const rem = sl.req.prompt.len - sl.prefill_off;
+            const take: usize = if (sum_rem <= budget)
+                rem
+            else blk: {
+                const slots_left = n_pref - bi - 1;
+                const max_here = budget - used_m - slots_left;
+                break :blk @min(rem, @min(fair_share, max_here));
+            };
+            tok_slices[bi] = sl.req.prompt[sl.prefill_off .. sl.prefill_off + take];
+            comp_lg[bi] = (sl.prefill_off + take == sl.req.prompt.len);
+            used_m += take;
+        }
+
+        const all_logits = try sess.prefillBatchSlots(slot_ids[0..n_pref], tok_slices[0..n_pref], comp_lg[0..n_pref]);
+        var lg_idx: usize = 0;
+        for (0..n_pref) |bi| {
+            const si = slot_ids[bi];
+            const sl = &self.slots[si];
+            sl.prefill_off += tok_slices[bi].len;
+            if (!comp_lg[bi]) continue;
+
+            const row_lg = all_logits[lg_idx * vocab_size ..][0..vocab_size];
+            lg_idx += 1;
+
+            if (sl.req.max_new_tokens == 0) {
+                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                fin_count += 1;
+                continue;
+            }
+            if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+                finished_out[fin_count] = self.finishSlot(si, .cancelled);
+                fin_count += 1;
+                continue;
+            }
+            const first = try self.sampleSlotFromLogits(sl, row_lg);
+            if (self.engine.isStopToken(first.tok, sl.req)) {
+                finished_out[fin_count] = self.finishSlot(si, .eos);
+                fin_count += 1;
+                continue;
+            }
+            try self.recordEmittedToken(sl, first.tok, first.lp);
+            if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                fin_count += 1;
+                continue;
+            }
+            sl.phase = .decoding;
+        }
+        return fin_count;
+    }
+
+    /// Executes one true continuous batched MoE decode step across all active `.decoding` slots (`B in 1..8`).
+    /// Returns the number of slots that finished during this step, written into `finished_out[0..count]`.
+    pub fn stepDecode(self: *Qwen4ContinuousBatch, finished_out: *[MAX_BATCH_SLOTS]BatchStepFinished) !usize {
+        const sess = &self.engine.session;
+        const vocab_size = self.engine.weights.config.vocab_size;
+
+        var fin_count: usize = 0;
+        var slot_ids: [MAX_BATCH_SLOTS]usize = undefined;
+        var cur_toks: [MAX_BATCH_SLOTS]u32 = undefined;
+        var b_len: usize = 0;
+        var all_fast_greedy = true;
+
+        for (0..MAX_BATCH_SLOTS) |si| {
+            const sl = &self.slots[si];
+            if (sl.phase != .decoding) continue;
+
+            if (sl.req.cancel_requested.load(.acquire) or sl.req.server_stopping.load(.acquire)) {
+                finished_out[fin_count] = self.finishSlot(si, .cancelled);
+                fin_count += 1;
+                continue;
+            }
+            if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                fin_count += 1;
+                continue;
+            }
+
+            // Handle opt-in think-budget force-close cleanly on this slot before packing the batch
+            if (sl.req.think_budget) |tb| {
+                if (sl.in_think and sl.think_tokens_emitted >= tb.max_thinking_tokens and tb.close_tokens.len > 0) {
+                    sl.in_think = false;
+                    sl.think_forced_close = true;
+                    _ = try sess.prefillSlotChunk(si, &.{sl.next_tok}, false);
+                    var hit_limit = false;
+                    for (tb.close_tokens, 0..) |ct, ci| {
+                        if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                            hit_limit = true;
+                            break;
+                        }
+                        try sl.req.emitter.push(ct, null);
+                        sl.emitted += 1;
+                        self.engine.total_tokens_emitted += 1;
+                        sl.next_tok = ct;
+                        const is_last_close = (ci + 1 == tb.close_tokens.len);
+                        const lg_opt = try sess.prefillSlotChunk(si, &.{ct}, is_last_close);
+                        if (is_last_close) {
+                            @memcpy(self.engine.logits_scratch, lg_opt.?);
+                        }
+                    }
+                    if (hit_limit or sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                        finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                        fin_count += 1;
+                        continue;
+                    }
+                    const post = try self.sampleSlotFromLogits(sl, self.engine.logits_scratch);
+                    if (self.engine.isStopToken(post.tok, sl.req)) {
+                        finished_out[fin_count] = self.finishSlot(si, .eos);
+                        fin_count += 1;
+                        continue;
+                    }
+                    try self.recordEmittedToken(sl, post.tok, post.lp);
+                    if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                        finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                        fin_count += 1;
+                    }
+                    continue;
+                }
+            }
+
+            if (sl.req.sampling.mode != .greedy or sl.req.sampling.hasPenalties() or sl.req.return_logprobs or sl.req.mask != null) {
+                all_fast_greedy = false;
+            }
+            slot_ids[b_len] = si;
+            cur_toks[b_len] = sl.next_tok;
+            b_len += 1;
+        }
+
+        if (b_len == 0) return fin_count;
+
+        if (all_fast_greedy) {
+            const argmax_toks = try sess.decodeBatchStepGreedy(slot_ids[0..b_len], cur_toks[0..b_len]);
+            for (0..b_len) |bi| {
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                const tok = argmax_toks[bi];
+                if (self.engine.isStopToken(tok, sl.req)) {
+                    finished_out[fin_count] = self.finishSlot(si, .eos);
+                    fin_count += 1;
+                    continue;
+                }
+                try self.recordEmittedToken(sl, tok, null);
+                if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                    finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                    fin_count += 1;
+                }
+            }
+        } else {
+            const all_logits = try sess.decodeBatchStep(slot_ids[0..b_len], cur_toks[0..b_len]);
+            for (0..b_len) |bi| {
+                const si = slot_ids[bi];
+                const sl = &self.slots[si];
+                const row_lg = all_logits[bi * vocab_size ..][0..vocab_size];
+                const sampled = try self.sampleSlotFromLogits(sl, row_lg);
+                if (self.engine.isStopToken(sampled.tok, sl.req)) {
+                    finished_out[fin_count] = self.finishSlot(si, .eos);
+                    fin_count += 1;
+                    continue;
+                }
+                try self.recordEmittedToken(sl, sampled.tok, sampled.lp);
+                if (sl.emitted >= sl.req.max_new_tokens or sess.batchSlotPos(si) + 1 >= sess.scfg.max_seq) {
+                    finished_out[fin_count] = self.finishSlot(si, .max_tokens);
+                    fin_count += 1;
+                }
+            }
+        }
+
+        return fin_count;
+    }
+};
 
 pub const Qwen4ServeConfig = struct {
     max_context_tokens: usize = DEFAULT_QWEN4_MAX_CONTEXT,
@@ -875,6 +1379,23 @@ pub const Qwen4ServeEngine = struct {
         shadow_tok: ?*const model.Tokenizer,
         shadow_text: []const u8,
     ) !Q38pRunOutcome {
+        return switch (try self.runRequestWithPeerWatch(req, shadow_tok, shadow_text, null)) {
+            .completed => |o| o,
+            .handed_over => unreachable,
+        };
+    }
+
+    /// Runs a single-stream request on our full-speed `SAM + DFlash-2-Agent` + prefix cache +
+    /// `GuestScope` path. When `waiting_peers` becomes `> 0` mid-decode, cleanly hands the live
+    /// stream off into Batch Slot 0 (leaving main prefix cache & DFlash-2 intact) so newly
+    /// arrived concurrent requests immediately enter true continuous batching (`B = 2..8`)!
+    pub fn runRequestWithPeerWatch(
+        self: *Qwen4ServeEngine,
+        req: Q38pRunRequest,
+        shadow_tok: ?*const model.Tokenizer,
+        shadow_text: []const u8,
+        waiting_peers: ?*const std.atomic.Value(usize),
+    ) !RunOrHandover {
         if (req.prompt.len == 0) return error.EmptyPrompt;
         const vocab_size = self.weights.config.vocab_size;
         for (req.prompt) |tok| {
@@ -890,7 +1411,11 @@ pub const Qwen4ServeEngine = struct {
             if (self.guest_dflash2_session) |*gdf| gdf.reset();
             if (self.guest_suffix_drafter) |*gsd| gsd.resetAll();
             self.guest_requests_served += 1;
-            return self.runGenerationOnSession(gs, req, 0, true, null, "");
+            var handover: BatchHandoverState = undefined;
+            var did_handover = false;
+            const out = try self.runGenerationOnSession(gs, req, 0, true, null, "", waiting_peers, &handover, &did_handover);
+            if (did_handover) return .{ .handed_over = handover };
+            return .{ .completed = out };
         }
 
         // 2. Find best matching prefix across active session and 4 saved checkpoints (text-only requests)
@@ -959,7 +1484,11 @@ pub const Qwen4ServeEngine = struct {
             self.prefix_reuse_misses += 1;
         }
 
-        return self.runGenerationOnSession(&self.session, req, cached_tokens, false, shadow_tok, shadow_text);
+        var handover: BatchHandoverState = undefined;
+        var did_handover = false;
+        const out = try self.runGenerationOnSession(&self.session, req, cached_tokens, false, shadow_tok, shadow_text, waiting_peers, &handover, &did_handover);
+        if (did_handover) return .{ .handed_over = handover };
+        return .{ .completed = out };
     }
 
     fn runGenerationOnSession(
@@ -970,6 +1499,9 @@ pub const Qwen4ServeEngine = struct {
         is_guest: bool,
         shadow_tok: ?*const model.Tokenizer,
         shadow_text: []const u8,
+        waiting_peers: ?*const std.atomic.Value(usize),
+        handover_out: ?*BatchHandoverState,
+        did_handover: *bool,
     ) !Q38pRunOutcome {
         const vocab_size = self.weights.config.vocab_size;
         const uncached = req.prompt[cached_tokens..];
@@ -1342,6 +1874,51 @@ pub const Qwen4ServeEngine = struct {
             if (sess.pos + 1 >= sess.scfg.max_seq) {
                 stop_reason = .max_tokens;
                 break;
+            }
+
+            // Seamless Mid-Flight Handover: if a 2nd concurrent request just arrived in the server
+            // queue, flush DFlash-2 taps + copy live state into Batch Slot 0 (~0.1 ms GPU blit) so
+            // both streams immediately run together in true continuous batching (`B = 2..8`)!
+            if (!has_images) {
+                if (waiting_peers) |wp| {
+                    if (wp.load(.acquire) > 0) {
+                        if (handover_out) |ho| {
+                            if (keep_dflash2_synced) {
+                                if (df_opt.?.stashed_tap_count > 0) {
+                                    try df_opt.?.flushStashedTargetContextGpu();
+                                }
+                                if (pending_df_ingest_n > 0) {
+                                    const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                                    try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                                    pending_df_ingest_n = 0;
+                                }
+                            }
+                            try self.session.copyFromSessionToBatchSlot(0, sess);
+                            ho.* = .{
+                                .slot_idx = 0,
+                                .req = req,
+                                .sampler = sampler,
+                                .penalty_state = penalty_state,
+                                .cached_tokens = cached_tokens,
+                                .emitted = emitted,
+                                .next_tok = next_tok,
+                                .think_forced_close = think_forced_close,
+                                .in_think = in_think,
+                                .think_tokens_emitted = think_tokens_emitted,
+                                .used_guest_scope = is_guest,
+                            };
+                            penalty_state = .{};
+                            did_handover.* = true;
+                            return .{
+                                .stop_reason = .max_tokens,
+                                .cached_prompt_tokens = cached_tokens,
+                                .tokens_emitted = emitted,
+                                .used_guest_scope = is_guest,
+                                .think_budget_forced_close = think_forced_close,
+                            };
+                        }
+                    }
+                }
             }
 
             // Think budget close injection

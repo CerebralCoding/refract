@@ -1743,3 +1743,299 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+fn extractSseChatContent(allocator: std.mem.Allocator, raw_resp: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, raw_resp, '\n');
+    while (lines.next()) |line_raw| {
+        const line = std.mem.trimEnd(u8, line_raw, "\r");
+        if (!std.mem.startsWith(u8, line, "data: ")) continue;
+        const data = line["data: ".len..];
+        if (std.mem.eql(u8, data, "[DONE]")) break;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, data, .{});
+        defer parsed.deinit();
+        const choices = parsed.value.object.get("choices") orelse continue;
+        if (choices != .array or choices.array.items.len == 0) continue;
+        const delta = choices.array.items[0].object.get("delta") orelse continue;
+        if (delta != .object) continue;
+        if (delta.object.get("content")) |c| {
+            if (c == .string) try out.appendSlice(allocator, c.string);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "SERVE-11: Qwen4 live loopback 4-way concurrent HTTP/1.1 SSE continuous batching, mid-flight handover, & greedy parity (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        const qwen4 = refract.qwen4;
+        const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 4, 4);
+        var q4_cfg = qwen4.Qwen4Config{
+            .allocator = allocator,
+            .vocab_size = model.ByteTokenizer.VOCAB_SIZE,
+            .hidden_size = 256,
+            .num_hidden_layers = 4,
+            .rms_norm_eps = 1e-6,
+            .tie_word_embeddings = false,
+            .max_position_embeddings = 512,
+            .bos_token_id = model.ByteTokenizer.BOS_ID,
+            .eos_token_id = model.ByteTokenizer.EOS_ID,
+            .stop_token_ids = .{ model.ByteTokenizer.EOS_ID, 0, 0, 0 },
+            .stop_token_count = 1,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .rope_theta = 10_000_000.0,
+            .partial_rotary_factor = 0.25,
+            .mrope_interleaved = true,
+            .mrope_section = .{ 4, 2, 2 },
+            .indexer_n_heads = 2,
+            .indexer_kv_heads = 1,
+            .indexer_head_dim = 64,
+            .indexer_compress_ratio = 4,
+            .indexer_budget = 16,
+            .linear_num_key_heads = 2,
+            .linear_num_value_heads = 4,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .output_gate_type = .sigmoid,
+            .full_attention_interval = 4,
+            .layer_types = lts,
+            .num_experts = 8,
+            .num_experts_per_tok = 2,
+            .moe_intermediate_size = 256,
+            .shared_expert_intermediate_size = 256,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = true,
+            .ple_layer_idx = 1,
+            .ple_embed_dim = 256,
+            .ple_conv_kernel_size = 4,
+            .ngram_size = 3,
+            .heads_per_ngram = 2,
+            .ngram_vocab_size_base = 64,
+            .ple_seed = 1234,
+            .has_vision = false,
+        };
+        defer q4_cfg.deinit();
+
+        var q4_host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, q4_cfg, 0x5E11_B47C);
+        defer q4_host.deinit();
+
+        const tmp_path = "zig-out/test-serve-q4-batch11.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &q4_host);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var engine = try serve.Qwen4ServeEngine.create(allocator, &device, dir, io, tmp_path, .{
+            .max_context_tokens = 384,
+            .prefill_chunk = 384,
+            .kv_precision = .i8,
+            .draft_mode = .none,
+            .use_wy64_prefill = false,
+        });
+        defer engine.destroy();
+
+        const tok = model.Tokenizer.byteTokenizer();
+        var srv = try serve.RefractServer.initQwen4(allocator, io, &device, engine, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .model_id = "qwen4-batch-test",
+            .max_context_tokens = 384,
+            .kv_precision = .i8,
+        });
+        defer srv.deinit();
+
+        try srv.startBackground();
+        const port = srv.boundPort();
+        try testing.expect(port > 0);
+
+        const payloads = [4][]const u8{
+            "{\"model\":\"qwen4-batch-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Alpha short prompt\"}],\"max_tokens\":8,\"temperature\":0,\"stream\":true}",
+            "{\"model\":\"qwen4-batch-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Beta slightly longer prompt for sparse QSA\"}],\"max_tokens\":8,\"temperature\":0,\"stream\":true}",
+            "{\"model\":\"qwen4-batch-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Gamma third concurrent stream test\"}],\"max_tokens\":8,\"temperature\":0,\"stream\":true}",
+            "{\"model\":\"qwen4-batch-test\",\"messages\":[{\"role\":\"user\",\"content\":\"Delta fourth heterogeneous length prompt\"}],\"max_tokens\":8,\"temperature\":0,\"stream\":true}",
+        };
+
+        // 1. Collect sequential single-stream greedy reference SSE outputs
+        var ref_contents: [4][]u8 = undefined;
+        var built_refs: usize = 0;
+        defer {
+            for (0..built_refs) |i| allocator.free(ref_contents[i]);
+        }
+        for (payloads, 0..) |pl, i| {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ pl.len, pl },
+            );
+            defer allocator.free(req);
+            const resp = try sendRawHttpRequest(allocator, io, port, req);
+            defer allocator.free(resp);
+            try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
+            try testing.expect(std.mem.indexOf(u8, resp, "data: [DONE]\n\n") != null);
+            ref_contents[i] = try extractSseChatContent(allocator, resp);
+            built_refs += 1;
+        }
+
+        // Remember warm single-stream prefix cache state before firing the concurrent burst!
+        const prefix_slots_before = engine.statsSnapshot().cached_prefix_slots;
+        try testing.expect(prefix_slots_before >= 1);
+
+        // 2. Fire 4 simultaneous HTTP/1.1 SSE requests concurrently and verify 100% greedy parity!
+        const ClientArg = struct {
+            alloc: std.mem.Allocator,
+            io: Io,
+            port: u16,
+            payload: []const u8,
+            ok: bool = false,
+            content: ?[]u8 = null,
+        };
+        const runClient = struct {
+            fn f(arg: *ClientArg) void {
+                const req = std.fmt.allocPrint(
+                    arg.alloc,
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ arg.payload.len, arg.payload },
+                ) catch return;
+                defer arg.alloc.free(req);
+                const resp = sendRawHttpRequest(arg.alloc, arg.io, arg.port, req) catch return;
+                defer arg.alloc.free(resp);
+                if (!std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK")) return;
+                if (std.mem.indexOf(u8, resp, "text/event-stream") == null) return;
+                if (std.mem.indexOf(u8, resp, "data: [DONE]\n\n") == null) return;
+                arg.content = extractSseChatContent(arg.alloc, resp) catch return;
+                arg.ok = true;
+            }
+        }.f;
+
+        var args: [4]ClientArg = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (0..4) |i| {
+            args[i] = .{
+                .alloc = allocator,
+                .io = io,
+                .port = port,
+                .payload = payloads[i],
+            };
+        }
+        defer {
+            for (0..4) |i| {
+                if (args[i].content) |c| allocator.free(c);
+            }
+        }
+        for (0..4) |i| {
+            threads[i] = try std.Thread.spawn(.{}, runClient, .{&args[i]});
+        }
+        for (0..4) |i| {
+            threads[i].join();
+        }
+        for (0..4) |i| {
+            try testing.expect(args[i].ok);
+            try testing.expectEqualStrings(ref_contents[i], args[i].content.?);
+        }
+
+        // Main session prefix cache slots MUST remain intact after the concurrent batch!
+        try testing.expectEqual(prefix_slots_before, engine.statsSnapshot().cached_prefix_slots);
+
+        // 3. Verify seamless Mid-Flight Handover (`runRequestWithPeerWatch` -> `Qwen4ContinuousBatch`)
+        srv.stop();
+        {
+            const Sink = struct {
+                alloc: std.mem.Allocator,
+                toks: std.ArrayList(u32) = .empty,
+                fn push(ctx: *anyopaque, tk: u32, _: ?generation.TokenLogprob) anyerror!void {
+                    const s: *@This() = @ptrCast(@alignCast(ctx));
+                    try s.toks.append(s.alloc, tk);
+                }
+            };
+            const p0 = [_]u32{ 10, 20, 30, 40, 50, 60, 70 };
+            const p1 = [_]u32{ 15, 25, 35, 45, 55, 65, 75, 85, 95, 105, 115, 125, 135, 145, 155, 165, 175, 185 };
+            var cancel = std.atomic.Value(bool).init(false);
+            var stop_srv = std.atomic.Value(bool).init(false);
+
+            // Reference outputs via single-stream `runRequest`
+            var ref_s0 = Sink{ .alloc = allocator };
+            defer ref_s0.toks.deinit(allocator);
+            var ref_s1 = Sink{ .alloc = allocator };
+            defer ref_s1.toks.deinit(allocator);
+            _ = try engine.runRequest(.{
+                .prompt = &p0,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&ref_s0), .push_fn = Sink.push },
+                .io = io,
+            });
+            _ = try engine.runRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&ref_s1), .push_fn = Sink.push },
+                .io = io,
+            });
+
+            // Trigger immediate handover on step 1 by setting `peers = 1`
+            var peers = std.atomic.Value(usize).init(1);
+            var got_s0 = Sink{ .alloc = allocator };
+            defer got_s0.toks.deinit(allocator);
+            var got_s1 = Sink{ .alloc = allocator };
+            defer got_s1.toks.deinit(allocator);
+
+            const res0 = try engine.runRequestWithPeerWatch(.{
+                .prompt = &p0,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&got_s0), .push_fn = Sink.push },
+                .io = io,
+            }, null, "", &peers);
+
+            var ho = switch (res0) {
+                .handed_over => |h| h,
+                .completed => return error.TestUnexpectedResult,
+            };
+            try testing.expectEqual(@as(usize, 1), ho.emitted);
+
+            var batch = serve.q4_backend.Qwen4ContinuousBatch.init(engine);
+            defer batch.deinit();
+            var tag0: u8 = 0;
+            var tag1: u8 = 1;
+            _ = try batch.adoptHandover(&ho, @ptrCast(&tag0));
+            const s1_idx = try batch.admitRequest(.{
+                .prompt = &p1,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&got_s1), .push_fn = Sink.push },
+                .io = io,
+            }, @ptrCast(&tag1));
+            _ = try batch.stepPrefillChunk(s1_idx, 32);
+
+            var fin_buf: [serve.q4_backend.MAX_BATCH_SLOTS]serve.q4_backend.BatchStepFinished = undefined;
+            while (batch.active_count > 0) {
+                _ = try batch.stepDecode(&fin_buf);
+            }
+            try testing.expectEqualSlices(u32, ref_s0.toks.items, got_s0.toks.items);
+            try testing.expectEqualSlices(u32, ref_s1.toks.items, got_s1.toks.items);
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

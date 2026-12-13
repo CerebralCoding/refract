@@ -4000,3 +4000,182 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-18: True continuous batched MoE decode (B=2,4,8 heterogeneous dense+sparse prompts, hd128+dk64, handover) exact parity (0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        // Exercise BOTH production `dk=dv=128` (fused M=1 Conv+GDN+FWHT) AND generic `dk=dv=64`.
+        for ([_]bool{ true, false }) |use_hd128| {
+            var cfg = try makeTinyQwen4Config(allocator);
+            defer cfg.deinit();
+            if (use_hd128) {
+                cfg.linear_key_head_dim = 128;
+                cfg.linear_value_head_dim = 128;
+                cfg.linear_num_key_heads = 2;
+                cfg.linear_num_value_heads = 4;
+                cfg.head_dim = 64;
+            }
+
+            var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, if (use_hd128) 0xB47C_0128 else 0xB47C_0064);
+            defer host.deinit();
+            var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+            defer mw.deinit();
+
+            var batch_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 128,
+                .initial_kv_cap = 32,
+                .max_prefill_chunk = 160,
+                .max_verify_tokens = 8,
+                .kv_precision = .i8,
+                .use_wy64_prefill = false,
+            });
+            defer batch_sess.deinit();
+
+            // 8 heterogeneous prompts straddling `indexer_budget = 16` so dense & sparse QSA slots
+            // execute concurrently in the SAME `decodeBatchStep` call!
+            const prompt_lens = [8]usize{ 5, 19, 11, 23, 7, 17, 14, 25 };
+            var prompts: [8][25]u32 = undefined;
+            for (0..8) |si| {
+                for (0..prompt_lens[si]) |ti| {
+                    prompts[si][ti] = @intCast(((si + 1) * 13 + ti * 7 + 3) % 110);
+                }
+            }
+
+            // Compute independent single-stream greedy reference sequences (6 generated tokens each)
+            const gen_steps: usize = 6;
+            var ref_toks: [8][gen_steps]u32 = undefined;
+            for (0..8) |si| {
+                var ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                    .max_seq = 128,
+                    .initial_kv_cap = 32,
+                    .max_prefill_chunk = 32,
+                    .max_verify_tokens = 8,
+                    .kv_precision = .i8,
+                    .use_wy64_prefill = false,
+                });
+                defer ref.deinit();
+                const lg0 = try ref.prefill(prompts[si][0..prompt_lens[si]]);
+                ref_toks[si][0] = argmaxF32(lg0);
+                for (1..gen_steps) |step| {
+                    ref_toks[si][step] = try ref.decodeStepGreedy(ref_toks[si][step - 1]);
+                }
+            }
+
+            // Verify B = 2, 4, 8 continuous batched decode against single-stream references!
+            for ([_]usize{ 2, 4, 8 }) |batch_b| {
+                var slot_ids: [8]usize = undefined;
+                var cur_toks: [8]u32 = undefined;
+                var got_toks: [8][gen_steps]u32 = undefined;
+
+                for (0..batch_b) |bi| {
+                    slot_ids[bi] = bi;
+                    try batch_sess.resetBatchSlot(bi);
+                    const lg0 = try batch_sess.prefillSlot(bi, prompts[bi][0..prompt_lens[bi]]);
+                    const t0 = argmaxF32(lg0);
+                    try testing.expectEqual(ref_toks[bi][0], t0);
+                    got_toks[bi][0] = t0;
+                    cur_toks[bi] = t0;
+                }
+
+                // Alternate between full-logits `decodeBatchStep` and GPU-argmax `decodeBatchStepGreedy`!
+                for (1..gen_steps) |step| {
+                    if ((step & 1) == 1) {
+                        const lg_all = try batch_sess.decodeBatchStep(slot_ids[0..batch_b], cur_toks[0..batch_b]);
+                        for (0..batch_b) |bi| {
+                            const row = lg_all[bi * cfg.vocab_size ..][0..cfg.vocab_size];
+                            const tok = argmaxF32(row);
+                            got_toks[bi][step] = tok;
+                            cur_toks[bi] = tok;
+                        }
+                    } else {
+                        const g_toks = try batch_sess.decodeBatchStepGreedy(slot_ids[0..batch_b], cur_toks[0..batch_b]);
+                        for (0..batch_b) |bi| {
+                            got_toks[bi][step] = g_toks[bi];
+                            cur_toks[bi] = g_toks[bi];
+                        }
+                    }
+                }
+
+                for (0..batch_b) |bi| {
+                    try testing.expectEqualSlices(u32, &ref_toks[bi], &got_toks[bi]);
+                    try testing.expectEqual(prompt_lens[bi] + (gen_steps - 1), batch_sess.batchSlotPos(bi));
+                    batch_sess.releaseBatchSlot(bi);
+                }
+            }
+
+            // Verify seamless mid-flight handover (`copyFromSessionToBatchSlot`) leaves main session untouched!
+            {
+                try batch_sess.reset();
+                const lg_m0 = try batch_sess.prefill(prompts[0][0..prompt_lens[0]]);
+                const m0 = argmaxF32(lg_m0);
+                try testing.expectEqual(ref_toks[0][0], m0);
+                const m1 = try batch_sess.decodeStepGreedy(m0);
+                try testing.expectEqual(ref_toks[0][1], m1);
+                const main_pos_before = batch_sess.pos;
+
+                // Hand over main session into slot 0, prefill slot 1, and batch-decode both!
+                try batch_sess.copyFromSessionToBatchSlot(0, &batch_sess);
+                try batch_sess.resetBatchSlot(1);
+                const s1_lg0 = try batch_sess.prefillSlot(1, prompts[1][0..prompt_lens[1]]);
+                var cur = [2]u32{ m1, argmaxF32(s1_lg0) };
+                try testing.expectEqual(ref_toks[1][0], cur[1]);
+
+                const ids = [2]usize{ 0, 1 };
+                for (2..gen_steps) |step| {
+                    const out_toks = try batch_sess.decodeBatchStepGreedy(&ids, &cur);
+                    try testing.expectEqual(ref_toks[0][step], out_toks[0]);
+                    try testing.expectEqual(ref_toks[1][step - 1], out_toks[1]);
+                    cur[0] = out_toks[0];
+                    cur[1] = out_toks[1];
+                }
+                batch_sess.releaseBatchSlot(0);
+                batch_sess.releaseBatchSlot(1);
+
+                // Main session state MUST remain completely untouched after batching!
+                try testing.expectEqual(main_pos_before, batch_sess.pos);
+                const main_next = try batch_sess.decodeStepGreedy(m1);
+                try testing.expectEqual(ref_toks[0][2], main_next);
+            }
+
+            // Verify packed multi-slot prefill (`prefillBatchSlots`) + batched decode across 4 heterogeneous prompts!
+            {
+                const p_ids = [4]usize{ 0, 1, 2, 3 };
+                var p_slices: [4][]const u32 = undefined;
+                const comp_flags = [4]bool{ true, true, true, true };
+                for (0..4) |bi| {
+                    try batch_sess.resetBatchSlot(bi);
+                    p_slices[bi] = prompts[bi][0..prompt_lens[bi]];
+                }
+                const packed_lg = try batch_sess.prefillBatchSlots(&p_ids, &p_slices, &comp_flags);
+                try testing.expectEqual(4 * cfg.vocab_size, packed_lg.len);
+
+                var cur_p: [4]u32 = undefined;
+                for (0..4) |bi| {
+                    const row = packed_lg[bi * cfg.vocab_size ..][0..cfg.vocab_size];
+                    cur_p[bi] = argmaxF32(row);
+                    try testing.expectEqual(ref_toks[bi][0], cur_p[bi]);
+                    try testing.expectEqual(prompt_lens[bi], batch_sess.batchSlotPos(bi));
+                }
+                for (1..gen_steps) |step| {
+                    const g_toks = try batch_sess.decodeBatchStepGreedy(&p_ids, &cur_p);
+                    for (0..4) |bi| {
+                        try testing.expectEqual(ref_toks[bi][step], g_toks[bi]);
+                        cur_p[bi] = g_toks[bi];
+                    }
+                }
+                for (0..4) |bi| batch_sess.releaseBatchSlot(bi);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

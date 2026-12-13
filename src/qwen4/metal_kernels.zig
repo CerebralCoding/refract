@@ -3995,6 +3995,100 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
+    pub fn encodeQsaScoreBlocksOnly(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        iq: BufferSlice,
+        block_k_cache: BufferSlice,
+        scores_buf: BufferSlice,
+        seq_len: usize,
+        idx_n_heads: usize,
+        idx_head_dim: usize,
+        compress_ratio: usize,
+        block_topk: usize,
+        pos_offset: usize,
+        kv_len: usize,
+    ) MetalError!void {
+        const max_complete = kv_len / compress_ratio;
+        if (max_complete == 0) return;
+        const params = QsaIndexerParams{
+            .seq_len = @intCast(seq_len),
+            .idx_n_heads = @intCast(idx_n_heads),
+            .idx_head_dim = @intCast(idx_head_dim),
+            .rotary_dim = 0,
+            .compress_ratio = @intCast(compress_ratio),
+            .block_topk = @intCast(block_topk),
+            .pos_offset = @intCast(pos_offset),
+            .kv_len = @intCast(kv_len),
+            .first_blk = 0,
+            .num_new_blks = 0,
+            .rope_theta = 0.0,
+            .eps = 0.0,
+        };
+        if (seq_len >= 8 and max_complete >= 16 and idx_head_dim <= 128 and self.qsa_score_blocks_nax != null) {
+            try enc.dispatchThreadgroups(
+                &self.qsa_score_blocks_nax.?,
+                .{ @intCast((max_complete + 63) / 64), @intCast((seq_len + 31) / 32), 1 },
+                .{ 128, 1, 1 },
+                &.{ iq.binding(0), block_k_cache.binding(1), scores_buf.binding(2) },
+                &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
+            );
+        } else if (seq_len >= 2 and seq_len <= 8 and idx_head_dim == 128 and idx_n_heads == 4) {
+            try enc.dispatchThreadgroups(
+                &self.qsa_score_blocks_batched_hd128,
+                .{ @intCast((max_complete + 3) / 4), 1, 1 },
+                .{ 128, 1, 1 },
+                &.{ iq.binding(0), block_k_cache.binding(1), scores_buf.binding(2) },
+                &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
+            );
+        } else {
+            try enc.dispatchThreadgroups(
+                &self.qsa_score_blocks,
+                .{ @intCast((max_complete + 3) / 4), @intCast(seq_len), 1 },
+                .{ 128, 1, 1 },
+                &.{ iq.binding(0), block_k_cache.binding(1), scores_buf.binding(2) },
+                &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
+            );
+        }
+    }
+
+    pub fn encodeQsaSelectTopkOnly(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        scores_buf: BufferSlice,
+        sel_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        seq_len: usize,
+        idx_n_heads: usize,
+        idx_head_dim: usize,
+        compress_ratio: usize,
+        block_topk: usize,
+        pos_offset: usize,
+        kv_len: usize,
+    ) MetalError!void {
+        const params = QsaIndexerParams{
+            .seq_len = @intCast(seq_len),
+            .idx_n_heads = @intCast(idx_n_heads),
+            .idx_head_dim = @intCast(idx_head_dim),
+            .rotary_dim = 0,
+            .compress_ratio = @intCast(compress_ratio),
+            .block_topk = @intCast(block_topk),
+            .pos_offset = @intCast(pos_offset),
+            .kv_len = @intCast(kv_len),
+            .first_blk = 0,
+            .num_new_blks = 0,
+            .rope_theta = 0.0,
+            .eps = 0.0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_select_topk,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ scores_buf.binding(0), sel_blocks.binding(1), num_selected.binding(2) },
+            &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
+        );
+    }
+
     pub fn encodeQsaScoreAndSelect(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -4012,54 +4106,34 @@ pub const Qwen4KernelLib = struct {
         kv_len: usize,
     ) MetalError!void {
         const max_complete = kv_len / compress_ratio;
-        const params = QsaIndexerParams{
-            .seq_len = @intCast(seq_len),
-            .idx_n_heads = @intCast(idx_n_heads),
-            .idx_head_dim = @intCast(idx_head_dim),
-            .rotary_dim = 0,
-            .compress_ratio = @intCast(compress_ratio),
-            .block_topk = @intCast(block_topk),
-            .pos_offset = @intCast(pos_offset),
-            .kv_len = @intCast(kv_len),
-            .first_blk = 0,
-            .num_new_blks = 0,
-            .rope_theta = 0.0,
-            .eps = 0.0,
-        };
         if (max_complete > 0) {
-            if (seq_len >= 8 and max_complete >= 16 and idx_head_dim <= 128 and self.qsa_score_blocks_nax != null) {
-                try enc.dispatchThreadgroups(
-                    &self.qsa_score_blocks_nax.?,
-                    .{ @intCast((max_complete + 63) / 64), @intCast((seq_len + 31) / 32), 1 },
-                    .{ 128, 1, 1 },
-                    &.{ iq.binding(0), block_k_cache.binding(1), scores_buf.binding(2) },
-                    &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
-                );
-            } else if (seq_len >= 2 and seq_len <= 8 and idx_head_dim == 128 and idx_n_heads == 4) {
-                try enc.dispatchThreadgroups(
-                    &self.qsa_score_blocks_batched_hd128,
-                    .{ @intCast((max_complete + 3) / 4), 1, 1 },
-                    .{ 128, 1, 1 },
-                    &.{ iq.binding(0), block_k_cache.binding(1), scores_buf.binding(2) },
-                    &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
-                );
-            } else {
-                try enc.dispatchThreadgroups(
-                    &self.qsa_score_blocks,
-                    .{ @intCast((max_complete + 3) / 4), @intCast(seq_len), 1 },
-                    .{ 128, 1, 1 },
-                    &.{ iq.binding(0), block_k_cache.binding(1), scores_buf.binding(2) },
-                    &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
-                );
-            }
+            try self.encodeQsaScoreBlocksOnly(
+                enc,
+                iq,
+                block_k_cache,
+                scores_buf,
+                seq_len,
+                idx_n_heads,
+                idx_head_dim,
+                compress_ratio,
+                block_topk,
+                pos_offset,
+                kv_len,
+            );
             enc.memoryBarrier();
         }
-        try enc.dispatchThreadgroups(
-            &self.qsa_select_topk,
-            .{ @intCast(seq_len), 1, 1 },
-            .{ 256, 1, 1 },
-            &.{ scores_buf.binding(0), sel_blocks.binding(1), num_selected.binding(2) },
-            &.{BytesBinding.fromValue(QsaIndexerParams, &params, 3)},
+        try self.encodeQsaSelectTopkOnly(
+            enc,
+            scores_buf,
+            sel_blocks,
+            num_selected,
+            seq_len,
+            idx_n_heads,
+            idx_head_dim,
+            compress_ratio,
+            block_topk,
+            pos_offset,
+            kv_len,
         );
     }
 
@@ -4310,7 +4384,7 @@ pub const Qwen4KernelLib = struct {
         }
     }
 
-    pub fn encodeQsaSdpaDenseSplitKI8(
+    pub fn encodeQsaSdpaDenseSplitKI8Stage1(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         q: BufferSlice,
@@ -4359,15 +4433,83 @@ pub const Qwen4KernelLib = struct {
             },
             &.{BytesBinding.fromValue(QsaSdpaParams, &params, 7)},
         );
+    }
+
+    pub fn encodeQsaSdpaSplitKMerge(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = 0,
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = 0,
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = 0,
+            .compress_ratio = 1,
+            .max_seq = 0,
+            .max_selected = 0,
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_sdpa_splitk_merge,
+            .{ @intCast(n_heads), @intCast(q_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ partial_out.binding(0), partial_ml.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(QsaSdpaParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeQsaSdpaDenseSplitKI8(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        try self.encodeQsaSdpaDenseSplitKI8Stage1(
+            enc,
+            q,
+            k_cache,
+            v_cache,
+            k_scales,
+            v_scales,
+            partial_out,
+            partial_ml,
+            out,
+            q_len,
+            kv_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            q_pos_offset,
+            max_seq,
+            num_splits,
+        );
         if (num_splits > 1) {
             enc.memoryBarrier();
-            try enc.dispatchThreadgroups(
-                &self.qsa_sdpa_splitk_merge,
-                .{ @intCast(n_heads), @intCast(q_len), 1 },
-                .{ 32, 1, 1 },
-                &.{ partial_out.binding(0), partial_ml.binding(1), out.binding(2) },
-                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 3)},
-            );
+            try self.encodeQsaSdpaSplitKMerge(enc, partial_out, partial_ml, out, q_len, n_heads, head_dim, num_splits);
         }
     }
 
@@ -4599,7 +4741,7 @@ pub const Qwen4KernelLib = struct {
         }
     }
 
-    pub fn encodeQsaSdpaSplitK(
+    pub fn encodeQsaSdpaSplitKStage1(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
         q: BufferSlice,
@@ -4673,15 +4815,58 @@ pub const Qwen4KernelLib = struct {
                 &.{BytesBinding.fromValue(QsaSdpaParams, &params, 7)},
             );
         }
+    }
+
+    pub fn encodeQsaSdpaSplitK(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: ?BufferSlice,
+        v_scales: ?BufferSlice,
+        sel_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        compress_ratio: usize,
+        max_seq: usize,
+        max_selected: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        try self.encodeQsaSdpaSplitKStage1(
+            enc,
+            q,
+            k_cache,
+            v_cache,
+            k_scales,
+            v_scales,
+            sel_blocks,
+            num_selected,
+            partial_out,
+            partial_ml,
+            out,
+            q_len,
+            kv_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            q_pos_offset,
+            compress_ratio,
+            max_seq,
+            max_selected,
+            num_splits,
+        );
         if (num_splits > 1) {
             enc.memoryBarrier();
-            try enc.dispatchThreadgroups(
-                &self.qsa_sdpa_splitk_merge,
-                .{ @intCast(n_heads), @intCast(q_len), 1 },
-                .{ 32, 1, 1 },
-                &.{ partial_out.binding(0), partial_ml.binding(1), out.binding(2) },
-                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 3)},
-            );
+            try self.encodeQsaSdpaSplitKMerge(enc, partial_out, partial_ml, out, q_len, n_heads, head_dim, num_splits);
         }
     }
 
