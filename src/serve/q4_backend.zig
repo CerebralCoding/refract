@@ -1925,6 +1925,35 @@ pub const Qwen4ServeEngine = struct {
         else
             null;
         var df_k_ctrl = DFlash2VerifyKController{};
+        var df_vocab_specials: [7]u32 = undefined;
+        var df_vocab_special_n: usize = 0;
+        {
+            const cfg_v = self.weights.config;
+            df_vocab_specials[df_vocab_special_n] = cfg_v.eos_token_id;
+            df_vocab_special_n += 1;
+            for (cfg_v.stop_token_ids[0..cfg_v.stop_token_count]) |st| {
+                if (df_vocab_special_n < df_vocab_specials.len) {
+                    df_vocab_specials[df_vocab_special_n] = st;
+                    df_vocab_special_n += 1;
+                }
+            }
+            if (req.eos_token_id) |eos| {
+                if (df_vocab_special_n < df_vocab_specials.len) {
+                    df_vocab_specials[df_vocab_special_n] = eos;
+                    df_vocab_special_n += 1;
+                }
+            }
+            if (df_opt) |df| {
+                if (df_vocab_special_n < df_vocab_specials.len) {
+                    df_vocab_specials[df_vocab_special_n] = df.weights.config.mask_token_id;
+                    df_vocab_special_n += 1;
+                }
+            }
+        }
+        var df_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(vocab_size, df_vocab_specials[0..df_vocab_special_n]);
+        df_vocab_ctrl.observePromptTail(req.prompt);
+        if (have_next) df_vocab_ctrl.observeToken(next_tok);
+        defer if (df_opt) |df| df.setDraftVocabWindow(.full);
         var pending_df_ingest_n: usize = 0;
         var pending_mtp_accepted: [16]u32 = undefined;
         var pending_mtp_accepted_len: usize = 0;
@@ -2037,6 +2066,7 @@ pub const Qwen4ServeEngine = struct {
                         if (emitted >= req.max_new_tokens or sess.pos + 1 >= sess.scfg.max_seq) break;
                         try req.emitter.push(ct, null);
                         try generated.append(self.allocator, ct);
+                        df_vocab_ctrl.observeToken(ct);
                         emitted += 1;
                         self.total_tokens_emitted += 1;
                         next_tok = ct;
@@ -2058,6 +2088,7 @@ pub const Qwen4ServeEngine = struct {
                     }
                     try req.emitter.push(post.tok, post.lp);
                     try generated.append(self.allocator, post.tok);
+                    df_vocab_ctrl.observeToken(post.tok);
                     if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, post.tok);
                     emitted += 1;
                     self.total_tokens_emitted += 1;
@@ -2146,6 +2177,7 @@ pub const Qwen4ServeEngine = struct {
                         const k_cap = @min(max_k, @min(df.draftLen(), @max(@as(usize, 1), self.config.draft_k)));
                         const eff_dl = df_k_ctrl.draftLimit(k_cap);
                         df_eff_dl = eff_dl;
+                        df.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                         if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) {
                             const tap_range = if (pending_df_ingest_n > 0)
                                 (sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
@@ -2386,6 +2418,7 @@ pub const Qwen4ServeEngine = struct {
                         burst_toks[burst_len] = tok;
                         burst_len += 1;
                         try generated.append(self.allocator, tok);
+                        df_vocab_ctrl.observeToken(tok);
                         if (can_use_suffix) try suf_drafter_opt.?.appendToken(tok);
                         emitted_drafts += 1;
                         if (emitted + burst_len >= req.max_new_tokens) break;
@@ -2436,6 +2469,7 @@ pub const Qwen4ServeEngine = struct {
                         burst_toks[burst_len] = final_tok;
                         burst_len += 1;
                         try generated.append(self.allocator, final_tok);
+                        df_vocab_ctrl.observeToken(final_tok);
                         if (has_penalties) {
                             try penalty_state.recordGeneratedToken(self.allocator, final_tok);
                             try pen_cache.recordGenerated(self.allocator, final_tok);
@@ -2563,6 +2597,7 @@ pub const Qwen4ServeEngine = struct {
             }
             try req.emitter.push(step.tok, step.lp);
             try generated.append(self.allocator, step.tok);
+            df_vocab_ctrl.observeToken(step.tok);
             if (has_penalties) {
                 try penalty_state.recordGeneratedToken(self.allocator, step.tok);
                 if (use_spec) try pen_cache.recordGenerated(self.allocator, step.tok);

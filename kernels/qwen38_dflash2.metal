@@ -58,6 +58,10 @@ struct DFlash2TopKParams {
     uint vocab_size;
     uint top_k;
     uint num_splits;
+    uint tail_len;
+    uint tail_vocab_base;
+    uint _pad0;
+    uint _pad1;
 };
 
 struct DFlash2ConcatTapsParams {
@@ -1234,6 +1238,33 @@ kernel void dflash2_topk_f32(
         ids[pos] = v;
     }
 
+    if (p.tail_len > 0u) {
+        const device float* tail_ptr = logits + (size_t)p.rows * (size_t)p.vocab_size + (size_t)row * (size_t)p.tail_len;
+        for (uint t = lid; t < p.tail_len; t += tg_size) {
+            const float lv = tail_ptr[t];
+            const uint vid = p.tail_vocab_base + t;
+            const float tail_v = vals[K - 1u];
+            const uint tail_id = ids[K - 1u];
+            if (lv < tail_v || (lv == tail_v && vid >= tail_id)) {
+                continue;
+            }
+            uint pos = K - 1u;
+            while (pos > 0u) {
+                const float pv = vals[pos - 1u];
+                const uint pid = ids[pos - 1u];
+                if (lv > pv || (lv == pv && vid < pid)) {
+                    vals[pos] = pv;
+                    ids[pos] = pid;
+                    pos -= 1u;
+                } else {
+                    break;
+                }
+            }
+            vals[pos] = lv;
+            ids[pos] = vid;
+        }
+    }
+
     threadgroup float red_v[8];
     threadgroup uint red_id[8];
     threadgroup float win_val_shared;
@@ -1298,9 +1329,26 @@ kernel void dflash2_topk_splitv_stage1_f32(
     const uint K = p.top_k;
     if (row >= p.rows || split >= p.num_splits || K == 0u || K > 32u || p.vocab_size == 0u) return;
 
-    const uint chunk = (p.vocab_size + p.num_splits - 1u) / p.num_splits;
-    const uint v_beg = split * chunk;
-    const uint v_end = min(v_beg + chunk, p.vocab_size);
+    const bool has_tail = (p.tail_len > 0u) && (p.num_splits > 1u);
+    const uint prefix_splits = has_tail ? (p.num_splits - 1u) : p.num_splits;
+    const bool is_tail_split = has_tail && (split == prefix_splits);
+
+    uint v_beg;
+    uint v_end;
+    uint id_offset;
+    const device float* row_ptr;
+    if (is_tail_split) {
+        v_beg = 0u;
+        v_end = p.tail_len;
+        id_offset = p.tail_vocab_base;
+        row_ptr = logits + (size_t)p.rows * (size_t)p.vocab_size + (size_t)row * (size_t)p.tail_len;
+    } else {
+        const uint chunk = (p.vocab_size + prefix_splits - 1u) / prefix_splits;
+        v_beg = split * chunk;
+        v_end = min(v_beg + chunk, p.vocab_size);
+        id_offset = 0u;
+        row_ptr = logits + (size_t)row * (size_t)p.vocab_size;
+    }
     const size_t out_base = ((size_t)row * (size_t)p.num_splits + (size_t)split) * (size_t)K;
 
     if (v_beg >= v_end) {
@@ -1310,8 +1358,6 @@ kernel void dflash2_topk_splitv_stage1_f32(
         }
         return;
     }
-
-    const device float* row_ptr = logits + (size_t)row * (size_t)p.vocab_size;
 
     // Pass 1: per-thread max across ~121 elements (zero stack spills!)
     float t_max_v = -INFINITY;
@@ -1409,7 +1455,7 @@ kernel void dflash2_topk_splitv_stage1_f32(
                 if (simd_lane == 0u) {
                     win_v_sh = gm;
                     win_id_sh = gi;
-                    part_ids[out_base + r] = gi;
+                    part_ids[out_base + r] = (gi == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (gi + id_offset);
                     part_vals[out_base + r] = gm;
                 }
             }
@@ -1450,7 +1496,7 @@ kernel void dflash2_topk_splitv_stage1_f32(
             if (simd_lane == 0u) {
                 win_v_sh = gm;
                 win_id_sh = gi;
-                part_ids[out_base + r] = gi;
+                part_ids[out_base + r] = (gi == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (gi + id_offset);
                 part_vals[out_base + r] = gm;
             }
         }

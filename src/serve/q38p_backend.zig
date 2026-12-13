@@ -1672,6 +1672,20 @@ pub const Q38pServeEngine = struct {
             else => AdaptiveSpecController.init(guest_ctrl_base_k),
         };
         var df_k_ctrl = Q38DFlash2VerifyKController{};
+        var guest_df_specials: [3]u32 = undefined;
+        var guest_df_special_n: usize = 0;
+        if (req.eos_token_id) |eos| {
+            guest_df_specials[guest_df_special_n] = eos;
+            guest_df_special_n += 1;
+        }
+        if (df_opt) |df| {
+            guest_df_specials[guest_df_special_n] = df.weights.config.mask_token_id;
+            guest_df_special_n += 1;
+        }
+        var df_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(model_vocab, guest_df_specials[0..guest_df_special_n]);
+        df_vocab_ctrl.observePromptTail(req.prompt);
+        df_vocab_ctrl.observeToken(cur_tok);
+        defer if (df_opt) |df| df.setDraftVocabWindow(.full);
         var draft_toks: [generation.suffix_draft.MAX_SUFFIX_DRAFT]u32 = undefined;
         var verify_batch: [generation.suffix_draft.MAX_SUFFIX_DRAFT + 1]u32 = undefined;
         const target_shared = target.sharedDFlash2Ref();
@@ -1767,6 +1781,7 @@ pub const Q38pServeEngine = struct {
                             const df_cap = @min(step_max_k, df.draftLen());
                             const eff_dl = df_k_ctrl.draftLimit(df_cap);
                             df_eff_dl = eff_dl;
+                            df.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                             if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) {
                                 const tap_range = if (pending_df_ingest_n > 0)
                                     (target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
@@ -1815,6 +1830,7 @@ pub const Q38pServeEngine = struct {
                             const df_cap = @min(step_max_k, c.dflash2.draftLen());
                             const eff_dl = df_k_ctrl.draftLimit(df_cap);
                             df_eff_dl = eff_dl;
+                            c.dflash2.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                             if (pending_df_ingest_n > 0 or c.dflash2.stashed_tap_count > 0) {
                                 const tap_range = if (pending_df_ingest_n > 0)
                                     (target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
@@ -1952,6 +1968,7 @@ pub const Q38pServeEngine = struct {
                         try req.emitter.push(tok, lp);
                         tokens_emitted += 1;
                         self.total_tokens_emitted += 1;
+                        df_vocab_ctrl.observeToken(tok);
                         if (suf_opt) |s| try s.appendToken(tok);
                         think_tracker.observeEmitted(tok);
                         if (eos_opt) |eos| {
@@ -1997,6 +2014,7 @@ pub const Q38pServeEngine = struct {
                     try req.emitter.push(cur_tok, bonus_lp);
                     tokens_emitted += 1;
                     self.total_tokens_emitted += 1;
+                    df_vocab_ctrl.observeToken(cur_tok);
                     if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
                     if (suf_opt) |s| try s.appendToken(cur_tok);
                     think_tracker.observeEmitted(cur_tok);
@@ -2071,6 +2089,7 @@ pub const Q38pServeEngine = struct {
             try req.emitter.push(cur_tok, lp);
             tokens_emitted += 1;
             self.total_tokens_emitted += 1;
+            df_vocab_ctrl.observeToken(cur_tok);
             if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
             think_tracker.observeEmitted(cur_tok);
             if (eos_opt) |eos| {
@@ -2713,6 +2732,20 @@ pub const Q38pServeEngine = struct {
             else => AdaptiveSpecController.init(ctrl_base_k),
         };
         var df_k_ctrl = Q38DFlash2VerifyKController{};
+        var main_df_specials: [3]u32 = undefined;
+        var main_df_special_n: usize = 0;
+        if (req.eos_token_id) |eos| {
+            main_df_specials[main_df_special_n] = eos;
+            main_df_special_n += 1;
+        }
+        if (df_opt) |df| {
+            main_df_specials[main_df_special_n] = df.weights.config.mask_token_id;
+            main_df_special_n += 1;
+        }
+        var df_vocab_ctrl = qwen38.dflash2.AdaptiveDraftVocabController.init(model_vocab, main_df_specials[0..main_df_special_n]);
+        df_vocab_ctrl.observePromptTail(eff_prompt);
+        df_vocab_ctrl.observeToken(cur_tok);
+        defer if (df_opt) |df| df.setDraftVocabWindow(.full);
         const hybrid_mtp_opt: ?*qwen38.MtpMetalSession = switch (drafter) {
             .dflash2, .cascade => if (self.mtp_session != null) &self.mtp_session.? else null,
             else => null,
@@ -2820,6 +2853,7 @@ pub const Q38pServeEngine = struct {
                 try req.emitter.push(cur_tok, lp);
                 tokens_emitted += 1;
                 self.total_tokens_emitted += 1;
+                df_vocab_ctrl.observeToken(cur_tok);
                 if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
                 think_tracker.observeEmitted(cur_tok);
                 seed_hidden_row = 0;
@@ -2960,6 +2994,7 @@ pub const Q38pServeEngine = struct {
                         const df_cap = @min(step_max_k, df.draftLen());
                         const eff_dl = df_k_ctrl.draftLimit(df_cap);
                         df_eff_dl = eff_dl;
+                        df.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                         if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) {
                             const tap_range = if (pending_df_ingest_n > 0)
                                 (target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
@@ -3049,6 +3084,7 @@ pub const Q38pServeEngine = struct {
                             const df_cap = @min(step_max_k, c.dflash2.draftLen());
                             const eff_dl = df_k_ctrl.draftLimit(df_cap);
                             df_eff_dl = eff_dl;
+                            c.dflash2.setDraftVocabWindow(df_vocab_ctrl.currentWindow());
                             if (pending_df_ingest_n > 0 or c.dflash2.stashed_tap_count > 0) {
                                 const tap_range = if (pending_df_ingest_n > 0)
                                     (target.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig)
@@ -3133,6 +3169,7 @@ pub const Q38pServeEngine = struct {
                 try req.emitter.push(cur_tok, lp);
                 tokens_emitted += 1;
                 self.total_tokens_emitted += 1;
+                df_vocab_ctrl.observeToken(cur_tok);
                 if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
                 think_tracker.observeEmitted(cur_tok);
                 seed_hidden_row = 0;
@@ -3343,6 +3380,7 @@ pub const Q38pServeEngine = struct {
                 }
                 burst_len += 1;
                 emitted_drafts += 1;
+                df_vocab_ctrl.observeToken(tok);
                 if (suf_opt) |s| try s.appendToken(tok);
                 think_tracker.observeEmitted(tok);
                 if (eos_opt) |eos| {
@@ -3399,6 +3437,7 @@ pub const Q38pServeEngine = struct {
                 }
                 burst_len += 1;
                 cur_tok = bonus_tok;
+                df_vocab_ctrl.observeToken(cur_tok);
                 if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
                 if (suf_opt) |s| try s.appendToken(cur_tok);
                 think_tracker.observeEmitted(cur_tok);

@@ -298,6 +298,10 @@ pub const DFlash2TopKParams = extern struct {
     vocab_size: u32,
     top_k: u32,
     num_splits: u32 = 1,
+    tail_len: u32 = 0,
+    tail_vocab_base: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
 };
 
 pub const DFlash2ConcatTapsParams = extern struct {
@@ -373,7 +377,7 @@ comptime {
     std.debug.assert(@sizeOf(DFlash2KvRingParams) == 32);
     std.debug.assert(@sizeOf(DFlash2NonCausalSwaParams) == 32);
     std.debug.assert(@sizeOf(DFlash2SwaSplitCombineParams) == 16);
-    std.debug.assert(@sizeOf(DFlash2TopKParams) == 16);
+    std.debug.assert(@sizeOf(DFlash2TopKParams) == 32);
     std.debug.assert(@sizeOf(DFlash2ConcatTapsParams) == 16);
     std.debug.assert(@sizeOf(DFlash2EmbedA8G64Params) == 16);
     std.debug.assert(@sizeOf(DFlash2PostConvNormParams) == 32);
@@ -1220,12 +1224,29 @@ pub const DFlash2KernelLib = struct {
         vocab_size: usize,
         top_k: usize,
     ) MetalError!void {
+        return self.encodeTopKWithTail(enc, logits, out_ids, out_vals, rows, vocab_size, top_k, 0, 0);
+    }
+
+    pub fn encodeTopKWithTail(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+        tail_len: usize,
+        tail_vocab_base: usize,
+    ) MetalError!void {
         if (rows == 0) return;
         const params = DFlash2TopKParams{
             .rows = try checkedU32(rows),
             .vocab_size = try checkedU32(vocab_size),
             .top_k = try checkedU32(top_k),
             .num_splits = 1,
+            .tail_len = try checkedU32(tail_len),
+            .tail_vocab_base = try checkedU32(tail_vocab_base),
         };
         try enc.dispatchThreadgroups(
             &self.topk_f32,
@@ -1248,6 +1269,23 @@ pub const DFlash2KernelLib = struct {
         vocab_size: usize,
         top_k: usize,
     ) MetalError!void {
+        return self.encodeTopKSplitVWithTail(enc, logits, part_ids, part_vals, out_ids, out_vals, rows, vocab_size, top_k, 0, 0);
+    }
+
+    pub fn encodeTopKSplitVWithTail(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+        tail_len: usize,
+        tail_vocab_base: usize,
+    ) MetalError!void {
         if (rows == 0) return;
         const num_splits: usize = if (top_k <= 16) MAX_DFLASH2_TOPK_SPLITS else 8;
         const params = DFlash2TopKParams{
@@ -1255,6 +1293,8 @@ pub const DFlash2KernelLib = struct {
             .vocab_size = try checkedU32(vocab_size),
             .top_k = try checkedU32(top_k),
             .num_splits = @intCast(num_splits),
+            .tail_len = try checkedU32(tail_len),
+            .tail_vocab_base = try checkedU32(tail_vocab_base),
         };
         try enc.dispatchThreadgroups(
             &self.topk_splitv_stage1_f32,
@@ -3449,6 +3489,149 @@ pub const DFlash2PrefixCheckpoint = struct {
     valid: bool = false,
 };
 
+/// Active vocabulary subset for DFlash-2's *draft* `lm_head` + GPU `TopK`.
+/// Target verification always runs over the full vocabulary, so truncating the draft head
+/// is 100% lossless for both greedy and stochastic speculative decoding.
+/// When `prefix_len > 0 and prefix_len < vocab_size`, DFlash-2 scores rows `[0 .. prefix_len)`
+/// and optionally a compact special-token tail `[tail_start .. vocab_size)` (e.g. EOS/chat/think
+/// tags at `247808..248320`) concurrently in the same compute encoder.
+pub const DFlash2DraftVocabWindow = struct {
+    prefix_len: usize = 0,
+    tail_start: usize = 0,
+
+    pub const full: DFlash2DraftVocabWindow = .{};
+};
+
+/// 3-tier adaptive draft-vocab controller (`65,536` -> `131,072` -> full `vocab_size`) with a
+/// 256-aligned special-token tail (`[247808..248320)` on 248K Qwen3.8/Qwen4 vocabs) so EOS,
+/// `<|im_end|>`, `<think>`, `</think>`, and `<tool_call>` remain draftable even in compact mode.
+pub const AdaptiveDraftVocabController = struct {
+    pub const COMPACT_PREFIX: usize = 65_536;
+    pub const MEDIUM_PREFIX: usize = 131_072;
+    pub const MIN_SUBSET_VOCAB: usize = 98_304;
+    pub const DEFAULT_TAIL_ROWS: usize = 512;
+    pub const MAX_TAIL_ROWS: usize = 4_096;
+    pub const PROMPT_TAIL_WINDOW: usize = 64;
+    pub const SHRINK_STREAK: usize = 24;
+
+    pub const Tier = enum(u8) {
+        compact = 0,
+        medium = 1,
+        full = 2,
+    };
+
+    vocab_size: usize,
+    compact_prefix: usize,
+    medium_prefix: usize,
+    tail_start: usize,
+    tier: Tier = .full,
+    clean_streak: usize = 0,
+
+    pub fn init(vocab_size: usize, special_tokens: []const u32) AdaptiveDraftVocabController {
+        if (vocab_size < MIN_SUBSET_VOCAB) {
+            return .{
+                .vocab_size = vocab_size,
+                .compact_prefix = vocab_size,
+                .medium_prefix = vocab_size,
+                .tail_start = vocab_size,
+                .tier = .full,
+            };
+        }
+        const compact_prefix: usize = COMPACT_PREFIX;
+        var tail_start: usize = std.mem.alignBackward(usize, vocab_size -| DEFAULT_TAIL_ROWS, 256);
+        for (special_tokens) |sp| {
+            const sp_u: usize = sp;
+            if (sp_u >= compact_prefix and sp_u < vocab_size and (vocab_size - sp_u) <= MAX_TAIL_ROWS) {
+                tail_start = @min(tail_start, std.mem.alignBackward(usize, sp_u, 256));
+            }
+        }
+        if (tail_start < compact_prefix or tail_start >= vocab_size or (vocab_size - tail_start) > MAX_TAIL_ROWS) {
+            tail_start = vocab_size;
+        }
+        const medium_prefix: usize = if (MEDIUM_PREFIX < tail_start and MEDIUM_PREFIX + DEFAULT_TAIL_ROWS < vocab_size)
+            MEDIUM_PREFIX
+        else
+            vocab_size;
+        return .{
+            .vocab_size = vocab_size,
+            .compact_prefix = compact_prefix,
+            .medium_prefix = medium_prefix,
+            .tail_start = tail_start,
+            .tier = .compact,
+        };
+    }
+
+    pub fn observePromptTail(self: *AdaptiveDraftVocabController, prompt: []const u32) void {
+        if (self.compact_prefix >= self.vocab_size) return;
+        self.tier = .compact;
+        self.clean_streak = 0;
+        const start = if (prompt.len > PROMPT_TAIL_WINDOW) prompt.len - PROMPT_TAIL_WINDOW else 0;
+        for (prompt[start..]) |tok| {
+            self.observeToken(tok);
+        }
+    }
+
+    pub fn observeToken(self: *AdaptiveDraftVocabController, tok: u32) void {
+        if (self.compact_prefix >= self.vocab_size) return;
+        const t: usize = tok;
+        const in_tail = (self.tail_start < self.vocab_size) and (t >= self.tail_start and t < self.vocab_size);
+        const in_compact = (t < self.compact_prefix) or in_tail;
+        const has_medium = self.medium_prefix < self.vocab_size;
+        const in_medium = (t < self.medium_prefix) or in_tail;
+
+        switch (self.tier) {
+            .compact => {
+                if (in_compact) {
+                    self.clean_streak = @min(self.clean_streak + 1, 1024);
+                } else if (has_medium and in_medium) {
+                    self.tier = .medium;
+                    self.clean_streak = 0;
+                } else {
+                    self.tier = .full;
+                    self.clean_streak = 0;
+                }
+            },
+            .medium => {
+                if (!in_medium) {
+                    self.tier = .full;
+                    self.clean_streak = 0;
+                } else if (in_compact) {
+                    self.clean_streak += 1;
+                    if (self.clean_streak >= SHRINK_STREAK) {
+                        self.tier = .compact;
+                        self.clean_streak = 0;
+                    }
+                } else {
+                    self.clean_streak = 0;
+                }
+            },
+            .full => {
+                if (in_compact or (has_medium and in_medium)) {
+                    self.clean_streak += 1;
+                    if (self.clean_streak >= SHRINK_STREAK) {
+                        self.tier = if (has_medium) .medium else .compact;
+                        self.clean_streak = 0;
+                    }
+                } else {
+                    self.clean_streak = 0;
+                }
+            },
+        }
+    }
+
+    pub fn currentWindow(self: AdaptiveDraftVocabController) DFlash2DraftVocabWindow {
+        if (self.compact_prefix >= self.vocab_size) return .full;
+        return switch (self.tier) {
+            .compact => .{ .prefix_len = self.compact_prefix, .tail_start = self.tail_start },
+            .medium => if (self.medium_prefix < self.vocab_size)
+                .{ .prefix_len = self.medium_prefix, .tail_start = self.tail_start }
+            else
+                .full,
+            .full => .full,
+        };
+    }
+};
+
 pub const DFlash2SessionOptions = struct {
     /// Override KV ring capacity (defaults to `config.sliding_window`, e.g. `2048`).
     ring_cap_override: ?usize = null,
@@ -3480,6 +3663,7 @@ pub const DFlash2MetalSession = struct {
     in_flight_stash_cmd: ?metal.CommandBuffer = null,
     undo_base_ctx_len: ?usize = null,
     undo_count: usize = 0,
+    draft_vocab_window: DFlash2DraftVocabWindow = .full,
     prefix_checkpoints: [MAX_DFLASH2_PREFIX_CHECKPOINTS]DFlash2PrefixCheckpoint = @splat(.{}),
 
     kv_rings: []MetalKvRing,
@@ -3763,10 +3947,15 @@ pub const DFlash2MetalSession = struct {
         self.stashed_tap_count = 0;
         self.undo_base_ctx_len = null;
         self.undo_count = 0;
+        self.draft_vocab_window = .full;
         for (&self.prefix_checkpoints) |*ckpt| {
             ckpt.valid = false;
             ckpt.saved_ctx_len = 0;
         }
+    }
+
+    pub fn setDraftVocabWindow(self: *DFlash2MetalSession, window: DFlash2DraftVocabWindow) void {
+        self.draft_vocab_window = window;
     }
 
     pub fn prefixCheckpointPos(self: *const DFlash2MetalSession) ?usize {
@@ -5110,6 +5299,48 @@ pub const DFlash2MetalSession = struct {
         }
     }
 
+    const ResolvedVocabRange = struct {
+        prefix: usize,
+        tail_start: usize,
+        tail_len: usize,
+    };
+
+    fn canSubsetLmHead(target_shared: TargetSharedRef) bool {
+        if (target_shared.lm_head) |lm_h| {
+            return switch (lm_h.*) {
+                .f32 => true,
+                // Only per-row scales (`w_scales[row]`) are row-independent; block-256 scales
+                // are block-major `[num_blocks, full_N]` and require the full `N` stride.
+                .i8 => |qw| qw.scheme == .per_row,
+            };
+        }
+        return target_shared.embed_tokens == .f32;
+    }
+
+    fn resolveDraftVocabRange(
+        vocab_size: usize,
+        top_k: usize,
+        d: usize,
+        target_shared: TargetSharedRef,
+        window: DFlash2DraftVocabWindow,
+    ) ResolvedVocabRange {
+        if (!canSubsetLmHead(target_shared) or window.prefix_len == 0 or window.prefix_len >= vocab_size or window.prefix_len < top_k) {
+            return .{ .prefix = vocab_size, .tail_start = vocab_size, .tail_len = 0 };
+        }
+        const prefix = window.prefix_len;
+        if (window.tail_start >= prefix and window.tail_start < vocab_size) {
+            const tail_len = vocab_size - window.tail_start;
+            const aligned_offsets = ((prefix % 4) == 0) and ((window.tail_start % 4) == 0) and (((window.tail_start * d) % 16) == 0);
+            if (prefix + tail_len < vocab_size and aligned_offsets) {
+                return .{ .prefix = prefix, .tail_start = window.tail_start, .tail_len = tail_len };
+            }
+            if (prefix + tail_len >= vocab_size) {
+                return .{ .prefix = vocab_size, .tail_start = vocab_size, .tail_len = 0 };
+            }
+        }
+        return .{ .prefix = prefix, .tail_start = vocab_size, .tail_len = 0 };
+    }
+
     /// Encodes embed lookup -> 5-layer core stack -> batched `lm_head` (`M = eff_dl`) -> GPU `top_k`
     /// onto an active `ComputeEncoder` assuming `self.tok_buf` holds `[anchor_tok, mask, ..., mask]`
     /// and `self.ctx_len` reflects all ingested context tokens.
@@ -5169,6 +5400,10 @@ pub const DFlash2MetalSession = struct {
         try self.encodeCoreStack(enc, b, dl, ingest_stepper);
 
         // 3. Shared target lm_head batched over B - 1 noise positions + GPU top_k
+        //    Supports adaptive frequent-vocab prefix + concurrent special-token tail.
+        const v_range = resolveDraftVocabRange(cfg.vocab_size, cfg.selector_top_k, d, target_shared, self.draft_vocab_window);
+        const out_prefix = BufferSlice.whole(logits_b);
+        const out_tail = BufferSlice.at(logits_b, @as(u64, @intCast(dl * v_range.prefix)) * @sizeOf(f32));
         const noise_off: u64 = @intCast(d * @sizeOf(f32));
         const noise_f16_slice: ?BufferSlice = if (self.weights.precision == .i8 and
             dl >= Int8KernelLib.nax_f16_min_m and
@@ -5202,11 +5437,27 @@ pub const DFlash2MetalSession = struct {
                             lm_h.i8.weightsSlice(),
                             lm_h.i8.scalesSlice(),
                             null,
-                            BufferSlice.whole(logits_b),
+                            out_prefix,
                             dl,
-                            cfg.vocab_size,
+                            v_range.prefix,
                             d,
                         );
+                        if (v_range.tail_len > 0) {
+                            const w_tail = BufferSlice.at(&lm_h.i8.weights, lm_h.i8.weights_offset + @as(u64, @intCast(v_range.tail_start * d)));
+                            const s_tail = BufferSlice.at(&lm_h.i8.scales, lm_h.i8.scales_offset + @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32));
+                            try ik.encodeMatmulI8W8A8Pc(
+                                enc,
+                                BufferSlice.whole(&self.lm_x_i8.?),
+                                BufferSlice.whole(&self.lm_x_scales.?),
+                                w_tail,
+                                s_tail,
+                                null,
+                                out_tail,
+                                dl,
+                                v_range.tail_len,
+                                d,
+                            );
+                        }
                     } else {
                         try ik.encodeFwhtQuantizeI8B256(
                             enc,
@@ -5225,7 +5476,7 @@ pub const DFlash2MetalSession = struct {
                             lm_h.i8.weightsSlice(),
                             lm_h.i8.scalesSlice(),
                             null,
-                            BufferSlice.whole(logits_b),
+                            out_prefix,
                             dl,
                             cfg.vocab_size,
                             d,
@@ -5248,11 +5499,26 @@ pub const DFlash2MetalSession = struct {
                             lm_h.i8.weightsSlice(),
                             lm_h.i8.scalesSlice(),
                             null,
-                            BufferSlice.whole(logits_b),
+                            out_prefix,
                             dl,
-                            cfg.vocab_size,
+                            v_range.prefix,
                             d,
                         );
+                        if (v_range.tail_len > 0) {
+                            const w_tail = BufferSlice.at(&lm_h.i8.weights, lm_h.i8.weights_offset + @as(u64, @intCast(v_range.tail_start * d)));
+                            const s_tail = BufferSlice.at(&lm_h.i8.scales, lm_h.i8.scales_offset + @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32));
+                            try ik.encodeGemvHint8PcPreRotated(
+                                enc,
+                                BufferSlice.whole(&self.lm_x_rot.?),
+                                w_tail,
+                                s_tail,
+                                null,
+                                out_tail,
+                                dl,
+                                v_range.tail_len,
+                                d,
+                            );
+                        }
                     } else {
                         try ik.encodeGemvHint8PreRotated(
                             enc,
@@ -5260,7 +5526,7 @@ pub const DFlash2MetalSession = struct {
                             lm_h.i8.weightsSlice(),
                             lm_h.i8.scalesSlice(),
                             null,
-                            BufferSlice.whole(logits_b),
+                            out_prefix,
                             dl,
                             cfg.vocab_size,
                             d,
@@ -5275,11 +5541,31 @@ pub const DFlash2MetalSession = struct {
                         BufferSlice.at(&self.normed_buf, noise_off),
                         noise_f16_slice,
                         lm_h,
-                        BufferSlice.whole(logits_b),
+                        out_prefix,
                         dl,
-                        cfg.vocab_size,
+                        v_range.prefix,
                         d,
                     );
+                    if (v_range.tail_len > 0) {
+                        var tail_w = lm_h.*;
+                        tail_w.i8.weights_offset += @as(u64, @intCast(v_range.tail_start * d));
+                        tail_w.i8.scales_offset += @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32);
+                        tail_w.i8.rows = v_range.tail_len;
+                        tail_w.i8.owns_buffers = false;
+                        try gdn_metal.encodeLinearDispatch(
+                            self.photon_kernels,
+                            self.qwen38_kernels,
+                            self.int8_kernels,
+                            enc,
+                            BufferSlice.at(&self.normed_buf, noise_off),
+                            noise_f16_slice,
+                            &tail_w,
+                            out_tail,
+                            dl,
+                            v_range.tail_len,
+                            d,
+                        );
+                    }
                 }
             } else if (noise_f16_slice != null and lm_h.* == .i8 and !lm_h.i8.is_hint8 and lm_h.i8.scheme == .per_row) {
                 try self.int8_kernels.?.encodeMatmulNaxPerRowF16(
@@ -5288,11 +5574,26 @@ pub const DFlash2MetalSession = struct {
                     lm_h.i8.weightsSlice(),
                     lm_h.i8.scalesSlice(),
                     null,
-                    BufferSlice.whole(logits_b),
+                    out_prefix,
                     dl,
-                    cfg.vocab_size,
+                    v_range.prefix,
                     d,
                 );
+                if (v_range.tail_len > 0) {
+                    const w_tail = BufferSlice.at(&lm_h.i8.weights, lm_h.i8.weights_offset + @as(u64, @intCast(v_range.tail_start * d)));
+                    const s_tail = BufferSlice.at(&lm_h.i8.scales, lm_h.i8.scales_offset + @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32));
+                    try self.int8_kernels.?.encodeMatmulNaxPerRowF16(
+                        enc,
+                        noise_f16_slice.?,
+                        w_tail,
+                        s_tail,
+                        null,
+                        out_tail,
+                        dl,
+                        v_range.tail_len,
+                        d,
+                    );
+                }
             } else {
                 try gdn_metal.encodeLinearDispatch(
                     self.photon_kernels,
@@ -5302,48 +5603,100 @@ pub const DFlash2MetalSession = struct {
                     BufferSlice.at(&self.normed_buf, noise_off),
                     noise_f16_slice,
                     lm_h,
-                    BufferSlice.whole(logits_b),
+                    out_prefix,
                     dl,
-                    cfg.vocab_size,
+                    v_range.prefix,
                     d,
                 );
+                if (v_range.tail_len > 0) {
+                    switch (lm_h.*) {
+                        .f32 => |*buf| try self.photon_kernels.encodeLinear(
+                            enc,
+                            BufferSlice.at(&self.normed_buf, noise_off),
+                            BufferSlice.at(buf, @as(u64, @intCast(v_range.tail_start * d)) * @sizeOf(f32)),
+                            null,
+                            out_tail,
+                            dl,
+                            v_range.tail_len,
+                            d,
+                        ),
+                        .i8 => {
+                            var tail_w = lm_h.*;
+                            tail_w.i8.weights_offset += @as(u64, @intCast(v_range.tail_start * d));
+                            tail_w.i8.scales_offset += @as(u64, @intCast(v_range.tail_start)) * @sizeOf(f32);
+                            tail_w.i8.rows = v_range.tail_len;
+                            tail_w.i8.owns_buffers = false;
+                            try gdn_metal.encodeLinearDispatch(
+                                self.photon_kernels,
+                                self.qwen38_kernels,
+                                self.int8_kernels,
+                                enc,
+                                BufferSlice.at(&self.normed_buf, noise_off),
+                                noise_f16_slice,
+                                &tail_w,
+                                out_tail,
+                                dl,
+                                v_range.tail_len,
+                                d,
+                            );
+                        },
+                    }
+                }
             }
         } else switch (target_shared.embed_tokens) {
-            .f32 => |emb| try self.photon_kernels.encodeLinear(
-                enc,
-                BufferSlice.at(&self.normed_buf, noise_off),
-                emb,
-                null,
-                BufferSlice.whole(logits_b),
-                dl,
-                cfg.vocab_size,
-                d,
-            ),
+            .f32 => |emb| {
+                try self.photon_kernels.encodeLinear(
+                    enc,
+                    BufferSlice.at(&self.normed_buf, noise_off),
+                    emb,
+                    null,
+                    out_prefix,
+                    dl,
+                    v_range.prefix,
+                    d,
+                );
+                if (v_range.tail_len > 0) {
+                    try self.photon_kernels.encodeLinear(
+                        enc,
+                        BufferSlice.at(&self.normed_buf, noise_off),
+                        BufferSlice.at(emb.buffer, emb.offset + @as(u64, @intCast(v_range.tail_start * d)) * @sizeOf(f32)),
+                        null,
+                        out_tail,
+                        dl,
+                        v_range.tail_len,
+                        d,
+                    );
+                }
+            },
             .f16, .affine_u8_g64 => return error.InvalidConfig,
         }
         enc.memoryBarrier();
 
-        if (cfg.vocab_size >= 4096 and cfg.selector_top_k <= 32) {
-            try self.dflash2_kernels.encodeTopKSplitV(
+        if (v_range.prefix >= 4096 and cfg.selector_top_k <= 32) {
+            try self.dflash2_kernels.encodeTopKSplitVWithTail(
                 enc,
-                BufferSlice.whole(logits_b),
+                out_prefix,
                 BufferSlice.whole(&self.topk_part_ids_buf),
                 BufferSlice.whole(&self.topk_part_vals_buf),
                 BufferSlice.whole(&self.topk_ids_buf),
                 BufferSlice.whole(&self.topk_vals_buf),
                 dl,
-                cfg.vocab_size,
+                v_range.prefix,
                 cfg.selector_top_k,
+                v_range.tail_len,
+                v_range.tail_start,
             );
         } else {
-            try self.dflash2_kernels.encodeTopK(
+            try self.dflash2_kernels.encodeTopKWithTail(
                 enc,
-                BufferSlice.whole(logits_b),
+                out_prefix,
                 BufferSlice.whole(&self.topk_ids_buf),
                 BufferSlice.whole(&self.topk_vals_buf),
                 dl,
-                cfg.vocab_size,
+                v_range.prefix,
                 cfg.selector_top_k,
+                v_range.tail_len,
+                v_range.tail_start,
             );
         }
     }
@@ -5674,3 +6027,54 @@ pub const SuffixThenDFlash2 = struct {
         }
     }
 };
+
+test "AdaptiveDraftVocabController tiers, special-token tail, and prompt-tail seeding" {
+    const specials = [_]u32{ 248_044, 248_046, 248_070 };
+    var ctrl = AdaptiveDraftVocabController.init(248_320, &specials);
+    try std.testing.expectEqual(@as(usize, 65_536), ctrl.compact_prefix);
+    try std.testing.expectEqual(@as(usize, 131_072), ctrl.medium_prefix);
+    try std.testing.expectEqual(@as(usize, 247_808), ctrl.tail_start);
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.compact, ctrl.tier);
+
+    // Chat prompt ending in <|im_end|>\n<|im_start|>assistant\n<think> stays compact.
+    const chat_en = [_]u32{ 120, 450, 9000, 65535, 248_046, 198, 248_045, 512, 198, 248_068 };
+    ctrl.observePromptTail(&chat_en);
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.compact, ctrl.tier);
+    const w0 = ctrl.currentWindow();
+    try std.testing.expectEqual(@as(usize, 65_536), w0.prefix_len);
+    try std.testing.expectEqual(@as(usize, 247_808), w0.tail_start);
+
+    // Token in [65536, 131072) escalates immediately to medium, not full.
+    ctrl.observeToken(82_000);
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.medium, ctrl.tier);
+    try std.testing.expectEqual(@as(usize, 131_072), ctrl.currentWindow().prefix_len);
+
+    // Clean streak (including </think> special token) shrinks back to compact.
+    for (0..AdaptiveDraftVocabController.SHRINK_STREAK - 1) |i| {
+        ctrl.observeToken(if (i == 5) 248_069 else @intCast(100 + i));
+        try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.medium, ctrl.tier);
+    }
+    ctrl.observeToken(42);
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.compact, ctrl.tier);
+
+    // CJK/rare token in [131072, 247808) escalates immediately to full.
+    ctrl.observeToken(185_000);
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.full, ctrl.tier);
+    try std.testing.expectEqual(@as(usize, 0), ctrl.currentWindow().prefix_len);
+
+    // Full steps down cleanly through medium -> compact after clean streaks.
+    for (0..AdaptiveDraftVocabController.SHRINK_STREAK) |i| {
+        ctrl.observeToken(@intCast(500 + i));
+    }
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.medium, ctrl.tier);
+    for (0..AdaptiveDraftVocabController.SHRINK_STREAK) |i| {
+        ctrl.observeToken(@intCast(600 + i));
+    }
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.compact, ctrl.tier);
+
+    // Small vocab stays full (disabled).
+    var small = AdaptiveDraftVocabController.init(32_000, &.{});
+    try std.testing.expectEqual(AdaptiveDraftVocabController.Tier.full, small.tier);
+    small.observeToken(10);
+    try std.testing.expectEqual(@as(usize, 0), small.currentWindow().prefix_len);
+}
