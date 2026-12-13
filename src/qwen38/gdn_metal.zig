@@ -70,6 +70,42 @@ pub const PartialRopeParams = extern struct {
     log_theta_lo: f32 = 0.0,
 };
 
+const FullQPrepParams = extern struct {
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    pos_offset: u32,
+    attn_output_gate: u32,
+    eps: f32,
+    rope_theta: f32,
+    yarn_factor: f32 = 1.0,
+    yarn_orig_max_pos: u32 = 262144,
+    yarn_beta_fast: f32 = 32.0,
+    yarn_beta_slow: f32 = 1.0,
+    log_theta_hi: f32 = 0.0,
+    log_theta_lo: f32 = 0.0,
+};
+
+const FullKvPrepParams = extern struct {
+    seq_len: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    pos_offset: u32,
+    rope_pos_offset: u32,
+    max_seq: u32,
+    eps: f32,
+    rope_theta: f32,
+    yarn_factor: f32 = 1.0,
+    yarn_orig_max_pos: u32 = 262144,
+    yarn_beta_fast: f32 = 32.0,
+    yarn_beta_slow: f32 = 1.0,
+    log_theta_hi: f32 = 0.0,
+    log_theta_lo: f32 = 0.0,
+    _pad: u32 = 0,
+};
+
 pub const PartialMropeParams = extern struct {
     seq_len: u32,
     n_heads: u32,
@@ -275,6 +311,121 @@ fn checkedU32(val: usize) MetalError!u32 {
 }
 
 /// Cached Metal 4 compute pipelines for Qwen3.8 / Qwen3.5 Gated DeltaNet & full attention ops.
+pub const TOPK_SPLITV_SPLITS: usize = 8;
+pub const TOPK_SPLITV_MAX_K: usize = 64;
+pub const MAX_GPU_PENALTY_BASE: usize = 8192;
+pub const MAX_GPU_PENALTY_DRAFT: usize = 256;
+
+pub const PenEntry = extern struct {
+    token_id: u32,
+    count_and_prompt: u32,
+};
+
+pub const DraftPenEntry = extern struct {
+    row: u32,
+    token_id: u32,
+    count_and_prompt: u32,
+    _pad: u32 = 0,
+};
+
+const ApplyPenaltiesParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    num_base: u32,
+    num_draft: u32,
+    rep_penalty: f32,
+    pres_penalty: f32,
+    freq_penalty: f32,
+    _pad: u32 = 0,
+};
+
+const TopKSplitVParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    top_k: u32,
+    num_splits: u32 = TOPK_SPLITV_SPLITS,
+};
+
+pub const VerifyPenaltySpec = struct {
+    base_entries: []const PenEntry,
+    draft_entries: []const DraftPenEntry,
+    rep_penalty: f32,
+    pres_penalty: f32,
+    freq_penalty: f32,
+};
+
+pub const VerifyTopKResult = struct {
+    ids: []const u32,
+    vals: []const f32,
+    flags: []const u32,
+    logits: []const f32,
+    top_k: usize,
+};
+
+pub const PostVerifyOp = union(enum) {
+    none,
+    argmax,
+    topk: struct {
+        top_k: usize,
+        apply_penalties: bool,
+        num_base_pen: usize,
+        num_draft_pen: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    },
+};
+
+pub const VerifyTopKBuffers = struct {
+    part_ids: Buffer,
+    part_vals: Buffer,
+    part_flags: Buffer,
+    out_ids: Buffer,
+    out_vals: Buffer,
+    out_flags: Buffer,
+    pen_base: Buffer,
+    pen_draft: Buffer,
+
+    pub fn init(device: *Device, m_cap: usize) MetalError!VerifyTopKBuffers {
+        var part_ids = try device.allocPrivate(m_cap * TOPK_SPLITV_SPLITS * TOPK_SPLITV_MAX_K * @sizeOf(u32));
+        errdefer part_ids.deinit();
+        var part_vals = try device.allocPrivate(m_cap * TOPK_SPLITV_SPLITS * TOPK_SPLITV_MAX_K * @sizeOf(f32));
+        errdefer part_vals.deinit();
+        var part_flags = try device.allocPrivate(m_cap * TOPK_SPLITV_SPLITS * @sizeOf(u32));
+        errdefer part_flags.deinit();
+        var out_ids = try device.allocShared(m_cap * TOPK_SPLITV_MAX_K * @sizeOf(u32));
+        errdefer out_ids.deinit();
+        var out_vals = try device.allocShared(m_cap * TOPK_SPLITV_MAX_K * @sizeOf(f32));
+        errdefer out_vals.deinit();
+        var out_flags = try device.allocShared(m_cap * @sizeOf(u32));
+        errdefer out_flags.deinit();
+        var pen_base = try device.allocShared(MAX_GPU_PENALTY_BASE * @sizeOf(PenEntry));
+        errdefer pen_base.deinit();
+        const pen_draft = try device.allocShared(MAX_GPU_PENALTY_DRAFT * @sizeOf(DraftPenEntry));
+        return .{
+            .part_ids = part_ids,
+            .part_vals = part_vals,
+            .part_flags = part_flags,
+            .out_ids = out_ids,
+            .out_vals = out_vals,
+            .out_flags = out_flags,
+            .pen_base = pen_base,
+            .pen_draft = pen_draft,
+        };
+    }
+
+    pub fn deinit(self: *VerifyTopKBuffers) void {
+        self.pen_draft.deinit();
+        self.pen_base.deinit();
+        self.out_flags.deinit();
+        self.out_vals.deinit();
+        self.out_ids.deinit();
+        self.part_flags.deinit();
+        self.part_vals.deinit();
+        self.part_ids.deinit();
+    }
+};
+
 pub const Qwen38KernelLib = struct {
     library: Library,
     gdn_conv1d_silu_f32: Pipeline,
@@ -285,10 +436,14 @@ pub const Qwen38KernelLib = struct {
     gdn_prefill_f32: Pipeline,
     gdn_prefill_wy_f32: Pipeline,
     gdn_prefill_wy_pingpong_f32: Pipeline,
+    gdn_verify_pingpong_hd128_f32: Pipeline,
     gdn_prefill_wy_f16out: Pipeline,
     gdn_replay_state_f32: Pipeline,
     gdn_replay_wy_hd128_f32: Pipeline,
+    gdn_replay_direct_hd128_f32: Pipeline,
     rope_partial_f32: Pipeline,
+    full_q_prep_f32: Pipeline,
+    full_kv_prep_i8: Pipeline,
     rope_partial_mrope_f32: Pipeline,
     rope_partial_chunked_prefix_f32: Pipeline,
     split_q_gate_f32: Pipeline,
@@ -305,6 +460,10 @@ pub const Qwen38KernelLib = struct {
     causal_sdpa_prefill_kvi8_hd256_f32: Pipeline,
     tap_hidden_copy_f32: Pipeline,
     copy_f32: Pipeline,
+    zero_f32: Pipeline,
+    apply_penalties_verify_f32: Pipeline,
+    topk_splitv_stage1_f32: Pipeline,
+    topk_splitv_stage2_f32: Pipeline,
     pack_i8_to_w8a8_b256: Pipeline,
     silu_mul_fwht_i8_b256: Pipeline,
     kv_write_f32: Pipeline,
@@ -355,6 +514,9 @@ pub const Qwen38KernelLib = struct {
         var gdn_prefill_wy_pingpong_f32 = try library.createPipeline("qwen38_gdn_prefill_wy_pingpong_f32");
         errdefer gdn_prefill_wy_pingpong_f32.deinit();
 
+        var gdn_verify_pingpong_hd128_f32 = try library.createPipeline("qwen38_gdn_verify_pingpong_hd128_f32");
+        errdefer gdn_verify_pingpong_hd128_f32.deinit();
+
         var gdn_prefill_wy_f16out = try library.createPipeline("qwen38_gdn_prefill_wy_f16out");
         errdefer gdn_prefill_wy_f16out.deinit();
 
@@ -364,8 +526,17 @@ pub const Qwen38KernelLib = struct {
         var gdn_replay_wy_hd128_f32 = try library.createPipeline("qwen38_gdn_replay_wy_hd128_f32");
         errdefer gdn_replay_wy_hd128_f32.deinit();
 
+        var gdn_replay_direct_hd128_f32 = try library.createPipeline("qwen38_gdn_replay_direct_hd128_f32");
+        errdefer gdn_replay_direct_hd128_f32.deinit();
+
         var rope_partial_f32 = try library.createPipeline("qwen38_rope_partial_f32");
         errdefer rope_partial_f32.deinit();
+
+        var full_q_prep_f32 = try library.createPipeline("qwen38_full_q_prep_f32");
+        errdefer full_q_prep_f32.deinit();
+
+        var full_kv_prep_i8 = try library.createPipeline("qwen38_full_kv_prep_i8");
+        errdefer full_kv_prep_i8.deinit();
 
         var rope_partial_mrope_f32 = try library.createPipeline("qwen38_rope_partial_mrope_f32");
         errdefer rope_partial_mrope_f32.deinit();
@@ -414,6 +585,18 @@ pub const Qwen38KernelLib = struct {
 
         var copy_f32 = try library.createPipeline("qwen38_copy_f32");
         errdefer copy_f32.deinit();
+
+        var zero_f32 = try library.createPipeline("qwen38_zero_f32");
+        errdefer zero_f32.deinit();
+
+        var apply_penalties_verify_f32 = try library.createPipeline("qwen38_apply_penalties_verify_f32");
+        errdefer apply_penalties_verify_f32.deinit();
+
+        var topk_splitv_stage1_f32 = try library.createPipeline("qwen38_topk_splitv_stage1_f32");
+        errdefer topk_splitv_stage1_f32.deinit();
+
+        var topk_splitv_stage2_f32 = try library.createPipeline("qwen38_topk_splitv_stage2_f32");
+        errdefer topk_splitv_stage2_f32.deinit();
 
         var pack_i8_to_w8a8_b256 = try library.createPipeline("qwen38_pack_i8_to_w8a8_b256");
         errdefer pack_i8_to_w8a8_b256.deinit();
@@ -476,10 +659,14 @@ pub const Qwen38KernelLib = struct {
             .gdn_prefill_f32 = gdn_prefill_f32,
             .gdn_prefill_wy_f32 = gdn_prefill_wy_f32,
             .gdn_prefill_wy_pingpong_f32 = gdn_prefill_wy_pingpong_f32,
+            .gdn_verify_pingpong_hd128_f32 = gdn_verify_pingpong_hd128_f32,
             .gdn_prefill_wy_f16out = gdn_prefill_wy_f16out,
             .gdn_replay_state_f32 = gdn_replay_state_f32,
             .gdn_replay_wy_hd128_f32 = gdn_replay_wy_hd128_f32,
+            .gdn_replay_direct_hd128_f32 = gdn_replay_direct_hd128_f32,
             .rope_partial_f32 = rope_partial_f32,
+            .full_q_prep_f32 = full_q_prep_f32,
+            .full_kv_prep_i8 = full_kv_prep_i8,
             .rope_partial_mrope_f32 = rope_partial_mrope_f32,
             .rope_partial_chunked_prefix_f32 = rope_partial_chunked_prefix_f32,
             .split_q_gate_f32 = split_q_gate_f32,
@@ -496,6 +683,10 @@ pub const Qwen38KernelLib = struct {
             .causal_sdpa_prefill_kvi8_hd256_f32 = causal_sdpa_prefill_kvi8_hd256_f32,
             .tap_hidden_copy_f32 = tap_hidden_copy_f32,
             .copy_f32 = copy_f32,
+            .zero_f32 = zero_f32,
+            .apply_penalties_verify_f32 = apply_penalties_verify_f32,
+            .topk_splitv_stage1_f32 = topk_splitv_stage1_f32,
+            .topk_splitv_stage2_f32 = topk_splitv_stage2_f32,
             .pack_i8_to_w8a8_b256 = pack_i8_to_w8a8_b256,
             .silu_mul_fwht_i8_b256 = silu_mul_fwht_i8_b256,
             .kv_write_f32 = kv_write_f32,
@@ -534,6 +725,10 @@ pub const Qwen38KernelLib = struct {
         self.kv_write_f32.deinit();
         self.silu_mul_fwht_i8_b256.deinit();
         self.pack_i8_to_w8a8_b256.deinit();
+        self.topk_splitv_stage2_f32.deinit();
+        self.topk_splitv_stage1_f32.deinit();
+        self.apply_penalties_verify_f32.deinit();
+        self.zero_f32.deinit();
         self.copy_f32.deinit();
         self.tap_hidden_copy_f32.deinit();
         self.causal_sdpa_prefill_kvi8_hd256_f32.deinit();
@@ -550,10 +745,14 @@ pub const Qwen38KernelLib = struct {
         self.split_q_gate_f32.deinit();
         self.rope_partial_chunked_prefix_f32.deinit();
         self.rope_partial_mrope_f32.deinit();
+        self.full_kv_prep_i8.deinit();
+        self.full_q_prep_f32.deinit();
         self.rope_partial_f32.deinit();
+        self.gdn_replay_direct_hd128_f32.deinit();
         self.gdn_replay_wy_hd128_f32.deinit();
         self.gdn_replay_state_f32.deinit();
         self.gdn_prefill_wy_f16out.deinit();
+        self.gdn_verify_pingpong_hd128_f32.deinit();
         self.gdn_prefill_wy_pingpong_f32.deinit();
         self.gdn_prefill_wy_f32.deinit();
         self.gdn_prefill_f32.deinit();
@@ -655,10 +854,16 @@ pub const Qwen38KernelLib = struct {
             .norm_eps = norm_eps,
             .q_scale = q_scale,
         };
+        const use_fast_single_read = (seq_len <= 16 and key_head_dim == 128 and val_head_dim == 128);
+        const pipe: *const Pipeline = if (use_fast_single_read)
+            &self.gdn_verify_pingpong_hd128_f32
+        else
+            &self.gdn_prefill_wy_pingpong_f32;
+        const tg_threads: u64 = if (use_fast_single_read) 512 else 128;
         try enc.dispatchThreadgroups(
-            &self.gdn_prefill_wy_pingpong_f32,
+            pipe,
             .{ @intCast(num_v_heads), 1, 1 },
-            .{ 128, 1, 1 },
+            .{ tg_threads, 1, 1 },
             &.{
                 qkv_conv.binding(0),
                 z_in.binding(1),
@@ -752,22 +957,41 @@ pub const Qwen38KernelLib = struct {
             .gate_mode = gate_mode,
         };
         const use_hd128_fast = (seq_len == 1 and key_head_dim == 128 and val_head_dim == 128);
-        const use_hd128_smallm = (seq_len >= 2 and seq_len <= 8 and key_head_dim == 128 and val_head_dim == 128 and !use_wy_prefill);
+        if (seq_len >= 2 and seq_len <= 16 and key_head_dim == 128 and val_head_dim == 128) {
+            try enc.dispatchThreadgroups(
+                &self.gdn_verify_pingpong_hd128_f32,
+                .{ @intCast(num_v_heads), 1, 1 },
+                .{ 512, 1, 1 },
+                &.{
+                    qkv_conv.binding(0),
+                    z_in.binding(1),
+                    a_in.binding(2),
+                    b_in.binding(3),
+                    a_log.binding(4),
+                    dt_bias.binding(5),
+                    norm_w.binding(6),
+                    state.binding(7),
+                    state.binding(8),
+                    out.binding(9),
+                },
+                &.{BytesBinding.fromValue(GdnStepParams, &params, 10)},
+            );
+            return;
+        }
         const pipe: *const Pipeline = if (use_hd128_fast)
             &self.gdn_step_hd128_f32
-        else if (use_hd128_smallm)
-            &self.gdn_smallm_hd128_f32
         else if (seq_len == 1)
             &self.gdn_step_f32
         else if (use_wy_prefill and key_head_dim <= 128 and val_head_dim <= 128)
             &self.gdn_prefill_wy_f32
         else
             &self.gdn_prefill_f32;
+        const tg_threads: u64 = if (use_hd128_fast) 512 else 128;
 
         try enc.dispatchThreadgroups(
             pipe,
             .{ @intCast(num_v_heads), 1, 1 },
-            .{ 128, 1, 1 },
+            .{ tg_threads, 1, 1 },
             &.{
                 qkv_conv.binding(0),
                 z_in.binding(1),
@@ -839,6 +1063,109 @@ pub const Qwen38KernelLib = struct {
             .{ tg_x, tg_y, 1 },
             &.{data.binding(0)},
             &.{BytesBinding.fromValue(PartialRopeParams, &params, 1)},
+        );
+    }
+
+    pub fn encodeFullQPrep(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        q_src: BufferSlice,
+        q_norm_w: BufferSlice,
+        q_out: BufferSlice,
+        gate_out: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        attn_output_gate: bool,
+        eps: f32,
+        rope_theta: f32,
+        yarn_factor: f32,
+        yarn_orig_max_pos: usize,
+        yarn_beta_fast: f32,
+        yarn_beta_slow: f32,
+    ) MetalError!void {
+        if (seq_len == 0 or n_heads == 0) return;
+        const log_theta_f64: f64 = @log(@as(f64, rope_theta));
+        const log_theta_hi: f32 = @floatCast(log_theta_f64);
+        const log_theta_lo: f32 = @floatCast(log_theta_f64 - @as(f64, log_theta_hi));
+        const params = FullQPrepParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .attn_output_gate = if (attn_output_gate) 1 else 0,
+            .eps = eps,
+            .rope_theta = rope_theta,
+            .yarn_factor = yarn_factor,
+            .yarn_orig_max_pos = try checkedU32(yarn_orig_max_pos),
+            .yarn_beta_fast = yarn_beta_fast,
+            .yarn_beta_slow = yarn_beta_slow,
+            .log_theta_hi = log_theta_hi,
+            .log_theta_lo = log_theta_lo,
+        };
+        try enc.dispatchThreadgroups(
+            &self.full_q_prep_f32,
+            .{ @intCast(n_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ q_src.binding(0), q_norm_w.binding(1), q_out.binding(2), gate_out.binding(3) },
+            &.{BytesBinding.fromValue(FullQPrepParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeFullKvPrepI8(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_norm_w: BufferSlice,
+        k_fine: BufferSlice,
+        v_fine: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        rope_pos_offset: usize,
+        max_seq: usize,
+        eps: f32,
+        rope_theta: f32,
+        yarn_factor: f32,
+        yarn_orig_max_pos: usize,
+        yarn_beta_fast: f32,
+        yarn_beta_slow: f32,
+    ) MetalError!void {
+        if (seq_len == 0 or n_kv_heads == 0) return;
+        const log_theta_f64: f64 = @log(@as(f64, rope_theta));
+        const log_theta_hi: f32 = @floatCast(log_theta_f64);
+        const log_theta_lo: f32 = @floatCast(log_theta_f64 - @as(f64, log_theta_hi));
+        const params = FullKvPrepParams{
+            .seq_len = try checkedU32(seq_len),
+            .n_kv_heads = try checkedU32(n_kv_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .rope_pos_offset = try checkedU32(rope_pos_offset),
+            .max_seq = try checkedU32(max_seq),
+            .eps = eps,
+            .rope_theta = rope_theta,
+            .yarn_factor = yarn_factor,
+            .yarn_orig_max_pos = try checkedU32(yarn_orig_max_pos),
+            .yarn_beta_fast = yarn_beta_fast,
+            .yarn_beta_slow = yarn_beta_slow,
+            .log_theta_hi = log_theta_hi,
+            .log_theta_lo = log_theta_lo,
+        };
+        try enc.dispatchThreadgroups(
+            &self.full_kv_prep_i8,
+            .{ @intCast(n_kv_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{ k_in.binding(0), v_in.binding(1), k_norm_w.binding(2), k_fine.binding(3), v_fine.binding(4), k_scales.binding(5), v_scales.binding(6) },
+            &.{BytesBinding.fromValue(FullKvPrepParams, &params, 7)},
         );
     }
 
@@ -1031,6 +1358,23 @@ pub const Qwen38KernelLib = struct {
             .norm_eps = norm_eps,
             .q_scale = 1.0,
         };
+        if (key_head_dim == 128 and val_head_dim == 128 and seq_len <= 8) {
+            try enc.dispatchThreadgroups(
+                &self.gdn_replay_direct_hd128_f32,
+                .{ 4, @intCast(num_v_heads), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    qkv_conv.binding(0),
+                    a_in.binding(1),
+                    b_in.binding(2),
+                    a_log.binding(3),
+                    dt_bias.binding(4),
+                    state.binding(5),
+                },
+                &.{BytesBinding.fromValue(GdnStepParams, &params, 6)},
+            );
+            return;
+        }
         const pipe: *const Pipeline = if (key_head_dim == 128 and val_head_dim == 128)
             &self.gdn_replay_wy_hd128_f32
         else
@@ -1460,6 +1804,106 @@ pub const Qwen38KernelLib = struct {
             .{ tg_x, 1, 1 },
             &.{ src.binding(0), dst.binding(1) },
             &.{BytesBinding.fromValue(GateElemParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeZeroF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        dst: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const count_u32: u32 = try checkedU32(count);
+        const vec_count: usize = (count + 3) / 4;
+        const max_tg: u64 = @min(@as(u64, 256), self.zero_f32.max_total_threads_per_threadgroup);
+        const tg_x: u64 = @min(@as(u64, @intCast(vec_count)), max_tg);
+        try enc.dispatchThreads(
+            &self.zero_f32,
+            .{ @intCast(vec_count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{dst.binding(0)},
+            &.{BytesBinding.fromValue(u32, &count_u32, 1)},
+        );
+    }
+
+    pub fn encodeApplyPenaltiesVerifyF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        base_entries: BufferSlice,
+        draft_entries: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        num_base: usize,
+        num_draft: usize,
+        rep_penalty: f32,
+        pres_penalty: f32,
+        freq_penalty: f32,
+    ) MetalError!void {
+        const work = @max(num_base * m, num_draft);
+        if (work == 0 or m == 0) return;
+        const params = ApplyPenaltiesParams{
+            .m = try checkedU32(m),
+            .vocab_size = try checkedU32(vocab_size),
+            .num_base = try checkedU32(num_base),
+            .num_draft = try checkedU32(num_draft),
+            .rep_penalty = rep_penalty,
+            .pres_penalty = pres_penalty,
+            .freq_penalty = freq_penalty,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(work)), 256);
+        try enc.dispatchThreads(
+            &self.apply_penalties_verify_f32,
+            .{ @intCast(work), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ logits.binding(0), base_entries.binding(1), draft_entries.binding(2) },
+            &.{BytesBinding.fromValue(ApplyPenaltiesParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeTopkSplitVF32(
+        self: *const Qwen38KernelLib,
+        enc: *ComputeEncoder,
+        logits: BufferSlice,
+        part_ids: BufferSlice,
+        part_vals: BufferSlice,
+        part_flags: BufferSlice,
+        out_ids: BufferSlice,
+        out_vals: BufferSlice,
+        out_flags: BufferSlice,
+        m: usize,
+        vocab_size: usize,
+        top_k: usize,
+    ) MetalError!void {
+        if (m == 0 or top_k == 0 or top_k > TOPK_SPLITV_MAX_K) return error.InvalidThreadgroupSize;
+        const params = TopKSplitVParams{
+            .m = try checkedU32(m),
+            .vocab_size = try checkedU32(vocab_size),
+            .top_k = try checkedU32(top_k),
+            .num_splits = @intCast(TOPK_SPLITV_SPLITS),
+        };
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage1_f32,
+            .{ @intCast(TOPK_SPLITV_SPLITS), @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{ logits.binding(0), part_ids.binding(1), part_vals.binding(2), part_flags.binding(3) },
+            &.{BytesBinding.fromValue(TopKSplitVParams, &params, 4)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.topk_splitv_stage2_f32,
+            .{ 1, @intCast(m), 1 },
+            .{ 256, 1, 1 },
+            &.{
+                part_ids.binding(0),
+                part_vals.binding(1),
+                part_flags.binding(2),
+                out_ids.binding(3),
+                out_vals.binding(4),
+                out_flags.binding(5),
+            },
+            &.{BytesBinding.fromValue(TopKSplitVParams, &params, 6)},
         );
     }
 
@@ -3333,36 +3777,114 @@ pub const MtpMetalWeights = struct {
 // Vanilla Qwen3.5 / Qwen3.8 Metal Session (O(1) GDN + Full Growing KV Cache)
 // ============================================================================
 
-pub const MetalGdnLayerState = struct {
-    conv_state: Buffer, // [conv_dim, conv_k] FP32
-    ssm_state: Buffer, // [H_v, d_k, d_v] FP32
+/// Contiguous GPU-private pool holding all linear-attention layers' `conv_state` and `ssm_state`.
+/// Enables 2-blit prefix checkpoint save/restore, O(1) ping-pong swaps, and GPU-private caching.
+pub const GdnStatePool = struct {
+    num_lin_layers: usize,
+    conv_stride_bytes: usize,
+    ssm_stride_bytes: usize,
+    conv_bytes: usize,
+    ssm_bytes: usize,
+    conv_buf: ?Buffer = null,
+    ssm_buf: ?Buffer = null,
 
-    pub fn init(device: *Device, cfg: *const Qwen38Config) MetalError!MetalGdnLayerState {
+    pub fn init(device: *Device, cfg: *const Qwen38Config) MetalError!GdnStatePool {
+        var num_lin: usize = 0;
+        for (cfg.layer_types) |lt| {
+            if (lt == .linear_attention) num_lin += 1;
+        }
         const conv_bytes = cfg.convDim() * cfg.linear_conv_kernel_dim * @sizeOf(f32);
         const ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32);
-        var conv_state = try device.allocShared(conv_bytes);
-        errdefer conv_state.deinit();
-        @memset(try conv_state.asBytesMut(), 0);
-
-        var ssm_state = try device.allocShared(ssm_bytes);
-        errdefer ssm_state.deinit();
-        @memset(try ssm_state.asBytesMut(), 0);
-
-        return .{ .conv_state = conv_state, .ssm_state = ssm_state };
+        const conv_stride = std.mem.alignForward(usize, conv_bytes, 256);
+        const ssm_stride = std.mem.alignForward(usize, ssm_bytes, 256);
+        if (num_lin == 0) {
+            return .{
+                .num_lin_layers = 0,
+                .conv_stride_bytes = conv_stride,
+                .ssm_stride_bytes = ssm_stride,
+                .conv_bytes = conv_bytes,
+                .ssm_bytes = ssm_bytes,
+            };
+        }
+        var conv_buf = try device.allocPrivate(num_lin * conv_stride);
+        errdefer conv_buf.deinit();
+        const ssm_buf = try device.allocPrivate(num_lin * ssm_stride);
+        return .{
+            .num_lin_layers = num_lin,
+            .conv_stride_bytes = conv_stride,
+            .ssm_stride_bytes = ssm_stride,
+            .conv_bytes = conv_bytes,
+            .ssm_bytes = ssm_bytes,
+            .conv_buf = conv_buf,
+            .ssm_buf = ssm_buf,
+        };
     }
 
-    pub fn deinit(self: *MetalGdnLayerState) void {
-        self.ssm_state.deinit();
-        self.conv_state.deinit();
+    pub fn deinit(self: *GdnStatePool) void {
+        if (self.ssm_buf) |*b| b.deinit();
+        if (self.conv_buf) |*b| b.deinit();
+        self.ssm_buf = null;
+        self.conv_buf = null;
     }
 
-    pub fn reset(self: *MetalGdnLayerState) void {
-        @memset(self.conv_state.asBytesMut() catch unreachable, 0);
-        @memset(self.ssm_state.asBytesMut() catch unreachable, 0);
+    pub fn convSlice(self: *const GdnStatePool, lin_idx: usize) BufferSlice {
+        return BufferSlice.at(&self.conv_buf.?, @intCast(lin_idx * self.conv_stride_bytes));
     }
+
+    pub fn ssmSlice(self: *const GdnStatePool, lin_idx: usize) BufferSlice {
+        return BufferSlice.at(&self.ssm_buf.?, @intCast(lin_idx * self.ssm_stride_bytes));
+    }
+
+    pub fn byteLen(self: *const GdnStatePool) usize {
+        var total: u64 = 0;
+        if (self.conv_buf) |*b| total += b.logical_bytes;
+        if (self.ssm_buf) |*b| total += b.logical_bytes;
+        return @intCast(total);
+    }
+
+    pub fn encodeZero(self: *const GdnStatePool, enc: *ComputeEncoder, qwen38_kernels: *const Qwen38KernelLib) MetalError!void {
+        if (self.num_lin_layers == 0) return;
+        if (self.conv_buf) |*b| {
+            try qwen38_kernels.encodeZeroF32(enc, BufferSlice.whole(b), @intCast(b.logical_bytes / @sizeOf(f32)));
+        }
+        if (self.ssm_buf) |*b| {
+            try qwen38_kernels.encodeZeroF32(enc, BufferSlice.whole(b), @intCast(b.logical_bytes / @sizeOf(f32)));
+        }
+    }
+
+    pub fn encodeCopyTo(self: *const GdnStatePool, blit: *metal.BlitEncoder, dst: *const GdnStatePool) MetalError!void {
+        if (self.num_lin_layers == 0) return;
+        const sc = &(self.conv_buf orelse return);
+        const dc = &(dst.conv_buf orelse return);
+        const ss = &(self.ssm_buf orelse return);
+        const ds = &(dst.ssm_buf orelse return);
+        try blit.copy(sc, 0, dc, 0, sc.logical_bytes);
+        try blit.copy(ss, 0, ds, 0, ss.logical_bytes);
+    }
+
+    pub fn swapWith(self: *GdnStatePool, other: *GdnStatePool) void {
+        std.mem.swap(?Buffer, &self.conv_buf, &other.conv_buf);
+        std.mem.swap(?Buffer, &self.ssm_buf, &other.ssm_buf);
+    }
+};
+
+pub const MetalGdnLayerState = struct {
+    lin_idx: usize,
+    conv_bytes: usize,
+    ssm_bytes: usize,
+
+    pub fn initIndexed(lin_idx: usize, cfg: *const Qwen38Config) MetalGdnLayerState {
+        return .{
+            .lin_idx = lin_idx,
+            .conv_bytes = cfg.convDim() * cfg.linear_conv_kernel_dim * @sizeOf(f32),
+            .ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32),
+        };
+    }
+
+    pub fn deinit(_: *MetalGdnLayerState) void {}
 
     pub fn byteLen(self: *const MetalGdnLayerState) usize {
-        return @intCast(self.conv_state.logical_bytes + self.ssm_state.logical_bytes);
+        return self.conv_bytes + self.ssm_bytes;
     }
 };
 
@@ -3577,8 +4099,7 @@ pub const GdnVerifySnapshot = struct {
     num_lin_layers: usize,
     max_verify_m: usize,
     layer_to_lin_idx: []?usize,
-    conv_states: []Buffer,
-    ssm_states: []Buffer,
+    pool: GdnStatePool,
     saved_qkv: []Buffer,
     saved_a: []Buffer,
     saved_b: []Buffer,
@@ -3608,10 +4129,9 @@ pub const GdnVerifySnapshot = struct {
             }
         }
 
-        const conv_states = try allocator.alloc(Buffer, num_lin);
-        errdefer allocator.free(conv_states);
-        const ssm_states = try allocator.alloc(Buffer, num_lin);
-        errdefer allocator.free(ssm_states);
+        var pool = try GdnStatePool.init(device, cfg);
+        errdefer pool.deinit();
+
         const saved_qkv = try allocator.alloc(Buffer, num_lin);
         errdefer allocator.free(saved_qkv);
         const saved_a = try allocator.alloc(Buffer, num_lin);
@@ -3619,8 +4139,6 @@ pub const GdnVerifySnapshot = struct {
         const saved_b = try allocator.alloc(Buffer, num_lin);
         errdefer allocator.free(saved_b);
 
-        const conv_bytes = cfg.convDim() * cfg.linear_conv_kernel_dim * @sizeOf(f32);
-        const ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32);
         const qkv_bytes = m_cap * cfg.convDim() * @sizeOf(f32);
         const replay_stride = std.mem.alignForward(usize, qkv_bytes, 256);
         const ab_bytes = m_cap * cfg.linear_num_value_heads * @sizeOf(f32);
@@ -3637,16 +4155,10 @@ pub const GdnVerifySnapshot = struct {
                 saved_b[i].deinit();
                 saved_a[i].deinit();
                 saved_qkv[i].deinit();
-                ssm_states[i].deinit();
-                conv_states[i].deinit();
             }
         }
 
         for (0..num_lin) |i| {
-            conv_states[i] = try device.allocShared(conv_bytes);
-            errdefer conv_states[i].deinit();
-            ssm_states[i] = try device.allocShared(ssm_bytes);
-            errdefer ssm_states[i].deinit();
             saved_qkv[i] = try device.allocPrivate(qkv_bytes);
             errdefer saved_qkv[i].deinit();
             saved_a[i] = try device.allocPrivate(ab_bytes);
@@ -3660,8 +4172,7 @@ pub const GdnVerifySnapshot = struct {
             .num_lin_layers = num_lin,
             .max_verify_m = m_cap,
             .layer_to_lin_idx = layer_to_lin_idx,
-            .conv_states = conv_states,
-            .ssm_states = ssm_states,
+            .pool = pool,
             .saved_qkv = saved_qkv,
             .saved_a = saved_a,
             .saved_b = saved_b,
@@ -3676,23 +4187,18 @@ pub const GdnVerifySnapshot = struct {
             self.saved_b[i].deinit();
             self.saved_a[i].deinit();
             self.saved_qkv[i].deinit();
-            self.ssm_states[i].deinit();
-            self.conv_states[i].deinit();
         }
         self.allocator.free(self.saved_b);
         self.allocator.free(self.saved_a);
         self.allocator.free(self.saved_qkv);
-        self.allocator.free(self.ssm_states);
-        self.allocator.free(self.conv_states);
+        self.pool.deinit();
         self.allocator.free(self.layer_to_lin_idx);
     }
 
     pub fn byteLen(self: *const GdnVerifySnapshot) usize {
-        var total: u64 = 0;
+        var total: u64 = @intCast(self.pool.byteLen());
         for (0..self.num_lin_layers) |i| {
-            total += self.conv_states[i].logical_bytes +
-                self.ssm_states[i].logical_bytes +
-                self.saved_qkv[i].logical_bytes +
+            total += self.saved_qkv[i].logical_bytes +
                 self.saved_a[i].logical_bytes +
                 self.saved_b[i].logical_bytes;
         }
@@ -3700,18 +4206,24 @@ pub const GdnVerifySnapshot = struct {
         return @intCast(total);
     }
 
+    pub fn encodeCaptureBlitsInto(
+        self: *const GdnVerifySnapshot,
+        blit: *metal.BlitEncoder,
+        src_pool: *const GdnStatePool,
+    ) MetalError!void {
+        try src_pool.encodeCopyTo(blit, &self.pool);
+    }
+
     pub fn encodeCaptureBlits(
         self: *const GdnVerifySnapshot,
         cmd: *metal.CommandBuffer,
-        gdn_states: anytype,
+        src_pool: *const GdnStatePool,
     ) MetalError!void {
-        for (gdn_states, 0..) |*ls, li| {
-            if (self.layer_to_lin_idx[li]) |k| {
-                const st = &ls.linear_attention;
-                try cmd.encodeBlitCopy(&st.conv_state, 0, &self.conv_states[k], 0, st.conv_state.logical_bytes);
-                try cmd.encodeBlitCopy(&st.ssm_state, 0, &self.ssm_states[k], 0, st.ssm_state.logical_bytes);
-            }
-        }
+        if (self.num_lin_layers == 0) return;
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try self.encodeCaptureBlitsInto(&blit, src_pool);
+        blit.end();
     }
 
     pub fn restoreAndReplay(
@@ -3719,7 +4231,7 @@ pub const GdnVerifySnapshot = struct {
         device: *Device,
         qwen38_kernels: *const Qwen38KernelLib,
         weights: *const Qwen38MetalWeights,
-        gdn_states: anytype,
+        dst_pool: *const GdnStatePool,
         tmp_qkv_conv: *const Buffer,
         accepted_count: usize,
     ) MetalError!void {
@@ -3730,12 +4242,11 @@ pub const GdnVerifySnapshot = struct {
         var cmd = try device.beginCommandBuffer();
         defer cmd.deinit();
 
-        for (gdn_states, 0..) |*ls, li| {
-            if (self.layer_to_lin_idx[li]) |k| {
-                const st = &ls.linear_attention;
-                try cmd.encodeBlitCopy(&self.conv_states[k], 0, &st.conv_state, 0, st.conv_state.logical_bytes);
-                try cmd.encodeBlitCopy(&self.ssm_states[k], 0, &st.ssm_state, 0, st.ssm_state.logical_bytes);
-            }
+        {
+            var blit = try cmd.beginBlitEncoder();
+            errdefer blit.end();
+            try self.pool.encodeCopyTo(&blit, dst_pool);
+            blit.end();
         }
 
         if (accepted_count > 0) {
@@ -3754,16 +4265,15 @@ pub const GdnVerifySnapshot = struct {
             const d_v = cfg.linear_value_head_dim;
 
             // Pass 1: dispatch ALL linear layers' conv1d+SiLU in parallel into per-layer slices.
-            for (gdn_states, 0..) |*ls, li| {
-                if (self.layer_to_lin_idx[li]) |k| {
-                    const st = &ls.linear_attention;
+            for (self.layer_to_lin_idx, 0..) |lin_opt, li| {
+                if (lin_opt) |k| {
                     const w = &weights.layers[li].linear_attention;
                     const dst_slice = BufferSlice.at(replay_buf, @as(u64, @intCast(k * self.replay_layer_stride_bytes)));
                     try qwen38_kernels.encodeGdnConv1dSilu(
                         &enc,
                         BufferSlice.whole(&self.saved_qkv[k]),
                         BufferSlice.whole(&w.conv1d),
-                        BufferSlice.whole(&st.conv_state),
+                        dst_pool.convSlice(k),
                         dst_slice,
                         accepted_count,
                         conv_dim,
@@ -3774,9 +4284,8 @@ pub const GdnVerifySnapshot = struct {
             // Single barrier across all linear layers before parallel state replay.
             enc.memoryBarrier();
             // Pass 2: dispatch ALL linear layers' GDN state-only replay in parallel.
-            for (gdn_states, 0..) |*ls, li| {
-                if (self.layer_to_lin_idx[li]) |k| {
-                    const st = &ls.linear_attention;
+            for (self.layer_to_lin_idx, 0..) |lin_opt, li| {
+                if (lin_opt) |k| {
                     const w = &weights.layers[li].linear_attention;
                     const src_slice = BufferSlice.at(replay_buf, @as(u64, @intCast(k * self.replay_layer_stride_bytes)));
                     try qwen38_kernels.encodeGdnReplayState(
@@ -3786,7 +4295,7 @@ pub const GdnVerifySnapshot = struct {
                         BufferSlice.whole(&self.saved_b[k]),
                         BufferSlice.whole(&w.a_log),
                         BufferSlice.whole(&w.dt_bias),
-                        BufferSlice.whole(&st.ssm_state),
+                        dst_pool.ssmSlice(k),
                         accepted_count,
                         hk,
                         hv,
@@ -3804,14 +4313,14 @@ pub const GdnVerifySnapshot = struct {
 
     /// Encodes deferred in-place state-only GDN commit replay (`accepted_count` tokens) directly
     /// into an active compute encoder without any blit copies or extra command buffer sync.
-    /// Used after ping-pong speculative verify where `st.conv_state` and `st.ssm_state` remain
-    /// untouched at `saved_pos` while `saved_qkv/a/b` hold the verified tokens' projections.
+    /// Used after ping-pong speculative verify where `dst_pool` remains untouched at `saved_pos`
+    /// while `saved_qkv/a/b` hold the verified tokens' projections.
     pub fn encodeReplayPendingInPlace(
         self: *const GdnVerifySnapshot,
         enc: *ComputeEncoder,
         qwen38_kernels: *const Qwen38KernelLib,
         weights: *const Qwen38MetalWeights,
-        gdn_states: anytype,
+        dst_pool: *const GdnStatePool,
         accepted_count: usize,
     ) MetalError!void {
         const cfg = &weights.config;
@@ -3826,16 +4335,15 @@ pub const GdnVerifySnapshot = struct {
         const d_k = cfg.linear_key_head_dim;
         const d_v = cfg.linear_value_head_dim;
 
-        for (gdn_states, 0..) |*ls, li| {
-            if (self.layer_to_lin_idx[li]) |k| {
-                const st = &ls.linear_attention;
+        for (self.layer_to_lin_idx, 0..) |lin_opt, li| {
+            if (lin_opt) |k| {
                 const w = &weights.layers[li].linear_attention;
                 const dst_slice = BufferSlice.at(replay_buf, @as(u64, @intCast(k * self.replay_layer_stride_bytes)));
                 try qwen38_kernels.encodeGdnConv1dSilu(
                     enc,
                     BufferSlice.whole(&self.saved_qkv[k]),
                     BufferSlice.whole(&w.conv1d),
-                    BufferSlice.whole(&st.conv_state),
+                    dst_pool.convSlice(k),
                     dst_slice,
                     accepted_count,
                     conv_dim,
@@ -3844,9 +4352,8 @@ pub const GdnVerifySnapshot = struct {
             }
         }
         enc.memoryBarrier();
-        for (gdn_states, 0..) |*ls, li| {
-            if (self.layer_to_lin_idx[li]) |k| {
-                const st = &ls.linear_attention;
+        for (self.layer_to_lin_idx, 0..) |lin_opt, li| {
+            if (lin_opt) |k| {
                 const w = &weights.layers[li].linear_attention;
                 const src_slice = BufferSlice.at(replay_buf, @as(u64, @intCast(k * self.replay_layer_stride_bytes)));
                 try qwen38_kernels.encodeGdnReplayState(
@@ -3856,7 +4363,7 @@ pub const GdnVerifySnapshot = struct {
                     BufferSlice.whole(&self.saved_b[k]),
                     BufferSlice.whole(&w.a_log),
                     BufferSlice.whole(&w.dt_bias),
-                    BufferSlice.whole(&st.ssm_state),
+                    dst_pool.ssmSlice(k),
                     accepted_count,
                     hk,
                     hv,
@@ -3872,13 +4379,11 @@ pub const GdnVerifySnapshot = struct {
 
 /// Persistent GPU-private prompt-boundary checkpoint of all Gated DeltaNet recurrent states
 /// (`conv_state` + `ssm_state`), isolated from `GdnVerifySnapshot` so speculative decode
-/// snapshots never overwrite the saved prompt boundary.
+/// snapshots never overwrite the saved prompt boundary. Backed by contiguous `.private` buffers
+/// so capture and restore run as 2 copies inside ONE `BlitEncoder` (instead of 96 separate encoders).
 pub const GdnPrefixCheckpoint = struct {
-    allocator: std.mem.Allocator,
     num_lin_layers: usize,
-    layer_to_lin_idx: []?usize,
-    conv_states: []Buffer,
-    ssm_states: []Buffer,
+    pool: GdnStatePool,
     saved_pos: usize = 0,
     valid: bool = false,
 
@@ -3887,87 +4392,56 @@ pub const GdnPrefixCheckpoint = struct {
         device: *Device,
         cfg: *const Qwen38Config,
     ) MetalRuntimeError!GdnPrefixCheckpoint {
-        const layer_to_lin_idx = try allocator.alloc(?usize, cfg.num_hidden_layers);
-        errdefer allocator.free(layer_to_lin_idx);
-
-        var num_lin: usize = 0;
-        for (cfg.layer_types, 0..) |lt, li| {
-            if (lt == .linear_attention) {
-                layer_to_lin_idx[li] = num_lin;
-                num_lin += 1;
-            } else {
-                layer_to_lin_idx[li] = null;
-            }
-        }
-
-        const conv_states = try allocator.alloc(Buffer, num_lin);
-        errdefer allocator.free(conv_states);
-        const ssm_states = try allocator.alloc(Buffer, num_lin);
-        errdefer allocator.free(ssm_states);
-
-        const conv_bytes = cfg.convDim() * cfg.linear_conv_kernel_dim * @sizeOf(f32);
-        const ssm_bytes = cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * @sizeOf(f32);
-
-        var built: usize = 0;
-        errdefer {
-            for (0..built) |i| {
-                ssm_states[i].deinit();
-                conv_states[i].deinit();
-            }
-        }
-
-        for (0..num_lin) |i| {
-            conv_states[i] = try device.allocPrivate(conv_bytes);
-            errdefer conv_states[i].deinit();
-            ssm_states[i] = try device.allocPrivate(ssm_bytes);
-            built += 1;
-        }
-
+        _ = allocator;
+        const pool = try GdnStatePool.init(device, cfg);
         return .{
-            .allocator = allocator,
-            .num_lin_layers = num_lin,
-            .layer_to_lin_idx = layer_to_lin_idx,
-            .conv_states = conv_states,
-            .ssm_states = ssm_states,
+            .num_lin_layers = pool.num_lin_layers,
+            .pool = pool,
         };
     }
 
     pub fn deinit(self: *GdnPrefixCheckpoint) void {
-        for (0..self.num_lin_layers) |i| {
-            self.ssm_states[i].deinit();
-            self.conv_states[i].deinit();
-        }
-        self.allocator.free(self.ssm_states);
-        self.allocator.free(self.conv_states);
-        self.allocator.free(self.layer_to_lin_idx);
+        self.pool.deinit();
+    }
+
+    pub fn encodeCaptureBlitsInto(
+        self: *const GdnPrefixCheckpoint,
+        blit: *metal.BlitEncoder,
+        src_pool: *const GdnStatePool,
+    ) MetalError!void {
+        try src_pool.encodeCopyTo(blit, &self.pool);
+    }
+
+    pub fn encodeRestoreBlitsInto(
+        self: *const GdnPrefixCheckpoint,
+        blit: *metal.BlitEncoder,
+        dst_pool: *const GdnStatePool,
+    ) MetalError!void {
+        try self.pool.encodeCopyTo(blit, dst_pool);
     }
 
     pub fn encodeCaptureBlits(
         self: *const GdnPrefixCheckpoint,
         cmd: *metal.CommandBuffer,
-        gdn_states: anytype,
+        src_pool: *const GdnStatePool,
     ) MetalError!void {
-        for (gdn_states, 0..) |*ls, li| {
-            if (self.layer_to_lin_idx[li]) |k| {
-                const st = &ls.linear_attention;
-                try cmd.encodeBlitCopy(&st.conv_state, 0, &self.conv_states[k], 0, st.conv_state.logical_bytes);
-                try cmd.encodeBlitCopy(&st.ssm_state, 0, &self.ssm_states[k], 0, st.ssm_state.logical_bytes);
-            }
-        }
+        if (self.num_lin_layers == 0) return;
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try self.encodeCaptureBlitsInto(&blit, src_pool);
+        blit.end();
     }
 
     pub fn encodeRestoreBlits(
         self: *const GdnPrefixCheckpoint,
         cmd: *metal.CommandBuffer,
-        gdn_states: anytype,
+        dst_pool: *const GdnStatePool,
     ) MetalError!void {
-        for (gdn_states, 0..) |*ls, li| {
-            if (self.layer_to_lin_idx[li]) |k| {
-                const st = &ls.linear_attention;
-                try cmd.encodeBlitCopy(&self.conv_states[k], 0, &st.conv_state, 0, st.conv_state.logical_bytes);
-                try cmd.encodeBlitCopy(&self.ssm_states[k], 0, &st.ssm_state, 0, st.ssm_state.logical_bytes);
-            }
-        }
+        if (self.num_lin_layers == 0) return;
+        var blit = try cmd.beginBlitEncoder();
+        errdefer blit.end();
+        try self.encodeRestoreBlitsInto(&blit, dst_pool);
+        blit.end();
     }
 };
 
@@ -3990,6 +4464,14 @@ pub const SessionMemoryReport = struct {
 pub const Qwen38MetalSession = struct {
     pub const MAX_TAP_LAYERS: usize = 8;
     pub const MAX_PREFIX_CHECKPOINTS: usize = 4;
+    pub const TOPK_SPLITV_SPLITS: usize = @import("gdn_metal.zig").TOPK_SPLITV_SPLITS;
+    pub const TOPK_SPLITV_MAX_K: usize = @import("gdn_metal.zig").TOPK_SPLITV_MAX_K;
+    pub const MAX_GPU_PENALTY_BASE: usize = @import("gdn_metal.zig").MAX_GPU_PENALTY_BASE;
+    pub const MAX_GPU_PENALTY_DRAFT: usize = @import("gdn_metal.zig").MAX_GPU_PENALTY_DRAFT;
+    pub const PenEntry = @import("gdn_metal.zig").PenEntry;
+    pub const DraftPenEntry = @import("gdn_metal.zig").DraftPenEntry;
+    pub const VerifyPenaltySpec = @import("gdn_metal.zig").VerifyPenaltySpec;
+    pub const VerifyTopKResult = @import("gdn_metal.zig").VerifyTopKResult;
 
     allocator: std.mem.Allocator,
     device: *Device,
@@ -4002,6 +4484,8 @@ pub const Qwen38MetalSession = struct {
     mrope_pos_offset: i64 = 0,
 
     layer_states: []MetalLayerState,
+    gdn_pool: GdnStatePool,
+    pending_gdn_zero: bool = true,
 
     // Reusable GPU scratch buffers sized for up to `max_prefill_chunk` tokens
     tok_buf: Buffer, // [max_chunk] u32 (shared)
@@ -4041,6 +4525,7 @@ pub const Qwen38MetalSession = struct {
     // Separate lazy prompt-boundary checkpoint (isolated from speculative `gdn_snapshot`)
     prefix_checkpoints: [MAX_PREFIX_CHECKPOINTS]?GdnPrefixCheckpoint = @splat(null),
     verify_logits_buf: ?Buffer = null, // [max_verify_tokens, vocab_size] shared
+    verify_topk_bufs: ?VerifyTopKBuffers = null,
     last_chunk_len: usize = 0,
     last_all_logits: bool = false,
 
@@ -4054,6 +4539,7 @@ pub const Qwen38MetalSession = struct {
     // Optional unified HINT8 / W8A8 Block-Hadamard scratch (allocated only when weights.w8a8_prefill != null)
     w8a8_x_i8: ?Buffer = null,
     w8a8_x_scales: ?Buffer = null,
+    w8a8_part_amax: ?Buffer = null,
     hint8_x_rot: ?Buffer = null,
 
     // Lazy multimodal staging buffers (allocated only on first `prefillMultimodal*` call)
@@ -4080,15 +4566,23 @@ pub const Qwen38MetalSession = struct {
         const q_dim = cfg.qDim();
         const kv_dim = cfg.kvDim();
 
+        var gdn_pool = try GdnStatePool.init(device, cfg);
+        errdefer gdn_pool.deinit();
+
         const layer_states = try allocator.alloc(MetalLayerState, cfg.num_hidden_layers);
         var built: usize = 0;
         errdefer {
             for (layer_states[0..built]) |*s| s.deinit();
             allocator.free(layer_states);
         }
+        var lin_idx: usize = 0;
         for (0..cfg.num_hidden_layers) |li| {
             layer_states[li] = switch (cfg.layer_types[li]) {
-                .linear_attention => .{ .linear_attention = try MetalGdnLayerState.init(device, cfg) },
+                .linear_attention => blk: {
+                    const idx = lin_idx;
+                    lin_idx += 1;
+                    break :blk .{ .linear_attention = MetalGdnLayerState.initIndexed(idx, cfg) };
+                },
                 .full_attention => .{ .full_attention = try MetalFullKvState.init(device, cfg, options.max_seq, options.kv_precision) },
             };
             built += 1;
@@ -4102,7 +4596,8 @@ pub const Qwen38MetalSession = struct {
         errdefer hidden_b.deinit();
         var normed = try device.allocPrivate(max_chunk * d * @sizeOf(f32));
         errdefer normed.deinit();
-        var normed_f16 = try device.allocPrivate(max_chunk * d * @sizeOf(u16));
+        const normed_f16_rows = std.mem.alignForward(usize, max_chunk, 16);
+        var normed_f16 = try device.allocPrivate(normed_f16_rows * d * @sizeOf(u16));
         errdefer normed_f16.deinit();
         var sub_out = try device.allocPrivate(max_chunk * d * @sizeOf(f32));
         errdefer sub_out.deinit();
@@ -4162,6 +4657,8 @@ pub const Qwen38MetalSession = struct {
         errdefer if (w8a8_x_i8) |*b| b.deinit();
         var w8a8_x_scales: ?Buffer = null;
         errdefer if (w8a8_x_scales) |*b| b.deinit();
+        var w8a8_part_amax: ?Buffer = null;
+        errdefer if (w8a8_part_amax) |*b| b.deinit();
         var hint8_x_rot: ?Buffer = null;
         errdefer if (hint8_x_rot) |*b| b.deinit();
         if (weights.w8a8_prefill != null) {
@@ -4170,6 +4667,7 @@ pub const Qwen38MetalSession = struct {
             const w8_max_rows = @max(max_chunk, 16);
             w8a8_x_i8 = try device.allocPrivate(w8_max_rows * max_k * @sizeOf(i8));
             w8a8_x_scales = try device.allocPrivate(w8_max_rows * max_blocks * @sizeOf(f32));
+            w8a8_part_amax = try device.allocPrivate(w8_max_rows * @max(@as(usize, 1), (max_blocks + 3) / 4) * @sizeOf(f32));
             hint8_x_rot = try device.allocPrivate(Int8KernelLib.hint8_small_m_max * max_k * @sizeOf(f32));
         }
 
@@ -4185,6 +4683,8 @@ pub const Qwen38MetalSession = struct {
             .weights = weights,
             .options = resolved_opts,
             .layer_states = layer_states,
+            .gdn_pool = gdn_pool,
+            .pending_gdn_zero = true,
             .tok_buf = tok_buf,
             .hidden_a = hidden_a,
             .hidden_b = hidden_b,
@@ -4217,6 +4717,7 @@ pub const Qwen38MetalSession = struct {
             .splitk_out = splitk_out,
             .w8a8_x_i8 = w8a8_x_i8,
             .w8a8_x_scales = w8a8_x_scales,
+            .w8a8_part_amax = w8a8_part_amax,
             .hint8_x_rot = hint8_x_rot,
         };
     }
@@ -4225,9 +4726,11 @@ pub const Qwen38MetalSession = struct {
         if (self.mm_embed_staging) |*b| b.deinit();
         if (self.mrope_pos_buf) |*b| b.deinit();
         if (self.hint8_x_rot) |*b| b.deinit();
+        if (self.w8a8_part_amax) |*b| b.deinit();
         if (self.w8a8_x_scales) |*b| b.deinit();
         if (self.w8a8_x_i8) |*b| b.deinit();
         if (self.tap_hidden_buf) |*b| b.deinit();
+        if (self.verify_topk_bufs) |*tb| tb.deinit();
         if (self.verify_logits_buf) |*b| b.deinit();
         for (&self.prefix_checkpoints) |*slot| {
             if (slot.*) |*p| p.deinit();
@@ -4265,6 +4768,7 @@ pub const Qwen38MetalSession = struct {
         self.tok_buf.deinit();
         for (self.layer_states) |*s| s.deinit();
         self.allocator.free(self.layer_states);
+        self.gdn_pool.deinit();
     }
 
     pub fn reset(self: *Qwen38MetalSession) void {
@@ -4274,6 +4778,7 @@ pub const Qwen38MetalSession = struct {
         self.last_all_logits = false;
         self.tap_last_rows = 0;
         self.pending_snapshot_capture = false;
+        self.pending_gdn_zero = true;
         if (self.gdn_snapshot) |*s| {
             s.valid = false;
             s.last_verify_m = 0;
@@ -4282,12 +4787,6 @@ pub const Qwen38MetalSession = struct {
             if (slot.*) |*p| {
                 p.valid = false;
                 p.saved_pos = 0;
-            }
-        }
-        for (self.layer_states) |*s| {
-            switch (s.*) {
-                .linear_attention => |*g| g.reset(),
-                .full_attention => {},
             }
         }
     }
@@ -4328,10 +4827,17 @@ pub const Qwen38MetalSession = struct {
         if (!snap.valid or snap.saved_pos != self.pos) {
             try self.snapshotState();
         }
-        try self.runForwardChunkInternal(tokens, true, false, true, snap, null);
+        try self.runForwardChunkInternal(tokens, true, .none, true, snap, null);
         snap.last_verify_m = tokens.len;
         const total = tokens.len * self.weights.config.vocab_size;
         return (try self.verify_logits_buf.?.asSliceConst(f32))[0..total];
+    }
+
+    fn ensureVerifyTopKBuffers(self: *Qwen38MetalSession) MetalRuntimeError!void {
+        if (self.verify_topk_bufs == null) {
+            const m_cap = @max(@as(usize, 1), @min(self.options.max_verify_tokens, self.options.max_prefill_chunk));
+            self.verify_topk_bufs = try VerifyTopKBuffers.init(self.device, m_cap);
+        }
     }
 
     /// Fast greedy multi-token verification (`M = K + 1 <= max_verify_tokens`) using batched GPU argmax.
@@ -4346,9 +4852,73 @@ pub const Qwen38MetalSession = struct {
         if (!snap.valid or snap.saved_pos != self.pos) {
             try self.snapshotState();
         }
-        try self.runForwardChunkInternal(tokens, true, true, true, snap, null);
+        try self.runForwardChunkInternal(tokens, true, .argmax, true, snap, null);
         snap.last_verify_m = tokens.len;
         return (try self.argmax_out.asSliceConst(u32))[0..tokens.len];
+    }
+
+    /// Fast GPU-assisted stochastic multi-token verification (`M = 1..max_verify_tokens`, `top_k in 1..64`):
+    /// optionally applies exact HF/OpenAI penalties in-place on GPU, then runs spill-free Split-V GPU Top-K
+    /// so CPU reads `< 8 KB` instead of scanning up to 15.9 MB of FP32 logits!
+    pub fn verifyDraftTokensTopK(
+        self: *Qwen38MetalSession,
+        tokens: []const u32,
+        top_k: usize,
+        penalty_opt: ?Qwen38MetalSession.VerifyPenaltySpec,
+    ) MetalRuntimeError!Qwen38MetalSession.VerifyTopKResult {
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (top_k == 0 or top_k > Qwen38MetalSession.TOPK_SPLITV_MAX_K) return error.InvalidConfig;
+        const m_cap = @max(@as(usize, 1), @min(self.options.max_verify_tokens, self.options.max_prefill_chunk));
+        if (tokens.len > m_cap) return error.ContextLengthExceeded;
+        if (self.pos + tokens.len > self.options.max_seq) return error.ContextLengthExceeded;
+
+        try self.ensureSpeculativeBuffers();
+        try self.ensureVerifyTopKBuffers();
+        const snap = &self.gdn_snapshot.?;
+        if (!snap.valid or snap.saved_pos != self.pos) {
+            try self.snapshotState();
+        }
+        const tb = &self.verify_topk_bufs.?;
+        var post_op: PostVerifyOp = .{ .topk = .{
+            .top_k = top_k,
+            .apply_penalties = false,
+            .num_base_pen = 0,
+            .num_draft_pen = 0,
+            .rep_penalty = 1.0,
+            .pres_penalty = 0.0,
+            .freq_penalty = 0.0,
+        } };
+        if (penalty_opt) |pen| {
+            if (pen.base_entries.len > Qwen38MetalSession.MAX_GPU_PENALTY_BASE or pen.draft_entries.len > Qwen38MetalSession.MAX_GPU_PENALTY_DRAFT) {
+                return error.InvalidConfig;
+            }
+            if (pen.base_entries.len > 0) {
+                const dst = try tb.pen_base.asSliceMut(Qwen38MetalSession.PenEntry);
+                @memcpy(dst[0..pen.base_entries.len], pen.base_entries);
+            }
+            if (pen.draft_entries.len > 0) {
+                const dst = try tb.pen_draft.asSliceMut(Qwen38MetalSession.DraftPenEntry);
+                @memcpy(dst[0..pen.draft_entries.len], pen.draft_entries);
+            }
+            post_op.topk.apply_penalties = (pen.base_entries.len > 0 or pen.draft_entries.len > 0);
+            post_op.topk.num_base_pen = pen.base_entries.len;
+            post_op.topk.num_draft_pen = pen.draft_entries.len;
+            post_op.topk.rep_penalty = pen.rep_penalty;
+            post_op.topk.pres_penalty = pen.pres_penalty;
+            post_op.topk.freq_penalty = pen.freq_penalty;
+        }
+
+        try self.runForwardChunkInternal(tokens, true, post_op, true, snap, null);
+        snap.last_verify_m = tokens.len;
+        const m = tokens.len;
+        const total = m * self.weights.config.vocab_size;
+        return .{
+            .ids = (try tb.out_ids.asSliceConst(u32))[0 .. m * top_k],
+            .vals = (try tb.out_vals.asSliceConst(f32))[0 .. m * top_k],
+            .flags = (try tb.out_flags.asSliceConst(u32))[0..m],
+            .logits = (try self.verify_logits_buf.?.asSliceConst(f32))[0..total],
+            .top_k = top_k,
+        };
     }
 
     /// Rolls back KV cache position AND GDN recurrent state to `saved_pos + accepted_count`
@@ -4367,7 +4937,7 @@ pub const Qwen38MetalSession = struct {
             self.device,
             self.qwen38_kernels,
             self.weights,
-            self.layer_states,
+            &self.gdn_pool,
             &self.qkv_conv_buf,
             accepted_count,
         );
@@ -4391,6 +4961,34 @@ pub const Qwen38MetalSession = struct {
         return self.savePrefixCheckpointAt(0);
     }
 
+    pub fn encodeSavePrefixCheckpointAt(
+        self: *Qwen38MetalSession,
+        slot: usize,
+        blit: *metal.BlitEncoder,
+    ) MetalRuntimeError!bool {
+        if (slot >= MAX_PREFIX_CHECKPOINTS) return false;
+        if (self.pos == 0 or self.mrope_pos_offset != 0) {
+            if (self.prefix_checkpoints[slot]) |*ckpt| ckpt.valid = false;
+            return false;
+        }
+        if (self.prefix_checkpoints[slot] == null) {
+            self.prefix_checkpoints[slot] = try GdnPrefixCheckpoint.init(self.allocator, self.device, &self.weights.config);
+        }
+        const ckpt = &self.prefix_checkpoints[slot].?;
+        if (ckpt.num_lin_layers > 0) {
+            try ckpt.encodeCaptureBlitsInto(blit, &self.gdn_pool);
+        }
+        return true;
+    }
+
+    pub fn finishSavePrefixCheckpointAt(self: *Qwen38MetalSession, slot: usize) void {
+        if (slot >= MAX_PREFIX_CHECKPOINTS) return;
+        if (self.prefix_checkpoints[slot]) |*ckpt| {
+            ckpt.saved_pos = self.pos;
+            ckpt.valid = true;
+        }
+    }
+
     /// Captures a persistent prompt-boundary GPU blit checkpoint of all GDN recurrent states
     /// into `slot` separate from `gdn_snapshot`. Returns `false` if `pos == 0` or `mrope_pos_offset != 0`.
     pub fn savePrefixCheckpointAt(self: *Qwen38MetalSession, slot: usize) MetalRuntimeError!bool {
@@ -4406,11 +5004,10 @@ pub const Qwen38MetalSession = struct {
         if (ckpt.num_lin_layers > 0) {
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
-            try ckpt.encodeCaptureBlits(&cmd, self.layer_states);
+            try ckpt.encodeCaptureBlits(&cmd, &self.gdn_pool);
             _ = try cmd.commitAndWait(null, "qwen38_save_prefix_ckpt");
         }
-        ckpt.saved_pos = self.pos;
-        ckpt.valid = true;
+        self.finishSavePrefixCheckpointAt(slot);
         return true;
     }
 
@@ -4418,28 +5015,32 @@ pub const Qwen38MetalSession = struct {
         return self.restorePrefixCheckpointAt(0);
     }
 
-    /// Restores GDN recurrent states and Full-Attn KV position to the saved prompt-boundary
-    /// checkpoint in `slot` (`saved_pos`), invalidating any deeper checkpoint slots (`> saved_pos`)
-    /// while preserving `slot` and shallower checkpoints.
-    pub fn restorePrefixCheckpointAt(self: *Qwen38MetalSession, slot: usize) MetalRuntimeError!void {
+    pub fn encodeRestorePrefixCheckpointAt(
+        self: *Qwen38MetalSession,
+        slot: usize,
+        blit: *metal.BlitEncoder,
+    ) MetalRuntimeError!void {
         if (slot >= MAX_PREFIX_CHECKPOINTS) return error.InvalidConfig;
         const ckpt = &(self.prefix_checkpoints[slot] orelse return error.InvalidConfig);
         if (!ckpt.valid or ckpt.saved_pos > self.pos or self.mrope_pos_offset != 0) {
             return error.InvalidConfig;
         }
-        const target_pos = ckpt.saved_pos;
         if (ckpt.num_lin_layers > 0) {
-            var cmd = try self.device.beginCommandBuffer();
-            defer cmd.deinit();
-            try ckpt.encodeRestoreBlits(&cmd, self.layer_states);
-            _ = try cmd.commitAndWait(null, "qwen38_restore_prefix_ckpt");
+            try ckpt.encodeRestoreBlitsInto(blit, &self.gdn_pool);
         }
+    }
+
+    pub fn finishRestorePrefixCheckpointAt(self: *Qwen38MetalSession, slot: usize) void {
+        if (slot >= MAX_PREFIX_CHECKPOINTS) return;
+        const ckpt = &(self.prefix_checkpoints[slot] orelse return);
+        const target_pos = ckpt.saved_pos;
         self.pos = target_pos;
         self.mrope_pos_offset = 0;
         self.last_chunk_len = 0;
         self.last_all_logits = false;
         self.tap_last_rows = 0;
         self.pending_snapshot_capture = false;
+        self.pending_gdn_zero = false;
         if (self.gdn_snapshot) |*s| {
             s.valid = false;
             s.last_verify_m = 0;
@@ -4453,6 +5054,24 @@ pub const Qwen38MetalSession = struct {
                 }
             }
         }
+    }
+
+    /// Restores GDN recurrent states and Full-Attn KV position to the saved prompt-boundary
+    /// checkpoint in `slot` (`saved_pos`), invalidating any deeper checkpoint slots (`> saved_pos`)
+    /// while preserving `slot` and shallower checkpoints.
+    pub fn restorePrefixCheckpointAt(self: *Qwen38MetalSession, slot: usize) MetalRuntimeError!void {
+        if (slot >= MAX_PREFIX_CHECKPOINTS) return error.InvalidConfig;
+        const ckpt = &(self.prefix_checkpoints[slot] orelse return error.InvalidConfig);
+        if (!ckpt.valid or ckpt.saved_pos > self.pos or self.mrope_pos_offset != 0) {
+            return error.InvalidConfig;
+        }
+        if (ckpt.num_lin_layers > 0) {
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            try ckpt.encodeRestoreBlits(&cmd, &self.gdn_pool);
+            _ = try cmd.commitAndWait(null, "qwen38_restore_prefix_ckpt");
+        }
+        self.finishRestorePrefixCheckpointAt(slot);
     }
 
     /// Returns a GPU `BufferSlice` to the raw final-layer hidden state `[D]` for row `row`
@@ -4626,7 +5245,7 @@ pub const Qwen38MetalSession = struct {
             try self.runForwardChunkInternal(
                 expanded.tokens[chunk_start .. chunk_start + chunk_len],
                 compute_logits and is_last,
-                run_argmax and is_last,
+                if (run_argmax and is_last) .argmax else .none,
                 false,
                 null,
                 .{
@@ -4699,14 +5318,14 @@ pub const Qwen38MetalSession = struct {
         compute_logits: bool,
         run_argmax: bool,
     ) MetalRuntimeError!void {
-        return self.runForwardChunkInternal(tokens, compute_logits, run_argmax, false, null, null);
+        return self.runForwardChunkInternal(tokens, compute_logits, if (run_argmax) .argmax else .none, false, null, null);
     }
 
     fn runForwardChunkInternal(
         self: *Qwen38MetalSession,
         tokens: []const u32,
         compute_logits: bool,
-        run_argmax: bool,
+        post_op: PostVerifyOp,
         all_logits: bool,
         save_gdn_inputs: ?*const GdnVerifySnapshot,
         mm_input: ?MultimodalChunkInput,
@@ -4763,13 +5382,26 @@ pub const Qwen38MetalSession = struct {
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         const capture_pending = self.pending_snapshot_capture;
+        if (capture_pending and self.pending_gdn_zero) {
+            var zenc = try cmd.beginComputeEncoderConcurrent();
+            errdefer zenc.end();
+            try self.gdn_pool.encodeZero(&zenc, self.qwen38_kernels);
+            zenc.end();
+            self.pending_gdn_zero = false;
+        }
         if (capture_pending) {
             if (self.gdn_snapshot) |*sn| {
-                try sn.encodeCaptureBlits(&cmd, self.layer_states);
+                try sn.encodeCaptureBlits(&cmd, &self.gdn_pool);
             }
         }
-        var enc = try cmd.beginComputeEncoder();
+        var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
+
+        if (self.pending_gdn_zero) {
+            try self.gdn_pool.encodeZero(&enc, self.qwen38_kernels);
+            enc.memoryBarrier();
+            self.pending_gdn_zero = false;
+        }
 
         // 1. Embedding lookup into hidden_a (+ visual embedding injection for multimodal chunks)
         if (mm_input) |mm| {
@@ -4861,7 +5493,7 @@ pub const Qwen38MetalSession = struct {
                         &enc,
                         qkv_dst,
                         BufferSlice.whole(&w.conv1d),
-                        BufferSlice.whole(&st.conv_state),
+                        self.gdn_pool.convSlice(st.lin_idx),
                         BufferSlice.whole(&self.qkv_conv_buf),
                         seq_len,
                         conv_dim,
@@ -4881,7 +5513,7 @@ pub const Qwen38MetalSession = struct {
                             BufferSlice.whole(&w.a_log),
                             BufferSlice.whole(&w.dt_bias),
                             BufferSlice.whole(&w.norm_weight),
-                            BufferSlice.whole(&st.ssm_state),
+                            self.gdn_pool.ssmSlice(st.lin_idx),
                             BufferSlice.whole(&self.gdn_out_f16),
                             seq_len,
                             hk,
@@ -4902,7 +5534,7 @@ pub const Qwen38MetalSession = struct {
                             BufferSlice.whole(&w.a_log),
                             BufferSlice.whole(&w.dt_bias),
                             BufferSlice.whole(&w.norm_weight),
-                            BufferSlice.whole(&st.ssm_state),
+                            self.gdn_pool.ssmSlice(st.lin_idx),
                             BufferSlice.whole(&self.gdn_out),
                             seq_len,
                             hk,
@@ -4970,7 +5602,11 @@ pub const Qwen38MetalSession = struct {
                         }
                         enc.memoryBarrier();
                         if (w8.mlp_down.is_per_channel) {
-                            try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
+                            if (seq_len <= 16 and ff >= 8192 and self.w8a8_part_amax != null) {
+                                try ik.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.w8a8_part_amax.?), x_i8, x_sc, seq_len, ff, w8_seed);
+                            } else {
+                                try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
+                            }
                             enc.memoryBarrier();
                             if (seq_len < 64 and ik.hasW8A8PcNarrowAddResidual()) {
                                 try ik.encodeMatmulI8W8A8PcNarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
@@ -5388,7 +6024,11 @@ pub const Qwen38MetalSession = struct {
                         }
                         enc.memoryBarrier();
                         if (w8.mlp_down.is_per_channel) {
-                            try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
+                            if (seq_len <= 16 and ff >= 8192 and self.w8a8_part_amax != null) {
+                                try ik.encodeSiluMulFwhtI8PcSplit(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.w8a8_part_amax.?), x_i8, x_sc, seq_len, ff, w8_seed);
+                            } else {
+                                try ik.encodeSiluMulFwhtI8Pc(&enc, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), x_i8, x_sc, seq_len, ff, w8_seed);
+                            }
                             enc.memoryBarrier();
                             if (seq_len < 64 and ik.hasW8A8PcNarrowAddResidual()) {
                                 try ik.encodeMatmulI8W8A8PcNarrowAddResidual(&enc, x_i8, x_sc, w8.mlp_down.weightsSlice(), w8.mlp_down.scalesSlice(), null, cur_out, cur_in, seq_len, d, ff);
@@ -5510,17 +6150,53 @@ pub const Qwen38MetalSession = struct {
                 } else {
                     try self.photon_kernels.encodeLinear(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.weights.embed_tokens), null, out_logits, seq_len, cfg.vocab_size, d);
                 }
-                if (run_argmax) {
-                    enc.memoryBarrier();
-                    try self.photon_kernels.encodeArgmaxBatched(
-                        &enc,
-                        out_logits,
-                        BufferSlice.whole(&self.argmax_vals),
-                        BufferSlice.whole(&self.argmax_idxs),
-                        BufferSlice.whole(&self.argmax_out),
-                        seq_len,
-                        cfg.vocab_size,
-                    );
+                switch (post_op) {
+                    .none => {},
+                    .argmax => {
+                        enc.memoryBarrier();
+                        try self.photon_kernels.encodeArgmaxBatched(
+                            &enc,
+                            out_logits,
+                            BufferSlice.whole(&self.argmax_vals),
+                            BufferSlice.whole(&self.argmax_idxs),
+                            BufferSlice.whole(&self.argmax_out),
+                            seq_len,
+                            cfg.vocab_size,
+                        );
+                    },
+                    .topk => |tk| {
+                        const tb = &self.verify_topk_bufs.?;
+                        enc.memoryBarrier();
+                        if (tk.apply_penalties) {
+                            try self.qwen38_kernels.encodeApplyPenaltiesVerifyF32(
+                                &enc,
+                                out_logits,
+                                BufferSlice.whole(&tb.pen_base),
+                                BufferSlice.whole(&tb.pen_draft),
+                                seq_len,
+                                cfg.vocab_size,
+                                tk.num_base_pen,
+                                tk.num_draft_pen,
+                                tk.rep_penalty,
+                                tk.pres_penalty,
+                                tk.freq_penalty,
+                            );
+                            enc.memoryBarrier();
+                        }
+                        try self.qwen38_kernels.encodeTopkSplitVF32(
+                            &enc,
+                            out_logits,
+                            BufferSlice.whole(&tb.part_ids),
+                            BufferSlice.whole(&tb.part_vals),
+                            BufferSlice.whole(&tb.part_flags),
+                            BufferSlice.whole(&tb.out_ids),
+                            BufferSlice.whole(&tb.out_vals),
+                            BufferSlice.whole(&tb.out_flags),
+                            seq_len,
+                            cfg.vocab_size,
+                            tk.top_k,
+                        );
+                    },
                 }
             } else {
                 const last_row_off: u64 = @intCast((seq_len - 1) * d * @sizeOf(f32));
@@ -5534,7 +6210,7 @@ pub const Qwen38MetalSession = struct {
                     try self.photon_kernels.encodeLinear(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.weights.embed_tokens), null, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
                 }
 
-                if (run_argmax) {
+                if (post_op == .argmax) {
                     enc.memoryBarrier();
                     try self.photon_kernels.encodeArgmax(
                         &enc,

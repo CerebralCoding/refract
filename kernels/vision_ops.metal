@@ -1,5 +1,12 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define VISION_HAS_MPP_NAX 1
+#else
+#define VISION_HAS_MPP_NAX 0
+#endif
 using namespace metal;
 
 // ---------------------------------------------------------------------------
@@ -240,33 +247,36 @@ kernel void gelu_tanh_f32(
 //    - head_dim > 256:  General exact fallback (1 query per threadgroup)
 // ---------------------------------------------------------------------------
 
-inline void load_tile_32x64_f32(
+inline void load_tile_32x80_f32(
     device const float* src_base,
     size_t d_v,
     uint base_tok,
     uint n_tokens,
     uint head_dim,
+    uint num_d8,
     uint tid,
     threadgroup float* dst_tg,
     uint tg_stride
 ) {
-    const uint load_row_base = tid >> 4;
-    const uint load_col4 = (tid & 15u) << 2;
-    for (uint i = 0u; i < 4u; ++i) {
-        const uint r = load_row_base + i * 8u;
+    const uint cols4 = num_d8 * 2u;
+    const uint total_v4 = 32u * cols4;
+    for (uint idx = tid; idx < total_v4; idx += 128u) {
+        const uint r = idx / cols4;
+        const uint c4 = idx - r * cols4;
+        const uint col = c4 << 2;
         const uint tok = base_tok + r;
-        threadgroup float* dst_row = dst_tg + r * tg_stride + load_col4;
+        threadgroup float* dst_row = dst_tg + r * tg_stride + col;
         if (tok < n_tokens) {
             device const float* src_row = src_base + (size_t)tok * d_v;
-            if (load_col4 + 3u < head_dim) {
-                const float4 v4 = float4(*(device const packed_float4*)(src_row + load_col4));
+            if (col + 3u < head_dim) {
+                const float4 v4 = float4(*(device const packed_float4*)(src_row + col));
                 dst_row[0] = v4.x;
                 dst_row[1] = v4.y;
                 dst_row[2] = v4.z;
                 dst_row[3] = v4.w;
             } else {
                 for (uint e = 0u; e < 4u; ++e) {
-                    const uint d = load_col4 + e;
+                    const uint d = col + e;
                     dst_row[e] = (d < head_dim) ? src_row[d] : 0.0f;
                 }
             }
@@ -291,8 +301,8 @@ kernel void vit_bidirectional_sdpa_f32(
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
-    // Shared 21.75 KiB threadgroup scratch pool (+4 padded strides to avoid 32-bank conflicts).
-    threadgroup float tg_mem[5568];
+    // Shared 25.75 KiB threadgroup scratch pool (+4 padded strides to avoid 32-bank conflicts).
+    threadgroup float tg_mem[6592];
 
     const uint head = tg_id.x;
     const uint tile = tg_id.z;
@@ -309,35 +319,36 @@ kernel void vit_bidirectional_sdpa_f32(
     device float* out_head = out + tile_base + head_off;
 
     // -----------------------------------------------------------------------
-    // Fast Path A: head_dim <= 64 — B_r=32, B_c=32 simdgroup_float8x8 FlashAttention
+    // Fast Path A: head_dim <= 80 (covers 64 and Qwen3.8/Qwen4 72)
+    //              B_r=32, B_c=32 simdgroup_float8x8 FlashAttention
     // -----------------------------------------------------------------------
-    if (params.head_dim <= 64u) {
+    if (params.head_dim <= 80u) {
         const uint q_block = tg_id.y * 32u;
         if (q_block >= params.n_tokens) {
             return;
         }
 
-        constexpr uint KV_STRIDE = 68u;
+        constexpr uint KV_STRIDE = 84u;
         constexpr uint S_STRIDE = 36u;
         constexpr float LOG2E = 1.4426950408889634f;
         const float scale_log2e = params.scale * LOG2E;
+        const uint num_d8 = (params.head_dim + 7u) >> 3;
 
-        threadgroup float* tg_kv = tg_mem;             // [32, 68] = 2176 floats
-        threadgroup float* tg_o = tg_mem + 2176;       // [32, 68] = 2176 floats
-        threadgroup float* tg_s = tg_mem + 4352;       // [32, 36] = 1152 floats
-        threadgroup float* tg_row_max = tg_mem + 5504; // [32] (stored in base-2 log scale)
-        threadgroup float* tg_row_sum = tg_mem + 5536; // [32]
+        threadgroup float* tg_kv = tg_mem;             // [32, 84] = 2688 floats
+        threadgroup float* tg_o = tg_mem + 2688;       // [32, 84] = 2688 floats
+        threadgroup float* tg_s = tg_mem + 5376;       // [32, 36] = 1152 floats
+        threadgroup float* tg_row_max = tg_mem + 6528; // [32] (stored in base-2 log scale)
+        threadgroup float* tg_row_sum = tg_mem + 6560; // [32]
 
         // 1. Load Q[q_block..q_block+32, 0..head_dim] into tg_kv, then into SIMD registers.
-        load_tile_32x64_f32(q_head, d_v, q_block, params.n_tokens, params.head_dim, tid, tg_kv, KV_STRIDE);
+        load_tile_32x80_f32(q_head, d_v, q_block, params.n_tokens, params.head_dim, num_d8, tid, tg_kv, KV_STRIDE);
         if (tid < 32u) {
             tg_row_max[tid] = -FLT_MAX;
             tg_row_sum[tid] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint num_d8 = (params.head_dim + 7u) >> 3;
-        simdgroup_float8x8 q_mat[8];
+        simdgroup_float8x8 q_mat[10];
         for (uint c = 0u; c < num_d8; ++c) {
             simdgroup_load(q_mat[c], tg_kv + (simd_id * 8u) * KV_STRIDE + c * 8u, KV_STRIDE);
         }
@@ -347,11 +358,11 @@ kernel void vit_bidirectional_sdpa_f32(
         for (uint k_block = 0u; k_block < params.n_tokens; k_block += 32u) {
             const uint k_valid = min(32u, params.n_tokens - k_block);
 
-            // 2a. Cooperative coalesced float4 load of K tile [32, 64].
-            load_tile_32x64_f32(k_head, d_v, k_block, params.n_tokens, params.head_dim, tid, tg_kv, KV_STRIDE);
+            // 2a. Cooperative coalesced float4 load of K tile [32, <=80].
+            load_tile_32x80_f32(k_head, d_v, k_block, params.n_tokens, params.head_dim, num_d8, tid, tg_kv, KV_STRIDE);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 2b. S_sg[8, 32] = Q_sg[8, 64] @ K_tile[32, 64]^T via simdgroup_float8x8.
+            // 2b. S_sg[8, 32] = Q_sg[8, hd] @ K_tile[32, hd]^T via simdgroup_float8x8.
             simdgroup_float8x8 s_acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 s_acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 s_acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -395,7 +406,12 @@ kernel void vit_bidirectional_sdpa_f32(
                 } else if (new_max > old_max) {
                     rescale = exp2(old_max - new_max);
                     tg_o[r * KV_STRIDE + col] *= rescale;
-                    tg_o[r * KV_STRIDE + col + 32u] *= rescale;
+                    if (col + 32u < params.head_dim) {
+                        tg_o[r * KV_STRIDE + col + 32u] *= rescale;
+                    }
+                    if (col + 64u < params.head_dim) {
+                        tg_o[r * KV_STRIDE + col + 64u] *= rescale;
+                    }
                 }
                 if (col == 0u) {
                     tg_row_max[r] = new_max;
@@ -403,11 +419,11 @@ kernel void vit_bidirectional_sdpa_f32(
                 }
             }
 
-            // 2d. Cooperative coalesced float4 load of V tile [32, 64] into tg_kv.
-            load_tile_32x64_f32(v_head, d_v, k_block, params.n_tokens, params.head_dim, tid, tg_kv, KV_STRIDE);
+            // 2d. Cooperative coalesced float4 load of V tile [32, <=80] into tg_kv.
+            load_tile_32x80_f32(v_head, d_v, k_block, params.n_tokens, params.head_dim, num_d8, tid, tg_kv, KV_STRIDE);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 2e. O_sg[8, 64] += P_sg[8, 32] @ V_tile[32, 64] via simdgroup_float8x8.
+            // 2e. O_sg[8, hd] += P_sg[8, 32] @ V_tile[32, hd] via simdgroup_float8x8.
             simdgroup_float8x8 p0, p1, p2, p3;
             simdgroup_load(p0, s_sg_dst + 0u, S_STRIDE);
             simdgroup_load(p1, s_sg_dst + 8u, S_STRIDE);
@@ -449,6 +465,9 @@ kernel void vit_bidirectional_sdpa_f32(
                 }
                 if (col + 32u < params.head_dim) {
                     dst_row[col + 32u] = tg_o[r * KV_STRIDE + col + 32u] * inv_sum;
+                }
+                if (col + 64u < params.head_dim) {
+                    dst_row[col + 64u] = tg_o[r * KV_STRIDE + col + 64u] * inv_sum;
                 }
             }
         }
@@ -1034,4 +1053,364 @@ kernel void qwen38_vit_linear_f16_f32(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6f. LayerNorm -> FP16 output (eliminates separate FP32->FP16 cast before NAX GEMM)
+// ---------------------------------------------------------------------------
+kernel void qwen38_vit_layernorm_to_f16(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant VitLayerNormParams& params [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    if (tg_id >= params.rows) return;
+
+    threadgroup float sg_partials[32];
+    threadgroup float tg_stats[2];
+
+    const size_t row_off = (size_t)tg_id * (size_t)params.dim;
+    device const float* x_row = x + row_off;
+    device half* out_row = out + row_off;
+
+    float local_sum = 0.0f;
+    for (uint d = tid; d < params.dim; d += tg_size) {
+        local_sum += x_row[d];
+    }
+    float sg_sum = simd_sum(local_sum);
+    if (simd_lane == 0u) sg_partials[simd_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        float lane_val = (simd_lane < simd_groups) ? sg_partials[simd_lane] : 0.0f;
+        float total_sum = simd_sum(lane_val);
+        if (simd_lane == 0u) tg_stats[0] = total_sum / float(params.dim);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = tg_stats[0];
+
+    float local_var = 0.0f;
+    for (uint d = tid; d < params.dim; d += tg_size) {
+        float diff = x_row[d] - mean;
+        local_var += diff * diff;
+    }
+    float sg_var = simd_sum(local_var);
+    if (simd_lane == 0u) sg_partials[simd_id] = sg_var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        float lane_val = (simd_lane < simd_groups) ? sg_partials[simd_lane] : 0.0f;
+        float total_var = simd_sum(lane_val);
+        if (simd_lane == 0u) {
+            float variance = total_var / float(params.dim);
+            tg_stats[1] = 1.0f / sqrt(variance + params.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_std = tg_stats[1];
+
+    for (uint d = tid; d < params.dim; d += tg_size) {
+        out_row[d] = half((x_row[d] - mean) * inv_std * weight[d] + bias[d]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6g. Vectorized FP32 -> FP16 cast for NAX ViT activation staging
+// ---------------------------------------------------------------------------
+kernel void qwen38_vit_cast_f32_to_f16(
+    device const float* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant VitElementwiseParams& params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint base = gid * 4u;
+    if (base + 3u < params.count) {
+        const float4 v = *reinterpret_cast<device const float4*>(src + base);
+        *reinterpret_cast<device half4*>(dst + base) = half4(v);
+    } else {
+        for (uint i = base; i < params.count; ++i) {
+            dst[i] = half(src[i]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6h. GPU RGBA8 -> Patch Extraction (eliminates CPU temporal patch duplication & 6x upload BW)
+// ---------------------------------------------------------------------------
+struct Qwen38VitRgbaExtractParams {
+    uint img_w;
+    uint grid_h;
+    uint grid_w;
+    uint patch_size;
+    uint temporal_patch_size;
+    uint merge_size;
+    uint num_patches;
+    uint patch_dim;
+    float mean_r;
+    float mean_g;
+    float mean_b;
+    float inv_std_r;
+    float inv_std_g;
+    float inv_std_b;
+    uint _pad0;
+    uint _pad1;
+};
+
+template <typename OutT>
+static inline void qwen38_vit_extract_rgba8_impl(
+    device const uchar* rgba,
+    device OutT* dst,
+    constant Qwen38VitRgbaExtractParams& p,
+    uint2 gid
+) {
+    const uint spatial_off = gid.x;
+    const uint tok_idx = gid.y;
+    const uint p2 = p.patch_size * p.patch_size;
+    if (spatial_off >= p2 || tok_idx >= p.num_patches) return;
+
+    const uint m = p.merge_size;
+    const uint m2 = m * m;
+    const uint grid_w_merged = p.grid_w / m;
+    const uint block_idx = tok_idx / m2;
+    const uint in_block = tok_idx - block_idx * m2;
+    const uint br = block_idx / grid_w_merged;
+    const uint bc = block_idx - br * grid_w_merged;
+    const uint mr = in_block / m;
+    const uint mc = in_block - mr * m;
+    const uint pr = br * m + mr;
+    const uint pc = bc * m + mc;
+
+    const uint ph = spatial_off / p.patch_size;
+    const uint pw = spatial_off - ph * p.patch_size;
+    const uint y = pr * p.patch_size + ph;
+    const uint x = pc * p.patch_size + pw;
+    const size_t rgba_off = ((size_t)y * (size_t)p.img_w + (size_t)x) * 4ul;
+
+    constexpr float INV255 = 1.0f / 255.0f;
+    const float r = (float(rgba[rgba_off + 0ul]) * INV255 - p.mean_r) * p.inv_std_r;
+    const float g = (float(rgba[rgba_off + 1ul]) * INV255 - p.mean_g) * p.inv_std_g;
+    const float b = (float(rgba[rgba_off + 2ul]) * INV255 - p.mean_b) * p.inv_std_b;
+
+    const size_t patch_base = (size_t)tok_idx * (size_t)p.patch_dim;
+    const size_t tp_p2 = (size_t)p.temporal_patch_size * (size_t)p2;
+    for (uint t = 0u; t < p.temporal_patch_size; ++t) {
+        const size_t t_off = (size_t)t * (size_t)p2 + (size_t)spatial_off;
+        dst[patch_base + 0ul * tp_p2 + t_off] = OutT(r);
+        dst[patch_base + 1ul * tp_p2 + t_off] = OutT(g);
+        dst[patch_base + 2ul * tp_p2 + t_off] = OutT(b);
+    }
+}
+
+kernel void qwen38_vit_extract_patches_rgba8_f16(
+    device const uchar* rgba [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant Qwen38VitRgbaExtractParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    qwen38_vit_extract_rgba8_impl<half>(rgba, dst, p, gid);
+}
+
+kernel void qwen38_vit_extract_patches_rgba8_f32(
+    device const uchar* rgba [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant Qwen38VitRgbaExtractParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    qwen38_vit_extract_rgba8_impl<float>(rgba, dst, p, gid);
+}
+
+// ---------------------------------------------------------------------------
+// 6i. Apple10 NAX FP16 ViT GEMM (`half` x `half` -> FP32 accum -> FP32 or FP16 out)
+//     `params.has_bias` bitmask:
+//       bit 0 (1): add bias[gn]
+//       bit 1 (2): fused gelu_tanh
+//       bit 2 (4): fused gelu_exact
+//       bit 3 (8): fused residual add (`out += val`, FP32 out only)
+// ---------------------------------------------------------------------------
+#if VISION_HAS_MPP_NAX
+static inline uint2 vit_swizzle_tile_8x8(uint2 tg_id, uint tiles_x, uint tiles_y) {
+    constexpr uint GROUP = 8u;
+    const uint group_x = tg_id.x / GROUP;
+    const uint group_y = tg_id.y / GROUP;
+    const uint local_x = tg_id.x % GROUP;
+    const uint local_y = tg_id.y % GROUP;
+    const uint gx_size = min(GROUP, tiles_x - group_x * GROUP);
+    const uint gy_size = min(GROUP, tiles_y - group_y * GROUP);
+    const uint flat = local_y * gx_size + local_x;
+    const uint swiz_x = flat / gy_size;
+    const uint swiz_y = flat % gy_size;
+    return uint2(group_x * GROUP + swiz_x, group_y * GROUP + swiz_y);
+}
+
+static inline float vit_apply_epilogue(float val, uint flags) {
+    if ((flags & 2u) != 0u) {
+        constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+        constexpr float GELU_COEFF = 0.044715f;
+        const float inner = SQRT_2_OVER_PI * (val + GELU_COEFF * val * val * val);
+        val = 0.5f * val * (1.0f + tanh(inner));
+    } else if ((flags & 4u) != 0u) {
+        constexpr float INV_SQRT2 = 0.7071067811865475f;
+        val = 0.5f * val * (1.0f + qwen38_erf_f32(val * INV_SQRT2));
+    }
+    return val;
+}
+
+template <bool OUT_F16>
+static inline void qwen38_vit_linear_nax_f16_impl(
+    device const half* x,
+    device const half* w,
+    device const float* bias,
+    device float* out_f32,
+    device half* out_f16,
+    constant Qwen38VitLinearParams& params,
+    uint2 tg_id
+) {
+    constexpr int TILE_M = 64;
+    constexpr int TILE_N = 64;
+    const uint tiles_x = (params.n + 63u) / 64u;
+    const uint tiles_y = (params.m + 63u) / 64u;
+    if (tg_id.x >= tiles_x || tg_id.y >= tiles_y) return;
+
+    const uint2 tile = vit_swizzle_tile_8x8(tg_id, tiles_x, tiles_y);
+    const int block_n = static_cast<int>(tile.x) * TILE_N;
+    const int block_m = static_cast<int>(tile.y) * TILE_M;
+    const int M = static_cast<int>(params.m);
+    const int N = static_cast<int>(params.n);
+    const int K = static_cast<int>(params.k);
+    if (block_n >= N || block_m >= M) return;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        TILE_M,
+        TILE_N,
+        static_cast<int>(dynamic_extent),
+        false,
+        true,
+        false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(x), dextents<int32_t, 2>(K, M));
+    auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(w), dextents<int32_t, 2>(K, N));
+
+    const uint flags = params.has_bias;
+    const bool interior = (block_m + TILE_M <= M && block_n + TILE_N <= N);
+
+    if (interior) {
+        auto sA = tA.template slice<dynamic_extent, TILE_M>(0, block_m);
+        auto sB = tB.template slice<dynamic_extent, TILE_N>(0, block_n);
+        auto cT = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+        op.run(sA, sB, cT);
+
+        if constexpr (OUT_F16) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    float val = cT[i];
+                    if ((flags & 1u) != 0u) val += bias[gn];
+                    val = vit_apply_epilogue(val, flags);
+                    out_f16[(size_t)gm * (size_t)params.n + (size_t)gn] = half(val);
+                }
+            }
+        } else {
+            auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+                out_f32, dextents<int32_t, 2>(N, M));
+            auto sC = tC.template slice<TILE_N, TILE_M>(block_n, block_m);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    float val = cT[i];
+                    if ((flags & 1u) != 0u) val += bias[gn];
+                    val = vit_apply_epilogue(val, flags);
+                    if ((flags & 8u) != 0u) val += out_f32[(size_t)gm * (size_t)params.n + (size_t)gn];
+                    cT[i] = val;
+                }
+            }
+            cT.store(sC);
+        }
+    } else {
+        auto mA = tA.slice(0, block_m);
+        auto mB = tB.slice(0, block_n);
+        auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+        op.run(mA, mB, cT);
+
+        if constexpr (OUT_F16) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    if (gn < params.n && gm < params.m) {
+                        float val = cT[i];
+                        if ((flags & 1u) != 0u) val += bias[gn];
+                        val = vit_apply_epilogue(val, flags);
+                        out_f16[(size_t)gm * (size_t)params.n + (size_t)gn] = half(val);
+                    }
+                }
+            }
+        } else {
+            auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+                out_f32, dextents<int32_t, 2>(N, M));
+            auto mC = tC.slice(block_n, block_m);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const uint gn = static_cast<uint>(block_n + idx[0]);
+                    const uint gm = static_cast<uint>(block_m + idx[1]);
+                    if (gn < params.n && gm < params.m) {
+                        float val = cT[i];
+                        if ((flags & 1u) != 0u) val += bias[gn];
+                        val = vit_apply_epilogue(val, flags);
+                        if ((flags & 8u) != 0u) val += out_f32[(size_t)gm * (size_t)params.n + (size_t)gn];
+                        cT[i] = val;
+                    }
+                }
+            }
+            cT.store(mC);
+        }
+    }
+}
+#endif
+
+kernel void qwen38_vit_linear_nax_f16_f32(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant Qwen38VitLinearParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+#if VISION_HAS_MPP_NAX
+    qwen38_vit_linear_nax_f16_impl<false>(x, w, bias, out, nullptr, params, tg_id);
+#endif
+}
+
+kernel void qwen38_vit_linear_nax_f16_f16out(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant Qwen38VitLinearParams& params [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+#if VISION_HAS_MPP_NAX
+    qwen38_vit_linear_nax_f16_impl<true>(x, w, bias, nullptr, out, params, tg_id);
+#endif
 }

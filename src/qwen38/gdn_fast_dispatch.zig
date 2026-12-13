@@ -31,7 +31,7 @@ pub const GdnWy64ParParams = extern struct {
     _pad1: f32 = 0.0,
 };
 
-pub const GDN_WY64_PAR_MAX_V_SLOTS: usize = 512; // 16 chunks * 32 heads -> 32.5 MiB total (100% M5 Max SLC-resident!)
+pub const GDN_WY64_PAR_MAX_V_SLOTS: usize = 768; // 16 chunks * 48 heads -> 1 window per 1024-tok chunk!
 pub const GDN_WY64_PAR_MAX_K_SLOTS: usize = 256; // 16 chunks * 16 k-heads
 const GDN_WY64_TILE_BYTES: usize = 64 * 128 * @sizeOf(f16);
 const GDN_WY64_META_BYTES: usize = 1024;
@@ -92,6 +92,7 @@ pub const Qwen38FastKernelLib = struct {
     dense_sdpa_prefill_fast_splitk_q4: Pipeline,
     dense_sdpa_decode_splitk_f32: Pipeline,
     dense_sdpa_decode_splitk_i8: Pipeline,
+    dense_sdpa_decode_gqa6_splitk_i8: Pipeline,
     dense_sdpa_decode_splitk_q4: Pipeline,
     block_sparse_splitk_merge: Pipeline,
 
@@ -165,6 +166,9 @@ pub const Qwen38FastKernelLib = struct {
 
         var dense_sdpa_decode_splitk_i8 = try library.createPipeline("qwen38_dense_sdpa_decode_splitk_i8");
         errdefer dense_sdpa_decode_splitk_i8.deinit();
+
+        var dense_sdpa_decode_gqa6_splitk_i8 = try library.createPipeline("qwen38_dense_sdpa_decode_gqa6_splitk_i8");
+        errdefer dense_sdpa_decode_gqa6_splitk_i8.deinit();
 
         var dense_sdpa_decode_splitk_q4 = try library.createPipeline("qwen38_dense_sdpa_decode_splitk_q4");
         errdefer dense_sdpa_decode_splitk_q4.deinit();
@@ -252,6 +256,7 @@ pub const Qwen38FastKernelLib = struct {
             .dense_sdpa_prefill_fast_splitk_q4 = dense_sdpa_prefill_fast_splitk_q4,
             .dense_sdpa_decode_splitk_f32 = dense_sdpa_decode_splitk_f32,
             .dense_sdpa_decode_splitk_i8 = dense_sdpa_decode_splitk_i8,
+            .dense_sdpa_decode_gqa6_splitk_i8 = dense_sdpa_decode_gqa6_splitk_i8,
             .dense_sdpa_decode_splitk_q4 = dense_sdpa_decode_splitk_q4,
             .block_sparse_splitk_merge = block_sparse_splitk_merge,
         };
@@ -272,6 +277,7 @@ pub const Qwen38FastKernelLib = struct {
         if (self.gdn_wy64_par_stage1_nax) |*p| p.deinit();
         self.block_sparse_splitk_merge.deinit();
         self.dense_sdpa_decode_splitk_q4.deinit();
+        self.dense_sdpa_decode_gqa6_splitk_i8.deinit();
         self.dense_sdpa_decode_splitk_i8.deinit();
         self.dense_sdpa_decode_splitk_f32.deinit();
         self.dense_sdpa_prefill_fast_splitk_q4.deinit();
@@ -1486,10 +1492,14 @@ pub const Qwen38FastKernelLib = struct {
         const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
         if (self.dense_sdpa_verify_gqa32_splitk_nax_f32) |*gqa32_pipe| {
             if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and ((n_heads / n_kv_heads) % 2) == 0) {
-                const h_groups: u64 = @intCast(n_heads / 2);
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 6 and q_len <= 15) 6 else if ((gqa == 8 or gqa == 4) and q_len <= 8) gqa else 2;
+                const toks_per_tg: usize = 32 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const gqa_q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
                 try enc.dispatchThreadgroups(
                     gqa32_pipe,
-                    .{ h_groups, @intCast(splits), q_tiles },
+                    .{ h_groups, @intCast(splits), gqa_q_tiles },
                     .{ 256, 1, 1 },
                     &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), partial_out.binding(3), partial_ml.binding(4) },
                     &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 5)},
@@ -1561,10 +1571,14 @@ pub const Qwen38FastKernelLib = struct {
         const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
         if (self.dense_sdpa_verify_gqa32_splitk_nax_i8) |*gqa32_pipe| {
             if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and ((n_heads / n_kv_heads) % 2) == 0) {
-                const h_groups: u64 = @intCast(n_heads / 2);
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 6 and q_len <= 15) 6 else if ((gqa == 8 or gqa == 4) and q_len <= 8) gqa else 2;
+                const toks_per_tg: usize = 32 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const gqa_q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
                 try enc.dispatchThreadgroups(
                     gqa32_pipe,
-                    .{ h_groups, @intCast(splits), q_tiles },
+                    .{ h_groups, @intCast(splits), gqa_q_tiles },
                     .{ 256, 1, 1 },
                     &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_ml.binding(6) },
                     &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
@@ -1738,6 +1752,25 @@ pub const Qwen38FastKernelLib = struct {
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
             ._pad0 = try checkedU32(splits),
         };
+        if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and (n_heads / n_kv_heads) <= 8) {
+            const dst_buf = if (splits == 1) out else partial_out;
+            try enc.dispatchThreadgroups(
+                &self.dense_sdpa_decode_gqa6_splitk_i8,
+                .{ @intCast(n_kv_heads), @intCast(splits), @intCast(q_len) },
+                .{ 256, 1, 1 },
+                &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), dst_buf.binding(5), partial_ml.binding(6) },
+                &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
+            );
+            if (splits == 1) return;
+            enc.memoryBarrier();
+            return enc.dispatchThreadgroups(
+                &self.block_sparse_splitk_merge,
+                .{ @intCast(n_heads), @intCast(q_len), 1 },
+                .{ 256, 1, 1 },
+                &.{ partial_out.binding(0), partial_ml.binding(1), out.binding(2) },
+                &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 3)},
+            );
+        }
         try enc.dispatchThreadgroups(
             &self.dense_sdpa_decode_splitk_i8,
             .{ @intCast(n_heads), @intCast(splits), @intCast(q_len) },

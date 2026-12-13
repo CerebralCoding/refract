@@ -192,6 +192,15 @@ pub fn extractPatchesDirect(
     const p2 = p * p;
     const tp_p2 = tp * p2;
 
+    var lut: [3][256]f32 = undefined;
+    for (0..3) |ch| {
+        const mean_c = mean[ch];
+        const inv_std_c = 1.0 / std_dev[ch];
+        for (0..256) |v| {
+            lut[ch][v] = (@as(f32, @floatFromInt(v)) * inv255 - mean_c) * inv_std_c;
+        }
+    }
+
     var tok_idx: usize = 0;
     for (0..grid_h_merged) |br| {
         for (0..grid_w_merged) |bc| {
@@ -200,24 +209,30 @@ pub fn extractPatchesDirect(
                     const pr = br * m + mr;
                     const pc = bc * m + mc;
                     const dst_patch = patches[tok_idx * patch_dim .. (tok_idx + 1) * patch_dim];
+                    const dst_r = dst_patch[0..p2];
+                    const dst_g = dst_patch[tp_p2 .. tp_p2 + p2];
+                    const dst_b = dst_patch[2 * tp_p2 .. 2 * tp_p2 + p2];
                     const y0 = pr * p;
                     const x0 = pc * p;
 
-                    for (0..3) |ch| {
-                        const mean_c = mean[ch];
-                        const inv_std_c = 1.0 / std_dev[ch];
-                        const ch_base = ch * tp_p2;
-                        for (0..p) |ph| {
-                            const row_pix = (y0 + ph) * w + x0;
-                            for (0..p) |pw| {
-                                const rgba_off = (row_pix + pw) * 4 + ch;
-                                const px_f: f32 = @floatFromInt(img.rgba_pixels[rgba_off]);
-                                const norm_v = (px_f * inv255 - mean_c) * inv_std_c;
-                                const spatial_off = ph * p + pw;
-                                // Still image: duplicate frame across `temporal_patch_size` (`T = 2`).
-                                for (0..tp) |t| {
-                                    dst_patch[ch_base + t * p2 + spatial_off] = norm_v;
-                                }
+                    for (0..p) |ph| {
+                        const row_pix = (y0 + ph) * w + x0;
+                        const sp_row = ph * p;
+                        for (0..p) |pw| {
+                            const rgba_off = (row_pix + pw) * 4;
+                            const sp = sp_row + pw;
+                            dst_r[sp] = lut[0][img.rgba_pixels[rgba_off + 0]];
+                            dst_g[sp] = lut[1][img.rgba_pixels[rgba_off + 1]];
+                            dst_b[sp] = lut[2][img.rgba_pixels[rgba_off + 2]];
+                        }
+                    }
+                    // Still image: contiguous memcpy across `temporal_patch_size` (`T = 2`).
+                    if (tp > 1) {
+                        for (0..3) |ch| {
+                            const ch_base = ch * tp_p2;
+                            const src_plane = dst_patch[ch_base .. ch_base + p2];
+                            for (1..tp) |t| {
+                                @memcpy(dst_patch[ch_base + t * p2 .. ch_base + (t + 1) * p2], src_plane);
                             }
                         }
                     }
@@ -1080,10 +1095,35 @@ pub const Qwen38VitLinearParams = extern struct {
     has_bias: u32,
 };
 
+pub const Qwen38VitRgbaExtractParams = extern struct {
+    img_w: u32,
+    grid_h: u32,
+    grid_w: u32,
+    patch_size: u32,
+    temporal_patch_size: u32,
+    merge_size: u32,
+    num_patches: u32,
+    patch_dim: u32,
+    mean_r: f32,
+    mean_g: f32,
+    mean_b: f32,
+    inv_std_r: f32,
+    inv_std_g: f32,
+    inv_std_b: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const VIT_NAX_FLAG_BIAS: u32 = 1;
+pub const VIT_NAX_FLAG_GELU_TANH: u32 = 2;
+pub const VIT_NAX_FLAG_GELU_EXACT: u32 = 4;
+pub const VIT_NAX_FLAG_ADD_RESIDUAL: u32 = 8;
+
 comptime {
     std.debug.assert(@sizeOf(Qwen38PosEmbedParams) == 32);
     std.debug.assert(@sizeOf(Qwen38VitRope2dParams) == 32);
     std.debug.assert(@sizeOf(Qwen38VitLinearParams) == 16);
+    std.debug.assert(@sizeOf(Qwen38VitRgbaExtractParams) == 64);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -1098,6 +1138,7 @@ fn divCeilU64(num: u64, den: u64) u64 {
 /// `vit_layernorm_f32`, `gelu_tanh_f32`, and `vit_bidirectional_sdpa_f32` from `kernels/vision_ops.metal`.
 pub const Qwen38VisionKernelLib = struct {
     library: Library,
+    has_nax: bool,
     vit_layernorm_f32: Pipeline,
     gelu_tanh_f32: Pipeline,
     vit_bidirectional_sdpa_f32: Pipeline,
@@ -1106,6 +1147,13 @@ pub const Qwen38VisionKernelLib = struct {
     qwen38_vit_split_qkv_rope_2d_f32: Pipeline,
     qwen38_vit_gelu_exact_f32: Pipeline,
     qwen38_vit_linear_f16_f32: Pipeline,
+    qwen38_vit_layernorm_to_f16: Pipeline,
+    qwen38_vit_cast_f32_to_f16: Pipeline,
+    qwen38_vit_extract_patches_rgba8_f16: Pipeline,
+    qwen38_vit_extract_patches_rgba8_f32: Pipeline,
+    qwen38_vit_linear_nax_f16_f32: ?Pipeline,
+    qwen38_vit_linear_nax_f16_f16out: ?Pipeline,
+    scratch: *VisionScratchPool,
 
     pub fn init(device: *Device) MetalError!Qwen38VisionKernelLib {
         return initFromData(device, metal.vision_ops_metallib_bytes);
@@ -1131,9 +1179,28 @@ pub const Qwen38VisionKernelLib = struct {
         errdefer gelu_exact.deinit();
         var linear_f16 = try library.createPipeline("qwen38_vit_linear_f16_f32");
         errdefer linear_f16.deinit();
+        var ln_f16 = try library.createPipeline("qwen38_vit_layernorm_to_f16");
+        errdefer ln_f16.deinit();
+        var cast_f16 = try library.createPipeline("qwen38_vit_cast_f32_to_f16");
+        errdefer cast_f16.deinit();
+        var ext_rgba_f16 = try library.createPipeline("qwen38_vit_extract_patches_rgba8_f16");
+        errdefer ext_rgba_f16.deinit();
+        var ext_rgba_f32 = try library.createPipeline("qwen38_vit_extract_patches_rgba8_f32");
+        errdefer ext_rgba_f32.deinit();
+
+        const hw_nax = device.info.supports_apple10 and device.info.supports_metal4;
+        var linear_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_vit_linear_nax_f16_f32") catch null else null;
+        errdefer if (linear_nax_f32) |*p| p.deinit();
+        var linear_nax_f16out: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_vit_linear_nax_f16_f16out") catch null else null;
+        errdefer if (linear_nax_f16out) |*p| p.deinit();
+        const has_nax = hw_nax and linear_nax_f32 != null and linear_nax_f16out != null;
+
+        const scratch = std.heap.c_allocator.create(VisionScratchPool) catch return error.BufferAllocationFailed;
+        scratch.* = .{};
 
         return .{
             .library = library,
+            .has_nax = has_nax,
             .vit_layernorm_f32 = vit_ln,
             .gelu_tanh_f32 = gelu_tanh,
             .vit_bidirectional_sdpa_f32 = bi_sdpa,
@@ -1142,10 +1209,25 @@ pub const Qwen38VisionKernelLib = struct {
             .qwen38_vit_split_qkv_rope_2d_f32 = split_qkv_rope,
             .qwen38_vit_gelu_exact_f32 = gelu_exact,
             .qwen38_vit_linear_f16_f32 = linear_f16,
+            .qwen38_vit_layernorm_to_f16 = ln_f16,
+            .qwen38_vit_cast_f32_to_f16 = cast_f16,
+            .qwen38_vit_extract_patches_rgba8_f16 = ext_rgba_f16,
+            .qwen38_vit_extract_patches_rgba8_f32 = ext_rgba_f32,
+            .qwen38_vit_linear_nax_f16_f32 = linear_nax_f32,
+            .qwen38_vit_linear_nax_f16_f16out = linear_nax_f16out,
+            .scratch = scratch,
         };
     }
 
     pub fn deinit(self: *Qwen38VisionKernelLib) void {
+        self.scratch.deinit();
+        std.heap.c_allocator.destroy(self.scratch);
+        if (self.qwen38_vit_linear_nax_f16_f16out) |*p| p.deinit();
+        if (self.qwen38_vit_linear_nax_f16_f32) |*p| p.deinit();
+        self.qwen38_vit_extract_patches_rgba8_f32.deinit();
+        self.qwen38_vit_extract_patches_rgba8_f16.deinit();
+        self.qwen38_vit_cast_f32_to_f16.deinit();
+        self.qwen38_vit_layernorm_to_f16.deinit();
         self.qwen38_vit_linear_f16_f32.deinit();
         self.qwen38_vit_gelu_exact_f32.deinit();
         self.qwen38_vit_split_qkv_rope_2d_f32.deinit();
@@ -1352,7 +1434,7 @@ pub const Qwen38VisionKernelLib = struct {
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
         const simd_w: u64 = @max(@as(u64, 1), self.vit_bidirectional_sdpa_f32.thread_execution_width);
-        const q_tile: u64 = if (head_dim <= 64) 32 else if (head_dim <= 256) 8 else 1;
+        const q_tile: u64 = if (head_dim <= 80) 32 else if (head_dim <= 256) 8 else 1;
         const grid_y = divCeilU64(@intCast(n_tokens), q_tile);
         try enc.dispatchThreadgroups(
             &self.vit_bidirectional_sdpa_f32,
@@ -1394,6 +1476,168 @@ pub const Qwen38VisionKernelLib = struct {
             &.{BytesBinding.fromValue(Qwen38VitLinearParams, &params, 4)},
         );
     }
+
+    pub fn encodeLayerNormToF16(
+        self: *const Qwen38VisionKernelLib,
+        enc: *ComputeEncoder,
+        x: BufferSlice,
+        weight: BufferSlice,
+        bias: BufferSlice,
+        out_f16: BufferSlice,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (rows == 0) return;
+        const params = metal.vision_kernels.VitLayerNormParams{
+            .rows = try checkedU32(rows),
+            .dim = try checkedU32(dim),
+            .eps = eps,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.qwen38_vit_layernorm_to_f16.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.qwen38_vit_layernorm_to_f16.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+        try enc.dispatchThreadgroups(
+            &self.qwen38_vit_layernorm_to_f16,
+            .{ @intCast(rows), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ x.binding(0), weight.binding(1), bias.binding(2), out_f16.binding(3) },
+            &.{BytesBinding.fromValue(metal.vision_kernels.VitLayerNormParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeCastF32ToF16(
+        self: *const Qwen38VisionKernelLib,
+        enc: *ComputeEncoder,
+        src: BufferSlice,
+        dst_f16: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = metal.vision_kernels.VitElementwiseParams{ .count = try checkedU32(count) };
+        const n_vec4: u64 = divCeilU64(@intCast(count), 4);
+        const tg_x: u64 = @min(n_vec4, @as(u64, 256));
+        try enc.dispatchThreads(
+            &self.qwen38_vit_cast_f32_to_f16,
+            .{ n_vec4, 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ src.binding(0), dst_f16.binding(1) },
+            &.{BytesBinding.fromValue(metal.vision_kernels.VitElementwiseParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeExtractPatchesRgba8(
+        self: *const Qwen38VisionKernelLib,
+        enc: *ComputeEncoder,
+        rgba_buf: BufferSlice,
+        dst_patches: BufferSlice,
+        img_w: usize,
+        grid_h: usize,
+        grid_w: usize,
+        meta: VisionMetadata,
+        mean: [3]f32,
+        std_dev: [3]f32,
+        out_f16: bool,
+    ) MetalError!void {
+        const num_patches = grid_h * grid_w;
+        const p2 = meta.patch_size * meta.patch_size;
+        if (num_patches == 0 or p2 == 0) return;
+        const params = Qwen38VitRgbaExtractParams{
+            .img_w = try checkedU32(img_w),
+            .grid_h = try checkedU32(grid_h),
+            .grid_w = try checkedU32(grid_w),
+            .patch_size = try checkedU32(meta.patch_size),
+            .temporal_patch_size = try checkedU32(meta.temporal_patch_size),
+            .merge_size = try checkedU32(meta.spatial_merge_size),
+            .num_patches = try checkedU32(num_patches),
+            .patch_dim = try checkedU32(meta.patchInputDim()),
+            .mean_r = mean[0],
+            .mean_g = mean[1],
+            .mean_b = mean[2],
+            .inv_std_r = 1.0 / std_dev[0],
+            .inv_std_g = 1.0 / std_dev[1],
+            .inv_std_b = 1.0 / std_dev[2],
+        };
+        const pipe = if (out_f16) &self.qwen38_vit_extract_patches_rgba8_f16 else &self.qwen38_vit_extract_patches_rgba8_f32;
+        const tg_x: u64 = @min(@as(u64, @intCast(p2)), @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(num_patches)), @as(u64, 4));
+        try enc.dispatchThreads(
+            pipe,
+            .{ @intCast(p2), @intCast(num_patches), 1 },
+            .{ tg_x, tg_y, 1 },
+            &.{ rgba_buf.binding(0), dst_patches.binding(1) },
+            &.{BytesBinding.fromValue(Qwen38VitRgbaExtractParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeLinearNaxF16(
+        self: *const Qwen38VisionKernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_f16: BufferSlice,
+        bias: ?BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        epilogue_flags: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.qwen38_vit_linear_nax_f16_f32 orelse return error.Metal4Unavailable);
+        const flags: u32 = (if (bias != null) VIT_NAX_FLAG_BIAS else 0) | epilogue_flags;
+        const params = Qwen38VitLinearParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .has_bias = flags,
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), 64);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_f16.binding(0), w_f16.binding(1), bias_slice.binding(2), out_f32.binding(3) },
+            &.{BytesBinding.fromValue(Qwen38VitLinearParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeLinearNaxF16ToF16(
+        self: *const Qwen38VisionKernelLib,
+        enc: *ComputeEncoder,
+        x_f16: BufferSlice,
+        w_f16: BufferSlice,
+        bias: ?BufferSlice,
+        out_f16: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        epilogue_flags: u32,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.qwen38_vit_linear_nax_f16_f16out orelse return error.Metal4Unavailable);
+        const flags: u32 = (if (bias != null) VIT_NAX_FLAG_BIAS else 0) | (epilogue_flags & ~VIT_NAX_FLAG_ADD_RESIDUAL);
+        const params = Qwen38VitLinearParams{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .has_bias = flags,
+        };
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), 64);
+        const tg_grid_y: u64 = divCeilU64(@intCast(m), 64);
+        const bias_slice = bias orelse x_f16;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ 128, 1, 1 },
+            &.{ x_f16.binding(0), w_f16.binding(1), bias_slice.binding(2), out_f16.binding(3) },
+            &.{BytesBinding.fromValue(Qwen38VitLinearParams, &params, 4)},
+        );
+    }
 };
 
 pub const Qwen38VisionWeightPrecision = enum {
@@ -1407,7 +1651,7 @@ fn alignUp(val: u64, alignment: u64) u64 {
     return (val + alignment - 1) & ~(alignment - 1);
 }
 
-fn checkedBytes(elems: usize, comptime elem_size: usize) VisionError!u64 {
+fn checkedBytes(elems: usize, elem_size: usize) VisionError!u64 {
     const b = std.math.mul(usize, elems, elem_size) catch return error.ByteSizeOverflow;
     return @intCast(b);
 }
@@ -1475,6 +1719,79 @@ pub const VisionBlockOffsets = struct {
     fc2_bias: u64,
 };
 
+/// Persistent grow-only GPU scratch buffer pool for `Qwen38VisionMetalWeights`.
+/// Collapses 10 per-image Metal alloc/free calls into 2 reusable buffers (1 shared upload +
+/// 1 contiguous private scratch arena), freed cleanly on `release()` and `deinit()`.
+pub const VisionScratchPool = struct {
+    lock_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    device_ptr: usize = 0,
+    upload_buf: ?Buffer = null,
+    upload_cap: usize = 0,
+    priv_buf: ?Buffer = null,
+    priv_cap: usize = 0,
+
+    fn lock(self: *VisionScratchPool) void {
+        while (self.lock_flag.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *VisionScratchPool) void {
+        self.lock_flag.store(false, .release);
+    }
+
+    pub fn releaseBuffers(self: *VisionScratchPool) u64 {
+        self.lock();
+        defer self.unlock();
+        var released: u64 = 0;
+        if (self.priv_buf) |*b| {
+            released += b.allocated_bytes;
+            b.deinit();
+            self.priv_buf = null;
+            self.priv_cap = 0;
+        }
+        if (self.upload_buf) |*b| {
+            released += b.allocated_bytes;
+            b.deinit();
+            self.upload_buf = null;
+            self.upload_cap = 0;
+        }
+        self.device_ptr = 0;
+        return released;
+    }
+
+    pub fn deinit(self: *VisionScratchPool) void {
+        _ = self.releaseBuffers();
+    }
+
+    fn ensureCapacityLocked(self: *VisionScratchPool, device: *Device, upload_bytes: usize, priv_bytes: usize) MetalError!void {
+        const dev_addr = @intFromPtr(device);
+        if (self.device_ptr != 0 and self.device_ptr != dev_addr) {
+            if (self.priv_buf) |*b| b.deinit();
+            if (self.upload_buf) |*b| b.deinit();
+            self.priv_buf = null;
+            self.upload_buf = null;
+            self.priv_cap = 0;
+            self.upload_cap = 0;
+        }
+        self.device_ptr = dev_addr;
+        const need_up = @max(upload_bytes, @as(usize, 256));
+        if (self.upload_buf == null or self.upload_cap < need_up) {
+            const new_buf = try device.allocShared(need_up);
+            if (self.upload_buf) |*old| old.deinit();
+            self.upload_buf = new_buf;
+            self.upload_cap = need_up;
+        }
+        const need_priv = @max(priv_bytes, @as(usize, 256));
+        if (self.priv_buf == null or self.priv_cap < need_priv) {
+            const new_buf = try device.allocPrivate(need_priv);
+            if (self.priv_buf) |*old| old.deinit();
+            self.priv_buf = new_buf;
+            self.priv_cap = need_priv;
+        }
+    }
+};
+
 /// Single-buffer Metal-resident weights for `Qwen3_5VisionModel` (`.f32` or `.f16` matrices).
 pub const Qwen38VisionMetalWeights = struct {
     allocator: std.mem.Allocator,
@@ -1485,6 +1802,7 @@ pub const Qwen38VisionMetalWeights = struct {
 
     buf: ?Buffer,
     tensor_bytes: u64,
+    scratch: ?*VisionScratchPool = null,
 
     patch_embed_weight_off: u64,
     patch_embed_bias_off: u64,
@@ -1551,6 +1869,9 @@ pub const Qwen38VisionMetalWeights = struct {
         const dst_bytes = try buf.asBytesMut();
         @memset(dst_bytes, 0);
 
+        const scratch = try allocator.create(VisionScratchPool);
+        scratch.* = .{};
+
         return .{
             .allocator = allocator,
             .device = device,
@@ -1559,6 +1880,7 @@ pub const Qwen38VisionMetalWeights = struct {
             .storage_mode = .shared,
             .buf = buf,
             .tensor_bytes = planner.tensor_bytes,
+            .scratch = scratch,
             .patch_embed_weight_off = patch_w_off,
             .patch_embed_bias_off = patch_b_off,
             .pos_embed_off = pos_off,
@@ -1666,6 +1988,9 @@ pub const Qwen38VisionMetalWeights = struct {
             break :blk priv;
         };
 
+        const scratch = try allocator.create(VisionScratchPool);
+        scratch.* = .{};
+
         return .{
             .allocator = allocator,
             .device = device,
@@ -1674,6 +1999,7 @@ pub const Qwen38VisionMetalWeights = struct {
             .storage_mode = storage_mode,
             .buf = final_buf,
             .tensor_bytes = planner.tensor_bytes,
+            .scratch = scratch,
             .patch_embed_weight_off = patch_w_off,
             .patch_embed_bias_off = patch_b_off,
             .pos_embed_off = pos_off,
@@ -1688,6 +2014,11 @@ pub const Qwen38VisionMetalWeights = struct {
     }
 
     pub fn deinit(self: *Qwen38VisionMetalWeights) void {
+        if (self.scratch) |s| {
+            s.deinit();
+            self.allocator.destroy(s);
+            self.scratch = null;
+        }
         if (self.buf) |*b| {
             b.deinit();
             self.buf = null;
@@ -1697,13 +2028,13 @@ pub const Qwen38VisionMetalWeights = struct {
     }
 
     pub fn release(self: *Qwen38VisionMetalWeights) u64 {
+        var bytes: u64 = if (self.scratch) |s| s.releaseBuffers() else 0;
         if (self.buf) |*b| {
-            const bytes = b.allocated_bytes;
+            bytes += b.allocated_bytes;
             b.deinit();
             self.buf = null;
-            return bytes;
         }
-        return 0;
+        return bytes;
     }
 
     pub fn totalWeightBytes(self: *const Qwen38VisionMetalWeights) u64 {
@@ -1734,8 +2065,481 @@ fn encodeVitLinear(
     }
 }
 
+const ScratchLayout = struct {
+    hidden_off: u64,
+    normed_off: u64,
+    qkv_off: u64,
+    q_off: u64,
+    k_off: u64,
+    v_off: u64,
+    attn_out_off: u64,
+    proj_out_off: u64,
+    mid_off: u64,
+    x_f16_off: u64,
+    mid_f16_off: u64,
+    gpu_patches_off: u64,
+    total_bytes: usize,
+
+    fn compute(n: usize, d: usize, ff: usize, num_tokens: usize, merged_d: usize, patch_in: usize, need_gpu_patches: bool, use_nax_f16: bool) VisionError!ScratchLayout {
+        const align256 = struct {
+            fn f(v: u64) u64 {
+                return (v + 255) & ~@as(u64, 255);
+            }
+        }.f;
+        const hidden_b = try checkedBytes(n * d, @sizeOf(f32));
+        const qkv_b = try checkedBytes(n * 3 * d, @sizeOf(f32));
+        const mid_elems = @max(n * ff, num_tokens * merged_d);
+        const mlp_b = try checkedBytes(mid_elems, @sizeOf(f32));
+        const x_f16_b = if (use_nax_f16) try checkedBytes(n * d, @sizeOf(u16)) else 0;
+        const mid_f16_b = if (use_nax_f16) try checkedBytes(mid_elems, @sizeOf(u16)) else 0;
+        const gpu_patch_b = if (need_gpu_patches)
+            try checkedBytes(n * patch_in, if (use_nax_f16) @sizeOf(u16) else @sizeOf(f32))
+        else
+            0;
+
+        var cur: u64 = 0;
+        const hidden_off = cur;
+        cur = align256(cur + hidden_b);
+        const normed_off = cur;
+        cur = align256(cur + hidden_b);
+        const qkv_off = cur;
+        cur = align256(cur + qkv_b);
+        const q_off = cur;
+        cur = align256(cur + hidden_b);
+        const k_off = cur;
+        cur = align256(cur + hidden_b);
+        const v_off = cur;
+        cur = align256(cur + hidden_b);
+        const attn_out_off = cur;
+        cur = align256(cur + hidden_b);
+        const proj_out_off = cur;
+        cur = align256(cur + hidden_b);
+        const mid_off = cur;
+        cur = align256(cur + mlp_b);
+        const x_f16_off = cur;
+        cur = align256(cur + x_f16_b);
+        const mid_f16_off = cur;
+        cur = align256(cur + mid_f16_b);
+        const gpu_patches_off = cur;
+        cur = align256(cur + gpu_patch_b);
+
+        return .{
+            .hidden_off = hidden_off,
+            .normed_off = normed_off,
+            .qkv_off = qkv_off,
+            .q_off = q_off,
+            .k_off = k_off,
+            .v_off = v_off,
+            .attn_out_off = attn_out_off,
+            .proj_out_off = proj_out_off,
+            .mid_off = mid_off,
+            .x_f16_off = x_f16_off,
+            .mid_f16_off = mid_f16_off,
+            .gpu_patches_off = gpu_patches_off,
+            .total_bytes = @intCast(@max(cur, 256)),
+        };
+    }
+};
+
+fn runVitComputeGraph(
+    photon_kernels: *const PhotonKernelLib,
+    vis_kernels: *const Qwen38VisionKernelLib,
+    weights: *const Qwen38VisionMetalWeights,
+    w_buf: *const Buffer,
+    enc: *ComputeEncoder,
+    priv_buf: *const Buffer,
+    layout: ScratchLayout,
+    patches_input: BufferSlice,
+    out_buf: *const Buffer,
+    grid_h: usize,
+    grid_w: usize,
+    n: usize,
+    num_tokens: usize,
+    use_nax_f16: bool,
+) MetalError!void {
+    const meta = weights.config;
+    const d = meta.hidden_size;
+    const ff = meta.intermediate_size;
+    const n_heads = meta.num_heads;
+    const hd = meta.headDim();
+    const merged_d = meta.mergedHiddenSize();
+    const out_d = meta.out_hidden_size;
+    const patch_in = meta.patchInputDim();
+
+    const hidden_s = BufferSlice.at(priv_buf, layout.hidden_off);
+    const normed_s = BufferSlice.at(priv_buf, layout.normed_off);
+    const qkv_s = BufferSlice.at(priv_buf, layout.qkv_off);
+    const q_s = BufferSlice.at(priv_buf, layout.q_off);
+    const k_s = BufferSlice.at(priv_buf, layout.k_off);
+    const v_s = BufferSlice.at(priv_buf, layout.v_off);
+    const attn_out_s = BufferSlice.at(priv_buf, layout.attn_out_off);
+    const proj_out_s = BufferSlice.at(priv_buf, layout.proj_out_off);
+    const mid_s = BufferSlice.at(priv_buf, layout.mid_off);
+    const x_f16_s = BufferSlice.at(priv_buf, layout.x_f16_off);
+    const mid_f16_s = BufferSlice.at(priv_buf, layout.mid_f16_off);
+    const out_s = BufferSlice.whole(out_buf);
+
+    // 1. Patch embedding linear + dynamic bilinear 2D pos_embed add
+    if (use_nax_f16) {
+        try vis_kernels.encodeLinearNaxF16(
+            enc,
+            patches_input,
+            BufferSlice.at(w_buf, weights.patch_embed_weight_off),
+            BufferSlice.at(w_buf, weights.patch_embed_bias_off),
+            hidden_s,
+            n,
+            d,
+            patch_in,
+            0,
+        );
+    } else {
+        try encodeVitLinear(
+            photon_kernels,
+            vis_kernels,
+            enc,
+            weights.precision,
+            patches_input,
+            BufferSlice.at(w_buf, weights.patch_embed_weight_off),
+            BufferSlice.at(w_buf, weights.patch_embed_bias_off),
+            hidden_s,
+            n,
+            d,
+            patch_in,
+        );
+    }
+    enc.memoryBarrier();
+
+    try vis_kernels.encodeAddPosEmbed(
+        enc,
+        hidden_s,
+        BufferSlice.at(w_buf, weights.pos_embed_off),
+        n,
+        d,
+        grid_h,
+        grid_w,
+        meta.gridPerSide(),
+        meta.spatial_merge_size,
+    );
+    enc.memoryBarrier();
+
+    // 2. Depth ViT blocks (0..depth) — zero CPU round-trips!
+    for (weights.block_offsets) |off| {
+        if (use_nax_f16) {
+            try vis_kernels.encodeLayerNormToF16(
+                enc,
+                hidden_s,
+                BufferSlice.at(w_buf, off.norm1_weight),
+                BufferSlice.at(w_buf, off.norm1_bias),
+                x_f16_s,
+                n,
+                d,
+                QWEN38_VIT_LAYER_NORM_EPS,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeLinearNaxF16(
+                enc,
+                x_f16_s,
+                BufferSlice.at(w_buf, off.qkv_weight),
+                BufferSlice.at(w_buf, off.qkv_bias),
+                qkv_s,
+                n,
+                3 * d,
+                d,
+                0,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeSplitQkvRope2d(
+                enc,
+                qkv_s,
+                q_s,
+                k_s,
+                v_s,
+                n,
+                n_heads,
+                hd,
+                grid_w,
+                meta.spatial_merge_size,
+                QWEN38_VIT_ROPE_THETA,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeBidirectionalSdpa(
+                enc,
+                q_s,
+                k_s,
+                v_s,
+                attn_out_s,
+                n,
+                n_heads,
+                hd,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeCastF32ToF16(enc, attn_out_s, x_f16_s, n * d);
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeLinearNaxF16(
+                enc,
+                x_f16_s,
+                BufferSlice.at(w_buf, off.proj_weight),
+                BufferSlice.at(w_buf, off.proj_bias),
+                hidden_s,
+                n,
+                d,
+                d,
+                VIT_NAX_FLAG_ADD_RESIDUAL,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeLayerNormToF16(
+                enc,
+                hidden_s,
+                BufferSlice.at(w_buf, off.norm2_weight),
+                BufferSlice.at(w_buf, off.norm2_bias),
+                x_f16_s,
+                n,
+                d,
+                QWEN38_VIT_LAYER_NORM_EPS,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeLinearNaxF16ToF16(
+                enc,
+                x_f16_s,
+                BufferSlice.at(w_buf, off.fc1_weight),
+                BufferSlice.at(w_buf, off.fc1_bias),
+                mid_f16_s,
+                n,
+                ff,
+                d,
+                VIT_NAX_FLAG_GELU_TANH,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeLinearNaxF16(
+                enc,
+                mid_f16_s,
+                BufferSlice.at(w_buf, off.fc2_weight),
+                BufferSlice.at(w_buf, off.fc2_bias),
+                hidden_s,
+                n,
+                d,
+                ff,
+                VIT_NAX_FLAG_ADD_RESIDUAL,
+            );
+            enc.memoryBarrier();
+        } else {
+            try vis_kernels.encodeLayerNorm(
+                enc,
+                hidden_s,
+                BufferSlice.at(w_buf, off.norm1_weight),
+                BufferSlice.at(w_buf, off.norm1_bias),
+                normed_s,
+                n,
+                d,
+                QWEN38_VIT_LAYER_NORM_EPS,
+            );
+            enc.memoryBarrier();
+
+            try encodeVitLinear(
+                photon_kernels,
+                vis_kernels,
+                enc,
+                weights.precision,
+                normed_s,
+                BufferSlice.at(w_buf, off.qkv_weight),
+                BufferSlice.at(w_buf, off.qkv_bias),
+                qkv_s,
+                n,
+                3 * d,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeSplitQkvRope2d(
+                enc,
+                qkv_s,
+                q_s,
+                k_s,
+                v_s,
+                n,
+                n_heads,
+                hd,
+                grid_w,
+                meta.spatial_merge_size,
+                QWEN38_VIT_ROPE_THETA,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeBidirectionalSdpa(
+                enc,
+                q_s,
+                k_s,
+                v_s,
+                attn_out_s,
+                n,
+                n_heads,
+                hd,
+            );
+            enc.memoryBarrier();
+
+            try encodeVitLinear(
+                photon_kernels,
+                vis_kernels,
+                enc,
+                weights.precision,
+                attn_out_s,
+                BufferSlice.at(w_buf, off.proj_weight),
+                BufferSlice.at(w_buf, off.proj_bias),
+                proj_out_s,
+                n,
+                d,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try photon_kernels.encodeResidualAdd(enc, hidden_s, proj_out_s, hidden_s, n * d);
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeLayerNorm(
+                enc,
+                hidden_s,
+                BufferSlice.at(w_buf, off.norm2_weight),
+                BufferSlice.at(w_buf, off.norm2_bias),
+                normed_s,
+                n,
+                d,
+                QWEN38_VIT_LAYER_NORM_EPS,
+            );
+            enc.memoryBarrier();
+
+            try encodeVitLinear(
+                photon_kernels,
+                vis_kernels,
+                enc,
+                weights.precision,
+                normed_s,
+                BufferSlice.at(w_buf, off.fc1_weight),
+                BufferSlice.at(w_buf, off.fc1_bias),
+                mid_s,
+                n,
+                ff,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try vis_kernels.encodeGeluTanh(enc, mid_s, mid_s, n * ff);
+            enc.memoryBarrier();
+
+            try encodeVitLinear(
+                photon_kernels,
+                vis_kernels,
+                enc,
+                weights.precision,
+                mid_s,
+                BufferSlice.at(w_buf, off.fc2_weight),
+                BufferSlice.at(w_buf, off.fc2_bias),
+                proj_out_s,
+                n,
+                d,
+                ff,
+            );
+            enc.memoryBarrier();
+
+            try photon_kernels.encodeResidualAdd(enc, hidden_s, proj_out_s, hidden_s, n * d);
+            enc.memoryBarrier();
+        }
+    }
+
+    // 3. Patch Merger: LayerNorm([N, D_vis]) -> view [N/4, 4*D_vis] -> fc1 -> exact GELU -> fc2
+    if (use_nax_f16) {
+        try vis_kernels.encodeLayerNormToF16(
+            enc,
+            hidden_s,
+            BufferSlice.at(w_buf, weights.merger_norm_weight_off),
+            BufferSlice.at(w_buf, weights.merger_norm_bias_off),
+            x_f16_s,
+            n,
+            d,
+            QWEN38_VIT_LAYER_NORM_EPS,
+        );
+        enc.memoryBarrier();
+
+        try vis_kernels.encodeLinearNaxF16ToF16(
+            enc,
+            x_f16_s,
+            BufferSlice.at(w_buf, weights.merger_fc1_weight_off),
+            BufferSlice.at(w_buf, weights.merger_fc1_bias_off),
+            mid_f16_s,
+            num_tokens,
+            merged_d,
+            merged_d,
+            VIT_NAX_FLAG_GELU_EXACT,
+        );
+        enc.memoryBarrier();
+
+        try vis_kernels.encodeLinearNaxF16(
+            enc,
+            mid_f16_s,
+            BufferSlice.at(w_buf, weights.merger_fc2_weight_off),
+            BufferSlice.at(w_buf, weights.merger_fc2_bias_off),
+            out_s,
+            num_tokens,
+            out_d,
+            merged_d,
+            0,
+        );
+    } else {
+        try vis_kernels.encodeLayerNorm(
+            enc,
+            hidden_s,
+            BufferSlice.at(w_buf, weights.merger_norm_weight_off),
+            BufferSlice.at(w_buf, weights.merger_norm_bias_off),
+            normed_s,
+            n,
+            d,
+            QWEN38_VIT_LAYER_NORM_EPS,
+        );
+        enc.memoryBarrier();
+
+        try encodeVitLinear(
+            photon_kernels,
+            vis_kernels,
+            enc,
+            weights.precision,
+            normed_s,
+            BufferSlice.at(w_buf, weights.merger_fc1_weight_off),
+            BufferSlice.at(w_buf, weights.merger_fc1_bias_off),
+            mid_s,
+            num_tokens,
+            merged_d,
+            merged_d,
+        );
+        enc.memoryBarrier();
+
+        try vis_kernels.encodeGeluExact(enc, mid_s, mid_s, num_tokens * merged_d);
+        enc.memoryBarrier();
+
+        try encodeVitLinear(
+            photon_kernels,
+            vis_kernels,
+            enc,
+            weights.precision,
+            mid_s,
+            BufferSlice.at(w_buf, weights.merger_fc2_weight_off),
+            BufferSlice.at(w_buf, weights.merger_fc2_bias_off),
+            out_s,
+            num_tokens,
+            out_d,
+            merged_d,
+        );
+    }
+}
+
 /// Runs the complete `Qwen3_5VisionModel` encoder on Metal GPU in ONE batched command buffer
-/// with ZERO CPU round-trips, writing `[num_tokens, out_hidden_size]` FP32 into a GPU buffer.
+/// with ZERO CPU round-trips and persistent scratch buffer reuse, writing `[num_tokens, out_hidden_size]` FP32.
 pub fn encodePatchesToMetalBuffer(
     device: *Device,
     photon_kernels: *const PhotonKernelLib,
@@ -1751,8 +2555,6 @@ pub fn encodePatchesToMetalBuffer(
     const n = pre.num_patches;
     const d = meta.hidden_size;
     const ff = meta.intermediate_size;
-    const n_heads = meta.num_heads;
-    const hd = meta.headDim();
     const merged_d = meta.mergedHiddenSize();
     const out_d = meta.out_hidden_size;
     const num_tokens = pre.num_tokens;
@@ -1762,44 +2564,33 @@ pub fn encodePatchesToMetalBuffer(
         return error.InvalidImageDimensions;
     }
 
-    // Upload preprocessed patches [N, patch_in]
-    const patches_bytes = try checkedBytes(pre.patches.len, @sizeOf(f32));
-    var patches_buf = try device.allocShared(@intCast(patches_bytes));
-    defer patches_buf.deinit();
-    const patches_dst = try patches_buf.asSliceMut(f32);
-    @memcpy(patches_dst[0..pre.patches.len], pre.patches);
-
-    // Scratch buffers (private GPU memory, freed cleanly via defer -> 0 leaks)
-    const hidden_bytes: usize = @intCast(try checkedBytes(n * d, @sizeOf(f32)));
-    const qkv_bytes: usize = @intCast(try checkedBytes(n * 3 * d, @sizeOf(f32)));
-    const mid_elems = @max(n * ff, num_tokens * merged_d);
-    const mlp_bytes: usize = @intCast(try checkedBytes(mid_elems, @sizeOf(f32)));
+    const use_nax_f16 = (weights.precision == .f16) and vis_kernels.has_nax;
+    const upload_bytes: usize = @intCast(try checkedBytes(pre.patches.len, if (use_nax_f16) @sizeOf(f16) else @sizeOf(f32)));
+    const layout = try ScratchLayout.compute(n, d, ff, num_tokens, merged_d, patch_in, false, use_nax_f16);
     const out_bytes: usize = @intCast(try checkedBytes(num_tokens * out_d, @sizeOf(f32)));
-
-    var hidden_buf = try device.allocPrivate(hidden_bytes);
-    defer hidden_buf.deinit();
-    var normed_buf = try device.allocPrivate(hidden_bytes);
-    defer normed_buf.deinit();
-    var qkv_buf = try device.allocPrivate(qkv_bytes);
-    defer qkv_buf.deinit();
-    var q_buf = try device.allocPrivate(hidden_bytes);
-    defer q_buf.deinit();
-    var k_buf = try device.allocPrivate(hidden_bytes);
-    defer k_buf.deinit();
-    var v_buf = try device.allocPrivate(hidden_bytes);
-    defer v_buf.deinit();
-    var attn_out_buf = try device.allocPrivate(hidden_bytes);
-    defer attn_out_buf.deinit();
-    var proj_out_buf = try device.allocPrivate(hidden_bytes);
-    defer proj_out_buf.deinit();
-    var mid_buf = try device.allocPrivate(mlp_bytes);
-    defer mid_buf.deinit();
 
     var out_buf = switch (out_storage) {
         .shared => try device.allocShared(out_bytes),
         .private => try device.allocPrivate(out_bytes),
     };
     errdefer out_buf.deinit();
+
+    const pool = weights.scratch orelse vis_kernels.scratch;
+    pool.lock();
+    defer pool.unlock();
+    try pool.ensureCapacityLocked(device, upload_bytes, layout.total_bytes);
+
+    const up_buf = &pool.upload_buf.?;
+    const priv_buf = &pool.priv_buf.?;
+    if (use_nax_f16) {
+        const dst_f16 = try up_buf.asSliceMut(f16);
+        for (pre.patches, 0..) |v, i| {
+            dst_f16[i] = @floatCast(v);
+        }
+    } else {
+        const patches_dst = try up_buf.asSliceMut(f32);
+        @memcpy(patches_dst[0..pre.patches.len], pre.patches);
+    }
 
     var cmd = try device.beginCommandBuffer();
     defer cmd.deinit();
@@ -1808,229 +2599,21 @@ pub fn encodePatchesToMetalBuffer(
         var enc = try cmd.beginComputeEncoder();
         defer enc.end();
 
-        // 1. Patch embedding linear + dynamic bilinear 2D pos_embed add
-        try encodeVitLinear(
+        try runVitComputeGraph(
             photon_kernels,
             vis_kernels,
+            weights,
+            w_buf,
             &enc,
-            weights.precision,
-            BufferSlice.whole(&patches_buf),
-            BufferSlice.at(w_buf, weights.patch_embed_weight_off),
-            BufferSlice.at(w_buf, weights.patch_embed_bias_off),
-            BufferSlice.whole(&hidden_buf),
-            n,
-            d,
-            patch_in,
-        );
-        enc.memoryBarrier();
-
-        try vis_kernels.encodeAddPosEmbed(
-            &enc,
-            BufferSlice.whole(&hidden_buf),
-            BufferSlice.at(w_buf, weights.pos_embed_off),
-            n,
-            d,
+            priv_buf,
+            layout,
+            BufferSlice.whole(up_buf),
+            &out_buf,
             pre.grid_h,
             pre.grid_w,
-            meta.gridPerSide(),
-            meta.spatial_merge_size,
-        );
-        enc.memoryBarrier();
-
-        // 2. Depth ViT blocks (0..depth) — zero CPU round-trips!
-        for (weights.block_offsets) |off| {
-            // norm1
-            try vis_kernels.encodeLayerNorm(
-                &enc,
-                BufferSlice.whole(&hidden_buf),
-                BufferSlice.at(w_buf, off.norm1_weight),
-                BufferSlice.at(w_buf, off.norm1_bias),
-                BufferSlice.whole(&normed_buf),
-                n,
-                d,
-                QWEN38_VIT_LAYER_NORM_EPS,
-            );
-            enc.memoryBarrier();
-
-            // qkv linear
-            try encodeVitLinear(
-                photon_kernels,
-                vis_kernels,
-                &enc,
-                weights.precision,
-                BufferSlice.whole(&normed_buf),
-                BufferSlice.at(w_buf, off.qkv_weight),
-                BufferSlice.at(w_buf, off.qkv_bias),
-                BufferSlice.whole(&qkv_buf),
-                n,
-                3 * d,
-                d,
-            );
-            enc.memoryBarrier();
-
-            // Fused unpack [N, 3, H, hd] -> Q, K, V + 2D Vision RoPE on Q & K
-            try vis_kernels.encodeSplitQkvRope2d(
-                &enc,
-                BufferSlice.whole(&qkv_buf),
-                BufferSlice.whole(&q_buf),
-                BufferSlice.whole(&k_buf),
-                BufferSlice.whole(&v_buf),
-                n,
-                n_heads,
-                hd,
-                pre.grid_w,
-                meta.spatial_merge_size,
-                QWEN38_VIT_ROPE_THETA,
-            );
-            enc.memoryBarrier();
-
-            // Bidirectional multi-head SDPA (supports head_dim=64 MMA & head_dim=72 TG-cached!)
-            try vis_kernels.encodeBidirectionalSdpa(
-                &enc,
-                BufferSlice.whole(&q_buf),
-                BufferSlice.whole(&k_buf),
-                BufferSlice.whole(&v_buf),
-                BufferSlice.whole(&attn_out_buf),
-                n,
-                n_heads,
-                hd,
-            );
-            enc.memoryBarrier();
-
-            // Output projection + residual add
-            try encodeVitLinear(
-                photon_kernels,
-                vis_kernels,
-                &enc,
-                weights.precision,
-                BufferSlice.whole(&attn_out_buf),
-                BufferSlice.at(w_buf, off.proj_weight),
-                BufferSlice.at(w_buf, off.proj_bias),
-                BufferSlice.whole(&proj_out_buf),
-                n,
-                d,
-                d,
-            );
-            enc.memoryBarrier();
-
-            try photon_kernels.encodeResidualAdd(
-                &enc,
-                BufferSlice.whole(&hidden_buf),
-                BufferSlice.whole(&proj_out_buf),
-                BufferSlice.whole(&hidden_buf),
-                n * d,
-            );
-            enc.memoryBarrier();
-
-            // norm2 + MLP (fc1 -> gelu_tanh -> fc2 -> residual)
-            try vis_kernels.encodeLayerNorm(
-                &enc,
-                BufferSlice.whole(&hidden_buf),
-                BufferSlice.at(w_buf, off.norm2_weight),
-                BufferSlice.at(w_buf, off.norm2_bias),
-                BufferSlice.whole(&normed_buf),
-                n,
-                d,
-                QWEN38_VIT_LAYER_NORM_EPS,
-            );
-            enc.memoryBarrier();
-
-            try encodeVitLinear(
-                photon_kernels,
-                vis_kernels,
-                &enc,
-                weights.precision,
-                BufferSlice.whole(&normed_buf),
-                BufferSlice.at(w_buf, off.fc1_weight),
-                BufferSlice.at(w_buf, off.fc1_bias),
-                BufferSlice.whole(&mid_buf),
-                n,
-                ff,
-                d,
-            );
-            enc.memoryBarrier();
-
-            try vis_kernels.encodeGeluTanh(
-                &enc,
-                BufferSlice.whole(&mid_buf),
-                BufferSlice.whole(&mid_buf),
-                n * ff,
-            );
-            enc.memoryBarrier();
-
-            try encodeVitLinear(
-                photon_kernels,
-                vis_kernels,
-                &enc,
-                weights.precision,
-                BufferSlice.whole(&mid_buf),
-                BufferSlice.at(w_buf, off.fc2_weight),
-                BufferSlice.at(w_buf, off.fc2_bias),
-                BufferSlice.whole(&proj_out_buf),
-                n,
-                d,
-                ff,
-            );
-            enc.memoryBarrier();
-
-            try photon_kernels.encodeResidualAdd(
-                &enc,
-                BufferSlice.whole(&hidden_buf),
-                BufferSlice.whole(&proj_out_buf),
-                BufferSlice.whole(&hidden_buf),
-                n * d,
-            );
-            enc.memoryBarrier();
-        }
-
-        // 3. Patch Merger: LayerNorm([N, D_vis]) -> view [N/4, 4*D_vis] -> fc1 -> exact GELU -> fc2
-        try vis_kernels.encodeLayerNorm(
-            &enc,
-            BufferSlice.whole(&hidden_buf),
-            BufferSlice.at(w_buf, weights.merger_norm_weight_off),
-            BufferSlice.at(w_buf, weights.merger_norm_bias_off),
-            BufferSlice.whole(&normed_buf),
             n,
-            d,
-            QWEN38_VIT_LAYER_NORM_EPS,
-        );
-        enc.memoryBarrier();
-
-        try encodeVitLinear(
-            photon_kernels,
-            vis_kernels,
-            &enc,
-            weights.precision,
-            BufferSlice.whole(&normed_buf),
-            BufferSlice.at(w_buf, weights.merger_fc1_weight_off),
-            BufferSlice.at(w_buf, weights.merger_fc1_bias_off),
-            BufferSlice.whole(&mid_buf),
             num_tokens,
-            merged_d,
-            merged_d,
-        );
-        enc.memoryBarrier();
-
-        try vis_kernels.encodeGeluExact(
-            &enc,
-            BufferSlice.whole(&mid_buf),
-            BufferSlice.whole(&mid_buf),
-            num_tokens * merged_d,
-        );
-        enc.memoryBarrier();
-
-        try encodeVitLinear(
-            photon_kernels,
-            vis_kernels,
-            &enc,
-            weights.precision,
-            BufferSlice.whole(&mid_buf),
-            BufferSlice.at(w_buf, weights.merger_fc2_weight_off),
-            BufferSlice.at(w_buf, weights.merger_fc2_bias_off),
-            BufferSlice.whole(&out_buf),
-            num_tokens,
-            out_d,
-            merged_d,
+            use_nax_f16,
         );
     }
 
@@ -2044,6 +2627,130 @@ pub fn encodePatchesToMetalBuffer(
         .grid_t = pre.grid_t,
         .grid_h_merged = pre.grid_h_merged,
         .grid_w_merged = pre.grid_w_merged,
+        .num_tokens = num_tokens,
+        .out_hidden_size = out_d,
+        .encode_gpu_ns = gpu_ns,
+    };
+}
+
+/// Direct RGBA8 -> GPU patch extraction + ViT encode in ONE command buffer: avoids CPU patch
+/// buffer allocation and redundant `temporal_patch_size = 2` host duplication (6x smaller upload).
+pub fn encodeRgbaImageToMetalBuffer(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    photon_kernels: *const PhotonKernelLib,
+    vis_kernels: *const Qwen38VisionKernelLib,
+    weights: *const Qwen38VisionMetalWeights,
+    src: RgbaImageView,
+    opts: SmartResizeOptions,
+    out_storage: StorageMode,
+) VisionError!EncodedImageMetalResult {
+    const meta = weights.config;
+    try meta.validate();
+    try src.validate();
+    for (0..3) |c| {
+        if (!std.math.isFinite(opts.mean[c]) or !std.math.isFinite(opts.std_dev[c]) or opts.std_dev[c] <= 0.0) {
+            return error.InvalidNormalization;
+        }
+    }
+    const w_buf = try weights.activeBuffer();
+
+    const target = try smartResize(src.height, src.width, meta.spatialFactor(), opts.min_pixels, opts.max_pixels);
+    var resized_owned: ?vision_io.RgbaImage = null;
+    defer if (resized_owned) |*img| img.deinit();
+
+    const img_view: RgbaImageView = if (src.width == target.width and src.height == target.height)
+        src
+    else blk: {
+        resized_owned = try vision_io.resizeRgba8Bilinear(allocator, src, target.width, target.height);
+        break :blk resized_owned.?.view();
+    };
+
+    const p = meta.patch_size;
+    const m = meta.spatial_merge_size;
+    const grid_h = @as(usize, img_view.height) / p;
+    const grid_w = @as(usize, img_view.width) / p;
+    const grid_h_merged = grid_h / m;
+    const grid_w_merged = grid_w / m;
+    const n = grid_h * grid_w;
+    const num_tokens = grid_h_merged * grid_w_merged;
+    const d = meta.hidden_size;
+    const ff = meta.intermediate_size;
+    const merged_d = meta.mergedHiddenSize();
+    const out_d = meta.out_hidden_size;
+    const patch_in = meta.patchInputDim();
+
+    const use_nax_f16 = (weights.precision == .f16) and vis_kernels.has_nax;
+    const rgba_bytes = img_view.rgba_pixels.len;
+    const layout = try ScratchLayout.compute(n, d, ff, num_tokens, merged_d, patch_in, true, use_nax_f16);
+    const out_bytes: usize = @intCast(try checkedBytes(num_tokens * out_d, @sizeOf(f32)));
+
+    var out_buf = switch (out_storage) {
+        .shared => try device.allocShared(out_bytes),
+        .private => try device.allocPrivate(out_bytes),
+    };
+    errdefer out_buf.deinit();
+
+    const pool = weights.scratch orelse vis_kernels.scratch;
+    pool.lock();
+    defer pool.unlock();
+    try pool.ensureCapacityLocked(device, rgba_bytes, layout.total_bytes);
+
+    const up_buf = &pool.upload_buf.?;
+    const priv_buf = &pool.priv_buf.?;
+    const up_dst = try up_buf.asBytesMut();
+    @memcpy(up_dst[0..rgba_bytes], img_view.rgba_pixels);
+
+    var cmd = try device.beginCommandBuffer();
+    defer cmd.deinit();
+
+    {
+        var enc = try cmd.beginComputeEncoder();
+        defer enc.end();
+
+        const gpu_patches_s = BufferSlice.at(priv_buf, layout.gpu_patches_off);
+        try vis_kernels.encodeExtractPatchesRgba8(
+            &enc,
+            BufferSlice.whole(up_buf),
+            gpu_patches_s,
+            img_view.width,
+            grid_h,
+            grid_w,
+            meta,
+            opts.mean,
+            opts.std_dev,
+            use_nax_f16,
+        );
+        enc.memoryBarrier();
+
+        try runVitComputeGraph(
+            photon_kernels,
+            vis_kernels,
+            weights,
+            w_buf,
+            &enc,
+            priv_buf,
+            layout,
+            gpu_patches_s,
+            &out_buf,
+            grid_h,
+            grid_w,
+            n,
+            num_tokens,
+            use_nax_f16,
+        );
+    }
+
+    const timing = try cmd.commitAndWait(null, "qwen38_vit_encode_rgba");
+    const gpu_ns = if (timing.gpu_timestamps_valid and timing.gpu_duration_ns > 0)
+        timing.gpu_duration_ns
+    else
+        timing.host_submit_to_complete_ns;
+    return .{
+        .embeddings_buf = out_buf,
+        .grid_t = 1,
+        .grid_h_merged = grid_h_merged,
+        .grid_w_merged = grid_w_merged,
         .num_tokens = num_tokens,
         .out_hidden_size = out_d,
         .encode_gpu_ns = gpu_ns,
@@ -2080,7 +2787,7 @@ pub fn encodePatchesMetal(
     };
 }
 
-/// Convenience Metal GPU encoder starting from an RGBA8 image view.
+/// Convenience Metal GPU encoder starting from an RGBA8 image view (uses GPU patch extraction).
 pub fn encodeImageMetal(
     allocator: std.mem.Allocator,
     device: *Device,
@@ -2090,9 +2797,25 @@ pub fn encodeImageMetal(
     src: RgbaImageView,
     opts: SmartResizeOptions,
 ) VisionError!EncodedImageResult {
-    var pre = try preprocessImageForQwen38(allocator, src, weights.config, opts);
-    defer pre.deinit();
-    return encodePatchesMetal(allocator, device, photon_kernels, vis_kernels, weights, &pre);
+    var gpu_res = try encodeRgbaImageToMetalBuffer(allocator, device, photon_kernels, vis_kernels, weights, src, opts, .shared);
+    defer gpu_res.deinit();
+
+    const total_elems = gpu_res.num_tokens * gpu_res.out_hidden_size;
+    const embeddings = try allocator.alloc(f32, total_elems);
+    errdefer allocator.free(embeddings);
+    const src_s = try gpu_res.embeddings_buf.asSliceConst(f32);
+    @memcpy(embeddings, src_s[0..total_elems]);
+
+    return .{
+        .allocator = allocator,
+        .embeddings = embeddings,
+        .grid_t = gpu_res.grid_t,
+        .grid_h_merged = gpu_res.grid_h_merged,
+        .grid_w_merged = gpu_res.grid_w_merged,
+        .num_tokens = gpu_res.num_tokens,
+        .out_hidden_size = gpu_res.out_hidden_size,
+        .encode_gpu_ns = gpu_res.encode_gpu_ns,
+    };
 }
 
 /// Convenience Metal GPU encoder starting from encoded PNG/JPEG/HEIC/WebP bytes.
@@ -2105,9 +2828,9 @@ pub fn encodeImageBytesMetal(
     encoded_bytes: []const u8,
     opts: SmartResizeOptions,
 ) VisionError!EncodedImageResult {
-    var pre = try preprocessImageBytesForQwen38(allocator, encoded_bytes, weights.config, opts);
-    defer pre.deinit();
-    return encodePatchesMetal(allocator, device, photon_kernels, vis_kernels, weights, &pre);
+    var img = try vision_io.decodeMemory(encoded_bytes, vision_io.DEFAULT_MAX_DIM);
+    defer img.deinit();
+    return encodeImageMetal(allocator, device, photon_kernels, vis_kernels, weights, img.view(), opts);
 }
 
 /// Convenience Metal GPU encoder starting from an image file path (native Apple ImageIO).
@@ -2120,7 +2843,7 @@ pub fn encodeImageFileMetal(
     path: []const u8,
     opts: SmartResizeOptions,
 ) VisionError!EncodedImageResult {
-    var pre = try preprocessImageFileForQwen38(allocator, path, weights.config, opts);
-    defer pre.deinit();
-    return encodePatchesMetal(allocator, device, photon_kernels, vis_kernels, weights, &pre);
+    var img = try vision_io.decodeFile(path, vision_io.DEFAULT_MAX_DIM);
+    defer img.deinit();
+    return encodeImageMetal(allocator, device, photon_kernels, vis_kernels, weights, img.view(), opts);
 }

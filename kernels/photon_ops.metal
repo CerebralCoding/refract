@@ -1415,7 +1415,7 @@ kernel void causal_sdpa_swa_f32(
     threadgroup float tg_max[8];
     threadgroup float tg_sum[8];
     threadgroup float tg_factor[8];
-    threadgroup float tg_acc[8][32];
+    threadgroup float tg_acc[8][256];
 
     if (params.head_dim == 64u) {
         const float q0 = q[q_base + simd_lane] * params.scale;
@@ -1520,7 +1520,7 @@ kernel void causal_sdpa_swa_f32(
 
         for (uint c = 0u; c < num_chunks; ++c) {
             const uint d = c * 32u + simd_lane;
-            q_reg[c] = (d < params.head_dim) ? q[q_base + d] : 0.0f;
+            q_reg[c] = (d < params.head_dim) ? (q[q_base + d] * params.scale) : 0.0f;
             acc[c] = 0.0f;
         }
 
@@ -1537,8 +1537,16 @@ kernel void causal_sdpa_swa_f32(
                 k_src = k_pref + kv_base;
                 v_src = v_pref + kv_base;
             } else {
-                const uint q_pos = q_start + (key_idx - params.prefix_len);
-                const uint slot = (params.ring_cap == 0u) ? q_pos : (q_pos % params.ring_cap);
+                const uint tok_off = key_idx - params.prefix_len;
+                uint slot;
+                if (params.ring_cap == 0u) {
+                    slot = q_start + tok_off;
+                } else if (fast_ring) {
+                    slot = ring_start + tok_off;
+                    if (slot >= params.ring_cap) slot -= params.ring_cap;
+                } else {
+                    slot = (q_start + tok_off) % params.ring_cap;
+                }
                 const size_t kv_base = (size_t)slot * kv_stride + kv_head_off;
                 k_src = k_ring + kv_base;
                 v_src = v_ring + kv_base;
@@ -1548,10 +1556,10 @@ kernel void causal_sdpa_swa_f32(
             for (uint c = 0u; c < num_chunks; ++c) {
                 const uint d = c * 32u + simd_lane;
                 if (d < params.head_dim) {
-                    partial += q_reg[c] * k_src[d];
+                    partial = fma(q_reg[c], k_src[d], partial);
                 }
             }
-            const float score = simd_sum(partial) * params.scale;
+            const float score = simd_sum(partial);
 
             if (!sg_active) {
                 sg_max = score;
@@ -1571,7 +1579,7 @@ kernel void causal_sdpa_swa_f32(
                 for (uint c = 0u; c < num_chunks; ++c) {
                     const uint d = c * 32u + simd_lane;
                     if (d < params.head_dim) {
-                        acc[c] = acc[c] * rescale + weight * v_src[d];
+                        acc[c] = fma(weight, v_src[d], acc[c] * rescale);
                     }
                 }
                 sg_max = new_max;
@@ -1610,17 +1618,18 @@ kernel void causal_sdpa_swa_f32(
         const float inv_g_sum = tg_sum[0];
         const float my_factor = tg_factor[simd_id];
         for (uint c = 0u; c < num_chunks; ++c) {
-            tg_acc[simd_id][simd_lane] = acc[c] * my_factor;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_id == 0u) {
-                const uint d = c * 32u + simd_lane;
-                if (d < params.head_dim) {
-                    float total = 0.0f;
-                    for (uint s = 0u; s < simd_groups; ++s) total += tg_acc[s][simd_lane];
-                    out[q_base + d] = total * inv_g_sum;
-                }
+            const uint d = c * 32u + simd_lane;
+            if (d < params.head_dim) {
+                tg_acc[simd_id][d] = acc[c] * my_factor;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint tid = simd_id * 32u + simd_lane;
+        const uint tg_threads = simd_groups * 32u;
+        for (uint d = tid; d < params.head_dim; d += tg_threads) {
+            float total = 0.0f;
+            for (uint s = 0u; s < simd_groups; ++s) total += tg_acc[s][d];
+            out[q_base + d] = total * inv_g_sum;
         }
     } else {
         float sg_max = -FLT_MAX;
