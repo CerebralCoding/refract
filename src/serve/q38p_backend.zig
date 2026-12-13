@@ -37,13 +37,14 @@ const PrefixSlot = struct {
 };
 
 /// Measured Apple M5 Max pure-8-bit Qwen3.8-27B (28.88 GiB dense) short-context verify step
-/// latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..15`).
+/// latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..15`). Because dense 27B streams
+/// all 28.88 GiB weights regardless of `M`, the incremental slope is flat (~0.6 ms/token).
 pub const Q38_VERIFY_STEP_TIME_MS = [16]f64{
-    36.5, 38.0, 39.2, 40.4, 41.6, 42.8, 44.0, 45.2,
-    46.5, 47.8, 49.1, 50.4, 51.7, 53.0, 54.3, 55.6,
+    50.0, 50.8, 51.4, 52.0, 52.6, 53.2, 53.8, 54.4,
+    55.0, 55.6, 56.2, 56.8, 57.4, 58.0, 58.6, 59.2,
 };
-pub const Q38_DRAFT_STEP_OVERHEAD_B8_MS: f64 = 3.8;
-pub const Q38_DRAFT_STEP_OVERHEAD_B16_MS: f64 = 5.5;
+pub const Q38_DRAFT_STEP_OVERHEAD_B8_MS: f64 = 3.6;
+pub const Q38_DRAFT_STEP_OVERHEAD_B16_MS: f64 = 5.0;
 pub const Q38_VERIFY_CTX_COST_MS_PER_1K: f64 = 0.08;
 
 /// Ex-ante confidence- and latency-aware optimal verify width `K* in 0..min(slot_probs.len, 15)`
@@ -77,13 +78,13 @@ pub fn selectOptimalQ38VerifyKForContext(slot_probs: []const f32, ctx_len: usize
 /// `MTP-1 + DFlash-2 + Suffix` hybrid router for Qwen3.8-27B.
 pub const Q38DFlash2VerifyKController = struct {
     pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
-    pub const DRAFT_LIMIT_FLOOR: usize = 4;
-    pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 2;
-    pub const NOVEL_SKIP_STEPS: usize = 2;
-    pub const MTP_PROBE_INTERVAL: usize = 6;
+    pub const DRAFT_LIMIT_FLOOR: usize = 8;
+    pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 4;
+    pub const NOVEL_SKIP_STEPS: usize = 1;
+    pub const MTP_PROBE_INTERVAL: usize = 2;
 
-    cur_k: usize = 7,
-    ema_df_accepted: f32 = 3.5,
+    cur_k: usize = 15,
+    ema_df_accepted: f32 = 4.5,
     consecutive_zeros: usize = 0,
     early_exit_streak: usize = 0,
     novel_miss_streak: usize = 0,
@@ -101,14 +102,14 @@ pub const Q38DFlash2VerifyKController = struct {
 
     pub fn adaptiveCascadeMinSuffix(self: Q38DFlash2VerifyKController, base_min: usize) usize {
         if (self.ema_df_accepted < 3.0) return @max(base_min, @as(usize, 2));
-        if (self.ema_df_accepted < 5.0) return @max(base_min, @as(usize, 3));
-        return @max(base_min, @as(usize, 5));
+        if (self.ema_df_accepted < 5.0) return @max(base_min, @as(usize, 4));
+        return @max(base_min, @as(usize, 6));
     }
 
     pub fn shouldUseMtp(self: *Q38DFlash2VerifyKController, has_mtp: bool) bool {
         if (!has_mtp) return false;
         if (!self.mtp_active) {
-            if (self.ema_df_accepted < 2.0 or self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
+            if (self.ema_df_accepted < 0.75 and self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
                 self.mtp_active = true;
                 self.mtp_steps_since_probe = 0;
                 self.mtp_zero_streak = 0;
@@ -184,7 +185,7 @@ pub const Q38DFlash2VerifyKController = struct {
         self.ema_df_accepted = 0.70 * self.ema_df_accepted;
         self.consecutive_zeros += 1;
         self.novel_miss_streak += 1;
-        if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
+        if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.50) {
             self.skip_draft_remaining = NOVEL_SKIP_STEPS;
             self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
         }
@@ -206,7 +207,7 @@ pub const Q38DFlash2VerifyKController = struct {
             return;
         }
         self.ema_df_accepted = 0.70 * self.ema_df_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
-        if (accepted >= 3) {
+        if (accepted >= 2) {
             self.mtp_active = false;
             self.mtp_steps_since_probe = 0;
         }
@@ -220,7 +221,7 @@ pub const Q38DFlash2VerifyKController = struct {
         } else if (accepted == 0) {
             self.consecutive_zeros += 1;
             self.novel_miss_streak += 1;
-            if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
+            if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD and self.ema_df_accepted < 0.50) {
                 self.skip_draft_remaining = NOVEL_SKIP_STEPS;
                 self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
             }
@@ -229,8 +230,8 @@ pub const Q38DFlash2VerifyKController = struct {
             self.consecutive_zeros = 0;
             self.novel_miss_streak = 0;
             self.skip_draft_remaining = 0;
-            const headroom = @max(floor, accepted + 2);
-            const blended = (clamped_k + accepted + 2) / 2;
+            const headroom = @max(floor, accepted + 3);
+            const blended = (clamped_k + accepted + 3) / 2;
             self.cur_k = @min(max_k, @max(headroom, blended));
         }
     }
@@ -2922,7 +2923,7 @@ pub const Q38pServeEngine = struct {
                     }
                 },
                 .dflash2 => |df| {
-                    const can_hybrid_mtp = hybrid_mtp_opt != null and have_mtp_seed_hidden and
+                    const can_hybrid_mtp = eff_prompt.len < 512 and hybrid_mtp_opt != null and have_mtp_seed_hidden and
                         hybrid_mtp_opt.?.pos < hybrid_mtp_opt.?.max_seq;
                     if (df_k_ctrl.shouldUseMtp(can_hybrid_mtp)) {
                         const hm = hybrid_mtp_opt.?;
@@ -3011,7 +3012,7 @@ pub const Q38pServeEngine = struct {
                         @memcpy(draft_toks[0..k], prop.slice());
                         step_used_suffix = true;
                     } else {
-                        const can_hybrid_mtp = hybrid_mtp_opt != null and have_mtp_seed_hidden and
+                        const can_hybrid_mtp = eff_prompt.len < 512 and hybrid_mtp_opt != null and have_mtp_seed_hidden and
                             hybrid_mtp_opt.?.pos < hybrid_mtp_opt.?.max_seq;
                         if (df_k_ctrl.shouldUseMtp(can_hybrid_mtp)) {
                             const hm = hybrid_mtp_opt.?;
