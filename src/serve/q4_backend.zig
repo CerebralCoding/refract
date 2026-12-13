@@ -561,7 +561,7 @@ pub const VERIFY_CTX_COST_MS_PER_1K: f64 = 0.052;
 /// Ex-ante confidence- and MoE-cost-aware optimal verify width `K* in 0..min(slot_probs.len, 7)`
 /// adjusted for live context length `ctx_len`.
 pub fn selectOptimalVerifyKForContext(slot_probs: []const f32, ctx_len: usize) usize {
-    const max_k = @min(slot_probs.len, VERIFY_STEP_TIME_MS.len - 1);
+    const max_k: usize = @min(slot_probs.len, VERIFY_STEP_TIME_MS.len - 1);
     const ctx_extra_ms: f64 = @min(4.0, (@as(f64, @floatFromInt(ctx_len)) / 1024.0) * VERIFY_CTX_COST_MS_PER_1K);
     const base_overhead = DRAFT_STEP_OVERHEAD_MS + ctx_extra_ms;
     var best_k: usize = 0;
@@ -663,7 +663,7 @@ pub fn computeTailSplitOffset(
     var split = uncached.len - margin;
     if (max_prefill_chunk >= 256 and split > max_prefill_chunk) {
         const rem = split % max_prefill_chunk;
-        const snap_cap = @min(@as(usize, 64), max_margin_cap);
+        const snap_cap: usize = @min(@as(usize, 64), max_margin_cap);
         if (rem > 0 and rem <= 24 and margin + rem <= snap_cap) {
             split -= rem;
         }
@@ -749,7 +749,7 @@ pub const DFlash2VerifyKController = struct {
     /// predictable/code bursts ramp immediately to `max_k` (`7`).
     pub fn draftLimit(self: DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
-        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
         return @min(max_k, @max(floor, self.cur_k));
     }
 
@@ -785,7 +785,7 @@ pub const DFlash2VerifyKController = struct {
             self.skip_draft_remaining = NOVEL_SKIP_STEPS;
             self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
         }
-        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
         self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
     }
@@ -807,7 +807,7 @@ pub const DFlash2VerifyKController = struct {
             self.mtp_active = false;
             self.mtp_steps_since_probe = 0;
         }
-        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
         if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
             self.consecutive_zeros = 0;
@@ -1366,7 +1366,7 @@ pub const Qwen4ServeEngine = struct {
         if (req.preprocessed_images.len > 0) return false;
         const main_len = self.longestValidMainPrefixLen();
         if (main_len < q38p_backend.GUEST_MIN_MAIN_PREFIX) return false;
-        const guest_cap = @min(q38p_backend.GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens);
+        const guest_cap: usize = @min(q38p_backend.GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens);
         if (req.prompt.len >= guest_cap) return false;
         if (req.prompt.len > q38p_backend.GUEST_MAX_PROMPT_TOKENS) return false;
         if (req.prompt.len * 2 > main_len) return false;
