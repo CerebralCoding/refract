@@ -263,10 +263,10 @@ pub const ConvertQwen4Opts = struct {
     out_path: []const u8,
     dflash2_dir: ?[]const u8 = null,
     use_gptq: bool = false,
-    calib_tokens: usize = 256,
+    calib_tokens: usize = 512,
     calib_file: ?[]const u8 = null,
     gptq_damp_ratio: f64 = 0.01,
-    gptq_scope: qwen4.convert.GptqScope = .all,
+    gptq_scope: qwen4.convert.GptqScope = .trunk,
 };
 
 pub const GenerateQwen4Opts = struct {
@@ -1261,7 +1261,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--calib-file <path>] [--coarse-layers 4] [--gptq] [--gptq-damp 0.01]
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
-        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--gptq] [--gptq-scope all|trunk] [--calib-tokens 256] [--calib-file <path>] [--gptq-damp 0.01]
+        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--gptq] [--gptq-scope trunk|all] [--calib-tokens 512] [--calib-file <path>] [--gptq-damp 0.01]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
         \\  refract eval-ppl --model <path.rfrt> --tokenizer <tok.json> --text-file <path> [--max-tokens 512] [--kv-quant i8|f32]
         \\

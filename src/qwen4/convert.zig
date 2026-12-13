@@ -40,10 +40,10 @@ pub const GptqScope = enum {
 pub const ConvertOptions = struct {
     dflash2_dir: ?[]const u8 = null,
     use_gptq: bool = false,
-    calib_tokens: usize = 256,
+    calib_tokens: usize = 512,
     calib_file: ?[]const u8 = null,
     gptq_damp_ratio: f64 = 0.01,
-    gptq_scope: GptqScope = .all,
+    gptq_scope: GptqScope = .trunk,
     log_progress: bool = false,
 };
 
@@ -2393,12 +2393,13 @@ fn streamQwen4GptqTrunk(
             const m_e = toks.len;
             if (!do_moe_gptq and m_e == 0) continue;
 
-            // Choose expert input plan: blended local+global when well-populated (>= 16 tokens), else global layer manifold
+            // Choose expert input plan: blended local+global when well-populated (>= 64 tokens to avoid
+            // rank-deficient 256x256 Hessians), else global layer manifold
             var local_plan_opt: ?core.quant.Hint8GptqPlan = null;
             defer if (local_plan_opt) |*lp| lp.deinit(allocator);
-            const in_plan: *const core.quant.Hint8GptqPlan = if (do_moe_gptq and m_e >= 16) blk: {
+            const in_plan: *const core.quant.Hint8GptqPlan = if (do_moe_gptq and m_e >= 64) blk: {
                 try core.quant.accumulateRotatedHessiansSelectedCpu(allocator, mixed, toks, d, HINT8_SEED, h_expert_d);
-                core.quant.blendHessiansInPlace(h_expert_d, h_d, 0.15);
+                core.quant.blendHessiansInPlace(h_expert_d, h_d, 0.25);
                 local_plan_opt = try core.quant.Hint8GptqPlan.init(allocator, h_expert_d, d, damp);
                 break :blk &local_plan_opt.?;
             } else &plan_moe_in;
@@ -2439,11 +2440,11 @@ fn streamQwen4GptqTrunk(
                 act_e_opt = g_e;
             }
 
-            // Down projection for expert `e` (GPTQ when routed >= 8 tokens, clean RTN fallback for cold experts)
+            // Down projection for expert `e` (GPTQ only when routed >= 64 tokens; RTN fallback for sparse experts)
             try readSourceLinearRowsAsF32(allocator, idx, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{sp}) catch unreachable, e * d, d, moe_ff, exp_w_f32[0 .. d * moe_ff]);
             var down_plan_opt: ?core.quant.Hint8GptqPlan = null;
             defer if (down_plan_opt) |*dp_e| dp_e.deinit(allocator);
-            const down_plan: *const core.quant.Hint8GptqPlan = if (do_moe_gptq and m_e >= 8) blk: {
+            const down_plan: *const core.quant.Hint8GptqPlan = if (do_moe_gptq and m_e >= 64) blk: {
                 try core.quant.accumulateRotatedHessiansCpu(allocator, act_e_opt.?, m_e, moe_ff, HINT8_SEED, h_expert_down);
                 down_plan_opt = try core.quant.Hint8GptqPlan.init(allocator, h_expert_down, moe_ff, damp);
                 break :blk &down_plan_opt.?;

@@ -214,8 +214,26 @@ test "GPTQ-HINT8-2: converter CLI flags (--gptq, --gptq-scope, --calib-tokens, -
     const allocator = testing.allocator;
     const io = testing.io;
 
-    // 1. convert-qwen4 valid flags
+    // 1. convert-qwen4 default & explicit flags
     {
+        const def_args = [_][]const u8{
+            "convert-qwen4",
+            "--source",
+            "src_q4",
+            "--output",
+            "out_q4.rfrt",
+            "--gptq",
+        };
+        const def_cmd = try cli.parseArgs(&def_args);
+        switch (def_cmd) {
+            .convert_qwen4 => |o| {
+                try testing.expect(o.use_gptq);
+                try testing.expectEqual(qwen4.convert.GptqScope.trunk, o.gptq_scope);
+                try testing.expectEqual(@as(usize, 512), o.calib_tokens);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+
         const args = [_][]const u8{
             "convert-qwen4",
             "--source",
@@ -224,7 +242,7 @@ test "GPTQ-HINT8-2: converter CLI flags (--gptq, --gptq-scope, --calib-tokens, -
             "out_q4.rfrt",
             "--gptq",
             "--gptq-scope",
-            "trunk",
+            "all",
             "--calib-tokens",
             "128",
             "--calib-file",
@@ -236,7 +254,7 @@ test "GPTQ-HINT8-2: converter CLI flags (--gptq, --gptq-scope, --calib-tokens, -
         switch (cmd) {
             .convert_qwen4 => |o| {
                 try testing.expect(o.use_gptq);
-                try testing.expectEqual(qwen4.convert.GptqScope.trunk, o.gptq_scope);
+                try testing.expectEqual(qwen4.convert.GptqScope.all, o.gptq_scope);
                 try testing.expectEqual(@as(usize, 128), o.calib_tokens);
                 try testing.expectEqualStrings("calib.json", o.calib_file.?);
                 try testing.expectApproxEqAbs(@as(f64, 0.025), o.gptq_damp_ratio, 1e-9);
