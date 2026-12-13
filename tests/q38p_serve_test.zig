@@ -3260,7 +3260,7 @@ test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7),
         });
         defer eng.deinit();
 
-        // Request 1: cold prefill, saves checkpoint at P1.len (45)
+        // Request 1: cold prefill, saves pre-think (45), exact prefill-end + logits (47), and decode-end (54) checkpoints
         var c1 = TokenCollector{ .allocator = allocator };
         defer c1.deinit();
         const o1 = try eng.runRequest(.{
@@ -3273,9 +3273,9 @@ test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7),
             .emitter = c1.emitter(),
         });
         try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
-        try testing.expectEqual(@as(usize, 45), eng.longestPrefixCheckpointLen());
+        try testing.expect(eng.longestPrefixCheckpointLen() >= p1_think.len);
 
-        // Request 2: SAME prompt -> hits checkpoint (45) and preserves checkpoint at 45!
+        // Request 2: SAME prompt -> exact prefill-end + logits cache hit (47/47 tokens, 0 prefill)!
         var c2 = TokenCollector{ .allocator = allocator };
         defer c2.deinit();
         const o2 = try eng.runRequest(.{
@@ -3287,11 +3287,11 @@ test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7),
             .server_stopping = &stop_flag,
             .emitter = c2.emitter(),
         });
-        try testing.expectEqual(@as(usize, 45), o2.cached_prompt_tokens);
-        try testing.expectEqual(@as(usize, 45), eng.longestPrefixCheckpointLen());
+        try testing.expectEqual(@as(usize, p1_think.len), o2.cached_prompt_tokens);
+        try testing.expect(eng.longestPrefixCheckpointLen() >= p1_think.len);
         try testing.expectEqualSlices(u32, c1.tokens.items, c2.tokens.items);
 
-        // Request 3: SAME prompt again -> MUST STILL hit checkpoint (45), NOT miss!
+        // Request 3: SAME prompt again -> MUST STILL hit exact cache (47/47 tokens), NOT miss!
         var c3 = TokenCollector{ .allocator = allocator };
         defer c3.deinit();
         const o3 = try eng.runRequest(.{
@@ -3303,8 +3303,8 @@ test "SERVE-SPEED-1: Exact O(V) sparse sampling/verify (<10ms at V=248320, k=7),
             .server_stopping = &stop_flag,
             .emitter = c3.emitter(),
         });
-        try testing.expectEqual(@as(usize, 45), o3.cached_prompt_tokens);
-        try testing.expectEqual(@as(usize, 45), eng.longestPrefixCheckpointLen());
+        try testing.expectEqual(@as(usize, p1_think.len), o3.cached_prompt_tokens);
+        try testing.expect(eng.longestPrefixCheckpointLen() >= p1_think.len);
         try testing.expectEqualSlices(u32, c1.tokens.items, c3.tokens.items);
     }
 }

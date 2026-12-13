@@ -1453,26 +1453,29 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
     try testing.expectEqual(@as(usize, 7), q4b.selectOptimalVerifyK(&.{ 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95 }));
     try testing.expectEqual(@as(usize, 4), q4b.selectOptimalVerifyK(&.{ 0.99, 0.99, 0.99, 0.99 }));
 
-    // 2. Full-lookahead `DFlash2VerifyKController` (`DRAFT_LIMIT_FLOOR=7`) + strict consecutive K*=0 novel-streak skip
+    // 2. Adaptive `DFlash2VerifyKController` (`DRAFT_LIMIT_FLOOR=4`) + novel-streak skip (`NOVEL_SKIP_STEPS=2`)
     {
         var ctrl = q4b.DFlash2VerifyKController{};
-        try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
+        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
         try testing.expect(!ctrl.shouldSkipDraft());
-        // Single K*=0 early-exit keeps full lookahead and does NOT skip yet
+        // Single K*=0 early-exit stays at floor and does NOT skip yet
         ctrl.recordEarlyExit(7);
-        try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
+        try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(7));
         try testing.expect(!ctrl.shouldSkipDraft());
-        // Second consecutive K*=0 early-exit arms exactly 1 pure-M=1 skip step
+        // Second consecutive K*=0 early-exit arms NOVEL_SKIP_STEPS (2) pure-M=1 skip steps
         ctrl.recordEarlyExit(7);
         try testing.expect(ctrl.shouldSkipDraft());
+        try testing.expect(ctrl.shouldSkipDraft());
         try testing.expect(!ctrl.shouldSkipDraft());
-        // Any verified step (even accepted=0) immediately resets the hard-novel skip streak
+        // A verified step with accepted=0 increments novel_miss_streak and re-arms skip steps
         ctrl.recordVerifiedStep(7, 1, 0, 7);
+        try testing.expect(ctrl.shouldSkipDraft());
+        try testing.expect(ctrl.shouldSkipDraft());
         try testing.expect(!ctrl.shouldSkipDraft());
-        ctrl.recordEarlyExit(7);
-        try testing.expect(!ctrl.shouldSkipDraft());
+        // Accepted burst resets novel_miss_streak and ramps draftLimit immediately to 7
         ctrl.recordVerifiedStep(7, 4, 4, 7);
         try testing.expectEqual(@as(usize, 7), ctrl.draftLimit(7));
+        try testing.expect(!ctrl.shouldSkipDraft());
         try testing.expectEqual(@as(usize, 4), ctrl.draftLimit(4));
         try testing.expectEqual(@as(usize, 2), ctrl.draftLimit(2));
         try testing.expectEqual(@as(usize, 1), ctrl.draftLimit(1));
@@ -1495,7 +1498,7 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
                 probed_k = k;
             }
         }
-        try testing.expectEqual(@as(usize, 1), skipped_steps);
+        try testing.expectEqual(@as(usize, 2), skipped_steps);
         try testing.expectEqual(@as(usize, 1), probed_k);
         try testing.expectEqual(@as(usize, 0), probe_ctrl.resolveVerifyK(&low_p, 2));
     }
@@ -1624,7 +1627,7 @@ test "SERVE-10: DFlash-2 ex-ante confidence K* (incl. K=0 early-exit), dynamic e
             &rng,
         );
         try testing.expect(s_res.slot_probs[0] > 0.99);
-        try testing.expect(s_res.slot_probs[1] >= 0.50);
+        try testing.expectApproxEqAbs(@as(f32, 0.25), s_res.slot_probs[1], 1e-4);
         try testing.expect(q4b.selectOptimalVerifyK(s_res.slotProbs()) >= 1);
     }
 
