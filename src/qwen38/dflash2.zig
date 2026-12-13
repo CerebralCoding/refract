@@ -325,6 +325,13 @@ pub const DFlash2PostConvNormParams = extern struct {
     f16_row_count: u32,
 };
 
+pub const DFlash2RmsNormDualParams = extern struct {
+    seq_len: u32,
+    hidden_size: u32,
+    eps: f32,
+    write_f16: u32,
+};
+
 pub const DFlash2QkNormRopeParams = extern struct {
     seq_len: u32,
     n_heads: u32,
@@ -370,6 +377,7 @@ comptime {
     std.debug.assert(@sizeOf(DFlash2ConcatTapsParams) == 16);
     std.debug.assert(@sizeOf(DFlash2EmbedA8G64Params) == 16);
     std.debug.assert(@sizeOf(DFlash2PostConvNormParams) == 32);
+    std.debug.assert(@sizeOf(DFlash2RmsNormDualParams) == 16);
     std.debug.assert(@sizeOf(DFlash2QkNormRopeParams) == 32);
     std.debug.assert(@sizeOf(DFlash2IngestKvAppendParams) == 32);
     std.debug.assert(@sizeOf(DFlash2NaxM16Params) == 16);
@@ -385,6 +393,7 @@ pub const DFlash2KernelLib = struct {
     dyn_conv2_f32: Pipeline,
     dyn_conv2_pre_f16: Pipeline,
     dyn_conv2_post_rmsnorm_dual: Pipeline,
+    rmsnorm_dual: Pipeline,
     qk_rmsnorm_rope_f32: Pipeline,
     ingest_knorm_rope_append_f16: Pipeline,
     kv_ring_op_f32: Pipeline,
@@ -429,6 +438,9 @@ pub const DFlash2KernelLib = struct {
 
         var dyn_conv2_post_rmsnorm_dual = try library.createPipeline("dflash2_dyn_conv2_post_rmsnorm_dual");
         errdefer dyn_conv2_post_rmsnorm_dual.deinit();
+
+        var rmsnorm_dual = try library.createPipeline("dflash2_rmsnorm_dual");
+        errdefer rmsnorm_dual.deinit();
 
         var qk_rmsnorm_rope_f32 = try library.createPipeline("dflash2_qk_rmsnorm_rope_f32");
         errdefer qk_rmsnorm_rope_f32.deinit();
@@ -508,6 +520,7 @@ pub const DFlash2KernelLib = struct {
             .dyn_conv2_f32 = dyn_conv2_f32,
             .dyn_conv2_pre_f16 = dyn_conv2_pre_f16,
             .dyn_conv2_post_rmsnorm_dual = dyn_conv2_post_rmsnorm_dual,
+            .rmsnorm_dual = rmsnorm_dual,
             .qk_rmsnorm_rope_f32 = qk_rmsnorm_rope_f32,
             .ingest_knorm_rope_append_f16 = ingest_knorm_rope_append_f16,
             .kv_ring_op_f32 = kv_ring_op_f32,
@@ -551,6 +564,7 @@ pub const DFlash2KernelLib = struct {
         self.kv_ring_op_f32.deinit();
         self.ingest_knorm_rope_append_f16.deinit();
         self.qk_rmsnorm_rope_f32.deinit();
+        self.rmsnorm_dual.deinit();
         self.dyn_conv2_post_rmsnorm_dual.deinit();
         self.dyn_conv2_pre_f16.deinit();
         self.dyn_conv2_f32.deinit();
@@ -678,6 +692,39 @@ pub const DFlash2KernelLib = struct {
                 f16_bind.binding(6),
             },
             &.{BytesBinding.fromValue(DFlash2PostConvNormParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeRmsNormDual(
+        self: *const DFlash2KernelLib,
+        enc: *ComputeEncoder,
+        x_buf: BufferSlice,
+        norm_w: BufferSlice,
+        normed_out: BufferSlice,
+        out_f16: ?BufferSlice,
+        seq_len: usize,
+        hidden_size: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (seq_len == 0 or hidden_size == 0) return;
+        const params = DFlash2RmsNormDualParams{
+            .seq_len = try checkedU32(seq_len),
+            .hidden_size = try checkedU32(hidden_size),
+            .eps = eps,
+            .write_f16 = if (out_f16 != null) 1 else 0,
+        };
+        const f16_bind = out_f16 orelse normed_out;
+        try enc.dispatchThreadgroups(
+            &self.rmsnorm_dual,
+            .{ @intCast(seq_len), 1, 1 },
+            .{ 256, 1, 1 },
+            &.{
+                x_buf.binding(0),
+                norm_w.binding(1),
+                normed_out.binding(2),
+                f16_bind.binding(3),
+            },
+            &.{BytesBinding.fromValue(DFlash2RmsNormDualParams, &params, 4)},
         );
     }
 
@@ -2807,9 +2854,10 @@ pub fn runPairwisePathSelector(
                 }
             }
             // In stochastic rejection sampling (`min(1, p_t(x) / p_d(x))`), expected acceptance tracks
-            // distribution overlap (1 - TV) rather than raw `p_d(picked)`, which drops sharply with
-            // temperature even when drafter and target agree closely. Estimate slot acceptance smoothly
-            // from unscaled top-1 score sharpness so stochastic requests never false-early-exit to K*=0.
+            // distribution overlap (1 - TV) rather than raw `p_d(picked)`, which drops with temperature
+            // even when drafter and target agree closely. Estimate slot acceptance smoothly from the
+            // maximum of `p_d(picked)` and unscaled top-1 sharpness with zero artificial floor so
+            // low-confidence novel steps can cleanly trigger `K* == 0` early-exit.
             var unscaled_denom: f64 = 0.0;
             for (0..top_k) |k| {
                 unscaled_denom += @exp(cands[k].score - max_score);
@@ -2818,7 +2866,7 @@ pub fn runPairwisePathSelector(
                 1.0 / unscaled_denom
             else
                 0.0;
-            const stoch_conf: f64 = @max(out.topk_probs[j][picked], 0.35 + 0.65 * unscaled_top1);
+            const stoch_conf: f64 = @max(out.topk_probs[j][picked], unscaled_top1);
             out.tokens[j] = cands[picked].id;
             out.scores[j] = @floatCast(cands[picked].score);
             out.slot_probs[j] = @floatCast(std.math.clamp(stoch_conf, 0.0, 1.0));
@@ -3429,6 +3477,7 @@ pub const DFlash2MetalSession = struct {
     kv_f16: bool,
     ctx_len: usize = 0,
     stashed_tap_count: usize = 0,
+    in_flight_stash_cmd: ?metal.CommandBuffer = null,
     undo_base_ctx_len: ?usize = null,
     undo_count: usize = 0,
     prefix_checkpoints: [MAX_DFLASH2_PREFIX_CHECKPOINTS]DFlash2PrefixCheckpoint = @splat(.{}),
@@ -3671,6 +3720,7 @@ pub const DFlash2MetalSession = struct {
     }
 
     pub fn deinit(self: *DFlash2MetalSession) void {
+        self.waitInFlightStash() catch {};
         self.sel_h_buf.deinit();
         self.topk_vals_buf.deinit();
         self.topk_ids_buf.deinit();
@@ -3708,6 +3758,7 @@ pub const DFlash2MetalSession = struct {
     }
 
     pub fn reset(self: *DFlash2MetalSession) void {
+        self.waitInFlightStash() catch {};
         self.ctx_len = 0;
         self.stashed_tap_count = 0;
         self.undo_base_ctx_len = null;
@@ -3812,9 +3863,91 @@ pub const DFlash2MetalSession = struct {
         self.undo_count = 0;
     }
 
-    /// Stashes `count` device-resident tapped target hidden rows into `ctx_taps_buf` via a tiny
-    /// GPU blit so skipped `M=1` steps can defer DFlash-2 ingestion without losing taps when the
-    /// target overwrites its single-step tap buffer.
+    fn waitInFlightStash(self: *DFlash2MetalSession) MetalError!void {
+        if (self.in_flight_stash_cmd) |*cmd| {
+            defer {
+                cmd.deinit();
+                self.in_flight_stash_cmd = null;
+            }
+            _ = try cmd.wait(null, "dflash2_stash_taps");
+        }
+    }
+
+    /// Ensures checkpoint backup rings for `slot` are allocated and encodes KV ring copy blits
+    /// onto a caller-owned `BlitEncoder` so target + DFlash-2 saves can share ONE command buffer.
+    pub fn encodeSavePrefixCheckpointAt(
+        self: *DFlash2MetalSession,
+        slot: usize,
+        blit: *metal.BlitEncoder,
+    ) MetalError!bool {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return false;
+        self.prefix_checkpoints[slot].valid = false;
+        self.prefix_checkpoints[slot].saved_ctx_len = 0;
+        if (self.ctx_len == 0) return false;
+        const kv_dim = self.weights.config.kvDim();
+        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+        const ring_bytes: u64 = @intCast(self.ring_cap * kv_dim * elem_bytes);
+        const copy_slots = @min(self.ctx_len, self.ring_cap);
+        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+
+        for (self.kv_rings) |*ring| {
+            if (ring.k_ckpts[slot] == null) {
+                ring.k_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
+            }
+            if (ring.v_ckpts[slot] == null) {
+                ring.v_ckpts[slot] = try self.device.allocPrivate(ring_bytes);
+            }
+        }
+        for (self.kv_rings) |*ring| {
+            try blit.copy(&ring.k_ring, 0, &ring.k_ckpts[slot].?, 0, copy_bytes);
+            try blit.copy(&ring.v_ring, 0, &ring.v_ckpts[slot].?, 0, copy_bytes);
+        }
+        return true;
+    }
+
+    pub fn finishSavePrefixCheckpointAt(self: *DFlash2MetalSession, slot: usize) void {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return;
+        self.prefix_checkpoints[slot].saved_ctx_len = self.ctx_len;
+        self.prefix_checkpoints[slot].valid = true;
+    }
+
+    /// Encodes KV ring restore blits from `slot` onto a caller-owned `BlitEncoder` so target +
+    /// DFlash-2 restores can share ONE command buffer.
+    pub fn encodeRestorePrefixCheckpointAt(
+        self: *DFlash2MetalSession,
+        slot: usize,
+        blit: *metal.BlitEncoder,
+    ) DFlash2Error!void {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return error.InvalidConfig;
+        if (!self.prefix_checkpoints[slot].valid or self.prefix_checkpoints[slot].saved_ctx_len == 0) {
+            return error.InvalidConfig;
+        }
+        const saved_len = self.prefix_checkpoints[slot].saved_ctx_len;
+        const kv_dim = self.weights.config.kvDim();
+        const elem_bytes: usize = if (self.kv_f16) @sizeOf(u16) else @sizeOf(f32);
+        const copy_slots = @min(saved_len, self.ring_cap);
+        const copy_bytes: u64 = @intCast(copy_slots * kv_dim * elem_bytes);
+
+        for (self.kv_rings) |*ring| {
+            const kc = &(ring.k_ckpts[slot] orelse return error.InvalidConfig);
+            const vc = &(ring.v_ckpts[slot] orelse return error.InvalidConfig);
+            try blit.copy(kc, 0, &ring.k_ring, 0, copy_bytes);
+            try blit.copy(vc, 0, &ring.v_ring, 0, copy_bytes);
+        }
+    }
+
+    pub fn finishRestorePrefixCheckpointAt(self: *DFlash2MetalSession, slot: usize) void {
+        if (slot >= MAX_DFLASH2_PREFIX_CHECKPOINTS) return;
+        self.waitInFlightStash() catch {};
+        self.ctx_len = self.prefix_checkpoints[slot].saved_ctx_len;
+        self.stashed_tap_count = 0;
+        self.undo_base_ctx_len = null;
+        self.undo_count = 0;
+    }
+
+    /// Stashes `count` device-resident tapped target hidden rows into `ctx_taps_buf` via an
+    /// asynchronous GPU blit (zero CPU wait!) so Suffix hits and skipped `M=1` steps defer
+    /// DFlash-2 KV ring ingestion until DFlash-2 actually runs.
     pub fn stashTargetContextGpu(
         self: *DFlash2MetalSession,
         taps_slice: BufferSlice,
@@ -3831,22 +3964,29 @@ pub const DFlash2MetalSession = struct {
         if (self.stashed_tap_count + count > self.max_ctx_chunk or self.stashed_tap_count + count > self.ring_cap) {
             try self.flushStashedTargetContextGpu();
         }
+        // Release any prior in-flight stash slot (already completed by the preceding target verify CB).
+        try self.waitInFlightStash();
         const dst_off: u64 = @as(u64, @intCast(self.stashed_tap_count)) * row_bytes;
         const copy_bytes: u64 = @as(u64, @intCast(count)) * row_bytes;
         var cmd = try self.device.beginCommandBuffer();
-        defer cmd.deinit();
+        errdefer cmd.deinit();
         try cmd.encodeBlitCopy(taps_slice.buffer, taps_slice.offset, &self.ctx_taps_buf, dst_off, copy_bytes);
-        _ = try cmd.commitAndWait(null, "dflash2_stash_taps");
+        try cmd.commit();
+        self.in_flight_stash_cmd = cmd;
         self.stashed_tap_count += count;
     }
 
     /// Ingests any stashed target hidden rows into DFlash-2's KV rings in chronological order.
     pub fn flushStashedTargetContextGpu(self: *DFlash2MetalSession) DFlash2Error!void {
-        if (self.stashed_tap_count == 0) return;
+        if (self.stashed_tap_count == 0) {
+            try self.waitInFlightStash();
+            return;
+        }
         const n = self.stashed_tap_count;
         self.stashed_tap_count = 0;
         errdefer self.stashed_tap_count = n;
         try self.ingestTargetContextGpu(BufferSlice.whole(&self.ctx_taps_buf), n, false);
+        try self.waitInFlightStash();
     }
 
     /// Advances `ctx_len` past tokens that will be overwritten before the sliding window ends
@@ -3886,6 +4026,7 @@ pub const DFlash2MetalSession = struct {
             offset = skip;
         }
         const step_cap: usize = @min(self.max_ctx_chunk, self.ring_cap);
+        try self.waitInFlightStash();
         while (offset < count) {
             const take: usize = @min(step_cap, count - offset);
             const dst = try self.ctx_taps_buf.asSliceMut(f32);
@@ -4317,7 +4458,7 @@ pub const DFlash2MetalSession = struct {
 
             var cmd = try self.device.beginCommandBuffer();
             defer cmd.deinit();
-            var enc = try cmd.beginComputeEncoder();
+            var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
             for (self.kv_rings) |*ring| {
@@ -4368,11 +4509,12 @@ pub const DFlash2MetalSession = struct {
     fn encodeCoreStack(
         self: *DFlash2MetalSession,
         enc: *ComputeEncoder,
+        active_block_size: usize,
         eff_dl: usize,
         ingest_stepper: ?*IngestStepper,
     ) MetalError!void {
         const cfg = self.weights.config;
-        const b = self.block_size;
+        const b = active_block_size;
         const d = cfg.hidden_size;
         const ff = cfg.intermediate_size;
         const n_heads = cfg.num_attention_heads;
@@ -4382,7 +4524,7 @@ pub const DFlash2MetalSession = struct {
         const kv_dim = cfg.kvDim();
         const cproj = cfg.convProjOutDim();
 
-        const dl = @max(@as(usize, 1), @min(eff_dl, self.draftLen()));
+        const dl = @max(@as(usize, 1), @min(eff_dl, b - 1));
         const noise_off: u64 = @intCast(d * @sizeOf(f32));
         const use_nax_f16 = self.weights.precision == .i8 and
             b >= Int8KernelLib.nax_f16_min_m and
@@ -4406,27 +4548,17 @@ pub const DFlash2MetalSession = struct {
             (ff % 64) == 0 and
             (cproj % 32) == 0;
 
-        // Layer 0 input_layernorm (subsequent layers fuse input_layernorm into the previous layer's post-MLP conv2!)
-        try self.photon_kernels.encodeRmsNorm(
+        // Layer 0 input_layernorm (single-pass dual FP32 + optional FP16; subsequent layers fuse into post-MLP conv2!)
+        try self.dflash2_kernels.encodeRmsNormDual(
             enc,
             BufferSlice.whole(&self.x_buf),
             BufferSlice.whole(&self.weights.layers[0].input_layernorm),
             BufferSlice.whole(&self.normed_buf),
+            core_f16_slice,
             b,
             d,
             cfg.rms_norm_eps,
         );
-        if (use_nax_f16) {
-            try self.photon_kernels.encodeRmsNormToF16(
-                enc,
-                BufferSlice.whole(&self.x_buf),
-                BufferSlice.whole(&self.weights.layers[0].input_layernorm),
-                core_f16_slice.?,
-                b,
-                d,
-                cfg.rms_norm_eps,
-            );
-        }
         if (ingest_stepper) |st| _ = try st.encodeOneStage(enc);
         enc.memoryBarrier();
 
@@ -4990,9 +5122,14 @@ pub const DFlash2MetalSession = struct {
         ingest_stepper: ?*IngestStepper,
     ) DFlash2Error!void {
         const cfg = self.weights.config;
-        const b = self.block_size;
-        const d = cfg.hidden_size;
         const dl = @max(@as(usize, 1), @min(eff_dl, self.draftLen()));
+        // When runtime block size was extended above the trained `cfg.block_size` (e.g. B=16 vs trained B=8),
+        // automatically shrink the 5-layer diffusion pass back to `cfg.block_size` whenever `dl < cfg.block_size`!
+        const b: usize = if (self.block_size > cfg.block_size and dl < cfg.block_size)
+            cfg.block_size
+        else
+            self.block_size;
+        const d = cfg.hidden_size;
 
         // 1. Target embed_tokens lookup [anchor, mask, ..., mask] (concurrent with ingest stage 0/1)
         switch (target_shared.embed_tokens) {
@@ -5029,7 +5166,7 @@ pub const DFlash2MetalSession = struct {
         enc.memoryBarrier();
 
         // 2. 5-layer DFlash-2 core stack + final norm + selector hidden_projection
-        try self.encodeCoreStack(enc, dl, ingest_stepper);
+        try self.encodeCoreStack(enc, b, dl, ingest_stepper);
 
         // 3. Shared target lm_head batched over B - 1 noise positions + GPU top_k
         const noise_off: u64 = @intCast(d * @sizeOf(f32));
@@ -5401,6 +5538,7 @@ pub const DFlash2MetalSession = struct {
             enc.end();
             _ = try cmd.commitAndWait(null, "dflash2_ingest_and_draft_step");
         }
+        try self.waitInFlightStash();
         const t1_gpu = metal.profiler.hostTimeNs();
         const gpu_ns = if (t1_gpu >= t0_gpu) t1_gpu - t0_gpu else 0;
 
@@ -5422,7 +5560,7 @@ pub const DFlash2MetalSession = struct {
         var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
 
-        try self.encodeCoreStack(&enc, self.draftLen(), null);
+        try self.encodeCoreStack(&enc, self.block_size, self.draftLen(), null);
 
         enc.end();
         _ = try cmd.commitAndWait(null, "dflash2_core_forward");

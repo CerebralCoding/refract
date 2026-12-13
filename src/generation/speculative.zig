@@ -233,6 +233,33 @@ pub fn verifyStochastic(
     defer allocator.free(p_target);
     const residual = try allocator.alloc(f64, vocab_size);
     defer allocator.free(residual);
+    return verifyStochasticWithScratch(allocator, draft_tokens, draft_logits, target_logits, vocab_size, sampling_cfg, p_draft, p_target, residual, rng);
+}
+
+/// Zero-alloc variant of `verifyStochastic` using caller-owned reusable `f64` scratch buffers.
+pub fn verifyStochasticWithScratch(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    draft_logits: []const f32,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: SamplingConfig,
+    p_draft: []f64,
+    p_target: []f64,
+    residual: []f64,
+    rng: *SplitMix64,
+) SpeculativeError!VerifyOutcome {
+    const k = draft_tokens.len;
+    if (vocab_size == 0) return error.EmptyLogits;
+    if (draft_logits.len != k * vocab_size or target_logits.len != (k + 1) * vocab_size or
+        p_draft.len != vocab_size or p_target.len != vocab_size or residual.len != vocab_size)
+    {
+        return error.LogitsShapeMismatch;
+    }
+    if (sampling_cfg.mode == .greedy) {
+        return verifyGreedy(draft_tokens, target_logits, vocab_size);
+    }
+    try sampling_cfg.validate();
 
     for (0..k) |i| {
         const x = draft_tokens[i];
@@ -667,6 +694,198 @@ pub fn verifySparseStochasticFromTopK(
             sampling_cfg,
             &active,
         );
+    }
+    const bonus_tok = sampleFromSparse(active.items, rng.nextUnitF64());
+    return .{
+        .accepted_count = k,
+        .next_token = bonus_tok,
+        .all_accepted = true,
+    };
+}
+
+/// Attempts to construct the exact filtered probability support from GPU Top-K + full-vocab `sum_exp`
+/// when `cfg.top_k == null` (`top_p < 1.0` or `min_p > 0.0`). Returns `false` if the support may spill
+/// past `top_k` (caller must fall back to scanning `target_logits` for that row).
+pub fn tryBuildSparseSupportFromTopKWithSumExp(
+    allocator: std.mem.Allocator,
+    ids: []const u32,
+    vals: []const f32,
+    flag: u32,
+    full_sum_exp_f32: f32,
+    cfg: SamplingConfig,
+    out_cands: *std.ArrayList(SparseProb),
+) SpeculativeError!bool {
+    if ((flag & 1) != 0) return error.NonFiniteLogits;
+    if ((flag & 2) != 0) return false;
+    if (cfg.top_k != null) {
+        try buildSparseSupportFromTopK(allocator, ids, vals, cfg, out_cands);
+        return true;
+    }
+    if (cfg.min_p <= 0.0 and cfg.top_p >= 1.0) return false;
+
+    const full_sum_exp: f64 = @floatCast(full_sum_exp_f32);
+    if (!std.math.isFinite(full_sum_exp) or full_sum_exp <= 0.0) return false;
+
+    out_cands.clearRetainingCapacity();
+    var valid_len: usize = 0;
+    for (ids, vals) |id, v| {
+        if (id == 0xffffffff or !std.math.isFinite(v)) break;
+        valid_len += 1;
+    }
+    if (valid_len == 0) return error.NonFiniteLogits;
+
+    try out_cands.ensureTotalCapacity(allocator, valid_len);
+    const max_f64: f64 = @floatCast(vals[0]);
+    const inv_temp: f64 = 1.0 / @as(f64, @floatCast(cfg.temperature));
+
+    var sum_k: f64 = 0.0;
+    for (ids[0..valid_len], vals[0..valid_len]) |id, v| {
+        const e = @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+        out_cands.appendAssumeCapacity(.{ .idx = id, .p = e });
+        sum_k += e;
+    }
+
+    if (cfg.min_p > 0.0) {
+        const thresh: f64 = @as(f64, @floatCast(cfg.min_p)) * out_cands.items[0].p;
+        if (valid_len == ids.len and out_cands.items[valid_len - 1].p >= thresh) {
+            return false;
+        }
+        var m_keep: usize = 1;
+        while (m_keep < out_cands.items.len and out_cands.items[m_keep].p >= thresh) : (m_keep += 1) {}
+        out_cands.items.len = m_keep;
+        var pre_mass: f64 = 0.0;
+        for (out_cands.items) |c| pre_mass += c.p;
+
+        if (cfg.top_p < 1.0 and out_cands.items.len > 1) {
+            const tp: f64 = @as(f64, @floatCast(cfg.top_p)) * pre_mass;
+            var cum: f64 = 0.0;
+            var p_keep: usize = out_cands.items.len;
+            for (out_cands.items, 0..) |c, idx| {
+                cum += c.p;
+                if (cum >= tp) {
+                    p_keep = idx + 1;
+                    break;
+                }
+            }
+            out_cands.items.len = @max(@as(usize, 1), @min(p_keep, out_cands.items.len));
+        }
+    } else {
+        // `top_k == null`, `min_p == 0`, `top_p < 1.0`: use exact full-vocab `full_sum_exp`.
+        const eff_total = @max(sum_k, full_sum_exp);
+        const tp: f64 = @as(f64, @floatCast(cfg.top_p)) * eff_total;
+        if (valid_len == ids.len and sum_k < tp * 1.001) {
+            return false;
+        }
+        var cum: f64 = 0.0;
+        var p_keep: usize = out_cands.items.len;
+        for (out_cands.items, 0..) |c, idx| {
+            cum += c.p;
+            if (cum >= tp) {
+                p_keep = idx + 1;
+                break;
+            }
+        }
+        out_cands.items.len = @max(@as(usize, 1), @min(p_keep, out_cands.items.len));
+    }
+
+    var sum: f64 = 0.0;
+    for (out_cands.items) |c| sum += c.p;
+    if (sum > 0.0) {
+        const inv = 1.0 / sum;
+        for (out_cands.items) |*c| c.p *= inv;
+    } else {
+        for (out_cands.items) |*c| c.p = 0.0;
+        out_cands.items[0].p = 1.0;
+    }
+    return true;
+}
+
+/// GPU-accelerated exact lossless Leviathan rejection sampling using GPU Top-K + full-vocab `sum_exp`
+/// (supports `top_k == null` with `top_p < 1.0` or `min_p > 0.0`, falling back per-row to `target_logits`
+/// only when filtered support spills past `top_k`).
+pub fn verifySparseStochasticFromTopKWithSumExp(
+    allocator: std.mem.Allocator,
+    draft_tokens: []const u32,
+    sparse_dists: ?[]const SparseDraftDist,
+    topk_ids: []const u32,
+    topk_vals: []const f32,
+    topk_flags: []const u32,
+    topk_sum_exp: []const f32,
+    top_k: usize,
+    target_logits: []const f32,
+    vocab_size: usize,
+    sampling_cfg: SamplingConfig,
+    rng: *SplitMix64,
+) SpeculativeError!VerifyOutcome {
+    const k = draft_tokens.len;
+    const m = k + 1;
+    if (vocab_size == 0 or top_k == 0) return error.EmptyLogits;
+    if (topk_ids.len != m * top_k or topk_vals.len != m * top_k or topk_flags.len != m or
+        topk_sum_exp.len != m or target_logits.len != m * vocab_size)
+    {
+        return error.LogitsShapeMismatch;
+    }
+    if (sparse_dists) |sd| {
+        if (sd.len != k) return error.LogitsShapeMismatch;
+    }
+    try sampling_cfg.validate();
+
+    var active: std.ArrayList(SparseProb) = .empty;
+    defer active.deinit(allocator);
+    try active.ensureTotalCapacity(allocator, top_k);
+
+    for (0..k) |i| {
+        const x = draft_tokens[i];
+        if (x >= vocab_size) return error.TokenOutOfRange;
+        if (sparse_dists) |sd| {
+            if (sd[i].ids.len != sd[i].probs.len) return error.LogitsShapeMismatch;
+        }
+
+        const ok = try tryBuildSparseSupportFromTopKWithSumExp(
+            allocator,
+            topk_ids[i * top_k .. (i + 1) * top_k],
+            topk_vals[i * top_k .. (i + 1) * top_k],
+            topk_flags[i],
+            topk_sum_exp[i],
+            sampling_cfg,
+            &active,
+        );
+        if (!ok) {
+            const t_row = target_logits[i * vocab_size .. (i + 1) * vocab_size];
+            try extractFilteredSupport(allocator, t_row, sampling_cfg, &active);
+        }
+
+        const pd = draftProbAt(sparse_dists, i, x, x);
+        const pt = lookupSparseProb(active.items, x);
+        const accept_p: f64 = if (pd <= 0.0)
+            (if (pt > 0.0) 1.0 else 0.0)
+        else
+            @min(1.0, pt / pd);
+
+        if (rng.nextUnitF64() < accept_p) {
+            continue;
+        }
+
+        const next_tok = sampleSparseResidual(active.items, sparse_dists, i, x, rng.nextUnitF64());
+        return .{
+            .accepted_count = i,
+            .next_token = next_tok,
+            .all_accepted = false,
+        };
+    }
+
+    const bok = try tryBuildSparseSupportFromTopKWithSumExp(
+        allocator,
+        topk_ids[k * top_k .. (k + 1) * top_k],
+        topk_vals[k * top_k .. (k + 1) * top_k],
+        topk_flags[k],
+        topk_sum_exp[k],
+        sampling_cfg,
+        &active,
+    );
+    if (!bok) {
+        const bonus_row = target_logits[k * vocab_size .. (k + 1) * vocab_size];
+        try extractFilteredSupport(allocator, bonus_row, sampling_cfg, &active);
     }
     const bonus_tok = sampleFromSparse(active.items, rng.nextUnitF64());
     return .{

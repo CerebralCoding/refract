@@ -488,7 +488,7 @@ pub const MtpMetalSession = struct {
 
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
-        var enc = try cmd.beginComputeEncoder();
+        var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
 
         // 1. Lookup embed(token_id) -> emb_buf; RMSNorm embed & prev_hidden -> concat [e, h] -> mtp.fc -> hidden_a
@@ -593,12 +593,33 @@ pub const MtpMetalSession = struct {
     ) DrafterError!usize {
         const vocab = self.target_weights.config.vocab_size;
         const greedy = (sampling_cfg.mode == .greedy);
-        const saved_pos = self.pos;
         if (k > out_tokens.len) return error.InvalidConfig;
         if (self.pos >= self.max_seq or k > self.max_seq - self.pos) return error.ContextLengthExceeded;
 
         const probs_tmp: []f64 = if (!greedy) try allocator.alloc(f64, vocab) else &.{};
         defer if (!greedy) allocator.free(probs_tmp);
+        return self.draftKWithScratch(allocator, seed_token, seed_hidden, base_rope_pos, k, sampling_cfg, rng, out_tokens, out_logits, probs_tmp);
+    }
+
+    pub fn draftKWithScratch(
+        self: *MtpMetalSession,
+        allocator: std.mem.Allocator,
+        seed_token: u32,
+        seed_hidden: BufferSlice,
+        base_rope_pos: usize,
+        k: usize,
+        sampling_cfg: SamplingConfig,
+        rng: *SplitMix64,
+        out_tokens: []u32,
+        out_logits: ?[]f32,
+        probs_tmp: []f64,
+    ) DrafterError!usize {
+        const vocab = self.target_weights.config.vocab_size;
+        const greedy = (sampling_cfg.mode == .greedy);
+        const saved_pos = self.pos;
+        if (k > out_tokens.len) return error.InvalidConfig;
+        if (self.pos >= self.max_seq or k > self.max_seq - self.pos) return error.ContextLengthExceeded;
+        if (!greedy and probs_tmp.len != vocab) return error.InvalidConfig;
 
         var cur_tok = seed_token;
         var cur_hid = seed_hidden;
@@ -862,6 +883,59 @@ pub const Qwen38TargetSession = union(enum) {
         };
     }
 
+    pub const has_gpu_topk_verify = @hasDecl(Qwen38HybridPhotonSession, "verifyDraftTokensTopK") and
+        @hasDecl(Qwen38MetalSession, "verifyDraftTokensTopK");
+
+    pub fn verifyDraftTokensTopK(
+        self: Qwen38TargetSession,
+        tokens: []const u32,
+        top_k: usize,
+        penalty_opt: anytype,
+    ) !if (has_gpu_topk_verify) Qwen38HybridPhotonSession.VerifyTopKResult else noreturn {
+        if (comptime !has_gpu_topk_verify) unreachable;
+        return switch (self) {
+            .vanilla => |s| s.verifyDraftTokensTopK(tokens, top_k, penalty_opt),
+            .hybrid => |s| s.verifyDraftTokensTopK(tokens, top_k, penalty_opt),
+        };
+    }
+
+    pub const has_batched_ckpt_encode = @hasDecl(Qwen38HybridPhotonSession, "encodeRestorePrefixCheckpointAt") and
+        @hasDecl(Qwen38MetalSession, "encodeRestorePrefixCheckpointAt") and
+        @hasDecl(Qwen38HybridPhotonSession, "encodeSavePrefixCheckpointAt") and
+        @hasDecl(Qwen38MetalSession, "encodeSavePrefixCheckpointAt");
+
+    pub fn encodeSavePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize, blit: *metal.BlitEncoder) MetalRuntimeError!bool {
+        if (comptime !has_batched_ckpt_encode) return false;
+        return switch (self) {
+            .vanilla => |s| s.encodeSavePrefixCheckpointAt(slot, blit),
+            .hybrid => |s| s.encodeSavePrefixCheckpointAt(slot, blit),
+        };
+    }
+
+    pub fn finishSavePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize) void {
+        if (comptime !has_batched_ckpt_encode) return;
+        switch (self) {
+            .vanilla => |s| s.finishSavePrefixCheckpointAt(slot),
+            .hybrid => |s| s.finishSavePrefixCheckpointAt(slot),
+        }
+    }
+
+    pub fn encodeRestorePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize, blit: *metal.BlitEncoder) MetalRuntimeError!void {
+        if (comptime !has_batched_ckpt_encode) return error.InvalidConfig;
+        return switch (self) {
+            .vanilla => |s| s.encodeRestorePrefixCheckpointAt(slot, blit),
+            .hybrid => |s| s.encodeRestorePrefixCheckpointAt(slot, blit),
+        };
+    }
+
+    pub fn finishRestorePrefixCheckpointAt(self: Qwen38TargetSession, slot: usize) void {
+        if (comptime !has_batched_ckpt_encode) return;
+        switch (self) {
+            .vanilla => |s| s.finishRestorePrefixCheckpointAt(slot),
+            .hybrid => |s| s.finishRestorePrefixCheckpointAt(slot),
+        }
+    }
+
     pub fn restoreStateTo(self: Qwen38TargetSession, accepted_count: usize) MetalRuntimeError!void {
         return switch (self) {
             .vanilla => |s| s.restoreStateTo(accepted_count),
@@ -955,6 +1029,13 @@ pub const Qwen38TargetSession = union(enum) {
         return switch (self) {
             .vanilla => |s| if (normed) s.lastNormedHiddenSlice(row) else s.lastRawHiddenSlice(row),
             .hybrid => |s| if (normed) s.lastNormedHiddenSlice(row) else s.lastRawHiddenSlice(row),
+        };
+    }
+
+    pub fn lastLogitsSlice(self: Qwen38TargetSession) MetalRuntimeError![]const f32 {
+        return switch (self) {
+            .vanilla => |s| s.logits_buf.asSliceConst(f32),
+            .hybrid => |s| s.logits_buf.asSliceConst(f32),
         };
     }
 };

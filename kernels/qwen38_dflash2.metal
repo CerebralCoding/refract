@@ -85,6 +85,13 @@ struct DFlash2PostConvNormParams {
     uint f16_row_count;
 };
 
+struct DFlash2RmsNormDualParams {
+    uint seq_len;
+    uint hidden_size;
+    float eps;
+    uint write_f16;
+};
+
 struct DFlash2QkNormRopeParams {
     uint seq_len;
     uint n_heads;
@@ -249,6 +256,53 @@ kernel void dflash2_dyn_conv2_post_rmsnorm_dual(
         normed_out[cur_idx] = nv;
         if (do_f16) {
             out_f16[f16_row_off + (size_t)c] = half(nv);
+        }
+    }
+}
+
+// 1c-bis. Single-pass Layer-0 RMSNorm outputting FP32 (`normed_out`) + optional FP16 (`out_f16`).
+//         Grid: (seq_len, 1, 1), TG: (256, 1, 1) = 8 SIMD-groups.
+kernel void dflash2_rmsnorm_dual(
+    device const float* x_buf [[buffer(0)]],
+    device const float* norm_w [[buffer(1)]],
+    device float* normed_out [[buffer(2)]],
+    device half* out_f16 [[buffer(3)]],
+    constant DFlash2RmsNormDualParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+    const uint t = tgid;
+    if (t >= p.seq_len || p.hidden_size == 0u) return;
+
+    const size_t row_off = (size_t)t * (size_t)p.hidden_size;
+    float local_ss = 0.0f;
+    for (uint c = lid; c < p.hidden_size; c += 256u) {
+        const float v = x_buf[row_off + (size_t)c];
+        local_ss += v * v;
+    }
+
+    const float sg_ss = simd_sum(local_ss);
+    threadgroup float red[8];
+    if (simd_lane == 0u) red[simd_id] = sg_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float v = (simd_lane < 8u) ? red[simd_lane] : 0.0f;
+        const float total_ss = simd_sum(v);
+        if (simd_lane == 0u) red[0] = rsqrt(total_ss / float(p.hidden_size) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_rms = red[0];
+    const bool do_f16 = (p.write_f16 != 0u);
+    for (uint c = lid; c < p.hidden_size; c += 256u) {
+        const size_t cur_idx = row_off + (size_t)c;
+        const float nv = x_buf[cur_idx] * inv_rms * norm_w[c];
+        normed_out[cur_idx] = nv;
+        if (do_f16) {
+            out_f16[cur_idx] = half(nv);
         }
     }
 }

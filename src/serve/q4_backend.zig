@@ -537,16 +537,22 @@ pub const Qwen4ServeConfig = struct {
     use_wy64_prefill: bool = true,
 };
 
-/// Measured Apple M5 Max pure-8-bit (`HINT8-B256`) Qwen4-35B-A3B post-Wave-2 (Metal 4 +
-/// fused FWHT + W8A8 NAX) short-context verify step latencies (ms) indexed by `M - 1`
-/// (`M = 1 + k` for `k in 0..7`).
-pub const VERIFY_STEP_TIME_MS = [8]f64{ 8.74, 11.64, 15.00, 16.60, 17.81, 19.34, 20.42, 21.40 };
+/// Measured Apple M5 Max pure-8-bit (`HINT8-PC` + indirect MoE) Qwen4-35B-A3B short-context
+/// verify step latencies (ms) indexed by `M - 1` (`M = 1 + k` for `k in 0..7`).
+pub const VERIFY_STEP_TIME_MS = [8]f64{ 5.85, 8.05, 10.40, 12.10, 13.50, 14.80, 16.00, 17.10 };
 
 /// Sunk post-Wave-3A fused DFlash-2 draft step overhead (ms) already paid before
-/// `selectOptimalVerifyK` runs (`ingestAndDraft` ~2.12 ms + ~0.03 ms selector).
+/// `selectOptimalVerifyK` runs (`ingestAndDraft` ~2.02 ms + ~0.03 ms selector).
 /// Must be included in the denominator `(1 + E[A(k)]) / (DRAFT_STEP_OVERHEAD_MS + T_verify(1 + k))`
 /// so `k = 0` early-exit (`M = 1`) does not look artificially cheap and over-truncate `K*`.
-pub const DRAFT_STEP_OVERHEAD_MS: f64 = 2.15;
+pub const DRAFT_STEP_OVERHEAD_MS: f64 = 2.05;
+
+/// Effective maximum verify batch size for Qwen4 (automatically scales 8 -> 16 once
+/// `qwen4.session.MAX_VERIFY_TOKENS` is raised to 16).
+pub const QWEN4_MAX_VERIFY: usize = if (@hasDecl(qwen4.session, "MAX_VERIFY_TOKENS"))
+    qwen4.session.MAX_VERIFY_TOKENS
+else
+    8;
 
 /// Measured linear QSA KV-scan verify latency slope per 1024 context tokens on M5 Max
 /// (`+0.85 ms` across `M = 1..8` from `ctx = 64` to `ctx = 16384`), capped at `+4.0 ms`.
@@ -667,22 +673,61 @@ pub fn computeTailSplitOffset(
 
 /// Trap-free MoE-aware adaptive verify truncation controller for Qwen4 DFlash-2 (`K in 1..7`).
 /// Controls DFlash-2's active `lm_head`/`TopK` draft limit (`eff_dl`) with a floor of `4`
-/// (matching the pre-rotated HINT8 GEMV sweet spot so lookahead is never starved for <0.05 ms
-/// savings) and fast `+3` ramping (`4 -> 7` in 1 step), paired with ex-ante confidence truncation.
+/// (matching the pre-rotated HINT8 GEMV sweet spot so novel text skips padded-16 W8A8 NAX `lm_head`)
+/// and fast `+3` ramping (`4 -> 7` in 1 step), paired with ex-ante confidence truncation and
+/// optional MTP-N hybrid fallback on sustained novel-text streaks.
 pub const DFlash2VerifyKController = struct {
     pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
-    pub const DRAFT_LIMIT_FLOOR: usize = 7;
+    pub const DRAFT_LIMIT_FLOOR: usize = 4;
     pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 2;
-    pub const NOVEL_SKIP_STEPS: usize = 1;
+    pub const NOVEL_SKIP_STEPS: usize = 2;
+    pub const MTP_PROBE_INTERVAL: usize = 6;
 
     cur_k: usize = 4,
+    ema_df_accepted: f32 = 3.0,
     consecutive_zeros: usize = 0,
     early_exit_streak: usize = 0,
     novel_miss_streak: usize = 0,
     skip_draft_remaining: usize = 0,
+    mtp_active: bool = false,
+    mtp_steps_since_probe: usize = 0,
+    mtp_zero_streak: usize = 0,
+
+    /// Routes novel streaks to lightweight native Qwen4 MTP-N when available, probing DFlash-2
+    /// periodically so predictable/code bursts switch back immediately.
+    pub fn shouldUseMtp(self: *DFlash2VerifyKController, has_mtp: bool) bool {
+        if (!has_mtp) return false;
+        if (!self.mtp_active) {
+            if (self.ema_df_accepted < 1.8 or self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
+                self.mtp_active = true;
+                self.mtp_steps_since_probe = 0;
+                self.mtp_zero_streak = 0;
+                return true;
+            }
+            return false;
+        }
+        if (self.mtp_steps_since_probe >= MTP_PROBE_INTERVAL) {
+            self.mtp_steps_since_probe = 0;
+            return false;
+        }
+        return true;
+    }
+
+    pub fn recordMtpStep(self: *DFlash2VerifyKController, accepted: usize) void {
+        self.mtp_steps_since_probe += 1;
+        if (accepted == 0) {
+            self.mtp_zero_streak += 1;
+            if (self.mtp_zero_streak >= 3) {
+                self.mtp_active = false;
+                self.mtp_zero_streak = 0;
+            }
+        } else {
+            self.mtp_zero_streak = 0;
+        }
+    }
 
     /// Consumes one deferred `M=1` skip slot during sustained hard-novel streaks so we pay only
-    /// `~8.8 ms` (`113+ tok/s`) instead of `~10.9 ms` (`92 tok/s`), keeping DFlash-2 synced via tap stash.
+    /// `~5.85 ms` (`171+ tok/s`) instead of `~10.1 ms` (`99 tok/s`), keeping DFlash-2 synced via async tap stash.
     /// Respects `EARLY_EXIT_PROBE_INTERVAL` so periodic `K=1` calibration probes are never starved.
     pub fn shouldSkipDraft(self: *DFlash2VerifyKController) bool {
         if (self.skip_draft_remaining > 0 and self.early_exit_streak < EARLY_EXIT_PROBE_INTERVAL) {
@@ -700,8 +745,8 @@ pub const DFlash2VerifyKController = struct {
     }
 
     /// Active `lm_head` + `TopK` draft row limit (`eff_dl`) for DFlash-2, keeping a floor of
-    /// `min(max_k, DRAFT_LIMIT_FLOOR)` (`7`) so `selectOptimalVerifyKForContext` always has full
-    /// lookahead and never truncates bursts on predictable, code, or long-context streams.
+    /// `min(max_k, DRAFT_LIMIT_FLOOR)` (`4`) so novel text uses fast pre-rotated HINT8 GEMV while
+    /// predictable/code bursts ramp immediately to `max_k` (`7`).
     pub fn draftLimit(self: DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
         const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
@@ -733,6 +778,7 @@ pub const DFlash2VerifyKController = struct {
 
     pub fn recordEarlyExit(self: *DFlash2VerifyKController, max_k: usize) void {
         if (max_k == 0) return;
+        self.ema_df_accepted = 0.70 * self.ema_df_accepted;
         self.consecutive_zeros += 1;
         self.novel_miss_streak += 1;
         if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
@@ -756,23 +802,37 @@ pub const DFlash2VerifyKController = struct {
             self.recordEarlyExit(max_k);
             return;
         }
-        self.novel_miss_streak = 0;
-        self.skip_draft_remaining = 0;
+        self.ema_df_accepted = 0.70 * self.ema_df_accepted + 0.30 * @as(f32, @floatFromInt(accepted));
+        if (accepted >= 3) {
+            self.mtp_active = false;
+            self.mtp_steps_since_probe = 0;
+        }
         const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
         if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
             self.consecutive_zeros = 0;
+            self.novel_miss_streak = 0;
+            self.skip_draft_remaining = 0;
             self.cur_k = @min(max_k, clamped_k + 3);
         } else if (accepted >= draft_len) {
             self.consecutive_zeros = 0;
+            self.novel_miss_streak = 0;
+            self.skip_draft_remaining = 0;
             const headroom = @max(floor, accepted + 2);
             const blended = (clamped_k + accepted + 2) / 2;
             self.cur_k = @min(max_k, @max(headroom, blended));
         } else if (accepted == 0) {
             self.consecutive_zeros += 1;
+            self.novel_miss_streak += 1;
+            if (self.novel_miss_streak >= NOVEL_SKIP_STREAK_THRESHOLD) {
+                self.skip_draft_remaining = NOVEL_SKIP_STEPS;
+                self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
+            }
             self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
         } else {
             self.consecutive_zeros = 0;
+            self.novel_miss_streak = 0;
+            self.skip_draft_remaining = 0;
             const headroom = @max(floor, accepted + 2);
             const blended = (clamped_k + accepted + 2) / 2;
             self.cur_k = @min(max_k, @max(headroom, blended));
@@ -871,8 +931,12 @@ pub const Qwen4ServeEngine = struct {
         var weights = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, device, dir, io, rfrt_path);
         errdefer weights.deinit();
 
-        const want_dflash2 = (cfg.draft_mode == .cascade);
-        if (want_dflash2 and cfg.dflash2_dir == null and !weights.config.has_dflash2) {
+        const has_mtp_weights: bool = if (@hasField(qwen4.Qwen4Config, "has_mtp"))
+            weights.config.has_mtp
+        else
+            false;
+        const want_dflash2 = (cfg.draft_mode == .cascade) and (cfg.dflash2_dir != null or weights.config.has_dflash2);
+        if (cfg.draft_mode == .cascade and !want_dflash2 and !has_mtp_weights) {
             return error.InvalidConfig;
         }
 
@@ -924,14 +988,14 @@ pub const Qwen4ServeEngine = struct {
             dflash2_weights = dw;
         }
 
-        const max_verify: usize = 8;
+        const max_verify: usize = QWEN4_MAX_VERIFY;
         const vocab_size = weights.config.vocab_size;
 
         const logits_scratch = try allocator.alloc(f32, vocab_size);
         errdefer allocator.free(logits_scratch);
 
         var suffix_drafter = try suffix_draft.AdaptiveSuffixDrafter.init(allocator, .{
-            .max_draft = 7,
+            .max_draft = QWEN4_MAX_VERIFY - 1,
         });
         errdefer suffix_drafter.deinit();
 
@@ -1325,7 +1389,7 @@ pub const Qwen4ServeEngine = struct {
                 .{
                     .max_seq = guest_max_seq,
                     .max_prefill_chunk = @min(self.config.prefill_chunk, @as(usize, 1024)),
-                    .max_verify_tokens = 8,
+                    .max_verify_tokens = QWEN4_MAX_VERIFY,
                     .kv_precision = self.config.kv_precision,
                     .use_wy64_prefill = self.config.use_wy64_prefill,
                 },
@@ -1349,7 +1413,7 @@ pub const Qwen4ServeEngine = struct {
             }
             if (self.guest_suffix_drafter == null) {
                 self.guest_suffix_drafter = try suffix_draft.AdaptiveSuffixDrafter.init(self.allocator, .{
-                    .max_draft = 7,
+                    .max_draft = QWEN4_MAX_VERIFY - 1,
                     .enable_cross_turn = false,
                 });
             }
@@ -1529,8 +1593,17 @@ pub const Qwen4ServeEngine = struct {
                 if (!is_guest) self.dflash2_synced = true;
             }
         }
+        const has_mtp_decl = comptime @hasDecl(qwen4.Qwen4MetalSession, "hasMtp");
+        const has_mtp = if (has_mtp_decl) sess.hasMtp() else false;
+        if (has_mtp_decl and has_mtp) {
+            sess.setMtpEnabled(true);
+        }
+        defer if (has_mtp_decl and has_mtp) {
+            sess.setMtpEnabled(false);
+        };
+
         const keep_dflash2_synced = df_opt != null and (is_guest or self.dflash2_synced);
-        const use_spec = keep_dflash2_synced and
+        const use_spec = (keep_dflash2_synced or (self.config.draft_mode == .cascade and has_mtp)) and
             req.mask == null and
             !req.return_logprobs and
             req.think_budget == null;
@@ -1739,25 +1812,17 @@ pub const Qwen4ServeEngine = struct {
             prefill_slot_idx = try self.saveActiveCheckpoint(tail_slot_idx, self.active_slot_idx, self.logits_scratch);
         }
 
-        // Maintain cross-turn suffix history & optional diff/JSON shadow views only when suffix drafting is active.
-        if (can_use_suffix) {
-            const sd = suf_drafter_opt.?;
-            try sd.startNewTurn();
-            if (shadow_tok) |tok| {
-                if (shadow_text.len > 0) {
-                    try sd.indexShadowDiffLines(tok, shadow_text);
-                    try sd.indexShadowJsonEscaped(tok, shadow_text);
-                }
-            }
-            try sd.appendTokens(req.prompt);
-        }
-
         var sampler = try generation.Sampler.init(req.sampling);
         var penalty_state = generation.TokenPenaltyState{};
         defer penalty_state.deinit(self.allocator);
         if (has_penalties) {
             try penalty_state.recordPromptTokens(self.allocator, req.prompt);
         }
+        var pen_cache = if (use_spec and has_penalties)
+            try IncrementalVerifyPenaltyCache.init(self.allocator, &penalty_state, req.sampling)
+        else
+            IncrementalVerifyPenaltyCache{};
+        defer pen_cache.deinit(self.allocator);
         const proc_opt: ?generation.LogitProcessor = if (req.mask) |m| m.logitProcessor() else null;
         var generated: std.ArrayList(u32) = .empty;
         defer generated.deinit(self.allocator);
@@ -1791,7 +1856,8 @@ pub const Qwen4ServeEngine = struct {
         var next_tok: u32 = 0;
         var have_next = false;
 
-        // First token sampled directly from prefill logits
+        // Emit token 0 immediately BEFORE running the 3 shadow BPE re-tokenizations + SAM
+        // prompt indexing so warm/exact-cache TTFT never waits on suffix indexing!
         if (req.max_new_tokens > 0) {
             if (req.cancel_requested.load(.acquire) or req.server_stopping.load(.acquire)) {
                 return .{
@@ -1812,9 +1878,11 @@ pub const Qwen4ServeEngine = struct {
             }
             try req.emitter.push(first.tok, first.lp);
             try generated.append(self.allocator, first.tok);
-            if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, first.tok);
+            if (has_penalties) {
+                try penalty_state.recordGeneratedToken(self.allocator, first.tok);
+                if (use_spec) try pen_cache.recordGenerated(self.allocator, first.tok);
+            }
             if (req.mask) |m| m.advanceToken(first.tok);
-            if (can_use_suffix) try suf_drafter_opt.?.appendToken(first.tok);
             emitted += 1;
             self.total_tokens_emitted += 1;
             next_tok = first.tok;
@@ -1831,6 +1899,20 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
+        // Maintain cross-turn suffix history & optional diff/JSON shadow views AFTER emitting token 0.
+        if (can_use_suffix and have_next and emitted < req.max_new_tokens) {
+            const sd = suf_drafter_opt.?;
+            try sd.startNewTurn();
+            if (shadow_tok) |tok| {
+                if (shadow_text.len > 0) {
+                    try sd.indexShadowDiffLines(tok, shadow_text);
+                    try sd.indexShadowJsonEscaped(tok, shadow_text);
+                }
+            }
+            try sd.appendTokens(req.prompt);
+            try sd.appendToken(next_tok);
+        }
+
         const pen_row: []f32 = if (use_spec and has_penalties)
             try self.allocator.alloc(f32, vocab_size)
         else
@@ -1844,6 +1926,14 @@ pub const Qwen4ServeEngine = struct {
             null;
         var df_k_ctrl = DFlash2VerifyKController{};
         var pending_df_ingest_n: usize = 0;
+        var pending_mtp_accepted: [16]u32 = undefined;
+        var pending_mtp_accepted_len: usize = 0;
+        const mtp_synced: bool = if (has_mtp_decl and has_mtp and !has_images)
+            (sess.pos > 0 and sess.mtp_pos + 1 == sess.pos)
+        else
+            false;
+        var m1_sparse_scratch: std.ArrayList(speculative.SparseProb) = .empty;
+        defer m1_sparse_scratch.deinit(self.allocator);
         // Declared after `defer sess.setHiddenTapLayers(&.{})` so LIFO flushes pending/stashed taps
         // into DFlash-2 before disabling taps — keeping `df.ctx_len == active_tokens.items.len`!
         defer if (keep_dflash2_synced) {
@@ -1976,46 +2066,76 @@ pub const Qwen4ServeEngine = struct {
                 }
             }
 
-            // Speculative decoding path: SAM (Suffix Automaton) -> DFlash-2-Agent cascade
+            // Speculative decoding path: SAM (Suffix Automaton, up to K=15) -> optional MTP-N -> DFlash-2-Agent cascade
             const avail_ctx = sess.scfg.max_seq - sess.pos - 1;
             const avail_out = req.max_new_tokens - emitted;
             const max_k = @min(@min(avail_ctx, avail_out), sess.scfg.max_verify_tokens - 1);
 
+            var mtp_step_ingested = false;
             if (use_spec and max_k >= 1) {
-                var draft_buf: [8]u32 = undefined;
+                var draft_buf: [16]u32 = undefined;
                 var df_sparse_dists: [qwen38.dflash2.MAX_DFLASH2_BLOCK]speculative.SparseDraftDist = undefined;
                 var step_df_res: qwen38.dflash2.DFlash2DraftResult = .{};
                 var draft_len: usize = 0;
                 var df_eff_dl: usize = 0;
                 var used_suffix = false;
                 var used_dflash2 = false;
+                var used_mtp = false;
 
-                // 1. Try fast zero-cost SAM suffix match first (up to K=7)
+                // 1. Try fast zero-cost SAM suffix match first (up to `max_verify_tokens - 1`, 15 once merged!)
                 if (can_use_suffix) {
-                    const max_suf_k: usize = @min(max_k, 7);
+                    const max_suf_k: usize = @min(max_k, sess.scfg.max_verify_tokens - 1);
                     const prop = suf_drafter_opt.?.propose(max_suf_k);
                     if (prop.shouldUse() and prop.len >= 2 and spec_ctrl.allowSuffixProposal(prop.len)) {
                         const sl = prop.slice();
                         @memcpy(draft_buf[0..sl.len], sl);
                         draft_len = sl.len;
                         used_suffix = true;
-                        // Flush deferred/stashed DFlash-2 taps before `verifyDraftTokens` overwrites `tap_hidden_buf`!
-                        if (keep_dflash2_synced) {
-                            if (df_opt.?.stashed_tap_count > 0) try df_opt.?.flushStashedTargetContextGpu();
-                            if (pending_df_ingest_n > 0) {
+                        // Async GPU tap stash (~2 us blit, zero CPU wait!) instead of sync DFlash-2 KV ingest!
+                        if (keep_dflash2_synced and pending_df_ingest_n > 0) {
+                            const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
+                            try df_opt.?.stashTargetContextGpu(tap_range, pending_df_ingest_n);
+                            pending_df_ingest_n = 0;
+                        }
+                    }
+                }
+
+                // 2. Optional Tier-2a Native Qwen4 MTP-N on greedy novel streaks (or MTP-only checkpoints)
+                if (has_mtp_decl) {
+                    const want_mtp = draft_len == 0 and has_mtp and mtp_synced and
+                        req.sampling.mode == .greedy and !has_penalties and
+                        (!can_use_dflash2 or df_k_ctrl.shouldUseMtp(true));
+                    if (want_mtp) {
+                        const mtp_cap: usize = @min(max_k, @as(usize, 4));
+                        var mtp_probs: [4]f32 = undefined;
+                        const n_mtp = try sess.mtpDraftMultiStepGreedy(
+                            pending_mtp_accepted[0..pending_mtp_accepted_len],
+                            next_tok,
+                            mtp_cap,
+                            0.25,
+                            0.15,
+                            draft_buf[0..mtp_cap],
+                            mtp_probs[0..mtp_cap],
+                        );
+                        pending_mtp_accepted_len = 0;
+                        mtp_step_ingested = true;
+                        if (n_mtp > 0) {
+                            draft_len = n_mtp;
+                            used_mtp = true;
+                            if (keep_dflash2_synced and pending_df_ingest_n > 0) {
                                 const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-                                try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                                try df_opt.?.stashTargetContextGpu(tap_range, pending_df_ingest_n);
                                 pending_df_ingest_n = 0;
                             }
                         }
                     }
                 }
 
-                // 2. Tier-2 DFlash-2-Agent (fused post-verify tap ingest + dynamic `eff_dl` lm_head + ex-ante K* truncation!)
+                // 3. Tier-2b DFlash-2-Agent (fused post-verify tap ingest + dynamic `eff_dl` lm_head + ex-ante K* truncation!)
                 if (draft_len == 0 and can_use_dflash2) {
                     const df = df_opt.?;
                     if (df_k_ctrl.shouldSkipDraft()) {
-                        // Sustained hard-novel streak: stash pending tap (40 KB GPU blit) and run pure M=1 (~8.8 ms)!
+                        // Sustained hard-novel streak: async stash pending tap (40 KB GPU blit) and run pure M=1 (~5.85 ms)!
                         if (pending_df_ingest_n > 0) {
                             const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
                             try df.stashTargetContextGpu(tap_range, pending_df_ingest_n);
@@ -2023,7 +2143,7 @@ pub const Qwen4ServeEngine = struct {
                         }
                     } else {
                         const greedy = req.sampling.mode == .greedy;
-                        const k_cap = @min(max_k, @max(@as(usize, 1), self.config.draft_k));
+                        const k_cap = @min(max_k, @min(df.draftLen(), @max(@as(usize, 1), self.config.draft_k)));
                         const eff_dl = df_k_ctrl.draftLimit(k_cap);
                         df_eff_dl = eff_dl;
                         if (pending_df_ingest_n > 0 or df.stashed_tap_count > 0) {
@@ -2074,29 +2194,52 @@ pub const Qwen4ServeEngine = struct {
                 }
 
                 if (draft_len > 0) {
-                    var verify_in: [9]u32 = undefined;
+                    // Keep MTP KV aligned across Suffix / DFlash-2 steps (`mtp_pos == pos` before verify).
+                    if (has_mtp_decl) {
+                        if (has_mtp and mtp_synced and !mtp_step_ingested) {
+                            var mtp_batch: [17]u32 = undefined;
+                            if (pending_mtp_accepted_len > 0) {
+                                @memcpy(mtp_batch[0..pending_mtp_accepted_len], pending_mtp_accepted[0..pending_mtp_accepted_len]);
+                            }
+                            mtp_batch[pending_mtp_accepted_len] = next_tok;
+                            try sess.mtpIngestBatch(0, mtp_batch[0 .. pending_mtp_accepted_len + 1], true);
+                            pending_mtp_accepted_len = 0;
+                            mtp_step_ingested = true;
+                        }
+                    }
+
+                    var verify_in: [17]u32 = undefined;
                     verify_in[0] = next_tok;
                     @memcpy(verify_in[1 .. 1 + draft_len], draft_buf[0..draft_len]);
                     const m = 1 + draft_len;
 
                     try sess.snapshotState();
 
-                    // Exact lossless verification (GPU argmax / GPU Split-V Top-K with optional GPU penalties,
-                    // eliminating up to 8 MB CPU logit scans per step!)
+                    // Exact lossless verification (GPU argmax / GPU Split-V Top-K + full-vocab `sum_exp`
+                    // with incremental O(K) penalty packing, eliminating CPU logit scans!)
                     const sparse_dists_opt: ?[]const speculative.SparseDraftDist = if (used_dflash2 and req.sampling.mode == .stochastic and step_df_res.top_k > 0)
                         df_sparse_dists[0..draft_len]
                     else
                         null;
 
                     const can_gpu_greedy = (req.sampling.mode == .greedy and !has_penalties);
-                    const gpu_topk_k: usize = if (req.sampling.mode == .stochastic)
+                    const has_sum_exp_verify = comptime @hasDecl(qwen4.Qwen4MetalSession, "verifyDraftTokensTopKWithSumExp");
+                    const explicit_top_k: usize = if (req.sampling.mode == .stochastic)
                         (req.sampling.top_k orelse 0)
                     else
                         0;
-                    const gpu_pen_active = has_penalties and hasActivePenaltyEntries(&penalty_state, req.sampling);
-                    const can_gpu_topk = (gpu_topk_k >= 2 and gpu_topk_k <= qwen4.metal_kernels.TOPK_SPLITV_MAX_K and
-                        (!gpu_pen_active or ((if (req.sampling.repetition_penalty != 1.0) penalty_state.prompt_seen.count() else 0) +
-                            penalty_state.generated_counts.count() <= qwen4.session.MAX_GPU_PENALTY_BASE)));
+                    const want_sum_exp_topk = has_sum_exp_verify and
+                        req.sampling.mode == .stochastic and
+                        req.sampling.top_k == null and
+                        (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
+                    const gpu_topk_k: usize = if (explicit_top_k >= 2 and explicit_top_k <= qwen4.metal_kernels.TOPK_SPLITV_MAX_K)
+                        explicit_top_k
+                    else if (want_sum_exp_topk)
+                        qwen4.metal_kernels.TOPK_SPLITV_MAX_K
+                    else
+                        0;
+                    const pen_fits_base = !has_penalties or pen_cache.entries.items.len <= qwen4.session.MAX_GPU_PENALTY_BASE;
+                    var can_gpu_topk = (gpu_topk_k >= 2 and pen_fits_base);
 
                     const ver_out: speculative.VerifyOutcome = if (can_gpu_greedy) blk: {
                         const argmax_toks = try sess.verifyDraftTokensGreedy(verify_in[0..m]);
@@ -2116,57 +2259,79 @@ pub const Qwen4ServeEngine = struct {
                             }
                         }
                         break :blk out_v;
-                    } else if (can_gpu_topk) blk: {
-                        var base_pen_list: std.ArrayList(qwen4.metal_kernels.PenEntry) = .empty;
-                        defer base_pen_list.deinit(self.allocator);
+                    } else blk: {
                         var draft_pen_buf: [qwen4.session.MAX_GPU_PENALTY_DRAFT]qwen4.metal_kernels.DraftPenEntry = undefined;
                         var draft_pen_len: usize = 0;
+                        var mask_save = IncrementalVerifyPenaltyCache.MaskSave{};
+                        var pen_spec_opt: ?qwen4.session.VerifyPenaltySpec = null;
 
-                        const pen_spec_opt: ?qwen4.session.VerifyPenaltySpec = if (has_penalties) pblk: {
-                            try packVerifyPenalties(
-                                self.allocator,
-                                &penalty_state,
-                                req.sampling,
-                                draft_buf[0..draft_len],
-                                m,
-                                &base_pen_list,
-                                &draft_pen_buf,
-                                &draft_pen_len,
-                            );
-                            break :pblk .{
-                                .base_entries = base_pen_list.items,
-                                .draft_entries = draft_pen_buf[0..draft_pen_len],
-                                .rep_penalty = req.sampling.repetition_penalty,
-                                .pres_penalty = req.sampling.presence_penalty,
-                                .freq_penalty = req.sampling.frequency_penalty,
-                            };
-                        } else null;
-
-                        const tk_res = try sess.verifyDraftTokensTopK(verify_in[0..m], gpu_topk_k, pen_spec_opt);
-                        const out_v = try speculative.verifySparseStochasticFromTopK(
-                            self.allocator,
-                            draft_buf[0..draft_len],
-                            sparse_dists_opt,
-                            tk_res.ids,
-                            tk_res.vals,
-                            tk_res.flags,
-                            tk_res.top_k,
-                            tk_res.logits,
-                            vocab_size,
-                            req.sampling,
-                            &sampler.rng,
-                        );
-                        if (has_penalties) {
-                            for (0..out_v.accepted_count) |ai| {
-                                try penalty_state.recordGeneratedToken(self.allocator, draft_buf[ai]);
+                        if (can_gpu_topk and has_penalties) {
+                            if (pen_cache.prepareDraftEntries(draft_buf[0..draft_len], m, &draft_pen_buf, &draft_pen_len, &mask_save)) {
+                                pen_spec_opt = .{
+                                    .base_entries = pen_cache.entries.items,
+                                    .draft_entries = draft_pen_buf[0..draft_pen_len],
+                                    .rep_penalty = req.sampling.repetition_penalty,
+                                    .pres_penalty = req.sampling.presence_penalty,
+                                    .freq_penalty = req.sampling.frequency_penalty,
+                                };
+                            } else {
+                                can_gpu_topk = false;
                             }
                         }
-                        break :blk out_v;
-                    } else blk: {
+                        defer pen_cache.restoreMasked(&mask_save);
+
+                        if (can_gpu_topk) {
+                            const out_v: speculative.VerifyOutcome = if (want_sum_exp_topk) sblk: {
+                                if (comptime !has_sum_exp_verify) unreachable;
+                                const tk_res = try sess.verifyDraftTokensTopKWithSumExp(
+                                    verify_in[0..m],
+                                    gpu_topk_k,
+                                    req.sampling.temperature,
+                                    pen_spec_opt,
+                                );
+                                break :sblk try speculative.verifySparseStochasticFromTopKWithSumExp(
+                                    self.allocator,
+                                    draft_buf[0..draft_len],
+                                    sparse_dists_opt,
+                                    tk_res.ids,
+                                    tk_res.vals,
+                                    tk_res.flags,
+                                    tk_res.sum_exp,
+                                    tk_res.top_k,
+                                    tk_res.logits,
+                                    vocab_size,
+                                    req.sampling,
+                                    &sampler.rng,
+                                );
+                            } else tblk: {
+                                const tk_res = try sess.verifyDraftTokensTopK(verify_in[0..m], gpu_topk_k, pen_spec_opt);
+                                break :tblk try speculative.verifySparseStochasticFromTopK(
+                                    self.allocator,
+                                    draft_buf[0..draft_len],
+                                    sparse_dists_opt,
+                                    tk_res.ids,
+                                    tk_res.vals,
+                                    tk_res.flags,
+                                    tk_res.top_k,
+                                    tk_res.logits,
+                                    vocab_size,
+                                    req.sampling,
+                                    &sampler.rng,
+                                );
+                            };
+                            if (has_penalties) {
+                                for (0..out_v.accepted_count) |ai| {
+                                    try penalty_state.recordGeneratedToken(self.allocator, draft_buf[ai]);
+                                    try pen_cache.recordGenerated(self.allocator, draft_buf[ai]);
+                                }
+                            }
+                            break :blk out_v;
+                        }
+
                         const ver_lg = try sess.verifyDraftTokens(verify_in[0..m]);
                         if (has_penalties) {
-                            if (req.sampling.mode == .greedy) {
-                                break :blk try verifyGreedyWithPenalties(
+                            const out_v = if (req.sampling.mode == .greedy)
+                                try verifyGreedyWithPenalties(
                                     self.allocator,
                                     draft_buf[0..draft_len],
                                     ver_lg,
@@ -2174,9 +2339,9 @@ pub const Qwen4ServeEngine = struct {
                                     req.sampling,
                                     &penalty_state,
                                     pen_row,
-                                );
-                            } else {
-                                break :blk try verifySparseStochasticWithPenalties(
+                                )
+                            else
+                                try verifySparseStochasticWithPenalties(
                                     self.allocator,
                                     draft_buf[0..draft_len],
                                     sparse_dists_opt,
@@ -2187,7 +2352,10 @@ pub const Qwen4ServeEngine = struct {
                                     pen_row,
                                     &sampler.rng,
                                 );
+                            for (0..out_v.accepted_count) |ai| {
+                                try pen_cache.recordGenerated(self.allocator, draft_buf[ai]);
                             }
+                            break :blk out_v;
                         } else if (req.sampling.mode == .greedy) {
                             break :blk try speculative.verifyGreedy(draft_buf[0..draft_len], ver_lg, vocab_size);
                         } else {
@@ -2206,6 +2374,8 @@ pub const Qwen4ServeEngine = struct {
                     const final_tok = ver_out.next_token;
                     var stop_idx: ?usize = null;
                     var emitted_drafts: usize = 0;
+                    var burst_toks: [17]u32 = undefined;
+                    var burst_len: usize = 0;
 
                     for (0..accepted) |di| {
                         const tok = draft_buf[di];
@@ -2213,22 +2383,27 @@ pub const Qwen4ServeEngine = struct {
                             stop_idx = di;
                             break;
                         }
-                        try req.emitter.push(tok, null);
+                        burst_toks[burst_len] = tok;
+                        burst_len += 1;
                         try generated.append(self.allocator, tok);
                         if (can_use_suffix) try suf_drafter_opt.?.appendToken(tok);
-                        emitted += 1;
                         emitted_drafts += 1;
-                        self.total_tokens_emitted += 1;
-                        if (emitted >= req.max_new_tokens) break;
+                        if (emitted + burst_len >= req.max_new_tokens) break;
                     }
 
                     self.total_spec_proposed += draft_len;
                     self.total_spec_accepted += accepted;
-                    spec_ctrl.recordStep(draft_len, accepted, used_suffix);
-                    if (used_suffix) suf_drafter_opt.?.recordOutcome(draft_len, accepted);
+                    // Only feed Suffix outcomes into `spec_ctrl` so DFlash-2 novel misses never block Suffix hits!
+                    if (used_suffix) {
+                        spec_ctrl.recordStep(draft_len, accepted, true);
+                        suf_drafter_opt.?.recordOutcome(draft_len, accepted);
+                    }
                     if (used_dflash2) {
-                        const k_cap = @min(max_k, @max(@as(usize, 1), self.config.draft_k));
+                        const k_cap = @min(max_k, @min(df_opt.?.draftLen(), @max(@as(usize, 1), self.config.draft_k)));
                         df_k_ctrl.recordVerifiedStep(df_eff_dl, draft_len, accepted, k_cap);
+                    }
+                    if (used_mtp) {
+                        df_k_ctrl.recordMtpStep(accepted);
                     }
 
                     // Restore trunk to exact committed count:
@@ -2244,38 +2419,84 @@ pub const Qwen4ServeEngine = struct {
                     if (keep_dflash2_synced) {
                         pending_df_ingest_n = consumed;
                     }
+                    if (has_mtp_decl) {
+                        if (has_mtp and mtp_synced) {
+                            const acc_keep = if (consumed > 0) consumed - 1 else 0;
+                            if (acc_keep > 0) {
+                                @memcpy(pending_mtp_accepted[0..acc_keep], verify_in[1..consumed]);
+                            }
+                            pending_mtp_accepted_len = acc_keep;
+                        }
+                    }
+
+                    const will_emit_bonus = (stop_idx == null) and
+                        (emitted + burst_len < req.max_new_tokens) and
+                        !self.isStopToken(final_tok, req);
+                    if (will_emit_bonus) {
+                        burst_toks[burst_len] = final_tok;
+                        burst_len += 1;
+                        try generated.append(self.allocator, final_tok);
+                        if (has_penalties) {
+                            try penalty_state.recordGeneratedToken(self.allocator, final_tok);
+                            try pen_cache.recordGenerated(self.allocator, final_tok);
+                        }
+                        if (can_use_suffix) try suf_drafter_opt.?.appendToken(final_tok);
+                        next_tok = final_tok;
+                    }
+
+                    if (burst_len > 0) {
+                        try req.emitter.pushBatch(burst_toks[0..burst_len], null);
+                        emitted += burst_len;
+                        self.total_tokens_emitted += burst_len;
+                    }
 
                     if (stop_idx != null) {
                         stop_reason = .eos;
                         break;
                     }
                     if (emitted >= req.max_new_tokens) break;
-                    if (self.isStopToken(final_tok, req)) {
+                    if (!will_emit_bonus) {
                         stop_reason = .eos;
                         break;
                     }
-                    try req.emitter.push(final_tok, null);
-                    try generated.append(self.allocator, final_tok);
-                    if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, final_tok);
-                    if (can_use_suffix) try suf_drafter_opt.?.appendToken(final_tok);
-                    emitted += 1;
-                    self.total_tokens_emitted += 1;
-                    next_tok = final_tok;
                     continue;
                 }
             }
 
-            // Flush any deferred DFlash-2 taps before non-speculative M=1 fallback
+            // Async tap stash before non-speculative M=1 fallback (no sync ingest on skipped/early-exit steps!)
             if (keep_dflash2_synced and pending_df_ingest_n > 0) {
-                if (df_opt.?.stashed_tap_count > 0) try df_opt.?.flushStashedTargetContextGpu();
                 const tap_range = sess.tappedHiddenRange(pending_df_ingest_n) orelse return error.InvalidConfig;
-                try df_opt.?.ingestTargetContextGpu(tap_range, pending_df_ingest_n, false);
+                try df_opt.?.stashTargetContextGpu(tap_range, pending_df_ingest_n);
                 pending_df_ingest_n = 0;
             }
+            if (has_mtp_decl) {
+                if (has_mtp and mtp_synced and !mtp_step_ingested) {
+                    var mtp_batch: [17]u32 = undefined;
+                    if (pending_mtp_accepted_len > 0) {
+                        @memcpy(mtp_batch[0..pending_mtp_accepted_len], pending_mtp_accepted[0..pending_mtp_accepted_len]);
+                    }
+                    mtp_batch[pending_mtp_accepted_len] = next_tok;
+                    try sess.mtpIngestBatch(0, mtp_batch[0 .. pending_mtp_accepted_len + 1], true);
+                    pending_mtp_accepted_len = 0;
+                    mtp_step_ingested = true;
+                }
+            }
 
-            // Standard M=1 decode step (GPU argmax fast path when greedy without penalties/mask/logprobs;
-            // defer 1-token DFlash-2 tap ingest so the next step fuses it into `ingestAndDraftStepWithLimit`).
+            // Standard M=1 decode step (GPU argmax fast path when greedy, GPU Split-V Top-K/Top-P
+            // when stochastic without logprobs/mask; defer 1-token DFlash-2 tap ingest to next step).
             const can_fast_m1_greedy = (req.sampling.mode == .greedy and !has_penalties and !req.return_logprobs and req.mask == null);
+            const has_m1_topk_decl = comptime @hasDecl(qwen4.Qwen4MetalSession, "decodeStepTopKWithSumExp");
+            const m1_topk_valid: bool = if (req.sampling.top_k) |tk|
+                (tk >= 2 and tk <= qwen4.metal_kernels.TOPK_SPLITV_MAX_K)
+            else
+                (req.sampling.top_p < 1.0 or req.sampling.min_p > 0.0);
+            const can_fast_m1_topk = has_m1_topk_decl and
+                req.sampling.mode == .stochastic and
+                !req.return_logprobs and
+                req.mask == null and
+                m1_topk_valid and
+                (!has_penalties or (use_spec and pen_cache.entries.items.len <= qwen4.session.MAX_GPU_PENALTY_BASE));
+
             const step: struct { tok: u32, lp: ?generation.TokenLogprob } = if (can_fast_m1_greedy) blk: {
                 const tok = try sess.decodeStepGreedy(next_tok);
                 if (keep_dflash2_synced) {
@@ -2285,6 +2506,43 @@ pub const Qwen4ServeEngine = struct {
                     try self.active_tokens.append(self.allocator, next_tok);
                     std.debug.assert(sess.pos == self.active_tokens.items.len);
                 }
+                break :blk .{ .tok = tok, .lp = null };
+            } else if (can_fast_m1_topk) blk: {
+                if (comptime !has_m1_topk_decl) unreachable;
+                const req_k: usize = if (req.sampling.top_k) |tk|
+                    @min(tk, qwen4.metal_kernels.TOPK_SPLITV_MAX_K)
+                else
+                    qwen4.metal_kernels.TOPK_SPLITV_MAX_K;
+                const pen_spec_opt: ?qwen4.session.VerifyPenaltySpec = if (has_penalties) .{
+                    .base_entries = pen_cache.entries.items,
+                    .draft_entries = &.{},
+                    .rep_penalty = req.sampling.repetition_penalty,
+                    .pres_penalty = req.sampling.presence_penalty,
+                    .freq_penalty = req.sampling.frequency_penalty,
+                } else null;
+                const tk_res = try sess.decodeStepTopKWithSumExp(next_tok, @max(@as(usize, 2), req_k), req.sampling.temperature, pen_spec_opt);
+                if (keep_dflash2_synced) {
+                    pending_df_ingest_n = 1;
+                }
+                if (!is_guest and !has_images) {
+                    try self.active_tokens.append(self.allocator, next_tok);
+                    std.debug.assert(sess.pos == self.active_tokens.items.len);
+                }
+                const ok = try speculative.tryBuildSparseSupportFromTopKWithSumExp(
+                    self.allocator,
+                    tk_res.ids[0..tk_res.top_k],
+                    tk_res.vals[0..tk_res.top_k],
+                    tk_res.flags[0],
+                    tk_res.sum_exp[0],
+                    req.sampling,
+                    &m1_sparse_scratch,
+                );
+                const tok: u32 = if (ok)
+                    speculative.sampleFromSparse(m1_sparse_scratch.items, sampler.rng.nextUnitF64())
+                else sblk: {
+                    try speculative.extractFilteredSupport(self.allocator, tk_res.logits[0..vocab_size], req.sampling, &m1_sparse_scratch);
+                    break :sblk speculative.sampleFromSparse(m1_sparse_scratch.items, sampler.rng.nextUnitF64());
+                };
                 break :blk .{ .tok = tok, .lp = null };
             } else blk: {
                 const lg = try sess.decodeStep(next_tok);
@@ -2305,7 +2563,10 @@ pub const Qwen4ServeEngine = struct {
             }
             try req.emitter.push(step.tok, step.lp);
             try generated.append(self.allocator, step.tok);
-            if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, step.tok);
+            if (has_penalties) {
+                try penalty_state.recordGeneratedToken(self.allocator, step.tok);
+                if (use_spec) try pen_cache.recordGenerated(self.allocator, step.tok);
+            }
             if (req.mask) |m| m.advanceToken(step.tok);
             if (can_use_suffix) try suf_drafter_opt.?.appendToken(step.tok);
             emitted += 1;
@@ -2323,6 +2584,12 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
+        if (has_mtp_decl) {
+            if (has_mtp and mtp_synced and pending_mtp_accepted_len > 0) {
+                try sess.mtpIngestBatch(0, pending_mtp_accepted[0..pending_mtp_accepted_len], false);
+                pending_mtp_accepted_len = 0;
+            }
+        }
         // Explicitly flush any stashed + deferred DFlash-2 taps BEFORE saving the decode-end checkpoint
         // (keeping the `defer` above as an error-only fallback!).
         if (keep_dflash2_synced) {
@@ -2565,90 +2832,147 @@ fn verifySparseStochasticWithPenalties(
     };
 }
 
-fn packVerifyPenalties(
-    allocator: std.mem.Allocator,
-    penalty_state: *const generation.TokenPenaltyState,
-    cfg: generation.SamplingConfig,
-    draft_tokens: []const u32,
-    m: usize,
-    base_out: *std.ArrayList(qwen4.metal_kernels.PenEntry),
-    draft_out: *[qwen4.session.MAX_GPU_PENALTY_DRAFT]qwen4.metal_kernels.DraftPenEntry,
-    draft_len_out: *usize,
-) !void {
-    const do_rep = cfg.repetition_penalty != 1.0;
-    const do_pres = cfg.presence_penalty != 0.0;
-    const do_freq = cfg.frequency_penalty != 0.0;
-    draft_len_out.* = 0;
-    if (!do_rep and !do_pres and !do_freq) return;
+/// Incrementally maintained GPU penalty table (`PenEntry` array + O(1) token->index map).
+/// Eliminates re-walking the full prompt/generated hashmaps and heap allocation on every verify step;
+/// draft tokens (`<= 15`) are temporarily masked in O(K) via `token_id = maxInt(u32)`.
+const IncrementalVerifyPenaltyCache = struct {
+    entries: std.ArrayList(qwen4.metal_kernels.PenEntry) = .empty,
+    tok_to_idx: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    do_rep: bool = false,
+    do_pres: bool = false,
+    do_freq: bool = false,
 
-    var uniq_draft: [8]u32 = undefined;
-    var n_ud: usize = 0;
-    for (draft_tokens) |dt| {
-        var exists = false;
-        for (uniq_draft[0..n_ud]) |u| {
-            if (u == dt) {
-                exists = true;
-                break;
+    const MaskSave = struct {
+        indices: [16]u32 = undefined,
+        saved_toks: [16]u32 = undefined,
+        len: usize = 0,
+    };
+
+    fn init(
+        allocator: std.mem.Allocator,
+        penalty_state: *const generation.TokenPenaltyState,
+        cfg: generation.SamplingConfig,
+    ) !IncrementalVerifyPenaltyCache {
+        var self = IncrementalVerifyPenaltyCache{
+            .do_rep = cfg.repetition_penalty != 1.0,
+            .do_pres = cfg.presence_penalty != 0.0,
+            .do_freq = cfg.frequency_penalty != 0.0,
+        };
+        errdefer self.deinit(allocator);
+        if (!self.do_rep and !self.do_pres and !self.do_freq) return self;
+
+        const est_cap = (if (self.do_rep) penalty_state.prompt_seen.count() else 0) + penalty_state.generated_counts.count();
+        try self.entries.ensureTotalCapacity(allocator, est_cap + 64);
+        try self.tok_to_idx.ensureTotalCapacity(allocator, @intCast(@min(est_cap + 64, std.math.maxInt(u32))));
+
+        if (self.do_rep) {
+            var pit = penalty_state.prompt_seen.keyIterator();
+            while (pit.next()) |tok_ptr| {
+                const tok = tok_ptr.*;
+                const idx: u32 = @intCast(self.entries.items.len);
+                try self.entries.append(allocator, .{ .token_id = tok, .count_and_prompt = 0x8000_0000 });
+                try self.tok_to_idx.put(allocator, tok, idx);
             }
         }
-        if (!exists) {
-            uniq_draft[n_ud] = dt;
-            n_ud += 1;
+        var git = penalty_state.generated_counts.iterator();
+        while (git.next()) |entry| {
+            const tok = entry.key_ptr.*;
+            const cnt = entry.value_ptr.*;
+            if (cnt == 0) continue;
+            if (self.tok_to_idx.get(tok)) |idx| {
+                self.entries.items[idx].count_and_prompt |= @min(cnt, 0x7fff_ffff);
+            } else {
+                const idx: u32 = @intCast(self.entries.items.len);
+                try self.entries.append(allocator, .{ .token_id = tok, .count_and_prompt = @min(cnt, 0x7fff_ffff) });
+                try self.tok_to_idx.put(allocator, tok, idx);
+            }
+        }
+        return self;
+    }
+
+    fn deinit(self: *IncrementalVerifyPenaltyCache, allocator: std.mem.Allocator) void {
+        self.tok_to_idx.deinit(allocator);
+        self.entries.deinit(allocator);
+    }
+
+    fn recordGenerated(self: *IncrementalVerifyPenaltyCache, allocator: std.mem.Allocator, tok: u32) !void {
+        if (!self.do_rep and !self.do_pres and !self.do_freq) return;
+        if (self.tok_to_idx.get(tok)) |idx| {
+            const cur = self.entries.items[idx].count_and_prompt;
+            const flag = cur & 0x8000_0000;
+            const cnt = @min((cur & 0x7fff_ffff) +| 1, 0x7fff_ffff);
+            self.entries.items[idx].count_and_prompt = flag | cnt;
+        } else {
+            const idx: u32 = @intCast(self.entries.items.len);
+            try self.entries.append(allocator, .{ .token_id = tok, .count_and_prompt = 1 });
+            try self.tok_to_idx.put(allocator, tok, idx);
         }
     }
 
-    if (do_rep) {
-        var pit = penalty_state.prompt_seen.keyIterator();
-        while (pit.next()) |tok_ptr| {
-            const tok = tok_ptr.*;
-            if (penalty_state.generated_counts.contains(tok)) continue;
-            var in_d = false;
+    fn prepareDraftEntries(
+        self: *IncrementalVerifyPenaltyCache,
+        draft_tokens: []const u32,
+        m: usize,
+        draft_out: []qwen4.metal_kernels.DraftPenEntry,
+        draft_len_out: *usize,
+        mask_out: *MaskSave,
+    ) bool {
+        draft_len_out.* = 0;
+        mask_out.len = 0;
+        if (!self.do_rep and !self.do_pres and !self.do_freq) return true;
+
+        var uniq_draft: [16]u32 = undefined;
+        var n_ud: usize = 0;
+        for (draft_tokens) |dt| {
+            var exists = false;
             for (uniq_draft[0..n_ud]) |u| {
-                if (u == tok) {
-                    in_d = true;
+                if (u == dt) {
+                    exists = true;
                     break;
                 }
             }
-            if (in_d) continue;
-            try base_out.append(allocator, .{ .token_id = tok, .count_and_prompt = 0x8000_0000 });
+            if (!exists) {
+                uniq_draft[n_ud] = dt;
+                n_ud += 1;
+            }
         }
+
+        for (uniq_draft[0..n_ud]) |dtok| {
+            var cnt: u32 = 0;
+            var in_p: u32 = 0;
+            if (self.tok_to_idx.get(dtok)) |idx| {
+                const cp = self.entries.items[idx].count_and_prompt;
+                cnt = cp & 0x7fff_ffff;
+                in_p = cp & 0x8000_0000;
+                mask_out.indices[mask_out.len] = idx;
+                mask_out.saved_toks[mask_out.len] = dtok;
+                mask_out.len += 1;
+                self.entries.items[idx].token_id = std.math.maxInt(u32);
+            }
+            for (0..m) |row| {
+                if (row > 0 and draft_tokens[row - 1] == dtok) {
+                    cnt = @min(cnt +| 1, 0x7fff_ffff);
+                }
+                if (cnt > 0 or in_p != 0) {
+                    if (draft_len_out.* >= draft_out.len) {
+                        self.restoreMasked(mask_out);
+                        return false;
+                    }
+                    draft_out[draft_len_out.*] = .{
+                        .row = @intCast(row),
+                        .token_id = dtok,
+                        .count_and_prompt = in_p | cnt,
+                    };
+                    draft_len_out.* += 1;
+                }
+            }
+        }
+        return true;
     }
 
-    var git = penalty_state.generated_counts.iterator();
-    while (git.next()) |entry| {
-        const tok = entry.key_ptr.*;
-        const cnt = entry.value_ptr.*;
-        if (cnt == 0) continue;
-        var in_d = false;
-        for (uniq_draft[0..n_ud]) |u| {
-            if (u == tok) {
-                in_d = true;
-                break;
-            }
-        }
-        if (in_d) continue;
-        const in_p: u32 = if (do_rep and penalty_state.prompt_seen.contains(tok)) 0x8000_0000 else 0;
-        try base_out.append(allocator, .{
-            .token_id = tok,
-            .count_and_prompt = in_p | @min(cnt, 0x7fff_ffff),
-        });
-    }
-
-    for (uniq_draft[0..n_ud]) |dtok| {
-        var cnt: u32 = penalty_state.generated_counts.get(dtok) orelse 0;
-        const in_p: u32 = if (do_rep and penalty_state.prompt_seen.contains(dtok)) 0x8000_0000 else 0;
-        for (0..m) |row| {
-            if (row > 0 and draft_tokens[row - 1] == dtok) {
-                cnt +|= 1;
-            }
-            if (cnt > 0 or in_p != 0) {
-                draft_out[draft_len_out.*] = .{
-                    .row = @intCast(row),
-                    .token_id = dtok,
-                    .count_and_prompt = in_p | @min(cnt, 0x7fff_ffff),
-                };
-                draft_len_out.* += 1;
-            }
+    fn restoreMasked(self: *IncrementalVerifyPenaltyCache, mask: *const MaskSave) void {
+        for (0..mask.len) |i| {
+            self.entries.items[mask.indices[i]].token_id = mask.saved_toks[i];
         }
     }
-}
+};
