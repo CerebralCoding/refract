@@ -364,11 +364,8 @@ pub const VisionConfig = struct {
         return true;
     }
 
-    // --- Canonical Verified Apache-2.0 Target Presets (VISION_PLAN.md §1–§2) ---
-
-    /// `google/siglip-base-patch16-512` (86,433,024) + 4x4 linear projector (7,077,888)
-    /// targeting `SmolVLM-PHOTON-256M-L2-U7` (`D_1 = 576`, `V = 49,280`, `image_token_id = 49,190`).
-    pub fn siglip_base_512_smolvlm256() VisionConfig {
+    /// Generic `SigLIP-Base-Patch16-512` (86,433,024 ViT params) + 4x4 linear projector.
+    pub fn siglipBase512(lm_hidden_dim: u32) VisionConfig {
         return .{
             .vision_arch = .siglip_vit,
             .image_size = 512,
@@ -378,34 +375,7 @@ pub const VisionConfig = struct {
             .vision_mlp_dim = 3072,
             .vision_layers = 12,
             .vision_heads = 12,
-            .lm_hidden_dim = 576,
-            .projector_type = .linear_no_bias,
-            .projector_hidden_dim = 0,
-            .injection_level = .level_1,
-            .vision_pos_mode = .learned_2d,
-            .num_channels = 3,
-            .image_token_id = 49190,
-            .vision_start_token_id = 49189,
-            .vision_end_token_id = 49189,
-            .image_mean = .{ 0.5, 0.5, 0.5 },
-            .image_std = .{ 0.5, 0.5, 0.5 },
-            .norm_eps = 1e-6,
-        };
-    }
-
-    /// `google/siglip-base-patch16-512` (86,433,024) + 4x4 linear projector (11,796,480)
-    /// targeting `SmolVLM-PHOTON-500M-L2-U8` (`D_1 = 960`, `V = 49,280`, `image_token_id = 49,190`).
-    pub fn siglip_base_512_smolvlm500() VisionConfig {
-        return .{
-            .vision_arch = .siglip_vit,
-            .image_size = 512,
-            .patch_size = 16,
-            .spatial_merge_size = 4,
-            .vision_hidden_dim = 768,
-            .vision_mlp_dim = 3072,
-            .vision_layers = 12,
-            .vision_heads = 12,
-            .lm_hidden_dim = 960,
+            .lm_hidden_dim = lm_hidden_dim,
             .projector_type = .linear_no_bias,
             .projector_hidden_dim = 0,
             .injection_level = .level_1,
@@ -474,39 +444,3 @@ pub const VisionConfig = struct {
         };
     }
 };
-
-/// `SmolVLM-PHOTON-256M-L2-U7` LM backbone metadata (`V = 49,280`, `D = 576`, `L = 2`, `7` layers/stack).
-pub fn smolPhoton256LmMeta() HierarchyMeta {
-    return HierarchyMeta.initUniform(.{
-        .vocab_size = 49280,
-        .enc_embed_dim = 144,
-        .hidden_dim = 576,
-        .d_ff = 1536,
-        .n_heads = 9,
-        .n_kv_heads = 3,
-        .head_dim = 64,
-        .n_layers = 7,
-        .chunk_sizes = &.{ 4, 4 },
-        .prefix_lens = &.{ 2, 2 },
-        .max_seq_len = 8192,
-        .start_latent_mode = .learned,
-    }) catch unreachable;
-}
-
-/// `SmolVLM-PHOTON-500M-L2-U8` LM backbone metadata (`V = 49,280`, `D = 960`, `L = 2`, `8` layers/stack zero-drop).
-pub fn smolPhoton500LmMeta() HierarchyMeta {
-    return HierarchyMeta.initUniform(.{
-        .vocab_size = 49280,
-        .enc_embed_dim = 240,
-        .hidden_dim = 960,
-        .d_ff = 2560,
-        .n_heads = 15,
-        .n_kv_heads = 5,
-        .head_dim = 64,
-        .n_layers = 8,
-        .chunk_sizes = &.{ 4, 4 },
-        .prefix_lens = &.{ 2, 2 },
-        .max_seq_len = 8192,
-        .start_latent_mode = .learned,
-    }) catch unreachable;
-}

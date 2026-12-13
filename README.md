@@ -13,7 +13,7 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 > Refract is an **experimental research inference engine** under active development and is **not production-ready**. CLI flags, HTTP/SSE serving endpoints, internal Zig/Metal APIs, and the `RFRT v1` binary checkpoint format may change without notice prior to `1.0`.
 >
 > - **Independent research implementation:** Refract has no official affiliation with, endorsement by, or compatibility certification from Fujitsu Limited, Qwen / Alibaba Cloud, or Apple, and makes no claim of patent clearance or compatibility with unpublished proprietary weights or conversion pipelines.
-> - **No bundled weights in git:** Model checkpoints (`.rfrt`) are never committed to this repository and live locally in gitignored `zig-out/models/` (pre-converted checkpoints are published on Hugging Face, starting with [CerebralCoding/Qwen4-35B-A3B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen4-35B-A3B-Refract-HINT8)).
+> - **No bundled weights in git:** Model checkpoints (`.rfrt`) are never committed to this repository and live locally in gitignored `zig-out/models/` (pre-converted checkpoints are published on Hugging Face: [CerebralCoding/Qwen4-35B-A3B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen4-35B-A3B-Refract-HINT8) and [CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8)).
 
 ## Requirements
 
@@ -48,18 +48,19 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `prefill_chunk = 
 
 ### 2. `Qwen3.8-27B` Pure 8-Bit Showdown (`llmprobe`, Apple M5 Max 128 GiB)
 
-Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`) comparing **Refract (`HINT8-PC` + embedded Vision + `DFlash-2` block-16 + SuffixDecoding cascade, `28.88 GiB` GPU weights, zero-blit ping-pong GDN verify & 32-row GQA NAX SDPA)** against **`mlx-serve 26.12.2` (8-bit + `DFlash-2`)**:
+Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`) comparing **Refract ([CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8): official `Qwen/Qwen3.8-27B` in `HINT8-PC` + embedded Vision + `incoai/Qwen3.8-27B-DFlash2` block-16 + SuffixDecoding cascade, `28.88 GiB` GPU weights, zero-blit ping-pong GDN verify & 32-row GQA NAX SDPA)** against **`mlx-serve 26.12.2` (8-bit + `DFlash-2`)**:
 
 | Metric | Refract (`HINT8-PC` + `DFlash-2` cascade) | `mlx-serve` (`8-bit` + `DFlash-2`) | Delta |
 |---|---:|---:|---:|
-| Short-prompt decode (median) | **`252.2 tok/s`** | `97.4 tok/s` | **`2.59×` faster** |
-| Short-prompt TTFT (median) | **`141 ms`** | `197 ms` | **`1.40×` faster** |
-| Prefill (`10.4K` prompt, median) | **`1,463.7 tok/s`** | `1,193.0 tok/s` | **`+22.7%`** |
-| Unseen prefill (`6.9K` prompt, median) | **`1,567.5 tok/s`** | `1,201.5 tok/s` | **`+30.5%`** |
-| Speculative decode (predictable / novel) | **`229.7`** / **`233.0 tok/s`** | `185.1` / `63.1 tok/s` | **`1.24×`** / **`3.69×`** |
-| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`77 ms`** (`94.3×`) / **`231 ms`** (`31.8×`) | `106 ms` / `313 ms` | **`1.38×`** / **`1.35×`** |
-| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`161.2`** / **`169.8`** / **`166.0`** / **`160.5 tok/s`** | `98.3` / `95.7` / `67.4` / `74.8 tok/s` | **`1.64×–2.46×`** |
-| Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,869`** / **`1,628`** / **`1,540`** / **`1,296 tok/s`** | `1,067` / `1,253` / `1,187` / `1,141 tok/s` | **`1.14×–1.75×`** |
+| Short-prompt decode (median) | **`249.8 tok/s`** | `97.4 tok/s` | **`2.56×` faster** |
+| Short-prompt TTFT (median) | **`143 ms`** | `197 ms` | **`1.38×` faster** |
+| Prefill (`10.4K` prompt, median) | **`1,463.9 tok/s`** | `1,193.0 tok/s` | **`+22.7%`** |
+| Unseen prefill (`6.9K` prompt, median) | **`1,565.6 tok/s`** | `1,201.5 tok/s` | **`+30.3%`** |
+| Speculative decode (predictable / novel) | **`246.6`** / `56.1 tok/s` (`4.4×`) | `185.1` / `63.1 tok/s` | **`1.33×`** spec |
+| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`80 ms`** (`90.7×`) / **`223 ms`** (`32.9×`) | `106 ms` / `313 ms` | **`1.33×`** / **`1.40×`** |
+| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`141.7`** / **`158.5`** / **`161.0`** / **`164.9 tok/s`** | `98.3` / `95.7` / `67.4` / `74.8 tok/s` | **`1.44×–2.39×`** |
+| Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,882`** / **`1,625`** / **`1,540`** / **`1,298 tok/s`** | `1,067` / `1,253` / `1,187` / `1,141 tok/s` | **`1.14×–1.76×`** |
+| Load stability (`loadDrift`) | **`-0.2%`** (`steady`) | — | Steady |
 
 ## Build, Test & Standalone CLI
 
@@ -130,10 +131,10 @@ zig build test --summary all
 - `src/serve/` — OpenAI HTTP/1.1 + SSE server, pure-Zig HF Jinja2 template engine (`jinja.zig`), streaming `<think>`/tool-call parser, JSON Schema logit masking, LRU prefix cache, and `refract chat`
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
 - `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`, `qwen38_gdn.metal`, `qwen38_dflash2.metal`, `qwen4_moe.metal`)
-- `tests/` — 47 verification suites covering core ABI, PHOTON parity/long-context/vision/serving, Jinja2/JSON Schema, NAX W8A8, `Qwen3.8-27B` Hybrid PHOTON + `DFlash-2`, and `Qwen4-35B-A3B` MoE `HINT8-PC`
-- `benchmarks/` — Serialized benchmark driver (`bench.zig`), fair flat Vanilla comparison baseline (`vanilla_metal.zig`), raw JSON results, and analysis
-- `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), [STATUS.md](docs/STATUS.md), [VISION_PLAN.md](docs/VISION_PLAN.md), and ADRs (`docs/adr/`)
-- `research/` — [HILLCLIMB.md](research/HILLCLIMB.md), [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md), [TRAINING.md](research/TRAINING.md), [CONVERSION.md](research/CONVERSION.md), [VERIFICATION.md](research/VERIFICATION.md), [VISION_RESULTS.md](research/VISION_RESULTS.md)
+- `tests/` — 45 verification suites covering core ABI, PHOTON parity/long-context/vision/serving, Jinja2/JSON Schema, NAX W8A8, `Qwen3.8-27B` Hybrid PHOTON + `DFlash-2`, and `Qwen4-35B-A3B` MoE `HINT8-PC`
+- `benchmarks/` — Serialized benchmark driver (`bench.zig`) and flat Vanilla comparison baseline (`vanilla_metal.zig`)
+- `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), and ADRs (`docs/adr/`)
+- `research/` — [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), and [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md)
 
 ## Sponsor & Support
 

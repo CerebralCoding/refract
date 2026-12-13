@@ -2,7 +2,6 @@ pub const config = @import("config.zig");
 pub const image_io = @import("image_io.zig");
 pub const vit_cpu = @import("vit_cpu.zig");
 pub const multimodal = @import("multimodal.zig");
-pub const smolvlm_import = @import("smolvlm_import.zig");
 
 pub const VisionArch = config.VisionArch;
 pub const ProjectorType = config.ProjectorType;
@@ -11,8 +10,6 @@ pub const InjectionLevel = config.InjectionLevel;
 pub const VisionConfig = config.VisionConfig;
 pub const VisionConfigError = config.VisionConfigError;
 pub const MultimodalParamSummary = config.MultimodalParamSummary;
-pub const smolPhoton256LmMeta = config.smolPhoton256LmMeta;
-pub const smolPhoton500LmMeta = config.smolPhoton500LmMeta;
 
 pub const ImageIoError = image_io.ImageIoError;
 pub const RgbaImageView = image_io.RgbaImageView;
@@ -24,6 +21,7 @@ pub const decodeFile = image_io.decodeFile;
 pub const resizeRgba8Bilinear = image_io.resizeRgba8Bilinear;
 pub const normalizeToPlanarChw = image_io.normalizeToPlanarChw;
 pub const tileImage = image_io.tileImage;
+pub const encodeRgb8Png = image_io.encodeRgb8Png;
 
 pub const VitError = vit_cpu.VitError;
 pub const VisionLayerWeights = vit_cpu.VisionLayerWeights;

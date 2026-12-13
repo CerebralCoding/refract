@@ -1434,7 +1434,7 @@ fn makePngDataUri(allocator: std.mem.Allocator, width: u32, height: u32) ![]u8 {
             rgb[off + 2] = if (((x / 8) + (y / 8)) % 2 == 0) 200 else 40;
         }
     }
-    const png_bytes = try refract.vision.smolvlm_import.encodeRgb8Png(allocator, width, height, rgb);
+    const png_bytes = try refract.vision.encodeRgb8Png(allocator, width, height, rgb);
     defer allocator.free(png_bytes);
 
     const enc = std.base64.standard.Encoder;

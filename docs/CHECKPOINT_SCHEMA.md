@@ -44,9 +44,9 @@
 |---:|---:|---|---|---|
 | `0` | 4 | `[4]u8` | `magic` | Exact ASCII `"RFRT"`. `"GGUF"` fails explicitly with `UnsupportedFormatGguf`; any other value fails with `InvalidMagic`. |
 | `4` | 4 | `u32` | `format_version` | MUST equal `1` (`FORMAT_VERSION`). Any other value fails with `UnsupportedFormatVersion`. |
-| `8` | 4 | `u32` | `flags` | Bit `0` (`0x01`): `FLAG_HAS_VISION_TOWER`; Bit `1` (`0x02`): `FLAG_HAS_QKV_BIAS`; Bit `2` (`0x04`): `FLAG_HAS_QK_NORM`; Bit `3` (`0x08`): `FLAG_HAS_NOPE_MASK`; Bit `4` (`0x10`): `FLAG_HAS_STRIDE_ROPE`; Bit `5` (`0x20`): `FLAG_HAS_HINT8_WEIGHTS` (native on-disk `hint8_b256` 2D linear weights present). Bits `6..31` are reserved and MUST be `0` (`UnsupportedFlags`) for `"photon-hierarchical"`. For `arch_tag = "qwen38-hybrid-photon"`, bits `0..4` carry Qwen3.8 feature flags (`SYNTHETIC_FIXTURE`, `HAS_MTP`, `HAS_HYBRID_COARSE`, `EMBED_F16`, `TIED_EMBEDDINGS`), bit `5` is shared `FLAG_HAS_HINT8_WEIGHTS`, bit `6` (`0x40`) is `FLAG_Q38P_HAS_VISION` (embedded `model.visual.*` Vision Tower), and bit `7` (`0x80`) is `FLAG_Q38P_HAS_DRAFTER` (embedded `dflash2.*` DFlash-2 Drafter); bits `8..31` MUST be `0`. |
-| `12` | 4 | `u32` | `header_size` | MUST equal `128` (`InvalidHeader`). |
-| `16` | 32 | `[32]u8` | `arch_tag` | NUL-padded ASCII architecture dispatch tag (inspected via `model.peekRfrtArchKind`): `"photon-hierarchical"` (dense/multimodal PHOTON) or `"qwen38-hybrid-photon"` (Qwen3.8/Qwen3.5 GDN+Full Hybrid PHOTON). Any other tag fails with `UnsupportedArchitecture`. |
+| `8` | 4 | `u32` | `flags` | Bit `0` (`0x01`): `FLAG_HAS_VISION_TOWER`; Bit `1` (`0x02`): `FLAG_HAS_QKV_BIAS`; Bit `2` (`0x04`): `FLAG_HAS_QK_NORM`; Bit `3` (`0x08`): `FLAG_HAS_NOPE_MASK`; Bit `4` (`0x10`): `FLAG_HAS_STRIDE_ROPE`; Bit `5` (`0x20`): `FLAG_HAS_HINT8_WEIGHTS` (native on-disk `hint8_b256` / `hint8_pc` 2D linear weights present). Bits `6..31` are reserved and MUST be `0` (`UnsupportedFlags`) for `"photon-hierarchical"`. For `arch_tag = "qwen38-hybrid-photon"`, bits `0..4` carry Qwen3.8 feature flags (`SYNTHETIC_FIXTURE`, `HAS_MTP`, `HAS_HYBRID_COARSE`, `EMBED_F16`, `TIED_EMBEDDINGS`), bit `5` is shared `FLAG_HAS_HINT8_WEIGHTS`, bit `6` (`0x40`) is `FLAG_Q38P_HAS_VISION` (embedded `model.visual.*` Vision Tower), and bit `7` (`0x80`) is `FLAG_Q38P_HAS_DRAFTER` (embedded `dflash2.*` DFlash-2 Drafter); bits `8..31` MUST be `0`. For `arch_tag = "qwen4-moe"`, bit `0` (`0x01`) is `FLAG_Q4_HAS_PLE`, bit `2` (`0x04`) is `FLAG_Q4_HAS_VISION`, bit `3` (`0x08`) is `FLAG_Q4_TIED_EMBEDDINGS`, bit `6` (`0x40`) is `FLAG_Q4_HAS_DFLASH2`, and bit `7` (`0x80`) is `FLAG_Q4_HINT8_PC`. |
+| `12` | 4 | `u32` | `header_size` | MUST equal `128` for `"photon-hierarchical"` and `"qwen38-hybrid-photon"` (or `640` total header+meta bytes for `"qwen4-moe"`). |
+| `16` | 32 | `[32]u8` | `arch_tag` | NUL-padded ASCII architecture dispatch tag (inspected via `model.peekRfrtArchKind`): `"photon-hierarchical"` (dense/multimodal PHOTON), `"qwen38-hybrid-photon"` (Qwen3.8/Qwen3.5 GDN+Full Hybrid PHOTON), or `"qwen4-moe"` (Qwen4 MoE + Engram + Vision + DFlash-2). Any other tag fails with `UnsupportedArchitecture`. |
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
 | `64` | 8 | `u64` | `provenance_seed` | Deterministic fixture/run RNG seed (`0` if unseeded). |
 | `72` | 8 | `u64` | `meta_offset` | MUST equal `128`. |
@@ -143,9 +143,9 @@ Contains `tensor_count` contiguous variable-length entries spanning exactly `tab
 ### 2.4 Section D — Tensor Payload & Section E — SHA-256 Trailer
 
 - Scalar tensors are dense row-major (C-contiguous) little-endian (`f32`, `f16`, `bf16`, `i8`).
-- **Canonical Block-Quantized 2D Weight DTypes (`K % 256 == 0`, seed `0x5245_4652`, 256-pt signed FWHT):**
-  - `hint8_b256` (`DType = 7`, 8.125 bpw, active): `[N * K] i8` row-major rotated weights immediately followed by `[(K / 256) * N] f32` block-major little-endian scales. Streamed directly into Metal `hint8_b256` / `StackedHint8Bank` buffers with zero load-time rotation.
-  - `hint4l_g16_b256` (`DType = 8`, 4.375 bpw, reserved): `[N * (K / 2)] u8` packed 4-bit LUT indices + `[(K / 256) * 16] i8` block LUTs + `[(K / 256) * N] f32` scales.
+- **Canonical Pure 8-Bit Rotated 2D Weight DTypes (`K % 256 == 0`, seed `0x5245_4652`, 256-pt signed FWHT):**
+  - `hint8_pc` (`DType = 9`, canonical pure 8-bit): `[N * K] i8` row-major Hadamard-rotated weights immediately followed by `[N] f32` per-channel scales. Streamed directly into Metal `HINT8-PC` / `StackedHint8Bank` buffers with zero load-time rotation and single-scale inner loops.
+  - `hint8_b256` (`DType = 7`, 8.125 bpw): `[N * K] i8` row-major rotated weights immediately followed by `[(K / 256) * N] f32` block-major little-endian scales.
 - `CheckpointWriter` / `Q38pStreamWriter` emit tensors 64-byte aligned with deterministic `0x00` padding.
 - Section E is the 32-byte `SHA-256` digest computed over `bytes[0 .. file_size - 32]`.
 
@@ -160,7 +160,7 @@ All-in-one self-contained bundle using the identical 128-byte Section A fixed he
 2. `num_hidden_layers` bytes of per-layer type tags (`0 = linear_attention`, `1 = full_attention`), zero-padded to 64-byte alignment (`table_offset`).
 3. `num_tensors` fixed 128-byte tensor directory entries (`name[80]`, `dtype`, `ndim`, `shape[4]`, `data_offset`, `byte_len`), zero-padded to `data_offset`.
 4. 64-byte aligned payloads + 32-byte SHA-256 trailer:
-   - **LLM Backbone**: on-disk `hint8_b256` when `K % 256 == 0`; `embed_tokens` as `f16`/`f32`; `lm_head`, coarse, and MTP linears as per-row `i8` `.q`/`.s`.
+   - **LLM Backbone**: canonical on-disk `hint8_pc` when `K % 256 == 0`; `embed_tokens` as `f16`/`f32`; `lm_head`, coarse, and MTP linears as per-row `i8` `.q`/`.s`.
    - **Embedded Vision Tower** (`FLAG_Q38P_HAS_VISION`, `9 + 12 * vision_depth` tensors prefixed `model.visual.*`): linear/projection/`pos_embed` weights in `f16` (or `f32` for synthetic fixtures; `model.visual.patch_embed.proj.weight` stored as 2D `[D_vis, patch_in]`); all LayerNorm weights/biases and linear biases in `f32`.
    - **Embedded DFlash-2 Drafter** (`FLAG_Q38P_HAS_DRAFTER`, `6 + 15 * dflash2_num_hidden_layers` tensors prefixed `dflash2.*`): linear and selector codebook weights in `f16` (or `f32` for synthetic fixtures); 1D RMSNorm weights and 3D dynamic conv `base_kernel` (`[2, 2, D]`) in `f32`.
    - **Anti-Spoofing**: `Q38pReader.open` rejects with `error.CorruptHeader` if `hasVision()` mismatches presence of `model.visual.*` tensors, `hasDrafter()` mismatches presence of `dflash2.*` tensors, or either embedded config fails validation (`VisionMetadata.validate()`, `DFlash2Config.validate()`).

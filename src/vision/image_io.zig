@@ -452,3 +452,96 @@ pub fn tileImage(
         .tiles = tiles,
     };
 }
+
+fn writeU32Be(buf: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, buf[off..][0..4], v, .big);
+}
+
+fn appendPngChunk(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    chunk_type: *const [4]u8,
+    data: []const u8,
+) std.mem.Allocator.Error!void {
+    var len_be: [4]u8 = undefined;
+    writeU32Be(&len_be, 0, @intCast(data.len));
+    try out.appendSlice(allocator, &len_be);
+    try out.appendSlice(allocator, chunk_type);
+    try out.appendSlice(allocator, data);
+
+    var crc = std.hash.Crc32.init();
+    crc.update(chunk_type);
+    crc.update(data);
+    var crc_be: [4]u8 = undefined;
+    writeU32Be(&crc_be, 0, crc.final());
+    try out.appendSlice(allocator, &crc_be);
+}
+
+/// Encodes an arbitrary-resolution RGB8 (`width * height * 3`) image into a valid
+/// standard PNG byte stream using RFC-1950 multi-block uncompressed DEFLATE (zero external deps).
+pub fn encodeRgb8Png(
+    allocator: std.mem.Allocator,
+    width: u32,
+    height: u32,
+    rgb: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    const w: usize = width;
+    const h: usize = height;
+    std.debug.assert(w > 0 and h > 0 and rgb.len == w * h * 3);
+
+    const row_bytes = 1 + w * 3;
+    const raw_len = row_bytes * h;
+    const raw = try allocator.alloc(u8, raw_len);
+    defer allocator.free(raw);
+
+    for (0..h) |y| {
+        raw[y * row_bytes] = 0; // filter type 0 (None)
+        const src_off = y * w * 3;
+        @memcpy(raw[y * row_bytes + 1 .. (y + 1) * row_bytes], rgb[src_off .. src_off + w * 3]);
+    }
+
+    const max_block: usize = 65535;
+    const num_blocks: usize = (raw_len + max_block - 1) / max_block;
+    var zlib: std.ArrayList(u8) = .empty;
+    defer zlib.deinit(allocator);
+    try zlib.ensureTotalCapacity(allocator, 2 + num_blocks * 5 + raw_len + 4);
+
+    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (no dict, FCHECK valid)
+    try zlib.appendSlice(allocator, &.{ 0x78, 0x01 });
+
+    var offset: usize = 0;
+    while (offset < raw_len) {
+        const chunk_len = @min(max_block, raw_len - offset);
+        const is_final: u8 = if (offset + chunk_len == raw_len) 1 else 0;
+        const len16: u16 = @intCast(chunk_len);
+        var hdr: [5]u8 = undefined;
+        hdr[0] = is_final;
+        std.mem.writeInt(u16, hdr[1..3], len16, .little);
+        std.mem.writeInt(u16, hdr[3..5], ~len16, .little);
+        try zlib.appendSlice(allocator, &hdr);
+        try zlib.appendSlice(allocator, raw[offset .. offset + chunk_len]);
+        offset += chunk_len;
+    }
+
+    var adler_be: [4]u8 = undefined;
+    writeU32Be(&adler_be, 0, std.hash.Adler32.hash(raw));
+    try zlib.appendSlice(allocator, &adler_be);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A });
+
+    var ihdr: [13]u8 = undefined;
+    writeU32Be(&ihdr, 0, width);
+    writeU32Be(&ihdr, 4, height);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    try appendPngChunk(allocator, &out, "IHDR", &ihdr);
+    try appendPngChunk(allocator, &out, "IDAT", zlib.items);
+    try appendPngChunk(allocator, &out, "IEND", &.{});
+
+    return out.toOwnedSlice(allocator);
+}

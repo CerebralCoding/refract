@@ -650,7 +650,7 @@ test "optional SigLIP-Base-512 single-tile latency micro-bench (REFRACT_VISION_B
     var ilib = try metal.int8_kernels.Int8KernelLib.init(&device);
     defer ilib.deinit();
 
-    const cfg = vision.VisionConfig.siglip_base_512_smolvlm500();
+    const cfg = vision.VisionConfig.siglipBase512(960);
     var host_w = try vision.VisionWeights.initSynthetic(testing.allocator, cfg, 123);
     defer host_w.deinit();
 

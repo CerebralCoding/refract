@@ -279,59 +279,50 @@ fn manifestToRawEntries(
     return raw;
 }
 
-test "VisionConfig exact parameter accounting matches SigLIP-Base-512, SmolVLM-256M, and SmolVLM-500M" {
+test "VisionConfig exact parameter accounting matches SigLIP-Base-512 and tiny deterministic presets" {
     testing.refAllDecls(vision);
     testing.refAllDecls(vision.config);
     testing.refAllDecls(vision.image_io);
     testing.refAllDecls(vision.vit_cpu);
 
-    // 1. SmolVLM-256M + SmolPHOTON-256M-L2-U7
-    const cfg256 = vision.VisionConfig.siglip_base_512_smolvlm256();
-    const lm256 = vision.smolPhoton256LmMeta();
-    try cfg256.validateForMeta(&lm256);
+    // 1. SigLIP-Base-512 + 4x4 linear projector parameter accounting
+    const cfg512 = vision.VisionConfig.siglipBase512(960);
+    const lm512 = model.HierarchyMeta.initUniform(.{
+        .vocab_size = 49280,
+        .enc_embed_dim = 240,
+        .hidden_dim = 960,
+        .d_ff = 2560,
+        .n_heads = 15,
+        .n_kv_heads = 5,
+        .head_dim = 64,
+        .n_layers = 8,
+        .chunk_sizes = &.{ 4, 4 },
+        .prefix_lens = &.{ 2, 2 },
+        .max_seq_len = 8192,
+        .start_latent_mode = .learned,
+    }) catch unreachable;
+    try cfg512.validateForMeta(&lm512);
 
-    try testing.expectEqual(@as(u32, 32), try cfg256.gridSize());
-    try testing.expectEqual(@as(u64, 1024), try cfg256.numPatches());
-    try testing.expectEqual(@as(u32, 8), try cfg256.mergedGridSize());
-    try testing.expectEqual(@as(u64, 64), try cfg256.numVisualTokens());
-    try testing.expectEqual(@as(u32, 64), try cfg256.headDim());
-    try testing.expectEqual(@as(u64, 12_288), try cfg256.projectorInputDim());
-    try testing.expectEqual(@as(usize, 198), try cfg256.expectedTensorCount());
+    try testing.expectEqual(@as(u32, 32), try cfg512.gridSize());
+    try testing.expectEqual(@as(u64, 1024), try cfg512.numPatches());
+    try testing.expectEqual(@as(u32, 8), try cfg512.mergedGridSize());
+    try testing.expectEqual(@as(u64, 64), try cfg512.numVisualTokens());
+    try testing.expectEqual(@as(u32, 64), try cfg512.headDim());
+    try testing.expectEqual(@as(u64, 12_288), try cfg512.projectorInputDim());
+    try testing.expectEqual(@as(usize, 198), try cfg512.expectedTensorCount());
 
-    const sum256 = try cfg256.multimodalParamSummary(&lm256);
-    try testing.expectEqual(@as(u64, 86_433_024), sum256.vision_tower_params);
-    try testing.expectEqual(@as(u64, 7_077_888), sum256.projector_params);
-    try testing.expectEqual(@as(u64, 93_510_912), sum256.vision_total_params);
-    try testing.expectEqual(@as(u64, 165_799_300), sum256.lm_total_params);
-    try testing.expectEqual(@as(u64, 259_310_212), sum256.multimodal_total_params);
-    try testing.expectEqual(@as(usize, 198), sum256.vision_tensor_count);
+    const sum512 = try cfg512.multimodalParamSummary(&lm512);
+    try testing.expectEqual(@as(u64, 86_433_024), sum512.vision_tower_params);
+    try testing.expectEqual(@as(u64, 11_796_480), sum512.projector_params);
+    try testing.expectEqual(@as(u64, 98_229_504), sum512.vision_total_params);
 
-    // Cross-check manifest parameter total against closed-form formula for 256M
-    const vh256 = try cfg256.toVisionHeader(&lm256);
-    var manifest256 = try model.generateExpectedManifestWithVision(testing.allocator, &lm256, &vh256);
-    defer manifest256.deinit();
-    try testing.expectEqual(sum256.multimodal_total_params, try manifest256.totalParameters());
-    try testing.expectEqual(sum256.total_tensor_count, manifest256.tensors.len);
+    const vh512 = try cfg512.toVisionHeader(&lm512);
+    var manifest512 = try model.generateExpectedManifestWithVision(testing.allocator, &lm512, &vh512);
+    defer manifest512.deinit();
+    try testing.expectEqual(sum512.multimodal_total_params, try manifest512.totalParameters());
+    try testing.expectEqual(sum512.total_tensor_count, manifest512.tensors.len);
 
-    // 2. SmolVLM-500M + SmolPHOTON-500M-L2-U8
-    const cfg500 = vision.VisionConfig.siglip_base_512_smolvlm500();
-    const lm500 = vision.smolPhoton500LmMeta();
-    try cfg500.validateForMeta(&lm500);
-
-    const sum500 = try cfg500.multimodalParamSummary(&lm500);
-    try testing.expectEqual(@as(u64, 86_433_024), sum500.vision_tower_params);
-    try testing.expectEqual(@as(u64, 11_796_480), sum500.projector_params);
-    try testing.expectEqual(@as(u64, 98_229_504), sum500.vision_total_params);
-    try testing.expectEqual(@as(u64, 428_711_044), sum500.lm_total_params);
-    try testing.expectEqual(@as(u64, 526_940_548), sum500.multimodal_total_params);
-    try testing.expectEqual(@as(usize, 198), sum500.vision_tensor_count);
-
-    const vh500 = try cfg500.toVisionHeader(&lm500);
-    var manifest500 = try model.generateExpectedManifestWithVision(testing.allocator, &lm500, &vh500);
-    defer manifest500.deinit();
-    try testing.expectEqual(sum500.multimodal_total_params, try manifest500.totalParameters());
-
-    // 3. Tiny deterministic presets match manifest exact totals
+    // 2. Tiny deterministic presets match manifest exact totals
     const tiny_cfg = vision.VisionConfig.tinyDeterministic();
     const tiny_lm = model.HierarchyMeta.tinyL2Uniform();
     const tiny_sum = try tiny_cfg.multimodalParamSummary(&tiny_lm);
@@ -341,31 +332,31 @@ test "VisionConfig exact parameter accounting matches SigLIP-Base-512, SmolVLM-2
     try testing.expectEqual(tiny_sum.multimodal_total_params, try tiny_manifest.totalParameters());
     try testing.expectEqual(@as(usize, 2 + 1 + 2 * 16 + 2 + 1), tiny_sum.vision_tensor_count);
 
-    // 4. Negative VisionConfig validation checks
+    // 3. Negative VisionConfig validation checks
     {
-        var bad = cfg256;
+        var bad = cfg512;
         bad.vision_arch = .qwen25_vit;
         try testing.expectError(error.InvalidVisionConfig, bad.validate());
     }
     {
-        var bad = cfg256;
+        var bad = cfg512;
         bad.vision_pos_mode = .rope_2d;
         try testing.expectError(error.InvalidVisionConfig, bad.validate());
     }
     {
-        var bad = cfg256;
+        var bad = cfg512;
         bad.image_size = 500; // not divisible by 16*4=64
         try testing.expectError(error.InvalidVisionConfig, bad.validate());
     }
     {
-        var bad = cfg256;
+        var bad = cfg512;
         bad.image_std = .{ 0.5, 0.0, 0.5 };
         try testing.expectError(error.InvalidVisionConfig, bad.validate());
     }
     {
-        var bad = cfg256;
-        bad.lm_hidden_dim = 512; // disagrees with lm256 D_1 = 576
-        try testing.expectError(error.InvalidVisionConfig, bad.validateForMeta(&lm256));
+        var bad = cfg512;
+        bad.lm_hidden_dim = 512; // disagrees with lm512 D_1 = 960
+        try testing.expectError(error.InvalidVisionConfig, bad.validateForMeta(&lm512));
     }
 }
 

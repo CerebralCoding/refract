@@ -465,7 +465,7 @@ pub fn build(b: *std.Build) void {
     train_scale_cmd.addPassthruArgs();
     train_scale_step.dependOn(&train_scale_cmd.step);
 
-    // `zig build convert -- <args>` (C2-SMOL135M Pure-Zig Dense-to-PHOTON conversion & distillation)
+    // `zig build convert -- <args>` (Pure-Zig Dense-to-PHOTON conversion & distillation)
     const convert_mod = b.createModule(.{
         .root_source_file = b.path("src/conversion/cli.zig"),
         .target = target,
@@ -478,28 +478,10 @@ pub fn build(b: *std.Build) void {
         .name = "refract-convert",
         .root_module = convert_mod,
     });
-    const convert_step = b.step("convert", "Run pure-Zig SmolLM2-135M to SmolPHOTON-L2-U7 conversion and distillation");
+    const convert_step = b.step("convert", "Run pure-Zig dense-to-PHOTON conversion and distillation");
     const convert_cmd = b.addRunArtifact(convert_exe);
     convert_cmd.addPassthruArgs();
     convert_step.dependOn(&convert_cmd.step);
-
-    // `zig build convert-vlm -- <args>` (Pure-Zig Apache-2.0 SmolVLM-256M/500M RFRT importer)
-    const convert_vlm_mod = b.createModule(.{
-        .root_source_file = b.path("src/vision/convert_vlm_cli.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "refract", .module = refract_mod },
-        },
-    });
-    const convert_vlm_exe = b.addExecutable(.{
-        .name = "refract-convert-vlm",
-        .root_module = convert_vlm_mod,
-    });
-    const convert_vlm_step = b.step("convert-vlm", "Import Apache-2.0 SmolVLM-256M/500M SigLIP+projector into RFRT PHOTON checkpoints");
-    const convert_vlm_cmd = b.addRunArtifact(convert_vlm_exe);
-    convert_vlm_cmd.addPassthruArgs();
-    convert_vlm_step.dependOn(&convert_vlm_cmd.step);
 
     // `zig build test`
     const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this substring");
