@@ -295,6 +295,14 @@ pub const GenerateQwen4Opts = struct {
     }
 };
 
+pub const EvalPplOpts = struct {
+    model_path: []const u8,
+    tokenizer_path: []const u8,
+    text_file: []const u8,
+    max_tokens: usize = 512,
+    kv_quant: metal.KvPrecision = .i8,
+};
+
 pub const Command = union(enum) {
     help,
     version,
@@ -310,6 +318,7 @@ pub const Command = union(enum) {
     bench_qwen38: BenchQwen38Opts,
     convert_qwen4: ConvertQwen4Opts,
     generate_qwen4: GenerateQwen4Opts,
+    eval_ppl: EvalPplOpts,
 };
 
 pub const ParityReport = struct {
@@ -1083,6 +1092,41 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         opts.out_path = out_path orelse return error.MissingArgument;
         return .{ .convert_qwen4 = opts };
     }
+    if (std.mem.eql(u8, sub, "eval-ppl")) {
+        var model_path: ?[]const u8 = null;
+        var tok_path: ?[]const u8 = null;
+        var text_file: ?[]const u8 = null;
+        var max_tokens: usize = 512;
+        var kv_quant: metal.KvPrecision = .i8;
+
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const flag = args[i];
+            if (std.mem.eql(u8, flag, "--model")) {
+                model_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+                tok_path = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--text-file")) {
+                text_file = try nextValue(args, &i);
+            } else if (std.mem.eql(u8, flag, "--max-tokens")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val < 2) return error.InvalidArgument;
+                max_tokens = val;
+            } else if (std.mem.eql(u8, flag, "--kv-quant")) {
+                kv_quant = try parseKvQuant(try nextValue(args, &i));
+            } else {
+                return error.InvalidArgument;
+            }
+        }
+        return .{ .eval_ppl = .{
+            .model_path = model_path orelse return error.MissingArgument,
+            .tokenizer_path = tok_path orelse return error.MissingArgument,
+            .text_file = text_file orelse return error.MissingArgument,
+            .max_tokens = max_tokens,
+            .kv_quant = kv_quant,
+        } };
+    }
     if (std.mem.eql(u8, sub, "generate-qwen4")) {
         var model_path: ?[]const u8 = null;
         var tok_path: ?[]const u8 = null;
@@ -1219,6 +1263,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--gptq] [--gptq-scope all|trunk] [--calib-tokens 256] [--calib-file <path>] [--gptq-damp 0.01]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
+        \\  refract eval-ppl --model <path.rfrt> --tokenizer <tok.json> --text-file <path> [--max-tokens 512] [--kv-quant i8|f32]
         \\
         \\Generate options:
         \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
@@ -5086,6 +5131,178 @@ pub fn runBenchQwen38(io: Io, opts: BenchQwen38Opts, out: *Io.Writer) !void {
     }
 }
 
+fn accumulateTeacherForcedLogits(
+    logits: []const f32,
+    target_tok: u32,
+    sum_nll: *f64,
+    top1_hits: *usize,
+) !void {
+    if (logits.len == 0 or target_tok >= logits.len) return error.InvalidArgument;
+    var max_v: f64 = -std.math.inf(f64);
+    var best_id: usize = 0;
+    for (logits, 0..) |v, idx| {
+        const dv: f64 = v;
+        if (dv > max_v) {
+            max_v = dv;
+            best_id = idx;
+        }
+    }
+    if (!std.math.isFinite(max_v)) return error.InvalidArgument;
+    var sum_exp: f64 = 0.0;
+    for (logits) |v| {
+        sum_exp += @exp(@as(f64, v) - max_v);
+    }
+    const log_z = max_v + @log(sum_exp);
+    const nll = log_z - @as(f64, logits[target_tok]);
+    if (!std.math.isFinite(nll)) return error.InvalidArgument;
+    sum_nll.* += nll;
+    if (best_id == target_tok) top1_hits.* += 1;
+}
+
+pub fn runEvalPpl(io: Io, opts: EvalPplOpts, out: *Io.Writer) !void {
+    const alloc = std.heap.c_allocator;
+
+    // Peek RFRT v1 header to auto-detect architecture
+    var hdr_buf: [model.FIXED_HEADER_SIZE]u8 = undefined;
+    {
+        var f = try Io.Dir.cwd().openFile(io, opts.model_path, .{});
+        defer f.close(io);
+        try qwen4.rfrt_io.readExactAt(&f, io, 0, &hdr_buf);
+    }
+    const arch_kind = try model.peekRfrtArchKind(&hdr_buf);
+
+    const corpus_text = try qwen38.convert.readCalibrationCorpusText(alloc, io, opts.text_file);
+    defer alloc.free(corpus_text);
+
+    const tok_bytes = try Io.Dir.cwd().readFileAlloc(io, opts.tokenizer_path, alloc, .limited(64 * 1024 * 1024));
+    defer alloc.free(tok_bytes);
+    var tok = try model.BpeTokenizer.initFromJsonBytes(alloc, tok_bytes);
+    defer tok.deinit();
+
+    const all_ids = try tok.encode(alloc, corpus_text);
+    defer alloc.free(all_ids);
+    const n_toks: usize = @min(all_ids.len, opts.max_tokens);
+    if (n_toks < 2) return error.InvalidArgument;
+    const eval_tokens = all_ids[0..n_toks];
+    const n_targets = n_toks - 1;
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+
+    var sum_nll: f64 = 0.0;
+    var top1_hits: usize = 0;
+    var load_ms: f64 = 0.0;
+    var eval_ms: f64 = 0.0;
+    var arch_label: []const u8 = "";
+
+    switch (arch_kind) {
+        .qwen38_hybrid_photon => {
+            arch_label = "qwen38-hybrid-photon";
+            var photon_kernels = try metal.PhotonKernelLib.init(&device);
+            defer photon_kernels.deinit();
+            var qwen38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+            defer qwen38_kernels.deinit();
+            var int8_kernels = try metal.int8_kernels.Int8KernelLib.init(&device);
+            defer int8_kernels.deinit();
+
+            const t_load0 = metal.profiler.hostTimeNs();
+            var loaded = try qwen38.loadQ38pToMetal(alloc, io, &device, opts.model_path, .{
+                .verify_checksum = false,
+                .load_hybrid_coarse = false,
+                .load_mtp = false,
+                .load_vision = false,
+                .load_drafter = false,
+            });
+            defer loaded.deinit();
+            load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
+
+            var sess = try qwen38.Qwen38MetalSession.init(alloc, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &loaded.weights, .{
+                .max_seq = n_toks + 16,
+                .max_prefill_chunk = 32,
+                .kv_precision = opts.kv_quant,
+                .use_wy_prefill = true,
+                .max_verify_tokens = 1,
+            });
+            defer sess.deinit();
+
+            const t_eval0 = metal.profiler.hostTimeNs();
+            const logits0 = try sess.prefill(eval_tokens[0..1]);
+            try accumulateTeacherForcedLogits(logits0, eval_tokens[1], &sum_nll, &top1_hits);
+            for (1..n_targets) |i| {
+                const lg = try sess.decodeStep(eval_tokens[i]);
+                try accumulateTeacherForcedLogits(lg, eval_tokens[i + 1], &sum_nll, &top1_hits);
+            }
+            eval_ms = formatMs(metal.profiler.hostTimeNs() -| t_eval0);
+        },
+        .qwen4_moe => {
+            arch_label = "qwen4-moe";
+            var q4_kernels = try qwen4.Qwen4KernelLib.init(&device);
+            defer q4_kernels.deinit();
+            var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
+            defer q38_kernels.deinit();
+
+            const t_load0 = metal.profiler.hostTimeNs();
+            var weights = try qwen4.Qwen4MetalWeights.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path);
+            defer weights.deinit();
+            load_ms = formatMs(metal.profiler.hostTimeNs() -| t_load0);
+
+            var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
+                .max_seq = n_toks + 16,
+                .max_prefill_chunk = 32,
+                .max_verify_tokens = 1,
+                .kv_precision = opts.kv_quant,
+            });
+            defer sess.deinit();
+
+            const t_eval0 = metal.profiler.hostTimeNs();
+            const logits0 = try sess.prefill(eval_tokens[0..1]);
+            try accumulateTeacherForcedLogits(logits0, eval_tokens[1], &sum_nll, &top1_hits);
+            for (1..n_targets) |i| {
+                const lg = try sess.decodeStep(eval_tokens[i]);
+                try accumulateTeacherForcedLogits(lg, eval_tokens[i + 1], &sum_nll, &top1_hits);
+            }
+            eval_ms = formatMs(metal.profiler.hostTimeNs() -| t_eval0);
+        },
+        else => return error.InvalidArgument,
+    }
+
+    const mean_nll = sum_nll / @as(f64, @floatFromInt(n_targets));
+    const ppl = @exp(mean_nll);
+    const acc_pct = 100.0 * @as(f64, @floatFromInt(top1_hits)) / @as(f64, @floatFromInt(n_targets));
+    const tok_s = if (eval_ms > 0.0) @as(f64, @floatFromInt(n_targets)) / (eval_ms / 1000.0) else 0.0;
+
+    try out.print(
+        "=== Refract Held-Out Perplexity Evaluation ===\n" ++
+            "model        : {s}\n" ++
+            "arch_tag     : {s}\n" ++
+            "text_file    : {s}\n" ++
+            "kv_quant     : {s}\n" ++
+            "tokens_eval  : {d} (total_tokens={d})\n" ++
+            "mean_nll     : {d:.6}\n" ++
+            "perplexity   : {d:.4}\n" ++
+            "top1_acc     : {d:.2}% ({d}/{d})\n" ++
+            "load_ms      : {d:.1}\n" ++
+            "eval_ms      : {d:.1} ({d:.2} tok/s)\n",
+        .{
+            opts.model_path,
+            arch_label,
+            opts.text_file,
+            @tagName(opts.kv_quant),
+            n_targets,
+            n_toks,
+            mean_nll,
+            ppl,
+            acc_pct,
+            top1_hits,
+            n_targets,
+            load_ms,
+            eval_ms,
+            tok_s,
+        },
+    );
+    try out.flush();
+}
+
 pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writer) !void {
     switch (cmd) {
         .help => try printUsage(out),
@@ -5106,5 +5323,6 @@ pub fn execute(allocator: std.mem.Allocator, io: Io, cmd: Command, out: *Io.Writ
         .bench_qwen38 => |opts| try runBenchQwen38(io, opts, out),
         .convert_qwen4 => |opts| try runConvertQwen4(io, opts, out),
         .generate_qwen4 => |opts| try runGenerateQwen4(io, opts, out),
+        .eval_ppl => |opts| try runEvalPpl(io, opts, out),
     }
 }

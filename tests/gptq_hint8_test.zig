@@ -270,7 +270,38 @@ test "GPTQ-HINT8-2: converter CLI flags (--gptq, --gptq-scope, --calib-tokens, -
         }
     }
 
-    // 3. Negative flag checks
+    // 3. eval-ppl valid & negative CLI flag checks
+    {
+        const args = [_][]const u8{
+            "eval-ppl",
+            "--model",
+            "m.rfrt",
+            "--tokenizer",
+            "tok.json",
+            "--text-file",
+            "val.json",
+            "--max-tokens",
+            "256",
+            "--kv-quant",
+            "f32",
+        };
+        const cmd = try cli.parseArgs(&args);
+        switch (cmd) {
+            .eval_ppl => |o| {
+                try testing.expectEqualStrings("m.rfrt", o.model_path);
+                try testing.expectEqualStrings("tok.json", o.tokenizer_path);
+                try testing.expectEqualStrings("val.json", o.text_file);
+                try testing.expectEqual(@as(usize, 256), o.max_tokens);
+                try testing.expectEqual(metal.KvPrecision.f32, o.kv_quant);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+
+        const bad_max = [_][]const u8{ "eval-ppl", "--model", "m", "--tokenizer", "t", "--text-file", "x", "--max-tokens", "1" };
+        try testing.expectError(error.InvalidArgument, cli.parseArgs(&bad_max));
+    }
+
+    // 4. Negative flag checks
     {
         const bad_scope = [_][]const u8{ "convert-qwen4", "--source", "a", "--output", "b", "--gptq-scope", "bogus" };
         try testing.expectError(error.InvalidArgument, cli.parseArgs(&bad_scope));
