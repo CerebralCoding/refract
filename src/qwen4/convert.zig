@@ -31,6 +31,8 @@ pub const ConvertReport = struct {
     host_mmap_bytes: u64,
     file_size: u64,
     has_ple: bool,
+    has_mtp: bool = false,
+    mtp_norms_folded: bool = false,
     has_dflash2: bool,
     dflash2_tensors: usize,
     dflash2_bytes: u64,
@@ -203,6 +205,14 @@ const StreamingSafetensorsIndex = struct {
             const full = try std.fs.path.join(allocator, &.{ dir_path, sf });
             defer allocator.free(full);
             try idx.addSafetensorsFile(dir, full);
+        }
+        if (!seen.contains("model-mtp.safetensors")) {
+            const mtp_path = try std.fs.path.join(allocator, &.{ dir_path, "model-mtp.safetensors" });
+            defer allocator.free(mtp_path);
+            idx.addSafetensorsFile(dir, mtp_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
         }
         return idx;
     }
@@ -483,10 +493,29 @@ pub fn convertMlxDirToRfrt(
     var idx = try StreamingSafetensorsIndex.openMlxDir(allocator, dir, io, src_dir);
     defer idx.deinit();
 
+    const has_mtp_weights = idx.get("mtp.fc_hidden.weight") != null;
+    cfg.has_mtp = has_mtp_weights;
     const has_vision_weights = idx.get("model.vision_tower.patch_embed.proj.weight") != null;
     cfg.has_vision = has_vision_weights;
     const has_ple_weights = cfg.has_ple and (idx.get("model.layers.1.ple.key_proj.weight") != null);
     cfg.has_ple = has_ple_weights;
+
+    var mtp_fold_one = false;
+    if (has_mtp_weights) {
+        const probe_name = if (idx.get("mtp.layers.0.self_attn.q_norm.weight") != null)
+            "mtp.layers.0.self_attn.q_norm.weight"
+        else
+            "mtp.layers.0.attn_hyper_connection.hc_norm.weight";
+        if (idx.get(probe_name)) |loc| {
+            const raw = try idx.readAlloc(loc);
+            defer allocator.free(raw);
+            const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            var sum: f64 = 0.0;
+            for (u16s) |b| sum += config_mod.bf16ToF32(b);
+            const mean = sum / @as(f64, @floatFromInt(u16s.len));
+            mtp_fold_one = mean < 0.5;
+        }
+    }
 
     var df_cfg_opt: ?qwen38.dflash2.DFlash2Config = null;
     var df_cfg_json_opt: ?[]u8 = null;
@@ -668,8 +697,20 @@ pub fn convertMlxDirToRfrt(
             });
         }
 
-        fn addNormBf16(self: *@This(), dst_name: []const u8, src_name: []const u8, len: usize) !void {
-            return self.addDirect(dst_name, src_name, .bf16, .gpu, &.{len});
+        fn addNormBf16(self: *@This(), dst_name: []const u8, src_name: []const u8, len: usize, fold_one: bool) !void {
+            if (!fold_one) {
+                return self.addDirect(dst_name, src_name, .bf16, .gpu, &.{len});
+            }
+            const loc = self.idx.get(src_name) orelse return error.MissingTensor;
+            if (loc.byte_len != len * 2) return error.TensorShapeMismatch;
+            const raw = try self.idx.readAlloc(loc);
+            errdefer self.alloc.free(raw);
+            const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            for (u16s) |*b| {
+                b.* = config_mod.f32ToBf16(1.0 + config_mod.bf16ToF32(b.*));
+            }
+            const entry = try Q4TensorEntry.init(dst_name, .bf16, .gpu, &.{len}, 0, raw.len);
+            try self.plan.append(self.alloc, .{ .entry = entry, .src = .{ .owned_bytes = raw } });
         }
 
         fn addSharedExpertGateBf16(self: *@This(), dst_name: []const u8, src_prefix: []const u8, cols: usize) !void {
@@ -706,7 +747,7 @@ pub fn convertMlxDirToRfrt(
             try self.plan.append(self.alloc, .{ .entry = entry, .src = .{ .owned_bytes = out_bytes } });
         }
 
-        fn addHc(self: *@This(), dst_prefix: []const u8, src_prefix: []const u8, c: *const Qwen4Config, use_combine: bool) !void {
+        fn addHc(self: *@This(), dst_prefix: []const u8, src_prefix: []const u8, c: *const Qwen4Config, use_combine: bool, fold_norm: bool) !void {
             const hc_dim = c.hcDim();
             const lr = c.hc_lowrank;
             const groups = hc_dim / AFFINE_GROUP_SIZE;
@@ -717,6 +758,7 @@ pub fn convertMlxDirToRfrt(
                 std.fmt.bufPrint(&db, "{s}.hc_norm", .{dst_prefix}) catch unreachable,
                 std.fmt.bufPrint(&sb, "{s}.hc_norm.weight", .{src_prefix}) catch unreachable,
                 hc_dim,
+                fold_norm,
             );
 
             const inject_name = std.fmt.bufPrint(&sb, "{s}.block_inject_weight.weight", .{src_prefix}) catch unreachable;
@@ -798,7 +840,7 @@ pub fn convertMlxDirToRfrt(
             );
         }
 
-        fn addLayer(self: *@This(), dst_pfx: []const u8, src_pfx: []const u8, c: *const Qwen4Config, lt: config_mod.LayerType) !void {
+        fn addLayer(self: *@This(), dst_pfx: []const u8, src_pfx: []const u8, c: *const Qwen4Config, lt: config_mod.LayerType, fold_norms: bool) !void {
             const d = c.hidden_size;
             var db: [128]u8 = undefined;
             var sb: [160]u8 = undefined;
@@ -808,6 +850,7 @@ pub fn convertMlxDirToRfrt(
                 std.fmt.bufPrint(&sb, "{s}.attn_hyper_connection", .{src_pfx}) catch unreachable,
                 c,
                 true,
+                fold_norms,
             );
 
             switch (lt) {
@@ -827,11 +870,11 @@ pub fn convertMlxDirToRfrt(
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.k", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.k_proj", .{src_pfx}) catch unreachable, 1, c.kvDim(), d);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.v", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.v_proj", .{src_pfx}) catch unreachable, 1, c.kvDim(), d);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.o", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.o_proj", .{src_pfx}) catch unreachable, 1, d, c.qDim());
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.q_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.q_norm.weight", .{src_pfx}) catch unreachable, c.head_dim);
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.k_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.k_norm.weight", .{src_pfx}) catch unreachable, c.head_dim);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.q_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.q_norm.weight", .{src_pfx}) catch unreachable, c.head_dim, fold_norms);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.k_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.k_norm.weight", .{src_pfx}) catch unreachable, c.head_dim, fold_norms);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.idx_qk", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.index_qk_proj", .{src_pfx}) catch unreachable, 1, c.indexerProjOutDim(), d);
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_qn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.q_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim);
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_kn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.k_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_qn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.q_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim, fold_norms);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_kn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.k_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim, fold_norms);
                 },
             }
 
@@ -840,6 +883,7 @@ pub fn convertMlxDirToRfrt(
                 std.fmt.bufPrint(&sb, "{s}.mlp_hyper_connection", .{src_pfx}) catch unreachable,
                 c,
                 true,
+                fold_norms,
             );
             try self.addDirect(std.fmt.bufPrint(&db, "{s}.moe.gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.gate.weight", .{src_pfx}) catch unreachable, .bf16, .gpu, &.{ c.num_experts, d });
             try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
@@ -969,7 +1013,7 @@ pub fn convertMlxDirToRfrt(
     for (0..cfg.num_hidden_layers) |li| {
         const dp = std.fmt.bufPrint(&d_pfx, "L{d}", .{li}) catch unreachable;
         const sp = std.fmt.bufPrint(&s_pfx, "model.layers.{d}", .{li}) catch unreachable;
-        try p.addLayer(dp, sp, &cfg, cfg.layer_types[li]);
+        try p.addLayer(dp, sp, &cfg, cfg.layer_types[li], false);
     }
 
     if (cfg.has_ple) {
@@ -977,15 +1021,24 @@ pub fn convertMlxDirToRfrt(
         var sb: [160]u8 = undefined;
         try p.addHint8("ple.key_proj", std.fmt.bufPrint(&sb, "{s}.key_proj", .{ple_sp}) catch unreachable, 1, cfg.hcDim(), cfg.ple_embed_dim);
         try p.addHint8("ple.value_proj", std.fmt.bufPrint(&sb, "{s}.value_proj", .{ple_sp}) catch unreachable, 1, cfg.hidden_size, cfg.ple_embed_dim);
-        try p.addNormBf16("ple.norm_key", std.fmt.bufPrint(&sb, "{s}.norm_key.weight", .{ple_sp}) catch unreachable, cfg.hcDim());
-        try p.addNormBf16("ple.norm_query", std.fmt.bufPrint(&sb, "{s}.norm_query.weight", .{ple_sp}) catch unreachable, cfg.hcDim());
-        try p.addNormBf16("ple.norm_conv", std.fmt.bufPrint(&sb, "{s}.norm_conv.weight", .{ple_sp}) catch unreachable, cfg.hcDim());
+        try p.addNormBf16("ple.norm_key", std.fmt.bufPrint(&sb, "{s}.norm_key.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), false);
+        try p.addNormBf16("ple.norm_query", std.fmt.bufPrint(&sb, "{s}.norm_query.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), false);
+        try p.addNormBf16("ple.norm_conv", std.fmt.bufPrint(&sb, "{s}.norm_conv.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), false);
         try p.addDirect("ple.conv1d", std.fmt.bufPrint(&sb, "{s}.conv1d.weight", .{ple_sp}) catch unreachable, .bf16, .gpu, &.{ cfg.hcDim(), cfg.ple_conv_kernel_size });
     }
 
-    try p.addHc("hc_mixer", "model.hyper_connection_mixer", &cfg, false);
+    try p.addHc("hc_mixer", "model.hyper_connection_mixer", &cfg, false, false);
     if (!cfg.tie_word_embeddings) {
         try p.addHint8("lm_head", "lm_head", 1, cfg.vocab_size, cfg.hidden_size);
+    }
+
+    if (cfg.has_mtp) {
+        try p.addNormBf16("mtp.pre_fc_norm_emb", "mtp.pre_fc_norm_embedding.weight", cfg.hidden_size, mtp_fold_one);
+        try p.addNormBf16("mtp.pre_fc_norm_hid", "mtp.pre_fc_norm_hidden.weight", cfg.hcDim(), mtp_fold_one);
+        try p.addHint8("mtp.fc_emb", "mtp.fc_embedding", 1, cfg.hidden_size, cfg.hidden_size);
+        try p.addHint8("mtp.fc_hid", "mtp.fc_hidden", 1, cfg.hidden_size, cfg.hidden_size);
+        try p.addLayer("mtp.L0", "mtp.layers.0", &cfg, .full_attention, mtp_fold_one);
+        try p.addHc("mtp.hc_mixer", "mtp.hyper_connection_mixer", &cfg, false, mtp_fold_one);
     }
 
     var dflash2_tensors: usize = 0;
@@ -1124,6 +1177,7 @@ pub fn convertMlxDirToRfrt(
 
     var flags: u32 = rfrt_io.FLAG_Q4_HINT8_PC;
     if (cfg.has_ple) flags |= rfrt_io.FLAG_Q4_HAS_PLE;
+    if (cfg.has_mtp) flags |= rfrt_io.FLAG_Q4_HAS_MTP;
     if (cfg.has_dflash2) flags |= rfrt_io.FLAG_Q4_HAS_DFLASH2;
     if (cfg.has_vision) flags |= rfrt_io.FLAG_Q4_HAS_VISION;
     if (cfg.tie_word_embeddings) flags |= rfrt_io.FLAG_Q4_TIED_EMBEDDINGS;
@@ -1215,6 +1269,8 @@ pub fn convertMlxDirToRfrt(
         .host_mmap_bytes = host_bytes,
         .file_size = file_size,
         .has_ple = cfg.has_ple,
+        .has_mtp = cfg.has_mtp,
+        .mtp_norms_folded = mtp_fold_one,
         .has_dflash2 = cfg.has_dflash2,
         .dflash2_tensors = dflash2_tensors,
         .dflash2_bytes = dflash2_bytes,

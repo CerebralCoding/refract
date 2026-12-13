@@ -110,6 +110,10 @@ pub const Qwen4Config = struct {
     quant_bits: u8 = 8,
     quant_group_size: usize = AFFINE_GROUP_SIZE,
 
+    // Optional native Qwen4 MTP speculative draft head
+    has_mtp: bool = false,
+    mtp_num_hidden_layers: usize = 1,
+
     // Optional embedded DFlash-2 speculative drafter
     has_dflash2: bool = false,
 
@@ -386,6 +390,10 @@ pub const Qwen4Config = struct {
             }
         }
 
+        // MTP
+        const mtp_layers = optUsize(tc, "mtp_num_hidden_layers") orelse 0;
+        const has_mtp = mtp_layers > 0 or (tc.get("mtp") != null);
+
         // Vision tower
         var has_vision = false;
         var vision_cfg = Qwen4VisionConfig{};
@@ -456,6 +464,8 @@ pub const Qwen4Config = struct {
             .ple_seed = optU64(tc, "seed") orelse 1234,
             .quant_bits = quant_bits,
             .quant_group_size = quant_group_size,
+            .has_mtp = has_mtp,
+            .mtp_num_hidden_layers = if (mtp_layers > 0) mtp_layers else 1,
             .has_dflash2 = false,
             .has_vision = has_vision,
             .vision_config = vision_cfg,
@@ -971,6 +981,24 @@ pub const Qwen4LayerHostWeights = struct {
     }
 };
 
+pub const Qwen4MtpHostWeights = struct {
+    pre_fc_norm_embedding: []f32, // [D]
+    pre_fc_norm_hidden: []f32, // [hc_dim]
+    fc_embedding: Hint8HostMatrix, // [D, D]
+    fc_hidden: Hint8HostMatrix, // [D, D]
+    layer: Qwen4LayerHostWeights, // full_attention + MoE
+    hc_mixer: HcHostWeights, // use_combine=false
+
+    pub fn deinit(self: *Qwen4MtpHostWeights, allocator: std.mem.Allocator) void {
+        allocator.free(self.pre_fc_norm_embedding);
+        allocator.free(self.pre_fc_norm_hidden);
+        self.fc_embedding.deinit(allocator);
+        self.fc_hidden.deinit(allocator);
+        self.layer.deinit(allocator);
+        self.hc_mixer.deinit(allocator);
+    }
+};
+
 pub const Qwen4HostWeights = struct {
     allocator: std.mem.Allocator,
     config: Qwen4Config,
@@ -979,6 +1007,7 @@ pub const Qwen4HostWeights = struct {
     ple: ?PleHostWeights = null,
     hc_mixer: HcHostWeights, // use_combine=false
     lm_head: ?Hint8HostMatrix = null, // [V, D] when !tie_word_embeddings
+    mtp: ?Qwen4MtpHostWeights = null,
     vision: ?qwen38.vision.Qwen38VisionHostWeights = null,
 
     pub fn deinit(self: *Qwen4HostWeights) void {
@@ -988,6 +1017,7 @@ pub const Qwen4HostWeights = struct {
         if (self.ple) |*p| p.deinit(self.allocator);
         self.hc_mixer.deinit(self.allocator);
         if (self.lm_head) |*lm| lm.deinit(self.allocator);
+        if (self.mtp) |*m| m.deinit(self.allocator);
         if (self.vision) |*v| v.deinit();
         self.config.deinit();
     }
@@ -1067,6 +1097,31 @@ pub const Qwen4HostWeights = struct {
             lm_head = try randHint8(allocator, rand, 1, cfg.vocab_size, d, 0.12);
         }
 
+        var mtp: ?Qwen4MtpHostWeights = null;
+        errdefer if (mtp) |*m| m.deinit(allocator);
+        if (cfg.has_mtp) {
+            const pne = try randNormF32(allocator, rand, d);
+            errdefer allocator.free(pne);
+            const pnh = try randNormF32(allocator, rand, hc_dim);
+            errdefer allocator.free(pnh);
+            var fe = try randHint8(allocator, rand, 1, d, d, 0.1);
+            errdefer fe.deinit(allocator);
+            var fh = try randHint8(allocator, rand, 1, d, d, 0.1);
+            errdefer fh.deinit(allocator);
+            var mtp_layer = try initSyntheticLayer(allocator, rand, &cfg, .full_attention);
+            errdefer mtp_layer.deinit(allocator);
+            var mtp_mixer = try initSyntheticHc(allocator, rand, &cfg, false);
+            errdefer mtp_mixer.deinit(allocator);
+            mtp = .{
+                .pre_fc_norm_embedding = pne,
+                .pre_fc_norm_hidden = pnh,
+                .fc_embedding = fe,
+                .fc_hidden = fh,
+                .layer = mtp_layer,
+                .hc_mixer = mtp_mixer,
+            };
+        }
+
         var vis: ?qwen38.vision.Qwen38VisionHostWeights = null;
         errdefer if (vis) |*v| v.deinit();
         if (cfg.has_vision) {
@@ -1081,6 +1136,7 @@ pub const Qwen4HostWeights = struct {
             .ple = ple,
             .hc_mixer = hc_mixer,
             .lm_head = lm_head,
+            .mtp = mtp,
             .vision = vis,
         };
     }

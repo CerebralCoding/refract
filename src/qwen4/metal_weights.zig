@@ -401,6 +401,33 @@ pub const MetalLayerWeights = struct {
     }
 };
 
+pub const MetalMtpWeights = struct {
+    pre_fc_norm_embedding: Buffer, // [D] bf16
+    pre_fc_norm_hidden: Buffer, // [hc_dim] bf16
+    fc_embedding: MetalHint8Weight, // [D, D]
+    fc_hidden: MetalHint8Weight, // [D, D]
+    layer: MetalLayerWeights, // full_attention + MoE
+    hc_mixer: MetalHcWeights, // use_combine=false
+
+    pub fn deinit(self: *MetalMtpWeights) void {
+        self.hc_mixer.deinit();
+        self.layer.deinit();
+        self.fc_hidden.deinit();
+        self.fc_embedding.deinit();
+        self.pre_fc_norm_hidden.deinit();
+        self.pre_fc_norm_embedding.deinit();
+    }
+
+    pub fn gpuBytes(self: *const MetalMtpWeights) u64 {
+        return self.pre_fc_norm_embedding.logical_bytes +
+            self.pre_fc_norm_hidden.logical_bytes +
+            self.fc_embedding.gpuBytes() +
+            self.fc_hidden.gpuBytes() +
+            self.layer.gpuBytes() +
+            self.hc_mixer.gpuBytes();
+    }
+};
+
 pub const Qwen4MetalWeights = struct {
     allocator: std.mem.Allocator,
     config: Qwen4Config,
@@ -409,6 +436,7 @@ pub const Qwen4MetalWeights = struct {
     ple: ?MetalPleWeights = null,
     hc_mixer: MetalHcWeights,
     lm_head: ?MetalHint8Weight = null,
+    mtp: ?MetalMtpWeights = null,
     vision: ?qwen38.vision.Qwen38VisionMetalWeights = null,
 
     // Engram lookup source: either zero-VRAM mmap of `.rfrt` Zone 1 OR host pointer for synthetic tests.
@@ -421,6 +449,7 @@ pub const Qwen4MetalWeights = struct {
         if (self.engram_mmap) |*m| m.deinit();
         if (self.engram_rfrt) |*f| f.deinit();
         if (self.vision) |*v| v.deinit();
+        if (self.mtp) |*m| m.deinit();
         if (self.lm_head) |*lm| lm.deinit();
         self.hc_mixer.deinit();
         if (self.ple) |*p| p.deinit();
@@ -435,6 +464,7 @@ pub const Qwen4MetalWeights = struct {
         for (self.layers) |*l| total += l.gpuBytes();
         if (self.ple) |*p| total += p.gpuBytes();
         if (self.lm_head) |*lm| total += lm.gpuBytes();
+        if (self.mtp) |*m| total += m.gpuBytes();
         if (self.vision) |*v| total += v.totalWeightBytes();
         return total;
     }
@@ -519,6 +549,30 @@ pub const Qwen4MetalWeights = struct {
             lm_head = try MetalHint8Weight.uploadFromHost(device, hlm);
         }
 
+        var mtp: ?MetalMtpWeights = null;
+        errdefer if (mtp) |*m| m.deinit();
+        if (host.mtp) |*hm| {
+            var pne = try allocSharedBf16FromF32(device, hm.pre_fc_norm_embedding);
+            errdefer pne.deinit();
+            var pnh = try allocSharedBf16FromF32(device, hm.pre_fc_norm_hidden);
+            errdefer pnh.deinit();
+            var fe = try MetalHint8Weight.uploadFromHost(device, &hm.fc_embedding);
+            errdefer fe.deinit();
+            var fh = try MetalHint8Weight.uploadFromHost(device, &hm.fc_hidden);
+            errdefer fh.deinit();
+            var ml = try uploadLayerFromHost(device, &hm.layer);
+            errdefer ml.deinit();
+            const mm = try uploadHcFromHost(device, &hm.hc_mixer);
+            mtp = .{
+                .pre_fc_norm_embedding = pne,
+                .pre_fc_norm_hidden = pnh,
+                .fc_embedding = fe,
+                .fc_hidden = fh,
+                .layer = ml,
+                .hc_mixer = mm,
+            };
+        }
+
         var vis: ?qwen38.vision.Qwen38VisionMetalWeights = null;
         errdefer if (vis) |*v| v.deinit();
         if (host.vision) |*hv| {
@@ -533,6 +587,7 @@ pub const Qwen4MetalWeights = struct {
             .ple = ple,
             .hc_mixer = hc_mixer,
             .lm_head = lm_head,
+            .mtp = mtp,
             .vision = vis,
             .engram_host_tables = if (host.ple) |*hp| hp.tables else null,
             .engram_hash_spec = if (cfg.has_ple) config_mod.EngramHashSpec.init(&cfg, 0) else null,
@@ -922,6 +977,30 @@ pub const Qwen4MetalWeights = struct {
             lm_head = try loader.queueHint8("lm_head", 1, cfg.vocab_size, cfg.hidden_size);
         }
 
+        var mtp: ?MetalMtpWeights = null;
+        errdefer if (mtp) |*m| m.deinit();
+        if (cfg.has_mtp and rfrt.find("mtp.pre_fc_norm_emb") != null) {
+            var pne = try loader.queueBuf("mtp.pre_fc_norm_emb", .bf16);
+            errdefer pne.deinit();
+            var pnh = try loader.queueBuf("mtp.pre_fc_norm_hid", .bf16);
+            errdefer pnh.deinit();
+            var fe = try loader.queueHint8("mtp.fc_emb", 1, cfg.hidden_size, cfg.hidden_size);
+            errdefer fe.deinit();
+            var fh = try loader.queueHint8("mtp.fc_hid", 1, cfg.hidden_size, cfg.hidden_size);
+            errdefer fh.deinit();
+            var ml = try loader.queueLayer("mtp.L0", &cfg, .full_attention);
+            errdefer ml.deinit();
+            const mm = try loader.queueHc("mtp.hc_mixer", &cfg, false);
+            mtp = .{
+                .pre_fc_norm_embedding = pne,
+                .pre_fc_norm_hidden = pnh,
+                .fc_embedding = fe,
+                .fc_hidden = fh,
+                .layer = ml,
+                .hc_mixer = mm,
+            };
+        }
+
         var vis: ?qwen38.vision.Qwen38VisionMetalWeights = null;
         errdefer if (vis) |*v| v.deinit();
         if (cfg.has_vision and rfrt.find("vision.patch_embed.w") != null) {
@@ -1026,6 +1105,7 @@ pub const Qwen4MetalWeights = struct {
             .ple = ple,
             .hc_mixer = hc_mixer,
             .lm_head = lm_head,
+            .mtp = mtp,
             .vision = vis,
             .engram_mmap = engram_mmap,
             .engram_rfrt = if (cfg.has_ple) rfrt else blk: {

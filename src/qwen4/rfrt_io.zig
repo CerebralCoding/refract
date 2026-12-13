@@ -27,6 +27,7 @@ pub const Q4_IO_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub const Q4_MAX_NAME_LEN: usize = 87;
 
 pub const FLAG_Q4_HAS_PLE: u32 = 1 << 0;
+pub const FLAG_Q4_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_Q4_HAS_VISION: u32 = 1 << 2;
 pub const FLAG_Q4_TIED_EMBEDDINGS: u32 = 1 << 3;
 const OBSOLETE_FLAG_Q4_HINT8_B256: u32 = 1 << 4;
@@ -35,6 +36,7 @@ pub const FLAG_Q4_HAS_DFLASH2: u32 = 1 << 6;
 pub const FLAG_Q4_HINT8_PC: u32 = 1 << 7;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_PLE |
+    FLAG_Q4_HAS_MTP |
     FLAG_Q4_HAS_VISION |
     FLAG_Q4_TIED_EMBEDDINGS |
     FLAG_Q4_HAS_DFLASH2 |
@@ -262,7 +264,8 @@ pub fn encodeHeaderAndMeta(
     std.mem.writeInt(u64, m[172..180], cfg.ngram_vocab_size_base, .little);
     std.mem.writeInt(u64, m[180..188], cfg.ple_seed, .little);
 
-    // Vision [192..248] (bytes [188..192] reserved)
+    // MTP + Vision [188..248]
+    std.mem.writeInt(u32, m[188..192], @intCast(cfg.mtp_num_hidden_layers), .little);
     std.mem.writeInt(u32, m[192..196], @intCast(cfg.vision_config.depth), .little);
     std.mem.writeInt(u32, m[196..200], @intCast(cfg.vision_config.hidden_size), .little);
     std.mem.writeInt(u32, m[200..204], @intCast(cfg.vision_config.intermediate_size), .little);
@@ -296,6 +299,10 @@ pub const Q4HeaderInfo = struct {
 
     pub fn deinit(self: *Q4HeaderInfo) void {
         self.config.deinit();
+    }
+
+    pub fn hasMtp(self: *const Q4HeaderInfo) bool {
+        return (self.flags & FLAG_Q4_HAS_MTP) != 0;
     }
 
     pub fn hasDFlash2(self: *const Q4HeaderInfo) bool {
@@ -390,6 +397,11 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
         .heads_per_ngram = std.mem.readInt(u32, m[168..172], .little),
         .ngram_vocab_size_base = std.mem.readInt(u64, m[172..180], .little),
         .ple_seed = std.mem.readInt(u64, m[180..188], .little),
+        .has_mtp = (flags & FLAG_Q4_HAS_MTP) != 0,
+        .mtp_num_hidden_layers = blk: {
+            const v: usize = std.mem.readInt(u32, m[188..192], .little);
+            break :blk if (v > 0) v else 1;
+        },
         .has_dflash2 = (flags & FLAG_Q4_HAS_DFLASH2) != 0,
         .has_vision = (flags & FLAG_Q4_HAS_VISION) != 0,
         .vision_config = .{
@@ -612,24 +624,24 @@ pub const Qwen4EngramMmap = struct {
     }
 
     fn warmWorker(self: *Qwen4EngramMmap) void {
-        const ptr = @constCast(self.mapping.ptr);
         const len = self.mapping.len;
         const page_sz = std.heap.pageSize();
-        const check_stride = page_sz * 4096; // 64 MiB between stop checks
-        _ = std.c.madvise(ptr, len, std.c.MADV.SEQUENTIAL);
+        // Keep MADV_RANDOM intact on the live mapping; warm in 16 MiB MADV_WILLNEED chunks
+        // so concurrent random decode/prefill lookups never trigger sequential read-ahead thrash.
+        const chunk_bytes: usize = 16 * 1024 * 1024;
         var sink: u8 = 0;
         var off: usize = 0;
         while (off < len and !self.warm_stop.load(.acquire)) {
-            const end = @min(len, off + check_stride);
+            const end = @min(len, off + chunk_bytes);
+            _ = std.c.madvise(@ptrCast(@alignCast(@constCast(&self.mapping[off]))), end - off, std.c.MADV.WILLNEED);
             var p = off;
-            while (p < end) : (p += page_sz) {
+            while (p < end and !self.warm_stop.load(.acquire)) : (p += page_sz) {
                 const vp: *const volatile u8 = @ptrCast(&self.mapping[p]);
                 sink ^= vp.*;
             }
             off = end;
         }
         std.mem.doNotOptimizeAway(&sink);
-        _ = std.c.madvise(ptr, len, std.c.MADV.RANDOM);
     }
 
     pub fn deinit(self: *Qwen4EngramMmap) void {
@@ -669,8 +681,8 @@ pub const Qwen4EngramMmap = struct {
             return;
         }
 
-        // Parallel NVMe/page-cache gather for prefill chunks (>= 64 tokens):
-        // Each worker computes its own initial `hist_len` window in O(1) directly from `prev_tokens` + `tokens`!
+        // Parallel NVMe/page-cache gather for prefill chunks (>= 64 tokens) using persistent worker pool
+        // with dynamic 32-token work-stealing (zero per-chunk OS thread spawn/join overhead!).
         var init_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0);
         @memcpy(init_prev[0..hist_len], prev_tokens);
 
@@ -683,79 +695,45 @@ pub const Qwen4EngramMmap = struct {
             @memcpy(prev_tokens[keep..], tokens);
         }
 
-        const Worker = struct {
-            mm: *const Qwen4EngramMmap,
-            tokens: []const u32,
-            init_prev: []const u32,
-            out_f32: []f32,
-            start: usize,
-            end: usize,
+        engram_pool.runBatch(self, tokens, init_prev[0..hist_len], out_f32);
+    }
 
-            fn run(ctx: @This()) void {
-                const nh = ctx.mm.hash_spec.ngram_heads;
-                const pd = nh * ctx.mm.head_dim;
-                const hl = ctx.mm.hash_spec.ngram_size - 1;
-                var local_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0);
-                // Reconstruct history immediately before `ctx.start`
-                for (0..hl) |i| {
-                    const offset_from_start = hl - i;
-                    if (ctx.start >= offset_from_start) {
-                        local_prev[i] = ctx.tokens[ctx.start - offset_from_start];
-                    } else {
-                        local_prev[i] = ctx.init_prev[i + ctx.start];
-                    }
-                }
-                var rows: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
-                var ti = ctx.start;
-                while (ti < ctx.end) : (ti += 1) {
-                    const tok = ctx.tokens[ti];
-                    ctx.mm.hash_spec.hashStep(tok, local_prev[0..hl], rows[0..nh]);
-                    for (0..hl - 1) |i| local_prev[i] = local_prev[i + 1];
-                    local_prev[hl - 1] = tok;
-                    ctx.mm.dequantizeTokenRows(rows[0..nh], ctx.out_f32[ti * pd ..][0..pd]);
-                }
+    fn lookupRange(
+        self: *const Qwen4EngramMmap,
+        tokens: []const u32,
+        init_prev: []const u32,
+        out_f32: []f32,
+        start: usize,
+        end: usize,
+    ) void {
+        const nh = self.hash_spec.ngram_heads;
+        const pd = nh * self.head_dim;
+        const hl = self.hash_spec.ngram_size - 1;
+        var local_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0);
+        for (0..hl) |i| {
+            const offset_from_start = hl - i;
+            if (start >= offset_from_start) {
+                local_prev[i] = tokens[start - offset_from_start];
+            } else {
+                local_prev[i] = init_prev[i + start];
             }
-        };
-
-        const n_workers: usize = @min(@as(usize, 8), (tokens.len + 31) / 32);
-        const chunk = (tokens.len + n_workers - 1) / n_workers;
-        var threads: [8]?std.Thread = @splat(null);
-        var w_idx: usize = 1;
-        while (w_idx < n_workers) : (w_idx += 1) {
-            const s = w_idx * chunk;
-            if (s >= tokens.len) break;
-            const e = @min(tokens.len, s + chunk);
-            const ctx = Worker{
-                .mm = self,
-                .tokens = tokens,
-                .init_prev = init_prev[0..hist_len],
-                .out_f32 = out_f32,
-                .start = s,
-                .end = e,
-            };
-            threads[w_idx] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
-                Worker.run(ctx);
-                break :blk null;
-            };
         }
-
-        Worker.run(.{
-            .mm = self,
-            .tokens = tokens,
-            .init_prev = init_prev[0..hist_len],
-            .out_f32 = out_f32,
-            .start = 0,
-            .end = @min(tokens.len, chunk),
-        });
-
-        for (threads) |t_opt| {
-            if (t_opt) |t| t.join();
+        var rows: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
+        var ti = start;
+        while (ti < end) : (ti += 1) {
+            const tok = tokens[ti];
+            self.hash_spec.hashStep(tok, local_prev[0..hl], rows[0..nh]);
+            for (0..hl - 1) |i| local_prev[i] = local_prev[i + 1];
+            local_prev[hl - 1] = tok;
+            self.dequantizeTokenRows(rows[0..nh], out_f32[ti * pd ..][0..pd]);
         }
     }
 
     inline fn dequantizeTokenRows(self: *const Qwen4EngramMmap, rows: []const u64, dst_tok: []f32) void {
         const hdim = self.head_dim;
         const groups = self.groups_per_row;
+        const Vec8U8 = @Vector(8, u8);
+        const Vec8F32 = @Vector(8, f32);
         for (rows, 0..) |r_u64, h| {
             const row_idx: usize = @intCast(r_u64);
             const w_ptr = self.mapping[self.weight_offs[h] + row_idx * hdim ..][0..hdim];
@@ -766,16 +744,131 @@ pub const Qwen4EngramMmap = struct {
             for (0..groups) |g| {
                 const s_u16 = std.mem.readInt(u16, s_bytes[g * 2 ..][0..2], .little);
                 const b_u16 = std.mem.readInt(u16, b_bytes[g * 2 ..][0..2], .little);
-                const s = config_mod.bf16ToF32(s_u16);
-                const b = config_mod.bf16ToF32(b_u16);
+                const sv: Vec8F32 = @splat(config_mod.bf16ToF32(s_u16));
+                const bv: Vec8F32 = @splat(config_mod.bf16ToF32(b_u16));
                 const base = g * AFFINE_GROUP_SIZE;
-                for (0..AFFINE_GROUP_SIZE) |j| {
-                    dst_h[base + j] = @as(f32, @floatFromInt(w_ptr[base + j])) * s + b;
+                var j: usize = 0;
+                while (j < AFFINE_GROUP_SIZE) : (j += 8) {
+                    const wu8: Vec8U8 = w_ptr[base + j ..][0..8].*;
+                    const wf: Vec8F32 = @floatFromInt(wu8);
+                    dst_h[base + j ..][0..8].* = @mulAdd(Vec8F32, wf, sv, bv);
                 }
             }
         }
     }
 };
+
+extern "c" fn pthread_mutex_lock(mutex: *std.c.pthread_mutex_t) c_int;
+extern "c" fn pthread_mutex_unlock(mutex: *std.c.pthread_mutex_t) c_int;
+extern "c" fn pthread_cond_wait(cond: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t) c_int;
+extern "c" fn pthread_cond_signal(cond: *std.c.pthread_cond_t) c_int;
+extern "c" fn pthread_cond_broadcast(cond: *std.c.pthread_cond_t) c_int;
+
+const EngramWorkerPool = struct {
+    const NUM_WORKERS: usize = 7;
+    const STEAL_CHUNK: usize = 32;
+
+    dispatch_mu: std.c.pthread_mutex_t = .{},
+    job_mu: std.c.pthread_mutex_t = .{},
+    job_cond: std.c.pthread_cond_t = .{},
+    done_cond: std.c.pthread_cond_t = .{},
+
+    spawned: usize = 0,
+    epoch: u64 = 0,
+    active_workers: usize = 0,
+
+    // Active batch descriptor (immutable for workers while `active_workers > 0`)
+    mm: ?*const Qwen4EngramMmap = null,
+    tokens: []const u32 = &.{},
+    init_prev: []const u32 = &.{},
+    out_f32: []f32 = &.{},
+    next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+    fn ensureSpawnedLocked(self: *EngramWorkerPool) void {
+        if (self.spawned > 0) return;
+        for (0..NUM_WORKERS) |_| {
+            if (std.Thread.spawn(.{}, workerMain, .{self})) |t| {
+                t.detach();
+                self.spawned += 1;
+            } else |_| break;
+        }
+    }
+
+    fn stealLoop(self: *EngramWorkerPool) void {
+        const mm = self.mm.?;
+        const total = self.tokens.len;
+        while (true) {
+            const start = self.next_idx.fetchAdd(STEAL_CHUNK, .monotonic);
+            if (start >= total) break;
+            const end = @min(total, start + STEAL_CHUNK);
+            mm.lookupRange(self.tokens, self.init_prev, self.out_f32, start, end);
+        }
+    }
+
+    fn workerMain(self: *EngramWorkerPool) void {
+        var seen_epoch: u64 = 0;
+        while (true) {
+            _ = pthread_mutex_lock(&self.job_mu);
+            while (self.epoch == seen_epoch) {
+                _ = pthread_cond_wait(&self.job_cond, &self.job_mu);
+            }
+            seen_epoch = self.epoch;
+            _ = pthread_mutex_unlock(&self.job_mu);
+
+            self.stealLoop();
+
+            _ = pthread_mutex_lock(&self.job_mu);
+            self.active_workers -= 1;
+            if (self.active_workers == 0) {
+                _ = pthread_cond_signal(&self.done_cond);
+            }
+            _ = pthread_mutex_unlock(&self.job_mu);
+        }
+    }
+
+    fn runBatch(
+        self: *EngramWorkerPool,
+        mm: *const Qwen4EngramMmap,
+        tokens: []const u32,
+        init_prev: []const u32,
+        out_f32: []f32,
+    ) void {
+        _ = pthread_mutex_lock(&self.dispatch_mu);
+        defer _ = pthread_mutex_unlock(&self.dispatch_mu);
+
+        _ = pthread_mutex_lock(&self.job_mu);
+        self.ensureSpawnedLocked();
+        if (self.spawned == 0) {
+            _ = pthread_mutex_unlock(&self.job_mu);
+            mm.lookupRange(tokens, init_prev, out_f32, 0, tokens.len);
+            return;
+        }
+        self.mm = mm;
+        self.tokens = tokens;
+        self.init_prev = init_prev;
+        self.out_f32 = out_f32;
+        self.next_idx.store(0, .release);
+        self.active_workers = self.spawned;
+        self.epoch +%= 1;
+        _ = pthread_cond_broadcast(&self.job_cond);
+        _ = pthread_mutex_unlock(&self.job_mu);
+
+        // Calling thread participates in work-stealing (8 total threads)
+        self.stealLoop();
+
+        _ = pthread_mutex_lock(&self.job_mu);
+        while (self.active_workers > 0) {
+            _ = pthread_cond_wait(&self.done_cond, &self.job_mu);
+        }
+        self.mm = null;
+        self.tokens = &.{};
+        self.init_prev = &.{};
+        self.out_f32 = &.{};
+        _ = pthread_mutex_unlock(&self.job_mu);
+    }
+};
+
+var engram_pool: EngramWorkerPool = .{};
 
 pub fn readExactAt(file: *Io.File, io: Io, offset: u64, dst: []u8) !void {
     var done: usize = 0;
@@ -1025,6 +1118,14 @@ pub fn writeHostWeightsWithDFlash2ToRfrt(
     if (weights.lm_head) |*lm| {
         try Helper.addHint8(allocator, &list, "lm_head", lm);
     }
+    if (weights.mtp) |*mtp| {
+        try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_emb", .gpu, &.{mtp.pre_fc_norm_embedding.len}, mtp.pre_fc_norm_embedding);
+        try Helper.addF32AsBf16(allocator, &list, "mtp.pre_fc_norm_hid", .gpu, &.{mtp.pre_fc_norm_hidden.len}, mtp.pre_fc_norm_hidden);
+        try Helper.addHint8(allocator, &list, "mtp.fc_emb", &mtp.fc_embedding);
+        try Helper.addHint8(allocator, &list, "mtp.fc_hid", &mtp.fc_hidden);
+        try Helper.addLayer(allocator, &list, "mtp.L0", cfg, &mtp.layer);
+        try Helper.addHc(allocator, &list, "mtp.hc_mixer", &mtp.hc_mixer);
+    }
     if (dflash2_opt) |df| {
         const dfc = &df.config;
         try dfc.validate();
@@ -1133,6 +1234,7 @@ pub fn writeHostWeightsWithDFlash2ToRfrt(
 
     var flags: u32 = FLAG_Q4_HINT8_PC;
     if (weights.ple != null) flags |= FLAG_Q4_HAS_PLE;
+    if (weights.mtp != null) flags |= FLAG_Q4_HAS_MTP;
     if (weights.vision != null) flags |= FLAG_Q4_HAS_VISION;
     if (cfg.tie_word_embeddings) flags |= FLAG_Q4_TIED_EMBEDDINGS;
     if (dflash2_opt != null) flags |= FLAG_Q4_HAS_DFLASH2;
