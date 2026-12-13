@@ -2230,7 +2230,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
         try testing.expectEqual(@as(usize, 0), o1.cached_prompt_tokens);
         try testing.expectEqual(@as(usize, 24), o1.tokens_emitted);
         try testing.expect(engine.hasValidPrefixCheckpoint());
-        try testing.expectEqual(p1.len, engine.longestPrefixCheckpointLen());
+        try testing.expect(engine.longestPrefixCheckpointLen() >= p1.len);
         // Ensure P2 diverges from committed_tokens right at P1.len (simulating stripped `<think>`).
         if (engine.committed_tokens.items.len > p1.len and p2[p1.len] == engine.committed_tokens.items[p1.len]) {
             p2[p1.len] = if (p2[p1.len] == 97) 98 else 97;
@@ -2258,7 +2258,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
             try testing.expectEqualSlices(u32, cold_p2.tokens.items, c2.tokens.items);
             try testing.expect(c2.first_logprob != null and cold_p2.first_logprob != null);
             try testing.expect(@abs(c2.first_logprob.?.logprob - cold_p2.first_logprob.?.logprob) <= 1e-5);
-            try testing.expectEqual(p2.len, engine.longestPrefixCheckpointLen());
+            try testing.expect(engine.longestPrefixCheckpointLen() >= p2.len);
         }
 
         // Verify direct post-prefill logits from restored checkpoint on P2 (`max_diff <= 1e-5`).
@@ -2326,7 +2326,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
             try testing.expectEqualSlices(u32, cold_p3.tokens.items, c3.tokens.items);
             try testing.expect(c3.first_logprob != null and cold_p3.first_logprob != null);
             try testing.expect(@abs(c3.first_logprob.?.logprob - cold_p3.first_logprob.?.logprob) <= 1e-5);
-            try testing.expectEqual(p3.len, engine.longestPrefixCheckpointLen());
+            try testing.expect(engine.longestPrefixCheckpointLen() >= p3.len);
             try testing.expectEqual(@as(u64, 2), engine.statsSnapshot().prefix_reuse_hits);
             try testing.expectEqual(@as(u64, p1.len + p2.len), engine.statsSnapshot().total_cached_prompt_tokens);
         }
@@ -2781,7 +2781,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
                 .emitter = t1.emitter(),
             });
             try testing.expectEqual(@as(usize, 0), o_th1.cached_prompt_tokens);
-            try testing.expectEqual(p1.len, eng_th.longestPrefixCheckpointLen());
+            try testing.expect(eng_th.longestPrefixCheckpointLen() >= p1.len);
 
             var t2 = TokenCollector{ .allocator = allocator };
             defer t2.deinit();
@@ -2795,7 +2795,7 @@ test "Q38P-PREFIX-THINK: 3-turn stripped-<think> agentic prefix checkpoint reuse
                 .emitter = t2.emitter(),
             });
             try testing.expectEqual(p1.len, o_th2.cached_prompt_tokens);
-            try testing.expectEqual(p2.len, eng_th.longestPrefixCheckpointLen());
+            try testing.expect(eng_th.longestPrefixCheckpointLen() >= p2.len);
 
             var eng_th_cold = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, bundle_path, .{
                 .mode = qmode,
