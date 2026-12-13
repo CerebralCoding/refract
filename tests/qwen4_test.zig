@@ -4381,3 +4381,231 @@ test "QWEN4-18: True continuous batched MoE decode (B=2,4,8 heterogeneous dense+
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-19: Single-dispatch batched GDN + direct HINT8-PC (nk=16, nv=32, hd=128) bit-exact GPU parity (0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+
+        const nk: usize = 16;
+        const nv: usize = 32;
+        const hd: usize = 128;
+        const conv_dim: usize = (2 * nk + nv) * hd; // 8192
+        const val_dim: usize = nv * hd; // 4096
+        const max_b: usize = 16;
+        const eps: f32 = 1e-6;
+
+        var prng = std.Random.DefaultPrng.init(0x6D4B_A7C1);
+        const rand = prng.random();
+
+        // Shared layer weights
+        const conv_w_host = try allocator.alloc(f32, conv_dim * 4);
+        defer allocator.free(conv_w_host);
+        const a_log_host = try allocator.alloc(f32, nv);
+        defer allocator.free(a_log_host);
+        const dt_bias_host = try allocator.alloc(f32, nv);
+        defer allocator.free(dt_bias_host);
+        const norm_w_host = try allocator.alloc(f32, hd);
+        defer allocator.free(norm_w_host);
+        for (conv_w_host) |*x| x.* = (rand.float(f32) - 0.5) * 0.6;
+        for (a_log_host) |*x| x.* = (rand.float(f32) - 0.5) * 1.2;
+        for (dt_bias_host) |*x| x.* = (rand.float(f32) - 0.5) * 0.8;
+        for (norm_w_host) |*x| x.* = 0.5 + rand.float(f32);
+
+        var conv_w_buf = try device.allocShared(conv_w_host.len * @sizeOf(f32));
+        defer conv_w_buf.deinit();
+        try conv_w_buf.writeSlice(f32, conv_w_host);
+        var a_log_buf = try device.allocShared(a_log_host.len * @sizeOf(f32));
+        defer a_log_buf.deinit();
+        try a_log_buf.writeSlice(f32, a_log_host);
+        var dt_bias_buf = try device.allocShared(dt_bias_host.len * @sizeOf(f32));
+        defer dt_bias_buf.deinit();
+        try dt_bias_buf.writeSlice(f32, dt_bias_host);
+        var norm_w_buf = try device.allocShared(norm_w_host.len * @sizeOf(f32));
+        defer norm_w_buf.deinit();
+        try norm_w_buf.writeSlice(f32, norm_w_host);
+
+        var qkv_buf = try device.allocShared(max_b * conv_dim * @sizeOf(f32));
+        defer qkv_buf.deinit();
+        var z_buf = try device.allocShared(max_b * val_dim * @sizeOf(f32));
+        defer z_buf.deinit();
+        var a_buf = try device.allocShared(max_b * nv * @sizeOf(f32));
+        defer a_buf.deinit();
+        var b_buf = try device.allocShared(max_b * nv * @sizeOf(f32));
+        defer b_buf.deinit();
+
+        var gdn_out_ref = try device.allocShared(max_b * val_dim * @sizeOf(f32));
+        defer gdn_out_ref.deinit();
+        var x_i8_ref = try device.allocShared(max_b * val_dim);
+        defer x_i8_ref.deinit();
+        var x_sc_ref = try device.allocShared(max_b * @sizeOf(f32));
+        defer x_sc_ref.deinit();
+
+        var x_rot_scratch = try device.allocShared(max_b * val_dim * @sizeOf(f32));
+        defer x_rot_scratch.deinit();
+        var x_i8_got = try device.allocShared(max_b * val_dim);
+        defer x_i8_got.deinit();
+        var x_sc_got = try device.allocShared(max_b * @sizeOf(f32));
+        defer x_sc_got.deinit();
+        var sync_buf = try device.allocShared(max_b * 2 * @sizeOf(u32));
+        defer sync_buf.deinit();
+        @memset(try sync_buf.asBytesMut(), 0);
+
+        for ([_]usize{ 1, 3, 4, 8, 16 }) |batch_b| {
+            var ref_c0: [max_b]metal.Buffer = undefined;
+            var ref_c1: [max_b]metal.Buffer = undefined;
+            var ref_ssm: [max_b]metal.Buffer = undefined;
+            var got_c0: [max_b]metal.Buffer = undefined;
+            var got_c1: [max_b]metal.Buffer = undefined;
+            var got_ssm: [max_b]metal.Buffer = undefined;
+            for (0..batch_b) |bi| {
+                ref_c0[bi] = try device.allocShared(conv_dim * 4 * @sizeOf(f32));
+                ref_c1[bi] = try device.allocShared(conv_dim * 4 * @sizeOf(f32));
+                ref_ssm[bi] = try device.allocShared(nv * hd * hd * @sizeOf(f32));
+                got_c0[bi] = try device.allocShared(conv_dim * 4 * @sizeOf(f32));
+                got_c1[bi] = try device.allocShared(conv_dim * 4 * @sizeOf(f32));
+                got_ssm[bi] = try device.allocShared(nv * hd * hd * @sizeOf(f32));
+
+                const c0s = try ref_c0[bi].asSliceMut(f32);
+                for (c0s) |*x| x.* = (rand.float(f32) - 0.5) * 0.4;
+                @memcpy(try got_c0[bi].asBytesMut(), try ref_c0[bi].asBytesConst());
+                @memset(try ref_c1[bi].asBytesMut(), 0);
+                @memset(try got_c1[bi].asBytesMut(), 0);
+
+                const ss = try ref_ssm[bi].asSliceMut(f32);
+                for (ss) |*x| x.* = (rand.float(f32) - 0.5) * 0.25;
+                @memcpy(try got_ssm[bi].asBytesMut(), try ref_ssm[bi].asBytesConst());
+            }
+            defer for (0..batch_b) |bi| {
+                ref_c0[bi].deinit();
+                ref_c1[bi].deinit();
+                ref_ssm[bi].deinit();
+                got_c0[bi].deinit();
+                got_c1[bi].deinit();
+                got_ssm[bi].deinit();
+            };
+
+            // Run 3 consecutive decode steps to verify ping-pong conv states + self-resetting sync_buf!
+            for (0..3) |step| {
+                const qkv_s = (try qkv_buf.asSliceMut(f32))[0 .. batch_b * conv_dim];
+                const z_s = (try z_buf.asSliceMut(f32))[0 .. batch_b * val_dim];
+                const a_s = (try a_buf.asSliceMut(f32))[0 .. batch_b * nv];
+                const b_s = (try b_buf.asSliceMut(f32))[0 .. batch_b * nv];
+                for (qkv_s) |*x| x.* = (rand.float(f32) - 0.5) * 1.4;
+                for (z_s) |*x| x.* = (rand.float(f32) - 0.5) * 1.6;
+                for (a_s) |*x| x.* = (rand.float(f32) - 0.5) * 1.0;
+                for (b_s) |*x| x.* = (rand.float(f32) - 0.5) * 1.0;
+
+                const gate_mode: u32 = @intCast(step & 1);
+                const ping = (step & 1) == 0;
+                const qkv_row_bytes: u64 = @as(u64, conv_dim) * @sizeOf(f32);
+                const val_row_bytes: u64 = @as(u64, val_dim) * @sizeOf(f32);
+                const ab_row_bytes: u64 = @as(u64, nv) * @sizeOf(f32);
+
+                var cmd = try device.beginCommandBuffer();
+                defer cmd.deinit();
+                {
+                    var enc = try cmd.beginComputeEncoderConcurrent();
+                    errdefer enc.end();
+
+                    // Reference: B separate encodeGdnConvStepM1Hd128 + barrier + encodeFwhtQuantizeI8Pc
+                    for (0..batch_b) |bi| {
+                        const bi64: u64 = @intCast(bi);
+                        const cin = if (ping) &ref_c0[bi] else &ref_c1[bi];
+                        const cout = if (ping) &ref_c1[bi] else &ref_c0[bi];
+                        try q4_k.encodeGdnConvStepM1Hd128(
+                            &enc,
+                            metal.BufferSlice.at(&qkv_buf, bi64 * qkv_row_bytes),
+                            metal.BufferSlice.whole(&conv_w_buf),
+                            metal.BufferSlice.whole(cin),
+                            metal.BufferSlice.whole(cout),
+                            metal.BufferSlice.at(&z_buf, bi64 * val_row_bytes),
+                            metal.BufferSlice.at(&a_buf, bi64 * ab_row_bytes),
+                            metal.BufferSlice.at(&b_buf, bi64 * ab_row_bytes),
+                            metal.BufferSlice.whole(&a_log_buf),
+                            metal.BufferSlice.whole(&dt_bias_buf),
+                            metal.BufferSlice.whole(&norm_w_buf),
+                            metal.BufferSlice.whole(&ref_ssm[bi]),
+                            metal.BufferSlice.at(&gdn_out_ref, bi64 * val_row_bytes),
+                            nk,
+                            nv,
+                            eps,
+                            gate_mode,
+                        );
+                    }
+                    enc.memoryBarrier();
+                    try i8_k.encodeFwhtQuantizeI8Pc(
+                        &enc,
+                        metal.BufferSlice.whole(&gdn_out_ref),
+                        metal.BufferSlice.whole(&x_i8_ref),
+                        metal.BufferSlice.whole(&x_sc_ref),
+                        batch_b,
+                        val_dim,
+                        qwen4.config.HINT8_SEED,
+                    );
+
+                    // Candidate: SINGLE dispatch batched GDN + direct HINT8-PC!
+                    var descs: [max_b]qwen4.metal_kernels.GdnBatchSlotDesc = undefined;
+                    for (0..batch_b) |bi| {
+                        const cin = if (ping) &got_c0[bi] else &got_c1[bi];
+                        const cout = if (ping) &got_c1[bi] else &got_c0[bi];
+                        descs[bi] = .{
+                            .conv_state_in_addr = cin.gpu_address,
+                            .conv_state_out_addr = cout.gpu_address,
+                            .ssm_state_addr = got_ssm[bi].gpu_address,
+                        };
+                    }
+                    try q4_k.encodeGdnConvStepBatchHd128FwhtI8Pc(
+                        &enc,
+                        metal.BufferSlice.whole(&qkv_buf),
+                        metal.BufferSlice.whole(&conv_w_buf),
+                        metal.BufferSlice.whole(&z_buf),
+                        metal.BufferSlice.whole(&a_buf),
+                        metal.BufferSlice.whole(&b_buf),
+                        metal.BufferSlice.whole(&a_log_buf),
+                        metal.BufferSlice.whole(&dt_bias_buf),
+                        metal.BufferSlice.whole(&norm_w_buf),
+                        metal.BufferSlice.whole(&x_rot_scratch),
+                        metal.BufferSlice.whole(&x_i8_got),
+                        metal.BufferSlice.whole(&x_sc_got),
+                        metal.BufferSlice.whole(&sync_buf),
+                        descs[0..batch_b],
+                        nk,
+                        nv,
+                        eps,
+                        gate_mode,
+                    );
+                    enc.end();
+                }
+                _ = try cmd.commitAndWait(null, "qwen4_gdn_batch_i8_parity");
+
+                // Verify bit-exact parity of x_i8, x_scales, conv_state, ssm_state, and zeroed sync_buf!
+                const i8_r = (try x_i8_ref.asSliceConst(i8))[0 .. batch_b * val_dim];
+                const i8_g = (try x_i8_got.asSliceConst(i8))[0 .. batch_b * val_dim];
+                try testing.expectEqualSlices(i8, i8_r, i8_g);
+
+                const sc_r = (try x_sc_ref.asSliceConst(f32))[0..batch_b];
+                const sc_g = (try x_sc_got.asSliceConst(f32))[0..batch_b];
+                for (0..batch_b) |bi| {
+                    try testing.expectEqual(@as(u32, @bitCast(sc_r[bi])), @as(u32, @bitCast(sc_g[bi])));
+                    const ref_out = if (ping) &ref_c1[bi] else &ref_c0[bi];
+                    const got_out = if (ping) &got_c1[bi] else &got_c0[bi];
+                    try testing.expectEqualSlices(u8, try ref_out.asBytesConst(), try got_out.asBytesConst());
+                    try testing.expectEqualSlices(u8, try ref_ssm[bi].asBytesConst(), try got_ssm[bi].asBytesConst());
+                }
+
+                const sync_s = (try sync_buf.asSliceConst(u32))[0 .. max_b * 2];
+                for (sync_s) |v| try testing.expectEqual(@as(u32, 0), v);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

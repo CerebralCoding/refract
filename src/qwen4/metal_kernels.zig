@@ -187,6 +187,29 @@ const GdnMultiStepParams = extern struct {
     _pad1: u32 = 0,
 };
 
+pub const GdnBatchSlotDesc = extern struct {
+    conv_state_in_addr: u64,
+    conv_state_out_addr: u64,
+    ssm_state_addr: u64,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+const GdnBatchStepParams = extern struct {
+    batch_size: u32,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    key_head_dim: u32,
+    val_head_dim: u32,
+    eps: f32,
+    norm_eps: f32,
+    q_scale: f32,
+    gate_mode: u32,
+    seed: u32 = config_mod.HINT8_SEED,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 const GdnGateNormParams = extern struct {
     seq_len: u32,
     n_v: u32,
@@ -447,6 +470,8 @@ pub const Qwen4KernelLib = struct {
     gdn_conv_step_m1_hd128: Pipeline,
     gdn_conv_step_m1_hd128_dvsplit: Pipeline,
     gdn_conv_step_m1_hd128_fwht: Pipeline,
+    gdn_conv_step_batch_hd128_fwht: Pipeline,
+    gdn_conv_step_batch_hd128_fwht_i8_pc: Pipeline,
     gdn_conv_step_m2_pingpong_hd128: Pipeline,
     gdn_conv_step_multi_pingpong_hd128_m3: Pipeline,
     gdn_conv_step_multi_pingpong_hd128_m4: Pipeline,
@@ -652,6 +677,10 @@ pub const Qwen4KernelLib = struct {
         errdefer gdn_cs_m1_dv.deinit();
         var gdn_cs_m1_fwht = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m1_hd128_fwht_f32");
         errdefer gdn_cs_m1_fwht.deinit();
+        var gdn_cs_batch_fwht = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_fwht_f32");
+        errdefer gdn_cs_batch_fwht.deinit();
+        var gdn_cs_batch_fwht_i8 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_fwht_i8_pc");
+        errdefer gdn_cs_batch_fwht_i8.deinit();
         var gdn_cs_m2 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m2_pingpong_hd128_f32");
         errdefer gdn_cs_m2.deinit();
         var gdn_cs_m3 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_multi_pingpong_hd128_m3_f32");
@@ -918,6 +947,8 @@ pub const Qwen4KernelLib = struct {
             .gdn_conv_step_m1_hd128 = gdn_cs_m1,
             .gdn_conv_step_m1_hd128_dvsplit = gdn_cs_m1_dv,
             .gdn_conv_step_m1_hd128_fwht = gdn_cs_m1_fwht,
+            .gdn_conv_step_batch_hd128_fwht = gdn_cs_batch_fwht,
+            .gdn_conv_step_batch_hd128_fwht_i8_pc = gdn_cs_batch_fwht_i8,
             .gdn_conv_step_m2_pingpong_hd128 = gdn_cs_m2,
             .gdn_conv_step_multi_pingpong_hd128_m3 = gdn_cs_m3,
             .gdn_conv_step_multi_pingpong_hd128_m4 = gdn_cs_m4,
@@ -1107,6 +1138,8 @@ pub const Qwen4KernelLib = struct {
         self.gdn_conv_step_multi_pingpong_hd128_m4.deinit();
         self.gdn_conv_step_multi_pingpong_hd128_m3.deinit();
         self.gdn_conv_step_m2_pingpong_hd128.deinit();
+        self.gdn_conv_step_batch_hd128_fwht_i8_pc.deinit();
+        self.gdn_conv_step_batch_hd128_fwht.deinit();
         self.gdn_conv_step_m1_hd128_fwht.deinit();
         self.gdn_conv_step_m1_hd128_dvsplit.deinit();
         self.gdn_conv_step_m1_hd128.deinit();
@@ -2853,6 +2886,128 @@ pub const Qwen4KernelLib = struct {
                 x_rot_out.binding(11),
             },
             &.{BytesBinding.fromValue(GdnMultiStepParams, &params, 12)},
+        );
+    }
+
+    pub fn encodeGdnConvStepBatchHd128Fwht(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        qkv_in: BufferSlice,
+        conv_w: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        x_rot_out: BufferSlice,
+        slots: []const GdnBatchSlotDesc,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rms_norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = GdnBatchStepParams{
+            .batch_size = @intCast(slots.len),
+            .num_k_heads = @intCast(num_k_heads),
+            .num_v_heads = @intCast(num_v_heads),
+            .key_head_dim = 128,
+            .val_head_dim = 128,
+            .eps = 1e-6,
+            .norm_eps = rms_norm_eps,
+            .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            .gate_mode = gate_mode,
+            .seed = config_mod.HINT8_SEED,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(GdnBatchSlotDesc)),
+            .index = 10,
+        };
+        try enc.dispatchThreadgroups(
+            &self.gdn_conv_step_batch_hd128_fwht,
+            .{ @intCast(num_v_heads / 2), @intCast(slots.len), 1 },
+            .{ 512, 1, 1 },
+            &.{
+                qkv_in.binding(0),
+                conv_w.binding(1),
+                z_in.binding(2),
+                a_in.binding(3),
+                b_in.binding(4),
+                a_log.binding(5),
+                dt_bias.binding(6),
+                norm_w.binding(7),
+                x_rot_out.binding(8),
+            },
+            &.{
+                BytesBinding.fromValue(GdnBatchStepParams, &params, 9),
+                slots_binding,
+            },
+        );
+    }
+
+    pub fn encodeGdnConvStepBatchHd128FwhtI8Pc(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        qkv_in: BufferSlice,
+        conv_w: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        x_rot_scratch: BufferSlice,
+        x_i8_out: BufferSlice,
+        x_scales_out: BufferSlice,
+        sync_buf: BufferSlice,
+        slots: []const GdnBatchSlotDesc,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rms_norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = GdnBatchStepParams{
+            .batch_size = @intCast(slots.len),
+            .num_k_heads = @intCast(num_k_heads),
+            .num_v_heads = @intCast(num_v_heads),
+            .key_head_dim = 128,
+            .val_head_dim = 128,
+            .eps = 1e-6,
+            .norm_eps = rms_norm_eps,
+            .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            .gate_mode = gate_mode,
+            .seed = config_mod.HINT8_SEED,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(GdnBatchSlotDesc)),
+            .index = 13,
+        };
+        try enc.dispatchThreadgroups(
+            &self.gdn_conv_step_batch_hd128_fwht_i8_pc,
+            .{ @intCast(num_v_heads / 2), @intCast(slots.len), 1 },
+            .{ 512, 1, 1 },
+            &.{
+                qkv_in.binding(0),
+                conv_w.binding(1),
+                z_in.binding(2),
+                a_in.binding(3),
+                b_in.binding(4),
+                a_log.binding(5),
+                dt_bias.binding(6),
+                norm_w.binding(7),
+                x_rot_scratch.binding(8),
+                x_i8_out.binding(9),
+                x_scales_out.binding(10),
+                sync_buf.binding(11),
+            },
+            &.{
+                BytesBinding.fromValue(GdnBatchStepParams, &params, 12),
+                slots_binding,
+            },
         );
     }
 
