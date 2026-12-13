@@ -1189,13 +1189,6 @@ pub const RefractServer = struct {
         try bw.flush();
     }
 
-    fn normalizeReasoningEffort(s: []const u8) []const u8 {
-        if (std.ascii.eqlIgnoreCase(s, "none")) return "off";
-        if (std.ascii.eqlIgnoreCase(s, "minimal")) return "low";
-        if (std.ascii.eqlIgnoreCase(s, "medium")) return "high";
-        return s;
-    }
-
     pub fn parseTemplateOptions(obj: std.json.ObjectMap) !ParsedTemplateOpts {
         var opts = ParsedTemplateOpts{};
         if (obj.get("enable_thinking")) |v| {
@@ -1208,7 +1201,7 @@ pub const RefractServer = struct {
         if (obj.get("reasoning_effort")) |v| {
             switch (v) {
                 .null => {},
-                .string => |s| opts.reasoning_effort = normalizeReasoningEffort(s),
+                .string => |s| opts.reasoning_effort = s,
                 else => return error.InvalidTemplateOption,
             }
         }
@@ -1236,7 +1229,7 @@ pub const RefractServer = struct {
                         if (ko.get("reasoning_effort")) |v| {
                             switch (v) {
                                 .null => {},
-                                .string => |s| opts.reasoning_effort = normalizeReasoningEffort(s),
+                                .string => |s| opts.reasoning_effort = s,
                                 else => return error.InvalidTemplateOption,
                             }
                         }

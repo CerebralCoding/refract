@@ -855,6 +855,13 @@ pub const Qwen38TargetSession = union(enum) {
         };
     }
 
+    pub fn verifyDraftTokensGreedy(self: Qwen38TargetSession, tokens: []const u32) MetalRuntimeError![]const u32 {
+        return switch (self) {
+            .vanilla => |s| s.verifyDraftTokensGreedy(tokens),
+            .hybrid => |s| s.verifyDraftTokensGreedy(tokens),
+        };
+    }
+
     pub fn restoreStateTo(self: Qwen38TargetSession, accepted_count: usize) MetalRuntimeError!void {
         return switch (self) {
             .vanilla => |s| s.restoreStateTo(accepted_count),

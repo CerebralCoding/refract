@@ -314,18 +314,17 @@ fn streamAndPackHint8Linear(
     rows: usize,
     cols: usize,
 ) ConvertError!void {
-    if (int8_kernels.fwht_quantize_i8_b256_f32 != null) {
-        const num_blocks = cols / core.quant.HINT8_BLOCK_SIZE;
+    if (int8_kernels.fwht_quantize_i8_pc_f32 != null) {
         const chunk_rows: usize = @min(rows, @as(usize, 4096));
 
         var f32_stage = try device.allocShared(chunk_rows * cols * @sizeOf(f32));
         defer f32_stage.deinit();
         var i8_stage = try device.allocShared(chunk_rows * cols);
         defer i8_stage.deinit();
-        var s_stage = try device.allocShared(num_blocks * chunk_rows * @sizeOf(f32));
+        var s_stage = try device.allocShared(chunk_rows * @sizeOf(f32));
         defer s_stage.deinit();
 
-        const all_scales = try allocator.alloc(f32, num_blocks * rows);
+        const all_scales = try allocator.alloc(f32, rows);
         defer allocator.free(all_scales);
 
         var r0: usize = 0;
@@ -339,7 +338,7 @@ fn streamAndPackHint8Linear(
             defer cmd.deinit();
             var enc = try cmd.beginComputeEncoder();
             errdefer enc.end();
-            try int8_kernels.encodeFwhtQuantizeI8B256(
+            try int8_kernels.encodeFwhtQuantizeI8Pc(
                 &enc,
                 BufferSlice.whole(&f32_stage),
                 BufferSlice.whole(&i8_stage),
@@ -349,18 +348,13 @@ fn streamAndPackHint8Linear(
                 core.quant.HINT8_DEFAULT_SEED,
             );
             enc.end();
-            _ = try cmd.commitAndWait(null, "qwen38_pack_hint8_f32");
+            _ = try cmd.commitAndWait(null, "qwen38_pack_hint8_pc_f32");
 
             const i8_bytes = (try i8_stage.asBytesConst())[0..elems];
             try writer.writeTensorChunk(dst_name, i8_bytes);
 
-            const chunk_scales = (try s_stage.asSliceConst(f32))[0 .. num_blocks * take_rows];
-            for (0..num_blocks) |g| {
-                @memcpy(
-                    all_scales[g * rows + r0 ..][0..take_rows],
-                    chunk_scales[g * take_rows ..][0..take_rows],
-                );
-            }
+            const chunk_scales = (try s_stage.asSliceConst(f32))[0..take_rows];
+            @memcpy(all_scales[r0..][0..take_rows], chunk_scales);
             r0 += take_rows;
         }
         try writer.writeTensorChunk(dst_name, std.mem.sliceAsBytes(all_scales));
@@ -458,16 +452,26 @@ fn accumulateRotatedHessians(
 }
 
 fn uploadHint8PackedToMetalLinear(
+    allocator: std.mem.Allocator,
     device: *Device,
     packed_bytes: []const u8,
     rows: usize,
     cols: usize,
 ) ConvertError!MetalLinearWeight {
     const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
-    const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
+    const s_bytes = try core.quant.hint8PcScaleBytes(rows, cols);
+    const num_blocks = cols / core.quant.HINT8_BLOCK_SIZE;
+    // Replicate per-channel `[rows]` scales across `[num_blocks, rows]` for the ephemeral
+    // calibration-only `encodeLinearDispatch` inline-HINT8 forward pass.
+    const expanded_scales = try allocator.alloc(u8, num_blocks * s_bytes);
+    defer allocator.free(expanded_scales);
+    const row_scale_bytes = packed_bytes[w_bytes .. w_bytes + s_bytes];
+    for (0..num_blocks) |g| {
+        @memcpy(expanded_scales[g * s_bytes .. (g + 1) * s_bytes], row_scale_bytes);
+    }
     var w_buf = try gdn_metal.uploadBytesChunked(device, packed_bytes[0..w_bytes], .private);
     errdefer w_buf.deinit();
-    const s_buf = try gdn_metal.uploadBytesChunked(device, packed_bytes[w_bytes .. w_bytes + s_bytes], .private);
+    const s_buf = try gdn_metal.uploadBytesChunked(device, expanded_scales, .private);
     return .{ .i8 = .{
         .weights = w_buf,
         .scales = s_buf,
@@ -475,7 +479,7 @@ fn uploadHint8PackedToMetalLinear(
         .cols = cols,
         .scheme = .per_group,
         .group_size = core.quant.HINT8_BLOCK_SIZE,
-        .num_groups_per_row = cols / core.quant.HINT8_BLOCK_SIZE,
+        .num_groups_per_row = num_blocks,
         .is_hint8 = true,
         .hint8_seed = core.quant.HINT8_DEFAULT_SEED,
     } };
@@ -498,7 +502,7 @@ fn streamAndPackGptqLinear(
     defer allocator.free(data);
     try st.readTensorAsF32(src_name, data);
 
-    const packed_bytes = try core.quant.packHint8B256GptqCpu(
+    const packed_bytes = try core.quant.packHint8PcGptqCpu(
         allocator,
         data,
         hessians,
@@ -512,7 +516,7 @@ fn streamAndPackGptqLinear(
     try writer.writeTensorBytes(dst_name, packed_bytes);
 
     if (!need_gpu_weight) return null;
-    return try uploadHint8PackedToMetalLinear(device, packed_bytes, rows, cols);
+    return try uploadHint8PackedToMetalLinear(allocator, device, packed_bytes, rows, cols);
 }
 
 /// Streams all backbone layers 1 layer at a time with per-group Hessian-guided GPTQ rounding

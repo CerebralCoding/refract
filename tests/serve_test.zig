@@ -848,28 +848,30 @@ test "SERVE-8: Sampling, thinking, and raw tool JSON parity with mlx-serve" {
         try testing.expectError(error.InvalidSamplingParam, serve.server.RefractServer.parseSamplingParams(p_bad.value.object));
     }
 
-    // 2. `reasoning_effort` normalization: `"none" -> "off"`, `"minimal" -> "low"`, `"medium" -> "high"`
+    // 2. `reasoning_effort` preserves raw value at parse time and normalizes per template vocabulary:
+    //    - Qwen4-style templates (`off`/`low`/`high`): `"none" -> "off"`, `"minimal" -> "low"`, `"medium" -> "high"`
+    //    - Qwen3.8-style templates (`none`/`low`/`medium`/`high`/`xhigh`): `"medium"` & `"none"` stay verbatim, `"minimal" -> "low"`
     {
         var p_top = try std.json.parseFromSlice(std.json.Value, allocator,
             \\{"reasoning_effort": "none"}
         , .{});
         defer p_top.deinit();
         const o_top = try serve.server.RefractServer.parseTemplateOptions(p_top.value.object);
-        try testing.expectEqualStrings("off", o_top.reasoning_effort.?);
+        try testing.expectEqualStrings("none", o_top.reasoning_effort.?);
 
         var p_med = try std.json.parseFromSlice(std.json.Value, allocator,
             \\{"reasoning_effort": "medium"}
         , .{});
         defer p_med.deinit();
         const o_med = try serve.server.RefractServer.parseTemplateOptions(p_med.value.object);
-        try testing.expectEqualStrings("high", o_med.reasoning_effort.?);
+        try testing.expectEqualStrings("medium", o_med.reasoning_effort.?);
 
         var p_min = try std.json.parseFromSlice(std.json.Value, allocator,
             \\{"reasoning_effort": "minimal"}
         , .{});
         defer p_min.deinit();
         const o_min = try serve.server.RefractServer.parseTemplateOptions(p_min.value.object);
-        try testing.expectEqualStrings("low", o_min.reasoning_effort.?);
+        try testing.expectEqualStrings("minimal", o_min.reasoning_effort.?);
 
         var p_kw = try std.json.parseFromSlice(
             std.json.Value,
@@ -880,8 +882,30 @@ test "SERVE-8: Sampling, thinking, and raw tool JSON parity with mlx-serve" {
         );
         defer p_kw.deinit();
         const o_kw = try serve.server.RefractServer.parseTemplateOptions(p_kw.value.object);
-        try testing.expectEqualStrings("off", o_kw.reasoning_effort.?);
+        try testing.expectEqualStrings("none", o_kw.reasoning_effort.?);
         try testing.expectEqual(@as(?bool, true), o_kw.preserve_thinking);
+
+        var q4_tmpl = try serve.template.ChatTemplate.compileSource(
+            allocator,
+            "{% if reasoning_effort == 'off' %}OFF{% elif reasoning_effort == 'low' %}LOW{% elif reasoning_effort == 'high' %}HIGH{% endif %}",
+            null,
+            null,
+        );
+        defer q4_tmpl.deinit();
+        try testing.expectEqualStrings("off", q4_tmpl.normalizeReasoningEffort("none"));
+        try testing.expectEqualStrings("high", q4_tmpl.normalizeReasoningEffort("medium"));
+        try testing.expectEqualStrings("low", q4_tmpl.normalizeReasoningEffort("minimal"));
+
+        var q38_tmpl = try serve.template.ChatTemplate.compileSource(
+            allocator,
+            "{% if reasoning_effort in ['low', 'medium', 'high', 'xhigh'] %}OK{% elif reasoning_effort == 'none' %}NONE{% endif %}",
+            null,
+            null,
+        );
+        defer q38_tmpl.deinit();
+        try testing.expectEqualStrings("none", q38_tmpl.normalizeReasoningEffort("none"));
+        try testing.expectEqualStrings("medium", q38_tmpl.normalizeReasoningEffort("medium"));
+        try testing.expectEqualStrings("low", q38_tmpl.normalizeReasoningEffort("minimal"));
     }
 
     // 3. `message.reasoning` accepted alongside `message.reasoning_content`

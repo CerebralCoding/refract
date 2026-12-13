@@ -196,6 +196,40 @@ pub const ChatTemplate = struct {
             astStmtsContainLiteral(self.compiled.stmts, "image_url");
     }
 
+    /// Normalizes OpenAI `reasoning_effort` aliases (`none`/`minimal`/`medium`/`high`/`xhigh`)
+    /// to the exact enum values accepted by this template (e.g. Qwen3.8 accepts `xhigh`/`medium`/`low`
+    /// while Qwen4 accepts `off`/`low`/`high`).
+    pub fn normalizeReasoningEffort(self: *const ChatTemplate, raw: []const u8) []const u8 {
+        if (std.ascii.eqlIgnoreCase(raw, "none")) {
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "off")) return "off";
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "none")) return "none";
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "low")) return "low";
+            return raw;
+        }
+        if (std.ascii.eqlIgnoreCase(raw, "minimal")) {
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "minimal")) return "minimal";
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "low")) return "low";
+            return raw;
+        }
+        if (std.ascii.eqlIgnoreCase(raw, "medium")) {
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "medium")) return "medium";
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "high")) return "high";
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "xhigh")) return "xhigh";
+            return raw;
+        }
+        if (std.ascii.eqlIgnoreCase(raw, "high")) {
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "high")) return "high";
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "xhigh")) return "xhigh";
+            return raw;
+        }
+        if (std.ascii.eqlIgnoreCase(raw, "xhigh")) {
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "xhigh")) return "xhigh";
+            if (astStmtsContainExactStrLit(self.compiled.stmts, "high")) return "high";
+            return raw;
+        }
+        return raw;
+    }
+
     /// Loads a chat template from an explicit `.jinja` file OR a JSON metadata file
     /// (`tokenizer_config.json` or HF model API JSON). Handles `transformers >= 5`
     /// `{% include 'chat_template.jinja' %}` pointer stubs by loading the sibling `.jinja`.
@@ -847,7 +881,10 @@ fn renderTemplateOnce(
     if (tmpl.bos_token) |b| try ctx.putStr(ca, "bos_token", .{ .string = jinja.JString.fromLiteral(b) });
     if (tmpl.eos_token) |e| try ctx.putStr(ca, "eos_token", .{ .string = jinja.JString.fromLiteral(e) });
     if (opts.enable_thinking) |et| try ctx.putStr(ca, "enable_thinking", .{ .bool_val = et });
-    if (opts.reasoning_effort) |re| try ctx.putStr(ca, "reasoning_effort", .{ .string = jinja.JString.fromOrigin(re, .input) });
+    if (opts.reasoning_effort) |re| {
+        const eff = tmpl.normalizeReasoningEffort(re);
+        try ctx.putStr(ca, "reasoning_effort", .{ .string = jinja.JString.fromOrigin(eff, .input) });
+    }
     if (opts.preserve_thinking) |pt| try ctx.putStr(ca, "preserve_thinking", .{ .bool_val = pt });
 
     return tmpl.compiled.render(allocator, &ctx, .{
@@ -1254,6 +1291,77 @@ fn astExprContainsLiteral(expr: *const jinja.Expr, needle: []const u8) bool {
         },
         .filter => |f| astExprContainsLiteral(f.value, needle),
         .test_expr => |t| astExprContainsLiteral(t.value, needle),
+        .none_lit, .bool_lit, .int_lit, .bigint_lit, .float_lit, .ident => false,
+    };
+}
+
+fn astStmtsContainExactStrLit(stmts: []const jinja.Stmt, exact: []const u8) bool {
+    for (stmts) |st| {
+        switch (st.node) {
+            .text, .break_stmt, .continue_stmt => {},
+            .output => |e| if (astExprContainsExactStrLit(e, exact)) return true,
+            .if_stmt => |ifs| {
+                for (ifs.branches) |br| {
+                    if (astExprContainsExactStrLit(br.cond, exact) or astStmtsContainExactStrLit(br.body, exact)) return true;
+                }
+                if (astStmtsContainExactStrLit(ifs.else_body, exact)) return true;
+            },
+            .for_stmt => |fs| {
+                if (astExprContainsExactStrLit(fs.iter, exact)) return true;
+                if (fs.filter_cond) |fc| if (astExprContainsExactStrLit(fc, exact)) return true;
+                if (astStmtsContainExactStrLit(fs.body, exact) or astStmtsContainExactStrLit(fs.else_body, exact)) return true;
+            },
+            .set_assign => |sa| if (astExprContainsExactStrLit(sa.value, exact)) return true,
+            .set_block => |sb| if (astStmtsContainExactStrLit(sb.body, exact)) return true,
+            .macro_stmt => |m| if (astStmtsContainExactStrLit(m.body, exact)) return true,
+            .call_stmt => |c| if (astExprContainsExactStrLit(c.callee, exact) or astStmtsContainExactStrLit(c.body, exact)) return true,
+            .filter_stmt => |f| if (astStmtsContainExactStrLit(f.body, exact)) return true,
+            .generation_stmt => |body| if (astStmtsContainExactStrLit(body, exact)) return true,
+        }
+    }
+    return false;
+}
+
+fn astExprContainsExactStrLit(expr: *const jinja.Expr, exact: []const u8) bool {
+    return switch (expr.node) {
+        .str_lit => |s| std.mem.eql(u8, s, exact),
+        .list, .tuple => |items| blk: {
+            for (items) |it| if (astExprContainsExactStrLit(it, exact)) break :blk true;
+            break :blk false;
+        },
+        .dict => |pairs| blk: {
+            for (pairs) |p| {
+                if (astExprContainsExactStrLit(p.key, exact) or astExprContainsExactStrLit(p.value, exact)) break :blk true;
+            }
+            break :blk false;
+        },
+        .unary => |u| astExprContainsExactStrLit(u.operand, exact),
+        .binary => |b| astExprContainsExactStrLit(b.lhs, exact) or astExprContainsExactStrLit(b.rhs, exact),
+        .compare => |c| blk: {
+            if (astExprContainsExactStrLit(c.first, exact)) break :blk true;
+            for (c.terms) |t| if (astExprContainsExactStrLit(t.rhs, exact)) break :blk true;
+            break :blk false;
+        },
+        .ternary => |t| astExprContainsExactStrLit(t.true_expr, exact) or
+            astExprContainsExactStrLit(t.cond, exact) or
+            (if (t.false_expr) |fe| astExprContainsExactStrLit(fe, exact) else false),
+        .getattr => |g| astExprContainsExactStrLit(g.obj, exact),
+        .subscript => |s| astExprContainsExactStrLit(s.obj, exact) or astExprContainsExactStrLit(s.key, exact),
+        .slice => |s| astExprContainsExactStrLit(s.obj, exact),
+        .call => |c| blk: {
+            if (astExprContainsExactStrLit(c.callee, exact)) break :blk true;
+            for (c.args) |a| {
+                switch (a) {
+                    .positional => |e| if (astExprContainsExactStrLit(e, exact)) break :blk true,
+                    .star => |e| if (astExprContainsExactStrLit(e, exact)) break :blk true,
+                    .keyword => |kw| if (astExprContainsExactStrLit(kw.value, exact)) break :blk true,
+                    .double_star => |e| if (astExprContainsExactStrLit(e, exact)) break :blk true,
+                }
+            }
+            break :blk false;
+        },
+        .filter => |f| astExprContainsExactStrLit(f.value, exact),
+        .test_expr => |t| astExprContainsExactStrLit(t.value, exact),
         .none_lit, .bool_lit, .int_lit, .bigint_lit, .float_lit, .ident => false,
     };
 }

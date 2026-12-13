@@ -82,6 +82,10 @@ pub const Qwen38FastKernelLib = struct {
     dense_sdpa_prefill_fast_i8: Pipeline,
     dense_sdpa_prefill_gqa_nax_f32: ?Pipeline,
     dense_sdpa_prefill_gqa_nax_i8: ?Pipeline,
+    dense_sdpa_prefill_gqa32_nax_f32: ?Pipeline,
+    dense_sdpa_prefill_gqa32_nax_i8: ?Pipeline,
+    dense_sdpa_verify_gqa32_splitk_nax_f32: ?Pipeline,
+    dense_sdpa_verify_gqa32_splitk_nax_i8: ?Pipeline,
     dense_sdpa_prefill_fast_q4: Pipeline,
     dense_sdpa_prefill_fast_splitk_f32: Pipeline,
     dense_sdpa_prefill_fast_splitk_i8: Pipeline,
@@ -190,6 +194,18 @@ pub const Qwen38FastKernelLib = struct {
         var dense_sdpa_prefill_gqa_nax_i8: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa_nax_i8") catch null else null;
         errdefer if (dense_sdpa_prefill_gqa_nax_i8) |*p| p.deinit();
 
+        var dense_sdpa_prefill_gqa32_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa32_nax_f32") catch null else null;
+        errdefer if (dense_sdpa_prefill_gqa32_nax_f32) |*p| p.deinit();
+
+        var dense_sdpa_prefill_gqa32_nax_i8: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_prefill_gqa32_nax_i8") catch null else null;
+        errdefer if (dense_sdpa_prefill_gqa32_nax_i8) |*p| p.deinit();
+
+        var dense_sdpa_verify_gqa32_splitk_nax_f32: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_verify_gqa32_splitk_nax_f32") catch null else null;
+        errdefer if (dense_sdpa_verify_gqa32_splitk_nax_f32) |*p| p.deinit();
+
+        var dense_sdpa_verify_gqa32_splitk_nax_i8: ?Pipeline = if (hw_nax) library.createPipeline("qwen38_dense_sdpa_verify_gqa32_splitk_nax_i8") catch null else null;
+        errdefer if (dense_sdpa_verify_gqa32_splitk_nax_i8) |*p| p.deinit();
+
         const has_par_nax = hw_nax and
             gdn_wy64_par_stage1_nax != null and
             gdn_wy64_par_stage2_dv32_nax != null and
@@ -226,6 +242,10 @@ pub const Qwen38FastKernelLib = struct {
             .dense_sdpa_prefill_fast_i8 = dense_sdpa_prefill_fast_i8,
             .dense_sdpa_prefill_gqa_nax_f32 = dense_sdpa_prefill_gqa_nax_f32,
             .dense_sdpa_prefill_gqa_nax_i8 = dense_sdpa_prefill_gqa_nax_i8,
+            .dense_sdpa_prefill_gqa32_nax_f32 = dense_sdpa_prefill_gqa32_nax_f32,
+            .dense_sdpa_prefill_gqa32_nax_i8 = dense_sdpa_prefill_gqa32_nax_i8,
+            .dense_sdpa_verify_gqa32_splitk_nax_f32 = dense_sdpa_verify_gqa32_splitk_nax_f32,
+            .dense_sdpa_verify_gqa32_splitk_nax_i8 = dense_sdpa_verify_gqa32_splitk_nax_i8,
             .dense_sdpa_prefill_fast_q4 = dense_sdpa_prefill_fast_q4,
             .dense_sdpa_prefill_fast_splitk_f32 = dense_sdpa_prefill_fast_splitk_f32,
             .dense_sdpa_prefill_fast_splitk_i8 = dense_sdpa_prefill_fast_splitk_i8,
@@ -238,6 +258,10 @@ pub const Qwen38FastKernelLib = struct {
     }
 
     pub fn deinit(self: *Qwen38FastKernelLib) void {
+        if (self.dense_sdpa_verify_gqa32_splitk_nax_i8) |*p| p.deinit();
+        if (self.dense_sdpa_verify_gqa32_splitk_nax_f32) |*p| p.deinit();
+        if (self.dense_sdpa_prefill_gqa32_nax_i8) |*p| p.deinit();
+        if (self.dense_sdpa_prefill_gqa32_nax_f32) |*p| p.deinit();
         if (self.dense_sdpa_prefill_gqa_nax_i8) |*p| p.deinit();
         if (self.dense_sdpa_prefill_gqa_nax_f32) |*p| p.deinit();
         if (self.gdn_wy64_scratch) |*b| b.deinit();
@@ -1268,6 +1292,22 @@ pub const Qwen38FastKernelLib = struct {
             .num_groups = try checkedU32((head_dim + 31) / 32),
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
+        if (self.dense_sdpa_prefill_gqa32_nax_f32) |*gqa32_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and q_len >= 32) {
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 8 or gqa == 4 or gqa == 2) gqa else if ((gqa % 2) == 0) 2 else 1;
+                const toks_per_tg: usize = 32 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
+                return enc.dispatchThreadgroups(
+                    gqa32_pipe,
+                    .{ h_groups, q_tiles, 1 },
+                    .{ 256, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), out.binding(3) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 4)},
+                );
+            }
+        }
         if (self.dense_sdpa_prefill_gqa_nax_f32) |*gqa_pipe| {
             if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and q_len >= 16) {
                 const gqa = n_heads / n_kv_heads;
@@ -1326,6 +1366,22 @@ pub const Qwen38FastKernelLib = struct {
             .num_groups = try checkedU32((head_dim + 31) / 32),
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
+        if (self.dense_sdpa_prefill_gqa32_nax_i8) |*gqa32_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and q_len >= 32) {
+                const gqa = n_heads / n_kv_heads;
+                const heads_per_tg: usize = if (gqa == 8 or gqa == 4 or gqa == 2) gqa else if ((gqa % 2) == 0) 2 else 1;
+                const toks_per_tg: usize = 32 / heads_per_tg;
+                const h_groups: u64 = @intCast(n_heads / heads_per_tg);
+                const q_tiles: u64 = @intCast((q_len + toks_per_tg - 1) / toks_per_tg);
+                return enc.dispatchThreadgroups(
+                    gqa32_pipe,
+                    .{ h_groups, q_tiles, 1 },
+                    .{ 256, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), out.binding(5) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 6)},
+                );
+            }
+        }
         if (self.dense_sdpa_prefill_gqa_nax_i8) |*gqa_pipe| {
             if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and q_len >= 16) {
                 const gqa = n_heads / n_kv_heads;
@@ -1428,6 +1484,26 @@ pub const Qwen38FastKernelLib = struct {
             ._pad0 = try checkedU32(splits),
         };
         const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        if (self.dense_sdpa_verify_gqa32_splitk_nax_f32) |*gqa32_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and ((n_heads / n_kv_heads) % 2) == 0) {
+                const h_groups: u64 = @intCast(n_heads / 2);
+                try enc.dispatchThreadgroups(
+                    gqa32_pipe,
+                    .{ h_groups, @intCast(splits), q_tiles },
+                    .{ 256, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), partial_out.binding(3), partial_ml.binding(4) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 5)},
+                );
+                enc.memoryBarrier();
+                return enc.dispatchThreadgroups(
+                    &self.block_sparse_splitk_merge,
+                    .{ @intCast(n_heads), @intCast(q_len), 1 },
+                    .{ 256, 1, 1 },
+                    &.{ partial_out.binding(0), partial_ml.binding(1), out.binding(2) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 3)},
+                );
+            }
+        }
         try enc.dispatchThreadgroups(
             &self.dense_sdpa_prefill_fast_splitk_f32,
             .{ @intCast(n_heads), @intCast(splits), q_tiles },
@@ -1483,6 +1559,26 @@ pub const Qwen38FastKernelLib = struct {
             ._pad0 = try checkedU32(splits),
         };
         const q_tiles: u64 = (@as(u64, @intCast(q_len)) + 15) / 16;
+        if (self.dense_sdpa_verify_gqa32_splitk_nax_i8) |*gqa32_pipe| {
+            if (head_dim == 256 and n_kv_heads > 0 and n_heads >= n_kv_heads and (n_heads % n_kv_heads) == 0 and ((n_heads / n_kv_heads) % 2) == 0) {
+                const h_groups: u64 = @intCast(n_heads / 2);
+                try enc.dispatchThreadgroups(
+                    gqa32_pipe,
+                    .{ h_groups, @intCast(splits), q_tiles },
+                    .{ 256, 1, 1 },
+                    &.{ q.binding(0), k_fine.binding(1), v_fine.binding(2), k_scales.binding(3), v_scales.binding(4), partial_out.binding(5), partial_ml.binding(6) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 7)},
+                );
+                enc.memoryBarrier();
+                return enc.dispatchThreadgroups(
+                    &self.block_sparse_splitk_merge,
+                    .{ @intCast(n_heads), @intCast(q_len), 1 },
+                    .{ 256, 1, 1 },
+                    &.{ partial_out.binding(0), partial_ml.binding(1), out.binding(2) },
+                    &.{BytesBinding.fromValue(BlockSparseSdpaParams, &params, 3)},
+                );
+            }
+        }
         try enc.dispatchThreadgroups(
             &self.dense_sdpa_prefill_fast_splitk_i8,
             .{ @intCast(n_heads), @intCast(splits), q_tiles },

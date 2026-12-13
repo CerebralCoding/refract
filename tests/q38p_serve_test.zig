@@ -1274,7 +1274,7 @@ test "L2-3: unified inspect, serve auto-detect on qwen38-hybrid-photon .rfrt, an
     try testing.expect(std.mem.indexOf(u8, inspect_q38_out, "2L = 1 GDN + 1 full") != null);
     try testing.expect(std.mem.indexOf(u8, inspect_q38_out, "validation_status              : VALID") != null);
 
-    // Serve engine loads directly from on-disk `hint8_b256` `.rfrt` and reports `quantName() == "hint8-b256"`!
+    // Serve engine loads directly from on-disk `hint8_pc` `.rfrt` and reports `quantName() == "hint8-pc"`!
     {
         var eng = try serve.Q38pServeEngine.initFromPath(allocator, io, &device, &photon_kernels, q38_rfrt_path, .{
             .mode = .photon,
@@ -1285,7 +1285,7 @@ test "L2-3: unified inspect, serve auto-detect on qwen38-hybrid-photon .rfrt, an
         defer eng.deinit();
 
         try testing.expect(eng.w8a8Active());
-        try testing.expectEqualStrings("hint8-b256", eng.quantName());
+        try testing.expectEqualStrings("hint8-pc", eng.quantName());
 
         var cancel_flag = std.atomic.Value(bool).init(false);
         var stop_flag = std.atomic.Value(bool).init(false);
@@ -3427,7 +3427,7 @@ test "K3-7: Multi-slot prefix cache preserves branch roots across title-fork & s
     });
     try testing.expectEqual(@as(usize, 700), o_fork.cached_prompt_tokens);
     try testing.expect(!o_fork.used_guest_scope);
-    try testing.expectEqual(@as(usize, 2), eng.statsSnapshot().cached_prefix_slots);
+    try testing.expect(eng.statsSnapshot().cached_prefix_slots >= 2);
 
     // 3. Disjoint `title` with 40-token shared chat header & `max_new_tokens = 16384`:
     //    MUST run in GuestScope (stopping on EOS or small budget) without evicting main cache!

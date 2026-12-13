@@ -1757,7 +1757,7 @@ kernel void fwht_quantize_i8_pc_f32(
     if (row >= params.m) return;
 
     threadgroup float sg_amax[8];
-    if (params.num_blocks <= 32u) {
+    if (params.num_blocks <= simd_groups * 4u) {
         float v[4][8];
         float local_amax = 0.0f;
         uint nb = 0u;
@@ -1885,10 +1885,65 @@ kernel void silu_mul_fwht_i8_pc_f32(
     if (row >= params.m) return;
 
     threadgroup float sg_amax[8];
-    float v[4][8];
+    if (params.num_blocks <= simd_groups * 4u) {
+        float v[4][8];
+        float local_amax = 0.0f;
+        uint nb = 0u;
+        for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
+            const uint col_base = g * 256u + simd_lane * 8u;
+            const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
+            const float4 g0 = float4(*(device const packed_float4*)(gate + off));
+            const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
+            const float4 u0 = float4(*(device const packed_float4*)(up + off));
+            const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
+            const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
+            const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+            v[nb][0] = s0.x * hadamard_sign_f32(col_base + 0u, params.seed);
+            v[nb][1] = s0.y * hadamard_sign_f32(col_base + 1u, params.seed);
+            v[nb][2] = s0.z * hadamard_sign_f32(col_base + 2u, params.seed);
+            v[nb][3] = s0.w * hadamard_sign_f32(col_base + 3u, params.seed);
+            v[nb][4] = s1.x * hadamard_sign_f32(col_base + 4u, params.seed);
+            v[nb][5] = s1.y * hadamard_sign_f32(col_base + 5u, params.seed);
+            v[nb][6] = s1.z * hadamard_sign_f32(col_base + 6u, params.seed);
+            v[nb][7] = s1.w * hadamard_sign_f32(col_base + 7u, params.seed);
+            fwht256_in_register(v[nb], simd_lane);
+            const float m0 = max(max(fabs(v[nb][0]), fabs(v[nb][1])), max(fabs(v[nb][2]), fabs(v[nb][3])));
+            const float m1 = max(max(fabs(v[nb][4]), fabs(v[nb][5])), max(fabs(v[nb][6]), fabs(v[nb][7])));
+            local_amax = max(local_amax, max(m0, m1));
+        }
+        local_amax = simd_max(local_amax);
+        if (simd_lane == 0u) sg_amax[simd_id] = local_amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float row_amax = 0.0f;
+        for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
+        const float scale = row_amax / 127.0f;
+        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+
+        nb = 0u;
+        for (uint g = simd_id; g < params.num_blocks && nb < 4u; g += simd_groups, ++nb) {
+            const uint col_base = g * 256u + simd_lane * 8u;
+            const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
+            *(device packed_char4*)(out_i8 + off) = packed_char4(
+                static_cast<int8_t>(clamp(rint(v[nb][0] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][1] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][2] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][3] * inv_scale), -127.0f, 127.0f)));
+            *(device packed_char4*)(out_i8 + off + 4u) = packed_char4(
+                static_cast<int8_t>(clamp(rint(v[nb][4] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][5] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][6] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][7] * inv_scale), -127.0f, 127.0f)));
+        }
+        if (simd_id == 0u && simd_lane == 0u) {
+            out_scales[row] = scale;
+        }
+        return;
+    }
+
+    // General 2-pass fallback for K > 8192 (e.g. Qwen3.8 FF = 17408 -> 68 blocks)
     float local_amax = 0.0f;
-    uint nb = 0u;
-    for (uint g = simd_id; g < params.num_blocks && nb < 4u; g += simd_groups, ++nb) {
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
         const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
         const float4 g0 = float4(*(device const packed_float4*)(gate + off));
@@ -1897,17 +1952,19 @@ kernel void silu_mul_fwht_i8_pc_f32(
         const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
         const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
         const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
-        v[nb][0] = s0.x * hadamard_sign_f32(col_base + 0u, params.seed);
-        v[nb][1] = s0.y * hadamard_sign_f32(col_base + 1u, params.seed);
-        v[nb][2] = s0.z * hadamard_sign_f32(col_base + 2u, params.seed);
-        v[nb][3] = s0.w * hadamard_sign_f32(col_base + 3u, params.seed);
-        v[nb][4] = s1.x * hadamard_sign_f32(col_base + 4u, params.seed);
-        v[nb][5] = s1.y * hadamard_sign_f32(col_base + 5u, params.seed);
-        v[nb][6] = s1.z * hadamard_sign_f32(col_base + 6u, params.seed);
-        v[nb][7] = s1.w * hadamard_sign_f32(col_base + 7u, params.seed);
-        fwht256_in_register(v[nb], simd_lane);
-        const float m0 = max(max(fabs(v[nb][0]), fabs(v[nb][1])), max(fabs(v[nb][2]), fabs(v[nb][3])));
-        const float m1 = max(max(fabs(v[nb][4]), fabs(v[nb][5])), max(fabs(v[nb][6]), fabs(v[nb][7])));
+        float v[8] = {
+            s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            s0.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            s0.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            s1.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            s1.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            s1.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            s1.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
+        const float m0 = max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3])));
+        const float m1 = max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7])));
         local_amax = max(local_amax, max(m0, m1));
     }
     local_amax = simd_max(local_amax);
@@ -1919,20 +1976,36 @@ kernel void silu_mul_fwht_i8_pc_f32(
     const float scale = row_amax / 127.0f;
     const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
 
-    nb = 0u;
-    for (uint g = simd_id; g < params.num_blocks && nb < 4u; g += simd_groups, ++nb) {
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
         const uint col_base = g * 256u + simd_lane * 8u;
         const size_t off = (size_t)row * (size_t)params.k + (size_t)col_base;
+        const float4 g0 = float4(*(device const packed_float4*)(gate + off));
+        const float4 g1 = float4(*(device const packed_float4*)(gate + off + 4u));
+        const float4 u0 = float4(*(device const packed_float4*)(up + off));
+        const float4 u1 = float4(*(device const packed_float4*)(up + off + 4u));
+        const float4 s0 = precise::divide(g0, 1.0f + exp(-g0)) * u0;
+        const float4 s1 = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+        float v[8] = {
+            s0.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            s0.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            s0.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            s0.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            s1.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            s1.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            s1.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            s1.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
         *(device packed_char4*)(out_i8 + off) = packed_char4(
-            static_cast<int8_t>(clamp(rint(v[nb][0] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[nb][1] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[nb][2] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[nb][3] * inv_scale), -127.0f, 127.0f)));
+            static_cast<int8_t>(clamp(rint(v[0] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[1] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[2] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[3] * inv_scale), -127.0f, 127.0f)));
         *(device packed_char4*)(out_i8 + off + 4u) = packed_char4(
-            static_cast<int8_t>(clamp(rint(v[nb][4] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[nb][5] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[nb][6] * inv_scale), -127.0f, 127.0f)),
-            static_cast<int8_t>(clamp(rint(v[nb][7] * inv_scale), -127.0f, 127.0f)));
+            static_cast<int8_t>(clamp(rint(v[4] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[5] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[6] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[7] * inv_scale), -127.0f, 127.0f)));
     }
     if (simd_id == 0u && simd_lane == 0u) {
         out_scales[row] = scale;
@@ -2132,6 +2205,339 @@ kernel void residual_add_rmsnorm_fwht_i8_b256_f32(
         fwht256_in_register(v, simd_lane);
         quantize_store_i8_b256(v, dst_row + col_base, out_scales, g, row, params.m, simd_lane);
     }
+}
+
+// Per-row fused RMSNorm(x, w, eps) -> signed 256-pt FWHT -> symmetric INT8 + scalar out_scales[M] (HINT8-PC).
+kernel void rmsnorm_fwht_quantize_i8_pc_f32(
+    device const float* x [[buffer(0)]],
+    device const float* norm_w [[buffer(1)]],
+    device int8_t* out_i8 [[buffer(2)]],
+    device float* out_scales [[buffer(3)]],
+    constant RmsNormFwhtParams& params [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint row = tg_id;
+    if (row >= params.m) return;
+
+    threadgroup float sg_partials[32];
+    threadgroup float sg_amax[32];
+    const size_t row_off = (size_t)row * (size_t)params.k;
+    device const float* x_row = x + row_off;
+    device int8_t* dst_row = out_i8 + row_off;
+
+    float sum_sq = 0.0f;
+    const uint k_vec4 = params.k >> 2;
+    device const float4* x4 = reinterpret_cast<device const float4*>(x_row);
+    for (uint i = tid; i < k_vec4; i += tg_size) {
+        const float4 xv = x4[i];
+        sum_sq += dot(xv, xv);
+    }
+    const float sg_sum = simd_sum(sum_sq);
+    if (simd_lane == 0u) sg_partials[simd_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float lane_val = (simd_lane < simd_groups) ? sg_partials[simd_lane] : 0.0f;
+        const float total_sq = simd_sum(lane_val);
+        if (simd_lane == 0u) {
+            const float mean_sq = precise::divide(total_sq, float(params.k));
+            sg_partials[0] = precise::divide(1.0f, sqrt(mean_sq + params.eps));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_rms = sg_partials[0];
+    if (params.num_blocks <= simd_groups * 4u) {
+        float v[4][8];
+        float local_amax = 0.0f;
+        uint nb = 0u;
+        for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
+            const uint col_base = g * 256u + simd_lane * 8u;
+            const float4 xa = float4(*(device const packed_float4*)(x_row + col_base));
+            const float4 xb = float4(*(device const packed_float4*)(x_row + col_base + 4u));
+            const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+            const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+            const float4 na = xa * inv_rms * wa;
+            const float4 nbv = xb * inv_rms * wb;
+            v[nb][0] = na.x * hadamard_sign_f32(col_base + 0u, params.seed);
+            v[nb][1] = na.y * hadamard_sign_f32(col_base + 1u, params.seed);
+            v[nb][2] = na.z * hadamard_sign_f32(col_base + 2u, params.seed);
+            v[nb][3] = na.w * hadamard_sign_f32(col_base + 3u, params.seed);
+            v[nb][4] = nbv.x * hadamard_sign_f32(col_base + 4u, params.seed);
+            v[nb][5] = nbv.y * hadamard_sign_f32(col_base + 5u, params.seed);
+            v[nb][6] = nbv.z * hadamard_sign_f32(col_base + 6u, params.seed);
+            v[nb][7] = nbv.w * hadamard_sign_f32(col_base + 7u, params.seed);
+            fwht256_in_register(v[nb], simd_lane);
+            const float m0 = max(max(fabs(v[nb][0]), fabs(v[nb][1])), max(fabs(v[nb][2]), fabs(v[nb][3])));
+            const float m1 = max(max(fabs(v[nb][4]), fabs(v[nb][5])), max(fabs(v[nb][6]), fabs(v[nb][7])));
+            local_amax = max(local_amax, max(m0, m1));
+        }
+        local_amax = simd_max(local_amax);
+        if (simd_lane == 0u) sg_amax[simd_id] = local_amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float row_amax = 0.0f;
+        for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
+        const float scale = row_amax / 127.0f;
+        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+
+        nb = 0u;
+        for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
+            const uint col_base = g * 256u + simd_lane * 8u;
+            *(device packed_char4*)(dst_row + col_base) = packed_char4(
+                static_cast<int8_t>(clamp(rint(v[nb][0] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][1] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][2] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][3] * inv_scale), -127.0f, 127.0f)));
+            *(device packed_char4*)(dst_row + col_base + 4u) = packed_char4(
+                static_cast<int8_t>(clamp(rint(v[nb][4] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][5] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][6] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][7] * inv_scale), -127.0f, 127.0f)));
+        }
+        if (simd_id == 0u && simd_lane == 0u) out_scales[row] = scale;
+        return;
+    }
+
+    float local_amax = 0.0f;
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const float4 xa = float4(*(device const packed_float4*)(x_row + col_base));
+        const float4 xb = float4(*(device const packed_float4*)(x_row + col_base + 4u));
+        const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+        const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+        const float4 na = xa * inv_rms * wa;
+        const float4 nbv = xb * inv_rms * wb;
+        float v[8] = {
+            na.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            na.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            na.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            na.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            nbv.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            nbv.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            nbv.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            nbv.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
+        const float m0 = max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3])));
+        const float m1 = max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7])));
+        local_amax = max(local_amax, max(m0, m1));
+    }
+    local_amax = simd_max(local_amax);
+    if (simd_lane == 0u) sg_amax[simd_id] = local_amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_amax = 0.0f;
+    for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
+    const float scale = row_amax / 127.0f;
+    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const float4 xa = float4(*(device const packed_float4*)(x_row + col_base));
+        const float4 xb = float4(*(device const packed_float4*)(x_row + col_base + 4u));
+        const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+        const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+        const float4 na = xa * inv_rms * wa;
+        const float4 nbv = xb * inv_rms * wb;
+        float v[8] = {
+            na.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            na.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            na.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            na.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            nbv.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            nbv.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            nbv.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            nbv.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
+        *(device packed_char4*)(dst_row + col_base) = packed_char4(
+            static_cast<int8_t>(clamp(rint(v[0] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[1] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[2] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[3] * inv_scale), -127.0f, 127.0f)));
+        *(device packed_char4*)(dst_row + col_base + 4u) = packed_char4(
+            static_cast<int8_t>(clamp(rint(v[4] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[5] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[6] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[7] * inv_scale), -127.0f, 127.0f)));
+    }
+    if (simd_id == 0u && simd_lane == 0u) out_scales[row] = scale;
+}
+
+// Per-row fused Residual-Add (res = a + b) + RMSNorm + signed 256-pt FWHT + INT8 quantize (HINT8-PC).
+kernel void residual_add_rmsnorm_fwht_i8_pc_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* norm_w [[buffer(2)]],
+    device float* residual_out [[buffer(3)]],
+    device int8_t* out_i8 [[buffer(4)]],
+    device float* out_scales [[buffer(5)]],
+    constant RmsNormFwhtParams& params [[buffer(6)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint row = tg_id;
+    if (row >= params.m) return;
+
+    threadgroup float sg_partials[32];
+    threadgroup float sg_amax[32];
+    const size_t row_off = (size_t)row * (size_t)params.k;
+    device const float* a_row = a + row_off;
+    device const float* b_row = b + row_off;
+    device float* res_row = residual_out + row_off;
+    device int8_t* dst_row = out_i8 + row_off;
+
+    float sum_sq = 0.0f;
+    const uint k_vec4 = params.k >> 2;
+    device const float4* a4 = reinterpret_cast<device const float4*>(a_row);
+    device const float4* b4 = reinterpret_cast<device const float4*>(b_row);
+    device float4* r4 = reinterpret_cast<device float4*>(res_row);
+    for (uint i = tid; i < k_vec4; i += tg_size) {
+        const float4 hv = a4[i] + b4[i];
+        r4[i] = hv;
+        sum_sq += dot(hv, hv);
+    }
+    const float sg_sum = simd_sum(sum_sq);
+    if (simd_lane == 0u) sg_partials[simd_id] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        const float lane_val = (simd_lane < simd_groups) ? sg_partials[simd_lane] : 0.0f;
+        const float total_sq = simd_sum(lane_val);
+        if (simd_lane == 0u) {
+            const float mean_sq = precise::divide(total_sq, float(params.k));
+            sg_partials[0] = precise::divide(1.0f, sqrt(mean_sq + params.eps));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    const float inv_rms = sg_partials[0];
+    if (params.num_blocks <= simd_groups * 4u) {
+        float v[4][8];
+        float local_amax = 0.0f;
+        uint nb = 0u;
+        for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
+            const uint col_base = g * 256u + simd_lane * 8u;
+            const float4 xa = float4(*(device const packed_float4*)(res_row + col_base));
+            const float4 xb = float4(*(device const packed_float4*)(res_row + col_base + 4u));
+            const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+            const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+            const float4 na = xa * inv_rms * wa;
+            const float4 nbv = xb * inv_rms * wb;
+            v[nb][0] = na.x * hadamard_sign_f32(col_base + 0u, params.seed);
+            v[nb][1] = na.y * hadamard_sign_f32(col_base + 1u, params.seed);
+            v[nb][2] = na.z * hadamard_sign_f32(col_base + 2u, params.seed);
+            v[nb][3] = na.w * hadamard_sign_f32(col_base + 3u, params.seed);
+            v[nb][4] = nbv.x * hadamard_sign_f32(col_base + 4u, params.seed);
+            v[nb][5] = nbv.y * hadamard_sign_f32(col_base + 5u, params.seed);
+            v[nb][6] = nbv.z * hadamard_sign_f32(col_base + 6u, params.seed);
+            v[nb][7] = nbv.w * hadamard_sign_f32(col_base + 7u, params.seed);
+            fwht256_in_register(v[nb], simd_lane);
+            const float m0 = max(max(fabs(v[nb][0]), fabs(v[nb][1])), max(fabs(v[nb][2]), fabs(v[nb][3])));
+            const float m1 = max(max(fabs(v[nb][4]), fabs(v[nb][5])), max(fabs(v[nb][6]), fabs(v[nb][7])));
+            local_amax = max(local_amax, max(m0, m1));
+        }
+        local_amax = simd_max(local_amax);
+        if (simd_lane == 0u) sg_amax[simd_id] = local_amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float row_amax = 0.0f;
+        for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
+        const float scale = row_amax / 127.0f;
+        const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+
+        nb = 0u;
+        for (uint g = simd_id; g < params.num_blocks; g += simd_groups, ++nb) {
+            const uint col_base = g * 256u + simd_lane * 8u;
+            *(device packed_char4*)(dst_row + col_base) = packed_char4(
+                static_cast<int8_t>(clamp(rint(v[nb][0] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][1] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][2] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][3] * inv_scale), -127.0f, 127.0f)));
+            *(device packed_char4*)(dst_row + col_base + 4u) = packed_char4(
+                static_cast<int8_t>(clamp(rint(v[nb][4] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][5] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][6] * inv_scale), -127.0f, 127.0f)),
+                static_cast<int8_t>(clamp(rint(v[nb][7] * inv_scale), -127.0f, 127.0f)));
+        }
+        if (simd_id == 0u && simd_lane == 0u) out_scales[row] = scale;
+        return;
+    }
+
+    float local_amax = 0.0f;
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const float4 xa = float4(*(device const packed_float4*)(res_row + col_base));
+        const float4 xb = float4(*(device const packed_float4*)(res_row + col_base + 4u));
+        const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+        const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+        const float4 na = xa * inv_rms * wa;
+        const float4 nbv = xb * inv_rms * wb;
+        float v[8] = {
+            na.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            na.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            na.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            na.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            nbv.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            nbv.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            nbv.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            nbv.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
+        const float m0 = max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3])));
+        const float m1 = max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7])));
+        local_amax = max(local_amax, max(m0, m1));
+    }
+    local_amax = simd_max(local_amax);
+    if (simd_lane == 0u) sg_amax[simd_id] = local_amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_amax = 0.0f;
+    for (uint s = 0u; s < simd_groups; ++s) row_amax = max(row_amax, sg_amax[s]);
+    const float scale = row_amax / 127.0f;
+    const float inv_scale = (row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+
+    for (uint g = simd_id; g < params.num_blocks; g += simd_groups) {
+        const uint col_base = g * 256u + simd_lane * 8u;
+        const float4 xa = float4(*(device const packed_float4*)(res_row + col_base));
+        const float4 xb = float4(*(device const packed_float4*)(res_row + col_base + 4u));
+        const float4 wa = float4(*(device const packed_float4*)(norm_w + col_base));
+        const float4 wb = float4(*(device const packed_float4*)(norm_w + col_base + 4u));
+        const float4 na = xa * inv_rms * wa;
+        const float4 nbv = xb * inv_rms * wb;
+        float v[8] = {
+            na.x * hadamard_sign_f32(col_base + 0u, params.seed),
+            na.y * hadamard_sign_f32(col_base + 1u, params.seed),
+            na.z * hadamard_sign_f32(col_base + 2u, params.seed),
+            na.w * hadamard_sign_f32(col_base + 3u, params.seed),
+            nbv.x * hadamard_sign_f32(col_base + 4u, params.seed),
+            nbv.y * hadamard_sign_f32(col_base + 5u, params.seed),
+            nbv.z * hadamard_sign_f32(col_base + 6u, params.seed),
+            nbv.w * hadamard_sign_f32(col_base + 7u, params.seed),
+        };
+        fwht256_in_register(v, simd_lane);
+        *(device packed_char4*)(dst_row + col_base) = packed_char4(
+            static_cast<int8_t>(clamp(rint(v[0] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[1] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[2] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[3] * inv_scale), -127.0f, 127.0f)));
+        *(device packed_char4*)(dst_row + col_base + 4u) = packed_char4(
+            static_cast<int8_t>(clamp(rint(v[4] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[5] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[6] * inv_scale), -127.0f, 127.0f)),
+            static_cast<int8_t>(clamp(rint(v[7] * inv_scale), -127.0f, 127.0f)));
+    }
+    if (simd_id == 0u && simd_lane == 0u) out_scales[row] = scale;
 }
 
 // ---------------------------------------------------------------------------
@@ -2747,6 +3153,237 @@ kernel void gemv_hint8_pc_prerotated_stacked_small_m_f32(
     H8PC_SSM_WR(m_cnt > 4u, 4u, a4); H8PC_SSM_WR(m_cnt > 5u, 5u, a5);
     H8PC_SSM_WR(m_cnt > 6u, 6u, a6); H8PC_SSM_WR(m_cnt > 7u, 7u, a7);
 #undef H8PC_SSM_WR
+}
+
+kernel void gemv_hint8_pc_prerotated_add_residual_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const char* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* residual [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m = tg_id.y;
+    if (n0 >= params.n || m >= params.m) return;
+
+    const bool has_n1 = (n1 < params.n);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    dot_hint8_pc_prerotated_2rows(
+        x_rot + (size_t)m * (size_t)params.k,
+        w_i8 + (size_t)n0 * (size_t)params.k,
+        has_n1 ? (w_i8 + (size_t)n1 * (size_t)params.k) : (w_i8 + (size_t)n0 * (size_t)params.k),
+        has_n1,
+        params.num_blocks,
+        simd_lane,
+        acc0,
+        acc1);
+
+    const size_t row_off = (size_t)m * (size_t)params.n;
+    float total0 = simd_reduce_sum_xor(acc0) * w_scales[n0];
+    if (simd_lane == 0u) {
+        if (params.has_bias != 0u) total0 += bias[n0];
+        out[row_off + (size_t)n0] = residual[row_off + (size_t)n0] + total0;
+    }
+    if (has_n1) {
+        float total1 = simd_reduce_sum_xor(acc1) * w_scales[n1];
+        if (simd_lane == 0u) {
+            if (params.has_bias != 0u) total1 += bias[n1];
+            out[row_off + (size_t)n1] = residual[row_off + (size_t)n1] + total1;
+        }
+    }
+}
+
+kernel void gemv_hint8_pc_prerotated_add_residual_small_m_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const char* w_i8 [[buffer(1)]],
+    device const float* w_scales [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    device const float* residual [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = tg_id.x * simd_groups + simd_id;
+    const uint m_base = tg_id.y * 8u;
+    if (n0 >= params.n || m_base >= params.m) return;
+    const uint m_cnt = min(8u, params.m - m_base);
+    const uint lane_in_blk = simd_lane & 15u;
+    const uint blk_half = simd_lane >> 4;
+    device const uint4* w0_u4 = reinterpret_cast<device const uint4*>(w_i8 + (size_t)n0 * (size_t)params.k);
+    const size_t k_f4 = (size_t)(params.k >> 2);
+    device const float4* x4_base = reinterpret_cast<device const float4*>(x_rot + (size_t)m_base * (size_t)params.k);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint g = 0u; g < params.num_blocks; g += 2u) {
+        const uint bg = g + blk_half;
+        if (bg < params.num_blocks) {
+            const uint4 wv = w0_u4[(bg << 4) + lane_in_blk];
+            const uint x_off = (bg << 6) + (lane_in_blk << 2);
+#define H8PC_AR(COND, MI, AV) \
+            if (COND) { \
+                device const float4* xm = x4_base + (size_t)(MI) * k_f4 + x_off; \
+                AV += dot_f32x16_u4(xm[0], xm[1], xm[2], xm[3], wv); \
+            }
+            H8PC_AR(true,      0u, a0); H8PC_AR(m_cnt > 1u, 1u, a1);
+            H8PC_AR(m_cnt > 2u, 2u, a2); H8PC_AR(m_cnt > 3u, 3u, a3);
+            H8PC_AR(m_cnt > 4u, 4u, a4); H8PC_AR(m_cnt > 5u, 5u, a5);
+            H8PC_AR(m_cnt > 6u, 6u, a6); H8PC_AR(m_cnt > 7u, 7u, a7);
+#undef H8PC_AR
+        }
+    }
+    const float sc = w_scales[n0];
+    const float bv = (params.has_bias != 0u) ? bias[n0] : 0.0f;
+    const size_t n_u = (size_t)params.n;
+#define H8PC_AR_WR(COND, MI, AV) \
+    if (COND) { \
+        const float v = simd_reduce_sum_xor(AV) * sc + bv; \
+        if (simd_lane == 0u) { \
+            const size_t idx = (size_t)(m_base + (MI)) * n_u + (size_t)n0; \
+            out[idx] = residual[idx] + v; \
+        } \
+    }
+    H8PC_AR_WR(true,      0u, a0); H8PC_AR_WR(m_cnt > 1u, 1u, a1);
+    H8PC_AR_WR(m_cnt > 2u, 2u, a2); H8PC_AR_WR(m_cnt > 3u, 3u, a3);
+    H8PC_AR_WR(m_cnt > 4u, 4u, a4); H8PC_AR_WR(m_cnt > 5u, 5u, a5);
+    H8PC_AR_WR(m_cnt > 6u, 6u, a6); H8PC_AR_WR(m_cnt > 7u, 7u, a7);
+#undef H8PC_AR_WR
+}
+
+kernel void gemv_hint8_pc_prerotated_swiglu_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const char* w_gate [[buffer(1)]],
+    device const float* s_gate [[buffer(2)]],
+    device const char* w_up [[buffer(3)]],
+    device const float* s_up [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = (tg_id.x * simd_groups + simd_id) * 2u;
+    const uint n1 = n0 + 1u;
+    const uint m = tg_id.y;
+    if (n0 >= params.n || m >= params.m) return;
+
+    const bool has_n1 = (n1 < params.n);
+    const uint lane_in_blk = simd_lane & 15u;
+    const uint blk_half = simd_lane >> 4;
+    const size_t k_stride = (size_t)params.k;
+
+    device const float4* x4 = reinterpret_cast<device const float4*>(x_rot + (size_t)m * k_stride);
+    device const uint4* wg0_u4 = reinterpret_cast<device const uint4*>(w_gate + (size_t)n0 * k_stride);
+    device const uint4* wu0_u4 = reinterpret_cast<device const uint4*>(w_up + (size_t)n0 * k_stride);
+    device const uint4* wg1_u4 = reinterpret_cast<device const uint4*>(has_n1 ? (w_gate + (size_t)n1 * k_stride) : (w_gate + (size_t)n0 * k_stride));
+    device const uint4* wu1_u4 = reinterpret_cast<device const uint4*>(has_n1 ? (w_up + (size_t)n1 * k_stride) : (w_up + (size_t)n0 * k_stride));
+
+    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+    for (uint g = 0u; g < params.num_blocks; g += 2u) {
+        const uint bg = g + blk_half;
+        if (bg < params.num_blocks) {
+            const uint x_off = (bg << 6) + (lane_in_blk << 2);
+            const float4 xv0 = x4[x_off + 0u];
+            const float4 xv1 = x4[x_off + 1u];
+            const float4 xv2 = x4[x_off + 2u];
+            const float4 xv3 = x4[x_off + 3u];
+            const uint w_idx = (bg << 4) + lane_in_blk;
+            ag0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wg0_u4[w_idx]);
+            au0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wu0_u4[w_idx]);
+            if (has_n1) {
+                ag1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wg1_u4[w_idx]);
+                au1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wu1_u4[w_idx]);
+            }
+        }
+    }
+
+    const float g0 = simd_reduce_sum_xor(ag0) * s_gate[n0];
+    const float u0 = simd_reduce_sum_xor(au0) * s_up[n0];
+    if (simd_lane == 0u) {
+        out[(size_t)m * (size_t)params.n + (size_t)n0] = precise::divide(g0, 1.0f + exp(-g0)) * u0;
+    }
+    if (has_n1) {
+        const float g1 = simd_reduce_sum_xor(ag1) * s_gate[n1];
+        const float u1 = simd_reduce_sum_xor(au1) * s_up[n1];
+        if (simd_lane == 0u) {
+            out[(size_t)m * (size_t)params.n + (size_t)n1] = precise::divide(g1, 1.0f + exp(-g1)) * u1;
+        }
+    }
+}
+
+kernel void gemv_hint8_pc_prerotated_swiglu_small_m_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const char* w_gate [[buffer(1)]],
+    device const float* s_gate [[buffer(2)]],
+    device const char* w_up [[buffer(3)]],
+    device const float* s_up [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_groups [[simdgroups_per_threadgroup]]
+) {
+    const uint n0 = tg_id.x * simd_groups + simd_id;
+    const uint m_base = tg_id.y * 8u;
+    if (n0 >= params.n || m_base >= params.m) return;
+    const uint m_cnt = min(8u, params.m - m_base);
+    const uint lane_in_blk = simd_lane & 15u;
+    const uint blk_half = simd_lane >> 4;
+    const size_t k_f4 = (size_t)(params.k >> 2);
+    device const uint4* wg_u4 = reinterpret_cast<device const uint4*>(w_gate + (size_t)n0 * (size_t)params.k);
+    device const uint4* wu_u4 = reinterpret_cast<device const uint4*>(w_up + (size_t)n0 * (size_t)params.k);
+    device const float4* x4_base = reinterpret_cast<device const float4*>(x_rot + (size_t)m_base * (size_t)params.k);
+
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+    float au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+    for (uint g = 0u; g < params.num_blocks; g += 2u) {
+        const uint bg = g + blk_half;
+        if (bg < params.num_blocks) {
+            const uint w_idx = (bg << 4) + lane_in_blk;
+            const uint4 wgv = wg_u4[w_idx];
+            const uint4 wuv = wu_u4[w_idx];
+            const uint x_off = (bg << 6) + (lane_in_blk << 2);
+#define H8PC_SG(COND, MI, AG, AU) \
+            if (COND) { \
+                device const float4* xm = x4_base + (size_t)(MI) * k_f4 + x_off; \
+                AG += dot_f32x16_u4(xm[0], xm[1], xm[2], xm[3], wgv); \
+                AU += dot_f32x16_u4(xm[0], xm[1], xm[2], xm[3], wuv); \
+            }
+            H8PC_SG(true,      0u, ag0, au0); H8PC_SG(m_cnt > 1u, 1u, ag1, au1);
+            H8PC_SG(m_cnt > 2u, 2u, ag2, au2); H8PC_SG(m_cnt > 3u, 3u, ag3, au3);
+            H8PC_SG(m_cnt > 4u, 4u, ag4, au4); H8PC_SG(m_cnt > 5u, 5u, ag5, au5);
+            H8PC_SG(m_cnt > 6u, 6u, ag6, au6); H8PC_SG(m_cnt > 7u, 7u, ag7, au7);
+#undef H8PC_SG
+        }
+    }
+    const float sg = s_gate[n0];
+    const float su = s_up[n0];
+    const size_t n_u = (size_t)params.n;
+#define H8PC_SG_WR(COND, MI, AG, AU) \
+    if (COND) { \
+        const float gv = simd_reduce_sum_xor(AG) * sg; \
+        const float uv = simd_reduce_sum_xor(AU) * su; \
+        if (simd_lane == 0u) out[(size_t)(m_base + (MI)) * n_u + (size_t)n0] = precise::divide(gv, 1.0f + exp(-gv)) * uv; \
+    }
+    H8PC_SG_WR(true,      0u, ag0, au0); H8PC_SG_WR(m_cnt > 1u, 1u, ag1, au1);
+    H8PC_SG_WR(m_cnt > 2u, 2u, ag2, au2); H8PC_SG_WR(m_cnt > 3u, 3u, ag3, au3);
+    H8PC_SG_WR(m_cnt > 4u, 4u, ag4, au4); H8PC_SG_WR(m_cnt > 5u, 5u, ag5, au5);
+    H8PC_SG_WR(m_cnt > 6u, 6u, ag6, au6); H8PC_SG_WR(m_cnt > 7u, 7u, ag7, au7);
+#undef H8PC_SG_WR
 }
 
 // ---------------------------------------------------------------------------
@@ -5654,18 +6291,21 @@ kernel void matmul_i8_w8a8_nax_pc_layouts_stacked4_f32(
 // HINT8-PC Narrow Split-K (`M = 2..63`, `16x32` 8-SG Split-K):
 // Pure `int32_t` Split-K accumulation (`mode::multiply` + `mode::multiply_accumulate`),
 // ZERO K-loop dequant, ZERO `simd_shuffle`s, single epilogue `x_scales[gm] * w_scales[gn]`!
-kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_f32(
-    device const int8_t* x_i8 [[buffer(0)]],
-    device const float* x_scales [[buffer(1)]],
-    device const int8_t* w_i8 [[buffer(2)]],
-    device const float* w_scales [[buffer(3)]],
-    device const float* bias [[buffer(4)]],
-    device float* out [[buffer(5)]],
-    constant LinearW8A8Params& params [[buffer(6)]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]]
+template <bool ADD_RESIDUAL>
+static inline void matmul_i8_w8a8_nax_pc_narrow_16x32_impl(
+    device const int8_t* x_i8,
+    device const float* x_scales,
+    device const int8_t* w_i8,
+    device const float* w_scales,
+    device const float* bias,
+    device const float* residual,
+    device float* out,
+    constant LinearW8A8Params& params,
+    threadgroup int32_t* tg_partials,
+    uint2 tg_id,
+    uint tid,
+    uint simd_lane,
+    uint simd_id
 ) {
     constexpr int TILE_M = 16;
     constexpr int TILE_N = 32;
@@ -5683,7 +6323,6 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_f32(
     const bool x_padded_flag = (params.has_bias & 2u) != 0u;
     const int M_eff = x_padded_flag ? ((M + 15) & ~15) : M;
 
-    threadgroup int32_t tg_partials[8u * TILE_ELEMS];
     threadgroup int32_t* sg_dst = tg_partials + simd_id * TILE_ELEMS;
 
     if (simd_id < params.num_blocks) {
@@ -5768,10 +6407,49 @@ kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_f32(
                                     (tg_partials[2u * TILE_ELEMS + off] + tg_partials[3u * TILE_ELEMS + off]);
                 const int32_t s47 = (tg_partials[4u * TILE_ELEMS + off] + tg_partials[5u * TILE_ELEMS + off]) +
                                     (tg_partials[6u * TILE_ELEMS + off] + tg_partials[7u * TILE_ELEMS + off]);
-                out[(size_t)gm * (size_t)params.n + (size_t)gn] = float(s03 + s47) * (x_scales[gm] * ws) + b;
+                const size_t out_idx = (size_t)gm * (size_t)params.n + (size_t)gn;
+                const float val = float(s03 + s47) * (x_scales[gm] * ws) + b;
+                out[out_idx] = ADD_RESIDUAL ? (residual[out_idx] + val) : val;
             }
         }
     }
+}
+
+kernel void matmul_i8_w8a8_nax_pc_narrow_16x32_f32(
+    device const int8_t* x_i8 [[buffer(0)]],
+    device const float* x_scales [[buffer(1)]],
+    device const int8_t* w_i8 [[buffer(2)]],
+    device const float* w_scales [[buffer(3)]],
+    device const float* bias [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant LinearW8A8Params& params [[buffer(6)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup int32_t tg_partials[8u * 16u * 32u];
+    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<false>(
+        x_i8, x_scales, w_i8, w_scales, bias, out, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
+}
+
+kernel void matmul_i8_w8a8_nax_pc_narrow_add_residual_f32(
+    device const int8_t* x_i8 [[buffer(0)]],
+    device const float* x_scales [[buffer(1)]],
+    device const int8_t* w_i8 [[buffer(2)]],
+    device const float* w_scales [[buffer(3)]],
+    device const float* bias [[buffer(4)]],
+    device const float* residual [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant LinearW8A8Params& params [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup int32_t tg_partials[8u * 16u * 32u];
+    matmul_i8_w8a8_nax_pc_narrow_16x32_impl<true>(
+        x_i8, x_scales, w_i8, w_scales, bias, residual, out, params, tg_partials, tg_id, tid, simd_lane, simd_id);
 }
 
 kernel void matmul_i8_w8a8_nax_pc_narrow_stacked4_f32(

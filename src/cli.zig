@@ -1715,7 +1715,7 @@ pub fn inspectQwen38Reader(
         hdr.hasVision(),
         hdr.hasDrafter(),
     });
-    try out.print("has_hint8_weights              : {} ({d} hint8_b256 tensors)\n", .{
+    try out.print("has_hint8_weights              : {} ({d} hint8_pc tensors)\n", .{
         hdr.hasHint8Weights(),
         hint8_count,
     });
@@ -1778,7 +1778,72 @@ pub fn inspectQwen38Reader(
     try out.print("validation_status              : VALID\n", .{});
 }
 
+pub fn inspectQwen4File(
+    rf: *const qwen4.Q4RfrtFile,
+    source_label: []const u8,
+    out: *Io.Writer,
+) !void {
+    const hdr = &rf.header;
+    const cfg = &hdr.config;
+    var num_gdn: usize = 0;
+    var num_full: usize = 0;
+    for (cfg.layer_types) |lt| {
+        switch (lt) {
+            .linear_attention => num_gdn += 1,
+            .full_attention => num_full += 1,
+        }
+    }
+    var gpu_bytes: u64 = 0;
+    var mmap_bytes: u64 = 0;
+    for (rf.entries) |e| {
+        switch (e.residency) {
+            .gpu => gpu_bytes += e.byte_len,
+            .host_mmap => mmap_bytes += e.byte_len,
+        }
+    }
+
+    try out.print("=== Refract RFRT v{d} Checkpoint Inspection ===\n", .{qwen4.rfrt_io.Q4_FORMAT_VERSION});
+    try out.print("source                         : {s}\n", .{source_label});
+    try out.print("file_bytes                     : {d}\n", .{hdr.file_size});
+    try out.print("format                         : RFRT v1 ({s})\n", .{model.ARCH_TAG_QWEN4_MOE});
+    try out.print("arch_tag                       : {s}\n", .{model.ARCH_TAG_QWEN4_MOE});
+    try out.print("flags                          : 0x{x} (hint8_pc={} ple={} vision={} dflash2={} tied={})\n", .{
+        hdr.flags,
+        (hdr.flags & qwen4.rfrt_io.FLAG_Q4_HINT8_PC) != 0,
+        (hdr.flags & qwen4.rfrt_io.FLAG_Q4_HAS_PLE) != 0,
+        (hdr.flags & qwen4.rfrt_io.FLAG_Q4_HAS_VISION) != 0,
+        hdr.hasDFlash2(),
+        (hdr.flags & qwen4.rfrt_io.FLAG_Q4_TIED_EMBEDDINGS) != 0,
+    });
+    try out.print("layers                         : {d}L = {d} GDN + {d} QSA full\n", .{
+        cfg.num_hidden_layers,
+        num_gdn,
+        num_full,
+    });
+    try out.print("hidden_size                    : {d}\n", .{cfg.hidden_size});
+    try out.print("vocab_size                     : {d}\n", .{cfg.vocab_size});
+    try out.print("max_position_embeddings        : {d}\n", .{cfg.max_position_embeddings});
+    try out.print("moe                            : {d} experts, top-{d} (ff={d}, shared={d})\n", .{
+        cfg.num_experts,
+        cfg.num_experts_per_tok,
+        cfg.moe_intermediate_size,
+        cfg.shared_expert_intermediate_size,
+    });
+    try out.print("tensor_count                   : {d} (gpu_bytes={d}, host_mmap_bytes={d})\n", .{
+        hdr.tensor_count,
+        gpu_bytes,
+        mmap_bytes,
+    });
+    try out.print("validation_status              : VALID\n", .{});
+}
+
 pub fn runInspect(allocator: std.mem.Allocator, io: Io, opts: InspectOpts, out: *Io.Writer) !void {
+    if (isQwen4Checkpoint(io, opts.model_path)) {
+        var rf = try qwen4.Q4RfrtFile.open(allocator, Io.Dir.cwd(), io, opts.model_path);
+        defer rf.deinit();
+        try inspectQwen4File(&rf, opts.model_path, out);
+        return;
+    }
     if (isQ38pCheckpoint(io, opts.model_path)) {
         var reader = try qwen38.Q38pReader.open(allocator, io, opts.model_path, true);
         defer reader.deinit();
@@ -3748,7 +3813,7 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
     defer int8_kernels.deinit();
 
     try out.print(
-        "Converting Qwen3.8/Qwen3.5 checkpoint -> canonical RFRT v1 (qwen38-hybrid-photon, hint8_b256):\n  teacher_dir={s}\n  out={s}\n  calib_tokens={d} coarse_layers={d} swa_window={d} embed_f16={} include_vision={} draft_dir={s} gptq={}\n",
+        "Converting Qwen3.8/Qwen3.5 checkpoint -> canonical RFRT v1 (qwen38-hybrid-photon, hint8_pc):\n  teacher_dir={s}\n  out={s}\n  calib_tokens={d} coarse_layers={d} swa_window={d} embed_f16={} include_vision={} draft_dir={s} gptq={}\n",
         .{
             opts.teacher_dir,
             opts.out_path,

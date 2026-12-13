@@ -237,6 +237,7 @@ pub const MetalW8A8HadamardMatrix = struct {
     weights_offset: u64 = 0,
     scales_offset: u64 = 0,
     owns_buffers: bool = true,
+    is_per_channel: bool = false,
 
     pub fn upload(
         device: *Device,
@@ -326,6 +327,7 @@ pub const MetalW8A8HadamardMatrix = struct {
             .weights_offset = self.weights_offset,
             .scales_offset = self.scales_offset,
             .owns_buffers = false,
+            .is_per_channel = self.is_per_channel,
         };
     }
 
@@ -336,9 +338,9 @@ pub const MetalW8A8HadamardMatrix = struct {
             .scales = self.scales,
             .rows = self.rows,
             .cols = self.cols,
-            .scheme = .per_group,
-            .group_size = w8a8_hadamard_block_size,
-            .num_groups_per_row = self.num_blocks,
+            .scheme = if (self.is_per_channel) .per_row else .per_group,
+            .group_size = if (self.is_per_channel) 0 else w8a8_hadamard_block_size,
+            .num_groups_per_row = if (self.is_per_channel) 1 else self.num_blocks,
             .weights_offset = self.weights_offset,
             .scales_offset = self.scales_offset,
             .owns_buffers = false,
@@ -496,7 +498,9 @@ pub const Int8KernelLib = struct {
     silu_mul_fwht_i8_b256_f32: ?Pipeline,
     silu_mul_fwht_i8_pc_f32: ?Pipeline,
     rmsnorm_fwht_quantize_i8_b256_f32: ?Pipeline,
+    rmsnorm_fwht_quantize_i8_pc_f32: ?Pipeline,
     residual_add_rmsnorm_fwht_i8_b256_f32: ?Pipeline,
+    residual_add_rmsnorm_fwht_i8_pc_f32: ?Pipeline,
     gemv_hint8_prerotated_f32: ?Pipeline,
     gemv_hint8_prerotated_add_residual_f32: ?Pipeline,
     gemv_hint8_prerotated_swiglu_f32: ?Pipeline,
@@ -507,6 +511,10 @@ pub const Int8KernelLib = struct {
     gemv_hint8_prerotated_stacked_small_m_f32: ?Pipeline,
     gemv_hint8_pc_prerotated_f32: ?Pipeline,
     gemv_hint8_pc_prerotated_small_m_f32: ?Pipeline,
+    gemv_hint8_pc_prerotated_add_residual_f32: ?Pipeline,
+    gemv_hint8_pc_prerotated_add_residual_small_m_f32: ?Pipeline,
+    gemv_hint8_pc_prerotated_swiglu_f32: ?Pipeline,
+    gemv_hint8_pc_prerotated_swiglu_small_m_f32: ?Pipeline,
     gemv_hint8_pc_prerotated_stacked_f32: ?Pipeline,
     gemv_hint8_pc_prerotated_stacked_small_m_f32: ?Pipeline,
     gemv_hint8_inline_f32: ?Pipeline,
@@ -516,6 +524,7 @@ pub const Int8KernelLib = struct {
     matmul_i8_w8a8_nax_b256_layouts_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_layouts_f32: ?Pipeline,
     matmul_i8_w8a8_nax_pc_narrow_16x32_f32: ?Pipeline,
+    matmul_i8_w8a8_nax_pc_narrow_add_residual_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_16x32_f32: ?Pipeline,
     matmul_i8_w8a8_nax_b256_narrow_add_residual_f32: ?Pipeline,
@@ -606,8 +615,14 @@ pub const Int8KernelLib = struct {
         var rmsnorm_fwht_quantize_i8_b256_f32 = try createOptionalPipeline(&library, "rmsnorm_fwht_quantize_i8_b256_f32");
         errdefer if (rmsnorm_fwht_quantize_i8_b256_f32) |*p| p.deinit();
 
+        var rmsnorm_fwht_quantize_i8_pc_f32 = try createOptionalPipeline(&library, "rmsnorm_fwht_quantize_i8_pc_f32");
+        errdefer if (rmsnorm_fwht_quantize_i8_pc_f32) |*p| p.deinit();
+
         var residual_add_rmsnorm_fwht_i8_b256_f32 = try createOptionalPipeline(&library, "residual_add_rmsnorm_fwht_i8_b256_f32");
         errdefer if (residual_add_rmsnorm_fwht_i8_b256_f32) |*p| p.deinit();
+
+        var residual_add_rmsnorm_fwht_i8_pc_f32 = try createOptionalPipeline(&library, "residual_add_rmsnorm_fwht_i8_pc_f32");
+        errdefer if (residual_add_rmsnorm_fwht_i8_pc_f32) |*p| p.deinit();
 
         var gemv_hint8_prerotated_f32 = try createOptionalPipeline(&library, "gemv_hint8_prerotated_f32");
         errdefer if (gemv_hint8_prerotated_f32) |*p| p.deinit();
@@ -639,6 +654,18 @@ pub const Int8KernelLib = struct {
         var gemv_hint8_pc_prerotated_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_small_m_f32");
         errdefer if (gemv_hint8_pc_prerotated_small_m_f32) |*p| p.deinit();
 
+        var gemv_hint8_pc_prerotated_add_residual_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_add_residual_f32");
+        errdefer if (gemv_hint8_pc_prerotated_add_residual_f32) |*p| p.deinit();
+
+        var gemv_hint8_pc_prerotated_add_residual_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_add_residual_small_m_f32");
+        errdefer if (gemv_hint8_pc_prerotated_add_residual_small_m_f32) |*p| p.deinit();
+
+        var gemv_hint8_pc_prerotated_swiglu_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_swiglu_f32");
+        errdefer if (gemv_hint8_pc_prerotated_swiglu_f32) |*p| p.deinit();
+
+        var gemv_hint8_pc_prerotated_swiglu_small_m_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_swiglu_small_m_f32");
+        errdefer if (gemv_hint8_pc_prerotated_swiglu_small_m_f32) |*p| p.deinit();
+
         var gemv_hint8_pc_prerotated_stacked_f32 = try createOptionalPipeline(&library, "gemv_hint8_pc_prerotated_stacked_f32");
         errdefer if (gemv_hint8_pc_prerotated_stacked_f32) |*p| p.deinit();
 
@@ -665,6 +692,9 @@ pub const Int8KernelLib = struct {
 
         var matmul_i8_w8a8_nax_pc_narrow_16x32_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_pc_narrow_16x32_f32) |*p| p.deinit();
+
+        var matmul_i8_w8a8_nax_pc_narrow_add_residual_f32: ?Pipeline = null;
+        errdefer if (matmul_i8_w8a8_nax_pc_narrow_add_residual_f32) |*p| p.deinit();
 
         var matmul_i8_w8a8_nax_b256_narrow_f32: ?Pipeline = null;
         errdefer if (matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
@@ -702,6 +732,7 @@ pub const Int8KernelLib = struct {
             matmul_i8_w8a8_nax_b256_layouts_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_layouts_f32");
             matmul_i8_w8a8_nax_pc_layouts_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_layouts_f32");
             matmul_i8_w8a8_nax_pc_narrow_16x32_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_16x32_f32");
+            matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_pc_narrow_add_residual_f32");
             matmul_i8_w8a8_nax_b256_narrow_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_f32");
             matmul_i8_w8a8_nax_b256_narrow_16x32_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_16x32_f32");
             matmul_i8_w8a8_nax_b256_narrow_add_residual_f32 = try createOptionalPipeline(&library, "matmul_i8_w8a8_nax_b256_narrow_add_residual_f32");
@@ -736,7 +767,9 @@ pub const Int8KernelLib = struct {
             .silu_mul_fwht_i8_b256_f32 = silu_mul_fwht_i8_b256_f32,
             .silu_mul_fwht_i8_pc_f32 = silu_mul_fwht_i8_pc_f32,
             .rmsnorm_fwht_quantize_i8_b256_f32 = rmsnorm_fwht_quantize_i8_b256_f32,
+            .rmsnorm_fwht_quantize_i8_pc_f32 = rmsnorm_fwht_quantize_i8_pc_f32,
             .residual_add_rmsnorm_fwht_i8_b256_f32 = residual_add_rmsnorm_fwht_i8_b256_f32,
+            .residual_add_rmsnorm_fwht_i8_pc_f32 = residual_add_rmsnorm_fwht_i8_pc_f32,
             .gemv_hint8_prerotated_f32 = gemv_hint8_prerotated_f32,
             .gemv_hint8_prerotated_add_residual_f32 = gemv_hint8_prerotated_add_residual_f32,
             .gemv_hint8_prerotated_swiglu_f32 = gemv_hint8_prerotated_swiglu_f32,
@@ -747,6 +780,10 @@ pub const Int8KernelLib = struct {
             .gemv_hint8_prerotated_stacked_small_m_f32 = gemv_hint8_prerotated_stacked_small_m_f32,
             .gemv_hint8_pc_prerotated_f32 = gemv_hint8_pc_prerotated_f32,
             .gemv_hint8_pc_prerotated_small_m_f32 = gemv_hint8_pc_prerotated_small_m_f32,
+            .gemv_hint8_pc_prerotated_add_residual_f32 = gemv_hint8_pc_prerotated_add_residual_f32,
+            .gemv_hint8_pc_prerotated_add_residual_small_m_f32 = gemv_hint8_pc_prerotated_add_residual_small_m_f32,
+            .gemv_hint8_pc_prerotated_swiglu_f32 = gemv_hint8_pc_prerotated_swiglu_f32,
+            .gemv_hint8_pc_prerotated_swiglu_small_m_f32 = gemv_hint8_pc_prerotated_swiglu_small_m_f32,
             .gemv_hint8_pc_prerotated_stacked_f32 = gemv_hint8_pc_prerotated_stacked_f32,
             .gemv_hint8_pc_prerotated_stacked_small_m_f32 = gemv_hint8_pc_prerotated_stacked_small_m_f32,
             .gemv_hint8_inline_f32 = gemv_hint8_inline_f32,
@@ -756,6 +793,7 @@ pub const Int8KernelLib = struct {
             .matmul_i8_w8a8_nax_b256_layouts_f32 = matmul_i8_w8a8_nax_b256_layouts_f32,
             .matmul_i8_w8a8_nax_pc_layouts_f32 = matmul_i8_w8a8_nax_pc_layouts_f32,
             .matmul_i8_w8a8_nax_pc_narrow_16x32_f32 = matmul_i8_w8a8_nax_pc_narrow_16x32_f32,
+            .matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 = matmul_i8_w8a8_nax_pc_narrow_add_residual_f32,
             .matmul_i8_w8a8_nax_b256_narrow_f32 = matmul_i8_w8a8_nax_b256_narrow_f32,
             .matmul_i8_w8a8_nax_b256_narrow_16x32_f32 = matmul_i8_w8a8_nax_b256_narrow_16x32_f32,
             .matmul_i8_w8a8_nax_b256_narrow_add_residual_f32 = matmul_i8_w8a8_nax_b256_narrow_add_residual_f32,
@@ -779,6 +817,7 @@ pub const Int8KernelLib = struct {
         if (self.matmul_i8_w8a8_nax_b256_narrow_add_residual_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_16x32_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_narrow_f32) |*p| p.deinit();
+        if (self.matmul_i8_w8a8_nax_pc_narrow_add_residual_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_pc_layouts_f32) |*p| p.deinit();
         if (self.matmul_i8_w8a8_nax_b256_layouts_f32) |*p| p.deinit();
@@ -788,6 +827,10 @@ pub const Int8KernelLib = struct {
         if (self.gemv_hint8_inline_f32) |*p| p.deinit();
         if (self.gemv_hint8_pc_prerotated_stacked_small_m_f32) |*p| p.deinit();
         if (self.gemv_hint8_pc_prerotated_stacked_f32) |*p| p.deinit();
+        if (self.gemv_hint8_pc_prerotated_swiglu_small_m_f32) |*p| p.deinit();
+        if (self.gemv_hint8_pc_prerotated_swiglu_f32) |*p| p.deinit();
+        if (self.gemv_hint8_pc_prerotated_add_residual_small_m_f32) |*p| p.deinit();
+        if (self.gemv_hint8_pc_prerotated_add_residual_f32) |*p| p.deinit();
         if (self.gemv_hint8_pc_prerotated_small_m_f32) |*p| p.deinit();
         if (self.gemv_hint8_pc_prerotated_f32) |*p| p.deinit();
         if (self.gemv_hint8_prerotated_stacked_small_m_f32) |*p| p.deinit();
@@ -798,7 +841,9 @@ pub const Int8KernelLib = struct {
         if (self.gemv_hint8_prerotated_swiglu_f32) |*p| p.deinit();
         if (self.gemv_hint8_prerotated_add_residual_f32) |*p| p.deinit();
         if (self.gemv_hint8_prerotated_f32) |*p| p.deinit();
+        if (self.residual_add_rmsnorm_fwht_i8_pc_f32) |*p| p.deinit();
         if (self.residual_add_rmsnorm_fwht_i8_b256_f32) |*p| p.deinit();
+        if (self.rmsnorm_fwht_quantize_i8_pc_f32) |*p| p.deinit();
         if (self.rmsnorm_fwht_quantize_i8_b256_f32) |*p| p.deinit();
         if (self.silu_mul_fwht_i8_pc_f32) |*p| p.deinit();
         if (self.silu_mul_fwht_i8_b256_f32) |*p| p.deinit();
@@ -1561,6 +1606,7 @@ pub const Int8KernelLib = struct {
                 .weights_offset = w.weights_offset,
                 .scales_offset = w.scales_offset,
                 .owns_buffers = false,
+                .is_per_channel = (w.scheme == .per_row),
             };
             return self.encodeMatmulAny(enc, x_f32, x_rot_scratch, x_i8_scratch, x_scales_scratch, &view, bias, out, m);
         }
@@ -1864,6 +1910,42 @@ pub const Int8KernelLib = struct {
         );
     }
 
+    pub fn encodeRmsNormFwhtQuantizeI8Pc(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_f32: BufferSlice,
+        norm_w: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.rmsnorm_fwht_quantize_i8_pc_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ x_f32.binding(0), norm_w.binding(1), out_i8.binding(2), out_scales.binding(3) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 4)},
+        );
+    }
+
     /// Encodes single-dispatch fused `residual_out = a + b` -> `RMSNorm` -> signed 256-pt FWHT -> symmetric INT8.
     pub fn encodeResidualAddRmsNormFwhtI8B256(
         self: *const Int8KernelLib,
@@ -1882,6 +1964,44 @@ pub const Int8KernelLib = struct {
         if (m == 0) return;
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         const pipe = &(self.residual_add_rmsnorm_fwht_i8_b256_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+
+        const num_blocks = k / w8a8_hadamard_block_size;
+        const params = RmsNormFwhtParams{
+            .m = try checkedU32(m),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(num_blocks),
+            .eps = eps,
+            .seed = seed,
+        };
+        const tg_threads: u64 = @min(@as(u64, 256), pipe.max_total_threads_per_threadgroup);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(m), 1, 1 },
+            .{ tg_threads, 1, 1 },
+            &.{ a_f32.binding(0), b_f32.binding(1), norm_w.binding(2), residual_out.binding(3), out_i8.binding(4), out_scales.binding(5) },
+            &.{BytesBinding.fromValue(RmsNormFwhtParams, &params, 6)},
+        );
+    }
+
+    pub fn encodeResidualAddRmsNormFwhtI8Pc(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        a_f32: BufferSlice,
+        b_f32: BufferSlice,
+        norm_w: BufferSlice,
+        residual_out: BufferSlice,
+        out_i8: BufferSlice,
+        out_scales: BufferSlice,
+        m: usize,
+        k: usize,
+        eps: f32,
+        seed: u32,
+    ) MetalError!void {
+        if (m == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const pipe = &(self.residual_add_rmsnorm_fwht_i8_pc_f32 orelse return error.Metal4Unavailable);
         const simd_w: u64 = pipe.thread_execution_width;
         if (simd_w != 32) return error.InvalidThreadgroupSize;
 
@@ -1992,6 +2112,93 @@ pub const Int8KernelLib = struct {
             .{ simd_w * simd_groups, 1, 1 },
             &.{ x_rot.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), out_f32.binding(4) },
             &.{BytesBinding.fromValue(LinearW8A8Params, &params, 5)},
+        );
+    }
+
+    pub fn encodeGemvHint8PcPreRotatedAddResidual(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        residual: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const use_small_m = (m >= 2 and self.gemv_hint8_pc_prerotated_add_residual_small_m_f32 != null);
+        const pipe = if (use_small_m)
+            &self.gemv_hint8_pc_prerotated_add_residual_small_m_f32.?
+        else
+            &(self.gemv_hint8_pc_prerotated_add_residual_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = if (bias != null) 1 else 0,
+            .seed = default_hadamard_seed,
+        };
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = if (use_small_m) simd_groups else simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+        const tg_grid_y: u64 = if (use_small_m) divCeilU64(@intCast(m), 8) else @intCast(m);
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_rot.binding(0), w_i8.binding(1), w_scales.binding(2), bias_slice.binding(3), residual.binding(4), out_f32.binding(5) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 6)},
+        );
+    }
+
+    pub fn encodeGemvHint8PcPreRotatedSwiGlu(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        w_gate: BufferSlice,
+        s_gate: BufferSlice,
+        w_up: BufferSlice,
+        s_up: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        const use_small_m = (m >= 2 and self.gemv_hint8_pc_prerotated_swiglu_small_m_f32 != null);
+        const pipe = if (use_small_m)
+            &self.gemv_hint8_pc_prerotated_swiglu_small_m_f32.?
+        else
+            &(self.gemv_hint8_pc_prerotated_swiglu_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w != 32) return error.InvalidThreadgroupSize;
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = 0,
+            .seed = default_hadamard_seed,
+        };
+        const simd_groups: u64 = 4;
+        const rows_per_tg: u64 = if (use_small_m) simd_groups else simd_groups * 2;
+        const tg_grid_x: u64 = divCeilU64(@intCast(n), rows_per_tg);
+        const tg_grid_y: u64 = if (use_small_m) divCeilU64(@intCast(m), 8) else @intCast(m);
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ tg_grid_x, tg_grid_y, 1 },
+            .{ simd_w * simd_groups, 1, 1 },
+            &.{ x_rot.binding(0), w_gate.binding(1), s_gate.binding(2), w_up.binding(3), s_up.binding(4), out_f32.binding(5) },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 6)},
         );
     }
 
@@ -2577,6 +2784,61 @@ pub const Int8KernelLib = struct {
         );
     }
 
+    pub fn hasW8A8PcNarrowAddResidual(self: *const Int8KernelLib) bool {
+        return self.device_supports_nax and self.matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 != null;
+    }
+
+    pub fn encodeMatmulI8W8A8PcNarrowAddResidual(
+        self: *const Int8KernelLib,
+        enc: *ComputeEncoder,
+        x_i8: BufferSlice,
+        x_scales: BufferSlice,
+        w_i8: BufferSlice,
+        w_scales: BufferSlice,
+        bias: ?BufferSlice,
+        residual: BufferSlice,
+        out_f32: BufferSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) MetalError!void {
+        if (m == 0 or n == 0) return;
+        if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
+        if (!self.device_supports_nax) return error.Metal4Unavailable;
+        const pipe = &(self.matmul_i8_w8a8_nax_pc_narrow_add_residual_f32 orelse return error.Metal4Unavailable);
+        const simd_w: u64 = pipe.thread_execution_width;
+        if (simd_w == 0) return error.InvalidThreadgroupSize;
+
+        const padded_m = std.mem.alignForward(usize, m, 16);
+        const x_avail = if (x_i8.buffer.logical_bytes > x_i8.offset) x_i8.buffer.logical_bytes - x_i8.offset else 0;
+        const x_padded_flag: u32 = if (padded_m > m and x_avail >= padded_m * k) 2 else 0;
+
+        const params = LinearW8A8Params{
+            .m = try checkedU32(m),
+            .n = try checkedU32(n),
+            .k = try checkedU32(k),
+            .num_blocks = try checkedU32(k / w8a8_hadamard_block_size),
+            .has_bias = (if (bias != null) @as(u32, 1) else 0) | x_padded_flag,
+            .seed = default_hadamard_seed,
+        };
+        const bias_slice = bias orelse out_f32;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ divCeilU64(@intCast(n), 32), divCeilU64(@intCast(m), 16), 1 },
+            .{ simd_w * 8, 1, 1 },
+            &.{
+                x_i8.binding(0),
+                x_scales.binding(1),
+                w_i8.binding(2),
+                w_scales.binding(3),
+                bias_slice.binding(4),
+                residual.binding(5),
+                out_f32.binding(6),
+            },
+            &.{BytesBinding.fromValue(LinearW8A8Params, &params, 7)},
+        );
+    }
+
     fn encodeW8A8NaxGrid(
         pipe: *const Pipeline,
         tile_m: u64,
@@ -2974,13 +3236,34 @@ pub const Int8KernelLib = struct {
             if (x_rot_scratch) |xrot| {
                 try self.encodeRotateHint8B256(enc, x_f32, xrot, 1, w.cols, w.seed);
                 enc.memoryBarrier();
-                try self.encodeGemvHint8PreRotated(enc, xrot, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols);
+                if (w.is_per_channel) {
+                    try self.encodeGemvHint8PcPreRotated(enc, xrot, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols);
+                } else {
+                    try self.encodeGemvHint8PreRotated(enc, xrot, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols);
+                }
                 return;
             }
             try self.encodeGemvHint8Inline(enc, x_f32, w.weightsSlice(), w.scalesSlice(), bias, out_f32, 1, w.rows, w.cols, w.seed);
             return;
         }
         if (x_i8_scratch != null and x_scales_scratch != null and self.hasW8A8Nax()) {
+            if (w.is_per_channel) {
+                try self.encodeFwhtQuantizeI8Pc(enc, x_f32, x_i8_scratch.?, x_scales_scratch.?, m, w.cols, w.seed);
+                enc.memoryBarrier();
+                try self.encodeMatmulI8W8A8Pc(
+                    enc,
+                    x_i8_scratch.?,
+                    x_scales_scratch.?,
+                    w.weightsSlice(),
+                    w.scalesSlice(),
+                    bias,
+                    out_f32,
+                    m,
+                    w.rows,
+                    w.cols,
+                );
+                return;
+            }
             try self.encodeFwhtQuantizeI8B256(enc, x_f32, x_i8_scratch.?, x_scales_scratch.?, m, w.cols, w.seed);
             enc.memoryBarrier();
             try self.encodeMatmulI8W8A8HadamardB256(
@@ -3020,6 +3303,23 @@ pub const Int8KernelLib = struct {
         m: usize,
     ) MetalError!void {
         if (m == 0 or w.rows == 0) return;
+        if (w.is_per_channel) {
+            try self.encodeFwhtQuantizeI8Pc(enc, x_f32, x_i8_scratch, x_scales_scratch, m, w.cols, w.seed);
+            enc.memoryBarrier();
+            try self.encodeMatmulI8W8A8Pc(
+                enc,
+                x_i8_scratch,
+                x_scales_scratch,
+                w.weightsSlice(),
+                w.scalesSlice(),
+                bias,
+                out_f32,
+                m,
+                w.rows,
+                w.cols,
+            );
+            return;
+        }
         try self.encodeFwhtQuantizeI8B256(enc, x_f32, x_i8_scratch, x_scales_scratch, m, w.cols, w.seed);
         enc.memoryBarrier();
         try self.encodeMatmulI8W8A8HadamardB256(

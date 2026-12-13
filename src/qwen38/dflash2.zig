@@ -3404,6 +3404,8 @@ pub const DFlash2PrefixCheckpoint = struct {
 pub const DFlash2SessionOptions = struct {
     /// Override KV ring capacity (defaults to `config.sliding_window`, e.g. `2048`).
     ring_cap_override: ?usize = null,
+    /// Override runtime draft block size (`2..MAX_DFLASH2_BLOCK`, defaults to `config.block_size`).
+    block_size_override: ?usize = null,
     /// Maximum context tokens processed per GPU chunk in `ingestTargetContext`.
     max_ctx_chunk: usize = 256,
     /// Allocate full `[B - 1, vocab_size]` logits buffer for `draftStep` with target `lm_head`.
@@ -3421,6 +3423,7 @@ pub const DFlash2MetalSession = struct {
     int8_kernels: ?*const Int8KernelLib,
     dflash2_kernels: *const DFlash2KernelLib,
     weights: *const DFlash2MetalWeights,
+    block_size: usize,
     ring_cap: usize,
     max_ctx_chunk: usize,
     kv_f16: bool,
@@ -3481,17 +3484,18 @@ pub const DFlash2MetalSession = struct {
         const cfg = weights.config;
         try cfg.validate();
 
+        const b = opts.block_size_override orelse cfg.block_size;
+        if (b < 2 or b > MAX_DFLASH2_BLOCK) return error.InvalidBlockSize;
         const ring_cap = opts.ring_cap_override orelse cfg.sliding_window;
-        if (ring_cap < cfg.block_size) return error.InvalidConfig;
-        const max_ctx_chunk: usize = @min(@max(opts.max_ctx_chunk, cfg.block_size), ring_cap);
+        if (ring_cap < b) return error.InvalidConfig;
+        const max_ctx_chunk: usize = @min(@max(opts.max_ctx_chunk, b), ring_cap);
 
-        const b = cfg.block_size;
         const d = cfg.hidden_size;
         const ff = cfg.intermediate_size;
         const q_dim = cfg.qDim();
         const kv_dim = cfg.kvDim();
         const cproj = cfg.convProjOutDim();
-        const dl = cfg.draftLen();
+        const dl = b - 1;
 
         const kv_f16 = opts.kv_f16 orelse (weights.precision != .f32);
         const kv_elem_bytes: usize = if (kv_f16) @sizeOf(u16) else @sizeOf(f32);
@@ -3626,6 +3630,7 @@ pub const DFlash2MetalSession = struct {
             .int8_kernels = int8_kernels,
             .dflash2_kernels = dflash2_kernels,
             .weights = weights,
+            .block_size = b,
             .ring_cap = ring_cap,
             .max_ctx_chunk = max_ctx_chunk,
             .kv_f16 = kv_f16,
@@ -3853,6 +3858,10 @@ pub const DFlash2MetalSession = struct {
         self.undo_count = 0;
     }
 
+    pub fn draftLen(self: *const DFlash2MetalSession) usize {
+        return self.block_size - 1;
+    }
+
     /// Ingests host-side tapped target hidden states `[count, num_taps * D]` into the 5-layer GPU KV ring.
     pub fn ingestTargetContextHost(
         self: *DFlash2MetalSession,
@@ -3864,7 +3873,7 @@ pub const DFlash2MetalSession = struct {
         const cfg = self.weights.config;
         const fc_in = cfg.fcInDim();
         if (tapped_hidden.len != count * fc_in) return error.InvalidShape;
-        if (save_undo and (count > cfg.block_size or count > self.ring_cap)) return error.InvalidBlockSize;
+        if (save_undo and (count > self.block_size or count > self.ring_cap)) return error.InvalidBlockSize;
 
         // When not saving undo and count > ring_cap, earlier tokens would be completely overwritten
         // before the sliding window ends; advance ctx_len directly and ingest only the live tail.
@@ -3898,7 +3907,7 @@ pub const DFlash2MetalSession = struct {
         if (count == 0) return;
         const cfg = self.weights.config;
         if (save_undo) {
-            if (count > cfg.block_size or count > self.ring_cap) return error.InvalidBlockSize;
+            if (count > self.block_size or count > self.ring_cap) return error.InvalidBlockSize;
             if (count > self.max_ctx_chunk) return error.InvalidShape;
             return self.ingestTargetContextGpuChunk(taps_slice, count, true);
         }
@@ -3999,9 +4008,8 @@ pub const DFlash2MetalSession = struct {
             save_undo: bool,
             ctx_len_at_ingest: usize,
         ) DFlash2Error!IngestStepper {
-            const cfg = session.weights.config;
             if (count > session.max_ctx_chunk or count > session.ring_cap) return error.InvalidShape;
-            if (save_undo and (count > cfg.block_size or count > session.ring_cap)) return error.InvalidBlockSize;
+            if (save_undo and (count > session.block_size or count > session.ring_cap)) return error.InvalidBlockSize;
 
             // Use bandwidth-optimal `matvec_i8_per_row_small_m` for M=2..4 (580+ GB/s, zero f16 cast)
             // and NAX FP16 GEMM for M>=5!
@@ -4364,7 +4372,7 @@ pub const DFlash2MetalSession = struct {
         ingest_stepper: ?*IngestStepper,
     ) MetalError!void {
         const cfg = self.weights.config;
-        const b = cfg.block_size;
+        const b = self.block_size;
         const d = cfg.hidden_size;
         const ff = cfg.intermediate_size;
         const n_heads = cfg.num_attention_heads;
@@ -4374,7 +4382,7 @@ pub const DFlash2MetalSession = struct {
         const kv_dim = cfg.kvDim();
         const cproj = cfg.convProjOutDim();
 
-        const dl = @max(@as(usize, 1), @min(eff_dl, cfg.draftLen()));
+        const dl = @max(@as(usize, 1), @min(eff_dl, self.draftLen()));
         const noise_off: u64 = @intCast(d * @sizeOf(f32));
         const use_nax_f16 = self.weights.precision == .i8 and
             b >= Int8KernelLib.nax_f16_min_m and
@@ -4982,9 +4990,9 @@ pub const DFlash2MetalSession = struct {
         ingest_stepper: ?*IngestStepper,
     ) DFlash2Error!void {
         const cfg = self.weights.config;
-        const b = cfg.block_size;
+        const b = self.block_size;
         const d = cfg.hidden_size;
-        const dl = @max(@as(usize, 1), @min(eff_dl, cfg.draftLen()));
+        const dl = @max(@as(usize, 1), @min(eff_dl, self.draftLen()));
 
         // 1. Target embed_tokens lookup [anchor, mask, ..., mask] (concurrent with ingest stage 0/1)
         switch (target_shared.embed_tokens) {
@@ -5212,7 +5220,7 @@ pub const DFlash2MetalSession = struct {
         rng: ?*SplitMix64,
     ) DFlash2Error!DFlash2DraftResult {
         const cfg = self.weights.config;
-        const dl = @max(@as(usize, 1), @min(eff_dl, cfg.draftLen()));
+        const dl = @max(@as(usize, 1), @min(eff_dl, self.draftLen()));
         const topk_ids = (try self.topk_ids_buf.asSliceConst(u32))[0 .. dl * cfg.selector_top_k];
         const topk_vals = (try self.topk_vals_buf.asSliceConst(f32))[0 .. dl * cfg.selector_top_k];
         const sel_h = (try self.sel_h_buf.asSliceConst(f32))[0 .. dl * cfg.selector_rank];
@@ -5248,11 +5256,11 @@ pub const DFlash2MetalSession = struct {
         sampling: ?SamplingConfig,
         rng: ?*SplitMix64,
     ) DFlash2Error!DFlash2DraftResult {
-        return self.draftStepWithLimit(anchor_tok, target_shared, sampling, rng, self.weights.config.draftLen());
+        return self.draftStepWithLimit(anchor_tok, target_shared, sampling, rng, self.draftLen());
     }
 
     /// Like `draftStep`, but limits shared `lm_head` + `TopK` + pairwise path walk to
-    /// `eff_dl = clamp(max_draft_len, 1, B - 1)` rows (keeping full `B = 8` core block context).
+    /// `eff_dl = clamp(max_draft_len, 1, B - 1)` rows (keeping full `B` core block context).
     pub fn draftStepWithLimit(
         self: *DFlash2MetalSession,
         anchor_tok: u32,
@@ -5275,7 +5283,7 @@ pub const DFlash2MetalSession = struct {
         const cfg = self.weights.config;
         if (anchor_tok >= cfg.vocab_size) return error.InvalidTokenId;
         const logits_b = &(self.logits_buf orelse return error.InvalidConfig);
-        const eff_dl = @max(@as(usize, 1), @min(max_draft_len, cfg.draftLen()));
+        const eff_dl = @max(@as(usize, 1), @min(max_draft_len, self.draftLen()));
 
         const tok_slice = try self.tok_buf.asSliceMut(u32);
         tok_slice[0] = anchor_tok;
@@ -5316,7 +5324,7 @@ pub const DFlash2MetalSession = struct {
             target_shared,
             sampling,
             rng,
-            self.weights.config.draftLen(),
+            self.draftLen(),
         );
     }
 
@@ -5333,7 +5341,7 @@ pub const DFlash2MetalSession = struct {
         max_draft_len: usize,
     ) DFlash2Error!DFlash2DraftResult {
         const cfg = self.weights.config;
-        const eff_dl = @max(@as(usize, 1), @min(max_draft_len, cfg.draftLen()));
+        const eff_dl = @max(@as(usize, 1), @min(max_draft_len, self.draftLen()));
         const stashed = self.stashed_tap_count;
         const total_count = stashed + count;
         if (total_count == 0) {
@@ -5404,7 +5412,7 @@ pub const DFlash2MetalSession = struct {
     /// Useful for standalone live `incoai/Qwen3.8-27B-DFlash2` benchmarking without loading target's `lm_head`.
     pub fn forwardBlockEmbeddingsOnly(self: *DFlash2MetalSession, block_embeds: []const f32) DFlash2Error!u64 {
         const cfg = self.weights.config;
-        const need = cfg.block_size * cfg.hidden_size;
+        const need = self.block_size * cfg.hidden_size;
         if (block_embeds.len != need) return error.InvalidShape;
         @memcpy((try self.x_buf.asSliceMut(f32))[0..need], block_embeds);
 
@@ -5414,7 +5422,7 @@ pub const DFlash2MetalSession = struct {
         var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
 
-        try self.encodeCoreStack(&enc, cfg.draftLen(), null);
+        try self.encodeCoreStack(&enc, self.draftLen(), null);
 
         enc.end();
         _ = try cmd.commitAndWait(null, "dflash2_core_forward");

@@ -110,13 +110,13 @@ pub const Q38pDType = enum(u8) {
     f32 = 0,
     f16 = 1,
     i8 = 2,
-    hint8_b256 = 7,
+    hint8_pc = 8,
 
     pub fn byteSize(self: Q38pDType) usize {
         return switch (self) {
             .f32 => 4,
             .f16 => 2,
-            .i8, .hint8_b256 => 1,
+            .i8, .hint8_pc => 1,
         };
     }
 
@@ -125,7 +125,7 @@ pub const Q38pDType = enum(u8) {
             .f32 => "f32",
             .f16 => "f16",
             .i8 => "i8",
-            .hint8_b256 => "hint8_b256",
+            .hint8_pc => "hint8_pc",
         };
     }
 
@@ -134,7 +134,7 @@ pub const Q38pDType = enum(u8) {
             0 => .f32,
             1 => .f16,
             2 => .i8,
-            7 => .hint8_b256,
+            8 => .hint8_pc,
             else => error.CorruptTensorTable,
         };
     }
@@ -142,11 +142,11 @@ pub const Q38pDType = enum(u8) {
     pub fn tensorByteLen(self: Q38pDType, dims: []const usize) Q38pError!u64 {
         if (dims.len == 0 or dims.len > 4) return error.CorruptTensorTable;
         switch (self) {
-            .hint8_b256 => {
+            .hint8_pc => {
                 if (dims.len != 2 or dims[0] == 0 or dims[1] == 0 or (dims[1] % core.quant.HINT8_BLOCK_SIZE) != 0) {
                     return error.CorruptTensorTable;
                 }
-                const total = core.quant.hint8TotalBytes(dims[0], dims[1]) catch |err| switch (err) {
+                const total = core.quant.hint8PcTotalBytes(dims[0], dims[1]) catch |err| switch (err) {
                     error.ByteSizeOverflow => return error.ByteSizeOverflow,
                     else => return error.CorruptTensorTable,
                 };
@@ -1064,7 +1064,7 @@ pub const Q38pStreamWriter = struct {
             shape[i] = std.math.cast(u32, d) orelse return error.ByteSizeOverflow;
         }
         const byte_len = try dtype.tensorByteLen(dims);
-        if (dtype == .hint8_b256) {
+        if (dtype == .hint8_pc) {
             self.header.flags |= FLAG_Q38P_HAS_HINT8_WEIGHTS;
         }
         const next_end = std.math.add(u64, self.next_rel_offset, byte_len) catch return error.ByteSizeOverflow;
@@ -1102,7 +1102,7 @@ pub const Q38pStreamWriter = struct {
         rows: usize,
         cols: usize,
     ) Error!void {
-        try self.addTensorSpec(name, .hint8_b256, &.{ rows, cols });
+        try self.addTensorSpec(name, .hint8_pc, &.{ rows, cols });
     }
 
     pub fn addLinearSpec(
@@ -1235,8 +1235,8 @@ pub const Q38pStreamWriter = struct {
         try self.writeTensorBytes(s_name, std.mem.sliceAsBytes(q.scales));
     }
 
-    /// Packs an FP32 `[rows, cols]` (`cols % 256 == 0`) matrix directly into canonical `hint8_b256`
-    /// (`I8-H256-B256F`) on CPU and streams `[rows * cols] i8` + `[(cols/256) * rows] f32` scales.
+    /// Packs an FP32 `[rows, cols]` (`cols % 256 == 0`) matrix directly into canonical `hint8_pc`
+    /// (`I8-H256-PC`) on CPU and streams `[rows * cols] i8` + `[rows] f32` per-channel scales.
     pub fn writeHint8LinearFromF32(
         self: *Q38pStreamWriter,
         name: []const u8,
@@ -1244,7 +1244,7 @@ pub const Q38pStreamWriter = struct {
         rows: usize,
         cols: usize,
     ) Error!void {
-        const packed_bytes = try core.quant.packHint8B256Cpu(
+        const packed_bytes = try core.quant.packHint8PcCpu(
             self.allocator,
             data,
             rows,
@@ -1900,7 +1900,7 @@ pub const Q38pReader = struct {
         for (0..num_tensors) |i| {
             const eb: *const [Q38P_ENTRY_BYTES]u8 = @ptrCast(raw_table[i * Q38P_ENTRY_BYTES ..][0..Q38P_ENTRY_BYTES].ptr);
             entries[i] = try Q38pTensorEntry.decode(eb);
-            if (entries[i].dtype == .hint8_b256) saw_hint8 = true;
+            if (entries[i].dtype == .hint8_pc) saw_hint8 = true;
             if (std.mem.startsWith(u8, entries[i].name(), "model.visual.")) vision_tensor_count += 1;
             if (std.mem.startsWith(u8, entries[i].name(), "dflash2.")) drafter_tensor_count += 1;
             const end_rel = std.math.add(u64, entries[i].data_offset, entries[i].byte_len) catch return error.ByteSizeOverflow;
@@ -2138,13 +2138,13 @@ pub const Q38pReader = struct {
         var total_s_bytes: usize = 0;
         for (names, rows_list, 0..) |name, rows, i| {
             const entry = self.findTensor(name) orelse return error.MissingTensor;
-            if (entry.dtype != .hint8_b256) return error.TensorDTypeMismatch;
+            if (entry.dtype != .hint8_pc) return error.TensorDTypeMismatch;
             if (entry.ndim != 2 or entry.shape[0] != rows or entry.shape[1] != cols) {
                 return error.TensorShapeMismatch;
             }
             const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
-            const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
-            const expected_total = try core.quant.hint8TotalBytes(rows, cols);
+            const s_bytes = try core.quant.hint8PcScaleBytes(rows, cols);
+            const expected_total = try core.quant.hint8PcTotalBytes(rows, cols);
             if (entry.byte_len != expected_total) return error.TensorShapeMismatch;
 
             entries[i] = entry;
@@ -2199,6 +2199,7 @@ pub const Q38pReader = struct {
             .cols = cols,
             .num_blocks = num_blocks,
             .seed = core.quant.HINT8_DEFAULT_SEED,
+            .is_per_channel = true,
             .slice_rows = slice_rows,
             .weight_offsets = weight_offsets,
             .scale_offsets = scale_offsets,
@@ -2230,13 +2231,13 @@ pub const Q38pReader = struct {
         mode: StorageMode,
     ) Error!MetalW8A8HadamardMatrix {
         const entry = self.findTensor(name) orelse return error.MissingTensor;
-        if (entry.dtype != .hint8_b256) return error.TensorDTypeMismatch;
+        if (entry.dtype != .hint8_pc) return error.TensorDTypeMismatch;
         if (entry.ndim != 2 or entry.shape[0] != rows or entry.shape[1] != cols) {
             return error.TensorShapeMismatch;
         }
         const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
-        const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
-        const expected_total = try core.quant.hint8TotalBytes(rows, cols);
+        const s_bytes = try core.quant.hint8PcScaleBytes(rows, cols);
+        const expected_total = try core.quant.hint8PcTotalBytes(rows, cols);
         if (entry.byte_len != expected_total) return error.TensorShapeMismatch;
 
         var w_buf = if (mode == .shared)
@@ -2263,6 +2264,7 @@ pub const Q38pReader = struct {
             .num_blocks = cols / core.quant.HINT8_BLOCK_SIZE,
             .seed = core.quant.HINT8_DEFAULT_SEED,
             .owns_buffers = true,
+            .is_per_channel = true,
         };
     }
 
@@ -2274,13 +2276,13 @@ pub const Q38pReader = struct {
             .full_attention => "L0.q_proj",
         };
         const entry = self.findTensor(probe_name) orelse return false;
-        return entry.dtype == .hint8_b256;
+        return entry.dtype == .hint8_pc;
     }
 
     pub fn countHint8Tensors(self: *const Q38pReader) usize {
         var n: usize = 0;
         for (self.entries) |*e| {
-            if (e.dtype == .hint8_b256) n += 1;
+            if (e.dtype == .hint8_pc) n += 1;
         }
         return n;
     }

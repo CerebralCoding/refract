@@ -1525,7 +1525,7 @@ test "L2-4: streaming convert-qwen38 --gptq reduces layer output MSE vs RTN and 
             var rdr = try qwen38.Q38pReader.open(alloc, io_ctx, path, true);
             defer rdr.deinit();
             const e = rdr.findTensor(name) orelse return error.MissingTensor;
-            try testing.expectEqual(qwen38.Q38pDType.hint8_b256, e.dtype);
+            try testing.expectEqual(qwen38.Q38pDType.hint8_pc, e.dtype);
             const buf = try alloc.alloc(u8, @intCast(e.byte_len));
             errdefer alloc.free(buf);
             const n = try rdr.file.readPositionalAll(io_ctx, buf, rdr.header.data_offset + e.data_offset);
@@ -1539,9 +1539,9 @@ test "L2-4: streaming convert-qwen38 --gptq reduces layer output MSE vs RTN and 
     const gptq_packed = try readTensorBytesFromQ38p(allocator, io, gptq_path, "L0.in_qkv");
     defer allocator.free(gptq_packed);
 
-    const w_rtn = try refract.core.quant.dequantHint8B256Cpu(allocator, rtn_packed, conv_dim, d, refract.core.quant.HINT8_DEFAULT_SEED);
+    const w_rtn = try refract.core.quant.dequantHint8PcCpu(allocator, rtn_packed, conv_dim, d, refract.core.quant.HINT8_DEFAULT_SEED);
     defer allocator.free(w_rtn);
-    const w_gptq = try refract.core.quant.dequantHint8B256Cpu(allocator, gptq_packed, conv_dim, d, refract.core.quant.HINT8_DEFAULT_SEED);
+    const w_gptq = try refract.core.quant.dequantHint8PcCpu(allocator, gptq_packed, conv_dim, d, refract.core.quant.HINT8_DEFAULT_SEED);
     defer allocator.free(w_gptq);
 
     const w_ref = host.layers[0].linear_attention.in_proj_qkv;

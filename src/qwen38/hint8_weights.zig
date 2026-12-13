@@ -41,6 +41,7 @@ pub const StackedHint8Bank = struct {
     cols: usize,
     num_blocks: usize,
     seed: u32,
+    is_per_channel: bool = false,
     slice_rows: [4]usize = .{ 0, 0, 0, 0 },
     weight_offsets: [4]u64 = .{ 0, 0, 0, 0 },
     scale_offsets: [4]u64 = .{ 0, 0, 0, 0 },
@@ -226,6 +227,7 @@ pub const StackedHint8Bank = struct {
             .weights_offset = self.weight_offsets[idx],
             .scales_offset = self.scale_offsets[idx],
             .owns_buffers = false,
+            .is_per_channel = self.is_per_channel,
         };
     }
 
@@ -247,6 +249,25 @@ pub const StackedHint8Bank = struct {
         m: usize,
         contiguous_out: bool,
     ) MetalError!void {
+        if (self.is_per_channel) {
+            try int8_kernels.encodeGemvHint8PcPreRotatedStacked(
+                enc,
+                x_rot,
+                BufferSlice.whole(&self.weights),
+                BufferSlice.whole(&self.scales),
+                out0,
+                out1,
+                out2,
+                out3,
+                m,
+                self.cols,
+                self.num_slices,
+                self.slice_rows,
+                self.scale_elem_offsets,
+                contiguous_out,
+            );
+            return;
+        }
         try int8_kernels.encodeGemvHint8PreRotatedStacked(
             enc,
             x_rot,
@@ -275,6 +296,21 @@ pub const StackedHint8Bank = struct {
         m: usize,
     ) MetalError!void {
         std.debug.assert(self.num_slices == 2 and self.slice_rows[0] == self.slice_rows[1]);
+        if (self.is_per_channel) {
+            try int8_kernels.encodeGemvHint8PcPreRotatedSwiGlu(
+                enc,
+                x_rot,
+                BufferSlice.at(&self.weights, self.weight_offsets[0]),
+                BufferSlice.at(&self.scales, self.scale_offsets[0]),
+                BufferSlice.at(&self.weights, self.weight_offsets[1]),
+                BufferSlice.at(&self.scales, self.scale_offsets[1]),
+                out,
+                m,
+                self.slice_rows[0],
+                self.cols,
+            );
+            return;
+        }
         try int8_kernels.encodeGemvHint8PreRotatedSwiGlu(
             enc,
             x_rot,

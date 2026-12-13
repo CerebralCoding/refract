@@ -1141,8 +1141,10 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
                 const diff = maxAbsDiff(spec_logits, ref_logits);
                 if (acc_n == 1) {
                     try testing.expect(diff <= 2e-3);
-                } else {
+                } else if (acc_n == 0 or acc_n == draft.len) {
                     try testing.expectEqual(@as(f32, 0.0), diff);
+                } else {
+                    try testing.expect(diff <= 1e-5);
                 }
             }
 
@@ -1237,8 +1239,11 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
                     const diff = maxAbsDiff(spec_logits, ref_logits);
                     if (acc_n == 1) {
                         try testing.expect(diff <= 2e-3);
-                    } else {
+                    } else if (acc_n == 0 or acc_n == draft.len) {
                         try testing.expectEqual(@as(f32, 0.0), diff);
+                    } else {
+                        // Ping-pong WY-16 verify vs sequential state-only replay can differ by a few FP32 ULPs.
+                        try testing.expect(diff <= 1e-5);
                     }
                 }
             }
