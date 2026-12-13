@@ -9862,6 +9862,210 @@ kernel void qwen4_moe_grouped_down_h8(
     }
 }
 
+// ============================================================================
+// 5B. Sparse-Pair Bucketed Small-M MoE Kernels (M = 9..24 Crossover Guard)
+// ============================================================================
+
+// Indirect-grid Sparse-Pair Bucketed 2-row/SG HINT8-PC Gate + Up + SiLU*Up (for M > 8 sparse pairs!).
+// Reads `gate_w` & `up_w` ONCE per expert across up to 4 sorted tokens per pass (zero 32-row zero-padding,
+// full 64 * num_tiles TG occupancy across M5 Max 40-core and M5 Ultra 80-core GPUs!).
+// Grid: indirect `(ceil(moe_ff / 8), num_tiles, 1)`, TG: `(128, 1, 1)`.
+kernel void qwen4_moe_sparse_gate_up_silu_h8(
+    device const float* x_rot       [[buffer(0)]],
+    device const uint* exp_offsets  [[buffer(1)]],
+    device const uint* sorted_slots [[buffer(2)]],
+    device const uint2* worklist    [[buffer(3)]],
+    device const char* gate_w       [[buffer(4)]],
+    device const float* gate_s      [[buffer(5)]],
+    device const char* up_w         [[buffer(6)]],
+    device const float* up_s        [[buffer(7)]],
+    device float* sorted_act        [[buffer(8)]],
+    constant MoeExpertParams& p     [[buffer(9)]],
+    uint2 tg_id                     [[threadgroup_position_in_grid]],
+    uint simd_lane                  [[thread_index_in_simdgroup]],
+    uint simd_id                    [[simdgroup_index_in_threadgroup]])
+{
+    const uint tile_idx = tg_id.y;
+    if (tile_idx >= exp_offsets[p.num_experts + 1u]) return;
+
+    const uint r0 = tg_id.x * 8u + simd_id * 2u;
+    if (r0 >= p.moe_ff) return;
+    const bool has_r1 = (r0 + 1u < p.moe_ff);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint2 item = worklist[tile_idx];
+    const uint e = item.x;
+    const uint pos = item.y;
+    const uint end = exp_offsets[e + 1u];
+    const uint cnt = min(32u, end - pos);
+
+    const ulong exp_w_base = (ulong)e * (ulong)p.moe_ff * (ulong)p.d;
+    const ulong exp_s_base = (ulong)e * (ulong)p.moe_ff;
+    device const uint4* gw0 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r0 * (ulong)p.d);
+    device const uint4* uw0 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r0 * (ulong)p.d);
+    device const uint4* gw1 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r1 * (ulong)p.d);
+    device const uint4* uw1 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r1 * (ulong)p.d);
+
+    const float sg0 = gate_s[exp_s_base + r0], su0 = up_s[exp_s_base + r0];
+    const float sg1 = has_r1 ? gate_s[exp_s_base + r1] : 0.0f;
+    const float su1 = has_r1 ? up_s[exp_s_base + r1] : 0.0f;
+
+    const uint lane_in_blk = simd_lane & 15u;
+    const uint blk_half = simd_lane >> 4;
+
+    for (uint off = 0u; off < cnt; off += 4u) {
+        const uint p0 = pos + off;
+        const bool h1 = (off + 1u < cnt);
+        const bool h2 = (off + 2u < cnt);
+        const bool h3 = (off + 3u < cnt);
+
+        const uint m0 = fast_div_topk(sorted_slots[p0], p.top_k);
+        const uint m1 = h1 ? fast_div_topk(sorted_slots[p0 + 1u], p.top_k) : m0;
+        const uint m2 = h2 ? fast_div_topk(sorted_slots[p0 + 2u], p.top_k) : m0;
+        const uint m3 = h3 ? fast_div_topk(sorted_slots[p0 + 3u], p.top_k) : m0;
+
+        float g0_0 = 0.0f, u0_0 = 0.0f, g1_0 = 0.0f, u1_0 = 0.0f;
+        float g0_1 = 0.0f, u0_1 = 0.0f, g1_1 = 0.0f, u1_1 = 0.0f;
+        float g0_2 = 0.0f, u0_2 = 0.0f, g1_2 = 0.0f, u1_2 = 0.0f;
+        float g0_3 = 0.0f, u0_3 = 0.0f, g1_3 = 0.0f, u1_3 = 0.0f;
+
+        for (uint g = 0u; g < p.d_blocks; g += 2u) {
+            const uint bg = g + blk_half;
+            if (bg < p.d_blocks) {
+                const uint w_idx = (bg << 4) + lane_in_blk;
+                const uint4 wg0 = gw0[w_idx], wu0 = uw0[w_idx];
+                const uint4 wg1 = has_r1 ? gw1[w_idx] : wg0;
+                const uint4 wu1 = has_r1 ? uw1[w_idx] : wu0;
+                const uint x_off = (bg << 6) + (lane_in_blk << 2);
+
+#define SPARSE_GU_H8(COND, MI, AG0, AU0, AG1, AU1) \
+                if (COND) { \
+                    device const float4* xm = reinterpret_cast<device const float4*>(x_rot + (ulong)(MI) * (ulong)p.d); \
+                    const float4 xv0 = xm[x_off + 0u], xv1 = xm[x_off + 1u], xv2 = xm[x_off + 2u], xv3 = xm[x_off + 3u]; \
+                    AG0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wg0); \
+                    AU0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wu0); \
+                    if (has_r1) { \
+                        AG1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wg1); \
+                        AU1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, wu1); \
+                    } \
+                }
+                SPARSE_GU_H8(true, m0, g0_0, u0_0, g1_0, u1_0);
+                SPARSE_GU_H8(h1,   m1, g0_1, u0_1, g1_1, u1_1);
+                SPARSE_GU_H8(h2,   m2, g0_2, u0_2, g1_2, u1_2);
+                SPARSE_GU_H8(h3,   m3, g0_3, u0_3, g1_3, u1_3);
+#undef SPARSE_GU_H8
+            }
+        }
+#define SPARSE_GU_WR(COND, SPOS, AG0, AU0, AG1, AU1) \
+        if (COND) { \
+            const float fg0 = simd_reduce_sum_xor(AG0) * sg0, fu0 = simd_reduce_sum_xor(AU0) * su0; \
+            const float fg1 = has_r1 ? (simd_reduce_sum_xor(AG1) * sg1) : 0.0f; \
+            const float fu1 = has_r1 ? (simd_reduce_sum_xor(AU1) * su1) : 0.0f; \
+            if (simd_lane == 0u) { \
+                const ulong base = (ulong)(SPOS) * (ulong)p.moe_ff; \
+                sorted_act[base + r0] = fast_silu(fg0) * fu0; \
+                if (has_r1) sorted_act[base + r1] = fast_silu(fg1) * fu1; \
+            } \
+        }
+        SPARSE_GU_WR(true, p0 + 0u, g0_0, u0_0, g1_0, u1_0);
+        SPARSE_GU_WR(h1,   p0 + 1u, g0_1, u0_1, g1_1, u1_1);
+        SPARSE_GU_WR(h2,   p0 + 2u, g0_2, u0_2, g1_2, u1_2);
+        SPARSE_GU_WR(h3,   p0 + 3u, g0_3, u0_3, g1_3, u1_3);
+#undef SPARSE_GU_WR
+    }
+}
+
+// Indirect-grid Sparse-Pair Bucketed 2-row/SG HINT8-PC Down Projection (FP16 pre-rotated acts -> FP16 `sorted_down`).
+// Reads `down_w` ONCE per expert across up to 4 sorted tokens per pass, zero 32-row TG staging overhead!
+// Grid: indirect `(ceil(D / 8), num_tiles, 1)`, TG: `(128, 1, 1)`.
+kernel void qwen4_moe_sparse_down_h8_f16(
+    device const half* sorted_act_rot [[buffer(0)]],
+    device const uint* exp_offsets    [[buffer(1)]],
+    device const uint2* worklist      [[buffer(2)]],
+    device const char* down_w         [[buffer(3)]],
+    device const float* down_s        [[buffer(4)]],
+    device half* sorted_down          [[buffer(5)]],
+    constant MoeExpertParams& p       [[buffer(6)]],
+    uint2 tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_lane                    [[thread_index_in_simdgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]])
+{
+    const uint tile_idx = tg_id.y;
+    if (tile_idx >= exp_offsets[p.num_experts + 1u]) return;
+
+    const uint r0 = tg_id.x * 8u + simd_id * 2u;
+    if (r0 >= p.d) return;
+    const bool has_r1 = (r0 + 1u < p.d);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint2 item = worklist[tile_idx];
+    const uint e = item.x;
+    const uint pos = item.y;
+    const uint end = exp_offsets[e + 1u];
+    const uint cnt = min(32u, end - pos);
+
+    const ulong exp_w_base = (ulong)e * (ulong)p.d * (ulong)p.moe_ff;
+    const ulong exp_s_base = (ulong)e * (ulong)p.d;
+    device const uint4* dw0 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r0 * (ulong)p.moe_ff);
+    device const uint4* dw1 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r1 * (ulong)p.moe_ff);
+    const float sc0 = down_s[exp_s_base + r0];
+    const float sc1 = has_r1 ? down_s[exp_s_base + r1] : 0.0f;
+
+    const uint lane_in_blk = simd_lane & 15u;
+    const uint blk_half = simd_lane >> 4;
+
+    for (uint off = 0u; off < cnt; off += 4u) {
+        const uint p0 = pos + off;
+        const bool h1 = (off + 1u < cnt);
+        const bool h2 = (off + 2u < cnt);
+        const bool h3 = (off + 3u < cnt);
+
+        float a0_0 = 0.0f, a1_0 = 0.0f;
+        float a0_1 = 0.0f, a1_1 = 0.0f;
+        float a0_2 = 0.0f, a1_2 = 0.0f;
+        float a0_3 = 0.0f, a1_3 = 0.0f;
+
+        for (uint g = 0u; g < p.ff_blocks; g += 2u) {
+            const uint bg = g + blk_half;
+            if (bg < p.ff_blocks) {
+                const uint w_idx = (bg << 4) + lane_in_blk;
+                const uint a_off = w_idx << 1;
+                const uint4 wv0 = dw0[w_idx];
+                const uint4 wv1 = has_r1 ? dw1[w_idx] : wv0;
+
+#define SPARSE_DN_H8(COND, SPOS, ACC0, ACC1) \
+                if (COND) { \
+                    device const uint4* am = reinterpret_cast<device const uint4*>(sorted_act_rot + (ulong)(SPOS) * (ulong)p.moe_ff); \
+                    const uint4 av0 = am[a_off]; \
+                    const uint4 av1 = am[a_off + 1u]; \
+                    ACC0 += dot_f16x16_u4(av0, av1, wv0); \
+                    if (has_r1) ACC1 += dot_f16x16_u4(av0, av1, wv1); \
+                }
+                SPARSE_DN_H8(true, p0 + 0u, a0_0, a1_0);
+                SPARSE_DN_H8(h1,   p0 + 1u, a0_1, a1_1);
+                SPARSE_DN_H8(h2,   p0 + 2u, a0_2, a1_2);
+                SPARSE_DN_H8(h3,   p0 + 3u, a0_3, a1_3);
+#undef SPARSE_DN_H8
+            }
+        }
+#define SPARSE_DN_WR(COND, SPOS, ACC0, ACC1) \
+        if (COND) { \
+            const float v0 = simd_reduce_sum_xor(ACC0) * sc0; \
+            const float v1 = has_r1 ? (simd_reduce_sum_xor(ACC1) * sc1) : 0.0f; \
+            if (simd_lane == 0u) { \
+                const ulong base = (ulong)(SPOS) * (ulong)p.d; \
+                sorted_down[base + r0] = half(v0); \
+                if (has_r1) sorted_down[base + r1] = half(v1); \
+            } \
+        }
+        SPARSE_DN_WR(true, p0 + 0u, a0_0, a1_0);
+        SPARSE_DN_WR(h1,   p0 + 1u, a0_1, a1_1);
+        SPARSE_DN_WR(h2,   p0 + 2u, a0_2, a1_2);
+        SPARSE_DN_WR(h3,   p0 + 3u, a0_3, a1_3);
+#undef SPARSE_DN_WR
+    }
+}
+
 // Vectorized Fused MoE Gather-Reduce (`half4` `sorted_down`) + HyperConnection residual inject!
 // Grid: (ceil(D / 4), M, 1), TG: (min(256, ceil(D / 4)), 1, 1).
 kernel void qwen4_moe_gather_reduce_hc_inject_f16(
@@ -14061,10 +14265,10 @@ struct GatherLastRowsParams {
     uint row_elems;
     uint is_f16;
     uint _pad0;
-    uint src_rows[16];
+    uint src_rows[32];
 };
 
-// Gathers `n_rows` (<= 16) last-token rows from `hyper_buf` (FP32 or FP16 -> FP32) into contiguous `dst_f32`
+// Gathers `n_rows` (<= 32) last-token rows from `hyper_buf` (FP32 or FP16 -> FP32) into contiguous `dst_f32`
 // inside the SAME compute encoder, eliminating mid-stream BlitEncoder breaks in `prefillBatchSlots`!
 // Grid: (ceil(row_elems / 256), n_rows, 1), TG: (256, 1, 1).
 kernel void qwen4_gather_last_rows_f32(

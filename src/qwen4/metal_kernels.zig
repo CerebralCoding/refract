@@ -366,7 +366,7 @@ const GatherLastRowsParams = extern struct {
     row_elems: u32,
     is_f16: u32,
     _pad0: u32 = 0,
-    src_rows: [16]u32 = @splat(0),
+    src_rows: [32]u32 = @splat(0),
 };
 
 const QsaUnionParams = extern struct {
@@ -559,6 +559,8 @@ pub const Qwen4KernelLib = struct {
     moe_grouped_down_w8a8_nax_pc: ?Pipeline,
     moe_grouped_gate_up_silu_h8: Pipeline,
     moe_grouped_down_h8: Pipeline,
+    moe_sparse_gate_up_silu_h8: Pipeline,
+    moe_sparse_down_h8_f16: Pipeline,
     moe_gather_reduce_hc_inject_f16: Pipeline,
     moe_gather_reduce_hc_inject_f16_hyper: Pipeline,
     qsa_prep_q_bf16: Pipeline,
@@ -835,6 +837,10 @@ pub const Qwen4KernelLib = struct {
         errdefer moe_grp_gu.deinit();
         var moe_grp_dn = try Pipeline.init(device, &library, "qwen4_moe_grouped_down_h8");
         errdefer moe_grp_dn.deinit();
+        var moe_sp_gu = try Pipeline.init(device, &library, "qwen4_moe_sparse_gate_up_silu_h8");
+        errdefer moe_sp_gu.deinit();
+        var moe_sp_dn = try Pipeline.init(device, &library, "qwen4_moe_sparse_down_h8_f16");
+        errdefer moe_sp_dn.deinit();
         var moe_gr_inj = try Pipeline.init(device, &library, "qwen4_moe_gather_reduce_hc_inject_f16");
         errdefer moe_gr_inj.deinit();
         var moe_gr_inj_f16 = try Pipeline.init(device, &library, "qwen4_moe_gather_reduce_hc_inject_f16_hyper");
@@ -1060,6 +1066,8 @@ pub const Qwen4KernelLib = struct {
             .moe_grouped_down_w8a8_nax_pc = moe_grp_dn_nax_pc,
             .moe_grouped_gate_up_silu_h8 = moe_grp_gu,
             .moe_grouped_down_h8 = moe_grp_dn,
+            .moe_sparse_gate_up_silu_h8 = moe_sp_gu,
+            .moe_sparse_down_h8_f16 = moe_sp_dn,
             .moe_gather_reduce_hc_inject_f16 = moe_gr_inj,
             .moe_gather_reduce_hc_inject_f16_hyper = moe_gr_inj_f16,
             .qsa_prep_q_bf16 = qsa_pq,
@@ -1175,6 +1183,8 @@ pub const Qwen4KernelLib = struct {
         self.qsa_prep_q_bf16.deinit();
         self.moe_gather_reduce_hc_inject_f16_hyper.deinit();
         self.moe_gather_reduce_hc_inject_f16.deinit();
+        self.moe_sparse_down_h8_f16.deinit();
+        self.moe_sparse_gate_up_silu_h8.deinit();
         self.moe_grouped_down_h8.deinit();
         self.moe_grouped_gate_up_silu_h8.deinit();
         if (self.moe_grouped_down_w8a8_nax_pc) |*p| p.deinit();
@@ -4193,6 +4203,130 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
+    pub fn encodeMoeBucketSortWithIndirectSparse(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        topk_idx: BufferSlice,
+        exp_offsets: BufferSlice,
+        sorted_slots: BufferSlice,
+        slot_to_sorted: BufferSlice,
+        worklist: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) MetalError!void {
+        const gx_gu: u32 = @intCast((moe_ff + 7) / 8);
+        const gx_down: u32 = @intCast((d + 7) / 8);
+        const packed_gx: u32 = (gx_gu & 0x3FF) | ((gx_down & 0x3FF) << 10) | (@as(u32, 1) << 20);
+        const params = MoeRouterParams{
+            .m = @intCast(m),
+            .d = packed_gx,
+            .num_experts = @intCast(num_experts),
+            .top_k = @intCast(top_k),
+        };
+        try enc.dispatchThreadgroups(
+            &self.moe_bucket_sort,
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            &.{ topk_idx.binding(0), exp_offsets.binding(1), sorted_slots.binding(2), slot_to_sorted.binding(3), worklist.binding(4) },
+            &.{BytesBinding.fromValue(MoeRouterParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeMoeSparseGateUpSiluH8Indirect(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        exp_offsets: BufferSlice,
+        sorted_slots: BufferSlice,
+        worklist: BufferSlice,
+        gate_w: BufferSlice,
+        gate_s: BufferSlice,
+        up_w: BufferSlice,
+        up_s: BufferSlice,
+        sorted_act: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = MoeExpertParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_blocks = @intCast(d / config_mod.HINT8_BLOCK_SIZE),
+            .ff_blocks = @intCast(moe_ff / config_mod.HINT8_BLOCK_SIZE),
+            .sh_ff_blocks = 0,
+        };
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_sparse_gate_up_silu_h8,
+            exp_offsets.buffer,
+            exp_offsets.offset + moeBucketSortIndirectOffset(num_experts, 0),
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                exp_offsets.binding(1),
+                sorted_slots.binding(2),
+                worklist.binding(3),
+                gate_w.binding(4),
+                gate_s.binding(5),
+                up_w.binding(6),
+                up_s.binding(7),
+                sorted_act.binding(8),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 9)},
+        );
+    }
+
+    pub fn encodeMoeSparseDownH8F16Indirect(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        sorted_act_rot: BufferSlice,
+        exp_offsets: BufferSlice,
+        worklist: BufferSlice,
+        down_w: BufferSlice,
+        down_s: BufferSlice,
+        sorted_down: BufferSlice,
+        m: usize,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = MoeExpertParams{
+            .m = @intCast(m),
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_blocks = @intCast(d / config_mod.HINT8_BLOCK_SIZE),
+            .ff_blocks = @intCast(moe_ff / config_mod.HINT8_BLOCK_SIZE),
+            .sh_ff_blocks = 0,
+        };
+        try enc.dispatchThreadgroupsIndirect(
+            &self.moe_sparse_down_h8_f16,
+            exp_offsets.buffer,
+            exp_offsets.offset + moeBucketSortIndirectOffset(num_experts, 1),
+            .{ 128, 1, 1 },
+            &.{
+                sorted_act_rot.binding(0),
+                exp_offsets.binding(1),
+                worklist.binding(2),
+                down_w.binding(3),
+                down_s.binding(4),
+                sorted_down.binding(5),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 6)},
+        );
+    }
+
     pub fn encodeMoeGatherXI8(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -6436,7 +6570,7 @@ pub const Qwen4KernelLib = struct {
         row_elems: usize,
         is_f16: bool,
     ) MetalError!void {
-        if (src_rows.len == 0 or src_rows.len > 16) return error.InvalidThreadgroupSize;
+        if (src_rows.len == 0 or src_rows.len > 32) return error.InvalidThreadgroupSize;
         var params = GatherLastRowsParams{
             .n_rows = @intCast(src_rows.len),
             .row_elems = @intCast(row_elems),

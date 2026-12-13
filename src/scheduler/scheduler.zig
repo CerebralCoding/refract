@@ -1222,7 +1222,7 @@ pub const ConcurrentScheduler = struct {
         const c = active_reqs.items.len;
         if (c < 2) return false;
 
-        const planned = @min(self.config.fused_greedy_steps, @min(min_rem, metal.MetalBatchedRecGenExecutor.MAX_FUSED_STEPS));
+        const planned: usize = @min(self.config.fused_greedy_steps, @min(min_rem, metal.MetalBatchedRecGenExecutor.MAX_FUSED_STEPS));
         if (planned < 2) return false;
 
         const emitted_flat = try self.allocator.alloc(u32, planned * c);

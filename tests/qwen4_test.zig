@@ -5104,3 +5104,320 @@ test "QWEN4-20: Single-dispatch batched QSA Prep + heterogeneous dense/sparse GQ
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-21: MAX_BATCH_SLOTS=32 continuous batched decode (B=16,32, packed prefill B=20) & sparse-pair MoE crossover parity (0 leaks)" {
+    const allocator = testing.allocator;
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    try testing.expectEqual(@as(usize, 32), qwen4.session.MAX_BATCH_SLOTS);
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var i8_k = try metal.int8_kernels.Int8KernelLib.init(&device);
+        defer i8_k.deinit();
+
+        // Part A: Direct GPU parity & crossover validation of Sparse-Pair Bucketed MoE vs 32-row W8A8 NAX
+        // at exact Qwen4-35B-A3B layer dimensions (D=2048, E=256, top_k=8, moe_ff=512).
+        if (q4_k.has_nax and i8_k.hasW8A8Nax()) {
+            const d: usize = 2048;
+            const e_cnt: usize = 256;
+            const top_k: usize = 8;
+            const moe_ff: usize = 512;
+            const max_m: usize = 32;
+            const max_pairs: usize = max_m * top_k;
+
+            var prng = std.Random.DefaultPrng.init(0x5A93_E256);
+            const rand = prng.random();
+
+            var mixed_buf = try device.allocShared(max_m * d * @sizeOf(f32));
+            defer mixed_buf.deinit();
+            var x_rot_buf = try device.allocPrivate(max_m * d * @sizeOf(f32));
+            defer x_rot_buf.deinit();
+            var x_i8_buf = try device.allocPrivate(max_m * d);
+            defer x_i8_buf.deinit();
+            var x_sc_buf = try device.allocPrivate(max_m * @sizeOf(f32));
+            defer x_sc_buf.deinit();
+
+            var gate_w = try device.allocShared(e_cnt * moe_ff * d);
+            defer gate_w.deinit();
+            var gate_s = try device.allocShared(e_cnt * moe_ff * @sizeOf(f32));
+            defer gate_s.deinit();
+            var up_w = try device.allocShared(e_cnt * moe_ff * d);
+            defer up_w.deinit();
+            var up_s = try device.allocShared(e_cnt * moe_ff * @sizeOf(f32));
+            defer up_s.deinit();
+            var down_w = try device.allocShared(e_cnt * d * moe_ff);
+            defer down_w.deinit();
+            var down_s = try device.allocShared(e_cnt * d * @sizeOf(f32));
+            defer down_s.deinit();
+
+            for (try mixed_buf.asSliceMut(f32)) |*x| x.* = (rand.float(f32) - 0.5) * 0.8;
+            // Fill weights with compact repeating pattern (fast CPU init, full DRAM size 768 MiB!)
+            {
+                const gw = try gate_w.asSliceMut(i8);
+                const uw = try up_w.asSliceMut(i8);
+                const dw = try down_w.asSliceMut(i8);
+                var seed_blk: [4096]i8 = undefined;
+                for (&seed_blk) |*x| x.* = @intCast(rand.intRangeAtMost(i16, -64, 64));
+                var off: usize = 0;
+                while (off < gw.len) : (off += 4096) {
+                    const n = @min(@as(usize, 4096), gw.len - off);
+                    @memcpy(gw[off .. off + n], seed_blk[0..n]);
+                    @memcpy(uw[off .. off + n], seed_blk[0..n]);
+                    @memcpy(dw[off .. off + n], seed_blk[0..n]);
+                }
+                for (try gate_s.asSliceMut(f32)) |*x| x.* = 0.004 + rand.float(f32) * 0.004;
+                for (try up_s.asSliceMut(f32)) |*x| x.* = 0.004 + rand.float(f32) * 0.004;
+                for (try down_s.asSliceMut(f32)) |*x| x.* = 0.004 + rand.float(f32) * 0.004;
+            }
+
+            var topk_idx = try device.allocShared(max_pairs * @sizeOf(u32));
+            defer topk_idx.deinit();
+            {
+                const idx_s = try topk_idx.asSliceMut(u32);
+                for (0..max_m) |mi| {
+                    // Pick 8 distinct experts per token (realistic uniform+slightly skewed routing)
+                    var used: [top_k]u32 = undefined;
+                    for (0..top_k) |ki| {
+                        var cand: u32 = rand.intRangeLessThan(u32, 0, @intCast(e_cnt));
+                        var dup = true;
+                        while (dup) {
+                            dup = false;
+                            for (used[0..ki]) |prev| {
+                                if (prev == cand) {
+                                    cand = (cand + 1) % @as(u32, @intCast(e_cnt));
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        used[ki] = cand;
+                        idx_s[mi * top_k + ki] = cand;
+                    }
+                }
+            }
+
+            const exp_off_len = qwen4.Qwen4KernelLib.moeExpOffsetsMinU32s(e_cnt);
+            var exp_offsets = try device.allocPrivate(exp_off_len * @sizeOf(u32));
+            defer exp_offsets.deinit();
+            var sorted_slots = try device.allocPrivate(max_pairs * @sizeOf(u32));
+            defer sorted_slots.deinit();
+            var slot_to_sorted_nax = try device.allocShared(max_pairs * @sizeOf(u32));
+            defer slot_to_sorted_nax.deinit();
+            var slot_to_sorted_sp = try device.allocShared(max_pairs * @sizeOf(u32));
+            defer slot_to_sorted_sp.deinit();
+            var worklist = try device.allocPrivate(((max_pairs / 32) + e_cnt + 1) * 2 * @sizeOf(u32));
+            defer worklist.deinit();
+            var sorted_x_i8 = try device.allocPrivate((max_pairs + 32) * d);
+            defer sorted_x_i8.deinit();
+            var sorted_x_sc = try device.allocPrivate((max_pairs + 32) * @sizeOf(f32));
+            defer sorted_x_sc.deinit();
+            var sorted_act_i8 = try device.allocPrivate((max_pairs + 32) * moe_ff);
+            defer sorted_act_i8.deinit();
+            var sorted_act_sc = try device.allocPrivate((max_pairs + 32) * @sizeOf(f32));
+            defer sorted_act_sc.deinit();
+            var moe_act = try device.allocPrivate(max_pairs * moe_ff * @sizeOf(f32));
+            defer moe_act.deinit();
+            var moe_act_rot = try device.allocPrivate(max_pairs * moe_ff * @sizeOf(f32));
+            defer moe_act_rot.deinit();
+
+            var down_nax = try device.allocShared(max_pairs * d * @sizeOf(f16));
+            defer down_nax.deinit();
+            var down_sparse = try device.allocShared(max_pairs * d * @sizeOf(f16));
+            defer down_sparse.deinit();
+
+            for ([_]usize{ 32, 9, 12, 16, 20, 24, 32 }) |m_cur| {
+                const pairs_cur = m_cur * top_k;
+                // Run 32-row W8A8 NAX Grouped MoE
+                var nax_ns: u64 = 0;
+                for (0..3) |rep| {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    {
+                        var enc = try cmd.beginComputeEncoderConcurrent();
+                        errdefer enc.end();
+                        try i8_k.encodeFwhtQuantizeI8Pc(&enc, metal.BufferSlice.whole(&mixed_buf), metal.BufferSlice.whole(&x_i8_buf), metal.BufferSlice.whole(&x_sc_buf), m_cur, d, qwen4.config.HINT8_SEED);
+                        try q4_k.encodeMoeBucketSortWithIndirect(&enc, metal.BufferSlice.whole(&topk_idx), metal.BufferSlice.whole(&exp_offsets), metal.BufferSlice.whole(&sorted_slots), metal.BufferSlice.whole(&slot_to_sorted_nax), metal.BufferSlice.whole(&worklist), m_cur, d, moe_ff, e_cnt, top_k);
+                        enc.memoryBarrier();
+                        try q4_k.encodeMoeGatherXI8(&enc, metal.BufferSlice.whole(&x_i8_buf), metal.BufferSlice.whole(&x_sc_buf), metal.BufferSlice.whole(&sorted_slots), metal.BufferSlice.whole(&sorted_x_i8), metal.BufferSlice.whole(&sorted_x_sc), m_cur, d, top_k, e_cnt);
+                        enc.memoryBarrier();
+                        try q4_k.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(&enc, metal.BufferSlice.whole(&sorted_x_i8), metal.BufferSlice.whole(&sorted_x_sc), metal.BufferSlice.whole(&exp_offsets), metal.BufferSlice.whole(&worklist), metal.BufferSlice.whole(&gate_w), metal.BufferSlice.whole(&gate_s), metal.BufferSlice.whole(&up_w), metal.BufferSlice.whole(&up_s), metal.BufferSlice.whole(&sorted_act_i8), metal.BufferSlice.whole(&sorted_act_sc), m_cur, d, moe_ff, top_k, e_cnt);
+                        enc.memoryBarrier();
+                        try q4_k.encodeMoeGroupedDownW8A8NaxIndirect(&enc, metal.BufferSlice.whole(&sorted_act_i8), metal.BufferSlice.whole(&sorted_act_sc), metal.BufferSlice.whole(&exp_offsets), metal.BufferSlice.whole(&worklist), metal.BufferSlice.whole(&down_w), metal.BufferSlice.whole(&down_s), metal.BufferSlice.whole(&down_nax), m_cur, d, moe_ff, top_k, e_cnt);
+                        enc.end();
+                    }
+                    const t0 = metal.profiler.hostTimeNs();
+                    _ = try cmd.commitAndWait(null, "bench_moe_nax");
+                    const dt = metal.profiler.hostTimeNs() - t0;
+                    if (rep == 2) nax_ns = dt;
+                }
+
+                // Run Sparse-Pair Bucketed HINT8 MoE
+                var sp_ns: u64 = 0;
+                for (0..3) |rep| {
+                    var cmd = try device.beginCommandBuffer();
+                    defer cmd.deinit();
+                    {
+                        var enc = try cmd.beginComputeEncoderConcurrent();
+                        errdefer enc.end();
+                        try i8_k.encodeRotateHint8B256(&enc, metal.BufferSlice.whole(&mixed_buf), metal.BufferSlice.whole(&x_rot_buf), m_cur, d, qwen4.config.HINT8_SEED);
+                        try q4_k.encodeMoeBucketSortWithIndirectSparse(&enc, metal.BufferSlice.whole(&topk_idx), metal.BufferSlice.whole(&exp_offsets), metal.BufferSlice.whole(&sorted_slots), metal.BufferSlice.whole(&slot_to_sorted_sp), metal.BufferSlice.whole(&worklist), m_cur, d, moe_ff, e_cnt, top_k);
+                        enc.memoryBarrier();
+                        try q4_k.encodeMoeSparseGateUpSiluH8Indirect(&enc, metal.BufferSlice.whole(&x_rot_buf), metal.BufferSlice.whole(&exp_offsets), metal.BufferSlice.whole(&sorted_slots), metal.BufferSlice.whole(&worklist), metal.BufferSlice.whole(&gate_w), metal.BufferSlice.whole(&gate_s), metal.BufferSlice.whole(&up_w), metal.BufferSlice.whole(&up_s), metal.BufferSlice.whole(&moe_act), m_cur, d, moe_ff, top_k, e_cnt);
+                        enc.memoryBarrier();
+                        try q4_k.encodeRotateHint8B256F16(&enc, metal.BufferSlice.whole(&moe_act), metal.BufferSlice.whole(&moe_act_rot), pairs_cur, moe_ff, qwen4.config.HINT8_SEED);
+                        enc.memoryBarrier();
+                        try q4_k.encodeMoeSparseDownH8F16Indirect(&enc, metal.BufferSlice.whole(&moe_act_rot), metal.BufferSlice.whole(&exp_offsets), metal.BufferSlice.whole(&worklist), metal.BufferSlice.whole(&down_w), metal.BufferSlice.whole(&down_s), metal.BufferSlice.whole(&down_sparse), m_cur, d, moe_ff, top_k, e_cnt);
+                        enc.end();
+                    }
+                    const t0 = metal.profiler.hostTimeNs();
+                    _ = try cmd.commitAndWait(null, "bench_moe_sparse");
+                    const dt = metal.profiler.hostTimeNs() - t0;
+                    if (rep == 2) sp_ns = dt;
+                }
+
+                // Verify numerical parity by logical slot (bucket_sort atomic cursors can permute within an expert!)
+                const dn = (try down_nax.asSliceConst(f16))[0 .. pairs_cur * d];
+                const ds = (try down_sparse.asSliceConst(f16))[0 .. pairs_cur * d];
+                const s2s_n = (try slot_to_sorted_nax.asSliceConst(u32))[0..pairs_cur];
+                const s2s_s = (try slot_to_sorted_sp.asSliceConst(u32))[0..pairs_cur];
+                var max_diff: f32 = 0.0;
+                var max_ref: f32 = 1e-6;
+                for (0..pairs_cur) |sl| {
+                    const rn = dn[s2s_n[sl] * d ..][0..d];
+                    const rs = ds[s2s_s[sl] * d ..][0..d];
+                    for (rn, rs) |a, b| {
+                        const fa: f32 = @floatCast(a);
+                        const fb: f32 = @floatCast(b);
+                        const diff = @abs(fa - fb);
+                        if (diff > max_diff) max_diff = diff;
+                        if (@abs(fa) > max_ref) max_ref = @abs(fa);
+                    }
+                }
+                try testing.expect(max_diff / max_ref < 0.05);
+            }
+        }
+
+        // Part B: End-to-end session test at B=16 and B=32 (with B=20 packed prefill > 16!)
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.linear_key_head_dim = 128;
+        cfg.linear_value_head_dim = 128;
+        cfg.linear_num_key_heads = 2;
+        cfg.linear_num_value_heads = 4;
+        cfg.head_dim = 64;
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0xB47C_0032);
+        defer host.deinit();
+        var mw = try qwen4.Qwen4MetalWeights.uploadFromHost(allocator, &device, &host);
+        defer mw.deinit();
+
+        var batch_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 128,
+            .initial_kv_cap = 32,
+            .max_prefill_chunk = 512,
+            .max_verify_tokens = 16,
+            .kv_precision = .i8,
+            .use_wy64_prefill = false,
+        });
+        defer batch_sess.deinit();
+
+        // Generate 32 heterogeneous prompts (len 10..21, straddling indexer_budget=16 so dense & sparse mix,
+        // and all > 8 so both single-stream ref.prefill and packed prefillBatchSlots use W8A8 NAX!)
+        const gen_steps: usize = 4;
+        var prompts: [32][22]u32 = undefined;
+        var prompt_lens: [32]usize = undefined;
+        var ref_lg0: [32][128]f32 = undefined;
+        var ref_lg1: [32][128]f32 = undefined;
+        var ref_tok0: [32]u32 = undefined;
+        for (0..32) |si| {
+            prompt_lens[si] = 10 + (si % 12); // 10..21 -> spans dense (<=16) and sparse (>16)!
+            for (0..prompt_lens[si]) |ti| {
+                prompts[si][ti] = @intCast(((si + 1) * 11 + ti * 5 + 3) % 110);
+            }
+            var ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+                .max_seq = 128,
+                .initial_kv_cap = 32,
+                .max_prefill_chunk = 32,
+                .max_verify_tokens = 8,
+                .kv_precision = .i8,
+                .use_wy64_prefill = false,
+            });
+            defer ref.deinit();
+            const lg0 = try ref.prefill(prompts[si][0..prompt_lens[si]]);
+            @memcpy(&ref_lg0[si], lg0);
+            ref_tok0[si] = argmaxF32(lg0);
+            const lg1 = try ref.decodeStep(ref_tok0[si]);
+            @memcpy(&ref_lg1[si], lg1);
+        }
+
+        // Packed multi-slot prefill at B=16, 20, 32 (exercises GatherLastRowsParams > 16!) + B=16, 20, 32 decode!
+        for ([_]usize{ 16, 20, 32 }) |batch_b| {
+            var slot_ids: [32]usize = undefined;
+            var tok_slices: [32][]const u32 = undefined;
+            var comp_flags: [32]bool = undefined;
+            var cur_toks: [32]u32 = undefined;
+            for (0..batch_b) |bi| {
+                slot_ids[bi] = bi;
+                try batch_sess.resetBatchSlot(bi);
+                tok_slices[bi] = prompts[bi][0..prompt_lens[bi]];
+                comp_flags[bi] = true;
+            }
+            const packed_lg = try batch_sess.prefillBatchSlots(slot_ids[0..batch_b], tok_slices[0..batch_b], comp_flags[0..batch_b]);
+            try testing.expectEqual(batch_b * cfg.vocab_size, packed_lg.len);
+            var min_pref_cos: f64 = 1.0;
+            for (0..batch_b) |bi| {
+                const row = packed_lg[bi * cfg.vocab_size ..][0..cfg.vocab_size];
+                const c_sim = cosineSimilarity(&ref_lg0[bi], row);
+                if (c_sim < min_pref_cos) min_pref_cos = c_sim;
+                cur_toks[bi] = ref_tok0[bi];
+            }
+            // Packed prefill (total_m >= 64 -> FP16 hyper) vs single-stream FP32 hyper
+            try testing.expect(min_pref_cos >= 0.99);
+
+            // Step 1: full logits decodeBatchStep vs single-stream ref_lg1 (W8A8 B>=16 vs M=1 FP32)
+            const lg_step1 = try batch_sess.decodeBatchStep(slot_ids[0..batch_b], cur_toks[0..batch_b]);
+            var min_dec_cos: f64 = 1.0;
+            var step1_toks: [32]u32 = undefined;
+            for (0..batch_b) |bi| {
+                const row = lg_step1[bi * cfg.vocab_size ..][0..cfg.vocab_size];
+                const c_sim = cosineSimilarity(&ref_lg1[bi], row);
+                if (c_sim < min_dec_cos) min_dec_cos = c_sim;
+                step1_toks[bi] = argmaxF32(row);
+                cur_toks[bi] = step1_toks[bi];
+            }
+            try testing.expect(min_dec_cos >= 0.95);
+
+            // Steps 2..gen_steps: verify decodeBatchStepGreedy (GPU Split-V argmax up to B=32!)
+            for (2..gen_steps) |_| {
+                const g_toks = try batch_sess.decodeBatchStepGreedy(slot_ids[0..batch_b], cur_toks[0..batch_b]);
+                for (0..batch_b) |bi| {
+                    try testing.expect(g_toks[bi] < cfg.vocab_size);
+                    cur_toks[bi] = g_toks[bi];
+                }
+            }
+            for (0..batch_b) |bi| {
+                try testing.expectEqual(prompt_lens[bi] + (gen_steps - 1), batch_sess.batchSlotPos(bi));
+                batch_sess.releaseBatchSlot(bi);
+            }
+
+            // Re-run B=32 step 1 with decodeBatchStepGreedy and verify 100% exact GPU argmax match vs CPU argmax!
+            if (batch_b == 32) {
+                for (0..batch_b) |bi| {
+                    try batch_sess.resetBatchSlot(bi);
+                }
+                _ = try batch_sess.prefillBatchSlots(slot_ids[0..batch_b], tok_slices[0..batch_b], comp_flags[0..batch_b]);
+                const g1 = try batch_sess.decodeBatchStepGreedy(slot_ids[0..batch_b], ref_tok0[0..batch_b]);
+                try testing.expectEqualSlices(u32, step1_toks[0..batch_b], g1);
+                for (0..batch_b) |bi| batch_sess.releaseBatchSlot(bi);
+            }
+        }
+    }
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
