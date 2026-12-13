@@ -15,7 +15,11 @@
 typedef void (*RefractSetAddressFn)(id, SEL, MTLGPUAddress, NSUInteger);
 typedef void (*RefractSetPipeFn)(id, SEL, id<MTLComputePipelineState>);
 typedef void (*RefractDispatchSizeFn)(id, SEL, MTLSize, MTLSize);
+typedef void (*RefractDispatchIndirectFn)(id, SEL, MTLGPUAddress, MTLSize);
 typedef void (*RefractEncoderBarrierFn)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+typedef uint64_t (*RefractSignaledValueFn)(id, SEL);
+
+typedef struct RefractQueueBox RefractQueueBox;
 
 typedef struct RefractDeviceBox {
     void *dev_ref;
@@ -29,9 +33,10 @@ typedef struct RefractDeviceBox {
     void **deferred_bufs;
     size_t deferred_count;
     size_t deferred_cap;
+    RefractQueueBox **queues;
+    size_t queue_count;
+    size_t queue_cap;
 } RefractDeviceBox;
-
-typedef struct RefractQueueBox RefractQueueBox;
 
 typedef struct RefractMTL4Slot {
     RefractQueueBox *queue_box;
@@ -62,6 +67,7 @@ typedef struct RefractMTL4Slot {
     RefractSetPipeFn set_pipe_fn;
     RefractDispatchSizeFn dispatch_threads_fn;
     RefractDispatchSizeFn dispatch_tg_fn;
+    RefractDispatchIndirectFn dispatch_tg_indirect_fn;
     RefractEncoderBarrierFn barrier_fn;
     RefractMetalPipeline last_pipe;
     uint64_t bound_addr[31];
@@ -77,6 +83,8 @@ typedef struct RefractMTL4Slot {
     double gpu_end_s;
     void *feedback_err_ref;
     _Atomic bool feedback_done;
+    _Atomic bool active_counted;
+    bool has_feedback;
     bool in_use_by_caller;
     bool begun;
     bool ended;
@@ -89,6 +97,7 @@ struct RefractQueueBox {
     __unsafe_unretained id<MTL4CommandQueue> q4;
     void *event_ref;
     __unsafe_unretained id<MTLSharedEvent> event;
+    RefractSignaledValueFn signaled_value_fn;
     os_unfair_lock lock;
     uint64_t next_event_val;
     RefractMTL4Slot **slots;
@@ -172,15 +181,52 @@ static void dev_box_remove_residency_immediate(RefractDeviceBox *dev_box, id<MTL
     os_unfair_lock_unlock(&dev_box->lock);
 }
 
-static void dev_box_decrement_active_cmd(RefractDeviceBox *dev_box) {
+static void dev_box_decrement_active_cmd_n(RefractDeviceBox *dev_box, uint32_t count) {
+    if (count == 0) {
+        return;
+    }
     os_unfair_lock_lock(&dev_box->lock);
-    if (dev_box->active_cmd_count > 0) {
-        dev_box->active_cmd_count--;
+    if (dev_box->active_cmd_count >= count) {
+        dev_box->active_cmd_count -= count;
+    } else {
+        dev_box->active_cmd_count = 0;
     }
     if (dev_box->active_cmd_count == 0) {
         dev_box_drain_deferred_locked(dev_box);
     }
     os_unfair_lock_unlock(&dev_box->lock);
+}
+
+// Strict lock order: dev_box->lock -> qbox->lock.
+static void dev_box_reap_completed_locked(RefractDeviceBox *dev_box) {
+    if (dev_box->active_cmd_count == 0) {
+        return;
+    }
+    uint32_t retired = 0;
+    for (size_t qi = 0; qi < dev_box->queue_count; qi++) {
+        RefractQueueBox *qbox = dev_box->queues[qi];
+        os_unfair_lock_lock(&qbox->lock);
+        uint64_t completed_val = qbox->signaled_value_fn(qbox->event, @selector(signaledValue));
+        for (size_t si = 0; si < qbox->slot_count; si++) {
+            RefractMTL4Slot *s = qbox->slots[si];
+            if (s->committed && !s->has_feedback && completed_val >= s->signal_value) {
+                if (atomic_exchange_explicit(&s->active_counted, false, memory_order_acq_rel)) {
+                    retired++;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&qbox->lock);
+    }
+    if (retired > 0) {
+        if (dev_box->active_cmd_count >= retired) {
+            dev_box->active_cmd_count -= retired;
+        } else {
+            dev_box->active_cmd_count = 0;
+        }
+        if (dev_box->active_cmd_count == 0) {
+            dev_box_drain_deferred_locked(dev_box);
+        }
+    }
 }
 
 static bool slot_alloc_const_buffer(RefractMTL4Slot *slot, size_t cap) {
@@ -250,6 +296,7 @@ static RefractMTL4Slot *slot_create(RefractQueueBox *qbox) {
         slot->set_address_fn = (RefractSetAddressFn)[(NSObject *)arg_table
             methodForSelector:@selector(setAddress:atIndex:)];
         atomic_init(&slot->feedback_done, true);
+        atomic_init(&slot->active_counted, false);
 
         if (!slot_alloc_const_buffer(slot, REFRACT_MTL4_CONST_INIT_CAP)) {
             CFBridgingRelease(slot->arg_table_ref);
@@ -281,13 +328,68 @@ static void slot_wait_feedback(RefractMTL4Slot *slot) {
     pthread_mutex_unlock(&slot->fb_mutex);
 }
 
+static void slot_wait_event(RefractMTL4Slot *slot) {
+    if (!slot->committed) {
+        return;
+    }
+    RefractQueueBox *qbox = slot->queue_box;
+    uint64_t target = slot->signal_value;
+    id<MTLSharedEvent> ev = qbox->event;
+    RefractSignaledValueFn get_val = qbox->signaled_value_fn;
+
+    uint64_t cur = get_val(ev, @selector(signaledValue));
+    if (cur < target) {
+        for (uint32_t spin = 0; spin < 2048; spin++) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+            cur = get_val(ev, @selector(signaledValue));
+            if (cur >= target) {
+                break;
+            }
+        }
+        while (cur < target) {
+            @autoreleasepool {
+                [ev waitUntilSignaledValue:target timeoutMS:10000ULL];
+            }
+            cur = get_val(ev, @selector(signaledValue));
+        }
+    }
+
+    if (atomic_load_explicit(&slot->active_counted, memory_order_acquire)) {
+        uint32_t retired = 0;
+        os_unfair_lock_lock(&qbox->lock);
+        for (size_t i = 0; i < qbox->slot_count; i++) {
+            RefractMTL4Slot *s = qbox->slots[i];
+            if (s->committed && !s->has_feedback && cur >= s->signal_value) {
+                if (atomic_exchange_explicit(&s->active_counted, false, memory_order_acq_rel)) {
+                    retired++;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&qbox->lock);
+        if (retired > 0) {
+            dev_box_decrement_active_cmd_n(qbox->dev_box, retired);
+        }
+    }
+}
+
 static void slot_destroy(RefractMTL4Slot *slot) {
     if (slot == NULL) {
         return;
     }
     RefractDeviceBox *dev_box = slot->queue_box->dev_box;
     @autoreleasepool {
-        slot_wait_feedback(slot);
+        if (slot->committed) {
+            if (slot->has_feedback) {
+                slot_wait_feedback(slot);
+            } else {
+                slot_wait_event(slot);
+            }
+        }
+        if (atomic_exchange_explicit(&slot->active_counted, false, memory_order_acq_rel)) {
+            dev_box_decrement_active_cmd_n(dev_box, 1);
+        }
         if (slot->begun && !slot->ended) {
             [slot->cb endCommandBuffer];
             slot->ended = true;
@@ -325,8 +427,13 @@ static void slot_destroy(RefractMTL4Slot *slot) {
     free(slot);
 }
 
-static void slot_reset_for_reuse(RefractMTL4Slot *slot) {
-    slot_wait_feedback(slot);
+static void slot_reset_for_reuse(RefractMTL4Slot *slot, bool was_committed, bool was_feedback) {
+    if (was_committed && was_feedback) {
+        // feedback_done was already observed true; acquire/release fb_mutex once
+        // to ensure the feedback block has completely exited pthread_mutex_unlock.
+        pthread_mutex_lock(&slot->fb_mutex);
+        pthread_mutex_unlock(&slot->fb_mutex);
+    }
     if (slot->feedback_err_ref != NULL) {
         NSError *e = (NSError *)CFBridgingRelease(slot->feedback_err_ref);
         (void)e;
@@ -337,12 +444,10 @@ static void slot_reset_for_reuse(RefractMTL4Slot *slot) {
     }
     [slot->allocator reset];
     slot->const_offset = 0;
-    slot->signal_value = 0;
     slot->gpu_start_s = 0.0;
     slot->gpu_end_s = 0.0;
     slot->begun = false;
     slot->ended = false;
-    slot->committed = false;
 }
 
 uint64_t refract_metal_host_time_ns(void) {
@@ -408,6 +513,10 @@ void refract_metal_device_release(RefractMetalDevice device) {
             box->dev = nil;
         }
     }
+    free(box->queues);
+    box->queues = NULL;
+    box->queue_count = 0;
+    box->queue_cap = 0;
     free(box);
 }
 
@@ -504,6 +613,7 @@ uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device) 
     }
     RefractDeviceBox *box = (RefractDeviceBox *)device;
     os_unfair_lock_lock(&box->lock);
+    dev_box_reap_completed_locked(box);
     if (box->active_cmd_count == 0) {
         dev_box_drain_deferred_locked(box);
         dev_box_flush_residency_locked(box);
@@ -539,6 +649,8 @@ RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
         qbox->q4 = q4;
         qbox->event_ref = (void *)CFBridgingRetain(event);
         qbox->event = event;
+        qbox->signaled_value_fn = (RefractSignaledValueFn)[(NSObject *)event
+            methodForSelector:@selector(signaledValue)];
 
         // Pre-warm 1 slot so driverCurrentAllocatedBytes() baseline includes the pooled constants buffer.
         RefractMTL4Slot *init_slot = slot_create(qbox);
@@ -553,6 +665,19 @@ RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
             }
         }
         os_unfair_lock_lock(&dev_box->lock);
+        if (dev_box->queue_count == dev_box->queue_cap) {
+            size_t new_cap = dev_box->queue_cap == 0 ? 4 : dev_box->queue_cap * 2;
+            RefractQueueBox **grown =
+                (RefractQueueBox **)realloc(dev_box->queues, new_cap * sizeof(RefractQueueBox *));
+            if (grown == NULL) {
+                os_unfair_lock_unlock(&dev_box->lock);
+                refract_metal_queue_release((RefractMetalQueue)qbox);
+                return NULL;
+            }
+            dev_box->queues = grown;
+            dev_box->queue_cap = new_cap;
+        }
+        dev_box->queues[dev_box->queue_count++] = qbox;
         dev_box_flush_residency_locked(dev_box);
         os_unfair_lock_unlock(&dev_box->lock);
         return (RefractMetalQueue)qbox;
@@ -565,6 +690,17 @@ void refract_metal_queue_release(RefractMetalQueue queue) {
     }
     RefractQueueBox *qbox = (RefractQueueBox *)queue;
     RefractDeviceBox *dev_box = qbox->dev_box;
+    if (dev_box != NULL) {
+        os_unfair_lock_lock(&dev_box->lock);
+        for (size_t i = 0; i < dev_box->queue_count; i++) {
+            if (dev_box->queues[i] == qbox) {
+                dev_box->queues[i] = dev_box->queues[dev_box->queue_count - 1];
+                dev_box->queue_count--;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&dev_box->lock);
+    }
     @autoreleasepool {
         for (size_t i = 0; i < qbox->slot_count; i++) {
             slot_destroy(qbox->slots[i]);
@@ -652,6 +788,9 @@ void refract_metal_buffer_release_on_device(RefractMetalDevice device, RefractMe
     }
     RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
     os_unfair_lock_lock(&dev_box->lock);
+    if (dev_box->active_cmd_count > 0) {
+        dev_box_reap_completed_locked(dev_box);
+    }
     if (dev_box->active_cmd_count > 0) {
         if (dev_box->deferred_count == dev_box->deferred_cap) {
             size_t new_cap = dev_box->deferred_cap == 0 ? 16 : dev_box->deferred_cap * 2;
@@ -848,24 +987,43 @@ RefractMetalCommandBuffer refract_metal_cmd_create(RefractMetalQueue queue) {
     RefractDeviceBox *dev_box = qbox->dev_box;
 
     os_unfair_lock_lock(&qbox->lock);
-    uint64_t completed_val = [qbox->event signaledValue];
+    uint64_t completed_val = qbox->signaled_value_fn(qbox->event, @selector(signaledValue));
+    uint32_t retired = 0;
     RefractMTL4Slot *chosen = NULL;
+    bool was_committed = false;
+    bool was_feedback = false;
     for (size_t i = 0; i < qbox->slot_count; i++) {
         RefractMTL4Slot *s = qbox->slots[i];
-        if (!s->in_use_by_caller) {
-            if (!s->committed ||
-                (atomic_load_explicit(&s->feedback_done, memory_order_acquire) &&
-                 completed_val >= s->signal_value)) {
+        if (s->committed && !s->has_feedback && completed_val >= s->signal_value) {
+            if (atomic_exchange_explicit(&s->active_counted, false, memory_order_acq_rel)) {
+                retired++;
+            }
+        }
+        if (chosen == NULL && !s->in_use_by_caller) {
+            bool ready = !s->committed ||
+                (s->has_feedback
+                    ? (atomic_load_explicit(&s->feedback_done, memory_order_acquire) &&
+                       completed_val >= s->signal_value)
+                    : (completed_val >= s->signal_value));
+            if (ready) {
                 chosen = s;
+                was_committed = s->committed;
+                was_feedback = s->has_feedback;
                 chosen->in_use_by_caller = true;
-                break;
+                chosen->committed = false;
+                chosen->has_feedback = false;
+                chosen->signal_value = 0;
             }
         }
     }
     os_unfair_lock_unlock(&qbox->lock);
 
+    if (retired > 0) {
+        dev_box_decrement_active_cmd_n(dev_box, retired);
+    }
+
     if (chosen != NULL) {
-        slot_reset_for_reuse(chosen);
+        slot_reset_for_reuse(chosen, was_committed, was_feedback);
     } else {
         chosen = slot_create(qbox);
         if (chosen == NULL) {
@@ -889,6 +1047,7 @@ RefractMetalCommandBuffer refract_metal_cmd_create(RefractMetalQueue queue) {
         os_unfair_lock_unlock(&qbox->lock);
     }
 
+    atomic_store_explicit(&chosen->active_counted, true, memory_order_release);
     os_unfair_lock_lock(&dev_box->lock);
     dev_box->active_cmd_count++;
     os_unfair_lock_unlock(&dev_box->lock);
@@ -913,7 +1072,7 @@ void refract_metal_cmd_release(RefractMetalCommandBuffer cmd) {
         slot->ended = true;
     }
     if (!slot->committed) {
-        decrement_here = true;
+        decrement_here = atomic_exchange_explicit(&slot->active_counted, false, memory_order_acq_rel);
     }
 
     os_unfair_lock_lock(&qbox->lock);
@@ -921,7 +1080,7 @@ void refract_metal_cmd_release(RefractMetalCommandBuffer cmd) {
     os_unfair_lock_unlock(&qbox->lock);
 
     if (decrement_here) {
-        dev_box_decrement_active_cmd(dev_box);
+        dev_box_decrement_active_cmd_n(dev_box, 1);
     }
 }
 
@@ -950,6 +1109,8 @@ static RefractMetalComputeEncoder begin_compute_internal(RefractMetalCommandBuff
                 methodForSelector:@selector(dispatchThreads:threadsPerThreadgroup:)];
             slot->dispatch_tg_fn = (RefractDispatchSizeFn)[enc_obj
                 methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)];
+            slot->dispatch_tg_indirect_fn = (RefractDispatchIndirectFn)[enc_obj
+                methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:)];
             slot->barrier_fn = (RefractEncoderBarrierFn)[enc_obj
                 methodForSelector:@selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:)];
         }
@@ -1116,6 +1277,55 @@ void refract_metal_compute_dispatch_threadgroups(
     );
 }
 
+static inline void bind_compute_args_addr(
+    RefractMTL4Slot *slot,
+    RefractMetalPipeline pipeline,
+    const RefractMetalAddressBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+) {
+    id<MTL4ComputeCommandEncoder> enc = slot->enc;
+    id<MTL4ArgumentTable> arg_table = slot->arg_table;
+
+    if (!slot->is_concurrent && slot->dispatch_count > 0) {
+        slot->barrier_fn(
+            enc,
+            @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+            MTLStageDispatch,
+            MTLStageDispatch,
+            MTL4VisibilityOptionDevice
+        );
+    }
+    if (slot->last_pipe != pipeline) {
+        id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)pipeline;
+        slot->set_pipe_fn(enc, @selector(setComputePipelineState:), pipe);
+        slot->last_pipe = pipeline;
+    }
+
+    RefractSetAddressFn set_addr = slot->set_address_fn;
+    for (size_t i = 0; i < buffer_count; i++) {
+        uint32_t idx = buffers[i].index;
+        uint64_t addr = buffers[i].gpu_address;
+        uint32_t bit = 1u << idx;
+        if ((slot->bound_mask & bit) == 0 || slot->bound_addr[idx] != addr) {
+            set_addr(arg_table, @selector(setAddress:atIndex:), (MTLGPUAddress)addr, (NSUInteger)idx);
+            slot->bound_addr[idx] = addr;
+            slot->bound_mask |= bit;
+        }
+    }
+
+    for (size_t i = 0; i < bytes_count; i++) {
+        uint32_t idx = bytes_bindings[i].index;
+        uint64_t addr = slot_stage_bytes(slot, bytes_bindings[i].data, (size_t)bytes_bindings[i].length);
+        set_addr(arg_table, @selector(setAddress:atIndex:), (MTLGPUAddress)addr, (NSUInteger)idx);
+        slot->bound_addr[idx] = addr;
+        slot->bound_mask |= (1u << idx);
+    }
+
+    slot->dispatch_count++;
+}
+
 void refract_metal_compute_dispatch_threadgroups_indirect(
     RefractMetalComputeEncoder encoder,
     RefractMetalPipeline pipeline,
@@ -1135,8 +1345,87 @@ void refract_metal_compute_dispatch_threadgroups_indirect(
     RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
     bind_compute_args(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
     MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
-    [slot->enc dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_address
-                                threadsPerThreadgroup:tg];
+    slot->dispatch_tg_indirect_fn(
+        slot->enc,
+        @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:),
+        (MTLGPUAddress)indirect_gpu_address,
+        tg
+    );
+}
+
+void refract_metal_compute_dispatch_threads_addr(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    uint64_t grid_x,
+    uint64_t grid_y,
+    uint64_t grid_z,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalAddressBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+) {
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    bind_compute_args_addr(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
+    MTLSize grid = MTLSizeMake((NSUInteger)grid_x, (NSUInteger)grid_y, (NSUInteger)grid_z);
+    MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
+    slot->dispatch_threads_fn(
+        slot->enc,
+        @selector(dispatchThreads:threadsPerThreadgroup:),
+        grid,
+        tg
+    );
+}
+
+void refract_metal_compute_dispatch_threadgroups_addr(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    uint64_t tg_grid_x,
+    uint64_t tg_grid_y,
+    uint64_t tg_grid_z,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalAddressBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+) {
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    bind_compute_args_addr(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
+    MTLSize grid = MTLSizeMake((NSUInteger)tg_grid_x, (NSUInteger)tg_grid_y, (NSUInteger)tg_grid_z);
+    MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
+    slot->dispatch_tg_fn(
+        slot->enc,
+        @selector(dispatchThreadgroups:threadsPerThreadgroup:),
+        grid,
+        tg
+    );
+}
+
+void refract_metal_compute_dispatch_threadgroups_indirect_addr(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    uint64_t indirect_gpu_address,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalAddressBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+) {
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)encoder;
+    bind_compute_args_addr(slot, pipeline, buffers, buffer_count, bytes_bindings, bytes_count);
+    MTLSize tg = MTLSizeMake((NSUInteger)tg_x, (NSUInteger)tg_y, (NSUInteger)tg_z);
+    slot->dispatch_tg_indirect_fn(
+        slot->enc,
+        @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:),
+        (MTLGPUAddress)indirect_gpu_address,
+        tg
+    );
 }
 
 void refract_metal_compute_end(RefractMetalComputeEncoder encoder) {
@@ -1251,24 +1540,39 @@ bool refract_metal_cmd_encode_blit_copy(
     }
 }
 
-bool refract_metal_cmd_commit(RefractMetalCommandBuffer cmd) {
-    if (cmd == NULL) {
-        return false;
+static bool slot_commit_internal(RefractMTL4Slot *slot, bool want_timing) {
+    RefractQueueBox *qbox = slot->queue_box;
+    RefractDeviceBox *dev_box = qbox->dev_box;
+
+    if (slot->begun && !slot->ended) {
+        [slot->cb endCommandBuffer];
+        slot->ended = true;
     }
-    @autoreleasepool {
-        RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
-        RefractQueueBox *qbox = slot->queue_box;
-        RefractDeviceBox *dev_box = qbox->dev_box;
 
-        if (slot->begun && !slot->ended) {
-            [slot->cb endCommandBuffer];
-            slot->ended = true;
+    os_unfair_lock_lock(&dev_box->lock);
+    dev_box_flush_residency_locked(dev_box);
+    os_unfair_lock_unlock(&dev_box->lock);
+
+    if (!want_timing) {
+        @autoreleasepool {
+            os_unfair_lock_lock(&qbox->lock);
+            uint64_t sig_val = ++qbox->next_event_val;
+            slot->signal_value = sig_val;
+            slot->gpu_start_s = 0.0;
+            slot->gpu_end_s = 0.0;
+            slot->has_feedback = false;
+            atomic_store_explicit(&slot->feedback_done, true, memory_order_release);
+
+            id<MTL4CommandBuffer> cb = slot->cb;
+            [qbox->q4 commit:&cb count:1];
+            [qbox->q4 signalEvent:qbox->event value:sig_val];
+            slot->committed = true;
+            os_unfair_lock_unlock(&qbox->lock);
         }
+        return true;
+    }
 
-        os_unfair_lock_lock(&dev_box->lock);
-        dev_box_flush_residency_locked(dev_box);
-        os_unfair_lock_unlock(&dev_box->lock);
-
+    @autoreleasepool {
         os_unfair_lock_lock(&qbox->lock);
         uint64_t sig_val = ++qbox->next_event_val;
         slot->signal_value = sig_val;
@@ -1279,11 +1583,14 @@ bool refract_metal_cmd_commit(RefractMetalCommandBuffer cmd) {
             (void)old_e;
             slot->feedback_err_ref = NULL;
         }
+        slot->has_feedback = true;
         atomic_store_explicit(&slot->feedback_done, false, memory_order_release);
 
         MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-            dev_box_decrement_active_cmd(dev_box);
+            if (atomic_exchange_explicit(&slot->active_counted, false, memory_order_acq_rel)) {
+                dev_box_decrement_active_cmd_n(dev_box, 1);
+            }
             pthread_mutex_lock(&slot->fb_mutex);
             slot->gpu_start_s = fb.GPUStartTime;
             slot->gpu_end_s = fb.GPUEndTime;
@@ -1305,6 +1612,20 @@ bool refract_metal_cmd_commit(RefractMetalCommandBuffer cmd) {
     }
 }
 
+bool refract_metal_cmd_commit(RefractMetalCommandBuffer cmd) {
+    if (cmd == NULL) {
+        return false;
+    }
+    return slot_commit_internal((RefractMTL4Slot *)cmd, false);
+}
+
+bool refract_metal_cmd_commit_with_timing(RefractMetalCommandBuffer cmd) {
+    if (cmd == NULL) {
+        return false;
+    }
+    return slot_commit_internal((RefractMTL4Slot *)cmd, true);
+}
+
 bool refract_metal_cmd_wait(
     RefractMetalCommandBuffer cmd,
     RefractMetalCommandTiming *out_timing,
@@ -1314,8 +1635,20 @@ bool refract_metal_cmd_wait(
     if (cmd == NULL) {
         return false;
     }
+    RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
+    if (!slot->has_feedback) {
+        slot_wait_event(slot);
+        if (out_timing != NULL) {
+            out_timing->kernel_start_s = 0.0;
+            out_timing->kernel_end_s = 0.0;
+            out_timing->gpu_start_s = 0.0;
+            out_timing->gpu_end_s = 0.0;
+            out_timing->status = (int32_t)MTLCommandBufferStatusCompleted;
+        }
+        return true;
+    }
+
     @autoreleasepool {
-        RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
         slot_wait_feedback(slot);
 
         NSError *err = (slot->feedback_err_ref != NULL)
@@ -1344,7 +1677,10 @@ bool refract_metal_cmd_commit_and_wait(
     char *err_buf,
     size_t err_buf_len
 ) {
-    if (!refract_metal_cmd_commit(cmd)) {
+    if (cmd == NULL) {
+        return false;
+    }
+    if (!slot_commit_internal((RefractMTL4Slot *)cmd, out_timing != NULL)) {
         return false;
     }
     return refract_metal_cmd_wait(cmd, out_timing, err_buf, err_buf_len);

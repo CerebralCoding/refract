@@ -65,6 +65,12 @@ typedef struct RefractMetalBufferBinding {
     uint32_t _pad;
 } RefractMetalBufferBinding;
 
+typedef struct RefractMetalAddressBinding {
+    uint64_t gpu_address;
+    uint32_t index;
+    uint32_t _pad;
+} RefractMetalAddressBinding;
+
 typedef struct RefractMetalBytesBinding {
     const void *data;
     uint64_t length;
@@ -185,6 +191,46 @@ void refract_metal_compute_dispatch_threadgroups_indirect(
     const RefractMetalBytesBinding *bytes_bindings,
     size_t bytes_count
 );
+void refract_metal_compute_dispatch_threads_addr(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    uint64_t grid_x,
+    uint64_t grid_y,
+    uint64_t grid_z,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalAddressBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+);
+void refract_metal_compute_dispatch_threadgroups_addr(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    uint64_t tg_grid_x,
+    uint64_t tg_grid_y,
+    uint64_t tg_grid_z,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalAddressBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+);
+void refract_metal_compute_dispatch_threadgroups_indirect_addr(
+    RefractMetalComputeEncoder encoder,
+    RefractMetalPipeline pipeline,
+    uint64_t indirect_gpu_address,
+    uint64_t tg_x,
+    uint64_t tg_y,
+    uint64_t tg_z,
+    const RefractMetalAddressBinding *buffers,
+    size_t buffer_count,
+    const RefractMetalBytesBinding *bytes_bindings,
+    size_t bytes_count
+);
 void refract_metal_compute_end(RefractMetalComputeEncoder encoder);
 
 RefractMetalBlitEncoder refract_metal_cmd_begin_blit(RefractMetalCommandBuffer cmd);
@@ -208,6 +254,7 @@ bool refract_metal_cmd_encode_blit_copy(
 );
 
 bool refract_metal_cmd_commit(RefractMetalCommandBuffer cmd);
+bool refract_metal_cmd_commit_with_timing(RefractMetalCommandBuffer cmd);
 
 bool refract_metal_cmd_wait(
     RefractMetalCommandBuffer cmd,

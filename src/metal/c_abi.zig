@@ -54,6 +54,12 @@ pub const BufferBinding = extern struct {
     _pad: u32 = 0,
 };
 
+pub const AddressBinding = extern struct {
+    gpu_address: u64,
+    index: u32,
+    _pad: u32 = 0,
+};
+
 pub const BytesBinding = extern struct {
     data: ?*const anyopaque,
     length: u64,
@@ -168,6 +174,46 @@ pub extern "c" fn refract_metal_compute_dispatch_threadgroups_indirect(
     bytes_bindings: ?[*]const BytesBinding,
     bytes_count: usize,
 ) void;
+pub extern "c" fn refract_metal_compute_dispatch_threads_addr(
+    encoder: ComputeEncoderHandle,
+    pipeline: PipelineHandle,
+    grid_x: u64,
+    grid_y: u64,
+    grid_z: u64,
+    tg_x: u64,
+    tg_y: u64,
+    tg_z: u64,
+    buffers: ?[*]const AddressBinding,
+    buffer_count: usize,
+    bytes_bindings: ?[*]const BytesBinding,
+    bytes_count: usize,
+) void;
+pub extern "c" fn refract_metal_compute_dispatch_threadgroups_addr(
+    encoder: ComputeEncoderHandle,
+    pipeline: PipelineHandle,
+    tg_grid_x: u64,
+    tg_grid_y: u64,
+    tg_grid_z: u64,
+    tg_x: u64,
+    tg_y: u64,
+    tg_z: u64,
+    buffers: ?[*]const AddressBinding,
+    buffer_count: usize,
+    bytes_bindings: ?[*]const BytesBinding,
+    bytes_count: usize,
+) void;
+pub extern "c" fn refract_metal_compute_dispatch_threadgroups_indirect_addr(
+    encoder: ComputeEncoderHandle,
+    pipeline: PipelineHandle,
+    indirect_gpu_address: u64,
+    tg_x: u64,
+    tg_y: u64,
+    tg_z: u64,
+    buffers: ?[*]const AddressBinding,
+    buffer_count: usize,
+    bytes_bindings: ?[*]const BytesBinding,
+    bytes_count: usize,
+) void;
 pub extern "c" fn refract_metal_compute_end(encoder: ComputeEncoderHandle) void;
 
 pub extern "c" fn refract_metal_cmd_begin_blit(cmd: CommandBufferHandle) BlitEncoderHandle;
@@ -191,6 +237,7 @@ pub extern "c" fn refract_metal_cmd_encode_blit_copy(
 ) bool;
 
 pub extern "c" fn refract_metal_cmd_commit(cmd: CommandBufferHandle) bool;
+pub extern "c" fn refract_metal_cmd_commit_with_timing(cmd: CommandBufferHandle) bool;
 pub extern "c" fn refract_metal_cmd_wait(
     cmd: CommandBufferHandle,
     out_timing: ?*CommandTiming,

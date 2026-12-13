@@ -15,10 +15,11 @@ pub const BufferBinding = struct {
     index: u32,
 };
 
-pub const BytesBinding = struct {
+pub const BytesBinding = extern struct {
     ptr: *const anyopaque,
     length: u64,
     index: u32,
+    _pad: u32 = 0,
 
     pub fn fromValue(comptime T: type, value: *const T, index: u32) BytesBinding {
         return .{
@@ -28,6 +29,18 @@ pub const BytesBinding = struct {
         };
     }
 };
+
+comptime {
+    if (@sizeOf(BytesBinding) != @sizeOf(c.BytesBinding)) {
+        @compileError("BytesBinding ABI size mismatch with c.BytesBinding");
+    }
+    if (@offsetOf(BytesBinding, "ptr") != @offsetOf(c.BytesBinding, "data") or
+        @offsetOf(BytesBinding, "length") != @offsetOf(c.BytesBinding, "length") or
+        @offsetOf(BytesBinding, "index") != @offsetOf(c.BytesBinding, "index"))
+    {
+        @compileError("BytesBinding ABI layout mismatch with c.BytesBinding");
+    }
+}
 
 pub const Library = struct {
     device: *Device,
@@ -143,13 +156,22 @@ pub const CommandQueue = struct {
 
 pub const ComputeEncoder = struct {
     pub const max_bindings: usize = 31;
+    const fast_buf_cap: usize = 8;
 
     cmd: *CommandBuffer,
     handle: c.ComputeEncoderHandle,
     is_concurrent: bool = false,
 
-    fn validateThreadgroup(self: *const ComputeEncoder, pipeline: *const Pipeline, tg: [3]u64) MetalError!void {
+    inline fn validateThreadgroup(self: *const ComputeEncoder, pipeline: *const Pipeline, tg: [3]u64) MetalError!void {
         if (tg[0] == 0 or tg[1] == 0 or tg[2] == 0) return error.InvalidThreadgroupSize;
+        if (tg[1] == 1 and tg[2] == 1) {
+            if (tg[0] > pipeline.max_total_threads_per_threadgroup or
+                tg[0] > self.cmd.device.info.max_threads_per_threadgroup[0])
+            {
+                return error.InvalidThreadgroupSize;
+            }
+            return;
+        }
         const dev_max = self.cmd.device.info.max_threads_per_threadgroup;
         if (tg[0] > dev_max[0] or tg[1] > dev_max[1] or tg[2] > dev_max[2]) {
             return error.InvalidThreadgroupSize;
@@ -161,11 +183,10 @@ pub const ComputeEncoder = struct {
         }
     }
 
-    fn packBindings(
+    inline fn validateAndPackAddrs(
         buffers: []const BufferBinding,
         bytes_bindings: []const BytesBinding,
-        c_bufs: *[max_bindings]c.BufferBinding,
-        c_bytes: *[max_bindings]c.BytesBinding,
+        out_addrs: []c.AddressBinding,
     ) MetalError!void {
         if (buffers.len > max_bindings or bytes_bindings.len > max_bindings) {
             return error.InvalidBufferBinding;
@@ -173,21 +194,99 @@ pub const ComputeEncoder = struct {
         for (buffers, 0..) |b, i| {
             if (b.buffer.handle == null) return error.InvalidBufferBinding;
             if (b.offset >= b.buffer.logical_bytes) return error.InvalidBufferBinding;
-            c_bufs[i] = .{
-                .buffer = b.buffer.handle,
+            if (b.index >= max_bindings) return error.InvalidBufferBinding;
+            out_addrs[i] = .{
                 .gpu_address = b.buffer.gpu_address + b.offset,
-                .offset = b.offset,
                 .index = b.index,
             };
         }
-        for (bytes_bindings, 0..) |bb, i| {
+        for (bytes_bindings) |bb| {
             if (bb.length == 0 or bb.length > 4096) return error.InvalidBufferBinding;
-            c_bytes[i] = .{
-                .data = bb.ptr,
-                .length = bb.length,
-                .index = bb.index,
-            };
+            if (bb.index >= max_bindings) return error.InvalidBufferBinding;
         }
+    }
+
+    inline fn bytesBindingsPtr(bytes_bindings: []const BytesBinding) ?[*]const c.BytesBinding {
+        return if (bytes_bindings.len > 0) @ptrCast(bytes_bindings.ptr) else null;
+    }
+
+    noinline fn dispatchThreadsLarge(
+        self: *ComputeEncoder,
+        pipeline: *const Pipeline,
+        grid: [3]u64,
+        tg: [3]u64,
+        buffers: []const BufferBinding,
+        bytes_bindings: []const BytesBinding,
+    ) MetalError!void {
+        var c_addrs: [max_bindings]c.AddressBinding = undefined;
+        try validateAndPackAddrs(buffers, bytes_bindings, &c_addrs);
+        c.refract_metal_compute_dispatch_threads_addr(
+            self.handle,
+            pipeline.handle,
+            grid[0],
+            grid[1],
+            grid[2],
+            tg[0],
+            tg[1],
+            tg[2],
+            &c_addrs,
+            buffers.len,
+            bytesBindingsPtr(bytes_bindings),
+            bytes_bindings.len,
+        );
+        self.cmd.dispatch_count += 1;
+    }
+
+    noinline fn dispatchThreadgroupsLarge(
+        self: *ComputeEncoder,
+        pipeline: *const Pipeline,
+        tg_grid: [3]u64,
+        tg: [3]u64,
+        buffers: []const BufferBinding,
+        bytes_bindings: []const BytesBinding,
+    ) MetalError!void {
+        var c_addrs: [max_bindings]c.AddressBinding = undefined;
+        try validateAndPackAddrs(buffers, bytes_bindings, &c_addrs);
+        c.refract_metal_compute_dispatch_threadgroups_addr(
+            self.handle,
+            pipeline.handle,
+            tg_grid[0],
+            tg_grid[1],
+            tg_grid[2],
+            tg[0],
+            tg[1],
+            tg[2],
+            &c_addrs,
+            buffers.len,
+            bytesBindingsPtr(bytes_bindings),
+            bytes_bindings.len,
+        );
+        self.cmd.dispatch_count += 1;
+    }
+
+    noinline fn dispatchThreadgroupsIndirectLarge(
+        self: *ComputeEncoder,
+        pipeline: *const Pipeline,
+        indirect_gpu_addr: u64,
+        tg: [3]u64,
+        buffers: []const BufferBinding,
+        bytes_bindings: []const BytesBinding,
+    ) MetalError!void {
+        var c_addrs: [max_bindings]c.AddressBinding = undefined;
+        try validateAndPackAddrs(buffers, bytes_bindings, &c_addrs);
+        c.refract_metal_compute_dispatch_threadgroups_indirect_addr(
+            self.handle,
+            pipeline.handle,
+            indirect_gpu_addr,
+            tg[0],
+            tg[1],
+            tg[2],
+            &c_addrs,
+            buffers.len,
+            bytesBindingsPtr(bytes_bindings),
+            bytes_bindings.len,
+        );
+        self.cmd.dispatch_count += 1;
     }
 
     pub fn dispatchThreads(
@@ -201,11 +300,13 @@ pub const ComputeEncoder = struct {
         if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return error.InvalidThreadgroupSize;
         try self.validateThreadgroup(pipeline, tg);
 
-        var c_bufs: [max_bindings]c.BufferBinding = undefined;
-        var c_bytes: [max_bindings]c.BytesBinding = undefined;
-        try packBindings(buffers, bytes_bindings, &c_bufs, &c_bytes);
+        if (buffers.len > fast_buf_cap) {
+            return self.dispatchThreadsLarge(pipeline, grid, tg, buffers, bytes_bindings);
+        }
+        var c_addrs: [fast_buf_cap]c.AddressBinding = undefined;
+        try validateAndPackAddrs(buffers, bytes_bindings, &c_addrs);
 
-        c.refract_metal_compute_dispatch_threads(
+        c.refract_metal_compute_dispatch_threads_addr(
             self.handle,
             pipeline.handle,
             grid[0],
@@ -214,9 +315,9 @@ pub const ComputeEncoder = struct {
             tg[0],
             tg[1],
             tg[2],
-            if (buffers.len > 0) &c_bufs else null,
+            if (buffers.len > 0) &c_addrs else null,
             buffers.len,
-            if (bytes_bindings.len > 0) &c_bytes else null,
+            bytesBindingsPtr(bytes_bindings),
             bytes_bindings.len,
         );
         self.cmd.dispatch_count += 1;
@@ -233,11 +334,13 @@ pub const ComputeEncoder = struct {
         if (tg_grid[0] == 0 or tg_grid[1] == 0 or tg_grid[2] == 0) return error.InvalidThreadgroupSize;
         try self.validateThreadgroup(pipeline, tg);
 
-        var c_bufs: [max_bindings]c.BufferBinding = undefined;
-        var c_bytes: [max_bindings]c.BytesBinding = undefined;
-        try packBindings(buffers, bytes_bindings, &c_bufs, &c_bytes);
+        if (buffers.len > fast_buf_cap) {
+            return self.dispatchThreadgroupsLarge(pipeline, tg_grid, tg, buffers, bytes_bindings);
+        }
+        var c_addrs: [fast_buf_cap]c.AddressBinding = undefined;
+        try validateAndPackAddrs(buffers, bytes_bindings, &c_addrs);
 
-        c.refract_metal_compute_dispatch_threadgroups(
+        c.refract_metal_compute_dispatch_threadgroups_addr(
             self.handle,
             pipeline.handle,
             tg_grid[0],
@@ -246,9 +349,9 @@ pub const ComputeEncoder = struct {
             tg[0],
             tg[1],
             tg[2],
-            if (buffers.len > 0) &c_bufs else null,
+            if (buffers.len > 0) &c_addrs else null,
             buffers.len,
-            if (bytes_bindings.len > 0) &c_bytes else null,
+            bytesBindingsPtr(bytes_bindings),
             bytes_bindings.len,
         );
         self.cmd.dispatch_count += 1;
@@ -264,23 +367,24 @@ pub const ComputeEncoder = struct {
         bytes_bindings: []const BytesBinding,
     ) MetalError!void {
         try self.validateThreadgroup(pipeline, tg);
+        const indirect_gpu_addr = indirect_buf.gpu_address + indirect_offset;
 
-        var c_bufs: [max_bindings]c.BufferBinding = undefined;
-        var c_bytes: [max_bindings]c.BytesBinding = undefined;
-        try packBindings(buffers, bytes_bindings, &c_bufs, &c_bytes);
+        if (buffers.len > fast_buf_cap) {
+            return self.dispatchThreadgroupsIndirectLarge(pipeline, indirect_gpu_addr, tg, buffers, bytes_bindings);
+        }
+        var c_addrs: [fast_buf_cap]c.AddressBinding = undefined;
+        try validateAndPackAddrs(buffers, bytes_bindings, &c_addrs);
 
-        c.refract_metal_compute_dispatch_threadgroups_indirect(
+        c.refract_metal_compute_dispatch_threadgroups_indirect_addr(
             self.handle,
             pipeline.handle,
-            indirect_buf.handle,
-            indirect_buf.gpu_address + indirect_offset,
-            indirect_offset,
+            indirect_gpu_addr,
             tg[0],
             tg[1],
             tg[2],
-            if (buffers.len > 0) &c_bufs else null,
+            if (buffers.len > 0) &c_addrs else null,
             buffers.len,
-            if (bytes_bindings.len > 0) &c_bytes else null,
+            bytesBindingsPtr(bytes_bindings),
             bytes_bindings.len,
         );
         self.cmd.dispatch_count += 1;
@@ -421,6 +525,15 @@ pub const CommandBuffer = struct {
         self.committed = true;
     }
 
+    /// Commits this command buffer asynchronously with Metal 4 GPU feedback timing enabled.
+    pub fn commitWithTiming(self: *CommandBuffer) MetalError!void {
+        self.submit_ns = profiler_mod.hostTimeNs();
+        if (!c.refract_metal_cmd_commit_with_timing(self.handle)) {
+            return error.CommandExecutionFailed;
+        }
+        self.committed = true;
+    }
+
     /// Waits for a previously `commit()`-ed command buffer to finish and records timing.
     pub fn wait(
         self: *CommandBuffer,
@@ -428,27 +541,35 @@ pub const CommandBuffer = struct {
         label: []const u8,
     ) MetalError!TimingSample {
         const encode_ns = self.submit_ns -| self.created_ns;
+        const want_timing = if (profiler) |p| p.enabled else false;
 
         var timing: c.CommandTiming = undefined;
-        var err_buf: [512]u8 = @splat(0);
-        const ok = c.refract_metal_cmd_wait(self.handle, &timing, &err_buf, err_buf.len);
+        const ok = c.refract_metal_cmd_wait(
+            self.handle,
+            if (want_timing) &timing else null,
+            null,
+            0,
+        );
         const complete_ns = profiler_mod.hostTimeNs();
 
         if (!ok) {
             return error.CommandExecutionFailed;
         }
 
-        const gpu = profiler_mod.secondsDeltaToNs(timing.gpu_start_s, timing.gpu_end_s);
-        const sched = profiler_mod.secondsDeltaToNs(timing.kernel_start_s, timing.kernel_end_s);
+        const gpu_ns, const gpu_valid, const sched_ns = if (want_timing) blk: {
+            const gpu = profiler_mod.secondsDeltaToNs(timing.gpu_start_s, timing.gpu_end_s);
+            const sched = profiler_mod.secondsDeltaToNs(timing.kernel_start_s, timing.kernel_end_s);
+            break :blk .{ gpu.ns, gpu.valid, sched.ns };
+        } else .{ @as(u64, 0), false, @as(u64, 0) };
 
         const sample = TimingSample{
             .label = label,
             .host_encode_ns = encode_ns,
             .host_submit_to_complete_ns = complete_ns -| self.submit_ns,
-            .kernel_schedule_duration_ns = sched.ns,
-            .gpu_duration_ns = gpu.ns,
+            .kernel_schedule_duration_ns = sched_ns,
+            .gpu_duration_ns = gpu_ns,
             .dispatch_count = self.dispatch_count,
-            .gpu_timestamps_valid = gpu.valid,
+            .gpu_timestamps_valid = gpu_valid,
         };
         if (profiler) |p| {
             p.record(sample);
@@ -461,7 +582,42 @@ pub const CommandBuffer = struct {
         profiler: ?*Profiler,
         label: []const u8,
     ) MetalError!TimingSample {
-        try self.commit();
-        return self.wait(profiler, label);
+        const want_timing = if (profiler) |p| p.enabled else false;
+        self.submit_ns = profiler_mod.hostTimeNs();
+        const encode_ns = self.submit_ns -| self.created_ns;
+
+        var timing: c.CommandTiming = undefined;
+        const ok = c.refract_metal_cmd_commit_and_wait(
+            self.handle,
+            if (want_timing) &timing else null,
+            null,
+            0,
+        );
+        const complete_ns = profiler_mod.hostTimeNs();
+        self.committed = true;
+
+        if (!ok) {
+            return error.CommandExecutionFailed;
+        }
+
+        const gpu_ns, const gpu_valid, const sched_ns = if (want_timing) blk: {
+            const gpu = profiler_mod.secondsDeltaToNs(timing.gpu_start_s, timing.gpu_end_s);
+            const sched = profiler_mod.secondsDeltaToNs(timing.kernel_start_s, timing.kernel_end_s);
+            break :blk .{ gpu.ns, gpu.valid, sched.ns };
+        } else .{ @as(u64, 0), false, @as(u64, 0) };
+
+        const sample = TimingSample{
+            .label = label,
+            .host_encode_ns = encode_ns,
+            .host_submit_to_complete_ns = complete_ns -| self.submit_ns,
+            .kernel_schedule_duration_ns = sched_ns,
+            .gpu_duration_ns = gpu_ns,
+            .dispatch_count = self.dispatch_count,
+            .gpu_timestamps_valid = gpu_valid,
+        };
+        if (profiler) |p| {
+            p.record(sample);
+        }
+        return sample;
     }
 };

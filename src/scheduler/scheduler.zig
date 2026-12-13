@@ -237,6 +237,9 @@ pub const ConcurrentScheduler = struct {
     total_host_submit_to_complete_ns: u64 = 0,
     peak_tracked_allocated_bytes: u64 = 0,
     peak_driver_allocated_bytes: u64 = 0,
+    last_driver_sample_ns: u64 = 0,
+    last_driver_sample_tracked_bytes: u64 = 0,
+    driver_sample_tick_counter: u32 = 0,
     first_activity_ns: u64 = 0,
     last_activity_ns: u64 = 0,
     total_prefill_wall_ns: u64 = 0,
@@ -305,7 +308,7 @@ pub const ConcurrentScheduler = struct {
             .queue_pool = queue_pool,
             .batched_executor = batched_executor,
         };
-        sched.sampleMemoryPeaks();
+        sched.sampleMemoryPeaks(true);
         return sched;
     }
 
@@ -335,11 +338,30 @@ pub const ConcurrentScheduler = struct {
         return if (self.batched_executor) |*ex| ex.gpu_stats else .{};
     }
 
-    fn sampleMemoryPeaks(self: *ConcurrentScheduler) void {
+    const DRIVER_MEM_POLL_INTERVAL_NS: u64 = 100 * std.time.ns_per_ms;
+    const DRIVER_MEM_POLL_TICK_INTERVAL: u32 = 64;
+
+    fn sampleMemoryPeaks(self: *ConcurrentScheduler, force_driver_query: bool) void {
         const tracked = self.device.accounting.totalAllocatedBytes();
-        if (tracked > self.peak_tracked_allocated_bytes) {
+        const new_tracked_peak = tracked > self.peak_tracked_allocated_bytes;
+        if (new_tracked_peak) {
             self.peak_tracked_allocated_bytes = tracked;
         }
+        self.driver_sample_tick_counter +%= 1;
+        const tracked_grew = tracked > self.last_driver_sample_tracked_bytes;
+        if (!force_driver_query and !new_tracked_peak and !tracked_grew) {
+            if ((self.driver_sample_tick_counter & (DRIVER_MEM_POLL_TICK_INTERVAL - 1)) != 0) {
+                return;
+            }
+            const now = metal.profiler.hostTimeNs();
+            if (now -| self.last_driver_sample_ns < DRIVER_MEM_POLL_INTERVAL_NS) {
+                return;
+            }
+            self.last_driver_sample_ns = now;
+        } else {
+            self.last_driver_sample_ns = metal.profiler.hostTimeNs();
+        }
+        self.last_driver_sample_tracked_bytes = tracked;
         const driver = self.device.driverCurrentAllocatedBytes();
         if (driver > self.peak_driver_allocated_bytes) {
             self.peak_driver_allocated_bytes = driver;
@@ -404,7 +426,7 @@ pub const ConcurrentScheduler = struct {
 
         const act = self.activeCount();
         if (act > self.peak_concurrency) self.peak_concurrency = act;
-        self.sampleMemoryPeaks();
+        self.sampleMemoryPeaks(true);
         return true;
     }
 
@@ -648,7 +670,7 @@ pub const ConcurrentScheduler = struct {
         self.total_gpu_ns += sess.gpu_stats.total_gpu_ns - prev_gpu;
         self.total_host_encode_ns += sess.gpu_stats.total_host_encode_ns - prev_enc;
         self.total_host_submit_to_complete_ns += sess.gpu_stats.total_host_submit_to_complete_ns - prev_sub;
-        self.sampleMemoryPeaks();
+        self.sampleMemoryPeaks(false);
 
         if (done) {
             self.finalizePrefill(req, t1);
@@ -943,7 +965,11 @@ pub const ConcurrentScheduler = struct {
                             item.dispatches = enc_res.dispatches;
                             enc.end();
                         }
-                        try cb.commit();
+                        if (self.profiler.enabled) {
+                            try cb.commitWithTiming();
+                        } else {
+                            try cb.commit();
+                        }
                         item.cmd = cb;
                     }
 
@@ -1156,7 +1182,7 @@ pub const ConcurrentScheduler = struct {
 
         const decode_tick_end = metal.profiler.hostTimeNs();
         self.total_decode_wall_ns += decode_tick_end -| decode_tick_start;
-        self.sampleMemoryPeaks();
+        self.sampleMemoryPeaks(false);
 
         // Immediately admit queued requests freed by completions in this tick.
         try self.admitQueued();
@@ -1241,7 +1267,7 @@ pub const ConcurrentScheduler = struct {
                 self.completeRequest(req, .context_limit, burst_end);
             }
         }
-        self.sampleMemoryPeaks();
+        self.sampleMemoryPeaks(false);
         return true;
     }
 
