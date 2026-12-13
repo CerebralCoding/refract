@@ -300,7 +300,8 @@ test "metal bridge stress: 830-dispatch 685-barrier concurrent chain, cross-CB o
                     }, &.{refract.metal.BytesBinding.fromValue(Params, &params, 3)});
                 }
             }
-            const sample = try cb.commitAndWait(null, "dispatch_storm_830");
+            var profiler = refract.metal.Profiler.init(true);
+            const sample = try cb.commitAndWait(&profiler, "dispatch_storm_830");
             try testing.expect(sample.gpu_timestamps_valid);
             try testing.expect(sample.gpu_duration_ns > 0);
             const final_vals = try ping.asSliceConst(f32);
