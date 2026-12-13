@@ -8173,7 +8173,7 @@ pub const Qwen4MetalSession = struct {
             );
             var sh_off: usize = 0;
             while (sh_off < seq_len) : (sh_off += 8) {
-                const chunk = @min(@as(usize, 8), seq_len - sh_off);
+                const chunk: usize = @min(@as(usize, 8), seq_len - sh_off);
                 try self.qwen4_kernels.encodeSharedSwiGluSmallMH8(
                     enc,
                     BufferSlice.at(&self.x_rot_buf, @intCast(sh_off * d * @sizeOf(f32))),

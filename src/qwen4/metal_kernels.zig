@@ -467,6 +467,7 @@ pub const Qwen4KernelLib = struct {
     shared_swiglu_smallm_h8_f32: Pipeline,
     shared_swiglu_fwht_m1to4_h8_f32: Pipeline,
     moe_router_proj_bf16_nax: ?Pipeline,
+    moe_router_proj_smallm_bf16_nax: ?Pipeline,
     moe_router_topk_select: Pipeline,
     moe_router_topk_dedup_smallm: Pipeline,
     moe_gate_up_silu_h8: Pipeline,
@@ -695,6 +696,11 @@ pub const Qwen4KernelLib = struct {
         else
             null;
         errdefer if (moe_rp_nax) |*p| p.deinit();
+        var moe_rp_sm_nax: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_moe_router_proj_smallm_bf16_nax") catch null
+        else
+            null;
+        errdefer if (moe_rp_sm_nax) |*p| p.deinit();
         var moe_rt = try Pipeline.init(device, &library, "qwen4_moe_router_topk_select");
         errdefer moe_rt.deinit();
         var moe_rt_dedup = try Pipeline.init(device, &library, "qwen4_moe_router_topk_dedup_smallm");
@@ -938,6 +944,7 @@ pub const Qwen4KernelLib = struct {
             .shared_swiglu_smallm_h8_f32 = sh_swiglu_sm,
             .shared_swiglu_fwht_m1to4_h8_f32 = sh_swiglu_f14,
             .moe_router_proj_bf16_nax = moe_rp_nax,
+            .moe_router_proj_smallm_bf16_nax = moe_rp_sm_nax,
             .moe_router_topk_select = moe_rt,
             .moe_router_topk_dedup_smallm = moe_rt_dedup,
             .moe_gate_up_silu_h8 = moe_gu,
@@ -1087,6 +1094,7 @@ pub const Qwen4KernelLib = struct {
         self.moe_gate_up_silu_h8.deinit();
         self.moe_router_topk_dedup_smallm.deinit();
         self.moe_router_topk_select.deinit();
+        if (self.moe_router_proj_smallm_bf16_nax) |*p| p.deinit();
         if (self.moe_router_proj_bf16_nax) |*p| p.deinit();
         self.shared_swiglu_fwht_m1to4_h8_f32.deinit();
         self.shared_swiglu_smallm_h8_f32.deinit();
@@ -3276,11 +3284,37 @@ pub const Qwen4KernelLib = struct {
             .num_experts = @intCast(num_experts),
             .top_k = @intCast(top_k),
         };
-        if (m >= 32 and (d % 64) == 0) {
+        if (m >= 9 and m <= 256 and (d % 64) == 0) {
+            if (self.moe_router_proj_smallm_bf16_nax) |*pipe| {
+                try enc.dispatchThreadgroups(
+                    pipe,
+                    .{ @intCast(((num_experts + 15) / 16) + 1), @intCast((m + 15) / 16), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x.binding(0), gate_w.binding(1), sh_egate_w.binding(2), router_logits.binding(3), sh_gate_out.binding(4) },
+                    &.{BytesBinding.fromValue(MoeRouterParams, &params, 5)},
+                );
+            } else if (m >= 32 and self.moe_router_proj_bf16_nax != null) {
+                try enc.dispatchThreadgroups(
+                    &self.moe_router_proj_bf16_nax.?,
+                    .{ @intCast(((num_experts + 63) / 64) + 1), @intCast((m + 31) / 32), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x.binding(0), gate_w.binding(1), sh_egate_w.binding(2), router_logits.binding(3), sh_gate_out.binding(4) },
+                    &.{BytesBinding.fromValue(MoeRouterParams, &params, 5)},
+                );
+            } else {
+                try enc.dispatchThreadgroups(
+                    &self.moe_router_proj_bf16,
+                    .{ @intCast((num_experts + 1 + 3) / 4), @intCast(m), 1 },
+                    .{ 128, 1, 1 },
+                    &.{ x.binding(0), gate_w.binding(1), sh_egate_w.binding(2), router_logits.binding(3), sh_gate_out.binding(4) },
+                    &.{BytesBinding.fromValue(MoeRouterParams, &params, 5)},
+                );
+            }
+        } else if (m > 256 and (d % 64) == 0) {
             if (self.moe_router_proj_bf16_nax) |*pipe| {
                 try enc.dispatchThreadgroups(
                     pipe,
-                    .{ @intCast((num_experts + 1 + 63) / 64), @intCast((m + 31) / 32), 1 },
+                    .{ @intCast(((num_experts + 63) / 64) + 1), @intCast((m + 31) / 32), 1 },
                     .{ 128, 1, 1 },
                     &.{ x.binding(0), gate_w.binding(1), sh_egate_w.binding(2), router_logits.binding(3), sh_gate_out.binding(4) },
                     &.{BytesBinding.fromValue(MoeRouterParams, &params, 5)},

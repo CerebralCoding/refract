@@ -5936,15 +5936,10 @@ kernel void qwen4_shared_swiglu_fwht_m1to4_h8_f32(
 }
 
 #if QWEN4_HAS_MPP_NAX
-// Apple M5+ NAX FP32 Router Projection (`M >= 32`, `D % 64 == 0`):
-// Computes `router_logits[M, E] = x[M, D] @ gate_w[E, D]^T` + `sh_gate_out[M] = sigmoid(x @ sh_egate_w)`
-// using 32x64x64 FP32 NAX matmul2d tiles for exact parity with M < 32 FP32 routing (zero expert flips!).
-// Grid: (ceil((num_experts + 1) / 64), ceil(M / 32), 1), TG: (128, 1, 1).
-struct MoeRouterNaxShared {
-    float x_tile[32][64];
-    float w_tile[64][64];
-};
-
+// Apple M5+ NAX FP32 Router Projection (`M > 256`, `D % 64 == 0`):
+// Direct device `float x bfloat -> float` NAX matmul2d with `dynamic_extent` K (ZERO TG memory, ZERO barriers!).
+// 4 SGs per TG cover 32x64 (each SG computes 16x32); `tg_id.x == ceil(E / 64)` computes `sh_gate_out[M]`.
+// Grid: (ceil(num_experts / 64) + 1, ceil(M / 32), 1), TG: (128, 1, 1).
 kernel void qwen4_moe_router_proj_bf16_nax(
     device const float* x            [[buffer(0)]],
     device const ushort* gate_w      [[buffer(1)]],
@@ -5956,79 +5951,167 @@ kernel void qwen4_moe_router_proj_bf16_nax(
     uint simd_lane                   [[thread_index_in_simdgroup]],
     uint simd_id                     [[simdgroup_index_in_threadgroup]])
 {
-    const uint n_base = tg_id.x * 64u;
     const uint m_base = tg_id.y * 32u;
-    const uint total_n = p.num_experts + 1u;
-    if (n_base >= total_n || m_base >= p.m) return;
+    if (m_base >= p.m) return;
 
-    threadgroup MoeRouterNaxShared sh;
-
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
-
-    auto tX = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(&sh.x_tile[0][0], dextents<int32_t, 2>(64, 32));
-    auto tW = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(&sh.w_tile[0][0], dextents<int32_t, 2>(64, 64));
-    const int sg_m = (int)((simd_id >> 1) * 16u);
-    const int sg_n = (int)((simd_id & 1u) * 32u);
-    auto sX = tX.template slice<64, 16>(0, sg_m);
-    auto sW = tW.template slice<64, 32>(0, sg_n);
-    auto cT = op.template get_destination_cooperative_tensor<decltype(sX), decltype(sW), float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    }
-
-    const uint lane_k = simd_lane * 2u;
-    for (uint k_base = 0u; k_base < p.d; k_base += 64u) {
+    const uint n_tiles = (p.num_experts + 63u) >> 6;
+    if (tg_id.x == n_tiles) {
         for (uint r = simd_id; r < 32u; r += 4u) {
             const uint gm = m_base + r;
-            const uint kk = k_base + lane_k;
-            if (gm < p.m && kk + 1u < p.d) {
-                const float2 xv = *reinterpret_cast<device const float2*>(x + (ulong)gm * (ulong)p.d + (ulong)kk);
-                sh.x_tile[r][lane_k + 0u] = xv.x;
-                sh.x_tile[r][lane_k + 1u] = xv.y;
-            } else {
-                sh.x_tile[r][lane_k + 0u] = 0.0f;
-                sh.x_tile[r][lane_k + 1u] = 0.0f;
+            if (gm >= p.m) break;
+            device const float* xm = x + (ulong)gm * (ulong)p.d;
+            float acc = 0.0f;
+            for (uint j = simd_lane * 8u; j < p.d; j += 256u) {
+                const ushort4 gb0 = *reinterpret_cast<device const ushort4*>(sh_egate_w + j);
+                const ushort4 gb1 = *reinterpret_cast<device const ushort4*>(sh_egate_w + j + 4u);
+                const float4 gf0 = float4(bf16_to_f32(gb0.x), bf16_to_f32(gb0.y), bf16_to_f32(gb0.z), bf16_to_f32(gb0.w));
+                const float4 gf1 = float4(bf16_to_f32(gb1.x), bf16_to_f32(gb1.y), bf16_to_f32(gb1.z), bf16_to_f32(gb1.w));
+                acc += dot(gf0, *reinterpret_cast<device const float4*>(xm + j))
+                     + dot(gf1, *reinterpret_cast<device const float4*>(xm + j + 4u));
             }
+            const float s = simd_sum(acc);
+            if (simd_lane == 0u) sh_gate_out[gm] = fast_sigmoid(s);
         }
-        for (uint r = simd_id; r < 64u; r += 4u) {
-            const uint gn = n_base + r;
-            const uint kk = k_base + lane_k;
-            if (gn < p.num_experts && kk + 1u < p.d) {
-                const ushort2 gb = *reinterpret_cast<device const ushort2*>(gate_w + (ulong)gn * (ulong)p.d + (ulong)kk);
-                sh.w_tile[r][lane_k + 0u] = bf16_to_f32(gb.x);
-                sh.w_tile[r][lane_k + 1u] = bf16_to_f32(gb.y);
-            } else if (gn == p.num_experts && kk + 1u < p.d) {
-                const ushort2 gb = *reinterpret_cast<device const ushort2*>(sh_egate_w + (ulong)kk);
-                sh.w_tile[r][lane_k + 0u] = bf16_to_f32(gb.x);
-                sh.w_tile[r][lane_k + 1u] = bf16_to_f32(gb.y);
-            } else {
-                sh.w_tile[r][lane_k + 0u] = 0.0f;
-                sh.w_tile[r][lane_k + 1u] = 0.0f;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        op.run(sX, sW, cT);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return;
     }
+
+    const uint n_base = tg_id.x * 64u;
+    const uint sg_m = (simd_id >> 1) * 16u;
+    const uint sg_n = (simd_id & 1u) * 32u;
+    if (m_base + sg_m >= p.m || n_base + sg_n >= p.num_experts) return;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, static_cast<int>(dynamic_extent), false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+
+    auto tX = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device float*>(x), dextents<int32_t, 2>((int)p.d, (int)p.m));
+    auto tW = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(reinterpret_cast<device const bfloat*>(gate_w)),
+        dextents<int32_t, 2>((int)p.d, (int)p.num_experts));
+
+    auto sX = tX.template slice<dynamic_extent, 16>(0, (int)(m_base + sg_m));
+    auto sW = tW.template slice<dynamic_extent, 32>(0, (int)(n_base + sg_n));
+    auto cT = op.template get_destination_cooperative_tensor<decltype(sX), decltype(sW), float>();
+    op.run(sX, sW, cT);
 
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
-            const uint gm = m_base + (uint)sg_m + (uint)idx[1];
-            const uint gn = n_base + (uint)sg_n + (uint)idx[0];
-            if (gm < p.m) {
-                if (gn < p.num_experts) {
-                    router_logits[(ulong)gm * (ulong)p.num_experts + (ulong)gn] = cT[i];
-                } else if (gn == p.num_experts) {
-                    sh_gate_out[gm] = fast_sigmoid(cT[i]);
-                }
+            const uint gm = m_base + sg_m + (uint)idx[1];
+            const uint gn = n_base + sg_n + (uint)idx[0];
+            if (gm < p.m && gn < p.num_experts) {
+                router_logits[(ulong)gm * (ulong)p.num_experts + (ulong)gn] = cT[i];
             }
+        }
+    }
+}
+
+// Apple M5+ Small-M Split-N + Split-K NAX FP32 Router Projection (`M = 9..256`, `D % 64 == 0`):
+// Direct device `float x bfloat -> float` NAX matmul2d (ZERO TG staging, ZERO K-loop barriers!).
+// BM=16, BN=16, 4 SGs (128 threads) split K across 4 SGs with 1 single epilogue reduction barrier.
+// `tg_id.x == ceil(E / 16)` computes `sh_gate_out[M]` across 4 SGs in parallel.
+// Grid: (ceil(num_experts / 16) + 1, ceil(M / 16), 1), TG: (128, 1, 1).
+kernel void qwen4_moe_router_proj_smallm_bf16_nax(
+    device const float* x            [[buffer(0)]],
+    device const ushort* gate_w      [[buffer(1)]],
+    device const ushort* sh_egate_w  [[buffer(2)]],
+    device float* router_logits      [[buffer(3)]],
+    device float* sh_gate_out        [[buffer(4)]],
+    constant MoeRouterParams& p      [[buffer(5)]],
+    uint2 tg_id                      [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint m_base = tg_id.y * 16u;
+    if (m_base >= p.m) return;
+
+    const uint n_tiles = (p.num_experts + 15u) >> 4;
+    if (tg_id.x == n_tiles) {
+        for (uint r = simd_id; r < 16u; r += 4u) {
+            const uint gm = m_base + r;
+            if (gm >= p.m) break;
+            device const float* xm = x + (ulong)gm * (ulong)p.d;
+            float acc = 0.0f;
+            for (uint j = simd_lane * 8u; j < p.d; j += 256u) {
+                const ushort4 gb0 = *reinterpret_cast<device const ushort4*>(sh_egate_w + j);
+                const ushort4 gb1 = *reinterpret_cast<device const ushort4*>(sh_egate_w + j + 4u);
+                const float4 gf0 = float4(bf16_to_f32(gb0.x), bf16_to_f32(gb0.y), bf16_to_f32(gb0.z), bf16_to_f32(gb0.w));
+                const float4 gf1 = float4(bf16_to_f32(gb1.x), bf16_to_f32(gb1.y), bf16_to_f32(gb1.z), bf16_to_f32(gb1.w));
+                acc += dot(gf0, *reinterpret_cast<device const float4*>(xm + j))
+                     + dot(gf1, *reinterpret_cast<device const float4*>(xm + j + 4u));
+            }
+            const float s = simd_sum(acc);
+            if (simd_lane == 0u) sh_gate_out[gm] = fast_sigmoid(s);
+        }
+        return;
+    }
+
+    const uint n_base = tg_id.x * 16u;
+    if (n_base >= p.num_experts) return;
+
+    threadgroup float red[4][16][16];
+
+    const uint total_kb = p.d >> 6;
+    const uint kb_per_sg = (total_kb + 3u) >> 2;
+    const uint k_start = min(simd_id * kb_per_sg, total_kb) << 6;
+    const uint k_end   = min((simd_id + 1u) * kb_per_sg, total_kb) << 6;
+
+    constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_mac = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroup> op_mul;
+    mpp::tensor_ops::matmul2d<desc_mac, execution_simdgroup> op_mac;
+
+    auto tX = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device float*>(x), dextents<int32_t, 2>((int)p.d, (int)p.m));
+    auto tW = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(reinterpret_cast<device const bfloat*>(gate_w)),
+        dextents<int32_t, 2>((int)p.d, (int)p.num_experts));
+
+    auto sX0 = tX.template slice<64, 16>(0, (int)m_base);
+    auto sW0 = tW.template slice<64, 16>(0, (int)n_base);
+    auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sX0), decltype(sW0), float>();
+
+    if (k_start < k_end) {
+        auto sX = tX.template slice<64, 16>((int)k_start, (int)m_base);
+        auto sW = tW.template slice<64, 16>((int)k_start, (int)n_base);
+        op_mul.run(sX, sW, cT);
+        for (uint k = k_start + 64u; k < k_end; k += 64u) {
+            auto sXk = tX.template slice<64, 16>((int)k, (int)m_base);
+            auto sWk = tW.template slice<64, 16>((int)k, (int)n_base);
+            op_mac.run(sXk, sWk, cT);
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                red[simd_id][(uint)idx[1]][(uint)idx[0]] = cT[i];
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint idx = simd_lane; idx < 256u; idx += 32u) {
+            red[simd_id][idx >> 4][idx & 15u] = 0.0f;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tid = simd_id * 32u + simd_lane;
+    #pragma clang loop unroll(full)
+    for (uint step = 0u; step < 2u; ++step) {
+        const uint elem = tid + step * 128u;
+        const uint r = elem >> 4;
+        const uint c = elem & 15u;
+        const uint gm = m_base + r;
+        const uint gn = n_base + c;
+        if (gm < p.m && gn < p.num_experts) {
+            const float val = (red[0][r][c] + red[1][r][c]) + (red[2][r][c] + red[3][r][c]);
+            router_logits[(ulong)gm * (ulong)p.num_experts + (ulong)gn] = val;
         }
     }
 }
@@ -8795,7 +8878,11 @@ kernel void qwen4_moe_bucket_sort(
 {
     threadgroup atomic_uint counts[512];
     threadgroup atomic_uint cursors[512];
-    threadgroup uint tile_starts[512];
+    threadgroup uint active_e[512];
+    threadgroup uint active_c[512];
+    threadgroup uint sorted_e[512];
+    threadgroup uint sorted_tile_starts[512];
+    threadgroup uint tg_n_active[1];
     const uint total = p.m * p.top_k;
 
     for (uint e = tid; e < p.num_experts; e += tg_size) {
@@ -8811,14 +8898,20 @@ kernel void qwen4_moe_bucket_sort(
     if (tid == 0u) {
         uint running = 0u;
         uint running_tiles = 0u;
+        uint n_active = 0u;
         for (uint e = 0u; e < p.num_experts; ++e) {
             const uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
             exp_offsets[e] = running;
             atomic_store_explicit(&cursors[e], running, memory_order_relaxed);
-            tile_starts[e] = running_tiles;
             running += c;
-            running_tiles += (c + 31u) >> 5;
+            if (c > 0u) {
+                active_e[n_active] = e;
+                active_c[n_active] = c;
+                running_tiles += (c + 31u) >> 5;
+                ++n_active;
+            }
         }
+        tg_n_active[0] = n_active;
         exp_offsets[p.num_experts] = running;
         exp_offsets[p.num_experts + 1u] = running_tiles;
         if (p.d != 0u) {
@@ -8839,11 +8932,39 @@ kernel void qwen4_moe_bucket_sort(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Build flattened (expert_id, tile_start) 32-token worklist in parallel across experts!
-    for (uint e = tid; e < p.num_experts; e += tg_size) {
+    const uint n_active = tg_n_active[0];
+    // Sort active experts descending by token count (ties broken by ascending expert_id)
+    // so heavy-tail experts launch first without changing exp_offsets or slot assignments.
+    for (uint idx = tid; idx < n_active; idx += tg_size) {
+        const uint my_c = active_c[idx];
+        uint rank = 0u;
+        for (uint j = 0u; j < n_active; ++j) {
+            const uint cj = active_c[j];
+            if (cj > my_c || (cj == my_c && j < idx)) {
+                ++rank;
+            }
+        }
+        sorted_e[rank] = active_e[idx];
+        sorted_tile_starts[rank] = (my_c + 31u) >> 5;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint tile_cursor = 0u;
+        for (uint r = 0u; r < n_active; ++r) {
+            const uint tiles = sorted_tile_starts[r];
+            sorted_tile_starts[r] = tile_cursor;
+            tile_cursor += tiles;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Build flattened (expert_id, tile_start) 32-token worklist in descending-count order!
+    for (uint r = tid; r < n_active; r += tg_size) {
+        const uint e = sorted_e[r];
         const uint start = exp_offsets[e];
         const uint end = exp_offsets[e + 1u];
-        uint t_out = tile_starts[e];
+        uint t_out = sorted_tile_starts[r];
         for (uint pos = start; pos < end; pos += 32u) {
             worklist[t_out++] = uint2(e, pos);
         }
