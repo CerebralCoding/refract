@@ -121,6 +121,14 @@ pub const CoarsePrefixCache = struct {
             if (snap.meta_stride != meta_stride) continue;
             if (snap.kv_precision != kv_precision) continue;
             if (need_indexer_k and snap.indexer_k_buf == null) continue;
+            if (snap.prefix_tokens.len < meta_stride) continue;
+
+            // Prune entries that cannot beat (or tie-break ahead of) the current best match.
+            if (best_idx != null) {
+                if (snap.prefix_tokens.len < best_aligned) continue;
+                if (snap.prefix_tokens.len == best_aligned and entry.last_used_tick <= best_tick) continue;
+                if (snap.prefix_tokens[best_aligned - 1] != prompt[best_aligned - 1]) continue;
+            }
 
             const lcp = commonPrefixLen(prompt, snap.prefix_tokens);
             const aligned = (lcp / meta_stride) * meta_stride;
@@ -168,17 +176,9 @@ pub const CoarsePrefixCache = struct {
             if (entry.snapshot.kv_precision == snap.kv_precision and
                 entry.snapshot.meta_stride == snap.meta_stride)
             {
-                if (std.mem.eql(u32, entry.snapshot.prefix_tokens, snap.prefix_tokens)) {
-                    self.total_gpu_bytes -|= entry.snapshot.total_gpu_bytes;
-                    entry.snapshot.deinit();
-                    entry.snapshot = snap;
-                    entry.last_used_tick = now_tick;
-                    self.total_gpu_bytes += entry.snapshot.total_gpu_bytes;
-                    self.enforceByteBudget();
-                    return;
-                }
-                if (entry.snapshot.prefix_tokens.len < snap.prefix_tokens.len and
-                    std.mem.eql(u32, entry.snapshot.prefix_tokens, snap.prefix_tokens[0..entry.snapshot.prefix_tokens.len]))
+                const elen = entry.snapshot.prefix_tokens.len;
+                if (elen <= snap.prefix_tokens.len and
+                    std.mem.eql(u32, entry.snapshot.prefix_tokens, snap.prefix_tokens[0..elen]))
                 {
                     self.total_gpu_bytes -|= entry.snapshot.total_gpu_bytes;
                     entry.snapshot.deinit();
@@ -235,14 +235,16 @@ pub const CoarsePrefixCache = struct {
         var oldest_tick: u64 = 0;
         for (self.entries.items, 0..) |entry, idx| {
             if (entry.pin_count > 0) continue;
-            var excluded = false;
-            for (exclude_ids) |eid| {
-                if (entry.id == eid) {
-                    excluded = true;
-                    break;
+            if (exclude_ids.len > 0) {
+                var excluded = false;
+                for (exclude_ids) |eid| {
+                    if (entry.id == eid) {
+                        excluded = true;
+                        break;
+                    }
                 }
+                if (excluded) continue;
             }
-            if (excluded) continue;
             if (oldest_idx == null or entry.last_used_tick < oldest_tick) {
                 oldest_idx = idx;
                 oldest_tick = entry.last_used_tick;
@@ -266,7 +268,16 @@ pub const CoarsePrefixCache = struct {
 
 fn commonPrefixLen(a: []const u32, b: []const u32) usize {
     const n = @min(a.len, b.len);
+    const Vec = @Vector(8, u32);
     var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const va: Vec = a[i..][0..8].*;
+        const vb: Vec = b[i..][0..8].*;
+        if (@reduce(.Or, va != vb)) {
+            while (i < n and a[i] == b[i]) : (i += 1) {}
+            return i;
+        }
+    }
     while (i < n and a[i] == b[i]) : (i += 1) {}
     return i;
 }

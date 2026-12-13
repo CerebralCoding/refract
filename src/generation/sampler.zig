@@ -233,6 +233,20 @@ pub const TokenPenaltyState = struct {
         }
     }
 
+    pub fn hasApplicableEntries(self: *const TokenPenaltyState, config: SamplingConfig) bool {
+        if (config.repetition_penalty != 1.0 and
+            (self.prompt_seen.count() > 0 or self.generated_counts.count() > 0))
+        {
+            return true;
+        }
+        if ((config.presence_penalty != 0.0 or config.frequency_penalty != 0.0) and
+            self.generated_counts.count() > 0)
+        {
+            return true;
+        }
+        return false;
+    }
+
     /// Applies HuggingFace `repetition_penalty` (prompt + generated) and OpenAI
     /// `presence_penalty` / `frequency_penalty` (generated only) in-place on `logits`.
     pub fn applyInPlace(self: *const TokenPenaltyState, config: SamplingConfig, logits: []f32) void {
@@ -241,7 +255,8 @@ pub const TokenPenaltyState = struct {
         const do_freq = config.frequency_penalty != 0.0;
         if (!do_rep and !do_pres and !do_freq) return;
 
-        if (do_rep) {
+        const has_prompt = self.prompt_seen.count() > 0;
+        if (do_rep and has_prompt) {
             const rp = config.repetition_penalty;
             var pit = self.prompt_seen.keyIterator();
             while (pit.next()) |tok_ptr| {
@@ -256,12 +271,14 @@ pub const TokenPenaltyState = struct {
             }
         }
 
+        if (self.generated_counts.count() == 0) return;
+
         var git = self.generated_counts.iterator();
         while (git.next()) |entry| {
             const idx: usize = entry.key_ptr.*;
             const cnt = entry.value_ptr.*;
             if (cnt == 0 or idx >= logits.len or !std.math.isFinite(logits[idx])) continue;
-            if (do_rep and !self.prompt_seen.contains(entry.key_ptr.*)) {
+            if (do_rep and (!has_prompt or !self.prompt_seen.contains(entry.key_ptr.*))) {
                 const rp = config.repetition_penalty;
                 if (logits[idx] > 0.0) {
                     logits[idx] /= rp;
@@ -278,6 +295,85 @@ pub const TokenPenaltyState = struct {
         }
     }
 };
+
+/// Reusable scratch buffers for zero-allocation sampling across tokens.
+pub const SamplerScratch = struct {
+    work: std.ArrayList(f32) = .empty,
+    active: std.ArrayList(SparseProb) = .empty,
+    work_in_use: bool = false,
+    active_in_use: bool = false,
+
+    pub fn deinit(self: *SamplerScratch, allocator: std.mem.Allocator) void {
+        self.work.deinit(allocator);
+        self.active.deinit(allocator);
+        self.work = .empty;
+        self.active = .empty;
+        self.work_in_use = false;
+        self.active_in_use = false;
+    }
+};
+
+const pthread_key_t = c_ulong;
+extern "c" fn pthread_key_create(key: *pthread_key_t, destructor: ?*const fn (?*anyopaque) callconv(.c) void) c_int;
+extern "c" fn pthread_setspecific(key: pthread_key_t, value: ?*const anyopaque) c_int;
+
+var g_tls_scratch_key: pthread_key_t = 0;
+var g_tls_scratch_key_ready: bool = false;
+var g_tls_scratch_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=initing, 2=done
+
+fn ensureTlsScratchKey() bool {
+    if (g_tls_scratch_state.load(.acquire) == 2) return g_tls_scratch_key_ready;
+    while (true) {
+        const cur = g_tls_scratch_state.cmpxchgWeak(0, 1, .acq_rel, .acquire);
+        if (cur == null) {
+            g_tls_scratch_key_ready = (pthread_key_create(&g_tls_scratch_key, destroyTlsScratch) == 0);
+            g_tls_scratch_state.store(2, .release);
+            return g_tls_scratch_key_ready;
+        }
+        if (cur.? == 2) return g_tls_scratch_key_ready;
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn destroyTlsScratch(raw_ptr: ?*anyopaque) callconv(.c) void {
+    const ptr = raw_ptr orelse return;
+    const scratch: *SamplerScratch = @ptrCast(@alignCast(ptr));
+    scratch.deinit(std.heap.c_allocator);
+    std.heap.c_allocator.destroy(scratch);
+}
+
+threadlocal var tls_sampler_scratch: ?*SamplerScratch = null;
+
+fn acquireTlsScratch() ?*SamplerScratch {
+    if (tls_sampler_scratch) |s| return s;
+    if (!ensureTlsScratchKey()) return null;
+    const s = std.heap.c_allocator.create(SamplerScratch) catch return null;
+    s.* = .{};
+    if (pthread_setspecific(g_tls_scratch_key, s) != 0) {
+        std.heap.c_allocator.destroy(s);
+        return null;
+    }
+    tls_sampler_scratch = s;
+    return s;
+}
+
+fn validateAndCopyLogitsSimd(dst: []f32, src: []const f32) SamplerError!void {
+    std.debug.assert(dst.len == src.len);
+    const Vec = @Vector(8, f32);
+    const zero_v: Vec = @splat(0.0);
+    var i: usize = 0;
+    const n = src.len;
+    while (i + 8 <= n) : (i += 8) {
+        const vec: Vec = src[i..][0..8].*;
+        if (@reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
+        dst[i..][0..8].* = vec;
+    }
+    while (i < n) : (i += 1) {
+        const v = src[i];
+        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+        dst[i] = v;
+    }
+}
 
 pub const SparseProb = struct {
     idx: u32,
@@ -560,6 +656,7 @@ fn extractFilteredSupportCore(
     {
         const Vec = @Vector(8, f32);
         const zero_v: Vec = @splat(0.0);
+        const neg_inf_v: Vec = @splat(-std.math.inf(f32));
         var i: usize = 0;
         const n = logits.len;
         if (!ignore_non_finite) {
@@ -578,6 +675,29 @@ fn extractFilteredSupportCore(
                     }
                 } else {
                     finite_count += 8;
+                }
+            }
+        } else {
+            while (i + 8 <= n) : (i += 8) {
+                const vec: Vec = logits[i..][0..8].*;
+                const finite_mask = (vec - vec) == zero_v;
+                const mask_bits: u8 = @bitCast(finite_mask);
+                if (mask_bits == 0) continue;
+                const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                const vmax = @reduce(.Max, eff_vec);
+                if (finite_count == 0 or vmax > max_logit) {
+                    inline for (0..8) |lane| {
+                        if (finite_mask[lane]) {
+                            const v = vec[lane];
+                            if (finite_count == 0 or v > max_logit) {
+                                max_logit = v;
+                                max_idx = @intCast(i + lane);
+                            }
+                            finite_count += 1;
+                        }
+                    }
+                } else {
+                    finite_count += @popCount(mask_bits);
                 }
             }
         }
@@ -611,10 +731,44 @@ fn extractFilteredSupportCore(
     if (has_min_p) {
         const min_scaled = @log(@as(f64, @floatCast(cfg.min_p))) - 1e-5;
         const cutoff_f32 = cutoffLowerBoundF32(max_f64 + min_scaled * temp_f64);
-        for (logits, 0..) |v, i| {
-            if (ignore_non_finite and !std.math.isFinite(v)) continue;
-            if (v >= cutoff_f32) {
-                try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+        {
+            const Vec = @Vector(8, f32);
+            const zero_v: Vec = @splat(0.0);
+            const neg_inf_v: Vec = @splat(-std.math.inf(f32));
+            var i: usize = 0;
+            const n = logits.len;
+            while (i + 8 <= n) : (i += 8) {
+                const vec: Vec = logits[i..][0..8].*;
+                if (!ignore_non_finite) {
+                    if (@reduce(.Max, vec) >= cutoff_f32) {
+                        inline for (0..8) |lane| {
+                            const v = vec[lane];
+                            if (v >= cutoff_f32) {
+                                try out_cands.append(allocator, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                            }
+                        }
+                    }
+                } else {
+                    const finite_mask = (vec - vec) == zero_v;
+                    const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                    if (@reduce(.Max, eff_vec) >= cutoff_f32) {
+                        inline for (0..8) |lane| {
+                            if (finite_mask[lane]) {
+                                const v = vec[lane];
+                                if (v >= cutoff_f32) {
+                                    try out_cands.append(allocator, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                const v = logits[i];
+                if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                if (v >= cutoff_f32) {
+                    try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+                }
             }
         }
         std.mem.sort(SparseProb, out_cands.items, {}, sparseGreaterThan);
@@ -644,10 +798,44 @@ fn extractFilteredSupportCore(
     if (has_top_k) {
         const tk: usize = @min(cfg.top_k.?, finite_count);
         const cutoff_f32 = cutoffLowerBoundF32(max_f64 - 12.0 * temp_f64);
-        for (logits, 0..) |v, i| {
-            if (ignore_non_finite and !std.math.isFinite(v)) continue;
-            if (v >= cutoff_f32) {
-                try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+        {
+            const Vec = @Vector(8, f32);
+            const zero_v: Vec = @splat(0.0);
+            const neg_inf_v: Vec = @splat(-std.math.inf(f32));
+            var i: usize = 0;
+            const n = logits.len;
+            while (i + 8 <= n) : (i += 8) {
+                const vec: Vec = logits[i..][0..8].*;
+                if (!ignore_non_finite) {
+                    if (@reduce(.Max, vec) >= cutoff_f32) {
+                        inline for (0..8) |lane| {
+                            const v = vec[lane];
+                            if (v >= cutoff_f32) {
+                                try out_cands.append(allocator, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                            }
+                        }
+                    }
+                } else {
+                    const finite_mask = (vec - vec) == zero_v;
+                    const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                    if (@reduce(.Max, eff_vec) >= cutoff_f32) {
+                        inline for (0..8) |lane| {
+                            if (finite_mask[lane]) {
+                                const v = vec[lane];
+                                if (v >= cutoff_f32) {
+                                    try out_cands.append(allocator, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                const v = logits[i];
+                if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                if (v >= cutoff_f32) {
+                    try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+                }
             }
         }
         if (out_cands.items.len < tk) {
@@ -677,7 +865,7 @@ fn extractFilteredSupportCore(
     }
 
     // Fast path C: `top_p < 1.0` only (no `top_k`, no `min_p`).
-    // 3-band scan: try tight `[-6, 0]` candidate band first (typically <100 tokens -> microseconds),
+    // SIMD 3-band scan: try tight `[-6, 0]` candidate band first (typically <100 tokens -> microseconds),
     // widen to `[-12, 0]` only if needed, sum exact `exp` for `[-24, band)`, and bound `< -24`.
     if (has_top_p) {
         const band_widths = [_]f64{ 6.0, 12.0 };
@@ -692,15 +880,69 @@ fn extractFilteredSupportCore(
             var far_count: usize = 0;
             var far_max_logit: f32 = -std.math.inf(f32);
 
-            for (logits, 0..) |v, i| {
-                if (ignore_non_finite and !std.math.isFinite(v)) continue;
-                if (v >= cand_cutoff_f32) {
-                    try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
-                } else if (v >= mid_cutoff_f32) {
-                    mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
-                } else {
-                    far_count += 1;
-                    if (v > far_max_logit) far_max_logit = v;
+            {
+                const Vec = @Vector(8, f32);
+                const zero_v: Vec = @splat(0.0);
+                const neg_inf_v: Vec = @splat(-std.math.inf(f32));
+                var i: usize = 0;
+                const n = logits.len;
+                while (i + 8 <= n) : (i += 8) {
+                    const vec: Vec = logits[i..][0..8].*;
+                    if (!ignore_non_finite) {
+                        const vmax = @reduce(.Max, vec);
+                        if (vmax < mid_cutoff_f32) {
+                            far_count += 8;
+                            if (vmax > far_max_logit) far_max_logit = vmax;
+                            continue;
+                        }
+                        inline for (0..8) |lane| {
+                            const v = vec[lane];
+                            if (v >= cand_cutoff_f32) {
+                                try out_cands.append(allocator, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                            } else if (v >= mid_cutoff_f32) {
+                                mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                            } else {
+                                far_count += 1;
+                                if (v > far_max_logit) far_max_logit = v;
+                            }
+                        }
+                    } else {
+                        const finite_mask = (vec - vec) == zero_v;
+                        const mask_bits: u8 = @bitCast(finite_mask);
+                        if (mask_bits == 0) continue;
+                        const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                        const vmax = @reduce(.Max, eff_vec);
+                        if (vmax < mid_cutoff_f32) {
+                            far_count += @popCount(mask_bits);
+                            if (vmax > far_max_logit) far_max_logit = vmax;
+                            continue;
+                        }
+                        inline for (0..8) |lane| {
+                            if (finite_mask[lane]) {
+                                const v = vec[lane];
+                                if (v >= cand_cutoff_f32) {
+                                    try out_cands.append(allocator, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                                } else if (v >= mid_cutoff_f32) {
+                                    mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                                } else {
+                                    far_count += 1;
+                                    if (v > far_max_logit) far_max_logit = v;
+                                }
+                            }
+                        }
+                    }
+                }
+                while (i < n) : (i += 1) {
+                    const v = logits[i];
+                    if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                    if (v >= cand_cutoff_f32) {
+                        try out_cands.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
+                    } else if (v >= mid_cutoff_f32) {
+                        mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                    } else {
+                        far_count += 1;
+                        if (v > far_max_logit) far_max_logit = v;
+                    }
                 }
             }
 
@@ -733,7 +975,37 @@ fn extractFilteredSupportCore(
                 const zero_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 54.0 * temp_f64);
                 var acc: f64 = 0.0;
                 if (far_count > 0 and far_max_logit >= zero_cutoff_f32) {
-                    for (logits) |v| {
+                    const Vec = @Vector(8, f32);
+                    const zero_v: Vec = @splat(0.0);
+                    const neg_inf_v: Vec = @splat(-std.math.inf(f32));
+                    var i: usize = 0;
+                    const n = logits.len;
+                    while (i + 8 <= n) : (i += 8) {
+                        const vec: Vec = logits[i..][0..8].*;
+                        if (!ignore_non_finite) {
+                            if (@reduce(.Max, vec) < zero_cutoff_f32 or @reduce(.Min, vec) >= mid_cutoff_f32) continue;
+                            inline for (0..8) |lane| {
+                                const v = vec[lane];
+                                if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
+                                    acc += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                                }
+                            }
+                        } else {
+                            const finite_mask = (vec - vec) == zero_v;
+                            const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                            if (@reduce(.Max, eff_vec) < zero_cutoff_f32) continue;
+                            inline for (0..8) |lane| {
+                                if (finite_mask[lane]) {
+                                    const v = vec[lane];
+                                    if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
+                                        acc += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    while (i < n) : (i += 1) {
+                        const v = logits[i];
                         if (ignore_non_finite and !std.math.isFinite(v)) continue;
                         if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
                             acc += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
@@ -807,6 +1079,7 @@ fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool) Sampl
     if (logits.len == 0) return error.EmptyLogits;
     const Vec = @Vector(8, f32);
     const zero_v: Vec = @splat(0.0);
+    const neg_inf_v: Vec = @splat(-std.math.inf(f32));
 
     var best_id: u32 = 0;
     var best_val: f32 = -std.math.inf(f32);
@@ -825,6 +1098,25 @@ fn sampleGreedyCore(logits: []const f32, comptime ignore_non_finite: bool) Sampl
                         best_val = v;
                         best_id = @intCast(i + lane);
                         found = true;
+                    }
+                }
+            }
+        }
+    } else {
+        while (i + 8 <= n) : (i += 8) {
+            const vec: Vec = logits[i..][0..8].*;
+            const finite_mask = (vec - vec) == zero_v;
+            if (!@reduce(.Or, finite_mask)) continue;
+            const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+            if (!found or @reduce(.Max, eff_vec) > best_val) {
+                inline for (0..8) |lane| {
+                    if (finite_mask[lane]) {
+                        const v = vec[lane];
+                        if (!found or v > best_val) {
+                            best_val = v;
+                            best_id = @intCast(i + lane);
+                            found = true;
+                        }
                     }
                 }
             }
@@ -900,20 +1192,64 @@ pub const Sampler = struct {
         penalties: ?*const TokenPenaltyState,
         processor: ?LogitProcessor,
     ) Error!u32 {
+        return self.sampleFullWithScratch(allocator, logits, penalties, processor, null);
+    }
+
+    pub fn sampleFullWithScratch(
+        self: *Sampler,
+        allocator: std.mem.Allocator,
+        logits: []const f32,
+        penalties: ?*const TokenPenaltyState,
+        processor: ?LogitProcessor,
+        caller_scratch: ?*SamplerScratch,
+    ) Error!u32 {
         try self.config.validate();
         if (logits.len == 0) return error.EmptyLogits;
 
-        const apply_pen = (penalties != null) and self.config.hasPenalties();
+        const apply_pen = (penalties != null) and penalties.?.hasApplicableEntries(self.config);
         if (!apply_pen and processor == null) {
-            return self.sample(allocator, logits);
+            return switch (self.config.mode) {
+                .greedy => sampleGreedy(logits),
+                .stochastic => self.sampleStochasticCoreWithScratch(allocator, logits, false, caller_scratch),
+            };
         }
 
-        for (logits) |v| {
-            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-        }
+        // Reuse caller-provided or thread-local scratch buffer to avoid 993 KB heap alloc/free per token.
+        var fallback_work: ?[]f32 = null;
+        defer if (fallback_work) |fw| allocator.free(fw);
 
-        const work = try allocator.dupe(f32, logits);
-        defer allocator.free(work);
+        var owned_scratch_ref: ?*SamplerScratch = null;
+        defer if (owned_scratch_ref) |s| {
+            s.work_in_use = false;
+        };
+
+        const work: []f32 = blk: {
+            if (caller_scratch) |cs| {
+                if (!cs.work_in_use) {
+                    cs.work_in_use = true;
+                    owned_scratch_ref = cs;
+                    try cs.work.resize(allocator, logits.len);
+                    break :blk cs.work.items;
+                }
+            }
+            if (acquireTlsScratch()) |ts| {
+                if (!ts.work_in_use) {
+                    ts.work_in_use = true;
+                    owned_scratch_ref = ts;
+                    if (ts.work.resize(std.heap.c_allocator, logits.len)) |_| {
+                        break :blk ts.work.items;
+                    } else |_| {
+                        ts.work_in_use = false;
+                        owned_scratch_ref = null;
+                    }
+                }
+            }
+            const fw = try allocator.alloc(f32, logits.len);
+            fallback_work = fw;
+            break :blk fw;
+        };
+
+        try validateAndCopyLogitsSimd(work, logits);
 
         if (apply_pen) {
             penalties.?.applyInPlace(self.config, work);
@@ -922,43 +1258,31 @@ pub const Sampler = struct {
         if (processor) |proc| {
             proc.process(work);
 
-            var finite_count: usize = 0;
-            for (work) |v| {
-                if (std.math.isFinite(v)) finite_count += 1;
-            }
-            if (finite_count == 0) {
-                @memcpy(work, logits);
-                if (apply_pen) {
-                    penalties.?.applyInPlace(self.config, work);
-                }
-                return switch (self.config.mode) {
-                    .greedy => sampleGreedy(work),
-                    .stochastic => self.sampleStochastic(allocator, work),
-                };
-            }
-
-            return switch (self.config.mode) {
-                .greedy => blk: {
-                    var best_id: u32 = 0;
-                    var best_val: f32 = -std.math.inf(f32);
-                    var found = false;
-                    for (work, 0..) |v, idx| {
-                        if (!std.math.isFinite(v)) continue;
-                        if (!found or v > best_val) {
-                            best_val = v;
-                            best_id = @intCast(idx);
-                            found = true;
-                        }
-                    }
-                    break :blk best_id;
-                },
-                .stochastic => self.sampleStochasticFiltered(allocator, work, finite_count),
+            const masked_res: Error!u32 = switch (self.config.mode) {
+                .greedy => sampleGreedyCore(work, true),
+                .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, true, caller_scratch),
             };
+            if (masked_res) |tok| {
+                return tok;
+            } else |err| switch (err) {
+                // Deadlock fallback: all logits were masked to `-inf`; fall back to unmasked logits.
+                error.NonFiniteLogits => {
+                    @memcpy(work, logits);
+                    if (apply_pen) {
+                        penalties.?.applyInPlace(self.config, work);
+                    }
+                    return switch (self.config.mode) {
+                        .greedy => sampleGreedy(work),
+                        .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, false, caller_scratch),
+                    };
+                },
+                else => return err,
+            }
         }
 
         return switch (self.config.mode) {
             .greedy => sampleGreedy(work),
-            .stochastic => self.sampleStochastic(allocator, work),
+            .stochastic => self.sampleStochasticCoreWithScratch(allocator, work, false, caller_scratch),
         };
     }
 
@@ -968,33 +1292,120 @@ pub const Sampler = struct {
         logits: []const f32,
         comptime ignore_non_finite: bool,
     ) Error!u32 {
+        return self.sampleStochasticCoreWithScratch(allocator, logits, ignore_non_finite, null);
+    }
+
+    fn sampleStochasticCoreWithScratch(
+        self: *Sampler,
+        allocator: std.mem.Allocator,
+        logits: []const f32,
+        comptime ignore_non_finite: bool,
+        caller_scratch: ?*SamplerScratch,
+    ) Error!u32 {
         if (logits.len == 0) return error.EmptyLogits;
 
-        var active: std.ArrayList(SparseProb) = .empty;
-        defer active.deinit(allocator);
+        var fallback_active: std.ArrayList(SparseProb) = .empty;
+        defer fallback_active.deinit(allocator);
+
+        var owned_active_ref: ?*SamplerScratch = null;
+        defer if (owned_active_ref) |s| {
+            s.active_in_use = false;
+        };
+
+        var active_alloc: std.mem.Allocator = allocator;
+        const active: *std.ArrayList(SparseProb) = blk: {
+            if (caller_scratch) |cs| {
+                if (!cs.active_in_use) {
+                    cs.active_in_use = true;
+                    owned_active_ref = cs;
+                    cs.active.clearRetainingCapacity();
+                    break :blk &cs.active;
+                }
+            }
+            if (acquireTlsScratch()) |ts| {
+                if (!ts.active_in_use) {
+                    ts.active_in_use = true;
+                    owned_active_ref = ts;
+                    ts.active.clearRetainingCapacity();
+                    active_alloc = std.heap.c_allocator;
+                    break :blk &ts.active;
+                }
+            }
+            break :blk &fallback_active;
+        };
 
         const needs_filter = self.config.top_k != null or self.config.top_p < 1.0 or self.config.min_p > 0.0;
         if (needs_filter) {
-            try extractFilteredSupportCore(allocator, logits, self.config, ignore_non_finite, &active);
+            try extractFilteredSupportCore(active_alloc, logits, self.config, ignore_non_finite, active);
             const u = self.rng.nextUnitF64();
             return sampleSortedSparse(active.items, u);
         }
 
         // Pure temperature softmax (`top_k == null, min_p == 0, top_p == 1`):
-        // fast 3-band exact prefix sampling matching full logit-descending CDF order.
+        // SIMD-accelerated 3-band exact prefix sampling matching full logit-descending CDF order.
         var max_logit: f32 = -std.math.inf(f32);
         var max_idx: u32 = 0;
         var finite_count: usize = 0;
-        for (logits, 0..) |v, i| {
-            if (!std.math.isFinite(v)) {
-                if (ignore_non_finite) continue;
-                return error.NonFiniteLogits;
+        {
+            const Vec = @Vector(8, f32);
+            const zero_v: Vec = @splat(0.0);
+            const neg_inf_v: Vec = @splat(-std.math.inf(f32));
+            var i: usize = 0;
+            const n = logits.len;
+            if (!ignore_non_finite) {
+                while (i + 8 <= n) : (i += 8) {
+                    const vec: Vec = logits[i..][0..8].*;
+                    if (@reduce(.Or, (vec - vec) != zero_v)) return error.NonFiniteLogits;
+                    const vmax = @reduce(.Max, vec);
+                    if (finite_count == 0 or vmax > max_logit) {
+                        inline for (0..8) |lane| {
+                            const v = vec[lane];
+                            if (finite_count == 0 or v > max_logit) {
+                                max_logit = v;
+                                max_idx = @intCast(i + lane);
+                            }
+                            finite_count += 1;
+                        }
+                    } else {
+                        finite_count += 8;
+                    }
+                }
+            } else {
+                while (i + 8 <= n) : (i += 8) {
+                    const vec: Vec = logits[i..][0..8].*;
+                    const finite_mask = (vec - vec) == zero_v;
+                    const mask_bits: u8 = @bitCast(finite_mask);
+                    if (mask_bits == 0) continue;
+                    const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                    const vmax = @reduce(.Max, eff_vec);
+                    if (finite_count == 0 or vmax > max_logit) {
+                        inline for (0..8) |lane| {
+                            if (finite_mask[lane]) {
+                                const v = vec[lane];
+                                if (finite_count == 0 or v > max_logit) {
+                                    max_logit = v;
+                                    max_idx = @intCast(i + lane);
+                                }
+                                finite_count += 1;
+                            }
+                        }
+                    } else {
+                        finite_count += @popCount(mask_bits);
+                    }
+                }
             }
-            if (finite_count == 0 or v > max_logit) {
-                max_logit = v;
-                max_idx = @intCast(i);
+            while (i < n) : (i += 1) {
+                const v = logits[i];
+                if (!std.math.isFinite(v)) {
+                    if (ignore_non_finite) continue;
+                    return error.NonFiniteLogits;
+                }
+                if (finite_count == 0 or v > max_logit) {
+                    max_logit = v;
+                    max_idx = @intCast(i);
+                }
+                finite_count += 1;
             }
-            finite_count += 1;
         }
         if (finite_count == 0) return error.NonFiniteLogits;
 
@@ -1011,15 +1422,69 @@ pub const Sampler = struct {
         var far_count: usize = 0;
         var far_max_logit: f32 = -std.math.inf(f32);
 
-        for (logits, 0..) |v, i| {
-            if (ignore_non_finite and !std.math.isFinite(v)) continue;
-            if (v >= cand_cutoff_f32) {
-                try active.append(allocator, .{ .idx = @intCast(i), .p = @floatCast(v) });
-            } else if (v >= mid_cutoff_f32) {
-                mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
-            } else {
-                far_count += 1;
-                if (v > far_max_logit) far_max_logit = v;
+        {
+            const Vec = @Vector(8, f32);
+            const zero_v: Vec = @splat(0.0);
+            const neg_inf_v: Vec = @splat(-std.math.inf(f32));
+            var i: usize = 0;
+            const n = logits.len;
+            while (i + 8 <= n) : (i += 8) {
+                const vec: Vec = logits[i..][0..8].*;
+                if (!ignore_non_finite) {
+                    const vmax = @reduce(.Max, vec);
+                    if (vmax < mid_cutoff_f32) {
+                        far_count += 8;
+                        if (vmax > far_max_logit) far_max_logit = vmax;
+                        continue;
+                    }
+                    inline for (0..8) |lane| {
+                        const v = vec[lane];
+                        if (v >= cand_cutoff_f32) {
+                            try active.append(active_alloc, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                        } else if (v >= mid_cutoff_f32) {
+                            mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                        } else {
+                            far_count += 1;
+                            if (v > far_max_logit) far_max_logit = v;
+                        }
+                    }
+                } else {
+                    const finite_mask = (vec - vec) == zero_v;
+                    const mask_bits: u8 = @bitCast(finite_mask);
+                    if (mask_bits == 0) continue;
+                    const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                    const vmax = @reduce(.Max, eff_vec);
+                    if (vmax < mid_cutoff_f32) {
+                        far_count += @popCount(mask_bits);
+                        if (vmax > far_max_logit) far_max_logit = vmax;
+                        continue;
+                    }
+                    inline for (0..8) |lane| {
+                        if (finite_mask[lane]) {
+                            const v = vec[lane];
+                            if (v >= cand_cutoff_f32) {
+                                try active.append(active_alloc, .{ .idx = @intCast(i + lane), .p = @floatCast(v) });
+                            } else if (v >= mid_cutoff_f32) {
+                                mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                            } else {
+                                far_count += 1;
+                                if (v > far_max_logit) far_max_logit = v;
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                const v = logits[i];
+                if (ignore_non_finite and !std.math.isFinite(v)) continue;
+                if (v >= cand_cutoff_f32) {
+                    try active.append(active_alloc, .{ .idx = @intCast(i), .p = @floatCast(v) });
+                } else if (v >= mid_cutoff_f32) {
+                    mid_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                } else {
+                    far_count += 1;
+                    if (v > far_max_logit) far_max_logit = v;
+                }
             }
         }
 
@@ -1048,7 +1513,37 @@ pub const Sampler = struct {
         const zero_cutoff_f32 = cutoffLowerBoundF32(max_f64 - 54.0 * temp_f64);
         var far_sum: f64 = 0.0;
         if (far_count > 0 and far_max_logit >= zero_cutoff_f32) {
-            for (logits) |v| {
+            const Vec = @Vector(8, f32);
+            const zero_v: Vec = @splat(0.0);
+            const neg_inf_v: Vec = @splat(-std.math.inf(f32));
+            var i: usize = 0;
+            const n = logits.len;
+            while (i + 8 <= n) : (i += 8) {
+                const vec: Vec = logits[i..][0..8].*;
+                if (!ignore_non_finite) {
+                    if (@reduce(.Max, vec) < zero_cutoff_f32 or @reduce(.Min, vec) >= mid_cutoff_f32) continue;
+                    inline for (0..8) |lane| {
+                        const v = vec[lane];
+                        if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
+                            far_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                        }
+                    }
+                } else {
+                    const finite_mask = (vec - vec) == zero_v;
+                    const eff_vec = @select(f32, finite_mask, vec, neg_inf_v);
+                    if (@reduce(.Max, eff_vec) < zero_cutoff_f32) continue;
+                    inline for (0..8) |lane| {
+                        if (finite_mask[lane]) {
+                            const v = vec[lane];
+                            if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
+                                far_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                const v = logits[i];
                 if (ignore_non_finite and !std.math.isFinite(v)) continue;
                 if (v < mid_cutoff_f32 and v >= zero_cutoff_f32) {
                     far_sum += @exp((@as(f64, @floatCast(v)) - max_f64) * inv_temp);
@@ -1062,7 +1557,7 @@ pub const Sampler = struct {
 
         // Fallback: draw landed in the far tail -> sort all finite candidates.
         active.clearRetainingCapacity();
-        try active.ensureTotalCapacity(allocator, finite_count);
+        try active.ensureTotalCapacity(active_alloc, finite_count);
         for (logits, 0..) |v, i| {
             if (ignore_non_finite and !std.math.isFinite(v)) continue;
             active.appendAssumeCapacity(.{ .idx = @intCast(i), .p = @floatCast(v) });
@@ -1075,16 +1570,6 @@ pub const Sampler = struct {
             full_sum += e;
         }
         return pickIndexInPrefix(active.items, u * full_sum) orelse active.items[active.items.len - 1].idx;
-    }
-
-    fn sampleStochasticFiltered(
-        self: *Sampler,
-        allocator: std.mem.Allocator,
-        masked_logits: []const f32,
-        finite_count: usize,
-    ) Error!u32 {
-        _ = finite_count;
-        return self.sampleStochasticCore(allocator, masked_logits, true);
     }
 
     fn sampleStochastic(self: *Sampler, allocator: std.mem.Allocator, logits: []const f32) Error!u32 {

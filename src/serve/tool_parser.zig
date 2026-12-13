@@ -56,6 +56,17 @@ pub const StreamDelta = struct {
     }
 };
 
+/// Borrowed zero-allocation delta view valid until the next `StreamParser` call or `deinit()`.
+pub const StreamDeltaView = struct {
+    content: []const u8 = &.{},
+    reasoning_content: []const u8 = &.{},
+    tool_calls: []const ParsedToolCall = &.{},
+    stopped: bool = false,
+    repetition_loop_detected: bool = false,
+    think_loop_recovered: bool = false,
+    truncated_tool_call: bool = false,
+};
+
 pub const ParamSchemaType = enum {
     any,
     string,
@@ -141,7 +152,16 @@ pub const StreamParser = struct {
     holdback: std.ArrayList(u8) = .empty,
     think_holdback: std.ArrayList(u8) = .empty,
     tool_buf: std.ArrayList(u8) = .empty,
-    rep_buf: std.ArrayList(u8) = .empty,
+    // Double-sized sliding window for O(1) amortized repetition tracking with zero per-token shifts/allocs.
+    rep_ring: [2 * REP_WINDOW_BYTES]u8 = undefined,
+    rep_start: usize = 0,
+    rep_end: usize = 0,
+    // Persistent reusable scratch buffers eliminating per-token heap alloc/free churn.
+    utf8_in_scratch: std.ArrayList(u8) = .empty,
+    utf8_out_scratch: std.ArrayList(u8) = .empty,
+    out_content_scratch: std.ArrayList(u8) = .empty,
+    out_reasoning_scratch: std.ArrayList(u8) = .empty,
+    out_calls_scratch: std.ArrayList(ParsedToolCall) = .empty,
 
     call_id_prefix_buf: [32]u8 = @splat(0),
     call_id_prefix_len: usize = 0,
@@ -229,7 +249,12 @@ pub const StreamParser = struct {
         self.holdback.deinit(self.allocator);
         self.think_holdback.deinit(self.allocator);
         self.tool_buf.deinit(self.allocator);
-        self.rep_buf.deinit(self.allocator);
+        self.utf8_in_scratch.deinit(self.allocator);
+        self.utf8_out_scratch.deinit(self.allocator);
+        self.out_content_scratch.deinit(self.allocator);
+        self.out_reasoning_scratch.deinit(self.allocator);
+        for (self.out_calls_scratch.items) |*tc| tc.deinit(self.allocator);
+        self.out_calls_scratch.deinit(self.allocator);
         if (self.matched_stop) |ms| self.allocator.free(ms);
         self.chat_stops = &.{};
         self.user_stops = &.{};
@@ -266,6 +291,78 @@ pub const StreamParser = struct {
         return self.truncated_tool_call;
     }
 
+    fn clearBorrowedOutputs(self: *StreamParser) void {
+        self.out_content_scratch.clearRetainingCapacity();
+        self.out_reasoning_scratch.clearRetainingCapacity();
+        for (self.out_calls_scratch.items) |*tc| tc.deinit(self.allocator);
+        self.out_calls_scratch.clearRetainingCapacity();
+    }
+
+    fn pushBytesInto(
+        self: *StreamParser,
+        raw_bytes: []const u8,
+        out_content: *std.ArrayList(u8),
+        out_reasoning: *std.ArrayList(u8),
+        out_calls: *std.ArrayList(ParsedToolCall),
+        rep_detected: *bool,
+        think_recovered: *bool,
+    ) std.mem.Allocator.Error!void {
+        if (self.state == .stopped or raw_bytes.len == 0) return;
+        // Zero-copy fast path: 99%+ of tokens have no split UTF-8 carryover and are valid UTF-8.
+        if (self.utf8_pending_len == 0 and std.unicode.utf8ValidateSlice(raw_bytes)) {
+            try self.processValidText(
+                raw_bytes,
+                out_content,
+                out_reasoning,
+                out_calls,
+                rep_detected,
+                think_recovered,
+            );
+            return;
+        }
+        self.utf8_out_scratch.clearRetainingCapacity();
+        try self.consumeUtf8Bytes(raw_bytes, false, &self.utf8_out_scratch);
+        if (self.utf8_out_scratch.items.len > 0) {
+            try self.processValidText(
+                self.utf8_out_scratch.items,
+                out_content,
+                out_reasoning,
+                out_calls,
+                rep_detected,
+                think_recovered,
+            );
+        }
+    }
+
+    /// Zero-allocation token push returning borrowed slices backed by reusable parser buffers.
+    /// Slices remain valid until the next push/finish call or `deinit()`.
+    pub fn pushTokenBytesBorrowed(self: *StreamParser, raw_bytes: []const u8) std.mem.Allocator.Error!StreamDeltaView {
+        const started_in_think = self.state == .in_think;
+        self.clearBorrowedOutputs();
+        var rep_detected = false;
+        var think_recovered = false;
+        try self.pushBytesInto(
+            raw_bytes,
+            &self.out_content_scratch,
+            &self.out_reasoning_scratch,
+            &self.out_calls_scratch,
+            &rep_detected,
+            &think_recovered,
+        );
+        if (started_in_think or self.out_reasoning_scratch.items.len > 0 or self.state == .in_think) {
+            if (raw_bytes.len > 0) self.reasoning_tokens += 1;
+        }
+        return .{
+            .content = self.out_content_scratch.items,
+            .reasoning_content = self.out_reasoning_scratch.items,
+            .tool_calls = self.out_calls_scratch.items,
+            .stopped = self.state == .stopped,
+            .repetition_loop_detected = rep_detected,
+            .think_loop_recovered = think_recovered,
+            .truncated_tool_call = false,
+        };
+    }
+
     /// Feeds one decoded token's bytes and accurately accounts `reasoning_tokens`
     /// whenever the token belongs to or emits reasoning content.
     pub fn pushTokenBytes(self: *StreamParser, raw_bytes: []const u8) std.mem.Allocator.Error!StreamDelta {
@@ -294,21 +391,14 @@ pub const StreamParser = struct {
         var rep_detected = false;
         var think_recovered = false;
 
-        if (self.state != .stopped and raw_bytes.len > 0) {
-            var valid_utf8: std.ArrayList(u8) = .empty;
-            defer valid_utf8.deinit(self.allocator);
-            try self.consumeUtf8Bytes(raw_bytes, false, &valid_utf8);
-            if (valid_utf8.items.len > 0) {
-                try self.processValidText(
-                    valid_utf8.items,
-                    &out_content,
-                    &out_reasoning,
-                    &out_calls,
-                    &rep_detected,
-                    &think_recovered,
-                );
-            }
-        }
+        try self.pushBytesInto(
+            raw_bytes,
+            &out_content,
+            &out_reasoning,
+            &out_calls,
+            &rep_detected,
+            &think_recovered,
+        );
 
         return .{
             .content = if (out_content.items.len > 0) try out_content.toOwnedSlice(self.allocator) else &.{},
@@ -318,6 +408,96 @@ pub const StreamParser = struct {
             .repetition_loop_detected = rep_detected,
             .think_loop_recovered = think_recovered,
             .truncated_tool_call = false,
+        };
+    }
+
+    fn finishInto(
+        self: *StreamParser,
+        out_content: *std.ArrayList(u8),
+        out_reasoning: *std.ArrayList(u8),
+        out_calls: *std.ArrayList(ParsedToolCall),
+        rep_detected: *bool,
+        think_recovered: *bool,
+        did_truncate_salvage: *bool,
+    ) std.mem.Allocator.Error!void {
+        if (self.state != .stopped) {
+            if (self.utf8_pending_len > 0) {
+                self.utf8_out_scratch.clearRetainingCapacity();
+                try self.consumeUtf8Bytes(&.{}, true, &self.utf8_out_scratch);
+                if (self.utf8_out_scratch.items.len > 0) {
+                    try self.processValidText(
+                        self.utf8_out_scratch.items,
+                        out_content,
+                        out_reasoning,
+                        out_calls,
+                        rep_detected,
+                        think_recovered,
+                    );
+                }
+            }
+        }
+
+        switch (self.state) {
+            .stopped => {},
+            .normal => {
+                if (self.holdback.items.len > 0) {
+                    try self.appendVisibleContent(out_content, self.holdback.items);
+                    self.holdback.clearRetainingCapacity();
+                }
+            },
+            .in_think => {
+                if (self.think_holdback.items.len > 0) {
+                    try out_reasoning.appendSlice(self.allocator, self.think_holdback.items);
+                    self.think_holdback.clearRetainingCapacity();
+                }
+            },
+            .in_tool_call => {
+                // Suppress corrupted tool parsing if halted by repetition loop.
+                if (!self.repetition_loop_stopped) {
+                    const trimmed = std.mem.trim(u8, self.tool_buf.items, " \t\r\n");
+                    const parsed_count = try self.tryParseToolPayload(self.tool_dialect, trimmed, out_calls);
+                    if (parsed_count == 0) {
+                        // Truncation salvage: emit `NAME + "{}"` ONLY if name is complete & valid.
+                        if (try self.trySalvageTruncatedTool(self.tool_dialect, trimmed)) |tc| {
+                            try out_calls.append(self.allocator, tc);
+                            self.total_tool_calls_emitted += 1;
+                            self.truncated_tool_call = true;
+                            did_truncate_salvage.* = true;
+                        } else {
+                            // Safely fall back to plain content preserving raw opener + buffer.
+                            try out_content.appendSlice(self.allocator, dialectOpener(self.tool_dialect));
+                            try out_content.appendSlice(self.allocator, self.tool_buf.items);
+                        }
+                    }
+                }
+                self.tool_buf.clearRetainingCapacity();
+                self.state = .normal;
+            },
+        }
+    }
+
+    /// Zero-allocation finish returning borrowed slices valid until `deinit()`.
+    pub fn finishBorrowed(self: *StreamParser) std.mem.Allocator.Error!StreamDeltaView {
+        self.clearBorrowedOutputs();
+        var rep_detected = false;
+        var think_recovered = false;
+        var did_truncate_salvage = false;
+        try self.finishInto(
+            &self.out_content_scratch,
+            &self.out_reasoning_scratch,
+            &self.out_calls_scratch,
+            &rep_detected,
+            &think_recovered,
+            &did_truncate_salvage,
+        );
+        return .{
+            .content = self.out_content_scratch.items,
+            .reasoning_content = self.out_reasoning_scratch.items,
+            .tool_calls = self.out_calls_scratch.items,
+            .stopped = self.state == .stopped,
+            .repetition_loop_detected = rep_detected or self.repetition_loop_stopped,
+            .think_loop_recovered = think_recovered,
+            .truncated_tool_call = did_truncate_salvage,
         };
     }
 
@@ -340,61 +520,14 @@ pub const StreamParser = struct {
         var think_recovered = false;
         var did_truncate_salvage = false;
 
-        if (self.state != .stopped) {
-            if (self.utf8_pending_len > 0) {
-                var valid_utf8: std.ArrayList(u8) = .empty;
-                defer valid_utf8.deinit(self.allocator);
-                try self.consumeUtf8Bytes(&.{}, true, &valid_utf8);
-                if (valid_utf8.items.len > 0) {
-                    try self.processValidText(
-                        valid_utf8.items,
-                        &out_content,
-                        &out_reasoning,
-                        &out_calls,
-                        &rep_detected,
-                        &think_recovered,
-                    );
-                }
-            }
-        }
-
-        switch (self.state) {
-            .stopped => {},
-            .normal => {
-                if (self.holdback.items.len > 0) {
-                    try self.appendVisibleContent(&out_content, self.holdback.items);
-                    self.holdback.clearRetainingCapacity();
-                }
-            },
-            .in_think => {
-                if (self.think_holdback.items.len > 0) {
-                    try out_reasoning.appendSlice(self.allocator, self.think_holdback.items);
-                    self.think_holdback.clearRetainingCapacity();
-                }
-            },
-            .in_tool_call => {
-                // Suppress corrupted tool parsing if halted by repetition loop.
-                if (!self.repetition_loop_stopped) {
-                    const trimmed = std.mem.trim(u8, self.tool_buf.items, " \t\r\n");
-                    const parsed_count = try self.tryParseToolPayload(self.tool_dialect, trimmed, &out_calls);
-                    if (parsed_count == 0) {
-                        // Truncation salvage: emit `NAME + "{}"` ONLY if name is complete & valid.
-                        if (try self.trySalvageTruncatedTool(self.tool_dialect, trimmed)) |tc| {
-                            try out_calls.append(self.allocator, tc);
-                            self.total_tool_calls_emitted += 1;
-                            self.truncated_tool_call = true;
-                            did_truncate_salvage = true;
-                        } else {
-                            // Safely fall back to plain content preserving raw opener + buffer.
-                            try out_content.appendSlice(self.allocator, dialectOpener(self.tool_dialect));
-                            try out_content.appendSlice(self.allocator, self.tool_buf.items);
-                        }
-                    }
-                }
-                self.tool_buf.clearRetainingCapacity();
-                self.state = .normal;
-            },
-        }
+        try self.finishInto(
+            &out_content,
+            &out_reasoning,
+            &out_calls,
+            &rep_detected,
+            &think_recovered,
+            &did_truncate_salvage,
+        );
 
         return .{
             .content = if (out_content.items.len > 0) try out_content.toOwnedSlice(self.allocator) else &.{},
@@ -459,14 +592,15 @@ pub const StreamParser = struct {
         out: *std.ArrayList(u8),
     ) std.mem.Allocator.Error!void {
         const replacement = "\xef\xbf\xbd"; // U+FFFD
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.allocator);
-        try buf.ensureTotalCapacity(self.allocator, self.utf8_pending_len + incoming.len);
-        buf.appendSliceAssumeCapacity(self.utf8_pending[0..self.utf8_pending_len]);
-        buf.appendSliceAssumeCapacity(incoming);
-        self.utf8_pending_len = 0;
+        const data: []const u8 = if (self.utf8_pending_len == 0) incoming else blk: {
+            self.utf8_in_scratch.clearRetainingCapacity();
+            try self.utf8_in_scratch.ensureTotalCapacity(self.allocator, self.utf8_pending_len + incoming.len);
+            self.utf8_in_scratch.appendSliceAssumeCapacity(self.utf8_pending[0..self.utf8_pending_len]);
+            self.utf8_in_scratch.appendSliceAssumeCapacity(incoming);
+            self.utf8_pending_len = 0;
+            break :blk self.utf8_in_scratch.items;
+        };
 
-        const data = buf.items;
         var pos: usize = 0;
         while (pos < data.len) {
             const b0 = data[pos];
@@ -514,15 +648,31 @@ pub const StreamParser = struct {
         }
     }
 
-    fn pushRepWindow(self: *StreamParser, bytes: []const u8) std.mem.Allocator.Error!bool {
+    inline fn clearRepWindow(self: *StreamParser) void {
+        self.rep_start = 0;
+        self.rep_end = 0;
+    }
+
+    fn pushRepWindow(self: *StreamParser, bytes: []const u8) bool {
         if (!self.enable_repetition_guard or bytes.len == 0) return false;
-        try self.rep_buf.appendSlice(self.allocator, bytes);
-        if (self.rep_buf.items.len > REP_WINDOW_BYTES) {
-            const excess = self.rep_buf.items.len - REP_WINDOW_BYTES;
-            std.mem.copyForwards(u8, self.rep_buf.items[0..REP_WINDOW_BYTES], self.rep_buf.items[excess..]);
-            self.rep_buf.items.len = REP_WINDOW_BYTES;
+        if (bytes.len >= REP_WINDOW_BYTES) {
+            @memcpy(self.rep_ring[0..REP_WINDOW_BYTES], bytes[bytes.len - REP_WINDOW_BYTES ..]);
+            self.rep_start = 0;
+            self.rep_end = REP_WINDOW_BYTES;
+        } else {
+            if (self.rep_end + bytes.len > self.rep_ring.len) {
+                const cur_len = self.rep_end - self.rep_start;
+                std.mem.copyForwards(u8, self.rep_ring[0..cur_len], self.rep_ring[self.rep_start..self.rep_end]);
+                self.rep_start = 0;
+                self.rep_end = cur_len;
+            }
+            @memcpy(self.rep_ring[self.rep_end .. self.rep_end + bytes.len], bytes);
+            self.rep_end += bytes.len;
+            if (self.rep_end - self.rep_start > REP_WINDOW_BYTES) {
+                self.rep_start = self.rep_end - REP_WINDOW_BYTES;
+            }
         }
-        return detectCyclicRepetition(self.rep_buf.items);
+        return detectCyclicRepetition(self.rep_ring[self.rep_start..self.rep_end]);
     }
 
     fn processValidText(
@@ -622,7 +772,7 @@ pub const StreamParser = struct {
                     const tail = try self.allocator.dupe(u8, buf[after..]);
                     defer self.allocator.free(tail);
                     self.think_holdback.clearRetainingCapacity();
-                    self.rep_buf.clearRetainingCapacity();
+                    self.clearRepWindow();
                     self.state = .normal;
                     self.trim_post_think_newlines = true;
                     if (tail.len > 0) {
@@ -651,7 +801,7 @@ pub const StreamParser = struct {
             if (emit_len > 0) {
                 const emitted = buf[0..emit_len];
                 try out_reasoning.appendSlice(self.allocator, emitted);
-                const loop_hit = try self.pushRepWindow(emitted);
+                const loop_hit = self.pushRepWindow(emitted);
                 if (keep > 0) {
                     std.mem.copyForwards(u8, self.think_holdback.items[0..keep], buf[emit_len..]);
                 }
@@ -664,7 +814,7 @@ pub const StreamParser = struct {
                         self.think_loop_recovered_once = true;
                         think_recovered.* = true;
                         self.think_holdback.clearRetainingCapacity();
-                        self.rep_buf.clearRetainingCapacity();
+                        self.clearRepWindow();
                         self.state = .normal;
                     } else {
                         self.repetition_loop_stopped = true;
@@ -837,7 +987,7 @@ pub const StreamParser = struct {
                         self.think_holdback.clearRetainingCapacity();
                         try self.think_holdback.appendSlice(self.allocator, buf[after..]);
                         self.holdback.clearRetainingCapacity();
-                        self.rep_buf.clearRetainingCapacity();
+                        self.clearRepWindow();
                         self.state = .in_think;
                         try self.drainThink(out_content, out_reasoning, out_calls, rep_detected, think_recovered);
                     },
@@ -865,7 +1015,7 @@ pub const StreamParser = struct {
             if (emit_len > 0) {
                 const emitted = buf[0..emit_len];
                 try self.appendVisibleContent(out_content, emitted);
-                const loop_hit = try self.pushRepWindow(emitted);
+                const loop_hit = self.pushRepWindow(emitted);
                 if (keep > 0) {
                     std.mem.copyForwards(u8, self.holdback.items[0..keep], buf[emit_len..]);
                 }

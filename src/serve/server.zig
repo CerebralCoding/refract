@@ -98,6 +98,12 @@ const TokenWaitResult = union(enum) {
     done,
 };
 
+const TokenBatchWaitResult = union(enum) {
+    tokens: usize,
+    timeout,
+    done,
+};
+
 const GenerationJob = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -160,6 +166,44 @@ const GenerationJob = struct {
         defer self.mutex.unlock(self.io);
         try self.tokens.append(self.allocator, .{ .token = tok, .logprob = lp });
         self.completion_tokens += 1;
+        self.cond.signal(self.io);
+    }
+
+    /// Coalesces a speculative burst of tokens under a single mutex lock + single condvar signal.
+    fn pushTokensBatch(
+        self: *GenerationJob,
+        toks: []const u32,
+        lps: ?[]const generation.TokenLogprob,
+    ) !void {
+        if (toks.len == 0) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.tokens.ensureUnusedCapacity(self.allocator, toks.len);
+        for (toks, 0..) |tok, i| {
+            const lp: ?generation.TokenLogprob = if (lps) |lp_slice|
+                if (i < lp_slice.len) lp_slice[i] else null
+            else
+                null;
+            self.tokens.appendAssumeCapacity(.{ .token = tok, .logprob = lp });
+        }
+        self.completion_tokens += toks.len;
+        self.cond.signal(self.io);
+    }
+
+    fn pushTokensBatchOptLps(
+        self: *GenerationJob,
+        toks: []const u32,
+        lps: []const ?generation.TokenLogprob,
+    ) !void {
+        if (toks.len == 0) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.tokens.ensureUnusedCapacity(self.allocator, toks.len);
+        for (toks, 0..) |tok, i| {
+            const lp: ?generation.TokenLogprob = if (i < lps.len) lps[i] else null;
+            self.tokens.appendAssumeCapacity(.{ .token = tok, .logprob = lp });
+        }
+        self.completion_tokens += toks.len;
         self.cond.signal(self.io);
     }
 
@@ -232,6 +276,47 @@ const GenerationJob = struct {
         return .timeout;
     }
 
+    /// Waits up to `timeout_ms` for at least one token or job completion, then drains all
+    /// currently buffered tokens (up to `out_buf.len`) under a single mutex acquisition.
+    fn drainTokensTimeout(self: *GenerationJob, timeout_ms: u64, out_buf: []JobTokenEvent) TokenBatchWaitResult {
+        std.debug.assert(out_buf.len > 0);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.read_cursor < self.tokens.items.len) {
+            const avail = @min(self.tokens.items.len - self.read_cursor, out_buf.len);
+            @memcpy(out_buf[0..avail], self.tokens.items[self.read_cursor .. self.read_cursor + avail]);
+            self.read_cursor += avail;
+            return .{ .tokens = avail };
+        }
+        if (self.done) return .done;
+
+        const wait_ms: i64 = @intCast(@max(@as(u64, 1), @min(timeout_ms, 60_000)));
+        self.cond.waitTimeout(self.io, &self.mutex, .{
+            .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake },
+        }) catch |err| switch (err) {
+            error.Timeout => {
+                if (self.read_cursor < self.tokens.items.len) {
+                    const avail = @min(self.tokens.items.len - self.read_cursor, out_buf.len);
+                    @memcpy(out_buf[0..avail], self.tokens.items[self.read_cursor .. self.read_cursor + avail]);
+                    self.read_cursor += avail;
+                    return .{ .tokens = avail };
+                }
+                if (self.done) return .done;
+                return .timeout;
+            },
+            error.Canceled => return .done,
+        };
+
+        if (self.read_cursor < self.tokens.items.len) {
+            const avail = @min(self.tokens.items.len - self.read_cursor, out_buf.len);
+            @memcpy(out_buf[0..avail], self.tokens.items[self.read_cursor .. self.read_cursor + avail]);
+            self.read_cursor += avail;
+            return .{ .tokens = avail };
+        }
+        if (self.done) return .done;
+        return .timeout;
+    }
+
     fn waitUntilDone(self: *GenerationJob) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -289,6 +374,8 @@ pub const RefractServer = struct {
     tokenizer: *const model.Tokenizer,
     vocab_table: json_mask.VocabByteTable,
     specials: template.SpecialTokenIds,
+    think_open_token_id: ?u32,
+    think_close_token_id: ?u32,
     created_ts: i64,
     auth: auth_mod.AuthState,
     metrics: metrics_mod.MetricsRegistry,
@@ -358,6 +445,8 @@ pub const RefractServer = struct {
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .specials = template.SpecialTokenIds.detect(tokenizer),
+            .think_open_token_id = tokenizer.lookupTokenId("<think>"),
+            .think_close_token_id = tokenizer.lookupTokenId("</think>"),
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(config.enable_metrics),
@@ -397,6 +486,8 @@ pub const RefractServer = struct {
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .specials = template.SpecialTokenIds.detect(tokenizer),
+            .think_open_token_id = tokenizer.lookupTokenId("<think>"),
+            .think_close_token_id = tokenizer.lookupTokenId("</think>"),
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
@@ -436,6 +527,8 @@ pub const RefractServer = struct {
             .tokenizer = tokenizer,
             .vocab_table = vocab_table,
             .specials = template.SpecialTokenIds.detect(tokenizer),
+            .think_open_token_id = tokenizer.lookupTokenId("<think>"),
+            .think_close_token_id = tokenizer.lookupTokenId("</think>"),
             .created_ts = created_sec,
             .auth = auth_state,
             .metrics = metrics_mod.MetricsRegistry.init(eff_config.enable_metrics),
@@ -1515,9 +1608,20 @@ pub const RefractServer = struct {
     }
 
     fn elapsedMsSince(self: *const RefractServer, start_ns: i96) u64 {
-        const now = self.monotonicNs();
-        if (now <= start_ns) return 0;
-        return @intCast(@divTrunc(now - start_ns, std.time.ns_per_ms));
+        return elapsedMsBetween(self.monotonicNs(), start_ns);
+    }
+
+    inline fn elapsedMsBetween(now_ns: i96, start_ns: i96) u64 {
+        if (now_ns <= start_ns) return 0;
+        return @intCast(@divTrunc(now_ns - start_ns, std.time.ns_per_ms));
+    }
+
+    /// Zero-allocation `/v1/completions` token decode equivalent to
+    /// `decodeWithOptions(&.{tok}, .{ .skip_special_tokens = true })`.
+    inline fn completionTokenBytes(self: *const RefractServer, tok: u32) ?[]const u8 {
+        if (tok >= self.vocab_table.vocab_size) return null;
+        if (self.vocab_table.flags[tok].is_special) return "";
+        return self.vocab_table.tokenBytes(tok);
     }
 
     fn handleCompletions(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
@@ -1671,9 +1775,11 @@ pub const RefractServer = struct {
         var timed_out = false;
         var last_token_ns = self.monotonicNs();
         const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
 
         while (true) {
-            const elapsed_since_tok = self.elapsedMsSince(last_token_ns);
+            const now_ns = self.monotonicNs();
+            const elapsed_since_tok = elapsedMsBetween(now_ns, last_token_ns);
             if (stall_limit_ms > 0 and elapsed_since_tok >= stall_limit_ms) {
                 timed_out = true;
                 self.metrics.recordTimedOut();
@@ -1681,44 +1787,63 @@ pub const RefractServer = struct {
                 break;
             }
             const wait_ms: u64 = if (stall_limit_ms > 0) @min(stall_limit_ms - elapsed_since_tok, 1_000) else 1_000;
-            switch (job.nextTokenTimeout(wait_ms)) {
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
                 .timeout => continue,
                 .done => break,
-                .token => |ev| {
-                    const tok = ev.token;
+                .tokens => |count| {
                     last_token_ns = self.monotonicNs();
-                    if (self.tokenizer.eosId()) |eos| {
-                        if (tok == eos) {
-                            hit_stop_token = true;
+                    var stop_loop = false;
+                    for (ev_buf[0..count]) |ev| {
+                        const tok = ev.token;
+                        if (self.tokenizer.eosId()) |eos| {
+                            if (tok == eos) {
+                                hit_stop_token = true;
+                                self.notifyCancel(job);
+                                stop_loop = true;
+                                break;
+                            }
+                        }
+                        const raw = self.completionTokenBytes(tok) orelse continue;
+
+                        const delta = parser.pushTokenBytesBorrowed(raw) catch {
+                            stop_loop = true;
+                            break;
+                        };
+                        if (delta.content.len > 0) {
+                            full_text.appendSlice(self.allocator, delta.content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                            if (params.logprobs) {
+                                if (pending_lps.items.len > 0) {
+                                    content_logprobs.appendSlice(self.allocator, pending_lps.items) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                    pending_lps.clearRetainingCapacity();
+                                }
+                                if (ev.logprob) |lp| {
+                                    content_logprobs.append(self.allocator, lp) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                }
+                            }
+                        } else if (params.logprobs and !delta.stopped and raw.len > 0) {
+                            if (ev.logprob) |lp| {
+                                pending_lps.append(self.allocator, lp) catch {
+                                    stop_loop = true;
+                                    break;
+                                };
+                            }
+                        }
+                        if (delta.stopped) {
                             self.notifyCancel(job);
+                            stop_loop = true;
                             break;
                         }
                     }
-                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = true }) catch continue;
-                    defer self.allocator.free(raw);
-
-                    var delta = parser.pushTokenBytes(raw) catch break;
-                    defer delta.deinit(self.allocator);
-                    if (delta.content.len > 0) {
-                        full_text.appendSlice(self.allocator, delta.content) catch break;
-                        if (params.logprobs) {
-                            if (pending_lps.items.len > 0) {
-                                content_logprobs.appendSlice(self.allocator, pending_lps.items) catch break;
-                                pending_lps.clearRetainingCapacity();
-                            }
-                            if (ev.logprob) |lp| {
-                                content_logprobs.append(self.allocator, lp) catch break;
-                            }
-                        }
-                    } else if (params.logprobs and !delta.stopped and raw.len > 0) {
-                        if (ev.logprob) |lp| {
-                            pending_lps.append(self.allocator, lp) catch break;
-                        }
-                    }
-                    if (delta.stopped) {
-                        self.notifyCancel(job);
-                        break;
-                    }
+                    if (stop_loop) break;
                 },
             }
         }
@@ -1732,8 +1857,7 @@ pub const RefractServer = struct {
             return self.sendErrorJsonWithCode(request, job.error_status, err_type, job.error_code, job.error_message, &.{});
         }
 
-        var final_delta = parser.finish() catch return false;
-        defer final_delta.deinit(self.allocator);
+        const final_delta = parser.finishBorrowed() catch return false;
         if (final_delta.content.len > 0) {
             full_text.appendSlice(self.allocator, final_delta.content) catch return false;
             if (params.logprobs and pending_lps.items.len > 0) {
@@ -1777,17 +1901,17 @@ pub const RefractServer = struct {
         return_logprobs: bool,
         start_ns: i96,
     ) bool {
+        const keep_alive = request.head.keep_alive;
         const headers = [_]http.Header{
             .{ .name = "content-type", .value = "text/event-stream" },
             .{ .name = "cache-control", .value = "no-cache" },
-            .{ .name = "connection", .value = "keep-alive" },
             .{ .name = "access-control-allow-origin", .value = "*" },
         };
-        var body_buf: [4096]u8 = undefined;
+        var body_buf: [16384]u8 = undefined;
         var bw = request.respondStreaming(&body_buf, .{
             .respond_options = .{
                 .status = .ok,
-                .keep_alive = false,
+                .keep_alive = keep_alive,
                 .extra_headers = &headers,
             },
         }) catch {
@@ -1808,15 +1932,17 @@ pub const RefractServer = struct {
         var last_token_ns = last_write_ns;
         const keepalive_ms = self.config.keepalive_interval_ms;
         const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
 
         while (true) {
-            const since_tok = self.elapsedMsSince(last_token_ns);
+            const now_ns = self.monotonicNs();
+            const since_tok = elapsedMsBetween(now_ns, last_token_ns);
             if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
                 self.metrics.recordTimedOut();
                 self.notifyCancel(job);
                 break;
             }
-            const since_write = self.elapsedMsSince(last_write_ns);
+            var since_write = elapsedMsBetween(now_ns, last_write_ns);
             if (keepalive_ms > 0 and since_write >= keepalive_ms) {
                 bw.writer.writeAll(": keepalive\n\n") catch {
                     self.metrics.recordCancelled();
@@ -1830,50 +1956,83 @@ pub const RefractServer = struct {
                 };
                 self.metrics.recordSseKeepalive();
                 last_write_ns = self.monotonicNs();
+                since_write = 0;
             }
 
             var wait_ms: u64 = 1_000;
             if (keepalive_ms > 0) {
-                const rem_ka = keepalive_ms -| self.elapsedMsSince(last_write_ns);
+                const rem_ka = keepalive_ms -| since_write;
                 wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_ka));
             }
             if (stall_limit_ms > 0) {
-                const rem_st = stall_limit_ms -| self.elapsedMsSince(last_token_ns);
+                const rem_st = stall_limit_ms -| since_tok;
                 wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_st));
             }
 
-            switch (job.nextTokenTimeout(wait_ms)) {
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
                 .timeout => continue,
                 .done => break,
-                .token => |ev| {
-                    const tok = ev.token;
-                    last_token_ns = self.monotonicNs();
-                    if (self.tokenizer.eosId()) |eos| {
-                        if (tok == eos) {
-                            hit_stop_token = true;
-                            self.notifyCancel(job);
+                .tokens => |count| {
+                    const tok_ns = self.monotonicNs();
+                    last_token_ns = tok_ns;
+                    chunk_buf.clearRetainingCapacity();
+                    var stop_loop = false;
+                    var cancel_on_stop = false;
+
+                    for (ev_buf[0..count]) |ev| {
+                        const tok = ev.token;
+                        if (self.tokenizer.eosId()) |eos| {
+                            if (tok == eos) {
+                                hit_stop_token = true;
+                                cancel_on_stop = true;
+                                stop_loop = true;
+                                break;
+                            }
+                        }
+                        const raw = self.completionTokenBytes(tok) orelse continue;
+
+                        const delta = parser.pushTokenBytesBorrowed(raw) catch {
+                            stop_loop = true;
+                            break;
+                        };
+                        if (delta.content.len > 0) {
+                            chunk_lps.clearRetainingCapacity();
+                            if (return_logprobs) {
+                                if (pending_lps.items.len > 0) {
+                                    chunk_lps.appendSlice(self.allocator, pending_lps.items) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                    pending_lps.clearRetainingCapacity();
+                                }
+                                if (ev.logprob) |lp| {
+                                    chunk_lps.append(self.allocator, lp) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                }
+                            }
+                            const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
+                            self.appendCompletionSseChunk(&chunk_buf, resp_id, delta.content, lp_slice, null, null) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        } else if (return_logprobs and !delta.stopped and raw.len > 0) {
+                            if (ev.logprob) |lp| {
+                                pending_lps.append(self.allocator, lp) catch {
+                                    stop_loop = true;
+                                    break;
+                                };
+                            }
+                        }
+                        if (delta.stopped) {
+                            cancel_on_stop = true;
+                            stop_loop = true;
                             break;
                         }
                     }
-                    const raw = self.tokenizer.decodeWithOptions(self.allocator, &.{tok}, .{ .skip_special_tokens = true }) catch continue;
-                    defer self.allocator.free(raw);
 
-                    var delta = parser.pushTokenBytes(raw) catch break;
-                    defer delta.deinit(self.allocator);
-                    if (delta.content.len > 0) {
-                        chunk_lps.clearRetainingCapacity();
-                        if (return_logprobs) {
-                            if (pending_lps.items.len > 0) {
-                                chunk_lps.appendSlice(self.allocator, pending_lps.items) catch break;
-                                pending_lps.clearRetainingCapacity();
-                            }
-                            if (ev.logprob) |lp| {
-                                chunk_lps.append(self.allocator, lp) catch break;
-                            }
-                        }
-                        chunk_buf.clearRetainingCapacity();
-                        const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
-                        self.appendCompletionSseChunk(&chunk_buf, resp_id, delta.content, lp_slice, null, null) catch break;
+                    if (chunk_buf.items.len > 0) {
                         bw.writer.writeAll(chunk_buf.items) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
@@ -1884,23 +2043,16 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        last_write_ns = self.monotonicNs();
-                    } else if (return_logprobs and !delta.stopped and raw.len > 0) {
-                        if (ev.logprob) |lp| {
-                            pending_lps.append(self.allocator, lp) catch break;
-                        }
+                        last_write_ns = tok_ns;
                     }
-                    if (delta.stopped) {
-                        self.notifyCancel(job);
-                        break;
-                    }
+                    if (cancel_on_stop) self.notifyCancel(job);
+                    if (stop_loop) break;
                 },
             }
         }
         job.waitUntilDone();
 
-        var final_delta = parser.finish() catch return false;
-        defer final_delta.deinit(self.allocator);
+        const final_delta = parser.finishBorrowed() catch return false;
         if (final_delta.content.len > 0) {
             chunk_buf.clearRetainingCapacity();
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
@@ -1928,7 +2080,7 @@ pub const RefractServer = struct {
 
         bw.writer.writeAll("data: [DONE]\n\n") catch return false;
         bw.end() catch return false;
-        self.gracefulSseEofDrain(stream);
+        if (!keep_alive) self.gracefulSseEofDrain(stream);
 
         self.metrics.recordGenerationComplete(
             self.elapsedMsSince(start_ns),
@@ -1938,7 +2090,7 @@ pub const RefractServer = struct {
             0,
             0,
         );
-        return false;
+        return keep_alive;
     }
 
     const UsageInfo = struct {
@@ -2632,8 +2784,8 @@ pub const RefractServer = struct {
                     maybe_think_budget = .{
                         .max_thinking_tokens = budget,
                         .prompt_opened_think = formatted.prompt_opened_think,
-                        .think_open_token_id = self.tokenizer.lookupTokenId("<think>"),
-                        .think_close_token_id = self.tokenizer.lookupTokenId("</think>"),
+                        .think_open_token_id = self.think_open_token_id,
+                        .think_close_token_id = self.think_close_token_id,
                         .close_tokens = ctoks,
                     };
                 } else {
@@ -2672,7 +2824,7 @@ pub const RefractServer = struct {
             .prompt_tokens = total_prompt_len,
             .mask = maybe_mask,
             .think_budget = maybe_think_budget,
-            .think_open_token_id = self.tokenizer.lookupTokenId("<think>"),
+            .think_open_token_id = self.think_open_token_id,
             .think_close_tokens = think_close_tokens,
             .image_tensors = owned_img_tensors,
             .multimodal_segments = owned_segments,
@@ -2768,9 +2920,11 @@ pub const RefractServer = struct {
         var timed_out = false;
         var last_token_ns = self.monotonicNs();
         const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
 
         while (true) {
-            const elapsed_since_tok = self.elapsedMsSince(last_token_ns);
+            const now_ns = self.monotonicNs();
+            const elapsed_since_tok = elapsedMsBetween(now_ns, last_token_ns);
             if (stall_limit_ms > 0 and elapsed_since_tok >= stall_limit_ms) {
                 timed_out = true;
                 self.metrics.recordTimedOut();
@@ -2778,55 +2932,85 @@ pub const RefractServer = struct {
                 break;
             }
             const wait_ms: u64 = if (stall_limit_ms > 0) @min(stall_limit_ms - elapsed_since_tok, 1_000) else 1_000;
-            switch (job.nextTokenTimeout(wait_ms)) {
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
                 .timeout => continue,
                 .done => break,
-                .token => |ev| {
-                    const tok = ev.token;
+                .tokens => |count| {
                     last_token_ns = self.monotonicNs();
-                    if (self.specials.isStopTokenId(tok)) {
-                        hit_stop_token = true;
-                        self.notifyCancel(job);
-                        break;
-                    }
-                    const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
-                        self.vocab_table.tokenBytes(tok)
-                    else
-                        continue;
+                    var stop_loop = false;
+                    for (ev_buf[0..count]) |ev| {
+                        const tok = ev.token;
+                        if (self.specials.isStopTokenId(tok)) {
+                            hit_stop_token = true;
+                            self.notifyCancel(job);
+                            stop_loop = true;
+                            break;
+                        }
+                        const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
+                            self.vocab_table.tokenBytes(tok)
+                        else
+                            continue;
 
-                    const started_in_think = parser.isInThinkBlock();
-                    var delta = parser.pushTokenBytes(raw) catch break;
-                    defer delta.deinit(self.allocator);
-                    if (delta.reasoning_content.len > 0) {
-                        full_reasoning.appendSlice(self.allocator, delta.reasoning_content) catch break;
-                        pending_lps.clearRetainingCapacity();
-                    }
-                    if (delta.content.len > 0) {
-                        full_content.appendSlice(self.allocator, delta.content) catch break;
-                        if (params.logprobs) {
-                            if (pending_lps.items.len > 0) {
-                                content_logprobs.appendSlice(self.allocator, pending_lps.items) catch break;
-                                pending_lps.clearRetainingCapacity();
+                        const started_in_think = parser.isInThinkBlock();
+                        const delta = parser.pushTokenBytesBorrowed(raw) catch {
+                            stop_loop = true;
+                            break;
+                        };
+                        if (delta.reasoning_content.len > 0) {
+                            full_reasoning.appendSlice(self.allocator, delta.reasoning_content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                            pending_lps.clearRetainingCapacity();
+                        }
+                        if (delta.content.len > 0) {
+                            full_content.appendSlice(self.allocator, delta.content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                            if (params.logprobs) {
+                                if (pending_lps.items.len > 0) {
+                                    content_logprobs.appendSlice(self.allocator, pending_lps.items) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                    pending_lps.clearRetainingCapacity();
+                                }
+                                if (ev.logprob) |lp| {
+                                    content_logprobs.append(self.allocator, lp) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                }
                             }
+                        } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
+                            pending_lps.clearRetainingCapacity();
+                        } else if (params.logprobs and !delta.stopped and raw.len > 0) {
                             if (ev.logprob) |lp| {
-                                content_logprobs.append(self.allocator, lp) catch break;
+                                pending_lps.append(self.allocator, lp) catch {
+                                    stop_loop = true;
+                                    break;
+                                };
                             }
                         }
-                    } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
-                        pending_lps.clearRetainingCapacity();
-                    } else if (params.logprobs and !delta.stopped and raw.len > 0) {
-                        if (ev.logprob) |lp| {
-                            pending_lps.append(self.allocator, lp) catch break;
+                        for (delta.tool_calls) |tc| {
+                            const dup_tc = dupParsedToolCall(self.allocator, tc) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                            all_calls.append(self.allocator, dup_tc) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        if (stop_loop) break;
+                        if (delta.stopped) {
+                            self.notifyCancel(job);
+                            stop_loop = true;
+                            break;
                         }
                     }
-                    for (delta.tool_calls) |tc| {
-                        const dup_tc = dupParsedToolCall(self.allocator, tc) catch break;
-                        all_calls.append(self.allocator, dup_tc) catch break;
-                    }
-                    if (delta.stopped) {
-                        self.notifyCancel(job);
-                        break;
-                    }
+                    if (stop_loop) break;
                 },
             }
         }
@@ -2840,8 +3024,7 @@ pub const RefractServer = struct {
             return self.sendErrorJsonWithCode(request, job.error_status, err_type, job.error_code, job.error_message, &.{});
         }
 
-        var final_delta = parser.finish() catch return false;
-        defer final_delta.deinit(self.allocator);
+        const final_delta = parser.finishBorrowed() catch return false;
         if (final_delta.reasoning_content.len > 0) {
             full_reasoning.appendSlice(self.allocator, final_delta.reasoning_content) catch return false;
         }
@@ -2908,17 +3091,17 @@ pub const RefractServer = struct {
         return_logprobs: bool,
         start_ns: i96,
     ) bool {
+        const keep_alive = request.head.keep_alive;
         const headers = [_]http.Header{
             .{ .name = "content-type", .value = "text/event-stream" },
             .{ .name = "cache-control", .value = "no-cache" },
-            .{ .name = "connection", .value = "keep-alive" },
             .{ .name = "access-control-allow-origin", .value = "*" },
         };
-        var body_buf: [4096]u8 = undefined;
+        var body_buf: [16384]u8 = undefined;
         var bw = request.respondStreaming(&body_buf, .{
             .respond_options = .{
                 .status = .ok,
-                .keep_alive = false,
+                .keep_alive = keep_alive,
                 .extra_headers = &headers,
             },
         }) catch {
@@ -2953,15 +3136,17 @@ pub const RefractServer = struct {
         var last_token_ns = last_write_ns;
         const keepalive_ms = self.config.keepalive_interval_ms;
         const stall_limit_ms = self.config.stall_timeout_ms;
+        var ev_buf: [64]JobTokenEvent = undefined;
 
         while (true) {
-            const since_tok = self.elapsedMsSince(last_token_ns);
+            const now_ns = self.monotonicNs();
+            const since_tok = elapsedMsBetween(now_ns, last_token_ns);
             if (stall_limit_ms > 0 and since_tok >= stall_limit_ms) {
                 self.metrics.recordTimedOut();
                 self.notifyCancel(job);
                 break;
             }
-            const since_write = self.elapsedMsSince(last_write_ns);
+            var since_write = elapsedMsBetween(now_ns, last_write_ns);
             if (keepalive_ms > 0 and since_write >= keepalive_ms) {
                 bw.writer.writeAll(": keepalive\n\n") catch {
                     self.metrics.recordCancelled();
@@ -2975,90 +3160,103 @@ pub const RefractServer = struct {
                 };
                 self.metrics.recordSseKeepalive();
                 last_write_ns = self.monotonicNs();
+                since_write = 0;
             }
 
             var wait_ms: u64 = 1_000;
             if (keepalive_ms > 0) {
-                const rem_ka = keepalive_ms -| self.elapsedMsSince(last_write_ns);
+                const rem_ka = keepalive_ms -| since_write;
                 wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_ka));
             }
             if (stall_limit_ms > 0) {
-                const rem_st = stall_limit_ms -| self.elapsedMsSince(last_token_ns);
+                const rem_st = stall_limit_ms -| since_tok;
                 wait_ms = @min(wait_ms, @max(@as(u64, 1), rem_st));
             }
 
-            switch (job.nextTokenTimeout(wait_ms)) {
+            switch (job.drainTokensTimeout(wait_ms, &ev_buf)) {
                 .timeout => continue,
                 .done => break,
-                .token => |ev| {
-                    const tok = ev.token;
-                    last_token_ns = self.monotonicNs();
-                    if (self.specials.isStopTokenId(tok)) {
-                        hit_stop_token = true;
-                        self.notifyCancel(job);
-                        break;
-                    }
-                    const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
-                        self.vocab_table.tokenBytes(tok)
-                    else
-                        continue;
+                .tokens => |count| {
+                    const tok_ns = self.monotonicNs();
+                    last_token_ns = tok_ns;
+                    chunk_buf.clearRetainingCapacity();
+                    var stop_loop = false;
+                    var cancel_on_stop = false;
 
-                    const started_in_think = parser.isInThinkBlock();
-                    var delta = parser.pushTokenBytes(raw) catch break;
-                    defer delta.deinit(self.allocator);
+                    for (ev_buf[0..count]) |ev| {
+                        const tok = ev.token;
+                        if (self.specials.isStopTokenId(tok)) {
+                            hit_stop_token = true;
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
+                        }
+                        const raw: []const u8 = if (tok < self.vocab_table.vocab_size)
+                            self.vocab_table.tokenBytes(tok)
+                        else
+                            continue;
 
-                    if (delta.reasoning_content.len > 0) {
-                        pending_lps.clearRetainingCapacity();
-                        chunk_buf.clearRetainingCapacity();
-                        self.appendChatSseReasoningChunk(&chunk_buf, resp_id, delta.reasoning_content) catch break;
-                        bw.writer.writeAll(chunk_buf.items) catch {
-                            self.metrics.recordCancelled();
-                            self.notifyCancel(job);
-                            return false;
+                        const started_in_think = parser.isInThinkBlock();
+                        const delta = parser.pushTokenBytesBorrowed(raw) catch {
+                            stop_loop = true;
+                            break;
                         };
-                        flushSse(&bw) catch {
-                            self.metrics.recordCancelled();
-                            self.notifyCancel(job);
-                            return false;
-                        };
-                        last_write_ns = self.monotonicNs();
-                    }
-                    if (delta.content.len > 0) {
-                        chunk_lps.clearRetainingCapacity();
-                        if (return_logprobs) {
-                            if (pending_lps.items.len > 0) {
-                                chunk_lps.appendSlice(self.allocator, pending_lps.items) catch break;
-                                pending_lps.clearRetainingCapacity();
+
+                        if (delta.reasoning_content.len > 0) {
+                            pending_lps.clearRetainingCapacity();
+                            self.appendChatSseReasoningChunk(&chunk_buf, resp_id, delta.reasoning_content) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        }
+                        if (delta.content.len > 0) {
+                            chunk_lps.clearRetainingCapacity();
+                            if (return_logprobs) {
+                                if (pending_lps.items.len > 0) {
+                                    chunk_lps.appendSlice(self.allocator, pending_lps.items) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                    pending_lps.clearRetainingCapacity();
+                                }
+                                if (ev.logprob) |lp| {
+                                    chunk_lps.append(self.allocator, lp) catch {
+                                        stop_loop = true;
+                                        break;
+                                    };
+                                }
                             }
+                            const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
+                            self.appendChatSseContentChunk(&chunk_buf, resp_id, delta.content, lp_slice) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                        } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
+                            pending_lps.clearRetainingCapacity();
+                        } else if (return_logprobs and !delta.stopped and raw.len > 0) {
                             if (ev.logprob) |lp| {
-                                chunk_lps.append(self.allocator, lp) catch break;
+                                pending_lps.append(self.allocator, lp) catch {
+                                    stop_loop = true;
+                                    break;
+                                };
                             }
                         }
-                        chunk_buf.clearRetainingCapacity();
-                        const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and chunk_lps.items.len > 0) chunk_lps.items else null;
-                        self.appendChatSseContentChunk(&chunk_buf, resp_id, delta.content, lp_slice) catch break;
-                        bw.writer.writeAll(chunk_buf.items) catch {
-                            self.metrics.recordCancelled();
-                            self.notifyCancel(job);
-                            return false;
-                        };
-                        flushSse(&bw) catch {
-                            self.metrics.recordCancelled();
-                            self.notifyCancel(job);
-                            return false;
-                        };
-                        last_write_ns = self.monotonicNs();
-                    } else if (delta.tool_calls.len > 0 or parser.isInThinkBlock() or parser.isInToolCall() or started_in_think) {
-                        pending_lps.clearRetainingCapacity();
-                    } else if (return_logprobs and !delta.stopped and raw.len > 0) {
-                        if (ev.logprob) |lp| {
-                            pending_lps.append(self.allocator, lp) catch break;
+                        for (delta.tool_calls) |tc| {
+                            self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch {
+                                stop_loop = true;
+                                break;
+                            };
+                            emitted_tool_idx += 1;
+                        }
+                        if (stop_loop) break;
+                        if (delta.stopped) {
+                            cancel_on_stop = true;
+                            stop_loop = true;
+                            break;
                         }
                     }
-                    for (delta.tool_calls) |tc| {
-                        chunk_buf.clearRetainingCapacity();
-                        self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch break;
-                        emitted_tool_idx += 1;
+
+                    if (chunk_buf.items.len > 0) {
                         bw.writer.writeAll(chunk_buf.items) catch {
                             self.metrics.recordCancelled();
                             self.notifyCancel(job);
@@ -3069,36 +3267,29 @@ pub const RefractServer = struct {
                             self.notifyCancel(job);
                             return false;
                         };
-                        last_write_ns = self.monotonicNs();
+                        last_write_ns = tok_ns;
                     }
-                    if (delta.stopped) {
-                        self.notifyCancel(job);
-                        break;
-                    }
+                    if (cancel_on_stop) self.notifyCancel(job);
+                    if (stop_loop) break;
                 },
             }
         }
         job.waitUntilDone();
 
-        var final_delta = parser.finish() catch return false;
-        defer final_delta.deinit(self.allocator);
+        const final_delta = parser.finishBorrowed() catch return false;
+        chunk_buf.clearRetainingCapacity();
         if (final_delta.reasoning_content.len > 0) {
-            chunk_buf.clearRetainingCapacity();
             self.appendChatSseReasoningChunk(&chunk_buf, resp_id, final_delta.reasoning_content) catch return false;
-            bw.writer.writeAll(chunk_buf.items) catch return false;
-            flushSse(&bw) catch return false;
         }
         if (final_delta.content.len > 0) {
-            chunk_buf.clearRetainingCapacity();
             const lp_slice: ?[]const generation.TokenLogprob = if (return_logprobs and pending_lps.items.len > 0) pending_lps.items else null;
             self.appendChatSseContentChunk(&chunk_buf, resp_id, final_delta.content, lp_slice) catch return false;
-            bw.writer.writeAll(chunk_buf.items) catch return false;
-            flushSse(&bw) catch return false;
         }
         for (final_delta.tool_calls) |tc| {
-            chunk_buf.clearRetainingCapacity();
             self.appendChatSseToolCallChunk(&chunk_buf, resp_id, emitted_tool_idx, tc) catch return false;
             emitted_tool_idx += 1;
+        }
+        if (chunk_buf.items.len > 0) {
             bw.writer.writeAll(chunk_buf.items) catch return false;
             flushSse(&bw) catch return false;
         }
@@ -3133,7 +3324,7 @@ pub const RefractServer = struct {
 
         bw.writer.writeAll("data: [DONE]\n\n") catch return false;
         bw.end() catch return false;
-        self.gracefulSseEofDrain(stream);
+        if (!keep_alive) self.gracefulSseEofDrain(stream);
 
         self.metrics.recordGenerationComplete(
             self.elapsedMsSince(start_ns),
@@ -3143,7 +3334,7 @@ pub const RefractServer = struct {
             reasoning_toks,
             emitted_tool_idx,
         );
-        return false;
+        return keep_alive;
     }
 
     fn buildChatCompletionJson(
@@ -3283,6 +3474,17 @@ pub const RefractServer = struct {
         }
     }
 
+    fn makeJobEmitter(job: *GenerationJob) q38p_backend.TokenEmitter {
+        var emitter: q38p_backend.TokenEmitter = .{
+            .ctx = @ptrCast(job),
+            .push_fn = pushJobTokenCallback,
+        };
+        if (@hasField(q38p_backend.TokenEmitter, "push_batch_fn")) {
+            emitter.push_batch_fn = pushJobTokensBatchCallback;
+        }
+        return emitter;
+    }
+
     fn buildEngineRunRequest(self: *RefractServer, job: *GenerationJob) q38p_backend.Q38pRunRequest {
         return .{
             .prompt = job.prompt,
@@ -3298,10 +3500,7 @@ pub const RefractServer = struct {
             .think_open_token_id = job.think_open_token_id,
             .cancel_requested = &job.cancel_requested,
             .server_stopping = &self.stopping,
-            .emitter = .{
-                .ctx = @ptrCast(job),
-                .push_fn = pushJobTokenCallback,
-            },
+            .emitter = makeJobEmitter(job),
             .io = self.io,
             .test_tick_delay_ms = self.config.test_tick_delay_ms,
         };
@@ -3317,20 +3516,28 @@ pub const RefractServer = struct {
         }
     }
 
-    fn drainInboxToPending(self: *RefractServer, pending: *std.ArrayList(*GenerationJob)) bool {
+    fn drainInboxToPending(
+        self: *RefractServer,
+        inbox_local: *std.ArrayList(*GenerationJob),
+        pending: *std.ArrayList(*GenerationJob),
+    ) bool {
+        inbox_local.clearRetainingCapacity();
         self.worker_mutex.lockUncancelable(self.io);
         if (self.inbox.items.len > 0) {
-            for (self.inbox.items) |job| {
+            std.mem.swap(std.ArrayList(*GenerationJob), &self.inbox, inbox_local);
+            self.inbox_len_atomic.store(0, .release);
+        }
+        const is_stopping = self.stopping.load(.acquire);
+        self.worker_mutex.unlock(self.io);
+
+        if (inbox_local.items.len > 0) {
+            for (inbox_local.items) |job| {
                 pending.append(self.allocator, job) catch {
                     job.markFailed("Out of memory queuing request");
                 };
             }
-            self.inbox.clearRetainingCapacity();
-            self.inbox_len_atomic.store(0, .release);
             self.worker_pending_count.store(pending.items.len, .release);
         }
-        const is_stopping = self.stopping.load(.acquire);
-        self.worker_mutex.unlock(self.io);
         return is_stopping;
     }
 
@@ -3484,6 +3691,8 @@ pub const RefractServer = struct {
     ) void {
         var batch = q4_backend.Qwen4ContinuousBatch.init(engine);
         defer batch.deinit();
+        var inbox_local: std.ArrayList(*GenerationJob) = .empty;
+        defer inbox_local.deinit(self.allocator);
 
         if (initial_handover) |ho| {
             const hjob = handover_job.?;
@@ -3496,7 +3705,7 @@ pub const RefractServer = struct {
         }
 
         while (true) {
-            const is_stopping = self.drainInboxToPending(pending);
+            const is_stopping = self.drainInboxToPending(&inbox_local, pending);
             if (is_stopping) {
                 var active_ctxs: [q4_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
                 const n_act = batch.failAllActive(&active_ctxs);
@@ -3620,30 +3829,45 @@ pub const RefractServer = struct {
         try job.pushToken(tok, lp);
     }
 
+    fn pushJobTokensBatchCallback(
+        ctx: *anyopaque,
+        toks: []const u32,
+        lps: ?[]const generation.TokenLogprob,
+    ) anyerror!void {
+        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+        try job.pushTokensBatch(toks, lps);
+    }
+
     /// Dedicated single GPU worker thread for `Q38P` (`Qwen3.8`/`Qwen3.5`) and `Qwen4-MoE` serving.
     fn gpuWorkerMainEngine(self: *RefractServer, engine: anytype) void {
         var pending: std.ArrayList(*GenerationJob) = .empty;
         defer pending.deinit(self.allocator);
+        var inbox_local: std.ArrayList(*GenerationJob) = .empty;
+        defer inbox_local.deinit(self.allocator);
 
         var total_served: u64 = 0;
 
         while (true) {
+            inbox_local.clearRetainingCapacity();
             self.worker_mutex.lockUncancelable(self.io);
             while (self.inbox.items.len == 0 and pending.items.len == 0 and !self.stopping.load(.acquire)) {
                 self.worker_cond.waitUncancelable(self.io, &self.worker_mutex);
             }
             if (self.inbox.items.len > 0) {
-                for (self.inbox.items) |job| {
+                std.mem.swap(std.ArrayList(*GenerationJob), &self.inbox, &inbox_local);
+                self.inbox_len_atomic.store(0, .release);
+            }
+            const is_stopping = self.stopping.load(.acquire);
+            self.worker_mutex.unlock(self.io);
+
+            if (inbox_local.items.len > 0) {
+                for (inbox_local.items) |job| {
                     pending.append(self.allocator, job) catch {
                         job.markFailed("Out of memory queuing request");
                     };
                 }
-                self.inbox.clearRetainingCapacity();
-                self.inbox_len_atomic.store(0, .release);
                 self.worker_pending_count.store(pending.items.len, .release);
             }
-            const is_stopping = self.stopping.load(.acquire);
-            self.worker_mutex.unlock(self.io);
 
             if (is_stopping) {
                 for (pending.items) |job| job.markFailed("Server shutting down");
@@ -3666,27 +3890,7 @@ pub const RefractServer = struct {
 
             self.updateHealthEngine(1, pending.items.len, total_served, engine);
 
-            const run_req: q38p_backend.Q38pRunRequest = .{
-                .prompt = job.prompt,
-                .preprocessed_images = job.q38p_images,
-                .max_new_tokens = job.max_new_tokens,
-                .sampling = job.session_config.sampling,
-                .eos_token_id = job.session_config.eos_token_id,
-                .ignore_eos = job.session_config.ignore_eos,
-                .return_logprobs = job.session_config.return_logprobs,
-                .top_logprobs = job.session_config.top_logprobs,
-                .mask = if (job.mask) |*m| m else null,
-                .think_budget = job.think_budget,
-                .think_open_token_id = job.think_open_token_id,
-                .cancel_requested = &job.cancel_requested,
-                .server_stopping = &self.stopping,
-                .emitter = .{
-                    .ctx = @ptrCast(job),
-                    .push_fn = pushJobTokenCallback,
-                },
-                .io = self.io,
-                .test_tick_delay_ms = self.config.test_tick_delay_ms,
-            };
+            const run_req = self.buildEngineRunRequest(job);
             const res = if (@TypeOf(engine) == *q4_backend.Qwen4ServeEngine and job.shadow_prompt_tail.len > 0)
                 engine.runRequestWithShadow(run_req, self.tokenizer, job.shadow_prompt_tail)
             else
@@ -3697,13 +3901,7 @@ pub const RefractServer = struct {
                 job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
             } else |err| {
                 total_served += 1;
-                switch (err) {
-                    error.EmptyPrompt => job.markFailedWithStatus(.bad_request, "Prompt must contain at least one token"),
-                    error.ContextLengthExceeded => job.markFailedWithStatusAndCode(.bad_request, "context_length_exceeded", "This model's maximum context length was exceeded."),
-                    error.InvalidTokenId => job.markFailedWithStatus(.bad_request, "Prompt contains token ID out of model vocabulary range"),
-                    error.ImageCountMismatch, error.InvalidImageGrid, error.EmbeddingSizeMismatch => job.markFailedWithStatus(.bad_request, "Invalid multimodal image input"),
-                    else => job.markFailedWithStatus(.internal_server_error, "Inference failed"),
-                }
+                failJobWithEngineError(job, err);
             }
 
             self.updateHealthEngine(0, pending.items.len, total_served, engine);
@@ -3952,9 +4150,14 @@ pub const RefractServer = struct {
 
                     const toks = sched.requestTokens(sid) catch &.{};
                     const lps = sched.requestLogprobs(sid) catch &.{};
-                    while (job.emitted_pushed < toks.len) : (job.emitted_pushed += 1) {
-                        const lp = if (job.emitted_pushed < lps.len) lps[job.emitted_pushed] else null;
-                        job.pushToken(toks[job.emitted_pushed], lp) catch {};
+                    if (job.emitted_pushed < toks.len) {
+                        const new_toks = toks[job.emitted_pushed..];
+                        const new_lps = if (job.emitted_pushed < lps.len)
+                            lps[job.emitted_pushed..@min(lps.len, toks.len)]
+                        else
+                            &[_]?generation.TokenLogprob{};
+                        job.pushTokensBatchOptLps(new_toks, new_lps) catch {};
+                        job.emitted_pushed = toks.len;
                     }
 
                     const st = sched.requestStatus(sid) catch .completed;

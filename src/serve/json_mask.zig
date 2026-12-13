@@ -66,11 +66,29 @@ pub const VocabByteTable = struct {
         var special_tags: std.ArrayList(u32) = .empty;
         errdefer special_tags.deinit(allocator);
 
+        var tok_scratch: std.ArrayList(u8) = .empty;
+        defer tok_scratch.deinit(allocator);
+
         for (0..vocab_size) |i| {
             const id: u32 = @intCast(i);
             const is_spec = tok.isSpecialId(id);
-            const bytes = try tok.decodeWithOptions(allocator, &.{id}, .{ .skip_special_tokens = false });
-            defer allocator.free(bytes);
+            var single_byte_buf: [1]u8 = undefined;
+            const bytes: []const u8 = switch (tok.*) {
+                .bpe => |*bpe| try bpe.decodeSingleTokenInto(id, allocator, &tok_scratch),
+                .table => |*tbl| tbl.pieces[i],
+                .byte => blk: {
+                    if (id < 256) {
+                        single_byte_buf[0] = @intCast(id);
+                        break :blk &single_byte_buf;
+                    }
+                    break :blk switch (id) {
+                        model.ByteTokenizer.PAD_ID => "<pad>",
+                        model.ByteTokenizer.BOS_ID => "<bos>",
+                        model.ByteTokenizer.EOS_ID => "<eos>",
+                        else => &.{},
+                    };
+                },
+            };
 
             const capped_len: usize = @min(bytes.len, std.math.maxInt(u16));
             const off: u32 = @intCast(raw.items.len);
@@ -131,6 +149,34 @@ pub const VocabByteTable = struct {
             const first_b = raw.items[offsets[i]];
             bucket_ids[cursors[first_b]] = @intCast(i);
             cursors[first_b] += 1;
+        }
+
+        // Sort each first-byte bucket lexicographically by token bytes so `applyMask` can
+        // share incremental DFA prefix states and prune entire invalid subtrees in O(1).
+        const BucketSortCtx = struct {
+            raw_bytes: []const u8,
+            offs: []const u32,
+            lens: []const u16,
+
+            fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                const sa = ctx.raw_bytes[ctx.offs[a] .. ctx.offs[a] + ctx.lens[a]];
+                const sb = ctx.raw_bytes[ctx.offs[b] .. ctx.offs[b] + ctx.lens[b]];
+                const ord = std.mem.order(u8, sa, sb);
+                if (ord != .eq) return ord == .lt;
+                return a < b;
+            }
+        };
+        const sort_ctx = BucketSortCtx{
+            .raw_bytes = raw.items,
+            .offs = offsets,
+            .lens = lengths,
+        };
+        for (0..256) |b| {
+            const b_start = bucket_offsets[b];
+            const b_end = bucket_offsets[b + 1];
+            if (b_end - b_start > 1) {
+                std.mem.sort(u32, bucket_ids[b_start..b_end], sort_ctx, BucketSortCtx.lessThan);
+            }
         }
 
         return .{
@@ -1298,8 +1344,9 @@ pub const JsonState = struct {
     ) AllowedFirstBytesResult {
         var mask: [256]bool = @splat(false);
         var any = false;
+        var tmp: JsonState = undefined;
         for (0..256) |b| {
-            var tmp = self.*;
+            copyJsonStateFast(&tmp, self);
             if (tmp.stepByteWithSchema(@intCast(b), schema, force_close)) {
                 mask[b] = true;
                 any = true;
@@ -1309,7 +1356,7 @@ pub const JsonState = struct {
         // relax `force_close` so every reachable non-terminal state admits >= 1 legal byte.
         if (!any and force_close and self.kind != .done) {
             for (0..256) |b| {
-                var tmp = self.*;
+                copyJsonStateFast(&tmp, self);
                 if (tmp.stepByteWithSchema(@intCast(b), schema, false)) {
                     mask[b] = true;
                 }
@@ -1319,6 +1366,33 @@ pub const JsonState = struct {
         return .{ .mask = mask, .effective_force_close = force_close };
     }
 };
+
+/// Copies only the live active fields of `JsonState` (~32–64 bytes vs ~512 bytes full struct copy).
+inline fn copyJsonStateFast(dst: *JsonState, src: *const JsonState) void {
+    dst.kind = src.kind;
+    dst.depth = src.depth;
+    dst.cur_schema_id = src.cur_schema_id;
+    dst.is_key_string = src.is_key_string;
+    dst.is_integer_only = src.is_integer_only;
+    dst.str_len = src.str_len;
+    dst.num_digits = src.num_digits;
+    dst.ws_run = src.ws_run;
+    dst.unicode_rem = src.unicode_rem;
+    dst.unicode_first_is_d = src.unicode_first_is_d;
+    dst.lit_kind = src.lit_kind;
+    dst.lit_pos = src.lit_pos;
+    dst.key_len = src.key_len;
+    dst.enum_len = src.enum_len;
+    if (src.depth > 0) {
+        @memcpy(dst.stack[0..src.depth], src.stack[0..src.depth]);
+    }
+    if (src.is_key_string and src.key_len > 0) {
+        @memcpy(dst.key_buf[0..src.key_len], src.key_buf[0..src.key_len]);
+    }
+    if (src.kind == .in_enum and src.enum_len > 0) {
+        @memcpy(dst.enum_buf[0..src.enum_len], src.enum_buf[0..src.enum_len]);
+    }
+}
 
 pub const ConstraintMode = enum {
     /// No masking unless a `<tool_call>` tag is emitted, in which case the JSON payload
@@ -1530,8 +1604,9 @@ const MaskState = struct {
             return self.json.allowedFirstBytesDetailed(schema, force_close);
         }
         var mask: [256]bool = @splat(false);
+        var tmp: MaskState = undefined;
         for (0..256) |b| {
-            var tmp = self.*;
+            copyMaskStateFast(&tmp, self);
             if (tmp.stepByte(@intCast(b), mode, root_schema, tools, force_close)) {
                 mask[b] = true;
             }
@@ -1565,6 +1640,23 @@ const MaskState = struct {
     }
 };
 
+/// Copies only the live active fields of `MaskState` (~40–80 bytes vs ~640 bytes full struct copy).
+inline fn copyMaskStateFast(dst: *MaskState, src: *const MaskState) void {
+    dst.phase = src.phase;
+    dst.literal_pos = src.literal_pos;
+    dst.using_auto_open = src.using_auto_open;
+    dst.name_len = src.name_len;
+    dst.matched_tool_idx = src.matched_tool_idx;
+    if (src.phase == .match_tool_name and src.name_len > 0) {
+        @memcpy(dst.name_buf[0..src.name_len], src.name_buf[0..src.name_len]);
+    }
+    if (src.phase == .json_body) {
+        copyJsonStateFast(&dst.json, &src.json);
+    }
+}
+
+const MAX_TRIE_DEPTH: usize = 32;
+
 /// Stateful per-request constrained JSON / JSON Schema / tool-call logit processor
 /// with reasoning-aware `<think>...</think>` and `<|channel>thought...<channel|>` transitions.
 /// Hooks cleanly into `generation.LogitProcessor`.
@@ -1586,6 +1678,7 @@ pub const ConstrainedJsonMask = struct {
     tail_buf: [32]u8 = @splat(0),
     tail_len: usize = 0,
     allowed_scratch: []bool,
+    trie_states: []MaskState,
 
     /// Full schema-aware & reasoning-aware initializer.
     pub fn initWithOptions(
@@ -1645,6 +1738,9 @@ pub const ConstrainedJsonMask = struct {
         errdefer allocator.free(allowed_scratch);
         @memset(allowed_scratch, false);
 
+        const trie_states = try allocator.alloc(MaskState, MAX_TRIE_DEPTH);
+        errdefer allocator.free(trie_states);
+
         const init_state: MaskState = if (opts.prompt_opened_think)
             .{ .phase = .in_think }
         else
@@ -1660,6 +1756,7 @@ pub const ConstrainedJsonMask = struct {
             .state = init_state,
             .allow_think_prefix = opts.allow_think_prefix,
             .allowed_scratch = allowed_scratch,
+            .trie_states = trie_states,
         };
     }
 
@@ -1668,9 +1765,11 @@ pub const ConstrainedJsonMask = struct {
         for (self.tools) |*t| t.deinit(self.allocator);
         self.allocator.free(self.tools);
         self.allocator.free(self.allowed_scratch);
+        self.allocator.free(self.trie_states);
         self.root_schema = null;
         self.tools = &.{};
         self.allowed_scratch = &.{};
+        self.trie_states = &.{};
     }
 
     fn postThinkStartState(
@@ -1874,11 +1973,33 @@ pub const ConstrainedJsonMask = struct {
             }
         }
 
+        // Pre-seed trie root state once; lexicographically sorted buckets share incremental
+        // DFA states across common prefixes and skip dead subtrees with zero state copies.
+        copyMaskStateFast(&self.trie_states[0], &self.state);
+        var trie_prefix: [MAX_TRIE_DEPTH]u8 = undefined;
+        var trie_len: usize = 0;
+        var trie_valid_len: usize = 0;
+        var trie_dead_len: ?usize = null;
+
         for (0..256) |b_idx| {
             const b: u8 = @intCast(b_idx);
             const ok_json_first = allow_json_path and first_ok[b_idx];
             const ok_think_first = can_open_think and thinkOpenerCanAcceptFirstByte(cur_think_prefix, b);
             if (!ok_json_first and !ok_think_first) continue;
+
+            if (ok_json_first) {
+                copyMaskStateFast(&self.trie_states[1], &self.trie_states[0]);
+                const b_ok = self.trie_states[1].stepByte(b, self.mode, root_ptr, self.tools, force_close);
+                trie_prefix[0] = b;
+                trie_len = 1;
+                if (b_ok) {
+                    trie_valid_len = 1;
+                    trie_dead_len = null;
+                } else {
+                    trie_valid_len = 0;
+                    trie_dead_len = 1;
+                }
+            }
 
             const bucket = self.vocab.bucket(b);
             for (bucket) |tid| {
@@ -1920,14 +2041,48 @@ pub const ConstrainedJsonMask = struct {
 
                 if (!ok_json_first) continue;
 
-                var tmp = self.state;
+                // Reuse cached trie prefix states and reject tokens matching a known-dead prefix in O(1).
+                const max_lcp = @min(trie_len, bytes.len);
+                var lcp: usize = 1;
+                while (lcp < max_lcp and trie_prefix[lcp] == bytes[lcp]) : (lcp += 1) {}
+
+                if (trie_dead_len) |dl| {
+                    if (lcp >= dl) continue;
+                }
+
+                var cur_depth = @min(lcp, trie_valid_len);
                 var ok = true;
-                for (bytes) |ch| {
-                    if (!tmp.stepByte(ch, self.mode, root_ptr, self.tools, force_close)) {
+                while (cur_depth < bytes.len and cur_depth + 1 < MAX_TRIE_DEPTH) {
+                    copyMaskStateFast(&self.trie_states[cur_depth + 1], &self.trie_states[cur_depth]);
+                    const ch = bytes[cur_depth];
+                    trie_prefix[cur_depth] = ch;
+                    if (!self.trie_states[cur_depth + 1].stepByte(ch, self.mode, root_ptr, self.tools, force_close)) {
+                        trie_len = cur_depth + 1;
+                        trie_valid_len = cur_depth;
+                        trie_dead_len = cur_depth + 1;
                         ok = false;
                         break;
                     }
+                    cur_depth += 1;
                 }
+
+                if (ok) {
+                    trie_len = cur_depth;
+                    trie_valid_len = cur_depth;
+                    trie_dead_len = null;
+
+                    if (cur_depth < bytes.len) {
+                        var overflow: MaskState = undefined;
+                        copyMaskStateFast(&overflow, &self.trie_states[cur_depth]);
+                        for (bytes[cur_depth..]) |ch| {
+                            if (!overflow.stepByte(ch, self.mode, root_ptr, self.tools, force_close)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 if (ok) {
                     self.allowed_scratch[tid] = true;
                     allowed_count += 1;
