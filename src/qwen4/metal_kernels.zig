@@ -512,6 +512,7 @@ pub const Qwen4KernelLib = struct {
     gdn_conv_step_m1_hd128: Pipeline,
     gdn_conv_step_m1_hd128_dvsplit: Pipeline,
     gdn_conv_step_m1_hd128_fwht: Pipeline,
+    gdn_conv_step_batch_hd128_f32: Pipeline,
     gdn_conv_step_batch_hd128_fwht: Pipeline,
     gdn_conv_step_batch_hd128_fwht_i8_pc: Pipeline,
     gdn_conv_step_m2_pingpong_hd128: Pipeline,
@@ -597,6 +598,7 @@ pub const Qwen4KernelLib = struct {
     qsa_prep_q_batch_bf16: Pipeline,
     qsa_prep_k_kv_write_batch_i8_g64: Pipeline,
     qsa_indexer_prep_batch: Pipeline,
+    qsa_sdpa_splitk_batch_gqa1_i8: Pipeline,
     qsa_sdpa_splitk_batch_gqa2_i8: Pipeline,
     qsa_sdpa_splitk_batch_gqa4_i8: Pipeline,
     qsa_sdpa_splitk_batch_gqa8_i8: Pipeline,
@@ -729,6 +731,8 @@ pub const Qwen4KernelLib = struct {
         errdefer gdn_cs_m1_dv.deinit();
         var gdn_cs_m1_fwht = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_m1_hd128_fwht_f32");
         errdefer gdn_cs_m1_fwht.deinit();
+        var gdn_cs_batch_f32 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_f32");
+        errdefer gdn_cs_batch_f32.deinit();
         var gdn_cs_batch_fwht = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_fwht_f32");
         errdefer gdn_cs_batch_fwht.deinit();
         var gdn_cs_batch_fwht_i8 = try Pipeline.init(device, &library, "qwen4_gdn_conv_step_batch_hd128_fwht_i8_pc");
@@ -935,6 +939,8 @@ pub const Qwen4KernelLib = struct {
         errdefer qsa_pk_kv_batch.deinit();
         var qsa_ip_batch = try Pipeline.init(device, &library, "qwen4_qsa_indexer_prep_batch");
         errdefer qsa_ip_batch.deinit();
+        var qsa_sg1_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa1_i8");
+        errdefer qsa_sg1_batch.deinit();
         var qsa_sg2_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa2_i8");
         errdefer qsa_sg2_batch.deinit();
         var qsa_sg4_batch = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_batch_gqa4_i8");
@@ -1019,6 +1025,7 @@ pub const Qwen4KernelLib = struct {
             .gdn_conv_step_m1_hd128 = gdn_cs_m1,
             .gdn_conv_step_m1_hd128_dvsplit = gdn_cs_m1_dv,
             .gdn_conv_step_m1_hd128_fwht = gdn_cs_m1_fwht,
+            .gdn_conv_step_batch_hd128_f32 = gdn_cs_batch_f32,
             .gdn_conv_step_batch_hd128_fwht = gdn_cs_batch_fwht,
             .gdn_conv_step_batch_hd128_fwht_i8_pc = gdn_cs_batch_fwht_i8,
             .gdn_conv_step_m2_pingpong_hd128 = gdn_cs_m2,
@@ -1104,6 +1111,7 @@ pub const Qwen4KernelLib = struct {
             .qsa_prep_q_batch_bf16 = qsa_pq_batch,
             .qsa_prep_k_kv_write_batch_i8_g64 = qsa_pk_kv_batch,
             .qsa_indexer_prep_batch = qsa_ip_batch,
+            .qsa_sdpa_splitk_batch_gqa1_i8 = qsa_sg1_batch,
             .qsa_sdpa_splitk_batch_gqa2_i8 = qsa_sg2_batch,
             .qsa_sdpa_splitk_batch_gqa4_i8 = qsa_sg4_batch,
             .qsa_sdpa_splitk_batch_gqa8_i8 = qsa_sg8_batch,
@@ -1147,6 +1155,7 @@ pub const Qwen4KernelLib = struct {
         self.qsa_sdpa_splitk_batch_gqa8_i8.deinit();
         self.qsa_sdpa_splitk_batch_gqa4_i8.deinit();
         self.qsa_sdpa_splitk_batch_gqa2_i8.deinit();
+        self.qsa_sdpa_splitk_batch_gqa1_i8.deinit();
         self.qsa_indexer_prep_batch.deinit();
         self.qsa_prep_k_kv_write_batch_i8_g64.deinit();
         self.qsa_prep_q_batch_bf16.deinit();
@@ -1232,6 +1241,7 @@ pub const Qwen4KernelLib = struct {
         self.gdn_conv_step_m2_pingpong_hd128.deinit();
         self.gdn_conv_step_batch_hd128_fwht_i8_pc.deinit();
         self.gdn_conv_step_batch_hd128_fwht.deinit();
+        self.gdn_conv_step_batch_hd128_f32.deinit();
         self.gdn_conv_step_m1_hd128_fwht.deinit();
         self.gdn_conv_step_m1_hd128_dvsplit.deinit();
         self.gdn_conv_step_m1_hd128.deinit();
@@ -2978,6 +2988,64 @@ pub const Qwen4KernelLib = struct {
                 x_rot_out.binding(11),
             },
             &.{BytesBinding.fromValue(GdnMultiStepParams, &params, 12)},
+        );
+    }
+
+    pub fn encodeGdnConvStepBatchHd128F32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        qkv_in: BufferSlice,
+        conv_w: BufferSlice,
+        z_in: BufferSlice,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        norm_w: BufferSlice,
+        out: BufferSlice,
+        slots: []const GdnBatchSlotDesc,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        rms_norm_eps: f32,
+        gate_mode: u32,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = GdnBatchStepParams{
+            .batch_size = @intCast(slots.len),
+            .num_k_heads = @intCast(num_k_heads),
+            .num_v_heads = @intCast(num_v_heads),
+            .key_head_dim = 128,
+            .val_head_dim = 128,
+            .eps = 1e-6,
+            .norm_eps = rms_norm_eps,
+            .q_scale = 1.0 / @sqrt(@as(f32, 128.0)),
+            .gate_mode = gate_mode,
+            .seed = config_mod.HINT8_SEED,
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(GdnBatchSlotDesc)),
+            .index = 10,
+        };
+        try enc.dispatchThreadgroups(
+            &self.gdn_conv_step_batch_hd128_f32,
+            .{ @intCast(num_v_heads), @intCast(slots.len), 1 },
+            .{ 512, 1, 1 },
+            &.{
+                qkv_in.binding(0),
+                conv_w.binding(1),
+                z_in.binding(2),
+                a_in.binding(3),
+                b_in.binding(4),
+                a_log.binding(5),
+                dt_bias.binding(6),
+                norm_w.binding(7),
+                out.binding(8),
+            },
+            &.{
+                BytesBinding.fromValue(GdnBatchStepParams, &params, 9),
+                slots_binding,
+            },
         );
     }
 
@@ -6110,6 +6178,68 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
+    pub fn encodeQsaSdpaSplitKBatchGqaI8Stage1WithGroup(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        sel_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        attn_out: BufferSlice,
+        slots: []const QsaBatchSdpaSlotDesc,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        compress_ratio: usize,
+        max_selected: usize,
+        slot_max_splits: usize,
+        grid_max_splits: usize,
+        group_h: usize,
+    ) MetalError!void {
+        if (slots.len == 0) return;
+        const params = QsaBatchSdpaParams{
+            .batch_size = @intCast(slots.len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .compress_ratio = @intCast(compress_ratio),
+            .max_selected = @intCast(max_selected),
+            .slot_max_splits = @intCast(slot_max_splits),
+            .seed = config_mod.HINT8_SEED,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const slots_binding = BytesBinding{
+            .ptr = @ptrCast(slots.ptr),
+            .length = @intCast(slots.len * @sizeOf(QsaBatchSdpaSlotDesc)),
+            .index = 7,
+        };
+        const pipe = switch (group_h) {
+            8 => &self.qsa_sdpa_splitk_batch_gqa8_i8,
+            4 => &self.qsa_sdpa_splitk_batch_gqa4_i8,
+            2 => &self.qsa_sdpa_splitk_batch_gqa2_i8,
+            else => &self.qsa_sdpa_splitk_batch_gqa1_i8,
+        };
+        const eff_group: usize = switch (group_h) {
+            8, 4, 2 => group_h,
+            else => 1,
+        };
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ @intCast(n_heads / eff_group), @intCast(grid_max_splits), @intCast(slots.len) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                sel_blocks.binding(1),
+                num_selected.binding(2),
+                partial_out.binding(3),
+                partial_ml.binding(4),
+                attn_out.binding(5),
+            },
+            &.{ BytesBinding.fromValue(QsaBatchSdpaParams, &params, 6), slots_binding },
+        );
+    }
+
     pub fn encodeQsaSdpaSplitKBatchGqaI8Stage1(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -6129,43 +6259,30 @@ pub const Qwen4KernelLib = struct {
         grid_max_splits: usize,
     ) MetalError!void {
         if (slots.len == 0) return;
-        const params = QsaBatchSdpaParams{
-            .batch_size = @intCast(slots.len),
-            .n_heads = @intCast(n_heads),
-            .n_kv_heads = @intCast(n_kv_heads),
-            .head_dim = @intCast(head_dim),
-            .compress_ratio = @intCast(compress_ratio),
-            .max_selected = @intCast(max_selected),
-            .slot_max_splits = @intCast(slot_max_splits),
-            .seed = config_mod.HINT8_SEED,
-            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
-        };
-        const slots_binding = BytesBinding{
-            .ptr = @ptrCast(slots.ptr),
-            .length = @intCast(slots.len * @sizeOf(QsaBatchSdpaSlotDesc)),
-            .index = 7,
-        };
         const gqa = n_heads / n_kv_heads;
-        const pipe = if (gqa >= 8 and (gqa % 8) == 0)
-            &self.qsa_sdpa_splitk_batch_gqa8_i8
-        else if (gqa >= 4 and (gqa % 4) == 0)
-            &self.qsa_sdpa_splitk_batch_gqa4_i8
+        const group_h: usize = if (gqa >= 4 and (gqa % 4) == 0 and (n_heads / 4) * grid_max_splits * slots.len >= 512)
+            4
+        else if (gqa >= 2 and (gqa % 2) == 0 and (n_heads / 2) * grid_max_splits * slots.len > 64)
+            2
         else
-            &self.qsa_sdpa_splitk_batch_gqa2_i8;
-        const group_h: usize = if (gqa >= 8 and (gqa % 8) == 0) 8 else if (gqa >= 4 and (gqa % 4) == 0) 4 else 2;
-        try enc.dispatchThreadgroups(
-            pipe,
-            .{ @intCast(n_heads / group_h), @intCast(grid_max_splits), @intCast(slots.len) },
-            .{ 128, 1, 1 },
-            &.{
-                q.binding(0),
-                sel_blocks.binding(1),
-                num_selected.binding(2),
-                partial_out.binding(3),
-                partial_ml.binding(4),
-                attn_out.binding(5),
-            },
-            &.{ BytesBinding.fromValue(QsaBatchSdpaParams, &params, 6), slots_binding },
+            1;
+        try self.encodeQsaSdpaSplitKBatchGqaI8Stage1WithGroup(
+            enc,
+            q,
+            sel_blocks,
+            num_selected,
+            partial_out,
+            partial_ml,
+            attn_out,
+            slots,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            compress_ratio,
+            max_selected,
+            slot_max_splits,
+            grid_max_splits,
+            group_h,
         );
     }
 

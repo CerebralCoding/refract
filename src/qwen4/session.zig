@@ -733,7 +733,6 @@ pub const Qwen4MetalSession = struct {
     gdn_a: Buffer, // [max_batch, n_v] f32
     gdn_b: Buffer, // [max_batch, n_v] f32
     gdn_out: Buffer, // [max_batch, val_dim] f32
-    gdn_batch_sync: Buffer, // [MAX_BATCH_SLOTS * 2] u32 shared (self-resetting amax + arrival counter)
 
     // QSA scratch
     q_gate_buf: Buffer, // [max_batch, 2 * q_dim] f32
@@ -973,9 +972,6 @@ pub const Qwen4MetalSession = struct {
         errdefer gdn_b.deinit();
         var gdn_out = try device.allocPrivate(max_batch * cfg.gdnValueDim() * @sizeOf(f32));
         errdefer gdn_out.deinit();
-        var gdn_batch_sync = try device.allocShared(MAX_BATCH_SLOTS * 2 * @sizeOf(u32));
-        errdefer gdn_batch_sync.deinit();
-        @memset(try gdn_batch_sync.asBytesMut(), 0);
 
         const padded_seq = init_kv_cap;
         const max_blocks = @max(@as(usize, 1), (padded_seq + cfg.indexer_compress_ratio - 1) / cfg.indexer_compress_ratio);
@@ -1159,7 +1155,6 @@ pub const Qwen4MetalSession = struct {
             .gdn_a = gdn_a,
             .gdn_b = gdn_b,
             .gdn_out = gdn_out,
-            .gdn_batch_sync = gdn_batch_sync,
             .q_gate_buf = q_gate_buf,
             .q_buf = q_buf,
             .gate_buf = gate_buf,
@@ -1277,7 +1272,6 @@ pub const Qwen4MetalSession = struct {
         self.gate_buf.deinit();
         self.q_buf.deinit();
         self.q_gate_buf.deinit();
-        self.gdn_batch_sync.deinit();
         self.gdn_out.deinit();
         self.gdn_b.deinit();
         self.gdn_a.deinit();
@@ -6292,13 +6286,11 @@ pub const Qwen4MetalSession = struct {
                     (cfg.linear_num_value_heads % 2) == 0 and
                     ((cfg.linear_num_value_heads / cfg.linear_num_key_heads) % 2) == 0;
                 const can_pair_gdn_fwht = can_pair_hd128 and !self.useW8A8Nax(b_len);
-                const can_pair_gdn_i8 = can_pair_hd128 and self.useW8A8Nax(b_len) and ((cfg.gdnValueDim() % HINT8_BLOCK_SIZE) == 0);
 
                 const qkv_row_bytes: u64 = @as(u64, cfg.gdnConvDim()) * @sizeOf(f32);
                 const val_row_bytes: u64 = @as(u64, cfg.gdnValueDim()) * @sizeOf(f32);
                 const ab_row_bytes: u64 = @as(u64, cfg.linear_num_value_heads) * @sizeOf(f32);
                 var gdn_prepared = false;
-                var gdn_prepared_i8 = false;
                 var gdn_injected = false;
 
                 if (can_dvsplit_b1_inline) {
@@ -6350,41 +6342,8 @@ pub const Qwen4MetalSession = struct {
                     );
                     enc.memoryBarrier();
                     gdn_injected = true;
-                } else if (can_pair_gdn_i8) {
-                    // Single-dispatch batched GDN (1-pass S read) + fused norm_gate + FWHT-256 + per-row INT8 quantize!
-                    var descs: [MAX_BATCH_SLOTS]metal_kernels.GdnBatchSlotDesc = undefined;
-                    for (slot_indices, 0..) |si, bi| {
-                        const gs = &self.batch_slots[si].?.layer_states[li].linear_attention;
-                        descs[bi] = .{
-                            .conv_state_in_addr = gs.curConv().gpu_address,
-                            .conv_state_out_addr = gs.nextConv1().gpu_address,
-                            .ssm_state_addr = gs.curSsm().gpu_address,
-                        };
-                        gs.conv_active ^= 1;
-                    }
-                    try self.qwen4_kernels.encodeGdnConvStepBatchHd128FwhtI8Pc(
-                        enc,
-                        BufferSlice.whole(&self.gdn_qkv),
-                        BufferSlice.whole(&gw.conv1d_weight),
-                        BufferSlice.whole(&self.gdn_z),
-                        BufferSlice.whole(&self.gdn_a),
-                        BufferSlice.whole(&self.gdn_b),
-                        BufferSlice.whole(&gw.a_log),
-                        BufferSlice.whole(&gw.dt_bias),
-                        BufferSlice.whole(&gw.norm_weight),
-                        BufferSlice.whole(&self.x_rot_buf),
-                        BufferSlice.whole(&self.x_i8_buf),
-                        BufferSlice.whole(&self.x_scales_buf),
-                        BufferSlice.whole(&self.gdn_batch_sync),
-                        descs[0..b_len],
-                        cfg.linear_num_key_heads,
-                        cfg.linear_num_value_heads,
-                        cfg.rms_norm_eps,
-                        gate_mode,
-                    );
-                    gdn_prepared_i8 = true;
                 } else if (can_pair_gdn_fwht) {
-                    // Single-dispatch batched GDN (1-pass S read) + inline FWHT-256 directly into `x_rot_buf`!
+                    // Single-dispatch parallel 2-head batched GDN + inline FWHT-256 directly into `x_rot_buf`!
                     var descs: [MAX_BATCH_SLOTS]metal_kernels.GdnBatchSlotDesc = undefined;
                     for (slot_indices, 0..) |si, bi| {
                         const gs = &self.batch_slots[si].?.layer_states[li].linear_attention;
@@ -6414,31 +6373,34 @@ pub const Qwen4MetalSession = struct {
                     );
                     gdn_prepared = true;
                 } else if (can_fuse_gdn_hd128) {
-                    // Concurrent per-slot M=1 Conv1d+GDN -> `gdn_out[bi]`, then W8A8 NAX out_proj across B!
+                    // Single-dispatch full-occupancy batched GDN (`(nv, B, 1)`, 1-pass S read, zero device fences) -> `gdn_out`!
+                    var descs: [MAX_BATCH_SLOTS]metal_kernels.GdnBatchSlotDesc = undefined;
                     for (slot_indices, 0..) |si, bi| {
                         const gs = &self.batch_slots[si].?.layer_states[li].linear_attention;
-                        const bi64: u64 = @intCast(bi);
-                        try self.qwen4_kernels.encodeGdnConvStepM1Hd128(
-                            enc,
-                            BufferSlice.at(&self.gdn_qkv, bi64 * qkv_row_bytes),
-                            BufferSlice.whole(&gw.conv1d_weight),
-                            BufferSlice.whole(gs.curConv()),
-                            BufferSlice.whole(gs.nextConv1()),
-                            BufferSlice.at(&self.gdn_z, bi64 * val_row_bytes),
-                            BufferSlice.at(&self.gdn_a, bi64 * ab_row_bytes),
-                            BufferSlice.at(&self.gdn_b, bi64 * ab_row_bytes),
-                            BufferSlice.whole(&gw.a_log),
-                            BufferSlice.whole(&gw.dt_bias),
-                            BufferSlice.whole(&gw.norm_weight),
-                            BufferSlice.whole(gs.curSsm()),
-                            BufferSlice.at(&self.gdn_out, bi64 * val_row_bytes),
-                            cfg.linear_num_key_heads,
-                            cfg.linear_num_value_heads,
-                            cfg.rms_norm_eps,
-                            gate_mode,
-                        );
+                        descs[bi] = .{
+                            .conv_state_in_addr = gs.curConv().gpu_address,
+                            .conv_state_out_addr = gs.nextConv1().gpu_address,
+                            .ssm_state_addr = gs.curSsm().gpu_address,
+                        };
                         gs.conv_active ^= 1;
                     }
+                    try self.qwen4_kernels.encodeGdnConvStepBatchHd128F32(
+                        enc,
+                        BufferSlice.whole(&self.gdn_qkv),
+                        BufferSlice.whole(&gw.conv1d_weight),
+                        BufferSlice.whole(&self.gdn_z),
+                        BufferSlice.whole(&self.gdn_a),
+                        BufferSlice.whole(&self.gdn_b),
+                        BufferSlice.whole(&gw.a_log),
+                        BufferSlice.whole(&gw.dt_bias),
+                        BufferSlice.whole(&gw.norm_weight),
+                        BufferSlice.whole(&self.gdn_out),
+                        descs[0..b_len],
+                        cfg.linear_num_key_heads,
+                        cfg.linear_num_value_heads,
+                        cfg.rms_norm_eps,
+                        gate_mode,
+                    );
                 } else {
                     // Generic head-dim path (e.g. dk=dv=64): concurrent conv -> 1 barrier -> concurrent step!
                     for (slot_indices, 0..) |si, bi| {
@@ -6484,39 +6446,7 @@ pub const Qwen4MetalSession = struct {
 
                 if (!gdn_injected) {
                     enc.memoryBarrier();
-                    if (gdn_prepared_i8) {
-                        if (b_len <= 32 and (gw.out_proj.rows_per_expert % 32) == 0 and
-                            self.qwen4_kernels.matmul_i8_w8a8_nax_pc_narrow_hc_inject_16x32 != null)
-                        {
-                            try self.qwen4_kernels.encodeMatmulI8W8A8NaxNarrowHcInject(
-                                enc,
-                                BufferSlice.whole(&self.x_i8_buf),
-                                BufferSlice.whole(&self.x_scales_buf),
-                                gw.out_proj.weightsSlice(),
-                                gw.out_proj.scalesSlice(),
-                                BufferSlice.whole(&self.hc_inject),
-                                BufferSlice.whole(&self.hyper_buf),
-                                b_len,
-                                gw.out_proj.rows_per_expert,
-                                gw.out_proj.cols,
-                                hc,
-                            );
-                            enc.memoryBarrier();
-                        } else {
-                            try self.encodeHint8LinearPrepared(enc, &gw.out_proj, BufferSlice.whole(&self.sub_out), b_len);
-                            enc.memoryBarrier();
-                            try self.qwen4_kernels.encodeHcInject(
-                                enc,
-                                BufferSlice.whole(&self.hyper_buf),
-                                BufferSlice.whole(&self.sub_out),
-                                BufferSlice.whole(&self.hc_inject),
-                                b_len,
-                                d,
-                                hc,
-                            );
-                            enc.memoryBarrier();
-                        }
-                    } else if (gdn_prepared) {
+                    if (gdn_prepared) {
                         if (b_len == 1) {
                             try self.qwen4_kernels.encodeH8MvHcInject(
                                 enc,

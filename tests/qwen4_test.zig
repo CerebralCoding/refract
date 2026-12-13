@@ -4604,6 +4604,100 @@ test "QWEN4-19: Single-dispatch batched GDN + direct HINT8-PC (nk=16, nv=32, hd=
 
                 const sync_s = (try sync_buf.asSliceConst(u32))[0 .. max_b * 2];
                 for (sync_s) |v| try testing.expectEqual(@as(u32, 0), v);
+
+                // Also verify full-occupancy `encodeGdnConvStepBatchHd128F32` (1 head/TG) bit-exact parity!
+                {
+                    var f32_out_got = try device.allocShared(batch_b * val_dim * @sizeOf(f32));
+                    defer f32_out_got.deinit();
+                    var f32_c0: [max_b]metal.Buffer = undefined;
+                    var f32_c1: [max_b]metal.Buffer = undefined;
+                    var f32_ssm: [max_b]metal.Buffer = undefined;
+                    for (0..batch_b) |bi| {
+                        f32_c0[bi] = try device.allocShared(conv_dim * 4 * @sizeOf(f32));
+                        f32_c1[bi] = try device.allocShared(conv_dim * 4 * @sizeOf(f32));
+                        f32_ssm[bi] = try device.allocShared(nv * hd * hd * @sizeOf(f32));
+                        const src_c = if (ping) &ref_c0[bi] else &ref_c1[bi];
+                        const dst_c = if (ping) &ref_c1[bi] else &ref_c0[bi];
+                        @memcpy(try f32_c0[bi].asBytesMut(), try src_c.asBytesConst());
+                        @memcpy(try f32_c1[bi].asBytesMut(), try dst_c.asBytesConst());
+                        @memcpy(try f32_ssm[bi].asBytesMut(), try ref_ssm[bi].asBytesConst());
+                    }
+                    defer for (0..batch_b) |bi| {
+                        f32_c0[bi].deinit();
+                        f32_c1[bi].deinit();
+                        f32_ssm[bi].deinit();
+                    };
+
+                    var descs_f32: [max_b]qwen4.metal_kernels.GdnBatchSlotDesc = undefined;
+                    for (0..batch_b) |bi| {
+                        descs_f32[bi] = .{
+                            .conv_state_in_addr = f32_c0[bi].gpu_address,
+                            .conv_state_out_addr = f32_c1[bi].gpu_address,
+                            .ssm_state_addr = f32_ssm[bi].gpu_address,
+                        };
+                    }
+                    var ref_out_check = try device.allocShared(batch_b * val_dim * @sizeOf(f32));
+                    defer ref_out_check.deinit();
+                    var cmd2 = try device.beginCommandBuffer();
+                    defer cmd2.deinit();
+                    {
+                        var enc2 = try cmd2.beginComputeEncoderConcurrent();
+                        errdefer enc2.end();
+                        for (0..batch_b) |bi| {
+                            const bi64: u64 = @intCast(bi);
+                            const cin = if (ping) &ref_c0[bi] else &ref_c1[bi];
+                            const cout = if (ping) &ref_c1[bi] else &ref_c0[bi];
+                            try q4_k.encodeGdnConvStepM1Hd128(
+                                &enc2,
+                                metal.BufferSlice.at(&qkv_buf, bi64 * qkv_row_bytes),
+                                metal.BufferSlice.whole(&conv_w_buf),
+                                metal.BufferSlice.whole(cin),
+                                metal.BufferSlice.whole(cout),
+                                metal.BufferSlice.at(&z_buf, bi64 * val_row_bytes),
+                                metal.BufferSlice.at(&a_buf, bi64 * ab_row_bytes),
+                                metal.BufferSlice.at(&b_buf, bi64 * ab_row_bytes),
+                                metal.BufferSlice.whole(&a_log_buf),
+                                metal.BufferSlice.whole(&dt_bias_buf),
+                                metal.BufferSlice.whole(&norm_w_buf),
+                                metal.BufferSlice.whole(&ref_ssm[bi]),
+                                metal.BufferSlice.at(&ref_out_check, bi64 * val_row_bytes),
+                                nk,
+                                nv,
+                                eps,
+                                gate_mode,
+                            );
+                        }
+                        try q4_k.encodeGdnConvStepBatchHd128F32(
+                            &enc2,
+                            metal.BufferSlice.whole(&qkv_buf),
+                            metal.BufferSlice.whole(&conv_w_buf),
+                            metal.BufferSlice.whole(&z_buf),
+                            metal.BufferSlice.whole(&a_buf),
+                            metal.BufferSlice.whole(&b_buf),
+                            metal.BufferSlice.whole(&a_log_buf),
+                            metal.BufferSlice.whole(&dt_bias_buf),
+                            metal.BufferSlice.whole(&norm_w_buf),
+                            metal.BufferSlice.whole(&f32_out_got),
+                            descs_f32[0..batch_b],
+                            nk,
+                            nv,
+                            eps,
+                            gate_mode,
+                        );
+                        enc2.end();
+                    }
+                    _ = try cmd2.commitAndWait(null, "qwen4_gdn_batch_f32_parity");
+                    try testing.expectEqualSlices(u8, try ref_out_check.asBytesConst(), try f32_out_got.asBytesConst());
+                    for (0..batch_b) |bi| {
+                        const ref_cout = if (ping) &ref_c1[bi] else &ref_c0[bi];
+                        try testing.expectEqualSlices(u8, try ref_cout.asBytesConst(), try f32_c1[bi].asBytesConst());
+                        try testing.expectEqualSlices(u8, try ref_ssm[bi].asBytesConst(), try f32_ssm[bi].asBytesConst());
+                        // Sync got_* states back to ref_* for subsequent step iterations!
+                        const got_cout = if (ping) &got_c1[bi] else &got_c0[bi];
+                        @memcpy(try got_cout.asBytesMut(), try ref_cout.asBytesConst());
+                        @memcpy(try got_ssm[bi].asBytesMut(), try ref_ssm[bi].asBytesConst());
+                    }
+                }
             }
         }
     }
@@ -5080,7 +5174,7 @@ test "QWEN4-20: Single-dispatch batched QSA Prep + heterogeneous dense/sparse GQ
                 try testing.expectEqualSlices(u8, try ref_rk[bi].asBytesConst(), try got_rk[bi].asBytesConst());
             }
 
-            // Check FP32 rotated + INT8-PC outputs & scales (BIT-EXACT for GQA-8; <= 1e-6 for GQA-2/4 due to TG Q staging)
+            // Check FP32 rotated + INT8-PC outputs & scales (0-ULP BIT-EXACT across register-resident GQA-1/2/4 & GQA-8!)
             const rr = try rot_ref.asSliceConst(f32);
             const rg = try rot_got.asSliceConst(f32);
             var max_rot_diff: f32 = 0.0;
@@ -5088,17 +5182,69 @@ test "QWEN4-20: Single-dispatch batched QSA Prep + heterogeneous dense/sparse GQ
                 const d_abs = @abs(a - b);
                 if (d_abs > max_rot_diff) max_rot_diff = d_abs;
             }
-            if (nh / nkv == 8) {
-                try testing.expectEqual(@as(f32, 0.0), max_rot_diff);
+            try testing.expectEqual(@as(f32, 0.0), max_rot_diff);
+            try testing.expectEqualSlices(i8, try i8_ref.asSliceConst(i8), try i8_got.asSliceConst(i8));
+            try testing.expectEqualSlices(u8, try sc_ref.asBytesConst(), try sc_got.asBytesConst());
+
+            // Also explicitly verify every valid register-resident GQA group_h (1, 2, 4) bit-exact parity!
+            const gqa_ratio = nh / nkv;
+            for ([_]usize{ 1, 2, 4 }) |gh| {
+                if (gh > gqa_ratio or (gqa_ratio % gh) != 0) continue;
+                var cmd_g = try device.beginCommandBuffer();
+                defer cmd_g.deinit();
+                {
+                    var enc_g = try cmd_g.beginComputeEncoderConcurrent();
+                    errdefer enc_g.end();
+                    try q4_k.encodeQsaSdpaSplitKBatchGqaI8Stage1WithGroup(
+                        &enc_g,
+                        metal.BufferSlice.whole(&q_got),
+                        metal.BufferSlice.whole(&sel_buf),
+                        metal.BufferSlice.whole(&num_sel_buf),
+                        metal.BufferSlice.whole(&pout_got),
+                        metal.BufferSlice.whole(&pml_got),
+                        metal.BufferSlice.whole(&aout_got),
+                        &sdpa_descs,
+                        nh,
+                        nkv,
+                        hd,
+                        comp_ratio,
+                        max_sel,
+                        slot_max_splits,
+                        slot_max_splits,
+                        gh,
+                    );
+                    enc_g.memoryBarrier();
+                    try q4_k.encodeQsaSdpaSplitKMergeGateFwhtBatch(
+                        &enc_g,
+                        metal.BufferSlice.whole(&pout_got),
+                        metal.BufferSlice.whole(&pml_got),
+                        metal.BufferSlice.whole(&aout_got),
+                        metal.BufferSlice.whole(&gate_got),
+                        metal.BufferSlice.whole(&rot_got),
+                        &sdpa_descs,
+                        nh,
+                        hd,
+                        slot_max_splits,
+                    );
+                    try q4_k.encodeQsaSdpaSplitKMergeGateFwhtI8Batch(
+                        &enc_g,
+                        metal.BufferSlice.whole(&pout_got),
+                        metal.BufferSlice.whole(&pml_got),
+                        metal.BufferSlice.whole(&aout_got),
+                        metal.BufferSlice.whole(&gate_got),
+                        metal.BufferSlice.whole(&i8_got),
+                        metal.BufferSlice.whole(&sc_got),
+                        &sdpa_descs,
+                        nh,
+                        hd,
+                        slot_max_splits,
+                    );
+                    enc_g.end();
+                }
+                _ = try cmd_g.commitAndWait(null, "qwen4_qsa_batch_gh_parity");
+                try testing.expectEqualSlices(u8, try rot_ref.asBytesConst(), try rot_got.asBytesConst());
                 try testing.expectEqualSlices(i8, try i8_ref.asSliceConst(i8), try i8_got.asSliceConst(i8));
                 try testing.expectEqualSlices(u8, try sc_ref.asBytesConst(), try sc_got.asBytesConst());
-            } else {
-                try testing.expect(max_rot_diff <= 1e-5);
-                const ir = try i8_ref.asSliceConst(i8);
-                const ig = try i8_got.asSliceConst(i8);
-                for (ir, ig) |a, b| {
-                    try testing.expect(@abs(@as(i32, a) - @as(i32, b)) <= 1);
-                }
             }
         }
     }
