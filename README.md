@@ -8,7 +8,7 @@ Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engi
 - **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation.
 
 > [!WARNING]
-> **Experimental / Pre-Release Software (`0.1.0-experimental`)**
+> **Experimental / Pre-Release Software (`0.2.0-experimental`)**
 >
 > Refract is an **experimental research inference engine** under active development and is **not production-ready**. CLI flags, HTTP/SSE serving endpoints, internal Zig/Metal APIs, and the `RFRT v1` binary checkpoint format may change without notice prior to `1.0`.
 >
@@ -43,15 +43,15 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `prefill_chunk = 
 
 | Metric | Refract (`HINT8-PC` + `DFlash-2` cascade) | `mlx-serve 26.12.3` (`8-bit` + MTP/PLD) | Delta |
 |---|---:|---:|---:|
-| Short-prompt decode (median) | `169.7 tok/s` | **`173.2 tok/s`** | `-2.0%` |
-| Short-prompt TTFT (median) | **`76 ms`** | `85 ms` | **`1.12×` faster** |
-| Prefill (`10.4K` prompt, median) | **`6,344.1 tok/s`** | `5,895.3 tok/s` | **`+7.6%`** |
-| Unseen prefill (`6.9K` prompt, median) | **`6,429.0 tok/s`** | `6,052.2 tok/s` | **`+6.2%`** |
-| Speculative decode (predictable / novel) | `323.8` / `127.1 tok/s` (`6.40` tok/step) | **`370.9`** / **`135.3 tok/s`** (`2.74×`) | `-12.7%` / `-6.1%` |
-| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`2 ms`** (`845×`) / **`92 ms`** (`18.6×`) | `56 ms` (`32.1×`) / `131 ms` (`13.9×`) | **`28×`** / **`1.42×`** |
-| Concurrent batching (`4` / `8` streams agg.) | **`231.6`** / **`334.3 tok/s`** | `202.9` / `264.2 tok/s` | **`+14.1%`** / **`+26.5%`** |
-| Context scaling `16K` (decode / prefill / spec) | `137.6` / **`6,271`** / **`310.4 tok/s`** | **`140.7`** / `5,927` / `163.8 tok/s` | `-2.2%` / **`+5.8%`** / **`+89.5%`** |
-| Load stability (`loadDrift`) | **`-0.2%`** (`steady`) | `+1.8%` (`steady`) | Steady |
+| Short-prompt decode (median) | **`188.4 tok/s`** (`207.4` max) | `173.2 tok/s` | **`+8.8%`** |
+| Short-prompt TTFT (median) | **`74 ms`** | `85 ms` | **`1.15×` faster** |
+| Prefill (`10.4K` prompt, median) | **`6,363.5 tok/s`** | `5,895.3 tok/s` | **`+7.9%`** |
+| Unseen prefill (`6.9K` prompt, median) | **`6,481.6 tok/s`** | `6,052.2 tok/s` | **`+7.1%`** |
+| Speculative decode (predictable / novel) | **`403.7`** / **`136.2 tok/s`** (`2.97×`) | `370.9` / `135.3 tok/s` (`2.74×`) | **`+8.8%`** / **`+0.7%`** |
+| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`1 ms`** (`1,680×`) / **`92 ms`** (`18.5×`) | `56 ms` (`32.1×`) / `131 ms` (`13.9×`) | **`56×`** / **`1.42×`** |
+| Concurrent batching (`4` / `8` streams agg.) | **`227.0`** / **`307.9 tok/s`** | `202.9` / `264.2 tok/s` | **`+11.9%`** / **`+16.5%`** |
+| Context scaling `16K` (decode / prefill / spec) | **`157.8`** / **`6,291`** / **`286.1 tok/s`** | `140.7` / `5,927` / `163.8 tok/s` | **`+12.2%`** / **`+6.1%`** / **`+74.7%`** |
+| Load stability (`loadDrift`) | `-13.4%` (`188.4 → 163.2`, spec var.) | **`+1.8%`** (`steady`) | — |
 
 ### 2. `Qwen3.8-27B` Pure 8-Bit Showdown (`llmprobe`, Apple M5 Max 128 GiB)
 
@@ -59,15 +59,15 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, 
 
 | Metric | Refract (`HINT8-PC` + `DFlash-2` cascade) | `mlx-serve 26.12.3` (`8-bit` + MTP/DFlash/PLD) | Delta |
 |---|---:|---:|---:|
-| Short-prompt decode (median) | **`249.8 tok/s`** | `88.8 tok/s` | **`2.81×` faster** |
-| Short-prompt TTFT (median) | **`143 ms`** | `198 ms` | **`1.38×` faster** |
-| Prefill (`10.4K` prompt, median) | **`1,463.9 tok/s`** | `1,205.5 tok/s` | **`+21.4%`** |
-| Unseen prefill (`6.9K` prompt, median) | **`1,565.6 tok/s`** | `1,219.0 tok/s` | **`+28.4%`** |
-| Speculative decode (predictable / novel) | **`246.6`** / `56.1 tok/s` (`4.4×`) | `186.7` / **`58.2 tok/s`** (`3.21×`) | **`+32.1%`** spec |
-| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`80 ms`** (`90.7×`) / **`223 ms`** (`32.9×`) | `101 ms` (`87.9×`) / `361 ms` (`24.8×`) | **`1.26×`** / **`1.62×`** |
-| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`141.7`** / **`158.5`** / **`161.0`** / **`164.9 tok/s`** | `54.1` / `95.6` / `75.4` / `87.4 tok/s` | **`1.66×–2.62×`** |
-| Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,882`** / **`1,625`** / **`1,540`** / **`1,298 tok/s`** | `1,060` / `1,255` / `1,181` / `1,138 tok/s` | **`1.14×–1.78×`** |
-| Load stability (`loadDrift`) | **`-0.2%`** (`steady`) | `+8.8%` (`steady`) | Steady |
+| Short-prompt decode (median) | **`203.9 tok/s`** (`230.2` max) | `88.8 tok/s` | **`2.30×` faster** |
+| Short-prompt TTFT (median) | **`138 ms`** | `198 ms` | **`1.43×` faster** |
+| Prefill (`10.4K` prompt, median) | **`1,486.9 tok/s`** | `1,205.5 tok/s` | **`+23.3%`** |
+| Unseen prefill (`6.9K` prompt, median) | **`1,591.5 tok/s`** | `1,219.0 tok/s` | **`+30.6%`** |
+| Speculative decode (predictable / novel) | **`249.2`** / `43.2 tok/s` (`5.77×`) | `186.7` / **`58.2 tok/s`** (`3.21×`) | **`+33.5%`** spec |
+| Prefix cache warm TTFT (`10.5K` exact / next-turn) | **`2 ms`** (`3,573×`) / **`198 ms`** (`36.5×`) | `101 ms` (`87.9×`) / `361 ms` (`24.8×`) | **`50.5×`** / **`1.82×`** |
+| Concurrent batching (`2` / `4` / `6` / `8` streams agg.) | **`170.7`** / **`170.2`** / **`160.5`** / **`167.8 tok/s`** | `54.1` / `95.6` / `75.4` / `87.4 tok/s` | **`1.78×–3.16×`** |
+| Context scaling prefill (`512` / `4.2K` / `8.2K` / `16.3K`) | **`1,918`** / **`1,657`** / **`1,566`** / **`1,314 tok/s`** | `1,060` / `1,255` / `1,181` / `1,138 tok/s` | **`1.15×–1.81×`** |
+| Context scaling `16K` decode | **`70.4 tok/s`** | `66.9 tok/s` | **`+5.2%`** |
 
 ## Install, Build & Standalone CLI
 
