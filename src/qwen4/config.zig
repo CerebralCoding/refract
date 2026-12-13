@@ -703,12 +703,12 @@ pub const AffineG64HostMatrix = struct {
 };
 
 // ============================================================================
-// Native HINT8 Block-256 Host Matrix (Signed FWHT-256 INT8 + Block-Major F32 Scales)
+// Native HINT8-PC Host Matrix (Signed FWHT-256 INT8 + Per-Channel F32 Scales)
 // ============================================================================
 
-/// Canonical Qwen4 quantized linear / MoE expert weight matrix:
+/// Canonical Qwen4 quantized linear / MoE expert weight matrix (`HINT8-PC`):
 /// - `weight`: `[num_experts * rows_per_expert, cols]` signed `i8` (rotated by `H_256 * D(seed)`)
-/// - `scales`: `[num_experts, cols / 256, rows_per_expert]` FP32 (per-expert block-major!)
+/// - `scales`: `[num_experts * rows_per_expert]` FP32 (1 per-channel scale per row)
 pub const Hint8HostMatrix = struct {
     num_experts: usize,
     rows_per_expert: usize,
@@ -752,36 +752,36 @@ pub const Hint8HostMatrix = struct {
         const num_blocks = cols / HINT8_BLOCK_SIZE;
         const weight = try allocator.alloc(i8, total_rows * cols);
         errdefer allocator.free(weight);
-        const scales = try allocator.alloc(f32, num_experts * num_blocks * rows_per_expert);
+        const scales = try allocator.alloc(f32, total_rows);
         errdefer allocator.free(scales);
+        const row_rot = try allocator.alloc(f32, cols);
+        defer allocator.free(row_rot);
 
-        var block: [HINT8_BLOCK_SIZE]f32 = undefined;
         for (0..num_experts) |e| {
-            const s_exp_base = e * num_blocks * rows_per_expert;
             for (0..rows_per_expert) |r| {
                 const abs_row = e * rows_per_expert + r;
                 const row_base = abs_row * cols;
+                var amax: f32 = 0.0;
                 for (0..num_blocks) |g| {
                     const col_base = g * HINT8_BLOCK_SIZE;
+                    const blk: *[HINT8_BLOCK_SIZE]f32 = @ptrCast(row_rot[col_base..][0..HINT8_BLOCK_SIZE]);
                     for (0..HINT8_BLOCK_SIZE) |j| {
                         const col_u32: u32 = @intCast(col_base + j);
-                        block[j] = src[row_base + col_base + j] * metal.int8_kernels.hadamardSignF32(col_u32, HINT8_SEED);
+                        blk[j] = src[row_base + col_base + j] * metal.int8_kernels.hadamardSignF32(col_u32, HINT8_SEED);
                     }
-                    metal.int8_kernels.fwht256InPlace(&block);
-
-                    var amax: f32 = 0.0;
-                    for (block) |v| {
+                    metal.int8_kernels.fwht256InPlace(blk);
+                    for (blk) |v| {
                         const av = @abs(v);
                         if (av > amax) amax = av;
                     }
-                    const scale: f32 = amax / 127.0;
-                    const inv_scale: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
-                    scales[s_exp_base + g * rows_per_expert + r] = scale;
+                }
+                const scale: f32 = amax / 127.0;
+                const inv_scale: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                scales[abs_row] = scale;
 
-                    for (0..HINT8_BLOCK_SIZE) |j| {
-                        const clamped = std.math.clamp(block[j] * inv_scale, -127.0, 127.0);
-                        weight[row_base + col_base + j] = @intFromFloat(@round(clamped));
-                    }
+                for (0..cols) |j| {
+                    const clamped = std.math.clamp(row_rot[j] * inv_scale, -127.0, 127.0);
+                    weight[row_base + j] = @intFromFloat(@round(clamped));
                 }
             }
         }
@@ -815,20 +815,18 @@ pub const Hint8HostMatrix = struct {
         }
 
         const w_exp_base = expert_idx * self.rows_per_expert * self.cols;
-        const s_exp_base = expert_idx * num_blocks * self.rows_per_expert;
+        const s_exp_base = expert_idx * self.rows_per_expert;
         for (0..self.rows_per_expert) |r| {
             const w_row = self.weight[w_exp_base + r * self.cols ..][0..self.cols];
-            var acc: f64 = 0.0;
+            const sc: f64 = self.scales[s_exp_base + r];
+            var dot: f64 = 0.0;
             for (0..num_blocks) |g| {
-                const sc: f64 = self.scales[s_exp_base + g * self.rows_per_expert + r];
                 const base = g * HINT8_BLOCK_SIZE;
-                var blk_dot: f64 = 0.0;
                 for (0..HINT8_BLOCK_SIZE) |j| {
-                    blk_dot += @as(f64, @floatFromInt(w_row[base + j])) * @as(f64, x_rot_blocks[g][j]);
+                    dot += @as(f64, @floatFromInt(w_row[base + j])) * @as(f64, x_rot_blocks[g][j]);
                 }
-                acc += blk_dot * sc;
             }
-            out[r] = @floatCast(acc);
+            out[r] = @floatCast(dot * sc);
         }
     }
 

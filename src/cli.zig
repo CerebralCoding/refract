@@ -2891,7 +2891,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     }) catch |err| {
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(
-                "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-B256 or legacy 4-bit MoE). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-B256 checkpoint.\n",
+                "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-PC or legacy format). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-PC checkpoint.\n",
                 .{opts.model_path},
             );
             try out.flush();
@@ -2968,7 +2968,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
     try out.print(
-        "Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8_b256, dflash2={s}) ...\n",
+        "Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8_pc, dflash2={s}) ...\n",
         .{ opts.source_dir, opts.out_path, opts.dflash2_dir orelse "none" },
     );
     try out.flush();
@@ -2978,7 +2978,7 @@ pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
 
     const report = try qwen4.convertMlxDirToRfrt(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, opts.dflash2_dir);
     try out.print(
-        "Done in {d:.2} s: quant=hint8_b256, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
+        "Done in {d:.2} s: quant=hint8_pc, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
         .{
             report.elapsed_ms / 1000.0,
             report.total_tensors,
@@ -3012,7 +3012,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var weights = qwen4.Qwen4MetalWeights.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path) catch |err| {
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(
-                "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-B256 or legacy 4-bit MoE). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-B256 checkpoint.\n",
+                "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-PC or legacy format). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-PC checkpoint.\n",
                 .{opts.model_path},
             );
             try out.flush();

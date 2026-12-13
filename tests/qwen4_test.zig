@@ -784,6 +784,7 @@ test "QWEN4-7: Bundled SAM+DFlash-2 Cascade Stochastic/Penalties, Cross-Turn Suf
 
     {
         var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
         cfg.max_position_embeddings = 1024;
         defer cfg.deinit();
         var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x7777_4004);
@@ -1127,7 +1128,6 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             const rows_e: usize = 512;
             const cols: usize = 1024;
             const total_rows = n_exp * rows_e;
-            const num_blocks = cols / qwen4.config.HINT8_BLOCK_SIZE;
 
             var prng = std.Random.DefaultPrng.init(0x414E_7404);
             const rand = prng.random();
@@ -1135,7 +1135,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             defer allocator.free(raw_f32);
             for (raw_f32) |*v| v.* = (rand.float(f32) * 2.0 - 1.0) * 0.25;
 
-            // A1. Affine-U8-G64 -> HINT8-B256 GPU vs CPU
+            // A1. Affine-U8-G64 -> HINT8-PC GPU vs CPU
             var aff = try qwen4.AffineG64HostMatrix.quantizeFromF32(allocator, raw_f32, total_rows, cols);
             defer aff.deinit(allocator);
             const deq_f32 = try allocator.alloc(f32, total_rows * cols);
@@ -1156,7 +1156,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             @memcpy(try sb_buf.asBytesMut(), std.mem.sliceAsBytes(aff.biases));
             var dw_buf = try device.allocShared(total_rows * cols);
             defer dw_buf.deinit();
-            var ds_buf = try device.allocShared(n_exp * num_blocks * rows_e * @sizeOf(f32));
+            var ds_buf = try device.allocShared(total_rows * @sizeOf(f32));
             defer ds_buf.deinit();
 
             var cmd = try device.beginCommandBuffer();
@@ -1251,7 +1251,8 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             {
                 var rf = try qwen4.Q4RfrtFile.open(allocator, dir, io, tmp_path);
                 defer rf.deinit();
-                try testing.expect((rf.header.flags & qwen4.rfrt_io.FLAG_Q4_HINT8) != 0);
+                try testing.expect((rf.header.flags & qwen4.rfrt_io.FLAG_Q4_HINT8_PC) != 0);
+                try testing.expect((rf.header.flags & (@as(u32, 1) << 4)) == 0);
                 try testing.expect((rf.header.flags & (@as(u32, 1) << 5)) == 0);
                 // Routed MoE MUST be pure 8-bit `i8` with full byte size!
                 const eg = try rf.require("L0.moe.exp_gate.weight");
@@ -1270,7 +1271,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
                 qwen4.rfrt_io.Q4DType.fromTag(5),
             );
 
-            // Set obsolete HINT4L flag bit (1 << 5) + recompute SHA-256 trailer -> MUST fail cleanly!
+            // Set obsolete HINT8-B256 (1<<4) / HINT4L (1<<5) or clear FLAG_Q4_HINT8_PC -> MUST fail cleanly!
             const raw = try dir.readFileAlloc(io, tmp_path, allocator, .limited(64 * 1024 * 1024));
             defer allocator.free(raw);
             const orig_flags = std.mem.readInt(u32, raw[8..12], .little);
@@ -1280,7 +1281,11 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             const bad_path = "zig-out/test-qwen4-obsolete-h4l.rfrt";
             defer dir.deleteFile(io, bad_path) catch {};
 
-            for ([_]u32{ orig_flags | (@as(u32, 1) << 5), orig_flags & ~qwen4.rfrt_io.FLAG_Q4_HINT8 }) |bad_flags| {
+            for ([_]u32{
+                orig_flags | (@as(u32, 1) << 4),
+                orig_flags | (@as(u32, 1) << 5),
+                orig_flags & ~qwen4.rfrt_io.FLAG_Q4_HINT8_PC,
+            }) |bad_flags| {
                 std.mem.writeInt(u32, raw[8..12], bad_flags, .little);
                 var hasher = std.crypto.hash.sha2.Sha256.init(.{});
                 hasher.update(raw[0..table_end]);
@@ -1381,7 +1386,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             defer b_x_rot.deinit();
             var b_x_i8 = try device.allocPrivate(std.mem.alignForward(usize, max_m, 16) * d);
             defer b_x_i8.deinit();
-            var b_x_sc = try device.allocPrivate((d / 256) * max_m * @sizeOf(f32));
+            var b_x_sc = try device.allocPrivate(max_m * @sizeOf(f32));
             defer b_x_sc.deinit();
             var b_hc_inj = try device.allocShared(max_m * hc_count * @sizeOf(f32));
             defer b_hc_inj.deinit();
@@ -1405,7 +1410,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             defer b_s2s.deinit();
             var b_sx_i8 = try device.allocPrivate((max_pairs + 32) * d);
             defer b_sx_i8.deinit();
-            var b_sx_sc = try device.allocPrivate((d / 256) * (max_pairs + 32) * @sizeOf(f32));
+            var b_sx_sc = try device.allocPrivate((max_pairs + 32) * @sizeOf(f32));
             defer b_sx_sc.deinit();
             var b_act = try device.allocPrivate(max_pairs * moe_ff * @sizeOf(f32));
             defer b_act.deinit();
@@ -1413,7 +1418,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             defer b_act_rot.deinit();
             var b_sact_i8 = try device.allocPrivate((max_pairs + 32) * moe_ff);
             defer b_sact_i8.deinit();
-            var b_sact_sc = try device.allocPrivate((moe_ff / 256) * (max_pairs + 32) * @sizeOf(f32));
+            var b_sact_sc = try device.allocPrivate((max_pairs + 32) * @sizeOf(f32));
             defer b_sact_sc.deinit();
             var b_sdown = try device.allocPrivate(max_pairs * d * @sizeOf(f16));
             defer b_sdown.deinit();
@@ -1425,7 +1430,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
             defer b_sh_rot.deinit();
             var b_sh_i8 = try device.allocPrivate(std.mem.alignForward(usize, max_m, 16) * sh_ff);
             defer b_sh_i8.deinit();
-            var b_sh_sc = try device.allocPrivate((sh_ff / 256) * max_m * @sizeOf(f32));
+            var b_sh_sc = try device.allocPrivate(max_m * @sizeOf(f32));
             defer b_sh_sc.deinit();
             var b_sh_down = try device.allocPrivate(max_m * d * @sizeOf(f32));
             defer b_sh_down.deinit();
@@ -1521,7 +1526,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
                     } else {
                         try q4_k.encodeMoeRouterTopkDedupSmallMOnly(&enc, bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_exp_off), bs(&b_slots), m, moe_ff, n_exp, top_k);
                     }
-                    try int8_k.encodeGemvHint8PreRotatedSwiGlu(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), m, sh_ff, d);
+                    try q4_k.encodeSharedSwiGluSmallMH8(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), m, sh_ff, d);
                     enc.memoryBarrier();
                     if (m == 1) {
                         try q4_k.encodeMoeGateUpSiluH8(&enc, bs(&b_x_rot), bs(&b_topk_i), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), 1, d, moe_ff, top_k, n_exp);
@@ -1549,7 +1554,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
                 try testing.expect(cos_m >= 0.9999);
             }
 
-            // Test M = 128 W8A8 NAX grouped MoE -> cos >= 0.995
+            // Test M = 128 W8A8 NAX grouped MoE (HINT8-PC) -> cos >= 0.995
             if (q4_k.has_nax and int8_k.hasW8A8Nax()) {
                 const hyp_slice = try b_hyper.asSliceMut(f32);
                 @memset(hyp_slice, 0.0);
@@ -1558,19 +1563,19 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
                 {
                     var enc = try cmd.beginComputeEncoder();
                     defer enc.end();
-                    try int8_k.encodeFwhtQuantizeI8B256(&enc, bs(&b_x), bs(&b_x_i8), bs(&b_x_sc), max_m, d, qwen4.config.HINT8_SEED);
+                    try int8_k.encodeFwhtQuantizeI8Pc(&enc, bs(&b_x), bs(&b_x_i8), bs(&b_x_sc), max_m, d, qwen4.config.HINT8_SEED);
                     try q4_k.encodeMoeRouter(&enc, bs(&b_x), bs(&b_router_w), bs(&b_sh_egate), bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_sh_gate), max_m, d, n_exp, top_k);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeBucketSort(&enc, bs(&b_topk_i), bs(&b_exp_off), bs(&b_slots), bs(&b_s2s), bs(&b_worklist), max_m, n_exp, top_k);
-                    try int8_k.encodeMatmulI8W8A8HadamardB256Stacked4(&enc, bs(&b_x_i8), bs(&b_x_sc), m_sgu.weightsSlice(), m_sgu.scalesSlice(), bs(&b_sh_act), bs(&b_sh_up), null, null, max_m, d, m_sgu.num_slices, m_sgu.slice_rows, m_sgu.scale_elem_offsets, false);
+                    try int8_k.encodeMatmulI8W8A8PcStacked4(&enc, bs(&b_x_i8), bs(&b_x_sc), m_sgu.weightsSlice(), m_sgu.scalesSlice(), bs(&b_sh_act), bs(&b_sh_up), null, null, max_m, d, m_sgu.num_slices, m_sgu.slice_rows, m_sgu.scale_elem_offsets, false);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeGatherXI8(&enc, bs(&b_x_i8), bs(&b_x_sc), bs(&b_slots), bs(&b_sx_i8), bs(&b_sx_sc), max_m, d, top_k, n_exp);
-                    try int8_k.encodeSiluMulFwhtI8B256(&enc, bs(&b_sh_act), bs(&b_sh_up), bs(&b_sh_i8), bs(&b_sh_sc), max_m, sh_ff, qwen4.config.HINT8_SEED);
+                    try int8_k.encodeSiluMulFwhtI8Pc(&enc, bs(&b_sh_act), bs(&b_sh_up), bs(&b_sh_i8), bs(&b_sh_sc), max_m, sh_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeGroupedGateUpSiluW8A8Nax(&enc, bs(&b_sx_i8), bs(&b_sx_sc), bs(&b_exp_off), bs(&b_worklist), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
-                    try int8_k.encodeMatmulI8W8A8HadamardB256(&enc, bs(&b_sh_i8), bs(&b_sh_sc), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
+                    try int8_k.encodeMatmulI8W8A8Pc(&enc, bs(&b_sh_i8), bs(&b_sh_sc), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
                     enc.memoryBarrier();
-                    try int8_k.encodeFwhtQuantizeI8B256(&enc, bs(&b_act), bs(&b_sact_i8), bs(&b_sact_sc), max_m * top_k, moe_ff, qwen4.config.HINT8_SEED);
+                    try int8_k.encodeFwhtQuantizeI8Pc(&enc, bs(&b_act), bs(&b_sact_i8), bs(&b_sact_sc), max_m * top_k, moe_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeGroupedDownW8A8Nax(&enc, bs(&b_sact_i8), bs(&b_sact_sc), bs(&b_exp_off), bs(&b_worklist), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
                     enc.memoryBarrier();
@@ -1585,7 +1590,7 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
                 try testing.expect(cos_nax >= 0.995);
             }
 
-            // Test M = 128 non-NAX HINT8 grouped fallback -> cos >= 0.9999
+            // Test M = 128 non-NAX HINT8-PC grouped fallback -> cos >= 0.9999
             {
                 const hyp_slice = try b_hyper.asSliceMut(f32);
                 @memset(hyp_slice, 0.0);
@@ -1598,13 +1603,17 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
                     try q4_k.encodeMoeRouter(&enc, bs(&b_x), bs(&b_router_w), bs(&b_sh_egate), bs(&b_rlogits), bs(&b_topk_i), bs(&b_topk_w), bs(&b_sh_gate), max_m, d, n_exp, top_k);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeBucketSort(&enc, bs(&b_topk_i), bs(&b_exp_off), bs(&b_slots), bs(&b_s2s), bs(&b_worklist), max_m, n_exp, top_k);
-                    try int8_k.encodeGemvHint8PreRotatedSwiGlu(&enc, bs(&b_x_rot), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), bs(&b_sh_act), max_m, sh_ff, d);
+                    var sh_off: usize = 0;
+                    while (sh_off < max_m) : (sh_off += 8) {
+                        const chunk = @min(@as(usize, 8), max_m - sh_off);
+                        try q4_k.encodeSharedSwiGluSmallMH8(&enc, metal.BufferSlice.at(&b_x_rot, @intCast(sh_off * d * 4)), m_sgu.sliceWeightSlice(0), m_sgu.sliceScaleSlice(0), m_sgu.sliceWeightSlice(1), m_sgu.sliceScaleSlice(1), metal.BufferSlice.at(&b_sh_act, @intCast(sh_off * sh_ff * 4)), chunk, sh_ff, d);
+                    }
                     enc.memoryBarrier();
                     try q4_k.encodeMoeGroupedGateUpSiluH8Fallback(&enc, bs(&b_x_rot), bs(&b_exp_off), bs(&b_slots), m_eg.weightsSlice(), m_eg.scalesSlice(), m_eu.weightsSlice(), m_eu.scalesSlice(), bs(&b_act), max_m, d, moe_ff, top_k, n_exp);
                     try int8_k.encodeRotateHint8B256(&enc, bs(&b_sh_act), bs(&b_sh_rot), max_m, sh_ff, qwen4.config.HINT8_SEED);
                     enc.memoryBarrier();
                     try int8_k.encodeRotateHint8B256(&enc, bs(&b_act), bs(&b_act_rot), max_m * top_k, moe_ff, qwen4.config.HINT8_SEED);
-                    try int8_k.encodeGemvHint8PreRotated(&enc, bs(&b_sh_rot), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
+                    try int8_k.encodeGemvHint8PcPreRotated(&enc, bs(&b_sh_rot), m_sd.weightsSlice(), m_sd.scalesSlice(), null, bs(&b_sh_down), max_m, d, sh_ff);
                     enc.memoryBarrier();
                     try q4_k.encodeMoeGroupedDownH8Fallback(&enc, bs(&b_act_rot), bs(&b_exp_off), m_ed.weightsSlice(), m_ed.scalesSlice(), bs(&b_sdown), max_m, d, moe_ff, top_k, n_exp);
                     enc.memoryBarrier();
@@ -2724,6 +2733,7 @@ test "QWEN4-14: Single-encoder BlitEncoder batching, DEFAULT_PREFILL_CHUNK=4096,
     for (ple_indices) |ple_idx| {
         const lts = try qwen4.config.buildPeriodicLayerTypes(allocator, 8, 4);
         var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
         allocator.free(cfg.layer_types);
         cfg.num_hidden_layers = 8;
         cfg.layer_types = lts;
@@ -2897,9 +2907,138 @@ test "QWEN4-15: W8A8 NAX canonical dequant & MoE sA staging exact kernel parity 
             try b_out.readSlice(f32, got);
 
             try testing.expect(maxAbsDiff(ref, got) <= 1e-4);
+
+            // 1b. Exact kernel-level parity for HINT8-PC (`encodeMatmulI8W8A8Pc`: Layout-S & Narrow 16x32)
+            const xs_pc = xs[0..sh.m];
+            const ws_pc = ws[0..sh.n];
+            for (0..sh.m) |r| {
+                for (0..sh.n) |c| {
+                    var dot: i64 = 0;
+                    for (0..sh.k) |kk| {
+                        dot += @as(i64, xi[r * sh.k + kk]) * @as(i64, wi[c * sh.k + kk]);
+                    }
+                    const base: f64 = if (sh.bias) bias[c] else 0.0;
+                    ref[r * sh.n + c] = @floatCast(base + @as(f64, @floatFromInt(dot)) * @as(f64, xs_pc[r]) * @as(f64, ws_pc[c]));
+                }
+            }
+            var cmd_pc = try device.beginCommandBuffer();
+            defer cmd_pc.deinit();
+            {
+                var enc = try cmd_pc.beginComputeEncoder();
+                defer enc.end();
+                const b_opt: ?metal.BufferSlice = if (sh.bias) bs(&b_bias) else null;
+                try int8_k.encodeMatmulI8W8A8Pc(&enc, bs(&b_xi), bs(&b_xs), bs(&b_wi), bs(&b_ws), b_opt, bs(&b_out), sh.m, sh.n, sh.k);
+            }
+            _ = try cmd_pc.commitAndWait(null, "qwen4_15_dense_pc_parity");
+            try b_out.readSlice(f32, got);
+            try testing.expect(maxAbsDiff(ref, got) <= 1e-4);
         }
 
-        // 2. Exact kernel-level parity for MoE grouped Down W8A8 NAX (cooperative TG sA staging +
+        // 1c. Exact kernel-level parity for HINT8-PC Stacked4 (`encodeMatmulI8W8A8PcStacked4`)
+        // including Narrow Split-K (`m = 58`, non-multiple-of-32 `total_n`, `k = 256` & `k = 512`) and Layout-S (`m = 70`).
+        for ([_]struct { m: usize, k: usize }{
+            .{ .m = 11, .k = 256 },
+            .{ .m = 58, .k = 256 },
+            .{ .m = 58, .k = 512 },
+            .{ .m = 70, .k = 256 },
+        }) |st| {
+            const slice_rows = [4]usize{ 128, 64, 4, 4 };
+            const total_n: usize = 128 + 64 + 4 + 4;
+            const scale_offs = [4]usize{ 0, 128, 192, 256 };
+            const xi = try allocator.alloc(i8, (st.m + 16) * st.k);
+            defer allocator.free(xi);
+            @memset(xi, 0);
+            const xs = try allocator.alloc(f32, st.m);
+            defer allocator.free(xs);
+            const ws_mat = try allocator.alloc(i8, total_n * st.k);
+            defer allocator.free(ws_mat);
+            const ss = try allocator.alloc(f32, 320);
+            defer allocator.free(ss);
+            @memset(ss, 0);
+
+            var rng = std.Random.DefaultPrng.init(0x9415_574C + st.m + st.k);
+            const rand = rng.random();
+            for (xi[0 .. st.m * st.k]) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (ws_mat) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
+            for (xs) |*v| v.* = rand.float(f32) * 0.05 + 0.001;
+            for (ss) |*v| v.* = rand.float(f32) * 0.05 + 0.001;
+
+            var b_xi = try device.allocShared(xi.len);
+            defer b_xi.deinit();
+            try b_xi.writeSlice(i8, xi);
+            var b_xs = try device.allocShared(xs.len * 4);
+            defer b_xs.deinit();
+            try b_xs.writeSlice(f32, xs);
+            var b_w = try device.allocShared(ws_mat.len);
+            defer b_w.deinit();
+            try b_w.writeSlice(i8, ws_mat);
+            var b_s = try device.allocShared(ss.len * 4);
+            defer b_s.deinit();
+            try b_s.writeSlice(f32, ss);
+            var b_o0 = try device.allocShared(st.m * slice_rows[0] * 4);
+            defer b_o0.deinit();
+            var b_o1 = try device.allocShared(st.m * slice_rows[1] * 4);
+            defer b_o1.deinit();
+            var b_o2 = try device.allocShared(st.m * slice_rows[2] * 4);
+            defer b_o2.deinit();
+            var b_o3 = try device.allocShared(st.m * slice_rows[3] * 4);
+            defer b_o3.deinit();
+
+            var cmd_st = try device.beginCommandBuffer();
+            defer cmd_st.deinit();
+            {
+                var enc = try cmd_st.beginComputeEncoder();
+                defer enc.end();
+                try int8_k.encodeMatmulI8W8A8PcStacked4(
+                    &enc,
+                    bs(&b_xi),
+                    bs(&b_xs),
+                    bs(&b_w),
+                    bs(&b_s),
+                    bs(&b_o0),
+                    bs(&b_o1),
+                    bs(&b_o2),
+                    bs(&b_o3),
+                    st.m,
+                    st.k,
+                    4,
+                    slice_rows,
+                    scale_offs,
+                    false,
+                );
+            }
+            _ = try cmd_st.commitAndWait(null, "qwen4_15_stacked4_pc");
+
+            const outs = [4][]const f32{
+                try b_o0.asSliceConst(f32),
+                try b_o1.asSliceConst(f32),
+                try b_o2.asSliceConst(f32),
+                try b_o3.asSliceConst(f32),
+            };
+            var row_base: usize = 0;
+            for (0..4) |si| {
+                const sn = slice_rows[si];
+                const ref_s = try allocator.alloc(f32, st.m * sn);
+                defer allocator.free(ref_s);
+                for (0..st.m) |r| {
+                    for (0..sn) |c| {
+                        var dot: i64 = 0;
+                        for (0..st.k) |kk| {
+                            dot += @as(i64, xi[r * st.k + kk]) * @as(i64, ws_mat[(row_base + c) * st.k + kk]);
+                        }
+                        ref_s[r * sn + c] = @floatCast(@as(f64, @floatFromInt(dot)) * @as(f64, xs[r]) * @as(f64, ss[scale_offs[si] + c]));
+                    }
+                }
+                const diff = maxAbsDiff(ref_s, outs[si]);
+                if (diff > 1e-4) {
+                    std.debug.print("QWEN4-15 stacked4 mismatch m={} k={} si={} maxAbsDiff={e:.3}\n", .{ st.m, st.k, si, diff });
+                }
+                try testing.expect(diff <= 1e-4);
+                row_base += sn;
+            }
+        }
+
+        // 2. Exact kernel-level parity for MoE grouped Down W8A8 NAX HINT8-PC (double-buffered TG sA staging +
         // canonical dequant + half4 epilogue), covering both full 32-row interior and partial tail tiles!
         {
             const m_tok: usize = 17;
@@ -2908,16 +3047,15 @@ test "QWEN4-15: W8A8 NAX canonical dequant & MoE sA staging exact kernel parity 
             const n_exp: usize = 3;
             const d: usize = 256;
             const moe_ff: usize = 512;
-            const nblk = moe_ff / 256;
 
             const ai = try allocator.alloc(i8, (total_pairs + 32) * moe_ff);
             defer allocator.free(ai);
             @memset(ai, 0);
-            const as = try allocator.alloc(f32, nblk * total_pairs);
+            const as = try allocator.alloc(f32, total_pairs);
             defer allocator.free(as);
             const dw = try allocator.alloc(i8, n_exp * d * moe_ff);
             defer allocator.free(dw);
-            const ds = try allocator.alloc(f32, n_exp * nblk * d);
+            const ds = try allocator.alloc(f32, n_exp * d);
             defer allocator.free(ds);
             const ref_f16 = try allocator.alloc(f32, total_pairs * d);
             defer allocator.free(ref_f16);
@@ -2941,17 +3079,14 @@ test "QWEN4-15: W8A8 NAX canonical dequant & MoE sA staging exact kernel parity 
                 const end = offs_arr[e + 1];
                 for (start..end) |row| {
                     for (0..d) |col| {
-                        var sum: f64 = 0.0;
-                        for (0..nblk) |g| {
-                            var dot: i64 = 0;
-                            for (0..256) |kk| {
-                                dot += @as(i64, ai[row * moe_ff + g * 256 + kk]) *
-                                    @as(i64, dw[(e * d + col) * moe_ff + g * 256 + kk]);
-                            }
-                            sum += @as(f64, @floatFromInt(dot)) *
-                                @as(f64, as[g * total_pairs + row]) *
-                                @as(f64, ds[e * nblk * d + g * d + col]);
+                        var dot: i64 = 0;
+                        for (0..moe_ff) |kk| {
+                            dot += @as(i64, ai[row * moe_ff + kk]) *
+                                @as(i64, dw[(e * d + col) * moe_ff + kk]);
                         }
+                        const sum = @as(f64, @floatFromInt(dot)) *
+                            @as(f64, as[row]) *
+                            @as(f64, ds[e * d + col]);
                         ref_f16[row * d + col] = @floatCast(@as(f16, @floatCast(sum)));
                     }
                 }
@@ -3007,6 +3142,76 @@ test "QWEN4-15: W8A8 NAX canonical dequant & MoE sA staging exact kernel parity 
 
             // FP16-rounded exact oracle comparison (1 ULP FP16 tolerance for FMA rounding)
             try testing.expect(maxAbsDiff(ref_f16, got_f32) <= 1e-3);
+        }
+
+        // 3. Exact parity check for `qwen4_moe_router_proj_bf16_nax` (`m = 58`) vs FP32 `qwen4_moe_router_proj_bf16`
+        {
+            const m_r: usize = 58;
+            const d_r: usize = 256;
+            const n_exp: usize = 8;
+            const xr = try allocator.alloc(f32, m_r * d_r);
+            defer allocator.free(xr);
+            const gw = try allocator.alloc(u16, n_exp * d_r);
+            defer allocator.free(gw);
+            const shw = try allocator.alloc(u16, d_r);
+            defer allocator.free(shw);
+            var rng = std.Random.DefaultPrng.init(0x9415_8007);
+            const rand = rng.random();
+            for (xr) |*v| v.* = (rand.float(f32) - 0.5) * 0.5;
+            for (gw) |*v| v.* = @truncate(@as(u32, @bitCast((rand.float(f32) - 0.5) * 0.5)) >> 16);
+            for (shw) |*v| v.* = @truncate(@as(u32, @bitCast((rand.float(f32) - 0.5) * 0.5)) >> 16);
+
+            const ref_lg = try allocator.alloc(f32, m_r * n_exp);
+            defer allocator.free(ref_lg);
+            const ref_sh = try allocator.alloc(f32, m_r);
+            defer allocator.free(ref_sh);
+            for (0..m_r) |mi| {
+                for (0..n_exp) |ei| {
+                    var sum: f64 = 0.0;
+                    for (0..d_r) |ki| {
+                        const w_f32: f32 = @bitCast(@as(u32, gw[ei * d_r + ki]) << 16);
+                        sum += @as(f64, xr[mi * d_r + ki]) * @as(f64, w_f32);
+                    }
+                    ref_lg[mi * n_exp + ei] = @floatCast(sum);
+                }
+                var ssum: f64 = 0.0;
+                for (0..d_r) |ki| {
+                    const w_f32: f32 = @bitCast(@as(u32, shw[ki]) << 16);
+                    ssum += @as(f64, xr[mi * d_r + ki]) * @as(f64, w_f32);
+                }
+                ref_sh[mi] = @floatCast(1.0 / (1.0 + @exp(-ssum)));
+            }
+
+            var b_x = try device.allocShared(xr.len * 4);
+            defer b_x.deinit();
+            try b_x.writeSlice(f32, xr);
+            var b_gw = try device.allocShared(gw.len * 2);
+            defer b_gw.deinit();
+            try b_gw.writeSlice(u16, gw);
+            var b_shw = try device.allocShared(shw.len * 2);
+            defer b_shw.deinit();
+            try b_shw.writeSlice(u16, shw);
+            var b_lg = try device.allocShared(m_r * n_exp * 4);
+            defer b_lg.deinit();
+            var b_tk = try device.allocShared(m_r * 2 * 4);
+            defer b_tk.deinit();
+            var b_tw = try device.allocShared(m_r * 2 * 4);
+            defer b_tw.deinit();
+            var b_sh = try device.allocShared(m_r * 4);
+            defer b_sh.deinit();
+
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try q4_k.encodeMoeRouter(&enc, bs(&b_x), bs(&b_gw), bs(&b_shw), bs(&b_lg), bs(&b_tk), bs(&b_tw), bs(&b_sh), m_r, d_r, n_exp, 2);
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_15_router_nax");
+            const got_lg = try b_lg.asSliceConst(f32);
+            const got_sh = try b_sh.asSliceConst(f32);
+            try testing.expect(maxAbsDiff(ref_lg, got_lg) <= 1e-5);
+            try testing.expect(maxAbsDiff(ref_sh, got_sh) <= 1e-5);
         }
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
@@ -3291,11 +3496,10 @@ test "QWEN4-16: Fused FWHT-256 (MoE, Shared SwiGLU, GDN, QSA) & FP16 MoE Down Pa
             try testing.expect(maxAbsDiff(ref_s, got_s) <= 1e-4);
         }
 
-        // 4. Fused QSA `attn_sigmoid_gate_fwht_i8` vs unfused `attn_sigmoid_gate` + `fwht_quantize_i8_b256`
+        // 4. Fused QSA `attn_sigmoid_gate_fwht_i8` vs unfused `attn_sigmoid_gate` + `fwht_quantize_i8_pc`
         {
             const m: usize = 5;
             const q_dim: usize = 512;
-            const nblk = q_dim / 256;
 
             const attn_in = try allocator.alloc(f32, m * q_dim);
             defer allocator.free(attn_in);
@@ -3315,11 +3519,11 @@ test "QWEN4-16: Fused FWHT-256 (MoE, Shared SwiGLU, GDN, QSA) & FP16 MoE Down Pa
             try b_gate.writeSlice(f32, gate_in);
             var b_i8_ref = try device.allocShared(m * q_dim);
             defer b_i8_ref.deinit();
-            var b_sc_ref = try device.allocShared(nblk * m * 4);
+            var b_sc_ref = try device.allocShared(m * 4);
             defer b_sc_ref.deinit();
             var b_i8_got = try device.allocShared(m * q_dim);
             defer b_i8_got.deinit();
-            var b_sc_got = try device.allocShared(nblk * m * 4);
+            var b_sc_got = try device.allocShared(m * 4);
             defer b_sc_got.deinit();
 
             var cmd = try device.beginCommandBuffer();
@@ -3329,7 +3533,7 @@ test "QWEN4-16: Fused FWHT-256 (MoE, Shared SwiGLU, GDN, QSA) & FP16 MoE Down Pa
                 defer enc.end();
                 try q4_k.encodeAttnSigmoidGate(&enc, bs(&b_attn_ref), bs(&b_gate), m * q_dim);
                 enc.memoryBarrier();
-                try int8_k.encodeFwhtQuantizeI8B256(&enc, bs(&b_attn_ref), bs(&b_i8_ref), bs(&b_sc_ref), m, q_dim, seed);
+                try int8_k.encodeFwhtQuantizeI8Pc(&enc, bs(&b_attn_ref), bs(&b_i8_ref), bs(&b_sc_ref), m, q_dim, seed);
                 try q4_k.encodeAttnSigmoidGateFwhtI8(&enc, bs(&b_attn_got), bs(&b_gate), bs(&b_i8_got), bs(&b_sc_got), m, q_dim);
             }
             _ = try cmd.commitAndWait(null, "qwen4_16_attn_gate_fwht_i8");
@@ -3338,9 +3542,9 @@ test "QWEN4-16: Fused FWHT-256 (MoE, Shared SwiGLU, GDN, QSA) & FP16 MoE Down Pa
             defer allocator.free(i8_ref);
             const i8_got = try allocator.alloc(i8, m * q_dim);
             defer allocator.free(i8_got);
-            const sc_ref = try allocator.alloc(f32, nblk * m);
+            const sc_ref = try allocator.alloc(f32, m);
             defer allocator.free(sc_ref);
-            const sc_got = try allocator.alloc(f32, nblk * m);
+            const sc_got = try allocator.alloc(f32, m);
             defer allocator.free(sc_got);
             try b_i8_ref.readSlice(i8, i8_ref);
             try b_i8_got.readSlice(i8, i8_got);
@@ -3493,15 +3697,13 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
         // 1. Prefill MoE Indirect Grid Dispatch (`encodeMoeBucketSortWithIndirect` +
         //    `encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect` + double-buffered `encodeMoeGroupedDownW8A8NaxIndirect`)
         //    vs Direct Dispatch (`encodeMoeBucketSort` + direct NAX encoders): exact bit-parity!
-        if (q4_k.has_nax and q4_k.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax != null and q4_k.moe_grouped_down_w8a8_nax != null) {
+        if (q4_k.has_nax and q4_k.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc != null and q4_k.moe_grouped_down_w8a8_nax_pc != null) {
             const m_tok: usize = 19;
             const top_k: usize = 8;
             const total_pairs: usize = m_tok * top_k; // 152 pairs across 16 experts (full + partial + empty experts)
             const n_exp: usize = 16;
             const d: usize = 512;
             const moe_ff: usize = 512;
-            const d_blocks = d / 256;
-            const ff_blocks = moe_ff / 256;
             const max_tiles = (total_pairs / 32) + n_exp + 1;
             const exp_off_u32s = qwen4.Qwen4KernelLib.moeExpOffsetsMinU32s(n_exp);
 
@@ -3518,19 +3720,19 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
 
             const x_i8 = try allocator.alloc(i8, m_tok * d);
             defer allocator.free(x_i8);
-            const x_s = try allocator.alloc(f32, d_blocks * m_tok);
+            const x_s = try allocator.alloc(f32, m_tok);
             defer allocator.free(x_s);
             const gw = try allocator.alloc(i8, n_exp * moe_ff * d);
             defer allocator.free(gw);
-            const gs = try allocator.alloc(f32, n_exp * d_blocks * moe_ff);
+            const gs = try allocator.alloc(f32, n_exp * moe_ff);
             defer allocator.free(gs);
             const uw = try allocator.alloc(i8, n_exp * moe_ff * d);
             defer allocator.free(uw);
-            const us = try allocator.alloc(f32, n_exp * d_blocks * moe_ff);
+            const us = try allocator.alloc(f32, n_exp * moe_ff);
             defer allocator.free(us);
             const dw = try allocator.alloc(i8, n_exp * d * moe_ff);
             defer allocator.free(dw);
-            const ds = try allocator.alloc(f32, n_exp * ff_blocks * d);
+            const ds = try allocator.alloc(f32, n_exp * d);
             defer allocator.free(ds);
 
             for (x_i8) |*v| v.* = @intCast(@as(i32, rand.intRangeAtMost(i32, -127, 127)));
@@ -3570,7 +3772,7 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             var b_sxi = try device.allocShared((total_pairs + 32) * d);
             defer b_sxi.deinit();
             @memset(try b_sxi.asSliceMut(u8), 0);
-            var b_sxs = try device.allocShared(d_blocks * total_pairs * 4);
+            var b_sxs = try device.allocShared(total_pairs * 4);
             defer b_sxs.deinit();
             var b_gw = try device.allocShared(gw.len);
             defer b_gw.deinit();
@@ -3593,12 +3795,12 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             var b_ai_dir = try device.allocShared((total_pairs + 32) * moe_ff);
             defer b_ai_dir.deinit();
             @memset(try b_ai_dir.asSliceMut(u8), 0);
-            var b_as_dir = try device.allocShared(ff_blocks * total_pairs * 4);
+            var b_as_dir = try device.allocShared(total_pairs * 4);
             defer b_as_dir.deinit();
             var b_ai_ind = try device.allocShared((total_pairs + 32) * moe_ff);
             defer b_ai_ind.deinit();
             @memset(try b_ai_ind.asSliceMut(u8), 0);
-            var b_as_ind = try device.allocShared(ff_blocks * total_pairs * 4);
+            var b_as_ind = try device.allocShared(total_pairs * 4);
             defer b_as_ind.deinit();
             var b_dn_dir = try device.allocShared(total_pairs * d * 2);
             defer b_dn_dir.deinit();
@@ -3630,7 +3832,7 @@ test "QWEN4-17: Wave-3A Indirect MoE Grid, In-Place GDN Commit Replay, Batched Q
             const ind0 = qwen4.Qwen4KernelLib.moeBucketSortIndirectOffset(n_exp, 0) / 4;
             const ind1 = qwen4.Qwen4KernelLib.moeBucketSortIndirectOffset(n_exp, 1) / 4;
             const ind2 = qwen4.Qwen4KernelLib.moeBucketSortIndirectOffset(n_exp, 2) / 4;
-            try testing.expectEqual(@as(u32, moe_ff / 256), off_ind_s[ind0 + 0]);
+            try testing.expectEqual(@as(u32, 1), off_ind_s[ind0 + 0]);
             try testing.expectEqual(num_tiles, off_ind_s[ind0 + 1]);
             try testing.expectEqual(@as(u32, 1), off_ind_s[ind0 + 2]);
             try testing.expectEqual(@as(u32, (moe_ff + 127) / 128), off_ind_s[ind1 + 0]);

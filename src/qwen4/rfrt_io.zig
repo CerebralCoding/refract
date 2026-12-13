@@ -29,15 +29,16 @@ pub const Q4_MAX_NAME_LEN: usize = 87;
 pub const FLAG_Q4_HAS_PLE: u32 = 1 << 0;
 pub const FLAG_Q4_HAS_VISION: u32 = 1 << 2;
 pub const FLAG_Q4_TIED_EMBEDDINGS: u32 = 1 << 3;
-pub const FLAG_Q4_HINT8: u32 = 1 << 4;
+const OBSOLETE_FLAG_Q4_HINT8_B256: u32 = 1 << 4;
 const OBSOLETE_FLAG_Q4_MOE_HINT4L: u32 = 1 << 5;
 pub const FLAG_Q4_HAS_DFLASH2: u32 = 1 << 6;
+pub const FLAG_Q4_HINT8_PC: u32 = 1 << 7;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_PLE |
     FLAG_Q4_HAS_VISION |
     FLAG_Q4_TIED_EMBEDDINGS |
-    FLAG_Q4_HINT8 |
-    FLAG_Q4_HAS_DFLASH2;
+    FLAG_Q4_HAS_DFLASH2 |
+    FLAG_Q4_HINT8_PC;
 
 pub const Q4IoError = error{
     InvalidMagic,
@@ -312,7 +313,7 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
     if (kind != .qwen4_moe) return error.UnsupportedArchitecture;
 
     const flags = std.mem.readInt(u32, raw[8..12], .little);
-    if ((flags & FLAG_Q4_HINT8) == 0 or (flags & OBSOLETE_FLAG_Q4_MOE_HINT4L) != 0) {
+    if ((flags & FLAG_Q4_HINT8_PC) == 0 or (flags & OBSOLETE_FLAG_Q4_HINT8_B256) != 0 or (flags & OBSOLETE_FLAG_Q4_MOE_HINT4L) != 0) {
         return error.ObsoleteCheckpointRequiresReconvert;
     }
     if ((flags & ~Q4_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;
@@ -918,9 +919,9 @@ pub fn writeHostWeightsWithDFlash2ToRfrt(
             try addBytes(alloc, arr, wn, .i8, .gpu, &.{ mat.totalRows(), mat.cols }, std.mem.sliceAsBytes(mat.weight), false);
             const sn = std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch return error.CorruptTensorTable;
             if (mat.num_experts == 1) {
-                try addBytes(alloc, arr, sn, .f32, .gpu, &.{ mat.numBlocks(), mat.rows_per_expert }, std.mem.sliceAsBytes(mat.scales), false);
+                try addBytes(alloc, arr, sn, .f32, .gpu, &.{mat.rows_per_expert}, std.mem.sliceAsBytes(mat.scales), false);
             } else {
-                try addBytes(alloc, arr, sn, .f32, .gpu, &.{ mat.num_experts, mat.numBlocks(), mat.rows_per_expert }, std.mem.sliceAsBytes(mat.scales), false);
+                try addBytes(alloc, arr, sn, .f32, .gpu, &.{ mat.num_experts, mat.rows_per_expert }, std.mem.sliceAsBytes(mat.scales), false);
             }
         }
 
@@ -1130,7 +1131,7 @@ pub fn writeHostWeightsWithDFlash2ToRfrt(
     const trailer_offset = alignUp(cur_off, Q4_TENSOR_ALIGN);
     const file_size = trailer_offset + Q4_TRAILER_BYTES;
 
-    var flags: u32 = FLAG_Q4_HINT8;
+    var flags: u32 = FLAG_Q4_HINT8_PC;
     if (weights.ple != null) flags |= FLAG_Q4_HAS_PLE;
     if (weights.vision != null) flags |= FLAG_Q4_HAS_VISION;
     if (cfg.tie_word_embeddings) flags |= FLAG_Q4_TIED_EMBEDDINGS;

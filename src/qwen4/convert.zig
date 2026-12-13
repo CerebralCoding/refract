@@ -361,65 +361,16 @@ const GpuHint8Converter = struct {
     ) !void {
         const cols = job.cols;
         const groups = cols / AFFINE_GROUP_SIZE;
-        const num_blocks = cols / HINT8_BLOCK_SIZE;
         const sw_bytes = try self.src_w_buf.asBytesMut();
         const ss_bytes = try self.src_s_buf.asBytesMut();
         const sb_bytes = try self.src_b_buf.asBytesMut();
         const dw_bytes = try self.dst_w_buf.asBytesMut();
         const ds_bytes = try self.dst_s_buf.asBytesMut();
 
-        if (job.num_experts > 1) {
-            // Chunk by whole experts so both weights AND per-expert block-major scales stream contiguously!
-            const exp_w_bytes = job.rows_per_expert * cols;
-            const exp_sb_bytes = job.rows_per_expert * groups * 2;
-            const exp_ds_bytes = num_blocks * job.rows_per_expert * 4;
-            const max_e_by_w = @max(@as(usize, 1), GPU_CHUNK_MAX_BYTES / exp_w_bytes);
-            const max_e_by_sb = @max(@as(usize, 1), (4 * 1024 * 1024) / exp_sb_bytes);
-            const max_e_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / exp_ds_bytes);
-            const chunk_e = @min(job.num_experts, @min(max_e_by_w, @min(max_e_by_sb, max_e_by_ds)));
-
-            var e0: usize = 0;
-            while (e0 < job.num_experts) {
-                const ec = @min(chunk_e, job.num_experts - e0);
-                const w_len = ec * exp_w_bytes;
-                const sb_len = ec * exp_sb_bytes;
-                const ds_len = ec * exp_ds_bytes;
-
-                try idx.readSliceAt(job.src_w, @as(u64, e0) * @as(u64, exp_w_bytes), sw_bytes[0..w_len]);
-                try idx.readSliceAt(job.src_s, @as(u64, e0) * @as(u64, exp_sb_bytes), ss_bytes[0..sb_len]);
-                try idx.readSliceAt(job.src_b, @as(u64, e0) * @as(u64, exp_sb_bytes), sb_bytes[0..sb_len]);
-
-                var cmd = try self.device.beginCommandBuffer();
-                defer cmd.deinit();
-                {
-                    var enc = try cmd.beginComputeEncoder();
-                    defer enc.end();
-                    try self.kernels.encodeConvertA8G64ToHint8(
-                        &enc,
-                        BufferSlice.whole(&self.src_w_buf),
-                        BufferSlice.whole(&self.src_s_buf),
-                        BufferSlice.whole(&self.src_b_buf),
-                        BufferSlice.whole(&self.dst_w_buf),
-                        BufferSlice.whole(&self.dst_s_buf),
-                        ec,
-                        job.rows_per_expert,
-                        cols,
-                    );
-                }
-                _ = try cmd.commitAndWait(null, "qwen4_convert_moe_hint8");
-
-                try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, e0) * @as(u64, exp_w_bytes), dw_bytes[0..w_len]);
-                try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, e0) * @as(u64, exp_ds_bytes), ds_bytes[0..ds_len]);
-                e0 += ec;
-            }
-            return;
-        }
-
-        // Dense matrix (`num_experts == 1`): chunk along rows; write contiguous weight rows + per-block scale slices!
-        const total_rows = job.rows_per_expert;
+        const total_rows = job.num_experts * job.rows_per_expert;
         const max_r_by_w = @max(@as(usize, 1), GPU_CHUNK_MAX_BYTES / cols);
         const max_r_by_sb = @max(@as(usize, 1), (4 * 1024 * 1024) / (groups * 2));
-        const max_r_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / (num_blocks * 4));
+        const max_r_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / 4);
         const chunk_r = @min(total_rows, @min(max_r_by_w, @min(max_r_by_sb, max_r_by_ds)));
 
         var r0: usize = 0;
@@ -427,6 +378,7 @@ const GpuHint8Converter = struct {
             const rc = @min(chunk_r, total_rows - r0);
             const w_len = rc * cols;
             const sb_len = rc * groups * 2;
+            const ds_len = rc * 4;
 
             try idx.readSliceAt(job.src_w, @as(u64, r0) * @as(u64, cols), sw_bytes[0..w_len]);
             try idx.readSliceAt(job.src_s, @as(u64, r0) * @as(u64, groups * 2), ss_bytes[0..sb_len]);
@@ -449,15 +401,10 @@ const GpuHint8Converter = struct {
                     cols,
                 );
             }
-            _ = try cmd.commitAndWait(null, "qwen4_convert_dense_hint8");
+            _ = try cmd.commitAndWait(null, "qwen4_convert_hint8_pc");
 
             try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, r0) * @as(u64, cols), dw_bytes[0..w_len]);
-            // Scatter each block `g`'s `rc` scale floats into block-major `[num_blocks, total_rows]`!
-            for (0..num_blocks) |g| {
-                const src_s_off = g * rc * 4;
-                const dst_s_off = s_out_offset + (@as(u64, g) * @as(u64, total_rows) + @as(u64, r0)) * 4;
-                try rfrt_io.writeExactAt(out_file, io, dst_s_off, ds_bytes[src_s_off .. src_s_off + rc * 4]);
-            }
+            try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, r0) * 4, ds_bytes[0..ds_len]);
             r0 += rc;
         }
     }
@@ -472,55 +419,13 @@ const GpuHint8Converter = struct {
         job: Hint8FromBf16Job,
     ) !void {
         const cols = job.cols;
-        const num_blocks = cols / HINT8_BLOCK_SIZE;
         const sw_bytes = try self.src_w_buf.asBytesMut();
         const dw_bytes = try self.dst_w_buf.asBytesMut();
         const ds_bytes = try self.dst_s_buf.asBytesMut();
 
-        if (job.num_experts > 1) {
-            const exp_src_bytes = job.rows_per_expert * cols * 2;
-            const exp_w_bytes = job.rows_per_expert * cols;
-            const exp_ds_bytes = num_blocks * job.rows_per_expert * 4;
-            const max_e_by_in = @max(@as(usize, 1), GPU_CHUNK_MAX_BYTES / exp_src_bytes);
-            const max_e_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / exp_ds_bytes);
-            const chunk_e = @min(job.num_experts, @min(max_e_by_in, max_e_by_ds));
-
-            var e0: usize = 0;
-            while (e0 < job.num_experts) {
-                const ec = @min(chunk_e, job.num_experts - e0);
-                const in_len = ec * exp_src_bytes;
-                const w_len = ec * exp_w_bytes;
-                const ds_len = ec * exp_ds_bytes;
-
-                try idx.readSliceAt(job.src_bf16, @as(u64, e0) * @as(u64, exp_src_bytes), sw_bytes[0..in_len]);
-
-                var cmd = try self.device.beginCommandBuffer();
-                defer cmd.deinit();
-                {
-                    var enc = try cmd.beginComputeEncoder();
-                    defer enc.end();
-                    try self.kernels.encodeConvertBf16ToHint8(
-                        &enc,
-                        BufferSlice.whole(&self.src_w_buf),
-                        BufferSlice.whole(&self.dst_w_buf),
-                        BufferSlice.whole(&self.dst_s_buf),
-                        ec,
-                        job.rows_per_expert,
-                        cols,
-                    );
-                }
-                _ = try cmd.commitAndWait(null, "qwen4_convert_moe_bf16_hint8");
-
-                try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, e0) * @as(u64, exp_w_bytes), dw_bytes[0..w_len]);
-                try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, e0) * @as(u64, exp_ds_bytes), ds_bytes[0..ds_len]);
-                e0 += ec;
-            }
-            return;
-        }
-
-        const total_rows = job.rows_per_expert;
+        const total_rows = job.num_experts * job.rows_per_expert;
         const max_r_by_in = @max(@as(usize, 1), GPU_CHUNK_MAX_BYTES / (cols * 2));
-        const max_r_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / (num_blocks * 4));
+        const max_r_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / 4);
         const chunk_r = @min(total_rows, @min(max_r_by_in, max_r_by_ds));
 
         var r0: usize = 0;
@@ -528,6 +433,7 @@ const GpuHint8Converter = struct {
             const rc = @min(chunk_r, total_rows - r0);
             const in_len = rc * cols * 2;
             const w_len = rc * cols;
+            const ds_len = rc * 4;
 
             try idx.readSliceAt(job.src_bf16, @as(u64, r0) * @as(u64, cols * 2), sw_bytes[0..in_len]);
 
@@ -546,14 +452,10 @@ const GpuHint8Converter = struct {
                     cols,
                 );
             }
-            _ = try cmd.commitAndWait(null, "qwen4_convert_bf16_hint8");
+            _ = try cmd.commitAndWait(null, "qwen4_convert_bf16_hint8_pc");
 
             try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, r0) * @as(u64, cols), dw_bytes[0..w_len]);
-            for (0..num_blocks) |g| {
-                const src_s_off = g * rc * 4;
-                const dst_s_off = s_out_offset + (@as(u64, g) * @as(u64, total_rows) + @as(u64, r0)) * 4;
-                try rfrt_io.writeExactAt(out_file, io, dst_s_off, ds_bytes[src_s_off .. src_s_off + rc * 4]);
-            }
+            try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, r0) * 4, ds_bytes[0..ds_len]);
             r0 += rc;
         }
     }
@@ -683,7 +585,7 @@ pub fn convertMlxDirToRfrt(
         }
 
         /// Plans GPU-streaming conversion of a dense (`num_experts = 1`) or MoE (`num_experts = E`)
-        /// affine-g64 or BF16 linear projection into HINT8-B256 (`i8` weights + per-expert block-major `f32` scales).
+        /// affine-g64 or BF16 linear projection into HINT8-PC (`i8` weights + 1 per-channel `f32` scale/row).
         fn addHint8(
             self: *@This(),
             dst_prefix: []const u8,
@@ -693,14 +595,13 @@ pub fn convertMlxDirToRfrt(
             cols: usize,
         ) !void {
             const total_rows = num_experts * rows_per_expert;
-            const num_blocks = cols / HINT8_BLOCK_SIZE;
             const groups = cols / AFFINE_GROUP_SIZE;
             var db: [128]u8 = undefined;
             var sb: [160]u8 = undefined;
 
             const w_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.weight", .{src_prefix}) catch unreachable) orelse return error.MissingTensor;
             const w_bytes: u64 = @as(u64, total_rows) * @as(u64, cols);
-            const s_bytes: u64 = @as(u64, num_experts) * @as(u64, num_blocks) * @as(u64, rows_per_expert) * 4;
+            const s_bytes: u64 = @as(u64, total_rows) * 4;
 
             const w_entry = try Q4TensorEntry.init(
                 std.fmt.bufPrint(&db, "{s}.weight", .{dst_prefix}) catch unreachable,
@@ -715,7 +616,7 @@ pub fn convertMlxDirToRfrt(
                     std.fmt.bufPrint(&db, "{s}.scales", .{dst_prefix}) catch unreachable,
                     .f32,
                     .gpu,
-                    &.{ num_blocks, rows_per_expert },
+                    &.{rows_per_expert},
                     0,
                     s_bytes,
                 )
@@ -724,7 +625,7 @@ pub fn convertMlxDirToRfrt(
                     std.fmt.bufPrint(&db, "{s}.scales", .{dst_prefix}) catch unreachable,
                     .f32,
                     .gpu,
-                    &.{ num_experts, num_blocks, rows_per_expert },
+                    &.{ num_experts, rows_per_expert },
                     0,
                     s_bytes,
                 );
@@ -809,7 +710,6 @@ pub fn convertMlxDirToRfrt(
             const hc_dim = c.hcDim();
             const lr = c.hc_lowrank;
             const groups = hc_dim / AFFINE_GROUP_SIZE;
-            const num_blocks = hc_dim / HINT8_BLOCK_SIZE;
             var db: [128]u8 = undefined;
             var sb: [160]u8 = undefined;
 
@@ -875,7 +775,7 @@ pub fn convertMlxDirToRfrt(
                     .src = .{ .owned_bytes = w_owned },
                 });
                 try self.plan.append(self.alloc, .{
-                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.down.scales", .{dst_prefix}) catch unreachable, .f32, .gpu, &.{ num_blocks, total_rows }, 0, s_owned.len),
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.down.scales", .{dst_prefix}) catch unreachable, .f32, .gpu, &.{total_rows}, 0, s_owned.len),
                     .src = .{ .owned_bytes = s_owned },
                 });
             } else {
@@ -1222,7 +1122,7 @@ pub fn convertMlxDirToRfrt(
     const trailer_offset = rfrt_io.alignUp(cur_off, rfrt_io.Q4_TENSOR_ALIGN);
     const file_size = trailer_offset + rfrt_io.Q4_TRAILER_BYTES;
 
-    var flags: u32 = rfrt_io.FLAG_Q4_HINT8;
+    var flags: u32 = rfrt_io.FLAG_Q4_HINT8_PC;
     if (cfg.has_ple) flags |= rfrt_io.FLAG_Q4_HAS_PLE;
     if (cfg.has_dflash2) flags |= rfrt_io.FLAG_Q4_HAS_DFLASH2;
     if (cfg.has_vision) flags |= rfrt_io.FLAG_Q4_HAS_VISION;

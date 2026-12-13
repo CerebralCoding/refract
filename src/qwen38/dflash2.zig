@@ -5036,30 +5036,56 @@ pub const DFlash2MetalSession = struct {
         if (target_shared.lm_head) |lm_h| {
             if (lm_h.* == .i8 and lm_h.i8.is_hint8) {
                 const ik = self.int8_kernels orelse return error.Metal4Unavailable;
+                const is_pc = (lm_h.i8.scheme == .per_row);
                 // Pin huge-vocab lm_head (N=248320) to pre-rotated GEMV for eff_dl <= 4 (~0.12 ms faster than NAX).
                 if (dl > 4 and ik.hasW8A8Nax() and self.lm_x_i8 != null and self.lm_x_scales != null) {
-                    try ik.encodeFwhtQuantizeI8B256(
-                        enc,
-                        BufferSlice.at(&self.normed_buf, noise_off),
-                        BufferSlice.whole(&self.lm_x_i8.?),
-                        BufferSlice.whole(&self.lm_x_scales.?),
-                        dl,
-                        d,
-                        lm_h.i8.hint8_seed,
-                    );
-                    enc.memoryBarrier();
-                    try ik.encodeMatmulI8W8A8HadamardB256(
-                        enc,
-                        BufferSlice.whole(&self.lm_x_i8.?),
-                        BufferSlice.whole(&self.lm_x_scales.?),
-                        lm_h.i8.weightsSlice(),
-                        lm_h.i8.scalesSlice(),
-                        null,
-                        BufferSlice.whole(logits_b),
-                        dl,
-                        cfg.vocab_size,
-                        d,
-                    );
+                    if (is_pc) {
+                        try ik.encodeFwhtQuantizeI8Pc(
+                            enc,
+                            BufferSlice.at(&self.normed_buf, noise_off),
+                            BufferSlice.whole(&self.lm_x_i8.?),
+                            BufferSlice.whole(&self.lm_x_scales.?),
+                            dl,
+                            d,
+                            lm_h.i8.hint8_seed,
+                        );
+                        enc.memoryBarrier();
+                        try ik.encodeMatmulI8W8A8Pc(
+                            enc,
+                            BufferSlice.whole(&self.lm_x_i8.?),
+                            BufferSlice.whole(&self.lm_x_scales.?),
+                            lm_h.i8.weightsSlice(),
+                            lm_h.i8.scalesSlice(),
+                            null,
+                            BufferSlice.whole(logits_b),
+                            dl,
+                            cfg.vocab_size,
+                            d,
+                        );
+                    } else {
+                        try ik.encodeFwhtQuantizeI8B256(
+                            enc,
+                            BufferSlice.at(&self.normed_buf, noise_off),
+                            BufferSlice.whole(&self.lm_x_i8.?),
+                            BufferSlice.whole(&self.lm_x_scales.?),
+                            dl,
+                            d,
+                            lm_h.i8.hint8_seed,
+                        );
+                        enc.memoryBarrier();
+                        try ik.encodeMatmulI8W8A8HadamardB256(
+                            enc,
+                            BufferSlice.whole(&self.lm_x_i8.?),
+                            BufferSlice.whole(&self.lm_x_scales.?),
+                            lm_h.i8.weightsSlice(),
+                            lm_h.i8.scalesSlice(),
+                            null,
+                            BufferSlice.whole(logits_b),
+                            dl,
+                            cfg.vocab_size,
+                            d,
+                        );
+                    }
                 } else if (ik.hasHint8Decode() and self.lm_x_rot != null) {
                     try ik.encodeRotateHint8B256(
                         enc,
@@ -5070,17 +5096,31 @@ pub const DFlash2MetalSession = struct {
                         lm_h.i8.hint8_seed,
                     );
                     enc.memoryBarrier();
-                    try ik.encodeGemvHint8PreRotated(
-                        enc,
-                        BufferSlice.whole(&self.lm_x_rot.?),
-                        lm_h.i8.weightsSlice(),
-                        lm_h.i8.scalesSlice(),
-                        null,
-                        BufferSlice.whole(logits_b),
-                        dl,
-                        cfg.vocab_size,
-                        d,
-                    );
+                    if (is_pc) {
+                        try ik.encodeGemvHint8PcPreRotated(
+                            enc,
+                            BufferSlice.whole(&self.lm_x_rot.?),
+                            lm_h.i8.weightsSlice(),
+                            lm_h.i8.scalesSlice(),
+                            null,
+                            BufferSlice.whole(logits_b),
+                            dl,
+                            cfg.vocab_size,
+                            d,
+                        );
+                    } else {
+                        try ik.encodeGemvHint8PreRotated(
+                            enc,
+                            BufferSlice.whole(&self.lm_x_rot.?),
+                            lm_h.i8.weightsSlice(),
+                            lm_h.i8.scalesSlice(),
+                            null,
+                            BufferSlice.whole(logits_b),
+                            dl,
+                            cfg.vocab_size,
+                            d,
+                        );
+                    }
                 } else {
                     try gdn_metal.encodeLinearDispatch(
                         self.photon_kernels,

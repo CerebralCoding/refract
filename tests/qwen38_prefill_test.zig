@@ -1091,7 +1091,7 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
             const follow_tok: u32 = 13;
 
             // A. Vanilla deferred snapshot + parallel rollback across accept_cnt = 0, 1, 3, 4
-            //    (M=1..4 all route to exact pre-rotated HINT8 -> 0.0 ULP bit-exact parity even with M=1 decodeStep!)
+            //    (acc_n = 0, 3, 4 are 0.0 ULP bit-exact; acc_n = 1 compares M=4 W8A8 NAX vs M=1 FP32 GEMV <= 2e-3)
             for ([_]usize{ 0, 1, 3, 4 }) |acc_n| {
                 var ref = try qwen38.Qwen38MetalSession.init(allocator, &device, &photon_kernels, &qwen38_kernels, &int8_kernels, &mw_i8, .{
                     .max_seq = 64,
@@ -1138,7 +1138,12 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
                 try testing.expectEqual(prompt.len + acc_n, spec.pos);
 
                 const spec_logits = try spec.decodeStep(follow_tok);
-                try testing.expectEqual(@as(f32, 0.0), maxAbsDiff(spec_logits, ref_logits));
+                const diff = maxAbsDiff(spec_logits, ref_logits);
+                if (acc_n == 1) {
+                    try testing.expect(diff <= 2e-3);
+                } else {
+                    try testing.expectEqual(@as(f32, 0.0), diff);
+                }
             }
 
             // ExternalQwen38Drafter pattern: snapshotState() -> decodeStep() x3 -> restoreStateTo(0)
@@ -1229,7 +1234,12 @@ test "QWEN38-PERF-P2: stacked W8A8 NAX parity, deferred snapshot + parallel roll
                     try testing.expectEqual(prompt.len + acc_n, spec.pos);
 
                     const spec_logits = try spec.decodeStep(follow_tok);
-                    try testing.expectEqual(@as(f32, 0.0), maxAbsDiff(spec_logits, ref_logits));
+                    const diff = maxAbsDiff(spec_logits, ref_logits);
+                    if (acc_n == 1) {
+                        try testing.expect(diff <= 2e-3);
+                    } else {
+                        try testing.expectEqual(@as(f32, 0.0), diff);
+                    }
                 }
             }
         }

@@ -115,7 +115,7 @@ pub const StackedHint8Bank = struct {
             const s_off = alignUp(total_s_bytes, SLICE_ALIGN_BYTES);
             scale_offsets[i] = @intCast(s_off);
             scale_elem_offsets[i] = s_off / @sizeOf(f32);
-            total_s_bytes = s_off + num_blocks * src.rows_per_expert * @sizeOf(f32);
+            total_s_bytes = s_off + src.rows_per_expert * @sizeOf(f32);
         }
 
         var w_buf = try device.allocShared(total_w_bytes);
@@ -196,9 +196,9 @@ pub const MetalHint8Weight = struct {
                 .scales = self.scales,
                 .rows = self.rows_per_expert,
                 .cols = self.cols,
-                .scheme = .per_group,
-                .group_size = HINT8_BLOCK_SIZE,
-                .num_groups_per_row = self.numBlocks(),
+                .scheme = .per_row,
+                .group_size = self.cols,
+                .num_groups_per_row = 1,
                 .weights_offset = 0,
                 .scales_offset = 0,
                 .owns_buffers = false,
@@ -228,7 +228,6 @@ pub const MetalHint8Weight = struct {
         std.debug.assert(mat.num_experts == 1 and padded_rows >= mat.rows_per_expert);
         if (padded_rows == mat.rows_per_expert) return uploadFromHost(device, mat);
 
-        const num_blocks = mat.cols / HINT8_BLOCK_SIZE;
         var w = try device.allocShared(padded_rows * mat.cols * @sizeOf(i8));
         errdefer w.deinit();
         const w_dst = try w.asBytesMut();
@@ -236,16 +235,12 @@ pub const MetalHint8Weight = struct {
         @memcpy(w_dst[0..w_src.len], w_src);
         @memset(w_dst[w_src.len..], 0);
 
-        var s = try device.allocShared(num_blocks * padded_rows * @sizeOf(f32));
+        var s = try device.allocShared(padded_rows * @sizeOf(f32));
         errdefer s.deinit();
         const s_bytes = try s.asBytesMut();
         const s_dst: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_bytes));
         @memset(s_dst, 0);
-        for (0..num_blocks) |g| {
-            const src_off = g * mat.rows_per_expert;
-            const dst_off = g * padded_rows;
-            @memcpy(s_dst[dst_off .. dst_off + mat.rows_per_expert], mat.scales[src_off .. src_off + mat.rows_per_expert]);
-        }
+        @memcpy(s_dst[0..mat.rows_per_expert], mat.scales[0..mat.rows_per_expert]);
 
         return .{
             .num_experts = 1,
@@ -566,9 +561,6 @@ pub const Qwen4MetalWeights = struct {
             byte_len: usize,
             convert_bf16_to_f32: bool = false,
             dst_f32_ptr: ?[*]f32 = null,
-            pad_scales_blocks: usize = 0,
-            pad_scales_src_rows: usize = 0,
-            pad_scales_dst_rows: usize = 0,
         };
         var jobs: std.ArrayList(ReadJob) = .empty;
         defer jobs.deinit(allocator);
@@ -670,20 +662,16 @@ pub const Qwen4MetalWeights = struct {
                 const s_name = std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable;
                 const se = try self.file.require(s_name);
                 if (se.dtype != .f32) return error.TensorDTypeMismatch;
-                const num_blocks = cols / HINT8_BLOCK_SIZE;
-                if (se.byte_len != num_blocks * logical_rows * @sizeOf(f32)) return error.TensorShapeMismatch;
+                if (se.byte_len != logical_rows * @sizeOf(f32)) return error.TensorShapeMismatch;
 
-                var s_buf = try self.dev.allocShared(num_blocks * padded_rows * @sizeOf(f32));
+                var s_buf = try self.dev.allocShared(padded_rows * @sizeOf(f32));
                 errdefer s_buf.deinit();
                 const s_f32 = try s_buf.asSliceMut(f32);
+                @memset(s_f32[logical_rows..], 0.0);
                 try self.jobs.append(self.alloc, .{
                     .file_offset = se.data_offset,
                     .dst_ptr = @ptrCast(s_f32.ptr),
                     .byte_len = @intCast(se.byte_len),
-                    .dst_f32_ptr = s_f32.ptr,
-                    .pad_scales_blocks = num_blocks,
-                    .pad_scales_src_rows = logical_rows,
-                    .pad_scales_dst_rows = padded_rows,
                 });
 
                 return .{
@@ -713,7 +701,7 @@ pub const Qwen4MetalWeights = struct {
                     const s_off = alignUp(total_s_bytes, SLICE_ALIGN_BYTES);
                     scale_offsets[i] = @intCast(s_off);
                     scale_elem_offsets[i] = s_off / @sizeOf(f32);
-                    total_s_bytes = s_off + num_blocks * r * @sizeOf(f32);
+                    total_s_bytes = s_off + r * @sizeOf(f32);
                 }
 
                 var w_buf = try self.dev.allocShared(total_w_bytes);
@@ -995,22 +983,6 @@ pub const Qwen4MetalWeights = struct {
                         const src_u16: [*]const u16 = @ptrCast(@alignCast(tmp_slice.ptr));
                         for (0..numel) |i| {
                             f32_ptr[i] = config_mod.bf16ToF32(src_u16[i]);
-                        }
-                    } else if (job.pad_scales_dst_rows > job.pad_scales_src_rows) {
-                        preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {
-                            ctx.failed.store(true, .monotonic);
-                            return;
-                        };
-                        const f32_ptr = job.dst_f32_ptr.?;
-                        const src_r = job.pad_scales_src_rows;
-                        const dst_r = job.pad_scales_dst_rows;
-                        var g = job.pad_scales_blocks;
-                        while (g > 0) {
-                            g -= 1;
-                            const src_off = g * src_r;
-                            const dst_off = g * dst_r;
-                            std.mem.copyBackwards(f32, f32_ptr[dst_off .. dst_off + src_r], f32_ptr[src_off .. src_off + src_r]);
-                            @memset(f32_ptr[dst_off + src_r .. dst_off + dst_r], 0.0);
                         }
                     } else {
                         preadAll(ctx.fd, job.file_offset, job.dst_ptr[0..job.byte_len]) catch {

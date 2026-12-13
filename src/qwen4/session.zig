@@ -614,10 +614,10 @@ pub const Qwen4MetalSession = struct {
     mixed_buf: Buffer, // [max_batch, D] f32
     sub_out: Buffer, // [max_batch, D] f32
 
-    // Shared HINT8-B256 activation rotation / W8A8 NAX quantization scratch
+    // Shared HINT8-PC activation rotation / W8A8 NAX quantization scratch
     x_rot_buf: Buffer, // [rot_rows, max_k_lin] f32
     x_i8_buf: Buffer, // [padded_rows, max_k_lin] i8
-    x_scales_buf: Buffer, // [max_k_lin / 256, max_rows] f32
+    x_scales_buf: Buffer, // [max_rows] f32 (per-row HINT8-PC)
 
     // Lazy multimodal upload buffers (only allocated if `prefillMultimodal` is invoked)
     mm_pos_thw_buf: ?Buffer = null, // [3 * expanded_len] u32 shared
@@ -670,15 +670,15 @@ pub const Qwen4MetalSession = struct {
     moe_sh_up_tmp: Buffer, // [max_batch, shared_ff] f32
     moe_sh_act_rot: Buffer, // [min(max_batch, 8), shared_ff] f32
     moe_sh_act_i8: Buffer, // [align16(max_batch), shared_ff] i8
-    moe_sh_act_scales: Buffer, // [shared_ff / 256, max_batch] f32
+    moe_sh_act_scales: Buffer, // [max_batch] f32 (per-row HINT8-PC)
     moe_exp_offsets: Buffer, // [max(num_experts + 2, 1 + 8 * top_k)] u32
     moe_worklist: Buffer, // [(max_batch * top_k)/32 + num_experts + 1] uint2
     moe_sorted_slots: Buffer, // max(max_batch * top_k * u32, 8 * top_k * u64) for sorted slots / dedup masks
     moe_slot_to_sorted: Buffer, // [max_batch * top_k] u32
     moe_sorted_x_i8: Buffer, // [max_batch * top_k + 32, D] i8
-    moe_sorted_x_scales: Buffer, // [D / 256, max_batch * top_k + 32] f32
+    moe_sorted_x_scales: Buffer, // [max_batch * top_k + 32] f32 (per-row HINT8-PC)
     moe_sorted_act_i8: Buffer, // [max_batch * top_k + 32, moe_ff] i8
-    moe_sorted_act_scales: Buffer, // [moe_ff / 256, max_batch * top_k + 32] f32
+    moe_sorted_act_scales: Buffer, // [max_batch * top_k + 32] f32 (per-row HINT8-PC)
     moe_sorted_down: Buffer, // [max_batch * top_k, D] f16!
     moe_sh_down: Buffer, // [max_batch, D] f32
 
@@ -809,10 +809,7 @@ pub const Qwen4MetalSession = struct {
         var x_i8_buf = try device.allocPrivate(x_i8_bytes);
         errdefer x_i8_buf.deinit();
 
-        const x_scales_elems: usize = @max(
-            max_batch * (max_k_lin / HINT8_BLOCK_SIZE),
-            (max_batch * hc) * (d / HINT8_BLOCK_SIZE),
-        );
+        const x_scales_elems: usize = @max(max_batch, max_batch * hc);
         var x_scales_buf = try device.allocPrivate(x_scales_elems * @sizeOf(f32));
         errdefer x_scales_buf.deinit();
 
@@ -925,7 +922,7 @@ pub const Qwen4MetalSession = struct {
         errdefer moe_sh_act_rot.deinit();
         var moe_sh_act_i8 = try device.allocPrivate(std.mem.alignForward(usize, max_batch, 16) * cfg.shared_expert_intermediate_size);
         errdefer moe_sh_act_i8.deinit();
-        var moe_sh_act_scales = try device.allocPrivate((cfg.shared_expert_intermediate_size / HINT8_BLOCK_SIZE) * max_batch * @sizeOf(f32));
+        var moe_sh_act_scales = try device.allocPrivate(max_batch * @sizeOf(f32));
         errdefer moe_sh_act_scales.deinit();
         const exp_off_len = @max(metal_kernels.Qwen4KernelLib.moeExpOffsetsMinU32s(cfg.num_experts), @max(@as(usize, 160), 1 + 8 * cfg.num_experts_per_tok));
         var moe_exp_offsets = try device.allocPrivate(exp_off_len * @sizeOf(u32));
@@ -940,11 +937,11 @@ pub const Qwen4MetalSession = struct {
         errdefer moe_slot_to_sorted.deinit();
         var moe_sorted_x_i8 = try device.allocPrivate((max_pairs + 32) * d);
         errdefer moe_sorted_x_i8.deinit();
-        var moe_sorted_x_scales = try device.allocPrivate((d / HINT8_BLOCK_SIZE) * (max_pairs + 32) * @sizeOf(f32));
+        var moe_sorted_x_scales = try device.allocPrivate((max_pairs + 32) * @sizeOf(f32));
         errdefer moe_sorted_x_scales.deinit();
         var moe_sorted_act_i8 = try device.allocPrivate((max_pairs + 32) * cfg.moe_intermediate_size);
         errdefer moe_sorted_act_i8.deinit();
-        var moe_sorted_act_scales = try device.allocPrivate((cfg.moe_intermediate_size / HINT8_BLOCK_SIZE) * (max_pairs + 32) * @sizeOf(f32));
+        var moe_sorted_act_scales = try device.allocPrivate((max_pairs + 32) * @sizeOf(f32));
         errdefer moe_sorted_act_scales.deinit();
         var moe_sorted_down = try device.allocPrivate(max_pairs * d * @sizeOf(f16));
         errdefer moe_sorted_down.deinit();
@@ -3200,7 +3197,7 @@ pub const Qwen4MetalSession = struct {
         k: usize,
     ) MetalError!void {
         if (self.useW8A8Nax(m)) {
-            try self.int8_kernels.encodeFwhtQuantizeI8B256(
+            try self.int8_kernels.encodeFwhtQuantizeI8Pc(
                 enc,
                 x,
                 BufferSlice.whole(&self.x_i8_buf),
@@ -3229,7 +3226,7 @@ pub const Qwen4MetalSession = struct {
         m: usize,
     ) MetalError!void {
         if (self.useW8A8Nax(m)) {
-            try self.int8_kernels.encodeMatmulI8W8A8HadamardB256(
+            try self.int8_kernels.encodeMatmulI8W8A8Pc(
                 enc,
                 BufferSlice.whole(&self.x_i8_buf),
                 BufferSlice.whole(&self.x_scales_buf),
@@ -3242,7 +3239,7 @@ pub const Qwen4MetalSession = struct {
                 w.cols,
             );
         } else {
-            try self.int8_kernels.encodeGemvHint8PreRotated(
+            try self.int8_kernels.encodeGemvHint8PcPreRotated(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
                 w.weightsSlice(),
@@ -3279,7 +3276,7 @@ pub const Qwen4MetalSession = struct {
     ) MetalError!void {
         try self.int8_kernels.encodeRotateHint8B256(enc, x, BufferSlice.whole(&self.x_rot_buf), m, w.cols, HINT8_SEED);
         enc.memoryBarrier();
-        try self.int8_kernels.encodeGemvHint8PreRotated(
+        try self.int8_kernels.encodeGemvHint8PcPreRotated(
             enc,
             BufferSlice.whole(&self.x_rot_buf),
             w.weightsSlice(),
@@ -3303,7 +3300,7 @@ pub const Qwen4MetalSession = struct {
         m: usize,
     ) MetalError!void {
         if (self.useW8A8Nax(m)) {
-            try self.int8_kernels.encodeMatmulI8W8A8HadamardB256Stacked4(
+            try self.int8_kernels.encodeMatmulI8W8A8PcStacked4(
                 enc,
                 BufferSlice.whole(&self.x_i8_buf),
                 BufferSlice.whole(&self.x_scales_buf),
@@ -3321,7 +3318,7 @@ pub const Qwen4MetalSession = struct {
                 false,
             );
         } else {
-            try self.int8_kernels.encodeGemvHint8PreRotatedStacked(
+            try self.int8_kernels.encodeGemvHint8PcPreRotatedStacked(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
                 bank.weightsSlice(),
@@ -4907,7 +4904,7 @@ pub const Qwen4MetalSession = struct {
                     }
                     enc.memoryBarrier();
                 } else if (self.useW8A8Nax(seq_len) and (cfg.qDim() % HINT8_BLOCK_SIZE) == 0) {
-                    // Fused `attn_out * sigmoid(gate)` + FWHT-256 + i8 quant -> `x_i8_buf` / `x_scales_buf` (kills 10 barriers!)
+                    // Fused `attn_out * sigmoid(gate)` + FWHT-256 + per-row i8 quant -> `x_i8_buf` / `x_scales_buf` (kills 10 barriers!)
                     try self.qwen4_kernels.encodeAttnSigmoidGateFwhtI8(
                         enc,
                         BufferSlice.whole(&self.attn_out),
@@ -6201,9 +6198,9 @@ pub const Qwen4MetalSession = struct {
             return;
         }
 
-        // Prefill MoE (M >= 9): native int8xint8->int32 W8A8 NAX Grouped MoE on Apple10+, or HINT8 fallback
+        // Prefill MoE (M >= 9): native int8xint8->int32 W8A8 NAX Grouped MoE on Apple10+, or HINT8-PC fallback
         if (self.qwen4_kernels.has_nax and self.int8_kernels.hasW8A8Nax()) {
-            try self.int8_kernels.encodeFwhtQuantizeI8B256(
+            try self.int8_kernels.encodeFwhtQuantizeI8Pc(
                 enc,
                 BufferSlice.whole(&self.mixed_buf),
                 BufferSlice.whole(&self.x_i8_buf),
@@ -6242,7 +6239,7 @@ pub const Qwen4MetalSession = struct {
                 cfg.num_experts,
                 cfg.num_experts_per_tok,
             );
-            try self.int8_kernels.encodeMatmulI8W8A8HadamardB256Stacked4(
+            try self.int8_kernels.encodeMatmulI8W8A8PcStacked4(
                 enc,
                 BufferSlice.whole(&self.x_i8_buf),
                 BufferSlice.whole(&self.x_scales_buf),
@@ -6261,7 +6258,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Gather expert-sorted x_i8 || Fused SiLU*up + FWHT + i8 quantize for shared expert
+            // Gather expert-sorted x_i8 || Fused SiLU*up + FWHT + per-row i8 quantize for shared expert
             try self.qwen4_kernels.encodeMoeGatherXI8(
                 enc,
                 BufferSlice.whole(&self.x_i8_buf),
@@ -6274,7 +6271,7 @@ pub const Qwen4MetalSession = struct {
                 cfg.num_experts_per_tok,
                 cfg.num_experts,
             );
-            try self.int8_kernels.encodeSiluMulFwhtI8B256(
+            try self.int8_kernels.encodeSiluMulFwhtI8Pc(
                 enc,
                 BufferSlice.whole(&self.moe_sh_act),
                 BufferSlice.whole(&self.moe_sh_up_tmp),
@@ -6287,8 +6284,8 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
 
             // Indirect-grid Fused Grouped W8A8 NAX routed gate+up+SiLU+FWHT-256+i8 || W8A8 NAX shared expert down
-            const use_fused_moe_gu_fwht = self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax != null and
-                (cfg.moe_intermediate_size % HINT8_BLOCK_SIZE) == 0;
+            const use_fused_moe_gu_fwht = cfg.moe_intermediate_size == 512 and
+                self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc != null;
             if (use_fused_moe_gu_fwht) {
                 try self.qwen4_kernels.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(
                     enc,
@@ -6327,7 +6324,7 @@ pub const Qwen4MetalSession = struct {
                     cfg.num_experts,
                 );
             }
-            try self.int8_kernels.encodeMatmulI8W8A8HadamardB256(
+            try self.int8_kernels.encodeMatmulI8W8A8Pc(
                 enc,
                 BufferSlice.whole(&self.moe_sh_act_i8),
                 BufferSlice.whole(&self.moe_sh_act_scales),
@@ -6342,8 +6339,8 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
 
             if (!use_fused_moe_gu_fwht) {
-                // FWHT + INT8 quantize sorted routed activations
-                try self.int8_kernels.encodeFwhtQuantizeI8B256(
+                // FWHT + per-row INT8 quantize sorted routed activations
+                try self.int8_kernels.encodeFwhtQuantizeI8Pc(
                     enc,
                     BufferSlice.whole(&self.moe_act),
                     BufferSlice.whole(&self.moe_sorted_act_i8),
@@ -6373,7 +6370,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
         } else {
-            // Non-NAX HINT8 grouped prefill fallback
+            // Non-NAX HINT8-PC grouped prefill fallback
             try self.int8_kernels.encodeRotateHint8B256(enc, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.x_rot_buf), seq_len, d, HINT8_SEED);
             try self.qwen4_kernels.encodeMoeRouter(
                 enc,
@@ -6402,18 +6399,22 @@ pub const Qwen4MetalSession = struct {
                 cfg.num_experts,
                 cfg.num_experts_per_tok,
             );
-            try self.int8_kernels.encodeGemvHint8PreRotatedSwiGlu(
-                enc,
-                BufferSlice.whole(&self.x_rot_buf),
-                mw.shared_gate_up_bank.sliceWeightSlice(0),
-                mw.shared_gate_up_bank.sliceScaleSlice(0),
-                mw.shared_gate_up_bank.sliceWeightSlice(1),
-                mw.shared_gate_up_bank.sliceScaleSlice(1),
-                BufferSlice.whole(&self.moe_sh_act),
-                seq_len,
-                cfg.shared_expert_intermediate_size,
-                d,
-            );
+            var sh_off: usize = 0;
+            while (sh_off < seq_len) : (sh_off += 8) {
+                const chunk = @min(@as(usize, 8), seq_len - sh_off);
+                try self.qwen4_kernels.encodeSharedSwiGluSmallMH8(
+                    enc,
+                    BufferSlice.at(&self.x_rot_buf, @intCast(sh_off * d * @sizeOf(f32))),
+                    mw.shared_gate_up_bank.sliceWeightSlice(0),
+                    mw.shared_gate_up_bank.sliceScaleSlice(0),
+                    mw.shared_gate_up_bank.sliceWeightSlice(1),
+                    mw.shared_gate_up_bank.sliceScaleSlice(1),
+                    BufferSlice.at(&self.moe_sh_act, @intCast(sh_off * cfg.shared_expert_intermediate_size * @sizeOf(f32))),
+                    chunk,
+                    cfg.shared_expert_intermediate_size,
+                    d,
+                );
+            }
             enc.memoryBarrier();
 
             try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH8Fallback(
@@ -6450,7 +6451,7 @@ pub const Qwen4MetalSession = struct {
                 cfg.moe_intermediate_size,
                 HINT8_SEED,
             );
-            try self.int8_kernels.encodeGemvHint8PreRotated(
+            try self.int8_kernels.encodeGemvHint8PcPreRotated(
                 enc,
                 BufferSlice.whole(&self.moe_sh_act_rot),
                 mw.shared_down.weightsSlice(),
