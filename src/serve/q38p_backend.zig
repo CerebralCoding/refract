@@ -78,13 +78,13 @@ pub fn selectOptimalQ38VerifyKForContext(slot_probs: []const f32, ctx_len: usize
 /// `MTP-1 + DFlash-2 + Suffix` hybrid router for Qwen3.8-27B.
 pub const Q38DFlash2VerifyKController = struct {
     pub const EARLY_EXIT_PROBE_INTERVAL: usize = 4;
-    pub const DRAFT_LIMIT_FLOOR: usize = 8;
+    pub const DRAFT_LIMIT_FLOOR: usize = 15;
     pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 4;
     pub const NOVEL_SKIP_STEPS: usize = 1;
     pub const MTP_PROBE_INTERVAL: usize = 2;
 
     cur_k: usize = 15,
-    ema_df_accepted: f32 = 4.5,
+    ema_df_accepted: f32 = 6.0,
     consecutive_zeros: usize = 0,
     early_exit_streak: usize = 0,
     novel_miss_streak: usize = 0,
@@ -101,8 +101,7 @@ pub const Q38DFlash2VerifyKController = struct {
     }
 
     pub fn adaptiveCascadeMinSuffix(self: Q38DFlash2VerifyKController, base_min: usize) usize {
-        if (self.ema_df_accepted < 3.0) return @max(base_min, @as(usize, 2));
-        if (self.ema_df_accepted < 5.0) return @max(base_min, @as(usize, 4));
+        if (self.ema_df_accepted < 2.0) return @max(base_min, @as(usize, 4));
         return @max(base_min, @as(usize, 6));
     }
 
@@ -170,7 +169,11 @@ pub const Q38DFlash2VerifyKController = struct {
         const k_star = @min(avail, selectOptimalQ38VerifyKForContext(slot_probs[0..avail], ctx_len, eff_dl));
         if (k_star > 0) {
             self.early_exit_streak = 0;
-            return k_star;
+            // On dense 27B (~50 ms base sweep, ~0.5 ms/extra token), avoid prematurely truncating
+            // lucky 8..15-token chains due to uncalibrated per-slot draft probabilities.
+            const p0: f32 = if (std.math.isFinite(slot_probs[0])) slot_probs[0] else 0.0;
+            if (p0 >= 0.25) return avail;
+            return @min(avail, @max(k_star, @as(usize, 12)));
         }
         if (self.early_exit_streak >= EARLY_EXIT_PROBE_INTERVAL) {
             self.early_exit_streak = 0;
@@ -2558,7 +2561,34 @@ pub const Q38pServeEngine = struct {
             }
         }
 
-        // Save full prefill-end checkpoint + logits so exact repeats hit 0 prefill tokens (~2 ms TTFT!).
+        if (req.max_new_tokens == 0) {
+            if (!has_images and !has_exact_cached_logits) {
+                prefill_end_slot = try self.savePrefixSlotWithOptionalLogits(
+                    target,
+                    df_opt,
+                    eff_prompt,
+                    self.logits_scratch,
+                    pre_think_saved_slot orelse tail_saved_slot,
+                    tail_saved_slot orelse restored_slot,
+                );
+            }
+            return .{ .stop_reason = .max_tokens, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
+        }
+        if (isCancelled(req)) {
+            return .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
+        }
+
+        // Emit token 0 immediately BEFORE prefill-end checkpoint blit and suffix automaton indexing
+        // so cold TTFT never pays for the synchronous checkpoint save (~40 ms on 512-tok prompts).
+        var tokens_emitted: usize = 0;
+        try req.emitter.push(cur_tok, first_lp);
+        tokens_emitted += 1;
+        self.total_tokens_emitted += 1;
+        if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
+        think_tracker.observeEmitted(cur_tok);
+
+        // Save full prefill-end checkpoint + logits while `target.pos() == eff_prompt.len` and
+        // `logits_scratch` is still intact so exact repeats hit 0 prefill tokens (~2 ms TTFT!).
         if (!has_images and !has_exact_cached_logits) {
             prefill_end_slot = try self.savePrefixSlotWithOptionalLogits(
                 target,
@@ -2569,21 +2599,6 @@ pub const Q38pServeEngine = struct {
                 tail_saved_slot orelse restored_slot,
             );
         }
-
-        if (req.max_new_tokens == 0) {
-            return .{ .stop_reason = .max_tokens, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
-        }
-        if (isCancelled(req)) {
-            return .{ .stop_reason = .cancelled, .cached_prompt_tokens = cached_prefix, .tokens_emitted = 0 };
-        }
-
-        // Emit token 0 immediately BEFORE suffix automaton prompt indexing to minimize TTFT!
-        var tokens_emitted: usize = 0;
-        try req.emitter.push(cur_tok, first_lp);
-        tokens_emitted += 1;
-        self.total_tokens_emitted += 1;
-        if (has_penalties) try penalty_state.recordGeneratedToken(self.allocator, cur_tok);
-        think_tracker.observeEmitted(cur_tok);
 
         // Initialize per-request drafter state after emitting token 0.
         switch (drafter) {
