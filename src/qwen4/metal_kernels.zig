@@ -470,6 +470,7 @@ pub const Qwen4KernelLib = struct {
     moe_router_topk_select: Pipeline,
     moe_router_topk_dedup_smallm: Pipeline,
     moe_gate_up_silu_h8: Pipeline,
+    moe_topk_gate_up_silu_h8: Pipeline,
     moe_gate_up_silu_fwht_h8: Pipeline,
     moe_down_inject_h8: Pipeline,
     moe_down_inject_inline_h8: Pipeline,
@@ -523,6 +524,7 @@ pub const Qwen4KernelLib = struct {
     qsa_sdpa_dense_splitk_gqa8_i8: Pipeline,
     qsa_sdpa_splitk_merge: Pipeline,
     qsa_sdpa_splitk_merge_gate_fwht: Pipeline,
+    qsa_sdpa_splitk_merge_gate_fwht_i8: Pipeline,
     mtp_combine: Pipeline,
     gather_last_rows_f32: Pipeline,
     argmax_f32: Pipeline,
@@ -699,6 +701,8 @@ pub const Qwen4KernelLib = struct {
         errdefer moe_rt_dedup.deinit();
         var moe_gu = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_h8");
         errdefer moe_gu.deinit();
+        var moe_tgu = try Pipeline.init(device, &library, "qwen4_moe_topk_gate_up_silu_h8");
+        errdefer moe_tgu.deinit();
         var moe_gu_fwht = try Pipeline.init(device, &library, "qwen4_moe_gate_up_silu_fwht_h8");
         errdefer moe_gu_fwht.deinit();
         var moe_di = try Pipeline.init(device, &library, "qwen4_moe_down_inject_h8");
@@ -838,6 +842,8 @@ pub const Qwen4KernelLib = struct {
         errdefer qsa_sm.deinit();
         var qsa_sm_gf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht");
         errdefer qsa_sm_gf.deinit();
+        var qsa_sm_gfi8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_merge_gate_fwht_i8");
+        errdefer qsa_sm_gfi8.deinit();
         var mtp_comb_p = try Pipeline.init(device, &library, "qwen4_mtp_combine");
         errdefer mtp_comb_p.deinit();
         var gather_last_p = try Pipeline.init(device, &library, "qwen4_gather_last_rows_f32");
@@ -935,6 +941,7 @@ pub const Qwen4KernelLib = struct {
             .moe_router_topk_select = moe_rt,
             .moe_router_topk_dedup_smallm = moe_rt_dedup,
             .moe_gate_up_silu_h8 = moe_gu,
+            .moe_topk_gate_up_silu_h8 = moe_tgu,
             .moe_gate_up_silu_fwht_h8 = moe_gu_fwht,
             .moe_down_inject_h8 = moe_di,
             .moe_down_inject_inline_h8 = moe_di_inline,
@@ -988,6 +995,7 @@ pub const Qwen4KernelLib = struct {
             .qsa_sdpa_dense_splitk_gqa8_i8 = qsa_dsg8i8,
             .qsa_sdpa_splitk_merge = qsa_sm,
             .qsa_sdpa_splitk_merge_gate_fwht = qsa_sm_gf,
+            .qsa_sdpa_splitk_merge_gate_fwht_i8 = qsa_sm_gfi8,
             .mtp_combine = mtp_comb_p,
             .gather_last_rows_f32 = gather_last_p,
             .argmax_f32 = argmax_p,
@@ -1021,6 +1029,7 @@ pub const Qwen4KernelLib = struct {
         self.argmax_f32.deinit();
         self.gather_last_rows_f32.deinit();
         self.mtp_combine.deinit();
+        self.qsa_sdpa_splitk_merge_gate_fwht_i8.deinit();
         self.qsa_sdpa_splitk_merge_gate_fwht.deinit();
         self.qsa_sdpa_splitk_merge.deinit();
         self.qsa_sdpa_dense_splitk_gqa8_i8.deinit();
@@ -1074,6 +1083,7 @@ pub const Qwen4KernelLib = struct {
         self.moe_down_inject_inline_h8.deinit();
         self.moe_down_inject_h8.deinit();
         self.moe_gate_up_silu_fwht_h8.deinit();
+        self.moe_topk_gate_up_silu_h8.deinit();
         self.moe_gate_up_silu_h8.deinit();
         self.moe_router_topk_dedup_smallm.deinit();
         self.moe_router_topk_select.deinit();
@@ -1840,7 +1850,7 @@ pub const Qwen4KernelLib = struct {
         try enc.dispatchThreadgroups(
             pipe,
             .{ @intCast((n + 31) / 32), @intCast((m + 15) / 16), 1 },
-            .{ 128, 1, 1 },
+            .{ 256, 1, 1 },
             &.{
                 x_i8.binding(0),
                 x_scales.binding(1),
@@ -3344,6 +3354,53 @@ pub const Qwen4KernelLib = struct {
                 act_out.binding(6),
             },
             &.{BytesBinding.fromValue(MoeExpertParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeMoeTopkGateUpSiluH8(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        x_rot: BufferSlice,
+        router_logits: BufferSlice,
+        topk_idx: BufferSlice,
+        topk_w: BufferSlice,
+        gate_w: BufferSlice,
+        gate_s: BufferSlice,
+        up_w: BufferSlice,
+        up_s: BufferSlice,
+        act_out: BufferSlice,
+        d: usize,
+        moe_ff: usize,
+        top_k: usize,
+        num_experts: usize,
+    ) MetalError!void {
+        const params = MoeExpertParams{
+            .m = 1,
+            .d = @intCast(d),
+            .moe_ff = @intCast(moe_ff),
+            .shared_ff = 0,
+            .top_k = @intCast(top_k),
+            .num_experts = @intCast(num_experts),
+            .d_blocks = @intCast(d / config_mod.HINT8_BLOCK_SIZE),
+            .ff_blocks = @intCast(moe_ff / config_mod.HINT8_BLOCK_SIZE),
+            .sh_ff_blocks = 0,
+        };
+        try enc.dispatchThreadgroups(
+            &self.moe_topk_gate_up_silu_h8,
+            .{ @intCast((moe_ff + 7) / 8), @intCast(top_k), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                x_rot.binding(0),
+                router_logits.binding(1),
+                topk_idx.binding(2),
+                topk_w.binding(3),
+                gate_w.binding(4),
+                gate_s.binding(5),
+                up_w.binding(6),
+                up_s.binding(7),
+                act_out.binding(8),
+            },
+            &.{BytesBinding.fromValue(MoeExpertParams, &params, 9)},
         );
     }
 
@@ -5197,6 +5254,56 @@ pub const Qwen4KernelLib = struct {
             .{ 32, 1, 1 },
             &.{ partial_out.binding(0), partial_ml.binding(1), gate.binding(2), x_rot_out.binding(3) },
             &.{BytesBinding.fromValue(QsaSdpaParams, &params, 4)},
+        );
+    }
+
+    pub fn canUseQsaSdpaSplitKMergeGateFwhtI8(
+        self: *const Qwen4KernelLib,
+        n_heads: usize,
+        head_dim: usize,
+    ) bool {
+        if (head_dim != 256 or n_heads == 0 or n_heads > 32) return false;
+        return (@as(u64, @intCast(n_heads)) * 32) <= self.qsa_sdpa_splitk_merge_gate_fwht_i8.max_total_threads_per_threadgroup;
+    }
+
+    pub fn encodeQsaSdpaSplitKMergeGateFwhtI8(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        gate: BufferSlice,
+        x_i8_out: BufferSlice,
+        x_scales_out: BufferSlice,
+        q_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = 0,
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = 0,
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = 0,
+            .compress_ratio = config_mod.HINT8_SEED,
+            .max_seq = 0,
+            .max_selected = 0,
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_sdpa_splitk_merge_gate_fwht_i8,
+            .{ @intCast(q_len), 1, 1 },
+            .{ @as(u64, @intCast(n_heads)) * 32, 1, 1 },
+            &.{
+                partial_out.binding(0),
+                partial_ml.binding(1),
+                gate.binding(2),
+                x_i8_out.binding(3),
+                x_scales_out.binding(4),
+            },
+            &.{BytesBinding.fromValue(QsaSdpaParams, &params, 5)},
         );
     }
 
