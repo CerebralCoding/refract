@@ -13217,6 +13217,7 @@ kernel void qwen4_argmax_prob_splitv_stage1_f32(
     const uint sg_idx = simd_min((best_v == sg_max) ? best_i : 0xffffffffu);
     threadgroup float tg_v[8];
     threadgroup uint tg_i[8];
+    threadgroup float smax_sh[1];
     if (simd_lane == 0u) {
         tg_v[simd_id] = sg_max;
         tg_i[simd_id] = sg_idx;
@@ -13231,12 +13232,12 @@ kernel void qwen4_argmax_prob_splitv_stage1_f32(
         if (simd_lane == 0u) {
             part_vals[row * p.num_splits + split] = gm;
             part_ids[row * p.num_splits + split] = gi;
-            tg_v[0] = gm;
+            smax_sh[0] = gm;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float smax = tg_v[0];
+    const float smax = smax_sh[0];
     float local_sum = 0.0f;
     for (uint i = tid; i < n4; i += 256u) {
         const float4 v = src4[i] - float4(smax);
@@ -13365,6 +13366,7 @@ kernel void qwen4_topk_splitv_stats_stage1_f32(
     threadgroup uint tg_nf[8];
     threadgroup float red_v[8];
     threadgroup uint red_id[8];
+    threadgroup float red_se[8];
     threadgroup float win_v_sh;
     threadgroup uint win_id_sh;
     threadgroup atomic_uint cand_cnt;
@@ -13435,13 +13437,13 @@ kernel void qwen4_topk_splitv_stats_stage1_f32(
         }
     }
     const float sg_se = simd_sum(local_se);
-    if (simd_lane == 0u) red_v[simd_id] = sg_se;
+    if (simd_lane == 0u) red_se[simd_id] = sg_se;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
         part_max[row * p.num_splits + split] = split_max;
         part_sum_exp[row * p.num_splits + split] =
-            (red_v[0] + red_v[1]) + (red_v[2] + red_v[3]) + (red_v[4] + red_v[5]) + (red_v[6] + red_v[7]);
+            (red_se[0] + red_se[1]) + (red_se[2] + red_se[3]) + (red_se[4] + red_se[5]) + (red_se[6] + red_se[7]);
     }
 
     const uint total_cands = atomic_load_explicit(&cand_cnt, memory_order_relaxed);
