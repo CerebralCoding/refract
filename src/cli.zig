@@ -155,6 +155,7 @@ pub const ConvertQwen38Opts = struct {
     teacher_dir: []const u8,
     out_path: []const u8,
     calib_tokens: usize = 512,
+    calib_file: ?[]const u8 = null,
     coarse_layers: usize = 4,
     swa_window: usize = 128,
     embed_f16: bool = true,
@@ -162,6 +163,7 @@ pub const ConvertQwen38Opts = struct {
     include_vision: bool = true,
     draft_dir: ?[]const u8 = null,
     use_gptq: bool = false,
+    gptq_damp_ratio: f64 = 0.01,
 };
 
 pub const QuantizeRfrtOpts = struct {
@@ -260,6 +262,11 @@ pub const ConvertQwen4Opts = struct {
     source_dir: []const u8,
     out_path: []const u8,
     dflash2_dir: ?[]const u8 = null,
+    use_gptq: bool = false,
+    calib_tokens: usize = 256,
+    calib_file: ?[]const u8 = null,
+    gptq_damp_ratio: f64 = 0.01,
+    gptq_scope: qwen4.convert.GptqScope = .all,
 };
 
 pub const GenerateQwen4Opts = struct {
@@ -762,8 +769,17 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const dir = try nextValue(args, &i);
                 if (dir.len == 0) return error.InvalidArgument;
                 opts.draft_dir = dir;
+            } else if (std.mem.eql(u8, flag, "--calib-file")) {
+                const cf = try nextValue(args, &i);
+                if (cf.len == 0) return error.InvalidArgument;
+                opts.calib_file = cf;
             } else if (std.mem.eql(u8, flag, "--gptq")) {
                 opts.use_gptq = true;
+            } else if (std.mem.eql(u8, flag, "--gptq-damp")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f64, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val <= 0.0) return error.InvalidArgument;
+                opts.gptq_damp_ratio = val;
             } else {
                 return error.InvalidArgument;
             }
@@ -1021,7 +1037,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
     if (std.mem.eql(u8, sub, "convert-qwen4")) {
         var source_dir: ?[]const u8 = null;
         var out_path: ?[]const u8 = null;
-        var dflash2_dir: ?[]const u8 = null;
+        var opts = ConvertQwen4Opts{ .source_dir = "", .out_path = "" };
 
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
@@ -1033,16 +1049,39 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
-                dflash2_dir = df_path;
+                opts.dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--gptq")) {
+                opts.use_gptq = true;
+            } else if (std.mem.eql(u8, flag, "--calib-tokens")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.calib_tokens = val;
+            } else if (std.mem.eql(u8, flag, "--calib-file")) {
+                const cf = try nextValue(args, &i);
+                if (cf.len == 0) return error.InvalidArgument;
+                opts.calib_file = cf;
+            } else if (std.mem.eql(u8, flag, "--gptq-damp")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseFloat(f64, raw) catch return error.InvalidArgument;
+                if (!std.math.isFinite(val) or val <= 0.0) return error.InvalidArgument;
+                opts.gptq_damp_ratio = val;
+            } else if (std.mem.eql(u8, flag, "--gptq-scope")) {
+                const raw = try nextValue(args, &i);
+                if (std.mem.eql(u8, raw, "all")) {
+                    opts.gptq_scope = .all;
+                } else if (std.mem.eql(u8, raw, "trunk")) {
+                    opts.gptq_scope = .trunk;
+                } else {
+                    return error.InvalidArgument;
+                }
             } else {
                 return error.InvalidArgument;
             }
         }
-        return .{ .convert_qwen4 = .{
-            .source_dir = source_dir orelse return error.MissingArgument,
-            .out_path = out_path orelse return error.MissingArgument,
-            .dflash2_dir = dflash2_dir,
-        } };
+        opts.source_dir = source_dir orelse return error.MissingArgument;
+        opts.out_path = out_path orelse return error.MissingArgument;
+        return .{ .convert_qwen4 = opts };
     }
     if (std.mem.eql(u8, sub, "generate-qwen4")) {
         var model_path: ?[]const u8 = null;
@@ -1175,10 +1214,10 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract parity --model <path.rfrt> --prompt <text> [options]
         \\  refract serve --model <path.rfrt> [options]
         \\  refract chat --model <path.rfrt> [options]
-        \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--coarse-layers 4] [--gptq]
+        \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--calib-file <path>] [--coarse-layers 4] [--gptq] [--gptq-damp 0.01]
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
-        \\  refract convert-qwen4 --source <mlx_8bit_dir> --output <path.rfrt> [--dflash2-dir <dir>]
+        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--gptq] [--gptq-scope all|trunk] [--calib-tokens 256] [--calib-file <path>] [--gptq-damp 0.01]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
         \\
         \\Generate options:
@@ -3033,19 +3072,37 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
     try out.print(
-        "Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8_pc, dflash2={s}) ...\n",
-        .{ opts.source_dir, opts.out_path, opts.dflash2_dir orelse "none" },
+        "Converting Qwen4-MoE directory {s} -> {s} (quant=hint8_pc, gptq={}, scope={s}, calib_tokens={d}, dflash2={s}) ...\n",
+        .{
+            opts.source_dir,
+            opts.out_path,
+            opts.use_gptq,
+            @tagName(opts.gptq_scope),
+            if (opts.use_gptq) opts.calib_tokens else 0,
+            opts.dflash2_dir orelse "none",
+        },
     );
     try out.flush();
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
 
-    const report = try qwen4.convertMlxDirToRfrt(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, opts.dflash2_dir);
+    const report = try qwen4.convert.convertMlxDirToRfrtWithOpts(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, .{
+        .dflash2_dir = opts.dflash2_dir,
+        .use_gptq = opts.use_gptq,
+        .calib_tokens = opts.calib_tokens,
+        .calib_file = opts.calib_file,
+        .gptq_damp_ratio = opts.gptq_damp_ratio,
+        .gptq_scope = opts.gptq_scope,
+        .log_progress = true,
+    });
     try out.print(
-        "Done in {d:.2} s: quant=hint8_pc, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
+        "Done in {d:.2} s: quant=hint8_pc, gptq={} (gptq_tensors={d}, calib_tokens={d}), tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
         .{
             report.elapsed_ms / 1000.0,
+            report.use_gptq,
+            report.gptq_tensors,
+            report.calib_tokens,
             report.total_tensors,
             report.gpu_tensors,
             report.host_mmap_tensors,
@@ -3839,6 +3896,7 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
         opts.out_path,
         .{
             .calib_tokens = opts.calib_tokens,
+            .calib_file = opts.calib_file,
             .coarse_layers = opts.coarse_layers,
             .swa_window = opts.swa_window,
             .embed_f16 = opts.embed_f16,
@@ -3846,6 +3904,7 @@ pub fn runConvertQwen38(io: Io, opts: ConvertQwen38Opts, out: *Io.Writer) !void 
             .include_vision = opts.include_vision,
             .draft_dir = opts.draft_dir,
             .use_gptq = opts.use_gptq,
+            .gptq_damp_ratio = opts.gptq_damp_ratio,
         },
     );
 

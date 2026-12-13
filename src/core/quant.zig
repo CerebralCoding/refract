@@ -647,9 +647,338 @@ fn computeGptqUpdateCoeffs(
             if (!std.math.isFinite(val)) return false;
             crow[k] = val;
         }
+        // Zero diagonal after solving row `j` so aligned SIMD updates starting at `(j + 1) & ~3`
+        // leave already-quantized entries `k <= j` untouched with zero scalar prologue.
+        crow[j] = 0.0;
     }
 
     return true;
+}
+
+/// Precomputed per-256-block GPTQ update plan reusable across sibling linear projections that share
+/// the same input activations (e.g. `qkv`/`z`/`a`/`b`, `q`/`k`/`v`/`idx_qk`, `gate`/`up`).
+pub const Hint8GptqPlan = struct {
+    cols: usize,
+    num_blocks: usize,
+    use_gptq: []bool,
+    coeffs: []f64, // [num_blocks * 256 * 256], strictly upper-triangular (coeff[j, 0..j+1] == 0)
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        hessian_blocks_f64: []const f64,
+        cols: usize,
+        damp_ratio: f64,
+    ) (CoreError || std.mem.Allocator.Error)!Hint8GptqPlan {
+        if (cols == 0 or (cols % HINT8_BLOCK_SIZE) != 0) return error.InvalidShape;
+        const B = HINT8_BLOCK_SIZE;
+        const num_blocks = cols / B;
+        const block_h_elems = B * B;
+        const expected_h_elems = std.math.mul(usize, num_blocks, block_h_elems) catch return error.ShapeOverflow;
+        if (hessian_blocks_f64.len != expected_h_elems) return error.ElementCountMismatch;
+
+        const use_gptq = try allocator.alloc(bool, num_blocks);
+        errdefer allocator.free(use_gptq);
+        const coeffs = try allocator.alloc(f64, expected_h_elems);
+        errdefer allocator.free(coeffs);
+
+        const max_threads: usize = 16;
+        const cpu_count: usize = std.Thread.getCpuCount() catch 4;
+        const n_threads: usize = if (num_blocks >= 4)
+            @min(max_threads, @min(cpu_count, num_blocks))
+        else
+            1;
+
+        const scratch_per_thread = 3 * block_h_elems;
+        const scratch = try allocator.alloc(f64, n_threads * scratch_per_thread);
+        defer allocator.free(scratch);
+
+        const Worker = struct {
+            hessians: []const f64,
+            use_gptq: []bool,
+            coeffs: []f64,
+            scratch: []f64,
+            damp_ratio: f64,
+            g_start: usize,
+            g_end: usize,
+
+            fn run(ctx: @This()) void {
+                const blk_elems = HINT8_BLOCK_SIZE * HINT8_BLOCK_SIZE;
+                const h_sym = ctx.scratch[0..blk_elems];
+                const v_mat = ctx.scratch[blk_elems .. 2 * blk_elems];
+                const v_t = ctx.scratch[2 * blk_elems .. 3 * blk_elems];
+                for (ctx.g_start..ctx.g_end) |g| {
+                    const h_blk = ctx.hessians[g * blk_elems .. (g + 1) * blk_elems];
+                    const c_blk = ctx.coeffs[g * blk_elems .. (g + 1) * blk_elems];
+                    ctx.use_gptq[g] = computeGptqUpdateCoeffs(h_blk, h_sym, v_mat, v_t, c_blk, ctx.damp_ratio);
+                }
+            }
+        };
+
+        if (n_threads <= 1) {
+            Worker.run(.{
+                .hessians = hessian_blocks_f64,
+                .use_gptq = use_gptq,
+                .coeffs = coeffs,
+                .scratch = scratch[0..scratch_per_thread],
+                .damp_ratio = damp_ratio,
+                .g_start = 0,
+                .g_end = num_blocks,
+            });
+        } else {
+            var handles: [max_threads]?std.Thread = @splat(null);
+            const per = (num_blocks + n_threads - 1) / n_threads;
+            for (0..n_threads) |t| {
+                const g0 = t * per;
+                if (g0 >= num_blocks) break;
+                const g1 = @min(num_blocks, g0 + per);
+                const ctx = Worker{
+                    .hessians = hessian_blocks_f64,
+                    .use_gptq = use_gptq,
+                    .coeffs = coeffs,
+                    .scratch = scratch[t * scratch_per_thread .. (t + 1) * scratch_per_thread],
+                    .damp_ratio = damp_ratio,
+                    .g_start = g0,
+                    .g_end = g1,
+                };
+                if (t + 1 == n_threads or g1 == num_blocks) {
+                    Worker.run(ctx);
+                } else {
+                    handles[t] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
+                        Worker.run(ctx);
+                        break :blk null;
+                    };
+                }
+            }
+            for (handles) |h_opt| {
+                if (h_opt) |h| h.join();
+            }
+        }
+
+        return .{
+            .cols = cols,
+            .num_blocks = num_blocks,
+            .use_gptq = use_gptq,
+            .coeffs = coeffs,
+        };
+    }
+
+    pub fn deinit(self: *Hint8GptqPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.coeffs);
+        allocator.free(self.use_gptq);
+        self.* = undefined;
+    }
+};
+
+/// Accumulates `[cols / 256, 256, 256]` f64 block Hessians `H_g = (X_rot_g)^T X_rot_g / n_samples`
+/// directly in the rotated `H_256` basis. Parallelizes across 256-blocks with SIMD inner loops.
+pub fn accumulateRotatedHessiansCpu(
+    allocator: std.mem.Allocator,
+    x_host: []const f32,
+    n_samples: usize,
+    cols: usize,
+    seed: u32,
+    hessians_out: []f64,
+) (CoreError || std.mem.Allocator.Error)!void {
+    if (cols == 0 or (cols % HINT8_BLOCK_SIZE) != 0) return error.InvalidShape;
+    const B = HINT8_BLOCK_SIZE;
+    const num_blocks = cols / B;
+    const block_h_elems = B * B;
+    const expected_x = std.math.mul(usize, n_samples, cols) catch return error.ShapeOverflow;
+    const expected_h = std.math.mul(usize, num_blocks, block_h_elems) catch return error.ShapeOverflow;
+    if (x_host.len != expected_x or hessians_out.len != expected_h) return error.ElementCountMismatch;
+
+    @memset(hessians_out, 0.0);
+    if (n_samples == 0) return;
+
+    const max_threads: usize = 16;
+    const cpu_count: usize = std.Thread.getCpuCount() catch 4;
+    const n_threads: usize = if (num_blocks >= 4 and n_samples >= 32)
+        @min(max_threads, @min(cpu_count, num_blocks))
+    else
+        1;
+
+    const scratch_per_thread = n_samples * B;
+    const x_rot_scratch = try allocator.alloc(f64, n_threads * scratch_per_thread);
+    defer allocator.free(x_rot_scratch);
+
+    const Worker = struct {
+        x_host: []const f32,
+        n_samples: usize,
+        cols: usize,
+        seed: u32,
+        hessians_out: []f64,
+        x_rot_buf: []f64,
+        g_start: usize,
+        g_end: usize,
+
+        fn run(ctx: @This()) void {
+            const blk_size = HINT8_BLOCK_SIZE;
+            const blk_elems = blk_size * blk_size;
+            const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(ctx.n_samples));
+            const V = 8;
+            const VecF64 = @Vector(V, f64);
+            var rot_f32: [blk_size]f32 = undefined;
+
+            for (ctx.g_start..ctx.g_end) |g| {
+                const col_base = g * blk_size;
+                for (0..ctx.n_samples) |s| {
+                    const src_ptr: *const [blk_size]f32 = ctx.x_host[s * ctx.cols + col_base ..][0..blk_size];
+                    rotateHint8BlockForward(src_ptr, &rot_f32, col_base, ctx.seed);
+                    const dst_row = ctx.x_rot_buf[s * blk_size ..][0..blk_size];
+                    for (0..blk_size) |j| dst_row[j] = @as(f64, rot_f32[j]);
+                }
+
+                const h_blk = ctx.hessians_out[g * blk_elems .. (g + 1) * blk_elems];
+                for (0..ctx.n_samples) |s| {
+                    const xr = ctx.x_rot_buf[s * blk_size ..][0..blk_size];
+                    for (0..blk_size) |i| {
+                        const xi_scaled = xr[i] * inv_n;
+                        const h_row = h_blk[i * blk_size ..][0..blk_size];
+                        const vxi: VecF64 = @splat(xi_scaled);
+                        var j: usize = i;
+                        while (j < blk_size and (j & (V - 1)) != 0) : (j += 1) {
+                            h_row[j] += xi_scaled * xr[j];
+                        }
+                        while (j + V <= blk_size) : (j += V) {
+                            const vxj: VecF64 = xr[j..][0..V].*;
+                            const vh: VecF64 = h_row[j..][0..V].*;
+                            h_row[j..][0..V].* = vh + vxi * vxj;
+                        }
+                        while (j < blk_size) : (j += 1) {
+                            h_row[j] += xi_scaled * xr[j];
+                        }
+                    }
+                }
+                for (0..blk_size) |i| {
+                    for (i + 1..blk_size) |j| {
+                        h_blk[j * blk_size + i] = h_blk[i * blk_size + j];
+                    }
+                }
+            }
+        }
+    };
+
+    if (n_threads <= 1) {
+        Worker.run(.{
+            .x_host = x_host,
+            .n_samples = n_samples,
+            .cols = cols,
+            .seed = seed,
+            .hessians_out = hessians_out,
+            .x_rot_buf = x_rot_scratch[0..scratch_per_thread],
+            .g_start = 0,
+            .g_end = num_blocks,
+        });
+    } else {
+        var handles: [max_threads]?std.Thread = @splat(null);
+        const per = (num_blocks + n_threads - 1) / n_threads;
+        for (0..n_threads) |t| {
+            const g0 = t * per;
+            if (g0 >= num_blocks) break;
+            const g1 = @min(num_blocks, g0 + per);
+            const ctx = Worker{
+                .x_host = x_host,
+                .n_samples = n_samples,
+                .cols = cols,
+                .seed = seed,
+                .hessians_out = hessians_out,
+                .x_rot_buf = x_rot_scratch[t * scratch_per_thread .. (t + 1) * scratch_per_thread],
+                .g_start = g0,
+                .g_end = g1,
+            };
+            if (t + 1 == n_threads or g1 == num_blocks) {
+                Worker.run(ctx);
+            } else {
+                handles[t] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
+                    Worker.run(ctx);
+                    break :blk null;
+                };
+            }
+        }
+        for (handles) |h_opt| {
+            if (h_opt) |h| h.join();
+        }
+    }
+}
+
+/// Accumulates `[cols / 256, 256, 256]` rotated block Hessians over a subset of rows `row_indices`
+/// from `x_host [total_rows, cols]` (used for routed MoE expert calibration without copying `x_host`).
+pub fn accumulateRotatedHessiansSelectedCpu(
+    allocator: std.mem.Allocator,
+    x_host: []const f32,
+    row_indices: []const u32,
+    cols: usize,
+    seed: u32,
+    hessians_out: []f64,
+) (CoreError || std.mem.Allocator.Error)!void {
+    if (cols == 0 or (cols % HINT8_BLOCK_SIZE) != 0) return error.InvalidShape;
+    const B = HINT8_BLOCK_SIZE;
+    const num_blocks = cols / B;
+    const block_h_elems = B * B;
+    const expected_h = std.math.mul(usize, num_blocks, block_h_elems) catch return error.ShapeOverflow;
+    if (hessians_out.len != expected_h) return error.ElementCountMismatch;
+
+    @memset(hessians_out, 0.0);
+    if (row_indices.len == 0) return;
+
+    const n_sel = row_indices.len;
+    const x_rot_buf = try allocator.alloc(f64, n_sel * B);
+    defer allocator.free(x_rot_buf);
+
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(n_sel));
+    const V = 8;
+    const VecF64 = @Vector(V, f64);
+    var rot_f32: [B]f32 = undefined;
+
+    for (0..num_blocks) |g| {
+        const col_base = g * B;
+        for (row_indices, 0..) |row_idx, s| {
+            const off = @as(usize, row_idx) * cols + col_base;
+            if (off + B > x_host.len) return error.ElementCountMismatch;
+            const src_ptr: *const [B]f32 = x_host[off..][0..B];
+            rotateHint8BlockForward(src_ptr, &rot_f32, col_base, seed);
+            const dst_row = x_rot_buf[s * B ..][0..B];
+            for (0..B) |j| dst_row[j] = @as(f64, rot_f32[j]);
+        }
+
+        const h_blk = hessians_out[g * block_h_elems .. (g + 1) * block_h_elems];
+        for (0..n_sel) |s| {
+            const xr = x_rot_buf[s * B ..][0..B];
+            for (0..B) |i| {
+                const xi_scaled = xr[i] * inv_n;
+                const h_row = h_blk[i * B ..][0..B];
+                const vxi: VecF64 = @splat(xi_scaled);
+                var j: usize = i;
+                while (j < B and (j & (V - 1)) != 0) : (j += 1) {
+                    h_row[j] += xi_scaled * xr[j];
+                }
+                while (j + V <= B) : (j += V) {
+                    const vxj: VecF64 = xr[j..][0..V].*;
+                    const vh: VecF64 = h_row[j..][0..V].*;
+                    h_row[j..][0..V].* = vh + vxi * vxj;
+                }
+                while (j < B) : (j += 1) {
+                    h_row[j] += xi_scaled * xr[j];
+                }
+            }
+        }
+        for (0..B) |i| {
+            for (i + 1..B) |j| {
+                h_blk[j * B + i] = h_blk[i * B + j];
+            }
+        }
+    }
+}
+
+/// Blends an expert-local Hessian toward a layer-global manifold Hessian (`dst = (1 - alpha) * dst + alpha * prior`)
+/// to prevent overfitting on sparsely routed MoE experts.
+pub fn blendHessiansInPlace(dst: []f64, prior: []const f64, alpha: f64) void {
+    std.debug.assert(dst.len == prior.len);
+    const a = std.math.clamp(alpha, 0.0, 1.0);
+    const one_minus_a = 1.0 - a;
+    for (dst, prior) |*d, p| {
+        d.* = one_minus_a * d.* + a * p;
+    }
 }
 
 /// Packs an FP32 weight matrix `[rows, cols]` (`cols % 256 == 0`) into canonical `hint8_b256` bytes
@@ -754,6 +1083,193 @@ pub fn packHint8B256GptqCpu(
     return out;
 }
 
+/// Packs an FP32 weight matrix `[rows, cols]` (`cols % 256 == 0`) into split canonical `hint8_pc`
+/// buffers (`dst_i8 [rows * cols]` + per-channel `dst_scales [rows]`) using a precomputed
+/// `Hint8GptqPlan`. Performs single-pass row rotation, aligned SIMD f64 error propagation, and
+/// zero-allocation row-parallel multithreading.
+pub fn packHint8PcGptqWithPlanSplitCpu(
+    allocator: std.mem.Allocator,
+    plan: *const Hint8GptqPlan,
+    weights_f32: []const f32,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+    dst_i8: []i8,
+    dst_scales: []f32,
+) (CoreError || std.mem.Allocator.Error)!void {
+    const w_elems = try hint8WeightBytes(rows, cols);
+    if (plan.cols != cols) return error.InvalidShape;
+    if (weights_f32.len != w_elems or dst_i8.len != w_elems or dst_scales.len != rows) {
+        return error.ElementCountMismatch;
+    }
+
+    const max_threads: usize = 16;
+    const cpu_count: usize = std.Thread.getCpuCount() catch 4;
+    const n_threads: usize = if (rows >= 32 and w_elems >= 65536)
+        @min(max_threads, @min(cpu_count, rows / 16))
+    else
+        1;
+
+    const rot_scratch = try allocator.alloc(f32, n_threads * cols);
+    defer allocator.free(rot_scratch);
+
+    const Worker = struct {
+        plan: *const Hint8GptqPlan,
+        weights_f32: []const f32,
+        dst_i8: []i8,
+        dst_scales: []f32,
+        rot_row: []f32,
+        cols: usize,
+        seed: u32,
+        r_start: usize,
+        r_end: usize,
+
+        fn run(ctx: @This()) void {
+            const B = HINT8_BLOCK_SIZE;
+            const block_h_elems = B * B;
+            const num_blocks = ctx.plan.num_blocks;
+            const Vec4 = @Vector(4, f64);
+            var w_buf: [B]f64 align(32) = undefined;
+
+            for (ctx.r_start..ctx.r_end) |r| {
+                const row_base = r * ctx.cols;
+                var amax: f32 = 0.0;
+                for (0..num_blocks) |g| {
+                    const col_base = g * B;
+                    const src_ptr: *const [B]f32 = ctx.weights_f32[row_base + col_base ..][0..B];
+                    const dst_rot: *[B]f32 = ctx.rot_row[col_base..][0..B];
+                    rotateHint8BlockForward(src_ptr, dst_rot, col_base, ctx.seed);
+                    for (dst_rot) |v| {
+                        const av = @abs(v);
+                        if (av > amax) amax = av;
+                    }
+                }
+
+                const positive = amax > 0.0 and std.math.isFinite(amax);
+                const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
+                const scale: f32 = if (positive) amax / 127.0 else 0.0;
+                const inv_scale: f32 = if (positive) 127.0 / safe_max else 0.0;
+                ctx.dst_scales[r] = scale;
+
+                if (!positive) {
+                    @memset(ctx.dst_i8[row_base .. row_base + ctx.cols], 0);
+                    continue;
+                }
+
+                const scale_f64: f64 = @as(f64, scale);
+                const inv_scale_f64: f64 = @as(f64, inv_scale);
+
+                for (0..num_blocks) |g| {
+                    const col_base = g * B;
+                    const dst_base = row_base + col_base;
+                    const rot_blk = ctx.rot_row[col_base..][0..B];
+
+                    if (!ctx.plan.use_gptq[g]) {
+                        for (0..B) |j| {
+                            ctx.dst_i8[dst_base + j] = roundToNearestEvenI8(rot_blk[j] * inv_scale);
+                        }
+                        continue;
+                    }
+
+                    for (0..B) |j| w_buf[j] = @as(f64, rot_blk[j]);
+                    const blk_coeff = ctx.plan.coeffs[g * block_h_elems .. (g + 1) * block_h_elems];
+
+                    for (0..B) |j| {
+                        const wj = w_buf[j];
+                        const q = roundToNearestEvenI8(@floatCast(wj * inv_scale_f64));
+                        ctx.dst_i8[dst_base + j] = q;
+                        const deq = @as(f64, @floatFromInt(q)) * scale_f64;
+                        const err = wj - deq;
+                        if (err == 0.0) continue;
+                        const crow = blk_coeff[j * B ..][0..B];
+                        const verr: Vec4 = @splat(err);
+                        var k: usize = (j + 1) & ~@as(usize, 3);
+                        while (k < B) : (k += 4) {
+                            const wv: Vec4 = w_buf[k..][0..4].*;
+                            const cv: Vec4 = crow[k..][0..4].*;
+                            w_buf[k..][0..4].* = wv - verr * cv;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (n_threads <= 1) {
+        Worker.run(.{
+            .plan = plan,
+            .weights_f32 = weights_f32,
+            .dst_i8 = dst_i8,
+            .dst_scales = dst_scales,
+            .rot_row = rot_scratch[0..cols],
+            .cols = cols,
+            .seed = seed,
+            .r_start = 0,
+            .r_end = rows,
+        });
+    } else {
+        var handles: [max_threads]?std.Thread = @splat(null);
+        const per = (rows + n_threads - 1) / n_threads;
+        for (0..n_threads) |t| {
+            const r0 = t * per;
+            if (r0 >= rows) break;
+            const r1 = @min(rows, r0 + per);
+            const ctx = Worker{
+                .plan = plan,
+                .weights_f32 = weights_f32,
+                .dst_i8 = dst_i8,
+                .dst_scales = dst_scales,
+                .rot_row = rot_scratch[t * cols .. (t + 1) * cols],
+                .cols = cols,
+                .seed = seed,
+                .r_start = r0,
+                .r_end = r1,
+            };
+            if (t + 1 == n_threads or r1 == rows) {
+                Worker.run(ctx);
+            } else {
+                handles[t] = std.Thread.spawn(.{}, Worker.run, .{ctx}) catch blk: {
+                    Worker.run(ctx);
+                    break :blk null;
+                };
+            }
+        }
+        for (handles) |h_opt| {
+            if (h_opt) |h| h.join();
+        }
+    }
+}
+
+/// Packs an FP32 weight matrix `[rows, cols]` (`cols % 256 == 0`) into canonical `hint8_pc` bytes
+/// using a precomputed `Hint8GptqPlan`.
+pub fn packHint8PcGptqWithPlanCpu(
+    allocator: std.mem.Allocator,
+    plan: *const Hint8GptqPlan,
+    weights_f32: []const f32,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+) (CoreError || std.mem.Allocator.Error)![]u8 {
+    const w_bytes = try hint8WeightBytes(rows, cols);
+    const s_bytes = try hint8PcScaleBytes(rows, cols);
+    const total_bytes = std.math.add(usize, w_bytes, s_bytes) catch return error.ByteSizeOverflow;
+    if (weights_f32.len != w_bytes) return error.ElementCountMismatch;
+
+    const out = try allocator.alloc(u8, total_bytes);
+    errdefer allocator.free(out);
+
+    const dst_i8: []i8 = @ptrCast(out[0..w_bytes]);
+    const scales_tmp = try allocator.alloc(f32, rows);
+    defer allocator.free(scales_tmp);
+
+    try packHint8PcGptqWithPlanSplitCpu(allocator, plan, weights_f32, rows, cols, seed, dst_i8, scales_tmp);
+    const dst_scales = out[w_bytes..total_bytes];
+    for (scales_tmp, 0..) |s, r| {
+        writeScaleLe(dst_scales, r, s);
+    }
+    return out;
+}
+
 /// Packs an FP32 weight matrix `[rows, cols]` (`cols % 256 == 0`) into canonical `hint8_pc` bytes
 /// using per-256-block Hessian-guided GPTQ rounding with a single per-row scale in the `H_256` basis.
 pub fn packHint8PcGptqCpu(
@@ -765,101 +1281,9 @@ pub fn packHint8PcGptqCpu(
     seed: u32,
     damp_ratio: f64,
 ) (CoreError || std.mem.Allocator.Error)![]u8 {
-    const w_bytes = try hint8WeightBytes(rows, cols);
-    const s_bytes = try hint8PcScaleBytes(rows, cols);
-    const total_bytes = std.math.add(usize, w_bytes, s_bytes) catch return error.ByteSizeOverflow;
-    if (weights_f32.len != w_bytes) return error.ElementCountMismatch;
-
-    const B = HINT8_BLOCK_SIZE;
-    const num_blocks = cols / B;
-    const block_h_elems = B * B;
-    const expected_h_elems = std.math.mul(usize, num_blocks, block_h_elems) catch return error.ShapeOverflow;
-    if (hessian_blocks_f64.len != expected_h_elems) return error.ElementCountMismatch;
-
-    const out = try allocator.alloc(u8, total_bytes);
-    errdefer allocator.free(out);
-
-    const h_sym = try allocator.alloc(f64, block_h_elems);
-    defer allocator.free(h_sym);
-    const v_mat = try allocator.alloc(f64, block_h_elems);
-    defer allocator.free(v_mat);
-    const v_t = try allocator.alloc(f64, block_h_elems);
-    defer allocator.free(v_t);
-    const coeff = try allocator.alloc(f64, block_h_elems);
-    defer allocator.free(coeff);
-    const row_scales = try allocator.alloc(f32, rows);
-    defer allocator.free(row_scales);
-    const row_inv_scales = try allocator.alloc(f32, rows);
-    defer allocator.free(row_inv_scales);
-
-    const dst_i8 = out[0..w_bytes];
-    const dst_scales = out[w_bytes..total_bytes];
-
-    var block_f32: [B]f32 = undefined;
-    var w_buf: [B]f64 = undefined;
-
-    for (0..rows) |r| {
-        const row_base = r * cols;
-        var amax: f32 = 0.0;
-        for (0..num_blocks) |g| {
-            const col_base = g * B;
-            const src_ptr: *const [B]f32 = weights_f32[row_base + col_base ..][0..B];
-            rotateHint8BlockForward(src_ptr, &block_f32, col_base, seed);
-            for (block_f32) |v| {
-                const av = @abs(v);
-                if (av > amax) amax = av;
-            }
-        }
-        const positive = amax > 0.0 and std.math.isFinite(amax);
-        const safe_max: f32 = @max(amax, HINT8_SCALE_FLOOR);
-        row_scales[r] = if (positive) amax / 127.0 else 0.0;
-        row_inv_scales[r] = if (positive) 127.0 / safe_max else 0.0;
-        writeScaleLe(dst_scales, r, row_scales[r]);
-    }
-
-    for (0..num_blocks) |g| {
-        const col_base = g * B;
-        const h_block = hessian_blocks_f64[g * block_h_elems .. (g + 1) * block_h_elems];
-        const use_gptq = computeGptqUpdateCoeffs(h_block, h_sym, v_mat, v_t, coeff, damp_ratio);
-
-        for (0..rows) |r| {
-            const row_base = r * cols;
-            const dst_base = row_base + col_base;
-            const scale = row_scales[r];
-            const inv_scale = row_inv_scales[r];
-            if (scale == 0.0) {
-                @memset(dst_i8[dst_base .. dst_base + B], 0);
-                continue;
-            }
-            const src_ptr: *const [B]f32 = weights_f32[row_base + col_base ..][0..B];
-            rotateHint8BlockForward(src_ptr, &block_f32, col_base, seed);
-
-            if (!use_gptq) {
-                for (0..B) |j| {
-                    const q = roundToNearestEvenI8(block_f32[j] * inv_scale);
-                    dst_i8[dst_base + j] = @bitCast(q);
-                }
-                continue;
-            }
-
-            for (0..B) |j| w_buf[j] = @as(f64, block_f32[j]);
-            const scale_f64: f64 = @as(f64, scale);
-            const inv_scale_f64: f64 = @as(f64, inv_scale);
-            for (0..B) |j| {
-                const wj = w_buf[j];
-                const q = roundToNearestEvenI8(@floatCast(wj * inv_scale_f64));
-                dst_i8[dst_base + j] = @bitCast(q);
-                const deq = @as(f64, @floatFromInt(q)) * scale_f64;
-                const err = wj - deq;
-                const crow = coeff[j * B ..][0..B];
-                for (j + 1..B) |k| {
-                    w_buf[k] -= err * crow[k];
-                }
-            }
-        }
-    }
-
-    return out;
+    var plan = try Hint8GptqPlan.init(allocator, hessian_blocks_f64, cols, damp_ratio);
+    defer plan.deinit(allocator);
+    return packHint8PcGptqWithPlanCpu(allocator, &plan, weights_f32, rows, cols, seed);
 }
 
 /// Unpacks canonical `hint8_b256` payload bytes back into an FP32 `[rows, cols]` matrix
@@ -936,6 +1360,43 @@ pub fn dequantHint8PcCpu(
             for (0..HINT8_BLOCK_SIZE) |j| {
                 const q: i8 = @bitCast(src_i8[src_base + j]);
                 block[j] = @as(f32, @floatFromInt(q)) * scale;
+            }
+            fwht256InPlace(&block);
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                const col_u32: u32 = @intCast(col_base + j);
+                out[src_base + j] = block[j] * hint8HadamardSign(col_u32, seed);
+            }
+        }
+    }
+
+    return out;
+}
+
+/// Unpacks split canonical `hint8_pc` buffers (`w_i8 [rows * cols]` + `scales [rows]`) into FP32.
+pub fn dequantHint8PcSplitCpu(
+    allocator: std.mem.Allocator,
+    w_i8: []const i8,
+    scales: []const f32,
+    rows: usize,
+    cols: usize,
+    seed: u32,
+) (CoreError || std.mem.Allocator.Error)![]f32 {
+    const w_elems = try hint8WeightBytes(rows, cols);
+    if (w_i8.len != w_elems or scales.len != rows) return error.ElementCountMismatch;
+
+    const out = try allocator.alloc(f32, w_elems);
+    errdefer allocator.free(out);
+
+    const num_blocks = cols / HINT8_BLOCK_SIZE;
+    var block: [HINT8_BLOCK_SIZE]f32 = undefined;
+    for (0..rows) |r| {
+        const row_base = r * cols;
+        const scale = scales[r];
+        for (0..num_blocks) |g| {
+            const col_base = g * HINT8_BLOCK_SIZE;
+            const src_base = row_base + col_base;
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                block[j] = @as(f32, @floatFromInt(w_i8[src_base + j])) * scale;
             }
             fwht256InPlace(&block);
             for (0..HINT8_BLOCK_SIZE) |j| {
