@@ -3100,6 +3100,10 @@ pub const Qwen4MetalSession = struct {
 
                 const gate_mode: u32 = if (cfg.output_gate_type == .sigmoid) 1 else 0;
                 const can_fuse_gdn_hd128 = (cfg.linear_key_head_dim == 128 and cfg.linear_value_head_dim == 128 and cfg.linear_conv_kernel_dim == 4);
+                const can_pair_gdn_fwht = can_fuse_gdn_hd128 and !use_f16_hyper and
+                    (cfg.linear_num_value_heads % 2) == 0 and
+                    ((cfg.linear_num_value_heads / cfg.linear_num_key_heads) % 2) == 0;
+                var gdn_prepared = false;
                 if (verify_mode == .ping_pong_m2) {
                     if (can_fuse_gdn_hd128) {
                         // Fused Conv1d(K=4)+SiLU + 2-Pass `S_cur` Ping-Pong GDN Step (kills 30 barriers + -120 MB DRAM!)
@@ -3223,6 +3227,29 @@ pub const Qwen4MetalSession = struct {
                             gate_mode,
                         );
                     }
+                } else if (seq_len == 1 and can_pair_gdn_fwht) {
+                    // Paired-Head M=1 Conv1d+Step+FWHT-256 -> `x_rot_buf` (kills 30 rotates + 30 barriers!)
+                    try self.qwen4_kernels.encodeGdnConvStepM1Hd128Fwht(
+                        enc,
+                        BufferSlice.whole(&self.gdn_qkv),
+                        BufferSlice.whole(&gw.conv1d_weight),
+                        BufferSlice.whole(gs.curConv()),
+                        BufferSlice.whole(gs.nextConv1()),
+                        BufferSlice.whole(&self.gdn_z),
+                        BufferSlice.whole(&self.gdn_a),
+                        BufferSlice.whole(&self.gdn_b),
+                        BufferSlice.whole(&gw.a_log),
+                        BufferSlice.whole(&gw.dt_bias),
+                        BufferSlice.whole(&gw.norm_weight),
+                        BufferSlice.whole(gs.curSsm()),
+                        BufferSlice.whole(&self.x_rot_buf),
+                        cfg.linear_num_key_heads,
+                        cfg.linear_num_value_heads,
+                        cfg.rms_norm_eps,
+                        gate_mode,
+                    );
+                    gs.conv_active = (gs.conv_active + 1) % 3;
+                    gdn_prepared = true;
                 } else if (seq_len == 1 and can_fuse_gdn_hd128) {
                     // Fused M=1 Conv1d(K=4)+SiLU + GDN Step (race-free curConv -> nextConv1, kills 30 barriers!)
                     try self.qwen4_kernels.encodeGdnConvStepM1Hd128(
@@ -3316,7 +3343,51 @@ pub const Qwen4MetalSession = struct {
                 }
                 enc.memoryBarrier();
 
-                try self.encodeOutProjAndHcInject(enc, BufferSlice.whole(&self.gdn_out), &gw.out_proj, seq_len, use_f16_hyper);
+                if (gdn_prepared) {
+                    if (seq_len == 1) {
+                        try self.qwen4_kernels.encodeH8MvHcInject(
+                            enc,
+                            BufferSlice.whole(&self.x_rot_buf),
+                            gw.out_proj.weightsSlice(),
+                            gw.out_proj.scalesSlice(),
+                            BufferSlice.whole(&self.hc_inject),
+                            BufferSlice.whole(&self.hyper_buf),
+                            gw.out_proj.rows_per_expert,
+                            gw.out_proj.cols,
+                            hc,
+                        );
+                        enc.memoryBarrier();
+                    } else if (!self.useW8A8Nax(seq_len)) {
+                        try self.qwen4_kernels.encodeH8SmallMHcInject(
+                            enc,
+                            BufferSlice.whole(&self.x_rot_buf),
+                            gw.out_proj.weightsSlice(),
+                            gw.out_proj.scalesSlice(),
+                            BufferSlice.whole(&self.hc_inject),
+                            BufferSlice.whole(&self.hyper_buf),
+                            seq_len,
+                            gw.out_proj.rows_per_expert,
+                            gw.out_proj.cols,
+                            hc,
+                        );
+                        enc.memoryBarrier();
+                    } else {
+                        try self.encodeHint8LinearPrepared(enc, &gw.out_proj, BufferSlice.whole(&self.sub_out), seq_len);
+                        enc.memoryBarrier();
+                        try self.qwen4_kernels.encodeHcInject(
+                            enc,
+                            BufferSlice.whole(&self.hyper_buf),
+                            BufferSlice.whole(&self.sub_out),
+                            BufferSlice.whole(&self.hc_inject),
+                            seq_len,
+                            d,
+                            hc,
+                        );
+                        enc.memoryBarrier();
+                    }
+                } else {
+                    try self.encodeOutProjAndHcInject(enc, BufferSlice.whole(&self.gdn_out), &gw.out_proj, seq_len, use_f16_hyper);
+                }
             },
             .full_attention => |*aw| {
                 const qs = &st.full_attention;
@@ -3694,6 +3765,42 @@ pub const Qwen4MetalSession = struct {
                         );
                     }
                     enc.memoryBarrier();
+                } else if (self.useW8A8Nax(seq_len) and (cfg.qDim() % HINT8_BLOCK_SIZE) == 0) {
+                    // Fused `attn_out * sigmoid(gate)` + FWHT-256 + i8 quant -> `x_i8_buf` / `x_scales_buf` (kills 10 barriers!)
+                    try self.qwen4_kernels.encodeAttnSigmoidGateFwhtI8(
+                        enc,
+                        BufferSlice.whole(&self.attn_out),
+                        BufferSlice.whole(&self.gate_buf),
+                        BufferSlice.whole(&self.x_i8_buf),
+                        BufferSlice.whole(&self.x_scales_buf),
+                        seq_len,
+                        cfg.qDim(),
+                    );
+                    enc.memoryBarrier();
+                    try self.encodeHint8LinearPrepared(enc, &aw.o_proj, BufferSlice.whole(&self.sub_out), seq_len);
+                    enc.memoryBarrier();
+                    if (use_f16_hyper) {
+                        try self.qwen4_kernels.encodeHcInjectF16(
+                            enc,
+                            BufferSlice.whole(&self.hyper_buf),
+                            BufferSlice.whole(&self.sub_out),
+                            BufferSlice.whole(&self.hc_inject),
+                            seq_len,
+                            d,
+                            hc,
+                        );
+                    } else {
+                        try self.qwen4_kernels.encodeHcInject(
+                            enc,
+                            BufferSlice.whole(&self.hyper_buf),
+                            BufferSlice.whole(&self.sub_out),
+                            BufferSlice.whole(&self.hc_inject),
+                            seq_len,
+                            d,
+                            hc,
+                        );
+                    }
+                    enc.memoryBarrier();
                 } else {
                     try self.qwen4_kernels.encodeAttnSigmoidGate(
                         enc,
@@ -3729,7 +3836,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 2: Overlap 1-TG TopK selection with 64-TG shared expert SwiGLU (uses all 39 idle cores!)
+            // Wave 2: 1-TG TopK selection
             try self.qwen4_kernels.encodeMoeRouterTopkOnly(
                 enc,
                 BufferSlice.whole(&self.moe_router_logits),
@@ -3740,22 +3847,11 @@ pub const Qwen4MetalSession = struct {
                 cfg.num_experts,
                 cfg.num_experts_per_tok,
             );
-            try self.int8_kernels.encodeGemvHint8PreRotatedSwiGlu(
-                enc,
-                BufferSlice.whole(&self.x_rot_buf),
-                mw.shared_gate_up_bank.sliceWeightSlice(0),
-                mw.shared_gate_up_bank.sliceScaleSlice(0),
-                mw.shared_gate_up_bank.sliceWeightSlice(1),
-                mw.shared_gate_up_bank.sliceScaleSlice(1),
-                BufferSlice.whole(&self.moe_sh_act),
-                1,
-                cfg.shared_expert_intermediate_size,
-                d,
-            );
             enc.memoryBarrier();
 
-            // Wave 3: Routed experts gate+up+SiLU (HINT8) || rotate shared expert activation concurrently!
-            try self.qwen4_kernels.encodeMoeGateUpSiluH8(
+            // Wave 3: Fused 2-row/SG Routed gate+up+SiLU+FWHT-256 || Fused Shared SwiGLU+FWHT-256!
+            // Eliminates 80 standalone `rotate_hint8_b256` dispatches + 40 Wave-4 barriers + DRAM round-trips!
+            try self.qwen4_kernels.encodeMoeGateUpSiluFwhtH8(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
                 BufferSlice.whole(&self.moe_topk_idx),
@@ -3763,35 +3859,28 @@ pub const Qwen4MetalSession = struct {
                 mw.experts_gate.scalesSlice(),
                 mw.experts_up.weightsSlice(),
                 mw.experts_up.scalesSlice(),
-                BufferSlice.whole(&self.moe_act),
+                BufferSlice.whole(&self.moe_act_rot),
                 1,
                 d,
                 cfg.moe_intermediate_size,
                 cfg.num_experts_per_tok,
                 cfg.num_experts,
             );
-            try self.int8_kernels.encodeRotateHint8B256(
+            try self.qwen4_kernels.encodeSharedSwiGluFwhtH8(
                 enc,
-                BufferSlice.whole(&self.moe_sh_act),
+                BufferSlice.whole(&self.x_rot_buf),
+                mw.shared_gate_up_bank.sliceWeightSlice(0),
+                mw.shared_gate_up_bank.sliceScaleSlice(0),
+                mw.shared_gate_up_bank.sliceWeightSlice(1),
+                mw.shared_gate_up_bank.sliceScaleSlice(1),
                 BufferSlice.whole(&self.moe_sh_act_rot),
                 1,
                 cfg.shared_expert_intermediate_size,
-                HINT8_SEED,
+                d,
             );
             enc.memoryBarrier();
 
-            // Wave 4: Rotate routed intermediate activations
-            try self.int8_kernels.encodeRotateHint8B256(
-                enc,
-                BufferSlice.whole(&self.moe_act),
-                BufferSlice.whole(&self.moe_act_rot),
-                cfg.num_experts_per_tok,
-                cfg.moe_intermediate_size,
-                HINT8_SEED,
-            );
-            enc.memoryBarrier();
-
-            // Wave 5: Fused HINT8 routed down + HINT8 shared down + HC inject
+            // Wave 4: Fused HINT8 routed down + HINT8 shared down + HC inject
             try self.qwen4_kernels.encodeMoeDownInjectH8(
                 enc,
                 BufferSlice.whole(&self.moe_act_rot),
@@ -3833,7 +3922,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 2: Overlap 1-TG parallel TopK+Dedup with specialized Small-M shared expert SwiGLU!
+            // Wave 2: 1-TG parallel TopK+Dedup || 64..128-TG Shared SwiGLU (100% 40-core saturated!)
             try self.qwen4_kernels.encodeMoeRouterTopkDedupSmallMOnly(
                 enc,
                 BufferSlice.whole(&self.moe_router_logits),
@@ -3860,7 +3949,7 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 3: Deduplicated HINT8 routed gate+up+SiLU || rotate shared expert activation concurrently!
+            // Wave 3: 64-TG/expert Deduplicated Routed gate+up+SiLU || FP16 FWHT-256 of shared activation
             try self.qwen4_kernels.encodeMoeGateUpSiluDedupH8(
                 enc,
                 BufferSlice.whole(&self.x_rot_buf),
@@ -3877,7 +3966,7 @@ pub const Qwen4MetalSession = struct {
                 cfg.num_experts_per_tok,
                 cfg.num_experts,
             );
-            try self.int8_kernels.encodeRotateHint8B256(
+            try self.qwen4_kernels.encodeRotateHint8B256F16(
                 enc,
                 BufferSlice.whole(&self.moe_sh_act),
                 BufferSlice.whole(&self.moe_sh_act_rot),
@@ -3887,8 +3976,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 4: Rotate routed intermediate activations
-            try self.int8_kernels.encodeRotateHint8B256(
+            // Wave 4: FP16 FWHT-256 of routed activations (1 SG per row x block = full 40-core spread!)
+            try self.qwen4_kernels.encodeRotateHint8B256F16(
                 enc,
                 BufferSlice.whole(&self.moe_act),
                 BufferSlice.whole(&self.moe_act_rot),
@@ -3898,7 +3987,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            try self.qwen4_kernels.encodeMoeDownInjectDedupH8(
+            // Wave 5: Zero-barrier HINT8 routed down + shared down + HC inject (half4 activation loads!)
+            try self.qwen4_kernels.encodeMoeDownInjectDedupH8F16(
                 enc,
                 BufferSlice.whole(&self.moe_act_rot),
                 BufferSlice.whole(&self.moe_exp_offsets),
