@@ -5319,6 +5319,55 @@ kernel void qwen4_gdn_rms_norm_gated_bf16(
     }
 }
 
+// Ultra-lean 16-TG M=1 Fused GDN RMSNorm (16-lane half-SIMD, dv=128) + Gate(z) + Signed FWHT-256 -> L2 `x_rot_out`!
+// Rotates ONCE per token (zero TG SRAM, zero TG barriers) so `h8_mv_hc_inject_f32` runs at 100% DRAM peak!
+// Grid: (num_v_heads / 2, 1, 1), TG: (32, 1, 1).
+kernel void qwen4_gdn_norm_gate_rotate_h8(
+    device const float* gdn_raw     [[buffer(0)]], // [num_v_heads * 128]
+    device const float* z_in        [[buffer(1)]], // [num_v_heads * 128]
+    device const float* norm_w      [[buffer(2)]], // [128]
+    device float* x_rot_out         [[buffer(3)]], // [num_v_heads * 128]
+    constant MvHcInjectGdnNormParams& p [[buffer(4)]],
+    uint tg_id                      [[threadgroup_position_in_grid]],
+    uint simd_lane                  [[thread_index_in_simdgroup]])
+{
+    if (tg_id >= p.num_blocks) return;
+    const uint base = tg_id * 256u + simd_lane * 8u;
+    const uint nw_off = (simd_lane & 15u) * 8u;
+
+    const float4 oa = *reinterpret_cast<device const float4*>(gdn_raw + base);
+    const float4 ob = *reinterpret_cast<device const float4*>(gdn_raw + base + 4u);
+    float ssq = dot(oa, oa) + dot(ob, ob);
+    ssq += simd_shuffle_xor(ssq, 1u);
+    ssq += simd_shuffle_xor(ssq, 2u);
+    ssq += simd_shuffle_xor(ssq, 4u);
+    ssq += simd_shuffle_xor(ssq, 8u);
+    const float inv_rms = rsqrt(ssq * (1.0f / 128.0f) + p.norm_eps);
+
+    const float4 nw0 = *reinterpret_cast<device const float4*>(norm_w + nw_off);
+    const float4 nw1 = *reinterpret_cast<device const float4*>(norm_w + nw_off + 4u);
+    const float4 za = *reinterpret_cast<device const float4*>(z_in + base);
+    const float4 zb = *reinterpret_cast<device const float4*>(z_in + base + 4u);
+    const float4 ga = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-za))) : (za / (1.0f + exp(-za)));
+    const float4 gb = (p.gate_mode != 0u) ? (1.0f / (1.0f + exp(-zb))) : (zb / (1.0f + exp(-zb)));
+    const float4 a4 = (oa * inv_rms * nw0) * ga;
+    const float4 b4 = (ob * inv_rms * nw1) * gb;
+
+    float v[8] = {
+        a4.x * hadamard_sign_f32(base + 0u, p.seed),
+        a4.y * hadamard_sign_f32(base + 1u, p.seed),
+        a4.z * hadamard_sign_f32(base + 2u, p.seed),
+        a4.w * hadamard_sign_f32(base + 3u, p.seed),
+        b4.x * hadamard_sign_f32(base + 4u, p.seed),
+        b4.y * hadamard_sign_f32(base + 5u, p.seed),
+        b4.z * hadamard_sign_f32(base + 6u, p.seed),
+        b4.w * hadamard_sign_f32(base + 7u, p.seed),
+    };
+    fwht256_in_register(v, simd_lane);
+    *reinterpret_cast<device float4*>(x_rot_out + base) = float4(v[0], v[1], v[2], v[3]);
+    *reinterpret_cast<device float4*>(x_rot_out + base + 4u) = float4(v[4], v[5], v[6], v[7]);
+}
+
 kernel void qwen4_attn_sigmoid_gate(
     device float* attn_out   [[buffer(0)]],
     device const float* gate [[buffer(1)]],

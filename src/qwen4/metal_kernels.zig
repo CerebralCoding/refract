@@ -458,6 +458,7 @@ pub const Qwen4KernelLib = struct {
     gdn_step_multi_pingpong: Pipeline,
     gdn_commit_replay: Pipeline,
     gdn_rms_norm_gated_bf16: Pipeline,
+    gdn_norm_gate_rotate_h8: Pipeline,
     attn_sigmoid_gate: Pipeline,
     attn_sigmoid_gate_rotate_h8: Pipeline,
     attn_sigmoid_gate_fwht_i8_pc: Pipeline,
@@ -671,6 +672,8 @@ pub const Qwen4KernelLib = struct {
         errdefer gdn_rep.deinit();
         var gdn_norm = try Pipeline.init(device, &library, "qwen4_gdn_rms_norm_gated_bf16");
         errdefer gdn_norm.deinit();
+        var gdn_norm_rot = try Pipeline.init(device, &library, "qwen4_gdn_norm_gate_rotate_h8");
+        errdefer gdn_norm_rot.deinit();
         var attn_sg = try Pipeline.init(device, &library, "qwen4_attn_sigmoid_gate");
         errdefer attn_sg.deinit();
         var attn_sgr = try Pipeline.init(device, &library, "qwen4_attn_sigmoid_gate_rotate_h8");
@@ -920,6 +923,7 @@ pub const Qwen4KernelLib = struct {
             .gdn_step_multi_pingpong = gdn_s_multi,
             .gdn_commit_replay = gdn_rep,
             .gdn_rms_norm_gated_bf16 = gdn_norm,
+            .gdn_norm_gate_rotate_h8 = gdn_norm_rot,
             .attn_sigmoid_gate = attn_sg,
             .attn_sigmoid_gate_rotate_h8 = attn_sgr,
             .attn_sigmoid_gate_fwht_i8_pc = attn_sgfi8_pc,
@@ -1081,6 +1085,7 @@ pub const Qwen4KernelLib = struct {
         self.attn_sigmoid_gate_fwht_i8_pc.deinit();
         self.attn_sigmoid_gate_rotate_h8.deinit();
         self.attn_sigmoid_gate.deinit();
+        self.gdn_norm_gate_rotate_h8.deinit();
         self.gdn_rms_norm_gated_bf16.deinit();
         self.gdn_commit_replay.deinit();
         self.gdn_step_multi_pingpong.deinit();
@@ -2971,6 +2976,35 @@ pub const Qwen4KernelLib = struct {
             .{ 32, 1, 1 },
             &.{ x.binding(0), z.binding(1), weight.binding(2) },
             &.{BytesBinding.fromValue(GdnGateNormParams, &params, 3)},
+        );
+    }
+
+    pub fn encodeGdnNormGateRotateH8(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        gdn_raw: BufferSlice,
+        z_in: BufferSlice,
+        norm_w: BufferSlice,
+        x_rot_out: BufferSlice,
+        val_dim: usize,
+        gate_mode: u32,
+        norm_eps: f32,
+    ) MetalError!void {
+        const num_blocks = val_dim / config_mod.HINT8_BLOCK_SIZE;
+        const params = MvHcInjectGdnNormParams{
+            .n = 0,
+            .k = @intCast(val_dim),
+            .num_blocks = @intCast(num_blocks),
+            .hc_count = 0,
+            .gate_mode = gate_mode,
+            .norm_eps = norm_eps,
+        };
+        try enc.dispatchThreadgroups(
+            &self.gdn_norm_gate_rotate_h8,
+            .{ @intCast(num_blocks), 1, 1 },
+            .{ 32, 1, 1 },
+            &.{ gdn_raw.binding(0), z_in.binding(1), norm_w.binding(2), x_rot_out.binding(3) },
+            &.{BytesBinding.fromValue(MvHcInjectGdnNormParams, &params, 4)},
         );
     }
 
@@ -5347,15 +5381,9 @@ pub const Qwen4KernelLib = struct {
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
         const gqa = n_heads / n_kv_heads;
-        const use_gqa8 = (gqa >= 8) and ((gqa % 8) == 0) and ((n_heads / 8) * num_splits * q_len >= 48);
-        const use_gqa4 = !use_gqa8 and (gqa >= 4) and ((gqa % 4) == 0) and ((n_heads / 4) * num_splits * q_len >= 32);
-        const pipe = if (use_gqa8)
-            &self.qsa_sdpa_splitk_gqa8_i8
-        else if (use_gqa4)
-            &self.qsa_sdpa_splitk_gqa4_i8
-        else
-            &self.qsa_sdpa_splitk_gqa2_i8;
-        const gx: u64 = @intCast(if (use_gqa8) n_heads / 8 else if (use_gqa4) n_heads / 4 else n_heads / 2);
+        const use_gqa4 = (gqa >= 4) and ((gqa % 4) == 0) and ((n_heads / 4) * num_splits * q_len >= 32);
+        const pipe = if (use_gqa4) &self.qsa_sdpa_splitk_gqa4_i8 else &self.qsa_sdpa_splitk_gqa2_i8;
+        const gx: u64 = @intCast(if (use_gqa4) n_heads / 4 else n_heads / 2);
         const dst_buf = if (num_splits == 1) out else partial_out;
         try enc.dispatchThreadgroups(
             pipe,
@@ -5463,15 +5491,9 @@ pub const Qwen4KernelLib = struct {
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
         };
         const gqa = n_heads / n_kv_heads;
-        const use_gqa8 = (gqa >= 8) and ((gqa % 8) == 0) and ((n_heads / 8) * num_splits * q_len >= 48);
-        const use_gqa4 = !use_gqa8 and (gqa >= 4) and ((gqa % 4) == 0) and ((n_heads / 4) * num_splits * q_len >= 32);
-        const pipe = if (use_gqa8)
-            &self.qsa_sdpa_dense_splitk_gqa8_i8
-        else if (use_gqa4)
-            &self.qsa_sdpa_dense_splitk_gqa4_i8
-        else
-            &self.qsa_sdpa_dense_splitk_gqa2_i8;
-        const gx: u64 = @intCast(if (use_gqa8) n_heads / 8 else if (use_gqa4) n_heads / 4 else n_heads / 2);
+        const use_gqa4 = (gqa >= 4) and ((gqa % 4) == 0) and ((n_heads / 4) * num_splits * q_len >= 32);
+        const pipe = if (use_gqa4) &self.qsa_sdpa_dense_splitk_gqa4_i8 else &self.qsa_sdpa_dense_splitk_gqa2_i8;
+        const gx: u64 = @intCast(if (use_gqa4) n_heads / 4 else n_heads / 2);
         const dst_buf = if (num_splits == 1) out else partial_out;
         try enc.dispatchThreadgroups(
             pipe,
