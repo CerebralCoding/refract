@@ -399,6 +399,8 @@ pub fn forward(
                         const layer_stride = max_elig * meta_size * kv_dim;
                         recall_k_buf = try allocator.alloc(f32, cfg.decLayersAt(0) * layer_stride);
                         recall_v_buf = try allocator.alloc(f32, cfg.decLayersAt(0) * layer_stride);
+                        @memset(recall_k_buf, 0.0);
+                        @memset(recall_v_buf, 0.0);
                         try ops.materializeContiguousRecallBlocksWithHalo(
                             allocator,
                             cfg,

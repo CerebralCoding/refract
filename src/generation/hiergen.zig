@@ -136,13 +136,14 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
         }
 
         const use_indexer = (num_levels == 1 and session.effective_sparse_recall_k > 0);
-        try prefill_mod.cachedEncoderStackForward(
+        try prefill_mod.cachedEncoderStackForwardWithGdn(
             allocator,
             cfg,
             weights_ref,
             0,
             encoder_w,
             &session.enc_kv[0],
+            &session.enc_gdn[0],
             agg,
             1,
             enc_vec,
@@ -189,13 +190,14 @@ fn rolloverChunkEager(session: *GenerationSession, phase: IngestPhase) Error!voi
             }
 
             const use_indexer = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0);
-            try prefill_mod.cachedEncoderStackForward(
+            try prefill_mod.cachedEncoderStackForwardWithGdn(
                 allocator,
                 cfg,
                 weights_ref,
                 lvl,
                 encoder_w,
                 &session.enc_kv[lvl],
+                &session.enc_gdn[lvl],
                 agg,
                 1,
                 enc_vec,
@@ -362,13 +364,14 @@ fn rolloverChunkMeta(session: *GenerationSession) Error!void {
         errdefer allocator.free(next_buf);
 
         const use_indexer = (lvl == num_levels - 1 and session.effective_sparse_recall_k > 0);
-        try prefill_mod.cachedEncoderStackForward(
+        try prefill_mod.cachedEncoderStackForwardWithGdn(
             allocator,
             cfg,
             weights_ref,
             lvl,
             encoder_w,
             &session.enc_kv[lvl],
+            &session.enc_gdn[lvl],
             agg,
             num_chunks,
             next_buf,

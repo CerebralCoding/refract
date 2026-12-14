@@ -201,13 +201,14 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
         session.counters.chunker_decode_invocations[0] += 1;
 
         const use_indexer = (session.effective_sparse_recall_k > 0);
-        try prefill_mod.cachedEncoderStackForward(
+        try prefill_mod.cachedEncoderStackForwardWithGdn(
             allocator,
             cfg,
             weights_ref,
             0,
             weights_ref.topEncoder(),
             &session.enc_kv[0],
+            &session.enc_gdn[0],
             agg,
             1,
             x_new_top,
@@ -281,13 +282,14 @@ pub fn rolloverChunkRecGen(session: *GenerationSession) Error!void {
     session.counters.chunker_decode_invocations[top_lvl] += 1;
 
     const use_indexer = (session.effective_sparse_recall_k > 0);
-    try prefill_mod.cachedEncoderStackForward(
+    try prefill_mod.cachedEncoderStackForwardWithGdn(
         allocator,
         cfg,
         weights_ref,
         top_lvl,
         weights_ref.topEncoder(),
         &session.enc_kv[top_lvl],
+        &session.enc_gdn[top_lvl],
         agg,
         1,
         x_new_top,

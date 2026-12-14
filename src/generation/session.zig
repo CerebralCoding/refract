@@ -127,19 +127,21 @@ pub const SessionConfig = struct {
 pub const SessionReleaseReport = struct {
     kv_bytes_released: u64 = 0,
     open_state_bytes_released: u64 = 0,
+    gdn_state_bytes_released: u64 = 0,
 
     pub fn totalBytesReleased(self: SessionReleaseReport) u64 {
-        return self.kv_bytes_released + self.open_state_bytes_released;
+        return self.kv_bytes_released + self.open_state_bytes_released + self.gdn_state_bytes_released;
     }
 };
 
 pub const ReleaseReport = struct {
     kv_bytes_released: u64 = 0,
     open_state_bytes_released: u64 = 0,
+    gdn_state_bytes_released: u64 = 0,
     weight_bytes_released: u64 = 0,
 
     pub fn totalBytesReleased(self: ReleaseReport) u64 {
-        return self.kv_bytes_released + self.open_state_bytes_released + self.weight_bytes_released;
+        return self.kv_bytes_released + self.open_state_bytes_released + self.gdn_state_bytes_released + self.weight_bytes_released;
     }
 };
 
@@ -165,6 +167,18 @@ fn chunkerWeightBytes(c: *const photon.ChunkerWeights) u64 {
     };
 }
 
+fn gdnWeightBytes(g: *const photon.weights.GdnLayerWeights) u64 {
+    return hostTensorBytes(&g.in_proj_qkv) +
+        hostTensorBytes(&g.in_proj_z) +
+        hostTensorBytes(&g.in_proj_b) +
+        hostTensorBytes(&g.in_proj_a) +
+        hostTensorBytes(&g.conv1d_weight) +
+        hostTensorBytes(&g.a_log) +
+        hostTensorBytes(&g.dt_bias) +
+        hostTensorBytes(&g.norm_weight) +
+        hostTensorBytes(&g.out_proj);
+}
+
 fn stackWeightBytes(s: *const photon.TransformerStackWeights) u64 {
     var total: u64 = hostTensorBytes(&s.final_norm);
     for (s.layers) |*layer| {
@@ -178,6 +192,7 @@ fn stackWeightBytes(s: *const photon.TransformerStackWeights) u64 {
         if (layer.v_bias) |*t| total += hostTensorBytes(t);
         if (layer.q_norm) |*t| total += hostTensorBytes(t);
         if (layer.k_norm) |*t| total += hostTensorBytes(t);
+        if (layer.gdn) |*g| total += gdnWeightBytes(g);
         total += hostTensorBytes(&layer.ffn_norm);
         total += hostTensorBytes(&layer.w_gate);
         total += hostTensorBytes(&layer.w_up);
@@ -710,10 +725,17 @@ pub const GenerationSession = struct {
     /// Persistent coarse encoder KV caches (`capacity = floor(max_context_tokens / C_{<=l})`).
     /// In `.rec_gen`, levels `0..L-2` are physically released post-prefill unless retained for multi-turn.
     enc_kv: []KvCache,
+    /// Persistent streaming GDN recurrent states for encoder stacks `enc[0..L-1]`.
+    /// In `.rec_gen`, levels `0..L-2` are physically released post-prefill alongside `enc_kv`.
+    enc_gdn: []photon.ops.StackGdnState,
     /// Strictly bounded chunk-local decoder KV caches (`R_1` prefix slots at `lvl == 0`, `R_l + C_l - 1` at `lvl >= 1`).
     dec_kv: []KvCache,
+    /// Chunk-local GDN recurrent states for higher decoders `dec[1..L-1]` (reset at every chunk boundary).
+    dec_gdn: []photon.ops.StackGdnState,
     /// Bounded `O(1)` persistent token KV ring buffer for `dec[1]` split-region SWA (`W + 1` slots).
     swa_kv: KvCache,
+    /// Continuous persistent token GDN recurrent state for `dec[1]` GDN layers (never reset at chunk boundaries).
+    swa_gdn: photon.ops.StackGdnState,
     /// Total number of tokens written into `swa_kv` (monotonic global token index `p` for next token).
     swa_tokens_written: usize,
     /// Active chunk index `k = floor(p / C_1)` whose ephemeral prefix `U_k` currently resides in `dec_kv[0]`.
@@ -773,6 +795,7 @@ pub const GenerationSession = struct {
     lower_encoders_released: bool,
     lower_encoder_kv_bytes_released: u64,
     lower_encoder_open_state_bytes_released: u64,
+    lower_encoder_gdn_bytes_released: u64,
 
     /// True once `prefill` has completed (valid `last_logits` ready).
     is_prefilled: bool,
@@ -842,6 +865,17 @@ pub const GenerationSession = struct {
             enc_init += 1;
         }
 
+        const enc_gdn = try allocator.alloc(photon.ops.StackGdnState, num_levels);
+        var enc_gdn_init: usize = 0;
+        errdefer {
+            for (enc_gdn[0..enc_gdn_init]) |*g| g.deinit();
+            allocator.free(enc_gdn);
+        }
+        for (0..num_levels) |lvl| {
+            enc_gdn[lvl] = try photon.ops.StackGdnState.init(allocator, cfg, cfg.encLayersAt(lvl), cfg.enc_gdn_mask[lvl]);
+            enc_gdn_init += 1;
+        }
+
         const dec_kv = try allocator.alloc(KvCache, num_levels);
         var dec_init: usize = 0;
         errdefer {
@@ -857,9 +891,24 @@ pub const GenerationSession = struct {
             dec_init += 1;
         }
 
+        const dec_gdn = try allocator.alloc(photon.ops.StackGdnState, num_levels);
+        var dec_gdn_init: usize = 0;
+        errdefer {
+            for (dec_gdn[0..dec_gdn_init]) |*g| g.deinit();
+            allocator.free(dec_gdn);
+        }
+        for (0..num_levels) |lvl| {
+            const mask: u64 = if (lvl == 0) 0 else cfg.dec_gdn_mask[lvl];
+            dec_gdn[lvl] = try photon.ops.StackGdnState.init(allocator, cfg, cfg.decLayersAt(lvl), mask);
+            dec_gdn_init += 1;
+        }
+
         const swa_ring_cap: usize = @as(usize, cfg.local_swa_window) + 1;
         var swa_kv = try KvCache.init(allocator, cfg.decLayersAt(0), cfg.n_kv_heads, cfg.head_dim, swa_ring_cap);
         errdefer swa_kv.deinit();
+
+        var swa_gdn = try photon.ops.StackGdnState.init(allocator, cfg, cfg.decLayersAt(0), cfg.dec_gdn_mask[0]);
+        errdefer swa_gdn.deinit();
 
         const recall_cap: usize = @as(usize, effective_recall_k) * meta_size;
         var recall_kv: ?KvCache = if (effective_recall_k > 0)
@@ -962,8 +1011,11 @@ pub const GenerationSession = struct {
             .counters = .{},
             .cum_strides = cum_strides,
             .enc_kv = enc_kv,
+            .enc_gdn = enc_gdn,
             .dec_kv = dec_kv,
+            .dec_gdn = dec_gdn,
             .swa_kv = swa_kv,
+            .swa_gdn = swa_gdn,
             .swa_tokens_written = 0,
             .active_dec0_chunk_idx = 0,
             .effective_sparse_recall_k = effective_recall_k,
@@ -990,6 +1042,7 @@ pub const GenerationSession = struct {
             .lower_encoders_released = false,
             .lower_encoder_kv_bytes_released = 0,
             .lower_encoder_open_state_bytes_released = 0,
+            .lower_encoder_gdn_bytes_released = 0,
             .is_prefilled = false,
             .cancelled = false,
         };
@@ -999,10 +1052,17 @@ pub const GenerationSession = struct {
         for (self.enc_kv) |*c| c.deinit();
         self.allocator.free(self.enc_kv);
 
+        for (self.enc_gdn) |*g| g.deinit();
+        self.allocator.free(self.enc_gdn);
+
         for (self.dec_kv) |*c| c.deinit();
         self.allocator.free(self.dec_kv);
 
+        for (self.dec_gdn) |*g| g.deinit();
+        self.allocator.free(self.dec_gdn);
+
         self.swa_kv.deinit();
+        self.swa_gdn.deinit();
         if (self.recall_kv) |*rkv| rkv.deinit();
         if (self.indexer_k.len > 0) self.allocator.free(self.indexer_k);
         self.history_tokens.deinit(self.allocator);
@@ -1041,6 +1101,8 @@ pub const GenerationSession = struct {
             for (0..num_levels - 1) |lvl| {
                 report.kv_bytes_released += self.enc_kv[lvl].allocatedBytes();
                 self.enc_kv[lvl].release();
+                report.gdn_state_bytes_released += self.enc_gdn[lvl].allocatedBytes();
+                self.enc_gdn[lvl].release();
             }
             for (1..num_levels) |lvl| {
                 if (self.open_enc_states[lvl].len > 0) {
@@ -1056,6 +1118,7 @@ pub const GenerationSession = struct {
         self.lower_encoders_released = true;
         self.lower_encoder_kv_bytes_released += report.kv_bytes_released;
         self.lower_encoder_open_state_bytes_released += report.open_state_bytes_released;
+        self.lower_encoder_gdn_bytes_released += report.gdn_state_bytes_released;
         return report;
     }
 
@@ -1071,6 +1134,7 @@ pub const GenerationSession = struct {
         return .{
             .kv_bytes_released = sess_rep.kv_bytes_released,
             .open_state_bytes_released = sess_rep.open_state_bytes_released,
+            .gdn_state_bytes_released = sess_rep.gdn_state_bytes_released,
             .weight_bytes_released = weight_bytes,
         };
     }
@@ -1087,14 +1151,24 @@ pub const GenerationSession = struct {
             try c.ensureAllocated();
             c.reset();
         }
+        for (self.enc_gdn) |*g| {
+            try g.ensureAllocated();
+            g.reset();
+        }
         for (self.dec_kv) |*c| {
             try c.ensureAllocated();
             c.reset();
+        }
+        for (self.dec_gdn) |*g| {
+            try g.ensureAllocated();
+            g.reset();
         }
         try self.swa_kv.ensureAllocated();
         if (self.swa_kv.k.len > 0) @memset(self.swa_kv.k, 0.0);
         if (self.swa_kv.v.len > 0) @memset(self.swa_kv.v, 0.0);
         self.swa_kv.len = 0;
+        try self.swa_gdn.ensureAllocated();
+        self.swa_gdn.reset();
         if (self.recall_kv) |*rkv| {
             try rkv.ensureAllocated();
             rkv.reset();
@@ -1142,6 +1216,7 @@ pub const GenerationSession = struct {
         self.lower_encoders_released = false;
         self.lower_encoder_kv_bytes_released = 0;
         self.lower_encoder_open_state_bytes_released = 0;
+        self.lower_encoder_gdn_bytes_released = 0;
 
         self.sampler.reset();
         self.penalty_state.clearRetainingCapacity();
@@ -1156,8 +1231,11 @@ pub const GenerationSession = struct {
         self.cancelled = true;
         self.is_prefilled = false;
         for (self.enc_kv) |*c| c.release();
+        for (self.enc_gdn) |*g| g.release();
         for (self.dec_kv) |*c| c.release();
+        for (self.dec_gdn) |*g| g.release();
         self.swa_kv.release();
+        self.swa_gdn.release();
         if (self.recall_kv) |*rkv| rkv.release();
         if (self.indexer_k.len > 0) {
             self.allocator.free(self.indexer_k);
@@ -1311,6 +1389,24 @@ pub const GenerationSession = struct {
         for (0..num_levels - 1) |lvl| {
             total += self.enc_kv[lvl].allocatedBytes();
         }
+        return total;
+    }
+
+    pub fn lowerEncoderAllocatedGdnStateBytes(self: *const GenerationSession) u64 {
+        const num_levels = self.modelConfig().num_levels;
+        if (num_levels <= 1) return 0;
+        var total: u64 = 0;
+        for (0..num_levels - 1) |lvl| {
+            total += self.enc_gdn[lvl].allocatedBytes();
+        }
+        return total;
+    }
+
+    pub fn totalAllocatedGdnStateBytes(self: *const GenerationSession) u64 {
+        var total: u64 = 0;
+        for (self.enc_gdn) |*g| total += g.allocatedBytes();
+        for (self.dec_gdn) |*g| total += g.allocatedBytes();
+        total += self.swa_gdn.allocatedBytes();
         return total;
     }
 };

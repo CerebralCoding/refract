@@ -165,6 +165,414 @@ pub fn applyRopeInPlace(
     }
 }
 
+/// Applies partial half-split RoPE to the leading `rotary_dim` elements (`0..rotary_dim`)
+/// of each head in `[seq_len, n_heads, head_dim]`, leaving `[rotary_dim..head_dim)` untouched.
+/// When `rotary_dim == 0` or `rotary_dim == head_dim`, delegates directly to `applyRopeScaledInPlace`
+/// for 100% bit-exact parity with homogeneous PHOTON models.
+pub fn applyPartialRopeScaledInPlace(
+    buf: []f32,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    pos_offset: usize,
+    rope_theta: f32,
+    scaling: config_mod.RopeScaling,
+) void {
+    const rdim = if (rotary_dim == 0) head_dim else rotary_dim;
+    if (rdim == head_dim) {
+        applyRopeScaledInPlace(buf, seq_len, n_heads, head_dim, pos_offset, rope_theta, scaling);
+        return;
+    }
+    std.debug.assert(rdim >= 2 and rdim < head_dim and (rdim % 2) == 0);
+    std.debug.assert(buf.len == seq_len * n_heads * head_dim);
+    if (seq_len == 0) return;
+
+    const half_rot = rdim / 2;
+    if (!scaling.isScaled()) {
+        const theta_f: f64 = @as(f64, rope_theta);
+        const rdim_f: f64 = @floatFromInt(rdim);
+        for (0..seq_len) |s| {
+            const pos_f: f64 = @floatFromInt(pos_offset + s);
+            for (0..n_heads) |h| {
+                const base = (s * n_heads + h) * head_dim;
+                for (0..half_rot) |i| {
+                    const exponent = (2.0 * @as(f64, @floatFromInt(i))) / rdim_f;
+                    const inv_freq = 1.0 / std.math.pow(f64, theta_f, exponent);
+                    const angle = pos_f * inv_freq;
+                    const cos_a = @cos(angle);
+                    const sin_a = @sin(angle);
+                    const x0: f64 = buf[base + i];
+                    const x1: f64 = buf[base + i + half_rot];
+                    buf[base + i] = @floatCast(x0 * cos_a - x1 * sin_a);
+                    buf[base + i + half_rot] = @floatCast(x1 * cos_a + x0 * sin_a);
+                }
+            }
+        }
+        return;
+    }
+
+    const attn_factor: f32 = if (scaling.kind == .yarn) scaling.attention_factor else 1.0;
+    for (0..seq_len) |s| {
+        const pos_f: f32 = @floatFromInt(pos_offset + s);
+        for (0..n_heads) |h| {
+            const base = (s * n_heads + h) * head_dim;
+            for (0..half_rot) |i| {
+                const inv_freq = ropeInvFreqAt(i, rdim, rope_theta, scaling);
+                const angle = pos_f * inv_freq;
+                const cos_a = @cos(angle) * attn_factor;
+                const sin_a = @sin(angle) * attn_factor;
+                const x0 = buf[base + i];
+                const x1 = buf[base + i + half_rot];
+                buf[base + i] = x0 * cos_a - x1 * sin_a;
+                buf[base + i + half_rot] = x0 * sin_a + x1 * cos_a;
+            }
+        }
+    }
+}
+
+/// Recurrent state for a single Gated DeltaNet (`linear_attention`) layer:
+/// causal depthwise conv1d shift register `[conv_dim, conv_k]` and SSM matrix `[H_v, d_k, d_v]`.
+pub const GdnLayerState = struct {
+    conv_state: []f32 = &.{},
+    ssm_state: []f32 = &.{},
+
+    pub fn init(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!GdnLayerState {
+        const conv_elems = std.math.mul(usize, cfg.gdnConvDim(), cfg.linear_conv_kernel_dim) catch return error.ShapeOverflow;
+        const ssm_hd = std.math.mul(usize, cfg.linear_key_head_dim, cfg.linear_value_head_dim) catch return error.ShapeOverflow;
+        const ssm_elems = std.math.mul(usize, cfg.linear_num_value_heads, ssm_hd) catch return error.ShapeOverflow;
+
+        const conv_state = try allocator.alloc(f32, conv_elems);
+        errdefer allocator.free(conv_state);
+        @memset(conv_state, 0.0);
+
+        const ssm_state = try allocator.alloc(f32, ssm_elems);
+        errdefer allocator.free(ssm_state);
+        @memset(ssm_state, 0.0);
+
+        return .{
+            .conv_state = conv_state,
+            .ssm_state = ssm_state,
+        };
+    }
+
+    pub fn deinit(self: *GdnLayerState, allocator: std.mem.Allocator) void {
+        if (self.conv_state.len > 0) {
+            allocator.free(self.conv_state);
+            self.conv_state = &.{};
+        }
+        if (self.ssm_state.len > 0) {
+            allocator.free(self.ssm_state);
+            self.ssm_state = &.{};
+        }
+    }
+
+    pub fn reset(self: *GdnLayerState) void {
+        if (self.conv_state.len > 0) @memset(self.conv_state, 0.0);
+        if (self.ssm_state.len > 0) @memset(self.ssm_state, 0.0);
+    }
+
+    pub fn allocatedBytes(self: *const GdnLayerState) u64 {
+        return @as(u64, @intCast(self.conv_state.len + self.ssm_state.len)) * @sizeOf(f32);
+    }
+};
+
+/// Per-stack container of recurrent `GdnLayerState` buffers (one slot per stack layer;
+/// non-GDN layers hold zero-length slices with 0 allocated bytes).
+pub const StackGdnState = struct {
+    allocator: std.mem.Allocator,
+    n_layers: usize,
+    gdn_mask: u64,
+    has_gdn_layers: bool,
+    conv_dim: usize,
+    conv_k: usize,
+    num_v_heads: usize,
+    key_head_dim: usize,
+    val_head_dim: usize,
+    layers: []GdnLayerState,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        cfg: *const PhotonConfig,
+        n_layers: usize,
+        gdn_mask: u64,
+    ) Error!StackGdnState {
+        var st = StackGdnState{
+            .allocator = allocator,
+            .n_layers = n_layers,
+            .gdn_mask = gdn_mask,
+            .has_gdn_layers = cfg.has_gdn_layers,
+            .conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0,
+            .conv_k = if (cfg.has_gdn_layers) cfg.linear_conv_kernel_dim else 0,
+            .num_v_heads = if (cfg.has_gdn_layers) cfg.linear_num_value_heads else 0,
+            .key_head_dim = if (cfg.has_gdn_layers) cfg.linear_key_head_dim else 0,
+            .val_head_dim = if (cfg.has_gdn_layers) cfg.linear_value_head_dim else 0,
+            .layers = &.{},
+        };
+        try st.ensureAllocated();
+        return st;
+    }
+
+    pub fn ensureAllocated(self: *StackGdnState) Error!void {
+        if (!self.has_gdn_layers or self.gdn_mask == 0 or self.n_layers == 0 or self.layers.len > 0) return;
+
+        const layers = try self.allocator.alloc(GdnLayerState, self.n_layers);
+        for (layers) |*l| l.* = .{};
+        errdefer {
+            for (layers) |*l| l.deinit(self.allocator);
+            self.allocator.free(layers);
+        }
+
+        const conv_elems = std.math.mul(usize, self.conv_dim, self.conv_k) catch return error.ShapeOverflow;
+        const ssm_hd = std.math.mul(usize, self.key_head_dim, self.val_head_dim) catch return error.ShapeOverflow;
+        const ssm_elems = std.math.mul(usize, self.num_v_heads, ssm_hd) catch return error.ShapeOverflow;
+
+        for (0..self.n_layers) |li| {
+            if (li < 64 and ((self.gdn_mask & (@as(u64, 1) << @intCast(li))) != 0)) {
+                const cs = try self.allocator.alloc(f32, conv_elems);
+                errdefer self.allocator.free(cs);
+                @memset(cs, 0.0);
+                const ss = try self.allocator.alloc(f32, ssm_elems);
+                @memset(ss, 0.0);
+                layers[li] = .{ .conv_state = cs, .ssm_state = ss };
+            }
+        }
+        self.layers = layers;
+    }
+
+    pub fn reset(self: *StackGdnState) void {
+        for (self.layers) |*l| l.reset();
+    }
+
+    pub fn release(self: *StackGdnState) void {
+        if (self.layers.len > 0) {
+            for (self.layers) |*l| l.deinit(self.allocator);
+            self.allocator.free(self.layers);
+            self.layers = &.{};
+        }
+    }
+
+    pub fn deinit(self: *StackGdnState) void {
+        self.release();
+    }
+
+    pub fn allocatedBytes(self: *const StackGdnState) u64 {
+        var total: u64 = 0;
+        for (self.layers) |*l| total += l.allocatedBytes();
+        return total;
+    }
+
+    pub fn layerState(self: *StackGdnState, layer_idx: usize) ?*GdnLayerState {
+        if (layer_idx >= self.layers.len) return null;
+        if (self.layers[layer_idx].conv_state.len == 0) return null;
+        return &self.layers[layer_idx];
+    }
+};
+
+fn siluF64(x: f64) f64 {
+    return x / (1.0 + @exp(-x));
+}
+
+/// Exact FP64-accumulated Gated DeltaNet (`linear_attention`) forward matching `src/qwen38/gdn_cpu.zig`.
+/// Advances `state` causally over `seq_len` pre-RMSNorm rows `[seq_len, d_model]` and writes `[seq_len, d_model]`.
+pub fn gdnLayerForwardSequence(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    gdn: *const weights_mod.GdnLayerWeights,
+    state: *GdnLayerState,
+    normed_in: []const f32,
+    seq_len: usize,
+    out: []f32,
+) Error!void {
+    const d = cfg.d_model;
+    std.debug.assert(normed_in.len == seq_len * d and out.len == seq_len * d);
+    if (seq_len == 0) return;
+
+    const conv_dim = cfg.gdnConvDim();
+    const key_dim = cfg.gdnKeyDim();
+    const val_dim = cfg.gdnValueDim();
+    const hk_count = cfg.linear_num_key_heads;
+    const hv_count = cfg.linear_num_value_heads;
+    const d_k = cfg.linear_key_head_dim;
+    const d_v = cfg.linear_value_head_dim;
+    const ck = cfg.linear_conv_kernel_dim;
+    const gva_ratio = hv_count / hk_count;
+
+    const w_qkv = try gdn.in_proj_qkv.asSliceConst(f32);
+    const w_z = try gdn.in_proj_z.asSliceConst(f32);
+    const w_b = try gdn.in_proj_b.asSliceConst(f32);
+    const w_a = try gdn.in_proj_a.asSliceConst(f32);
+    const w_conv = try gdn.conv1d_weight.asSliceConst(f32);
+    const a_log = try gdn.a_log.asSliceConst(f32);
+    const dt_bias = try gdn.dt_bias.asSliceConst(f32);
+    const norm_weight = try gdn.norm_weight.asSliceConst(f32);
+    const w_out = try gdn.out_proj.asSliceConst(f32);
+
+    const qkv_buf = try allocator.alloc(f32, conv_dim);
+    defer allocator.free(qkv_buf);
+    const qkv_conv_buf = try allocator.alloc(f32, conv_dim);
+    defer allocator.free(qkv_conv_buf);
+    const z_buf = try allocator.alloc(f32, val_dim);
+    defer allocator.free(z_buf);
+    const a_buf = try allocator.alloc(f32, hv_count);
+    defer allocator.free(a_buf);
+    const b_buf = try allocator.alloc(f32, hv_count);
+    defer allocator.free(b_buf);
+    const gdn_out = try allocator.alloc(f32, val_dim);
+    defer allocator.free(gdn_out);
+
+    const q_scale: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(d_k)));
+    const eps_f64: f64 = 1e-6;
+    const norm_eps_f64: f64 = @as(f64, cfg.norm_eps);
+    const hist_len = ck - 1;
+
+    var q_normed_head: [256]f64 = undefined;
+    var k_normed_head: [256]f64 = undefined;
+    var o_head: [256]f64 = undefined;
+
+    for (0..seq_len) |t| {
+        const x_t = normed_in[t * d .. (t + 1) * d];
+        const out_t = out[t * d .. (t + 1) * d];
+
+        linear(x_t, w_qkv, null, 1, d, conv_dim, qkv_buf);
+        linear(x_t, w_z, null, 1, d, val_dim, z_buf);
+        linear(x_t, w_a, null, 1, d, hv_count, a_buf);
+        linear(x_t, w_b, null, 1, d, hv_count, b_buf);
+
+        for (0..conv_dim) |c| {
+            const base = c * ck;
+            var acc: f64 = 0.0;
+            for (0..hist_len) |j| {
+                acc += @as(f64, w_conv[base + j]) * @as(f64, state.conv_state[base + j]);
+            }
+            const x_cur = qkv_buf[c];
+            acc += @as(f64, w_conv[base + hist_len]) * @as(f64, x_cur);
+            qkv_conv_buf[c] = @floatCast(siluF64(acc));
+
+            if (hist_len > 0) {
+                for (0..hist_len - 1) |j| {
+                    state.conv_state[base + j] = state.conv_state[base + j + 1];
+                }
+                state.conv_state[base + hist_len - 1] = x_cur;
+            }
+        }
+
+        for (0..hv_count) |hv| {
+            const hk = hv / gva_ratio;
+            const q_raw = qkv_conv_buf[hk * d_k ..][0..d_k];
+            const k_raw = qkv_conv_buf[key_dim + hk * d_k ..][0..d_k];
+            const v_raw = qkv_conv_buf[2 * key_dim + hv * d_v ..][0..d_v];
+            const z_raw = z_buf[hv * d_v ..][0..d_v];
+            const S_h = state.ssm_state[hv * d_k * d_v ..][0 .. d_k * d_v];
+
+            var q_sq: f64 = 0.0;
+            var k_sq: f64 = 0.0;
+            for (0..d_k) |i| {
+                const qv: f64 = q_raw[i];
+                const kv: f64 = k_raw[i];
+                q_sq += qv * qv;
+                k_sq += kv * kv;
+            }
+            const inv_q = q_scale / @sqrt(q_sq + eps_f64);
+            const inv_k = 1.0 / @sqrt(k_sq + eps_f64);
+            for (0..d_k) |i| {
+                q_normed_head[i] = @as(f64, q_raw[i]) * inv_q;
+                k_normed_head[i] = @as(f64, k_raw[i]) * inv_k;
+            }
+
+            const beta: f64 = 1.0 / (1.0 + @exp(-@as(f64, b_buf[hv])));
+            const x_a: f64 = @as(f64, a_buf[hv]) + @as(f64, dt_bias[hv]);
+            const sp: f64 = if (x_a > 20.0) x_a else std.math.log1p(@exp(x_a));
+            const g: f64 = -@exp(@as(f64, a_log[hv])) * sp;
+            const decay: f64 = @exp(g);
+
+            var o_sq: f64 = 0.0;
+            for (0..d_v) |j| {
+                var kv_mem: f64 = 0.0;
+                for (0..d_k) |i| {
+                    kv_mem += (@as(f64, S_h[i * d_v + j]) * decay) * k_normed_head[i];
+                }
+                const delta_j = (@as(f64, v_raw[j]) - kv_mem) * beta;
+
+                var o_j: f64 = 0.0;
+                for (0..d_k) |i| {
+                    const s_new = @as(f64, S_h[i * d_v + j]) * decay + k_normed_head[i] * delta_j;
+                    S_h[i * d_v + j] = @floatCast(s_new);
+                    o_j += s_new * q_normed_head[i];
+                }
+                o_head[j] = o_j;
+                o_sq += o_j * o_j;
+            }
+
+            const inv_rms = 1.0 / @sqrt(o_sq / @as(f64, @floatFromInt(d_v)) + norm_eps_f64);
+            const out_h = gdn_out[hv * d_v ..][0..d_v];
+            for (0..d_v) |j| {
+                const normed_o = o_head[j] * inv_rms * @as(f64, norm_weight[j]);
+                out_h[j] = @floatCast(normed_o * siluF64(@as(f64, z_raw[j])));
+            }
+        }
+
+        linear(gdn_out, w_out, null, 1, val_dim, d, out_t);
+    }
+}
+
+/// Stateless GDN forward starting from a fresh zeroed `GdnLayerState`.
+pub fn gdnLayerForwardStateless(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    gdn: *const weights_mod.GdnLayerWeights,
+    normed_in: []const f32,
+    seq_len: usize,
+    out: []f32,
+) Error!void {
+    if (seq_len == 0) return;
+    var tmp_state = try GdnLayerState.init(allocator, cfg);
+    defer tmp_state.deinit(allocator);
+    try gdnLayerForwardSequence(allocator, cfg, gdn, &tmp_state, normed_in, seq_len, out);
+}
+
+/// Projects Q (and optional interleaved per-head output gate when `has_attn_output_gate`).
+pub fn projectQWithOptionalGate(
+    allocator: std.mem.Allocator,
+    x: []const f32,
+    w_q: []const f32,
+    q_bias: ?[]const f32,
+    rows: usize,
+    d_model: usize,
+    n_heads: usize,
+    head_dim: usize,
+    has_attn_output_gate: bool,
+    q_out: []f32,
+    gate_out: ?[]f32,
+) Error!void {
+    const q_dim = n_heads * head_dim;
+    if (!has_attn_output_gate) {
+        linear(x, w_q, q_bias, rows, d_model, q_dim, q_out);
+        return;
+    }
+    const q_gate = try allocator.alloc(f32, rows * 2 * q_dim);
+    defer allocator.free(q_gate);
+    linear(x, w_q, q_bias, rows, d_model, 2 * q_dim, q_gate);
+    const g_dst = gate_out.?;
+    for (0..rows) |r| {
+        for (0..n_heads) |h| {
+            const src = q_gate[(r * n_heads + h) * 2 * head_dim ..];
+            const dst_off = (r * n_heads + h) * head_dim;
+            @memcpy(q_out[dst_off .. dst_off + head_dim], src[0..head_dim]);
+            @memcpy(g_dst[dst_off .. dst_off + head_dim], src[head_dim .. 2 * head_dim]);
+        }
+    }
+}
+
+/// Multiplies attention context output in-place by `sigmoid(gate)` (FP64 accumulation).
+pub fn applyOutputSigmoidGateInPlace(ctx_buf: []f32, gate_buf: []const f32) void {
+    std.debug.assert(ctx_buf.len == gate_buf.len);
+    for (0..ctx_buf.len) |i| {
+        const sig: f64 = 1.0 / (1.0 + @exp(-@as(f64, gate_buf[i])));
+        ctx_buf[i] = @floatCast(@as(f64, ctx_buf[i]) * sig);
+    }
+}
+
 /// Deterministic FP32 linear projection: `out = x @ weight^T + bias`
 /// `x`: `[rows, in_dim]`, `weight`: `[out_dim, in_dim]`, `bias`: optional `[out_dim]`, `out`: `[rows, out_dim]`.
 pub fn linear(
@@ -392,6 +800,8 @@ pub const AttentionExtras = struct {
     norm_eps: f32 = 1e-5,
     use_rope: bool = true,
     rope_scaling: config_mod.RopeScaling = .{},
+    has_attn_output_gate: bool = false,
+    rotary_dim: usize = 0,
 };
 
 /// Applies per-head RMSNorm in-place on `[rows, n_heads, head_dim]` with weight `[head_dim]`.
@@ -475,6 +885,11 @@ pub fn causalAttentionEx(
 
     const q_buf = try allocator.alloc(f32, seq_len * q_dim);
     defer allocator.free(q_buf);
+    const gate_buf: []f32 = if (extras.has_attn_output_gate)
+        try allocator.alloc(f32, seq_len * q_dim)
+    else
+        &.{};
+    defer if (extras.has_attn_output_gate) allocator.free(gate_buf);
     const k_buf = try allocator.alloc(f32, seq_len * kv_dim);
     defer allocator.free(k_buf);
     const v_buf = try allocator.alloc(f32, seq_len * kv_dim);
@@ -484,7 +899,19 @@ pub fn causalAttentionEx(
     const scores = try allocator.alloc(f32, seq_len);
     defer allocator.free(scores);
 
-    linear(x, w_q, extras.q_bias, seq_len, d_model, q_dim, q_buf);
+    try projectQWithOptionalGate(
+        allocator,
+        x,
+        w_q,
+        extras.q_bias,
+        seq_len,
+        d_model,
+        n_heads,
+        head_dim,
+        extras.has_attn_output_gate,
+        q_buf,
+        if (extras.has_attn_output_gate) gate_buf else null,
+    );
     linear(x, w_k, extras.k_bias, seq_len, d_model, kv_dim, k_buf);
     linear(x, w_v, extras.v_bias, seq_len, d_model, kv_dim, v_buf);
 
@@ -492,8 +919,8 @@ pub fn causalAttentionEx(
     if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_buf, kn, extras.norm_eps, seq_len, n_kv_heads, head_dim);
 
     if (extras.use_rope) {
-        applyRopeScaledInPlace(q_buf, seq_len, n_heads, head_dim, pos_offset, rope_theta, extras.rope_scaling);
-        applyRopeScaledInPlace(k_buf, seq_len, n_kv_heads, head_dim, pos_offset, rope_theta, extras.rope_scaling);
+        applyPartialRopeScaledInPlace(q_buf, seq_len, n_heads, head_dim, extras.rotary_dim, pos_offset, rope_theta, extras.rope_scaling);
+        applyPartialRopeScaledInPlace(k_buf, seq_len, n_kv_heads, head_dim, extras.rotary_dim, pos_offset, rope_theta, extras.rope_scaling);
     }
 
     for (0..seq_len) |q_pos| {
@@ -532,6 +959,10 @@ pub fn causalAttentionEx(
                 }
             }
         }
+    }
+
+    if (extras.has_attn_output_gate) {
+        applyOutputSigmoidGateInPlace(ctx_buf, gate_buf);
     }
 
     linear(ctx_buf, w_o, null, seq_len, q_dim, d_model, out);
@@ -579,41 +1010,48 @@ pub fn transformerStackForwardWithRope(
 
     for (stack.layers, 0..) |*layer, li| {
         const attn_norm = try layer.attn_norm.asSliceConst(f32);
-        const w_q = try layer.w_q.asSliceConst(f32);
-        const w_k = try layer.w_k.asSliceConst(f32);
-        const w_v = try layer.w_v.asSliceConst(f32);
-        const w_o = try layer.w_o.asSliceConst(f32);
-        const use_rope = if (li < 64) ((nope_mask & (@as(u64, 1) << @intCast(li))) == 0) else true;
-
-        const extras = AttentionExtras{
-            .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
-            .k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null,
-            .v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null,
-            .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
-            .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
-            .norm_eps = cfg.norm_eps,
-            .use_rope = use_rope,
-            .rope_scaling = rope_scaling,
-        };
-
         rmsNormRows(h, attn_norm, cfg.norm_eps, seq_len, d, normed);
-        try causalAttentionEx(
-            allocator,
-            normed,
-            w_q,
-            w_k,
-            w_v,
-            w_o,
-            extras,
-            seq_len,
-            d,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            pos_offset,
-            cfg.rope_theta,
-            sub_out,
-        );
+
+        if (layer.layer_kind == .linear_attention) {
+            try gdnLayerForwardStateless(allocator, cfg, &layer.gdn.?, normed, seq_len, sub_out);
+        } else {
+            const w_q = try layer.w_q.asSliceConst(f32);
+            const w_k = try layer.w_k.asSliceConst(f32);
+            const w_v = try layer.w_v.asSliceConst(f32);
+            const w_o = try layer.w_o.asSliceConst(f32);
+            const use_rope = if (li < 64) ((nope_mask & (@as(u64, 1) << @intCast(li))) == 0) else true;
+
+            const extras = AttentionExtras{
+                .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
+                .k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null,
+                .v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null,
+                .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
+                .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
+                .norm_eps = cfg.norm_eps,
+                .use_rope = use_rope,
+                .rope_scaling = rope_scaling,
+                .has_attn_output_gate = cfg.has_attn_output_gate,
+                .rotary_dim = cfg.rotaryDim(),
+            };
+
+            try causalAttentionEx(
+                allocator,
+                normed,
+                w_q,
+                w_k,
+                w_v,
+                w_o,
+                extras,
+                seq_len,
+                d,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                pos_offset,
+                cfg.rope_theta,
+                sub_out,
+            );
+        }
         for (0..seq_len * d) |i| {
             h[i] += sub_out[i];
         }
@@ -642,6 +1080,7 @@ pub const SwaKvCapture = struct {
     swa_ring_k: ?[]f32 = null,
     swa_ring_v: ?[]f32 = null,
     swa_ring_stride: usize = 0,
+    swa_gdn_capture: ?*StackGdnState = null,
 };
 
 /// Materialized per-block recall K/V context for 3-region `dec[1]` split-attention (ADR-0006).
@@ -711,6 +1150,14 @@ pub fn materializeRecallBlocksKvTail(
 ) Error!void {
     if (n_blocks == 0 or keep_tail == 0) return;
     std.debug.assert(keep_tail <= span_len);
+
+    // Find the last full-attention layer in `dec[1]`; if none exist (all-GDN), no recall K/V is needed.
+    var last_full_layer: ?usize = null;
+    for (dec0_stack.layers, 0..) |*layer, li| {
+        if (layer.layer_kind == .full_attention) last_full_layer = li;
+    }
+    const stop_layer = last_full_layer orelse return;
+
     const d = cfg.d_model;
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
     const q_dim = cfg.n_heads * cfg.head_dim;
@@ -718,6 +1165,7 @@ pub fn materializeRecallBlocksKvTail(
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
     const total_rows = n_blocks * span_len;
     const tail_start = span_len - keep_tail;
+    const rdim = cfg.rotaryDim();
 
     std.debug.assert(span_embs.len == total_rows * d);
     std.debug.assert(span_rope_starts.len == n_blocks);
@@ -732,9 +1180,14 @@ pub fn materializeRecallBlocksKvTail(
     const v_buf = try allocator.alloc(f32, total_rows * kv_dim);
     defer allocator.free(v_buf);
 
-    const need_mid = dec0_stack.layers.len > 1;
+    const need_mid = stop_layer > 0;
     const q_buf: []f32 = if (need_mid) try allocator.alloc(f32, total_rows * q_dim) else &.{};
     defer if (need_mid) allocator.free(q_buf);
+    const gate_buf: []f32 = if (need_mid and cfg.has_attn_output_gate)
+        try allocator.alloc(f32, total_rows * q_dim)
+    else
+        &.{};
+    defer if (need_mid and cfg.has_attn_output_gate) allocator.free(gate_buf);
     const ctx_buf: []f32 = if (need_mid) try allocator.alloc(f32, total_rows * q_dim) else &.{};
     defer if (need_mid) allocator.free(ctx_buf);
     const sub_out: []f32 = if (need_mid) try allocator.alloc(f32, total_rows * d) else &.{};
@@ -744,17 +1197,37 @@ pub fn materializeRecallBlocksKvTail(
 
     @memcpy(h, span_embs);
 
-    for (dec0_stack.layers, 0..) |*layer, li| {
+    for (dec0_stack.layers[0 .. stop_layer + 1], 0..) |*layer, li| {
         const attn_norm = try layer.attn_norm.asSliceConst(f32);
+        rmsNormRows(h, attn_norm, cfg.norm_eps, total_rows, d, normed);
+
+        if (layer.layer_kind == .linear_attention) {
+            const gdn_w = &layer.gdn.?;
+            for (0..n_blocks) |bi| {
+                const off = bi * span_len * d;
+                try gdnLayerForwardStateless(allocator, cfg, gdn_w, normed[off .. off + span_len * d], span_len, sub_out[off .. off + span_len * d]);
+            }
+            for (0..total_rows * d) |i| h[i] += sub_out[i];
+
+            const ffn_norm = try layer.ffn_norm.asSliceConst(f32);
+            const w_gate = try layer.w_gate.asSliceConst(f32);
+            const w_up = try layer.w_up.asSliceConst(f32);
+            const w_down = try layer.w_down.asSliceConst(f32);
+
+            rmsNormRows(h, ffn_norm, cfg.norm_eps, total_rows, d, normed);
+            try swigluFfn(allocator, normed, w_gate, w_up, w_down, total_rows, d, cfg.d_ff, sub_out);
+            for (0..total_rows * d) |i| h[i] += sub_out[i];
+            continue;
+        }
+
         const w_k = try layer.w_k.asSliceConst(f32);
         const w_v = try layer.w_v.asSliceConst(f32);
-        const is_last = (li + 1 == dec0_stack.layers.len);
+        const is_last = (li == stop_layer);
 
         const k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null;
         const v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null;
         const k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null;
 
-        rmsNormRows(h, attn_norm, cfg.norm_eps, total_rows, d, normed);
         linear(normed, w_k, k_bias, total_rows, d, kv_dim, k_buf);
         linear(normed, w_v, v_bias, total_rows, d, kv_dim, v_buf);
         if (k_norm) |kn| applyPerHeadRmsNormInPlace(k_buf, kn, cfg.norm_eps, total_rows, cfg.n_kv_heads, cfg.head_dim);
@@ -763,7 +1236,7 @@ pub fn materializeRecallBlocksKvTail(
         if (use_rope) {
             for (0..n_blocks) |bi| {
                 const kv_off = bi * span_len * kv_dim;
-                applyRopeInPlace(k_buf[kv_off .. kv_off + span_len * kv_dim], span_len, cfg.n_kv_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
+                applyPartialRopeScaledInPlace(k_buf[kv_off .. kv_off + span_len * kv_dim], span_len, cfg.n_kv_heads, cfg.head_dim, rdim, span_rope_starts[bi], cfg.rope_theta, .{});
             }
         }
 
@@ -781,12 +1254,24 @@ pub fn materializeRecallBlocksKvTail(
         const w_o = try layer.w_o.asSliceConst(f32);
         const q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null;
         const q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null;
-        linear(normed, w_q, q_bias, total_rows, d, q_dim, q_buf);
+        try projectQWithOptionalGate(
+            allocator,
+            normed,
+            w_q,
+            q_bias,
+            total_rows,
+            d,
+            cfg.n_heads,
+            cfg.head_dim,
+            cfg.has_attn_output_gate,
+            q_buf,
+            if (cfg.has_attn_output_gate) gate_buf else null,
+        );
         if (q_norm) |qn| applyPerHeadRmsNormInPlace(q_buf, qn, cfg.norm_eps, total_rows, cfg.n_heads, cfg.head_dim);
         if (use_rope) {
             for (0..n_blocks) |bi| {
                 const q_off = bi * span_len * q_dim;
-                applyRopeInPlace(q_buf[q_off .. q_off + span_len * q_dim], span_len, cfg.n_heads, cfg.head_dim, span_rope_starts[bi], cfg.rope_theta);
+                applyPartialRopeScaledInPlace(q_buf[q_off .. q_off + span_len * q_dim], span_len, cfg.n_heads, cfg.head_dim, rdim, span_rope_starts[bi], cfg.rope_theta, .{});
             }
         }
 
@@ -826,6 +1311,10 @@ pub fn materializeRecallBlocksKvTail(
                     }
                 }
             }
+        }
+
+        if (cfg.has_attn_output_gate) {
+            applyOutputSigmoidGateInPlace(ctx_buf, gate_buf);
         }
 
         linear(ctx_buf, w_o, null, total_rows, q_dim, d, sub_out);
@@ -1049,6 +1538,11 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
 
     const q_pref = try allocator.alloc(f32, total_pref_rows * q_dim);
     defer allocator.free(q_pref);
+    const gate_pref: []f32 = if (extras.has_attn_output_gate)
+        try allocator.alloc(f32, total_pref_rows * q_dim)
+    else
+        &.{};
+    defer if (extras.has_attn_output_gate) allocator.free(gate_pref);
     const k_pref = try allocator.alloc(f32, total_pref_rows * kv_dim);
     defer allocator.free(k_pref);
     const v_pref = try allocator.alloc(f32, total_pref_rows * kv_dim);
@@ -1056,7 +1550,19 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
     const ctx_pref = try allocator.alloc(f32, total_pref_rows * q_dim);
     defer allocator.free(ctx_pref);
 
-    linear(norm_pref, w_q, extras.q_bias, total_pref_rows, d_model, q_dim, q_pref);
+    try projectQWithOptionalGate(
+        allocator,
+        norm_pref,
+        w_q,
+        extras.q_bias,
+        total_pref_rows,
+        d_model,
+        n_heads,
+        head_dim,
+        extras.has_attn_output_gate,
+        q_pref,
+        if (extras.has_attn_output_gate) gate_pref else null,
+    );
     linear(norm_pref, w_k, extras.k_bias, total_pref_rows, d_model, kv_dim, k_pref);
     linear(norm_pref, w_v, extras.v_bias, total_pref_rows, d_model, kv_dim, v_pref);
 
@@ -1067,13 +1573,18 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
         for (0..num_chunks) |k| {
             const q_off = k * r_1 * q_dim;
             const kv_off = k * r_1 * kv_dim;
-            applyRopeInPlace(q_pref[q_off .. q_off + r_1 * q_dim], r_1, n_heads, head_dim, k * c_1, rope_theta);
-            applyRopeInPlace(k_pref[kv_off .. kv_off + r_1 * kv_dim], r_1, n_kv_heads, head_dim, k * c_1, rope_theta);
+            applyPartialRopeScaledInPlace(q_pref[q_off .. q_off + r_1 * q_dim], r_1, n_heads, head_dim, extras.rotary_dim, k * c_1, rope_theta, .{});
+            applyPartialRopeScaledInPlace(k_pref[kv_off .. kv_off + r_1 * kv_dim], r_1, n_kv_heads, head_dim, extras.rotary_dim, k * c_1, rope_theta, .{});
         }
     }
 
     const q_tok = try allocator.alloc(f32, num_tokens * q_dim);
     defer allocator.free(q_tok);
+    const gate_tok: []f32 = if (extras.has_attn_output_gate and num_tokens > 0)
+        try allocator.alloc(f32, num_tokens * q_dim)
+    else
+        &.{};
+    defer if (extras.has_attn_output_gate and num_tokens > 0) allocator.free(gate_tok);
     const k_tok = try allocator.alloc(f32, num_tokens * kv_dim);
     defer allocator.free(k_tok);
     const v_tok = try allocator.alloc(f32, num_tokens * kv_dim);
@@ -1082,14 +1593,26 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
     defer allocator.free(ctx_tok);
 
     if (num_tokens > 0) {
-        linear(norm_tok, w_q, extras.q_bias, num_tokens, d_model, q_dim, q_tok);
+        try projectQWithOptionalGate(
+            allocator,
+            norm_tok,
+            w_q,
+            extras.q_bias,
+            num_tokens,
+            d_model,
+            n_heads,
+            head_dim,
+            extras.has_attn_output_gate,
+            q_tok,
+            if (extras.has_attn_output_gate) gate_tok else null,
+        );
         linear(norm_tok, w_k, extras.k_bias, num_tokens, d_model, kv_dim, k_tok);
         linear(norm_tok, w_v, extras.v_bias, num_tokens, d_model, kv_dim, v_tok);
         if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_tok, qn, extras.norm_eps, num_tokens, n_heads, head_dim);
         if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_tok, kn, extras.norm_eps, num_tokens, n_kv_heads, head_dim);
         if (extras.use_rope) {
-            applyRopeInPlace(q_tok, num_tokens, n_heads, head_dim, r_1, rope_theta);
-            applyRopeInPlace(k_tok, num_tokens, n_kv_heads, head_dim, r_1, rope_theta);
+            applyPartialRopeScaledInPlace(q_tok, num_tokens, n_heads, head_dim, extras.rotary_dim, r_1, rope_theta, .{});
+            applyPartialRopeScaledInPlace(k_tok, num_tokens, n_kv_heads, head_dim, extras.rotary_dim, r_1, rope_theta, .{});
         }
     }
 
@@ -1261,6 +1784,13 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
         }
     }
 
+    if (extras.has_attn_output_gate) {
+        applyOutputSigmoidGateInPlace(ctx_pref, gate_pref);
+        if (num_tokens > 0) {
+            applyOutputSigmoidGateInPlace(ctx_tok, gate_tok);
+        }
+    }
+
     linear(ctx_pref, w_o, null, total_pref_rows, q_dim, d_model, out_pref);
     if (num_tokens > 0) {
         linear(ctx_tok, w_o, null, num_tokens, q_dim, d_model, out_tok);
@@ -1342,49 +1872,79 @@ pub fn swaDecoderStackForwardWithRecall(
 
     for (stack.layers, 0..) |*layer, layer_idx| {
         const attn_norm = try layer.attn_norm.asSliceConst(f32);
-        const w_q = try layer.w_q.asSliceConst(f32);
-        const w_k = try layer.w_k.asSliceConst(f32);
-        const w_v = try layer.w_v.asSliceConst(f32);
-        const w_o = try layer.w_o.asSliceConst(f32);
-
-        const extras = AttentionExtras{
-            .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
-            .k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null,
-            .v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null,
-            .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
-            .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
-            .norm_eps = cfg.norm_eps,
-            .use_rope = cfg.decLayerUsesRope(0, layer_idx),
-        };
-
         rmsNormRows(h_pref, attn_norm, cfg.norm_eps, total_pref_rows, d, norm_pref);
         if (num_tokens > 0) rmsNormRows(h_tok, attn_norm, cfg.norm_eps, num_tokens, d, norm_tok);
 
-        try swaSplitRegionAttentionLayerWithRecallEx(
-            allocator,
-            norm_pref,
-            norm_tok,
-            w_q,
-            w_k,
-            w_v,
-            w_o,
-            extras,
-            num_chunks,
-            r_1,
-            c_1,
-            num_tokens,
-            swa_window,
-            d,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            cfg.rope_theta,
-            sub_pref,
-            sub_tok,
-            capture,
-            recall,
-            layer_idx,
-        );
+        if (layer.layer_kind == .linear_attention) {
+            const gdn_w = &layer.gdn.?;
+            // Ephemeral chunk prefixes each start from fresh zero GDN state.
+            for (0..num_chunks) |k| {
+                const off = k * r_1 * d;
+                try gdnLayerForwardStateless(
+                    allocator,
+                    cfg,
+                    gdn_w,
+                    norm_pref[off .. off + r_1 * d],
+                    r_1,
+                    sub_pref[off .. off + r_1 * d],
+                );
+            }
+            // Token stream maintains continuous recurrent GDN state across all tokens.
+            if (num_tokens > 0) {
+                const cap_gdn: ?*GdnLayerState = if (capture) |cap|
+                    if (cap.swa_gdn_capture) |sg| sg.layerState(layer_idx) else null
+                else
+                    null;
+                if (cap_gdn) |gdn_st| {
+                    try gdnLayerForwardSequence(allocator, cfg, gdn_w, gdn_st, norm_tok, num_tokens, sub_tok);
+                } else {
+                    try gdnLayerForwardStateless(allocator, cfg, gdn_w, norm_tok, num_tokens, sub_tok);
+                }
+            }
+        } else {
+            const w_q = try layer.w_q.asSliceConst(f32);
+            const w_k = try layer.w_k.asSliceConst(f32);
+            const w_v = try layer.w_v.asSliceConst(f32);
+            const w_o = try layer.w_o.asSliceConst(f32);
+
+            const extras = AttentionExtras{
+                .q_bias = if (layer.q_bias) |*t| try t.asSliceConst(f32) else null,
+                .k_bias = if (layer.k_bias) |*t| try t.asSliceConst(f32) else null,
+                .v_bias = if (layer.v_bias) |*t| try t.asSliceConst(f32) else null,
+                .q_norm = if (layer.q_norm) |*t| try t.asSliceConst(f32) else null,
+                .k_norm = if (layer.k_norm) |*t| try t.asSliceConst(f32) else null,
+                .norm_eps = cfg.norm_eps,
+                .use_rope = cfg.decLayerUsesRope(0, layer_idx),
+                .has_attn_output_gate = cfg.has_attn_output_gate,
+                .rotary_dim = cfg.rotaryDim(),
+            };
+
+            try swaSplitRegionAttentionLayerWithRecallEx(
+                allocator,
+                norm_pref,
+                norm_tok,
+                w_q,
+                w_k,
+                w_v,
+                w_o,
+                extras,
+                num_chunks,
+                r_1,
+                c_1,
+                num_tokens,
+                swa_window,
+                d,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                cfg.rope_theta,
+                sub_pref,
+                sub_tok,
+                capture,
+                recall,
+                layer_idx,
+            );
+        }
 
         for (0..total_pref_rows * d) |i| h_pref[i] += sub_pref[i];
         for (0..num_tokens * d) |i| h_tok[i] += sub_tok[i];

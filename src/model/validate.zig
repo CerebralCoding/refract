@@ -236,6 +236,7 @@ fn parseHierarchyMeta(
     has_qk_norm: bool,
     has_nope_mask: bool,
     has_stride_rope: bool,
+    has_hetero: bool,
 ) ModelIoError!ParsedMeta {
     if (meta_bytes.len < schema.META_BASE_SIZE) {
         return error.InvalidMetadataSize;
@@ -268,7 +269,11 @@ fn parseHierarchyMeta(
     const lm_meta_size = schema.META_BASE_SIZE + @as(usize, num_levels) * schema.LEVEL_META_SIZE;
     const vision_meta_size: usize = if (has_vision) schema.VISION_HEADER_SIZE else 0;
     const nope_meta_size: usize = if (has_nope_mask) @as(usize, num_levels) * schema.NOPE_MASK_PER_LEVEL_BYTES else 0;
-    const expected_meta_size = lm_meta_size + vision_meta_size + nope_meta_size;
+    const hetero_meta_size: usize = if (has_hetero)
+        schema.HETERO_HEADER_SIZE + @as(usize, num_levels) * schema.GDN_MASK_PER_LEVEL_BYTES
+    else
+        0;
+    const expected_meta_size = lm_meta_size + vision_meta_size + nope_meta_size + hetero_meta_size;
     if (meta_bytes.len != expected_meta_size) {
         return error.InvalidMetadataSize;
     }
@@ -322,6 +327,36 @@ fn parseHierarchyMeta(
         }
     }
 
+    if (has_hetero) {
+        const hoff = lm_meta_size + vision_meta_size + nope_meta_size;
+        meta.has_attn_output_gate = switch (meta_bytes[hoff + 0]) {
+            0 => false,
+            1 => true,
+            else => return error.InvalidMetadata,
+        };
+        meta.has_gdn_layers = switch (meta_bytes[hoff + 1]) {
+            0 => false,
+            1 => true,
+            else => return error.InvalidMetadata,
+        };
+        if (!checkAllZero(meta_bytes[hoff + 2 .. hoff + 4])) return error.NonZeroPadding;
+        meta.partial_rotary_factor = @bitCast(readU32Le(meta_bytes, hoff + 4));
+        meta.linear_num_key_heads = readU32Le(meta_bytes, hoff + 8);
+        meta.linear_num_value_heads = readU32Le(meta_bytes, hoff + 12);
+        meta.linear_key_head_dim = readU32Le(meta_bytes, hoff + 16);
+        meta.linear_value_head_dim = readU32Le(meta_bytes, hoff + 20);
+        meta.linear_conv_kernel_dim = readU32Le(meta_bytes, hoff + 24);
+        if (readU32Le(meta_bytes, hoff + 28) != 0) return error.NonZeroPadding;
+
+        const mask_base = hoff + schema.HETERO_HEADER_SIZE;
+        for (0..num_levels) |lvl| {
+            const moff = mask_base + lvl * schema.GDN_MASK_PER_LEVEL_BYTES;
+            meta.levels[lvl].enc_gdn_mask = readU64Le(meta_bytes, moff + 0);
+            meta.levels[lvl].dec_gdn_mask = readU64Le(meta_bytes, moff + 8);
+        }
+        if (!meta.isHeterogeneous()) return error.InvalidHeader;
+    }
+
     try meta.validate();
     const vision: ?schema.VisionHeader = if (has_vision)
         try parseVisionHeader(meta_bytes[lm_meta_size .. lm_meta_size + vision_meta_size], &meta)
@@ -364,6 +399,7 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
     const has_nope_mask = (header.flags & schema.FLAG_HAS_NOPE_MASK) != 0;
     const has_stride_rope = (header.flags & schema.FLAG_HAS_STRIDE_ROPE) != 0;
     const has_hint8_flag = (header.flags & schema.FLAG_HAS_HINT8_WEIGHTS) != 0;
+    const has_hetero = (header.flags & schema.FLAG_HAS_HETEROGENEOUS_LAYERS) != 0;
 
     const meta_start: usize = @intCast(header.meta_offset);
     const meta_end: usize = @intCast(header.meta_offset + header.meta_size);
@@ -374,6 +410,7 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
         has_qk_norm,
         has_nope_mask,
         has_stride_rope,
+        has_hetero,
     );
     header.provenance.is_synthetic_fixture = parsed_meta.is_synthetic_fixture;
     const meta = parsed_meta.meta;
@@ -525,12 +562,12 @@ pub fn validateBytes(allocator: std.mem.Allocator, bytes: []const u8) ValidateEr
         if (!entry.shape.eql(exp.shape)) return error.TensorShapeMismatch;
         const dtype_ok = if (entry.dtype == exp.dtype)
             true
-        else if (entry.dtype == .hint8_b256)
+        else if (schema.isHint8DType(entry.dtype))
             schema.isHint8EligibleTensor(entry.name, exp.shape)
         else
             false;
         if (!dtype_ok) return error.TensorDTypeMismatch;
-        if (entry.dtype == .hint8_b256) saw_hint8 = true;
+        if (schema.isHint8DType(entry.dtype)) saw_hint8 = true;
         entry.group = exp.group;
         matched[exp_idx] = true;
 

@@ -15,48 +15,216 @@ fn cloneHostTensor(allocator: std.mem.Allocator, src: *const HostTensor) Error!H
     return dst;
 }
 
+pub const LayerKind = enum(u8) {
+    full_attention = 0,
+    linear_attention = 1,
+};
+
+pub const GdnLayerWeights = struct {
+    in_proj_qkv: HostTensor, // [conv_dim, D]
+    in_proj_z: HostTensor, // [value_dim, D]
+    in_proj_b: HostTensor, // [num_v_heads, D]
+    in_proj_a: HostTensor, // [num_v_heads, D]
+    conv1d_weight: HostTensor, // [conv_dim, conv_k]
+    a_log: HostTensor, // [num_v_heads]
+    dt_bias: HostTensor, // [num_v_heads]
+    norm_weight: HostTensor, // [value_head_dim]
+    out_proj: HostTensor, // [D, value_dim]
+
+    pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!GdnLayerWeights {
+        const d = cfg.d_model;
+        const conv_dim = cfg.gdnConvDim();
+        const val_dim = cfg.gdnValueDim();
+        const hv = cfg.linear_num_value_heads;
+        const dv = cfg.linear_value_head_dim;
+        const ck = cfg.linear_conv_kernel_dim;
+
+        var in_proj_qkv = try HostTensor.allocZeroed(allocator, .f32, &.{ conv_dim, d });
+        errdefer in_proj_qkv.deinit();
+        var in_proj_z = try HostTensor.allocZeroed(allocator, .f32, &.{ val_dim, d });
+        errdefer in_proj_z.deinit();
+        var in_proj_b = try HostTensor.allocZeroed(allocator, .f32, &.{ hv, d });
+        errdefer in_proj_b.deinit();
+        var in_proj_a = try HostTensor.allocZeroed(allocator, .f32, &.{ hv, d });
+        errdefer in_proj_a.deinit();
+        var conv1d_weight = try HostTensor.allocZeroed(allocator, .f32, &.{ conv_dim, ck });
+        errdefer conv1d_weight.deinit();
+        var a_log = try HostTensor.allocZeroed(allocator, .f32, &.{hv});
+        errdefer a_log.deinit();
+        var dt_bias = try HostTensor.allocZeroed(allocator, .f32, &.{hv});
+        errdefer dt_bias.deinit();
+        var norm_weight = try HostTensor.allocZeroed(allocator, .f32, &.{dv});
+        errdefer norm_weight.deinit();
+        var out_proj = try HostTensor.allocZeroed(allocator, .f32, &.{ d, val_dim });
+        errdefer out_proj.deinit();
+
+        return .{
+            .in_proj_qkv = in_proj_qkv,
+            .in_proj_z = in_proj_z,
+            .in_proj_b = in_proj_b,
+            .in_proj_a = in_proj_a,
+            .conv1d_weight = conv1d_weight,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .norm_weight = norm_weight,
+            .out_proj = out_proj,
+        };
+    }
+
+    pub fn clone(self: *const GdnLayerWeights, allocator: std.mem.Allocator) Error!GdnLayerWeights {
+        var in_proj_qkv = try cloneHostTensor(allocator, &self.in_proj_qkv);
+        errdefer in_proj_qkv.deinit();
+        var in_proj_z = try cloneHostTensor(allocator, &self.in_proj_z);
+        errdefer in_proj_z.deinit();
+        var in_proj_b = try cloneHostTensor(allocator, &self.in_proj_b);
+        errdefer in_proj_b.deinit();
+        var in_proj_a = try cloneHostTensor(allocator, &self.in_proj_a);
+        errdefer in_proj_a.deinit();
+        var conv1d_weight = try cloneHostTensor(allocator, &self.conv1d_weight);
+        errdefer conv1d_weight.deinit();
+        var a_log = try cloneHostTensor(allocator, &self.a_log);
+        errdefer a_log.deinit();
+        var dt_bias = try cloneHostTensor(allocator, &self.dt_bias);
+        errdefer dt_bias.deinit();
+        var norm_weight = try cloneHostTensor(allocator, &self.norm_weight);
+        errdefer norm_weight.deinit();
+        var out_proj = try cloneHostTensor(allocator, &self.out_proj);
+        errdefer out_proj.deinit();
+
+        return .{
+            .in_proj_qkv = in_proj_qkv,
+            .in_proj_z = in_proj_z,
+            .in_proj_b = in_proj_b,
+            .in_proj_a = in_proj_a,
+            .conv1d_weight = conv1d_weight,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .norm_weight = norm_weight,
+            .out_proj = out_proj,
+        };
+    }
+
+    pub fn deinit(self: *GdnLayerWeights) void {
+        self.in_proj_qkv.deinit();
+        self.in_proj_z.deinit();
+        self.in_proj_b.deinit();
+        self.in_proj_a.deinit();
+        self.conv1d_weight.deinit();
+        self.a_log.deinit();
+        self.dt_bias.deinit();
+        self.norm_weight.deinit();
+        self.out_proj.deinit();
+    }
+
+    pub fn totalParams(self: *const GdnLayerWeights) u64 {
+        const tensors = [_]*const HostTensor{
+            &self.in_proj_qkv,
+            &self.in_proj_z,
+            &self.in_proj_b,
+            &self.in_proj_a,
+            &self.conv1d_weight,
+            &self.a_log,
+            &self.dt_bias,
+            &self.norm_weight,
+            &self.out_proj,
+        };
+        var sum: u64 = 0;
+        for (tensors) |t| {
+            sum += @intCast(t.desc.numel() catch unreachable);
+        }
+        return sum;
+    }
+};
+
 pub const TransformerLayerWeights = struct {
+    layer_kind: LayerKind = .full_attention,
     attn_norm: HostTensor, // [D]
-    w_q: HostTensor, // [n_heads * head_dim, D]
-    w_k: HostTensor, // [n_kv_heads * head_dim, D]
-    w_v: HostTensor, // [n_kv_heads * head_dim, D]
-    w_o: HostTensor, // [D, n_heads * head_dim]
-    q_bias: ?HostTensor = null, // [n_heads * head_dim] when has_qkv_bias
-    k_bias: ?HostTensor = null, // [n_kv_heads * head_dim] when has_qkv_bias
-    v_bias: ?HostTensor = null, // [n_kv_heads * head_dim] when has_qkv_bias
-    q_norm: ?HostTensor = null, // [head_dim] when has_qk_norm
-    k_norm: ?HostTensor = null, // [head_dim] when has_qk_norm
+    w_q: HostTensor, // [qProjOutDim, D] for full_attention; [0, 0] for linear_attention
+    w_k: HostTensor, // [n_kv_heads * head_dim, D] for full_attention; [0, 0] for linear_attention
+    w_v: HostTensor, // [n_kv_heads * head_dim, D] for full_attention; [0, 0] for linear_attention
+    w_o: HostTensor, // [D, n_heads * head_dim] for full_attention; [0, 0] for linear_attention
+    q_bias: ?HostTensor = null, // [qProjOutDim] when has_qkv_bias (full_attention only)
+    k_bias: ?HostTensor = null, // [n_kv_heads * head_dim] when has_qkv_bias (full_attention only)
+    v_bias: ?HostTensor = null, // [n_kv_heads * head_dim] when has_qkv_bias (full_attention only)
+    q_norm: ?HostTensor = null, // [head_dim] when has_qk_norm (full_attention only)
+    k_norm: ?HostTensor = null, // [head_dim] when has_qk_norm (full_attention only)
+    gdn: ?GdnLayerWeights = null, // populated when layer_kind == .linear_attention
     ffn_norm: HostTensor, // [D]
     w_gate: HostTensor, // [d_ff, D]
     w_up: HostTensor, // [d_ff, D]
     w_down: HostTensor, // [D, d_ff]
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!TransformerLayerWeights {
+        return allocZeroedWithKind(allocator, cfg, .full_attention);
+    }
+
+    pub fn allocZeroedWithKind(
+        allocator: std.mem.Allocator,
+        cfg: *const PhotonConfig,
+        kind: LayerKind,
+    ) Error!TransformerLayerWeights {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const ff = cfg.d_ff;
 
         var attn_norm = try HostTensor.allocZeroed(allocator, .f32, &.{d});
         errdefer attn_norm.deinit();
-        var w_q = try HostTensor.allocZeroed(allocator, .f32, &.{ q_dim, d });
+
+        var w_q = if (kind == .full_attention)
+            try HostTensor.allocZeroed(allocator, .f32, &.{ q_proj_out, d })
+        else
+            try HostTensor.allocZeroed(allocator, .f32, &.{ 0, 0 });
         errdefer w_q.deinit();
-        var w_k = try HostTensor.allocZeroed(allocator, .f32, &.{ kv_dim, d });
+        var w_k = if (kind == .full_attention)
+            try HostTensor.allocZeroed(allocator, .f32, &.{ kv_dim, d })
+        else
+            try HostTensor.allocZeroed(allocator, .f32, &.{ 0, 0 });
         errdefer w_k.deinit();
-        var w_v = try HostTensor.allocZeroed(allocator, .f32, &.{ kv_dim, d });
+        var w_v = if (kind == .full_attention)
+            try HostTensor.allocZeroed(allocator, .f32, &.{ kv_dim, d })
+        else
+            try HostTensor.allocZeroed(allocator, .f32, &.{ 0, 0 });
         errdefer w_v.deinit();
-        var w_o = try HostTensor.allocZeroed(allocator, .f32, &.{ d, q_dim });
+        var w_o = if (kind == .full_attention)
+            try HostTensor.allocZeroed(allocator, .f32, &.{ d, q_dim })
+        else
+            try HostTensor.allocZeroed(allocator, .f32, &.{ 0, 0 });
         errdefer w_o.deinit();
-        var q_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{q_dim}) else null;
+
+        var q_bias: ?HostTensor = if (kind == .full_attention and cfg.has_qkv_bias)
+            try HostTensor.allocZeroed(allocator, .f32, &.{q_proj_out})
+        else
+            null;
         errdefer if (q_bias) |*t| t.deinit();
-        var k_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim}) else null;
+        var k_bias: ?HostTensor = if (kind == .full_attention and cfg.has_qkv_bias)
+            try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim})
+        else
+            null;
         errdefer if (k_bias) |*t| t.deinit();
-        var v_bias: ?HostTensor = if (cfg.has_qkv_bias) try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim}) else null;
+        var v_bias: ?HostTensor = if (kind == .full_attention and cfg.has_qkv_bias)
+            try HostTensor.allocZeroed(allocator, .f32, &.{kv_dim})
+        else
+            null;
         errdefer if (v_bias) |*t| t.deinit();
-        var q_norm: ?HostTensor = if (cfg.has_qk_norm) try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim}) else null;
+        var q_norm: ?HostTensor = if (kind == .full_attention and cfg.has_qk_norm)
+            try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim})
+        else
+            null;
         errdefer if (q_norm) |*t| t.deinit();
-        var k_norm: ?HostTensor = if (cfg.has_qk_norm) try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim}) else null;
+        var k_norm: ?HostTensor = if (kind == .full_attention and cfg.has_qk_norm)
+            try HostTensor.allocZeroed(allocator, .f32, &.{cfg.head_dim})
+        else
+            null;
         errdefer if (k_norm) |*t| t.deinit();
+
+        var gdn: ?GdnLayerWeights = if (kind == .linear_attention)
+            try GdnLayerWeights.allocZeroed(allocator, cfg)
+        else
+            null;
+        errdefer if (gdn) |*g| g.deinit();
+
         var ffn_norm = try HostTensor.allocZeroed(allocator, .f32, &.{d});
         errdefer ffn_norm.deinit();
         var w_gate = try HostTensor.allocZeroed(allocator, .f32, &.{ ff, d });
@@ -67,6 +235,7 @@ pub const TransformerLayerWeights = struct {
         errdefer w_down.deinit();
 
         return .{
+            .layer_kind = kind,
             .attn_norm = attn_norm,
             .w_q = w_q,
             .w_k = w_k,
@@ -77,6 +246,7 @@ pub const TransformerLayerWeights = struct {
             .v_bias = v_bias,
             .q_norm = q_norm,
             .k_norm = k_norm,
+            .gdn = gdn,
             .ffn_norm = ffn_norm,
             .w_gate = w_gate,
             .w_up = w_up,
@@ -105,6 +275,8 @@ pub const TransformerLayerWeights = struct {
         errdefer if (q_norm) |*t| t.deinit();
         var k_norm: ?HostTensor = if (self.k_norm) |*t| try cloneHostTensor(allocator, t) else null;
         errdefer if (k_norm) |*t| t.deinit();
+        var gdn: ?GdnLayerWeights = if (self.gdn) |*g| try g.clone(allocator) else null;
+        errdefer if (gdn) |*g| g.deinit();
         var ffn_norm = try cloneHostTensor(allocator, &self.ffn_norm);
         errdefer ffn_norm.deinit();
         var w_gate = try cloneHostTensor(allocator, &self.w_gate);
@@ -115,6 +287,7 @@ pub const TransformerLayerWeights = struct {
         errdefer w_down.deinit();
 
         return .{
+            .layer_kind = self.layer_kind,
             .attn_norm = attn_norm,
             .w_q = w_q,
             .w_k = w_k,
@@ -125,6 +298,7 @@ pub const TransformerLayerWeights = struct {
             .v_bias = v_bias,
             .q_norm = q_norm,
             .k_norm = k_norm,
+            .gdn = gdn,
             .ffn_norm = ffn_norm,
             .w_gate = w_gate,
             .w_up = w_up,
@@ -143,6 +317,7 @@ pub const TransformerLayerWeights = struct {
         if (self.v_bias) |*t| t.deinit();
         if (self.q_norm) |*t| t.deinit();
         if (self.k_norm) |*t| t.deinit();
+        if (self.gdn) |*g| g.deinit();
         self.ffn_norm.deinit();
         self.w_gate.deinit();
         self.w_up.deinit();
@@ -170,6 +345,7 @@ pub const TransformerLayerWeights = struct {
         if (self.v_bias) |*t| sum += @intCast(t.desc.numel() catch unreachable);
         if (self.q_norm) |*t| sum += @intCast(t.desc.numel() catch unreachable);
         if (self.k_norm) |*t| sum += @intCast(t.desc.numel() catch unreachable);
+        if (self.gdn) |*g| sum += g.totalParams();
         return sum;
     }
 };
@@ -180,13 +356,22 @@ pub const TransformerStackWeights = struct {
     final_norm: HostTensor, // [D]
 
     pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig) Error!TransformerStackWeights {
-        return allocZeroedWithLayers(allocator, cfg, cfg.n_layers);
+        return allocZeroedWithLayersAndMask(allocator, cfg, cfg.n_layers, 0);
     }
 
     pub fn allocZeroedWithLayers(
         allocator: std.mem.Allocator,
         cfg: *const PhotonConfig,
         n_layers: usize,
+    ) Error!TransformerStackWeights {
+        return allocZeroedWithLayersAndMask(allocator, cfg, n_layers, 0);
+    }
+
+    pub fn allocZeroedWithLayersAndMask(
+        allocator: std.mem.Allocator,
+        cfg: *const PhotonConfig,
+        n_layers: usize,
+        gdn_mask: u64,
     ) Error!TransformerStackWeights {
         const layers = try allocator.alloc(TransformerLayerWeights, n_layers);
         var initialized: usize = 0;
@@ -195,8 +380,10 @@ pub const TransformerStackWeights = struct {
             allocator.free(layers);
         }
 
-        for (layers) |*layer| {
-            layer.* = try TransformerLayerWeights.allocZeroed(allocator, cfg);
+        for (layers, 0..) |*layer, li| {
+            const is_gdn = cfg.has_gdn_layers and li < 64 and ((gdn_mask & (@as(u64, 1) << @intCast(li))) != 0);
+            const kind: LayerKind = if (is_gdn) .linear_attention else .full_attention;
+            layer.* = try TransformerLayerWeights.allocZeroedWithKind(allocator, cfg, kind);
             initialized += 1;
         }
 
@@ -442,11 +629,21 @@ pub const LevelWeights = struct {
     ) Error!LevelWeights {
         var chunker = try ChunkerWeights.allocZeroed(allocator, cfg, lvl);
         errdefer chunker.deinit();
-        var encoder = try TransformerStackWeights.allocZeroedWithLayers(allocator, cfg, cfg.encLayersAt(lvl));
+        var encoder = try TransformerStackWeights.allocZeroedWithLayersAndMask(
+            allocator,
+            cfg,
+            cfg.encLayersAt(lvl),
+            cfg.enc_gdn_mask[lvl],
+        );
         errdefer encoder.deinit();
         var converter = try ConverterWeights.allocZeroed(allocator, cfg, lvl);
         errdefer converter.deinit();
-        var decoder = try TransformerStackWeights.allocZeroedWithLayers(allocator, cfg, cfg.decLayersAt(lvl));
+        var decoder = try TransformerStackWeights.allocZeroedWithLayersAndMask(
+            allocator,
+            cfg,
+            cfg.decLayersAt(lvl),
+            cfg.dec_gdn_mask[lvl],
+        );
         errdefer decoder.deinit();
         return .{
             .chunker = chunker,

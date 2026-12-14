@@ -93,6 +93,126 @@ pub fn stackParamCountEx(
     return addChecked(all_layers, d);
 }
 
+/// Exact parameter count of a single full-attention Transformer layer (with optional output gate, QKV bias, QK-RMSNorm).
+pub fn fullAttnLayerParamCount(
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    has_qkv_bias: bool,
+    has_qk_norm: bool,
+    has_attn_output_gate: bool,
+) PhotonError!u64 {
+    const d: u64 = @intCast(d_model);
+    const ff: u64 = @intCast(d_ff);
+    const q_dim = try mulChecked(@intCast(n_heads), @intCast(head_dim));
+    const q_proj_out = if (has_attn_output_gate) try mulChecked(2, q_dim) else q_dim;
+    const kv_dim = try mulChecked(@intCast(n_kv_heads), @intCast(head_dim));
+    const hd: u64 = @intCast(head_dim);
+
+    const w_q = try mulChecked(d, q_proj_out);
+    const w_o = try mulChecked(d, q_dim);
+    const w_kv = try mulChecked(2, try mulChecked(d, kv_dim));
+    const w_ffn = try mulChecked(3, try mulChecked(d, ff));
+    const norms = try mulChecked(2, d);
+
+    var per_layer = try addChecked(w_q, w_o);
+    per_layer = try addChecked(per_layer, w_kv);
+    per_layer = try addChecked(per_layer, w_ffn);
+    per_layer = try addChecked(per_layer, norms);
+    if (has_qkv_bias) {
+        per_layer = try addChecked(per_layer, try addChecked(q_proj_out, try mulChecked(2, kv_dim)));
+    }
+    if (has_qk_norm) {
+        per_layer = try addChecked(per_layer, try mulChecked(2, hd));
+    }
+    return per_layer;
+}
+
+/// Exact parameter count of a single Gated DeltaNet (`linear_attention`) layer + SwiGLU FFN.
+pub fn gdnLayerParamCount(
+    d_model: usize,
+    d_ff: usize,
+    linear_num_key_heads: usize,
+    linear_num_value_heads: usize,
+    linear_key_head_dim: usize,
+    linear_value_head_dim: usize,
+    linear_conv_kernel_dim: usize,
+) PhotonError!u64 {
+    const d: u64 = @intCast(d_model);
+    const ff: u64 = @intCast(d_ff);
+    const key_dim = try mulChecked(@intCast(linear_num_key_heads), @intCast(linear_key_head_dim));
+    const val_dim = try mulChecked(@intCast(linear_num_value_heads), @intCast(linear_value_head_dim));
+    const conv_dim = try addChecked(try mulChecked(2, key_dim), val_dim);
+    const hv: u64 = @intCast(linear_num_value_heads);
+    const dv: u64 = @intCast(linear_value_head_dim);
+    const ck: u64 = @intCast(linear_conv_kernel_dim);
+
+    const norms = try mulChecked(2, d);
+    const w_qkv = try mulChecked(conv_dim, d);
+    const w_z = try mulChecked(val_dim, d);
+    const w_ab = try mulChecked(2, try mulChecked(hv, d));
+    const w_out = try mulChecked(d, val_dim);
+    const w_conv = try mulChecked(conv_dim, ck);
+    const gdn_vecs = try addChecked(try mulChecked(2, hv), dv);
+    const w_ffn = try mulChecked(3, try mulChecked(d, ff));
+
+    var sum = try addChecked(norms, w_qkv);
+    sum = try addChecked(sum, w_z);
+    sum = try addChecked(sum, w_ab);
+    sum = try addChecked(sum, w_out);
+    sum = try addChecked(sum, w_conv);
+    sum = try addChecked(sum, gdn_vecs);
+    return addChecked(sum, w_ffn);
+}
+
+/// Exact parameter count of a heterogeneous (full-attention + GDN) Transformer stack + final RMSNorm.
+pub fn heterogeneousStackParamCount(
+    cfg: *const PhotonConfig,
+    n_layers: usize,
+    gdn_mask: u64,
+) PhotonError!u64 {
+    const d: u64 = @intCast(cfg.d_model);
+    var n_gdn: u64 = 0;
+    if (cfg.has_gdn_layers) {
+        for (0..n_layers) |i| {
+            if (i < 64 and ((gdn_mask & (@as(u64, 1) << @intCast(i))) != 0)) {
+                n_gdn += 1;
+            }
+        }
+    }
+    const n_full: u64 = @as(u64, @intCast(n_layers)) - n_gdn;
+
+    var total: u64 = d; // final_norm
+    if (n_full > 0) {
+        const per_full = try fullAttnLayerParamCount(
+            cfg.d_model,
+            cfg.d_ff,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.has_qkv_bias,
+            cfg.has_qk_norm,
+            cfg.has_attn_output_gate,
+        );
+        total = try addChecked(total, try mulChecked(n_full, per_full));
+    }
+    if (n_gdn > 0) {
+        const per_gdn = try gdnLayerParamCount(
+            cfg.d_model,
+            cfg.d_ff,
+            cfg.linear_num_key_heads,
+            cfg.linear_num_value_heads,
+            cfg.linear_key_head_dim,
+            cfg.linear_value_head_dim,
+            cfg.linear_conv_kernel_dim,
+        );
+        total = try addChecked(total, try mulChecked(n_gdn, per_gdn));
+    }
+    return total;
+}
+
 /// Exact parameter count of a Context Chunker at level `l` (PHOTON_SPEC §3.3).
 pub fn chunkerParamCount(
     chunker_type: ChunkerType,
@@ -155,30 +275,20 @@ pub fn compute(cfg: *const PhotonConfig) PhotonError!ParamBreakdown {
             cfg.chunkerInputDim(lvl),
             cfg.d_model,
         );
-        const enc_params = try stackParamCountEx(
-            cfg.d_model,
-            cfg.d_ff,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
+        const enc_params = try heterogeneousStackParamCount(
+            cfg,
             cfg.encLayersAt(lvl),
-            cfg.has_qkv_bias,
-            cfg.has_qk_norm,
+            cfg.enc_gdn_mask[lvl],
         );
         const cv = try converterParamCount(
             cfg.d_model,
             cfg.decoderDimAt(lvl),
             cfg.prefix_lens[lvl],
         );
-        const dec_params = try stackParamCountEx(
-            cfg.d_model,
-            cfg.d_ff,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.head_dim,
+        const dec_params = try heterogeneousStackParamCount(
+            cfg,
             cfg.decLayersAt(lvl),
-            cfg.has_qkv_bias,
-            cfg.has_qk_norm,
+            cfg.dec_gdn_mask[lvl],
         );
         levels[lvl] = .{
             .chunker = ch,

@@ -186,6 +186,27 @@ pub const PhotonConfig = struct {
     has_qkv_bias: bool = false,
     /// Optional per-head QK-RMSNorm applied right before RoPE (`q_norm`, `k_norm` of shape `[head_dim]`; e.g. Qwen3).
     has_qk_norm: bool = false,
+    /// When true, full-attention `w_q` has shape `[2 * n_heads * head_dim, d_model]` interleaved per head
+    /// `[q_h, gate_h]`, multiplying SDPA output by `sigmoid(gate)` before `w_o` (Qwen3.5/Qwen3.8).
+    has_attn_output_gate: bool = false,
+    /// Fraction of `head_dim` rotated by RoPE (`0 < partial_rotary_factor <= 1.0`, default `1.0`).
+    partial_rotary_factor: f32 = 1.0,
+    /// When true, stacks may contain Gated DeltaNet (`linear_attention`) layers selected by `enc_gdn_mask` / `dec_gdn_mask`.
+    has_gdn_layers: bool = false,
+    /// Per-level encoder GDN bitmasks (bit `i == 1` => encoder layer `i` is `linear_attention`).
+    enc_gdn_mask: [MAX_LEVELS]u64 = @splat(0),
+    /// Per-level decoder GDN bitmasks (bit `i == 1` => decoder layer `i` is `linear_attention`).
+    dec_gdn_mask: [MAX_LEVELS]u64 = @splat(0),
+    /// GDN key head count `H_k` (required `> 0` when `has_gdn_layers`).
+    linear_num_key_heads: usize = 0,
+    /// GDN value head count `H_v` (required `> 0` and multiple of `H_k` when `has_gdn_layers`).
+    linear_num_value_heads: usize = 0,
+    /// GDN per-head key dimension `d_k` (default `128`).
+    linear_key_head_dim: usize = 128,
+    /// GDN per-head value dimension `d_v` (default `128`).
+    linear_value_head_dim: usize = 128,
+    /// GDN causal depthwise conv1d kernel width (default `4`).
+    linear_conv_kernel_dim: usize = 4,
 
     pub fn initLevels(
         chunk_sizes_in: []const usize,
@@ -219,6 +240,16 @@ pub const PhotonConfig = struct {
             lightning_indexer_heads: u32 = 4,
             has_qkv_bias: bool = false,
             has_qk_norm: bool = false,
+            has_attn_output_gate: bool = false,
+            partial_rotary_factor: f32 = 1.0,
+            has_gdn_layers: bool = false,
+            enc_gdn_mask: ?[]const u64 = null,
+            dec_gdn_mask: ?[]const u64 = null,
+            linear_num_key_heads: usize = 0,
+            linear_num_value_heads: usize = 0,
+            linear_key_head_dim: usize = 128,
+            linear_value_head_dim: usize = 128,
+            linear_conv_kernel_dim: usize = 4,
         },
     ) PhotonError!PhotonConfig {
         if (chunk_sizes_in.len == 0 or chunk_sizes_in.len > MAX_LEVELS) {
@@ -238,6 +269,12 @@ pub const PhotonConfig = struct {
         }
         if (base.dec_nope_mask) |dm| {
             if (dm.len != chunk_sizes_in.len) return error.InvalidLayerCount;
+        }
+        if (base.enc_gdn_mask) |eg| {
+            if (eg.len != chunk_sizes_in.len) return error.InvalidLayerCount;
+        }
+        if (base.dec_gdn_mask) |dg| {
+            if (dg.len != chunk_sizes_in.len) return error.InvalidLayerCount;
         }
 
         const resolved_n_layers: usize = if (base.n_layers != 0)
@@ -275,6 +312,14 @@ pub const PhotonConfig = struct {
             .lightning_indexer_heads = base.lightning_indexer_heads,
             .has_qkv_bias = base.has_qkv_bias,
             .has_qk_norm = base.has_qk_norm,
+            .has_attn_output_gate = base.has_attn_output_gate,
+            .partial_rotary_factor = base.partial_rotary_factor,
+            .has_gdn_layers = base.has_gdn_layers,
+            .linear_num_key_heads = base.linear_num_key_heads,
+            .linear_num_value_heads = base.linear_num_value_heads,
+            .linear_key_head_dim = base.linear_key_head_dim,
+            .linear_value_head_dim = base.linear_value_head_dim,
+            .linear_conv_kernel_dim = base.linear_conv_kernel_dim,
         };
         for (chunk_sizes_in, 0..) |c, i| {
             cfg.chunk_sizes[i] = c;
@@ -282,6 +327,8 @@ pub const PhotonConfig = struct {
             cfg.dec_layers[i] = if (base.dec_layers) |dl| dl[i] else base.n_layers;
             cfg.enc_nope_mask[i] = if (base.enc_nope_mask) |em| em[i] else 0;
             cfg.dec_nope_mask[i] = if (base.dec_nope_mask) |dm| dm[i] else 0;
+            cfg.enc_gdn_mask[i] = if (base.enc_gdn_mask) |eg| eg[i] else 0;
+            cfg.dec_gdn_mask[i] = if (base.dec_gdn_mask) |dg| dg[i] else 0;
         }
         for (prefix_lens_in, 0..) |r, i| {
             cfg.prefix_lens[i] = r;
@@ -353,6 +400,77 @@ pub const PhotonConfig = struct {
             if (self.enc_nope_mask[lvl] != 0 or self.dec_nope_mask[lvl] != 0) return true;
         }
         return false;
+    }
+
+    /// Number of leading per-head dimensions rotated by RoPE (`<= head_dim`, even).
+    pub fn rotaryDim(self: *const PhotonConfig) usize {
+        const raw: f64 = @as(f64, @floatFromInt(self.head_dim)) * @as(f64, self.partial_rotary_factor);
+        if (!std.math.isFinite(raw) or raw <= 0.0) return 0;
+        const rounded: usize = @intFromFloat(@round(raw));
+        return (rounded / 2) * 2;
+    }
+
+    /// Output rows of full-attention `w_q`: `n_heads * head_dim` (or `2 * n_heads * head_dim` when gated).
+    pub fn qProjOutDim(self: *const PhotonConfig) usize {
+        const q_dim = self.n_heads * self.head_dim;
+        return if (self.has_attn_output_gate) q_dim * 2 else q_dim;
+    }
+
+    /// Total GDN key projection width `H_k * d_k`.
+    pub fn gdnKeyDim(self: *const PhotonConfig) usize {
+        return self.linear_num_key_heads * self.linear_key_head_dim;
+    }
+
+    /// Total GDN value projection width `H_v * d_v`.
+    pub fn gdnValueDim(self: *const PhotonConfig) usize {
+        return self.linear_num_value_heads * self.linear_value_head_dim;
+    }
+
+    /// Total GDN combined QKV conv1d width `2 * H_k * d_k + H_v * d_v`.
+    pub fn gdnConvDim(self: *const PhotonConfig) usize {
+        return 2 * self.gdnKeyDim() + self.gdnValueDim();
+    }
+
+    /// Returns whether encoder layer `i` at 0-based `lvl` is a GDN (`linear_attention`) layer.
+    pub fn encLayerIsGdn(self: *const PhotonConfig, lvl: usize, i: usize) bool {
+        std.debug.assert(lvl < self.num_levels);
+        if (!self.has_gdn_layers or i >= 64) return false;
+        return (self.enc_gdn_mask[lvl] & (@as(u64, 1) << @intCast(i))) != 0;
+    }
+
+    /// Returns whether decoder layer `i` at 0-based `lvl` is a GDN (`linear_attention`) layer.
+    pub fn decLayerIsGdn(self: *const PhotonConfig, lvl: usize, i: usize) bool {
+        std.debug.assert(lvl < self.num_levels);
+        if (!self.has_gdn_layers or i >= 64) return false;
+        return (self.dec_gdn_mask[lvl] & (@as(u64, 1) << @intCast(i))) != 0;
+    }
+
+    /// Returns true if `has_gdn_layers` is enabled and any stack has at least one GDN layer bit set.
+    pub fn hasAnyGdnLayer(self: *const PhotonConfig) bool {
+        if (!self.has_gdn_layers) return false;
+        for (0..self.num_levels) |lvl| {
+            if (self.enc_gdn_mask[lvl] != 0 or self.dec_gdn_mask[lvl] != 0) return true;
+        }
+        return false;
+    }
+
+    /// Returns true if any heterogeneous feature (output gate, partial RoPE, or GDN layers) is active.
+    pub fn isHeterogeneous(self: *const PhotonConfig) bool {
+        return self.has_attn_output_gate or self.has_gdn_layers or self.hasAnyGdnLayer() or self.partial_rotary_factor != 1.0;
+    }
+
+    /// Builds a periodic 3:1 (or `(interval-1):1`) GDN bitmask over `n_layers`:
+    /// bit `i == 1` (GDN) iff `(i + 1) % full_interval != 0`, else `0` (Full Attention).
+    pub fn periodicGdnMask(n_layers: usize, full_interval: usize) u64 {
+        const interval = if (full_interval == 0) 4 else full_interval;
+        const limit = @min(n_layers, 64);
+        var mask: u64 = 0;
+        for (0..limit) |i| {
+            if (((i + 1) % interval) != 0) {
+                mask |= (@as(u64, 1) << @intCast(i));
+            }
+        }
+        return mask;
     }
 
     /// Effective Nyquist-clamped RoPE stride multiplier for encoder stack `enc[lvl + 1]`.
@@ -440,6 +558,20 @@ pub const PhotonConfig = struct {
                 const valid_bits: u64 = (@as(u64, 1) << @intCast(dl)) - 1;
                 if ((self.dec_nope_mask[lvl] & ~valid_bits) != 0) return error.InvalidHyperparameter;
             }
+            if (self.has_gdn_layers) {
+                if (self.enc_gdn_mask[lvl] != 0 and el < 64) {
+                    const valid_bits: u64 = (@as(u64, 1) << @intCast(el)) - 1;
+                    if ((self.enc_gdn_mask[lvl] & ~valid_bits) != 0) return error.InvalidHyperparameter;
+                }
+                if (self.dec_gdn_mask[lvl] != 0 and dl < 64) {
+                    const valid_bits: u64 = (@as(u64, 1) << @intCast(dl)) - 1;
+                    if ((self.dec_gdn_mask[lvl] & ~valid_bits) != 0) return error.InvalidHyperparameter;
+                }
+            } else {
+                if (self.enc_gdn_mask[lvl] != 0 or self.dec_gdn_mask[lvl] != 0) {
+                    return error.InvalidHyperparameter;
+                }
+            }
         }
 
         // Validate attention head configuration (explicit `head_dim` allowed with `n_heads * head_dim != d_model`, e.g. Qwen3).
@@ -449,8 +581,37 @@ pub const PhotonConfig = struct {
         }
         if (self.head_dim % 2 != 0) return error.InvalidHeadConfig;
         if (self.n_heads % self.n_kv_heads != 0) return error.InvalidHeadConfig;
-        _ = std.math.mul(usize, self.n_heads, self.head_dim) catch return error.InvalidHeadConfig;
+        const q_dim = std.math.mul(usize, self.n_heads, self.head_dim) catch return error.InvalidHeadConfig;
+        if (self.has_attn_output_gate) {
+            _ = std.math.mul(usize, q_dim, 2) catch return error.InvalidHeadConfig;
+        }
         _ = std.math.mul(usize, self.n_kv_heads, self.head_dim) catch return error.InvalidHeadConfig;
+
+        if (!std.math.isFinite(self.partial_rotary_factor) or self.partial_rotary_factor <= 0.0 or self.partial_rotary_factor > 1.0) {
+            return error.InvalidHyperparameter;
+        }
+        const rdim = self.rotaryDim();
+        if (rdim < 2 or rdim > self.head_dim or (rdim % 2) != 0) {
+            return error.InvalidHyperparameter;
+        }
+
+        if (self.has_gdn_layers) {
+            if (self.linear_num_key_heads == 0 or self.linear_num_value_heads == 0 or
+                (self.linear_num_value_heads % self.linear_num_key_heads) != 0)
+            {
+                return error.InvalidHeadConfig;
+            }
+            if (self.linear_key_head_dim == 0 or self.linear_key_head_dim > 256 or
+                self.linear_value_head_dim == 0 or self.linear_value_head_dim > 256 or
+                self.linear_conv_kernel_dim == 0 or self.linear_conv_kernel_dim > 8)
+            {
+                return error.InvalidHeadConfig;
+            }
+            const k_dim = std.math.mul(usize, self.linear_num_key_heads, self.linear_key_head_dim) catch return error.InvalidHeadConfig;
+            const v_dim = std.math.mul(usize, self.linear_num_value_heads, self.linear_value_head_dim) catch return error.InvalidHeadConfig;
+            const two_k = std.math.mul(usize, 2, k_dim) catch return error.InvalidHeadConfig;
+            _ = std.math.add(usize, two_k, v_dim) catch return error.InvalidHeadConfig;
+        }
 
         if (!std.math.isFinite(self.rope_theta) or self.rope_theta <= 0.0) {
             return error.InvalidHyperparameter;
@@ -542,6 +703,45 @@ pub const PhotonConfig = struct {
             .head_dim = 60,
             .n_layers = 6,
             .start_latent_mode = start_latent_mode,
+        }) catch unreachable;
+    }
+
+    /// Canonical Qwen3.8-27B L=2 asymmetric heterogeneous PHOTON preset:
+    /// `C=[4,4], R=[2,2], D_0_enc=1280, D=5120, d_ff=17408, V=248320, 24:4 GQA, head_dim=256`,
+    /// `attn_output_gate=true, partial_rotary_factor=0.25, has_qk_norm=true`,
+    /// `GDN(16/48, 128/128, k=4)`, `enc=[4,12], dec=[44,4]` with 3:1 GDN:Full macro-block masks.
+    pub fn qwen38_27B_photon_asymmetric() PhotonConfig {
+        const enc_masks = [_]u64{
+            periodicGdnMask(4, 4),
+            periodicGdnMask(12, 4),
+        };
+        const dec_masks = [_]u64{
+            periodicGdnMask(44, 4),
+            periodicGdnMask(4, 4),
+        };
+        return initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
+            .vocab_size = 248320,
+            .d_0_enc = 1280,
+            .d_model = 5120,
+            .d_ff = 17408,
+            .n_heads = 24,
+            .n_kv_heads = 4,
+            .head_dim = 256,
+            .enc_layers = &.{ 4, 12 },
+            .dec_layers = &.{ 44, 4 },
+            .rope_theta = 10_000_000.0,
+            .norm_eps = 1e-6,
+            .has_qk_norm = true,
+            .has_attn_output_gate = true,
+            .partial_rotary_factor = 0.25,
+            .has_gdn_layers = true,
+            .enc_gdn_mask = &enc_masks,
+            .dec_gdn_mask = &dec_masks,
+            .linear_num_key_heads = 16,
+            .linear_num_value_heads = 48,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
         }) catch unreachable;
     }
 

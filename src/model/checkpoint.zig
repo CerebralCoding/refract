@@ -117,6 +117,26 @@ pub const TensorData = struct {
             .bytes = packed_bytes,
         };
     }
+
+    /// Creates a `TensorData` descriptor for canonical HINT8-PC (`hint8_pc`) packed bytes `[rows, cols]`.
+    pub fn fromHint8PcBytes(
+        name: []const u8,
+        rows: usize,
+        cols: usize,
+        packed_bytes: []const u8,
+    ) (ModelIoError || core.CoreError)!TensorData {
+        const dims = [_]usize{ rows, cols };
+        if (!core.DType.hint8_pc.isValidShapeForDType(&dims)) return error.InvalidShape;
+        const expected = try core.DType.hint8_pc.tensorByteSize(&dims);
+        if (packed_bytes.len != expected) return error.TensorByteSizeMismatch;
+        const shape = try core.Shape.init(&dims);
+        return .{
+            .name = name,
+            .dtype = .hint8_pc,
+            .shape = shape,
+            .bytes = packed_bytes,
+        };
+    }
 };
 
 fn writeU16Le(buf: []u8, offset: usize, value: u16) void {
@@ -200,7 +220,7 @@ pub const CheckpointWriter = struct {
         if (!data.shape.eql(exp.shape)) return error.TensorShapeMismatch;
         const dtype_ok = if (data.dtype == exp.dtype)
             true
-        else if (data.dtype == .hint8_b256)
+        else if (schema.isHint8DType(data.dtype))
             schema.isHint8EligibleTensor(exp.name(), exp.shape)
         else
             false;
@@ -247,7 +267,7 @@ pub const CheckpointWriter = struct {
 
         for (self.staged, 0..) |maybe_td, i| {
             const td = maybe_td orelse return error.MissingTensor;
-            if (td.dtype == .hint8_b256) has_hint8_weights = true;
+            if (schema.isHint8DType(td.dtype)) has_hint8_weights = true;
             const rank: u64 = td.shape.rank;
             const entry_bytes = blk: {
                 var s: u64 = 8;
@@ -265,11 +285,16 @@ pub const CheckpointWriter = struct {
 
         const has_vision = self.vision != null;
         const has_nope_mask = self.meta.hasAnyNopeMask();
+        const has_hetero = self.meta.isHeterogeneous();
         const meta_offset: u64 = schema.FIXED_HEADER_SIZE;
         const lm_meta_size: u64 = schema.META_BASE_SIZE + @as(u64, self.meta.num_levels) * schema.LEVEL_META_SIZE;
         const vision_meta_size: u64 = if (has_vision) schema.VISION_HEADER_SIZE else 0;
         const nope_meta_size: u64 = if (has_nope_mask) @as(u64, self.meta.num_levels) * schema.NOPE_MASK_PER_LEVEL_BYTES else 0;
-        const meta_size: u64 = lm_meta_size + vision_meta_size + nope_meta_size;
+        const hetero_meta_size: u64 = if (has_hetero)
+            schema.HETERO_HEADER_SIZE + @as(u64, self.meta.num_levels) * schema.GDN_MASK_PER_LEVEL_BYTES
+        else
+            0;
+        const meta_size: u64 = lm_meta_size + vision_meta_size + nope_meta_size + hetero_meta_size;
         const table_offset = std.math.add(u64, meta_offset, meta_size) catch return error.IntegerOverflow;
         const table_end = std.math.add(u64, table_offset, table_size) catch return error.IntegerOverflow;
         const payload_offset = try schema.alignUpU64(table_end, schema.PAYLOAD_ALIGNMENT);
@@ -290,6 +315,7 @@ pub const CheckpointWriter = struct {
         if (has_nope_mask) flags |= schema.FLAG_HAS_NOPE_MASK;
         if (self.meta.use_stride_rope) flags |= schema.FLAG_HAS_STRIDE_ROPE;
         if (has_hint8_weights) flags |= schema.FLAG_HAS_HINT8_WEIGHTS;
+        if (has_hetero) flags |= schema.FLAG_HAS_HETEROGENEOUS_LAYERS;
         writeU32Le(out, 8, flags);
         writeU32Le(out, 12, schema.FIXED_HEADER_SIZE);
         @memcpy(out[16 .. 16 + schema.ARCH_TAG.len], schema.ARCH_TAG);
@@ -375,6 +401,27 @@ pub const CheckpointWriter = struct {
                 const noff = noff_base + lvl * schema.NOPE_MASK_PER_LEVEL_BYTES;
                 writeU64Le(out, noff + 0, self.meta.levels[lvl].enc_nope_mask);
                 writeU64Le(out, noff + 8, self.meta.levels[lvl].dec_nope_mask);
+            }
+        }
+
+        // Section B4: Optional HeterogeneousHeader (`32` bytes) + GDN Bitmasks (`16 * L` bytes, iff FLAG_HAS_HETEROGENEOUS_LAYERS)
+        if (has_hetero) {
+            const hoff: usize = meta_off + @as(usize, @intCast(lm_meta_size + vision_meta_size + nope_meta_size));
+            out[hoff + 0] = if (self.meta.has_attn_output_gate) 1 else 0;
+            out[hoff + 1] = if (self.meta.has_gdn_layers) 1 else 0;
+            // hoff + 2..4 reserved (already zero)
+            writeU32Le(out, hoff + 4, @bitCast(self.meta.partial_rotary_factor));
+            writeU32Le(out, hoff + 8, self.meta.linear_num_key_heads);
+            writeU32Le(out, hoff + 12, self.meta.linear_num_value_heads);
+            writeU32Le(out, hoff + 16, self.meta.linear_key_head_dim);
+            writeU32Le(out, hoff + 20, self.meta.linear_value_head_dim);
+            writeU32Le(out, hoff + 24, self.meta.linear_conv_kernel_dim);
+            // hoff + 28..32 reserved2 (already zero)
+            const mask_base = hoff + schema.HETERO_HEADER_SIZE;
+            for (0..self.meta.num_levels) |lvl| {
+                const moff = mask_base + lvl * schema.GDN_MASK_PER_LEVEL_BYTES;
+                writeU64Le(out, moff + 0, self.meta.levels[lvl].enc_gdn_mask);
+                writeU64Le(out, moff + 8, self.meta.levels[lvl].dec_gdn_mask);
             }
         }
 
@@ -638,6 +685,10 @@ pub const CheckpointReader = struct {
 
     pub fn hasHint8Weights(self: *const CheckpointReader) bool {
         return (self.validated.header.flags & schema.FLAG_HAS_HINT8_WEIGHTS) != 0;
+    }
+
+    pub fn hasHeterogeneousLayers(self: *const CheckpointReader) bool {
+        return (self.validated.header.flags & schema.FLAG_HAS_HETEROGENEOUS_LAYERS) != 0;
     }
 
     pub fn hasVision(self: *const CheckpointReader) bool {
