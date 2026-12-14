@@ -48,4 +48,6 @@ comptime {
     _ = @import("gptq_hint8_test.zig");
     _ = @import("photon_train_scale_test.zig");
     _ = @import("heterogeneous_photon_oracle_test.zig");
+    _ = @import("gdn_train_kernels_test.zig");
+    _ = @import("photon_hint8_pc_kernels_test.zig");
 }
