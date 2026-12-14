@@ -58,7 +58,7 @@ pub const RopeParams = extern struct {
     head_dim: u32,
     pos_offset: u32,
     rope_theta: f32,
-    _pad: u32 = 0,
+    rotary_dim: u32 = 0,
 };
 
 pub const RopeScaledParams = extern struct {
@@ -73,7 +73,7 @@ pub const RopeScaledParams = extern struct {
     param_b: f32,
     orig_max_pos: f32,
     attention_factor: f32,
-    _pad: u32 = 0,
+    rotary_dim: u32 = 0,
 };
 
 pub const BatchedRopeStrideParams = extern struct {
@@ -189,7 +189,7 @@ pub const RopeChunkedPrefixParams = extern struct {
     head_dim: u32,
     rope_theta: f32,
     start_chunk_idx: u32 = 0,
-    _pad: u32 = 0,
+    rotary_dim: u32 = 0,
 };
 
 pub const CausalSdpaChunkedPrefixParams = extern struct {
@@ -222,7 +222,7 @@ pub const RopeBlocksIndexedParams = extern struct {
     n_heads: u32,
     head_dim: u32,
     rope_theta: f32,
-    _pad: u32 = 0,
+    rotary_dim: u32 = 0,
 };
 
 pub const CausalSdpaSwaRecallParams = extern struct {
@@ -281,7 +281,7 @@ pub const RopeQkKvParams = extern struct {
     kv_cap: u32,
     rope_theta: f32,
     rope_stride: f32 = 1.0,
-    _pad: u32 = 0,
+    rotary_dim: u32 = 0,
 };
 
 pub const ARGMAX_MAX_BLOCKS: usize = 64;
@@ -328,6 +328,7 @@ pub const TransformerLayerConfig = struct {
     rope_theta: f32,
     rope_scaling: photon.RopeScaling = .{},
     use_rope: bool = true,
+    rotary_dim: usize = 0, // 0 => full head_dim
 };
 
 pub const TransformerLayerBuffers = struct {
@@ -731,8 +732,25 @@ pub const PhotonKernelLib = struct {
         pos_offset: usize,
         rope_theta: f32,
     ) MetalError!void {
+        return self.encodePartialRopeInPlace(enc, data, seq_len, n_heads, head_dim, head_dim, pos_offset, rope_theta);
+    }
+
+    /// Encodes in-place partial half-split RoPE on `[0..rotary_dim)` inside `[seq_len, n_heads, head_dim]`.
+    /// When `rotary_dim == 0` or `rotary_dim >= head_dim`, rotates the full `head_dim`.
+    pub fn encodePartialRopeInPlace(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        rope_theta: f32,
+    ) MetalError!void {
         if (seq_len == 0) return;
-        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+        const eff_rot: usize = if (rotary_dim == 0 or rotary_dim >= head_dim) head_dim else rotary_dim;
+        if (n_heads == 0 or head_dim == 0 or eff_rot == 0 or (eff_rot % 2) != 0) {
             return error.InvalidThreadgroupSize;
         }
 
@@ -742,15 +760,16 @@ pub const PhotonKernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .pos_offset = try checkedU32(pos_offset),
             .rope_theta = rope_theta,
+            .rotary_dim = try checkedU32(eff_rot),
         };
 
-        const half_dim: u64 = @intCast(head_dim / 2);
-        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const half_rot: u64 = @intCast(eff_rot / 2);
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
         const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
 
         try enc.dispatchThreads(
             &self.rope_f32,
-            .{ half_dim, @intCast(n_heads), @intCast(seq_len) },
+            .{ half_rot, @intCast(n_heads), @intCast(seq_len) },
             .{ tg_x, tg_y, 1 },
             &.{data.binding(0)},
             &.{BytesBinding.fromValue(RopeParams, &params, 1)},
@@ -769,17 +788,34 @@ pub const PhotonKernelLib = struct {
         rope_theta: f32,
         scaling: photon.RopeScaling,
     ) MetalError!void {
+        return self.encodePartialRopeScaledInPlace(enc, data, seq_len, n_heads, head_dim, head_dim, pos_offset, rope_theta, scaling);
+    }
+
+    /// Encodes in-place partial half-split RoPE (`[0..rotary_dim)`) with optional `RopeScaling`.
+    pub fn encodePartialRopeScaledInPlace(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        rope_theta: f32,
+        scaling: photon.RopeScaling,
+    ) MetalError!void {
         if (!scaling.isScaled()) {
-            return self.encodeRopeInPlace(enc, data, seq_len, n_heads, head_dim, pos_offset, rope_theta);
+            return self.encodePartialRopeInPlace(enc, data, seq_len, n_heads, head_dim, rotary_dim, pos_offset, rope_theta);
         }
         if (seq_len == 0) return;
-        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+        const eff_rot: usize = if (rotary_dim == 0 or rotary_dim >= head_dim) head_dim else rotary_dim;
+        if (n_heads == 0 or head_dim == 0 or eff_rot == 0 or (eff_rot % 2) != 0) {
             return error.InvalidThreadgroupSize;
         }
 
         const param_ab = switch (scaling.kind) {
             .yarn => blk: {
-                const b = scaling.yarnCorrectionBounds(head_dim, rope_theta);
+                const b = scaling.yarnCorrectionBounds(eff_rot, rope_theta);
                 break :blk .{ b.low, b.high };
             },
             else => .{ scaling.low_freq_factor, scaling.high_freq_factor },
@@ -796,15 +832,16 @@ pub const PhotonKernelLib = struct {
             .param_b = param_ab[1],
             .orig_max_pos = @floatFromInt(scaling.original_max_position_embeddings),
             .attention_factor = if (scaling.kind == .yarn) scaling.attention_factor else 1.0,
+            .rotary_dim = try checkedU32(eff_rot),
         };
 
-        const half_dim: u64 = @intCast(head_dim / 2);
-        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const half_rot: u64 = @intCast(eff_rot / 2);
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
         const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
 
         try enc.dispatchThreads(
             &self.rope_scaled_f32,
-            .{ half_dim, @intCast(n_heads), @intCast(seq_len) },
+            .{ half_rot, @intCast(n_heads), @intCast(seq_len) },
             .{ tg_x, tg_y, 1 },
             &.{data.binding(0)},
             &.{BytesBinding.fromValue(RopeScaledParams, &params, 1)},
@@ -1436,7 +1473,7 @@ pub const PhotonKernelLib = struct {
             );
             return;
         }
-        if (q_len >= 8 and head_dim <= 128 and self.causal_sdpa_kv_i8_prefill_f32.max_total_threads_per_threadgroup >= 256) {
+        if (q_len >= 8 and head_dim <= 256 and self.causal_sdpa_kv_i8_prefill_f32.max_total_threads_per_threadgroup >= 256) {
             const q_blocks = (q_len + 7) / 8;
             try enc.dispatchThreadgroups(
                 &self.causal_sdpa_kv_i8_prefill_f32,
@@ -1660,10 +1697,10 @@ pub const PhotonKernelLib = struct {
             enc.memoryBarrier();
         }
 
-        // 5-6. In-place RoPE on Q and K (skipped cleanly on NoPE layers; supports Nyquist-clamped stride RoPE)
+        // 5-6. In-place RoPE on Q and K (skipped cleanly on NoPE layers; supports partial RoPE & Nyquist-clamped stride RoPE)
         if (cfg.use_rope) {
-            try self.encodeRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
-            try self.encodeRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodePartialRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, cfg.rotary_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodePartialRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, cfg.rotary_dim, pos_offset, cfg.rope_theta, cfg.rope_scaling);
             enc.memoryBarrier();
         }
 
@@ -1879,8 +1916,38 @@ pub const PhotonKernelLib = struct {
         rope_theta: f32,
         start_chunk_idx: usize,
     ) MetalError!void {
+        return self.encodeRopeChunkedPrefixPartialInPlace(
+            enc,
+            data,
+            num_chunks,
+            prefix_len,
+            chunk_size,
+            n_heads,
+            head_dim,
+            head_dim,
+            rope_theta,
+            start_chunk_idx,
+        );
+    }
+
+    /// Encodes chunked ephemeral prefix partial RoPE (`[0..rotary_dim)` inside `head_dim`,
+    /// `pos = (start_chunk_idx + k) * chunk_size + r`).
+    pub fn encodeRopeChunkedPrefixPartialInPlace(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        start_chunk_idx: usize,
+    ) MetalError!void {
         if (num_chunks == 0 or prefix_len == 0) return;
-        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) return error.InvalidThreadgroupSize;
+        const eff_rot: usize = if (rotary_dim == 0 or rotary_dim >= head_dim) head_dim else rotary_dim;
+        if (n_heads == 0 or head_dim == 0 or eff_rot == 0 or (eff_rot % 2) != 0) return error.InvalidThreadgroupSize;
 
         const params = RopeChunkedPrefixParams{
             .num_chunks = try checkedU32(num_chunks),
@@ -1890,14 +1957,15 @@ pub const PhotonKernelLib = struct {
             .head_dim = try checkedU32(head_dim),
             .rope_theta = rope_theta,
             .start_chunk_idx = try checkedU32(start_chunk_idx),
+            .rotary_dim = try checkedU32(eff_rot),
         };
-        const half_dim: u64 = @intCast(head_dim / 2);
+        const half_rot: u64 = @intCast(eff_rot / 2);
         const total_rows: u64 = @intCast(num_chunks * prefix_len);
-        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
         const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
         try enc.dispatchThreads(
             &self.rope_chunked_prefix_f32,
-            .{ half_dim, @intCast(n_heads), total_rows },
+            .{ half_rot, @intCast(n_heads), total_rows },
             .{ tg_x, tg_y, 1 },
             &.{data.binding(0)},
             &.{BytesBinding.fromValue(RopeChunkedPrefixParams, &params, 1)},
@@ -2057,8 +2125,8 @@ pub const PhotonKernelLib = struct {
         }
 
         if (cfg.use_rope) {
-            try self.encodeRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
-            try self.encodeRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodePartialRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, cfg.rotary_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodePartialRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, cfg.rotary_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
             enc.memoryBarrier();
         }
 
@@ -2120,8 +2188,36 @@ pub const PhotonKernelLib = struct {
         head_dim: usize,
         rope_theta: f32,
     ) MetalError!void {
+        return self.encodeRopeBlocksIndexedPartialInPlace(
+            enc,
+            data,
+            block_rope_starts,
+            num_blocks,
+            block_len,
+            n_heads,
+            head_dim,
+            head_dim,
+            rope_theta,
+        );
+    }
+
+    /// Encodes indexed per-block partial RoPE (`[0..rotary_dim)` inside `head_dim`,
+    /// `pos = block_rope_starts[bi] + b`) for sparse recall block materialization.
+    pub fn encodeRopeBlocksIndexedPartialInPlace(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        block_rope_starts: BufferSlice,
+        num_blocks: usize,
+        block_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+    ) MetalError!void {
         if (num_blocks == 0 or block_len == 0) return;
-        if (n_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) return error.InvalidThreadgroupSize;
+        const eff_rot: usize = if (rotary_dim == 0 or rotary_dim >= head_dim) head_dim else rotary_dim;
+        if (n_heads == 0 or head_dim == 0 or eff_rot == 0 or (eff_rot % 2) != 0) return error.InvalidThreadgroupSize;
 
         const params = RopeBlocksIndexedParams{
             .num_blocks = try checkedU32(num_blocks),
@@ -2129,14 +2225,15 @@ pub const PhotonKernelLib = struct {
             .n_heads = try checkedU32(n_heads),
             .head_dim = try checkedU32(head_dim),
             .rope_theta = rope_theta,
+            .rotary_dim = try checkedU32(eff_rot),
         };
-        const half_dim: u64 = @intCast(head_dim / 2);
+        const half_rot: u64 = @intCast(eff_rot / 2);
         const total_rows: u64 = @intCast(num_blocks * block_len);
-        const tg_x: u64 = @min(half_dim, @as(u64, 64));
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
         const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
         try enc.dispatchThreads(
             &self.rope_blocks_indexed_f32,
-            .{ half_dim, @intCast(n_heads), total_rows },
+            .{ half_rot, @intCast(n_heads), total_rows },
             .{ tg_x, tg_y, 1 },
             &.{ data.binding(0), block_rope_starts.binding(1) },
             &.{BytesBinding.fromValue(RopeBlocksIndexedParams, &params, 2)},
@@ -2340,8 +2437,8 @@ pub const PhotonKernelLib = struct {
         }
 
         if (cfg.use_rope) {
-            try self.encodeRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
-            try self.encodeRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodePartialRopeScaledInPlace(enc, scratch.q, seq_len, cfg.n_heads, cfg.head_dim, cfg.rotary_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
+            try self.encodePartialRopeScaledInPlace(enc, scratch.k, seq_len, cfg.n_kv_heads, cfg.head_dim, cfg.rotary_dim, tok_pos + prefix_len, cfg.rope_theta, cfg.rope_scaling);
             enc.memoryBarrier();
         }
 
@@ -2665,8 +2762,49 @@ pub const PhotonKernelLib = struct {
         rope_theta: f32,
         rope_stride: f32,
     ) MetalError!void {
+        return self.encodeRopeQkSwaRingAppendPartial(
+            enc,
+            q,
+            k_in,
+            v_in,
+            k_ring,
+            v_ring,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            head_dim,
+            rope_pos_offset,
+            start_tok_pos,
+            ring_cap,
+            rope_theta,
+            rope_stride,
+        );
+    }
+
+    /// Encodes fused Q/K partial RoPE (`[0..rotary_dim)`) + SWA ring KV append in ONE dispatch.
+    pub fn encodeRopeQkSwaRingAppendPartial(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_ring: BufferSlice,
+        v_ring: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_pos_offset: usize,
+        start_tok_pos: usize,
+        ring_cap: usize,
+        rope_theta: f32,
+        rope_stride: f32,
+    ) MetalError!void {
         if (seq_len == 0) return;
-        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0 or ring_cap == 0) {
+        const eff_rot: usize = if (rotary_dim == 0 or rotary_dim >= head_dim) head_dim else rotary_dim;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0 or (eff_rot % 2) != 0 or ring_cap == 0) {
             return error.InvalidThreadgroupSize;
         }
         const params = RopeQkKvParams{
@@ -2679,6 +2817,7 @@ pub const PhotonKernelLib = struct {
             .kv_cap = try checkedU32(ring_cap),
             .rope_theta = rope_theta,
             .rope_stride = rope_stride,
+            .rotary_dim = try checkedU32(eff_rot),
         };
         const half_dim: u64 = @intCast(head_dim / 2);
         const total_heads: u64 = @intCast(n_heads + n_kv_heads);
@@ -2748,8 +2887,49 @@ pub const PhotonKernelLib = struct {
         rope_theta: f32,
         rope_stride: f32,
     ) MetalError!void {
+        return self.encodeRopeQkKvAppendPartial(
+            enc,
+            q,
+            k_in,
+            v_in,
+            k_cache,
+            v_cache,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            head_dim,
+            rope_pos_offset,
+            cache_offset,
+            max_seq,
+            rope_theta,
+            rope_stride,
+        );
+    }
+
+    /// Encodes fused Q/K partial RoPE (`[0..rotary_dim)`) + linear token-major FP32 KV cache append in ONE dispatch.
+    pub fn encodeRopeQkKvAppendPartial(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_pos_offset: usize,
+        cache_offset: usize,
+        max_seq: usize,
+        rope_theta: f32,
+        rope_stride: f32,
+    ) MetalError!void {
         if (seq_len == 0) return;
-        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+        const eff_rot: usize = if (rotary_dim == 0 or rotary_dim >= head_dim) head_dim else rotary_dim;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0 or (eff_rot % 2) != 0) {
             return error.InvalidThreadgroupSize;
         }
         const params = RopeQkKvParams{
@@ -2762,6 +2942,7 @@ pub const PhotonKernelLib = struct {
             .kv_cap = try checkedU32(max_seq),
             .rope_theta = rope_theta,
             .rope_stride = rope_stride,
+            .rotary_dim = try checkedU32(eff_rot),
         };
         const half_dim: u64 = @intCast(head_dim / 2);
         const total_heads: u64 = @intCast(n_heads + n_kv_heads);
@@ -2837,8 +3018,53 @@ pub const PhotonKernelLib = struct {
         rope_theta: f32,
         rope_stride: f32,
     ) MetalError!void {
+        return self.encodeRopeQkKvAppendI8Partial(
+            enc,
+            q,
+            k_in,
+            v_in,
+            k_cache_i8,
+            v_cache_i8,
+            k_scales,
+            v_scales,
+            seq_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            head_dim,
+            rope_pos_offset,
+            cache_offset,
+            max_seq,
+            rope_theta,
+            rope_stride,
+        );
+    }
+
+    /// Encodes fused Q/K partial RoPE (`[0..rotary_dim)`) + linear token-major symmetric INT8 KV cache append in ONE dispatch.
+    pub fn encodeRopeQkKvAppendI8Partial(
+        self: *const PhotonKernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache_i8: BufferSlice,
+        v_cache_i8: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        seq_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_pos_offset: usize,
+        cache_offset: usize,
+        max_seq: usize,
+        rope_theta: f32,
+        rope_stride: f32,
+    ) MetalError!void {
         if (seq_len == 0) return;
-        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0) {
+        const eff_rot: usize = if (rotary_dim == 0 or rotary_dim >= head_dim) head_dim else rotary_dim;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (head_dim % 2) != 0 or (eff_rot % 2) != 0) {
             return error.InvalidThreadgroupSize;
         }
         const simd_w: u64 = self.rope_qk_kv_append_i8_f32.thread_execution_width;
@@ -2853,6 +3079,7 @@ pub const PhotonKernelLib = struct {
             .kv_cap = try checkedU32(max_seq),
             .rope_theta = rope_theta,
             .rope_stride = rope_stride,
+            .rotary_dim = try checkedU32(eff_rot),
         };
         const total_heads: u64 = @intCast(n_heads + n_kv_heads);
         try enc.dispatchThreadgroups(

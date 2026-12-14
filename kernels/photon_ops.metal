@@ -19,7 +19,7 @@ struct RopeParams {
     uint head_dim;
     uint pos_offset;
     float rope_theta;
-    uint _pad;
+    uint rotary_dim; // 0 or >= head_dim => full head_dim
 };
 
 struct RopeScaledParams {
@@ -34,7 +34,7 @@ struct RopeScaledParams {
     float param_b; // llama3: high_freq_factor, yarn: high
     float orig_max_pos; // llama3: original_max_position_embeddings
     float attention_factor; // yarn mscale, 1.0 otherwise
-    uint _pad;
+    uint rotary_dim; // 0 or >= head_dim => full head_dim
 };
 
 struct BatchedRopeStrideParams {
@@ -150,7 +150,7 @@ struct RopeChunkedPrefixParams {
     uint head_dim;
     float rope_theta;
     uint start_chunk_idx;
-    uint _pad;
+    uint rotary_dim; // 0 or >= head_dim => full head_dim
 };
 
 struct CausalSdpaChunkedPrefixParams {
@@ -183,7 +183,7 @@ struct RopeBlocksIndexedParams {
     uint n_heads;
     uint head_dim;
     float rope_theta;
-    uint _pad;
+    uint rotary_dim; // 0 or >= head_dim => full head_dim
 };
 
 struct CausalSdpaSwaRecallParams {
@@ -242,7 +242,7 @@ struct RopeQkKvParams {
     uint kv_cap;
     float rope_theta;
     float rope_stride; // 0.0 = NoPE, 1.0 = standard RoPE, > 1.0 = Nyquist-clamped stride RoPE
-    uint _pad;
+    uint rotary_dim; // 0 or >= head_dim => full head_dim
 };
 
 inline float nyquist_stride_inv_freq(float base_inv_freq, float rope_stride) {
@@ -325,17 +325,18 @@ kernel void rope_f32(
     constant RopeParams& params [[buffer(1)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    const uint half_dim = params.head_dim >> 1;
+    const uint eff_rot = (params.rotary_dim == 0u || params.rotary_dim >= params.head_dim) ? params.head_dim : params.rotary_dim;
+    const uint half_rot = eff_rot >> 1;
     const uint pair_idx = gid.x;
     const uint head_idx = gid.y;
     const uint seq_idx = gid.z;
 
-    if (pair_idx >= half_dim || head_idx >= params.n_heads || seq_idx >= params.seq_len) {
+    if (pair_idx >= half_rot || head_idx >= params.n_heads || seq_idx >= params.seq_len) {
         return;
     }
 
     const float pos = float(params.pos_offset + seq_idx);
-    const float exponent = float(2u * pair_idx) / float(params.head_dim);
+    const float exponent = float(2u * pair_idx) / float(eff_rot);
     const float inv_freq = 1.0f / pow(params.rope_theta, exponent);
     const float angle = pos * inv_freq;
     const float cos_a = cos(angle);
@@ -343,10 +344,10 @@ kernel void rope_f32(
 
     const size_t base = ((size_t)seq_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
     const float x0 = data[base + pair_idx];
-    const float x1 = data[base + pair_idx + half_dim];
+    const float x1 = data[base + pair_idx + half_rot];
 
     data[base + pair_idx] = x0 * cos_a - x1 * sin_a;
-    data[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+    data[base + pair_idx + half_rot] = x0 * sin_a + x1 * cos_a;
 }
 
 kernel void rope_scaled_f32(
@@ -354,17 +355,18 @@ kernel void rope_scaled_f32(
     constant RopeScaledParams& params [[buffer(1)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    const uint half_dim = params.head_dim >> 1;
+    const uint eff_rot = (params.rotary_dim == 0u || params.rotary_dim >= params.head_dim) ? params.head_dim : params.rotary_dim;
+    const uint half_rot = eff_rot >> 1;
     const uint pair_idx = gid.x;
     const uint head_idx = gid.y;
     const uint seq_idx = gid.z;
 
-    if (pair_idx >= half_dim || head_idx >= params.n_heads || seq_idx >= params.seq_len) {
+    if (pair_idx >= half_rot || head_idx >= params.n_heads || seq_idx >= params.seq_len) {
         return;
     }
 
     const float pos = float(params.pos_offset + seq_idx);
-    const float exponent = float(2u * pair_idx) / float(params.head_dim);
+    const float exponent = float(2u * pair_idx) / float(eff_rot);
     const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
     float inv_freq = base_inv_freq;
 
@@ -397,10 +399,10 @@ kernel void rope_scaled_f32(
 
     const size_t base = ((size_t)seq_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
     const float x0 = data[base + pair_idx];
-    const float x1 = data[base + pair_idx + half_dim];
+    const float x1 = data[base + pair_idx + half_rot];
 
     data[base + pair_idx] = x0 * cos_a - x1 * sin_a;
-    data[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+    data[base + pair_idx + half_rot] = x0 * sin_a + x1 * cos_a;
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,20 +1128,21 @@ kernel void rope_chunked_prefix_f32(
     constant RopeChunkedPrefixParams& params [[buffer(1)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    const uint half_dim = params.head_dim >> 1;
+    const uint eff_rot = (params.rotary_dim == 0u || params.rotary_dim >= params.head_dim) ? params.head_dim : params.rotary_dim;
+    const uint half_rot = eff_rot >> 1;
     const uint pair_idx = gid.x;
     const uint head_idx = gid.y;
     const uint row_idx = gid.z;
     const uint total_rows = params.num_chunks * params.prefix_len;
 
-    if (pair_idx >= half_dim || head_idx >= params.n_heads || row_idx >= total_rows) {
+    if (pair_idx >= half_rot || head_idx >= params.n_heads || row_idx >= total_rows) {
         return;
     }
 
     const uint chunk_idx = params.start_chunk_idx + (row_idx / params.prefix_len);
     const uint pref_idx = row_idx % params.prefix_len;
     const float pos = float(chunk_idx * params.chunk_size + pref_idx);
-    const float exponent = float(2u * pair_idx) / float(params.head_dim);
+    const float exponent = float(2u * pair_idx) / float(eff_rot);
     const float inv_freq = 1.0f / pow(params.rope_theta, exponent);
     const float angle = pos * inv_freq;
     const float cos_a = cos(angle);
@@ -1147,10 +1150,10 @@ kernel void rope_chunked_prefix_f32(
 
     const size_t base = ((size_t)row_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
     const float x0 = data[base + pair_idx];
-    const float x1 = data[base + pair_idx + half_dim];
+    const float x1 = data[base + pair_idx + half_rot];
 
     data[base + pair_idx] = x0 * cos_a - x1 * sin_a;
-    data[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+    data[base + pair_idx + half_rot] = x0 * sin_a + x1 * cos_a;
 }
 
 // ---------------------------------------------------------------------------
@@ -2035,10 +2038,10 @@ kernel void causal_sdpa_kv_i8_f32(
 }
 
 // ---------------------------------------------------------------------------
-// 18b. Tiled FlashAttention-2 Prefill Causal SDPA over INT8 KV Cache (head_dim <= 128)
+// 18b. Tiled FlashAttention-2 Prefill Causal SDPA over INT8 KV Cache (head_dim <= 256)
 //      Shared between Refract encoder prefill and benchmark vanilla prefill.
 //      Grid: (n_heads, ceil(q_len / 8), 1); TG: (256, 1, 1) = 8 SIMD-groups (1 query/SG).
-//      Cooperatively stages BK=32 INT8 K/V rows in threadgroup memory (8.25 KiB),
+//      Cooperatively stages BK=32 INT8 K/V rows in threadgroup memory (16.25 KiB),
 //      cutting DRAM KV reads by 8x and computing all 32 tile exps in 1 parallel SIMD step.
 // ---------------------------------------------------------------------------
 
@@ -2057,7 +2060,7 @@ kernel void causal_sdpa_kv_i8_prefill_f32(
 ) {
     const uint head = tg_id.x;
     const uint q_block_start = tg_id.y * 8u;
-    if (head >= params.n_heads || q_block_start >= params.q_len || params.head_dim > 128u) {
+    if (head >= params.n_heads || q_block_start >= params.q_len || params.head_dim > 256u) {
         return;
     }
 
@@ -2074,8 +2077,8 @@ kernel void causal_sdpa_kv_i8_prefill_f32(
     const size_t kv_head_off = (size_t)kv_head * (size_t)params.head_dim;
     const uint num_chunks = (params.head_dim + 31u) >> 5;
 
-    float q_reg[4];
-    float acc[4];
+    float q_reg[8];
+    float acc[8];
     for (uint c = 0u; c < num_chunks; ++c) {
         const uint d = c * 32u + simd_lane;
         q_reg[c] = (valid_q && d < params.head_dim) ? q[q_base + d] : 0.0f;
@@ -2085,8 +2088,8 @@ kernel void causal_sdpa_kv_i8_prefill_f32(
     float m_i = -FLT_MAX;
     float l_i = 0.0f;
 
-    threadgroup char k_tile[32][128];
-    threadgroup char v_tile[32][128];
+    threadgroup char k_tile[32][256];
+    threadgroup char v_tile[32][256];
     threadgroup float k_sc_tile[32];
     threadgroup float v_sc_tile[32];
 
@@ -2560,20 +2563,21 @@ kernel void rope_blocks_indexed_f32(
     constant RopeBlocksIndexedParams& params [[buffer(2)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
-    const uint half_dim = params.head_dim >> 1;
+    const uint eff_rot = (params.rotary_dim == 0u || params.rotary_dim >= params.head_dim) ? params.head_dim : params.rotary_dim;
+    const uint half_rot = eff_rot >> 1;
     const uint pair_idx = gid.x;
     const uint head_idx = gid.y;
     const uint row_idx = gid.z;
     const uint total_rows = params.num_blocks * params.block_len;
 
-    if (pair_idx >= half_dim || head_idx >= params.n_heads || row_idx >= total_rows) {
+    if (pair_idx >= half_rot || head_idx >= params.n_heads || row_idx >= total_rows) {
         return;
     }
 
     const uint bi = row_idx / params.block_len;
     const uint b = row_idx % params.block_len;
     const float pos = float(block_rope_starts[bi] + b);
-    const float exponent = float(2u * pair_idx) / float(params.head_dim);
+    const float exponent = float(2u * pair_idx) / float(eff_rot);
     const float inv_freq = 1.0f / pow(params.rope_theta, exponent);
     const float angle = pos * inv_freq;
     const float cos_a = cos(angle);
@@ -2581,10 +2585,10 @@ kernel void rope_blocks_indexed_f32(
 
     const size_t base = ((size_t)row_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
     const float x0 = data[base + pair_idx];
-    const float x1 = data[base + pair_idx + half_dim];
+    const float x1 = data[base + pair_idx + half_rot];
 
     data[base + pair_idx] = x0 * cos_a - x1 * sin_a;
-    data[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+    data[base + pair_idx + half_rot] = x0 * sin_a + x1 * cos_a;
 }
 
 // ---------------------------------------------------------------------------
@@ -4288,6 +4292,8 @@ kernel void rope_qk_swa_ring_append_f32(
     uint3 gid [[thread_position_in_grid]]
 ) {
     const uint half_dim = params.head_dim >> 1;
+    const uint eff_rot = (params.rotary_dim == 0u || params.rotary_dim >= params.head_dim) ? params.head_dim : params.rotary_dim;
+    const uint half_rot = eff_rot >> 1;
     const uint pair_idx = gid.x;
     const uint head_idx = gid.y;
     const uint seq_idx = gid.z;
@@ -4297,12 +4303,16 @@ kernel void rope_qk_swa_ring_append_f32(
         return;
     }
 
-    const bool use_rope = (params.rope_stride > 0.0f);
+    const bool in_rot = (pair_idx < half_rot);
+    const bool do_rot = (params.rope_stride > 0.0f) && in_rot;
+    const uint d0 = in_rot ? pair_idx : (eff_rot + (pair_idx - half_rot));
+    const uint d1 = in_rot ? (pair_idx + half_rot) : (d0 + (half_dim - half_rot));
+
     float cos_a = 1.0f;
     float sin_a = 0.0f;
-    if (use_rope) {
+    if (do_rot) {
         const float pos = float(params.rope_pos_offset + seq_idx);
-        const float exponent = float(2u * pair_idx) / float(params.head_dim);
+        const float exponent = float(2u * pair_idx) / float(eff_rot);
         const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
         const float inv_freq = nyquist_stride_inv_freq(base_inv_freq, params.rope_stride);
         const float angle = pos * inv_freq;
@@ -4311,24 +4321,24 @@ kernel void rope_qk_swa_ring_append_f32(
     }
 
     if (head_idx < params.n_heads) {
-        if (use_rope) {
+        if (do_rot) {
             const size_t base = ((size_t)seq_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
-            const float x0 = q[base + pair_idx];
-            const float x1 = q[base + pair_idx + half_dim];
-            q[base + pair_idx] = x0 * cos_a - x1 * sin_a;
-            q[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+            const float x0 = q[base + d0];
+            const float x1 = q[base + d1];
+            q[base + d0] = x0 * cos_a - x1 * sin_a;
+            q[base + d1] = x0 * sin_a + x1 * cos_a;
         }
     } else {
         const uint kv_h = head_idx - params.n_heads;
         const uint slot = (params.kv_pos_offset + seq_idx) % params.kv_cap;
         const size_t src_base = ((size_t)seq_idx * (size_t)params.n_kv_heads + (size_t)kv_h) * (size_t)params.head_dim;
         const size_t dst_base = ((size_t)slot * (size_t)params.n_kv_heads + (size_t)kv_h) * (size_t)params.head_dim;
-        const float k0 = k_in[src_base + pair_idx];
-        const float k1 = k_in[src_base + pair_idx + half_dim];
-        k_ring[dst_base + pair_idx] = use_rope ? (k0 * cos_a - k1 * sin_a) : k0;
-        k_ring[dst_base + pair_idx + half_dim] = use_rope ? (k0 * sin_a + k1 * cos_a) : k1;
-        v_ring[dst_base + pair_idx] = v_in[src_base + pair_idx];
-        v_ring[dst_base + pair_idx + half_dim] = v_in[src_base + pair_idx + half_dim];
+        const float k0 = k_in[src_base + d0];
+        const float k1 = k_in[src_base + d1];
+        k_ring[dst_base + d0] = do_rot ? (k0 * cos_a - k1 * sin_a) : k0;
+        k_ring[dst_base + d1] = do_rot ? (k0 * sin_a + k1 * cos_a) : k1;
+        v_ring[dst_base + d0] = v_in[src_base + d0];
+        v_ring[dst_base + d1] = v_in[src_base + d1];
     }
 }
 
@@ -4346,6 +4356,8 @@ kernel void rope_qk_kv_append_f32(
     uint3 gid [[thread_position_in_grid]]
 ) {
     const uint half_dim = params.head_dim >> 1;
+    const uint eff_rot = (params.rotary_dim == 0u || params.rotary_dim >= params.head_dim) ? params.head_dim : params.rotary_dim;
+    const uint half_rot = eff_rot >> 1;
     const uint pair_idx = gid.x;
     const uint head_idx = gid.y;
     const uint seq_idx = gid.z;
@@ -4355,12 +4367,16 @@ kernel void rope_qk_kv_append_f32(
         return;
     }
 
-    const bool use_rope = (params.rope_stride > 0.0f);
+    const bool in_rot = (pair_idx < half_rot);
+    const bool do_rot = (params.rope_stride > 0.0f) && in_rot;
+    const uint d0 = in_rot ? pair_idx : (eff_rot + (pair_idx - half_rot));
+    const uint d1 = in_rot ? (pair_idx + half_rot) : (d0 + (half_dim - half_rot));
+
     float cos_a = 1.0f;
     float sin_a = 0.0f;
-    if (use_rope) {
+    if (do_rot) {
         const float pos = float(params.rope_pos_offset + seq_idx);
-        const float exponent = float(2u * pair_idx) / float(params.head_dim);
+        const float exponent = float(2u * pair_idx) / float(eff_rot);
         const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
         const float inv_freq = nyquist_stride_inv_freq(base_inv_freq, params.rope_stride);
         const float angle = pos * inv_freq;
@@ -4369,12 +4385,12 @@ kernel void rope_qk_kv_append_f32(
     }
 
     if (head_idx < params.n_heads) {
-        if (use_rope) {
+        if (do_rot) {
             const size_t base = ((size_t)seq_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
-            const float x0 = q[base + pair_idx];
-            const float x1 = q[base + pair_idx + half_dim];
-            q[base + pair_idx] = x0 * cos_a - x1 * sin_a;
-            q[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+            const float x0 = q[base + d0];
+            const float x1 = q[base + d1];
+            q[base + d0] = x0 * cos_a - x1 * sin_a;
+            q[base + d1] = x0 * sin_a + x1 * cos_a;
         }
     } else {
         const uint dst_pos = params.kv_pos_offset + seq_idx;
@@ -4384,12 +4400,12 @@ kernel void rope_qk_kv_append_f32(
         const uint kv_h = head_idx - params.n_heads;
         const size_t src_base = ((size_t)seq_idx * (size_t)params.n_kv_heads + (size_t)kv_h) * (size_t)params.head_dim;
         const size_t dst_base = ((size_t)dst_pos * (size_t)params.n_kv_heads + (size_t)kv_h) * (size_t)params.head_dim;
-        const float k0 = k_in[src_base + pair_idx];
-        const float k1 = k_in[src_base + pair_idx + half_dim];
-        k_cache[dst_base + pair_idx] = use_rope ? (k0 * cos_a - k1 * sin_a) : k0;
-        k_cache[dst_base + pair_idx + half_dim] = use_rope ? (k0 * sin_a + k1 * cos_a) : k1;
-        v_cache[dst_base + pair_idx] = v_in[src_base + pair_idx];
-        v_cache[dst_base + pair_idx + half_dim] = v_in[src_base + pair_idx + half_dim];
+        const float k0 = k_in[src_base + d0];
+        const float k1 = k_in[src_base + d1];
+        k_cache[dst_base + d0] = do_rot ? (k0 * cos_a - k1 * sin_a) : k0;
+        k_cache[dst_base + d1] = do_rot ? (k0 * sin_a + k1 * cos_a) : k1;
+        v_cache[dst_base + d0] = v_in[src_base + d0];
+        v_cache[dst_base + d1] = v_in[src_base + d1];
     }
 }
 
@@ -4419,23 +4435,25 @@ kernel void rope_qk_kv_append_i8_f32(
     }
 
     const uint half_dim = params.head_dim >> 1;
+    const uint eff_rot = (params.rotary_dim == 0u || params.rotary_dim >= params.head_dim) ? params.head_dim : params.rotary_dim;
+    const uint half_rot = eff_rot >> 1;
     const float pos = float(params.rope_pos_offset + seq_idx);
     const bool use_rope = (params.rope_stride > 0.0f);
 
     if (head_idx < params.n_heads) {
         if (!use_rope) return;
         const size_t base = ((size_t)seq_idx * (size_t)params.n_heads + (size_t)head_idx) * (size_t)params.head_dim;
-        for (uint pair_idx = simd_lane; pair_idx < half_dim; pair_idx += 32u) {
-            const float exponent = float(2u * pair_idx) / float(params.head_dim);
+        for (uint pair_idx = simd_lane; pair_idx < half_rot; pair_idx += 32u) {
+            const float exponent = float(2u * pair_idx) / float(eff_rot);
             const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
             const float inv_freq = nyquist_stride_inv_freq(base_inv_freq, params.rope_stride);
             const float angle = pos * inv_freq;
             const float cos_a = cos(angle);
             const float sin_a = sin(angle);
             const float x0 = q[base + pair_idx];
-            const float x1 = q[base + pair_idx + half_dim];
+            const float x1 = q[base + pair_idx + half_rot];
             q[base + pair_idx] = x0 * cos_a - x1 * sin_a;
-            q[base + pair_idx + half_dim] = x0 * sin_a + x1 * cos_a;
+            q[base + pair_idx + half_rot] = x0 * sin_a + x1 * cos_a;
         }
         return;
     }
@@ -4458,12 +4476,15 @@ kernel void rope_qk_kv_append_i8_f32(
         float local_v_max = 0.0f;
         uint ci = 0u;
         for (uint pair_idx = simd_lane; pair_idx < half_dim; pair_idx += 32u, ++ci) {
-            const float k0 = k_in[src_base + pair_idx];
-            const float k1 = k_in[src_base + pair_idx + half_dim];
+            const bool in_rot = (pair_idx < half_rot);
+            const uint d0 = in_rot ? pair_idx : (eff_rot + (pair_idx - half_rot));
+            const uint d1 = in_rot ? (pair_idx + half_rot) : (d0 + (half_dim - half_rot));
+            const float k0 = k_in[src_base + d0];
+            const float k1 = k_in[src_base + d1];
             float r0 = k0;
             float r1 = k1;
-            if (use_rope) {
-                const float exponent = float(2u * pair_idx) / float(params.head_dim);
+            if (use_rope && in_rot) {
+                const float exponent = float(2u * pair_idx) / float(eff_rot);
                 const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
                 const float inv_freq = nyquist_stride_inv_freq(base_inv_freq, params.rope_stride);
                 const float angle = pos * inv_freq;
@@ -4472,8 +4493,8 @@ kernel void rope_qk_kv_append_i8_f32(
                 r0 = k0 * cos_a - k1 * sin_a;
                 r1 = k0 * sin_a + k1 * cos_a;
             }
-            const float v0 = v_in[src_base + pair_idx];
-            const float v1 = v_in[src_base + pair_idx + half_dim];
+            const float v0 = v_in[src_base + d0];
+            const float v1 = v_in[src_base + d1];
             rk0[ci] = r0;
             rk1[ci] = r1;
             rv0[ci] = v0;
@@ -4496,21 +4517,27 @@ kernel void rope_qk_kv_append_i8_f32(
 
         ci = 0u;
         for (uint pair_idx = simd_lane; pair_idx < half_dim; pair_idx += 32u, ++ci) {
-            k_cache_i8[dst_base + pair_idx] = (char)clamp(int(round(rk0[ci] * k_inv_scale)), -127, 127);
-            k_cache_i8[dst_base + pair_idx + half_dim] = (char)clamp(int(round(rk1[ci] * k_inv_scale)), -127, 127);
-            v_cache_i8[dst_base + pair_idx] = (char)clamp(int(round(rv0[ci] * v_inv_scale)), -127, 127);
-            v_cache_i8[dst_base + pair_idx + half_dim] = (char)clamp(int(round(rv1[ci] * v_inv_scale)), -127, 127);
+            const bool in_rot = (pair_idx < half_rot);
+            const uint d0 = in_rot ? pair_idx : (eff_rot + (pair_idx - half_rot));
+            const uint d1 = in_rot ? (pair_idx + half_rot) : (d0 + (half_dim - half_rot));
+            k_cache_i8[dst_base + d0] = (char)clamp(int(round(rk0[ci] * k_inv_scale)), -127, 127);
+            k_cache_i8[dst_base + d1] = (char)clamp(int(round(rk1[ci] * k_inv_scale)), -127, 127);
+            v_cache_i8[dst_base + d0] = (char)clamp(int(round(rv0[ci] * v_inv_scale)), -127, 127);
+            v_cache_i8[dst_base + d1] = (char)clamp(int(round(rv1[ci] * v_inv_scale)), -127, 127);
         }
     } else {
         float local_k_max = 0.0f;
         float local_v_max = 0.0f;
         for (uint pair_idx = simd_lane; pair_idx < half_dim; pair_idx += 32u) {
-            const float k0 = k_in[src_base + pair_idx];
-            const float k1 = k_in[src_base + pair_idx + half_dim];
+            const bool in_rot = (pair_idx < half_rot);
+            const uint d0 = in_rot ? pair_idx : (eff_rot + (pair_idx - half_rot));
+            const uint d1 = in_rot ? (pair_idx + half_rot) : (d0 + (half_dim - half_rot));
+            const float k0 = k_in[src_base + d0];
+            const float k1 = k_in[src_base + d1];
             float r0 = k0;
             float r1 = k1;
-            if (use_rope) {
-                const float exponent = float(2u * pair_idx) / float(params.head_dim);
+            if (use_rope && in_rot) {
+                const float exponent = float(2u * pair_idx) / float(eff_rot);
                 const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
                 const float inv_freq = nyquist_stride_inv_freq(base_inv_freq, params.rope_stride);
                 const float angle = pos * inv_freq;
@@ -4520,7 +4547,7 @@ kernel void rope_qk_kv_append_i8_f32(
                 r1 = k0 * sin_a + k1 * cos_a;
             }
             local_k_max = max(local_k_max, max(fabs(r0), fabs(r1)));
-            local_v_max = max(local_v_max, max(fabs(v_in[src_base + pair_idx]), fabs(v_in[src_base + pair_idx + half_dim])));
+            local_v_max = max(local_v_max, max(fabs(v_in[src_base + d0]), fabs(v_in[src_base + d1])));
         }
         const float k_absmax = simd_max(local_k_max);
         const float v_absmax = simd_max(local_v_max);
@@ -4534,12 +4561,15 @@ kernel void rope_qk_kv_append_i8_f32(
             v_scales[scale_idx] = v_scale;
         }
         for (uint pair_idx = simd_lane; pair_idx < half_dim; pair_idx += 32u) {
-            const float k0 = k_in[src_base + pair_idx];
-            const float k1 = k_in[src_base + pair_idx + half_dim];
+            const bool in_rot = (pair_idx < half_rot);
+            const uint d0 = in_rot ? pair_idx : (eff_rot + (pair_idx - half_rot));
+            const uint d1 = in_rot ? (pair_idx + half_rot) : (d0 + (half_dim - half_rot));
+            const float k0 = k_in[src_base + d0];
+            const float k1 = k_in[src_base + d1];
             float r0 = k0;
             float r1 = k1;
-            if (use_rope) {
-                const float exponent = float(2u * pair_idx) / float(params.head_dim);
+            if (use_rope && in_rot) {
+                const float exponent = float(2u * pair_idx) / float(eff_rot);
                 const float base_inv_freq = 1.0f / pow(params.rope_theta, exponent);
                 const float inv_freq = nyquist_stride_inv_freq(base_inv_freq, params.rope_stride);
                 const float angle = pos * inv_freq;
@@ -4548,10 +4578,10 @@ kernel void rope_qk_kv_append_i8_f32(
                 r0 = k0 * cos_a - k1 * sin_a;
                 r1 = k0 * sin_a + k1 * cos_a;
             }
-            k_cache_i8[dst_base + pair_idx] = (char)clamp(int(round(r0 * k_inv_scale)), -127, 127);
-            k_cache_i8[dst_base + pair_idx + half_dim] = (char)clamp(int(round(r1 * k_inv_scale)), -127, 127);
-            v_cache_i8[dst_base + pair_idx] = (char)clamp(int(round(v_in[src_base + pair_idx] * v_inv_scale)), -127, 127);
-            v_cache_i8[dst_base + pair_idx + half_dim] = (char)clamp(int(round(v_in[src_base + pair_idx + half_dim] * v_inv_scale)), -127, 127);
+            k_cache_i8[dst_base + d0] = (char)clamp(int(round(r0 * k_inv_scale)), -127, 127);
+            k_cache_i8[dst_base + d1] = (char)clamp(int(round(r1 * k_inv_scale)), -127, 127);
+            v_cache_i8[dst_base + d0] = (char)clamp(int(round(v_in[src_base + d0] * v_inv_scale)), -127, 127);
+            v_cache_i8[dst_base + d1] = (char)clamp(int(round(v_in[src_base + d1] * v_inv_scale)), -127, 127);
         }
     }
 }
