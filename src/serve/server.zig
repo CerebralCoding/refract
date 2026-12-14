@@ -4290,11 +4290,25 @@ pub const RefractServer = struct {
         weights: *const metal.MetalPhotonWeights,
         meta_stride: usize,
     ) void {
-        const exec_mode: scheduler_mod.ExecutionMode = if (weights.config.num_levels == 1 and
-            weights.config.d_0_enc != weights.config.d0Dec())
+        const exec_mode: scheduler_mod.ExecutionMode = if ((weights.config.num_levels == 1 and
+            weights.config.d_0_enc != weights.config.d0Dec()) or weights.config.isHeterogeneous())
             .batched_command_buffer
         else
             .batched_nax;
+
+        var owned_int8_lib: ?metal.int8_kernels.Int8KernelLib = if (self.config.borrowed_int8_kernels == null and
+            (weights.precision.isQuantizedI8() or weights.has_hint8_weights))
+            (metal.int8_kernels.Int8KernelLib.init(self.device) catch {
+                self.stopping.store(true, .release);
+                self.failAllPending("Failed to initialize Metal INT8 kernel library");
+                return;
+            })
+        else
+            null;
+        defer if (owned_int8_lib) |*ik| ik.deinit();
+
+        const effective_int8_kernels: ?*const metal.int8_kernels.Int8KernelLib = self.config.borrowed_int8_kernels orelse
+            if (owned_int8_lib) |*ik| ik else null;
 
         var sched = scheduler_mod.ConcurrentScheduler.init(
             self.allocator,
@@ -4307,7 +4321,7 @@ pub const RefractServer = struct {
                 .execution_mode = exec_mode,
                 .queue_on_backpressure = false,
                 .kv_precision = self.config.kv_precision,
-                .borrowed_int8_kernels = self.config.borrowed_int8_kernels,
+                .borrowed_int8_kernels = effective_int8_kernels,
                 .fused_greedy_steps = 1,
                 .prefill_chunk_tokens = self.config.prefill_chunk_tokens,
             },
@@ -4374,11 +4388,12 @@ pub const RefractServer = struct {
                 }
 
                 const is_multimodal = job.multimodal_segments.len > 0;
+                const allow_prefix_cache = !is_multimodal and !weights.config.hasAnyGdnLayer();
                 const need_idx_k = blk: {
                     const k = job.session_config.sparse_recall_top_k_override orelse weights.config.sparse_recall_top_k;
                     break :blk k > 0;
                 };
-                const match_opt = if (!is_multimodal)
+                const match_opt = if (allow_prefix_cache)
                     prefix_cache.matchLongestAligned(job.prompt, meta_stride, self.config.kv_precision, need_idx_k)
                 else
                     null;
@@ -4397,7 +4412,7 @@ pub const RefractServer = struct {
                     }
                 }
 
-                const should_capture = !is_multimodal and job.prompt.len >= meta_stride and
+                const should_capture = allow_prefix_cache and job.prompt.len >= meta_stride and
                     (match_opt == null or (job.prompt.len / meta_stride) * meta_stride > match_opt.?.matched_tokens);
 
                 const spec = scheduler_mod.RequestSpec{

@@ -1621,12 +1621,14 @@ pub fn inspectReader(
     var lower_encoder_tensors: usize = 0;
     var core_decode_tensors: usize = 0;
     var vision_tower_tensors: usize = 0;
-    var hint8_tensors: usize = 0;
+    var hint8_b256_tensors: usize = 0;
+    var hint8_pc_tensors: usize = 0;
     for (manifest.tensors) |*exp| {
         const entry_opt = reader.findEntry(exp.name());
         const b: u64 = if (entry_opt) |e| e.byte_size else @intCast(try exp.byteSize());
         if (entry_opt) |e| {
-            if (e.dtype == .hint8_b256) hint8_tensors += 1;
+            if (e.dtype == .hint8_b256) hint8_b256_tensors += 1;
+            if (e.dtype == .hint8_pc) hint8_pc_tensors += 1;
         }
         switch (exp.group) {
             .lower_encoder => {
@@ -1661,7 +1663,7 @@ pub fn inspectReader(
     try out.print("start_latent_mode              : {s}\n", .{@tagName(meta.start_latent_mode)});
     try out.print("rope_theta                     : {d:.1}\n", .{meta.rope_theta});
     try out.print("norm_eps                       : {e:.2}\n", .{meta.norm_eps});
-    try out.print("flags                          : 0x{x} (vision={} qkv_bias={} qk_norm={} nope_mask={} stride_rope={} hint8={})\n", .{
+    try out.print("flags                          : 0x{x} (vision={} qkv_bias={} qk_norm={} nope_mask={} stride_rope={} hint8={} hetero={})\n", .{
         reader.flags(),
         reader.hasVision(),
         meta.has_qkv_bias,
@@ -1669,11 +1671,25 @@ pub fn inspectReader(
         meta.hasAnyNopeMask(),
         meta.use_stride_rope,
         reader.hasHint8Weights(),
+        reader.hasHeterogeneousLayers(),
     });
-    try out.print("has_hint8_weights              : {} ({d} hint8_b256 tensors)\n", .{
+    try out.print("has_hint8_weights              : {} ({d} hint8_pc, {d} hint8_b256 tensors)\n", .{
         reader.hasHint8Weights(),
-        hint8_tensors,
+        hint8_pc_tensors,
+        hint8_b256_tensors,
     });
+    if (reader.hasHeterogeneousLayers() or meta.isHeterogeneous()) {
+        try out.print("heterogeneous                  : attn_output_gate={} partial_rotary_factor={d:.3} gdn={} (hk={d} hv={d} dk={d} dv={d} conv_k={d})\n", .{
+            meta.has_attn_output_gate,
+            meta.partial_rotary_factor,
+            meta.has_gdn_layers,
+            meta.linear_num_key_heads,
+            meta.linear_num_value_heads,
+            meta.linear_key_head_dim,
+            meta.linear_value_head_dim,
+            meta.linear_conv_kernel_dim,
+        });
+    }
     try out.print("local_swa_window               : {d} (dec[1] split-region SWA, ring_slots={d})\n", .{
         meta.local_swa_window,
         @as(u64, meta.local_swa_window) + 1,
@@ -1699,43 +1715,29 @@ pub fn inspectReader(
 
     for (0..meta.num_levels) |lvl| {
         const lm = meta.levels[lvl];
+        try out.print(
+            "level[{d}]                       : C={d} R={d} D={d} d_ff={d} heads={d}/{d} head_dim={d} enc_layers={d} dec_layers={d} chunker={s}",
+            .{
+                lvl + 1,
+                lm.chunk_size,
+                lm.prefix_len,
+                lm.hidden_dim,
+                lm.d_ff,
+                lm.n_heads,
+                lm.n_kv_heads,
+                lm.head_dim,
+                lm.enc_layers,
+                lm.dec_layers,
+                @tagName(lm.chunker_type),
+            },
+        );
         if (lm.enc_nope_mask != 0 or lm.dec_nope_mask != 0) {
-            try out.print(
-                "level[{d}]                       : C={d} R={d} D={d} d_ff={d} heads={d}/{d} head_dim={d} enc_layers={d} dec_layers={d} chunker={s} enc_nope=0x{x} dec_nope=0x{x}\n",
-                .{
-                    lvl + 1,
-                    lm.chunk_size,
-                    lm.prefix_len,
-                    lm.hidden_dim,
-                    lm.d_ff,
-                    lm.n_heads,
-                    lm.n_kv_heads,
-                    lm.head_dim,
-                    lm.enc_layers,
-                    lm.dec_layers,
-                    @tagName(lm.chunker_type),
-                    lm.enc_nope_mask,
-                    lm.dec_nope_mask,
-                },
-            );
-        } else {
-            try out.print(
-                "level[{d}]                       : C={d} R={d} D={d} d_ff={d} heads={d}/{d} head_dim={d} enc_layers={d} dec_layers={d} chunker={s}\n",
-                .{
-                    lvl + 1,
-                    lm.chunk_size,
-                    lm.prefix_len,
-                    lm.hidden_dim,
-                    lm.d_ff,
-                    lm.n_heads,
-                    lm.n_kv_heads,
-                    lm.head_dim,
-                    lm.enc_layers,
-                    lm.dec_layers,
-                    @tagName(lm.chunker_type),
-                },
-            );
+            try out.print(" enc_nope=0x{x} dec_nope=0x{x}", .{ lm.enc_nope_mask, lm.dec_nope_mask });
         }
+        if (lm.enc_gdn_mask != 0 or lm.dec_gdn_mask != 0) {
+            try out.print(" enc_gdn=0x{x} dec_gdn=0x{x}", .{ lm.enc_gdn_mask, lm.dec_gdn_mask });
+        }
+        try out.print("\n", .{});
     }
 
     if (reader.visionHeader()) |vh| {
@@ -2161,11 +2163,17 @@ pub fn generateFromReaderWithTokenizer(
             defer weights.deinit();
             const load_comp = weights.compressionStats();
 
+            var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8() or reader.hasHint8Weights() or weights.has_hint8_weights)
+                try metal.int8_kernels.Int8KernelLib.init(&device)
+            else
+                null;
+            defer if (int8_lib) |*ik| ik.deinit();
+
             var session = try metal.MetalSession.initWithKvPrecision(
                 allocator,
                 &device,
                 &kernels,
-                null,
+                if (int8_lib) |*ik| ik else null,
                 &weights,
                 sess_cfg,
                 effective_kv_quant,
@@ -2552,7 +2560,20 @@ pub fn parityFromReaderWithTokenizer(
     var metal_weights = try metal.MetalPhotonWeights.uploadFromCheckpointReader(allocator, &device, reader, .{});
     defer metal_weights.deinit();
 
-    var metal_sess = try metal.MetalSession.init(allocator, &device, &kernels, &metal_weights, sess_cfg);
+    var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (metal_weights.precision.isQuantizedI8() or reader.hasHint8Weights() or metal_weights.has_hint8_weights)
+        try metal.int8_kernels.Int8KernelLib.init(&device)
+    else
+        null;
+    defer if (int8_lib) |*ik| ik.deinit();
+
+    var metal_sess = try metal.MetalSession.initWithInt8Kernels(
+        allocator,
+        &device,
+        &kernels,
+        if (int8_lib) |*ik| ik else null,
+        &metal_weights,
+        sess_cfg,
+    );
     defer metal_sess.deinit();
 
     try metal_sess.prefill(prompt_ids);
@@ -2791,7 +2812,7 @@ pub fn runServe(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     });
     defer weights.deinit();
 
-    var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8())
+    var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8() or reader.hasHint8Weights() or weights.has_hint8_weights)
         try metal.int8_kernels.Int8KernelLib.init(&device)
     else
         null;
@@ -3842,7 +3863,7 @@ pub fn runChat(io: Io, opts: ChatOpts, out: *Io.Writer) !void {
     });
     defer weights.deinit();
 
-    var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8())
+    var int8_lib: ?metal.int8_kernels.Int8KernelLib = if (weights.precision.isQuantizedI8() or reader.hasHint8Weights() or weights.has_hint8_weights)
         try metal.int8_kernels.Int8KernelLib.init(&device)
     else
         null;

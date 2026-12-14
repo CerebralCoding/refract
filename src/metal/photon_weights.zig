@@ -145,8 +145,13 @@ pub const MetalLinearWeight = union(enum) {
         scales: BufferSlice,
         seed: u32 = core.quant.HINT8_DEFAULT_SEED,
     },
+    hint8_pc: struct {
+        weights: BufferSlice,
+        scales: BufferSlice,
+        seed: u32 = core.quant.HINT8_DEFAULT_SEED,
+    },
 
-    /// Returns a non-owning `MetalQuantizedMatrixI8` view (`is_hint8 = true` for `.hint8_b256`),
+    /// Returns a non-owning `MetalQuantizedMatrixI8` view (`is_hint8 = true` for `.hint8_b256` / `.hint8_pc`),
     /// or `null` for `.f32`.
     pub fn asQuantizedMatrixI8(self: MetalLinearWeight, rows: usize, cols: usize) ?int8_kernels.MetalQuantizedMatrixI8 {
         return switch (self) {
@@ -172,6 +177,20 @@ pub const MetalLinearWeight = union(enum) {
                 .scheme = .per_group,
                 .group_size = core.quant.HINT8_BLOCK_SIZE,
                 .num_groups_per_row = cols / core.quant.HINT8_BLOCK_SIZE,
+                .weights_offset = w.weights.offset,
+                .scales_offset = w.scales.offset,
+                .owns_buffers = false,
+                .is_hint8 = true,
+                .hint8_seed = w.seed,
+            },
+            .hint8_pc => |w| .{
+                .weights = w.weights.buffer.*,
+                .scales = w.scales.buffer.*,
+                .rows = rows,
+                .cols = cols,
+                .scheme = .per_row,
+                .group_size = 0,
+                .num_groups_per_row = 1,
                 .weights_offset = w.weights.offset,
                 .scales_offset = w.scales.offset,
                 .owns_buffers = false,
@@ -259,10 +278,18 @@ pub const MatrixOffset = struct {
     data: u64,
     scales: u64 = 0,
     is_hint8: bool = false,
+    is_hint8_pc: bool = false,
     hint8_seed: u32 = core.quant.HINT8_DEFAULT_SEED,
 
     pub fn linearWeight(self: MatrixOffset, buf: *const Buffer, precision: WeightPrecision) MetalLinearWeight {
         if (self.is_hint8) {
+            if (self.is_hint8_pc) {
+                return .{ .hint8_pc = .{
+                    .weights = BufferSlice.at(buf, self.data),
+                    .scales = BufferSlice.at(buf, self.scales),
+                    .seed = self.hint8_seed,
+                } };
+            }
             return .{ .hint8_b256 = .{
                 .weights = BufferSlice.at(buf, self.data),
                 .scales = BufferSlice.at(buf, self.scales),
@@ -279,7 +306,21 @@ pub const MatrixOffset = struct {
     }
 };
 
+pub const MetalGdnLayerWeights = struct {
+    attn_norm: BufferSlice,
+    in_proj_qkv: MetalLinearWeight,
+    in_proj_z: MetalLinearWeight,
+    in_proj_b: MetalLinearWeight,
+    in_proj_a: MetalLinearWeight,
+    conv1d_weight: BufferSlice,
+    a_log: BufferSlice,
+    dt_bias: BufferSlice,
+    norm_weight: BufferSlice,
+    out_proj: MetalLinearWeight,
+};
+
 pub const MetalTransformerLayerWeights = struct {
+    layer_kind: photon.weights.LayerKind = .full_attention,
     attn_norm: BufferSlice,
     w_q: MetalLinearWeight,
     w_k: MetalLinearWeight,
@@ -290,6 +331,7 @@ pub const MetalTransformerLayerWeights = struct {
     v_bias: ?BufferSlice = null,
     q_norm: ?BufferSlice = null,
     k_norm: ?BufferSlice = null,
+    gdn: ?MetalGdnLayerWeights = null,
     ffn_norm: BufferSlice,
     w_gate: MetalLinearWeight,
     w_up: MetalLinearWeight,
@@ -327,8 +369,8 @@ pub const MetalStackSlices = struct {
     final_norm_offset: u64,
 
     pub fn layerBuffers(self: MetalStackSlices, layer_idx: usize) TransformerLayerBuffers {
-        std.debug.assert(self.precision == .f32 and !self.has_hint8);
         const off = self.layers[layer_idx];
+        std.debug.assert(self.precision == .f32 and !self.has_hint8 and off.layer_kind == .full_attention);
         return .{
             .attn_norm = BufferSlice.at(self.buffer, off.attn_norm),
             .w_q = BufferSlice.at(self.buffer, off.w_q.data),
@@ -349,7 +391,20 @@ pub const MetalStackSlices = struct {
 
     pub fn layerWeights(self: MetalStackSlices, layer_idx: usize) MetalTransformerLayerWeights {
         const off = self.layers[layer_idx];
+        const gdn_w: ?MetalGdnLayerWeights = if (off.gdn) |go| .{
+            .attn_norm = BufferSlice.at(self.buffer, off.attn_norm),
+            .in_proj_qkv = go.in_proj_qkv.linearWeight(self.buffer, self.precision),
+            .in_proj_z = go.in_proj_z.linearWeight(self.buffer, self.precision),
+            .in_proj_b = go.in_proj_b.linearWeight(self.buffer, self.precision),
+            .in_proj_a = go.in_proj_a.linearWeight(self.buffer, self.precision),
+            .conv1d_weight = BufferSlice.at(self.buffer, go.conv1d_weight),
+            .a_log = BufferSlice.at(self.buffer, go.a_log),
+            .dt_bias = BufferSlice.at(self.buffer, go.dt_bias),
+            .norm_weight = BufferSlice.at(self.buffer, go.norm_weight),
+            .out_proj = go.out_proj.linearWeight(self.buffer, self.precision),
+        } else null;
         return .{
+            .layer_kind = off.layer_kind,
             .attn_norm = BufferSlice.at(self.buffer, off.attn_norm),
             .w_q = off.w_q.linearWeight(self.buffer, self.precision),
             .w_k = off.w_k.linearWeight(self.buffer, self.precision),
@@ -360,6 +415,7 @@ pub const MetalStackSlices = struct {
             .v_bias = if (off.v_bias) |o| BufferSlice.at(self.buffer, o) else null,
             .q_norm = if (off.q_norm) |o| BufferSlice.at(self.buffer, o) else null,
             .k_norm = if (off.k_norm) |o| BufferSlice.at(self.buffer, o) else null,
+            .gdn = gdn_w,
             .ffn_norm = BufferSlice.at(self.buffer, off.ffn_norm),
             .w_gate = off.w_gate.linearWeight(self.buffer, self.precision),
             .w_up = off.w_up.linearWeight(self.buffer, self.precision),
@@ -372,17 +428,31 @@ pub const MetalStackSlices = struct {
     }
 };
 
+pub const GdnLayerOffsets = struct {
+    in_proj_qkv: MatrixOffset,
+    in_proj_z: MatrixOffset,
+    in_proj_b: MatrixOffset,
+    in_proj_a: MatrixOffset,
+    conv1d_weight: u64,
+    a_log: u64,
+    dt_bias: u64,
+    norm_weight: u64,
+    out_proj: MatrixOffset,
+};
+
 pub const LayerOffsets = struct {
+    layer_kind: photon.weights.LayerKind = .full_attention,
     attn_norm: u64,
-    w_q: MatrixOffset,
-    w_k: MatrixOffset,
-    w_v: MatrixOffset,
-    w_o: MatrixOffset,
+    w_q: MatrixOffset = .{ .data = 0 },
+    w_k: MatrixOffset = .{ .data = 0 },
+    w_v: MatrixOffset = .{ .data = 0 },
+    w_o: MatrixOffset = .{ .data = 0 },
     q_bias: ?u64 = null,
     k_bias: ?u64 = null,
     v_bias: ?u64 = null,
     q_norm: ?u64 = null,
     k_norm: ?u64 = null,
+    gdn: ?GdnLayerOffsets = null,
     ffn_norm: u64,
     w_gate: MatrixOffset,
     w_up: MatrixOffset,
@@ -530,6 +600,35 @@ const GroupBuilder = struct {
             .data = data_off,
             .scales = scale_off,
             .is_hint8 = true,
+            .is_hint8_pc = false,
+            .hint8_seed = core.quant.HINT8_DEFAULT_SEED,
+        };
+    }
+
+    fn reserveHint8Pc(self: *GroupBuilder, rows: usize, cols: usize) WeightsError!MatrixOffset {
+        const elems = std.math.mul(usize, rows, cols) catch return error.ShapeOverflow;
+        const fp32_bytes = try checkedBytes(elems);
+        const w_bytes_usize = try core.quant.hint8WeightBytes(rows, cols);
+        const s_bytes_usize = try core.quant.hint8PcScaleBytes(rows, cols);
+        const w_bytes: u64 = @intCast(w_bytes_usize);
+        const s_bytes: u64 = @intCast(s_bytes_usize);
+
+        const data_off = try self.reserveRaw(w_bytes);
+        const scale_off = try self.reserveRaw(s_bytes);
+
+        const q_bytes = w_bytes + s_bytes;
+        self.tensor_bytes += q_bytes;
+        self.fp32_reference_bytes += fp32_bytes;
+        self.quantized_matrix_count += 1;
+        self.linear_fp32_bytes += fp32_bytes;
+        self.linear_quantized_bytes += q_bytes;
+        self.has_hint8 = true;
+
+        return .{
+            .data = data_off,
+            .scales = scale_off,
+            .is_hint8 = true,
+            .is_hint8_pc = true,
             .hint8_seed = core.quant.HINT8_DEFAULT_SEED,
         };
     }
@@ -548,6 +647,9 @@ const GroupBuilder = struct {
         if (entry.dtype == .hint8_b256) {
             return self.reserveHint8(rows, cols);
         }
+        if (entry.dtype == .hint8_pc) {
+            return self.reserveHint8Pc(rows, cols);
+        }
         return self.reserveLinear(rows, cols);
     }
 
@@ -556,56 +658,106 @@ const GroupBuilder = struct {
         allocator: std.mem.Allocator,
         cfg: *const PhotonConfig,
         n_layers: usize,
+        gdn_mask: u64,
         reader: *const model.CheckpointReader,
         l1: usize,
         comptime role: []const u8,
     ) WeightsError!StackOffsets {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const ff = cfg.d_ff;
+        const gdn_conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const gdn_val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const gdn_hv = cfg.linear_num_value_heads;
+        const gdn_dv = cfg.linear_value_head_dim;
+        const gdn_ck = cfg.linear_conv_kernel_dim;
 
         const layers = try allocator.alloc(LayerOffsets, n_layers);
         errdefer allocator.free(layers);
 
         var stack_has_hint8 = false;
         for (layers, 0..) |*layer, i| {
-            const w_q = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, q_dim, d);
-            const w_k = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, kv_dim, d);
-            const w_v = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
-            const w_o = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
+            const is_gdn = cfg.has_gdn_layers and i < 64 and ((gdn_mask & (@as(u64, 1) << @intCast(i))) != 0);
             const attn_norm = try self.reserveF32(d);
-            const q_bias = if (cfg.has_qkv_bias) try self.reserveF32(q_dim) else null;
-            const k_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null;
-            const v_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null;
-            const q_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null;
-            const k_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null;
-            const ffn_norm = try self.reserveF32(d);
-            const w_gate = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
-            const w_up = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
-            const w_down = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, d, ff);
+            if (is_gdn) {
+                const in_proj_qkv = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_qkv", .{ l1, i }, gdn_conv_dim, d);
+                const in_proj_z = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_z", .{ l1, i }, gdn_val_dim, d);
+                const in_proj_b = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_b", .{ l1, i }, gdn_hv, d);
+                const in_proj_a = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_a", .{ l1, i }, gdn_hv, d);
+                const conv1d_weight = try self.reserveF32(gdn_conv_dim * gdn_ck);
+                const a_log = try self.reserveF32(gdn_hv);
+                const dt_bias = try self.reserveF32(gdn_hv);
+                const norm_weight = try self.reserveF32(gdn_dv);
+                const out_proj = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.out_proj", .{ l1, i }, d, gdn_val_dim);
+                const ffn_norm = try self.reserveF32(d);
+                const w_gate = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
+                const w_up = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
+                const w_down = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, d, ff);
 
-            if (w_q.is_hint8 or w_k.is_hint8 or w_v.is_hint8 or w_o.is_hint8 or
-                w_gate.is_hint8 or w_up.is_hint8 or w_down.is_hint8)
-            {
-                stack_has_hint8 = true;
+                if (in_proj_qkv.is_hint8 or in_proj_z.is_hint8 or in_proj_b.is_hint8 or in_proj_a.is_hint8 or out_proj.is_hint8 or
+                    w_gate.is_hint8 or w_up.is_hint8 or w_down.is_hint8)
+                {
+                    stack_has_hint8 = true;
+                }
+                layer.* = .{
+                    .layer_kind = .linear_attention,
+                    .attn_norm = attn_norm,
+                    .gdn = .{
+                        .in_proj_qkv = in_proj_qkv,
+                        .in_proj_z = in_proj_z,
+                        .in_proj_b = in_proj_b,
+                        .in_proj_a = in_proj_a,
+                        .conv1d_weight = conv1d_weight,
+                        .a_log = a_log,
+                        .dt_bias = dt_bias,
+                        .norm_weight = norm_weight,
+                        .out_proj = out_proj,
+                    },
+                    .ffn_norm = ffn_norm,
+                    .w_gate = w_gate,
+                    .w_up = w_up,
+                    .w_down = w_down,
+                };
+            } else {
+                const w_q = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, q_proj_out, d);
+                const w_k = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, kv_dim, d);
+                const w_v = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
+                const w_o = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
+                const q_bias = if (cfg.has_qkv_bias) try self.reserveF32(q_proj_out) else null;
+                const k_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null;
+                const v_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null;
+                const q_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null;
+                const k_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null;
+                const ffn_norm = try self.reserveF32(d);
+                const w_gate = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
+                const w_up = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
+                const w_down = try self.reserveLinearForReader(reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, d, ff);
+
+                if (w_q.is_hint8 or w_k.is_hint8 or w_v.is_hint8 or w_o.is_hint8 or
+                    w_gate.is_hint8 or w_up.is_hint8 or w_down.is_hint8)
+                {
+                    stack_has_hint8 = true;
+                }
+                layer.* = .{
+                    .layer_kind = .full_attention,
+                    .attn_norm = attn_norm,
+                    .w_q = w_q,
+                    .w_k = w_k,
+                    .w_v = w_v,
+                    .w_o = w_o,
+                    .q_bias = q_bias,
+                    .k_bias = k_bias,
+                    .v_bias = v_bias,
+                    .q_norm = q_norm,
+                    .k_norm = k_norm,
+                    .ffn_norm = ffn_norm,
+                    .w_gate = w_gate,
+                    .w_up = w_up,
+                    .w_down = w_down,
+                };
             }
-            layer.* = .{
-                .attn_norm = attn_norm,
-                .w_q = w_q,
-                .w_k = w_k,
-                .w_v = w_v,
-                .w_o = w_o,
-                .q_bias = q_bias,
-                .k_bias = k_bias,
-                .v_bias = v_bias,
-                .q_norm = q_norm,
-                .k_norm = k_norm,
-                .ffn_norm = ffn_norm,
-                .w_gate = w_gate,
-                .w_up = w_up,
-                .w_down = w_down,
-            };
         }
         const final_norm = try self.reserveF32(d);
         return .{
@@ -660,32 +812,63 @@ const GroupBuilder = struct {
         };
     }
 
-    fn reserveStack(self: *GroupBuilder, allocator: std.mem.Allocator, cfg: *const PhotonConfig, n_layers: usize) WeightsError!StackOffsets {
+    fn reserveStack(self: *GroupBuilder, allocator: std.mem.Allocator, cfg: *const PhotonConfig, n_layers: usize, gdn_mask: u64) WeightsError!StackOffsets {
         const d = cfg.d_model;
         const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
         const ff = cfg.d_ff;
+        const gdn_conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+        const gdn_val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+        const gdn_hv = cfg.linear_num_value_heads;
+        const gdn_dv = cfg.linear_value_head_dim;
+        const gdn_ck = cfg.linear_conv_kernel_dim;
 
         const layers = try allocator.alloc(LayerOffsets, n_layers);
         errdefer allocator.free(layers);
 
-        for (layers) |*layer| {
-            layer.* = .{
-                .attn_norm = try self.reserveF32(d),
-                .w_q = try self.reserveLinear(q_dim, d),
-                .w_k = try self.reserveLinear(kv_dim, d),
-                .w_v = try self.reserveLinear(kv_dim, d),
-                .w_o = try self.reserveLinear(d, q_dim),
-                .q_bias = if (cfg.has_qkv_bias) try self.reserveF32(q_dim) else null,
-                .k_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null,
-                .v_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null,
-                .q_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null,
-                .k_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null,
-                .ffn_norm = try self.reserveF32(d),
-                .w_gate = try self.reserveLinear(ff, d),
-                .w_up = try self.reserveLinear(ff, d),
-                .w_down = try self.reserveLinear(d, ff),
-            };
+        for (layers, 0..) |*layer, i| {
+            const is_gdn = cfg.has_gdn_layers and i < 64 and ((gdn_mask & (@as(u64, 1) << @intCast(i))) != 0);
+            const attn_norm = try self.reserveF32(d);
+            if (is_gdn) {
+                layer.* = .{
+                    .layer_kind = .linear_attention,
+                    .attn_norm = attn_norm,
+                    .gdn = .{
+                        .in_proj_qkv = try self.reserveLinear(gdn_conv_dim, d),
+                        .in_proj_z = try self.reserveLinear(gdn_val_dim, d),
+                        .in_proj_b = try self.reserveLinear(gdn_hv, d),
+                        .in_proj_a = try self.reserveLinear(gdn_hv, d),
+                        .conv1d_weight = try self.reserveF32(gdn_conv_dim * gdn_ck),
+                        .a_log = try self.reserveF32(gdn_hv),
+                        .dt_bias = try self.reserveF32(gdn_hv),
+                        .norm_weight = try self.reserveF32(gdn_dv),
+                        .out_proj = try self.reserveLinear(d, gdn_val_dim),
+                    },
+                    .ffn_norm = try self.reserveF32(d),
+                    .w_gate = try self.reserveLinear(ff, d),
+                    .w_up = try self.reserveLinear(ff, d),
+                    .w_down = try self.reserveLinear(d, ff),
+                };
+            } else {
+                layer.* = .{
+                    .layer_kind = .full_attention,
+                    .attn_norm = attn_norm,
+                    .w_q = try self.reserveLinear(q_proj_out, d),
+                    .w_k = try self.reserveLinear(kv_dim, d),
+                    .w_v = try self.reserveLinear(kv_dim, d),
+                    .w_o = try self.reserveLinear(d, q_dim),
+                    .q_bias = if (cfg.has_qkv_bias) try self.reserveF32(q_proj_out) else null,
+                    .k_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null,
+                    .v_bias = if (cfg.has_qkv_bias) try self.reserveF32(kv_dim) else null,
+                    .q_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null,
+                    .k_norm = if (cfg.has_qk_norm) try self.reserveF32(cfg.head_dim) else null,
+                    .ffn_norm = try self.reserveF32(d),
+                    .w_gate = try self.reserveLinear(ff, d),
+                    .w_up = try self.reserveLinear(ff, d),
+                    .w_down = try self.reserveLinear(d, ff),
+                };
+            }
         }
         const final_norm = try self.reserveF32(d);
         return .{
@@ -796,20 +979,38 @@ fn writeStackFromPhoton(
 ) WeightsError!void {
     const d = cfg.d_model;
     const q_dim = cfg.n_heads * cfg.head_dim;
+    const q_proj_out = cfg.qProjOutDim();
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
     const ff = cfg.d_ff;
+    const gdn_conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+    const gdn_val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+    const gdn_hv = cfg.linear_num_value_heads;
 
     for (stack.layers, offsets.layers) |*layer, lo| {
         try writeHostTensorAt(dst_bytes, lo.attn_norm, &layer.attn_norm);
-        try writeHostLinearAt(allocator, dst_bytes, lo.w_q, precision, &layer.w_q, q_dim, d);
-        try writeHostLinearAt(allocator, dst_bytes, lo.w_k, precision, &layer.w_k, kv_dim, d);
-        try writeHostLinearAt(allocator, dst_bytes, lo.w_v, precision, &layer.w_v, kv_dim, d);
-        try writeHostLinearAt(allocator, dst_bytes, lo.w_o, precision, &layer.w_o, d, q_dim);
-        if (lo.q_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.q_bias.?);
-        if (lo.k_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.k_bias.?);
-        if (lo.v_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.v_bias.?);
-        if (lo.q_norm) |off| try writeHostTensorAt(dst_bytes, off, &layer.q_norm.?);
-        if (lo.k_norm) |off| try writeHostTensorAt(dst_bytes, off, &layer.k_norm.?);
+        if (lo.layer_kind == .linear_attention) {
+            const go = lo.gdn.?;
+            const gdn = &layer.gdn.?;
+            try writeHostLinearAt(allocator, dst_bytes, go.in_proj_qkv, precision, &gdn.in_proj_qkv, gdn_conv_dim, d);
+            try writeHostLinearAt(allocator, dst_bytes, go.in_proj_z, precision, &gdn.in_proj_z, gdn_val_dim, d);
+            try writeHostLinearAt(allocator, dst_bytes, go.in_proj_b, precision, &gdn.in_proj_b, gdn_hv, d);
+            try writeHostLinearAt(allocator, dst_bytes, go.in_proj_a, precision, &gdn.in_proj_a, gdn_hv, d);
+            try writeHostTensorAt(dst_bytes, go.conv1d_weight, &gdn.conv1d_weight);
+            try writeHostTensorAt(dst_bytes, go.a_log, &gdn.a_log);
+            try writeHostTensorAt(dst_bytes, go.dt_bias, &gdn.dt_bias);
+            try writeHostTensorAt(dst_bytes, go.norm_weight, &gdn.norm_weight);
+            try writeHostLinearAt(allocator, dst_bytes, go.out_proj, precision, &gdn.out_proj, d, gdn_val_dim);
+        } else {
+            try writeHostLinearAt(allocator, dst_bytes, lo.w_q, precision, &layer.w_q, q_proj_out, d);
+            try writeHostLinearAt(allocator, dst_bytes, lo.w_k, precision, &layer.w_k, kv_dim, d);
+            try writeHostLinearAt(allocator, dst_bytes, lo.w_v, precision, &layer.w_v, kv_dim, d);
+            try writeHostLinearAt(allocator, dst_bytes, lo.w_o, precision, &layer.w_o, d, q_dim);
+            if (lo.q_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.q_bias.?);
+            if (lo.k_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.k_bias.?);
+            if (lo.v_bias) |off| try writeHostTensorAt(dst_bytes, off, &layer.v_bias.?);
+            if (lo.q_norm) |off| try writeHostTensorAt(dst_bytes, off, &layer.q_norm.?);
+            if (lo.k_norm) |off| try writeHostTensorAt(dst_bytes, off, &layer.k_norm.?);
+        }
         try writeHostTensorAt(dst_bytes, lo.ffn_norm, &layer.ffn_norm);
         try writeHostLinearAt(allocator, dst_bytes, lo.w_gate, precision, &layer.w_gate, ff, d);
         try writeHostLinearAt(allocator, dst_bytes, lo.w_up, precision, &layer.w_up, ff, d);
@@ -892,14 +1093,21 @@ fn writeReaderLinearAt(
     const expected = try core.Shape.init(&.{ rows, cols });
     if (!entry.shape.eql(expected)) return error.TensorShapeMismatch;
 
-    // Direct zero-repack HINT8 path: slice raw payload directly into `[w_i8, scales]` without
-    // CPU dequantization or GPU rotation/quantization.
-    if (entry.dtype == .hint8_b256) {
+    // Direct zero-repack HINT8 path (`hint8_b256` & `hint8_pc`): slice raw payload directly into
+    // `[w_i8, scales]` without CPU dequantization or GPU rotation/quantization.
+    if (entry.dtype == .hint8_b256 or entry.dtype == .hint8_pc) {
         std.debug.assert(offset.is_hint8);
+        std.debug.assert(offset.is_hint8_pc == (entry.dtype == .hint8_pc));
         const src = try reader.tensorBytes(name);
         const w_bytes = try core.quant.hint8WeightBytes(rows, cols);
-        const s_bytes = try core.quant.hint8ScaleBytes(rows, cols);
-        const total_bytes = try core.quant.hint8TotalBytes(rows, cols);
+        const s_bytes = if (entry.dtype == .hint8_pc)
+            try core.quant.hint8PcScaleBytes(rows, cols)
+        else
+            try core.quant.hint8ScaleBytes(rows, cols);
+        const total_bytes = if (entry.dtype == .hint8_pc)
+            try core.quant.hint8PcTotalBytes(rows, cols)
+        else
+            try core.quant.hint8TotalBytes(rows, cols);
         if (src.len != total_bytes) return error.TensorByteSizeMismatch;
 
         const data_off: usize = @intCast(offset.data);
@@ -951,20 +1159,39 @@ fn writeStackFromReader(
 ) WeightsError!void {
     const d = cfg.d_model;
     const q_dim = cfg.n_heads * cfg.head_dim;
+    const q_proj_out = cfg.qProjOutDim();
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
     const ff = cfg.d_ff;
+    const gdn_conv_dim = if (cfg.has_gdn_layers) cfg.gdnConvDim() else 0;
+    const gdn_val_dim = if (cfg.has_gdn_layers) cfg.gdnValueDim() else 0;
+    const gdn_hv = cfg.linear_num_value_heads;
+    const gdn_dv = cfg.linear_value_head_dim;
+    const gdn_ck = cfg.linear_conv_kernel_dim;
 
     for (offsets.layers, 0..) |lo, i| {
         try writeReaderTensorAt(dst_bytes, lo.attn_norm, reader, "level.{d}." ++ role ++ ".layers.{d}.attn_norm.weight", .{ l1, i }, &.{d});
-        try writeReaderLinearAt(allocator, dst_bytes, lo.w_q, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, q_dim, d);
-        try writeReaderLinearAt(allocator, dst_bytes, lo.w_k, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, kv_dim, d);
-        try writeReaderLinearAt(allocator, dst_bytes, lo.w_v, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
-        try writeReaderLinearAt(allocator, dst_bytes, lo.w_o, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
-        if (lo.q_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_bias", .{ l1, i }, &.{q_dim});
-        if (lo.k_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_bias", .{ l1, i }, &.{kv_dim});
-        if (lo.v_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.v_bias", .{ l1, i }, &.{kv_dim});
-        if (lo.q_norm) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_norm", .{ l1, i }, &.{cfg.head_dim});
-        if (lo.k_norm) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_norm", .{ l1, i }, &.{cfg.head_dim});
+        if (lo.layer_kind == .linear_attention) {
+            const go = lo.gdn.?;
+            try writeReaderLinearAt(allocator, dst_bytes, go.in_proj_qkv, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_qkv", .{ l1, i }, gdn_conv_dim, d);
+            try writeReaderLinearAt(allocator, dst_bytes, go.in_proj_z, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_z", .{ l1, i }, gdn_val_dim, d);
+            try writeReaderLinearAt(allocator, dst_bytes, go.in_proj_b, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_b", .{ l1, i }, gdn_hv, d);
+            try writeReaderLinearAt(allocator, dst_bytes, go.in_proj_a, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.in_proj_a", .{ l1, i }, gdn_hv, d);
+            try writeReaderTensorAt(dst_bytes, go.conv1d_weight, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.conv1d.weight", .{ l1, i }, &.{ gdn_conv_dim, gdn_ck });
+            try writeReaderTensorAt(dst_bytes, go.a_log, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.a_log", .{ l1, i }, &.{gdn_hv});
+            try writeReaderTensorAt(dst_bytes, go.dt_bias, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.dt_bias", .{ l1, i }, &.{gdn_hv});
+            try writeReaderTensorAt(dst_bytes, go.norm_weight, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.norm.weight", .{ l1, i }, &.{gdn_dv});
+            try writeReaderLinearAt(allocator, dst_bytes, go.out_proj, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.gdn.out_proj", .{ l1, i }, d, gdn_val_dim);
+        } else {
+            try writeReaderLinearAt(allocator, dst_bytes, lo.w_q, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, q_proj_out, d);
+            try writeReaderLinearAt(allocator, dst_bytes, lo.w_k, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, kv_dim, d);
+            try writeReaderLinearAt(allocator, dst_bytes, lo.w_v, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, kv_dim, d);
+            try writeReaderLinearAt(allocator, dst_bytes, lo.w_o, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, d, q_dim);
+            if (lo.q_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_bias", .{ l1, i }, &.{q_proj_out});
+            if (lo.k_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_bias", .{ l1, i }, &.{kv_dim});
+            if (lo.v_bias) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.v_bias", .{ l1, i }, &.{kv_dim});
+            if (lo.q_norm) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.q_norm", .{ l1, i }, &.{cfg.head_dim});
+            if (lo.k_norm) |off| try writeReaderTensorAt(dst_bytes, off, reader, "level.{d}." ++ role ++ ".layers.{d}.attn.k_norm", .{ l1, i }, &.{cfg.head_dim});
+        }
         try writeReaderTensorAt(dst_bytes, lo.ffn_norm, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &.{d});
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_gate, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, ff, d);
         try writeReaderLinearAt(allocator, dst_bytes, lo.w_up, precision, reader, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, ff, d);
@@ -1127,13 +1354,13 @@ pub const MetalPhotonWeights = struct {
 
             for (0..top_lvl) |lvl| {
                 lower_chunkers[lvl] = try lower.reserveChunker(cfg, lvl);
-                lower_encoders[lvl] = try lower.reserveStack(allocator, cfg, cfg.encLayersAt(lvl));
+                lower_encoders[lvl] = try lower.reserveStack(allocator, cfg, cfg.encLayersAt(lvl), cfg.enc_gdn_mask[lvl]);
                 le_init += 1;
             }
 
             // Core decode group: top chunker/encoder, all converters/decoders, dec_embed, lm_head, start_latent
             const top_chunker_offset = try core_b.reserveChunker(cfg, top_lvl);
-            var top_encoder_offset = try core_b.reserveStack(allocator, cfg, cfg.encLayersAt(top_lvl));
+            var top_encoder_offset = try core_b.reserveStack(allocator, cfg, cfg.encLayersAt(top_lvl), cfg.enc_gdn_mask[top_lvl]);
             errdefer top_encoder_offset.deinit(allocator);
 
             const converters = try allocator.alloc(ConverterOffsets, num_levels);
@@ -1148,7 +1375,7 @@ pub const MetalPhotonWeights = struct {
 
             for (0..num_levels) |lvl| {
                 converters[lvl] = try core_b.reserveConverter(cfg, lvl);
-                decoders[lvl] = try core_b.reserveStack(allocator, cfg, cfg.decLayersAt(lvl));
+                decoders[lvl] = try core_b.reserveStack(allocator, cfg, cfg.decLayersAt(lvl), cfg.dec_gdn_mask[lvl]);
                 dec_init += 1;
             }
 
@@ -1194,7 +1421,7 @@ pub const MetalPhotonWeights = struct {
             var any_hint8 = reader.hasHint8Weights();
             if (!any_hint8) {
                 for (reader.entries()) |e| {
-                    if (e.dtype == .hint8_b256) {
+                    if (e.dtype == .hint8_b256 or e.dtype == .hint8_pc) {
                         any_hint8 = true;
                         break;
                     }
@@ -1219,13 +1446,13 @@ pub const MetalPhotonWeights = struct {
 
             for (0..top_lvl) |lvl| {
                 lower_chunkers[lvl] = try lower.reserveChunkerForReader(cfg, lvl, reader);
-                lower_encoders[lvl] = try lower.reserveStackForReader(allocator, cfg, cfg.encLayersAt(lvl), reader, lvl + 1, "encoder");
+                lower_encoders[lvl] = try lower.reserveStackForReader(allocator, cfg, cfg.encLayersAt(lvl), cfg.enc_gdn_mask[lvl], reader, lvl + 1, "encoder");
                 le_init += 1;
             }
 
             // Core decode group: top chunker/encoder, all converters/decoders, dec_embed, lm_head, start_latent
             const top_chunker_offset = try core_b.reserveChunkerForReader(cfg, top_lvl, reader);
-            var top_encoder_offset = try core_b.reserveStackForReader(allocator, cfg, cfg.encLayersAt(top_lvl), reader, top_lvl + 1, "encoder");
+            var top_encoder_offset = try core_b.reserveStackForReader(allocator, cfg, cfg.encLayersAt(top_lvl), cfg.enc_gdn_mask[top_lvl], reader, top_lvl + 1, "encoder");
             errdefer top_encoder_offset.deinit(allocator);
 
             const converters = try allocator.alloc(ConverterOffsets, num_levels);
@@ -1240,7 +1467,7 @@ pub const MetalPhotonWeights = struct {
 
             for (0..num_levels) |lvl| {
                 converters[lvl] = try core_b.reserveConverterForReader(cfg, lvl, reader);
-                decoders[lvl] = try core_b.reserveStackForReader(allocator, cfg, cfg.decLayersAt(lvl), reader, lvl + 1, "decoder");
+                decoders[lvl] = try core_b.reserveStackForReader(allocator, cfg, cfg.decLayersAt(lvl), cfg.dec_gdn_mask[lvl], reader, lvl + 1, "decoder");
                 dec_init += 1;
             }
 

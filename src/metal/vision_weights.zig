@@ -497,6 +497,11 @@ fn encodeVisionLinear(
             }
             dispatches.* += 1;
         },
+        .hint8_pc => |qw| {
+            const lib = int8_lib orelse return error.Metal4Unavailable;
+            try lib.encodeLinearHint8Pc(enc, x, qw.weights, qw.scales, bias, out, m, n, k, qw.seed);
+            dispatches.* += 1;
+        },
     }
 }
 
