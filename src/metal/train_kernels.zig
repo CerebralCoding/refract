@@ -232,6 +232,94 @@ pub const TeacherBlockAttnParams = extern struct {
     _pad: u32 = 0,
 };
 
+pub const GdnConvTrainParams = extern struct {
+    num_seqs: u32,
+    seq_len: u32,
+    conv_dim: u32,
+    kernel_size: u32,
+    accumulate_dx: u32,
+    accumulate_dw: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const GdnGatePrepParams = extern struct {
+    rows: u32,
+    num_v_heads: u32,
+    accumulate_dx: u32,
+    flags: u32,
+};
+
+pub const GdnRecurrenceParams = extern struct {
+    num_seqs: u32,
+    seq_len: u32,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    key_head_dim: u32,
+    val_head_dim: u32,
+    chunk_size: u32,
+    sub_chunk_size: u32,
+    save_ckpt: u32,
+    eps: f32,
+    q_scale: f32,
+    _pad: u32 = 0,
+};
+
+pub const GdnGatedRmsNormParams = extern struct {
+    total_heads: u32,
+    head_dim: u32,
+    eps: f32,
+    accumulate: u32,
+};
+
+pub const SplitQGateTrainParams = extern struct {
+    rows: u32,
+    n_heads: u32,
+    head_dim: u32,
+    _pad: u32 = 0,
+};
+
+pub const BatchedPartialRopeParams = extern struct {
+    num_seqs: u32,
+    seq_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    pos_offset: u32,
+    rope_theta: f32,
+    dir: f32,
+};
+
+pub const BatchedSwaPartialRopeParams = extern struct {
+    num_seqs: u32,
+    num_chunks: u32,
+    prefix_len: u32,
+    chunk_size: u32,
+    num_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    rope_theta: f32,
+    dir: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
+pub const BatchedRecallPartialRopeParams = extern struct {
+    num_seqs: u32,
+    num_blocks: u32,
+    block_len: u32,
+    block_stride: u32,
+    rope_base: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    rope_theta: f32,
+    dir: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(TrainMatmulParams) == 16);
     std.debug.assert(@sizeOf(TrainSplitKMatmulParams) == 32);
@@ -251,6 +339,14 @@ comptime {
     std.debug.assert(@sizeOf(BatchedRecallRopeParams) == 48);
     std.debug.assert(@sizeOf(BatchedSwaRecallAttnParams) == 64);
     std.debug.assert(@sizeOf(TeacherBlockAttnParams) == 32);
+    std.debug.assert(@sizeOf(GdnConvTrainParams) == 32);
+    std.debug.assert(@sizeOf(GdnGatePrepParams) == 16);
+    std.debug.assert(@sizeOf(GdnRecurrenceParams) == 48);
+    std.debug.assert(@sizeOf(GdnGatedRmsNormParams) == 16);
+    std.debug.assert(@sizeOf(SplitQGateTrainParams) == 16);
+    std.debug.assert(@sizeOf(BatchedPartialRopeParams) == 32);
+    std.debug.assert(@sizeOf(BatchedSwaPartialRopeParams) == 48);
+    std.debug.assert(@sizeOf(BatchedRecallPartialRopeParams) == 48);
 }
 
 fn checkedU32(val: usize) MetalError!u32 {
@@ -299,6 +395,24 @@ pub const TrainKernelLib = struct {
     batched_swa_recall_attn_bwd_dkv_f32: Pipeline,
     batched_swa_recall_attn_bwd_drecall_kv_f32: Pipeline,
     teacher_block_attn_reduce_f32: Pipeline,
+    gdn_conv1d_silu_fwd_f32: Pipeline,
+    gdn_conv1d_silu_bwd_dx_f32: Pipeline,
+    gdn_conv1d_silu_bwd_dw_f32: Pipeline,
+    gdn_gate_prep_fwd_f32: Pipeline,
+    gdn_gate_prep_bwd_f32: Pipeline,
+    gdn_recurrence_fwd_f32: Pipeline,
+    gdn_recurrence_bwd_heads_f32: Pipeline,
+    gdn_recurrence_bwd_qk_norm_f32: Pipeline,
+    gdn_gated_rmsnorm_fwd_f32: Pipeline,
+    gdn_gated_rmsnorm_bwd_dx_f32: Pipeline,
+    gdn_gated_rmsnorm_bwd_dw_f32: Pipeline,
+    split_q_gate_f32: Pipeline,
+    merge_dq_dgate_f32: Pipeline,
+    attn_output_gate_fwd_f32: Pipeline,
+    attn_output_gate_bwd_f32: Pipeline,
+    batched_partial_rope_f32: Pipeline,
+    batched_swa_partial_rope_f32: Pipeline,
+    batched_recall_block_partial_rope_f32: Pipeline,
     cast_f32_to_bf16: ?Pipeline,
     matmul_bf16_nax_f32: ?Pipeline,
     matmul_grad_x_bf16_nax_f32: ?Pipeline,
@@ -410,6 +524,60 @@ pub const TrainKernelLib = struct {
         var teacher_block_attn_reduce_f32 = try library.createPipeline("teacher_block_attn_reduce_f32");
         errdefer teacher_block_attn_reduce_f32.deinit();
 
+        var gdn_conv1d_silu_fwd_f32 = try library.createPipeline("gdn_conv1d_silu_fwd_f32");
+        errdefer gdn_conv1d_silu_fwd_f32.deinit();
+
+        var gdn_conv1d_silu_bwd_dx_f32 = try library.createPipeline("gdn_conv1d_silu_bwd_dx_f32");
+        errdefer gdn_conv1d_silu_bwd_dx_f32.deinit();
+
+        var gdn_conv1d_silu_bwd_dw_f32 = try library.createPipeline("gdn_conv1d_silu_bwd_dw_f32");
+        errdefer gdn_conv1d_silu_bwd_dw_f32.deinit();
+
+        var gdn_gate_prep_fwd_f32 = try library.createPipeline("gdn_gate_prep_fwd_f32");
+        errdefer gdn_gate_prep_fwd_f32.deinit();
+
+        var gdn_gate_prep_bwd_f32 = try library.createPipeline("gdn_gate_prep_bwd_f32");
+        errdefer gdn_gate_prep_bwd_f32.deinit();
+
+        var gdn_recurrence_fwd_f32 = try library.createPipeline("gdn_recurrence_fwd_f32");
+        errdefer gdn_recurrence_fwd_f32.deinit();
+
+        var gdn_recurrence_bwd_heads_f32 = try library.createPipeline("gdn_recurrence_bwd_heads_f32");
+        errdefer gdn_recurrence_bwd_heads_f32.deinit();
+
+        var gdn_recurrence_bwd_qk_norm_f32 = try library.createPipeline("gdn_recurrence_bwd_qk_norm_f32");
+        errdefer gdn_recurrence_bwd_qk_norm_f32.deinit();
+
+        var gdn_gated_rmsnorm_fwd_f32 = try library.createPipeline("gdn_gated_rmsnorm_fwd_f32");
+        errdefer gdn_gated_rmsnorm_fwd_f32.deinit();
+
+        var gdn_gated_rmsnorm_bwd_dx_f32 = try library.createPipeline("gdn_gated_rmsnorm_bwd_dx_f32");
+        errdefer gdn_gated_rmsnorm_bwd_dx_f32.deinit();
+
+        var gdn_gated_rmsnorm_bwd_dw_f32 = try library.createPipeline("gdn_gated_rmsnorm_bwd_dw_f32");
+        errdefer gdn_gated_rmsnorm_bwd_dw_f32.deinit();
+
+        var split_q_gate_f32 = try library.createPipeline("split_q_gate_f32");
+        errdefer split_q_gate_f32.deinit();
+
+        var merge_dq_dgate_f32 = try library.createPipeline("merge_dq_dgate_f32");
+        errdefer merge_dq_dgate_f32.deinit();
+
+        var attn_output_gate_fwd_f32 = try library.createPipeline("attn_output_gate_fwd_f32");
+        errdefer attn_output_gate_fwd_f32.deinit();
+
+        var attn_output_gate_bwd_f32 = try library.createPipeline("attn_output_gate_bwd_f32");
+        errdefer attn_output_gate_bwd_f32.deinit();
+
+        var batched_partial_rope_f32 = try library.createPipeline("batched_partial_rope_f32");
+        errdefer batched_partial_rope_f32.deinit();
+
+        var batched_swa_partial_rope_f32 = try library.createPipeline("batched_swa_partial_rope_f32");
+        errdefer batched_swa_partial_rope_f32.deinit();
+
+        var batched_recall_block_partial_rope_f32 = try library.createPipeline("batched_recall_block_partial_rope_f32");
+        errdefer batched_recall_block_partial_rope_f32.deinit();
+
         const hw_bf16_nax = device.info.supports_apple10 and device.info.supports_metal4 and device.info.supports_bfloat16;
         var cast_f32_to_bf16: ?Pipeline = null;
         errdefer if (cast_f32_to_bf16) |*p| p.deinit();
@@ -496,6 +664,24 @@ pub const TrainKernelLib = struct {
             .batched_swa_recall_attn_bwd_dkv_f32 = batched_swa_recall_attn_bwd_dkv_f32,
             .batched_swa_recall_attn_bwd_drecall_kv_f32 = batched_swa_recall_attn_bwd_drecall_kv_f32,
             .teacher_block_attn_reduce_f32 = teacher_block_attn_reduce_f32,
+            .gdn_conv1d_silu_fwd_f32 = gdn_conv1d_silu_fwd_f32,
+            .gdn_conv1d_silu_bwd_dx_f32 = gdn_conv1d_silu_bwd_dx_f32,
+            .gdn_conv1d_silu_bwd_dw_f32 = gdn_conv1d_silu_bwd_dw_f32,
+            .gdn_gate_prep_fwd_f32 = gdn_gate_prep_fwd_f32,
+            .gdn_gate_prep_bwd_f32 = gdn_gate_prep_bwd_f32,
+            .gdn_recurrence_fwd_f32 = gdn_recurrence_fwd_f32,
+            .gdn_recurrence_bwd_heads_f32 = gdn_recurrence_bwd_heads_f32,
+            .gdn_recurrence_bwd_qk_norm_f32 = gdn_recurrence_bwd_qk_norm_f32,
+            .gdn_gated_rmsnorm_fwd_f32 = gdn_gated_rmsnorm_fwd_f32,
+            .gdn_gated_rmsnorm_bwd_dx_f32 = gdn_gated_rmsnorm_bwd_dx_f32,
+            .gdn_gated_rmsnorm_bwd_dw_f32 = gdn_gated_rmsnorm_bwd_dw_f32,
+            .split_q_gate_f32 = split_q_gate_f32,
+            .merge_dq_dgate_f32 = merge_dq_dgate_f32,
+            .attn_output_gate_fwd_f32 = attn_output_gate_fwd_f32,
+            .attn_output_gate_bwd_f32 = attn_output_gate_bwd_f32,
+            .batched_partial_rope_f32 = batched_partial_rope_f32,
+            .batched_swa_partial_rope_f32 = batched_swa_partial_rope_f32,
+            .batched_recall_block_partial_rope_f32 = batched_recall_block_partial_rope_f32,
             .cast_f32_to_bf16 = cast_f32_to_bf16,
             .matmul_bf16_nax_f32 = matmul_bf16_nax_f32,
             .matmul_grad_x_bf16_nax_f32 = matmul_grad_x_bf16_nax_f32,
@@ -517,6 +703,24 @@ pub const TrainKernelLib = struct {
         if (self.matmul_grad_x_bf16_nax_f32) |*p| p.deinit();
         if (self.matmul_bf16_nax_f32) |*p| p.deinit();
         if (self.cast_f32_to_bf16) |*p| p.deinit();
+        self.batched_recall_block_partial_rope_f32.deinit();
+        self.batched_swa_partial_rope_f32.deinit();
+        self.batched_partial_rope_f32.deinit();
+        self.attn_output_gate_bwd_f32.deinit();
+        self.attn_output_gate_fwd_f32.deinit();
+        self.merge_dq_dgate_f32.deinit();
+        self.split_q_gate_f32.deinit();
+        self.gdn_gated_rmsnorm_bwd_dw_f32.deinit();
+        self.gdn_gated_rmsnorm_bwd_dx_f32.deinit();
+        self.gdn_gated_rmsnorm_fwd_f32.deinit();
+        self.gdn_recurrence_bwd_qk_norm_f32.deinit();
+        self.gdn_recurrence_bwd_heads_f32.deinit();
+        self.gdn_recurrence_fwd_f32.deinit();
+        self.gdn_gate_prep_bwd_f32.deinit();
+        self.gdn_gate_prep_fwd_f32.deinit();
+        self.gdn_conv1d_silu_bwd_dw_f32.deinit();
+        self.gdn_conv1d_silu_bwd_dx_f32.deinit();
+        self.gdn_conv1d_silu_fwd_f32.deinit();
         self.teacher_block_attn_reduce_f32.deinit();
         self.batched_swa_recall_attn_bwd_drecall_kv_f32.deinit();
         self.batched_swa_recall_attn_bwd_dkv_f32.deinit();
@@ -926,7 +1130,9 @@ pub const TrainKernelLib = struct {
         head_dim: usize,
     ) MetalError!void {
         if (num_seqs == 0 or seq_len == 0) return;
-        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
         if (self.batched_causal_attn_fwd_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
 
         const params = BatchedAttnParams{
@@ -990,7 +1196,9 @@ pub const TrainKernelLib = struct {
         head_dim: usize,
     ) MetalError!void {
         if (num_seqs == 0 or seq_len == 0) return;
-        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0) return error.InvalidThreadgroupSize;
+        if (n_heads == 0 or n_kv_heads == 0 or head_dim == 0 or (n_heads % n_kv_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
         if (self.batched_causal_attn_bwd_dq_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
 
         const params = BatchedAttnParams{
@@ -2340,6 +2548,764 @@ pub const TrainKernelLib = struct {
                 out_block_attn.binding(1),
             },
             &.{BytesBinding.fromValue(TeacherBlockAttnParams, &params, 2)},
+        );
+    }
+
+    // =========================================================================
+    // Heterogeneous PHOTON Training Kernels (GDN + Output Gate + Partial RoPE)
+    // =========================================================================
+
+    pub const gdn_default_chunk_size: usize = 32;
+    pub const gdn_max_sub_chunk_size: usize = 8;
+
+    pub fn gdnNumChunks(seq_len: usize, chunk_size: usize) usize {
+        if (seq_len == 0 or chunk_size == 0) return 0;
+        return (seq_len + chunk_size - 1) / chunk_size;
+    }
+
+    pub fn gdnSubChunkSize(chunk_size: usize) usize {
+        return @min(chunk_size, gdn_max_sub_chunk_size);
+    }
+
+    /// Number of FP32 elements required for `s_ckpt [B, ceil(T/C), H_v, d_k, d_v]`.
+    pub fn gdnRecurrenceCkptElems(
+        num_seqs: usize,
+        seq_len: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+        chunk_size: usize,
+    ) usize {
+        return num_seqs * gdnNumChunks(seq_len, chunk_size) * num_v_heads * key_head_dim * val_head_dim;
+    }
+
+    /// Number of FP32 elements required for `state_scratch [B, H_v, min(C, 8), d_k, d_v]` in recurrence backward.
+    pub fn gdnRecurrenceBwdStateScratchElems(
+        num_seqs: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+        chunk_size: usize,
+    ) usize {
+        return num_seqs * num_v_heads * gdnSubChunkSize(chunk_size) * key_head_dim * val_head_dim;
+    }
+
+    /// Number of FP32 elements required for each of `dq_hat_scratch` and `dk_hat_scratch` (`[B, T, H_v, d_k]`).
+    pub fn gdnRecurrenceBwdQkScratchElems(
+        num_seqs: usize,
+        seq_len: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+    ) usize {
+        return num_seqs * seq_len * num_v_heads * key_head_dim;
+    }
+
+    /// Encodes GDN causal depthwise Conv1D + SiLU forward:
+    /// `qkv_raw [B, T, conv_dim]`, `conv_w [conv_dim, K]` (`1 <= K <= 8`) ->
+    /// `qkv_silu [B, T, conv_dim]` and `conv_pre [B, T, conv_dim]`.
+    pub fn encodeGdnConv1dSiluFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        qkv_raw: BufferSlice,
+        conv_w: BufferSlice,
+        qkv_silu: BufferSlice,
+        conv_pre: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        conv_dim: usize,
+        kernel_size: usize,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0 or conv_dim == 0) return;
+        if (kernel_size == 0 or kernel_size > 8) return error.InvalidThreadgroupSize;
+
+        const params = GdnConvTrainParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .conv_dim = try checkedU32(conv_dim),
+            .kernel_size = try checkedU32(kernel_size),
+            .accumulate_dx = 0,
+            .accumulate_dw = 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(conv_dim)), 64);
+        const tg_y: u64 = @min(@as(u64, @intCast(seq_len)), 4);
+        try enc.dispatchThreads(
+            &self.gdn_conv1d_silu_fwd_f32,
+            .{ @intCast(conv_dim), @intCast(seq_len), @intCast(num_seqs) },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                qkv_raw.binding(0),
+                conv_w.binding(1),
+                qkv_silu.binding(2),
+                conv_pre.binding(3),
+            },
+            &.{BytesBinding.fromValue(GdnConvTrainParams, &params, 4)},
+        );
+    }
+
+    /// Encodes GDN causal depthwise Conv1D + SiLU exact deterministic backward:
+    /// computes `d_qkv_raw [B, T, conv_dim]` and optionally reduces `d_conv_w [conv_dim, K]`.
+    pub fn encodeGdnConv1dSiluBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        qkv_raw: BufferSlice,
+        conv_pre: BufferSlice,
+        conv_w: BufferSlice,
+        d_qkv_silu: BufferSlice,
+        d_qkv_raw: BufferSlice,
+        d_conv_w: ?BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        conv_dim: usize,
+        kernel_size: usize,
+        accumulate_dx: bool,
+        accumulate_dw: bool,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0 or conv_dim == 0) return;
+        if (kernel_size == 0 or kernel_size > 8) return error.InvalidThreadgroupSize;
+        if (self.gdn_conv1d_silu_bwd_dw_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+
+        const params = GdnConvTrainParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .conv_dim = try checkedU32(conv_dim),
+            .kernel_size = try checkedU32(kernel_size),
+            .accumulate_dx = if (accumulate_dx) 1 else 0,
+            .accumulate_dw = if (accumulate_dw) 1 else 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(conv_dim)), 64);
+        const tg_y: u64 = @min(@as(u64, @intCast(seq_len)), 4);
+        try enc.dispatchThreads(
+            &self.gdn_conv1d_silu_bwd_dx_f32,
+            .{ @intCast(conv_dim), @intCast(seq_len), @intCast(num_seqs) },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                conv_pre.binding(0),
+                conv_w.binding(1),
+                d_qkv_silu.binding(2),
+                d_qkv_raw.binding(3),
+            },
+            &.{BytesBinding.fromValue(GdnConvTrainParams, &params, 4)},
+        );
+
+        if (d_conv_w) |dw_slice| {
+            const dw_grid_x: u64 = divCeilU64(@intCast(conv_dim), 32);
+            try enc.dispatchThreadgroups(
+                &self.gdn_conv1d_silu_bwd_dw_f32,
+                .{ dw_grid_x, @intCast(kernel_size), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    qkv_raw.binding(0),
+                    conv_pre.binding(1),
+                    d_qkv_silu.binding(2),
+                    dw_slice.binding(3),
+                },
+                &.{BytesBinding.fromValue(GdnConvTrainParams, &params, 4)},
+            );
+        }
+    }
+
+    /// Encodes GDN Gate Prep forward over `[rows, num_v_heads]`:
+    /// `g = -exp(a_log) * softplus(a + dt_bias)`, `beta = sigmoid(b)`.
+    pub fn encodeGdnGatePrepFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        g_out: BufferSlice,
+        beta_out: BufferSlice,
+        rows: usize,
+        num_v_heads: usize,
+    ) MetalError!void {
+        if (rows == 0 or num_v_heads == 0) return;
+        const params = GdnGatePrepParams{
+            .rows = try checkedU32(rows),
+            .num_v_heads = try checkedU32(num_v_heads),
+            .accumulate_dx = 0,
+            .flags = 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(num_v_heads)), 32);
+        const tg_y: u64 = @min(@as(u64, @intCast(rows)), 8);
+        try enc.dispatchThreads(
+            &self.gdn_gate_prep_fwd_f32,
+            .{ @intCast(num_v_heads), @intCast(rows), 1 },
+            .{ tg_x, tg_y, 1 },
+            &.{
+                a_in.binding(0),
+                b_in.binding(1),
+                a_log.binding(2),
+                dt_bias.binding(3),
+                g_out.binding(4),
+                beta_out.binding(5),
+            },
+            &.{BytesBinding.fromValue(GdnGatePrepParams, &params, 6)},
+        );
+    }
+
+    /// Encodes GDN Gate Prep exact deterministic backward:
+    /// writes `d_a`, `d_b` and optionally reduces `d_a_log [H_v]`, `d_dt_bias [H_v]`.
+    pub fn encodeGdnGatePrepBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        a_in: BufferSlice,
+        b_in: BufferSlice,
+        a_log: BufferSlice,
+        dt_bias: BufferSlice,
+        d_g: BufferSlice,
+        d_beta: BufferSlice,
+        d_a: BufferSlice,
+        d_b: BufferSlice,
+        d_a_log: ?BufferSlice,
+        d_dt_bias: ?BufferSlice,
+        rows: usize,
+        num_v_heads: usize,
+        accumulate_dx: bool,
+        accumulate_dw: bool,
+    ) MetalError!void {
+        if (rows == 0 or num_v_heads == 0) return;
+        var flags: u32 = 0;
+        if (accumulate_dw) flags |= 1;
+        if (d_a_log != null) flags |= 2;
+        if (d_dt_bias != null) flags |= 4;
+
+        const params = GdnGatePrepParams{
+            .rows = try checkedU32(rows),
+            .num_v_heads = try checkedU32(num_v_heads),
+            .accumulate_dx = if (accumulate_dx) 1 else 0,
+            .flags = flags,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.gdn_gate_prep_bwd_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.gdn_gate_prep_bwd_f32.max_total_threads_per_threadgroup);
+        const aligned_rows = divCeilU64(@intCast(rows), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_rows));
+
+        const alog_slice = d_a_log orelse d_a;
+        const dt_slice = d_dt_bias orelse d_b;
+        try enc.dispatchThreadgroups(
+            &self.gdn_gate_prep_bwd_f32,
+            .{ @intCast(num_v_heads), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                a_in.binding(0),
+                b_in.binding(1),
+                a_log.binding(2),
+                dt_bias.binding(3),
+                d_g.binding(4),
+                d_beta.binding(5),
+                d_a.binding(6),
+                d_b.binding(7),
+                alog_slice.binding(8),
+                dt_slice.binding(9),
+            },
+            &.{BytesBinding.fromValue(GdnGatePrepParams, &params, 10)},
+        );
+    }
+
+    /// Encodes GDN DeltaNet recurrence forward (`1 <= d_k <= 128`, `1 <= d_v <= 128`, `H_v % H_k == 0`).
+    /// Optionally saves chunk-boundary checkpoints `s_ckpt [B, ceil(T/C), H_v, d_k, d_v]` every `chunk_size` steps.
+    pub fn encodeGdnRecurrenceFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        qkv_silu: BufferSlice,
+        g_in: BufferSlice,
+        beta_in: BufferSlice,
+        o_out: BufferSlice,
+        s_ckpt: ?BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+        chunk_size: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0) return;
+        if (num_k_heads == 0 or num_v_heads == 0 or (num_v_heads % num_k_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (key_head_dim == 0 or key_head_dim > 128 or val_head_dim == 0 or val_head_dim > 128) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (chunk_size == 0) return error.InvalidThreadgroupSize;
+        if (self.gdn_recurrence_fwd_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+
+        const params = GdnRecurrenceParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .num_k_heads = try checkedU32(num_k_heads),
+            .num_v_heads = try checkedU32(num_v_heads),
+            .key_head_dim = try checkedU32(key_head_dim),
+            .val_head_dim = try checkedU32(val_head_dim),
+            .chunk_size = try checkedU32(chunk_size),
+            .sub_chunk_size = try checkedU32(gdnSubChunkSize(chunk_size)),
+            .save_ckpt = if (s_ckpt != null) 1 else 0,
+            .eps = eps,
+            .q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(key_head_dim))),
+        };
+        const ckpt_slice = s_ckpt orelse o_out;
+        try enc.dispatchThreadgroups(
+            &self.gdn_recurrence_fwd_f32,
+            .{ @intCast(num_v_heads), @intCast(num_seqs), 1 },
+            .{ 512, 1, 1 },
+            &.{
+                qkv_silu.binding(0),
+                g_in.binding(1),
+                beta_in.binding(2),
+                o_out.binding(3),
+                ckpt_slice.binding(4),
+            },
+            &.{BytesBinding.fromValue(GdnRecurrenceParams, &params, 5)},
+        );
+    }
+
+    /// Encodes GDN DeltaNet recurrence exact deterministic backward (two zero-atomic passes):
+    /// 1. `gdn_recurrence_bwd_heads_f32`: reverse adjoint over chunks using `s_ckpt` + `state_scratch`,
+    ///    emitting `d_v` (into `d_qkv_silu`), `d_g`, `d_beta`, `dq_hat_scratch`, `dk_hat_scratch`.
+    /// 2. `enc.memoryBarrier()` + `gdn_recurrence_bwd_qk_norm_f32`: deterministic GQA reduction +
+    ///    exact L2-norm & `1/sqrt(d_k)` Jacobian writing `d_q_raw` and `d_k_raw` into `d_qkv_silu`.
+    pub fn encodeGdnRecurrenceBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        qkv_silu: BufferSlice,
+        g_in: BufferSlice,
+        beta_in: BufferSlice,
+        s_ckpt: BufferSlice,
+        d_o: BufferSlice,
+        state_scratch: BufferSlice,
+        dq_hat_scratch: BufferSlice,
+        dk_hat_scratch: BufferSlice,
+        d_qkv_silu: BufferSlice,
+        d_g: BufferSlice,
+        d_beta: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        key_head_dim: usize,
+        val_head_dim: usize,
+        chunk_size: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0) return;
+        if (num_k_heads == 0 or num_v_heads == 0 or (num_v_heads % num_k_heads) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (key_head_dim == 0 or key_head_dim > 128 or val_head_dim == 0 or val_head_dim > 128) {
+            return error.InvalidThreadgroupSize;
+        }
+        if (chunk_size == 0) return error.InvalidThreadgroupSize;
+        if (self.gdn_recurrence_bwd_heads_f32.thread_execution_width != 32 or
+            self.gdn_recurrence_bwd_qk_norm_f32.thread_execution_width != 32)
+        {
+            return error.InvalidThreadgroupSize;
+        }
+
+        const params = GdnRecurrenceParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .num_k_heads = try checkedU32(num_k_heads),
+            .num_v_heads = try checkedU32(num_v_heads),
+            .key_head_dim = try checkedU32(key_head_dim),
+            .val_head_dim = try checkedU32(val_head_dim),
+            .chunk_size = try checkedU32(chunk_size),
+            .sub_chunk_size = try checkedU32(gdnSubChunkSize(chunk_size)),
+            .save_ckpt = 1,
+            .eps = eps,
+            .q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(key_head_dim))),
+        };
+
+        try enc.dispatchThreadgroups(
+            &self.gdn_recurrence_bwd_heads_f32,
+            .{ @intCast(num_v_heads), @intCast(num_seqs), 1 },
+            .{ 512, 1, 1 },
+            &.{
+                qkv_silu.binding(0),
+                g_in.binding(1),
+                beta_in.binding(2),
+                s_ckpt.binding(3),
+                d_o.binding(4),
+                state_scratch.binding(5),
+                dq_hat_scratch.binding(6),
+                dk_hat_scratch.binding(7),
+                d_qkv_silu.binding(8),
+                d_g.binding(9),
+                d_beta.binding(10),
+            },
+            &.{BytesBinding.fromValue(GdnRecurrenceParams, &params, 11)},
+        );
+        enc.memoryBarrier();
+        try enc.dispatchThreadgroups(
+            &self.gdn_recurrence_bwd_qk_norm_f32,
+            .{ @intCast(num_k_heads), @intCast(seq_len), @intCast(num_seqs) },
+            .{ 128, 1, 1 },
+            &.{
+                qkv_silu.binding(0),
+                dq_hat_scratch.binding(1),
+                dk_hat_scratch.binding(2),
+                d_qkv_silu.binding(3),
+            },
+            &.{BytesBinding.fromValue(GdnRecurrenceParams, &params, 4)},
+        );
+    }
+
+    /// Encodes GDN per-head Gated RMSNorm forward:
+    /// `out[r, j] = rmsnorm(o_in[r, :], weight[:], eps)[j] * silu(z_in[r, j])` over `r in [0..total_heads)`.
+    /// Saves per-head `inv_rms_out [total_heads]` for exact backward.
+    pub fn encodeGdnGatedRmsNormFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        o_in: BufferSlice,
+        z_in: BufferSlice,
+        weight: BufferSlice,
+        out: BufferSlice,
+        inv_rms_out: BufferSlice,
+        total_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) MetalError!void {
+        if (total_heads == 0) return;
+        if (head_dim == 0) return error.InvalidThreadgroupSize;
+
+        const params = GdnGatedRmsNormParams{
+            .total_heads = try checkedU32(total_heads),
+            .head_dim = try checkedU32(head_dim),
+            .eps = eps,
+            .accumulate = 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.gdn_gated_rmsnorm_fwd_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.gdn_gated_rmsnorm_fwd_f32.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(head_dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+
+        try enc.dispatchThreadgroups(
+            &self.gdn_gated_rmsnorm_fwd_f32,
+            .{ @intCast(total_heads), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                o_in.binding(0),
+                z_in.binding(1),
+                weight.binding(2),
+                out.binding(3),
+                inv_rms_out.binding(4),
+            },
+            &.{BytesBinding.fromValue(GdnGatedRmsNormParams, &params, 5)},
+        );
+    }
+
+    /// Encodes GDN per-head Gated RMSNorm exact deterministic backward:
+    /// computes `d_o`, `d_z` and optionally reduces shared `d_w [head_dim]`.
+    pub fn encodeGdnGatedRmsNormBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        o_in: BufferSlice,
+        z_in: BufferSlice,
+        weight: BufferSlice,
+        inv_rms_buf: BufferSlice,
+        dy: BufferSlice,
+        d_o: BufferSlice,
+        d_z: BufferSlice,
+        d_w: ?BufferSlice,
+        total_heads: usize,
+        head_dim: usize,
+        accumulate_dx: bool,
+        accumulate_dw: bool,
+    ) MetalError!void {
+        if (total_heads == 0) return;
+        if (head_dim == 0) return error.InvalidThreadgroupSize;
+
+        const dx_params = GdnGatedRmsNormParams{
+            .total_heads = try checkedU32(total_heads),
+            .head_dim = try checkedU32(head_dim),
+            .eps = 0.0,
+            .accumulate = if (accumulate_dx) 1 else 0,
+        };
+        const simd_w: u64 = @max(@as(u64, 1), self.gdn_gated_rmsnorm_bwd_dx_f32.thread_execution_width);
+        const max_tg: u64 = @min(@as(u64, 256), self.gdn_gated_rmsnorm_bwd_dx_f32.max_total_threads_per_threadgroup);
+        const aligned_dim = divCeilU64(@intCast(head_dim), simd_w) * simd_w;
+        const tg_x: u64 = @min(max_tg, @max(simd_w, aligned_dim));
+
+        try enc.dispatchThreadgroups(
+            &self.gdn_gated_rmsnorm_bwd_dx_f32,
+            .{ @intCast(total_heads), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{
+                o_in.binding(0),
+                z_in.binding(1),
+                weight.binding(2),
+                inv_rms_buf.binding(3),
+                dy.binding(4),
+                d_o.binding(5),
+                d_z.binding(6),
+            },
+            &.{BytesBinding.fromValue(GdnGatedRmsNormParams, &dx_params, 7)},
+        );
+
+        if (d_w) |dw_slice| {
+            if (self.gdn_gated_rmsnorm_bwd_dw_f32.thread_execution_width != 32) return error.InvalidThreadgroupSize;
+            const dw_params = GdnGatedRmsNormParams{
+                .total_heads = try checkedU32(total_heads),
+                .head_dim = try checkedU32(head_dim),
+                .eps = 0.0,
+                .accumulate = if (accumulate_dw) 1 else 0,
+            };
+            const dw_grid_x: u64 = divCeilU64(@intCast(head_dim), 32);
+            try enc.dispatchThreadgroups(
+                &self.gdn_gated_rmsnorm_bwd_dw_f32,
+                .{ dw_grid_x, 1, 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    o_in.binding(0),
+                    z_in.binding(1),
+                    inv_rms_buf.binding(2),
+                    dy.binding(3),
+                    dw_slice.binding(4),
+                },
+                &.{BytesBinding.fromValue(GdnGatedRmsNormParams, &dw_params, 5)},
+            );
+        }
+    }
+
+    /// Splits interleaved `[rows, n_heads, 2 * head_dim]` into `q [rows, n_heads, head_dim]` and `gate [rows, n_heads, head_dim]`.
+    pub fn encodeSplitQGate(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        q_proj_out: BufferSlice,
+        q_out: BufferSlice,
+        gate_out: BufferSlice,
+        rows: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (rows == 0 or n_heads == 0 or head_dim == 0) return;
+        const params = SplitQGateTrainParams{
+            .rows = try checkedU32(rows),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), 64);
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), 4);
+        try enc.dispatchThreads(
+            &self.split_q_gate_f32,
+            .{ @intCast(head_dim), @intCast(n_heads), @intCast(rows) },
+            .{ tg_x, tg_y, 1 },
+            &.{ q_proj_out.binding(0), q_out.binding(1), gate_out.binding(2) },
+            &.{BytesBinding.fromValue(SplitQGateTrainParams, &params, 3)},
+        );
+    }
+
+    /// Inverse of `encodeSplitQGate`: merges `dq` and `dgate` (`[rows, n_heads, head_dim]`) into `d_q_proj_out [rows, n_heads, 2 * head_dim]`.
+    pub fn encodeMergeDqDgate(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        dq: BufferSlice,
+        dgate: BufferSlice,
+        d_q_proj_out: BufferSlice,
+        rows: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) MetalError!void {
+        if (rows == 0 or n_heads == 0 or head_dim == 0) return;
+        const params = SplitQGateTrainParams{
+            .rows = try checkedU32(rows),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(head_dim)), 64);
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), 4);
+        try enc.dispatchThreads(
+            &self.merge_dq_dgate_f32,
+            .{ @intCast(head_dim), @intCast(n_heads), @intCast(rows) },
+            .{ tg_x, tg_y, 1 },
+            &.{ dq.binding(0), dgate.binding(1), d_q_proj_out.binding(2) },
+            &.{BytesBinding.fromValue(SplitQGateTrainParams, &params, 3)},
+        );
+    }
+
+    /// Encodes full-attention output sigmoid gate forward: `out[i] = ctx[i] * sigmoid(gate[i])`.
+    pub fn encodeAttnOutputGateFwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        ctx: BufferSlice,
+        gate: BufferSlice,
+        out: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = TrainElemParams{
+            .count = try checkedU32(count),
+            .flag = 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.attn_output_gate_fwd_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.attn_output_gate_fwd_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ ctx.binding(0), gate.binding(1), out.binding(2) },
+            &.{BytesBinding.fromValue(TrainElemParams, &params, 3)},
+        );
+    }
+
+    /// Encodes full-attention output sigmoid gate backward:
+    /// `d_ctx = d_out * sigmoid(gate)`, `d_gate = d_out * ctx * sig * (1 - sig)`.
+    pub fn encodeAttnOutputGateBwd(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        d_out: BufferSlice,
+        ctx: BufferSlice,
+        gate: BufferSlice,
+        d_ctx: BufferSlice,
+        d_gate: BufferSlice,
+        count: usize,
+    ) MetalError!void {
+        if (count == 0) return;
+        const params = TrainElemParams{
+            .count = try checkedU32(count),
+            .flag = 0,
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(count)), @min(@as(u64, 256), self.attn_output_gate_bwd_f32.max_total_threads_per_threadgroup));
+        try enc.dispatchThreads(
+            &self.attn_output_gate_bwd_f32,
+            .{ @intCast(count), 1, 1 },
+            .{ tg_x, 1, 1 },
+            &.{ d_out.binding(0), ctx.binding(1), gate.binding(2), d_ctx.binding(3), d_gate.binding(4) },
+            &.{BytesBinding.fromValue(TrainElemParams, &params, 5)},
+        );
+    }
+
+    /// Encodes batched in-place Partial RoPE rotating `[0..rotary_dim)` inside `[0..head_dim)`
+    /// (`forward = true` -> `+theta`, `forward = false` -> `-theta`).
+    pub fn encodeBatchedPartialRope(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        num_seqs: usize,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        rope_theta: f32,
+        forward: bool,
+    ) MetalError!void {
+        if (num_seqs == 0 or seq_len == 0) return;
+        if (n_heads == 0 or head_dim == 0 or rotary_dim == 0 or rotary_dim > head_dim or (rotary_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const total_rows = std.math.mul(usize, num_seqs, seq_len) catch return error.InvalidThreadgroupSize;
+        const params = BatchedPartialRopeParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .seq_len = try checkedU32(seq_len),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .pos_offset = try checkedU32(pos_offset),
+            .rope_theta = rope_theta,
+            .dir = if (forward) 1.0 else -1.0,
+        };
+        const half_rot: u64 = @intCast(rotary_dim / 2);
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.batched_partial_rope_f32,
+            .{ half_rot, @intCast(n_heads), @intCast(total_rows) },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(BatchedPartialRopeParams, &params, 1)},
+        );
+    }
+
+    /// Encodes split-region SWA batched Partial RoPE rotating `[0..rotary_dim)` inside `[0..head_dim)`
+    /// (`forward_dir = true` -> `+theta`, `false` -> `-theta`).
+    pub fn encodeBatchedSwaPartialRope(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        num_seqs: usize,
+        num_chunks: usize,
+        prefix_len: usize,
+        chunk_size: usize,
+        num_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        forward_dir: bool,
+    ) MetalError!void {
+        const seq_rows = num_chunks * prefix_len + num_tokens;
+        const total_rows = num_seqs * seq_rows;
+        if (total_rows == 0) return;
+        if (n_heads == 0 or head_dim == 0 or rotary_dim == 0 or rotary_dim > head_dim or (rotary_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = BatchedSwaPartialRopeParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_chunks = try checkedU32(num_chunks),
+            .prefix_len = try checkedU32(prefix_len),
+            .chunk_size = try checkedU32(chunk_size),
+            .num_tokens = try checkedU32(num_tokens),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .rope_theta = rope_theta,
+            .dir = if (forward_dir) 1.0 else -1.0,
+        };
+        const half_rot: u64 = @intCast(rotary_dim / 2);
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.batched_swa_partial_rope_f32,
+            .{ half_rot, @intCast(n_heads), @intCast(total_rows) },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(BatchedSwaPartialRopeParams, &params, 1)},
+        );
+    }
+
+    /// Encodes batched recall-block Partial RoPE rotating `[0..rotary_dim)` inside `[0..head_dim)`
+    /// (`forward = true` -> `+theta`, `false` -> `-theta`).
+    pub fn encodeBatchedRecallBlockPartialRope(
+        self: *const TrainKernelLib,
+        enc: *ComputeEncoder,
+        data: BufferSlice,
+        num_seqs: usize,
+        num_blocks: usize,
+        block_len: usize,
+        block_stride: usize,
+        rope_base: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        rope_theta: f32,
+        forward: bool,
+    ) MetalError!void {
+        const total_rows = num_seqs * num_blocks * block_len;
+        if (total_rows == 0) return;
+        if (n_heads == 0 or head_dim == 0 or rotary_dim == 0 or rotary_dim > head_dim or (rotary_dim % 2) != 0) {
+            return error.InvalidThreadgroupSize;
+        }
+        const params = BatchedRecallPartialRopeParams{
+            .num_seqs = try checkedU32(num_seqs),
+            .num_blocks = try checkedU32(num_blocks),
+            .block_len = try checkedU32(block_len),
+            .block_stride = try checkedU32(block_stride),
+            .rope_base = try checkedU32(rope_base),
+            .n_heads = try checkedU32(n_heads),
+            .head_dim = try checkedU32(head_dim),
+            .rotary_dim = try checkedU32(rotary_dim),
+            .rope_theta = rope_theta,
+            .dir = if (forward) 1.0 else -1.0,
+        };
+        const half_rot: u64 = @intCast(rotary_dim / 2);
+        const tg_x: u64 = @min(half_rot, @as(u64, 64));
+        const tg_y: u64 = @min(@as(u64, @intCast(n_heads)), @as(u64, 4));
+        try enc.dispatchThreads(
+            &self.batched_recall_block_partial_rope_f32,
+            .{ half_rot, @intCast(n_heads), @intCast(total_rows) },
+            .{ tg_x, tg_y, 1 },
+            &.{data.binding(0)},
+            &.{BytesBinding.fromValue(BatchedRecallPartialRopeParams, &params, 1)},
         );
     }
 };
