@@ -647,14 +647,23 @@ pub const RefractServer = struct {
                 stream.close(self.io);
                 break;
             }
-            const nodelay_one: c_int = 1;
+            const opt_one: c_int = 1;
             _ = std.c.setsockopt(
                 stream.socket.handle,
                 std.posix.IPPROTO.TCP,
                 std.posix.TCP.NODELAY,
-                &nodelay_one,
+                &opt_one,
                 @sizeOf(c_int),
             );
+            if (@hasDecl(std.posix.SO, "NOSIGPIPE")) {
+                _ = std.c.setsockopt(
+                    stream.socket.handle,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.NOSIGPIPE,
+                    &opt_one,
+                    @sizeOf(c_int),
+                );
+            }
 
             const ctx = self.allocator.create(ConnCtx) catch {
                 stream.close(self.io);

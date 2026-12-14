@@ -81,7 +81,7 @@ pub const Q38DFlash2VerifyKController = struct {
     pub const DRAFT_LIMIT_FLOOR: usize = 15;
     pub const NOVEL_SKIP_STREAK_THRESHOLD: usize = 4;
     pub const NOVEL_SKIP_STEPS: usize = 1;
-    pub const MTP_PROBE_INTERVAL: usize = 2;
+    pub const MTP_PROBE_INTERVAL: usize = 4;
 
     cur_k: usize = 15,
     ema_df_accepted: f32 = 6.0,
@@ -2972,11 +2972,12 @@ pub const Q38pServeEngine = struct {
                     }
                 },
                 .dflash2 => |df| {
-                    const can_hybrid_mtp = eff_prompt.len < 512 and hybrid_mtp_opt != null and have_mtp_seed_hidden and
+                    const can_hybrid_mtp = hybrid_mtp_opt != null and have_mtp_seed_hidden and
                         hybrid_mtp_opt.?.pos < hybrid_mtp_opt.?.max_seq;
                     if (df_k_ctrl.shouldUseMtp(can_hybrid_mtp)) {
                         const hm = hybrid_mtp_opt.?;
                         if (!last_step_used_mtp) hm.reset();
+                        hm.draft_vocab_window = df_vocab_ctrl.currentWindow().prefix_len;
                         const mtp_k = @min(df_k_ctrl.recommendMtpK(step_max_k), hm.max_seq - hm.pos);
                         if (mtp_k > 0) {
                             const hid_row: usize = if (seed_from_prefill)
@@ -3062,11 +3063,12 @@ pub const Q38pServeEngine = struct {
                         @memcpy(draft_toks[0..k], prop.slice());
                         step_used_suffix = true;
                     } else {
-                        const can_hybrid_mtp = eff_prompt.len < 512 and hybrid_mtp_opt != null and have_mtp_seed_hidden and
+                        const can_hybrid_mtp = hybrid_mtp_opt != null and have_mtp_seed_hidden and
                             hybrid_mtp_opt.?.pos < hybrid_mtp_opt.?.max_seq;
                         if (df_k_ctrl.shouldUseMtp(can_hybrid_mtp)) {
                             const hm = hybrid_mtp_opt.?;
                             if (!last_step_used_mtp) hm.reset();
+                            hm.draft_vocab_window = df_vocab_ctrl.currentWindow().prefix_len;
                             const mtp_k = @min(df_k_ctrl.recommendMtpK(step_max_k), hm.max_seq - hm.pos);
                             if (mtp_k > 0) {
                                 const hid_row: usize = if (seed_from_prefill)

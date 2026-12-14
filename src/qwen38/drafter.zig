@@ -295,6 +295,8 @@ pub const MtpMetalSession = struct {
     /// When true, feeds target's post-`final_norm` hidden state (HF `Qwen3_5` default);
     /// when false, feeds raw final-layer hidden state.
     use_normed_target_hidden: bool = true,
+    /// Optional frequent-vocab prefix cap for greedy MTP `lm_head` GEMV (`0` = full vocab).
+    draft_vocab_window: usize = 0,
 
     kv: MetalFullKvState,
 
@@ -381,7 +383,7 @@ pub const MtpMetalSession = struct {
         errdefer argmax_vals.deinit();
         var argmax_idxs = try device.allocPrivate(metal.photon_kernels.ARGMAX_MAX_BLOCKS * @sizeOf(u32));
         errdefer argmax_idxs.deinit();
-        const argmax_out = try device.allocShared(@sizeOf(u32));
+        const argmax_out = try device.allocShared(16 * @sizeOf(u32));
 
         return .{
             .device = device,
@@ -459,6 +461,137 @@ pub const MtpMetalSession = struct {
         return self.logits_buf.asSliceConst(f32);
     }
 
+    fn encodeStepOnEncoder(
+        self: *const MtpMetalSession,
+        enc: *metal.ComputeEncoder,
+        tok_slice: BufferSlice,
+        prev_hidden: BufferSlice,
+        rope_pos: usize,
+        kv_pos: usize,
+        run_argmax: bool,
+        argmax_dst: BufferSlice,
+    ) MetalRuntimeError!void {
+        const cfg = &self.target_weights.config;
+        const d = cfg.hidden_size;
+        const ff = cfg.intermediate_size;
+        const n_heads = cfg.num_attention_heads;
+        const n_kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rdim = cfg.rotaryDim();
+        const q_dim = cfg.qDim();
+        const q_proj_out = cfg.qProjOutDim();
+        const kv_dim = cfg.kvDim();
+        const mw = self.mtp_weights;
+        const w = &mw.layer0;
+
+        // 1. Lookup embed(token_id) -> emb_buf; RMSNorm embed & prev_hidden -> concat [e, h] -> mtp.fc -> hidden_a
+        try gdn_metal.encodeEmbedLookupAny(self.photon_kernels, self.qwen38_kernels, enc, tok_slice, self.target_weights, BufferSlice.whole(&self.emb_buf), 1);
+        enc.memoryBarrier();
+        try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&self.emb_buf), BufferSlice.whole(&mw.pre_fc_norm_embedding), BufferSlice.whole(&self.emb_norm), 1, d, cfg.rms_norm_eps);
+        try self.photon_kernels.encodeRmsNorm(enc, prev_hidden, BufferSlice.whole(&mw.pre_fc_norm_hidden), BufferSlice.whole(&self.hid_norm), 1, d, cfg.rms_norm_eps);
+        enc.memoryBarrier();
+        try self.qwen38_kernels.encodeConcat2d(enc, BufferSlice.whole(&self.emb_norm), BufferSlice.whole(&self.hid_norm), BufferSlice.whole(&self.concat_buf), 1, d, d);
+        enc.memoryBarrier();
+        try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.concat_buf), null, &mw.fc, BufferSlice.whole(&self.hidden_a), 1, d, 2 * d);
+        enc.memoryBarrier();
+
+        // 2. mtp.layers.0 (standard Qwen3_5 full_attention + SwiGLU MLP)
+        const cur_in = BufferSlice.whole(&self.hidden_a);
+        const cur_out = BufferSlice.whole(&self.hidden_b);
+        try self.photon_kernels.encodeRmsNorm(enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
+        enc.memoryBarrier();
+
+        if (cfg.attn_output_gate) {
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.normed), null, &w.q_proj, BufferSlice.whole(&self.q_gate_buf), 1, q_proj_out, d);
+        } else {
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.normed), null, &w.q_proj, BufferSlice.whole(&self.q_buf), 1, q_dim, d);
+        }
+        try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.normed), null, &w.k_proj, BufferSlice.whole(&self.k_buf), 1, kv_dim, d);
+        try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.normed), null, &w.v_proj, BufferSlice.whole(&self.v_buf), 1, kv_dim, d);
+        enc.memoryBarrier();
+
+        if (hd <= 256) {
+            const q_src = if (cfg.attn_output_gate) BufferSlice.whole(&self.q_gate_buf) else BufferSlice.whole(&self.q_buf);
+            try self.qwen38_kernels.encodeFullQPrep(
+                enc,
+                q_src,
+                BufferSlice.whole(&w.q_norm),
+                BufferSlice.whole(&self.q_buf),
+                BufferSlice.whole(&self.gate_buf),
+                1,
+                n_heads,
+                hd,
+                rdim,
+                rope_pos,
+                cfg.attn_output_gate,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                cfg.rope_yarn_factor,
+                cfg.rope_yarn_orig_max_pos,
+                cfg.rope_yarn_beta_fast,
+                cfg.rope_yarn_beta_slow,
+            );
+            try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&w.k_norm), BufferSlice.whole(&self.k_buf), n_kv, hd, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+            try self.qwen38_kernels.encodePartialRopeInPlace(enc, BufferSlice.whole(&self.k_buf), 1, n_kv, hd, rdim, rope_pos, cfg.rope_theta);
+            enc.memoryBarrier();
+        } else {
+            if (cfg.attn_output_gate) {
+                try self.qwen38_kernels.encodeSplitQGate(enc, BufferSlice.whole(&self.q_gate_buf), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.gate_buf), 1, n_heads, hd);
+                enc.memoryBarrier();
+            }
+            try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&self.q_buf), BufferSlice.whole(&w.q_norm), BufferSlice.whole(&self.q_buf), n_heads, hd, cfg.rms_norm_eps);
+            try self.photon_kernels.encodeRmsNorm(enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&w.k_norm), BufferSlice.whole(&self.k_buf), n_kv, hd, cfg.rms_norm_eps);
+            enc.memoryBarrier();
+
+            try self.qwen38_kernels.encodePartialRopeInPlace(enc, BufferSlice.whole(&self.q_buf), 1, n_heads, hd, rdim, rope_pos, cfg.rope_theta);
+            try self.qwen38_kernels.encodePartialRopeInPlace(enc, BufferSlice.whole(&self.k_buf), 1, n_kv, hd, rdim, rope_pos, cfg.rope_theta);
+            enc.memoryBarrier();
+        }
+
+        const kv_len = kv_pos + 1;
+        if (self.kv.precision == .i8) {
+            try self.photon_kernels.encodeKvCacheAppendI8(enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), 1, n_kv, hd, kv_pos, self.kv.max_seq);
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeCausalSdpaKvI8(enc, BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), BufferSlice.whole(&self.attn_out), 1, kv_len, n_heads, n_kv, hd, kv_pos);
+        } else {
+            try self.photon_kernels.encodeKvCacheAppend(enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), 1, n_kv, hd, kv_pos, self.kv.max_seq);
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeCausalSdpa(enc, BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.attn_out), 1, kv_len, n_heads, n_kv, hd, kv_pos);
+        }
+        enc.memoryBarrier();
+
+        if (cfg.attn_output_gate) {
+            try self.qwen38_kernels.encodeApplySigmoidGate(enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), q_dim);
+            enc.memoryBarrier();
+        }
+        try gdn_metal.encodeLinearAddResidualDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.attn_out), null, &w.o_proj, cur_in, BufferSlice.whole(&self.sub_out), cur_out, 1, d, q_dim);
+        enc.memoryBarrier();
+
+        try self.photon_kernels.encodeRmsNorm(enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
+        enc.memoryBarrier();
+        try gdn_metal.encodeSwiGluMlp(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.normed), null, &w.mlp_gate, &w.mlp_up, &w.mlp_down, cur_out, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), null, BufferSlice.whole(&self.sub_out), cur_in, 1, d, ff);
+        enc.memoryBarrier();
+
+        // 3. Final MTP norm -> shared target lm_head (with optional frequent-vocab window) -> optional GPU argmax
+        try self.photon_kernels.encodeRmsNorm(enc, cur_in, BufferSlice.whole(&mw.norm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
+        enc.memoryBarrier();
+        const eff_vocab: usize = if (run_argmax and self.draft_vocab_window > 0 and self.draft_vocab_window < cfg.vocab_size)
+            self.draft_vocab_window
+        else
+            cfg.vocab_size;
+        if (self.target_weights.lm_head) |*h| {
+            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, enc, BufferSlice.whole(&self.normed), null, h, BufferSlice.whole(&self.logits_buf), 1, eff_vocab, d);
+        } else {
+            if (self.target_weights.embed_is_f16) return error.InvalidConfig;
+            try self.photon_kernels.encodeLinear(enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.target_weights.embed_tokens), null, BufferSlice.whole(&self.logits_buf), 1, eff_vocab, d);
+        }
+        if (run_argmax) {
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeArgmax(enc, BufferSlice.whole(&self.logits_buf), BufferSlice.whole(&self.argmax_vals), BufferSlice.whole(&self.argmax_idxs), argmax_dst, eff_vocab);
+        }
+    }
+
     /// Executes one native `Qwen3_5` MTP-1 step directly from a GPU `prev_hidden` slice (`~1.5 ms` in i8!).
     /// Returns GPU argmax token when `run_argmax == true` (zero CPU logit scan), else `0`.
     pub fn stepFromGpuHidden(
@@ -474,98 +607,20 @@ pub const MtpMetalSession = struct {
 
         (try self.tok_buf.asSliceMut(u32))[0] = token_id;
 
-        const d = cfg.hidden_size;
-        const ff = cfg.intermediate_size;
-        const n_heads = cfg.num_attention_heads;
-        const n_kv = cfg.num_key_value_heads;
-        const hd = cfg.head_dim;
-        const rdim = cfg.rotaryDim();
-        const q_dim = cfg.qDim();
-        const q_proj_out = cfg.qProjOutDim();
-        const kv_dim = cfg.kvDim();
-        const mw = self.mtp_weights;
-        const w = &mw.layer0;
-
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
         errdefer enc.end();
 
-        // 1. Lookup embed(token_id) -> emb_buf; RMSNorm embed & prev_hidden -> concat [e, h] -> mtp.fc -> hidden_a
-        try gdn_metal.encodeEmbedLookupAny(self.photon_kernels, self.qwen38_kernels, &enc, BufferSlice.whole(&self.tok_buf), self.target_weights, BufferSlice.whole(&self.emb_buf), 1);
-        enc.memoryBarrier();
-        try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.emb_buf), BufferSlice.whole(&mw.pre_fc_norm_embedding), BufferSlice.whole(&self.emb_norm), 1, d, cfg.rms_norm_eps);
-        try self.photon_kernels.encodeRmsNorm(&enc, prev_hidden, BufferSlice.whole(&mw.pre_fc_norm_hidden), BufferSlice.whole(&self.hid_norm), 1, d, cfg.rms_norm_eps);
-        enc.memoryBarrier();
-        try self.qwen38_kernels.encodeConcat2d(&enc, BufferSlice.whole(&self.emb_norm), BufferSlice.whole(&self.hid_norm), BufferSlice.whole(&self.concat_buf), 1, d, d);
-        enc.memoryBarrier();
-        try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.concat_buf), null, &mw.fc, BufferSlice.whole(&self.hidden_a), 1, d, 2 * d);
-        enc.memoryBarrier();
-
-        // 2. mtp.layers.0 (standard Qwen3_5 full_attention + SwiGLU MLP)
-        const cur_in = BufferSlice.whole(&self.hidden_a);
-        const cur_out = BufferSlice.whole(&self.hidden_b);
-        try self.photon_kernels.encodeRmsNorm(&enc, cur_in, BufferSlice.whole(&w.input_layernorm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
-        enc.memoryBarrier();
-
-        if (cfg.attn_output_gate) {
-            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, &w.q_proj, BufferSlice.whole(&self.q_gate_buf), 1, q_proj_out, d);
-        } else {
-            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, &w.q_proj, BufferSlice.whole(&self.q_buf), 1, q_dim, d);
-        }
-        try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, &w.k_proj, BufferSlice.whole(&self.k_buf), 1, kv_dim, d);
-        try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, &w.v_proj, BufferSlice.whole(&self.v_buf), 1, kv_dim, d);
-        enc.memoryBarrier();
-
-        if (cfg.attn_output_gate) {
-            try self.qwen38_kernels.encodeSplitQGate(&enc, BufferSlice.whole(&self.q_gate_buf), BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.gate_buf), 1, n_heads, hd);
-            enc.memoryBarrier();
-        }
-        try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.q_buf), BufferSlice.whole(&w.q_norm), BufferSlice.whole(&self.q_buf), n_heads, hd, cfg.rms_norm_eps);
-        try self.photon_kernels.encodeRmsNorm(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&w.k_norm), BufferSlice.whole(&self.k_buf), n_kv, hd, cfg.rms_norm_eps);
-        enc.memoryBarrier();
-
-        try self.qwen38_kernels.encodePartialRopeInPlace(&enc, BufferSlice.whole(&self.q_buf), 1, n_heads, hd, rdim, rope_pos, cfg.rope_theta);
-        try self.qwen38_kernels.encodePartialRopeInPlace(&enc, BufferSlice.whole(&self.k_buf), 1, n_kv, hd, rdim, rope_pos, cfg.rope_theta);
-        enc.memoryBarrier();
-
-        const kv_len = self.pos + 1;
-        if (self.kv.precision == .i8) {
-            try self.photon_kernels.encodeKvCacheAppendI8(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), 1, n_kv, hd, self.pos, self.kv.max_seq);
-            enc.memoryBarrier();
-            try self.photon_kernels.encodeCausalSdpaKvI8(&enc, BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.kv.k_scales.?), BufferSlice.whole(&self.kv.v_scales.?), BufferSlice.whole(&self.attn_out), 1, kv_len, n_heads, n_kv, hd, self.pos);
-        } else {
-            try self.photon_kernels.encodeKvCacheAppend(&enc, BufferSlice.whole(&self.k_buf), BufferSlice.whole(&self.v_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), 1, n_kv, hd, self.pos, self.kv.max_seq);
-            enc.memoryBarrier();
-            try self.photon_kernels.encodeCausalSdpa(&enc, BufferSlice.whole(&self.q_buf), BufferSlice.whole(&self.kv.k_cache), BufferSlice.whole(&self.kv.v_cache), BufferSlice.whole(&self.attn_out), 1, kv_len, n_heads, n_kv, hd, self.pos);
-        }
-        enc.memoryBarrier();
-
-        if (cfg.attn_output_gate) {
-            try self.qwen38_kernels.encodeApplySigmoidGate(&enc, BufferSlice.whole(&self.attn_out), BufferSlice.whole(&self.gate_buf), q_dim);
-            enc.memoryBarrier();
-        }
-        try gdn_metal.encodeLinearAddResidualDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.attn_out), null, &w.o_proj, cur_in, BufferSlice.whole(&self.sub_out), cur_out, 1, d, q_dim);
-        enc.memoryBarrier();
-
-        try self.photon_kernels.encodeRmsNorm(&enc, cur_out, BufferSlice.whole(&w.post_attention_layernorm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
-        enc.memoryBarrier();
-        try gdn_metal.encodeSwiGluMlp(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, &w.mlp_gate, &w.mlp_up, &w.mlp_down, cur_out, BufferSlice.whole(&self.ffn_gate), BufferSlice.whole(&self.ffn_up), null, BufferSlice.whole(&self.sub_out), cur_in, 1, d, ff);
-        enc.memoryBarrier();
-
-        // 3. Final MTP norm -> shared target lm_head -> optional GPU argmax
-        try self.photon_kernels.encodeRmsNorm(&enc, cur_in, BufferSlice.whole(&mw.norm), BufferSlice.whole(&self.normed), 1, d, cfg.rms_norm_eps);
-        enc.memoryBarrier();
-        if (self.target_weights.lm_head) |*h| {
-            try gdn_metal.encodeLinearDispatch(self.photon_kernels, self.qwen38_kernels, self.int8_kernels, &enc, BufferSlice.whole(&self.normed), null, h, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
-        } else {
-            if (self.target_weights.embed_is_f16) return error.InvalidConfig;
-            try self.photon_kernels.encodeLinear(&enc, BufferSlice.whole(&self.normed), BufferSlice.whole(&self.target_weights.embed_tokens), null, BufferSlice.whole(&self.logits_buf), 1, cfg.vocab_size, d);
-        }
-        if (run_argmax) {
-            enc.memoryBarrier();
-            try self.photon_kernels.encodeArgmax(&enc, BufferSlice.whole(&self.logits_buf), BufferSlice.whole(&self.argmax_vals), BufferSlice.whole(&self.argmax_idxs), BufferSlice.whole(&self.argmax_out), cfg.vocab_size);
-        }
+        try self.encodeStepOnEncoder(
+            &enc,
+            BufferSlice.whole(&self.tok_buf),
+            prev_hidden,
+            rope_pos,
+            self.pos,
+            run_argmax,
+            BufferSlice.whole(&self.argmax_out),
+        );
 
         enc.end();
         _ = try cmd.commitAndWait(null, "qwen38_mtp_step");
@@ -620,6 +675,43 @@ pub const MtpMetalSession = struct {
         if (k > out_tokens.len) return error.InvalidConfig;
         if (self.pos >= self.max_seq or k > self.max_seq - self.pos) return error.ContextLengthExceeded;
         if (!greedy and probs_tmp.len != vocab) return error.InvalidConfig;
+
+        // Single-CB greedy MTP chaining: eliminates (k - 1) host/GPU sync round-trips.
+        if (greedy and k > 0 and k <= 16) {
+            if (seed_token >= vocab) return error.InvalidTokenId;
+            (try self.tok_buf.asSliceMut(u32))[0] = seed_token;
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+
+            var cur_tok_slice = BufferSlice.whole(&self.tok_buf);
+            var cur_hid = seed_hidden;
+            for (0..k) |i| {
+                const dst_tok = BufferSlice.at(&self.argmax_out, @intCast(i * @sizeOf(u32)));
+                try self.encodeStepOnEncoder(
+                    &enc,
+                    cur_tok_slice,
+                    cur_hid,
+                    base_rope_pos + i,
+                    self.pos + i,
+                    true,
+                    dst_tok,
+                );
+                if (i + 1 < k) {
+                    enc.memoryBarrier();
+                    cur_tok_slice = dst_tok;
+                    cur_hid = BufferSlice.whole(&self.normed);
+                }
+            }
+            enc.end();
+            _ = try cmd.commitAndWait(null, "qwen38_mtp_chain");
+            self.pos += k;
+            const out_gpu = try self.argmax_out.asSliceConst(u32);
+            @memcpy(out_tokens[0..k], out_gpu[0..k]);
+            return saved_pos;
+        }
 
         var cur_tok = seed_token;
         var cur_hid = seed_hidden;
