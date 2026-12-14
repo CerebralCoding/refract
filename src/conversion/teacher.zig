@@ -54,6 +54,29 @@ pub const TeacherConfig = struct {
     no_rope_layer_interval: usize = 0,
     /// Per-layer RoPE mask (`true` = apply RoPE, `false` = NoPE / skip RoPE), matching HuggingFace `SmolLM3Config.no_rope_layers`.
     use_rope_layer: [MAX_TEACHER_LAYERS]bool = @splat(true),
+    /// True for Qwen3.5 / Qwen3.8 hybrid GDN + gated full-attention architectures.
+    is_qwen38_hybrid: bool = false,
+    /// True when checkpoint RMSNorm weights (`input_layernorm`, `post_attention_layernorm`,
+    /// `q_norm`, `k_norm`, `model.norm`) are zero-centered and require `(1.0 + w)` folding.
+    fold_plus_one_norms: bool = false,
+    /// True when full-attention `q_proj` outputs interleaved `[Q_h, Gate_h]` (`2 * n_heads * head_dim`).
+    attn_output_gate: bool = false,
+    /// Fraction of `head_dim` rotated by RoPE (`(0, 1]`; `0.25` for Qwen3.8).
+    partial_rotary_factor: f32 = 1.0,
+    /// Per-layer GDN mask (`true` = `linear_attention` GDN, `false` = `full_attention`).
+    layer_is_gdn: [MAX_TEACHER_LAYERS]bool = @splat(false),
+    /// GDN key head count `H_k` (`0` for dense models).
+    linear_num_key_heads: usize = 0,
+    /// GDN value head count `H_v` (`0` for dense models).
+    linear_num_value_heads: usize = 0,
+    /// GDN key head dimension `d_k` (default `128`).
+    linear_key_head_dim: usize = 128,
+    /// GDN value head dimension `d_v` (default `128`).
+    linear_value_head_dim: usize = 128,
+    /// GDN causal depthwise conv1d kernel width (default `4`).
+    linear_conv_kernel_dim: usize = 4,
+    /// Periodic full-attention interval (e.g. `4` for 3:1 GDN:Full macro-blocks; `0` = none).
+    full_attention_interval: usize = 0,
 
     /// Returns whether teacher layer `layer_idx` applies RoPE (`true`) or NoPE (`false`).
     pub fn layerUsesRope(self: *const TeacherConfig, layer_idx: usize) bool {
@@ -72,6 +95,54 @@ pub const TeacherConfig = struct {
             if (!self.layerUsesRope(li)) return true;
         }
         return false;
+    }
+
+    /// Returns whether teacher layer `li` is a Gated DeltaNet (`linear_attention`) layer.
+    pub fn layerIsGdn(self: *const TeacherConfig, li: usize) bool {
+        if (li < MAX_TEACHER_LAYERS) {
+            return self.layer_is_gdn[li];
+        }
+        if (self.full_attention_interval > 0) {
+            return ((li + 1) % self.full_attention_interval) != 0;
+        }
+        return false;
+    }
+
+    /// Returns true if any layer in `0..self.n_layers` is a Gated DeltaNet layer.
+    pub fn hasGdnLayers(self: *const TeacherConfig) bool {
+        for (0..self.n_layers) |li| {
+            if (self.layerIsGdn(li)) return true;
+        }
+        return false;
+    }
+
+    /// Leading per-head dimensions rotated by RoPE (`<= head_dim`, even).
+    pub fn rotaryDim(self: *const TeacherConfig) usize {
+        const raw: f64 = @as(f64, @floatFromInt(self.head_dim)) * @as(f64, self.partial_rotary_factor);
+        if (!std.math.isFinite(raw) or raw <= 0.0) return 0;
+        const rounded: usize = @intFromFloat(@round(raw));
+        return (rounded / 2) * 2;
+    }
+
+    /// Full-attention `q_proj` output width (`2 * n_heads * head_dim` when `attn_output_gate`).
+    pub fn qProjOutDim(self: *const TeacherConfig) usize {
+        const q_dim = self.n_heads * self.head_dim;
+        return if (self.attn_output_gate) q_dim * 2 else q_dim;
+    }
+
+    /// Total GDN key projection width `H_k * d_k`.
+    pub fn gdnKeyDim(self: *const TeacherConfig) usize {
+        return self.linear_num_key_heads * self.linear_key_head_dim;
+    }
+
+    /// Total GDN value projection width `H_v * d_v`.
+    pub fn gdnValueDim(self: *const TeacherConfig) usize {
+        return self.linear_num_value_heads * self.linear_value_head_dim;
+    }
+
+    /// Total GDN combined QKV conv1d width `2 * H_k * d_k + H_v * d_v`.
+    pub fn gdnConvDim(self: *const TeacherConfig) usize {
+        return 2 * self.gdnKeyDim() + self.gdnValueDim();
     }
 
     /// Canonical `HuggingFaceTB/SmolLM2-135M` configuration (`93efa2f097d58c2a74874c7e644dbc9b0cee75a2`).
@@ -180,8 +251,53 @@ pub const TeacherConfig = struct {
         return self.matchesGeometry(smolLm2_1_7B());
     }
 
+    /// Canonical `Qwen/Qwen3.8-27B` hybrid GDN + gated full-attention LM configuration
+    /// (`64L = 48 GDN + 16 full`, `D=5120`, `d_ff=17408`, `24:4` GQA `head_dim=256`, `partial_rotary=0.25`,
+    /// `GDN 16/48 heads d=128 k=4`, `V=248320`, untied embeddings).
+    pub fn qwen38_27B() TeacherConfig {
+        var gdn_mask: [MAX_TEACHER_LAYERS]bool = @splat(false);
+        for (0..64) |li| {
+            gdn_mask[li] = ((li + 1) % 4) != 0;
+        }
+        return .{
+            .vocab_size = 248320,
+            .d_model = 5120,
+            .d_ff = 17408,
+            .n_heads = 24,
+            .n_kv_heads = 4,
+            .head_dim = 256,
+            .n_layers = 64,
+            .rope_theta = 10_000_000.0,
+            .norm_eps = 1e-6,
+            .max_position_embeddings = 262144,
+            .tie_word_embeddings = false,
+            .has_qkv_bias = false,
+            .has_qk_norm = true,
+            .is_qwen38_hybrid = true,
+            .fold_plus_one_norms = true,
+            .attn_output_gate = true,
+            .partial_rotary_factor = 0.25,
+            .layer_is_gdn = gdn_mask,
+            .linear_num_key_heads = 16,
+            .linear_num_value_heads = 48,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .full_attention_interval = 4,
+        };
+    }
+
     pub fn isSmolLm3_3B(self: *const TeacherConfig) bool {
         return self.matchesGeometry(smolLm3_3B());
+    }
+
+    pub fn isQwen38_27B(self: *const TeacherConfig) bool {
+        return self.is_qwen38_hybrid and
+            self.matchesGeometry(qwen38_27B()) and
+            self.linear_num_key_heads == 16 and
+            self.linear_num_value_heads == 48 and
+            self.linear_key_head_dim == 128 and
+            self.linear_value_head_dim == 128;
     }
 
     pub fn validate(self: *const TeacherConfig) TeacherError!void {
@@ -196,7 +312,34 @@ pub const TeacherConfig = struct {
             return error.InvalidHeadConfig;
         }
         _ = std.math.mul(usize, self.n_heads, self.head_dim) catch return error.InvalidHeadConfig;
+        if (self.attn_output_gate) {
+            _ = std.math.mul(usize, self.n_heads * self.head_dim, 2) catch return error.InvalidHeadConfig;
+        }
         _ = std.math.mul(usize, self.n_kv_heads, self.head_dim) catch return error.InvalidHeadConfig;
+        if (!std.math.isFinite(self.partial_rotary_factor) or self.partial_rotary_factor <= 0.0 or self.partial_rotary_factor > 1.0) {
+            return error.UnsupportedRopeConfig;
+        }
+        const rdim = self.rotaryDim();
+        if (rdim < 2 or rdim > self.head_dim or (rdim % 2) != 0) {
+            return error.UnsupportedRopeConfig;
+        }
+        if (self.hasGdnLayers()) {
+            if (self.linear_num_key_heads == 0 or self.linear_num_value_heads == 0 or
+                (self.linear_num_value_heads % self.linear_num_key_heads) != 0)
+            {
+                return error.InvalidHeadConfig;
+            }
+            if (self.linear_key_head_dim == 0 or self.linear_key_head_dim > 256 or
+                self.linear_value_head_dim == 0 or self.linear_value_head_dim > 256 or
+                self.linear_conv_kernel_dim == 0 or self.linear_conv_kernel_dim > 8)
+            {
+                return error.InvalidHeadConfig;
+            }
+            const k_dim = std.math.mul(usize, self.linear_num_key_heads, self.linear_key_head_dim) catch return error.InvalidHeadConfig;
+            const v_dim = std.math.mul(usize, self.linear_num_value_heads, self.linear_value_head_dim) catch return error.InvalidHeadConfig;
+            const two_k = std.math.mul(usize, 2, k_dim) catch return error.InvalidHeadConfig;
+            _ = std.math.add(usize, two_k, v_dim) catch return error.InvalidHeadConfig;
+        }
         if (!std.math.isFinite(self.rope_theta) or self.rope_theta <= 0.0) {
             return error.InvalidDimension;
         }
@@ -233,30 +376,69 @@ pub const TeacherConfig = struct {
     }
 
     /// Detects optional QKV biases (`self_attn.q_proj.bias`) and per-head QK-RMSNorm (`self_attn.q_norm.weight`)
-    /// directly from a safetensors store so configs that omit `attention_bias` are resolved accurately.
+    /// directly from a safetensors store, supporting both `model.layers.*` and `model.language_model.layers.*`
+    /// prefixes and probing the first full-attention layer for hybrid GDN checkpoints.
     pub fn resolveOptionalAttentionFromStore(self: *TeacherConfig, store: anytype) void {
         if (self.n_layers == 0) return;
-        self.has_qkv_bias = store.findTensor("model.layers.0.self_attn.q_proj.bias") != null;
-        self.has_qk_norm = store.findTensor("model.layers.0.self_attn.q_norm.weight") != null;
+        const prefix: []const u8 = if (store.findTensor("model.language_model.embed_tokens.weight") != null or
+            store.findTensor("model.language_model.layers.0.input_layernorm.weight") != null)
+            "model.language_model."
+        else
+            "model.";
+
+        var first_full: usize = 0;
+        for (0..self.n_layers) |li| {
+            if (!self.layerIsGdn(li)) {
+                first_full = li;
+                break;
+            }
+        }
+        var name_buf: [160]u8 = undefined;
+        const bias_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.q_proj.bias", .{ prefix, first_full }) catch return;
+        self.has_qkv_bias = store.findTensor(bias_name) != null;
+
+        const norm_name = std.fmt.bufPrint(&name_buf, "{s}layers.{d}.self_attn.q_norm.weight", .{ prefix, first_full }) catch return;
+        self.has_qk_norm = store.findTensor(norm_name) != null;
     }
 
-    /// Exact parameter count matching HF `safetensors.total` (`134,515,008` for SmolLM2-135M).
+    /// Exact parameter count matching HF `safetensors.total` (`134,515,008` for SmolLM2-135M;
+    /// `26,895,998,464` LM params for Qwen3.8-27B).
     pub fn totalParams(self: *const TeacherConfig) u64 {
         const d: u64 = @intCast(self.d_model);
         const ff: u64 = @intCast(self.d_ff);
         const q_dim: u64 = @intCast(self.n_heads * self.head_dim);
+        const q_proj_out: u64 = @intCast(self.qProjOutDim());
         const kv_dim: u64 = @intCast(self.n_kv_heads * self.head_dim);
         const hd: u64 = @intCast(self.head_dim);
         const v: u64 = @intCast(self.vocab_size);
-        const bias_params: u64 = if (self.has_qkv_bias) q_dim + 2 * kv_dim else 0;
+        const bias_params: u64 = if (self.has_qkv_bias) q_proj_out + 2 * kv_dim else 0;
         const qk_norm_params: u64 = if (self.has_qk_norm) 2 * hd else 0;
-        const per_layer: u64 = 2 * d * q_dim + 2 * d * kv_dim + bias_params + qk_norm_params + 3 * d * ff + 2 * d;
+        const per_full: u64 = d * q_proj_out + d * q_dim + 2 * d * kv_dim + bias_params + qk_norm_params + 3 * d * ff + 2 * d;
+
+        var n_gdn: u64 = 0;
+        for (0..self.n_layers) |li| {
+            if (self.layerIsGdn(li)) n_gdn += 1;
+        }
+        const n_full: u64 = @as(u64, @intCast(self.n_layers)) - n_gdn;
+
+        const per_gdn: u64 = if (n_gdn > 0) blk: {
+            const conv_dim: u64 = @intCast(self.gdnConvDim());
+            const val_dim: u64 = @intCast(self.gdnValueDim());
+            const hv: u64 = @intCast(self.linear_num_value_heads);
+            const dv: u64 = @intCast(self.linear_value_head_dim);
+            const ck: u64 = @intCast(self.linear_conv_kernel_dim);
+            break :blk (2 * d) +
+                (conv_dim * d) + (val_dim * d) + (2 * hv * d) + (d * val_dim) +
+                (conv_dim * ck) + (2 * hv) + dv + (3 * d * ff);
+        } else 0;
+
         const emb_params: u64 = if (self.tie_word_embeddings) v * d else 2 * v * d;
-        return @as(u64, @intCast(self.n_layers)) * per_layer + d + emb_params;
+        return n_full * per_full + n_gdn * per_gdn + d + emb_params;
     }
 
     /// Parses a Hugging Face `config.json` for `LlamaForCausalLM`, `SmolLM3ForCausalLM`,
-    /// `Qwen2ForCausalLM`, `Qwen3ForCausalLM`, and `MistralForCausalLM`.
+    /// `Qwen2ForCausalLM`, `Qwen3ForCausalLM`, `MistralForCausalLM`, and
+    /// `Qwen3_5ForConditionalGeneration` / `qwen3_5` / `qwen3_5_text` (unwrapping nested `text_config`).
     pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) (TeacherError || std.mem.Allocator.Error)!TeacherConfig {
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -264,19 +446,28 @@ pub const TeacherConfig = struct {
         };
         defer parsed.deinit();
 
-        const root = switch (parsed.value) {
+        const top_root = switch (parsed.value) {
             .object => |o| o,
             else => return error.InvalidConfigJson,
         };
 
+        // Unwrap nested `text_config` when present (e.g. Qwen3.5 / Qwen3.8 multimodal checkpoints).
+        const root = if (top_root.get("text_config")) |tc| switch (tc) {
+            .object => |o| o,
+            .null => top_root,
+            else => return error.InvalidConfigJson,
+        } else top_root;
+
         var model_type: []const u8 = "llama";
-        if (root.get("model_type")) |mt| {
+        if (root.get("model_type") orelse top_root.get("model_type")) |mt| {
             switch (mt) {
                 .string => |s| {
                     if (!std.mem.eql(u8, s, "llama") and
                         !std.mem.eql(u8, s, "smollm3") and
                         !std.mem.eql(u8, s, "qwen2") and
                         !std.mem.eql(u8, s, "qwen3") and
+                        !std.mem.eql(u8, s, "qwen3_5") and
+                        !std.mem.eql(u8, s, "qwen3_5_text") and
                         !std.mem.eql(u8, s, "mistral"))
                     {
                         return error.UnsupportedArchitecture;
@@ -286,6 +477,8 @@ pub const TeacherConfig = struct {
                 else => return error.InvalidConfigJson,
             }
         }
+        const is_qwen38 = std.mem.eql(u8, model_type, "qwen3_5") or std.mem.eql(u8, model_type, "qwen3_5_text");
+
         if (root.get("hidden_act")) |ha| {
             switch (ha) {
                 .string => |s| if (!std.mem.eql(u8, s, "silu")) return error.UnsupportedActivation,
@@ -300,7 +493,15 @@ pub const TeacherConfig = struct {
                 else => return error.InvalidConfigJson,
             }
         }
-        const has_qk_norm: bool = std.mem.eql(u8, model_type, "qwen3");
+        const has_qk_norm: bool = std.mem.eql(u8, model_type, "qwen3") or is_qwen38;
+        var attn_output_gate: bool = is_qwen38;
+        if (root.get("attn_output_gate")) |aog| {
+            switch (aog) {
+                .bool => |b| attn_output_gate = b,
+                .null => {},
+                else => return error.InvalidConfigJson,
+            }
+        }
         if (root.get("mlp_bias")) |mb| {
             switch (mb) {
                 .bool => |b| if (b) return error.UnsupportedBiasConfig,
@@ -338,19 +539,43 @@ pub const TeacherConfig = struct {
             break :blk d_model / n_heads;
         };
 
-        const rope_theta: f32 = if (root.get("rope_theta")) |rt|
-            jsonF32(rt) orelse return error.InvalidConfigJson
-        else if (root.get("rope_parameters")) |rp| switch (rp) {
-            .object => |rp_obj| if (rp_obj.get("rope_theta")) |rt|
-                jsonF32(rt) orelse return error.InvalidConfigJson
-            else
-                10000.0,
-            .null => 10000.0,
+        var rope_theta: f32 = if (is_qwen38) 10_000_000.0 else 10000.0;
+        if (root.get("rope_theta")) |rt| {
+            if (rt != .null) rope_theta = jsonF32(rt) orelse return error.InvalidConfigJson;
+        }
+        var partial_rotary_factor: f32 = if (is_qwen38) 0.25 else 1.0;
+        if (root.get("partial_rotary_factor")) |prf| {
+            if (prf != .null) partial_rotary_factor = jsonF32(prf) orelse return error.InvalidConfigJson;
+        }
+        if (root.get("rope_parameters")) |rp| switch (rp) {
+            .object => |rp_obj| {
+                if (rp_obj.get("rope_theta")) |rt| {
+                    if (rt != .null) rope_theta = jsonF32(rt) orelse return error.InvalidConfigJson;
+                }
+                if (rp_obj.get("partial_rotary_factor")) |prf| {
+                    if (prf != .null) partial_rotary_factor = jsonF32(prf) orelse return error.InvalidConfigJson;
+                }
+            },
+            .null => {},
             else => return error.InvalidConfigJson,
-        } else 10000.0;
+        };
+        if (root.get("rope_scaling")) |rs| switch (rs) {
+            .object => |rs_obj| {
+                if (rs_obj.get("rope_theta")) |rt| {
+                    if (rt != .null) rope_theta = jsonF32(rt) orelse return error.InvalidConfigJson;
+                }
+                if (rs_obj.get("partial_rotary_factor")) |prf| {
+                    if (prf != .null) partial_rotary_factor = jsonF32(prf) orelse return error.InvalidConfigJson;
+                }
+            },
+            .null => {},
+            else => return error.InvalidConfigJson,
+        };
 
         const max_pos: usize = if (root.get("max_position_embeddings")) |mp|
             jsonUsize(mp) orelse return error.InvalidConfigJson
+        else if (is_qwen38)
+            262144
         else
             8192;
 
@@ -368,19 +593,21 @@ pub const TeacherConfig = struct {
 
         const norm_eps: f32 = if (root.get("rms_norm_eps")) |ne|
             jsonF32(ne) orelse return error.InvalidConfigJson
+        else if (is_qwen38)
+            1e-6
         else
             1e-5;
 
-        const tie_emb: bool = if (root.get("tie_word_embeddings")) |te| switch (te) {
+        const tie_emb: bool = if (root.get("tie_word_embeddings") orelse top_root.get("tie_word_embeddings")) |te| switch (te) {
             .bool => |b| b,
             else => return error.InvalidConfigJson,
-        } else true;
+        } else !is_qwen38;
 
-        const bos_id: u32 = if (root.get("bos_token_id")) |v|
+        const bos_id: u32 = if (root.get("bos_token_id") orelse top_root.get("bos_token_id")) |v|
             @intCast(jsonUsize(v) orelse 0)
         else
             0;
-        const eos_id: u32 = if (root.get("eos_token_id")) |v| switch (v) {
+        const eos_id: u32 = if (root.get("eos_token_id") orelse top_root.get("eos_token_id")) |v| switch (v) {
             .array => |arr| if (arr.items.len > 0) @intCast(jsonUsize(arr.items[0]) orelse 0) else 0,
             else => @intCast(jsonUsize(v) orelse 0),
         } else 0;
@@ -418,6 +645,69 @@ pub const TeacherConfig = struct {
             }
         }
 
+        // Qwen3.5 / Qwen3.8 Gated DeltaNet fields & `layer_types`
+        const full_attn_interval: usize = if (root.get("full_attention_interval")) |fai| switch (fai) {
+            .null => if (is_qwen38) @as(usize, 4) else 0,
+            else => jsonUsize(fai) orelse return error.InvalidConfigJson,
+        } else if (is_qwen38) 4 else 0;
+
+        const lin_k_heads: usize = if (root.get("linear_num_key_heads")) |v| switch (v) {
+            .null => 0,
+            else => jsonUsize(v) orelse return error.InvalidConfigJson,
+        } else 0;
+        const lin_v_heads: usize = if (root.get("linear_num_value_heads")) |v| switch (v) {
+            .null => 0,
+            else => jsonUsize(v) orelse return error.InvalidConfigJson,
+        } else 0;
+        const lin_k_dim: usize = if (root.get("linear_key_head_dim")) |v| switch (v) {
+            .null => 128,
+            else => jsonUsize(v) orelse return error.InvalidConfigJson,
+        } else 128;
+        const lin_v_dim: usize = if (root.get("linear_value_head_dim")) |v| switch (v) {
+            .null => 128,
+            else => jsonUsize(v) orelse return error.InvalidConfigJson,
+        } else 128;
+        const lin_conv_k: usize = if (root.get("linear_conv_kernel_dim")) |v| switch (v) {
+            .null => 4,
+            else => jsonUsize(v) orelse return error.InvalidConfigJson,
+        } else 4;
+
+        var layer_is_gdn: [MAX_TEACHER_LAYERS]bool = @splat(false);
+        if (root.get("layer_types")) |lt_val| {
+            switch (lt_val) {
+                .null => {
+                    if (is_qwen38 and full_attn_interval > 0) {
+                        for (0..@min(n_layers, MAX_TEACHER_LAYERS)) |li| {
+                            layer_is_gdn[li] = ((li + 1) % full_attn_interval) != 0;
+                        }
+                    }
+                },
+                .array => |arr| {
+                    if (arr.items.len != n_layers or n_layers > MAX_TEACHER_LAYERS) {
+                        return error.InvalidConfigJson;
+                    }
+                    for (arr.items, 0..) |item, li| {
+                        const s = switch (item) {
+                            .string => |str| str,
+                            else => return error.InvalidConfigJson,
+                        };
+                        if (std.mem.eql(u8, s, "linear_attention")) {
+                            layer_is_gdn[li] = true;
+                        } else if (std.mem.eql(u8, s, "full_attention")) {
+                            layer_is_gdn[li] = false;
+                        } else {
+                            return error.InvalidConfigJson;
+                        }
+                    }
+                },
+                else => return error.InvalidConfigJson,
+            }
+        } else if (is_qwen38 and full_attn_interval > 0) {
+            for (0..@min(n_layers, MAX_TEACHER_LAYERS)) |li| {
+                layer_is_gdn[li] = ((li + 1) % full_attn_interval) != 0;
+            }
+        }
+
         const cfg = TeacherConfig{
             .vocab_size = vocab_size,
             .d_model = d_model,
@@ -437,6 +727,17 @@ pub const TeacherConfig = struct {
             .eos_token_id = eos_id,
             .no_rope_layer_interval = no_rope_interval,
             .use_rope_layer = use_rope_layer,
+            .is_qwen38_hybrid = is_qwen38,
+            .fold_plus_one_norms = is_qwen38,
+            .attn_output_gate = attn_output_gate,
+            .partial_rotary_factor = partial_rotary_factor,
+            .layer_is_gdn = layer_is_gdn,
+            .linear_num_key_heads = lin_k_heads,
+            .linear_num_value_heads = lin_v_heads,
+            .linear_key_head_dim = lin_k_dim,
+            .linear_value_head_dim = lin_v_dim,
+            .linear_conv_kernel_dim = lin_conv_k,
+            .full_attention_interval = full_attn_interval,
         };
         try cfg.validate();
         return cfg;
@@ -451,7 +752,7 @@ fn parseRopeScalingObj(rs_obj: std.json.ObjectMap, default_max_pos: usize) Teach
         else => return error.InvalidConfigJson,
     };
 
-    if (std.mem.eql(u8, rt_str, "default")) {
+    if (std.mem.eql(u8, rt_str, "default") or std.mem.eql(u8, rt_str, "mrope")) {
         return .{};
     } else if (std.mem.eql(u8, rt_str, "linear")) {
         const factor = if (rs_obj.get("factor")) |v|
