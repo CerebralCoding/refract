@@ -33,6 +33,8 @@ fn maxWeightDiff(a: *const photon.PhotonWeights, b: *const photon.PhotonWeights)
                 m = @max(m, try tensorDiff(&la.w_k, &lb.w_k));
                 m = @max(m, try tensorDiff(&la.w_v, &lb.w_v));
                 m = @max(m, try tensorDiff(&la.w_o, &lb.w_o));
+                if (la.q_norm) |*qn| m = @max(m, try tensorDiff(qn, &lb.q_norm.?));
+                if (la.k_norm) |*kn| m = @max(m, try tensorDiff(kn, &lb.k_norm.?));
                 m = @max(m, try tensorDiff(&la.ffn_norm, &lb.ffn_norm));
                 m = @max(m, try tensorDiff(&la.w_gate, &lb.w_gate));
                 m = @max(m, try tensorDiff(&la.w_up, &lb.w_up));
@@ -569,4 +571,151 @@ test "TRAIN-SCALE-4: photon-hierarchical on-disk HINT8 export and live Metal GPU
     for (logits) |v| {
         try testing.expect(std.math.isFinite(v));
     }
+}
+
+test "TRAIN-SCALE-5: Metal grad_checkpoint exact gradient parity & detach_recall_kv forward parity + memory savings" {
+    const allocator = testing.allocator;
+    const cfg = try photon.PhotonConfig.initLevels(&.{ 4, 4 }, &.{ 2, 2 }, .{
+        .vocab_size = 128,
+        .d_0_enc = 16,
+        .d_model = 64,
+        .d_ff = 128,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 16,
+        .n_layers = 3,
+        .has_qk_norm = true,
+        .local_swa_window = 16,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 32,
+        .lightning_indexer_heads = 2,
+    });
+
+    var weights = try refract.reference.initSyntheticWeights(allocator, cfg, 5505);
+    defer weights.deinit();
+
+    // T = 48 > W=16 + B=16 so sparse recall + H=16 causal halo are both active!
+    var seq0: [48]u32 = undefined;
+    var seq1: [48]u32 = undefined;
+    for (0..48) |i| {
+        seq0[i] = @intCast((i * 13 + 7) % 128);
+        seq1[i] = @intCast((i * 29 + 19) % 128);
+    }
+    const batch = [_][]const u32{ &seq0, &seq1 };
+    const mask = conversion.calibrate.TrainableMask.phase2FullBackbone(&cfg, true);
+    const loss_cfg = conversion.calibrate.DistillLossConfig{
+        .lambda_ce = 1.0,
+        .lambda_kl = 0.0,
+        .temperature = 1.0,
+        .loss_cfg = .{
+            .alpha = 0.25,
+            .stop_grad_target = true,
+            .rec_loss_mode = .jepa_smooth_l1,
+        },
+    };
+
+    var device = try metal.Device.initDefault();
+    defer device.deinit();
+    {
+        var train_kernels = try metal.TrainKernelLib.init(&device);
+        defer train_kernels.deinit();
+        var photon_kernels = try metal.PhotonKernelLib.init(&device);
+        defer photon_kernels.deinit();
+
+        // 1. Reference uncheckpointed forward + backward
+        var g_ref = try photon.PhotonWeights.allocZeroed(allocator, cfg);
+        defer g_ref.deinit();
+        var ref_act_cap: usize = 0;
+        const ref_res = blk_ref: {
+            var eng = try conversion.metal_distill.MetalDistillEngine.initWithPrecision(
+                allocator,
+                &device,
+                &train_kernels,
+                &photon_kernels,
+                null,
+                cfg,
+                .f32,
+            );
+            defer eng.deinit();
+            try eng.uploadWeights(&weights);
+            eng.params.zeroAllGrads();
+            const r = try eng.forwardBackwardBatchDistillEx(&batch, &mask, .none, loss_cfg, 0.5, true, .{
+                .grad_checkpoint = false,
+                .detach_recall_kv = false,
+            });
+            try eng.params.downloadAllGrads(&g_ref);
+            ref_act_cap = eng.act_arena.capacity;
+            break :blk_ref r;
+        };
+
+        // 2. Checkpointed forward + backward (exact gradient parity, smaller act_arena)
+        var g_ckpt = try photon.PhotonWeights.allocZeroed(allocator, cfg);
+        defer g_ckpt.deinit();
+        var ckpt_act_cap: usize = 0;
+        const ckpt_res = blk_ckpt: {
+            var eng = try conversion.metal_distill.MetalDistillEngine.initWithPrecision(
+                allocator,
+                &device,
+                &train_kernels,
+                &photon_kernels,
+                null,
+                cfg,
+                .f32,
+            );
+            defer eng.deinit();
+            try eng.uploadWeights(&weights);
+            eng.params.zeroAllGrads();
+            const r = try eng.forwardBackwardBatchDistillEx(&batch, &mask, .none, loss_cfg, 0.5, true, .{
+                .grad_checkpoint = true,
+                .detach_recall_kv = false,
+            });
+            try eng.params.downloadAllGrads(&g_ckpt);
+            ckpt_act_cap = eng.act_arena.capacity;
+            break :blk_ckpt r;
+        };
+
+        try testing.expect(@abs(ref_res.token_nll - ckpt_res.token_nll) <= 1e-6);
+        try testing.expect(@abs(ref_res.rec_loss - ckpt_res.rec_loss) <= 1e-6);
+        const grad_diff = try maxWeightDiff(&g_ref, &g_ckpt);
+        try testing.expect(grad_diff <= 1e-5);
+        try testing.expect(ckpt_act_cap < ref_act_cap);
+
+        // 3. Checkpointed + detach_recall_kv (exact forward loss parity, dramatically smaller act_arena)
+        var g_det = try photon.PhotonWeights.allocZeroed(allocator, cfg);
+        defer g_det.deinit();
+        var det_act_cap: usize = 0;
+        const det_res = blk_det: {
+            var eng = try conversion.metal_distill.MetalDistillEngine.initWithPrecision(
+                allocator,
+                &device,
+                &train_kernels,
+                &photon_kernels,
+                null,
+                cfg,
+                .f32,
+            );
+            defer eng.deinit();
+            try eng.uploadWeights(&weights);
+            eng.params.zeroAllGrads();
+            const r = try eng.forwardBackwardBatchDistillEx(&batch, &mask, .none, loss_cfg, 0.5, true, .{
+                .grad_checkpoint = true,
+                .detach_recall_kv = true,
+            });
+            try eng.params.downloadAllGrads(&g_det);
+            det_act_cap = eng.act_arena.capacity;
+            break :blk_det r;
+        };
+
+        try testing.expect(@abs(ref_res.token_nll - det_res.token_nll) <= 1e-6);
+        try testing.expect(@abs(ref_res.rec_loss - det_res.rec_loss) <= 1e-6);
+        try testing.expect(det_act_cap * 2 < ref_act_cap);
+        const q_grad_slice = try g_det.levels[0].decoder.layers[0].w_q.asSliceConst(f32);
+        var q_grad_norm: f64 = 0.0;
+        for (q_grad_slice) |gv| {
+            try testing.expect(std.math.isFinite(gv));
+            q_grad_norm += @as(f64, gv) * @as(f64, gv);
+        }
+        try testing.expect(q_grad_norm > 0.0);
+    }
+    try testing.expectEqual(@as(usize, 0), device.accounting.live_buffer_count);
 }

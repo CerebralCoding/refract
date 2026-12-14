@@ -2851,7 +2851,7 @@ const RecallMaterializeState = struct {
     max_elig_blocks: usize,
     compact_k: []SharedView,
     compact_v: []SharedView,
-    blk0_cache: BatchedStackCache,
+    blk0_cache: ?BatchedStackCache = null,
     halo_cache: ?BatchedStackCache = null,
 };
 
@@ -2861,6 +2861,7 @@ const BatchedStackCache = struct {
     pos_offset: usize,
     swa_shape: ?SwaAttnShape = null,
     recall_rope_shape: ?RecallRopeShape = null,
+    checkpointed: bool = false,
     layers: []BatchedLayerCache,
     h_final_in: SharedView,
     final_inv_rms: SharedView,
@@ -2889,16 +2890,13 @@ const BatchedLevelCache = struct {
     dec_tail_out: ?SharedView,
 };
 
-fn sizeStackCache(cursor: *usize, cfg: StackConfig, num_seqs: usize, seq_len: usize) void {
-    return sizeStackCacheWithSwa(cursor, cfg, num_seqs, seq_len, null);
-}
-
-fn sizeStackCacheWithSwa(
+fn sizeSingleLayerCache(
     cursor: *usize,
     cfg: StackConfig,
     num_seqs: usize,
     seq_len: usize,
     swa_shape: ?SwaAttnShape,
+    save_probs: bool,
 ) void {
     const total_rows = num_seqs * seq_len;
     if (total_rows == 0) return;
@@ -2907,27 +2905,61 @@ fn sizeStackCacheWithSwa(
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
     const probs_per_head = if (swa_shape) |sw| sw.probsPerHead() else seq_len * (seq_len + 1) / 2;
 
-    for (0..cfg.n_layers) |_| {
-        SharedArena.sizeFloats(cursor, total_rows * d); // h_in
-        SharedArena.sizeFloats(cursor, total_rows); // attn_inv_rms
-        SharedArena.sizeFloats(cursor, total_rows * d); // attn_normed
-        SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_rot
-        SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_rot
-        SharedArena.sizeFloats(cursor, total_rows * kv_dim); // v_buf
-        if (cfg.has_qk_norm) {
-            SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_pre_norm
-            SharedArena.sizeFloats(cursor, total_rows * cfg.n_heads); // q_inv_rms
-            SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_pre_norm
-            SharedArena.sizeFloats(cursor, total_rows * cfg.n_kv_heads); // k_inv_rms
+    SharedArena.sizeFloats(cursor, total_rows * d); // h_in
+    SharedArena.sizeFloats(cursor, total_rows); // attn_inv_rms
+    SharedArena.sizeFloats(cursor, total_rows * d); // attn_normed
+    SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_rot
+    SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_rot
+    SharedArena.sizeFloats(cursor, total_rows * kv_dim); // v_buf
+    if (cfg.has_qk_norm) {
+        SharedArena.sizeFloats(cursor, total_rows * q_dim); // q_pre_norm
+        SharedArena.sizeFloats(cursor, total_rows * cfg.n_heads); // q_inv_rms
+        SharedArena.sizeFloats(cursor, total_rows * kv_dim); // k_pre_norm
+        SharedArena.sizeFloats(cursor, total_rows * cfg.n_kv_heads); // k_inv_rms
+    }
+    SharedArena.sizeFloats(cursor, if (save_probs) num_seqs * cfg.n_heads * probs_per_head else 1); // attn_probs
+    SharedArena.sizeFloats(cursor, total_rows * q_dim); // ctx_buf
+    SharedArena.sizeFloats(cursor, total_rows * d); // h_mid
+    SharedArena.sizeFloats(cursor, total_rows); // ffn_inv_rms
+    SharedArena.sizeFloats(cursor, total_rows * d); // ffn_normed
+    SharedArena.sizeFloats(cursor, total_rows * cfg.d_ff); // gate
+    SharedArena.sizeFloats(cursor, total_rows * cfg.d_ff); // up
+    SharedArena.sizeFloats(cursor, total_rows * cfg.d_ff); // ffn_hidden
+}
+
+fn sizeStackCache(cursor: *usize, cfg: StackConfig, num_seqs: usize, seq_len: usize) void {
+    return sizeStackCacheWithSwa(cursor, cfg, num_seqs, seq_len, null, false, true);
+}
+
+fn sizeStackCacheEx(cursor: *usize, cfg: StackConfig, num_seqs: usize, seq_len: usize, checkpointed: bool, save_layer_h_in: bool) void {
+    return sizeStackCacheWithSwa(cursor, cfg, num_seqs, seq_len, null, checkpointed, save_layer_h_in);
+}
+
+fn sizeStackCacheWithSwa(
+    cursor: *usize,
+    cfg: StackConfig,
+    num_seqs: usize,
+    seq_len: usize,
+    swa_shape: ?SwaAttnShape,
+    checkpointed: bool,
+    save_layer_h_in: bool,
+) void {
+    const total_rows = num_seqs * seq_len;
+    if (total_rows == 0) return;
+    const d = cfg.d_model;
+
+    if (checkpointed) {
+        if (save_layer_h_in) {
+            for (0..cfg.n_layers) |_| {
+                SharedArena.sizeFloats(cursor, total_rows * d); // h_in
+            }
+        } else {
+            SharedArena.sizeFloats(cursor, 1); // dummy h_in
         }
-        SharedArena.sizeFloats(cursor, num_seqs * cfg.n_heads * probs_per_head); // attn_probs
-        SharedArena.sizeFloats(cursor, total_rows * q_dim); // ctx_buf
-        SharedArena.sizeFloats(cursor, total_rows * d); // h_mid
-        SharedArena.sizeFloats(cursor, total_rows); // ffn_inv_rms
-        SharedArena.sizeFloats(cursor, total_rows * d); // ffn_normed
-        SharedArena.sizeFloats(cursor, total_rows * cfg.d_ff); // gate
-        SharedArena.sizeFloats(cursor, total_rows * cfg.d_ff); // up
-        SharedArena.sizeFloats(cursor, total_rows * cfg.d_ff); // ffn_hidden
+    } else {
+        for (0..cfg.n_layers) |_| {
+            sizeSingleLayerCache(cursor, cfg, num_seqs, seq_len, swa_shape, save_layer_h_in);
+        }
     }
     SharedArena.sizeFloats(cursor, total_rows * d); // h_final_in
     SharedArena.sizeFloats(cursor, total_rows); // final_inv_rms
@@ -3000,6 +3032,13 @@ pub const DistillStepOptions = struct {
     logit_chunk_rows: usize = DEFAULT_LOGIT_CHUNK_ROWS,
     /// When true, materializes the full `[B*T, V]` `last_logits_view` (used by `evalNeedleRecall`).
     retain_full_logits: bool = false,
+    /// When true, stores only per-layer inputs `h_in` in `act_arena` and recomputes each layer's
+    /// forward intermediates on the fly in backward (`~15x` lower activation UMA, bit-exact gradients).
+    grad_checkpoint: bool = false,
+    /// When true, computes sparse-recall `compact_k/v` under no-grad (zero `blk0`/`halo` cache,
+    /// skips redundant second backward pass through the `dec[1]` halo materializer; Lightning Indexer
+    /// supervision and main `dec[1]` attention query gradients remain active).
+    detach_recall_kv: bool = false,
 };
 
 pub const DEFAULT_LOGIT_CHUNK_ROWS: usize = 256;
@@ -3444,6 +3483,7 @@ pub const MetalDistillEngine = struct {
     params: MetalParamArena,
     act_arena: SharedArena,
     scratch_arena: SharedArena,
+    recompute_arena: SharedArena,
     probe_arena: SharedArena,
     ema_lower: ?EmaLowerEncoder,
     layer_cache_pool: std.ArrayList(BatchedLayerCache),
@@ -3455,6 +3495,8 @@ pub const MetalDistillEngine = struct {
     last_recall_num_metas: usize = 0,
     last_recall_max_k: usize = 0,
     lora_state: ?*lora.MetalLoRAState = null,
+    checkpoint_activations: bool = false,
+    save_layer_h_in: bool = true,
 
     fn findLoRAStack(self: *const MetalDistillEngine, stack_w: *const MetalStackViews) ?*const lora.LoRAStackViews {
         const ls = self.lora_state orelse return null;
@@ -3516,6 +3558,7 @@ pub const MetalDistillEngine = struct {
             .params = params,
             .act_arena = SharedArena.init(allocator),
             .scratch_arena = SharedArena.init(allocator),
+            .recompute_arena = SharedArena.init(allocator),
             .probe_arena = SharedArena.init(allocator),
             .ema_lower = null,
             .layer_cache_pool = .empty,
@@ -3561,6 +3604,7 @@ pub const MetalDistillEngine = struct {
         if (self.ema_lower) |*e| e.deinit();
         self.layer_cache_pool.deinit(self.allocator);
         self.probe_arena.deinit();
+        self.recompute_arena.deinit();
         self.scratch_arena.deinit();
         self.act_arena.deinit();
         self.params.deinit();
@@ -3822,6 +3866,370 @@ pub const MetalDistillEngine = struct {
         return self.batchedStackForwardGpuInternal(cfg, stack_w, stack_bf16, input, num_seqs, seq_len, pos_offset, swa_shape, null, null, out, sub_out, act_bf16, save_probs);
     }
 
+    fn allocSingleLayerCacheFromArena(
+        arena: *SharedArena,
+        cfg: StackConfig,
+        num_seqs: usize,
+        seq_len: usize,
+        swa_shape: ?SwaAttnShape,
+        save_probs: bool,
+    ) BatchedLayerCache {
+        const total_rows = num_seqs * seq_len;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const probs_per_head = if (swa_shape) |sw| sw.probsPerHead() else seq_len * (seq_len + 1) / 2;
+        return .{
+            .h_in = arena.allocFloats(total_rows * d),
+            .attn_inv_rms = arena.allocFloats(total_rows),
+            .attn_normed = arena.allocFloats(total_rows * d),
+            .q_rot = arena.allocFloats(total_rows * q_dim),
+            .k_rot = arena.allocFloats(total_rows * kv_dim),
+            .v_buf = arena.allocFloats(total_rows * kv_dim),
+            .q_pre_norm = if (cfg.has_qk_norm) arena.allocFloats(total_rows * q_dim) else null,
+            .q_inv_rms = if (cfg.has_qk_norm) arena.allocFloats(total_rows * cfg.n_heads) else null,
+            .k_pre_norm = if (cfg.has_qk_norm) arena.allocFloats(total_rows * kv_dim) else null,
+            .k_inv_rms = if (cfg.has_qk_norm) arena.allocFloats(total_rows * cfg.n_kv_heads) else null,
+            .attn_probs = arena.allocFloats(if (save_probs) num_seqs * cfg.n_heads * probs_per_head else 1),
+            .ctx_buf = arena.allocFloats(total_rows * q_dim),
+            .h_mid = arena.allocFloats(total_rows * d),
+            .ffn_inv_rms = arena.allocFloats(total_rows),
+            .ffn_normed = arena.allocFloats(total_rows * d),
+            .gate = arena.allocFloats(total_rows * cfg.d_ff),
+            .up = arena.allocFloats(total_rows * cfg.d_ff),
+            .ffn_hidden = arena.allocFloats(total_rows * cfg.d_ff),
+        };
+    }
+
+    /// Encodes a single Transformer layer forward pass into `lc`.
+    /// - When `run_w_down == true` (normal forward): reads/updates `h_inout` in-place, writes
+    ///   `save_next_h_in` if non-null, and executes full Attention + FFN (`W_down` + residual).
+    /// - When `run_w_down == false` (checkpoint recompute in backward): treats `h_inout` as read-only
+    ///   (`lc.h_in`), computes `lc.h_mid = h_inout + sub_out` out-of-place, and stops right after
+    ///   `SiLU(gate) * up -> lc.ffn_hidden` (exact set of intermediates read by backward!).
+    fn encodeSingleLayerForward(
+        self: *MetalDistillEngine,
+        enc: *metal.ComputeEncoder,
+        cfg: StackConfig,
+        lw: *const MetalLayerViews,
+        lb_opt: ?*const MetalLayerBf16Views,
+        ll_opt: ?*const lora.LoRALayerViews,
+        li: usize,
+        h_inout: SharedView,
+        lc: *const BatchedLayerCache,
+        num_seqs: usize,
+        seq_len: usize,
+        pos_offset: usize,
+        swa_shape: ?SwaAttnShape,
+        swa_recall_meta: ?SwaRecallMeta,
+        recall_rope_shape: ?RecallRopeShape,
+        sub_out: SharedView,
+        act_bf16: ?SharedU16View,
+        save_probs: bool,
+        run_w_down: bool,
+        save_next_h_in: ?SharedView,
+    ) Error!void {
+        const total_rows = num_seqs * seq_len;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const use_bf16 = (self.precision == .bf16_nax and lb_opt != null and act_bf16 != null);
+
+        const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
+        const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
+        const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
+        const q_proj_out = if (lw.q_norm != null) lc.q_pre_norm.?.slice else lc.q_rot.slice;
+        const k_proj_out = if (lw.k_norm != null) lc.k_pre_norm.?.slice else lc.k_rot.slice;
+
+        try self.train_kernels.encodeRmsNormFwdTrain(enc, h_inout.slice, lw.attn_norm.slice, lc.attn_normed.slice, lc.attn_inv_rms.slice, total_rows, d, cfg.norm_eps);
+        enc.memoryBarrier();
+        if (use_bf16) {
+            const lb = lb_opt.?;
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(enc, lc.attn_normed.slice, ab, total_rows * d);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
+        } else {
+            try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
+            try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
+            try self.train_kernels.encodeMatmul(enc, lc.attn_normed.slice, lw.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
+        }
+        enc.memoryBarrier();
+        if (ll_opt) |ll| {
+            const ls = self.lora_state.?;
+            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_q, lc.attn_normed.slice, q_proj_out, total_rows);
+            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_k, lc.attn_normed.slice, k_proj_out, total_rows);
+            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_v, lc.attn_normed.slice, lc.v_buf.slice, total_rows);
+        }
+        if (lw.q_norm != null or lw.k_norm != null) {
+            if (lw.q_norm) |qn| {
+                try self.train_kernels.encodeRmsNormFwdTrain(enc, lc.q_pre_norm.?.slice, qn.slice, lc.q_rot.slice, lc.q_inv_rms.?.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
+            }
+            if (lw.k_norm) |kn| {
+                try self.train_kernels.encodeRmsNormFwdTrain(enc, lc.k_pre_norm.?.slice, kn.slice, lc.k_rot.slice, lc.k_inv_rms.?.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            }
+            enc.memoryBarrier();
+        }
+        if (swa_shape) |sw| {
+            if (cfg.layerUsesRope(li)) {
+                try self.train_kernels.encodeBatchedSwaRope(enc, lc.q_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
+                try self.train_kernels.encodeBatchedSwaRope(enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+                enc.memoryBarrier();
+            }
+            if (swa_recall_meta) |rm| {
+                try self.train_kernels.encodeBatchedSwaRecallAttnFwd(
+                    enc,
+                    lc.q_rot.slice,
+                    lc.k_rot.slice,
+                    lc.v_buf.slice,
+                    rm.recall_k[li].slice,
+                    rm.recall_v[li].slice,
+                    rm.meta_sel_counts.slice,
+                    rm.meta_sel_blocks.slice,
+                    lc.ctx_buf.slice,
+                    if (save_probs) lc.attn_probs.slice else null,
+                    num_seqs,
+                    sw.num_chunks,
+                    sw.prefix_len,
+                    sw.chunk_size,
+                    sw.num_tokens,
+                    sw.swa_window,
+                    rm.meta_stride,
+                    rm.num_metas,
+                    rm.max_k,
+                    rm.max_elig_blocks,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                );
+            } else {
+                try self.train_kernels.encodeBatchedSwaPrefixAttnFwd(
+                    enc,
+                    lc.q_rot.slice,
+                    lc.k_rot.slice,
+                    lc.v_buf.slice,
+                    lc.ctx_buf.slice,
+                    if (save_probs) lc.attn_probs.slice else null,
+                    num_seqs,
+                    sw.num_chunks,
+                    sw.prefix_len,
+                    sw.chunk_size,
+                    sw.num_tokens,
+                    sw.swa_window,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                );
+            }
+        } else {
+            if (cfg.layerUsesRope(li)) {
+                if (recall_rope_shape) |rr| {
+                    try self.train_kernels.encodeBatchedRecallBlockRope(enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
+                    try self.train_kernels.encodeBatchedRecallBlockRope(enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
+                } else if (cfg.rope_stride > 1.0) {
+                    try self.photon_kernels.encodeBatchedRopeStride(enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                    try self.photon_kernels.encodeBatchedRopeStride(enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
+                } else {
+                    try self.train_kernels.encodeBatchedRope(enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                    try self.train_kernels.encodeBatchedRope(enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
+                }
+                enc.memoryBarrier();
+            }
+            try self.train_kernels.encodeBatchedCausalAttnFwd(
+                enc,
+                lc.q_rot.slice,
+                lc.k_rot.slice,
+                lc.v_buf.slice,
+                lc.ctx_buf.slice,
+                if (save_probs) lc.attn_probs.slice else null,
+                num_seqs,
+                seq_len,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+            );
+        }
+        enc.memoryBarrier();
+        if (use_bf16) {
+            const lb = lb_opt.?;
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(enc, lc.ctx_buf.slice, ab, total_rows * q_dim);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+        } else {
+            try self.train_kernels.encodeMatmul(enc, lc.ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
+        }
+        enc.memoryBarrier();
+        if (ll_opt) |ll| {
+            try self.lora_state.?.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_o, lc.ctx_buf.slice, sub_out.slice, total_rows);
+        }
+        if (run_w_down) {
+            try self.train_kernels.encodeResidualAddSave(enc, h_inout.slice, sub_out.slice, lc.h_mid.slice, total_rows * d);
+        } else {
+            try self.photon_kernels.encodeResidualAdd(enc, h_inout.slice, sub_out.slice, lc.h_mid.slice, total_rows * d);
+        }
+        enc.memoryBarrier();
+        const h_after_attn = if (run_w_down) h_inout.slice else lc.h_mid.slice;
+        try self.train_kernels.encodeRmsNormFwdTrain(enc, h_after_attn, lw.ffn_norm.slice, lc.ffn_normed.slice, lc.ffn_inv_rms.slice, total_rows, d, cfg.norm_eps);
+        enc.memoryBarrier();
+        if (use_bf16) {
+            const lb = lb_opt.?;
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(enc, lc.ffn_normed.slice, ab, total_rows * d);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
+        } else {
+            try self.train_kernels.encodeMatmul(enc, lc.ffn_normed.slice, lw.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
+            try self.train_kernels.encodeMatmul(enc, lc.ffn_normed.slice, lw.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
+        }
+        enc.memoryBarrier();
+        if (ll_opt) |ll| {
+            const ls = self.lora_state.?;
+            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_gate, lc.ffn_normed.slice, lc.gate.slice, total_rows);
+            try ls.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_up, lc.ffn_normed.slice, lc.up.slice, total_rows);
+        }
+        try self.photon_kernels.encodeSiluMul(enc, lc.gate.slice, lc.up.slice, lc.ffn_hidden.slice, total_rows * cfg.d_ff);
+        enc.memoryBarrier();
+        if (!run_w_down) return;
+
+        if (use_bf16) {
+            const lb = lb_opt.?;
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(enc, lc.ffn_hidden.slice, ab, total_rows * cfg.d_ff);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(enc, ab, lb.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+        } else {
+            try self.train_kernels.encodeMatmul(enc, lc.ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
+        }
+        enc.memoryBarrier();
+        if (ll_opt) |ll| {
+            try self.lora_state.?.encodeForwardAdd(enc, self.train_kernels, self.photon_kernels, &ll.w_down, lc.ffn_hidden.slice, sub_out.slice, total_rows);
+        }
+        try self.train_kernels.encodeResidualAddSave(enc, h_inout.slice, sub_out.slice, if (save_next_h_in) |sn| sn.slice else null, total_rows * d);
+        enc.memoryBarrier();
+    }
+
+    /// Runs a no-grad Transformer stack forward pass in ONE CommandBuffer using `recompute_arena`
+    /// and captures ONLY per-layer post-RoPE `k_rot` and `v_buf` into caller-provided `out_k[li]` / `out_v[li]`
+    /// slices (zero `act_arena` layer caches, ~40x smaller than full `BatchedStackCache`).
+    fn batchedStackForwardNoGradCaptureKvGpu(
+        self: *MetalDistillEngine,
+        cfg: StackConfig,
+        stack_w: *const MetalStackViews,
+        stack_bf16: ?*const MetalStackBf16Views,
+        input_host: []const f32,
+        num_seqs: usize,
+        seq_len: usize,
+        pos_offset: usize,
+        recall_rope_shape: ?RecallRopeShape,
+        out_k: []SharedView,
+        out_v: []SharedView,
+        sub_out: SharedView,
+        act_bf16: ?SharedU16View,
+    ) Error!void {
+        const total_rows = num_seqs * seq_len;
+        if (total_rows == 0) return;
+        const d = cfg.d_model;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+        var needed: usize = 0;
+        SharedArena.sizeFloats(&needed, total_rows * d); // h_buf
+        SharedArena.sizeFloats(&needed, total_rows); // attn_inv_rms
+        SharedArena.sizeFloats(&needed, total_rows * d); // attn_normed
+        SharedArena.sizeFloats(&needed, total_rows * q_dim); // q_rot
+        if (cfg.has_qk_norm) {
+            SharedArena.sizeFloats(&needed, total_rows * q_dim); // q_pre_norm
+            SharedArena.sizeFloats(&needed, total_rows * cfg.n_heads); // q_inv_rms
+            SharedArena.sizeFloats(&needed, total_rows * kv_dim); // k_pre_norm
+            SharedArena.sizeFloats(&needed, total_rows * cfg.n_kv_heads); // k_inv_rms
+        }
+        SharedArena.sizeFloats(&needed, 1); // attn_probs dummy
+        SharedArena.sizeFloats(&needed, total_rows * q_dim); // ctx_buf
+        SharedArena.sizeFloats(&needed, total_rows * d); // h_mid
+        SharedArena.sizeFloats(&needed, total_rows); // ffn_inv_rms
+        SharedArena.sizeFloats(&needed, total_rows * d); // ffn_normed
+        SharedArena.sizeFloats(&needed, total_rows * cfg.d_ff); // gate
+        SharedArena.sizeFloats(&needed, total_rows * cfg.d_ff); // up
+        SharedArena.sizeFloats(&needed, total_rows * cfg.d_ff); // ffn_hidden
+        for (0..cfg.n_layers) |_| {
+            SharedArena.sizeFloats(&needed, total_rows * kv_dim); // k_rot[li]
+            SharedArena.sizeFloats(&needed, total_rows * kv_dim); // v_buf[li]
+        }
+        try self.recompute_arena.ensureCapacity(self.device, needed + 4096);
+        self.recompute_arena.reset();
+
+        const h_buf = self.recompute_arena.allocFloats(total_rows * d);
+        @memcpy(h_buf.data, input_host[0 .. total_rows * d]);
+
+        var work_lc = BatchedLayerCache{
+            .h_in = h_buf,
+            .attn_inv_rms = self.recompute_arena.allocFloats(total_rows),
+            .attn_normed = self.recompute_arena.allocFloats(total_rows * d),
+            .q_rot = self.recompute_arena.allocFloats(total_rows * q_dim),
+            .k_rot = undefined,
+            .v_buf = undefined,
+            .q_pre_norm = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * q_dim) else null,
+            .q_inv_rms = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * cfg.n_heads) else null,
+            .k_pre_norm = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * kv_dim) else null,
+            .k_inv_rms = if (cfg.has_qk_norm) self.recompute_arena.allocFloats(total_rows * cfg.n_kv_heads) else null,
+            .attn_probs = self.recompute_arena.allocFloats(1),
+            .ctx_buf = self.recompute_arena.allocFloats(total_rows * q_dim),
+            .h_mid = self.recompute_arena.allocFloats(total_rows * d),
+            .ffn_inv_rms = self.recompute_arena.allocFloats(total_rows),
+            .ffn_normed = self.recompute_arena.allocFloats(total_rows * d),
+            .gate = self.recompute_arena.allocFloats(total_rows * cfg.d_ff),
+            .up = self.recompute_arena.allocFloats(total_rows * cfg.d_ff),
+            .ffn_hidden = self.recompute_arena.allocFloats(total_rows * cfg.d_ff),
+        };
+        for (0..cfg.n_layers) |li| {
+            out_k[li] = self.recompute_arena.allocFloats(total_rows * kv_dim);
+            out_v[li] = self.recompute_arena.allocFloats(total_rows * kv_dim);
+        }
+
+        const lora_stack = self.findLoRAStack(stack_w);
+        if (lora_stack != null) try self.lora_state.?.ensureScratch(total_rows);
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+
+        for (0..cfg.n_layers) |li| {
+            const lw = &stack_w.layers[li];
+            const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16) |sb| &sb.layers[li] else null;
+            const ll_opt: ?*const lora.LoRALayerViews = if (lora_stack) |ls| &ls.layers[li] else null;
+            work_lc.k_rot = out_k[li];
+            work_lc.v_buf = out_v[li];
+            try self.encodeSingleLayerForward(
+                &enc,
+                cfg,
+                lw,
+                lb_opt,
+                ll_opt,
+                li,
+                h_buf,
+                &work_lc,
+                num_seqs,
+                seq_len,
+                pos_offset,
+                null,
+                null,
+                recall_rope_shape,
+                sub_out,
+                act_bf16,
+                false,
+                true,
+                null,
+            );
+        }
+
+        enc.end();
+        _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_recall_kv_nograd");
+    }
+
     fn batchedStackForwardGpuInternal(
         self: *MetalDistillEngine,
         cfg: StackConfig,
@@ -3841,40 +4249,36 @@ pub const MetalDistillEngine = struct {
     ) Error!BatchedStackCache {
         const total_rows = num_seqs * seq_len;
         const d = cfg.d_model;
-        const q_dim = cfg.n_heads * cfg.head_dim;
-        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        const probs_per_head = if (swa_shape) |sw| sw.probsPerHead() else seq_len * (seq_len + 1) / 2;
+        const checkpointed = self.checkpoint_activations;
+        const save_h_in = self.save_layer_h_in;
 
         const layers = try self.allocLayerCaches(cfg.n_layers);
-        for (layers) |*lc| {
-            lc.* = .{
-                .h_in = self.act_arena.allocFloats(total_rows * d),
-                .attn_inv_rms = self.act_arena.allocFloats(total_rows),
-                .attn_normed = self.act_arena.allocFloats(total_rows * d),
-                .q_rot = self.act_arena.allocFloats(total_rows * q_dim),
-                .k_rot = self.act_arena.allocFloats(total_rows * kv_dim),
-                .v_buf = self.act_arena.allocFloats(total_rows * kv_dim),
-                .q_pre_norm = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * q_dim) else null,
-                .q_inv_rms = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * cfg.n_heads) else null,
-                .k_pre_norm = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * kv_dim) else null,
-                .k_inv_rms = if (cfg.has_qk_norm) self.act_arena.allocFloats(total_rows * cfg.n_kv_heads) else null,
-                .attn_probs = self.act_arena.allocFloats(if (save_probs) num_seqs * cfg.n_heads * probs_per_head else 1),
-                .ctx_buf = self.act_arena.allocFloats(total_rows * q_dim),
-                .h_mid = self.act_arena.allocFloats(total_rows * d),
-                .ffn_inv_rms = self.act_arena.allocFloats(total_rows),
-                .ffn_normed = self.act_arena.allocFloats(total_rows * d),
-                .gate = self.act_arena.allocFloats(total_rows * cfg.d_ff),
-                .up = self.act_arena.allocFloats(total_rows * cfg.d_ff),
-                .ffn_hidden = self.act_arena.allocFloats(total_rows * cfg.d_ff),
-            };
+        var work_lc: BatchedLayerCache = undefined;
+        if (checkpointed) {
+            var work_bytes: usize = 0;
+            sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, swa_shape, false);
+            try self.recompute_arena.ensureCapacity(self.device, work_bytes + 4096);
+            self.recompute_arena.reset();
+            work_lc = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, swa_shape, false);
+
+            const dummy_h_in = if (!save_h_in) self.act_arena.allocFloats(1) else undefined;
+            for (layers) |*lc| {
+                lc.* = work_lc;
+                lc.h_in = if (save_h_in) self.act_arena.allocFloats(total_rows * d) else dummy_h_in;
+            }
+        } else {
+            for (layers) |*lc| {
+                lc.* = allocSingleLayerCacheFromArena(&self.act_arena, cfg, num_seqs, seq_len, swa_shape, save_probs);
+            }
         }
         const h_final_in = self.act_arena.allocFloats(total_rows * d);
         const final_inv_rms = self.act_arena.allocFloats(total_rows);
 
         @memcpy(h_final_in.data, input.data);
-        @memcpy(layers[0].h_in.data, input.data);
+        if (!checkpointed or save_h_in) {
+            @memcpy(layers[0].h_in.data, input.data);
+        }
 
-        const use_bf16 = (self.precision == .bf16_nax and stack_bf16 != null and act_bf16 != null);
         const lora_stack = self.findLoRAStack(stack_w);
         if (lora_stack != null) try self.lora_state.?.ensureScratch(total_rows);
 
@@ -3884,185 +4288,34 @@ pub const MetalDistillEngine = struct {
 
         for (0..cfg.n_layers) |li| {
             const lw = &stack_w.layers[li];
-            const lc = &layers[li];
+            const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16) |sb| &sb.layers[li] else null;
             const ll_opt: ?*const lora.LoRALayerViews = if (lora_stack) |ls| &ls.layers[li] else null;
+            const lc_dst: *const BatchedLayerCache = if (checkpointed) &work_lc else &layers[li];
+            const save_next: ?SharedView = if (li + 1 < cfg.n_layers and (!checkpointed or save_h_in)) layers[li + 1].h_in else null;
 
-            const qb: ?BufferSlice = if (lw.q_bias) |b| b.slice else null;
-            const kb: ?BufferSlice = if (lw.k_bias) |b| b.slice else null;
-            const vb: ?BufferSlice = if (lw.v_bias) |b| b.slice else null;
-            const q_proj_out = if (lw.q_norm != null) lc.q_pre_norm.?.slice else lc.q_rot.slice;
-            const k_proj_out = if (lw.k_norm != null) lc.k_pre_norm.?.slice else lc.k_rot.slice;
-
-            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, lw.attn_norm.slice, lc.attn_normed.slice, lc.attn_inv_rms.slice, total_rows, d, cfg.norm_eps);
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.attn_normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_q.slice, qb, q_proj_out, total_rows, q_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_k.slice, kb, k_proj_out, total_rows, kv_dim, d);
-                try self.train_kernels.encodeMatmul(&enc, lc.attn_normed.slice, lw.w_v.slice, vb, lc.v_buf.slice, total_rows, kv_dim, d);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                const ls = self.lora_state.?;
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_q, lc.attn_normed.slice, q_proj_out, total_rows);
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_k, lc.attn_normed.slice, k_proj_out, total_rows);
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_v, lc.attn_normed.slice, lc.v_buf.slice, total_rows);
-            }
-            if (lw.q_norm != null or lw.k_norm != null) {
-                if (lw.q_norm) |qn| {
-                    try self.train_kernels.encodeRmsNormFwdTrain(&enc, lc.q_pre_norm.?.slice, qn.slice, lc.q_rot.slice, lc.q_inv_rms.?.slice, total_rows * cfg.n_heads, cfg.head_dim, cfg.norm_eps);
-                }
-                if (lw.k_norm) |kn| {
-                    try self.train_kernels.encodeRmsNormFwdTrain(&enc, lc.k_pre_norm.?.slice, kn.slice, lc.k_rot.slice, lc.k_inv_rms.?.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
-                }
-                enc.memoryBarrier();
-            }
-            if (swa_shape) |sw| {
-                if (cfg.layerUsesRope(li)) {
-                    try self.train_kernels.encodeBatchedSwaRope(&enc, lc.q_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
-                    try self.train_kernels.encodeBatchedSwaRope(&enc, lc.k_rot.slice, num_seqs, sw.num_chunks, sw.prefix_len, sw.chunk_size, sw.num_tokens, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
-                    enc.memoryBarrier();
-                }
-                if (swa_recall_meta) |rm| {
-                    try self.train_kernels.encodeBatchedSwaRecallAttnFwd(
-                        &enc,
-                        lc.q_rot.slice,
-                        lc.k_rot.slice,
-                        lc.v_buf.slice,
-                        rm.recall_k[li].slice,
-                        rm.recall_v[li].slice,
-                        rm.meta_sel_counts.slice,
-                        rm.meta_sel_blocks.slice,
-                        lc.ctx_buf.slice,
-                        if (save_probs) lc.attn_probs.slice else null,
-                        num_seqs,
-                        sw.num_chunks,
-                        sw.prefix_len,
-                        sw.chunk_size,
-                        sw.num_tokens,
-                        sw.swa_window,
-                        rm.meta_stride,
-                        rm.num_metas,
-                        rm.max_k,
-                        rm.max_elig_blocks,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                    );
-                } else {
-                    try self.train_kernels.encodeBatchedSwaPrefixAttnFwd(
-                        &enc,
-                        lc.q_rot.slice,
-                        lc.k_rot.slice,
-                        lc.v_buf.slice,
-                        lc.ctx_buf.slice,
-                        if (save_probs) lc.attn_probs.slice else null,
-                        num_seqs,
-                        sw.num_chunks,
-                        sw.prefix_len,
-                        sw.chunk_size,
-                        sw.num_tokens,
-                        sw.swa_window,
-                        cfg.n_heads,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                    );
-                }
-            } else {
-                if (cfg.layerUsesRope(li)) {
-                    if (recall_rope_shape) |rr| {
-                        try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.q_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_heads, cfg.head_dim, cfg.rope_theta, true);
-                        try self.train_kernels.encodeBatchedRecallBlockRope(&enc, lc.k_rot.slice, rr.num_seqs, rr.num_blocks, rr.block_len, rr.block_stride, rr.rope_base, cfg.n_kv_heads, cfg.head_dim, cfg.rope_theta, true);
-                    } else if (cfg.rope_stride > 1.0) {
-                        try self.photon_kernels.encodeBatchedRopeStride(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
-                        try self.photon_kernels.encodeBatchedRopeStride(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, cfg.rope_stride, 1.0);
-                    } else {
-                        try self.train_kernels.encodeBatchedRope(&enc, lc.q_rot.slice, num_seqs, seq_len, cfg.n_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                        try self.train_kernels.encodeBatchedRope(&enc, lc.k_rot.slice, num_seqs, seq_len, cfg.n_kv_heads, cfg.head_dim, pos_offset, cfg.rope_theta, true);
-                    }
-                    enc.memoryBarrier();
-                }
-                try self.train_kernels.encodeBatchedCausalAttnFwd(
-                    &enc,
-                    lc.q_rot.slice,
-                    lc.k_rot.slice,
-                    lc.v_buf.slice,
-                    lc.ctx_buf.slice,
-                    if (save_probs) lc.attn_probs.slice else null,
-                    num_seqs,
-                    seq_len,
-                    cfg.n_heads,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                );
-            }
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ctx_buf.slice, ab, total_rows * q_dim);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, lc.ctx_buf.slice, lw.w_o.slice, null, sub_out.slice, total_rows, d, q_dim);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                try self.lora_state.?.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_o, lc.ctx_buf.slice, sub_out.slice, total_rows);
-            }
-            try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, lc.h_mid.slice, total_rows * d);
-            enc.memoryBarrier();
-            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, lw.ffn_norm.slice, lc.ffn_normed.slice, lc.ffn_inv_rms.slice, total_rows, d, cfg.norm_eps);
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ffn_normed.slice, ab, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_gate.slice, null, lc.gate.slice, total_rows, cfg.d_ff, d);
-                try self.train_kernels.encodeMatmul(&enc, lc.ffn_normed.slice, lw.w_up.slice, null, lc.up.slice, total_rows, cfg.d_ff, d);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                const ls = self.lora_state.?;
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_gate, lc.ffn_normed.slice, lc.gate.slice, total_rows);
-                try ls.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_up, lc.ffn_normed.slice, lc.up.slice, total_rows);
-            }
-            try self.photon_kernels.encodeSiluMul(&enc, lc.gate.slice, lc.up.slice, lc.ffn_hidden.slice, total_rows * cfg.d_ff);
-            enc.memoryBarrier();
-            if (use_bf16) {
-                const lb = &stack_bf16.?.layers[li];
-                const ab = act_bf16.?.slice;
-                try self.train_kernels.encodeCastF32ToBf16(&enc, lc.ffn_hidden.slice, ab, total_rows * cfg.d_ff);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, lb.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
-            } else {
-                try self.train_kernels.encodeMatmul(&enc, lc.ffn_hidden.slice, lw.w_down.slice, null, sub_out.slice, total_rows, d, cfg.d_ff);
-            }
-            enc.memoryBarrier();
-            if (ll_opt) |ll| {
-                try self.lora_state.?.encodeForwardAdd(&enc, self.train_kernels, self.photon_kernels, &ll.w_down, lc.ffn_hidden.slice, sub_out.slice, total_rows);
-            }
-
-            if (li + 1 < cfg.n_layers) {
-                try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, layers[li + 1].h_in.slice, total_rows * d);
-                enc.memoryBarrier();
-            } else {
-                try self.train_kernels.encodeResidualAddSave(&enc, h_final_in.slice, sub_out.slice, null, total_rows * d);
-                enc.memoryBarrier();
-                try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, stack_w.final_norm.slice, out.slice, final_inv_rms.slice, total_rows, d, cfg.norm_eps);
-            }
+            try self.encodeSingleLayerForward(
+                &enc,
+                cfg,
+                lw,
+                lb_opt,
+                ll_opt,
+                li,
+                h_final_in,
+                lc_dst,
+                num_seqs,
+                seq_len,
+                pos_offset,
+                swa_shape,
+                swa_recall_meta,
+                recall_rope_shape,
+                sub_out,
+                act_bf16,
+                if (checkpointed) false else save_probs,
+                true,
+                save_next,
+            );
         }
+        try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_final_in.slice, stack_w.final_norm.slice, out.slice, final_inv_rms.slice, total_rows, d, cfg.norm_eps);
 
         enc.end();
         _ = try TrainKernelLib.submitAndProfile(&cmd, self.profiler, "distill_fwd_stack");
@@ -4073,6 +4326,7 @@ pub const MetalDistillEngine = struct {
             .pos_offset = pos_offset,
             .swa_shape = swa_shape,
             .recall_rope_shape = recall_rope_shape,
+            .checkpointed = checkpointed,
             .layers = layers,
             .h_final_in = h_final_in,
             .final_inv_rms = final_inv_rms,
@@ -4182,6 +4436,18 @@ pub const MetalDistillEngine = struct {
         const lora_stack = self.findLoRAStack(stack_w);
         if (lora_stack != null) try self.lora_state.?.ensureScratch(total_rows);
 
+        var work_lc: BatchedLayerCache = undefined;
+        var recompute_sub_out: SharedView = undefined;
+        if (cache.checkpointed) {
+            var work_bytes: usize = 0;
+            sizeSingleLayerCache(&work_bytes, cfg, num_seqs, seq_len, cache.swa_shape, true);
+            SharedArena.sizeFloats(&work_bytes, total_rows * d); // recompute_sub_out
+            try self.recompute_arena.ensureCapacity(self.device, work_bytes + 4096);
+            self.recompute_arena.reset();
+            work_lc = allocSingleLayerCacheFromArena(&self.recompute_arena, cfg, num_seqs, seq_len, cache.swa_shape, true);
+            recompute_sub_out = self.recompute_arena.allocFloats(total_rows * d);
+        }
+
         var cmd = try self.device.beginCommandBuffer();
         defer cmd.deinit();
         var enc = try cmd.beginComputeEncoderConcurrent();
@@ -4207,9 +4473,36 @@ pub const MetalDistillEngine = struct {
             li -= 1;
             const lw = &stack_w.layers[li];
             const lg = &stack_g.layers[li];
-            const lc = &cache.layers[li];
+            const lc_saved = &cache.layers[li];
             const ll_opt: ?*const lora.LoRALayerViews = if (lora_stack) |ls| &ls.layers[li] else null;
             const trainable = (li < 64) and ((layer_mask & (@as(u64, 1) << @intCast(li))) != 0);
+
+            if (cache.checkpointed) {
+                const lb_opt: ?*const MetalLayerBf16Views = if (stack_bf16) |sb| &sb.layers[li] else null;
+                work_lc.h_in = lc_saved.h_in;
+                try self.encodeSingleLayerForward(
+                    &enc,
+                    cfg,
+                    lw,
+                    lb_opt,
+                    ll_opt,
+                    li,
+                    lc_saved.h_in,
+                    &work_lc,
+                    num_seqs,
+                    seq_len,
+                    cache.pos_offset,
+                    cache.swa_shape,
+                    swa_recall_meta,
+                    cache.recall_rope_shape,
+                    recompute_sub_out,
+                    bf16_a,
+                    true,
+                    false,
+                    null,
+                );
+            }
+            const lc: *const BatchedLayerCache = if (cache.checkpointed) &work_lc else lc_saved;
 
             // FFN backward: dense W_down -> SwiGLU -> W_gate + W_up -> ffn_norm
             if (use_bf16) {
@@ -4536,7 +4829,7 @@ pub const MetalDistillEngine = struct {
         enable_bf16: bool,
         include_lm_head: bool,
     ) photon.Error!ArenaByteSizes {
-        return computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k, enable_bf16, include_lm_head, cfg.sparse_recall_top_k, batch_size * seq_len);
+        return computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k, enable_bf16, include_lm_head, cfg.sparse_recall_top_k, batch_size * seq_len, true, false, false);
     }
 
     fn computeRequiredArenaBytesWithRecall(
@@ -4548,6 +4841,9 @@ pub const MetalDistillEngine = struct {
         include_lm_head: bool,
         effective_recall_k: u32,
         logit_chunk_rows: usize,
+        do_backward: bool,
+        grad_checkpoint: bool,
+        detach_recall_kv: bool,
     ) photon.Error!ArenaByteSizes {
         const num_levels = cfg.num_levels;
         const d_model = cfg.d_model;
@@ -4555,6 +4851,8 @@ pub const MetalDistillEngine = struct {
         const vocab_size = cfg.vocab_size;
         const total_tok_rows = batch_size * seq_len;
         const eff_logit_rows = if (logit_chunk_rows == 0 or logit_chunk_rows >= total_tok_rows) total_tok_rows else logit_chunk_rows;
+        const ckpt = grad_checkpoint or !do_backward;
+        const detach_rec = detach_recall_kv or !do_backward;
 
         var q_counts: [MAX_LEVELS + 1]usize = @splat(0);
         var n_counts: [MAX_LEVELS + 1]usize = @splat(0);
@@ -4572,7 +4870,7 @@ pub const MetalDistillEngine = struct {
         SharedArena.sizeFloats(&act, batch_size * n_counts[num_levels] * d_model); // top_shifted_latents
         if (include_lm_head) {
             SharedArena.sizeFloats(&act, eff_logit_rows * vocab_size); // logits (chunked)
-            SharedArena.sizeFloats(&act, eff_logit_rows * vocab_size); // d_logits (chunked)
+            SharedArena.sizeFloats(&act, if (do_backward) eff_logit_rows * vocab_size else 1); // d_logits (chunked)
         }
         SharedArena.sizeU32s(&act, batch_size * seq_len); // flat_tokens
         SharedArena.sizeFloats(&act, batch_size * seq_len); // row_nll / row_mse
@@ -4582,15 +4880,19 @@ pub const MetalDistillEngine = struct {
             SharedArena.sizeU32s(&act, batch_size * (seq_len - 1) * top_k); // distill_ids
             SharedArena.sizeFloats(&act, batch_size * (seq_len - 1) * top_k); // distill_probs
         }
-        SharedArena.sizeFloats(&act, batch_size * seq_len * cfg.d_0_enc); // d_enc_token_inputs
-        SharedArena.sizeFloats(&act, batch_size * seq_len * d_0_dec); // d_dec_token_inputs
-        SharedArena.sizeFloats(&act, batch_size * n_counts[num_levels] * d_model); // d_top_shifted_latents
+        if (do_backward) {
+            SharedArena.sizeFloats(&act, batch_size * seq_len * cfg.d_0_enc); // d_enc_token_inputs
+            SharedArena.sizeFloats(&act, batch_size * seq_len * d_0_dec); // d_dec_token_inputs
+            SharedArena.sizeFloats(&act, batch_size * n_counts[num_levels] * d_model); // d_top_shifted_latents
+        }
         if (q_counts[num_levels] > 0) {
             const idx_elems = batch_size * q_counts[num_levels] * @as(usize, @intCast(cfg.lightning_indexer_dim));
             SharedArena.sizeFloats(&act, idx_elems); // idx_q
             SharedArena.sizeFloats(&act, idx_elems); // idx_k
-            SharedArena.sizeFloats(&act, idx_elems); // d_idx_q
-            SharedArena.sizeFloats(&act, idx_elems); // d_idx_k
+            if (do_backward) {
+                SharedArena.sizeFloats(&act, idx_elems); // d_idx_q
+                SharedArena.sizeFloats(&act, idx_elems); // d_idx_k
+            }
         }
 
         var max_stack_rows: usize = 0;
@@ -4611,8 +4913,10 @@ pub const MetalDistillEngine = struct {
             SharedArena.sizeFloats(&act, batch_size * q_l * d_model); // enc_states
             SharedArena.sizeFloats(&act, batch_size * n_l * r_l * d_dec); // conv_prefixes
             SharedArena.sizeFloats(&act, batch_size * n_child * d_dec); // dec_reconstructions
-            SharedArena.sizeFloats(&act, batch_size * n_child * d_dec); // d_dec_recs
-            SharedArena.sizeFloats(&act, batch_size * q_l * d_model); // d_enc_states
+            if (do_backward) {
+                SharedArena.sizeFloats(&act, batch_size * n_child * d_dec); // d_dec_recs
+                SharedArena.sizeFloats(&act, batch_size * q_l * d_model); // d_enc_states
+            }
 
             if (batch_size * n_l * r_l * d_dec > max_conv_u) max_conv_u = batch_size * n_l * r_l * d_dec;
 
@@ -4631,7 +4935,7 @@ pub const MetalDistillEngine = struct {
                     },
                     .linear => {},
                 }
-                sizeStackCache(&act, StackConfig.fromPhotonEncoder(cfg, lvl), batch_size, q_l);
+                sizeStackCacheEx(&act, StackConfig.fromPhotonEncoder(cfg, lvl), batch_size, q_l, ckpt, do_backward);
                 if (total_chunks > max_stack_rows) max_stack_rows = total_chunks;
             }
 
@@ -4657,7 +4961,7 @@ pub const MetalDistillEngine = struct {
                 SharedArena.sizeFloats(&act, rows * d_dec);
                 SharedArena.sizeFloats(&act, rows * d_dec);
                 const dec0_cfg = StackConfig.fromPhotonDecoder(cfg, 0);
-                sizeStackCacheWithSwa(&act, dec0_cfg, batch_size, seq_rows, sw);
+                sizeStackCacheWithSwa(&act, dec0_cfg, batch_size, seq_rows, sw, ckpt, do_backward);
                 if (rows > max_stack_rows) max_stack_rows = rows;
                 if (max_elig > 0) {
                     const recall_rows = batch_size * max_elig * meta_stride;
@@ -4667,29 +4971,37 @@ pub const MetalDistillEngine = struct {
                     const blk0_rows = batch_size * meta_stride;
                     const halo_blocks = if (max_elig > 1) max_elig - 1 else 0;
                     const halo_rows = batch_size * halo_blocks * 2 * meta_stride;
-                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
-                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
-                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
-                    SharedArena.sizeFloats(&act, blk0_rows * d_dec);
-                    sizeStackCache(&act, dec0_cfg, batch_size, meta_stride);
-                    if (halo_blocks > 0) {
-                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
-                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
-                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
-                        SharedArena.sizeFloats(&act, halo_rows * d_dec);
-                        sizeStackCache(&act, dec0_cfg, batch_size * halo_blocks, 2 * meta_stride);
-                    }
                     for (0..cfg.decLayersAt(0)) |_| {
                         SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact K
                         SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // compact V
-                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_k
-                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_v
-                        SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_k
-                        SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_v
+                    }
+                    if (!detach_rec) {
+                        SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                        SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                        SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                        SharedArena.sizeFloats(&act, blk0_rows * d_dec);
+                        sizeStackCache(&act, dec0_cfg, batch_size, meta_stride);
                         if (halo_blocks > 0) {
-                            SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_k
-                            SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_v
+                            SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                            SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                            SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                            SharedArena.sizeFloats(&act, halo_rows * d_dec);
+                            sizeStackCache(&act, dec0_cfg, batch_size * halo_blocks, 2 * meta_stride);
                         }
+                        for (0..cfg.decLayersAt(0)) |_| {
+                            SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_k
+                            SharedArena.sizeFloats(&act, recall_rows * kv_dim_r); // d_recall_v
+                            SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_k
+                            SharedArena.sizeFloats(&act, blk0_rows * kv_dim_r); // d_blk0_v
+                            if (halo_blocks > 0) {
+                                SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_k
+                                SharedArena.sizeFloats(&act, halo_rows * kv_dim_r); // d_halo_v
+                            }
+                        }
+                    } else if (do_backward) {
+                        // Single reusable 1-layer discard slice for d_recall_k/v when detached!
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r);
+                        SharedArena.sizeFloats(&act, recall_rows * kv_dim_r);
                     }
                     if (blk0_rows > max_stack_rows) max_stack_rows = blk0_rows;
                     if (halo_rows > max_stack_rows) max_stack_rows = halo_rows;
@@ -4702,7 +5014,7 @@ pub const MetalDistillEngine = struct {
                     const rows = batch_size * full_chunks * local_len;
                     SharedArena.sizeFloats(&act, rows * d_dec);
                     SharedArena.sizeFloats(&act, rows * d_dec);
-                    sizeStackCache(&act, StackConfig.fromPhotonDecoder(cfg, lvl), batch_size * full_chunks, local_len);
+                    sizeStackCacheEx(&act, StackConfig.fromPhotonDecoder(cfg, lvl), batch_size * full_chunks, local_len, ckpt, do_backward);
                     if (rows > max_stack_rows) max_stack_rows = rows;
                 }
                 if (tail_m > 0) {
@@ -4710,7 +5022,7 @@ pub const MetalDistillEngine = struct {
                     const rows = batch_size * local_len;
                     SharedArena.sizeFloats(&act, rows * d_dec);
                     SharedArena.sizeFloats(&act, rows * d_dec);
-                    sizeStackCache(&act, StackConfig.fromPhotonDecoder(cfg, lvl), batch_size, local_len);
+                    sizeStackCacheEx(&act, StackConfig.fromPhotonDecoder(cfg, lvl), batch_size, local_len, ckpt, do_backward);
                     if (rows > max_stack_rows) max_stack_rows = rows;
                 }
             }
@@ -4830,7 +5142,15 @@ pub const MetalDistillEngine = struct {
         else
             step_opts.logit_chunk_rows;
         const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
-        const sizes = try computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k_alloc, use_bf16, true, effective_recall_k, logit_chunk_rows);
+        const detach_recall = step_opts.detach_recall_kv or !do_backward;
+        const use_ckpt = step_opts.grad_checkpoint or !do_backward;
+        self.checkpoint_activations = use_ckpt;
+        self.save_layer_h_in = do_backward;
+        defer {
+            self.checkpoint_activations = false;
+            self.save_layer_h_in = true;
+        }
+        const sizes = try computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, top_k_alloc, use_bf16, true, effective_recall_k, logit_chunk_rows, do_backward, use_ckpt, detach_recall);
         try self.act_arena.ensureCapacity(self.device, sizes.act_bytes);
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
@@ -5840,87 +6160,178 @@ pub const MetalDistillEngine = struct {
                     errdefer self.allocator.free(compact_k);
                     const compact_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                     errdefer self.allocator.free(compact_v);
-
-                    const blk0_embs = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
-                    const blk0_out = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
-                    for (0..batch_size) |b| {
-                        @memcpy(
-                            blk0_embs.data[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
-                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
-                        );
-                    }
-                    const blk0_cache = try self.batchedStackForwardGpuInternal(
-                        StackConfig.fromPhotonDecoder(cfg, 0),
-                        &self.params.w.levels[0].decoder,
-                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                        blk0_embs,
-                        batch_size,
-                        meta_stride_top,
-                        r_l,
-                        null,
-                        null,
-                        null,
-                        blk0_out,
-                        fwd_sub_out,
-                        fwd_act_bf16,
-                        do_backward,
-                    );
-
-                    const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
-                    const span_len = 2 * meta_stride_top;
-                    var halo_cache_opt: ?BatchedStackCache = null;
-                    if (halo_blocks > 0) {
-                        const halo_embs = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
-                        const halo_out = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
-                        for (0..batch_size) |b| {
-                            for (0..halo_blocks) |bi| {
-                                const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
-                                const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
-                                @memcpy(
-                                    halo_embs.data[dst_off .. dst_off + span_len * d_dec],
-                                    dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
-                                );
-                            }
-                        }
-                        halo_cache_opt = try self.batchedStackForwardGpuInternal(
-                            StackConfig.fromPhotonDecoder(cfg, 0),
-                            &self.params.w.levels[0].decoder,
-                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                            halo_embs,
-                            batch_size * halo_blocks,
-                            span_len,
-                            0,
-                            null,
-                            null,
-                            RecallRopeShape{
-                                .num_seqs = batch_size,
-                                .num_blocks = halo_blocks,
-                                .block_len = span_len,
-                                .block_stride = meta_stride_top,
-                                .rope_base = r_l,
-                            },
-                            halo_out,
-                            fwd_sub_out,
-                            fwd_act_bf16,
-                            do_backward,
-                        );
-                    }
-
                     const recall_rows = batch_size * recall_max_elig * meta_stride_top;
                     const blk_elems = meta_stride_top * kv_dim_r;
                     for (0..cfg.decLayersAt(0)) |li| {
                         compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
                         compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                    }
+
+                    const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
+                    const span_len = 2 * meta_stride_top;
+                    var blk0_cache_opt: ?BatchedStackCache = null;
+                    var halo_cache_opt: ?BatchedStackCache = null;
+
+                    if (detach_recall) {
+                        const tmp_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(tmp_k);
+                        const tmp_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(tmp_v);
+
+                        const blk0_host = try self.allocator.alloc(f32, batch_size * meta_stride_top * d_dec);
+                        defer self.allocator.free(blk0_host);
                         for (0..batch_size) |b| {
-                            const dst0 = (b * recall_max_elig) * blk_elems;
-                            @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
-                            @memcpy(compact_v[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].v_buf.data[b * blk_elems ..][0..blk_elems]);
-                            if (halo_cache_opt) |hc| {
+                            @memcpy(
+                                blk0_host[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
+                                dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
+                            );
+                        }
+                        try self.batchedStackForwardNoGradCaptureKvGpu(
+                            StackConfig.fromPhotonDecoder(cfg, 0),
+                            &self.params.w.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            blk0_host,
+                            batch_size,
+                            meta_stride_top,
+                            r_l,
+                            null,
+                            tmp_k,
+                            tmp_v,
+                            fwd_sub_out,
+                            fwd_act_bf16,
+                        );
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            for (0..batch_size) |b| {
+                                const dst0 = (b * recall_max_elig) * blk_elems;
+                                @memcpy(compact_k[li].data[dst0..][0..blk_elems], tmp_k[li].data[b * blk_elems ..][0..blk_elems]);
+                                @memcpy(compact_v[li].data[dst0..][0..blk_elems], tmp_v[li].data[b * blk_elems ..][0..blk_elems]);
+                            }
+                        }
+
+                        if (halo_blocks > 0) {
+                            const halo_host = try self.allocator.alloc(f32, batch_size * halo_blocks * span_len * d_dec);
+                            defer self.allocator.free(halo_host);
+                            for (0..batch_size) |b| {
                                 for (0..halo_blocks) |bi| {
-                                    const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
-                                    const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
-                                    @memcpy(compact_k[li].data[dst_m..][0..blk_elems], hc.layers[li].k_rot.data[src_m..][0..blk_elems]);
-                                    @memcpy(compact_v[li].data[dst_m..][0..blk_elems], hc.layers[li].v_buf.data[src_m..][0..blk_elems]);
+                                    const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                    const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
+                                    @memcpy(
+                                        halo_host[dst_off .. dst_off + span_len * d_dec],
+                                        dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
+                                    );
+                                }
+                            }
+                            try self.batchedStackForwardNoGradCaptureKvGpu(
+                                StackConfig.fromPhotonDecoder(cfg, 0),
+                                &self.params.w.levels[0].decoder,
+                                if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                                halo_host,
+                                batch_size * halo_blocks,
+                                span_len,
+                                0,
+                                RecallRopeShape{
+                                    .num_seqs = batch_size,
+                                    .num_blocks = halo_blocks,
+                                    .block_len = span_len,
+                                    .block_stride = meta_stride_top,
+                                    .rope_base = r_l,
+                                },
+                                tmp_k,
+                                tmp_v,
+                                fwd_sub_out,
+                                fwd_act_bf16,
+                            );
+                            for (0..cfg.decLayersAt(0)) |li| {
+                                for (0..batch_size) |b| {
+                                    for (0..halo_blocks) |bi| {
+                                        const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
+                                        const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                        @memcpy(compact_k[li].data[dst_m..][0..blk_elems], tmp_k[li].data[src_m..][0..blk_elems]);
+                                        @memcpy(compact_v[li].data[dst_m..][0..blk_elems], tmp_v[li].data[src_m..][0..blk_elems]);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        const prev_ckpt = self.checkpoint_activations;
+                        self.checkpoint_activations = false;
+                        defer self.checkpoint_activations = prev_ckpt;
+
+                        const blk0_embs = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
+                        const blk0_out = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
+                        for (0..batch_size) |b| {
+                            @memcpy(
+                                blk0_embs.data[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
+                                dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
+                            );
+                        }
+                        const blk0_cache = try self.batchedStackForwardGpuInternal(
+                            StackConfig.fromPhotonDecoder(cfg, 0),
+                            &self.params.w.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            blk0_embs,
+                            batch_size,
+                            meta_stride_top,
+                            r_l,
+                            null,
+                            null,
+                            null,
+                            blk0_out,
+                            fwd_sub_out,
+                            fwd_act_bf16,
+                            do_backward,
+                        );
+                        blk0_cache_opt = blk0_cache;
+
+                        if (halo_blocks > 0) {
+                            const halo_embs = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                            const halo_out = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                            for (0..batch_size) |b| {
+                                for (0..halo_blocks) |bi| {
+                                    const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                    const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
+                                    @memcpy(
+                                        halo_embs.data[dst_off .. dst_off + span_len * d_dec],
+                                        dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
+                                    );
+                                }
+                            }
+                            halo_cache_opt = try self.batchedStackForwardGpuInternal(
+                                StackConfig.fromPhotonDecoder(cfg, 0),
+                                &self.params.w.levels[0].decoder,
+                                if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                                halo_embs,
+                                batch_size * halo_blocks,
+                                span_len,
+                                0,
+                                null,
+                                null,
+                                RecallRopeShape{
+                                    .num_seqs = batch_size,
+                                    .num_blocks = halo_blocks,
+                                    .block_len = span_len,
+                                    .block_stride = meta_stride_top,
+                                    .rope_base = r_l,
+                                },
+                                halo_out,
+                                fwd_sub_out,
+                                fwd_act_bf16,
+                                do_backward,
+                            );
+                        }
+
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            for (0..batch_size) |b| {
+                                const dst0 = (b * recall_max_elig) * blk_elems;
+                                @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
+                                @memcpy(compact_v[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].v_buf.data[b * blk_elems ..][0..blk_elems]);
+                                if (halo_cache_opt) |hc| {
+                                    for (0..halo_blocks) |bi| {
+                                        const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
+                                        const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                        @memcpy(compact_k[li].data[dst_m..][0..blk_elems], hc.layers[li].k_rot.data[src_m..][0..blk_elems]);
+                                        @memcpy(compact_v[li].data[dst_m..][0..blk_elems], hc.layers[li].v_buf.data[src_m..][0..blk_elems]);
+                                    }
                                 }
                             }
                         }
@@ -5931,7 +6342,7 @@ pub const MetalDistillEngine = struct {
                         .max_elig_blocks = recall_max_elig,
                         .compact_k = compact_k,
                         .compact_v = compact_v,
-                        .blk0_cache = blk0_cache,
+                        .blk0_cache = blk0_cache_opt,
                         .halo_cache = halo_cache_opt,
                     };
                     recall_meta_opt = .{
@@ -6537,9 +6948,18 @@ pub const MetalDistillEngine = struct {
                     defer self.allocator.free(d_recall_k);
                     const d_recall_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                     defer self.allocator.free(d_recall_v);
-                    for (0..cfg.decLayersAt(0)) |li| {
-                        d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
-                        d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                    if (detach_recall) {
+                        const discard_k = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        const discard_v = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            d_recall_k[li] = discard_k;
+                            d_recall_v[li] = discard_v;
+                        }
+                    } else {
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        }
                     }
 
                     try self.batchedStackBackwardGpuInternal(
@@ -6573,88 +6993,28 @@ pub const MetalDistillEngine = struct {
                         bf16_x,
                     );
 
-                    // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack into dec[1] weights & dec_embed!
-                    const rms = &(recall_mat_state.?);
-                    const blk_elems = rm.meta_stride * kv_dim_r;
-                    const blk0_rows = batch_size * rm.meta_stride;
-                    const d_blk0_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                    defer self.allocator.free(d_blk0_k);
-                    const d_blk0_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                    defer self.allocator.free(d_blk0_v);
-                    for (0..cfg.decLayersAt(0)) |li| {
-                        d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
-                        d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
-                        for (0..batch_size) |b| {
-                            const src0 = (b * rm.max_elig_blocks) * blk_elems;
-                            @memcpy(d_blk0_k[li].data[b * blk_elems ..][0..blk_elems], d_recall_k[li].data[src0..][0..blk_elems]);
-                            @memcpy(d_blk0_v[li].data[b * blk_elems ..][0..blk_elems], d_recall_v[li].data[src0..][0..blk_elems]);
-                        }
-                    }
-                    const blk0_d_out = self.act_arena.allocFloats(blk0_rows * d_dec);
-                    const blk0_d_in = self.act_arena.allocFloats(blk0_rows * d_dec);
-                    @memset(blk0_d_out.data, 0.0);
-                    @memset(blk0_d_in.data, 0.0);
-                    try self.batchedStackBackwardGpuInternal(
-                        StackConfig.fromPhotonDecoder(cfg, 0),
-                        &self.params.w.levels[0].decoder,
-                        &self.params.g.levels[0].decoder,
-                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                        mask.dec_layer_mask[0],
-                        false,
-                        &rms.blk0_cache,
-                        d_blk0_k,
-                        d_blk0_v,
-                        null,
-                        null,
-                        null,
-                        blk0_d_out,
-                        blk0_d_in,
-                        dh,
-                        d_ffn_hidden,
-                        d_gate,
-                        d_up,
-                        d_normed,
-                        d_ctx,
-                        dot_pd_scratch,
-                        dq,
-                        dk,
-                        dv,
-                        bf16_a,
-                        bf16_b,
-                        bf16_c,
-                        bf16_x,
-                    );
-                    for (0..batch_size) |b| {
-                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. rm.meta_stride * d_dec];
-                        const src_rec = blk0_d_in.data[b * rm.meta_stride * d_dec ..][0 .. rm.meta_stride * d_dec];
-                        for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
-                    }
-                    if (rms.halo_cache) |*hc| {
-                        const halo_blocks = rm.max_elig_blocks - 1;
-                        const span_len = 2 * rm.meta_stride;
-                        const halo_rows = batch_size * halo_blocks * span_len;
-                        const d_halo_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                        defer self.allocator.free(d_halo_k);
-                        const d_halo_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                        defer self.allocator.free(d_halo_v);
+                    // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack unless detached!
+                    if (!detach_recall) {
+                        const rms = &(recall_mat_state.?);
+                        const blk_elems = rm.meta_stride * kv_dim_r;
+                        const blk0_rows = batch_size * rm.meta_stride;
+                        const d_blk0_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(d_blk0_k);
+                        const d_blk0_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(d_blk0_v);
                         for (0..cfg.decLayersAt(0)) |li| {
-                            d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
-                            d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
-                            @memset(d_halo_k[li].data, 0.0);
-                            @memset(d_halo_v[li].data, 0.0);
+                            d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
+                            d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
                             for (0..batch_size) |b| {
-                                for (0..halo_blocks) |bi| {
-                                    const src_m = (b * rm.max_elig_blocks + (bi + 1)) * blk_elems;
-                                    const dst_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
-                                    @memcpy(d_halo_k[li].data[dst_m..][0..blk_elems], d_recall_k[li].data[src_m..][0..blk_elems]);
-                                    @memcpy(d_halo_v[li].data[dst_m..][0..blk_elems], d_recall_v[li].data[src_m..][0..blk_elems]);
-                                }
+                                const src0 = (b * rm.max_elig_blocks) * blk_elems;
+                                @memcpy(d_blk0_k[li].data[b * blk_elems ..][0..blk_elems], d_recall_k[li].data[src0..][0..blk_elems]);
+                                @memcpy(d_blk0_v[li].data[b * blk_elems ..][0..blk_elems], d_recall_v[li].data[src0..][0..blk_elems]);
                             }
                         }
-                        const halo_d_out = self.act_arena.allocFloats(halo_rows * d_dec);
-                        const halo_d_in = self.act_arena.allocFloats(halo_rows * d_dec);
-                        @memset(halo_d_out.data, 0.0);
-                        @memset(halo_d_in.data, 0.0);
+                        const blk0_d_out = self.act_arena.allocFloats(blk0_rows * d_dec);
+                        const blk0_d_in = self.act_arena.allocFloats(blk0_rows * d_dec);
+                        @memset(blk0_d_out.data, 0.0);
+                        @memset(blk0_d_in.data, 0.0);
                         try self.batchedStackBackwardGpuInternal(
                             StackConfig.fromPhotonDecoder(cfg, 0),
                             &self.params.w.levels[0].decoder,
@@ -6662,14 +7022,14 @@ pub const MetalDistillEngine = struct {
                             if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
                             mask.dec_layer_mask[0],
                             false,
-                            hc,
-                            d_halo_k,
-                            d_halo_v,
+                            &(rms.blk0_cache.?),
+                            d_blk0_k,
+                            d_blk0_v,
                             null,
                             null,
                             null,
-                            halo_d_out,
-                            halo_d_in,
+                            blk0_d_out,
+                            blk0_d_in,
                             dh,
                             d_ffn_hidden,
                             d_gate,
@@ -6686,12 +7046,74 @@ pub const MetalDistillEngine = struct {
                             bf16_x,
                         );
                         for (0..batch_size) |b| {
-                            for (0..halo_blocks) |bi| {
-                                const src_off = (b * halo_blocks + bi) * span_len * d_dec;
-                                const dst_off = (b * seq_len + bi * rm.meta_stride) * d_dec;
-                                const dst_tok = d_dec_token_inputs.data[dst_off .. dst_off + span_len * d_dec];
-                                const src_rec = halo_d_in.data[src_off .. src_off + span_len * d_dec];
-                                for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                            const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. rm.meta_stride * d_dec];
+                            const src_rec = blk0_d_in.data[b * rm.meta_stride * d_dec ..][0 .. rm.meta_stride * d_dec];
+                            for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                        }
+                        if (rms.halo_cache) |*hc| {
+                            const halo_blocks = rm.max_elig_blocks - 1;
+                            const span_len = 2 * rm.meta_stride;
+                            const halo_rows = batch_size * halo_blocks * span_len;
+                            const d_halo_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                            defer self.allocator.free(d_halo_k);
+                            const d_halo_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                            defer self.allocator.free(d_halo_v);
+                            for (0..cfg.decLayersAt(0)) |li| {
+                                d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                                d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                                @memset(d_halo_k[li].data, 0.0);
+                                @memset(d_halo_v[li].data, 0.0);
+                                for (0..batch_size) |b| {
+                                    for (0..halo_blocks) |bi| {
+                                        const src_m = (b * rm.max_elig_blocks + (bi + 1)) * blk_elems;
+                                        const dst_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                        @memcpy(d_halo_k[li].data[dst_m..][0..blk_elems], d_recall_k[li].data[src_m..][0..blk_elems]);
+                                        @memcpy(d_halo_v[li].data[dst_m..][0..blk_elems], d_recall_v[li].data[src_m..][0..blk_elems]);
+                                    }
+                                }
+                            }
+                            const halo_d_out = self.act_arena.allocFloats(halo_rows * d_dec);
+                            const halo_d_in = self.act_arena.allocFloats(halo_rows * d_dec);
+                            @memset(halo_d_out.data, 0.0);
+                            @memset(halo_d_in.data, 0.0);
+                            try self.batchedStackBackwardGpuInternal(
+                                StackConfig.fromPhotonDecoder(cfg, 0),
+                                &self.params.w.levels[0].decoder,
+                                &self.params.g.levels[0].decoder,
+                                if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                                mask.dec_layer_mask[0],
+                                false,
+                                hc,
+                                d_halo_k,
+                                d_halo_v,
+                                null,
+                                null,
+                                null,
+                                halo_d_out,
+                                halo_d_in,
+                                dh,
+                                d_ffn_hidden,
+                                d_gate,
+                                d_up,
+                                d_normed,
+                                d_ctx,
+                                dot_pd_scratch,
+                                dq,
+                                dk,
+                                dv,
+                                bf16_a,
+                                bf16_b,
+                                bf16_c,
+                                bf16_x,
+                            );
+                            for (0..batch_size) |b| {
+                                for (0..halo_blocks) |bi| {
+                                    const src_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                    const dst_off = (b * seq_len + bi * rm.meta_stride) * d_dec;
+                                    const dst_tok = d_dec_token_inputs.data[dst_off .. dst_off + span_len * d_dec];
+                                    const src_rec = halo_d_in.data[src_off .. src_off + span_len * d_dec];
+                                    for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                                }
                             }
                         }
                     }
@@ -7327,7 +7749,15 @@ pub const MetalDistillEngine = struct {
         const use_sparse_recall = recall_max_elig > 0;
 
         // include_lm_head = false -> ZERO logits / d_logits / bf16_d_logits GPU memory!
-        const sizes = try computeRequiredArenaBytes(cfg, batch_size, seq_len, 0, use_bf16, false);
+        const detach_recall = !do_backward;
+        const use_ckpt = !do_backward;
+        self.checkpoint_activations = use_ckpt;
+        self.save_layer_h_in = do_backward;
+        defer {
+            self.checkpoint_activations = false;
+            self.save_layer_h_in = true;
+        }
+        const sizes = try computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, 0, use_bf16, false, effective_recall_k, batch_size * seq_len, do_backward, use_ckpt, detach_recall);
         try self.act_arena.ensureCapacity(self.device, sizes.act_bytes + 4 * batch_size * seq_len * @sizeOf(f32));
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
@@ -7701,87 +8131,178 @@ pub const MetalDistillEngine = struct {
                     errdefer self.allocator.free(compact_k);
                     const compact_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                     errdefer self.allocator.free(compact_v);
-
-                    const blk0_embs = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
-                    const blk0_out = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
-                    for (0..batch_size) |b| {
-                        @memcpy(
-                            blk0_embs.data[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
-                            dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
-                        );
-                    }
-                    const blk0_cache = try self.batchedStackForwardGpuInternal(
-                        StackConfig.fromPhotonDecoder(cfg, 0),
-                        &self.params.w.levels[0].decoder,
-                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                        blk0_embs,
-                        batch_size,
-                        meta_stride_top,
-                        r_l,
-                        null,
-                        null,
-                        null,
-                        blk0_out,
-                        fwd_sub_out,
-                        fwd_act_bf16,
-                        do_backward,
-                    );
-
-                    const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
-                    const span_len = 2 * meta_stride_top;
-                    var halo_cache_opt: ?BatchedStackCache = null;
-                    if (halo_blocks > 0) {
-                        const halo_embs = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
-                        const halo_out = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
-                        for (0..batch_size) |b| {
-                            for (0..halo_blocks) |bi| {
-                                const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
-                                const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
-                                @memcpy(
-                                    halo_embs.data[dst_off .. dst_off + span_len * d_dec],
-                                    dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
-                                );
-                            }
-                        }
-                        halo_cache_opt = try self.batchedStackForwardGpuInternal(
-                            StackConfig.fromPhotonDecoder(cfg, 0),
-                            &self.params.w.levels[0].decoder,
-                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                            halo_embs,
-                            batch_size * halo_blocks,
-                            span_len,
-                            0,
-                            null,
-                            null,
-                            RecallRopeShape{
-                                .num_seqs = batch_size,
-                                .num_blocks = halo_blocks,
-                                .block_len = span_len,
-                                .block_stride = meta_stride_top,
-                                .rope_base = r_l,
-                            },
-                            halo_out,
-                            fwd_sub_out,
-                            fwd_act_bf16,
-                            do_backward,
-                        );
-                    }
-
                     const recall_rows = batch_size * recall_max_elig * meta_stride_top;
                     const blk_elems = meta_stride_top * kv_dim_r;
                     for (0..cfg.decLayersAt(0)) |li| {
                         compact_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
                         compact_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                    }
+
+                    const halo_blocks = if (recall_max_elig > 1) recall_max_elig - 1 else 0;
+                    const span_len = 2 * meta_stride_top;
+                    var blk0_cache_opt: ?BatchedStackCache = null;
+                    var halo_cache_opt: ?BatchedStackCache = null;
+
+                    if (detach_recall) {
+                        const tmp_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(tmp_k);
+                        const tmp_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(tmp_v);
+
+                        const blk0_host = try self.allocator.alloc(f32, batch_size * meta_stride_top * d_dec);
+                        defer self.allocator.free(blk0_host);
                         for (0..batch_size) |b| {
-                            const dst0 = (b * recall_max_elig) * blk_elems;
-                            @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
-                            @memcpy(compact_v[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].v_buf.data[b * blk_elems ..][0..blk_elems]);
-                            if (halo_cache_opt) |hc| {
+                            @memcpy(
+                                blk0_host[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
+                                dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
+                            );
+                        }
+                        try self.batchedStackForwardNoGradCaptureKvGpu(
+                            StackConfig.fromPhotonDecoder(cfg, 0),
+                            &self.params.w.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            blk0_host,
+                            batch_size,
+                            meta_stride_top,
+                            r_l,
+                            null,
+                            tmp_k,
+                            tmp_v,
+                            fwd_sub_out,
+                            fwd_act_bf16,
+                        );
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            for (0..batch_size) |b| {
+                                const dst0 = (b * recall_max_elig) * blk_elems;
+                                @memcpy(compact_k[li].data[dst0..][0..blk_elems], tmp_k[li].data[b * blk_elems ..][0..blk_elems]);
+                                @memcpy(compact_v[li].data[dst0..][0..blk_elems], tmp_v[li].data[b * blk_elems ..][0..blk_elems]);
+                            }
+                        }
+
+                        if (halo_blocks > 0) {
+                            const halo_host = try self.allocator.alloc(f32, batch_size * halo_blocks * span_len * d_dec);
+                            defer self.allocator.free(halo_host);
+                            for (0..batch_size) |b| {
                                 for (0..halo_blocks) |bi| {
-                                    const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
-                                    const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
-                                    @memcpy(compact_k[li].data[dst_m..][0..blk_elems], hc.layers[li].k_rot.data[src_m..][0..blk_elems]);
-                                    @memcpy(compact_v[li].data[dst_m..][0..blk_elems], hc.layers[li].v_buf.data[src_m..][0..blk_elems]);
+                                    const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                    const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
+                                    @memcpy(
+                                        halo_host[dst_off .. dst_off + span_len * d_dec],
+                                        dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
+                                    );
+                                }
+                            }
+                            try self.batchedStackForwardNoGradCaptureKvGpu(
+                                StackConfig.fromPhotonDecoder(cfg, 0),
+                                &self.params.w.levels[0].decoder,
+                                if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                                halo_host,
+                                batch_size * halo_blocks,
+                                span_len,
+                                0,
+                                RecallRopeShape{
+                                    .num_seqs = batch_size,
+                                    .num_blocks = halo_blocks,
+                                    .block_len = span_len,
+                                    .block_stride = meta_stride_top,
+                                    .rope_base = r_l,
+                                },
+                                tmp_k,
+                                tmp_v,
+                                fwd_sub_out,
+                                fwd_act_bf16,
+                            );
+                            for (0..cfg.decLayersAt(0)) |li| {
+                                for (0..batch_size) |b| {
+                                    for (0..halo_blocks) |bi| {
+                                        const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
+                                        const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                        @memcpy(compact_k[li].data[dst_m..][0..blk_elems], tmp_k[li].data[src_m..][0..blk_elems]);
+                                        @memcpy(compact_v[li].data[dst_m..][0..blk_elems], tmp_v[li].data[src_m..][0..blk_elems]);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        const prev_ckpt = self.checkpoint_activations;
+                        self.checkpoint_activations = false;
+                        defer self.checkpoint_activations = prev_ckpt;
+
+                        const blk0_embs = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
+                        const blk0_out = self.act_arena.allocFloats(batch_size * meta_stride_top * d_dec);
+                        for (0..batch_size) |b| {
+                            @memcpy(
+                                blk0_embs.data[b * meta_stride_top * d_dec ..][0 .. meta_stride_top * d_dec],
+                                dec_token_inputs.data[b * seq_len * d_dec ..][0 .. meta_stride_top * d_dec],
+                            );
+                        }
+                        const blk0_cache = try self.batchedStackForwardGpuInternal(
+                            StackConfig.fromPhotonDecoder(cfg, 0),
+                            &self.params.w.levels[0].decoder,
+                            if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                            blk0_embs,
+                            batch_size,
+                            meta_stride_top,
+                            r_l,
+                            null,
+                            null,
+                            null,
+                            blk0_out,
+                            fwd_sub_out,
+                            fwd_act_bf16,
+                            do_backward,
+                        );
+                        blk0_cache_opt = blk0_cache;
+
+                        if (halo_blocks > 0) {
+                            const halo_embs = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                            const halo_out = self.act_arena.allocFloats(batch_size * halo_blocks * span_len * d_dec);
+                            for (0..batch_size) |b| {
+                                for (0..halo_blocks) |bi| {
+                                    const dst_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                    const src_off = (b * seq_len + bi * meta_stride_top) * d_dec;
+                                    @memcpy(
+                                        halo_embs.data[dst_off .. dst_off + span_len * d_dec],
+                                        dec_token_inputs.data[src_off .. src_off + span_len * d_dec],
+                                    );
+                                }
+                            }
+                            halo_cache_opt = try self.batchedStackForwardGpuInternal(
+                                StackConfig.fromPhotonDecoder(cfg, 0),
+                                &self.params.w.levels[0].decoder,
+                                if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                                halo_embs,
+                                batch_size * halo_blocks,
+                                span_len,
+                                0,
+                                null,
+                                null,
+                                RecallRopeShape{
+                                    .num_seqs = batch_size,
+                                    .num_blocks = halo_blocks,
+                                    .block_len = span_len,
+                                    .block_stride = meta_stride_top,
+                                    .rope_base = r_l,
+                                },
+                                halo_out,
+                                fwd_sub_out,
+                                fwd_act_bf16,
+                                do_backward,
+                            );
+                        }
+
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            for (0..batch_size) |b| {
+                                const dst0 = (b * recall_max_elig) * blk_elems;
+                                @memcpy(compact_k[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].k_rot.data[b * blk_elems ..][0..blk_elems]);
+                                @memcpy(compact_v[li].data[dst0..][0..blk_elems], blk0_cache.layers[li].v_buf.data[b * blk_elems ..][0..blk_elems]);
+                                if (halo_cache_opt) |hc| {
+                                    for (0..halo_blocks) |bi| {
+                                        const dst_m = (b * recall_max_elig + (bi + 1)) * blk_elems;
+                                        const src_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                        @memcpy(compact_k[li].data[dst_m..][0..blk_elems], hc.layers[li].k_rot.data[src_m..][0..blk_elems]);
+                                        @memcpy(compact_v[li].data[dst_m..][0..blk_elems], hc.layers[li].v_buf.data[src_m..][0..blk_elems]);
+                                    }
                                 }
                             }
                         }
@@ -7792,7 +8313,7 @@ pub const MetalDistillEngine = struct {
                         .max_elig_blocks = recall_max_elig,
                         .compact_k = compact_k,
                         .compact_v = compact_v,
-                        .blk0_cache = blk0_cache,
+                        .blk0_cache = blk0_cache_opt,
                         .halo_cache = halo_cache_opt,
                     };
                     recall_meta_opt = .{
@@ -8313,9 +8834,18 @@ pub const MetalDistillEngine = struct {
                     defer self.allocator.free(d_recall_k);
                     const d_recall_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
                     defer self.allocator.free(d_recall_v);
-                    for (0..cfg.decLayersAt(0)) |li| {
-                        d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
-                        d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                    if (detach_recall) {
+                        const discard_k = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        const discard_v = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            d_recall_k[li] = discard_k;
+                            d_recall_v[li] = discard_v;
+                        }
+                    } else {
+                        for (0..cfg.decLayersAt(0)) |li| {
+                            d_recall_k[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                            d_recall_v[li] = self.act_arena.allocFloats(recall_rows * kv_dim_r);
+                        }
                     }
 
                     try self.batchedStackBackwardGpuInternal(
@@ -8349,88 +8879,28 @@ pub const MetalDistillEngine = struct {
                         bf16_x,
                     );
 
-                    // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack into dec[1] weights & dec_embed!
-                    const rms = &(recall_mat_state.?);
-                    const blk_elems = rm.meta_stride * kv_dim_r;
-                    const blk0_rows = batch_size * rm.meta_stride;
-                    const d_blk0_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                    defer self.allocator.free(d_blk0_k);
-                    const d_blk0_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                    defer self.allocator.free(d_blk0_v);
-                    for (0..cfg.decLayersAt(0)) |li| {
-                        d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
-                        d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
-                        for (0..batch_size) |b| {
-                            const src0 = (b * rm.max_elig_blocks) * blk_elems;
-                            @memcpy(d_blk0_k[li].data[b * blk_elems ..][0..blk_elems], d_recall_k[li].data[src0..][0..blk_elems]);
-                            @memcpy(d_blk0_v[li].data[b * blk_elems ..][0..blk_elems], d_recall_v[li].data[src0..][0..blk_elems]);
-                        }
-                    }
-                    const blk0_d_out = self.act_arena.allocFloats(blk0_rows * d_dec);
-                    const blk0_d_in = self.act_arena.allocFloats(blk0_rows * d_dec);
-                    @memset(blk0_d_out.data, 0.0);
-                    @memset(blk0_d_in.data, 0.0);
-                    try self.batchedStackBackwardGpuInternal(
-                        StackConfig.fromPhotonDecoder(cfg, 0),
-                        &self.params.w.levels[0].decoder,
-                        &self.params.g.levels[0].decoder,
-                        if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
-                        mask.dec_layer_mask[0],
-                        false,
-                        &rms.blk0_cache,
-                        d_blk0_k,
-                        d_blk0_v,
-                        null,
-                        null,
-                        null,
-                        blk0_d_out,
-                        blk0_d_in,
-                        dh,
-                        d_ffn_hidden,
-                        d_gate,
-                        d_up,
-                        d_normed,
-                        d_ctx,
-                        dot_pd_scratch,
-                        dq,
-                        dk,
-                        dv,
-                        bf16_a,
-                        bf16_b,
-                        bf16_c,
-                        bf16_x,
-                    );
-                    for (0..batch_size) |b| {
-                        const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. rm.meta_stride * d_dec];
-                        const src_rec = blk0_d_in.data[b * rm.meta_stride * d_dec ..][0 .. rm.meta_stride * d_dec];
-                        for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
-                    }
-                    if (rms.halo_cache) |*hc| {
-                        const halo_blocks = rm.max_elig_blocks - 1;
-                        const span_len = 2 * rm.meta_stride;
-                        const halo_rows = batch_size * halo_blocks * span_len;
-                        const d_halo_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                        defer self.allocator.free(d_halo_k);
-                        const d_halo_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
-                        defer self.allocator.free(d_halo_v);
+                    // Backprop d_recall_k, d_recall_v through the dec[1] materializer stack unless detached!
+                    if (!detach_recall) {
+                        const rms = &(recall_mat_state.?);
+                        const blk_elems = rm.meta_stride * kv_dim_r;
+                        const blk0_rows = batch_size * rm.meta_stride;
+                        const d_blk0_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(d_blk0_k);
+                        const d_blk0_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                        defer self.allocator.free(d_blk0_v);
                         for (0..cfg.decLayersAt(0)) |li| {
-                            d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
-                            d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
-                            @memset(d_halo_k[li].data, 0.0);
-                            @memset(d_halo_v[li].data, 0.0);
+                            d_blk0_k[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
+                            d_blk0_v[li] = self.act_arena.allocFloats(blk0_rows * kv_dim_r);
                             for (0..batch_size) |b| {
-                                for (0..halo_blocks) |bi| {
-                                    const src_m = (b * rm.max_elig_blocks + (bi + 1)) * blk_elems;
-                                    const dst_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
-                                    @memcpy(d_halo_k[li].data[dst_m..][0..blk_elems], d_recall_k[li].data[src_m..][0..blk_elems]);
-                                    @memcpy(d_halo_v[li].data[dst_m..][0..blk_elems], d_recall_v[li].data[src_m..][0..blk_elems]);
-                                }
+                                const src0 = (b * rm.max_elig_blocks) * blk_elems;
+                                @memcpy(d_blk0_k[li].data[b * blk_elems ..][0..blk_elems], d_recall_k[li].data[src0..][0..blk_elems]);
+                                @memcpy(d_blk0_v[li].data[b * blk_elems ..][0..blk_elems], d_recall_v[li].data[src0..][0..blk_elems]);
                             }
                         }
-                        const halo_d_out = self.act_arena.allocFloats(halo_rows * d_dec);
-                        const halo_d_in = self.act_arena.allocFloats(halo_rows * d_dec);
-                        @memset(halo_d_out.data, 0.0);
-                        @memset(halo_d_in.data, 0.0);
+                        const blk0_d_out = self.act_arena.allocFloats(blk0_rows * d_dec);
+                        const blk0_d_in = self.act_arena.allocFloats(blk0_rows * d_dec);
+                        @memset(blk0_d_out.data, 0.0);
+                        @memset(blk0_d_in.data, 0.0);
                         try self.batchedStackBackwardGpuInternal(
                             StackConfig.fromPhotonDecoder(cfg, 0),
                             &self.params.w.levels[0].decoder,
@@ -8438,14 +8908,14 @@ pub const MetalDistillEngine = struct {
                             if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
                             mask.dec_layer_mask[0],
                             false,
-                            hc,
-                            d_halo_k,
-                            d_halo_v,
+                            &(rms.blk0_cache.?),
+                            d_blk0_k,
+                            d_blk0_v,
                             null,
                             null,
                             null,
-                            halo_d_out,
-                            halo_d_in,
+                            blk0_d_out,
+                            blk0_d_in,
                             dh,
                             d_ffn_hidden,
                             d_gate,
@@ -8462,12 +8932,74 @@ pub const MetalDistillEngine = struct {
                             bf16_x,
                         );
                         for (0..batch_size) |b| {
-                            for (0..halo_blocks) |bi| {
-                                const src_off = (b * halo_blocks + bi) * span_len * d_dec;
-                                const dst_off = (b * seq_len + bi * rm.meta_stride) * d_dec;
-                                const dst_tok = d_dec_token_inputs.data[dst_off .. dst_off + span_len * d_dec];
-                                const src_rec = halo_d_in.data[src_off .. src_off + span_len * d_dec];
-                                for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                            const dst_tok = d_dec_token_inputs.data[b * seq_len * d_dec ..][0 .. rm.meta_stride * d_dec];
+                            const src_rec = blk0_d_in.data[b * rm.meta_stride * d_dec ..][0 .. rm.meta_stride * d_dec];
+                            for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                        }
+                        if (rms.halo_cache) |*hc| {
+                            const halo_blocks = rm.max_elig_blocks - 1;
+                            const span_len = 2 * rm.meta_stride;
+                            const halo_rows = batch_size * halo_blocks * span_len;
+                            const d_halo_k = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                            defer self.allocator.free(d_halo_k);
+                            const d_halo_v = try self.allocator.alloc(SharedView, cfg.decLayersAt(0));
+                            defer self.allocator.free(d_halo_v);
+                            for (0..cfg.decLayersAt(0)) |li| {
+                                d_halo_k[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                                d_halo_v[li] = self.act_arena.allocFloats(halo_rows * kv_dim_r);
+                                @memset(d_halo_k[li].data, 0.0);
+                                @memset(d_halo_v[li].data, 0.0);
+                                for (0..batch_size) |b| {
+                                    for (0..halo_blocks) |bi| {
+                                        const src_m = (b * rm.max_elig_blocks + (bi + 1)) * blk_elems;
+                                        const dst_m = ((b * halo_blocks + bi) * 2 + 1) * blk_elems;
+                                        @memcpy(d_halo_k[li].data[dst_m..][0..blk_elems], d_recall_k[li].data[src_m..][0..blk_elems]);
+                                        @memcpy(d_halo_v[li].data[dst_m..][0..blk_elems], d_recall_v[li].data[src_m..][0..blk_elems]);
+                                    }
+                                }
+                            }
+                            const halo_d_out = self.act_arena.allocFloats(halo_rows * d_dec);
+                            const halo_d_in = self.act_arena.allocFloats(halo_rows * d_dec);
+                            @memset(halo_d_out.data, 0.0);
+                            @memset(halo_d_in.data, 0.0);
+                            try self.batchedStackBackwardGpuInternal(
+                                StackConfig.fromPhotonDecoder(cfg, 0),
+                                &self.params.w.levels[0].decoder,
+                                &self.params.g.levels[0].decoder,
+                                if (use_bf16) &self.params.w_bf16.?.levels[0].decoder else null,
+                                mask.dec_layer_mask[0],
+                                false,
+                                hc,
+                                d_halo_k,
+                                d_halo_v,
+                                null,
+                                null,
+                                null,
+                                halo_d_out,
+                                halo_d_in,
+                                dh,
+                                d_ffn_hidden,
+                                d_gate,
+                                d_up,
+                                d_normed,
+                                d_ctx,
+                                dot_pd_scratch,
+                                dq,
+                                dk,
+                                dv,
+                                bf16_a,
+                                bf16_b,
+                                bf16_c,
+                                bf16_x,
+                            );
+                            for (0..batch_size) |b| {
+                                for (0..halo_blocks) |bi| {
+                                    const src_off = (b * halo_blocks + bi) * span_len * d_dec;
+                                    const dst_off = (b * seq_len + bi * rm.meta_stride) * d_dec;
+                                    const dst_tok = d_dec_token_inputs.data[dst_off .. dst_off + span_len * d_dec];
+                                    const src_rec = halo_d_in.data[src_off .. src_off + span_len * d_dec];
+                                    for (dst_tok, src_rec) |*dv_e, sv_e| dv_e.* += sv_e;
+                                }
                             }
                         }
                     }
@@ -8964,7 +9496,13 @@ pub const MetalDistillEngine = struct {
         }
 
         const use_bf16 = (self.precision == .bf16_nax and self.params.w_bf16 != null);
-        const sizes = try computeRequiredArenaBytes(cfg, batch_size, seq_len, 0, use_bf16, false);
+        self.checkpoint_activations = true;
+        self.save_layer_h_in = false;
+        defer {
+            self.checkpoint_activations = false;
+            self.save_layer_h_in = true;
+        }
+        const sizes = try computeRequiredArenaBytesWithRecall(cfg, batch_size, seq_len, 0, use_bf16, false, 0, 1, false, true, true);
         try self.act_arena.ensureCapacity(self.device, sizes.act_bytes);
         try self.scratch_arena.ensureCapacity(self.device, sizes.scratch_bytes);
         self.act_arena.reset();
@@ -9677,6 +10215,10 @@ pub const MetalDistillConfig = struct {
     provenance_seed: u64 = 0,
     /// `max_seq_len` header field written into periodic/best `.rfrt` checkpoints.
     checkpoint_max_seq_len: u32 = 0,
+    /// Per-layer activation checkpointing (`~15x` lower activation UMA, exact gradients).
+    grad_checkpoint: bool = false,
+    /// Stop-grad sparse-recall KV materialization (skips second `dec[1]` halo backward pass + cache).
+    detach_recall_kv: bool = false,
 };
 
 /// Runs Metal GPU-accelerated masked distillation on `weights` in-place.
@@ -9968,6 +10510,8 @@ pub fn calibratePhotonMetal(
                     .indexer_prose_loss_weight = cfg.indexer_prose_loss_weight * inv_accum,
                     .indexer_tau = cfg.indexer_tau,
                     .indexer_enc_grad_scale = cfg.indexer_enc_grad_scale,
+                    .grad_checkpoint = cfg.grad_checkpoint,
+                    .detach_recall_kv = cfg.detach_recall_kv,
                 },
             );
             tokens_processed += @intCast(res.valid_targets);
@@ -10130,6 +10674,21 @@ pub fn calibratePhotonMetal(
         weights.is_synthetic_fixture = false;
     }
     const elapsed_ns = nowNs() -| start_ns;
+    if (log_writer) |lw| {
+        const mb: f64 = 1024.0 * 1024.0;
+        lw.print("  GPU arenas: act={d:.1} MiB scratch={d:.1} MiB recompute={d:.1} MiB probe={d:.1} MiB adamw={d:.1} MiB driver_live={d:.2} GiB peak_acct={d:.2} GiB (ckpt={} detach_recall={})\n", .{
+            @as(f64, @floatFromInt(engine.act_arena.capacity)) / mb,
+            @as(f64, @floatFromInt(engine.scratch_arena.capacity)) / mb,
+            @as(f64, @floatFromInt(engine.recompute_arena.capacity)) / mb,
+            @as(f64, @floatFromInt(engine.probe_arena.capacity)) / mb,
+            @as(f64, @floatFromInt(opt.m_arena.capacity + opt.v_arena.capacity)) / mb,
+            @as(f64, @floatFromInt(device.driverCurrentAllocatedBytes())) / (1024.0 * mb),
+            @as(f64, @floatFromInt(device.accounting.peak_allocated_bytes)) / (1024.0 * mb),
+            cfg.grad_checkpoint,
+            cfg.detach_recall_kv,
+        }) catch {};
+        lw.flush() catch {};
+    }
     const val_eval = try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size);
     if (val_eval.token_nll < best_val_nll) {
         best_val_nll = val_eval.token_nll;

@@ -136,6 +136,8 @@ const CliOptions = struct {
     pack_shards_in: ?[]const u8 = null,
     pack_shards_out: ?[]const u8 = null,
     export_hint8: bool = false,
+    grad_checkpoint: bool = true,
+    detach_recall_kv: bool = true,
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -537,6 +539,14 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.pack_shards_out = args[i];
         } else if (std.mem.eql(u8, arg, "--export-hint8")) {
             opts.export_hint8 = true;
+        } else if (std.mem.eql(u8, arg, "--grad-checkpoint")) {
+            opts.grad_checkpoint = true;
+        } else if (std.mem.eql(u8, arg, "--no-grad-checkpoint")) {
+            opts.grad_checkpoint = false;
+        } else if (std.mem.eql(u8, arg, "--detach-recall-kv")) {
+            opts.detach_recall_kv = true;
+        } else if (std.mem.eql(u8, arg, "--no-detach-recall-kv")) {
+            opts.detach_recall_kv = false;
         } else {
             return error.InvalidArguments;
         }
@@ -1028,6 +1038,8 @@ pub fn main(init: std.process.Init) !void {
             \\  --pack-shards-in <file|dir>    Pure-Zig BPE tokenizer input to pack into --pack-shards-out <out.rftd>
             \\  --pack-shards-out <out.rftd>   Output RFDS v1 binary token shard path (exits after packing)
             \\  --export-hint8                 Pack eligible 2D projections (K % 256 == 0) as on-disk hint8_b256 on export
+            \\  --grad-checkpoint / --no-grad-checkpoint  Per-layer activation checkpointing (default: ON; exact gradients)
+            \\  --detach-recall-kv / --no-detach-recall-kv  Stop-grad sparse-recall KV materialization (default: ON)
             \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b|smol3b>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet|asymmetric|full-dec1>  L=2 teacher layer map (default: sequential)
             \\  --wsp-init                     Run Streaming 1-Layer-at-a-Time WSP Stage A compiler (BI + Retrieval + Dual Ridge + BOS-sink)
@@ -2179,6 +2191,8 @@ pub fn main(init: std.process.Init) !void {
             .io = io,
             .provenance_seed = opts.seed + 101,
             .checkpoint_max_seq_len = max_seq_len_u32,
+            .grad_checkpoint = opts.grad_checkpoint,
+            .detach_recall_kv = opts.detach_recall_kv,
         },
         out,
     ) else try calibrate.calibratePhoton(
@@ -2294,6 +2308,8 @@ pub fn main(init: std.process.Init) !void {
                 .io = io,
                 .provenance_seed = opts.seed + 201,
                 .checkpoint_max_seq_len = max_seq_len_u32,
+                .grad_checkpoint = opts.grad_checkpoint,
+                .detach_recall_kv = opts.detach_recall_kv,
             },
             out,
         ) else try calibrate.calibratePhoton(
@@ -2776,7 +2792,12 @@ fn runWspPipeline(
     var tok = cfg_and_tok.tok;
     defer tok.deinit();
     const unified_tok = model.Tokenizer{ .bpe = tok };
-    const bos_id: u32 = opts.bos_token_id orelse tok.bosId() orelse tok.eosId() orelse 0;
+    const bos_id: u32 = opts.bos_token_id orelse
+        (if (t_cfg.bos_token_id != 0) t_cfg.bos_token_id else null) orelse
+        tok.bosId() orelse
+        (if (t_cfg.eos_token_id != 0) t_cfg.eos_token_id else null) orelse
+        tok.eosId() orelse
+        0;
     const max_seq_len_u32: u32 = @intCast(t_cfg.max_position_embeddings);
 
     try out.print("=== Refract WSP Compiler Pipeline (Metal {s}, {s}) ===\n", .{
@@ -2917,7 +2938,7 @@ fn runWspPipeline(
         break :blk try eval_eng.evalWindowsMetal(val_windows, .{ .alpha = opts.alpha, .stop_grad_target = true }, 4);
     };
     try out.print(
-        "[2/4] Step-0 WSP Held-Out Eval ({s}): params={d} val_nll_{d}={d:.4} val_ppl_{d}={d:.3} val_lrec={d:.4} | stageA_peak_gpu={d:.2} GiB\n",
+        "[2/4] Step-0 WSP Held-Out Eval ({s}): params={d} val_nll_{d}={d:.4} val_ppl_{d}={d:.3} val_lrec={d:.4} | stageA_peak_gpu={d:.2} GiB | acct_peak={d:.2} GiB\n",
         .{
             eval_prec.name(),
             weights.totalParams(),
@@ -2927,6 +2948,7 @@ fn runWspPipeline(
             step0_eval.perplexity,
             step0_eval.rec_loss,
             @as(f64, @floatFromInt(peak_stage_a_gpu)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(device.accounting.peak_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
         },
     );
     try out.flush();
@@ -3083,6 +3105,8 @@ fn runWspPipeline(
                 .io = io,
                 .provenance_seed = opts.seed + 401,
                 .checkpoint_max_seq_len = max_seq_len_u32,
+                .grad_checkpoint = opts.grad_checkpoint,
+                .detach_recall_kv = opts.detach_recall_kv,
             },
             out,
         );
