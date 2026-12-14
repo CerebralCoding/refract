@@ -1176,8 +1176,8 @@ test "GPTQ-HINT8-4: native official HF BF16 Qwen4 conversion (sharded Engram, fu
         try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.q_norm.weight", .{mp}) catch unreachable, &.{hd}, 0.05);
         try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.k_norm.weight", .{mp}) catch unreachable, &.{hd}, 0.05);
         allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.index_qk_proj.weight", .{mp}) catch unreachable, &.{ idx_out, d }, 0.08));
-        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{mp}) catch unreachable, &.{idx_hd}, 0.05);
-        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.k_layernorm.weight", .{mp}) catch unreachable, &.{idx_hd}, 0.05);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{mp}) catch unreachable, &.{idx_hd}, 1.0);
+        try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.k_layernorm.weight", .{mp}) catch unreachable, &.{idx_hd}, 1.0);
         try b.addBf16Const(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.hc_norm.weight", .{mp}) catch unreachable, &.{hc_dim}, 0.05);
         allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.input_mix_weight_down.weight", .{mp}) catch unreachable, &.{ lr, hc_dim }, 0.08));
         allocator.free(try b.addBf16Rand(std.fmt.bufPrint(&nb, "{s}.mlp_hyper_connection.block_inject_weight.weight", .{mp}) catch unreachable, &.{ hc, hc_dim }, 0.08));
@@ -1235,7 +1235,7 @@ test "GPTQ-HINT8-4: native official HF BF16 Qwen4 conversion (sharded Engram, fu
         defer sdir.close(io);
         var gf = try sdir.createFile(io, "generation_config.json", .{ .truncate = true });
         defer gf.close(io);
-        try gf.writeStreamingAll(io, "{\"eos_token_id\": [510, 2]}");
+        try gf.writeStreamingAll(io, "{\"eos_token_id\": [-1, 5000000000, 510, 2]}");
     }
 
     const rep_rtn = try qwen4.convert.convertMlxDirToRfrtWithOpts(allocator, &device, Io.Dir.cwd(), io, src_dir, rtn_path, .{
@@ -1272,6 +1272,21 @@ test "GPTQ-HINT8-4: native official HF BF16 Qwen4 conversion (sharded Engram, fu
         try rfrt.readEntryInto(norm_ent, norm_raw);
         const norm_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, norm_raw));
         try testing.expectApproxEqAbs(@as(f32, 1.05), qwen4.config.bf16ToF32(norm_u16[0]), 0.02);
+
+        // Verify MTP probes q_norm (0-centered -> folded to 1.05) and idx_qn (1-centered -> NOT double-folded) independently
+        const mtp_qn_ent = rfrt.find("mtp.L0.attn.q_norm") orelse return error.MissingTensor;
+        const mtp_qn_raw = try allocator.alloc(u8, @intCast(mtp_qn_ent.byte_len));
+        defer allocator.free(mtp_qn_raw);
+        try rfrt.readEntryInto(mtp_qn_ent, mtp_qn_raw);
+        const mtp_qn_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, mtp_qn_raw));
+        try testing.expectApproxEqAbs(@as(f32, 1.05), qwen4.config.bf16ToF32(mtp_qn_u16[0]), 0.02);
+
+        const mtp_idx_ent = rfrt.find("mtp.L0.attn.idx_qn") orelse return error.MissingTensor;
+        const mtp_idx_raw = try allocator.alloc(u8, @intCast(mtp_idx_ent.byte_len));
+        defer allocator.free(mtp_idx_raw);
+        try rfrt.readEntryInto(mtp_idx_ent, mtp_idx_raw);
+        const mtp_idx_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, mtp_idx_raw));
+        try testing.expectApproxEqAbs(@as(f32, 1.0), qwen4.config.bf16ToF32(mtp_idx_u16[0]), 0.02);
     }
 
     // Verify GPTQ strictly beats RTN on L0.attn_hc.down (folded norm `1.05` + BF16 embed_tokens)
@@ -1334,4 +1349,87 @@ test "GPTQ-HINT8-4: native official HF BF16 Qwen4 conversion (sharded Engram, fu
         "\n[GPTQ-HINT8-4] Native HF BF16 Qwen4 (sharded Engram + fused experts + MTP + vision): mse_rtn={e:.4} mse_gptq={e:.4} ratio={d:.3}x (-{d:.1}% MSE)\n",
         .{ mse_rtn, mse_gptq, mse_gptq / mse_rtn, (1.0 - mse_gptq / mse_rtn) * 100.0 },
     );
+}
+
+test "GPTQ-HINT8-5: buildQ4CalibrationTokens multi-file tail cycling and all-empty-file safety" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const bpe_mod = refract.model.bpe_tokenizer;
+
+    const tmp_dir = "zig-out/test_q4_calib_tokens";
+    Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, tmp_dir);
+    defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    // Write minimal byte-level BPE tokenizer.json (0=<|endoftext|>, 1=<|bos|>, 2..257=all 256 byte pieces)
+    var tok_json: std.ArrayList(u8) = .empty;
+    defer tok_json.deinit(allocator);
+    try tok_json.appendSlice(allocator,
+        \\{"version":"1.0","added_tokens":[{"id":0,"content":"<|endoftext|>","special":true},{"id":1,"content":"<|bos|>","special":true}],"model":{"type":"BPE","vocab":{"<|endoftext|>":0,"<|bos|>":1
+    );
+    var num_buf: [32]u8 = undefined;
+    for (0..256) |b| {
+        var utf8_buf: [4]u8 = undefined;
+        const piece = bpe_mod.byteToUtf8(@intCast(b), &utf8_buf);
+        try tok_json.appendSlice(allocator, ",\"");
+        for (piece) |ch| {
+            switch (ch) {
+                '"' => try tok_json.appendSlice(allocator, "\\\""),
+                '\\' => try tok_json.appendSlice(allocator, "\\\\"),
+                else => try tok_json.append(allocator, ch),
+            }
+        }
+        const id_str = std.fmt.bufPrint(&num_buf, "\":{d}", .{2 + b}) catch unreachable;
+        try tok_json.appendSlice(allocator, id_str);
+    }
+    try tok_json.appendSlice(allocator, "},\"merges\":[]}}");
+
+    {
+        var d = try Io.Dir.cwd().openDir(io, tmp_dir, .{});
+        defer d.close(io);
+        try d.writeFile(io, .{ .sub_path = "tokenizer.json", .data = tok_json.items });
+        try d.writeFile(io, .{ .sub_path = "a.txt", .data = "abcd" });
+        try d.writeFile(io, .{ .sub_path = "empty1.txt", .data = "" });
+        try d.writeFile(io, .{ .sub_path = "empty2.txt", .data = "" });
+    }
+
+    const vocab_size: usize = 260;
+    const bos_id: u32 = 1;
+    const t_cal: usize = 10;
+
+    // 1. Multi-file tail cycling: a.txt fills quota=5 -> [99,100,101,102,99], empty1.txt skipped -> tail cycles out[1..6]
+    {
+        const toks = try qwen4.convert.buildQ4CalibrationTokens(
+            allocator,
+            Io.Dir.cwd(),
+            io,
+            tmp_dir,
+            "zig-out/test_q4_calib_tokens/a.txt,zig-out/test_q4_calib_tokens/empty1.txt",
+            vocab_size,
+            bos_id,
+            t_cal,
+        );
+        defer allocator.free(toks);
+        const expected = [_]u32{ 1, 99, 100, 101, 102, 99, 99, 100, 101, 102 };
+        try testing.expectEqualSlices(u32, &expected, toks);
+    }
+
+    // 2. All-empty multi-file safety: filled == 1 must fall through cleanly to deterministic initialized tokens
+    {
+        const toks = try qwen4.convert.buildQ4CalibrationTokens(
+            allocator,
+            Io.Dir.cwd(),
+            io,
+            tmp_dir,
+            "zig-out/test_q4_calib_tokens/empty1.txt,zig-out/test_q4_calib_tokens/empty2.txt",
+            vocab_size,
+            bos_id,
+            t_cal,
+        );
+        defer allocator.free(toks);
+        try testing.expectEqual(bos_id, toks[0]);
+        for (1..t_cal) |i| {
+            try testing.expectEqual(@as(u32, @intCast((i * 131 + 17) % vocab_size)), toks[i]);
+        }
+    }
 }

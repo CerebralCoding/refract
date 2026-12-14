@@ -349,6 +349,8 @@ const NormFoldFlags = struct {
     idx_norm: bool = false,
     ple_norm: bool = false,
     mtp_norm: bool = false,
+    mtp_qk_norm: bool = false,
+    mtp_idx_norm: bool = false,
 };
 
 /// Virtual row-addressed view over HF BF16 sharded Engram tables (`ngram_embedding.shard_0..N-1.weight`).
@@ -1218,11 +1220,20 @@ pub fn convertMlxDirToRfrtWithOpts(
         else
             "mtp.layers.0.self_attn.q_norm.weight";
         fold_flags.mtp_norm = fold_flags.hc_norm or try probeShouldFoldOne(allocator, &idx, mtp_probe);
+        fold_flags.mtp_qk_norm = if (idx.get("mtp.layers.0.self_attn.q_norm.weight") != null)
+            try probeShouldFoldOne(allocator, &idx, "mtp.layers.0.self_attn.q_norm.weight")
+        else
+            fold_flags.mtp_norm;
+        const mtp_idx_probe = if (idx.get("mtp.layers.0.self_attn.indexer.q_layernorm.weight") != null)
+            "mtp.layers.0.self_attn.indexer.q_layernorm.weight"
+        else
+            "mtp.layers.0.self_attn.indexer.k_layernorm.weight";
+        fold_flags.mtp_idx_norm = try probeShouldFoldOne(allocator, &idx, mtp_idx_probe);
     }
     const mtp_fold_one = fold_flags.mtp_norm;
     if (opts.log_progress) {
         std.debug.print(
-            "  [convert-qwen4] lm_pfx={s} vis_pfx={s} sharded_ngram={} ple={} mtp={} vision={} fold(hc={},qk={},idx={},ple={},mtp={}) stop_tokens={any}\n",
+            "  [convert-qwen4] lm_pfx={s} vis_pfx={s} sharded_ngram={} ple={} mtp={} vision={} fold(hc={},qk={},idx={},ple={},mtp={},mtp_qk={},mtp_idx={}) stop_tokens={any}\n",
             .{
                 lm_pfx,
                 vis_pfx,
@@ -1235,6 +1246,8 @@ pub fn convertMlxDirToRfrtWithOpts(
                 fold_flags.idx_norm,
                 fold_flags.ple_norm,
                 fold_flags.mtp_norm,
+                fold_flags.mtp_qk_norm,
+                fold_flags.mtp_idx_norm,
                 cfg.stop_token_ids[0..cfg.stop_token_count],
             },
         );
@@ -1612,6 +1625,7 @@ pub fn convertMlxDirToRfrtWithOpts(
                 defer self.alloc.free(merged_f32);
 
                 if (down_w_loc.dtype == .bf16) {
+                    if (down_w_loc.byte_len != lr * hc_dim * 2) return error.TensorShapeMismatch;
                     const dw_raw = try self.idx.readAlloc(down_w_loc);
                     defer self.alloc.free(dw_raw);
                     const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, dw_raw));
@@ -1638,11 +1652,25 @@ pub fn convertMlxDirToRfrtWithOpts(
                         }
                     }
                 }
+                const inj_elems = c.hc_count * hc_dim;
+                if (inj_loc.byte_len != inj_elems * inj_loc.dtype.byteSize()) return error.TensorShapeMismatch;
                 const inj_raw = try self.idx.readAlloc(inj_loc);
                 defer self.alloc.free(inj_raw);
-                const inj_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, inj_raw));
-                for (0..c.hc_count * hc_dim) |i| {
-                    merged_f32[lr * hc_dim + i] = config_mod.bf16ToF32(inj_u16[i]);
+                const inj_dst = merged_f32[lr * hc_dim ..][0..inj_elems];
+                switch (inj_loc.dtype) {
+                    .bf16 => {
+                        const inj_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, inj_raw));
+                        for (0..inj_elems) |i| inj_dst[i] = config_mod.bf16ToF32(inj_u16[i]);
+                    },
+                    .f32 => @memcpy(std.mem.sliceAsBytes(inj_dst), inj_raw),
+                    .f16 => {
+                        const inj_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, inj_raw));
+                        for (0..inj_elems) |i| {
+                            const h: f16 = @bitCast(inj_u16[i]);
+                            inj_dst[i] = @floatCast(h);
+                        }
+                    },
+                    else => return error.UnsupportedDType,
                 }
 
                 var h8 = try config_mod.Hint8HostMatrix.quantizeFromF32(self.alloc, merged_f32, 1, total_rows, hc_dim);
@@ -1990,7 +2018,7 @@ pub fn convertMlxDirToRfrtWithOpts(
         try p.addNormBf16("mtp.pre_fc_norm_hid", "mtp.pre_fc_norm_hidden.weight", cfg.hcDim(), mtp_fold_one);
         try p.addHint8("mtp.fc_emb", "mtp.fc_embedding", 1, cfg.hidden_size, cfg.hidden_size);
         try p.addHint8("mtp.fc_hid", "mtp.fc_hidden", 1, cfg.hidden_size, cfg.hidden_size);
-        try p.addLayer("mtp.L0", "mtp.layers.0", &cfg, .full_attention, mtp_fold_one, mtp_fold_one, mtp_fold_one);
+        try p.addLayer("mtp.L0", "mtp.layers.0", &cfg, .full_attention, mtp_fold_one, fold_flags.mtp_qk_norm, fold_flags.mtp_idx_norm);
         try p.addHc("mtp.hc_mixer", "mtp.hyper_connection_mixer", &cfg, false, mtp_fold_one);
     }
 
@@ -2308,7 +2336,7 @@ fn siluF64(x: f64) f64 {
     return x * sigmoidF64(x);
 }
 
-fn buildQ4CalibrationTokens(
+pub fn buildQ4CalibrationTokens(
     allocator: std.mem.Allocator,
     dir: Io.Dir,
     io: Io,
@@ -2342,6 +2370,7 @@ fn buildQ4CalibrationTokens(
 
             // Support comma-separated multi-domain calibration files (e.g. `wikitext1.json,wikitext2.json,code.zig`)
             // with balanced per-source token quotas so Hessians never overfit a single article.
+            var multi_file_empty = false;
             if (calib_file) |cf| {
                 var parts: std.ArrayList([]const u8) = .empty;
                 defer parts.deinit(allocator);
@@ -2372,30 +2401,36 @@ fn buildQ4CalibrationTokens(
                             cursor += 1;
                         }
                     }
-                    while (cursor < t_cal) : (cursor += 1) {
-                        out[cursor] = out[1 + ((cursor - 1) % @max(@as(usize, 1), cursor - 1))];
+                    const filled: usize = cursor;
+                    if (filled > 1) {
+                        while (cursor < t_cal) : (cursor += 1) {
+                            out[cursor] = out[1 + ((cursor - 1) % (filled - 1))];
+                        }
+                        return out;
                     }
-                    return out;
+                    multi_file_empty = true;
                 }
             }
 
-            var custom_text_opt: ?[]u8 = null;
-            defer if (custom_text_opt) |t| allocator.free(t);
-            if (calib_file) |cf| {
-                const trimmed = std.mem.trim(u8, cf, " \t\r\n");
-                custom_text_opt = try qwen38.convert.readCalibrationCorpusText(allocator, io, trimmed);
-            }
-            const corpus_text: []const u8 = custom_text_opt orelse Q4_CALIB_CORPUS_TEXT;
-            const encoded = tok.encode(allocator, corpus_text) catch null;
-            if (encoded) |ids| {
-                defer allocator.free(ids);
-                if (ids.len > 0) {
-                    out[0] = if (bos_id < vocab_size) bos_id else 0;
-                    for (1..t_cal) |i| {
-                        const raw_id = ids[(i - 1) % ids.len];
-                        out[i] = if (raw_id < vocab_size) raw_id else @intCast(i % vocab_size);
+            if (!multi_file_empty) {
+                var custom_text_opt: ?[]u8 = null;
+                defer if (custom_text_opt) |t| allocator.free(t);
+                if (calib_file) |cf| {
+                    const trimmed = std.mem.trim(u8, cf, " \t\r\n");
+                    custom_text_opt = try qwen38.convert.readCalibrationCorpusText(allocator, io, trimmed);
+                }
+                const corpus_text: []const u8 = custom_text_opt orelse Q4_CALIB_CORPUS_TEXT;
+                const encoded = tok.encode(allocator, corpus_text) catch null;
+                if (encoded) |ids| {
+                    defer allocator.free(ids);
+                    if (ids.len > 0) {
+                        out[0] = if (bos_id < vocab_size) bos_id else 0;
+                        for (1..t_cal) |i| {
+                            const raw_id = ids[(i - 1) % ids.len];
+                            out[i] = if (raw_id < vocab_size) raw_id else @intCast(i % vocab_size);
+                        }
+                        return out;
                     }
-                    return out;
                 }
             }
         }
@@ -2996,7 +3031,7 @@ fn streamQwen4GptqTrunk(
     defer int8_kernels.deinit();
 
     const max_in_k = @max(@max(hc_dim, val_dim), @max(q_dim, @max(d, @max(lr, @max(moe_ff, @max(sh_ff, cfg.ple_embed_dim))))));
-    const max_out_n = @max(@max(hc_dim, conv_dim), @max(q_proj_out, @max(val_dim, @max(d, @max(moe_ff, @max(sh_ff, idx_proj_out))))));
+    const max_out_n = @max(@max(hc_dim, lr + hc), @max(conv_dim, @max(q_proj_out, @max(val_dim, @max(d, @max(moe_ff, @max(sh_ff, idx_proj_out)))))));
     const max_w_elems = @max(
         @max(hc_dim * @max(lr, lr + hc), conv_dim * d),
         @max(q_proj_out * d, @max(d * val_dim, @max(d * q_dim, @max(hc_dim * cfg.ple_embed_dim, @max(sh_ff * d, moe_ff * d))))),

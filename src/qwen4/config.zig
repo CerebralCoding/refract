@@ -502,7 +502,7 @@ pub const Qwen4Config = struct {
                                 var count: usize = 0;
                                 var ids: [4]u32 = .{ 0, 0, 0, 0 };
                                 for (gev.array.items) |item| {
-                                    if (item == .integer and item.integer >= 0 and count < 4) {
+                                    if (item == .integer and item.integer >= 0 and item.integer <= std.math.maxInt(u32) and count < 4) {
                                         ids[count] = @intCast(item.integer);
                                         count += 1;
                                     }
