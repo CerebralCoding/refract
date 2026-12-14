@@ -1,0 +1,982 @@
+const std = @import("std");
+const testing = std.testing;
+const refract = @import("refract");
+
+const core = refract.core;
+const photon = refract.photon;
+const model = refract.model;
+const qwen38 = refract.qwen38;
+const generation = refract.generation;
+const reference = refract.reference;
+const conversion = refract.conversion;
+const gdn_lift = conversion.gdn_lift;
+const hier_attn = conversion.hier_attn;
+const awsp = conversion.analytical_wsp;
+
+fn copySlice(dst: *core.HostTensor, src: []const f32) !void {
+    const d = try dst.asSliceMut(f32);
+    try testing.expectEqual(src.len, d.len);
+    @memcpy(d, src);
+}
+
+fn buildIdentityPhotonFromQwen38(
+    allocator: std.mem.Allocator,
+    qw: *const qwen38.Qwen38HostWeights,
+) !photon.PhotonWeights {
+    const qcfg = &qw.config;
+    const n_layers = qcfg.num_hidden_layers;
+    var gdn_mask: u64 = 0;
+    for (0..n_layers) |li| {
+        if (qcfg.layer_types[li] == .linear_attention) {
+            gdn_mask |= (@as(u64, 1) << @intCast(li));
+        }
+    }
+
+    // [1, 1] lossless identity hierarchy: d_0_enc = d_model, full_dec1 holds ALL layers 0..N-1 in exact order!
+    const pcfg = try photon.PhotonConfig.initLevels(&.{ 1, 1 }, &.{ 1, 1 }, .{
+        .vocab_size = qcfg.vocab_size,
+        .d_0_enc = qcfg.hidden_size,
+        .d_model = qcfg.hidden_size,
+        .d_ff = qcfg.intermediate_size,
+        .n_heads = qcfg.num_attention_heads,
+        .n_kv_heads = qcfg.num_key_value_heads,
+        .head_dim = qcfg.head_dim,
+        .enc_layers = &.{ 1, 1 },
+        .dec_layers = &.{ n_layers, 1 },
+        .rope_theta = qcfg.rope_theta,
+        .norm_eps = qcfg.rms_norm_eps,
+        .level1_chunker_type = .concat,
+        .chunker_type = .linear,
+        .local_swa_window = 256,
+        .sparse_recall_top_k = 1,
+        .lightning_indexer_dim = 8,
+        .lightning_indexer_heads = 2,
+        .has_qk_norm = true,
+        .has_attn_output_gate = qcfg.attn_output_gate,
+        .partial_rotary_factor = qcfg.partial_rotary_factor,
+        .has_gdn_layers = true,
+        .enc_gdn_mask = &.{ gdn_mask & 1, gdn_mask & 1 },
+        .dec_gdn_mask = &.{ gdn_mask, gdn_mask & 1 },
+        .linear_num_key_heads = qcfg.linear_num_key_heads,
+        .linear_num_value_heads = qcfg.linear_num_value_heads,
+        .linear_key_head_dim = qcfg.linear_key_head_dim,
+        .linear_value_head_dim = qcfg.linear_value_head_dim,
+        .linear_conv_kernel_dim = qcfg.linear_conv_kernel_dim,
+    });
+
+    var pw = try photon.PhotonWeights.allocZeroed(allocator, pcfg);
+    errdefer pw.deinit();
+    pw.is_synthetic_fixture = true;
+
+    try copySlice(&pw.enc_embed, qw.embed_tokens);
+    try copySlice(&pw.dec_embed, qw.embed_tokens);
+    try copySlice(&pw.lm_head, qw.lmHeadWeights());
+    try copySlice(&pw.levels[0].decoder.final_norm, qw.final_norm);
+
+    // Copy identity norms into aux stacks
+    @memset(try pw.levels[0].encoder.final_norm.asSliceMut(f32), 1.0);
+    @memset(try pw.levels[1].encoder.final_norm.asSliceMut(f32), 1.0);
+    @memset(try pw.levels[1].decoder.final_norm.asSliceMut(f32), 1.0);
+
+    // Copy every native layer 0..N-1 in exact original order into `dec[0]`!
+    for (0..n_layers) |li| {
+        const dst_l = &pw.levels[0].decoder.layers[li];
+        switch (qw.layers[li]) {
+            .linear_attention => |*src| {
+                const dg = &dst_l.gdn.?;
+                try copySlice(&dst_l.attn_norm, src.input_layernorm);
+                try copySlice(&dg.in_proj_qkv, src.in_proj_qkv);
+                try copySlice(&dg.in_proj_z, src.in_proj_z);
+                try copySlice(&dg.in_proj_b, src.in_proj_b);
+                try copySlice(&dg.in_proj_a, src.in_proj_a);
+                try copySlice(&dg.conv1d_weight, src.conv1d);
+                try copySlice(&dg.a_log, src.a_log);
+                try copySlice(&dg.dt_bias, src.dt_bias);
+                try copySlice(&dg.norm_weight, src.norm_weight);
+                try copySlice(&dg.out_proj, src.out_proj);
+                try copySlice(&dst_l.ffn_norm, src.post_attention_layernorm);
+                try copySlice(&dst_l.w_gate, src.mlp_gate);
+                try copySlice(&dst_l.w_up, src.mlp_up);
+                try copySlice(&dst_l.w_down, src.mlp_down);
+            },
+            .full_attention => |*src| {
+                try copySlice(&dst_l.attn_norm, src.input_layernorm);
+                try copySlice(&dst_l.w_q, src.q_proj);
+                try copySlice(&dst_l.w_k, src.k_proj);
+                try copySlice(&dst_l.w_v, src.v_proj);
+                try copySlice(&dst_l.w_o, src.o_proj);
+                try copySlice(&dst_l.q_norm.?, src.q_norm);
+                try copySlice(&dst_l.k_norm.?, src.k_norm);
+                try copySlice(&dst_l.ffn_norm, src.post_attention_layernorm);
+                try copySlice(&dst_l.w_gate, src.mlp_gate);
+                try copySlice(&dst_l.w_up, src.mlp_up);
+                try copySlice(&dst_l.w_down, src.mlp_down);
+            },
+        }
+    }
+    return pw;
+}
+
+// ============================================================================
+// GATE G1: Lossless Identity Hierarchy Parity & Future Non-Leakage
+// ============================================================================
+
+test "AWSP-G1: [1,1] identity hierarchy + identity_bypass matches native Qwen38CpuSession (rel_l2 <= 1e-5) and blocks future leakage" {
+    const allocator = testing.allocator;
+
+    const layer_types = try qwen38.config.buildPeriodicLayerTypes(allocator, 8, 4);
+    const qcfg = qwen38.Qwen38Config{
+        .allocator = allocator,
+        .vocab_size = 64,
+        .hidden_size = 32,
+        .intermediate_size = 64,
+        .num_hidden_layers = 8,
+        .rms_norm_eps = 1e-6,
+        .tie_word_embeddings = false,
+        .max_position_embeddings = 256,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 16,
+        .attn_output_gate = true,
+        .rope_theta = 10_000_000.0,
+        .partial_rotary_factor = 0.5,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 6, // GVA 3:1
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+        .full_attention_interval = 4,
+        .layer_types = layer_types,
+    };
+
+    var qw = try qwen38.Qwen38HostWeights.initSynthetic(allocator, qcfg, 2026_101);
+    defer qw.deinit();
+
+    var pw = try buildIdentityPhotonFromQwen38(allocator, &qw);
+    defer pw.deinit();
+
+    const tokens = [_]u32{ 5, 19, 3, 44, 12, 28, 7, 51, 9, 36, 2, 17, 60, 14, 25, 31, 8, 42, 11, 55, 6, 23, 39, 1 };
+    const n_pred = tokens.len - 1;
+    const v = qcfg.vocab_size;
+
+    // 1. Run immutable native Qwen38CpuSession reference
+    var native_sess = try qwen38.Qwen38CpuSession.init(allocator, &qw, 64);
+    defer native_sess.deinit();
+    const native_logits = try allocator.alloc(f32, n_pred * v);
+    defer allocator.free(native_logits);
+    for (0..n_pred) |p| {
+        const l = try native_sess.decodeStep(tokens[p]);
+        @memcpy(native_logits[p * v ..][0..v], l);
+    }
+
+    // 2. Run PHOTON [1,1] with `identity_bypass = true`
+    var ph_id = try photon.forward.forward(allocator, &pw, &tokens, .{ .identity_bypass = true });
+    defer ph_id.deinit();
+    const ph_id_logits = (try ph_id.logits.asSliceConst(f32))[v .. tokens.len * v];
+
+    const dist = awsp.computeLogitDistMetrics(native_logits, ph_id_logits, tokens[1..], v);
+    try testing.expect(dist.mean_logit_rel_l2 <= 1e-5);
+    try testing.expect(dist.max_logit_abs_err <= 1e-4);
+    try testing.expect(dist.mean_kl <= 1e-9);
+    try testing.expectEqual(@as(f64, 1.0), dist.top1_overlap);
+    try testing.expect(@abs(dist.rel_ppl_delta) <= 1e-5);
+
+    // 3. Contrast with standard `[1,1]` WITHOUT `identity_bypass` (proves prefix + RoPE shift causes measurable delta)
+    var ph_std = try photon.forward.forward(allocator, &pw, &tokens, .{ .identity_bypass = false });
+    defer ph_std.deinit();
+    const ph_std_logits = (try ph_std.logits.asSliceConst(f32))[v .. tokens.len * v];
+    const dist_std = awsp.computeLogitDistMetrics(native_logits, ph_std_logits, tokens[1..], v);
+    try testing.expect(dist_std.mean_logit_rel_l2 > 1e-3);
+
+    // 4. Strict future-token perturbation test: mutating token 18 MUST NOT change logits at 0..17!
+    var tokens_pert = tokens;
+    tokens_pert[18] = (tokens_pert[18] + 17) % @as(u32, @intCast(v));
+    var ph_pert = try photon.forward.forward(allocator, &pw, &tokens_pert, .{ .identity_bypass = true });
+    defer ph_pert.deinit();
+    const orig_all = try ph_id.logits.asSliceConst(f32);
+    const pert_all = try ph_pert.logits.asSliceConst(f32);
+    const prefix_err = awsp.computeTensorErrorsF32(orig_all[0 .. 19 * v], pert_all[0 .. 19 * v]);
+    try testing.expectEqual(@as(f64, 0.0), prefix_err.max_abs_err);
+}
+
+// ============================================================================
+// GATE G2: Workstream A — Exact GDN Transition Lifting & Action Fitting
+// ============================================================================
+
+test "AWSP-G2: Exact GDN sequential vs dense (A,B) vs Compact-WY vs hierarchical scan + conv state + coarse action fit" {
+    const allocator = testing.allocator;
+    var rng = reference.DeterministicRng.init(2026_202);
+
+    // Part A: Single-head exact algebraic verification in FP64 across arbitrary uneven chunking
+    const d_k: usize = 16;
+    const d_v: usize = 16;
+    const seq_len: usize = 23;
+
+    const q_data = try allocator.alloc(f64, seq_len * d_k);
+    defer allocator.free(q_data);
+    const k_data = try allocator.alloc(f64, seq_len * d_k);
+    defer allocator.free(k_data);
+    const v_data = try allocator.alloc(f64, seq_len * d_v);
+    defer allocator.free(v_data);
+    const steps = try allocator.alloc(gdn_lift.GdnHeadStep, seq_len);
+    defer allocator.free(steps);
+
+    for (0..seq_len) |t| {
+        const q_r = q_data[t * d_k ..][0..d_k];
+        const k_r = k_data[t * d_k ..][0..d_k];
+        const v_r = v_data[t * d_v ..][0..d_v];
+        var qsq: f64 = 0.0;
+        var ksq: f64 = 0.0;
+        for (0..d_k) |i| {
+            q_r[i] = @floatCast(rng.nextNormal(0.5));
+            k_r[i] = @floatCast(rng.nextNormal(0.5));
+            qsq += q_r[i] * q_r[i];
+            ksq += k_r[i] * k_r[i];
+        }
+        const iq = (1.0 / @sqrt(@as(f64, @floatFromInt(d_k)))) / @sqrt(qsq + 1e-6);
+        const ik = 1.0 / @sqrt(ksq + 1e-6);
+        for (0..d_k) |i| {
+            q_r[i] *= iq;
+            k_r[i] *= ik;
+        }
+        for (0..d_v) |j| v_r[j] = @floatCast(rng.nextNormal(0.4));
+
+        const alpha = @exp(-0.02 - 0.15 * @abs(@as(f64, rng.nextNormal(0.5))));
+        const b_raw: f64 = @floatCast(rng.nextNormal(0.8));
+        const beta = 1.0 / (1.0 + @exp(-b_raw));
+        steps[t] = .{ .q = q_r, .k = k_r, .v = v_r, .alpha = alpha, .beta = beta };
+    }
+
+    const s_init = try allocator.alloc(f64, d_k * d_v);
+    defer allocator.free(s_init);
+    for (s_init) |*s| s.* = @floatCast(rng.nextNormal(0.3));
+
+    const s_seq = try allocator.alloc(f64, d_k * d_v);
+    defer allocator.free(s_seq);
+    const o_seq = try allocator.alloc(f64, seq_len * d_v);
+    defer allocator.free(o_seq);
+    gdn_lift.runSequentialHead(steps, d_k, d_v, s_init, s_seq, o_seq);
+
+    // Dense associative composition (left-to-right AND right-to-left)
+    var dense_lr = try gdn_lift.DenseGdnTransition.initIdentity(allocator, d_k, d_v);
+    defer dense_lr.deinit();
+    for (steps) |st| {
+        var tr = try gdn_lift.DenseGdnTransition.fromStep(allocator, st);
+        defer tr.deinit();
+        const next = try gdn_lift.DenseGdnTransition.compose(allocator, &dense_lr, &tr);
+        dense_lr.deinit();
+        dense_lr = next;
+    }
+    const s_dense = try allocator.alloc(f64, d_k * d_v);
+    defer allocator.free(s_dense);
+    dense_lr.applyToState(s_init, s_dense);
+    try testing.expect(awsp.computeTensorErrorsF64(s_seq, s_dense).rel_l2_err <= 1e-12);
+
+    // Compact-WY hierarchical prefix scan on two distinct uneven partitions!
+    const partitions = [_][]const usize{
+        &.{ 1, 4, 3, 5, 2, 4, 4 },
+        &.{ 4, 4, 4, 4, 7 },
+    };
+    const s_wy = try allocator.alloc(f64, d_k * d_v);
+    defer allocator.free(s_wy);
+    const o_wy = try allocator.alloc(f64, seq_len * d_v);
+    defer allocator.free(o_wy);
+    for (partitions) |part| {
+        try gdn_lift.runHierarchicalPrefixScanWy(allocator, steps, part, d_k, d_v, s_init, s_wy, o_wy);
+        try testing.expect(awsp.computeTensorErrorsF64(s_seq, s_wy).rel_l2_err <= 1e-12);
+        try testing.expect(awsp.computeTensorErrorsF64(o_seq, o_wy).rel_l2_err <= 1e-12);
+    }
+
+    // Verify 4x4=16 hierarchical WY composition matches 16-step sequential AND check storage savings!
+    var wy0 = try gdn_lift.CompactWyChunk.fromSteps(allocator, steps[0..4], d_k, d_v);
+    defer wy0.deinit();
+    var wy1 = try gdn_lift.CompactWyChunk.fromSteps(allocator, steps[4..8], d_k, d_v);
+    defer wy1.deinit();
+    var wy2 = try gdn_lift.CompactWyChunk.fromSteps(allocator, steps[8..12], d_k, d_v);
+    defer wy2.deinit();
+    var wy3 = try gdn_lift.CompactWyChunk.fromSteps(allocator, steps[12..16], d_k, d_v);
+    defer wy3.deinit();
+    // For realistic d_k=d_v=128, m=4: dense=32768 floats vs Compact-WY=1537 floats (21.3x smaller!)
+    try testing.expect(wy0.floatCount() < dense_lr.floatCount());
+
+    var wy01 = try gdn_lift.CompactWyChunk.compose(allocator, &wy0, &wy1);
+    defer wy01.deinit();
+    var wy23 = try gdn_lift.CompactWyChunk.compose(allocator, &wy2, &wy3);
+    defer wy23.deinit();
+    var wy16 = try gdn_lift.CompactWyChunk.compose(allocator, &wy01, &wy23);
+    defer wy16.deinit();
+
+    const s_16_seq = try allocator.alloc(f64, d_k * d_v);
+    defer allocator.free(s_16_seq);
+    const o_16_seq = try allocator.alloc(f64, 16 * d_v);
+    defer allocator.free(o_16_seq);
+    gdn_lift.runSequentialHead(steps[0..16], d_k, d_v, s_init, s_16_seq, o_16_seq);
+    try wy16.applyToState(allocator, s_init, s_wy);
+    try testing.expect(awsp.computeTensorErrorsF64(s_16_seq, s_wy).rel_l2_err <= 1e-12);
+
+    // Part B: Full GDN layer parity (conv1d shift state + GVA + Gated RMSNorm + out_proj)
+    const pcfg = try photon.PhotonConfig.initLevels(&.{ 2, 2 }, &.{ 2, 2 }, .{
+        .vocab_size = 32,
+        .d_0_enc = 8,
+        .d_model = 16,
+        .d_ff = 32,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .enc_layers = &.{ 1, 1 },
+        .dec_layers = &.{ 1, 1 },
+        .has_gdn_layers = true,
+        .enc_gdn_mask = &.{ 1, 1 },
+        .dec_gdn_mask = &.{ 1, 1 },
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 6,
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+    });
+    var pw = try photon.PhotonWeights.allocZeroed(allocator, pcfg);
+    defer pw.deinit();
+    const gdn_w = &pw.levels[0].decoder.layers[0].gdn.?;
+    for ([_]*core.HostTensor{
+        &gdn_w.in_proj_qkv, &gdn_w.in_proj_z, &gdn_w.in_proj_b, &gdn_w.in_proj_a,
+        &gdn_w.conv1d_weight, &gdn_w.a_log, &gdn_w.dt_bias, &gdn_w.out_proj,
+    }) |t| {
+        for (try t.asSliceMut(f32)) |*val| val.* = rng.nextNormal(0.15);
+    }
+    @memset(try gdn_w.norm_weight.asSliceMut(f32), 1.0);
+
+    var st_ref = try photon.ops.GdnLayerState.init(allocator, &pcfg);
+    defer st_ref.deinit(allocator);
+    var st_wy = try photon.ops.GdnLayerState.init(allocator, &pcfg);
+    defer st_wy.deinit(allocator);
+    // Non-zero initial conv_state and ssm_state!
+    for (st_ref.conv_state, st_wy.conv_state) |*a, *b| {
+        const v_init = rng.nextNormal(0.2);
+        a.* = v_init;
+        b.* = v_init;
+    }
+    for (st_ref.ssm_state, st_wy.ssm_state) |*a, *b| {
+        const v_init = rng.nextNormal(0.2);
+        a.* = v_init;
+        b.* = v_init;
+    }
+
+    const layer_seq: usize = 17;
+    const x_in = try allocator.alloc(f32, layer_seq * pcfg.d_model);
+    defer allocator.free(x_in);
+    for (x_in) |*v_in| v_in.* = rng.nextNormal(0.4);
+    const out_ref = try allocator.alloc(f32, layer_seq * pcfg.d_model);
+    defer allocator.free(out_ref);
+    const out_wy = try allocator.alloc(f32, layer_seq * pcfg.d_model);
+    defer allocator.free(out_wy);
+
+    try photon.ops.gdnLayerForwardSequence(allocator, &pcfg, gdn_w, &st_ref, x_in, layer_seq, out_ref);
+    try gdn_lift.gdnLayerForwardChunkedWy(allocator, &pcfg, gdn_w, &st_wy, x_in, layer_seq, &.{ 3, 4, 2, 5, 3 }, out_wy);
+
+    try testing.expect(awsp.computeTensorErrorsF32(out_ref, out_wy).rel_l2_err <= 1e-5);
+    try testing.expect(awsp.computeTensorErrorsF32(st_ref.ssm_state, st_wy.ssm_state).rel_l2_err <= 1e-5);
+    try testing.expectEqualSlices(f32, st_ref.conv_state, st_wy.conv_state);
+
+    // Part C: Closed-form coarse GDN transition fitting (direct_ab vs compact_wy vs state_action_ridge)
+    const c_dk: usize = 4;
+    const c_dv: usize = 4;
+    const d_z: usize = 6;
+    const n_tr: usize = 16;
+    const n_va: usize = 6;
+    const n_tot = n_tr + n_va;
+    const n_probes: usize = 4;
+
+    const z_all = try allocator.alloc(f32, n_tot * d_z);
+    defer allocator.free(z_all);
+    const wy_all = try allocator.alloc(gdn_lift.CompactWyChunk, n_tot);
+    var wy_built: usize = 0;
+    defer {
+        for (wy_all[0..wy_built]) |*c| c.deinit();
+        allocator.free(wy_all);
+    }
+
+    // Generate structured chunks where step coefficients depend smoothly on coarse latent `z_c`
+    var ck_buf: [4][c_dk]f64 = undefined;
+    var cv_buf: [4][c_dv]f64 = undefined;
+    var cq_buf: [4][c_dk]f64 = undefined;
+    var c_steps: [4]gdn_lift.GdnHeadStep = undefined;
+    for (0..n_tot) |c| {
+        const z_c = z_all[c * d_z ..][0..d_z];
+        for (0..d_z) |p| z_c[p] = rng.nextNormal(0.5);
+        for (0..4) |s| {
+            var ksq: f64 = 0.0;
+            for (0..c_dk) |i| {
+                const diag_bias: f64 = if (i == s) 0.5 else 0.0;
+                const kv: f64 = 0.3 * @as(f64, z_c[(i + s) % d_z]) + 0.05 * @as(f64, rng.nextNormal(1.0)) + diag_bias;
+                ck_buf[s][i] = kv;
+                cq_buf[s][i] = kv;
+                ksq += kv * kv;
+            }
+            const ik = 1.0 / @sqrt(ksq + 1e-6);
+            for (0..c_dk) |i| ck_buf[s][i] *= ik;
+            for (0..c_dv) |j| cv_buf[s][j] = 0.4 * @as(f64, z_c[(j + 2 * s) % d_z]) + 0.05 * @as(f64, rng.nextNormal(1.0));
+            c_steps[s] = .{ .q = &cq_buf[s], .k = &ck_buf[s], .v = &cv_buf[s], .alpha = 0.92, .beta = 0.25 };
+        }
+        wy_all[c] = try gdn_lift.CompactWyChunk.fromSteps(allocator, &c_steps, c_dk, c_dv);
+        wy_built += 1;
+    }
+
+    const probes = try allocator.alloc(f64, n_tot * n_probes * c_dk * c_dv);
+    defer allocator.free(probes);
+    for (probes) |*p| p.* = @floatCast(rng.nextNormal(0.5));
+
+    const s_true = try allocator.alloc(f64, c_dk * c_dv);
+    defer allocator.free(s_true);
+    const s_pred = try allocator.alloc(f64, c_dk * c_dv);
+    defer allocator.free(s_pred);
+
+    for ([_]gdn_lift.CoarseTransitionFitMode{ .direct_ab, .compact_wy_factors, .state_action_ridge }) |mode| {
+        var pred = try gdn_lift.fitCoarseGdnPredictor(
+            allocator,
+            mode,
+            z_all[0 .. n_tr * d_z],
+            wy_all[0..n_tr],
+            probes[0 .. n_tr * n_probes * c_dk * c_dv],
+            n_probes,
+            d_z,
+            0.05,
+        );
+        defer pred.deinit();
+
+        var err_sum: f64 = 0.0;
+        var max_sn: f64 = 0.0;
+        for (n_tr..n_tot) |c| {
+            var tr_hat = try pred.predictDense(allocator, z_all[c * d_z ..][0..d_z], true);
+            defer tr_hat.deinit();
+            const sn = gdn_lift.estimateSpectralNorm(tr_hat.a, c_dk);
+            if (sn > max_sn) max_sn = sn;
+
+            const s_test = probes[(c * n_probes) * c_dk * c_dv ..][0 .. c_dk * c_dv];
+            try wy_all[c].applyToState(allocator, s_test, s_true);
+            tr_hat.applyToState(s_test, s_pred);
+            err_sum += awsp.computeTensorErrorsF64(s_true, s_pred).rel_l2_err;
+        }
+        const mean_val_err = err_sum / @as(f64, @floatFromInt(n_va));
+        try testing.expect(std.math.isFinite(mean_val_err));
+        try testing.expect(max_sn <= 1.001);
+        // State-action and direct-AB must generalize cleanly on unseen states & chunks
+        try testing.expect(mean_val_err < 0.35);
+    }
+}
+
+// ============================================================================
+// GATE G3: Workstream B — Exact One-Softmax Hierarchical Attention & Moments
+// ============================================================================
+
+test "AWSP-G3: Exact one-softmax parity, unequal-size merge, Cauchy-Schwarz bounds, selective refinement, & memory budget" {
+    const allocator = testing.allocator;
+    var rng = reference.DeterministicRng.init(2026_303);
+
+    // Part A: Full GQA + QK-RMSNorm + partial RoPE + output gate layer parity (all-refined vs native)
+    const seq_len: usize = 37; // intentionally non-multiple of chunk_size=4!
+    const d_model: usize = 32;
+    const n_heads: usize = 4;
+    const n_kv_heads: usize = 2;
+    const head_dim: usize = 16;
+    const q_dim = n_heads * head_dim;
+    const kv_dim = n_kv_heads * head_dim;
+
+    const x = try allocator.alloc(f32, seq_len * d_model);
+    defer allocator.free(x);
+    const w_q = try allocator.alloc(f32, 2 * q_dim * d_model); // gated
+    defer allocator.free(w_q);
+    const w_k = try allocator.alloc(f32, kv_dim * d_model);
+    defer allocator.free(w_k);
+    const w_v = try allocator.alloc(f32, kv_dim * d_model);
+    defer allocator.free(w_v);
+    const w_o = try allocator.alloc(f32, d_model * q_dim);
+    defer allocator.free(w_o);
+    const q_norm = try allocator.alloc(f32, head_dim);
+    defer allocator.free(q_norm);
+    const k_norm = try allocator.alloc(f32, head_dim);
+    defer allocator.free(k_norm);
+
+    for (x) |*v| v.* = rng.nextNormal(0.4);
+    for (w_q) |*v| v.* = rng.nextNormal(0.15);
+    for (w_k) |*v| v.* = rng.nextNormal(0.15);
+    for (w_v) |*v| v.* = rng.nextNormal(0.15);
+    for (w_o) |*v| v.* = rng.nextNormal(0.15);
+    for (q_norm) |*v| v.* = 1.0 + rng.nextNormal(0.1);
+    for (k_norm) |*v| v.* = 1.0 + rng.nextNormal(0.1);
+
+    const extras = photon.ops.AttentionExtras{
+        .q_norm = q_norm,
+        .k_norm = k_norm,
+        .norm_eps = 1e-6,
+        .use_rope = true,
+        .has_attn_output_gate = true,
+        .rotary_dim = 8,
+    };
+
+    const out_native = try allocator.alloc(f32, seq_len * d_model);
+    defer allocator.free(out_native);
+    const out_hier_exact = try allocator.alloc(f32, seq_len * d_model);
+    defer allocator.free(out_hier_exact);
+
+    try photon.ops.causalAttentionEx(allocator, x, w_q, w_k, w_v, w_o, extras, seq_len, d_model, n_heads, n_kv_heads, head_dim, 0, 10_000_000.0, out_native);
+    _ = try hier_attn.hierarchicalAttentionLayerForward(allocator, x, w_q, w_k, w_v, w_o, extras, seq_len, d_model, n_heads, n_kv_heads, head_dim, 10_000_000.0, .{ .mode = .exact_all, .chunk_size = 4 }, out_hier_exact);
+
+    const exact_err = awsp.computeTensorErrorsF32(out_native, out_hier_exact);
+    try testing.expect(exact_err.rel_l2_err <= 1e-5);
+    try testing.expect(exact_err.max_abs_err <= 1e-4);
+
+    // Future-token non-leakage on hierarchical attention!
+    const x_pert = try allocator.dupe(f32, x);
+    defer allocator.free(x_pert);
+    for (0..d_model) |j| x_pert[25 * d_model + j] += 3.0;
+    const out_pert = try allocator.alloc(f32, seq_len * d_model);
+    defer allocator.free(out_pert);
+    _ = try hier_attn.hierarchicalAttentionLayerForward(allocator, x_pert, w_q, w_k, w_v, w_o, extras, seq_len, d_model, n_heads, n_kv_heads, head_dim, 10_000_000.0, .{ .mode = .selective_refine_moment, .chunk_size = 4, .local_window = 8, .refine_top_k = 2 }, out_pert);
+    const out_orig_sel = try allocator.alloc(f32, seq_len * d_model);
+    defer allocator.free(out_orig_sel);
+    _ = try hier_attn.hierarchicalAttentionLayerForward(allocator, x, w_q, w_k, w_v, w_o, extras, seq_len, d_model, n_heads, n_kv_heads, head_dim, 10_000_000.0, .{ .mode = .selective_refine_moment, .chunk_size = 4, .local_window = 8, .refine_top_k = 2 }, out_orig_sel);
+    try testing.expectEqual(@as(f64, 0.0), awsp.computeTensorErrorsF32(out_orig_sel[0 .. 25 * d_model], out_pert[0 .. 25 * d_model]).max_abs_err);
+
+    // Part B: Exact unequal-size merge (3 + 5 = 8) & Cauchy-Schwarz interval verification!
+    const hd_m: usize = 16;
+    const k_m = try allocator.alloc(f32, 64 * hd_m);
+    defer allocator.free(k_m);
+    const v_m = try allocator.alloc(f32, 64 * hd_m);
+    defer allocator.free(v_m);
+    for (k_m) |*val| val.* = rng.nextNormal(0.6);
+    for (v_m) |*val| val.* = rng.nextNormal(0.6);
+
+    var s_a = try hier_attn.AttnChunkSummary.buildFromSpan(allocator, k_m, v_m, hd_m, 0, 3, 16);
+    defer s_a.deinit();
+    var s_b = try hier_attn.AttnChunkSummary.buildFromSpan(allocator, k_m, v_m, hd_m, 3, 8, 16);
+    defer s_b.deinit();
+    var s_merged = try hier_attn.AttnChunkSummary.mergeChildren(allocator, &s_a, &s_b, 16);
+    defer s_merged.deinit();
+    var s_direct = try hier_attn.AttnChunkSummary.buildFromSpan(allocator, k_m, v_m, hd_m, 0, 8, 16);
+    defer s_direct.deinit();
+
+    try testing.expect(awsp.computeTensorErrorsF64(s_direct.mu_k, s_merged.mu_k).max_abs_err <= 1e-12);
+    try testing.expect(awsp.computeTensorErrorsF64(s_direct.mu_v, s_merged.mu_v).max_abs_err <= 1e-12);
+
+    const sk_dir = try allocator.alloc(f64, hd_m * hd_m);
+    defer allocator.free(sk_dir);
+    const svk_dir = try allocator.alloc(f64, hd_m * hd_m);
+    defer allocator.free(svk_dir);
+    const sk_mrg = try allocator.alloc(f64, hd_m * hd_m);
+    defer allocator.free(sk_mrg);
+    const svk_mrg = try allocator.alloc(f64, hd_m * hd_m);
+    defer allocator.free(svk_mrg);
+    s_direct.materializeDenseCov(sk_dir, svk_dir);
+    s_merged.materializeDenseCov(sk_mrg, svk_mrg);
+    try testing.expect(awsp.computeTensorErrorsF64(sk_dir, sk_mrg).max_abs_err <= 1e-12);
+    try testing.expect(awsp.computeTensorErrorsF64(svk_dir, svk_mrg).max_abs_err <= 1e-12);
+
+    // Cauchy-Schwarz score & partition bounds must hold strictly for every key in the chunk!
+    var q_probe: [hd_m]f32 = undefined;
+    for (&q_probe) |*qv| qv.* = rng.nextNormal(0.8);
+    const bounds = s_direct.scoreBounds(&q_probe);
+    const inv_sd = 1.0 / @sqrt(@as(f64, @floatFromInt(hd_m)));
+    var exact_z: f64 = 0.0;
+    for (0..8) |t| {
+        var dot: f64 = 0.0;
+        for (0..hd_m) |d| dot += @as(f64, q_probe[d]) * @as(f64, k_m[t * hd_m + d]);
+        const sc = dot * inv_sd;
+        try testing.expect(sc >= bounds.lower_score - 1e-12);
+        try testing.expect(sc <= bounds.upper_score + 1e-12);
+        exact_z += @exp(sc);
+    }
+    const log_z_exact = @log(exact_z);
+    try testing.expect(log_z_exact >= bounds.log_z_lower - 1e-12);
+    try testing.expect(log_z_exact <= bounds.log_z_upper + 1e-12);
+
+    // Part C: Peaked-needle selective-refinement ablation + memory accounting
+    // Plant a strong needle at position 18 inside chunk 4 (`[16..20)`)!
+    for (0..hd_m) |d| {
+        k_m[18 * hd_m + d] = q_probe[d] * 3.0;
+        v_m[18 * hd_m + d] = 5.0;
+    }
+    var sums: [16]hier_attn.AttnChunkSummary = undefined;
+    for (0..16) |ci| {
+        sums[ci] = try hier_attn.AttnChunkSummary.buildFromSpan(allocator, k_m, v_m, hd_m, ci * 4, (ci + 1) * 4, 3);
+    }
+    defer for (&sums) |*s| s.deinit();
+
+    var o_ref: [hd_m]f64 = undefined;
+    var o_mean: [hd_m]f64 = undefined;
+    var o_mom: [hd_m]f64 = undefined;
+    var o_sel: [hd_m]f64 = undefined;
+    hier_attn.evalNativeAttentionHead(&q_probe, k_m, v_m, hd_m, 63, &o_ref);
+    _ = try hier_attn.evalHierAttentionHead(allocator, &q_probe, k_m, v_m, &sums, hd_m, 63, .{ .mode = .mean_only, .chunk_size = 4, .local_window = 8 }, &o_mean);
+    _ = try hier_attn.evalHierAttentionHead(allocator, &q_probe, k_m, v_m, &sums, hd_m, 63, .{ .mode = .moment_approx, .chunk_size = 4, .local_window = 8 }, &o_mom);
+    const sel_stats = try hier_attn.evalHierAttentionHead(allocator, &q_probe, k_m, v_m, &sums, hd_m, 63, .{ .mode = .selective_refine_moment, .chunk_size = 4, .local_window = 8, .refine_top_k = 2 }, &o_sel);
+
+    try testing.expectEqual(@as(usize, 64), sel_stats.covered_tokens);
+    const err_mean = awsp.computeTensorErrorsF64(&o_ref, &o_mean).rel_l2_err;
+    const err_sel = awsp.computeTensorErrorsF64(&o_ref, &o_sel).rel_l2_err;
+    try testing.expect(err_sel < err_mean);
+    try testing.expect(err_sel < 0.05);
+
+    // Explicit memory accounting includes backing store when exact refinement is enabled!
+    const bud_exact = hier_attn.HierAttnMemoryBudget.compute(4096, 4, 256, 16, 2, true, 2, 2);
+    const bud_coarse = hier_attn.HierAttnMemoryBudget.compute(4096, 4, 256, 16, 2, false, 2, 2);
+    try testing.expectEqual(bud_exact.vanilla_kv_bytes, bud_exact.retained_fine_kv_bytes);
+    try testing.expect(bud_exact.total_hier_bytes > bud_exact.vanilla_kv_bytes);
+    try testing.expect(bud_coarse.total_hier_bytes < bud_coarse.vanilla_kv_bytes);
+}
+
+// ============================================================================
+// GATE G4: Workstream C — Operator-Preserving WSP Compiler Primitives
+// ============================================================================
+
+test "AWSP-G4: Linear projection kernel-inclusion test, forward-only local linearization, validated ridge fallback, undo-weighted SVD, & w_down residual fit" {
+    const allocator = testing.allocator;
+    var rng = reference.DeterministicRng.init(2026_404);
+
+    // 1. Exact kernel-inclusion test `ker(C) subseteq ker(C F)` vs non-commuting F
+    const m_c: usize = 3;
+    const n_fine: usize = 6;
+    // Block-averaging chunker C: averages pairs (0,1), (2,3), (4,5)
+    var c_mat: [m_c * n_fine]f64 = @splat(0.0);
+    c_mat[0 * n_fine + 0] = 0.5;
+    c_mat[0 * n_fine + 1] = 0.5;
+    c_mat[1 * n_fine + 2] = 0.5;
+    c_mat[1 * n_fine + 3] = 0.5;
+    c_mat[2 * n_fine + 4] = 0.5;
+    c_mat[2 * n_fine + 5] = 0.5;
+
+    // F_comm preserves pair averages (exact block-constant columns)
+    var f_comm: [n_fine * n_fine]f64 = @splat(0.0);
+    for (0..m_c) |bi| {
+        for (0..m_c) |bj| {
+            const val: f64 = @floatCast(rng.nextNormal(0.5));
+            f_comm[(2 * bi + 0) * n_fine + (2 * bj + 0)] = val;
+            f_comm[(2 * bi + 0) * n_fine + (2 * bj + 1)] = val;
+            f_comm[(2 * bi + 1) * n_fine + (2 * bj + 0)] = val;
+            f_comm[(2 * bi + 1) * n_fine + (2 * bj + 1)] = val;
+        }
+    }
+    var proj_exact = try awsp.projectLinearOperatorExact(allocator, &c_mat, &f_comm, m_c, n_fine, 1e-12);
+    defer proj_exact.deinit();
+    try testing.expect(proj_exact.kernel_leakage_rel <= 1e-10);
+
+    // F_noncomm mixes intra-pair differences into averages -> non-zero irreducible kernel leakage!
+    var f_noncomm: [n_fine * n_fine]f64 = undefined;
+    for (&f_noncomm) |*v| v.* = @floatCast(rng.nextNormal(0.6));
+    var proj_lossy = try awsp.projectLinearOperatorExact(allocator, &c_mat, &f_noncomm, m_c, n_fine, 1e-12);
+    defer proj_lossy.deinit();
+    try testing.expect(proj_lossy.kernel_leakage_rel > 0.1);
+
+    // 2. Forward-only local linearization `J_c ≈ C J_F(x_0) C^+` on nonlinear F(x) = tanh(W x)
+    const NonlinearCtx = struct {
+        w: []const f64,
+        n: usize,
+        fn eval(ctx: @This(), x: []const f64, y: []f64) void {
+            for (0..ctx.n) |i| {
+                var acc: f64 = 0.0;
+                for (0..ctx.n) |j| acc += ctx.w[i * ctx.n + j] * x[j];
+                y[i] = std.math.tanh(acc);
+            }
+        }
+    };
+    const x0 = [_]f64{ 0.2, -0.3, 0.5, -0.1, 0.4, -0.2 };
+    var j_c_fd: [m_c * m_c]f64 = undefined;
+    var base_out: [m_c]f64 = undefined;
+    try awsp.computeLocalLinearizationForwardOnly(
+        allocator,
+        NonlinearCtx{ .w = &f_noncomm, .n = n_fine },
+        NonlinearCtx.eval,
+        &x0,
+        &c_mat,
+        proj_lossy.c_pinv,
+        m_c,
+        n_fine,
+        1e-6,
+        &j_c_fd,
+        &base_out,
+    );
+    // Analytical Jacobian: J_F(x_0)[i, j] = (1 - tanh(w_i . x0)^2) * W[i, j]
+    var j_f_exact: [n_fine * n_fine]f64 = undefined;
+    for (0..n_fine) |i| {
+        var acc: f64 = 0.0;
+        for (0..n_fine) |j| acc += f_noncomm[i * n_fine + j] * x0[j];
+        const th = std.math.tanh(acc);
+        const dth = 1.0 - th * th;
+        for (0..n_fine) |j| j_f_exact[i * n_fine + j] = dth * f_noncomm[i * n_fine + j];
+    }
+    var j_proj_exact = try awsp.projectLinearOperatorExact(allocator, &c_mat, &j_f_exact, m_c, n_fine, 1e-12);
+    defer j_proj_exact.deinit();
+    try testing.expect(awsp.computeTensorErrorsF64(j_proj_exact.f_c, &j_c_fd).max_abs_err <= 1e-7);
+
+    // 3. Validated Prior-Centered Ridge fallback when training targets are pure noise vs signal!
+    const n_tr: usize = 24;
+    const n_va: usize = 12;
+    const p_dim: usize = 8;
+    const q_dim: usize = 4;
+    const x_tr = try allocator.alloc(f32, n_tr * p_dim);
+    defer allocator.free(x_tr);
+    const x_va = try allocator.alloc(f32, n_va * p_dim);
+    defer allocator.free(x_va);
+    const y_tr_noise = try allocator.alloc(f32, n_tr * q_dim);
+    defer allocator.free(y_tr_noise);
+    const y_va_noise = try allocator.alloc(f32, n_va * q_dim);
+    defer allocator.free(y_va_noise);
+    for (x_tr) |*v| v.* = rng.nextNormal(1.0);
+    for (x_va) |*v| v.* = rng.nextNormal(1.0);
+    for (y_tr_noise) |*v| v.* = rng.nextNormal(1.0);
+    for (y_va_noise) |*v| v.* = rng.nextNormal(1.0);
+
+    const w_out = try allocator.alloc(f32, q_dim * p_dim);
+    defer allocator.free(w_out);
+    const b_out = try allocator.alloc(f32, q_dim);
+    defer allocator.free(b_out);
+    const lambdas = [_]f64{ 1e-4, 1e-2, 1e-1, 1.0, 10.0 };
+    const rep_noise = try awsp.selectLambdaAndFitPriorCenteredRidge(allocator, x_tr, y_tr_noise, x_va, y_va_noise, null, null, null, n_tr, n_va, p_dim, q_dim, &lambdas, w_out, b_out);
+    // Pure zero-mean independent noise -> keeping zero prior should achieve <= or near best val MSE!
+    try testing.expect(rep_noise.best_val_mse <= rep_noise.prior_val_mse + 1e-9);
+
+    // 4. Exact undo-weighted SVD beats unweighted on high-weight tokens
+    const v_sz: usize = 64;
+    const d_emb: usize = 16;
+    const r_emb: usize = 4;
+    const emb = try allocator.alloc(f32, v_sz * d_emb);
+    defer allocator.free(emb);
+    const row_w = try allocator.alloc(f32, v_sz);
+    defer allocator.free(row_w);
+    const unif_w = try allocator.alloc(f32, v_sz);
+    defer allocator.free(unif_w);
+    for (0..v_sz) |i| {
+        unif_w[i] = 1.0;
+        if (i < 8) {
+            row_w[i] = 100.0;
+            for (0..d_emb) |j| emb[i * d_emb + j] = if (j < 4) rng.nextNormal(1.0) else rng.nextNormal(0.02);
+        } else {
+            row_w[i] = 0.01;
+            for (0..d_emb) |j| emb[i * d_emb + j] = if (j >= 4) rng.nextNormal(1.0) else rng.nextNormal(0.02);
+        }
+    }
+    const enc_w = try allocator.alloc(f32, v_sz * r_emb);
+    defer allocator.free(enc_w);
+    const enc_u = try allocator.alloc(f32, v_sz * r_emb);
+    defer allocator.free(enc_u);
+    var res_w = try awsp.fitWeightedEmbeddingSvdExactUndo(allocator, emb, row_w, 0.01, v_sz, d_emb, r_emb, enc_w, 16, 42);
+    defer res_w.deinit();
+    var res_u = try awsp.fitWeightedEmbeddingSvdExactUndo(allocator, emb, unif_w, 0.01, v_sz, d_emb, r_emb, enc_u, 16, 42);
+    defer res_u.deinit();
+    // Weighted SVD captures the high-weight subspace near the irreducible noise floor (~0.057)
+    // and beats unweighted SVD by >10x on weighted reconstruction error!
+    try testing.expect(res_w.weighted_rel_err < 0.08);
+    // Evaluate unweighted SVD's basis on the same weighted objective to confirm strict superiority
+    var uw_on_w_err_sq: f64 = 0.0;
+    var w_norm_sq: f64 = 0.0;
+    for (0..v_sz) |i| {
+        const wv: f64 = row_w[i];
+        for (0..d_emb) |j| {
+            const e_ij: f64 = emb[i * d_emb + j];
+            w_norm_sq += wv * e_ij * e_ij;
+            var rec: f64 = 0.0;
+            for (0..r_emb) |r| rec += @as(f64, enc_u[i * r_emb + r]) * @as(f64, res_u.v_basis[r * d_emb + j]);
+            const d_ij = e_ij - rec;
+            uw_on_w_err_sq += wv * d_ij * d_ij;
+        }
+    }
+    const uw_weighted_err = @sqrt(uw_on_w_err_sq) / @sqrt(w_norm_sq);
+    try testing.expect(res_w.weighted_rel_err < uw_weighted_err * 0.15);
+
+    // 5. Operator-preserving closed-form `w_down` residual fit reduces held-out commutation error
+    const d_ff: usize = 12;
+    const d_m: usize = 8;
+    const phi_tr = try allocator.alloc(f32, n_tr * d_ff);
+    defer allocator.free(phi_tr);
+    const phi_va = try allocator.alloc(f32, n_va * d_ff);
+    defer allocator.free(phi_va);
+    const h_pre_tr = try allocator.alloc(f32, n_tr * d_m);
+    defer allocator.free(h_pre_tr);
+    const h_pre_va = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(h_pre_va);
+    const w_true = try allocator.alloc(f32, d_m * d_ff);
+    defer allocator.free(w_true);
+    const w_prior = try allocator.alloc(f32, d_m * d_ff);
+    defer allocator.free(w_prior);
+    for (phi_tr) |*v| v.* = rng.nextNormal(0.8);
+    for (phi_va) |*v| v.* = rng.nextNormal(0.8);
+    for (h_pre_tr) |*v| v.* = rng.nextNormal(0.5);
+    for (h_pre_va) |*v| v.* = rng.nextNormal(0.5);
+    for (w_true, w_prior) |*wt, *wp| {
+        wt.* = rng.nextNormal(0.3);
+        wp.* = wt.* + rng.nextNormal(0.2); // perturbed copied prior
+    }
+    const y_src_tr = try allocator.alloc(f32, n_tr * d_m);
+    defer allocator.free(y_src_tr);
+    const y_src_va = try allocator.alloc(f32, n_va * d_m);
+    defer allocator.free(y_src_va);
+    photon.ops.linear(phi_tr, w_true, null, n_tr, d_ff, d_m, y_src_tr);
+    for (0..n_tr * d_m) |i| y_src_tr[i] += h_pre_tr[i];
+    photon.ops.linear(phi_va, w_true, null, n_va, d_ff, d_m, y_src_va);
+    for (0..n_va * d_m) |i| y_src_va[i] += h_pre_va[i];
+
+    const res_fit = try awsp.fitStackOutputResidualClosedForm(allocator, phi_tr, h_pre_tr, y_src_tr, phi_va, h_pre_va, y_src_va, w_prior, n_tr, n_va, d_ff, d_m, &lambdas);
+    try testing.expect(!res_fit.ridge_report.kept_prior);
+    try testing.expect(res_fit.comm_err_after_val < res_fit.comm_err_before_val * 0.2);
+}
+
+// ============================================================================
+// GATES G5, G6, G7: HierGen Non-Leakage, Closed-Form RecGen Compiler, & RFRT
+// ============================================================================
+
+test "AWSP-G5-G6-G7: Genuine HierGen causality, closed-form RecGen bottleneck compilation, zero lower-enc calls, & RFRT round-trip" {
+    const allocator = testing.allocator;
+    var rng = reference.DeterministicRng.init(2026_567);
+
+    const mask2 = photon.PhotonConfig.periodicGdnMask(2, 2); // [GDN, Full]
+    const pcfg = try photon.PhotonConfig.initLevels(&.{ 2, 2 }, &.{ 2, 2 }, .{
+        .vocab_size = 32,
+        .d_0_enc = 8,
+        .d_model = 16,
+        .d_ff = 32,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 8,
+        .enc_layers = &.{ 2, 2 },
+        .dec_layers = &.{ 2, 2 },
+        .local_swa_window = 8,
+        .sparse_recall_top_k = 2,
+        .lightning_indexer_dim = 8,
+        .lightning_indexer_heads = 2,
+        .has_qk_norm = true,
+        .has_attn_output_gate = true,
+        .partial_rotary_factor = 0.5,
+        .has_gdn_layers = true,
+        .enc_gdn_mask = &.{ mask2, mask2 },
+        .dec_gdn_mask = &.{ mask2, mask2 },
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 4,
+        .linear_value_head_dim = 4,
+        .linear_conv_kernel_dim = 4,
+    });
+
+    var pw = try photon.PhotonWeights.allocZeroed(allocator, pcfg);
+    defer pw.deinit();
+    pw.is_synthetic_fixture = true;
+
+    for (try pw.enc_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.25);
+    for (try pw.dec_embed.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.25);
+    for (try pw.lm_head.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.2);
+    if (pw.start_latent) |*sl| {
+        for (try sl.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.2);
+    }
+    for (try pw.indexer_w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    for (try pw.indexer_w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+    @memset(try pw.indexer_w_head.asSliceMut(f32), 0.5);
+
+    for (pw.levels) |*lv| {
+        switch (lv.chunker) {
+            .concat => {},
+            .rmsnorm_linear => |*cw| {
+                @memset(try cw.norm_weight.asSliceMut(f32), 1.0);
+                for (try cw.proj_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+                for (try cw.proj_bias.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.05);
+            },
+            else => {},
+        }
+        for (try lv.converter.weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.15);
+        for (try lv.converter.bias.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.05);
+        for ([_]*photon.TransformerStackWeights{ &lv.encoder, &lv.decoder }) |st| {
+            @memset(try st.final_norm.asSliceMut(f32), 1.0);
+            for (st.layers) |*layer| {
+                @memset(try layer.attn_norm.asSliceMut(f32), 1.0);
+                @memset(try layer.ffn_norm.asSliceMut(f32), 1.0);
+                for (try layer.w_gate.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                for (try layer.w_up.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                for (try layer.w_down.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                if (layer.layer_kind == .linear_attention) {
+                    const g = &layer.gdn.?;
+                    for (try g.in_proj_qkv.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try g.in_proj_z.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try g.in_proj_b.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try g.in_proj_a.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try g.conv1d_weight.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.2);
+                    for (try g.a_log.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.2);
+                    for (try g.dt_bias.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.1);
+                    @memset(try g.norm_weight.asSliceMut(f32), 1.0);
+                    for (try g.out_proj.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                } else {
+                    for (try layer.w_q.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try layer.w_k.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try layer.w_v.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    for (try layer.w_o.asSliceMut(f32)) |*v| v.* = rng.nextNormal(0.12);
+                    @memset(try layer.q_norm.?.asSliceMut(f32), 1.0);
+                    @memset(try layer.k_norm.?.asSliceMut(f32), 1.0);
+                }
+            }
+        }
+    }
+
+    // G5: Strict HierGen future-token non-leakage check (perturbing token 11 leaves 0..10 bit-identical!)
+    const w_a = [_]u32{ 1, 5, 11, 3, 7, 19, 2, 13, 4, 21, 9, 15, 6, 27, 8, 30 };
+    var w_b = w_a;
+    w_b[11] = 29;
+    var f_a = try photon.forward.forward(allocator, &pw, &w_a, .{});
+    defer f_a.deinit();
+    var f_b = try photon.forward.forward(allocator, &pw, &w_b, .{});
+    defer f_b.deinit();
+    try testing.expectEqual(
+        @as(f64, 0.0),
+        awsp.computeTensorErrorsF32(
+            (try f_a.logits.asSliceConst(f32))[0 .. 11 * pcfg.vocab_size],
+            (try f_b.logits.asSliceConst(f32))[0 .. 11 * pcfg.vocab_size],
+        ).max_abs_err,
+    );
+
+    // G6: Closed-form RecGen top-chunker bottleneck compilation on disjoint train/val splits!
+    var tr_buf: [8][24]u32 = undefined;
+    var tr_slices: [8][]const u32 = undefined;
+    for (0..8) |wi| {
+        for (0..24) |t| tr_buf[wi][t] = @intCast((wi * 7 + t * 5 + 3) % pcfg.vocab_size);
+        tr_slices[wi] = &tr_buf[wi];
+    }
+    var va_buf: [3][24]u32 = undefined;
+    var va_slices: [3][]const u32 = undefined;
+    for (0..3) |wi| {
+        for (0..24) |t| va_buf[wi][t] = @intCast((wi * 11 + t * 13 + 17) % pcfg.vocab_size);
+        va_slices[wi] = &va_buf[wi];
+    }
+
+    const lambdas = [_]f64{ 1e-3, 1e-2, 1e-1, 1.0, 10.0 };
+    const rec_rep = try awsp.compileRecGenTopChunkerClosedForm(allocator, &pw, &tr_slices, &va_slices, &lambdas);
+    try testing.expect(!rec_rep.ridge_report.kept_prior);
+    try testing.expect(rec_rep.e_rec_val_after < rec_rep.e_rec_val_before);
+
+    // Verify genuine RecGen executes ZERO lower-encoder decode invocations!
+    var rec_sess = try generation.GenerationSession.init(allocator, &pw, .{
+        .mode = .rec_gen,
+        .max_context_tokens = 64,
+        .sampling = .{ .temperature = 0.0 },
+    });
+    defer rec_sess.deinit();
+    try generation.prefill.prefill(&rec_sess, &w_a);
+    _ = rec_sess.releaseLowerEncoders();
+    var gen_res = try generation.hiergen.generate(allocator, &rec_sess, .{ .max_new_tokens = 12 });
+    defer gen_res.deinit();
+    try testing.expectEqual(@as(usize, 12), gen_res.tokens.len);
+    try testing.expectEqual(@as(u64, 0), rec_sess.counters.enc_decode_invocations[0]);
+    try testing.expect(rec_sess.counters.recgen_bottleneck_updates >= 3);
+
+    // Measure forced-prefix rollout drift HierGen vs RecGen
+    const drift = try generation.recgen.measureRolloutDrift(allocator, &pw, &w_a, .hier_gen, .rec_gen, 12, .{ .temperature = 0.0 });
+    try testing.expect(std.math.isFinite(drift.mean_kl_divergence));
+
+    // G7: RFRT v1 FP32 round-trip bit-exactness after analytical compilation
+    const rfrt_bytes = try generation.weights_io.saveWeightsToBytes(allocator, &pw, .{
+        .provenance_seed = 2026_567,
+        .quantize_hint8 = false,
+    });
+    defer allocator.free(rfrt_bytes);
+    var loaded = try generation.weights_io.loadWeightsFromBytes(allocator, rfrt_bytes);
+    defer loaded.deinit();
+    var f_orig = try photon.forward.forward(allocator, &pw, &w_a, .{});
+    defer f_orig.deinit();
+    var f_load = try photon.forward.forward(allocator, &loaded.weights, &w_a, .{});
+    defer f_load.deinit();
+    try testing.expectEqualSlices(f32, try f_orig.logits.asSliceConst(f32), try f_load.logits.asSliceConst(f32));
+}

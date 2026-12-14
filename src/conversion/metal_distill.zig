@@ -10812,7 +10812,7 @@ pub const MetalDistillEngine = struct {
     pub fn collectBatchAdapterInputs(
         self: *MetalDistillEngine,
         batch_tokens: []const []const u32,
-        stage: enum { enc1_chunk2_in, enc_top_out, conv1_in },
+        stage: enum { enc1_chunk2_in, enc_top_out, conv1_in, recgen_l1_pair },
         out_rows: []f32,
         out_start_latent_sum: ?[]f64,
         out_start_latent_count: ?*usize,
@@ -11163,11 +11163,47 @@ pub const MetalDistillEngine = struct {
             }
         }
 
+        if (stage == .recgen_l1_pair) {
+            const q_1 = q_counts[1];
+            const half = batch_size * q_1 * d_model;
+            @memcpy(out_rows[0..half], enc_states[0].data[0..half]);
+            for (0..batch_size) |b| {
+                const src = dec2_recs.data[b * n_child * d_model ..][0 .. q_1 * d_model];
+                @memcpy(out_rows[half + b * q_1 * d_model ..][0 .. q_1 * d_model], src);
+            }
+            return;
+        }
+
         // Copy `dec2_recs[b, 1..n_child-1]` (all chunks with prior causal history!)
         const rows_per_seq = n_child - 1;
         for (0..batch_size) |b| {
             const src = dec2_recs.data[(b * n_child + 1) * d_model ..][0 .. rows_per_seq * d_model];
             @memcpy(out_rows[b * rows_per_seq * d_model ..][0 .. rows_per_seq * d_model], src);
+        }
+    }
+
+    /// Updates the top-level (`num_levels - 1`) chunker projection weight & bias in both FP32 and BF16 GPU views.
+    pub fn updateTopChunkerWeights(
+        self: *MetalDistillEngine,
+        proj_weight: []const f32,
+        proj_bias: []const f32,
+    ) Error!void {
+        const top_lvl = self.config.num_levels - 1;
+        const lb_lvl_opt = if (self.params.w_bf16) |*wb| &wb.levels[top_lvl] else null;
+        switch (self.params.w.levels[top_lvl].chunker) {
+            .rmsnorm_linear => |cw| {
+                try copyHostF32ToViews(proj_weight, cw.proj_weight, if (lb_lvl_opt) |lb| lb.chunker_proj_weight else null);
+                try copyHostF32ToViews(proj_bias, cw.proj_bias, null);
+            },
+            .pos_linear => |cw| {
+                try copyHostF32ToViews(proj_weight, cw.proj_weight, if (lb_lvl_opt) |lb| lb.chunker_proj_weight else null);
+                try copyHostF32ToViews(proj_bias, cw.proj_bias, null);
+            },
+            .linear => |cw| {
+                try copyHostF32ToViews(proj_weight, cw.proj_weight, if (lb_lvl_opt) |lb| lb.chunker_proj_weight else null);
+                try copyHostF32ToViews(proj_bias, cw.proj_bias, null);
+            },
+            .concat => return error.UnsupportedOperation,
         }
     }
 

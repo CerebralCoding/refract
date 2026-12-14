@@ -4,6 +4,10 @@ pub const calibrate = @import("calibrate.zig");
 pub const metal_distill = @import("metal_distill.zig");
 pub const wsp = @import("wsp.zig");
 pub const lora = @import("lora.zig");
+pub const gdn_lift = @import("gdn_lift.zig");
+pub const hier_attn = @import("hier_attn.zig");
+pub const analytical_wsp = @import("analytical_wsp.zig");
+pub const analytical_pipeline = @import("analytical_pipeline.zig");
 
 pub const TeacherError = teacher.TeacherError;
 pub const TeacherConfig = teacher.TeacherConfig;

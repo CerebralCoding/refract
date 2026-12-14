@@ -141,6 +141,13 @@ const CliOptions = struct {
     streaming_27b: bool = false,
     grad_checkpoint: bool = true,
     detach_recall_kv: bool = true,
+    // Experimental strictly gradient-free analytical WSP pipeline (`exp/wsp`, does not alter `--wsp-init`)
+    analytical_wsp: bool = false,
+    chunk_sizes: [2]usize = .{ 4, 4 },
+    run_gates: conversion.analytical_pipeline.GateSelection = .all,
+    compile_recgen: bool = false,
+    export_rfrt_path: ?[]const u8 = null,
+    ledger_out_path: ?[]const u8 = null,
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -555,6 +562,29 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.detach_recall_kv = true;
         } else if (std.mem.eql(u8, arg, "--no-detach-recall-kv")) {
             opts.detach_recall_kv = false;
+        } else if (std.mem.eql(u8, arg, "--analytical-wsp")) {
+            opts.analytical_wsp = true;
+        } else if (std.mem.eql(u8, arg, "--chunk-sizes")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            const comma = std.mem.indexOfScalar(u8, args[i], ',') orelse return error.InvalidArguments;
+            opts.chunk_sizes[0] = try std.fmt.parseInt(usize, args[i][0..comma], 10);
+            opts.chunk_sizes[1] = try std.fmt.parseInt(usize, args[i][comma + 1 ..], 10);
+            if (opts.chunk_sizes[0] == 0 or opts.chunk_sizes[1] == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--run-gates")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.run_gates = conversion.analytical_pipeline.GateSelection.parse(args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--compile-recgen")) {
+            opts.compile_recgen = true;
+        } else if (std.mem.eql(u8, arg, "--export-rfrt")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.export_rfrt_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--ledger-out")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.ledger_out_path = args[i];
         } else {
             return error.InvalidArguments;
         }
@@ -1195,6 +1225,39 @@ pub fn main(init: std.process.Init) !void {
             formatSec(nowNs() -| t0),
         });
         try out.flush();
+        return;
+    }
+
+    // Experimental strictly gradient-free analytical PHOTON compiler & gate benchmark (`exp/wsp`)
+    if (opts.analytical_wsp) {
+        try conversion.analytical_pipeline.runAnalyticalWspPipeline(gpa, io, .{
+            .hf_dir = opts.hf_dir,
+            .corpus_dir = opts.corpus_dir,
+            .chunk_sizes = opts.chunk_sizes,
+            .layer_map = opts.layer_map,
+            .enc1_layers = opts.enc1_layers,
+            .enc2_layers = opts.enc2_layers,
+            .dec2_layers = opts.dec2_layers,
+            .dec1_layers = opts.dec1_layers,
+            .swa_window = opts.swa_window,
+            .sparse_recall_k = opts.sparse_recall_k,
+            .indexer_dim = opts.indexer_dim,
+            .indexer_heads = opts.indexer_heads,
+            .stride_rope = opts.stride_rope,
+            .l1_chunker = opts.l1_chunker,
+            .bos_sink_conv1 = opts.bos_sink_conv1,
+            .lambda_rel = opts.ridge_lambda,
+            .cal_tokens = opts.wsp_cal_tokens,
+            .seq_len = opts.seq_len,
+            .eval_windows = @min(opts.eval_windows_cap, 8),
+            .seed = opts.seed,
+            .run_gates = opts.run_gates,
+            .compile_recgen = opts.compile_recgen,
+            .export_rfrt_path = opts.export_rfrt_path,
+            .ledger_out_path = opts.ledger_out_path,
+            .gen_tokens = opts.gen_tokens,
+            .prompt = opts.prompt,
+        }, out);
         return;
     }
 
