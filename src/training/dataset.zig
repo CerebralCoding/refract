@@ -1,0 +1,494 @@
+const std = @import("std");
+const Io = std.Io;
+const model = @import("../model/mod.zig");
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const RFDS_MAGIC: [4]u8 = .{ 'R', 'F', 'D', 'S' };
+pub const RFDS_VERSION: u32 = 1;
+pub const RFDS_HEADER_SIZE: usize = 64;
+const IO_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+pub const DatasetError = error{
+    InvalidMagic,
+    UnsupportedVersion,
+    CorruptShard,
+    ChecksumMismatch,
+    VocabMismatch,
+    EmptyDataset,
+    MmapFailed,
+    TokenOutOfRange,
+    InsufficientTokens,
+};
+
+pub const ShardHeader = struct {
+    version: u32,
+    vocab_size: u32,
+    eos_token_id: u32,
+    token_count: u64,
+    sha256: [32]u8,
+};
+
+fn writeU32Le(dst: []u8, val: u32) void {
+    std.mem.writeInt(u32, dst[0..4], val, .little);
+}
+
+fn writeU64Le(dst: []u8, val: u64) void {
+    std.mem.writeInt(u64, dst[0..8], val, .little);
+}
+
+fn readU32Le(src: []const u8) u32 {
+    return std.mem.readInt(u32, src[0..4], .little);
+}
+
+fn readU64Le(src: []const u8) u64 {
+    return std.mem.readInt(u64, src[0..8], .little);
+}
+
+fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Computes SHA-256 over the first 32 header bytes concatenated with the raw little-endian `u32` token payload.
+pub fn computeShardSha256(header_prefix: *const [32]u8, payload_bytes: []const u8) [32]u8 {
+    var hasher = Sha256.init(.{});
+    hasher.update(header_prefix);
+    hasher.update(payload_bytes);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+/// Atomically writes a validated `RFDS` v1 binary token shard (`.rftd`) to `out_path`.
+/// Uses a sibling `.tmp` file + rename so crashes never leave a truncated shard.
+pub fn writeTokenShardFile(
+    allocator: std.mem.Allocator,
+    io: Io,
+    out_path: []const u8,
+    tokens: []const u32,
+    vocab_size: u32,
+    eos_token_id: u32,
+) !ShardHeader {
+    if (tokens.len == 0) return error.EmptyDataset;
+    if (vocab_size > 0) {
+        for (tokens) |t| {
+            if (t >= vocab_size) return error.TokenOutOfRange;
+        }
+    }
+
+    const payload_bytes: []const u8 = std.mem.sliceAsBytes(tokens);
+
+    var header: [RFDS_HEADER_SIZE]u8 = @splat(0);
+    @memcpy(header[0..4], &RFDS_MAGIC);
+    writeU32Le(header[4..8], RFDS_VERSION);
+    writeU32Le(header[8..12], vocab_size);
+    writeU32Le(header[12..16], eos_token_id);
+    writeU64Le(header[16..24], @intCast(tokens.len));
+    writeU64Le(header[24..32], 0);
+    const digest = computeShardSha256(header[0..32], payload_bytes);
+    @memcpy(header[32..64], &digest);
+
+    if (std.fs.path.dirname(out_path)) |parent| {
+        if (parent.len > 0) {
+            try Io.Dir.cwd().createDirPath(io, parent);
+        }
+    }
+
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{out_path});
+    defer allocator.free(tmp_path);
+
+    {
+        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        errdefer {
+            file.close(io);
+            Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        }
+        var offset: u64 = 0;
+        try file.writePositionalAll(io, &header, offset);
+        offset += header.len;
+
+        var sent: usize = 0;
+        while (sent < payload_bytes.len) {
+            const chunk_len: usize = @min(payload_bytes.len - sent, IO_CHUNK_BYTES);
+            try file.writePositionalAll(io, payload_bytes[sent .. sent + chunk_len], offset);
+            sent += chunk_len;
+            offset += @intCast(chunk_len);
+        }
+        try file.sync(io);
+        file.close(io);
+    }
+
+    try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), out_path, io);
+
+    return .{
+        .version = RFDS_VERSION,
+        .vocab_size = vocab_size,
+        .eos_token_id = eos_token_id,
+        .token_count = @intCast(tokens.len),
+        .sha256 = digest,
+    };
+}
+
+const MappedShard = struct {
+    mapping: []align(std.heap.page_size_min) u8,
+    tokens: []const u32,
+    header: ?ShardHeader,
+
+    fn deinit(self: *MappedShard) void {
+        if (self.mapping.len > 0) {
+            std.posix.munmap(self.mapping);
+        }
+        self.* = undefined;
+    }
+};
+
+/// Zero-copy `mmap`-backed dataset over one or more `.rftd` (`RFDS` v1) or raw `.bin` (`u32` LE) token shards.
+pub const TokenShardDataset = struct {
+    allocator: std.mem.Allocator,
+    shards: []MappedShard,
+    total_tokens: u64,
+    vocab_size: u32,
+    eos_token_id: u32,
+
+    pub fn openPath(
+        allocator: std.mem.Allocator,
+        io: Io,
+        path: []const u8,
+        expected_vocab_size: ?u32,
+        verify_checksum: bool,
+    ) !TokenShardDataset {
+        var file_paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (file_paths.items) |p| allocator.free(p);
+            file_paths.deinit(allocator);
+        }
+
+        if (Io.Dir.cwd().openDir(io, path, .{ .iterate = true })) |opened_dir| {
+            var dir = opened_dir;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".rftd") and !std.mem.endsWith(u8, entry.name, ".bin")) continue;
+                const full = try std.fs.path.join(allocator, &.{ path, entry.name });
+                try file_paths.append(allocator, full);
+            }
+            std.mem.sort([]u8, file_paths.items, {}, struct {
+                fn cmp(_: void, a: []u8, b: []u8) bool {
+                    return strLessThan({}, a, b);
+                }
+            }.cmp);
+        } else |_| {
+            try file_paths.append(allocator, try allocator.dupe(u8, path));
+        }
+
+        if (file_paths.items.len == 0) return error.EmptyDataset;
+
+        const shards = try allocator.alloc(MappedShard, file_paths.items.len);
+        var loaded: usize = 0;
+        errdefer {
+            for (shards[0..loaded]) |*s| s.deinit();
+            allocator.free(shards);
+        }
+
+        var total_tokens: u64 = 0;
+        var resolved_vocab: u32 = expected_vocab_size orelse 0;
+        var resolved_eos: u32 = 0;
+
+        for (file_paths.items, 0..) |fp, idx| {
+            const sh = try openSingleShard(io, fp, expected_vocab_size, verify_checksum);
+            shards[idx] = sh;
+            loaded += 1;
+            total_tokens += @intCast(sh.tokens.len);
+            if (sh.header) |hdr| {
+                if (resolved_vocab == 0) {
+                    resolved_vocab = hdr.vocab_size;
+                } else if (hdr.vocab_size != 0 and hdr.vocab_size != resolved_vocab) {
+                    return error.VocabMismatch;
+                }
+                if (resolved_eos == 0) resolved_eos = hdr.eos_token_id;
+            }
+        }
+
+        if (total_tokens == 0) return error.EmptyDataset;
+
+        return .{
+            .allocator = allocator,
+            .shards = shards,
+            .total_tokens = total_tokens,
+            .vocab_size = resolved_vocab,
+            .eos_token_id = resolved_eos,
+        };
+    }
+
+    pub fn deinit(self: *TokenShardDataset) void {
+        for (self.shards) |*s| s.deinit();
+        self.allocator.free(self.shards);
+        self.* = undefined;
+    }
+
+    /// Total non-overlapping or strided windows of length `seq_len` contained wholly inside shards.
+    pub fn totalWindows(self: *const TokenShardDataset, seq_len: usize, stride: usize) u64 {
+        if (seq_len < 2 or stride == 0) return 0;
+        var count: u64 = 0;
+        for (self.shards) |*s| {
+            if (s.tokens.len >= seq_len) {
+                count += @intCast(((s.tokens.len - seq_len) / stride) + 1);
+            }
+        }
+        return count;
+    }
+
+    /// Returns a zero-copy `[]const u32` window directly inside the `mmap`'d shard for `window_idx`.
+    pub fn windowSlice(self: *const TokenShardDataset, window_idx: u64, seq_len: usize, stride: usize) DatasetError![]const u32 {
+        if (seq_len < 2 or stride == 0) return error.InsufficientTokens;
+        var rem = window_idx;
+        for (self.shards) |*s| {
+            if (s.tokens.len < seq_len) continue;
+            const n_win: u64 = @intCast(((s.tokens.len - seq_len) / stride) + 1);
+            if (rem < n_win) {
+                const start: usize = @intCast(rem * @as(u64, @intCast(stride)));
+                return s.tokens[start .. start + seq_len];
+            }
+            rem -= n_win;
+        }
+        return error.InsufficientTokens;
+    }
+
+    /// Collects up to `max_windows` contiguous zero-copy slices (useful for validation windows).
+    pub fn collectWindowSlices(
+        self: *const TokenShardDataset,
+        allocator: std.mem.Allocator,
+        seq_len: usize,
+        stride: usize,
+        max_windows: usize,
+    ) ![]const []const u32 {
+        const total = self.totalWindows(seq_len, stride);
+        if (total == 0) return error.InsufficientTokens;
+        const limit: usize = if (max_windows > 0) @min(@as(usize, @intCast(total)), max_windows) else @intCast(total);
+        const out = try allocator.alloc([]const u32, limit);
+        errdefer allocator.free(out);
+        for (0..limit) |wi| {
+            out[wi] = try self.windowSlice(@intCast(wi), seq_len, stride);
+        }
+        return out;
+    }
+};
+
+fn openSingleShard(
+    io: Io,
+    path: []const u8,
+    expected_vocab_size: ?u32,
+    verify_checksum: bool,
+) !MappedShard {
+    var file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+
+    const stat = try file.stat(io);
+    const file_size: u64 = stat.size;
+    if (file_size == 0) return error.EmptyDataset;
+
+    const map_len: usize = @intCast(file_size);
+    const raw_map = std.posix.mmap(
+        null,
+        map_len,
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        0,
+    ) catch return error.MmapFailed;
+    errdefer std.posix.munmap(raw_map);
+
+    const is_rftd = std.mem.endsWith(u8, path, ".rftd") or
+        (raw_map.len >= 4 and std.mem.eql(u8, raw_map[0..4], &RFDS_MAGIC));
+
+    if (is_rftd) {
+        if (raw_map.len < RFDS_HEADER_SIZE) return error.CorruptShard;
+        if (!std.mem.eql(u8, raw_map[0..4], &RFDS_MAGIC)) return error.InvalidMagic;
+        const version = readU32Le(raw_map[4..8]);
+        if (version != RFDS_VERSION) return error.UnsupportedVersion;
+        const vocab_size = readU32Le(raw_map[8..12]);
+        const eos_token_id = readU32Le(raw_map[12..16]);
+        const token_count = readU64Le(raw_map[16..24]);
+        const reserved = readU64Le(raw_map[24..32]);
+        if (reserved != 0 or token_count == 0) return error.CorruptShard;
+
+        const expected_payload_bytes = std.math.mul(u64, token_count, @sizeOf(u32)) catch return error.CorruptShard;
+        if (expected_payload_bytes + RFDS_HEADER_SIZE != file_size) return error.CorruptShard;
+
+        if (expected_vocab_size) |ev| {
+            if (vocab_size != 0 and vocab_size != ev) return error.VocabMismatch;
+        }
+
+        var expected_sha: [32]u8 = undefined;
+        @memcpy(&expected_sha, raw_map[32..64]);
+        const payload = raw_map[RFDS_HEADER_SIZE..];
+        if (verify_checksum) {
+            const actual_sha = computeShardSha256(raw_map[0..32], payload);
+            if (!std.mem.eql(u8, &actual_sha, &expected_sha)) return error.ChecksumMismatch;
+        }
+
+        const tok_ptr: [*]const u32 = @ptrCast(@alignCast(payload.ptr));
+        return .{
+            .mapping = raw_map,
+            .tokens = tok_ptr[0..@intCast(token_count)],
+            .header = .{
+                .version = version,
+                .vocab_size = vocab_size,
+                .eos_token_id = eos_token_id,
+                .token_count = token_count,
+                .sha256 = expected_sha,
+            },
+        };
+    }
+
+    // Raw little-endian `u32` `.bin` shard.
+    if ((raw_map.len % @sizeOf(u32)) != 0) return error.CorruptShard;
+    const token_count: usize = raw_map.len / @sizeOf(u32);
+    if (token_count == 0) return error.EmptyDataset;
+    const tok_ptr: [*]const u32 = @ptrCast(@alignCast(raw_map.ptr));
+    return .{
+        .mapping = raw_map,
+        .tokens = tok_ptr[0..token_count],
+        .header = null,
+    };
+}
+
+fn splitmix64(x_in: u64) u64 {
+    var z = x_in +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn gcdU64(a_in: u64, b_in: u64) u64 {
+    var a = a_in;
+    var b = b_in;
+    while (b != 0) {
+        const t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+/// Deterministic, bijective, O(1)-state epoch-shuffled window selector.
+/// Every window in `[0, total_windows)` is visited exactly once per epoch before repeating,
+/// and resuming from a saved `cursor: u64` continues on the exact next window without RAM tables.
+pub fn permutedWindowIndex(cursor: u64, total_windows: u64, seed: u64) u64 {
+    std.debug.assert(total_windows > 0);
+    if (total_windows == 1) return 0;
+
+    const epoch: u64 = cursor / total_windows;
+    const pos: u64 = cursor % total_windows;
+
+    const h0 = splitmix64(seed ^ ((epoch +% 1) *% 0x9e3779b97f4a7c15));
+    const offset: u64 = (h0 +% epoch) % total_windows;
+    var step: u64 = splitmix64(h0 ^ 0xd1b54a32d192ed03) % total_windows;
+    if (step == 0) step = 1;
+    while (gcdU64(step, total_windows) != 1) {
+        step += 1;
+        if (step >= total_windows) step = 1;
+    }
+
+    const mul_mod: u64 = @intCast((@as(u128, pos) * @as(u128, step) + @as(u128, offset)) % @as(u128, total_windows));
+    return mul_mod;
+}
+
+/// Tokenizes plain-text files (`.txt`, `.md`) or Hugging Face JSON rows (`{"rows":[{"row":{"text":"..."}}]}`)
+/// from a file or directory using `BpeTokenizer` and writes a packed `RFDS` v1 shard.
+pub fn packInputToTokenShard(
+    allocator: std.mem.Allocator,
+    io: Io,
+    input_path: []const u8,
+    tok: *const model.BpeTokenizer,
+    out_path: []const u8,
+    eos_token_id: u32,
+) !ShardHeader {
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
+    }
+
+    if (Io.Dir.cwd().openDir(io, input_path, .{ .iterate = true })) |opened_dir| {
+        var dir = opened_dir;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".txt") and
+                !std.mem.endsWith(u8, entry.name, ".md") and
+                !std.mem.endsWith(u8, entry.name, ".json") and
+                !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+            try paths.append(allocator, try std.fs.path.join(allocator, &.{ input_path, entry.name }));
+        }
+        std.mem.sort([]u8, paths.items, {}, struct {
+            fn cmp(_: void, a: []u8, b: []u8) bool {
+                return strLessThan({}, a, b);
+            }
+        }.cmp);
+    } else |_| {
+        try paths.append(allocator, try allocator.dupe(u8, input_path));
+    }
+
+    if (paths.items.len == 0) return error.EmptyDataset;
+
+    var all_tokens: std.ArrayList(u32) = .empty;
+    defer all_tokens.deinit(allocator);
+
+    for (paths.items) |fp| {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, fp, allocator, .unlimited);
+        defer allocator.free(raw);
+
+        if (std.mem.endsWith(u8, fp, ".json")) {
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (parsed.value.object.get("rows")) |rows_v| {
+                    if (rows_v == .array) {
+                        for (rows_v.array.items) |item| {
+                            if (item != .object) continue;
+                            const row_v = item.object.get("row") orelse continue;
+                            if (row_v != .object) continue;
+                            const txt_v = row_v.object.get("text") orelse continue;
+                            if (txt_v != .string or txt_v.string.len == 0) continue;
+                            const ids = try tok.encode(allocator, txt_v.string);
+                            defer allocator.free(ids);
+                            try all_tokens.appendSlice(allocator, ids);
+                            try all_tokens.append(allocator, eos_token_id);
+                        }
+                        continue;
+                    }
+                }
+            }
+        } else if (std.mem.endsWith(u8, fp, ".jsonl")) {
+            var line_it = std.mem.splitScalar(u8, raw, '\n');
+            while (line_it.next()) |line| {
+                const trimmed = std.mem.trim(u8, line, " \r\t");
+                if (trimmed.len == 0) continue;
+                var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch continue;
+                defer parsed.deinit();
+                if (parsed.value != .object) continue;
+                const txt_v = parsed.value.object.get("text") orelse parsed.value.object.get("content") orelse continue;
+                if (txt_v != .string or txt_v.string.len == 0) continue;
+                const ids = try tok.encode(allocator, txt_v.string);
+                defer allocator.free(ids);
+                try all_tokens.appendSlice(allocator, ids);
+                try all_tokens.append(allocator, eos_token_id);
+            }
+            continue;
+        }
+
+        if (raw.len > 0) {
+            const ids = try tok.encode(allocator, raw);
+            defer allocator.free(ids);
+            try all_tokens.appendSlice(allocator, ids);
+            try all_tokens.append(allocator, eos_token_id);
+        }
+    }
+
+    if (all_tokens.items.len == 0) return error.EmptyDataset;
+    const vocab_size: u32 = @intCast(tok.vocabSize());
+    return writeTokenShardFile(allocator, io, out_path, all_tokens.items, vocab_size, eos_token_id);
+}

@@ -1,8 +1,15 @@
 pub const autograd = @import("autograd.zig");
 pub const baseline = @import("baseline.zig");
 pub const corpus = @import("corpus.zig");
+pub const dataset = @import("dataset.zig");
 pub const trainer = @import("trainer.zig");
 pub const metal_trainer = @import("metal_trainer.zig");
+
+pub const TokenShardDataset = dataset.TokenShardDataset;
+pub const ShardHeader = dataset.ShardHeader;
+pub const writeTokenShardFile = dataset.writeTokenShardFile;
+pub const packInputToTokenShard = dataset.packInputToTokenShard;
+pub const permutedWindowIndex = dataset.permutedWindowIndex;
 
 pub const StackConfig = autograd.StackConfig;
 pub const ParamGradSlice = autograd.ParamGradSlice;

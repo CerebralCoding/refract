@@ -39,6 +39,12 @@ pub const Error = calibrate.Error || MetalError || lora.LoraError || std.Io.File
     MismatchedSequenceLength,
     UnsupportedBatchMask,
     TeacherShapeMismatch,
+    InvalidGradAccumSteps,
+    MissingIoForCheckpointing,
+    IncompatibleTrainingState,
+    CorruptTrainingState,
+    TrainingStateChecksumMismatch,
+    CheckpointIoFailed,
 };
 
 pub const TrainPrecision = enum {
@@ -9287,12 +9293,335 @@ pub const MetalDistillEngine = struct {
 };
 
 // ---------------------------------------------------------------------------
+// Resumable Training State Sidecar (`RFTS` v1) & Atomic Checkpointing
+// ---------------------------------------------------------------------------
+
+pub const RFTS_MAGIC: [4]u8 = .{ 'R', 'F', 'T', 'S' };
+pub const RFTS_VERSION: u32 = 1;
+pub const RFTS_HEADER_BYTES: usize = 128;
+pub const RFTS_TRAILER_BYTES: usize = 32;
+
+fn rftsWriteU32(dst: []u8, val: u32) void {
+    std.mem.writeInt(u32, dst[0..4], val, .little);
+}
+
+fn rftsWriteU64(dst: []u8, val: u64) void {
+    std.mem.writeInt(u64, dst[0..8], val, .little);
+}
+
+fn rftsReadU32(src: []const u8) u32 {
+    return std.mem.readInt(u32, src[0..4], .little);
+}
+
+fn rftsReadU64(src: []const u8) u64 {
+    return std.mem.readInt(u64, src[0..8], .little);
+}
+
+fn writeBytesPositionalChunked(file: std.Io.File, io: std.Io, offset: *u64, bytes: []const u8) Error!void {
+    const chunk_max: usize = 64 * 1024 * 1024;
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        const take: usize = @min(bytes.len - sent, chunk_max);
+        file.writePositionalAll(io, bytes[sent .. sent + take], offset.*) catch return error.CheckpointIoFailed;
+        sent += take;
+        offset.* += @intCast(take);
+    }
+}
+
+fn readBytesPositionalChunked(file: std.Io.File, io: std.Io, offset: *u64, dst: []u8) Error!void {
+    const chunk_max: usize = 64 * 1024 * 1024;
+    var got: usize = 0;
+    while (got < dst.len) {
+        const take: usize = @min(dst.len - got, chunk_max);
+        const n = file.readPositionalAll(io, dst[got .. got + take], offset.*) catch return error.CheckpointIoFailed;
+        if (n != take) return error.CorruptTrainingState;
+        got += take;
+        offset.* += @intCast(take);
+    }
+}
+
+fn computeTrainingLayoutHash(
+    cfg: *const PhotonConfig,
+    opt: *const MetalDiffAdamW,
+    ema_bytes: u64,
+    lora_w_bytes: u64,
+) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf8: [8]u8 = undefined;
+    var buf4: [4]u8 = undefined;
+
+    const scalars = [_]u64{
+        @intCast(cfg.num_levels),
+        @intCast(cfg.vocab_size),
+        @intCast(cfg.d_0_enc),
+        @intCast(cfg.d_model),
+        @intCast(cfg.d0Dec()),
+        @intCast(cfg.d_ff),
+        @intCast(cfg.n_heads),
+        @intCast(cfg.n_kv_heads),
+        @intCast(cfg.head_dim),
+        @intCast(opt.entries.len),
+        @intCast(opt.m_arena.cursor),
+        @intCast(opt.v_arena.cursor),
+        ema_bytes,
+        lora_w_bytes,
+    };
+    for (scalars) |v| {
+        std.mem.writeInt(u64, &buf8, v, .little);
+        hasher.update(&buf8);
+    }
+    for (0..cfg.num_levels) |lvl| {
+        const lvals = [_]u64{
+            @intCast(cfg.chunk_sizes[lvl]),
+            @intCast(cfg.prefix_lens[lvl]),
+            @intCast(cfg.encLayersAt(lvl)),
+            @intCast(cfg.decLayersAt(lvl)),
+        };
+        for (lvals) |v| {
+            std.mem.writeInt(u64, &buf8, v, .little);
+            hasher.update(&buf8);
+        }
+    }
+    for (opt.entries) |e| {
+        std.mem.writeInt(u64, &buf8, @intCast(e.param.data.len), .little);
+        hasher.update(&buf8);
+        std.mem.writeInt(u32, &buf4, @bitCast(e.lr_scale), .little);
+        hasher.update(&buf4);
+        const dflag = [_]u8{if (e.decay) 1 else 0};
+        hasher.update(&dflag);
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+const TrainingScalarState = struct {
+    step_count: usize,
+    total_steps: usize,
+    tokens_processed: u64,
+    rng_state: u64,
+    dataset_cursor: u64,
+    best_val_nll: f64,
+};
+
+fn saveAtomicBytesFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, bytes: []const u8) Error!void {
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) {
+            std.Io.Dir.cwd().createDirPath(io, parent) catch return error.CheckpointIoFailed;
+        }
+    }
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp_path);
+
+    {
+        var file = std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true }) catch return error.CheckpointIoFailed;
+        errdefer {
+            file.close(io);
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        }
+        var off: u64 = 0;
+        try writeBytesPositionalChunked(file, io, &off, bytes);
+        file.sync(io) catch return error.CheckpointIoFailed;
+        file.close(io);
+    }
+    std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io) catch return error.CheckpointIoFailed;
+}
+
+fn saveAtomicRfrtCheckpoint(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    weights: *const PhotonWeights,
+    path: []const u8,
+    provenance_seed: u64,
+    max_seq_len: u32,
+) Error!void {
+    const bytes = generation.saveWeightsToBytes(allocator, weights, .{
+        .provenance_seed = provenance_seed,
+        .max_seq_len = max_seq_len,
+    }) catch return error.CheckpointIoFailed;
+    defer allocator.free(bytes);
+
+    var reader = model.CheckpointReader.openBorrowed(allocator, bytes) catch return error.CheckpointIoFailed;
+    reader.deinit();
+
+    try saveAtomicBytesFile(allocator, io, path, bytes);
+}
+
+fn saveTrainingStateAtomic(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    state_path: []const u8,
+    cfg: *const PhotonConfig,
+    opt: *const MetalDiffAdamW,
+    ema_opt: ?*const EmaLowerEncoder,
+    lora_opt: ?*const lora.MetalLoRAState,
+    scalars: TrainingScalarState,
+) Error!void {
+    const m_slice: []const u8 = opt.m_arena.base_bytes[0..opt.m_arena.cursor];
+    const v_slice: []const u8 = opt.v_arena.base_bytes[0..opt.v_arena.cursor];
+    const ema_slice: []const u8 = if (ema_opt) |e| e.weight_arena.base_bytes[0..e.weight_arena.cursor] else &.{};
+    const lora_slices = if (lora_opt) |ls| ls.stateByteSlices() else lora.MetalLoRAState.StateBytesConst{};
+
+    const layout_hash = computeTrainingLayoutHash(cfg, opt, @intCast(ema_slice.len), @intCast(lora_slices.w.len));
+
+    var header: [RFTS_HEADER_BYTES]u8 = @splat(0);
+    @memcpy(header[0..4], &RFTS_MAGIC);
+    rftsWriteU32(header[4..8], RFTS_VERSION);
+    rftsWriteU64(header[8..16], @intCast(scalars.step_count));
+    rftsWriteU64(header[16..24], @intCast(scalars.total_steps));
+    rftsWriteU64(header[24..32], scalars.tokens_processed);
+    rftsWriteU64(header[32..40], scalars.rng_state);
+    rftsWriteU64(header[40..48], scalars.dataset_cursor);
+    rftsWriteU64(header[48..56], @bitCast(scalars.best_val_nll));
+    rftsWriteU64(header[56..64], @intCast(m_slice.len));
+    rftsWriteU64(header[64..72], @intCast(v_slice.len));
+    rftsWriteU64(header[72..80], @intCast(ema_slice.len));
+    rftsWriteU64(header[80..88], @intCast(lora_slices.w.len));
+    rftsWriteU64(header[88..96], 0);
+    @memcpy(header[96..128], &layout_hash);
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(&header);
+    hasher.update(m_slice);
+    hasher.update(v_slice);
+    hasher.update(ema_slice);
+    hasher.update(lora_slices.w);
+    hasher.update(lora_slices.m);
+    hasher.update(lora_slices.v);
+    var trailer: [RFTS_TRAILER_BYTES]u8 = undefined;
+    hasher.final(&trailer);
+
+    if (std.fs.path.dirname(state_path)) |parent| {
+        if (parent.len > 0) {
+            std.Io.Dir.cwd().createDirPath(io, parent) catch return error.CheckpointIoFailed;
+        }
+    }
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{state_path});
+    defer allocator.free(tmp_path);
+
+    {
+        var file = std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true }) catch return error.CheckpointIoFailed;
+        errdefer {
+            file.close(io);
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        }
+        var off: u64 = 0;
+        try writeBytesPositionalChunked(file, io, &off, &header);
+        try writeBytesPositionalChunked(file, io, &off, m_slice);
+        try writeBytesPositionalChunked(file, io, &off, v_slice);
+        try writeBytesPositionalChunked(file, io, &off, ema_slice);
+        try writeBytesPositionalChunked(file, io, &off, lora_slices.w);
+        try writeBytesPositionalChunked(file, io, &off, lora_slices.m);
+        try writeBytesPositionalChunked(file, io, &off, lora_slices.v);
+        try writeBytesPositionalChunked(file, io, &off, &trailer);
+        file.sync(io) catch return error.CheckpointIoFailed;
+        file.close(io);
+    }
+    std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), state_path, io) catch return error.CheckpointIoFailed;
+}
+
+fn loadTrainingStateFile(
+    io: std.Io,
+    state_path: []const u8,
+    cfg: *const PhotonConfig,
+    opt: *MetalDiffAdamW,
+    ema_opt: ?*EmaLowerEncoder,
+    lora_opt: ?*lora.MetalLoRAState,
+    device: *Device,
+    train_kernels: *const TrainKernelLib,
+    profiler: ?*Profiler,
+) Error!TrainingScalarState {
+    var file = std.Io.Dir.cwd().openFile(io, state_path, .{ .mode = .read_only }) catch return error.CheckpointIoFailed;
+    defer file.close(io);
+
+    const stat = file.stat(io) catch return error.CheckpointIoFailed;
+    if (stat.size < RFTS_HEADER_BYTES + RFTS_TRAILER_BYTES) return error.CorruptTrainingState;
+
+    var off: u64 = 0;
+    var header: [RFTS_HEADER_BYTES]u8 = undefined;
+    try readBytesPositionalChunked(file, io, &off, &header);
+
+    if (!std.mem.eql(u8, header[0..4], &RFTS_MAGIC)) return error.CorruptTrainingState;
+    if (rftsReadU32(header[4..8]) != RFTS_VERSION) return error.CorruptTrainingState;
+
+    const step_count: usize = @intCast(rftsReadU64(header[8..16]));
+    const total_steps: usize = @intCast(rftsReadU64(header[16..24]));
+    const tokens_processed = rftsReadU64(header[24..32]);
+    const rng_state = rftsReadU64(header[32..40]);
+    const dataset_cursor = rftsReadU64(header[40..48]);
+    const best_val_nll: f64 = @bitCast(rftsReadU64(header[48..56]));
+    const m_bytes = rftsReadU64(header[56..64]);
+    const v_bytes = rftsReadU64(header[64..72]);
+    const ema_bytes = rftsReadU64(header[72..80]);
+    const lora_w_bytes = rftsReadU64(header[80..88]);
+    const reserved = rftsReadU64(header[88..96]);
+    if (reserved != 0) return error.CorruptTrainingState;
+
+    const m_dst: []u8 = opt.m_arena.base_bytes[0..opt.m_arena.cursor];
+    const v_dst: []u8 = opt.v_arena.base_bytes[0..opt.v_arena.cursor];
+    const ema_dst: []u8 = if (ema_opt) |e| e.weight_arena.base_bytes[0..e.weight_arena.cursor] else &.{};
+    const lora_dst = if (lora_opt) |ls| ls.stateByteSlicesMut() else lora.MetalLoRAState.StateBytesMut{};
+
+    const expected_layout_hash = computeTrainingLayoutHash(cfg, opt, @intCast(ema_dst.len), @intCast(lora_dst.w.len));
+    if (!std.mem.eql(u8, header[96..128], &expected_layout_hash) or
+        m_bytes != m_dst.len or v_bytes != v_dst.len or
+        ema_bytes != ema_dst.len or lora_w_bytes != lora_dst.w.len)
+    {
+        return error.IncompatibleTrainingState;
+    }
+
+    const expected_size: u64 = RFTS_HEADER_BYTES + m_bytes + v_bytes + ema_bytes +
+        @as(u64, @intCast(lora_dst.w.len + lora_dst.m.len + lora_dst.v.len)) + RFTS_TRAILER_BYTES;
+    if (stat.size != expected_size) return error.CorruptTrainingState;
+
+    try readBytesPositionalChunked(file, io, &off, m_dst);
+    try readBytesPositionalChunked(file, io, &off, v_dst);
+    try readBytesPositionalChunked(file, io, &off, ema_dst);
+    try readBytesPositionalChunked(file, io, &off, lora_dst.w);
+    try readBytesPositionalChunked(file, io, &off, lora_dst.m);
+    try readBytesPositionalChunked(file, io, &off, lora_dst.v);
+
+    var expected_trailer: [RFTS_TRAILER_BYTES]u8 = undefined;
+    try readBytesPositionalChunked(file, io, &off, &expected_trailer);
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(&header);
+    hasher.update(m_dst);
+    hasher.update(v_dst);
+    hasher.update(ema_dst);
+    hasher.update(lora_dst.w);
+    hasher.update(lora_dst.m);
+    hasher.update(lora_dst.v);
+    var actual_trailer: [RFTS_TRAILER_BYTES]u8 = undefined;
+    hasher.final(&actual_trailer);
+    if (!std.mem.eql(u8, &actual_trailer, &expected_trailer)) {
+        return error.TrainingStateChecksumMismatch;
+    }
+
+    if (ema_opt) |e| {
+        try e.syncBf16(device, train_kernels, profiler);
+    }
+
+    return .{
+        .step_count = step_count,
+        .total_steps = total_steps,
+        .tokens_processed = tokens_processed,
+        .rng_state = rng_state,
+        .dataset_cursor = dataset_cursor,
+        .best_val_nll = best_val_nll,
+    };
+}
+
+// ---------------------------------------------------------------------------
 // High-Level Metal GPU Distillation Loop (Supports Online GPU Teacher & Top-K Cache)
 // ---------------------------------------------------------------------------
 
 pub const MetalDistillConfig = struct {
     steps: usize = 120,
     batch_size: usize = 16,
+    /// Number of gradient-accumulation microbatches per optimizer step (`>= 1`).
+    /// Effective batch size = `batch_size * grad_accum_steps` windows.
+    grad_accum_steps: usize = 1,
     seed: u64 = 42,
     adapter_lr: f32 = 1e-3,
     min_lr: f32 = 1e-4,
@@ -9310,6 +9639,8 @@ pub const MetalDistillConfig = struct {
     weight_decay: f32 = 0.01,
     grad_clip_norm: f32 = 1.0,
     warmup_steps: usize = 20,
+    /// Optional total-step horizon for cosine LR decay (`0` defaults to `steps`).
+    lr_total_steps: usize = 0,
     distill: DistillLossConfig = .{},
     log_every: usize = 20,
     /// If > 0, evaluates held-out validation PPL on GPU every `eval_every` steps!
@@ -9325,6 +9656,27 @@ pub const MetalDistillConfig = struct {
     lora_cfg: lora.LoRAConfig = .{},
     /// Optional disk-backed Offline Teacher Top-K Cache (`RFTK` v1) — zero co-resident teacher UMA!
     offline_topk_cache: ?*lora.OfflineTopKCacheReader = null,
+    /// Optional zero-copy `mmap` binary token shard dataset (`TokenShardDataset`).
+    /// When set, `train_windows` may be empty and microbatches stream directly via epoch-shuffled cursors.
+    train_dataset: ?*const training.TokenShardDataset = null,
+    /// Sequence length for `train_dataset` windows (`0` falls back to `train_windows[0].len`).
+    dataset_seq_len: usize = 0,
+    /// Stride for `train_dataset` windows (`0` = non-overlapping `dataset_seq_len`).
+    dataset_stride: usize = 0,
+    /// Periodic atomic checkpoint cadence in optimizer steps (`0` disables mid-run saves).
+    save_every: usize = 0,
+    /// Target `.rfrt` path for periodic (and final) atomic checkpointing; sidecar state saves to `<path>.state`.
+    checkpoint_path: ?[]const u8 = null,
+    /// Optional `.rfrt` path updated atomically whenever mid-run `eval_every` improves validation NLL.
+    save_best_path: ?[]const u8 = null,
+    /// Optional `RFTS` v1 sidecar path to restore AdamW moments, step count, RNG, EMA, and dataset cursor.
+    resume_state_path: ?[]const u8 = null,
+    /// Required when any of `checkpoint_path`, `save_best_path`, or `resume_state_path` is set.
+    io: ?std.Io = null,
+    /// Provenance seed written into periodic/best `.rfrt` checkpoints.
+    provenance_seed: u64 = 0,
+    /// `max_seq_len` header field written into periodic/best `.rfrt` checkpoints.
+    checkpoint_max_seq_len: u32 = 0,
 };
 
 /// Runs Metal GPU-accelerated masked distillation on `weights` in-place.
@@ -9345,7 +9697,23 @@ pub fn calibratePhotonMetal(
     cfg: MetalDistillConfig,
     log_writer: ?*std.Io.Writer,
 ) Error!calibrate.CalibrateSummary {
-    if (train_windows.len == 0) return error.EmptyCorpus;
+    if (cfg.grad_accum_steps == 0) return error.InvalidGradAccumSteps;
+    if (cfg.train_dataset == null and train_windows.len == 0) return error.EmptyCorpus;
+    if ((cfg.checkpoint_path != null or cfg.save_best_path != null or cfg.resume_state_path != null) and cfg.io == null) {
+        return error.MissingIoForCheckpointing;
+    }
+
+    const seq_len: usize = if (cfg.train_dataset != null)
+        (if (cfg.dataset_seq_len >= 2) cfg.dataset_seq_len else if (train_windows.len > 0) train_windows[0].len else return error.InsufficientTokens)
+    else
+        train_windows[0].len;
+    const ds_stride: usize = if (cfg.dataset_stride > 0) cfg.dataset_stride else seq_len;
+    const ds_total_windows: u64 = if (cfg.train_dataset) |ds| blk_dw: {
+        const tw = ds.totalWindows(seq_len, ds_stride);
+        if (tw == 0) return error.EmptyCorpus;
+        break :blk_dw tw;
+    } else 0;
+
     var lora_state_opt: ?lora.MetalLoRAState = if (cfg.lora_cfg.isEnabled())
         try lora.MetalLoRAState.init(allocator, device, weights.config, cfg.lora_cfg)
     else
@@ -9391,6 +9759,7 @@ pub fn calibratePhotonMetal(
         try engine.initEmaLowerEncoder();
     }
 
+    const effective_total_steps: usize = @max(cfg.lr_total_steps, cfg.steps);
     const adamw_cfg = training.AdamWConfig{
         .lr = cfg.adapter_lr,
         .min_lr = cfg.min_lr,
@@ -9399,8 +9768,8 @@ pub fn calibratePhotonMetal(
         .eps = 1e-8,
         .weight_decay = cfg.weight_decay,
         .grad_clip_norm = cfg.grad_clip_norm,
-        .warmup_steps = @min(cfg.warmup_steps, @max(cfg.steps / 5, 1)),
-        .total_steps = cfg.steps,
+        .warmup_steps = @min(cfg.warmup_steps, @max(effective_total_steps / 5, 1)),
+        .total_steps = effective_total_steps,
     };
     var opt = try MetalDiffAdamW.init(
         allocator,
@@ -9416,6 +9785,45 @@ pub fn calibratePhotonMetal(
     );
     defer opt.deinit();
 
+    var rng = DeterministicRng.init(cfg.seed);
+    var tokens_processed: u64 = 0;
+    var dataset_cursor: u64 = 0;
+    var best_val_nll: f64 = std.math.inf(f64);
+
+    if (cfg.resume_state_path) |sp| {
+        const loaded_state = try loadTrainingStateFile(
+            cfg.io.?,
+            sp,
+            &weights.config,
+            &opt,
+            if (engine.ema_lower != null) &engine.ema_lower.? else null,
+            if (lora_state_opt != null) &lora_state_opt.? else null,
+            device,
+            train_kernels,
+            profiler,
+        );
+        opt.step_count = loaded_state.step_count;
+        if (cfg.lr_total_steps == 0 and loaded_state.total_steps >= cfg.steps) {
+            opt.config.total_steps = loaded_state.total_steps;
+            opt.config.warmup_steps = @min(cfg.warmup_steps, @max(loaded_state.total_steps / 5, 1));
+        }
+        tokens_processed = loaded_state.tokens_processed;
+        rng.state = loaded_state.rng_state;
+        dataset_cursor = loaded_state.dataset_cursor;
+        best_val_nll = loaded_state.best_val_nll;
+        if (log_writer) |lw| {
+            lw.print("  Resumed RFTS state from {s}: step={d}/{d} tokens={d} cursor={d} best_val_nll={d:.4}\n", .{
+                sp,
+                opt.step_count,
+                cfg.steps,
+                tokens_processed,
+                dataset_cursor,
+                best_val_nll,
+            }) catch {};
+            lw.flush() catch {};
+        }
+    }
+
     const batch_windows = try allocator.alloc([]const u32, cfg.batch_size);
     defer allocator.free(batch_windows);
     const batch_indices = try allocator.alloc(usize, cfg.batch_size);
@@ -9428,7 +9836,6 @@ pub fn calibratePhotonMetal(
     const meta_stride_top = try weights.config.cumStride(weights.config.num_levels);
     const want_teacher_block_attn = cfg.indexer_prose_loss_weight > 0.0 and teacher_runner != null;
 
-    const seq_len = train_windows[0].len;
     const top_k: usize = if (cfg.offline_topk_cache) |oc|
         @intCast(oc.header.top_k)
     else if (distill_cache) |dc|
@@ -9447,94 +9854,131 @@ pub fn calibratePhotonMetal(
         &.{};
     defer if (batch_probs.len > 0) allocator.free(batch_probs);
 
-    var rng = DeterministicRng.init(cfg.seed);
-    const inv_batch: f32 = 1.0 / @as(f32, @floatFromInt(cfg.batch_size));
+    const inv_accum: f32 = 1.0 / @as(f32, @floatFromInt(cfg.grad_accum_steps));
+    const inv_eff_batch: f32 = 1.0 / @as(f32, @floatFromInt(cfg.batch_size * cfg.grad_accum_steps));
+    const ckpt_state_path: ?[]u8 = if (cfg.checkpoint_path) |cp|
+        try std.fmt.allocPrint(allocator, "{s}.state", .{cp})
+    else
+        null;
+    defer if (ckpt_state_path) |p| allocator.free(p);
+    const best_state_path: ?[]u8 = if (cfg.save_best_path) |bp|
+        try std.fmt.allocPrint(allocator, "{s}.state", .{bp})
+    else
+        null;
+    defer if (best_state_path) |p| allocator.free(p);
 
     const start_ns = nowNs();
+    const start_step: usize = opt.step_count;
+    const start_tokens: u64 = tokens_processed;
+    var steps_executed: usize = 0;
     var initial_nll: f64 = 0.0;
     var final_nll: f64 = 0.0;
     var initial_kl: f64 = 0.0;
     var final_kl: f64 = 0.0;
     var initial_rec: f64 = 0.0;
     var final_rec: f64 = 0.0;
-    var tokens_processed: u64 = 0;
 
-    for (0..cfg.steps) |step_idx| {
-        for (0..cfg.batch_size) |bi| {
-            const wi: usize = @intCast(rng.nextU64() % train_windows.len);
-            batch_indices[bi] = wi;
-            batch_windows[bi] = train_windows[wi];
-            if (cfg.needle_targets) |nts| {
-                batch_needle_targets[bi] = nts[wi];
-            }
-        }
+    var step_idx: usize = start_step;
+    while (step_idx < cfg.steps) : (step_idx += 1) {
+        var step_nll_sum: f64 = 0.0;
+        var step_kl_sum: f64 = 0.0;
+        var step_rec_sum: f64 = 0.0;
+        var step_idx_n_sum: f64 = 0.0;
+        var step_idx_p_sum: f64 = 0.0;
+        var step_idx_hit_sum: f64 = 0.0;
+        var step_idx_cnt_sum: usize = 0;
 
-        var teacher_ba_slice: ?[]const f32 = null;
-        var teacher_ba_metas: usize = 0;
-        const ba_stride: usize = if (want_teacher_block_attn) meta_stride_top else 0;
-
-        const distill_src: DistillTargetSource = if (teacher_runner != null and (cfg.distill.lambda_kl > 0.0 or want_teacher_block_attn)) blk: {
-            if (cfg.kl_mode == .topk64) {
-                const tk = try teacher_runner.?.forwardBatchTopKWithBlockAttn(batch_windows, cfg.kl_topk, cfg.distill.temperature, ba_stride);
-                if (tk.block_attn) |ba| {
-                    teacher_ba_slice = ba.data;
-                    teacher_ba_metas = tk.block_attn_metas;
-                }
-                break :blk if (cfg.distill.lambda_kl > 0.0)
-                    .{ .online_teacher_topk = .{ .ids = tk.ids.slice, .probs = tk.probs.slice, .top_k = tk.top_k } }
-                else
-                    .none;
-            } else {
-                const tl = try teacher_runner.?.forwardBatchLogitsWithBlockAttn(batch_windows, ba_stride);
-                if (tl.block_attn) |ba| {
-                    teacher_ba_slice = ba.data;
-                    teacher_ba_metas = tl.block_attn_metas;
-                }
-                break :blk if (cfg.distill.lambda_kl > 0.0)
-                    .{ .online_teacher_logits = tl.logits.slice }
-                else
-                    .none;
-            }
-        } else if (cfg.offline_topk_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
-            try cfg.offline_topk_cache.?.readWindowBatch(batch_indices, batch_ids, batch_probs);
-            break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
-        } else if (distill_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
-            const dc = distill_cache.?;
-            const stride = (seq_len - 1) * top_k;
+        for (0..cfg.grad_accum_steps) |_| {
             for (0..cfg.batch_size) |bi| {
-                const wi = batch_indices[bi];
-                @memcpy(batch_ids[bi * stride ..][0..stride], dc.windowIds(wi));
-                @memcpy(batch_probs[bi * stride ..][0..stride], dc.windowProbs(wi));
+                if (cfg.train_dataset) |ds| {
+                    const wi_u64 = training.permutedWindowIndex(dataset_cursor, ds_total_windows, cfg.seed);
+                    dataset_cursor += 1;
+                    batch_indices[bi] = @intCast(wi_u64);
+                    batch_windows[bi] = ds.windowSlice(wi_u64, seq_len, ds_stride) catch return error.EmptyCorpus;
+                } else {
+                    const wi: usize = @intCast(rng.nextU64() % train_windows.len);
+                    batch_indices[bi] = wi;
+                    batch_windows[bi] = train_windows[wi];
+                    if (cfg.needle_targets) |nts| {
+                        batch_needle_targets[bi] = nts[wi];
+                    }
+                }
             }
-            break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
-        } else .none;
 
-        const use_sched = if (cfg.rec_scheduled_p > 0.0 and weights.config.num_levels >= 2) blk_s: {
-            const roll_u: f32 = @as(f32, @floatFromInt(rng.nextU64() >> 40)) / 16777216.0;
-            break :blk_s roll_u < cfg.rec_scheduled_p;
-        } else false;
+            var teacher_ba_slice: ?[]const f32 = null;
+            var teacher_ba_metas: usize = 0;
+            const ba_stride: usize = if (want_teacher_block_attn) meta_stride_top else 0;
 
-        const res = try engine.forwardBackwardBatchDistillEx(
-            batch_windows,
-            &mask,
-            distill_src,
-            cfg.distill,
-            inv_batch,
-            true,
-            .{
-                .use_scheduled_rollout = use_sched,
-                .use_ema_target = use_ema,
-                .needle_targets = if (batch_needle_targets.len > 0) batch_needle_targets else null,
-                .needle_answer_weight = cfg.needle_answer_weight,
-                .teacher_block_attn = teacher_ba_slice,
-                .teacher_block_attn_metas = teacher_ba_metas,
-                .indexer_loss_weight = cfg.indexer_loss_weight,
-                .indexer_prose_loss_weight = cfg.indexer_prose_loss_weight,
-                .indexer_tau = cfg.indexer_tau,
-                .indexer_enc_grad_scale = cfg.indexer_enc_grad_scale,
-            },
-        );
-        tokens_processed += @intCast(res.valid_targets);
+            const distill_src: DistillTargetSource = if (teacher_runner != null and (cfg.distill.lambda_kl > 0.0 or want_teacher_block_attn)) blk: {
+                if (cfg.kl_mode == .topk64) {
+                    const tk = try teacher_runner.?.forwardBatchTopKWithBlockAttn(batch_windows, cfg.kl_topk, cfg.distill.temperature, ba_stride);
+                    if (tk.block_attn) |ba| {
+                        teacher_ba_slice = ba.data;
+                        teacher_ba_metas = tk.block_attn_metas;
+                    }
+                    break :blk if (cfg.distill.lambda_kl > 0.0)
+                        .{ .online_teacher_topk = .{ .ids = tk.ids.slice, .probs = tk.probs.slice, .top_k = tk.top_k } }
+                    else
+                        .none;
+                } else {
+                    const tl = try teacher_runner.?.forwardBatchLogitsWithBlockAttn(batch_windows, ba_stride);
+                    if (tl.block_attn) |ba| {
+                        teacher_ba_slice = ba.data;
+                        teacher_ba_metas = tl.block_attn_metas;
+                    }
+                    break :blk if (cfg.distill.lambda_kl > 0.0)
+                        .{ .online_teacher_logits = tl.logits.slice }
+                    else
+                        .none;
+                }
+            } else if (cfg.offline_topk_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
+                try cfg.offline_topk_cache.?.readWindowBatch(batch_indices, batch_ids, batch_probs);
+                break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
+            } else if (distill_cache != null and top_k > 0 and cfg.distill.lambda_kl > 0.0) blk: {
+                const dc = distill_cache.?;
+                const stride = (seq_len - 1) * top_k;
+                for (0..cfg.batch_size) |bi| {
+                    const wi = batch_indices[bi];
+                    @memcpy(batch_ids[bi * stride ..][0..stride], dc.windowIds(wi));
+                    @memcpy(batch_probs[bi * stride ..][0..stride], dc.windowProbs(wi));
+                }
+                break :blk .{ .topk_cache = .{ .ids = batch_ids, .probs = batch_probs, .top_k = top_k } };
+            } else .none;
+
+            const use_sched = if (cfg.rec_scheduled_p > 0.0 and weights.config.num_levels >= 2) blk_s: {
+                const roll_u: f32 = @as(f32, @floatFromInt(rng.nextU64() >> 40)) / 16777216.0;
+                break :blk_s roll_u < cfg.rec_scheduled_p;
+            } else false;
+
+            const res = try engine.forwardBackwardBatchDistillEx(
+                batch_windows,
+                &mask,
+                distill_src,
+                cfg.distill,
+                inv_eff_batch,
+                true,
+                .{
+                    .use_scheduled_rollout = use_sched,
+                    .use_ema_target = use_ema,
+                    .needle_targets = if (batch_needle_targets.len > 0) batch_needle_targets else null,
+                    .needle_answer_weight = cfg.needle_answer_weight,
+                    .teacher_block_attn = teacher_ba_slice,
+                    .teacher_block_attn_metas = teacher_ba_metas,
+                    .indexer_loss_weight = cfg.indexer_loss_weight * inv_accum,
+                    .indexer_prose_loss_weight = cfg.indexer_prose_loss_weight * inv_accum,
+                    .indexer_tau = cfg.indexer_tau,
+                    .indexer_enc_grad_scale = cfg.indexer_enc_grad_scale,
+                },
+            );
+            tokens_processed += @intCast(res.valid_targets);
+            step_nll_sum += res.token_nll;
+            step_kl_sum += res.kl_loss;
+            step_rec_sum += res.rec_loss;
+            step_idx_n_sum += res.indexer_needle_loss;
+            step_idx_p_sum += res.indexer_prose_loss;
+            step_idx_hit_sum += res.indexer_needle_hit * @as(f64, @floatFromInt(res.indexer_needle_count));
+            step_idx_cnt_sum += res.indexer_needle_count;
+        }
 
         const opt_res = try opt.step(true);
         if (lora_state_opt) |*ls| {
@@ -9543,88 +9987,182 @@ pub fn calibratePhotonMetal(
                 @floatCast(@as(f64, cfg.grad_clip_norm) / l_norm)
             else
                 1.0;
-            const step_f: f64 = @floatFromInt(step_idx + 1);
-            const inv_bc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, adamw_cfg.beta1), step_f)));
-            const inv_bc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, adamw_cfg.beta2), step_f)));
-            try ls.stepAdamW(train_kernels, opt_res.lr, adamw_cfg.beta1, adamw_cfg.beta2, inv_bc1, inv_bc2, adamw_cfg.eps, cfg.weight_decay, l_clip);
+            const step_f: f64 = @floatFromInt(opt.step_count);
+            const inv_bc1: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, opt.config.beta1), step_f)));
+            const inv_bc2: f32 = @floatCast(1.0 / (1.0 - std.math.pow(f64, @as(f64, opt.config.beta2), step_f)));
+            try ls.stepAdamW(train_kernels, opt_res.lr, opt.config.beta1, opt.config.beta2, inv_bc1, inv_bc2, opt.config.eps, cfg.weight_decay, l_clip);
         }
         if (use_ema) {
             try engine.updateEmaLowerEncoder(cfg.distill.loss_cfg.rec_ema_decay);
         }
 
-        if (step_idx == 0) {
-            initial_nll = res.token_nll;
-            initial_kl = res.kl_loss;
-            initial_rec = res.rec_loss;
+        const inv_accum_f64: f64 = 1.0 / @as(f64, @floatFromInt(cfg.grad_accum_steps));
+        const step_nll = step_nll_sum * inv_accum_f64;
+        const step_kl = step_kl_sum * inv_accum_f64;
+        const step_rec = step_rec_sum * inv_accum_f64;
+        const step_idx_n = step_idx_n_sum * inv_accum_f64;
+        const step_idx_p = step_idx_p_sum * inv_accum_f64;
+        const step_idx_hit = if (step_idx_cnt_sum > 0) step_idx_hit_sum / @as(f64, @floatFromInt(step_idx_cnt_sum)) else 0.0;
+
+        if (steps_executed == 0) {
+            initial_nll = step_nll;
+            initial_kl = step_kl;
+            initial_rec = step_rec;
         }
-        final_nll = res.token_nll;
-        final_kl = res.kl_loss;
-        final_rec = res.rec_loss;
+        final_nll = step_nll;
+        final_kl = step_kl;
+        final_rec = step_rec;
+        steps_executed += 1;
 
-        const do_log = cfg.log_every > 0 and ((step_idx + 1) % cfg.log_every == 0 or step_idx == 0 or step_idx + 1 == cfg.steps);
+        const do_log = cfg.log_every > 0 and ((step_idx + 1) % cfg.log_every == 0 or step_idx == start_step or step_idx + 1 == cfg.steps);
         const do_val = cfg.eval_every > 0 and ((step_idx + 1) % cfg.eval_every == 0) and (step_idx + 1 < cfg.steps);
+        const do_save = cfg.save_every > 0 and cfg.checkpoint_path != null and ((step_idx + 1) % cfg.save_every == 0) and (step_idx + 1 < cfg.steps);
 
-        if (log_writer) |lw| {
-            if (do_log or do_val) {
-                const elapsed_s = @as(f64, @floatFromInt(nowNs() -| start_ns)) * 1e-9;
-                const tps = if (elapsed_s > 0.0) @as(f64, @floatFromInt(tokens_processed)) / elapsed_s else 0.0;
-                if (do_val) {
-                    const mid_val = try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size);
-                    lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
-                        step_idx + 1,
-                        cfg.steps,
-                        tokens_processed,
-                        res.token_nll,
-                        res.kl_loss,
-                        res.rec_loss,
-                        res.indexer_needle_loss,
-                        res.indexer_prose_loss,
-                        res.indexer_needle_hit * 100.0,
-                        res.indexer_needle_count,
-                        mid_val.token_nll,
-                        mid_val.perplexity,
-                        mid_val.rec_loss,
-                        opt_res.lr,
-                        opt_res.grad_norm,
-                        elapsed_s,
-                        tps,
-                    }) catch {};
-                } else {
-                    lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
-                        step_idx + 1,
-                        cfg.steps,
-                        tokens_processed,
-                        res.token_nll,
-                        @exp(res.token_nll),
-                        res.kl_loss,
-                        res.rec_loss,
-                        res.indexer_needle_loss,
-                        res.indexer_prose_loss,
-                        res.indexer_needle_hit * 100.0,
-                        res.indexer_needle_count,
-                        opt_res.lr,
-                        opt_res.grad_norm,
-                        elapsed_s,
-                        tps,
-                    }) catch {};
+        if (do_val) {
+            const mid_val = try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size);
+            const is_new_best = mid_val.token_nll < best_val_nll;
+            if (is_new_best) {
+                best_val_nll = mid_val.token_nll;
+                if (cfg.save_best_path) |bp| {
+                    weights.is_synthetic_fixture = false;
+                    try engine.params.downloadWeights(weights);
+                    try saveAtomicRfrtCheckpoint(allocator, cfg.io.?, weights, bp, cfg.provenance_seed, cfg.checkpoint_max_seq_len);
+                    try saveTrainingStateAtomic(
+                        allocator,
+                        cfg.io.?,
+                        best_state_path.?,
+                        &weights.config,
+                        &opt,
+                        if (engine.ema_lower != null) &engine.ema_lower.? else null,
+                        if (lora_state_opt != null) &lora_state_opt.? else null,
+                        .{
+                            .step_count = opt.step_count,
+                            .total_steps = opt.config.total_steps,
+                            .tokens_processed = tokens_processed,
+                            .rng_state = rng.state,
+                            .dataset_cursor = dataset_cursor,
+                            .best_val_nll = best_val_nll,
+                        },
+                    );
                 }
+            }
+            if (log_writer) |lw| {
+                const elapsed_s = @as(f64, @floatFromInt(nowNs() -| start_ns)) * 1e-9;
+                const run_toks = tokens_processed -| start_tokens;
+                const tps = if (elapsed_s > 0.0) @as(f64, @floatFromInt(run_toks)) / elapsed_s else 0.0;
+                lw.print("  step {d:4}/{d} ({d:8} tok) | train_nll={d:.4} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | VAL_NLL={d:.4} VAL_PPL={d:.2} VAL_LREC={d:.4}{s} | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                    step_idx + 1,
+                    cfg.steps,
+                    tokens_processed,
+                    step_nll,
+                    step_kl,
+                    step_rec,
+                    step_idx_n,
+                    step_idx_p,
+                    step_idx_hit * 100.0,
+                    step_idx_cnt_sum,
+                    mid_val.token_nll,
+                    mid_val.perplexity,
+                    mid_val.rec_loss,
+                    if (is_new_best and cfg.save_best_path != null) " [BEST]" else "",
+                    opt_res.lr,
+                    opt_res.grad_norm,
+                    elapsed_s,
+                    tps,
+                }) catch {};
+                lw.flush() catch {};
+            }
+        } else if (do_log) {
+            if (log_writer) |lw| {
+                const elapsed_s = @as(f64, @floatFromInt(nowNs() -| start_ns)) * 1e-9;
+                const run_toks = tokens_processed -| start_tokens;
+                const tps = if (elapsed_s > 0.0) @as(f64, @floatFromInt(run_toks)) / elapsed_s else 0.0;
+                lw.print("  step {d:4}/{d} ({d:8} tok) | nll={d:.4} ppl={d:.2} kl={d:.4} l_rec={d:.4} idx_n={d:.4} idx_p={d:.4} idx_hit={d:.0}%({d}) | lr={d:.5} gnorm={d:.2} | {d:.1}s ({d:.0} tok/s)\n", .{
+                    step_idx + 1,
+                    cfg.steps,
+                    tokens_processed,
+                    step_nll,
+                    @exp(step_nll),
+                    step_kl,
+                    step_rec,
+                    step_idx_n,
+                    step_idx_p,
+                    step_idx_hit * 100.0,
+                    step_idx_cnt_sum,
+                    opt_res.lr,
+                    opt_res.grad_norm,
+                    elapsed_s,
+                    tps,
+                }) catch {};
+                lw.flush() catch {};
+            }
+        }
+
+        if (do_save) {
+            weights.is_synthetic_fixture = false;
+            try engine.params.downloadWeights(weights);
+            try saveAtomicRfrtCheckpoint(allocator, cfg.io.?, weights, cfg.checkpoint_path.?, cfg.provenance_seed, cfg.checkpoint_max_seq_len);
+            try saveTrainingStateAtomic(
+                allocator,
+                cfg.io.?,
+                ckpt_state_path.?,
+                &weights.config,
+                &opt,
+                if (engine.ema_lower != null) &engine.ema_lower.? else null,
+                if (lora_state_opt != null) &lora_state_opt.? else null,
+                .{
+                    .step_count = opt.step_count,
+                    .total_steps = opt.config.total_steps,
+                    .tokens_processed = tokens_processed,
+                    .rng_state = rng.state,
+                    .dataset_cursor = dataset_cursor,
+                    .best_val_nll = best_val_nll,
+                },
+            );
+            if (log_writer) |lw| {
+                lw.print("  [checkpoint] saved atomic {s} + .state at step {d}/{d}\n", .{ cfg.checkpoint_path.?, step_idx + 1, cfg.steps }) catch {};
                 lw.flush() catch {};
             }
         }
     }
 
-    if (cfg.steps > 0) {
+    if (steps_executed > 0) {
         weights.is_synthetic_fixture = false;
     }
     const elapsed_ns = nowNs() -| start_ns;
     const val_eval = try engine.evalWindowsMetal(val_windows, cfg.distill.loss_cfg, cfg.eval_batch_size);
+    if (val_eval.token_nll < best_val_nll) {
+        best_val_nll = val_eval.token_nll;
+    }
     try engine.params.downloadWeights(weights);
+
+    if (cfg.checkpoint_path) |cp| {
+        try saveAtomicRfrtCheckpoint(allocator, cfg.io.?, weights, cp, cfg.provenance_seed, cfg.checkpoint_max_seq_len);
+        try saveTrainingStateAtomic(
+            allocator,
+            cfg.io.?,
+            ckpt_state_path.?,
+            &weights.config,
+            &opt,
+            if (engine.ema_lower != null) &engine.ema_lower.? else null,
+            if (lora_state_opt != null) &lora_state_opt.? else null,
+            .{
+                .step_count = opt.step_count,
+                .total_steps = opt.config.total_steps,
+                .tokens_processed = tokens_processed,
+                .rng_state = rng.state,
+                .dataset_cursor = dataset_cursor,
+                .best_val_nll = best_val_nll,
+            },
+        );
+    }
+
     if (lora_state_opt) |*ls| {
         try ls.foldIntoPhotonWeights(weights);
     }
 
     return .{
-        .steps_run = cfg.steps,
+        .steps_run = steps_executed,
         .trainable_params = trainable_params,
         .total_params = weights.totalParams(),
         .tokens_processed = tokens_processed,

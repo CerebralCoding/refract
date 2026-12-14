@@ -1784,7 +1784,7 @@ pub const ExportSummary = struct {
 };
 
 /// Serializes converted PHOTON weights to RFRT v1 bytes, strictly validates via `CheckpointReader`,
-/// writes to `<out_dir>/<filename>`, and returns exact byte size, param count, and SHA-256 digest.
+/// writes atomically to `<out_dir>/<filename>`, and returns exact byte size, param count, and SHA-256 digest.
 pub fn exportConvertedCheckpointFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1794,9 +1794,24 @@ pub fn exportConvertedCheckpointFile(
     provenance_seed: u64,
     max_seq_len: u32,
 ) (Error || std.Io.Dir.OpenError || std.Io.Dir.CreateDirPathError || model.WriteFileChunkedError)!ExportSummary {
+    return exportConvertedCheckpointFileEx(allocator, io, weights, out_dir, filename, provenance_seed, max_seq_len, false);
+}
+
+/// Same as `exportConvertedCheckpointFile` with optional on-disk `hint8_b256` packing (`FLAG_HAS_HINT8_WEIGHTS`).
+pub fn exportConvertedCheckpointFileEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    weights: *const PhotonWeights,
+    out_dir: []const u8,
+    filename: []const u8,
+    provenance_seed: u64,
+    max_seq_len: u32,
+    quantize_hint8: bool,
+) (Error || std.Io.Dir.OpenError || std.Io.Dir.CreateDirPathError || model.WriteFileChunkedError)!ExportSummary {
     const bytes = try generation.saveWeightsToBytes(allocator, weights, .{
         .provenance_seed = provenance_seed,
         .max_seq_len = max_seq_len,
+        .quantize_hint8 = quantize_hint8,
     });
     defer allocator.free(bytes);
 

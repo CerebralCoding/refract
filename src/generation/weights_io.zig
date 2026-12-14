@@ -22,6 +22,11 @@ pub const SaveOptions = struct {
     max_seq_len: u32 = 0,
     /// Specification version tag written into the RFRT header.
     spec_version: []const u8 = model.DEFAULT_SPEC_VERSION,
+    /// When true, packs all `isHint8EligibleTensor` 2D linear projections (`K % 256 == 0`)
+    /// into canonical on-disk `hint8_b256` (`FLAG_HAS_HINT8_WEIGHTS`).
+    quantize_hint8: bool = false,
+    /// Deterministic Hadamard sign seed for `hint8_b256` export.
+    hint8_seed: u32 = core.quant.HINT8_DEFAULT_SEED,
 };
 
 pub const LoadedWeights = struct {
@@ -209,12 +214,30 @@ fn stageNamedTensor(
     comptime fmt: []const u8,
     args: anytype,
     tensor: *const core.HostTensor,
-) (model.ModelIoError || core.CoreError)!void {
+    hint8_allocator: ?std.mem.Allocator,
+    hint8_owned: ?*std.ArrayList([]u8),
+    hint8_seed: u32,
+) (model.ModelIoError || core.CoreError || std.mem.Allocator.Error)!void {
     var name_buf: [model.MAX_TENSOR_NAME_LEN]u8 = undefined;
     const tmp_name = std.fmt.bufPrint(&name_buf, fmt, args) catch return error.InvalidTensorName;
     // Resolve canonical persistent name slice owned by `writer.manifest` so staged metadata never dangles.
     const idx = writer.expected_index.get(tmp_name) orelse return error.UnexpectedTensor;
     const canonical_name = writer.manifest.tensors[idx].name();
+
+    if (hint8_allocator) |alloc| {
+        if (tensor.desc.dtype == .f32 and model.schema.isHint8EligibleTensor(canonical_name, tensor.desc.shape)) {
+            const dims = tensor.desc.shape.slice();
+            const rows = dims[0];
+            const cols = dims[1];
+            const src_f32 = try tensor.asSliceConst(f32);
+            const packed_bytes = try core.quant.packHint8B256Cpu(alloc, src_f32, rows, cols, hint8_seed);
+            errdefer alloc.free(packed_bytes);
+            try hint8_owned.?.append(alloc, packed_bytes);
+            const td = try model.TensorData.fromHint8Bytes(canonical_name, rows, cols, packed_bytes);
+            try writer.addTensor(td);
+            return;
+        }
+    }
     try writer.addHostTensor(canonical_name, tensor);
 }
 
@@ -223,70 +246,84 @@ fn stageStack(
     l1: usize,
     comptime role: []const u8,
     stack: *const photon.TransformerStackWeights,
-) (model.ModelIoError || core.CoreError)!void {
+    hint8_allocator: ?std.mem.Allocator,
+    hint8_owned: ?*std.ArrayList([]u8),
+    hint8_seed: u32,
+) (model.ModelIoError || core.CoreError || std.mem.Allocator.Error)!void {
     for (stack.layers, 0..) |*layer, i| {
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn_norm.weight", .{ l1, i }, &layer.attn_norm);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, &layer.w_q);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, &layer.w_k);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, &layer.w_v);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, &layer.w_o);
-        if (layer.q_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.q_bias", .{ l1, i }, t);
-        if (layer.k_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.k_bias", .{ l1, i }, t);
-        if (layer.v_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.v_bias", .{ l1, i }, t);
-        if (layer.q_norm) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.q_norm", .{ l1, i }, t);
-        if (layer.k_norm) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.k_norm", .{ l1, i }, t);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &layer.ffn_norm);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up);
-        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, &layer.w_down);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn_norm.weight", .{ l1, i }, &layer.attn_norm, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_q", .{ l1, i }, &layer.w_q, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_k", .{ l1, i }, &layer.w_k, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_v", .{ l1, i }, &layer.w_v, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.w_o", .{ l1, i }, &layer.w_o, hint8_allocator, hint8_owned, hint8_seed);
+        if (layer.q_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.q_bias", .{ l1, i }, t, hint8_allocator, hint8_owned, hint8_seed);
+        if (layer.k_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.k_bias", .{ l1, i }, t, hint8_allocator, hint8_owned, hint8_seed);
+        if (layer.v_bias) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.v_bias", .{ l1, i }, t, hint8_allocator, hint8_owned, hint8_seed);
+        if (layer.q_norm) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.q_norm", .{ l1, i }, t, hint8_allocator, hint8_owned, hint8_seed);
+        if (layer.k_norm) |*t| try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.attn.k_norm", .{ l1, i }, t, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn_norm.weight", .{ l1, i }, &layer.ffn_norm, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_gate", .{ l1, i }, &layer.w_gate, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_up", .{ l1, i }, &layer.w_up, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}." ++ role ++ ".layers.{d}.ffn.w_down", .{ l1, i }, &layer.w_down, hint8_allocator, hint8_owned, hint8_seed);
     }
-    try stageNamedTensor(writer, "level.{d}." ++ role ++ ".final_norm.weight", .{l1}, &stack.final_norm);
+    try stageNamedTensor(writer, "level.{d}." ++ role ++ ".final_norm.weight", .{l1}, &stack.final_norm, hint8_allocator, hint8_owned, hint8_seed);
 }
 
-/// Stages all tensors from `weights` into `writer` with zero layout transposition.
-/// Every tensor shape, dtype, and canonical name is strictly verified by `CheckpointWriter`.
-pub fn populateWriter(writer: *model.CheckpointWriter, weights: *const photon.PhotonWeights) Error!void {
+fn populateWriterInternal(
+    writer: *model.CheckpointWriter,
+    weights: *const photon.PhotonWeights,
+    hint8_allocator: ?std.mem.Allocator,
+    hint8_owned: ?*std.ArrayList([]u8),
+    hint8_seed: u32,
+) Error!void {
     try weights.config.validate();
 
-    try stageNamedTensor(writer, "enc_embed.weight", .{}, &weights.enc_embed);
-    try stageNamedTensor(writer, "dec_embed.weight", .{}, &weights.dec_embed);
-    try stageNamedTensor(writer, "lm_head.weight", .{}, &weights.lm_head);
+    try stageNamedTensor(writer, "enc_embed.weight", .{}, &weights.enc_embed, hint8_allocator, hint8_owned, hint8_seed);
+    try stageNamedTensor(writer, "dec_embed.weight", .{}, &weights.dec_embed, hint8_allocator, hint8_owned, hint8_seed);
+    try stageNamedTensor(writer, "lm_head.weight", .{}, &weights.lm_head, hint8_allocator, hint8_owned, hint8_seed);
     if (weights.start_latent) |*sl| {
-        try stageNamedTensor(writer, "start_latent", .{}, sl);
+        try stageNamedTensor(writer, "start_latent", .{}, sl, hint8_allocator, hint8_owned, hint8_seed);
     }
-    try stageNamedTensor(writer, "indexer.w_q", .{}, &weights.indexer_w_q);
-    try stageNamedTensor(writer, "indexer.w_k", .{}, &weights.indexer_w_k);
-    try stageNamedTensor(writer, "indexer.w_head", .{}, &weights.indexer_w_head);
+    try stageNamedTensor(writer, "indexer.w_q", .{}, &weights.indexer_w_q, hint8_allocator, hint8_owned, hint8_seed);
+    try stageNamedTensor(writer, "indexer.w_k", .{}, &weights.indexer_w_k, hint8_allocator, hint8_owned, hint8_seed);
+    try stageNamedTensor(writer, "indexer.w_head", .{}, &weights.indexer_w_head, hint8_allocator, hint8_owned, hint8_seed);
 
     for (weights.levels, 0..) |*lvl_w, lvl| {
         const l1 = lvl + 1;
         switch (lvl_w.chunker) {
             .concat => {},
             .rmsnorm_linear => |*cw| {
-                try stageNamedTensor(writer, "level.{d}.chunker.norm.weight", .{l1}, &cw.norm_weight);
-                try stageNamedTensor(writer, "level.{d}.chunker.proj.weight", .{l1}, &cw.proj_weight);
-                try stageNamedTensor(writer, "level.{d}.chunker.proj.bias", .{l1}, &cw.proj_bias);
+                try stageNamedTensor(writer, "level.{d}.chunker.norm.weight", .{l1}, &cw.norm_weight, hint8_allocator, hint8_owned, hint8_seed);
+                try stageNamedTensor(writer, "level.{d}.chunker.proj.weight", .{l1}, &cw.proj_weight, hint8_allocator, hint8_owned, hint8_seed);
+                try stageNamedTensor(writer, "level.{d}.chunker.proj.bias", .{l1}, &cw.proj_bias, hint8_allocator, hint8_owned, hint8_seed);
             },
             .pos_linear => |*cw| {
-                try stageNamedTensor(writer, "level.{d}.chunker.pos_emb", .{l1}, &cw.pos_emb);
-                try stageNamedTensor(writer, "level.{d}.chunker.proj.weight", .{l1}, &cw.proj_weight);
-                try stageNamedTensor(writer, "level.{d}.chunker.proj.bias", .{l1}, &cw.proj_bias);
+                try stageNamedTensor(writer, "level.{d}.chunker.pos_emb", .{l1}, &cw.pos_emb, hint8_allocator, hint8_owned, hint8_seed);
+                try stageNamedTensor(writer, "level.{d}.chunker.proj.weight", .{l1}, &cw.proj_weight, hint8_allocator, hint8_owned, hint8_seed);
+                try stageNamedTensor(writer, "level.{d}.chunker.proj.bias", .{l1}, &cw.proj_bias, hint8_allocator, hint8_owned, hint8_seed);
             },
             .linear => |*cw| {
-                try stageNamedTensor(writer, "level.{d}.chunker.proj.weight", .{l1}, &cw.proj_weight);
-                try stageNamedTensor(writer, "level.{d}.chunker.proj.bias", .{l1}, &cw.proj_bias);
+                try stageNamedTensor(writer, "level.{d}.chunker.proj.weight", .{l1}, &cw.proj_weight, hint8_allocator, hint8_owned, hint8_seed);
+                try stageNamedTensor(writer, "level.{d}.chunker.proj.bias", .{l1}, &cw.proj_bias, hint8_allocator, hint8_owned, hint8_seed);
             },
         }
 
-        try stageStack(writer, l1, "encoder", &lvl_w.encoder);
-        try stageNamedTensor(writer, "level.{d}.converter.weight", .{l1}, &lvl_w.converter.weight);
-        try stageNamedTensor(writer, "level.{d}.converter.bias", .{l1}, &lvl_w.converter.bias);
-        try stageStack(writer, l1, "decoder", &lvl_w.decoder);
+        try stageStack(writer, l1, "encoder", &lvl_w.encoder, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}.converter.weight", .{l1}, &lvl_w.converter.weight, hint8_allocator, hint8_owned, hint8_seed);
+        try stageNamedTensor(writer, "level.{d}.converter.bias", .{l1}, &lvl_w.converter.bias, hint8_allocator, hint8_owned, hint8_seed);
+        try stageStack(writer, l1, "decoder", &lvl_w.decoder, hint8_allocator, hint8_owned, hint8_seed);
     }
+}
+
+/// Stages all tensors from `weights` into `writer` with zero layout transposition.
+/// Every tensor shape, dtype, and canonical name is strictly verified by `CheckpointWriter`.
+pub fn populateWriter(writer: *model.CheckpointWriter, weights: *const photon.PhotonWeights) Error!void {
+    try populateWriterInternal(writer, weights, null, null, core.quant.HINT8_DEFAULT_SEED);
 }
 
 /// Serializes `photon.PhotonWeights` into a 64-byte aligned, SHA-256-protected RFRT checkpoint buffer,
 /// propagating `weights.is_synthetic_fixture` faithfully into checkpoint provenance.
+/// When `options.quantize_hint8` is true, eligible 2D linear projections (`K % 256 == 0`) are packed as `hint8_b256`.
 pub fn saveWeightsToBytes(
     allocator: std.mem.Allocator,
     weights: *const photon.PhotonWeights,
@@ -302,7 +339,17 @@ pub fn saveWeightsToBytes(
     var writer = try model.CheckpointWriter.init(allocator, meta, provenance);
     defer writer.deinit();
 
-    try populateWriter(&writer, weights);
+    var hint8_owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (hint8_owned.items) |buf| allocator.free(buf);
+        hint8_owned.deinit(allocator);
+    }
+
+    if (options.quantize_hint8) {
+        try populateWriterInternal(&writer, weights, allocator, &hint8_owned, options.hint8_seed);
+    } else {
+        try populateWriterInternal(&writer, weights, null, null, options.hint8_seed);
+    }
     return writer.writeToOwnedBytes(allocator);
 }
 

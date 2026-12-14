@@ -6,6 +6,7 @@ const metal = refract.metal;
 const model = refract.model;
 const photon = refract.photon;
 const generation = refract.generation;
+const training = refract.training;
 const conversion = refract.conversion;
 const teacher = conversion.teacher;
 const conv_init = conversion.init;
@@ -123,6 +124,18 @@ const CliOptions = struct {
     lora_rank: usize = 0,
     lora_alpha: f32 = 16.0,
     lora_lr_scale: f32 = 1.0,
+    // Scale-ready training: gradient accumulation, mmap binary shards, atomic RFTS checkpointing, HINT8 export
+    grad_accum_steps: usize = 1,
+    lr_total_steps: usize = 0,
+    save_every: usize = 0,
+    checkpoint_path: ?[]const u8 = null,
+    save_best_path: ?[]const u8 = null,
+    resume_state_path: ?[]const u8 = null,
+    token_shards_path: ?[]const u8 = null,
+    val_token_shards_path: ?[]const u8 = null,
+    pack_shards_in: ?[]const u8 = null,
+    pack_shards_out: ?[]const u8 = null,
+    export_hint8: bool = false,
 };
 
 fn parseArgs(args: []const []const u8) !?CliOptions {
@@ -481,6 +494,49 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.lora_lr_scale = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--grad-accum")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.grad_accum_steps = try std.fmt.parseInt(usize, args[i], 10);
+            if (opts.grad_accum_steps == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--lr-total-steps")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.lr_total_steps = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--save-every")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.save_every = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--checkpoint")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.checkpoint_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--save-best")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.save_best_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--resume-state")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.resume_state_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--token-shards")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.token_shards_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--val-token-shards")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.val_token_shards_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--pack-shards-in")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.pack_shards_in = args[i];
+        } else if (std.mem.eql(u8, arg, "--pack-shards-out")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.pack_shards_out = args[i];
+        } else if (std.mem.eql(u8, arg, "--export-hint8")) {
+            opts.export_hint8 = true;
         } else {
             return error.InvalidArguments;
         }
@@ -961,6 +1017,17 @@ pub fn main(init: std.process.Init) !void {
             \\  --backend <metal|cpu>          Execution backend (default: metal)
             \\  --train-precision <bf16-nax|f32>  Metal training precision (default: bf16-nax, auto-fallback to f32)
             \\  --resume <checkpoint.rfrt>     Resume distillation from an existing validated RFRT checkpoint
+            \\  --resume-state <ckpt.rfrt.state>  Restore full RFTS v1 training state (AdamW moments, step, RNG, EMA, cursor)
+            \\  --checkpoint <path.rfrt>       Periodic/final atomic checkpoint target (+ <path>.state sidecar)
+            \\  --save-every <N>               Save atomic checkpoint + RFTS state every N optimizer steps (0 = final only)
+            \\  --save-best <path.rfrt>        Save atomic checkpoint + RFTS state whenever --eval-every beats best val NLL
+            \\  --grad-accum <N>               Gradient accumulation microbatches per optimizer step (default: 1)
+            \\  --lr-total-steps <N>           Optional cosine LR decay horizon across resumed runs (default: steps)
+            \\  --token-shards <file|dir>      Zero-copy mmap binary token shard(s) (.rftd RFDS v1 or raw u32 .bin)
+            \\  --val-token-shards <file|dir>  Zero-copy mmap binary validation token shard(s)
+            \\  --pack-shards-in <file|dir>    Pure-Zig BPE tokenizer input to pack into --pack-shards-out <out.rftd>
+            \\  --pack-shards-out <out.rftd>   Output RFDS v1 binary token shard path (exits after packing)
+            \\  --export-hint8                 Pack eligible 2D projections (K % 256 == 0) as on-disk hint8_b256 on export
             \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b|smol3b>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet|asymmetric|full-dec1>  L=2 teacher layer map (default: sequential)
             \\  --wsp-init                     Run Streaming 1-Layer-at-a-Time WSP Stage A compiler (BI + Retrieval + Dual Ridge + BOS-sink)
@@ -1078,6 +1145,35 @@ pub fn main(init: std.process.Init) !void {
         }
         try out.flush();
         if (opts.fetch_only) return;
+    }
+
+    // Optional pure-Zig BPE shard packer (writes atomic checksummed RFDS v1 .rftd shard and exits)
+    if (opts.pack_shards_in != null or opts.pack_shards_out != null) {
+        const in_path = opts.pack_shards_in orelse return error.InvalidArguments;
+        const out_path = opts.pack_shards_out orelse return error.InvalidArguments;
+        var hf_dir_p = try Io.Dir.cwd().openDir(io, opts.hf_dir, .{});
+        defer hf_dir_p.close(io);
+        var tok_p = try model.BpeTokenizer.openFile(gpa, hf_dir_p, io, "tokenizer.json");
+        defer tok_p.deinit();
+        const eos_id: u32 = tok_p.eosId() orelse tok_p.bosId() orelse 0;
+        const t0 = nowNs();
+        const hdr = try training.packInputToTokenShard(gpa, io, in_path, &tok_p, out_path, eos_id);
+        const hex = "0123456789abcdef";
+        var sha_hex: [64]u8 = undefined;
+        for (hdr.sha256, 0..) |b, si| {
+            sha_hex[si * 2] = hex[b >> 4];
+            sha_hex[si * 2 + 1] = hex[b & 0x0f];
+        }
+        try out.print("Packed RFDS v1 shard: {s} ({d} tokens, vocab={d}, eos={d}, sha256={s}) in {d:.2}s\n", .{
+            out_path,
+            hdr.token_count,
+            hdr.vocab_size,
+            hdr.eos_token_id,
+            sha_hex[0..64],
+            formatSec(nowNs() -| t0),
+        });
+        try out.flush();
+        return;
     }
 
     // Track F Streaming WSP / Offline-Teacher / Frozen-Backbone LoRA fast path (O(1 layer) teacher UMA!)
@@ -1378,14 +1474,29 @@ pub fn main(init: std.process.Init) !void {
     });
     try out.flush();
 
-    // 2. Load & Tokenize Train and Held-Out Validation Splits in Parallel
+    // 2. Load & Tokenize Train and Held-Out Validation Splits (or open zero-copy mmap binary shards)
     const t_corp_start = nowNs();
-    const train_tokens: []u32 = if (opts.eval_only and opts.resume_path != null)
+    var train_shard_ds: ?training.TokenShardDataset = if (opts.token_shards_path) |tsp|
+        try training.TokenShardDataset.openPath(gpa, io, tsp, @intCast(t_cfg.vocab_size), false)
+    else
+        null;
+    defer if (train_shard_ds) |*ds| ds.deinit();
+
+    var val_shard_ds: ?training.TokenShardDataset = if (opts.val_token_shards_path) |vsp|
+        try training.TokenShardDataset.openPath(gpa, io, vsp, @intCast(t_cfg.vocab_size), false)
+    else
+        null;
+    defer if (val_shard_ds) |*ds| ds.deinit();
+
+    const train_tokens: []u32 = if ((opts.eval_only and opts.resume_path != null) or train_shard_ds != null)
         try gpa.alloc(u32, 0)
     else
         try calibrate.loadWikiTextSplitParallel(gpa, io, opts.corpus_dir, "train_", &tok, num_threads);
     defer gpa.free(train_tokens);
-    const val_tokens = try calibrate.loadWikiTextSplitParallel(gpa, io, val_corpus_dir, "val_", &tok, num_threads);
+    const val_tokens: []u32 = if (val_shard_ds != null)
+        try gpa.alloc(u32, 0)
+    else
+        try calibrate.loadWikiTextSplitParallel(gpa, io, val_corpus_dir, "val_", &tok, num_threads);
     defer gpa.free(val_tokens);
 
     const effective_train_cap: usize = if (opts.train_windows_cap > 0)
@@ -1395,7 +1506,13 @@ pub fn main(init: std.process.Init) !void {
     else
         0;
 
-    const base_train_windows = try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, effective_train_cap);
+    const base_train_windows: []const []const u32 = if (train_shard_ds) |*ds|
+        if (opts.backend == .cpu or opts.ridge_init or opts.stage0_steps > 0)
+            try ds.collectWindowSlices(gpa, opts.seq_len, opts.seq_len, if (effective_train_cap > 0) effective_train_cap else @max(opts.ridge_windows, 1024))
+        else
+            try gpa.alloc([]const u32, 0)
+    else
+        try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, effective_train_cap);
     defer gpa.free(base_train_windows);
 
     const unified_tok = model.Tokenizer{ .bpe = tok };
@@ -1574,7 +1691,10 @@ pub fn main(init: std.process.Init) !void {
         train_needle_targets_owned = targets;
         break :blk_mix combined;
     } else base_train_windows;
-    const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
+    const val_windows: []const []const u32 = if (val_shard_ds) |*ds|
+        try ds.collectWindowSlices(gpa, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap)
+    else
+        try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
     defer gpa.free(val_windows);
 
     if (total_needle_added > 0) {
@@ -2028,6 +2148,7 @@ pub fn main(init: std.process.Init) !void {
         .{
             .steps = opts.phase1_steps,
             .batch_size = opts.batch_size,
+            .grad_accum_steps = opts.grad_accum_steps,
             .seed = opts.seed + 100,
             .adapter_lr = opts.adapter_lr,
             .min_lr = opts.adapter_lr * 0.1,
@@ -2041,6 +2162,7 @@ pub fn main(init: std.process.Init) !void {
             .weight_decay = 0.01,
             .grad_clip_norm = 1.0,
             .warmup_steps = @max(opts.phase1_steps / 10, 1),
+            .lr_total_steps = if (opts.phase2_steps == 0) opts.lr_total_steps else 0,
             .distill = distill_loss_cfg,
             .log_every = p1_log_every,
             .eval_every = p1_eval_every,
@@ -2048,6 +2170,15 @@ pub fn main(init: std.process.Init) !void {
             .precision = effective_precision,
             .kl_mode = opts.kl_mode,
             .kl_topk = opts.kl_topk,
+            .train_dataset = if (train_shard_ds) |*ds| ds else null,
+            .dataset_seq_len = opts.seq_len,
+            .save_every = if (opts.phase2_steps == 0) opts.save_every else 0,
+            .checkpoint_path = if (opts.phase2_steps == 0) opts.checkpoint_path else null,
+            .save_best_path = if (opts.phase2_steps == 0) opts.save_best_path else null,
+            .resume_state_path = if (opts.phase2_steps == 0) opts.resume_state_path else null,
+            .io = io,
+            .provenance_seed = opts.seed + 101,
+            .checkpoint_max_seq_len = max_seq_len_u32,
         },
         out,
     ) else try calibrate.calibratePhoton(
@@ -2131,6 +2262,7 @@ pub fn main(init: std.process.Init) !void {
             .{
                 .steps = opts.phase2_steps,
                 .batch_size = opts.batch_size,
+                .grad_accum_steps = opts.grad_accum_steps,
                 .seed = opts.seed + 200,
                 .adapter_lr = opts.phase2_lr,
                 .min_lr = opts.phase2_lr * 0.05,
@@ -2144,6 +2276,7 @@ pub fn main(init: std.process.Init) !void {
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(opts.phase2_steps / 15, 1),
+                .lr_total_steps = opts.lr_total_steps,
                 .distill = distill_loss_cfg,
                 .log_every = p2_log_every,
                 .eval_every = p2_eval_every,
@@ -2152,6 +2285,15 @@ pub fn main(init: std.process.Init) !void {
                 .kl_mode = opts.kl_mode,
                 .kl_topk = opts.kl_topk,
                 .rec_scheduled_p = opts.rec_scheduled_p,
+                .train_dataset = if (train_shard_ds) |*ds| ds else null,
+                .dataset_seq_len = opts.seq_len,
+                .save_every = opts.save_every,
+                .checkpoint_path = opts.checkpoint_path,
+                .save_best_path = opts.save_best_path,
+                .resume_state_path = opts.resume_state_path,
+                .io = io,
+                .provenance_seed = opts.seed + 201,
+                .checkpoint_max_seq_len = max_seq_len_u32,
             },
             out,
         ) else try calibrate.calibratePhoton(
@@ -2199,7 +2341,7 @@ pub fn main(init: std.process.Init) !void {
     var fname_buf: [160]u8 = undefined;
     const out_fname = opts.out_name orelse (std.fmt.bufPrint(&fname_buf, "{s}-gpu-distilled.rfrt", .{spec.file_prefix}) catch unreachable);
     const final_export_opt: ?conv_init.ExportSummary = if (!opts.no_export)
-        try conv_init.exportConvertedCheckpointFile(
+        try conv_init.exportConvertedCheckpointFileEx(
             gpa,
             io,
             final_w,
@@ -2207,6 +2349,7 @@ pub fn main(init: std.process.Init) !void {
             out_fname,
             opts.seed + 201,
             max_seq_len_u32,
+            opts.export_hint8,
         )
     else
         null;
@@ -2651,25 +2794,52 @@ fn runWspPipeline(
     });
     try out.flush();
 
-    // 2. Load & tokenize train and held-out validation splits
-    const train_tokens: []u32 = if (opts.eval_only and opts.resume_path != null)
+    // 2. Load & tokenize train and held-out validation splits (or open zero-copy mmap binary shards)
+    var wsp_train_ds: ?training.TokenShardDataset = if (opts.token_shards_path) |tsp|
+        try training.TokenShardDataset.openPath(gpa, io, tsp, @intCast(t_cfg.vocab_size), false)
+    else
+        null;
+    defer if (wsp_train_ds) |*ds| ds.deinit();
+
+    var wsp_val_ds: ?training.TokenShardDataset = if (opts.val_token_shards_path) |vsp|
+        try training.TokenShardDataset.openPath(gpa, io, vsp, @intCast(t_cfg.vocab_size), false)
+    else
+        null;
+    defer if (wsp_val_ds) |*ds| ds.deinit();
+
+    const train_tokens: []u32 = if ((opts.eval_only and opts.resume_path != null) or wsp_train_ds != null)
         try gpa.alloc(u32, 0)
     else
         try calibrate.loadWikiTextSplitParallel(gpa, io, opts.corpus_dir, "train_", &tok, num_threads);
     defer gpa.free(train_tokens);
-    const val_tokens = try calibrate.loadWikiTextSplitParallel(gpa, io, val_corpus_dir, "val_", &tok, num_threads);
+    const val_tokens: []u32 = if (wsp_val_ds != null)
+        try gpa.alloc(u32, 0)
+    else
+        try calibrate.loadWikiTextSplitParallel(gpa, io, val_corpus_dir, "val_", &tok, num_threads);
     defer gpa.free(val_tokens);
 
-    const train_windows = try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, opts.train_windows_cap);
+    const train_windows: []const []const u32 = if (wsp_train_ds) |*ds| blk_wsp_tw: {
+        const cal_need: usize = @max((opts.wsp_cal_tokens + opts.seq_len - 1) / opts.seq_len, opts.offline_cache_windows);
+        if (opts.resume_path == null or opts.offline_teacher_cache != null) {
+            break :blk_wsp_tw try ds.collectWindowSlices(gpa, opts.seq_len, opts.seq_len, @max(cal_need, 64));
+        }
+        break :blk_wsp_tw try gpa.alloc([]const u32, 0);
+    } else try calibrate.buildPackedWindows(gpa, train_tokens, opts.seq_len, opts.seq_len, opts.train_windows_cap);
     defer gpa.free(train_windows);
-    const val_windows = try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
+    const val_windows: []const []const u32 = if (wsp_val_ds) |*ds|
+        try ds.collectWindowSlices(gpa, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap)
+    else
+        try calibrate.buildPackedWindows(gpa, val_tokens, opts.eval_seq_len, opts.eval_seq_len, opts.eval_windows_cap);
     defer gpa.free(val_windows);
 
-    try out.print("[1/4] Tokenized corpus: train={d} tok ({d} win x {d}) | val={d} tok ({d} win x {d})\n", .{
-        train_tokens.len,
-        train_windows.len,
+    const train_tok_report: u64 = if (wsp_train_ds) |*ds| ds.total_tokens else @intCast(train_tokens.len);
+    const train_win_report: u64 = if (wsp_train_ds) |*ds| ds.totalWindows(opts.seq_len, opts.seq_len) else @intCast(train_windows.len);
+    const val_tok_report: u64 = if (wsp_val_ds) |*ds| ds.total_tokens else @intCast(val_tokens.len);
+    try out.print("[1/4] Corpus ready: train={d} tok ({d} win x {d}) | val={d} tok ({d} win x {d})\n", .{
+        train_tok_report,
+        train_win_report,
         opts.seq_len,
-        val_tokens.len,
+        val_tok_report,
         val_windows.len,
         opts.eval_seq_len,
     });
@@ -2761,8 +2931,15 @@ fn runWspPipeline(
     );
     try out.flush();
 
-    // 4. Optional Stage B: Offline Teacher Top-K Cache + Frozen-Backbone LoRA Polish
-    const stage_b_steps: usize = if (opts.eval_only) 0 else if (opts.steps_override) |n| n else if (opts.phase1_steps_explicit) opts.phase1_steps else opts.phase1_steps;
+    // 4. Optional Stage B: Offline Teacher Top-K Cache + Full-Unfrozen / Selective / LoRA Polish
+    const stage_b_steps: usize = if (opts.eval_only)
+        0
+    else if (opts.steps_override) |n|
+        n
+    else if (!opts.freeze_backbone and opts.lora_rank == 0 and !opts.phase1_steps_explicit and opts.phase2_steps > 0)
+        opts.phase2_steps
+    else
+        opts.phase1_steps;
     if (!opts.eval_only and stage_b_steps > 0) {
         var offline_reader_opt: ?lora.OfflineTopKCacheReader = null;
         defer if (offline_reader_opt) |*r| r.deinit();
@@ -2809,10 +2986,16 @@ fn runWspPipeline(
             };
         }
 
-        const train_mask = if (opts.freeze_backbone or opts.lora_rank > 0)
+        const is_frozen_backbone = opts.freeze_backbone or opts.lora_rank > 0;
+        const train_mask = if (is_frozen_backbone)
             calibrate.TrainableMask.armBAdaptersOnly(&weights.config)
+        else if (opts.phase2_full)
+            calibrate.TrainableMask.phase2FullBackbone(&weights.config, opts.unfreeze_vocab)
         else
             calibrate.TrainableMask.armCSelectiveUnfreeze(&weights.config);
+        const stage_b_lr: f32 = if (is_frozen_backbone) opts.adapter_lr else opts.phase2_lr;
+        const stage_b_backbone_scale: f32 = if (is_frozen_backbone) 0.0 else opts.backbone_lr_scale;
+        const stage_b_vocab_scale: f32 = if (!is_frozen_backbone and opts.unfreeze_vocab) opts.vocab_lr_scale else 0.0;
 
         const distill_loss_cfg = calibrate.DistillLossConfig{
             .lambda_ce = opts.lambda_ce,
@@ -2829,21 +3012,25 @@ fn runWspPipeline(
         const eval_ev = if (opts.eval_every > 0) opts.eval_every else @max(stage_b_steps / 4, 1);
 
         try out.print(
-            "[3/4] Stage B Polish ({s}, offline_cache={}, lora_r={d}): steps={d} batch={d} seq={d} lr={d:.5} lambda_ce={d:.2} lambda_kl={d:.2}\n",
+            "[3/4] Stage B Polish ({s}, offline_cache={}, lora_r={d}, unfrozen={}, grad_accum={d}): steps={d} batch={d} seq={d} lr={d:.5} backbone_scale={d:.2} lambda_ce={d:.2} lambda_kl={d:.2}\n",
             .{
                 effective_precision.name(),
                 offline_reader_opt != null,
                 opts.lora_rank,
+                !is_frozen_backbone,
+                opts.grad_accum_steps,
                 stage_b_steps,
                 opts.batch_size,
                 opts.seq_len,
-                opts.adapter_lr,
+                stage_b_lr,
+                stage_b_backbone_scale,
                 distill_loss_cfg.lambda_ce,
                 distill_loss_cfg.lambda_kl,
             },
         );
         try out.flush();
 
+        const use_streaming_ds_b = (wsp_train_ds != null and offline_reader_opt == null);
         const b_sum = try metal_distill.calibratePhotonMetal(
             gpa,
             &device,
@@ -2859,17 +3046,19 @@ fn runWspPipeline(
             .{
                 .steps = stage_b_steps,
                 .batch_size = opts.batch_size,
+                .grad_accum_steps = opts.grad_accum_steps,
                 .seed = opts.seed + 300,
-                .adapter_lr = opts.adapter_lr,
-                .min_lr = opts.adapter_lr * 0.1,
-                .backbone_lr_scale = 0.0,
-                .vocab_lr_scale = 0.0,
+                .adapter_lr = stage_b_lr,
+                .min_lr = stage_b_lr * 0.05,
+                .backbone_lr_scale = stage_b_backbone_scale,
+                .vocab_lr_scale = stage_b_vocab_scale,
                 .indexer_lr_scale = opts.indexer_lr_scale,
                 .indexer_loss_weight = 0.0,
                 .indexer_prose_loss_weight = 0.0,
                 .weight_decay = 0.01,
                 .grad_clip_norm = 1.0,
                 .warmup_steps = @max(stage_b_steps / 10, 1),
+                .lr_total_steps = opts.lr_total_steps,
                 .distill = distill_loss_cfg,
                 .log_every = log_ev,
                 .eval_every = eval_ev,
@@ -2885,6 +3074,15 @@ fn runWspPipeline(
                     .seed = opts.seed + 777,
                 },
                 .offline_topk_cache = if (offline_reader_opt) |*r| r else null,
+                .train_dataset = if (use_streaming_ds_b) &wsp_train_ds.? else null,
+                .dataset_seq_len = opts.seq_len,
+                .save_every = opts.save_every,
+                .checkpoint_path = opts.checkpoint_path,
+                .save_best_path = opts.save_best_path,
+                .resume_state_path = opts.resume_state_path,
+                .io = io,
+                .provenance_seed = opts.seed + 401,
+                .checkpoint_max_seq_len = max_seq_len_u32,
             },
             out,
         );
@@ -2899,11 +3097,11 @@ fn runWspPipeline(
     // 5. Export validated RFRT v1 checkpoint (with folded LoRA weights — zero runtime overhead!)
     if (!opts.no_export) {
         const out_fname = opts.out_name orelse "photon-wsp.rfrt";
-        const exp = try conv_init.exportConvertedCheckpointFile(gpa, io, &weights, opts.out_dir, out_fname, opts.seed + 401, max_seq_len_u32);
+        const exp = try conv_init.exportConvertedCheckpointFileEx(gpa, io, &weights, opts.out_dir, out_fname, opts.seed + 401, max_seq_len_u32, opts.export_hint8);
         const hex = exp.formatHex();
         try out.print(
-            "[4/4] Exported RFRT v1: {s}/{s} ({d} bytes, {d} params, sha256={s})\n",
-            .{ opts.out_dir, out_fname, exp.byte_size, exp.total_params, hex[0..64] },
+            "[4/4] Exported RFRT v1 ({s}): {s}/{s} ({d} bytes, {d} params, sha256={s})\n",
+            .{ if (opts.export_hint8) "hint8_b256" else "f32", opts.out_dir, out_fname, exp.byte_size, exp.total_params, hex[0..64] },
         );
         try out.flush();
     }

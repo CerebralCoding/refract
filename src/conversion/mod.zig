@@ -46,6 +46,7 @@ pub const computeLayerMappingWithMode = init.computeLayerMappingWithMode;
 pub const initPhotonFromTeacher = init.initPhotonFromTeacher;
 pub const solveRidgeRegression = init.solveRidgeRegression;
 pub const exportConvertedCheckpointFile = init.exportConvertedCheckpointFile;
+pub const exportConvertedCheckpointFileEx = init.exportConvertedCheckpointFileEx;
 pub const configsCompatible = init.configsCompatible;
 
 pub const DISTILL_TOP_K = calibrate.DISTILL_TOP_K;

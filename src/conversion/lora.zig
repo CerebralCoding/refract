@@ -885,6 +885,32 @@ pub const MetalLoRAState = struct {
         );
     }
 
+    pub const StateBytesConst = struct {
+        w: []const u8 = &.{},
+        m: []const u8 = &.{},
+        v: []const u8 = &.{},
+    };
+
+    pub const StateBytesMut = struct {
+        w: []u8 = &.{},
+        m: []u8 = &.{},
+        v: []u8 = &.{},
+    };
+
+    pub fn stateByteSlices(self: *const MetalLoRAState) StateBytesConst {
+        const wb: []const u8 = if (self.w_arena.buf) |b| (b.asBytesConst() catch unreachable)[0..self.w_arena.cursor] else &.{};
+        const mb: []const u8 = if (self.m_arena.buf) |b| (b.asBytesConst() catch unreachable)[0..self.m_arena.cursor] else &.{};
+        const vb: []const u8 = if (self.v_arena.buf) |b| (b.asBytesConst() catch unreachable)[0..self.v_arena.cursor] else &.{};
+        return .{ .w = wb, .m = mb, .v = vb };
+    }
+
+    pub fn stateByteSlicesMut(self: *MetalLoRAState) StateBytesMut {
+        const wb: []u8 = if (self.w_arena.buf) |b| (b.asBytesMut() catch unreachable)[0..self.w_arena.cursor] else &.{};
+        const mb: []u8 = if (self.m_arena.buf) |b| (b.asBytesMut() catch unreachable)[0..self.m_arena.cursor] else &.{};
+        const vb: []u8 = if (self.v_arena.buf) |b| (b.asBytesMut() catch unreachable)[0..self.v_arena.cursor] else &.{};
+        return .{ .w = wb, .m = mb, .v = vb };
+    }
+
     pub fn ensureScratch(self: *MetalLoRAState, max_rows: usize) (core.MetalError || std.mem.Allocator.Error)!void {
         if (max_rows <= self.scratch_rows_cap and self.scratch_arena.buf != null) return;
         const r = self.lora_cfg.rank;
