@@ -50,7 +50,7 @@ pub const Q38_VERIFY_CTX_COST_MS_PER_1K: f64 = 0.08;
 /// Ex-ante confidence- and latency-aware optimal verify width `K* in 0..min(slot_probs.len, 15)`
 /// for Qwen3.8-27B DFlash-2, maximizing `(1 + E[A(k)]) / (draft_overhead + T_verify(1 + k))`.
 pub fn selectOptimalQ38VerifyKForContext(slot_probs: []const f32, ctx_len: usize, eff_dl: usize) usize {
-    const max_k = @min(slot_probs.len, Q38_VERIFY_STEP_TIME_MS.len - 1);
+    const max_k: usize = @min(slot_probs.len, Q38_VERIFY_STEP_TIME_MS.len - 1);
     const draft_ms: f64 = if (eff_dl <= 7) Q38_DRAFT_STEP_OVERHEAD_B8_MS else Q38_DRAFT_STEP_OVERHEAD_B16_MS;
     const ctx_extra_ms: f64 = @min(6.0, (@as(f64, @floatFromInt(ctx_len)) / 1024.0) * Q38_VERIFY_CTX_COST_MS_PER_1K);
     const base_overhead = draft_ms + ctx_extra_ms;
@@ -96,7 +96,7 @@ pub const Q38DFlash2VerifyKController = struct {
 
     pub fn draftLimit(self: Q38DFlash2VerifyKController, max_k: usize) usize {
         if (max_k == 0) return 0;
-        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
         return @min(max_k, @max(floor, self.cur_k));
     }
 
@@ -192,7 +192,7 @@ pub const Q38DFlash2VerifyKController = struct {
             self.skip_draft_remaining = NOVEL_SKIP_STEPS;
             self.novel_miss_streak = NOVEL_SKIP_STREAK_THRESHOLD - 1;
         }
-        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
         self.cur_k = @min(max_k, @max(floor, clamped_k -| 1));
     }
@@ -214,7 +214,7 @@ pub const Q38DFlash2VerifyKController = struct {
             self.mtp_active = false;
             self.mtp_steps_since_probe = 0;
         }
-        const floor = @min(max_k, DRAFT_LIMIT_FLOOR);
+        const floor: usize = @min(max_k, DRAFT_LIMIT_FLOOR);
         const clamped_k = @min(max_k, @max(floor, self.cur_k));
         if ((accepted >= eff_dl and eff_dl > 0) or (accepted >= draft_len and accepted >= 2)) {
             self.consecutive_zeros = 0;
@@ -459,7 +459,7 @@ fn computeTailSplitOffset(
     var split = uncached.len - margin;
     if (max_prefill_chunk >= 256 and split > max_prefill_chunk) {
         const rem = split % max_prefill_chunk;
-        const snap_cap = @min(@as(usize, 64), max_margin_cap);
+        const snap_cap: usize = @min(@as(usize, 64), max_margin_cap);
         if (rem > 0 and rem <= 24 and margin + rem <= snap_cap) {
             split -= rem;
         }
@@ -1305,7 +1305,7 @@ pub const Q38pServeEngine = struct {
         if (req.preprocessed_images.len > 0) return false;
         const main_len = self.longestValidMainPrefixLen();
         if (main_len < GUEST_MIN_MAIN_PREFIX) return false;
-        const guest_cap = @min(GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens);
+        const guest_cap: usize = @min(GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens);
         if (req.prompt.len >= guest_cap) return false;
         if (req.prompt.len > GUEST_MAX_PROMPT_TOKENS) return false;
         if (req.prompt.len * 2 > main_len) return false;

@@ -192,7 +192,7 @@ pub fn loadWikiTextSplitParallel(
         allocator.free(per_file_tokens);
     }
 
-    const n_threads = @max(1, @min(num_threads, @min(16, filenames.items.len)));
+    const n_threads: usize = @max(1, @min(num_threads, @min(16, filenames.items.len)));
     const Worker = struct {
         allocator: std.mem.Allocator,
         tok: *const model.BpeTokenizer,
@@ -469,7 +469,7 @@ pub fn precomputeTeacherDistillCache(
     const seq_len = windows[0].len;
     if (seq_len < 2) return error.InsufficientTokens;
     const targets_per_win = seq_len - 1;
-    const top_k = @min(top_k_req, @min(DISTILL_TOP_K, t_weights.config.vocab_size));
+    const top_k: usize = @min(top_k_req, @min(DISTILL_TOP_K, t_weights.config.vocab_size));
 
     const total = windows.len * targets_per_win * top_k;
     const ids = try allocator.alloc(u32, total);
@@ -477,7 +477,7 @@ pub fn precomputeTeacherDistillCache(
     const probs = try allocator.alloc(f32, total);
     errdefer allocator.free(probs);
 
-    const n_threads = @max(1, @min(num_threads, @min(16, windows.len)));
+    const n_threads: usize = @max(1, @min(num_threads, @min(16, windows.len)));
 
     const Worker = struct {
         allocator: std.mem.Allocator,
@@ -3370,7 +3370,7 @@ pub fn calibratePhoton(
     const trainable_params = mask.countTrainableParams(weights);
     if (trainable_params == 0) return error.NoTrainableParameters;
 
-    const n_workers = @max(1, @min(cfg.num_threads, @min(16, cfg.batch_size)));
+    const n_workers: usize = @max(1, @min(cfg.num_threads, @min(16, cfg.batch_size)));
     const worker_grads = try allocator.alloc(MaskedGrads, n_workers);
     var wg_init: usize = 0;
     defer {
@@ -3885,7 +3885,7 @@ pub fn evalPhotonFast(
         return .{ .token_nll = 0.0, .perplexity = 1.0, .rec_loss = 0.0, .total_targets = 0 };
     }
 
-    const n_threads = @max(1, @min(num_threads, @min(16, windows.len)));
+    const n_threads: usize = @max(1, @min(num_threads, @min(16, windows.len)));
     const Worker = struct {
         allocator: std.mem.Allocator,
         weights: *const PhotonWeights,

@@ -218,7 +218,7 @@ pub const StreamParser = struct {
 
         var prefix_buf: [32]u8 = @splat(0);
         const eff_prefix = if (opts.call_id_prefix.len > 0) opts.call_id_prefix else "call_";
-        const prefix_len = @min(eff_prefix.len, prefix_buf.len);
+        const prefix_len: usize = @min(eff_prefix.len, prefix_buf.len);
         @memcpy(prefix_buf[0..prefix_len], eff_prefix[0..prefix_len]);
 
         return .{

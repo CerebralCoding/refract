@@ -673,7 +673,7 @@ pub const LayerMapping = struct {
         if (self.mode == .asymmetric or self.mode == .full_dec1) {
             // Count unique teacher layers unused across all stacks.
             var used: [128]bool = @splat(false);
-            const cap = @min(teacher_layers, used.len);
+            const cap: usize = @min(teacher_layers, used.len);
             for (self.enc1_layers[0..self.enc1Len()]) |li| {
                 if (li < cap) used[li] = true;
             }
@@ -1044,7 +1044,7 @@ fn computeCenteredCovariance(
     cov_out: []f32,
     num_threads: usize,
 ) std.mem.Allocator.Error!void {
-    const n_threads = @max(1, @min(num_threads, @min(16, (vocab_size + 255) / 256)));
+    const n_threads: usize = @max(1, @min(num_threads, @min(16, (vocab_size + 255) / 256)));
     const partials = try allocator.alloc([]f32, n_threads);
     var p_init: usize = 0;
     defer {

@@ -511,7 +511,7 @@ pub fn encodeRgb8Png(
 
     var offset: usize = 0;
     while (offset < raw_len) {
-        const chunk_len = @min(max_block, raw_len - offset);
+        const chunk_len: usize = @min(max_block, raw_len - offset);
         const is_final: u8 = if (offset + chunk_len == raw_len) 1 else 0;
         const len16: u16 = @intCast(chunk_len);
         var hdr: [5]u8 = undefined;

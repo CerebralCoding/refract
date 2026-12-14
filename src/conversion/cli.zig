@@ -758,7 +758,7 @@ fn runGpuVsCpuSpeedupBench(
     }
 
     // 3. Pure-CPU 1-step (multi-threaded across `batch_size` windows, identical to CPU `calibratePhoton`)
-    const n_workers = @max(1, @min(num_threads, @min(16, batch_size)));
+    const n_workers: usize = @max(1, @min(num_threads, @min(16, batch_size)));
     const worker_grads = try allocator.alloc(calibrate.MaskedGrads, n_workers);
     var wg_init: usize = 0;
     defer {
@@ -2499,7 +2499,7 @@ fn runLongContextAudit(
             d_short.first_token_divergence_step,
         });
 
-        const long_prompt_len = @min(@as(usize, 160), val_tokens.len);
+        const long_prompt_len: usize = @min(@as(usize, 160), val_tokens.len);
         if (long_prompt_len >= 32) {
             const d_long = try metal_distill.measureRolloutDriftMetal(
                 allocator,

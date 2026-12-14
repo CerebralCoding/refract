@@ -5614,7 +5614,7 @@ fn formatFixedFloat(arena: std.mem.Allocator, f: f64, prec: usize) Error![]const
     @setRuntimeSafety(true);
     if (std.math.isNan(f)) return "nan";
     if (std.math.isInf(f)) return if (f < 0) "-inf" else "inf";
-    const clamped_prec = @min(prec, @as(usize, 20));
+    const clamped_prec: usize = @min(prec, @as(usize, 20));
     const abs_in = @abs(f);
     // Avoid `u64` / `f64 * 10^prec` overflow on extreme magnitudes.
     if (abs_in >= 1e15) {

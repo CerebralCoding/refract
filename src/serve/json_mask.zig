@@ -871,7 +871,7 @@ pub const JsonState = struct {
                     self.finishValue();
                     return true;
                 }
-                const effective_max = @min(node.max_length, MAX_STRING_BYTES);
+                const effective_max: usize = @min(node.max_length, MAX_STRING_BYTES);
                 if (self.str_len >= effective_max) return false;
                 if (force_close and self.str_len >= node.min_length) return false;
                 if (b < 0x20) return false;

@@ -2063,7 +2063,7 @@ pub const Qwen38HybridPhotonSession = struct {
         const is_exact = (hcfg.recall_mode == .exact);
         const fine_fmt = hcfg.effectiveFineKvFormat(weights.precision);
         const eff_blk_size = hcfg.effectiveBlockSize();
-        const eff_top_k = @min(hcfg.recall_top_k, MAX_RECALL_TOP_K);
+        const eff_top_k: usize = @min(hcfg.recall_top_k, MAX_RECALL_TOP_K);
         const eff_max_selected = @max(MAX_SELECTED_BLOCKS, 1 + eff_top_k + hcfg.recall_local_blocks + 4);
 
         var gdn_pool = try metal_mod.GdnStatePool.init(device, cfg);
@@ -4257,7 +4257,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                 );
                                 enc.memoryBarrier();
                                 const total_blks_p = (self.pos / st.block_size) + 1;
-                                const expected_sel_p = @min(total_blks_p, 1 + @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K) + self.hcfg.recall_local_blocks + 1);
+                                const expected_sel_p: usize = @min(total_blks_p, 1 + @as(usize, @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K)) + self.hcfg.recall_local_blocks + 1);
                                 const use_prefill_splitk = (seq_len <= 16 and seq_len <= self.max_verify_tokens and expected_sel_p >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
                                 switch (st.format) {
                                     .f32 => try self.qwen38_kernels.encodeBlockSparseSdpaPrefillF32(
@@ -4381,7 +4381,7 @@ pub const Qwen38HybridPhotonSession = struct {
                                 );
                                 enc.memoryBarrier();
                                 const total_blks = (self.pos / st.block_size) + 1;
-                                const expected_sel = @min(total_blks, 1 + @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K) + self.hcfg.recall_local_blocks + 1);
+                                const expected_sel: usize = @min(total_blks, 1 + @as(usize, @min(self.hcfg.recall_top_k, MAX_RECALL_TOP_K)) + self.hcfg.recall_local_blocks + 1);
                                 const use_splitk_decode = (seq_len == 1 and expected_sel >= fast_mod.SPLIT_KV_MIN_SELECTED_BLOCKS);
                                 if (use_splitk_decode) {
                                     const part_out = BufferSlice.whole(&self.splitk_partial_out.?);
