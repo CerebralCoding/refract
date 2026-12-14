@@ -2828,16 +2828,24 @@ fn runWspPipeline(
     try out.flush();
 
     // 2. Load & tokenize train and held-out validation splits (or open zero-copy mmap binary shards)
-    var wsp_train_ds: ?training.TokenShardDataset = if (opts.token_shards_path) |tsp|
-        try training.TokenShardDataset.openPath(gpa, io, tsp, @intCast(t_cfg.vocab_size), false)
-    else
-        null;
+    var wsp_train_ds: ?training.TokenShardDataset = if (opts.token_shards_path) |tsp| blk_tds: {
+        var ds = try training.TokenShardDataset.openPath(gpa, io, tsp, null, false);
+        if (ds.vocab_size > t_cfg.vocab_size) {
+            ds.deinit();
+            return error.VocabMismatch;
+        }
+        break :blk_tds ds;
+    } else null;
     defer if (wsp_train_ds) |*ds| ds.deinit();
 
-    var wsp_val_ds: ?training.TokenShardDataset = if (opts.val_token_shards_path) |vsp|
-        try training.TokenShardDataset.openPath(gpa, io, vsp, @intCast(t_cfg.vocab_size), false)
-    else
-        null;
+    var wsp_val_ds: ?training.TokenShardDataset = if (opts.val_token_shards_path) |vsp| blk_vds: {
+        var ds = try training.TokenShardDataset.openPath(gpa, io, vsp, null, false);
+        if (ds.vocab_size > t_cfg.vocab_size) {
+            ds.deinit();
+            return error.VocabMismatch;
+        }
+        break :blk_vds ds;
+    } else null;
     defer if (wsp_val_ds) |*ds| ds.deinit();
 
     const train_tokens: []u32 = if ((opts.eval_only and opts.resume_path != null) or wsp_train_ds != null)

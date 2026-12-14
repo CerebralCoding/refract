@@ -449,7 +449,7 @@ pub fn generateOfflineTopKCacheStreaming(
 
     // Process windows in mega-chunks (`<= 256 MiB` of activations) so each layer is read from disk
     // only `ceil(windows / mega_chunk)` times while keeping total UMA tiny!
-    const target_act_bytes: usize = 256 * 1024 * 1024;
+    const target_act_bytes: usize = 8 * 1024 * 1024 * 1024;
     const bytes_per_win = seq_len * d * @sizeOf(f32);
     const mega_chunk: usize = @max(@as(usize, 1), @min(windows.len, target_act_bytes / @max(bytes_per_win, 1)));
     const micro_batch: usize = @min(mega_chunk, 16);
@@ -554,6 +554,16 @@ pub fn generateOfflineTopKCacheStreaming(
             lc_off = lc_end;
         }
         w_start = w_end;
+        if (log_writer) |lw| {
+            const wall_s = @as(f64, @floatFromInt(nowNs() - t0)) * 1e-9;
+            const done_toks = w_start * seq_len;
+            const tps = if (wall_s > 0.0) @as(f64, @floatFromInt(done_toks)) / wall_s else 0.0;
+            try lw.print(
+                "  [Offline Top-K Cache Qwen3.8] progress: {d}/{d} win ({d} tok) in {d:.1}s ({d:.0} tok/s)\n",
+                .{ w_start, windows.len, done_toks, wall_s, tps },
+            );
+            try lw.flush();
+        }
     }
 
     if (log_writer) |lw| {
@@ -810,7 +820,7 @@ pub fn generateOfflineTopKCacheQwen38Streaming(
     defer lm_buf.deinit();
     try streamReadLinearIntoGpuBuf(allocator, &stream, lm_name, &lm_buf, v * d, use_bf16);
 
-    const target_act_bytes: usize = 256 * 1024 * 1024;
+    const target_act_bytes: usize = 8 * 1024 * 1024 * 1024;
     const bytes_per_win = seq_len * d * @sizeOf(f32);
     const mega_chunk: usize = @max(@as(usize, 1), @min(windows.len, target_act_bytes / @max(bytes_per_win, 1)));
     const micro_batch: usize = @min(mega_chunk, 8);
@@ -1085,6 +1095,16 @@ pub fn generateOfflineTopKCacheQwen38Streaming(
             lc_off = lc_end;
         }
         w_start = w_end;
+        if (log_writer) |lw| {
+            const wall_s = @as(f64, @floatFromInt(nowNs() - t0)) * 1e-9;
+            const done_toks = w_start * seq_len;
+            const tps = if (wall_s > 0.0) @as(f64, @floatFromInt(done_toks)) / wall_s else 0.0;
+            try lw.print(
+                "  [Offline Top-K Cache Qwen3.8] progress: {d}/{d} win ({d} tok) in {d:.1}s ({d:.0} tok/s)\n",
+                .{ w_start, windows.len, done_toks, wall_s, tps },
+            );
+            try lw.flush();
+        }
     }
 
     if (log_writer) |lw| {
