@@ -21,6 +21,10 @@ pub const ForwardOptions = struct {
     /// Optional runtime override for `enc[L]`-indexed sparse fine-block recall top-K (ADR-0006).
     /// `null` uses `weights.config.sparse_recall_top_k`.
     sparse_recall_top_k_override: ?u32 = null,
+    /// Gate G1 lossless identity compatibility route for `dec[0]`:
+    /// bypasses prefix conditioning, recall truncation, and `+r_1` RoPE shift so `full_dec1`
+    /// recovers exact native autoregressive parity (`logits[p+1]` matches native step `p`).
+    identity_bypass: bool = false,
 };
 
 /// Per-level non-conflated intermediate streams (PHOTON_SPEC §2.2).
@@ -372,7 +376,7 @@ pub fn forward(
                 var recall_ctx: ?ops.SwaRecallContext = null;
                 var max_recall_toks: usize = 0;
 
-                if (effective_recall_k > 0 and num_tokens > 0 and indexer_scores.len > 0) {
+                if (!options.identity_bypass and effective_recall_k > 0 and num_tokens > 0 and indexer_scores.len > 0) {
                     const meta_size = try cfg.metaContextSize();
                     const num_metas = ((num_tokens - 1) / meta_size) + 1;
                     const max_elig = ops.eligibleRecallBlockCount(num_metas - 1, meta_size, cfg.local_swa_window);
@@ -425,7 +429,7 @@ pub fn forward(
                     }
                 }
 
-                try ops.swaDecoderStackForwardWithRecall(
+                try ops.swaDecoderStackForwardWithRecallEx(
                     allocator,
                     cfg,
                     &weights.levels[0].decoder,
@@ -439,6 +443,7 @@ pub fn forward(
                     x_hat_child[d_dec .. seq_len * d_dec],
                     null,
                     recall_ctx,
+                    options.identity_bypass,
                 );
                 level_traces[0].max_local_window_used = r_l + max_recall_toks + @min(num_tokens, @as(usize, cfg.local_swa_window) + 1);
             } else {

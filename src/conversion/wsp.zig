@@ -3296,21 +3296,25 @@ pub fn runStreamingWspAdaptersOnly(
 
         // Solve Weighted SVD `enc_embed` right at layer 0 using layer-0 sensitivity, then release `embed_tokens`!
         if (li == 0) {
-            const layer0_sens = try gpu_layer.computeLoadedLayerInputSensitivity(allocator);
-            defer allocator.free(layer0_sens);
-            try initEncEmbedWeightedSvd(
-                allocator,
-                try embed_tokens_opt.?.asSliceConst(f32),
-                t_cfg.vocab_size,
-                d,
-                d_0_enc,
-                tok_weights,
-                layer0_sens,
-                try enc_embed.asSliceMut(f32),
-                14,
-                &rng,
-                opts.num_threads,
-            );
+            if (d_0_enc == d) {
+                @memcpy(try enc_embed.asSliceMut(f32), try embed_tokens_opt.?.asSliceConst(f32));
+            } else {
+                const layer0_sens = try gpu_layer.computeLoadedLayerInputSensitivity(allocator);
+                defer allocator.free(layer0_sens);
+                try initEncEmbedWeightedSvd(
+                    allocator,
+                    try embed_tokens_opt.?.asSliceConst(f32),
+                    t_cfg.vocab_size,
+                    d,
+                    d_0_enc,
+                    tok_weights,
+                    layer0_sens,
+                    try enc_embed.asSliceMut(f32),
+                    14,
+                    &rng,
+                    opts.num_threads,
+                );
+            }
             embed_tokens_opt.?.deinit();
             embed_tokens_opt = null;
         }
@@ -3374,7 +3378,7 @@ pub fn runStreamingWspAdaptersOnly(
 
     // 4. Resolve final macro-block-aware `target_cfg` & `mapping` using BI + Retrieval scores!
     var spec = try conv_init.resolveTargetSpecEx(t_cfg, opts.preset, opts.layer_map_mode, opts.overrides);
-    if (opts.layer_map_mode == .asymmetric or spec.resolved_preset == .qwen38_27b or t_cfg.hasGdnLayers()) {
+    if (opts.layer_map_mode != .sequential and (opts.layer_map_mode == .asymmetric or opts.layer_map_mode == .full_dec1 or spec.resolved_preset == .qwen38_27b or t_cfg.hasGdnLayers())) {
         if (t_cfg.hasGdnLayers()) {
             spec.mapping = try conv_init.computeHeterogeneousAsymmetricLayerMapping(
                 t_cfg,

@@ -221,6 +221,9 @@ pub const AsymmetricOverrides = struct {
     enc2_layers: ?usize = null,
     dec2_layers: ?usize = null,
     dec1_layers: ?usize = null,
+    chunk_sizes: ?[2]usize = null,
+    prefix_lens: ?[2]usize = null,
+    d_0_enc: ?usize = null,
     level1_chunker_type: ?photon.ChunkerType = null,
     use_stride_rope: bool = false,
 };
@@ -409,19 +412,26 @@ pub fn resolveTargetSpecEx(
             null,
             null,
         );
+        const c1: usize = if (overrides.chunk_sizes) |cs| cs[0] else 4;
+        const c2: usize = if (overrides.chunk_sizes) |cs| cs[1] else 4;
+        const r1: usize = if (overrides.prefix_lens) |ps| ps[0] else 2;
+        const r2: usize = if (overrides.prefix_lens) |ps| ps[1] else 2;
         var target_cfg = try buildL2TargetConfigAsymmetric(
             teacher_cfg,
             enc1_c,
             enc2_c,
             dec2_c,
             dec1_c,
-            4,
-            4,
-            2,
-            2,
+            c1,
+            c2,
+            r1,
+            r2,
             overrides.level1_chunker_type orelse .concat,
             overrides.use_stride_rope,
         );
+        if (overrides.d_0_enc) |d0| {
+            target_cfg.d_0_enc = d0;
+        }
         applyTeacherHeteroMasksToConfig(teacher_cfg, &mapping, &target_cfg);
         try target_cfg.validate();
 
@@ -455,19 +465,26 @@ pub fn resolveTargetSpecEx(
         else
             try computeAsymmetricLayerMapping(teacher_cfg.n_layers, enc1_c, enc2_c, dec2_c, dec1_c, null, null);
 
+        const c1: usize = if (overrides.chunk_sizes) |cs| cs[0] else 4;
+        const c2: usize = if (overrides.chunk_sizes) |cs| cs[1] else 4;
+        const r1: usize = if (overrides.prefix_lens) |ps| ps[0] else 2;
+        const r2: usize = if (overrides.prefix_lens) |ps| ps[1] else 2;
         var target_cfg = try buildL2TargetConfigAsymmetric(
             teacher_cfg,
             enc1_c,
             enc2_c,
             dec2_c,
             dec1_c,
-            4,
-            4,
-            2,
-            2,
+            c1,
+            c2,
+            r1,
+            r2,
             overrides.level1_chunker_type orelse .concat,
             overrides.use_stride_rope,
         );
+        if (overrides.d_0_enc) |d0| {
+            target_cfg.d_0_enc = d0;
+        }
         applyTeacherHeteroMasksToConfig(teacher_cfg, &mapping, &target_cfg);
         try target_cfg.validate();
 

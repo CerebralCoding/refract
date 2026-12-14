@@ -802,6 +802,9 @@ pub const AttentionExtras = struct {
     rope_scaling: config_mod.RopeScaling = .{},
     has_attn_output_gate: bool = false,
     rotary_dim: usize = 0,
+    /// Gate G1 lossless identity compatibility route for `dec[0]`:
+    /// masks out Region 1 prefix & Region 2 recall, uses RoPE offset 0, and attends causally over `0..p`.
+    identity_bypass: bool = false,
 };
 
 /// Applies per-head RMSNorm in-place on `[rows, n_heads, head_dim]` with weight `[head_dim]`.
@@ -1611,8 +1614,9 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
         if (extras.q_norm) |qn| applyPerHeadRmsNormInPlace(q_tok, qn, extras.norm_eps, num_tokens, n_heads, head_dim);
         if (extras.k_norm) |kn| applyPerHeadRmsNormInPlace(k_tok, kn, extras.norm_eps, num_tokens, n_kv_heads, head_dim);
         if (extras.use_rope) {
-            applyPartialRopeScaledInPlace(q_tok, num_tokens, n_heads, head_dim, extras.rotary_dim, r_1, rope_theta, .{});
-            applyPartialRopeScaledInPlace(k_tok, num_tokens, n_kv_heads, head_dim, extras.rotary_dim, r_1, rope_theta, .{});
+            const tok_rope_off: usize = if (extras.identity_bypass) 0 else r_1;
+            applyPartialRopeScaledInPlace(q_tok, num_tokens, n_heads, head_dim, extras.rotary_dim, tok_rope_off, rope_theta, .{});
+            applyPartialRopeScaledInPlace(k_tok, num_tokens, n_kv_heads, head_dim, extras.rotary_dim, tok_rope_off, rope_theta, .{});
         }
     }
 
@@ -1641,7 +1645,7 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
     }
 
     const max_recall_keys: usize = if (recall) |rc| rc.max_k_blocks * rc.block_len else 0;
-    const max_keys = r_1 + max_recall_keys + ring_cap;
+    const max_keys = if (extras.identity_bypass) @max(num_tokens, r_1) else (r_1 + max_recall_keys + ring_cap);
     const scores = try allocator.alloc(f32, max_keys);
     defer allocator.free(scores);
 
@@ -1690,7 +1694,8 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
     for (0..num_tokens) |p| {
         const k = p / c_1;
         const pref_kv_base = k * r_1 * kv_dim;
-        const q_start: usize = if (p > swa_window) p - swa_window else 0;
+        const eff_r1: usize = if (extras.identity_bypass) 0 else r_1;
+        const q_start: usize = if (extras.identity_bypass) 0 else if (p > swa_window) p - swa_window else 0;
         const tok_keys = p - q_start + 1;
 
         var n_sel_blks: usize = 0;
@@ -1698,20 +1703,22 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
         var rec_layer_k: []const f32 = &.{};
         var rec_layer_v: []const f32 = &.{};
         var blk_len: usize = 0;
-        if (recall) |rc| {
-            const g = p / rc.block_len;
-            if (g < rc.meta_sel_counts.len) {
-                n_sel_blks = rc.meta_sel_counts[g];
-                if (n_sel_blks > 0) {
-                    blk_len = rc.block_len;
-                    sel_blks_slice = rc.meta_sel_blocks[g * rc.max_k_blocks .. g * rc.max_k_blocks + n_sel_blks];
-                    rec_layer_k = rc.recall_k[layer_idx * rc.layer_stride ..];
-                    rec_layer_v = rc.recall_v[layer_idx * rc.layer_stride ..];
+        if (!extras.identity_bypass) {
+            if (recall) |rc| {
+                const g = p / rc.block_len;
+                if (g < rc.meta_sel_counts.len) {
+                    n_sel_blks = rc.meta_sel_counts[g];
+                    if (n_sel_blks > 0) {
+                        blk_len = rc.block_len;
+                        sel_blks_slice = rc.meta_sel_blocks[g * rc.max_k_blocks .. g * rc.max_k_blocks + n_sel_blks];
+                        rec_layer_k = rc.recall_k[layer_idx * rc.layer_stride ..];
+                        rec_layer_v = rc.recall_v[layer_idx * rc.layer_stride ..];
+                    }
                 }
             }
         }
         const recall_keys = n_sel_blks * blk_len;
-        const total_keys = r_1 + recall_keys + tok_keys;
+        const total_keys = eff_r1 + recall_keys + tok_keys;
 
         for (0..n_heads) |h| {
             const kv_h = h / group_size;
@@ -1719,7 +1726,7 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
 
             var max_score: f32 = -std.math.inf(f32);
             // Region 1: Prefix
-            for (0..r_1) |kr| {
+            for (0..eff_r1) |kr| {
                 const k_vec = k_pref[pref_kv_base + (kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 var dot: f32 = 0.0;
                 for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
@@ -1736,18 +1743,18 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
                     var dot: f32 = 0.0;
                     for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
                     const s = dot * scale;
-                    scores[r_1 + bi * blk_len + ti] = s;
+                    scores[eff_r1 + bi * blk_len + ti] = s;
                     if (s > max_score) max_score = s;
                 }
             }
-            // Region 3: Local SWA window
+            // Region 3: Local SWA window (or full causal `0..p` in `identity_bypass`)
             for (0..tok_keys) |ti| {
                 const q_pos = q_start + ti;
                 const k_vec = k_tok[(q_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 var dot: f32 = 0.0;
                 for (0..head_dim) |d| dot += q_vec[d] * k_vec[d];
                 const s = dot * scale;
-                scores[r_1 + recall_keys + ti] = s;
+                scores[eff_r1 + recall_keys + ti] = s;
                 if (s > max_score) max_score = s;
             }
 
@@ -1761,7 +1768,7 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
 
             const out_head = ctx_tok[(p * n_heads + h) * head_dim ..][0..head_dim];
             @memset(out_head, 0.0);
-            for (0..r_1) |kr| {
+            for (0..eff_r1) |kr| {
                 const prob = scores[kr] * inv_sum;
                 const v_vec = v_pref[pref_kv_base + (kr * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
@@ -1770,14 +1777,14 @@ pub fn swaSplitRegionAttentionLayerWithRecallEx(
                 const mat_slot: usize = sel_blks_slice[bi];
                 for (0..blk_len) |ti| {
                     const row = mat_slot * blk_len + ti;
-                    const prob = scores[r_1 + bi * blk_len + ti] * inv_sum;
+                    const prob = scores[eff_r1 + bi * blk_len + ti] * inv_sum;
                     const v_vec = rec_layer_v[(row * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                     for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
                 }
             }
             for (0..tok_keys) |ti| {
                 const q_pos = q_start + ti;
-                const prob = scores[r_1 + recall_keys + ti] * inv_sum;
+                const prob = scores[eff_r1 + recall_keys + ti] * inv_sum;
                 const v_vec = v_tok[(q_pos * n_kv_heads + kv_h) * head_dim ..][0..head_dim];
                 for (0..head_dim) |d| out_head[d] += prob * v_vec[d];
             }
@@ -1844,6 +1851,40 @@ pub fn swaDecoderStackForwardWithRecall(
     out_tokens: []f32,
     capture: ?SwaKvCapture,
     recall: ?SwaRecallContext,
+) Error!void {
+    return swaDecoderStackForwardWithRecallEx(
+        allocator,
+        cfg,
+        stack,
+        prefixes,
+        tokens,
+        num_chunks,
+        r_1,
+        c_1,
+        num_tokens,
+        out_prefix0_last,
+        out_tokens,
+        capture,
+        recall,
+        false,
+    );
+}
+
+pub fn swaDecoderStackForwardWithRecallEx(
+    allocator: std.mem.Allocator,
+    cfg: *const PhotonConfig,
+    stack: *const TransformerStackWeights,
+    prefixes: []const f32,
+    tokens: []const f32,
+    num_chunks: usize,
+    r_1: usize,
+    c_1: usize,
+    num_tokens: usize,
+    out_prefix0_last: ?[]f32,
+    out_tokens: []f32,
+    capture: ?SwaKvCapture,
+    recall: ?SwaRecallContext,
+    identity_bypass: bool,
 ) Error!void {
     const d = cfg.d_model;
     const swa_window: usize = cfg.local_swa_window;
@@ -1917,6 +1958,7 @@ pub fn swaDecoderStackForwardWithRecall(
                 .use_rope = cfg.decLayerUsesRope(0, layer_idx),
                 .has_attn_output_gate = cfg.has_attn_output_gate,
                 .rotary_dim = cfg.rotaryDim(),
+                .identity_bypass = identity_bypass,
             };
 
             try swaSplitRegionAttentionLayerWithRecallEx(
