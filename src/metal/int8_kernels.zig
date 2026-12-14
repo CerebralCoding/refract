@@ -2808,7 +2808,7 @@ pub const Int8KernelLib = struct {
         if (m == 0 or n == 0) return;
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
-        if (m < 64) {
+        if (m < 48) {
             const num_blocks = k / w8a8_hadamard_block_size;
             if (num_blocks >= 4 and (num_blocks % 4) == 0 and (num_blocks % 8) != 0) {
                 if (self.matmul_i8_w8a8_nax_pc_narrow_16x32_sg4_f32) |*pipe_sg4| {
@@ -2843,7 +2843,7 @@ pub const Int8KernelLib = struct {
         if (m == 0 or num_slices == 0 or num_slices > 4) return;
         if (k == 0 or (k % w8a8_hadamard_block_size) != 0) return error.InvalidThreadgroupSize;
         if (!self.device_supports_nax) return error.Metal4Unavailable;
-        if (m < 64) {
+        if (m < 48) {
             const num_blocks = k / w8a8_hadamard_block_size;
             const use_sg4 = (num_blocks >= 4 and (num_blocks % 4) == 0 and (num_blocks % 8) != 0 and
                 self.matmul_i8_w8a8_nax_pc_narrow_stacked4_sg4_f32 != null);

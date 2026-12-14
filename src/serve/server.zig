@@ -1961,6 +1961,7 @@ pub const RefractServer = struct {
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
+        chunk_buf.ensureTotalCapacity(self.allocator, 2048) catch {};
         var pending_lps: std.ArrayList(generation.TokenLogprob) = .empty;
         defer pending_lps.deinit(self.allocator);
         var chunk_lps: std.ArrayList(generation.TokenLogprob) = .empty;
@@ -3149,6 +3150,7 @@ pub const RefractServer = struct {
 
         var chunk_buf: std.ArrayList(u8) = .empty;
         defer chunk_buf.deinit(self.allocator);
+        chunk_buf.ensureTotalCapacity(self.allocator, 2048) catch {};
         var pending_lps: std.ArrayList(generation.TokenLogprob) = .empty;
         defer pending_lps.deinit(self.allocator);
         var chunk_lps: std.ArrayList(generation.TokenLogprob) = .empty;
@@ -3506,7 +3508,7 @@ pub const RefractServer = struct {
     fn gpuWorkerMain(self: *RefractServer) void {
         switch (self.backend) {
             .rfrt => |r| self.gpuWorkerMainRfrt(r.kernels, r.weights, r.meta_stride),
-            .q38p => |eng| self.gpuWorkerMainEngine(eng),
+            .q38p => |eng| self.gpuWorkerMainQ38p(eng),
             .qwen4 => |eng| self.gpuWorkerMainQwen4(eng),
         }
     }
@@ -3905,7 +3907,286 @@ pub const RefractServer = struct {
         try job.pushTokensBatch(toks, lps);
     }
 
-    /// Dedicated single GPU worker thread for `Q38P` (`Qwen3.8`/`Qwen3.5`) and `Qwen4-MoE` serving.
+    /// Dedicated GPU worker thread for `Q38P` (`Qwen3.8-27B` / `Qwen3.5`) serving:
+    /// - Single-stream (`in_flight == 1`): 0 ms coalescing delay, runs on the untouched
+    ///   `DFlash-2 + Suffix + MTP-1 + 4-slot prefix cache + GuestScope` fast path!
+    /// - Multi-stream burst (`in_flight >= 2` or `pending >= 2`): runs true packed multi-slot
+    ///   prefill + Batched Continuous Speculative Verification (`Q38pContinuousBatch`, `B = 2..8`)
+    ///   over the lazy slot pool without touching the main prefix cache!
+    fn gpuWorkerMainQ38p(self: *RefractServer, engine: *q38p_backend.Q38pServeEngine) void {
+        if (!engine.supportsContinuousBatching()) {
+            return self.gpuWorkerMainEngine(engine);
+        }
+
+        var pending: std.ArrayList(*GenerationJob) = .empty;
+        defer pending.deinit(self.allocator);
+
+        var total_served: u64 = 0;
+
+        while (true) {
+            self.worker_mutex.lockUncancelable(self.io);
+            while (self.inbox.items.len == 0 and pending.items.len == 0 and !self.stopping.load(.acquire)) {
+                self.worker_cond.waitUncancelable(self.io, &self.worker_mutex);
+            }
+            if (self.inbox.items.len > 0) {
+                for (self.inbox.items) |job| {
+                    pending.append(self.allocator, job) catch {
+                        job.markFailed("Out of memory queuing request");
+                    };
+                }
+                self.inbox.clearRetainingCapacity();
+                self.inbox_len_atomic.store(0, .release);
+                self.worker_pending_count.store(pending.items.len, .release);
+            }
+
+            // Adaptive burst-coalescing window (0.000 ms for single-stream & exact prefix cache hits).
+            if (!self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < q38p_backend.MAX_BATCH_SLOTS) {
+                const peers_init: usize = @min(
+                    self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                    q38p_backend.MAX_BATCH_SLOTS,
+                );
+                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
+                    (pending.items.len >= 2 or
+                    (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
+                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
+                    const start_ns = self.monotonicNs();
+                    const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
+                    var last_activity_ns = start_ns;
+                    var max_seen_peers = peers_init;
+                    while (!self.stopping.load(.acquire) and pending.items.len < q38p_backend.MAX_BATCH_SLOTS) {
+                        const now_ns = self.monotonicNs();
+                        if (now_ns >= hard_deadline_ns) break;
+                        const peers_now: usize = @min(
+                            self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                            q38p_backend.MAX_BATCH_SLOTS,
+                        );
+                        if (peers_now > max_seen_peers) {
+                            max_seen_peers = peers_now;
+                            last_activity_ns = now_ns;
+                        }
+                        const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2)
+                            1_200_000
+                        else
+                            1_000_000;
+                        const quiet_deadline_ns = last_activity_ns + quiet_ns;
+                        if (pending.items.len >= peers_now and now_ns >= quiet_deadline_ns) break;
+                        const target_deadline_ns = if (pending.items.len < peers_now)
+                            hard_deadline_ns
+                        else
+                            @min(quiet_deadline_ns, hard_deadline_ns);
+                        const rem_ns: i64 = @intCast(@max(@as(i96, 100_000), @min(target_deadline_ns - now_ns, 250_000)));
+                        self.worker_cond.waitTimeout(self.io, &self.worker_mutex, .{
+                            .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake },
+                        }) catch {};
+                        if (self.inbox.items.len > 0) {
+                            for (self.inbox.items) |job| {
+                                pending.append(self.allocator, job) catch {
+                                    job.markFailed("Out of memory queuing request");
+                                };
+                            }
+                            self.inbox.clearRetainingCapacity();
+                            self.inbox_len_atomic.store(0, .release);
+                            self.worker_pending_count.store(pending.items.len, .release);
+                            last_activity_ns = self.monotonicNs();
+                        }
+                    }
+                }
+            }
+
+            const is_stopping = self.stopping.load(.acquire);
+            self.worker_mutex.unlock(self.io);
+
+            if (is_stopping) {
+                for (pending.items) |job| job.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                self.updateHealthEngine(0, 0, total_served, engine);
+                break;
+            }
+
+            while (pending.items.len > 0 and pending.items[0].cancel_requested.load(.acquire)) {
+                const cj = pending.orderedRemove(0);
+                cj.markDone(.cancelled, 0);
+                self.worker_pending_count.store(pending.items.len, .release);
+            }
+            if (pending.items.len == 0) {
+                self.updateHealthEngine(0, 0, total_served, engine);
+                continue;
+            }
+
+            var batchable_count: usize = 0;
+            for (pending.items) |pj| {
+                if (pj.q38p_images.len == 0 and !pj.cancel_requested.load(.acquire)) {
+                    batchable_count += 1;
+                }
+            }
+
+            if (batchable_count >= 2) {
+                self.runQ38pContinuousBatch(engine, &pending, &total_served);
+                continue;
+            }
+
+            // Single-stream fast path (`B = 1`)
+            const job = pending.orderedRemove(0);
+            self.worker_pending_count.store(pending.items.len, .release);
+
+            if (job.cancel_requested.load(.acquire)) {
+                job.markDone(.cancelled, 0);
+                self.updateHealthEngine(0, pending.items.len, total_served, engine);
+                continue;
+            }
+
+            self.updateHealthEngine(1, pending.items.len, total_served, engine);
+            const run_req = self.buildEngineRunRequest(job);
+            if (engine.runRequest(run_req)) |outcome| {
+                total_served += 1;
+                job.markDone(outcome.stop_reason, outcome.cached_prompt_tokens);
+            } else |err| {
+                total_served += 1;
+                failJobWithEngineError(job, err);
+            }
+            self.updateHealthEngine(0, pending.items.len, total_served, engine);
+        }
+    }
+
+    fn runQ38pContinuousBatch(
+        self: *RefractServer,
+        engine: *q38p_backend.Q38pServeEngine,
+        pending: *std.ArrayList(*GenerationJob),
+        total_served: *u64,
+    ) void {
+        var batch = q38p_backend.Q38pContinuousBatch.init(engine) catch |err| {
+            if (pending.items.len > 0) {
+                const job = pending.orderedRemove(0);
+                self.worker_pending_count.store(pending.items.len, .release);
+                total_served.* += 1;
+                failJobWithEngineError(job, err);
+            }
+            return;
+        };
+        defer batch.deinit();
+        var inbox_local: std.ArrayList(*GenerationJob) = .empty;
+        defer inbox_local.deinit(self.allocator);
+        var initial_burst_prefill = true;
+
+        while (true) {
+            const is_stopping = self.drainInboxToPending(&inbox_local, pending);
+            if (is_stopping) {
+                var active_ctxs: [q38p_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                const n_act = batch.failAllActive(&active_ctxs);
+                for (active_ctxs[0..n_act]) |ctx| {
+                    const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                    job.markFailed("Server shutting down");
+                }
+                for (pending.items) |pj| pj.markFailed("Server shutting down");
+                pending.clearRetainingCapacity();
+                self.worker_pending_count.store(0, .release);
+                break;
+            }
+
+            while (batch.hasFreeSlot()) {
+                var pick_idx: ?usize = null;
+                for (pending.items, 0..) |pj, pi| {
+                    if (pj.q38p_images.len == 0) {
+                        pick_idx = pi;
+                        break;
+                    }
+                }
+                const pi = pick_idx orelse break;
+                const job = pending.orderedRemove(pi);
+                self.worker_pending_count.store(pending.items.len, .release);
+
+                if (job.cancel_requested.load(.acquire)) {
+                    job.markDone(.cancelled, 0);
+                    continue;
+                }
+
+                const run_req = self.buildEngineRunRequest(job);
+                _ = batch.admitRequest(run_req, @ptrCast(job)) catch |err| {
+                    total_served.* += 1;
+                    failJobWithEngineError(job, err);
+                    continue;
+                };
+            }
+
+            if (batch.active_count == 0) break;
+
+            self.updateHealthEngine(batch.active_count, pending.items.len, total_served.*, engine);
+
+            const has_pref = (batch.nextPrefillingSlot() != null);
+            if (initial_burst_prefill and has_pref) {
+                var finished_pref: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+                if (batch.stepPrefillBatch(engine.config.prefill_chunk_tokens, &finished_pref)) |n_fin| {
+                    for (finished_pref[0..n_fin]) |fin| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                        total_served.* += 1;
+                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                    }
+                } else |err| {
+                    var active_ctxs: [q38p_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                    const n_act = batch.failAllActive(&active_ctxs);
+                    for (active_ctxs[0..n_act]) |ctx| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                        total_served.* += 1;
+                        failJobWithEngineError(job, err);
+                    }
+                    break;
+                }
+                if (batch.nextPrefillingSlot() != null or (batch.hasFreeSlot() and self.inbox_len_atomic.load(.acquire) > 0)) {
+                    continue;
+                }
+                initial_burst_prefill = false;
+            } else if (has_pref) {
+                initial_burst_prefill = false;
+                var finished_pref: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+                if (batch.stepPrefillBatch(q38p_backend.BATCH_INTERLEAVE_PREFILL_CHUNK, &finished_pref)) |n_fin| {
+                    for (finished_pref[0..n_fin]) |fin| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                        total_served.* += 1;
+                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                    }
+                } else |err| {
+                    var active_ctxs: [q38p_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                    const n_act = batch.failAllActive(&active_ctxs);
+                    for (active_ctxs[0..n_act]) |ctx| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                        total_served.* += 1;
+                        failJobWithEngineError(job, err);
+                    }
+                    break;
+                }
+            } else {
+                initial_burst_prefill = false;
+            }
+
+            if (batch.hasDecodingSlots()) {
+                if (self.config.test_tick_delay_ms > 0) {
+                    self.io.sleep(.fromMilliseconds(@intCast(self.config.test_tick_delay_ms)), .awake) catch {};
+                }
+                var finished_buf: [q38p_backend.MAX_BATCH_SLOTS]q38p_backend.BatchStepFinished = undefined;
+                if (batch.stepDecode(&finished_buf)) |n_fin| {
+                    for (finished_buf[0..n_fin]) |fin| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(fin.user_ctx));
+                        total_served.* += 1;
+                        job.markDone(fin.outcome.stop_reason, fin.outcome.cached_prompt_tokens);
+                    }
+                } else |err| {
+                    var active_ctxs: [q38p_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
+                    const n_act = batch.failAllActive(&active_ctxs);
+                    for (active_ctxs[0..n_act]) |ctx| {
+                        const job: *GenerationJob = @ptrCast(@alignCast(ctx));
+                        total_served.* += 1;
+                        failJobWithEngineError(job, err);
+                    }
+                    break;
+                }
+            }
+        }
+
+        self.updateHealthEngine(0, pending.items.len, total_served.*, engine);
+    }
+
+    /// Dedicated single GPU worker thread for `Q38P` (`Qwen3.8`/`Qwen3.5`) fallback (vanilla/coarse modes).
     fn gpuWorkerMainEngine(self: *RefractServer, engine: anytype) void {
         var pending: std.ArrayList(*GenerationJob) = .empty;
         defer pending.deinit(self.allocator);
