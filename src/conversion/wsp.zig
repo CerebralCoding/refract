@@ -392,6 +392,17 @@ pub const StreamingSafetensors = struct {
         }
     }
 
+    /// Detects Hugging Face checkpoint weight prefix (`"model.language_model."` for multimodal
+    /// Qwen3.5/Qwen3.8 conditional-generation checkpoints vs `"model."` for standard text LMs).
+    pub fn detectModelPrefix(self: *const StreamingSafetensors) []const u8 {
+        if (self.findTensor("model.language_model.embed_tokens.weight") != null or
+            self.findTensor("model.language_model.layers.0.input_layernorm.weight") != null)
+        {
+            return "model.language_model.";
+        }
+        return "model.";
+    }
+
     /// Streams a single tensor from disk and decodes BF16/F16/F32 into `out_f32` using at most
     /// a small temporary byte buffer (`<= 8 MiB`).
     pub fn readTensorAsF32(self: *const StreamingSafetensors, name: []const u8, out_f32: []f32) Error!void {
@@ -400,51 +411,177 @@ pub const StreamingSafetensors = struct {
         return self.readTensorSliceAsF32(name, 0, out_f32);
     }
 
+    /// Streams a single tensor from disk as FP32, optionally adding `+1.0` to every element
+    /// (zero-centered RMSNorm folding for Qwen3.5 / Qwen3.8).
+    pub fn readTensorAsF32FoldPlusOne(
+        self: *const StreamingSafetensors,
+        name: []const u8,
+        out_f32: []f32,
+        fold_plus_one: bool,
+    ) Error!void {
+        try self.readTensorAsF32(name, out_f32);
+        if (fold_plus_one) {
+            for (out_f32) |*v| v.* += 1.0;
+        }
+    }
+
+    /// Streams a tensor from disk into `dst_u16` (BF16 bit pattern):
+    /// - On-disk `.bf16`: zero-copy positional read directly into `dst_u16` with ZERO F32 conversion!
+    /// - On-disk `.f16` / `.f32`: streams in `<= 8 MiB` scratch chunks and rounds to BF16 on the fly.
+    pub fn readTensorAsBf16(self: *const StreamingSafetensors, name: []const u8, dst_u16: []u16) Error!void {
+        const loc = self.findTensor(name) orelse return error.TensorNotFound;
+        if (dst_u16.len != loc.num_elements) return error.ShapeMismatch;
+        if (dst_u16.len == 0) return;
+
+        const file = self.shard_files[loc.shard_idx];
+        if (loc.dtype == .bf16) {
+            const dst_bytes = std.mem.sliceAsBytes(dst_u16);
+            try readExactPositional(file, self.io, loc.file_offset, dst_bytes);
+            return;
+        }
+
+        const elem_bytes = loc.dtype.byteSize();
+        const max_chunk_elems: usize = (8 * 1024 * 1024) / elem_bytes;
+        const scratch_len: usize = @min(dst_u16.len, max_chunk_elems) * elem_bytes;
+        const raw = try self.allocator.alloc(u8, scratch_len);
+        defer self.allocator.free(raw);
+
+        var done_elems: usize = 0;
+        while (done_elems < dst_u16.len) {
+            const take_elems: usize = @min(max_chunk_elems, dst_u16.len - done_elems);
+            const take_bytes = take_elems * elem_bytes;
+            const file_off = loc.file_offset + @as(u64, @intCast(done_elems * elem_bytes));
+            try readExactPositional(file, self.io, file_off, raw[0..take_bytes]);
+
+            const dst = dst_u16[done_elems .. done_elems + take_elems];
+            switch (loc.dtype) {
+                .f32 => {
+                    for (0..take_elems) |i| {
+                        const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+                        dst[i] = f32ToBf16(@bitCast(bits));
+                    }
+                },
+                .f16 => {
+                    for (0..take_elems) |i| {
+                        const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                        const hf: f16 = @bitCast(bits);
+                        dst[i] = f32ToBf16(@floatCast(hf));
+                    }
+                },
+                .bf16 => unreachable,
+            }
+            done_elems += take_elems;
+        }
+    }
+
     pub fn readCheckedHostTensor(self: *const StreamingSafetensors, name: []const u8, dst: *HostTensor) Error!void {
+        return self.readCheckedHostTensorFoldPlusOne(name, dst, false);
+    }
+
+    pub fn readCheckedHostTensorFoldPlusOne(
+        self: *const StreamingSafetensors,
+        name: []const u8,
+        dst: *HostTensor,
+        fold_plus_one: bool,
+    ) Error!void {
         const loc = self.findTensor(name) orelse return error.TensorNotFound;
         const expected = dst.desc.shape.slice();
         if (loc.shape.len != expected.len) return error.ShapeMismatch;
         for (loc.shape, expected) |a, e| {
             if (a != e) return error.ShapeMismatch;
         }
-        try self.readTensorAsF32(name, try dst.asSliceMut(f32));
+        try self.readTensorAsF32FoldPlusOne(name, try dst.asSliceMut(f32), fold_plus_one);
     }
 
-    fn fmtLayerName(buf: *[128]u8, comptime fmt: []const u8, li: usize) []const u8 {
-        return std.fmt.bufPrint(buf, fmt, .{li}) catch unreachable;
+    /// Reads a tensor matching total element count (allowing e.g. `[conv_dim, 1, k]` -> `[conv_dim, k]`).
+    pub fn readCheckedHostTensorNumel(
+        self: *const StreamingSafetensors,
+        name: []const u8,
+        dst: *HostTensor,
+        fold_plus_one: bool,
+    ) Error!void {
+        const loc = self.findTensor(name) orelse return error.TensorNotFound;
+        const expected_numel = try dst.desc.numel();
+        if (loc.num_elements != expected_numel) return error.ShapeMismatch;
+        try self.readTensorAsF32FoldPlusOne(name, try dst.asSliceMut(f32), fold_plus_one);
     }
 
-    /// Streams ONE Transformer layer (`model.layers.{li}.*`) directly from disk into `dst_layer`.
+    fn fmtPrefixedLayerName(buf: *[192]u8, prefix: []const u8, li: usize, suffix: []const u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{s}layers.{d}.{s}", .{ prefix, li, suffix }) catch unreachable;
+    }
+
+    /// Streams ONE full-attention layer (`{prefix}layers.{li}.*`) into `dst_layer`,
+    /// folding `+1.0` onto `input_layernorm`, `post_attention_layernorm`, `q_norm`, and `k_norm`
+    /// when `fold_plus_one_norms == true`.
+    pub fn readFullAttnLayerInto(
+        self: *const StreamingSafetensors,
+        prefix: []const u8,
+        li: usize,
+        fold_plus_one_norms: bool,
+        dst_layer: *TransformerLayerWeights,
+    ) Error!void {
+        var nb: [192]u8 = undefined;
+        try self.readCheckedHostTensorFoldPlusOne(fmtPrefixedLayerName(&nb, prefix, li, "input_layernorm.weight"), &dst_layer.attn_norm, fold_plus_one_norms);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.q_proj.weight"), &dst_layer.w_q);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.k_proj.weight"), &dst_layer.w_k);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.v_proj.weight"), &dst_layer.w_v);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.o_proj.weight"), &dst_layer.w_o);
+        if (dst_layer.q_bias) |*qb| {
+            try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.q_proj.bias"), qb);
+        }
+        if (dst_layer.k_bias) |*kb| {
+            try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.k_proj.bias"), kb);
+        }
+        if (dst_layer.v_bias) |*vb| {
+            try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.v_proj.bias"), vb);
+        }
+        if (dst_layer.q_norm) |*qn| {
+            try self.readCheckedHostTensorFoldPlusOne(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.q_norm.weight"), qn, fold_plus_one_norms);
+        }
+        if (dst_layer.k_norm) |*kn| {
+            try self.readCheckedHostTensorFoldPlusOne(fmtPrefixedLayerName(&nb, prefix, li, "self_attn.k_norm.weight"), kn, fold_plus_one_norms);
+        }
+        try self.readCheckedHostTensorFoldPlusOne(fmtPrefixedLayerName(&nb, prefix, li, "post_attention_layernorm.weight"), &dst_layer.ffn_norm, fold_plus_one_norms);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "mlp.gate_proj.weight"), &dst_layer.w_gate);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "mlp.up_proj.weight"), &dst_layer.w_up);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "mlp.down_proj.weight"), &dst_layer.w_down);
+    }
+
+    /// Streams ONE Qwen3.8 Gated DeltaNet (`linear_attention`) layer into `dst_layer`,
+    /// folding `+1.0` ONLY onto `input_layernorm` and `post_attention_layernorm` (NEVER `linear_attn.norm.weight`!).
+    pub fn readGdnLayerInto(
+        self: *const StreamingSafetensors,
+        prefix: []const u8,
+        li: usize,
+        fold_plus_one_norms: bool,
+        dst_layer: *TransformerLayerWeights,
+    ) Error!void {
+        const gdn = &(dst_layer.gdn orelse return error.InvalidDimensions);
+        var nb: [192]u8 = undefined;
+        try self.readCheckedHostTensorFoldPlusOne(fmtPrefixedLayerName(&nb, prefix, li, "input_layernorm.weight"), &dst_layer.attn_norm, fold_plus_one_norms);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_qkv.weight"), &gdn.in_proj_qkv);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_z.weight"), &gdn.in_proj_z);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_b.weight"), &gdn.in_proj_b);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_a.weight"), &gdn.in_proj_a);
+        try self.readCheckedHostTensorNumel(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.conv1d.weight"), &gdn.conv1d_weight, false);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.A_log"), &gdn.a_log);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.dt_bias"), &gdn.dt_bias);
+        // CRITICAL: `linear_attn.norm.weight` is plain `w`, NEVER `+1.0`!
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.norm.weight"), &gdn.norm_weight);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.out_proj.weight"), &gdn.out_proj);
+        try self.readCheckedHostTensorFoldPlusOne(fmtPrefixedLayerName(&nb, prefix, li, "post_attention_layernorm.weight"), &dst_layer.ffn_norm, fold_plus_one_norms);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "mlp.gate_proj.weight"), &dst_layer.w_gate);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "mlp.up_proj.weight"), &dst_layer.w_up);
+        try self.readCheckedHostTensor(fmtPrefixedLayerName(&nb, prefix, li, "mlp.down_proj.weight"), &dst_layer.w_down);
+    }
+
+    /// Streams ONE dense Transformer layer (`model.layers.{li}.*`) directly from disk into `dst_layer`.
     pub fn readLayerInto(
         self: *const StreamingSafetensors,
         li: usize,
         dst_layer: *TransformerLayerWeights,
     ) Error!void {
-        var nb: [128]u8 = undefined;
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.input_layernorm.weight", li), &dst_layer.attn_norm);
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.q_proj.weight", li), &dst_layer.w_q);
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.k_proj.weight", li), &dst_layer.w_k);
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.v_proj.weight", li), &dst_layer.w_v);
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.o_proj.weight", li), &dst_layer.w_o);
-        if (dst_layer.q_bias) |*qb| {
-            try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.q_proj.bias", li), qb);
-        }
-        if (dst_layer.k_bias) |*kb| {
-            try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.k_proj.bias", li), kb);
-        }
-        if (dst_layer.v_bias) |*vb| {
-            try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.v_proj.bias", li), vb);
-        }
-        if (dst_layer.q_norm) |*qn| {
-            try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.q_norm.weight", li), qn);
-        }
-        if (dst_layer.k_norm) |*kn| {
-            try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.self_attn.k_norm.weight", li), kn);
-        }
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.post_attention_layernorm.weight", li), &dst_layer.ffn_norm);
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.mlp.gate_proj.weight", li), &dst_layer.w_gate);
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.mlp.up_proj.weight", li), &dst_layer.w_up);
-        try self.readCheckedHostTensor(fmtLayerName(&nb, "model.layers.{d}.mlp.down_proj.weight", li), &dst_layer.w_down);
+        return self.readFullAttnLayerInto("model.", li, false, dst_layer);
     }
 };
 
@@ -1706,6 +1843,917 @@ pub const StreamingTeacherLayerGpu = struct {
     }
 };
 
+inline fn bf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+/// Executes ONE Qwen3.5 / Qwen3.8 heterogeneous teacher layer (either Gated DeltaNet
+/// `linear_attention` or gated partial-RoPE `full_attention`) at a time on Apple Silicon Metal GPU,
+/// streaming native BF16 weights directly from disk into `< 1 GiB` GPU UMA (`< 4 GiB` total peak
+/// even at 27B!).
+pub const StreamingQwen38LayerGpu = struct {
+    device: *Device,
+    train_kernels: *const TrainKernelLib,
+    photon_kernels: *const PhotonKernelLib,
+    gdn_kernels: *const metal.GdnKernelLib,
+    cfg: TeacherConfig,
+    precision: TrainPrecision,
+
+    /// Shared per-layer norms + MLP weights (allocated once).
+    w_mlp_arena: SharedArena,
+    /// Union attention/GDN weight arena (reset & re-carved per layer so GDN and Full-Attn share UMA).
+    w_attn_arena: SharedArena,
+    /// Reusable per-batch activation arena.
+    act_arena: SharedArena,
+
+    loaded_is_gdn: bool = false,
+
+    // Shared norms + MLP views
+    attn_norm: BufferSlice = undefined,
+    attn_norm_data: []f32 = &.{},
+    ffn_norm: BufferSlice = undefined,
+    ffn_norm_data: []f32 = &.{},
+    w_gate_f32: BufferSlice = undefined,
+    w_gate_f32_data: []f32 = &.{},
+    w_up_f32: BufferSlice = undefined,
+    w_up_f32_data: []f32 = &.{},
+    w_down_f32: BufferSlice = undefined,
+    w_down_f32_data: []f32 = &.{},
+    w_gate_bf16: BufferSlice = undefined,
+    w_gate_bf16_data: []u16 = &.{},
+    w_up_bf16: BufferSlice = undefined,
+    w_up_bf16_data: []u16 = &.{},
+    w_down_bf16: BufferSlice = undefined,
+    w_down_bf16_data: []u16 = &.{},
+
+    // GDN active views (valid when loaded_is_gdn == true)
+    gdn_conv1d: BufferSlice = undefined,
+    gdn_a_log: BufferSlice = undefined,
+    gdn_dt_bias: BufferSlice = undefined,
+    gdn_norm_w: BufferSlice = undefined,
+    gdn_qkv_f32: BufferSlice = undefined,
+    gdn_qkv_f32_data: []f32 = &.{},
+    gdn_z_f32: BufferSlice = undefined,
+    gdn_z_f32_data: []f32 = &.{},
+    gdn_a_f32: BufferSlice = undefined,
+    gdn_a_f32_data: []f32 = &.{},
+    gdn_b_f32: BufferSlice = undefined,
+    gdn_b_f32_data: []f32 = &.{},
+    gdn_out_f32: BufferSlice = undefined,
+    gdn_qkv_bf16: BufferSlice = undefined,
+    gdn_qkv_bf16_data: []u16 = &.{},
+    gdn_z_bf16: BufferSlice = undefined,
+    gdn_z_bf16_data: []u16 = &.{},
+    gdn_a_bf16: BufferSlice = undefined,
+    gdn_a_bf16_data: []u16 = &.{},
+    gdn_b_bf16: BufferSlice = undefined,
+    gdn_b_bf16_data: []u16 = &.{},
+    gdn_out_bf16: BufferSlice = undefined,
+
+    // Full-Attn active views (valid when loaded_is_gdn == false)
+    q_norm: ?BufferSlice = null,
+    k_norm: ?BufferSlice = null,
+    q_bias: ?BufferSlice = null,
+    k_bias: ?BufferSlice = null,
+    v_bias: ?BufferSlice = null,
+    w_q_f32: BufferSlice = undefined,
+    w_q_f32_data: []f32 = &.{},
+    w_k_f32: BufferSlice = undefined,
+    w_k_f32_data: []f32 = &.{},
+    w_v_f32: BufferSlice = undefined,
+    w_v_f32_data: []f32 = &.{},
+    w_o_f32: BufferSlice = undefined,
+    w_q_bf16: BufferSlice = undefined,
+    w_q_bf16_data: []u16 = &.{},
+    w_k_bf16: BufferSlice = undefined,
+    w_k_bf16_data: []u16 = &.{},
+    w_v_bf16: BufferSlice = undefined,
+    w_v_bf16_data: []u16 = &.{},
+    w_o_bf16: BufferSlice = undefined,
+
+    pub const Qwen38LayerBatchOut = struct {
+        h_out: []f32, // [batch_size * seq_len * d] (valid until next call)
+        q_rot: ?[]f32, // [batch_size * seq_len * n_heads * head_dim] on full-attn layers, null on GDN
+        k_rot: ?[]f32, // [batch_size * seq_len * n_kv_heads * head_dim] on full-attn layers, null on GDN
+    };
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        train_kernels: *const TrainKernelLib,
+        photon_kernels: *const PhotonKernelLib,
+        gdn_kernels: *const metal.GdnKernelLib,
+        cfg: TeacherConfig,
+        precision: TrainPrecision,
+    ) (core.MetalError || std.mem.Allocator.Error)!StreamingQwen38LayerGpu {
+        var self = StreamingQwen38LayerGpu{
+            .device = device,
+            .train_kernels = train_kernels,
+            .photon_kernels = photon_kernels,
+            .gdn_kernels = gdn_kernels,
+            .cfg = cfg,
+            .precision = precision,
+            .w_mlp_arena = SharedArena.init(allocator),
+            .w_attn_arena = SharedArena.init(allocator),
+            .act_arena = SharedArena.init(allocator),
+        };
+        errdefer self.deinit();
+
+        const d = cfg.d_model;
+        const ff = cfg.d_ff;
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const conv_dim = cfg.gdnConvDim();
+        const val_dim = cfg.gdnValueDim();
+        const hv = cfg.linear_num_value_heads;
+        const dv = cfg.linear_value_head_dim;
+        const ck = cfg.linear_conv_kernel_dim;
+
+        // 1. Shared norms + MLP arena
+        var mlp_bytes: usize = 0;
+        SharedArena.sizeFloats(&mlp_bytes, d);
+        SharedArena.sizeFloats(&mlp_bytes, d);
+        if (precision == .bf16_nax) {
+            SharedArena.sizeU16s(&mlp_bytes, ff * d);
+            SharedArena.sizeU16s(&mlp_bytes, ff * d);
+            SharedArena.sizeU16s(&mlp_bytes, d * ff);
+        } else {
+            SharedArena.sizeFloats(&mlp_bytes, ff * d);
+            SharedArena.sizeFloats(&mlp_bytes, ff * d);
+            SharedArena.sizeFloats(&mlp_bytes, d * ff);
+        }
+        try self.w_mlp_arena.ensureCapacity(device, mlp_bytes);
+
+        const an = self.w_mlp_arena.allocFloats(d);
+        self.attn_norm = an.slice;
+        self.attn_norm_data = an.data;
+        const fn_ = self.w_mlp_arena.allocFloats(d);
+        self.ffn_norm = fn_.slice;
+        self.ffn_norm_data = fn_.data;
+        if (precision == .bf16_nax) {
+            const bg = self.w_mlp_arena.allocU16s(ff * d);
+            self.w_gate_bf16 = bg.slice;
+            self.w_gate_bf16_data = bg.data;
+            const bu = self.w_mlp_arena.allocU16s(ff * d);
+            self.w_up_bf16 = bu.slice;
+            self.w_up_bf16_data = bu.data;
+            const bd = self.w_mlp_arena.allocU16s(d * ff);
+            self.w_down_bf16 = bd.slice;
+            self.w_down_bf16_data = bd.data;
+        } else {
+            const wg = self.w_mlp_arena.allocFloats(ff * d);
+            self.w_gate_f32 = wg.slice;
+            self.w_gate_f32_data = wg.data;
+            const wu = self.w_mlp_arena.allocFloats(ff * d);
+            self.w_up_f32 = wu.slice;
+            self.w_up_f32_data = wu.data;
+            const wd = self.w_mlp_arena.allocFloats(d * ff);
+            self.w_down_f32 = wd.slice;
+            self.w_down_f32_data = wd.data;
+        }
+
+        // 2. Union Attention/GDN arena sized to max(GDN, Full-Attn)
+        var gdn_bytes: usize = 0;
+        if (cfg.hasGdnLayers()) {
+            SharedArena.sizeFloats(&gdn_bytes, conv_dim * ck);
+            SharedArena.sizeFloats(&gdn_bytes, hv);
+            SharedArena.sizeFloats(&gdn_bytes, hv);
+            SharedArena.sizeFloats(&gdn_bytes, dv);
+            if (precision == .bf16_nax) {
+                SharedArena.sizeU16s(&gdn_bytes, conv_dim * d);
+                SharedArena.sizeU16s(&gdn_bytes, val_dim * d);
+                SharedArena.sizeU16s(&gdn_bytes, hv * d);
+                SharedArena.sizeU16s(&gdn_bytes, hv * d);
+                SharedArena.sizeU16s(&gdn_bytes, d * val_dim);
+            } else {
+                SharedArena.sizeFloats(&gdn_bytes, conv_dim * d);
+                SharedArena.sizeFloats(&gdn_bytes, val_dim * d);
+                SharedArena.sizeFloats(&gdn_bytes, hv * d);
+                SharedArena.sizeFloats(&gdn_bytes, hv * d);
+                SharedArena.sizeFloats(&gdn_bytes, d * val_dim);
+            }
+        }
+        var full_bytes: usize = 0;
+        if (cfg.has_qk_norm) {
+            SharedArena.sizeFloats(&full_bytes, cfg.head_dim);
+            SharedArena.sizeFloats(&full_bytes, cfg.head_dim);
+        }
+        if (cfg.has_qkv_bias) {
+            SharedArena.sizeFloats(&full_bytes, q_proj_out);
+            SharedArena.sizeFloats(&full_bytes, kv_dim);
+            SharedArena.sizeFloats(&full_bytes, kv_dim);
+        }
+        if (precision == .bf16_nax) {
+            SharedArena.sizeU16s(&full_bytes, q_proj_out * d);
+            SharedArena.sizeU16s(&full_bytes, kv_dim * d);
+            SharedArena.sizeU16s(&full_bytes, kv_dim * d);
+            SharedArena.sizeU16s(&full_bytes, d * q_dim);
+        } else {
+            SharedArena.sizeFloats(&full_bytes, q_proj_out * d);
+            SharedArena.sizeFloats(&full_bytes, kv_dim * d);
+            SharedArena.sizeFloats(&full_bytes, kv_dim * d);
+            SharedArena.sizeFloats(&full_bytes, d * q_dim);
+        }
+        try self.w_attn_arena.ensureCapacity(device, @max(gdn_bytes, full_bytes));
+
+        return self;
+    }
+
+    pub fn deinit(self: *StreamingQwen38LayerGpu) void {
+        self.act_arena.deinit();
+        self.w_attn_arena.deinit();
+        self.w_mlp_arena.deinit();
+    }
+
+    /// Streams ONE layer (`li`) directly from `StreamingSafetensors` into the GPU arenas with
+    /// zero host FP32 copy for 2D matrices when `precision == .bf16_nax`.
+    pub fn loadLayerFromStream(
+        self: *StreamingQwen38LayerGpu,
+        stream: *const StreamingSafetensors,
+        prefix: []const u8,
+        li: usize,
+    ) Error!void {
+        const cfg = &self.cfg;
+        const d = cfg.d_model;
+        const fold = cfg.fold_plus_one_norms;
+        var nb: [192]u8 = undefined;
+
+        try stream.readTensorAsF32FoldPlusOne(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "input_layernorm.weight"), self.attn_norm_data, fold);
+        try stream.readTensorAsF32FoldPlusOne(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "post_attention_layernorm.weight"), self.ffn_norm_data, fold);
+
+        if (self.precision == .bf16_nax) {
+            try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "mlp.gate_proj.weight"), self.w_gate_bf16_data);
+            try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "mlp.up_proj.weight"), self.w_up_bf16_data);
+            try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "mlp.down_proj.weight"), self.w_down_bf16_data);
+        } else {
+            try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "mlp.gate_proj.weight"), self.w_gate_f32_data);
+            try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "mlp.up_proj.weight"), self.w_up_f32_data);
+            try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "mlp.down_proj.weight"), self.w_down_f32_data);
+        }
+
+        self.w_attn_arena.reset();
+        const is_gdn = cfg.layerIsGdn(li);
+        self.loaded_is_gdn = is_gdn;
+
+        if (is_gdn) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hv = cfg.linear_num_value_heads;
+            const dv = cfg.linear_value_head_dim;
+            const ck = cfg.linear_conv_kernel_dim;
+
+            const c1d = self.w_attn_arena.allocFloats(conv_dim * ck);
+            self.gdn_conv1d = c1d.slice;
+            try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.conv1d.weight"), c1d.data);
+
+            const al = self.w_attn_arena.allocFloats(hv);
+            self.gdn_a_log = al.slice;
+            try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.A_log"), al.data);
+
+            const dtb = self.w_attn_arena.allocFloats(hv);
+            self.gdn_dt_bias = dtb.slice;
+            try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.dt_bias"), dtb.data);
+
+            // CRITICAL: `linear_attn.norm.weight` is plain `w`, NEVER `+1.0`!
+            const nw = self.w_attn_arena.allocFloats(dv);
+            self.gdn_norm_w = nw.slice;
+            try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.norm.weight"), nw.data);
+
+            if (self.precision == .bf16_nax) {
+                const qkv = self.w_attn_arena.allocU16s(conv_dim * d);
+                self.gdn_qkv_bf16 = qkv.slice;
+                self.gdn_qkv_bf16_data = qkv.data;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_qkv.weight"), qkv.data);
+
+                const z = self.w_attn_arena.allocU16s(val_dim * d);
+                self.gdn_z_bf16 = z.slice;
+                self.gdn_z_bf16_data = z.data;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_z.weight"), z.data);
+
+                const a = self.w_attn_arena.allocU16s(hv * d);
+                self.gdn_a_bf16 = a.slice;
+                self.gdn_a_bf16_data = a.data;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_a.weight"), a.data);
+
+                const b = self.w_attn_arena.allocU16s(hv * d);
+                self.gdn_b_bf16 = b.slice;
+                self.gdn_b_bf16_data = b.data;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_b.weight"), b.data);
+
+                const o = self.w_attn_arena.allocU16s(d * val_dim);
+                self.gdn_out_bf16 = o.slice;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.out_proj.weight"), o.data);
+            } else {
+                const qkv = self.w_attn_arena.allocFloats(conv_dim * d);
+                self.gdn_qkv_f32 = qkv.slice;
+                self.gdn_qkv_f32_data = qkv.data;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_qkv.weight"), qkv.data);
+
+                const z = self.w_attn_arena.allocFloats(val_dim * d);
+                self.gdn_z_f32 = z.slice;
+                self.gdn_z_f32_data = z.data;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_z.weight"), z.data);
+
+                const a = self.w_attn_arena.allocFloats(hv * d);
+                self.gdn_a_f32 = a.slice;
+                self.gdn_a_f32_data = a.data;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_a.weight"), a.data);
+
+                const b = self.w_attn_arena.allocFloats(hv * d);
+                self.gdn_b_f32 = b.slice;
+                self.gdn_b_f32_data = b.data;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.in_proj_b.weight"), b.data);
+
+                const o = self.w_attn_arena.allocFloats(d * val_dim);
+                self.gdn_out_f32 = o.slice;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "linear_attn.out_proj.weight"), o.data);
+            }
+        } else {
+            const q_dim = cfg.n_heads * cfg.head_dim;
+            const q_proj_out = cfg.qProjOutDim();
+            const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+            if (cfg.has_qk_norm) {
+                const qn = self.w_attn_arena.allocFloats(cfg.head_dim);
+                self.q_norm = qn.slice;
+                try stream.readTensorAsF32FoldPlusOne(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.q_norm.weight"), qn.data, fold);
+
+                const kn = self.w_attn_arena.allocFloats(cfg.head_dim);
+                self.k_norm = kn.slice;
+                try stream.readTensorAsF32FoldPlusOne(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.k_norm.weight"), kn.data, fold);
+            } else {
+                self.q_norm = null;
+                self.k_norm = null;
+            }
+            if (cfg.has_qkv_bias) {
+                const qb = self.w_attn_arena.allocFloats(q_proj_out);
+                self.q_bias = qb.slice;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.q_proj.bias"), qb.data);
+                const kb = self.w_attn_arena.allocFloats(kv_dim);
+                self.k_bias = kb.slice;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.k_proj.bias"), kb.data);
+                const vb = self.w_attn_arena.allocFloats(kv_dim);
+                self.v_bias = vb.slice;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.v_proj.bias"), vb.data);
+            } else {
+                self.q_bias = null;
+                self.k_bias = null;
+                self.v_bias = null;
+            }
+
+            if (self.precision == .bf16_nax) {
+                const wq = self.w_attn_arena.allocU16s(q_proj_out * d);
+                self.w_q_bf16 = wq.slice;
+                self.w_q_bf16_data = wq.data;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.q_proj.weight"), wq.data);
+
+                const wk = self.w_attn_arena.allocU16s(kv_dim * d);
+                self.w_k_bf16 = wk.slice;
+                self.w_k_bf16_data = wk.data;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.k_proj.weight"), wk.data);
+
+                const wv = self.w_attn_arena.allocU16s(kv_dim * d);
+                self.w_v_bf16 = wv.slice;
+                self.w_v_bf16_data = wv.data;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.v_proj.weight"), wv.data);
+
+                const wo = self.w_attn_arena.allocU16s(d * q_dim);
+                self.w_o_bf16 = wo.slice;
+                try stream.readTensorAsBf16(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.o_proj.weight"), wo.data);
+            } else {
+                const wq = self.w_attn_arena.allocFloats(q_proj_out * d);
+                self.w_q_f32 = wq.slice;
+                self.w_q_f32_data = wq.data;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.q_proj.weight"), wq.data);
+
+                const wk = self.w_attn_arena.allocFloats(kv_dim * d);
+                self.w_k_f32 = wk.slice;
+                self.w_k_f32_data = wk.data;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.k_proj.weight"), wk.data);
+
+                const wv = self.w_attn_arena.allocFloats(kv_dim * d);
+                self.w_v_f32 = wv.slice;
+                self.w_v_f32_data = wv.data;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.v_proj.weight"), wv.data);
+
+                const wo = self.w_attn_arena.allocFloats(d * q_dim);
+                self.w_o_f32 = wo.slice;
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&nb, prefix, li, "self_attn.o_proj.weight"), wo.data);
+            }
+        }
+    }
+
+    /// Computes diagonal column RMS input sensitivity directly from the currently loaded layer 0's
+    /// GPU shared buffers (zero extra disk reads or host matrix copies).
+    pub fn computeLoadedLayerInputSensitivity(
+        self: *const StreamingQwen38LayerGpu,
+        allocator: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]f32 {
+        const d = self.cfg.d_model;
+        const acc = try allocator.alloc(f64, d);
+        defer allocator.free(acc);
+        @memset(acc, 0.0);
+
+        const accumF32 = struct {
+            fn run(mat: []const f32, cols: usize, out_acc: []f64) void {
+                const rows = mat.len / cols;
+                for (0..rows) |r| {
+                    const row = mat[r * cols ..][0..cols];
+                    for (0..cols) |j| {
+                        const v: f64 = @floatCast(row[j]);
+                        out_acc[j] += v * v;
+                    }
+                }
+            }
+        }.run;
+        const accumBf16 = struct {
+            fn run(mat: []const u16, cols: usize, out_acc: []f64) void {
+                const rows = mat.len / cols;
+                for (0..rows) |r| {
+                    const row = mat[r * cols ..][0..cols];
+                    for (0..cols) |j| {
+                        const v: f64 = @floatCast(bf16ToF32(row[j]));
+                        out_acc[j] += v * v;
+                    }
+                }
+            }
+        }.run;
+
+        if (self.precision == .bf16_nax) {
+            accumBf16(self.w_gate_bf16_data, d, acc);
+            accumBf16(self.w_up_bf16_data, d, acc);
+            if (self.loaded_is_gdn) {
+                accumBf16(self.gdn_qkv_bf16_data, d, acc);
+                accumBf16(self.gdn_z_bf16_data, d, acc);
+                accumBf16(self.gdn_a_bf16_data, d, acc);
+                accumBf16(self.gdn_b_bf16_data, d, acc);
+            } else {
+                accumBf16(self.w_q_bf16_data, d, acc);
+                accumBf16(self.w_k_bf16_data, d, acc);
+                accumBf16(self.w_v_bf16_data, d, acc);
+            }
+        } else {
+            accumF32(self.w_gate_f32_data, d, acc);
+            accumF32(self.w_up_f32_data, d, acc);
+            if (self.loaded_is_gdn) {
+                accumF32(self.gdn_qkv_f32_data, d, acc);
+                accumF32(self.gdn_z_f32_data, d, acc);
+                accumF32(self.gdn_a_f32_data, d, acc);
+                accumF32(self.gdn_b_f32_data, d, acc);
+            } else {
+                accumF32(self.w_q_f32_data, d, acc);
+                accumF32(self.w_k_f32_data, d, acc);
+                accumF32(self.w_v_f32_data, d, acc);
+            }
+        }
+
+        const sens = try allocator.alloc(f32, d);
+        var sq_sum: f64 = 0.0;
+        for (0..d) |j| {
+            const sv = @sqrt(@max(acc[j], 1e-12));
+            sens[j] = @floatCast(sv);
+            sq_sum += sv * sv;
+        }
+        const rms = @sqrt(sq_sum / @as(f64, @floatFromInt(@max(d, 1))));
+        if (rms > 1e-12) {
+            const inv: f32 = @floatCast(1.0 / rms);
+            for (sens) |*v| v.* *= inv;
+        } else {
+            @memset(sens, 1.0);
+        }
+        return sens;
+    }
+
+    /// Runs the currently loaded Qwen3.8 layer `li` (GDN or Full-Attn) forward on
+    /// `h_in [batch_size, seq_len, D]`, returning `h_out` and (for full-attn) `q_rot`/`k_rot`.
+    pub fn forwardLayerBatch(
+        self: *StreamingQwen38LayerGpu,
+        li: usize,
+        h_in: []const f32,
+        batch_size: usize,
+        seq_len: usize,
+    ) (core.MetalError || std.mem.Allocator.Error)!Qwen38LayerBatchOut {
+        const cfg = &self.cfg;
+        const d = cfg.d_model;
+        const ff = cfg.d_ff;
+        const total_rows = batch_size * seq_len;
+
+        if (self.loaded_is_gdn) {
+            const conv_dim = cfg.gdnConvDim();
+            const val_dim = cfg.gdnValueDim();
+            const hk = cfg.linear_num_key_heads;
+            const hv = cfg.linear_num_value_heads;
+            const dk = cfg.linear_key_head_dim;
+            const dv = cfg.linear_value_head_dim;
+            const ck = cfg.linear_conv_kernel_dim;
+            const conv_state_elems = conv_dim * ck;
+            const gdn_state_elems = hv * dk * dv;
+
+            var act_bytes: usize = 0;
+            SharedArena.sizeFloats(&act_bytes, total_rows * d); // h
+            SharedArena.sizeFloats(&act_bytes, total_rows * d); // normed
+            SharedArena.sizeFloats(&act_bytes, total_rows); // inv_rms
+            SharedArena.sizeFloats(&act_bytes, total_rows * conv_dim); // qkv_raw
+            SharedArena.sizeFloats(&act_bytes, total_rows * conv_dim); // qkv_conv
+            SharedArena.sizeFloats(&act_bytes, total_rows * val_dim); // z
+            SharedArena.sizeFloats(&act_bytes, total_rows * hv); // a
+            SharedArena.sizeFloats(&act_bytes, total_rows * hv); // b
+            SharedArena.sizeFloats(&act_bytes, total_rows * val_dim); // gdn_out
+            SharedArena.sizeFloats(&act_bytes, total_rows * d); // sub_out
+            SharedArena.sizeFloats(&act_bytes, total_rows * ff); // gate
+            SharedArena.sizeFloats(&act_bytes, total_rows * ff); // up
+            SharedArena.sizeFloats(&act_bytes, total_rows * ff); // ffn
+            for (0..batch_size) |_| {
+                SharedArena.sizeFloats(&act_bytes, conv_state_elems);
+                SharedArena.sizeFloats(&act_bytes, gdn_state_elems);
+            }
+            if (self.precision == .bf16_nax) {
+                SharedArena.sizeU16s(&act_bytes, total_rows * @max(d, @max(val_dim, ff)));
+            }
+            try self.act_arena.ensureCapacity(self.device, act_bytes);
+            self.act_arena.reset();
+
+            const h_buf = self.act_arena.allocFloats(total_rows * d);
+            @memcpy(h_buf.data, h_in);
+            const normed = self.act_arena.allocFloats(total_rows * d);
+            const inv_rms = self.act_arena.allocFloats(total_rows);
+            const qkv_raw = self.act_arena.allocFloats(total_rows * conv_dim);
+            const qkv_conv = self.act_arena.allocFloats(total_rows * conv_dim);
+            const z_buf = self.act_arena.allocFloats(total_rows * val_dim);
+            const a_buf = self.act_arena.allocFloats(total_rows * hv);
+            const b_buf = self.act_arena.allocFloats(total_rows * hv);
+            const gdn_out = self.act_arena.allocFloats(total_rows * val_dim);
+            const sub_out = self.act_arena.allocFloats(total_rows * d);
+            const gate = self.act_arena.allocFloats(total_rows * ff);
+            const up = self.act_arena.allocFloats(total_rows * ff);
+            const ffn = self.act_arena.allocFloats(total_rows * ff);
+            const act_bf16 = if (self.precision == .bf16_nax)
+                self.act_arena.allocU16s(total_rows * @max(d, @max(val_dim, ff)))
+            else
+                null;
+
+            // Allocate 256-byte aligned zeroed per-window GDN states (independent windows).
+            var conv_state_slices: [16]BufferSlice = undefined;
+            var gdn_state_slices: [16]BufferSlice = undefined;
+            std.debug.assert(batch_size <= 16);
+            for (0..batch_size) |w| {
+                const cs = self.act_arena.allocFloats(conv_state_elems);
+                @memset(cs.data, 0.0);
+                conv_state_slices[w] = cs.slice;
+                const gs = self.act_arena.allocFloats(gdn_state_elems);
+                @memset(gs.data, 0.0);
+                gdn_state_slices[w] = gs.slice;
+            }
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            var enc = try cmd.beginComputeEncoderConcurrent();
+            errdefer enc.end();
+
+            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, self.attn_norm, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+
+            if (self.precision == .bf16_nax) {
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.gdn_qkv_bf16, null, qkv_raw.slice, total_rows, conv_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.gdn_z_bf16, null, z_buf.slice, total_rows, val_dim, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.gdn_a_bf16, null, a_buf.slice, total_rows, hv, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.gdn_b_bf16, null, b_buf.slice, total_rows, hv, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, self.gdn_qkv_f32, null, qkv_raw.slice, total_rows, conv_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, self.gdn_z_f32, null, z_buf.slice, total_rows, val_dim, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, self.gdn_a_f32, null, a_buf.slice, total_rows, hv, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, self.gdn_b_f32, null, b_buf.slice, total_rows, hv, d);
+            }
+            enc.memoryBarrier();
+
+            for (0..batch_size) |w| {
+                const qkv_off = @as(u64, @intCast(w * seq_len * conv_dim * @sizeOf(f32)));
+                try self.gdn_kernels.encodeGdnConvPrefill(
+                    &enc,
+                    BufferSlice.at(qkv_raw.slice.buffer, qkv_raw.slice.offset + qkv_off),
+                    self.gdn_conv1d,
+                    conv_state_slices[w],
+                    BufferSlice.at(qkv_conv.slice.buffer, qkv_conv.slice.offset + qkv_off),
+                    seq_len,
+                    conv_dim,
+                    ck,
+                );
+            }
+            enc.memoryBarrier();
+
+            const use_wy = (dk == 128 and dv == 128);
+            for (0..batch_size) |w| {
+                const qkv_off = @as(u64, @intCast(w * seq_len * conv_dim * @sizeOf(f32)));
+                const val_off = @as(u64, @intCast(w * seq_len * val_dim * @sizeOf(f32)));
+                const ab_off = @as(u64, @intCast(w * seq_len * hv * @sizeOf(f32)));
+                try self.gdn_kernels.encodeGdnPrefill(
+                    &enc,
+                    BufferSlice.at(qkv_conv.slice.buffer, qkv_conv.slice.offset + qkv_off),
+                    BufferSlice.at(z_buf.slice.buffer, z_buf.slice.offset + val_off),
+                    BufferSlice.at(a_buf.slice.buffer, a_buf.slice.offset + ab_off),
+                    BufferSlice.at(b_buf.slice.buffer, b_buf.slice.offset + ab_off),
+                    self.gdn_a_log,
+                    self.gdn_dt_bias,
+                    self.gdn_norm_w,
+                    gdn_state_slices[w],
+                    BufferSlice.at(gdn_out.slice.buffer, gdn_out.slice.offset + val_off),
+                    seq_len,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    cfg.norm_eps,
+                    use_wy,
+                );
+            }
+            enc.memoryBarrier();
+
+            if (self.precision == .bf16_nax) {
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, gdn_out.slice, ab, total_rows * val_dim);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.gdn_out_bf16, null, sub_out.slice, total_rows, d, val_dim);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, gdn_out.slice, self.gdn_out_f32, null, sub_out.slice, total_rows, d, val_dim);
+            }
+            enc.memoryBarrier();
+            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+            enc.memoryBarrier();
+
+            try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, self.ffn_norm, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
+            enc.memoryBarrier();
+
+            if (self.precision == .bf16_nax) {
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_gate_bf16, null, gate.slice, total_rows, ff, d);
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_up_bf16, null, up.slice, total_rows, ff, d);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, self.w_gate_f32, null, gate.slice, total_rows, ff, d);
+                try self.train_kernels.encodeMatmul(&enc, normed.slice, self.w_up_f32, null, up.slice, total_rows, ff, d);
+            }
+            enc.memoryBarrier();
+            try self.photon_kernels.encodeSiluMul(&enc, gate.slice, up.slice, ffn.slice, total_rows * ff);
+            enc.memoryBarrier();
+
+            if (self.precision == .bf16_nax) {
+                const ab = act_bf16.?.slice;
+                try self.train_kernels.encodeCastF32ToBf16(&enc, ffn.slice, ab, total_rows * ff);
+                enc.memoryBarrier();
+                try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_down_bf16, null, sub_out.slice, total_rows, d, ff);
+            } else {
+                try self.train_kernels.encodeMatmul(&enc, ffn.slice, self.w_down_f32, null, sub_out.slice, total_rows, d, ff);
+            }
+            enc.memoryBarrier();
+            try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+            enc.end();
+
+            _ = try TrainKernelLib.submitAndProfile(&cmd, null, "wsp_qwen38_gdn_layer");
+            return .{
+                .h_out = h_buf.data,
+                .q_rot = null,
+                .k_rot = null,
+            };
+        }
+
+        // Full-Attention layer (GQA + QK-RMSNorm + optional attn_output_gate + partial RoPE)
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const q_proj_out = cfg.qProjOutDim();
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const rotary_dim: usize = if (cfg.layerUsesRope(li)) cfg.rotaryDim() else 0;
+
+        var act_bytes: usize = 0;
+        SharedArena.sizeFloats(&act_bytes, total_rows * d); // h
+        SharedArena.sizeFloats(&act_bytes, total_rows * d); // normed
+        SharedArena.sizeFloats(&act_bytes, total_rows); // inv_rms
+        SharedArena.sizeFloats(&act_bytes, total_rows * q_proj_out); // q_raw
+        SharedArena.sizeFloats(&act_bytes, total_rows * q_dim); // q_rot
+        SharedArena.sizeFloats(&act_bytes, if (cfg.attn_output_gate) total_rows * q_dim else 1); // attn_gate
+        SharedArena.sizeFloats(&act_bytes, total_rows * kv_dim); // k
+        SharedArena.sizeFloats(&act_bytes, total_rows * kv_dim); // v
+        SharedArena.sizeFloats(&act_bytes, total_rows * q_dim); // ctx
+        SharedArena.sizeFloats(&act_bytes, total_rows * d); // sub_out
+        SharedArena.sizeFloats(&act_bytes, total_rows * ff); // gate
+        SharedArena.sizeFloats(&act_bytes, total_rows * ff); // up
+        SharedArena.sizeFloats(&act_bytes, total_rows * ff); // ffn
+        if (self.precision == .bf16_nax) {
+            SharedArena.sizeU16s(&act_bytes, total_rows * @max(d, @max(q_dim, ff)));
+        }
+        try self.act_arena.ensureCapacity(self.device, act_bytes);
+        self.act_arena.reset();
+
+        const h_buf = self.act_arena.allocFloats(total_rows * d);
+        @memcpy(h_buf.data, h_in);
+        const normed = self.act_arena.allocFloats(total_rows * d);
+        const inv_rms = self.act_arena.allocFloats(total_rows);
+        const q_raw = self.act_arena.allocFloats(total_rows * q_proj_out);
+        const q_rot = self.act_arena.allocFloats(total_rows * q_dim);
+        const attn_gate = self.act_arena.allocFloats(if (cfg.attn_output_gate) total_rows * q_dim else 1);
+        const k_buf = self.act_arena.allocFloats(total_rows * kv_dim);
+        const v_buf = self.act_arena.allocFloats(total_rows * kv_dim);
+        const ctx_buf = self.act_arena.allocFloats(total_rows * q_dim);
+        const sub_out = self.act_arena.allocFloats(total_rows * d);
+        const gate = self.act_arena.allocFloats(total_rows * ff);
+        const up = self.act_arena.allocFloats(total_rows * ff);
+        const ffn = self.act_arena.allocFloats(total_rows * ff);
+        const act_bf16 = if (self.precision == .bf16_nax)
+            self.act_arena.allocU16s(total_rows * @max(d, @max(q_dim, ff)))
+        else
+            null;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        var enc = try cmd.beginComputeEncoderConcurrent();
+        errdefer enc.end();
+
+        try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, self.attn_norm, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
+        enc.memoryBarrier();
+
+        if (self.precision == .bf16_nax) {
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_q_bf16, self.q_bias, q_raw.slice, total_rows, q_proj_out, d);
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_k_bf16, self.k_bias, k_buf.slice, total_rows, kv_dim, d);
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_v_bf16, self.v_bias, v_buf.slice, total_rows, kv_dim, d);
+        } else {
+            try self.train_kernels.encodeMatmul(&enc, normed.slice, self.w_q_f32, self.q_bias, q_raw.slice, total_rows, q_proj_out, d);
+            try self.train_kernels.encodeMatmul(&enc, normed.slice, self.w_k_f32, self.k_bias, k_buf.slice, total_rows, kv_dim, d);
+            try self.train_kernels.encodeMatmul(&enc, normed.slice, self.w_v_f32, self.v_bias, v_buf.slice, total_rows, kv_dim, d);
+        }
+        enc.memoryBarrier();
+
+        const use_yarn = (cfg.rope_scaling.kind == .yarn);
+        const q_active = if (self.q_norm == null and !cfg.attn_output_gate) q_raw else q_rot;
+        if (self.q_norm) |qn| {
+            for (0..batch_size) |w| {
+                const q_src_off = @as(u64, @intCast(w * seq_len * q_proj_out * @sizeOf(f32)));
+                const q_dst_off = @as(u64, @intCast(w * seq_len * q_dim * @sizeOf(f32)));
+                const g_dst = if (cfg.attn_output_gate)
+                    BufferSlice.at(attn_gate.slice.buffer, attn_gate.slice.offset + q_dst_off)
+                else
+                    attn_gate.slice;
+                if (use_yarn) {
+                    try self.gdn_kernels.encodeFullQPrepYarn(
+                        &enc,
+                        BufferSlice.at(q_raw.slice.buffer, q_raw.slice.offset + q_src_off),
+                        qn,
+                        BufferSlice.at(q_active.slice.buffer, q_active.slice.offset + q_dst_off),
+                        g_dst,
+                        seq_len,
+                        cfg.n_heads,
+                        cfg.head_dim,
+                        rotary_dim,
+                        0,
+                        cfg.attn_output_gate,
+                        cfg.norm_eps,
+                        cfg.rope_theta,
+                        cfg.rope_scaling.factor,
+                        cfg.rope_scaling.original_max_position_embeddings,
+                        cfg.rope_scaling.beta_fast,
+                        cfg.rope_scaling.beta_slow,
+                    );
+                } else {
+                    try self.gdn_kernels.encodeFullQPrep(
+                        &enc,
+                        BufferSlice.at(q_raw.slice.buffer, q_raw.slice.offset + q_src_off),
+                        qn,
+                        BufferSlice.at(q_active.slice.buffer, q_active.slice.offset + q_dst_off),
+                        g_dst,
+                        seq_len,
+                        cfg.n_heads,
+                        cfg.head_dim,
+                        rotary_dim,
+                        0,
+                        cfg.attn_output_gate,
+                        cfg.norm_eps,
+                        cfg.rope_theta,
+                    );
+                }
+            }
+        } else {
+            if (cfg.attn_output_gate) {
+                try self.gdn_kernels.encodeSplitQGate(&enc, q_raw.slice, q_active.slice, attn_gate.slice, total_rows, cfg.n_heads, cfg.head_dim);
+                enc.memoryBarrier();
+            }
+            if (rotary_dim > 0) {
+                for (0..batch_size) |w| {
+                    const q_dst_off = @as(u64, @intCast(w * seq_len * q_dim * @sizeOf(f32)));
+                    try self.gdn_kernels.encodePartialRopeInPlace(
+                        &enc,
+                        BufferSlice.at(q_active.slice.buffer, q_active.slice.offset + q_dst_off),
+                        seq_len,
+                        cfg.n_heads,
+                        cfg.head_dim,
+                        rotary_dim,
+                        0,
+                        cfg.rope_theta,
+                    );
+                }
+            }
+        }
+
+        if (self.k_norm) |kn| {
+            try self.photon_kernels.encodeRmsNorm(&enc, k_buf.slice, kn, k_buf.slice, total_rows * cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps);
+            enc.memoryBarrier();
+        }
+        if (rotary_dim > 0) {
+            for (0..batch_size) |w| {
+                const k_off = @as(u64, @intCast(w * seq_len * kv_dim * @sizeOf(f32)));
+                if (use_yarn) {
+                    try self.gdn_kernels.encodePartialRopeYarnInPlace(
+                        &enc,
+                        BufferSlice.at(k_buf.slice.buffer, k_buf.slice.offset + k_off),
+                        seq_len,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        rotary_dim,
+                        0,
+                        cfg.rope_theta,
+                        cfg.rope_scaling.factor,
+                        cfg.rope_scaling.original_max_position_embeddings,
+                        cfg.rope_scaling.beta_fast,
+                        cfg.rope_scaling.beta_slow,
+                    );
+                } else {
+                    try self.gdn_kernels.encodePartialRopeInPlace(
+                        &enc,
+                        BufferSlice.at(k_buf.slice.buffer, k_buf.slice.offset + k_off),
+                        seq_len,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                        rotary_dim,
+                        0,
+                        cfg.rope_theta,
+                    );
+                }
+            }
+        }
+        enc.memoryBarrier();
+
+        try self.train_kernels.encodeBatchedCausalAttnFwd(&enc, q_active.slice, k_buf.slice, v_buf.slice, ctx_buf.slice, null, batch_size, seq_len, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+        enc.memoryBarrier();
+
+        if (cfg.attn_output_gate) {
+            try self.gdn_kernels.encodeAttnOutputGate(&enc, ctx_buf.slice, attn_gate.slice, total_rows * q_dim);
+            enc.memoryBarrier();
+        }
+
+        if (self.precision == .bf16_nax) {
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(&enc, ctx_buf.slice, ab, total_rows * q_dim);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_o_bf16, null, sub_out.slice, total_rows, d, q_dim);
+        } else {
+            try self.train_kernels.encodeMatmul(&enc, ctx_buf.slice, self.w_o_f32, null, sub_out.slice, total_rows, d, q_dim);
+        }
+        enc.memoryBarrier();
+        try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+        enc.memoryBarrier();
+
+        try self.train_kernels.encodeRmsNormFwdTrain(&enc, h_buf.slice, self.ffn_norm, normed.slice, inv_rms.slice, total_rows, d, cfg.norm_eps);
+        enc.memoryBarrier();
+
+        if (self.precision == .bf16_nax) {
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(&enc, normed.slice, ab, total_rows * d);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_gate_bf16, null, gate.slice, total_rows, ff, d);
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_up_bf16, null, up.slice, total_rows, ff, d);
+        } else {
+            try self.train_kernels.encodeMatmul(&enc, normed.slice, self.w_gate_f32, null, gate.slice, total_rows, ff, d);
+            try self.train_kernels.encodeMatmul(&enc, normed.slice, self.w_up_f32, null, up.slice, total_rows, ff, d);
+        }
+        enc.memoryBarrier();
+        try self.photon_kernels.encodeSiluMul(&enc, gate.slice, up.slice, ffn.slice, total_rows * ff);
+        enc.memoryBarrier();
+
+        if (self.precision == .bf16_nax) {
+            const ab = act_bf16.?.slice;
+            try self.train_kernels.encodeCastF32ToBf16(&enc, ffn.slice, ab, total_rows * ff);
+            enc.memoryBarrier();
+            try self.train_kernels.encodeMatmulBf16Nax(&enc, ab, self.w_down_bf16, null, sub_out.slice, total_rows, d, ff);
+        } else {
+            try self.train_kernels.encodeMatmul(&enc, ffn.slice, self.w_down_f32, null, sub_out.slice, total_rows, d, ff);
+        }
+        enc.memoryBarrier();
+        try self.train_kernels.encodeResidualAddSave(&enc, h_buf.slice, sub_out.slice, null, total_rows * d);
+        enc.end();
+
+        _ = try TrainKernelLib.submitAndProfile(&cmd, null, "wsp_qwen38_full_layer");
+        return .{
+            .h_out = h_buf.data,
+            .q_rot = q_active.data,
+            .k_rot = k_buf.data,
+        };
+    }
+};
+
 // ---------------------------------------------------------------------------
 // 6. ShortGPT Block Influence & Wu et al. Retrieval-Head Scoring
 // ---------------------------------------------------------------------------
@@ -1836,6 +2884,1014 @@ pub const WspInitReport = struct {
     }
 };
 
+/// Compact FP32 adapter tensors for one PHOTON level (`chunker`, `converter`, `enc_final_norm`,
+/// `dec_final_norm`). Holds ZERO backbone Transformer/GDN layers so 27B Stage A stays ~2 GiB!
+pub const WspLevelAdapters = struct {
+    chunker: photon.ChunkerWeights,
+    converter: photon.ConverterWeights,
+    enc_final_norm: HostTensor, // [D]
+    dec_final_norm: HostTensor, // [D]
+
+    pub fn allocZeroed(allocator: std.mem.Allocator, cfg: *const PhotonConfig, lvl: usize) photon.Error!WspLevelAdapters {
+        var chunker = try photon.ChunkerWeights.allocZeroed(allocator, cfg, lvl);
+        errdefer chunker.deinit();
+        var converter = try photon.ConverterWeights.allocZeroed(allocator, cfg, lvl);
+        errdefer converter.deinit();
+        var enc_final_norm = try HostTensor.allocZeroed(allocator, .f32, &.{cfg.d_model});
+        errdefer enc_final_norm.deinit();
+        var dec_final_norm = try HostTensor.allocZeroed(allocator, .f32, &.{cfg.d_model});
+        errdefer dec_final_norm.deinit();
+        return .{
+            .chunker = chunker,
+            .converter = converter,
+            .enc_final_norm = enc_final_norm,
+            .dec_final_norm = dec_final_norm,
+        };
+    }
+
+    pub fn deinit(self: *WspLevelAdapters) void {
+        self.chunker.deinit();
+        self.converter.deinit();
+        self.enc_final_norm.deinit();
+        self.dec_final_norm.deinit();
+    }
+};
+
+/// Compact host-FP32 adapter container returned by `runStreamingWspAdaptersOnly`
+/// (~2 GiB at Qwen3.8-27B vs 110 GiB full host FP32 `PhotonWeights`).
+/// Feeds directly into streaming GPU upload (`uploadStreamingFromSafetensors`) and streaming HINT8-PC export.
+pub const WspAdapterInitReport = struct {
+    allocator: std.mem.Allocator,
+    target_cfg: PhotonConfig,
+    mapping: LayerMapping,
+    /// Detected safetensors key prefix (`"model.language_model."` or `"model."`).
+    layer_prefix: []const u8,
+    /// True when checkpoint RMSNorm weights (`input_layernorm`, `post_attention_layernorm`,
+    /// `q_norm`, `k_norm`, `model.norm`) require `(1.0 + w)` folding (Qwen3.5 / Qwen3.8).
+    fold_plus_one_norms: bool,
+
+    // Compact FP32 adapter tensors (ZERO dec_embed, ZERO lm_head, ZERO backbone layers!)
+    enc_embed: HostTensor, // [V, D_0_enc]
+    start_latent: ?HostTensor, // [D] when start_latent_mode == .learned
+    indexer_w_q: HostTensor, // [D_idx, D]
+    indexer_w_k: HostTensor, // [D_idx, D]
+    indexer_w_head: HostTensor, // [H_idx]
+    levels: []WspLevelAdapters, // length target_cfg.num_levels
+
+    // Analytical Stage A diagnostics
+    bi_scores: []f64,
+    layer_retrieval_scores: []f64,
+    best_retrieval_layer: usize,
+    chunker1_metrics: ?RidgeSolveMetrics,
+    chunker2_metrics: ?RidgeSolveMetrics,
+    conv2_metrics: ?RidgeSolveMetrics,
+    conv1_metrics: ?RidgeSolveMetrics,
+    indexer_metrics: ?IndexerPullbackMetrics,
+    used_bos_sink_conv1: bool,
+    peak_gpu_allocated_bytes: u64,
+    wall_ms: f64,
+
+    pub fn deinit(self: *WspAdapterInitReport) void {
+        self.enc_embed.deinit();
+        if (self.start_latent) |*sl| sl.deinit();
+        self.indexer_w_q.deinit();
+        self.indexer_w_k.deinit();
+        self.indexer_w_head.deinit();
+        for (self.levels) |*lv| lv.deinit();
+        self.allocator.free(self.levels);
+        self.allocator.free(self.bi_scores);
+        self.allocator.free(self.layer_retrieval_scores);
+    }
+
+    /// Copies all solved FP32 adapter tensors into a pre-allocated matching `PhotonWeights`.
+    pub fn applyToPhotonWeights(self: *const WspAdapterInitReport, dst: *PhotonWeights) Error!void {
+        @memcpy(try dst.enc_embed.asSliceMut(f32), try self.enc_embed.asSliceConst(f32));
+        if (self.start_latent) |*src_sl| {
+            if (dst.start_latent) |*dst_sl| {
+                @memcpy(try dst_sl.asSliceMut(f32), try src_sl.asSliceConst(f32));
+            }
+        }
+        @memcpy(try dst.indexer_w_q.asSliceMut(f32), try self.indexer_w_q.asSliceConst(f32));
+        @memcpy(try dst.indexer_w_k.asSliceMut(f32), try self.indexer_w_k.asSliceConst(f32));
+        @memcpy(try dst.indexer_w_head.asSliceMut(f32), try self.indexer_w_head.asSliceConst(f32));
+        for (self.levels, dst.levels) |*slv, *dlv| {
+            @memcpy(try dlv.encoder.final_norm.asSliceMut(f32), try slv.enc_final_norm.asSliceConst(f32));
+            @memcpy(try dlv.decoder.final_norm.asSliceMut(f32), try slv.dec_final_norm.asSliceConst(f32));
+            @memcpy(try dlv.converter.weight.asSliceMut(f32), try slv.converter.weight.asSliceConst(f32));
+            @memcpy(try dlv.converter.bias.asSliceMut(f32), try slv.converter.bias.asSliceConst(f32));
+            switch (slv.chunker) {
+                .concat => {},
+                .rmsnorm_linear => |*sc| {
+                    const dc = &dlv.chunker.rmsnorm_linear;
+                    @memcpy(try dc.norm_weight.asSliceMut(f32), try sc.norm_weight.asSliceConst(f32));
+                    @memcpy(try dc.proj_weight.asSliceMut(f32), try sc.proj_weight.asSliceConst(f32));
+                    @memcpy(try dc.proj_bias.asSliceMut(f32), try sc.proj_bias.asSliceConst(f32));
+                },
+                .pos_linear => |*sc| {
+                    const dc = &dlv.chunker.pos_linear;
+                    @memcpy(try dc.pos_emb.asSliceMut(f32), try sc.pos_emb.asSliceConst(f32));
+                    @memcpy(try dc.proj_weight.asSliceMut(f32), try sc.proj_weight.asSliceConst(f32));
+                    @memcpy(try dc.proj_bias.asSliceMut(f32), try sc.proj_bias.asSliceConst(f32));
+                },
+                .linear => |*sc| {
+                    const dc = &dlv.chunker.linear;
+                    @memcpy(try dc.proj_weight.asSliceMut(f32), try sc.proj_weight.asSliceConst(f32));
+                    @memcpy(try dc.proj_bias.asSliceMut(f32), try sc.proj_bias.asSliceConst(f32));
+                },
+            }
+        }
+    }
+};
+
+fn initChunkerPriors(cfg: *const PhotonConfig, chunker: *photon.ChunkerWeights, lvl: usize) core.Error!void {
+    const d = cfg.d_model;
+    const c_l = cfg.chunk_sizes[lvl];
+    const d_in = cfg.chunkerInputDim(lvl);
+    const flat_in = c_l * d_in;
+    switch (chunker.*) {
+        .concat => {},
+        .rmsnorm_linear => |*cw| {
+            @memset(try cw.norm_weight.asSliceMut(f32), 1.0);
+            const pw = try cw.proj_weight.asSliceMut(f32);
+            @memset(pw, 0.0);
+            if (d_in == d) {
+                const inv_c: f32 = 1.0 / @as(f32, @floatFromInt(c_l));
+                for (0..d) |oi| {
+                    for (0..c_l) |s| pw[oi * flat_in + s * d + oi] = inv_c;
+                }
+            } else if (flat_in == d) {
+                for (0..d) |oi| pw[oi * flat_in + oi] = 1.0;
+            }
+            @memset(try cw.proj_bias.asSliceMut(f32), 0.0);
+        },
+        .linear => |*cw| {
+            const pw = try cw.proj_weight.asSliceMut(f32);
+            @memset(pw, 0.0);
+            if (d_in == d) {
+                const inv_c: f32 = 1.0 / @as(f32, @floatFromInt(c_l));
+                for (0..d) |oi| {
+                    for (0..c_l) |s| pw[oi * flat_in + s * d + oi] = inv_c;
+                }
+            } else if (flat_in == d) {
+                for (0..d) |oi| pw[oi * flat_in + oi] = 1.0;
+            }
+            @memset(try cw.proj_bias.asSliceMut(f32), 0.0);
+        },
+        .pos_linear => |*cw| {
+            @memset(try cw.pos_emb.asSliceMut(f32), 0.0);
+            const pw = try cw.proj_weight.asSliceMut(f32);
+            @memset(pw, 0.0);
+            if (d_in == d) {
+                const inv_c: f32 = 1.0 / @as(f32, @floatFromInt(c_l));
+                for (0..d) |oi| {
+                    for (0..c_l) |s| pw[oi * flat_in + s * d + oi] = inv_c;
+                }
+            } else if (flat_in == d) {
+                for (0..d) |oi| pw[oi * flat_in + oi] = 1.0;
+            }
+            @memset(try cw.proj_bias.asSliceMut(f32), 0.0);
+        },
+    }
+}
+
+fn runStreamingStackInPlace(
+    gpu_layer: *StreamingQwen38LayerGpu,
+    stream: *const StreamingSafetensors,
+    prefix: []const u8,
+    teacher_layers: []const usize,
+    h_buf: []f32,
+    n_seqs: usize,
+    seq_len: usize,
+    d: usize,
+    micro_batch: usize,
+    final_norm_w: []const f32,
+    norm_eps: f32,
+    device: *Device,
+    peak_gpu_bytes: *u64,
+) Error!void {
+    if (n_seqs == 0 or seq_len == 0) return;
+    const eff_mb = @max(@as(usize, 1), @min(micro_batch, @min(n_seqs, 16)));
+    for (teacher_layers) |t_li| {
+        try gpu_layer.loadLayerFromStream(stream, prefix, t_li);
+        const cur_gpu = device.driverCurrentAllocatedBytes();
+        if (cur_gpu > peak_gpu_bytes.*) peak_gpu_bytes.* = cur_gpu;
+
+        var s_off: usize = 0;
+        while (s_off < n_seqs) {
+            const s_end: usize = @min(s_off + eff_mb, n_seqs);
+            const mb = s_end - s_off;
+            const h_mb = h_buf[s_off * seq_len * d .. s_end * seq_len * d];
+            const out_mb = try gpu_layer.forwardLayerBatch(t_li, h_mb, mb, seq_len);
+            @memcpy(h_mb, out_mb.h_out);
+            s_off = s_end;
+        }
+    }
+    photon.ops.rmsNormRows(h_buf, final_norm_w, norm_eps, n_seqs * seq_len, d, h_buf);
+}
+
+/// Runs the Streaming 1-Layer-at-a-Time Heterogeneous (or large Dense) WSP Stage A Compiler,
+/// keeping peak GPU UMA strictly `< 4 GiB` (even at Qwen3.8-27B!) and returning ONLY the compact
+/// FP32 adapter tensors (`WspAdapterInitReport`, ~2 GiB at 27B instead of 110 GiB `PhotonWeights`).
+pub fn runStreamingWspAdaptersOnly(
+    allocator: std.mem.Allocator,
+    io: Io,
+    device: *Device,
+    train_kernels: *const TrainKernelLib,
+    photon_kernels: *const PhotonKernelLib,
+    gdn_kernels_opt: ?*const metal.GdnKernelLib,
+    hf_dir: []const u8,
+    cal_windows_in: []const []const u32,
+    opts: WspOptions,
+    log_writer: ?*Io.Writer,
+) Error!WspAdapterInitReport {
+    if (cal_windows_in.len == 0 or cal_windows_in[0].len < 16) return error.EmptyCorpus;
+    const t_start = nowNs();
+
+    // 1. Parse teacher config & open zero-payload-RAM streaming safetensors index
+    const cfg_bytes = blk: {
+        var dir = try Io.Dir.cwd().openDir(io, hf_dir, .{});
+        defer dir.close(io);
+        break :blk try dir.readFileAlloc(io, "config.json", allocator, .unlimited);
+    };
+    defer allocator.free(cfg_bytes);
+    var t_cfg = try TeacherConfig.parseConfigJson(allocator, cfg_bytes);
+
+    var stream = try StreamingSafetensors.openDirPath(allocator, io, hf_dir);
+    defer stream.deinit();
+    const prefix = stream.detectModelPrefix();
+    t_cfg.resolveOptionalAttentionFromStore(&stream);
+
+    // Initialize local GdnKernelLib on demand if caller did not pass one.
+    var owned_gdn_lib: ?metal.GdnKernelLib = if (gdn_kernels_opt == null)
+        try metal.GdnKernelLib.init(device)
+    else
+        null;
+    defer if (owned_gdn_lib) |*g| g.deinit();
+    const gdn_kernels: *const metal.GdnKernelLib = gdn_kernels_opt orelse &owned_gdn_lib.?;
+
+    // Preview spec to know exact `d_0_enc`, chunk sizes, prefix lengths before Pass 1.
+    const preview_spec = try conv_init.resolveTargetSpecEx(t_cfg, opts.preset, opts.layer_map_mode, opts.overrides);
+    const num_levels = preview_spec.target_cfg.num_levels;
+    const d_0_enc = preview_spec.target_cfg.d_0_enc;
+    const c1 = preview_spec.target_cfg.chunk_sizes[0];
+    const r1 = preview_spec.target_cfg.prefix_lens[0];
+    const c2: usize = if (num_levels >= 2) preview_spec.target_cfg.chunk_sizes[1] else 1;
+    const r2: usize = if (num_levels >= 2) preview_spec.target_cfg.prefix_lens[1] else 1;
+
+    const n_teacher = t_cfg.n_layers;
+    const d = t_cfg.d_model;
+    const seq_len = cal_windows_in[0].len;
+    const max_win: usize = @max(@as(usize, 1), opts.max_cal_tokens / seq_len);
+    const n_win: usize = @min(cal_windows_in.len, max_win);
+    const cal_windows = cal_windows_in[0..n_win];
+
+    if (log_writer) |lw| {
+        try lw.print(
+            "[WSP Stage A Adapters-Only] Streaming teacher ({d}L hetero={} gdn={} D={d} d_ff={d} {d}:{d} hd={d} rot={d} V={d} prefix={s}) over {d}x{d} ({d} cal tok)...\n",
+            .{
+                n_teacher,
+                t_cfg.is_qwen38_hybrid,
+                t_cfg.hasGdnLayers(),
+                d,
+                t_cfg.d_ff,
+                t_cfg.n_heads,
+                t_cfg.n_kv_heads,
+                t_cfg.head_dim,
+                t_cfg.rotaryDim(),
+                t_cfg.vocab_size,
+                prefix,
+                n_win,
+                seq_len,
+                n_win * seq_len,
+            },
+        );
+        try lw.flush();
+    }
+
+    // 2. Stream embeddings, extract `bos_vec` + calibration window embeddings, then free `embed_tokens`
+    //    right after layer-0 Weighted SVD!
+    var name_buf: [192]u8 = undefined;
+    const emb_name = std.fmt.bufPrint(&name_buf, "{s}embed_tokens.weight", .{prefix}) catch return error.InvalidDimensions;
+
+    var embed_tokens_opt: ?HostTensor = try HostTensor.allocZeroed(allocator, .f32, &.{ t_cfg.vocab_size, d });
+    defer if (embed_tokens_opt) |*et| et.deinit();
+    try stream.readCheckedHostTensor(emb_name, &embed_tokens_opt.?);
+    const emb_slice = try embed_tokens_opt.?.asSliceConst(f32);
+
+    const bos_vec = try allocator.alloc(f32, d);
+    defer allocator.free(bos_vec);
+    const safe_bos: usize = if (opts.bos_token_id < t_cfg.vocab_size) @intCast(opts.bos_token_id) else 0;
+    @memcpy(bos_vec, emb_slice[safe_bos * d ..][0..d]);
+
+    const tok_weights = try allocator.alloc(f32, t_cfg.vocab_size);
+    defer allocator.free(tok_weights);
+    @memset(tok_weights, 0.05);
+    for (cal_windows) |win| {
+        for (win) |tid| {
+            if (tid < t_cfg.vocab_size) tok_weights[tid] += 1.0;
+        }
+    }
+
+    // Current activations `h_cur [n_win, seq_len, d]` + optional copy of raw window embeddings
+    const h_cur = try allocator.alloc(f32, n_win * seq_len * d);
+    defer allocator.free(h_cur);
+    for (cal_windows, 0..) |win, wi| {
+        try photon.ops.embedLookup(win, emb_slice, t_cfg.vocab_size, d, h_cur[wi * seq_len * d ..][0 .. seq_len * d]);
+    }
+    const need_embed_win = (preview_spec.target_cfg.chunkerTypeAt(0) != .concat) or !opts.bos_sink_conv1;
+    const h_embed_win: ?[]f32 = if (need_embed_win) blk: {
+        const copy = try allocator.alloc(f32, h_cur.len);
+        @memcpy(copy, h_cur);
+        break :blk copy;
+    } else null;
+    defer if (h_embed_win) |ew| allocator.free(ew);
+
+    // Allocate `enc_embed` right away so we can solve Weighted SVD at layer 0 and free `embed_tokens`!
+    var enc_embed = try HostTensor.allocZeroed(allocator, .f32, &.{ t_cfg.vocab_size, d_0_enc });
+    errdefer enc_embed.deinit();
+
+    // 3. Pass 1: Stream teacher layers 0..N-1 ONE AT A TIME on GPU (< 1.5 GiB GPU UMA even at 27B!)
+    const stride2 = c1 * c2;
+    const q1 = seq_len / c1;
+    const q2 = seq_len / stride2;
+    const n1 = (seq_len + c1 - 1) / c1;
+    const n2 = (seq_len + stride2 - 1) / stride2;
+
+    const bi_scores = try allocator.alloc(f64, n_teacher);
+    errdefer allocator.free(bi_scores);
+    @memset(bi_scores, 0.0);
+
+    const layer_ret_scores = try allocator.alloc(f64, n_teacher);
+    errdefer allocator.free(layer_ret_scores);
+    @memset(layer_ret_scores, 0.0);
+
+    const all_head_ret = try allocator.alloc(f64, n_teacher * t_cfg.n_heads);
+    defer allocator.free(all_head_ret);
+    @memset(all_head_ret, 0.0);
+
+    const meta_end_rows = n_win * q2;
+    const meta_pref_rows = if (n2 > 1) n_win * (n2 - 1) * r2 else 0;
+    const tap_meta_end = try allocator.alloc([]f32, n_teacher);
+    var tap_end_init: usize = 0;
+    defer {
+        for (tap_meta_end[0..tap_end_init]) |b| allocator.free(b);
+        allocator.free(tap_meta_end);
+    }
+    const tap_meta_pref = try allocator.alloc([]f32, n_teacher);
+    var tap_pref_init: usize = 0;
+    defer {
+        for (tap_meta_pref[0..tap_pref_init]) |b| allocator.free(b);
+        allocator.free(tap_meta_pref);
+    }
+    for (0..n_teacher) |li| {
+        tap_meta_end[li] = try allocator.alloc(f32, @max(meta_end_rows * d, 1));
+        tap_end_init += 1;
+        tap_meta_pref[li] = try allocator.alloc(f32, @max(meta_pref_rows * d, 1));
+        tap_pref_init += 1;
+    }
+
+    var gpu_layer = try StreamingQwen38LayerGpu.init(
+        allocator,
+        device,
+        train_kernels,
+        photon_kernels,
+        gdn_kernels,
+        t_cfg,
+        opts.precision,
+    );
+    defer gpu_layer.deinit();
+
+    const score_scratch = try allocator.alloc(f32, seq_len);
+    defer allocator.free(score_scratch);
+
+    var peak_gpu_bytes: u64 = device.driverCurrentAllocatedBytes();
+    const micro_batch: usize = if (d >= 4096) @min(n_win, 4) else @min(n_win, 8);
+    var rng = DeterministicRng.init(opts.seed);
+
+    for (0..n_teacher) |li| {
+        // Record compact pre-layer hidden taps BEFORE running layer `li`
+        for (0..n_win) |wi| {
+            const h_w = h_cur[wi * seq_len * d ..][0 .. seq_len * d];
+            if (q2 > 0) {
+                for (0..q2) |g| {
+                    const t_pos = (g + 1) * stride2 - 1;
+                    @memcpy(tap_meta_end[li][(wi * q2 + g) * d ..][0..d], h_w[t_pos * d ..][0..d]);
+                }
+            }
+            if (n2 > 1) {
+                for (1..n2) |g| {
+                    const dst_row = tap_meta_pref[li][(wi * (n2 - 1) + (g - 1)) * r2 * d ..][0 .. r2 * d];
+                    for (0..r2) |r| {
+                        const base_pos = g * stride2;
+                        const t_pos = if (base_pos + r >= r2) base_pos + r - r2 else 0;
+                        @memcpy(dst_row[r * d ..][0..d], h_w[t_pos * d ..][0..d]);
+                    }
+                }
+            }
+        }
+
+        try gpu_layer.loadLayerFromStream(&stream, prefix, li);
+        const cur_gpu = device.driverCurrentAllocatedBytes();
+        if (cur_gpu > peak_gpu_bytes) peak_gpu_bytes = cur_gpu;
+
+        // Solve Weighted SVD `enc_embed` right at layer 0 using layer-0 sensitivity, then release `embed_tokens`!
+        if (li == 0) {
+            const layer0_sens = try gpu_layer.computeLoadedLayerInputSensitivity(allocator);
+            defer allocator.free(layer0_sens);
+            try initEncEmbedWeightedSvd(
+                allocator,
+                try embed_tokens_opt.?.asSliceConst(f32),
+                t_cfg.vocab_size,
+                d,
+                d_0_enc,
+                tok_weights,
+                layer0_sens,
+                try enc_embed.asSliceMut(f32),
+                14,
+                &rng,
+                opts.num_threads,
+            );
+            embed_tokens_opt.?.deinit();
+            embed_tokens_opt = null;
+        }
+
+        var bi_weighted: f64 = 0.0;
+        var bi_rows: usize = 0;
+        const head_slice = all_head_ret[li * t_cfg.n_heads ..][0..t_cfg.n_heads];
+
+        var w_off: usize = 0;
+        while (w_off < n_win) {
+            const w_end: usize = @min(w_off + micro_batch, n_win);
+            const mb = w_end - w_off;
+            const h_mb = h_cur[w_off * seq_len * d .. w_end * seq_len * d];
+            const out_mb = try gpu_layer.forwardLayerBatch(li, h_mb, mb, seq_len);
+
+            const bi_mb = computeBlockInfluence(h_mb, out_mb.h_out, mb * seq_len, d);
+            bi_weighted += bi_mb * @as(f64, @floatFromInt(mb * seq_len));
+            bi_rows += mb * seq_len;
+
+            if (out_mb.q_rot != null and out_mb.k_rot != null) {
+                accumulateRetrievalHeadScores(
+                    out_mb.q_rot.?,
+                    out_mb.k_rot.?,
+                    mb,
+                    seq_len,
+                    t_cfg.n_heads,
+                    t_cfg.n_kv_heads,
+                    t_cfg.head_dim,
+                    opts.swa_window,
+                    head_slice,
+                    score_scratch,
+                );
+            }
+
+            @memcpy(h_mb, out_mb.h_out);
+            w_off = w_end;
+        }
+
+        bi_scores[li] = if (bi_rows > 0) bi_weighted / @as(f64, @floatFromInt(bi_rows)) else 0.0;
+        if (!t_cfg.layerIsGdn(li)) {
+            var ret_sum: f64 = 0.0;
+            for (head_slice) |hs| ret_sum += hs;
+            const mean_ret = ret_sum / @as(f64, @floatFromInt(@max(t_cfg.n_heads, 1)));
+            const nope_bonus: f64 = if (!t_cfg.layerUsesRope(li)) 1.25 else 1.0;
+            layer_ret_scores[li] = mean_ret * nope_bonus;
+        } else {
+            layer_ret_scores[li] = 0.0;
+        }
+    }
+
+    // Pick best retrieval layer strictly among full-attention layers (`!layerIsGdn(li)`).
+    var best_ret_layer: usize = n_teacher - 1;
+    var best_ret_val: f64 = -1.0;
+    for (0..n_teacher) |li| {
+        if (t_cfg.layerIsGdn(li)) continue;
+        if (layer_ret_scores[li] > best_ret_val) {
+            best_ret_val = layer_ret_scores[li];
+            best_ret_layer = li;
+        }
+    }
+
+    // 4. Resolve final macro-block-aware `target_cfg` & `mapping` using BI + Retrieval scores!
+    var spec = try conv_init.resolveTargetSpecEx(t_cfg, opts.preset, opts.layer_map_mode, opts.overrides);
+    if (opts.layer_map_mode == .asymmetric or spec.resolved_preset == .qwen38_27b or t_cfg.hasGdnLayers()) {
+        if (t_cfg.hasGdnLayers()) {
+            spec.mapping = try conv_init.computeHeterogeneousAsymmetricLayerMapping(
+                t_cfg,
+                spec.target_cfg.encLayersAt(0),
+                if (num_levels >= 2) spec.target_cfg.encLayersAt(1) else 1,
+                if (num_levels >= 2) spec.target_cfg.decLayersAt(1) else 1,
+                spec.target_cfg.decLayersAt(0),
+                bi_scores,
+                layer_ret_scores,
+            );
+        } else if (opts.layer_map_mode == .asymmetric) {
+            spec.mapping = try conv_init.computeAsymmetricLayerMapping(
+                n_teacher,
+                spec.target_cfg.encLayersAt(0),
+                spec.target_cfg.encLayersAt(1),
+                spec.target_cfg.decLayersAt(1),
+                spec.target_cfg.decLayersAt(0),
+                bi_scores,
+                layer_ret_scores,
+            );
+        }
+        conv_init.applyTeacherHeteroMasksToConfig(t_cfg, &spec.mapping, &spec.target_cfg);
+    }
+    spec.target_cfg.local_swa_window = opts.swa_window;
+    spec.target_cfg.sparse_recall_top_k = opts.sparse_recall_k;
+    spec.target_cfg.lightning_indexer_dim = opts.indexer_dim;
+    spec.target_cfg.lightning_indexer_heads = opts.indexer_heads;
+    try spec.target_cfg.validate();
+
+    const target_cfg = spec.target_cfg;
+    const mapping = spec.mapping;
+
+    if (log_writer) |lw| {
+        const enc2_l: usize = if (target_cfg.num_levels >= 2) target_cfg.encLayersAt(1) else 0;
+        const dec2_l: usize = if (target_cfg.num_levels >= 2) target_cfg.decLayersAt(1) else 0;
+        try lw.print(
+            "[WSP Stage A Adapters-Only] Map: enc=[{d},{d}] dec=[{d},{d}] dropped={d} best_ret_layer={d} | enc_gdn=[0x{x},0x{x}] dec_gdn=[0x{x},0x{x}]\n",
+            .{
+                target_cfg.encLayersAt(0),
+                enc2_l,
+                target_cfg.decLayersAt(0),
+                dec2_l,
+                mapping.droppedLayers(n_teacher),
+                best_ret_layer,
+                target_cfg.enc_gdn_mask[0],
+                target_cfg.enc_gdn_mask[1],
+                target_cfg.dec_gdn_mask[0],
+                target_cfg.dec_gdn_mask[1],
+            },
+        );
+        try lw.flush();
+    }
+
+    // 5. Allocate ONLY compact FP32 adapter tensors (~2 GiB at 27B vs 110 GiB full PhotonWeights!)
+    var start_latent: ?HostTensor = switch (target_cfg.start_latent_mode) {
+        .learned => try HostTensor.allocZeroed(allocator, .f32, &.{d}),
+        .zeros => null,
+    };
+    errdefer if (start_latent) |*sl| sl.deinit();
+
+    var indexer_w_q = try HostTensor.allocZeroed(allocator, .f32, &.{ @as(usize, target_cfg.lightning_indexer_dim), d });
+    errdefer indexer_w_q.deinit();
+    var indexer_w_k = try HostTensor.allocZeroed(allocator, .f32, &.{ @as(usize, target_cfg.lightning_indexer_dim), d });
+    errdefer indexer_w_k.deinit();
+    var indexer_w_head = try HostTensor.allocZeroed(allocator, .f32, &.{@as(usize, target_cfg.lightning_indexer_heads)});
+    errdefer indexer_w_head.deinit();
+    @memset(try indexer_w_head.asSliceMut(f32), 1.0 / @as(f32, @floatFromInt(target_cfg.lightning_indexer_heads)));
+
+    const levels = try allocator.alloc(WspLevelAdapters, target_cfg.num_levels);
+    var lv_init: usize = 0;
+    errdefer {
+        for (levels[0..lv_init]) |*lv| lv.deinit();
+        allocator.free(levels);
+    }
+    for (levels, 0..) |*lv, lvl| {
+        lv.* = try WspLevelAdapters.allocZeroed(allocator, &target_cfg, lvl);
+        lv_init += 1;
+        @memset(try lv.enc_final_norm.asSliceMut(f32), 1.0);
+        @memset(try lv.dec_final_norm.asSliceMut(f32), 1.0);
+        try initChunkerPriors(&target_cfg, &lv.chunker, lvl);
+        const r_l = target_cfg.prefix_lens[lvl];
+        const cw = try lv.converter.weight.asSliceMut(f32);
+        const cb = try lv.converter.bias.asSliceMut(f32);
+        @memset(cw, 0.0);
+        @memset(cb, 0.0);
+        for (0..r_l) |r| {
+            for (0..d) |i| cw[r * d * d + i * d + i] = 1.0;
+        }
+    }
+
+    // Load folded teacher final norm into `levels[0].dec_final_norm`
+    const norm_name = std.fmt.bufPrint(&name_buf, "{s}norm.weight", .{prefix}) catch return error.InvalidDimensions;
+    try stream.readCheckedHostTensorFoldPlusOne(norm_name, &levels[0].dec_final_norm, t_cfg.fold_plus_one_norms);
+
+    // 6. Analytical Stage A Adapter Solves using 1-layer GPU streaming (< 4 GiB peak GPU!)
+    var chunker1_metrics: ?RidgeSolveMetrics = null;
+    var chunker2_metrics: ?RidgeSolveMetrics = null;
+    var conv2_metrics: ?RidgeSolveMetrics = null;
+    var conv1_metrics: ?RidgeSolveMetrics = null;
+    var indexer_metrics: ?IndexerPullbackMetrics = null;
+
+    const enc_emb_const = try enc_embed.asSliceConst(f32);
+    const flat1 = c1 * d_0_enc;
+    const x_c1_packed = try allocator.alloc(f32, @max(n_win * q1 * flat1, 1));
+    defer allocator.free(x_c1_packed);
+    for (cal_windows, 0..) |win, wi| {
+        for (0..q1) |g| {
+            const dst_x = x_c1_packed[(wi * q1 + g) * flat1 ..][0..flat1];
+            for (0..c1) |s| {
+                const tok: usize = @intCast(win[g * c1 + s]);
+                @memcpy(dst_x[s * d_0_enc ..][0..d_0_enc], enc_emb_const[tok * d_0_enc ..][0..d_0_enc]);
+            }
+        }
+    }
+
+    const h_e1 = try allocator.alloc(f32, @max(n_win * q1 * d, 1));
+    defer allocator.free(h_e1);
+    if (target_cfg.chunkerTypeAt(0) != .concat and q1 > 0) {
+        const n_c1 = n_win * q1;
+        const x_c1_normed = try allocator.alloc(f32, n_c1 * flat1);
+        defer allocator.free(x_c1_normed);
+        @memcpy(x_c1_normed, x_c1_packed[0 .. n_c1 * flat1]);
+        if (target_cfg.chunkerTypeAt(0) == .rmsnorm_linear) {
+            const nw = try levels[0].chunker.rmsnorm_linear.norm_weight.asSliceConst(f32);
+            photon.ops.rmsNormRows(x_c1_normed, nw, target_cfg.norm_eps, n_c1, flat1, x_c1_normed);
+        }
+        const y_c1 = try allocator.alloc(f32, n_c1 * d);
+        defer allocator.free(y_c1);
+        const ew = h_embed_win.?;
+        for (0..n_win) |wi| {
+            for (0..q1) |g| {
+                const t_pos = (g + 1) * c1 - 1;
+                @memcpy(y_c1[(wi * q1 + g) * d ..][0..d], ew[(wi * seq_len + t_pos) * d ..][0..d]);
+            }
+        }
+        const pw1: []f32 = switch (levels[0].chunker) {
+            .rmsnorm_linear => |*cw| try cw.proj_weight.asSliceMut(f32),
+            .pos_linear => |*cw| try cw.proj_weight.asSliceMut(f32),
+            .linear => |*cw| try cw.proj_weight.asSliceMut(f32),
+            .concat => unreachable,
+        };
+        const pb1: []f32 = switch (levels[0].chunker) {
+            .rmsnorm_linear => |*cw| try cw.proj_bias.asSliceMut(f32),
+            .pos_linear => |*cw| try cw.proj_bias.asSliceMut(f32),
+            .linear => |*cw| try cw.proj_bias.asSliceMut(f32),
+            .concat => unreachable,
+        };
+        chunker1_metrics = try solvePriorCenteredDualRidge(allocator, x_c1_normed, y_c1, null, n_c1, flat1, d, opts.lambda_rel, pw1, pb1);
+        teacher.linearForwardParallel(x_c1_normed, pw1, pb1, n_c1, flat1, d, h_e1[0 .. n_c1 * d], opts.num_threads);
+    } else if (q1 > 0) {
+        @memcpy(h_e1[0 .. n_win * q1 * d], x_c1_packed[0 .. n_win * q1 * d]);
+    }
+
+    // Stream `enc[1]` 1 layer at a time!
+    if (q1 > 0) {
+        try runStreamingStackInPlace(
+            &gpu_layer,
+            &stream,
+            prefix,
+            mapping.enc1Slice(),
+            h_e1[0 .. n_win * q1 * d],
+            n_win,
+            q1,
+            d,
+            micro_batch,
+            try levels[0].enc_final_norm.asSliceConst(f32),
+            target_cfg.norm_eps,
+            device,
+            &peak_gpu_bytes,
+        );
+    }
+
+    // Level 2: `chunker[2]`, `enc[2]`, `start_latent`, `conv[2]`, Lightning Indexer pullback
+    var h_e2_opt: ?[]f32 = null;
+    defer if (h_e2_opt) |buf| allocator.free(buf);
+
+    if (target_cfg.num_levels >= 2 and q2 > 0) {
+        const flat2 = c2 * d;
+        const x_c2 = try allocator.alloc(f32, meta_end_rows * flat2);
+        defer allocator.free(x_c2);
+        for (0..n_win) |wi| {
+            for (0..q2) |g| {
+                const dst_row = x_c2[(wi * q2 + g) * flat2 ..][0..flat2];
+                @memcpy(dst_row, h_e1[(wi * q1 + g * c2) * d ..][0..flat2]);
+            }
+        }
+        switch (levels[1].chunker) {
+            .rmsnorm_linear => |*cw| {
+                const nw = try cw.norm_weight.asSliceConst(f32);
+                photon.ops.rmsNormRows(x_c2, nw, target_cfg.norm_eps, meta_end_rows, flat2, x_c2);
+            },
+            .pos_linear => |*cw| {
+                const pe = try cw.pos_emb.asSliceConst(f32);
+                for (0..meta_end_rows) |r| {
+                    const row = x_c2[r * flat2 ..][0..flat2];
+                    for (0..flat2) |k| row[k] += pe[k];
+                }
+            },
+            .linear, .concat => {},
+        }
+
+        if (target_cfg.chunkerTypeAt(1) != .concat) {
+            const w0_c2 = try allocator.alloc(f32, d * flat2);
+            defer allocator.free(w0_c2);
+            @memset(w0_c2, 0.0);
+            const inv_c2: f32 = 1.0 / @as(f32, @floatFromInt(c2));
+            for (0..d) |oi| {
+                for (0..c2) |s| w0_c2[oi * flat2 + s * d + oi] = inv_c2;
+            }
+            const pw2: []f32 = switch (levels[1].chunker) {
+                .rmsnorm_linear => |*cw| try cw.proj_weight.asSliceMut(f32),
+                .pos_linear => |*cw| try cw.proj_weight.asSliceMut(f32),
+                .linear => |*cw| try cw.proj_weight.asSliceMut(f32),
+                .concat => unreachable,
+            };
+            const pb2: []f32 = switch (levels[1].chunker) {
+                .rmsnorm_linear => |*cw| try cw.proj_bias.asSliceMut(f32),
+                .pos_linear => |*cw| try cw.proj_bias.asSliceMut(f32),
+                .linear => |*cw| try cw.proj_bias.asSliceMut(f32),
+                .concat => unreachable,
+            };
+            const y_c2 = tap_meta_end[mapping.enc2_layers[0]][0 .. meta_end_rows * d];
+            chunker2_metrics = try solvePriorCenteredDualRidge(allocator, x_c2, y_c2, w0_c2, meta_end_rows, flat2, d, opts.lambda_rel, pw2, pb2);
+        }
+
+        // Compute `h_e2 = chunker[2](x_c2)` and stream `enc[2]` 1 layer at a time!
+        const h_e2 = try allocator.alloc(f32, meta_end_rows * d);
+        h_e2_opt = h_e2;
+        switch (levels[1].chunker) {
+            .concat => @memcpy(h_e2, x_c2[0 .. meta_end_rows * d]),
+            .rmsnorm_linear => |*cw| teacher.linearForwardParallel(x_c2, try cw.proj_weight.asSliceConst(f32), try cw.proj_bias.asSliceConst(f32), meta_end_rows, flat2, d, h_e2, opts.num_threads),
+            .pos_linear => |*cw| teacher.linearForwardParallel(x_c2, try cw.proj_weight.asSliceConst(f32), try cw.proj_bias.asSliceConst(f32), meta_end_rows, flat2, d, h_e2, opts.num_threads),
+            .linear => |*cw| teacher.linearForwardParallel(x_c2, try cw.proj_weight.asSliceConst(f32), try cw.proj_bias.asSliceConst(f32), meta_end_rows, flat2, d, h_e2, opts.num_threads),
+        }
+
+        try runStreamingStackInPlace(
+            &gpu_layer,
+            &stream,
+            prefix,
+            mapping.enc2Slice(),
+            h_e2,
+            n_win,
+            q2,
+            d,
+            micro_batch,
+            try levels[1].enc_final_norm.asSliceConst(f32),
+            target_cfg.norm_eps,
+            device,
+            &peak_gpu_bytes,
+        );
+
+        // Empirical `start_latent` = mean of `h_e2`
+        if (start_latent) |*sl| {
+            const sl_sum = try allocator.alloc(f64, d);
+            defer allocator.free(sl_sum);
+            @memset(sl_sum, 0.0);
+            for (0..meta_end_rows) |r| {
+                const row = h_e2[r * d ..][0..d];
+                for (0..d) |j| sl_sum[j] += @floatCast(row[j]);
+            }
+            const sl_s = try sl.asSliceMut(f32);
+            const inv_c: f64 = 1.0 / @as(f64, @floatFromInt(meta_end_rows));
+            for (0..d) |j| sl_s[j] = @floatCast(sl_sum[j] * inv_c);
+        }
+
+        if (n2 > 1) {
+            const rows_c2 = n_win * (n2 - 1);
+            const x_conv2 = try allocator.alloc(f32, rows_c2 * d);
+            defer allocator.free(x_conv2);
+            for (0..n_win) |wi| {
+                const src = h_e2[wi * q2 * d ..][0 .. (n2 - 1) * d];
+                @memcpy(x_conv2[wi * (n2 - 1) * d ..][0 .. (n2 - 1) * d], src);
+            }
+            const y_conv2 = tap_meta_pref[mapping.dec2_layers[0]][0 .. rows_c2 * r2 * d];
+            conv2_metrics = try solvePriorCenteredDualRidge(
+                allocator,
+                x_conv2,
+                y_conv2,
+                null,
+                rows_c2,
+                d,
+                r2 * d,
+                opts.lambda_rel,
+                try levels[1].converter.weight.asSliceMut(f32),
+                try levels[1].converter.bias.asSliceMut(f32),
+            );
+
+            // WSP-3 Retrieval-Head Pullback for Lightning Indexer using `best_ret_layer` (always full-attention!)
+            const per_w = @min(n2 - 1, q2);
+            const n_idx_rows = n_win * per_w;
+            if (n_idx_rows >= 4) {
+                const h_ret = try allocator.alloc(f32, n_idx_rows * d);
+                defer allocator.free(h_ret);
+                const x_ret = try allocator.alloc(f32, n_idx_rows * d);
+                defer allocator.free(x_ret);
+                var out_r: usize = 0;
+                for (0..n_win) |wi| {
+                    for (0..per_w) |g| {
+                        @memcpy(x_ret[out_r * d ..][0..d], x_conv2[(wi * (n2 - 1) + g) * d ..][0..d]);
+                        @memcpy(h_ret[out_r * d ..][0..d], tap_meta_end[best_ret_layer][(wi * q2 + g) * d ..][0..d]);
+                        out_r += 1;
+                    }
+                }
+
+                const q_dim = t_cfg.n_heads * t_cfg.head_dim;
+                const q_proj_out = t_cfg.qProjOutDim();
+                const kv_dim = t_cfg.n_kv_heads * t_cfg.head_dim;
+                const wq_raw = try allocator.alloc(f32, q_proj_out * d);
+                defer allocator.free(wq_raw);
+                const wk_raw = try allocator.alloc(f32, kv_dim * d);
+                defer allocator.free(wk_raw);
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&name_buf, prefix, best_ret_layer, "self_attn.q_proj.weight"), wq_raw);
+                try stream.readTensorAsF32(StreamingSafetensors.fmtPrefixedLayerName(&name_buf, prefix, best_ret_layer, "self_attn.k_proj.weight"), wk_raw);
+
+                // De-interleave per-head `[Q_h, Gate_h]` -> `[Q_h]` when `attn_output_gate == true`
+                const wq_only: []const f32 = if (t_cfg.attn_output_gate) blk_q: {
+                    const tmp = try allocator.alloc(f32, q_dim * d);
+                    for (0..t_cfg.n_heads) |h| {
+                        const src_off = (2 * h * t_cfg.head_dim) * d;
+                        const dst_off = (h * t_cfg.head_dim) * d;
+                        @memcpy(tmp[dst_off .. dst_off + t_cfg.head_dim * d], wq_raw[src_off .. src_off + t_cfg.head_dim * d]);
+                    }
+                    break :blk_q tmp;
+                } else wq_raw;
+                defer if (t_cfg.attn_output_gate) allocator.free(wq_only);
+
+                indexer_metrics = try initLightningIndexerPullback(
+                    allocator,
+                    wq_only,
+                    wk_raw,
+                    t_cfg.n_heads,
+                    t_cfg.n_kv_heads,
+                    t_cfg.head_dim,
+                    t_cfg.layerUsesRope(best_ret_layer),
+                    all_head_ret[best_ret_layer * t_cfg.n_heads ..][0..t_cfg.n_heads],
+                    x_ret,
+                    h_ret,
+                    out_r,
+                    d,
+                    target_cfg.lightning_indexer_dim,
+                    target_cfg.lightning_indexer_heads,
+                    opts.lambda_rel,
+                    try indexer_w_q.asSliceMut(f32),
+                    try indexer_w_k.asSliceMut(f32),
+                    try indexer_w_head.asSliceMut(f32),
+                );
+            }
+        }
+    }
+
+    // 7. `conv[1]`: Exact Zero-Shock BOS-Sink when `bos_sink_conv1` and `dec1[0] == 0`!
+    const use_bos_sink = opts.bos_sink_conv1 and (mapping.dec1_layers[0] == 0);
+    if (use_bos_sink) {
+        const conv_w = try levels[0].converter.weight.asSliceMut(f32);
+        const conv_b = try levels[0].converter.bias.asSliceMut(f32);
+        @memset(conv_w, 0.0);
+        for (0..r1) |r| {
+            @memcpy(conv_b[r * d ..][0..d], bos_vec);
+        }
+    } else if (n1 > 1) {
+        const rows_c1 = n_win * (n1 - 1);
+        const x_conv1 = try allocator.alloc(f32, rows_c1 * d);
+        defer allocator.free(x_conv1);
+        if (target_cfg.num_levels == 1) {
+            for (0..n_win) |wi| {
+                @memcpy(x_conv1[wi * (n1 - 1) * d ..][0 .. (n1 - 1) * d], h_e1[wi * q1 * d ..][0 .. (n1 - 1) * d]);
+            }
+        } else {
+            // Stream `dec[2]` over `n_win * n2` meta-chunks (`len = r2 + c2 - 1`) to get `x_conv1`!
+            const h_e2 = h_e2_opt.?;
+            const top_shifted = try allocator.alloc(f32, n_win * n2 * d);
+            defer allocator.free(top_shifted);
+            for (0..n_win) |wi| {
+                const dst = top_shifted[wi * n2 * d ..][0 .. n2 * d];
+                if (start_latent) |*sl| {
+                    @memcpy(dst[0..d], try sl.asSliceConst(f32));
+                } else {
+                    @memset(dst[0..d], 0.0);
+                }
+                if (n2 > 1) {
+                    @memcpy(dst[d .. n2 * d], h_e2[wi * q2 * d ..][0 .. (n2 - 1) * d]);
+                }
+            }
+            const conv2_pref = try allocator.alloc(f32, n_win * n2 * r2 * d);
+            defer allocator.free(conv2_pref);
+            teacher.linearForwardParallel(
+                top_shifted,
+                try levels[1].converter.weight.asSliceConst(f32),
+                try levels[1].converter.bias.asSliceConst(f32),
+                n_win * n2,
+                d,
+                r2 * d,
+                conv2_pref,
+                opts.num_threads,
+            );
+            const dec2_seq_len = r2 + c2 - 1;
+            const dec2_in = try allocator.alloc(f32, n_win * n2 * dec2_seq_len * d);
+            defer allocator.free(dec2_in);
+            for (0..n_win) |wi| {
+                for (0..n2) |g| {
+                    const chunk_dst = dec2_in[(wi * n2 + g) * dec2_seq_len * d ..][0 .. dec2_seq_len * d];
+                    @memcpy(chunk_dst[0 .. r2 * d], conv2_pref[(wi * n2 + g) * r2 * d ..][0 .. r2 * d]);
+                    for (0..c2 - 1) |k| {
+                        const child_idx = g * c2 + k;
+                        if (child_idx < q1) {
+                            @memcpy(chunk_dst[(r2 + k) * d ..][0..d], h_e1[(wi * q1 + child_idx) * d ..][0..d]);
+                        } else {
+                            @memset(chunk_dst[(r2 + k) * d ..][0..d], 0.0);
+                        }
+                    }
+                }
+            }
+            try runStreamingStackInPlace(
+                &gpu_layer,
+                &stream,
+                prefix,
+                mapping.dec2Slice(),
+                dec2_in,
+                n_win * n2,
+                dec2_seq_len,
+                d,
+                @min(n_win * n2, 16),
+                try levels[1].dec_final_norm.asSliceConst(f32),
+                target_cfg.norm_eps,
+                device,
+                &peak_gpu_bytes,
+            );
+            // Extract reconstructions: positions `r2 - 1 .. r2 + c2 - 2` of each meta-chunk give `c2` child latents
+            for (0..n_win) |wi| {
+                var dst_c: usize = 0;
+                for (0..n2) |g| {
+                    const chunk_out = dec2_in[(wi * n2 + g) * dec2_seq_len * d ..][0 .. dec2_seq_len * d];
+                    for (0..c2) |k| {
+                        if (dst_c >= n1 - 1) break;
+                        const src_pos = (r2 - 1) + k;
+                        @memcpy(x_conv1[(wi * (n1 - 1) + dst_c) * d ..][0..d], chunk_out[src_pos * d ..][0..d]);
+                        dst_c += 1;
+                    }
+                }
+            }
+        }
+        const y_conv1 = try allocator.alloc(f32, rows_c1 * r1 * d);
+        defer allocator.free(y_conv1);
+        const ew = h_embed_win.?;
+        for (0..n_win) |wi| {
+            for (1..n1) |g| {
+                const dst_row = y_conv1[(wi * (n1 - 1) + (g - 1)) * r1 * d ..][0 .. r1 * d];
+                for (0..r1) |r| {
+                    const base_pos = g * c1;
+                    const t_pos = if (base_pos + r >= r1) base_pos + r - r1 else 0;
+                    @memcpy(dst_row[r * d ..][0..d], ew[(wi * seq_len + t_pos) * d ..][0..d]);
+                }
+            }
+        }
+        conv1_metrics = try solvePriorCenteredDualRidge(
+            allocator,
+            x_conv1,
+            y_conv1,
+            null,
+            rows_c1,
+            d,
+            r1 * d,
+            opts.lambda_rel,
+            try levels[0].converter.weight.asSliceMut(f32),
+            try levels[0].converter.bias.asSliceMut(f32),
+        );
+    }
+
+    const wall_ms: f64 = @as(f64, @floatFromInt(nowNs() - t_start)) / 1_000_000.0;
+    if (log_writer) |lw| {
+        try lw.print(
+            "[WSP Stage A Adapters-Only] Complete in {d:.1} ms | peak_gpu={d:.2} GiB | conv1_bos_sink={} | chunker2_mse={e:.3}->{e:.3} | conv2_mse={e:.3}->{e:.3}\n",
+            .{
+                wall_ms,
+                @as(f64, @floatFromInt(peak_gpu_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                use_bos_sink,
+                if (chunker2_metrics) |m| m.mse_before_centered else 0.0,
+                if (chunker2_metrics) |m| m.mse_after else 0.0,
+                if (conv2_metrics) |m| m.mse_before_centered else 0.0,
+                if (conv2_metrics) |m| m.mse_after else 0.0,
+            },
+        );
+        if (indexer_metrics) |im| {
+            try lw.print(
+                "[WSP Stage A Adapters-Only] Indexer pullback (layer {d}): Q_mse={e:.3}->{e:.3} K_mse={e:.3}->{e:.3} heads={any}\n",
+                .{ best_ret_layer, im.q_mse_before, im.q_mse_after, im.k_mse_before, im.k_mse_after, im.selected_heads[0..im.num_selected_heads] },
+            );
+        }
+        try lw.flush();
+    }
+
+    return .{
+        .allocator = allocator,
+        .target_cfg = target_cfg,
+        .mapping = mapping,
+        .layer_prefix = prefix,
+        .fold_plus_one_norms = t_cfg.fold_plus_one_norms,
+        .enc_embed = enc_embed,
+        .start_latent = start_latent,
+        .indexer_w_q = indexer_w_q,
+        .indexer_w_k = indexer_w_k,
+        .indexer_w_head = indexer_w_head,
+        .levels = levels,
+        .bi_scores = bi_scores,
+        .layer_retrieval_scores = layer_ret_scores,
+        .best_retrieval_layer = best_ret_layer,
+        .chunker1_metrics = chunker1_metrics,
+        .chunker2_metrics = chunker2_metrics,
+        .conv2_metrics = conv2_metrics,
+        .conv1_metrics = conv1_metrics,
+        .indexer_metrics = indexer_metrics,
+        .used_bos_sink_conv1 = use_bos_sink,
+        .peak_gpu_allocated_bytes = peak_gpu_bytes,
+        .wall_ms = wall_ms,
+    };
+}
+
 pub fn allocSingleTeacherLayer(allocator: std.mem.Allocator, cfg: TeacherConfig) Error!TransformerLayerWeights {
     const q_dim = cfg.n_heads * cfg.head_dim;
     const kv_dim = cfg.n_kv_heads * cfg.head_dim;
@@ -1919,6 +3975,98 @@ pub fn runStreamingWspInit(
     var stream = try StreamingSafetensors.openDirPath(allocator, io, hf_dir);
     defer stream.deinit();
     t_cfg.resolveOptionalAttentionFromStore(&stream);
+
+    // Heterogeneous Qwen3.5/Qwen3.8 teachers route through `runStreamingWspAdaptersOnly` and
+    // then materialize the mapped GDN + Full-Attn layers into `PhotonWeights` (for small models/tests).
+    if (t_cfg.is_qwen38_hybrid or t_cfg.hasGdnLayers()) {
+        var adapter_rep = try runStreamingWspAdaptersOnly(
+            allocator,
+            io,
+            device,
+            train_kernels,
+            photon_kernels,
+            null,
+            hf_dir,
+            cal_windows_in,
+            opts,
+            log_writer,
+        );
+        errdefer adapter_rep.deinit();
+
+        const prefix = adapter_rep.layer_prefix;
+        const fold = adapter_rep.fold_plus_one_norms;
+        var w = try PhotonWeights.allocZeroed(allocator, adapter_rep.target_cfg);
+        errdefer w.deinit();
+        w.is_synthetic_fixture = false;
+        try adapter_rep.applyToPhotonWeights(&w);
+
+        var nb: [192]u8 = undefined;
+        const emb_name = std.fmt.bufPrint(&nb, "{s}embed_tokens.weight", .{prefix}) catch return error.InvalidDimensions;
+        try stream.readCheckedHostTensor(emb_name, &w.dec_embed);
+        if (stream.findTensor("lm_head.weight") != null) {
+            try stream.readCheckedHostTensor("lm_head.weight", &w.lm_head);
+        } else {
+            const alt_lm = std.fmt.bufPrint(&nb, "{s}lm_head.weight", .{prefix}) catch return error.InvalidDimensions;
+            if (stream.findTensor(alt_lm) != null) {
+                try stream.readCheckedHostTensor(alt_lm, &w.lm_head);
+            } else {
+                @memcpy(try w.lm_head.asSliceMut(f32), try w.dec_embed.asSliceConst(f32));
+            }
+        }
+
+        const readAny = struct {
+            fn run(st: *const StreamingSafetensors, pfx: []const u8, li: usize, fold_p1: bool, dst_l: *TransformerLayerWeights) Error!void {
+                if (dst_l.layer_kind == .linear_attention) {
+                    try st.readGdnLayerInto(pfx, li, fold_p1, dst_l);
+                } else {
+                    try st.readFullAttnLayerInto(pfx, li, fold_p1, dst_l);
+                }
+            }
+        }.run;
+
+        for (adapter_rep.mapping.enc1Slice(), 0..) |t_li, i| {
+            try readAny(&stream, prefix, t_li, fold, &w.levels[0].encoder.layers[i]);
+        }
+        for (adapter_rep.mapping.dec1Slice(), 0..) |t_li, i| {
+            try readAny(&stream, prefix, t_li, fold, &w.levels[0].decoder.layers[i]);
+        }
+        if (adapter_rep.target_cfg.num_levels >= 2) {
+            for (adapter_rep.mapping.enc2Slice(), 0..) |t_li, i| {
+                try readAny(&stream, prefix, t_li, fold, &w.levels[1].encoder.layers[i]);
+            }
+            for (adapter_rep.mapping.dec2Slice(), 0..) |t_li, i| {
+                try readAny(&stream, prefix, t_li, fold, &w.levels[1].decoder.layers[i]);
+            }
+        }
+
+        const bi_out = adapter_rep.bi_scores;
+        const ret_out = adapter_rep.layer_retrieval_scores;
+        const report = WspInitReport{
+            .weights = w,
+            .target_cfg = adapter_rep.target_cfg,
+            .mapping = adapter_rep.mapping,
+            .bi_scores = bi_out,
+            .layer_retrieval_scores = ret_out,
+            .best_retrieval_layer = adapter_rep.best_retrieval_layer,
+            .chunker1_metrics = adapter_rep.chunker1_metrics,
+            .chunker2_metrics = adapter_rep.chunker2_metrics,
+            .conv2_metrics = adapter_rep.conv2_metrics,
+            .conv1_metrics = adapter_rep.conv1_metrics,
+            .indexer_metrics = adapter_rep.indexer_metrics,
+            .used_bos_sink_conv1 = adapter_rep.used_bos_sink_conv1,
+            .peak_gpu_allocated_bytes = adapter_rep.peak_gpu_allocated_bytes,
+            .wall_ms = adapter_rep.wall_ms,
+        };
+        // Free adapter tensors without freeing `bi_scores` / `layer_retrieval_scores` transferred to `report`.
+        adapter_rep.enc_embed.deinit();
+        if (adapter_rep.start_latent) |*sl| sl.deinit();
+        adapter_rep.indexer_w_q.deinit();
+        adapter_rep.indexer_w_k.deinit();
+        adapter_rep.indexer_w_head.deinit();
+        for (adapter_rep.levels) |*lv| lv.deinit();
+        allocator.free(adapter_rep.levels);
+        return report;
+    }
 
     const n_teacher = t_cfg.n_layers;
     const d = t_cfg.d_model;

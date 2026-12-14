@@ -166,6 +166,7 @@ pub const ConversionPreset = enum {
     smol360m,
     smol1_7b,
     smol3b,
+    qwen38_27b,
 
     pub fn parse(text: []const u8) ?ConversionPreset {
         if (std.mem.eql(u8, text, "auto")) return .auto;
@@ -174,6 +175,7 @@ pub const ConversionPreset = enum {
         if (std.mem.eql(u8, text, "smol360m")) return .smol360m;
         if (std.mem.eql(u8, text, "smol1.7b") or std.mem.eql(u8, text, "smol1700m")) return .smol1_7b;
         if (std.mem.eql(u8, text, "smol3b") or std.mem.eql(u8, text, "smol3000m")) return .smol3b;
+        if (std.mem.eql(u8, text, "qwen38-27b") or std.mem.eql(u8, text, "qwen38_27b")) return .qwen38_27b;
         return null;
     }
 
@@ -185,6 +187,7 @@ pub const ConversionPreset = enum {
             .smol360m => "smol360m",
             .smol1_7b => "smol1.7b",
             .smol3b => "smol3b",
+            .qwen38_27b => "qwen38-27b",
         };
     }
 };
@@ -277,6 +280,28 @@ pub fn defaultAsymmetricCounts(teacher_layers: usize) [4]usize {
     return .{ 1, 1, 1, dec1 };
 }
 
+/// Default macro-block-aligned asymmetric `(enc1, enc2, dec2, dec1)` layer budget for
+/// heterogeneous GDN+Full teachers with periodic `full_attention_interval`:
+/// - `N == 64, interval == 4` (Qwen3.8-27B = 16 macro-blocks): `enc1=4, enc2=12, dec2=4, dec1=44` (1+3+1+11, 0 dropped).
+/// - General `B = N / interval >= 4`: disjoint whole macro-blocks across all 4 stacks (0 dropped).
+/// - Small `B < 4` (e.g. `8L = 2` blocks): `enc1=interval, enc2=interval, dec2=interval, dec1=N` (whole macro-blocks, 0 dropped).
+pub fn defaultHeterogeneousAsymmetricCounts(teacher_layers: usize, interval_in: usize) [4]usize {
+    const interval = if (interval_in > 0) interval_in else 4;
+    if (teacher_layers == 64 and interval == 4) return .{ 4, 12, 4, 44 };
+    if (interval > 0 and teacher_layers >= interval and (teacher_layers % interval) == 0) {
+        const num_blocks = teacher_layers / interval;
+        if (num_blocks >= 4) {
+            const enc1_b: usize = 1;
+            const dec2_b: usize = 1;
+            const enc2_b: usize = @max(@as(usize, 1), @min(num_blocks - 3, (num_blocks + 2) / 5));
+            const dec1_b: usize = num_blocks - enc1_b - enc2_b - dec2_b;
+            return .{ enc1_b * interval, enc2_b * interval, dec2_b * interval, dec1_b * interval };
+        }
+        return .{ interval, interval, interval, teacher_layers };
+    }
+    return defaultAsymmetricCounts(teacher_layers);
+}
+
 pub fn applyTeacherNopeMasksToConfig(
     teacher_cfg: TeacherConfig,
     mapping: *const LayerMapping,
@@ -308,6 +333,54 @@ pub fn applyTeacherNopeMasksToConfig(
     }
 }
 
+/// Propagates all teacher NoPE + heterogeneous Qwen3.8 fields (`has_attn_output_gate`,
+/// `partial_rotary_factor`, `has_gdn_layers`, `enc_gdn_mask`, `dec_gdn_mask`, `linear_*`,
+/// `has_qk_norm`, `has_qkv_bias`) into `target_cfg` according to `mapping`.
+pub fn applyTeacherHeteroMasksToConfig(
+    teacher_cfg: TeacherConfig,
+    mapping: *const LayerMapping,
+    target_cfg: *PhotonConfig,
+) void {
+    applyTeacherNopeMasksToConfig(teacher_cfg, mapping, target_cfg);
+    target_cfg.has_qk_norm = teacher_cfg.has_qk_norm;
+    target_cfg.has_qkv_bias = teacher_cfg.has_qkv_bias;
+    target_cfg.has_attn_output_gate = teacher_cfg.attn_output_gate;
+    target_cfg.partial_rotary_factor = teacher_cfg.partial_rotary_factor;
+    target_cfg.has_gdn_layers = teacher_cfg.hasGdnLayers();
+    target_cfg.linear_num_key_heads = teacher_cfg.linear_num_key_heads;
+    target_cfg.linear_num_value_heads = teacher_cfg.linear_num_value_heads;
+    target_cfg.linear_key_head_dim = teacher_cfg.linear_key_head_dim;
+    target_cfg.linear_value_head_dim = teacher_cfg.linear_value_head_dim;
+    target_cfg.linear_conv_kernel_dim = teacher_cfg.linear_conv_kernel_dim;
+
+    target_cfg.enc_gdn_mask = @splat(0);
+    target_cfg.dec_gdn_mask = @splat(0);
+    if (!target_cfg.has_gdn_layers) return;
+
+    for (mapping.enc1Slice(), 0..) |t_li, i| {
+        if (teacher_cfg.layerIsGdn(t_li) and i < 64) {
+            target_cfg.enc_gdn_mask[0] |= (@as(u64, 1) << @intCast(i));
+        }
+    }
+    for (mapping.dec1Slice(), 0..) |t_li, i| {
+        if (teacher_cfg.layerIsGdn(t_li) and i < 64) {
+            target_cfg.dec_gdn_mask[0] |= (@as(u64, 1) << @intCast(i));
+        }
+    }
+    if (target_cfg.num_levels >= 2) {
+        for (mapping.enc2Slice(), 0..) |t_li, i| {
+            if (teacher_cfg.layerIsGdn(t_li) and i < 64) {
+                target_cfg.enc_gdn_mask[1] |= (@as(u64, 1) << @intCast(i));
+            }
+        }
+        for (mapping.dec2Slice(), 0..) |t_li, i| {
+            if (teacher_cfg.layerIsGdn(t_li) and i < 64) {
+                target_cfg.dec_gdn_mask[1] |= (@as(u64, 1) << @intCast(i));
+            }
+        }
+    }
+}
+
 pub fn resolveTargetSpecEx(
     teacher_cfg: TeacherConfig,
     preset: ConversionPreset,
@@ -319,15 +392,66 @@ pub fn resolveTargetSpecEx(
         overrides.dec2_layers != null or
         overrides.dec1_layers != null;
 
+    if (preset == .qwen38_27b or (preset == .auto and teacher_cfg.isQwen38_27B() and layer_map_mode != .full_dec1)) {
+        if (preset == .qwen38_27b and !teacher_cfg.isQwen38_27B()) return error.IncompatibleDimensions;
+        const defaults = defaultHeterogeneousAsymmetricCounts(teacher_cfg.n_layers, teacher_cfg.full_attention_interval);
+        const enc1_c: usize = overrides.enc1_layers orelse defaults[0];
+        const enc2_c: usize = overrides.enc2_layers orelse defaults[1];
+        const dec2_c: usize = overrides.dec2_layers orelse defaults[2];
+        const dec1_c: usize = overrides.dec1_layers orelse defaults[3];
+
+        const mapping = try computeHeterogeneousAsymmetricLayerMapping(
+            teacher_cfg,
+            enc1_c,
+            enc2_c,
+            dec2_c,
+            dec1_c,
+            null,
+            null,
+        );
+        var target_cfg = try buildL2TargetConfigAsymmetric(
+            teacher_cfg,
+            enc1_c,
+            enc2_c,
+            dec2_c,
+            dec1_c,
+            4,
+            4,
+            2,
+            2,
+            overrides.level1_chunker_type orelse .concat,
+            overrides.use_stride_rope,
+        );
+        applyTeacherHeteroMasksToConfig(teacher_cfg, &mapping, &target_cfg);
+        try target_cfg.validate();
+
+        return .{
+            .resolved_preset = .qwen38_27b,
+            .target_cfg = target_cfg,
+            .mapping = mapping,
+            .dropped_layers = mapping.droppedLayers(teacher_cfg.n_layers),
+            .top_enc_teacher_layer = mapping.topEncoderTeacherLayer(),
+            .teacher_label = "Qwen3.8-27B",
+            .target_label = "Qwen3.8-27B-PHOTON-L2-Asym",
+            .file_prefix = "qwen38-27b-photon-l2-asym",
+        };
+    }
+
     if (layer_map_mode == .asymmetric or layer_map_mode == .full_dec1 or has_explicit_stack_override) {
-        const defaults = defaultAsymmetricCounts(teacher_cfg.n_layers);
-        const enc1_c: usize = if (overrides.enc1_layers) |v| v else if (layer_map_mode == .full_dec1) 1 else defaults[0];
-        const enc2_c: usize = if (overrides.enc2_layers) |v| v else if (layer_map_mode == .full_dec1) 1 else defaults[1];
-        const dec2_c: usize = if (overrides.dec2_layers) |v| v else if (layer_map_mode == .full_dec1) 1 else defaults[2];
+        const is_hetero = teacher_cfg.hasGdnLayers();
+        const defaults = if (is_hetero)
+            defaultHeterogeneousAsymmetricCounts(teacher_cfg.n_layers, teacher_cfg.full_attention_interval)
+        else
+            defaultAsymmetricCounts(teacher_cfg.n_layers);
+        const enc1_c: usize = if (overrides.enc1_layers) |v| v else if (layer_map_mode == .full_dec1) (if (is_hetero) defaults[0] else 1) else defaults[0];
+        const enc2_c: usize = if (overrides.enc2_layers) |v| v else if (layer_map_mode == .full_dec1) (if (is_hetero) defaults[1] else 1) else defaults[1];
+        const dec2_c: usize = if (overrides.dec2_layers) |v| v else if (layer_map_mode == .full_dec1) (if (is_hetero) defaults[2] else 1) else defaults[2];
         const dec1_c: usize = if (overrides.dec1_layers) |v| v else if (layer_map_mode == .full_dec1) teacher_cfg.n_layers else defaults[3];
 
         const mapping = if (layer_map_mode == .full_dec1 and !has_explicit_stack_override)
             try computeFullDec1LayerMapping(teacher_cfg.n_layers, enc1_c, enc2_c, dec2_c)
+        else if (is_hetero)
+            try computeHeterogeneousAsymmetricLayerMapping(teacher_cfg, enc1_c, enc2_c, dec2_c, dec1_c, null, null)
         else
             try computeAsymmetricLayerMapping(teacher_cfg.n_layers, enc1_c, enc2_c, dec2_c, dec1_c, null, null);
 
@@ -344,9 +468,14 @@ pub fn resolveTargetSpecEx(
             overrides.level1_chunker_type orelse .concat,
             overrides.use_stride_rope,
         );
-        applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
+        applyTeacherHeteroMasksToConfig(teacher_cfg, &mapping, &target_cfg);
+        try target_cfg.validate();
 
-        const teacher_label: []const u8 = if (teacher_cfg.isSmolLm3_3B())
+        const teacher_label: []const u8 = if (teacher_cfg.isQwen38_27B())
+            "Qwen3.8-27B"
+        else if (teacher_cfg.is_qwen38_hybrid)
+            "Qwen3.8-Hybrid"
+        else if (teacher_cfg.isSmolLm3_3B())
             "SmolLM3-3B"
         else if (teacher_cfg.isSmolLm2_1_7B())
             "SmolLM2-1.7B"
@@ -359,7 +488,7 @@ pub fn resolveTargetSpecEx(
 
         const is_full = (layer_map_mode == .full_dec1);
         return .{
-            .resolved_preset = preset,
+            .resolved_preset = if (teacher_cfg.isQwen38_27B()) .qwen38_27b else preset,
             .target_cfg = target_cfg,
             .mapping = mapping,
             .dropped_layers = mapping.droppedLayers(teacher_cfg.n_layers),
@@ -461,6 +590,7 @@ pub fn resolveTargetSpecEx(
                 .file_prefix = if (layer_map_mode == .unet) "smolphoton-3b-l2-u9-unet" else "smolphoton-3b-l2-u9",
             };
         },
+        .qwen38_27b => unreachable,
         .auto => {
             if (teacher_cfg.isSmolLm2_135M()) {
                 return resolveTargetSpecEx(teacher_cfg, .smol135m, layer_map_mode, overrides);
@@ -474,12 +604,15 @@ pub fn resolveTargetSpecEx(
             if (teacher_cfg.isSmolLm3_3B()) {
                 return resolveTargetSpecEx(teacher_cfg, .smol3b, layer_map_mode, overrides);
             }
+            if (teacher_cfg.is_qwen38_hybrid) {
+                return resolveTargetSpecEx(teacher_cfg, .auto, .asymmetric, overrides);
+            }
             const n_per_stack = teacher_cfg.n_layers / 4;
             var target_cfg = try buildL2TargetConfig(teacher_cfg, n_per_stack, 4, 4, 2, 2);
             if (overrides.level1_chunker_type) |ct| target_cfg.level1_chunker_type = ct;
             target_cfg.use_stride_rope = overrides.use_stride_rope;
             const mapping = try computeLayerMappingWithMode(teacher_cfg.n_layers, n_per_stack, 2, layer_map_mode);
-            applyTeacherNopeMasksToConfig(teacher_cfg, &mapping, &target_cfg);
+            applyTeacherHeteroMasksToConfig(teacher_cfg, &mapping, &target_cfg);
             return .{
                 .resolved_preset = .auto,
                 .target_cfg = target_cfg,
@@ -520,6 +653,14 @@ pub fn buildL1TargetConfig(
         .norm_eps = teacher_cfg.norm_eps,
         .has_qkv_bias = teacher_cfg.has_qkv_bias,
         .has_qk_norm = teacher_cfg.has_qk_norm,
+        .has_attn_output_gate = teacher_cfg.attn_output_gate,
+        .partial_rotary_factor = teacher_cfg.partial_rotary_factor,
+        .has_gdn_layers = teacher_cfg.hasGdnLayers(),
+        .linear_num_key_heads = teacher_cfg.linear_num_key_heads,
+        .linear_num_value_heads = teacher_cfg.linear_num_value_heads,
+        .linear_key_head_dim = teacher_cfg.linear_key_head_dim,
+        .linear_value_head_dim = teacher_cfg.linear_value_head_dim,
+        .linear_conv_kernel_dim = teacher_cfg.linear_conv_kernel_dim,
         .level1_chunker_type = .concat,
         .chunker_type = .rmsnorm_linear,
         .start_latent_mode = .learned,
@@ -554,6 +695,14 @@ pub fn buildL2TargetConfig(
         .norm_eps = teacher_cfg.norm_eps,
         .has_qkv_bias = teacher_cfg.has_qkv_bias,
         .has_qk_norm = teacher_cfg.has_qk_norm,
+        .has_attn_output_gate = teacher_cfg.attn_output_gate,
+        .partial_rotary_factor = teacher_cfg.partial_rotary_factor,
+        .has_gdn_layers = teacher_cfg.hasGdnLayers(),
+        .linear_num_key_heads = teacher_cfg.linear_num_key_heads,
+        .linear_num_value_heads = teacher_cfg.linear_num_value_heads,
+        .linear_key_head_dim = teacher_cfg.linear_key_head_dim,
+        .linear_value_head_dim = teacher_cfg.linear_value_head_dim,
+        .linear_conv_kernel_dim = teacher_cfg.linear_conv_kernel_dim,
         .level1_chunker_type = .concat,
         .chunker_type = .rmsnorm_linear,
         .start_latent_mode = .learned,
@@ -598,6 +747,14 @@ pub fn buildL2TargetConfigAsymmetric(
         .norm_eps = teacher_cfg.norm_eps,
         .has_qkv_bias = teacher_cfg.has_qkv_bias,
         .has_qk_norm = teacher_cfg.has_qk_norm,
+        .has_attn_output_gate = teacher_cfg.attn_output_gate,
+        .partial_rotary_factor = teacher_cfg.partial_rotary_factor,
+        .has_gdn_layers = teacher_cfg.hasGdnLayers(),
+        .linear_num_key_heads = teacher_cfg.linear_num_key_heads,
+        .linear_num_value_heads = teacher_cfg.linear_num_value_heads,
+        .linear_key_head_dim = teacher_cfg.linear_key_head_dim,
+        .linear_value_head_dim = teacher_cfg.linear_value_head_dim,
+        .linear_conv_kernel_dim = teacher_cfg.linear_conv_kernel_dim,
         .level1_chunker_type = level1_chunker_type,
         .chunker_type = .rmsnorm_linear,
         .start_latent_mode = .learned,
@@ -903,6 +1060,288 @@ pub fn computeAsymmetricLayerMapping(
     return m;
 }
 
+/// Macro-block-aware asymmetric `L=2` teacher-to-PHOTON layer mapping for heterogeneous GDN+Full
+/// teachers (e.g. Qwen3.8-27B `64L = 16` macro-blocks of `[GDN, GDN, GDN, Full]`).
+/// Assigns whole macro-blocks to `enc[1]`, `enc[2]` (preferring highest retrieval-head full-attention
+/// macro-blocks when `retrieval_scores` is provided), `dec[2]`, and `dec[1]`, preserving exact
+/// ascending macro-block order inside every stack and zero dropped layers when budgets partition `B`.
+pub fn computeHeterogeneousAsymmetricLayerMapping(
+    teacher_cfg: TeacherConfig,
+    enc1_count: usize,
+    enc2_count: usize,
+    dec2_count: usize,
+    dec1_count: usize,
+    bi_scores: ?[]const f64,
+    retrieval_scores: ?[]const f64,
+) InitError!LayerMapping {
+    const teacher_layers = teacher_cfg.n_layers;
+    if (teacher_layers == 0 or teacher_layers > MAX_STACK_LAYERS) return error.InsufficientTeacherLayers;
+    if (enc1_count == 0 or enc2_count == 0 or dec2_count == 0 or dec1_count == 0) return error.InsufficientTeacherLayers;
+    if (enc1_count > teacher_layers or enc2_count > teacher_layers or
+        dec2_count > teacher_layers or dec1_count > teacher_layers)
+    {
+        return error.InsufficientTeacherLayers;
+    }
+
+    const interval: usize = if (teacher_cfg.full_attention_interval > 0) teacher_cfg.full_attention_interval else 4;
+    if (!teacher_cfg.hasGdnLayers() or
+        (teacher_layers % interval) != 0 or
+        (enc1_count % interval) != 0 or
+        (enc2_count % interval) != 0 or
+        (dec2_count % interval) != 0 or
+        (dec1_count % interval) != 0)
+    {
+        return computeAsymmetricLayerMapping(teacher_layers, enc1_count, enc2_count, dec2_count, dec1_count, bi_scores, retrieval_scores);
+    }
+
+    const num_blocks = teacher_layers / interval;
+    const e1_b = enc1_count / interval;
+    const e2_b = enc2_count / interval;
+    const d2_b = dec2_count / interval;
+    const d1_b = dec1_count / interval;
+
+    var block_bi: [MAX_STACK_LAYERS]f64 = @splat(0.0);
+    var block_ret: [MAX_STACK_LAYERS]f64 = @splat(0.0);
+    if (bi_scores) |bi| {
+        if (bi.len != teacher_layers) return error.InsufficientTeacherLayers;
+        for (0..num_blocks) |b| {
+            var acc: f64 = 0.0;
+            for (0..interval) |k| acc += bi[b * interval + k];
+            block_bi[b] = acc / @as(f64, @floatFromInt(interval));
+        }
+    }
+    if (retrieval_scores) |rs| {
+        if (rs.len != teacher_layers) return error.InsufficientTeacherLayers;
+        for (0..num_blocks) |b| {
+            var best: f64 = -1.0e30;
+            var found_full = false;
+            for (0..interval) |k| {
+                const li = b * interval + k;
+                if (!teacher_cfg.layerIsGdn(li)) {
+                    if (rs[li] > best) best = rs[li];
+                    found_full = true;
+                }
+            }
+            block_ret[b] = if (found_full) best else rs[b * interval + interval - 1];
+        }
+    }
+
+    var enc1_sel: [MAX_STACK_LAYERS]bool = @splat(false);
+    var enc2_sel: [MAX_STACK_LAYERS]bool = @splat(false);
+    var dec2_sel: [MAX_STACK_LAYERS]bool = @splat(false);
+    var dec1_sel: [MAX_STACK_LAYERS]bool = @splat(false);
+
+    if (e1_b + e2_b + d2_b + d1_b == num_blocks) {
+        var taken: [MAX_STACK_LAYERS]bool = @splat(false);
+
+        var d1_assigned: usize = 0;
+        if (d1_b >= 1) {
+            dec1_sel[0] = true;
+            taken[0] = true;
+            d1_assigned += 1;
+        }
+        if (d1_b >= 2 and num_blocks > 1) {
+            dec1_sel[num_blocks - 1] = true;
+            taken[num_blocks - 1] = true;
+            d1_assigned += 1;
+        }
+
+        var e1_done: usize = 0;
+        for (0..num_blocks) |b| {
+            if (e1_done >= e1_b) break;
+            if (!taken[b]) {
+                enc1_sel[b] = true;
+                taken[b] = true;
+                e1_done += 1;
+            }
+        }
+
+        if (retrieval_scores != null) {
+            for (0..e2_b) |_| {
+                var best_b: usize = 0;
+                var best_v: f64 = -1.0e30;
+                for (0..num_blocks) |b| {
+                    if (taken[b]) continue;
+                    if (block_ret[b] > best_v) {
+                        best_v = block_ret[b];
+                        best_b = b;
+                    }
+                }
+                enc2_sel[best_b] = true;
+                taken[best_b] = true;
+            }
+        } else {
+            const target_start = @min(num_blocks / 3, num_blocks - e2_b);
+            var e2_done: usize = 0;
+            for (target_start..num_blocks) |b| {
+                if (e2_done >= e2_b) break;
+                if (!taken[b]) {
+                    enc2_sel[b] = true;
+                    taken[b] = true;
+                    e2_done += 1;
+                }
+            }
+            for (0..num_blocks) |b| {
+                if (e2_done >= e2_b) break;
+                if (!taken[b]) {
+                    enc2_sel[b] = true;
+                    taken[b] = true;
+                    e2_done += 1;
+                }
+            }
+        }
+
+        if (bi_scores != null) {
+            for (0..d2_b) |_| {
+                var best_b: usize = 0;
+                var min_bi: f64 = 1.0e30;
+                for (0..num_blocks) |b| {
+                    if (taken[b]) continue;
+                    if (block_bi[b] < min_bi) {
+                        min_bi = block_bi[b];
+                        best_b = b;
+                    }
+                }
+                dec2_sel[best_b] = true;
+                taken[best_b] = true;
+            }
+        } else {
+            const d2_target = @min((num_blocks * 2) / 3, num_blocks - d2_b);
+            var d2_done: usize = 0;
+            for (d2_target..num_blocks) |b| {
+                if (d2_done >= d2_b) break;
+                if (!taken[b]) {
+                    dec2_sel[b] = true;
+                    taken[b] = true;
+                    d2_done += 1;
+                }
+            }
+            for (0..num_blocks) |b| {
+                if (d2_done >= d2_b) break;
+                if (!taken[b]) {
+                    dec2_sel[b] = true;
+                    taken[b] = true;
+                    d2_done += 1;
+                }
+            }
+        }
+
+        for (0..num_blocks) |b| {
+            if (!taken[b]) {
+                dec1_sel[b] = true;
+                taken[b] = true;
+                d1_assigned += 1;
+            }
+        }
+        std.debug.assert(d1_assigned == d1_b);
+    } else {
+        if (d1_b == num_blocks) {
+            for (0..num_blocks) |b| dec1_sel[b] = true;
+        } else if (bi_scores != null) {
+            var d1_cnt: usize = 0;
+            dec1_sel[0] = true;
+            d1_cnt += 1;
+            if (d1_cnt < d1_b and num_blocks > 1) {
+                dec1_sel[num_blocks - 1] = true;
+                d1_cnt += 1;
+            }
+            while (d1_cnt < d1_b) {
+                var best_b: usize = 0;
+                var best_v: f64 = -1.0e30;
+                for (0..num_blocks) |b| {
+                    if (dec1_sel[b]) continue;
+                    if (block_bi[b] > best_v) {
+                        best_v = block_bi[b];
+                        best_b = b;
+                    }
+                }
+                dec1_sel[best_b] = true;
+                d1_cnt += 1;
+            }
+        } else {
+            const early_b = @max(@as(usize, 1), d1_b / 3);
+            const late_b = d1_b - early_b;
+            for (0..early_b) |b| dec1_sel[b] = true;
+            for (0..late_b) |k| dec1_sel[num_blocks - late_b + k] = true;
+        }
+
+        for (0..e1_b) |b| enc1_sel[b] = true;
+
+        if (retrieval_scores != null) {
+            for (0..e2_b) |_| {
+                var best_b: usize = 0;
+                var best_v: f64 = -1.0e30;
+                for (0..num_blocks) |b| {
+                    if (enc2_sel[b]) continue;
+                    if (block_ret[b] > best_v) {
+                        best_v = block_ret[b];
+                        best_b = b;
+                    }
+                }
+                enc2_sel[best_b] = true;
+            }
+        } else {
+            const e2_start = @min(num_blocks / 3, num_blocks - e2_b);
+            for (0..e2_b) |k| enc2_sel[e2_start + k] = true;
+        }
+
+        const d2_start = @min((num_blocks * 2) / 3, num_blocks - d2_b);
+        for (0..d2_b) |k| dec2_sel[d2_start + k] = true;
+    }
+
+    var m = LayerMapping{
+        .num_levels = 2,
+        .mode = .asymmetric,
+        .layers_per_stack = dec1_count,
+        .enc1_count = enc1_count,
+        .enc2_count = enc2_count,
+        .dec2_count = dec2_count,
+        .dec1_count = dec1_count,
+    };
+
+    var out_i: usize = 0;
+    for (0..num_blocks) |b| {
+        if (!enc1_sel[b]) continue;
+        for (0..interval) |k| {
+            m.enc1_layers[out_i] = b * interval + k;
+            out_i += 1;
+        }
+    }
+    m.enc1_start = m.enc1_layers[0];
+
+    out_i = 0;
+    for (0..num_blocks) |b| {
+        if (!enc2_sel[b]) continue;
+        for (0..interval) |k| {
+            m.enc2_layers[out_i] = b * interval + k;
+            out_i += 1;
+        }
+    }
+    m.enc2_start = m.enc2_layers[0];
+
+    out_i = 0;
+    for (0..num_blocks) |b| {
+        if (!dec2_sel[b]) continue;
+        for (0..interval) |k| {
+            m.dec2_layers[out_i] = b * interval + k;
+            out_i += 1;
+        }
+    }
+    m.dec2_start = m.dec2_layers[0];
+
+    out_i = 0;
+    for (0..num_blocks) |b| {
+        if (!dec1_sel[b]) continue;
+        for (0..interval) |k| {
+            m.dec1_layers[out_i] = b * interval + k;
+            out_i += 1;
+        }
+    }
+    m.dec1_start = m.dec1_layers[0];
+
+    return m;
+}
+
 /// Canonical symmetric teacher-layer partition for `L=2` uniform-stack PHOTON:
 /// - For `N=30, n=7`: `enc[1]=0..6`, `enc[2]=7..13`, drops middle `14..15`, `dec[2]=16..22`, `dec[1]=23..29`.
 /// - For `N=32, n=8`: `enc[1]=0..7`, `enc[2]=8..15`, zero dropped layers, `dec[2]=16..23`, `dec[1]=24..31`.
@@ -998,35 +1437,50 @@ fn copyHostTensor(src: *const HostTensor, dst: *HostTensor) Error!void {
 }
 
 fn copyTransformerLayer(src: *const TransformerLayerWeights, dst: *TransformerLayerWeights) Error!void {
+    if (src.layer_kind != dst.layer_kind) return error.IncompatibleDimensions;
     try copyHostTensor(&src.attn_norm, &dst.attn_norm);
-    try copyHostTensor(&src.w_q, &dst.w_q);
-    try copyHostTensor(&src.w_k, &dst.w_k);
-    try copyHostTensor(&src.w_v, &dst.w_v);
-    try copyHostTensor(&src.w_o, &dst.w_o);
-    if (src.q_bias) |*sb| {
-        if (dst.q_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
-    } else if (dst.q_bias != null) {
-        return error.IncompatibleDimensions;
-    }
-    if (src.k_bias) |*sb| {
-        if (dst.k_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
-    } else if (dst.k_bias != null) {
-        return error.IncompatibleDimensions;
-    }
-    if (src.v_bias) |*sb| {
-        if (dst.v_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
-    } else if (dst.v_bias != null) {
-        return error.IncompatibleDimensions;
-    }
-    if (src.q_norm) |*sn| {
-        if (dst.q_norm) |*dn| try copyHostTensor(sn, dn) else return error.IncompatibleDimensions;
-    } else if (dst.q_norm != null) {
-        return error.IncompatibleDimensions;
-    }
-    if (src.k_norm) |*sn| {
-        if (dst.k_norm) |*dn| try copyHostTensor(sn, dn) else return error.IncompatibleDimensions;
-    } else if (dst.k_norm != null) {
-        return error.IncompatibleDimensions;
+    if (src.layer_kind == .linear_attention) {
+        const sg = &(src.gdn orelse return error.IncompatibleDimensions);
+        const dg = &(dst.gdn orelse return error.IncompatibleDimensions);
+        try copyHostTensor(&sg.in_proj_qkv, &dg.in_proj_qkv);
+        try copyHostTensor(&sg.in_proj_z, &dg.in_proj_z);
+        try copyHostTensor(&sg.in_proj_b, &dg.in_proj_b);
+        try copyHostTensor(&sg.in_proj_a, &dg.in_proj_a);
+        try copyHostTensor(&sg.conv1d_weight, &dg.conv1d_weight);
+        try copyHostTensor(&sg.a_log, &dg.a_log);
+        try copyHostTensor(&sg.dt_bias, &dg.dt_bias);
+        try copyHostTensor(&sg.norm_weight, &dg.norm_weight);
+        try copyHostTensor(&sg.out_proj, &dg.out_proj);
+    } else {
+        try copyHostTensor(&src.w_q, &dst.w_q);
+        try copyHostTensor(&src.w_k, &dst.w_k);
+        try copyHostTensor(&src.w_v, &dst.w_v);
+        try copyHostTensor(&src.w_o, &dst.w_o);
+        if (src.q_bias) |*sb| {
+            if (dst.q_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
+        } else if (dst.q_bias != null) {
+            return error.IncompatibleDimensions;
+        }
+        if (src.k_bias) |*sb| {
+            if (dst.k_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
+        } else if (dst.k_bias != null) {
+            return error.IncompatibleDimensions;
+        }
+        if (src.v_bias) |*sb| {
+            if (dst.v_bias) |*db| try copyHostTensor(sb, db) else return error.IncompatibleDimensions;
+        } else if (dst.v_bias != null) {
+            return error.IncompatibleDimensions;
+        }
+        if (src.q_norm) |*sn| {
+            if (dst.q_norm) |*dn| try copyHostTensor(sn, dn) else return error.IncompatibleDimensions;
+        } else if (dst.q_norm != null) {
+            return error.IncompatibleDimensions;
+        }
+        if (src.k_norm) |*sn| {
+            if (dst.k_norm) |*dn| try copyHostTensor(sn, dn) else return error.IncompatibleDimensions;
+        } else if (dst.k_norm != null) {
+            return error.IncompatibleDimensions;
+        }
     }
     try copyHostTensor(&src.ffn_norm, &dst.ffn_norm);
     try copyHostTensor(&src.w_gate, &dst.w_gate);
@@ -1355,7 +1809,7 @@ pub fn initPhotonFromTeacher(
             opts.layer_map_mode,
         );
 
-    applyTeacherNopeMasksToConfig(t_cfg.*, &mapping, &target_cfg);
+    applyTeacherHeteroMasksToConfig(t_cfg.*, &mapping, &target_cfg);
 
     var w = try PhotonWeights.allocZeroed(allocator, target_cfg);
     errdefer w.deinit();
@@ -1808,10 +2262,36 @@ pub fn exportConvertedCheckpointFileEx(
     max_seq_len: u32,
     quantize_hint8: bool,
 ) (Error || std.Io.Dir.OpenError || std.Io.Dir.CreateDirPathError || model.WriteFileChunkedError)!ExportSummary {
+    return exportConvertedCheckpointFileWithFormat(
+        allocator,
+        io,
+        weights,
+        out_dir,
+        filename,
+        provenance_seed,
+        max_seq_len,
+        quantize_hint8,
+        .b256,
+    );
+}
+
+/// Same as `exportConvertedCheckpointFileEx` with selectable HINT8 format (`hint8_b256` vs `hint8_pc`).
+pub fn exportConvertedCheckpointFileWithFormat(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    weights: *const PhotonWeights,
+    out_dir: []const u8,
+    filename: []const u8,
+    provenance_seed: u64,
+    max_seq_len: u32,
+    quantize_hint8: bool,
+    hint8_format: generation.weights_io.Hint8Format,
+) (Error || std.Io.Dir.OpenError || std.Io.Dir.CreateDirPathError || model.WriteFileChunkedError)!ExportSummary {
     const bytes = try generation.saveWeightsToBytes(allocator, weights, .{
         .provenance_seed = provenance_seed,
         .max_seq_len = max_seq_len,
         .quantize_hint8 = quantize_hint8,
+        .hint8_format = hint8_format,
     });
     defer allocator.free(bytes);
 
@@ -1833,7 +2313,7 @@ pub fn exportConvertedCheckpointFileEx(
 
 /// Checks whether a loaded PHOTON checkpoint configuration is structurally compatible with a
 /// target configuration for `--resume` (including asymmetric per-level stack depths, per-layer
-/// NoPE bitmasks, and Nyquist stride RoPE).
+/// NoPE/GDN bitmasks, heterogeneous Qwen3.8 parameters, and Nyquist stride RoPE).
 pub fn configsCompatible(loaded: PhotonConfig, target: PhotonConfig) bool {
     if (loaded.vocab_size != target.vocab_size or
         loaded.d_0_enc != target.d_0_enc or
@@ -1853,7 +2333,19 @@ pub fn configsCompatible(loaded: PhotonConfig, target: PhotonConfig) bool {
     if (loaded.lightning_indexer_dim != target.lightning_indexer_dim or
         loaded.lightning_indexer_heads != target.lightning_indexer_heads or
         loaded.has_qkv_bias != target.has_qkv_bias or
-        loaded.has_qk_norm != target.has_qk_norm)
+        loaded.has_qk_norm != target.has_qk_norm or
+        loaded.has_attn_output_gate != target.has_attn_output_gate or
+        loaded.partial_rotary_factor != target.partial_rotary_factor or
+        loaded.has_gdn_layers != target.has_gdn_layers)
+    {
+        return false;
+    }
+    if (loaded.has_gdn_layers and
+        (loaded.linear_num_key_heads != target.linear_num_key_heads or
+            loaded.linear_num_value_heads != target.linear_num_value_heads or
+            loaded.linear_key_head_dim != target.linear_key_head_dim or
+            loaded.linear_value_head_dim != target.linear_value_head_dim or
+            loaded.linear_conv_kernel_dim != target.linear_conv_kernel_dim))
     {
         return false;
     }
@@ -1864,6 +2356,8 @@ pub fn configsCompatible(loaded: PhotonConfig, target: PhotonConfig) bool {
             loaded.decLayersAt(lvl) != target.decLayersAt(lvl) or
             loaded.enc_nope_mask[lvl] != target.enc_nope_mask[lvl] or
             loaded.dec_nope_mask[lvl] != target.dec_nope_mask[lvl] or
+            loaded.enc_gdn_mask[lvl] != target.enc_gdn_mask[lvl] or
+            loaded.dec_gdn_mask[lvl] != target.dec_gdn_mask[lvl] or
             loaded.chunkerTypeAt(lvl) != target.chunkerTypeAt(lvl))
         {
             return false;

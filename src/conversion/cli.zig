@@ -136,6 +136,8 @@ const CliOptions = struct {
     pack_shards_in: ?[]const u8 = null,
     pack_shards_out: ?[]const u8 = null,
     export_hint8: bool = false,
+    export_hint8_pc: bool = false,
+    streaming_27b: bool = false,
     grad_checkpoint: bool = true,
     detach_recall_kv: bool = true,
 };
@@ -539,6 +541,11 @@ fn parseArgs(args: []const []const u8) !?CliOptions {
             opts.pack_shards_out = args[i];
         } else if (std.mem.eql(u8, arg, "--export-hint8")) {
             opts.export_hint8 = true;
+        } else if (std.mem.eql(u8, arg, "--export-hint8-pc")) {
+            opts.export_hint8 = true;
+            opts.export_hint8_pc = true;
+        } else if (std.mem.eql(u8, arg, "--streaming-27b")) {
+            opts.streaming_27b = true;
         } else if (std.mem.eql(u8, arg, "--grad-checkpoint")) {
             opts.grad_checkpoint = true;
         } else if (std.mem.eql(u8, arg, "--no-grad-checkpoint")) {
@@ -1013,12 +1020,12 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_fw.interface;
 
     const opts = parseArgs(args) catch {
-        try out.writeAll("Usage: refract-convert [--backend <metal|cpu>] [--preset <auto|smol135m|smol360m|smol1.7b|smol3b>] [--hf-dir <dir>] [--corpus-dir <dir>] [--val-corpus-dir <dir>] [--out-dir <dir>] [--out-name <file>] [--seq-len <T>] [--batch-size <B>] [--phase1-steps <N>] [--phase2-steps <N>]\n");
+        try out.writeAll("Usage: refract-convert [--backend <metal|cpu>] [--preset <auto|smol135m|smol360m|smol1.7b|smol3b|qwen38-27b>] [--hf-dir <dir>] [--corpus-dir <dir>] [--val-corpus-dir <dir>] [--out-dir <dir>] [--out-name <file>] [--seq-len <T>] [--batch-size <B>] [--phase1-steps <N>] [--phase2-steps <N>]\n");
         try out.flush();
         std.process.exit(2);
     } orelse {
         try out.writeAll(
-            \\Refract Pure-Zig & Metal GPU Dense LlamaForCausalLM -> PHOTON Conversion & Distillation Pipeline
+            \\Refract Pure-Zig & Metal GPU Dense LlamaForCausalLM / Qwen3.8 -> PHOTON Conversion & Distillation Pipeline
             \\
             \\Usage:
             \\  zig build convert -Doptimize=ReleaseFast -- [options]
@@ -1038,9 +1045,11 @@ pub fn main(init: std.process.Init) !void {
             \\  --pack-shards-in <file|dir>    Pure-Zig BPE tokenizer input to pack into --pack-shards-out <out.rftd>
             \\  --pack-shards-out <out.rftd>   Output RFDS v1 binary token shard path (exits after packing)
             \\  --export-hint8                 Pack eligible 2D projections (K % 256 == 0) as on-disk hint8_b256 on export
+            \\  --export-hint8-pc              Pack eligible 2D projections (K % 256 == 0) as on-disk hint8_pc (per-channel) on export
+            \\  --streaming-27b                Force adapters-only streaming WSP Stage A path (< 4 GiB GPU UMA; auto for Qwen3.8 or >10B)
             \\  --grad-checkpoint / --no-grad-checkpoint  Per-layer activation checkpointing (default: ON; exact gradients)
             \\  --detach-recall-kv / --no-detach-recall-kv  Stop-grad sparse-recall KV materialization (default: ON)
-            \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b|smol3b>  Target PHOTON preset (default: auto)
+            \\  --preset <auto|smol135m|smol135m-l1|smol360m|smol1.7b|smol3b|qwen38-27b>  Target PHOTON preset (default: auto)
             \\  --layer-map <sequential|unet|asymmetric|full-dec1>  L=2 teacher layer map (default: sequential)
             \\  --wsp-init                     Run Streaming 1-Layer-at-a-Time WSP Stage A compiler (BI + Retrieval + Dual Ridge + BOS-sink)
             \\  --wsp-cal-tokens <N>           Calibration tokens for --wsp-init (default: 4096)
@@ -2356,8 +2365,9 @@ pub fn main(init: std.process.Init) !void {
     // Export final validated RFRT checkpoint (`is_synthetic_fixture = false`)
     var fname_buf: [160]u8 = undefined;
     const out_fname = opts.out_name orelse (std.fmt.bufPrint(&fname_buf, "{s}-gpu-distilled.rfrt", .{spec.file_prefix}) catch unreachable);
+    const hint8_fmt: generation.weights_io.Hint8Format = if (opts.export_hint8_pc) .pc else .b256;
     const final_export_opt: ?conv_init.ExportSummary = if (!opts.no_export)
-        try conv_init.exportConvertedCheckpointFileEx(
+        try conv_init.exportConvertedCheckpointFileWithFormat(
             gpa,
             io,
             final_w,
@@ -2366,6 +2376,7 @@ pub fn main(init: std.process.Init) !void {
             opts.seed + 201,
             max_seq_len_u32,
             opts.export_hint8,
+            hint8_fmt,
         )
     else
         null;
@@ -2867,6 +2878,100 @@ fn runWspPipeline(
     try out.flush();
 
     // 3. Stage A: Streaming 1-Layer-at-a-Time WSP Init OR --resume
+    //    For heterogeneous Qwen3.8 teachers or >10B models (or explicit `--streaming-27b`),
+    //    run the adapters-only streaming Stage A path (< 4 GiB GPU UMA, ~2 GiB host adapters
+    //    instead of 110 GiB host FP32 `PhotonWeights`)!
+    const wsp_overrides = conv_init.AsymmetricOverrides{
+        .enc1_layers = opts.enc1_layers,
+        .enc2_layers = opts.enc2_layers,
+        .dec2_layers = opts.dec2_layers,
+        .dec1_layers = opts.dec1_layers,
+        .level1_chunker_type = opts.l1_chunker,
+        .use_stride_rope = opts.stride_rope,
+    };
+    const preview_spec = try conv_init.resolveTargetSpecEx(t_cfg, opts.preset, opts.layer_map, wsp_overrides);
+    const est_total_params = (try photon.param_count.compute(&preview_spec.target_cfg)).total;
+    const use_streaming_adapters_only = opts.streaming_27b or t_cfg.is_qwen38_hybrid or (est_total_params > 10_000_000_000);
+
+    if (use_streaming_adapters_only and opts.resume_path == null) {
+        var gdn_kernels_opt: ?metal.GdnKernelLib = if (t_cfg.is_qwen38_hybrid or t_cfg.hasGdnLayers())
+            try metal.GdnKernelLib.init(&device)
+        else
+            null;
+        defer if (gdn_kernels_opt) |*g| g.deinit();
+
+        const cal_source = if (train_windows.len > 0) train_windows else val_windows;
+        var adapter_rep = try wsp.runStreamingWspAdaptersOnly(
+            gpa,
+            io,
+            &device,
+            &train_kernels,
+            &photon_kernels,
+            if (gdn_kernels_opt) |*g| g else null,
+            opts.hf_dir,
+            cal_source,
+            .{
+                .preset = opts.preset,
+                .layer_map_mode = opts.layer_map,
+                .overrides = wsp_overrides,
+                .swa_window = opts.swa_window,
+                .sparse_recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else photon.DEFAULT_SPARSE_RECALL_TOP_K,
+                .indexer_dim = opts.indexer_dim,
+                .indexer_heads = opts.indexer_heads,
+                .lambda_rel = opts.ridge_lambda,
+                .bos_sink_conv1 = opts.bos_sink_conv1,
+                .bos_token_id = bos_id,
+                .seed = opts.seed,
+                .num_threads = num_threads,
+                .precision = effective_precision,
+                .max_cal_tokens = opts.wsp_cal_tokens,
+            },
+            out,
+        );
+        defer adapter_rep.deinit();
+
+        const target_params = (try photon.param_count.compute(&adapter_rep.target_cfg)).total;
+        const enc2_l: usize = if (adapter_rep.target_cfg.num_levels >= 2) adapter_rep.target_cfg.encLayersAt(1) else 0;
+        const dec2_l: usize = if (adapter_rep.target_cfg.num_levels >= 2) adapter_rep.target_cfg.decLayersAt(1) else 0;
+        try out.print(
+            "[2/4] Streaming Stage A Adapters-Only Ready: target={s} params={d} enc=[{d},{d}] dec=[{d},{d}] dropped={d} prefix={s} fold_p1={} | stageA_peak_gpu={d:.2} GiB\n",
+            .{
+                preview_spec.target_label,
+                target_params,
+                adapter_rep.target_cfg.encLayersAt(0),
+                enc2_l,
+                adapter_rep.target_cfg.decLayersAt(0),
+                dec2_l,
+                adapter_rep.mapping.droppedLayers(t_cfg.n_layers),
+                adapter_rep.layer_prefix,
+                adapter_rep.fold_plus_one_norms,
+                @as(f64, @floatFromInt(adapter_rep.peak_gpu_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            },
+        );
+        // WAVE2B_SEAM: Coordinator wires Wave 2B streaming Stage B + export calls here using `adapter_rep`:
+        //   1. `lora.generateOfflineTopKCacheQwen38Streaming(...)` when `opts.offline_teacher_cache != null`
+        //   2. `MetalDistillEngine.uploadStreamingFromSafetensors(..., &adapter_rep)` + frozen-backbone Stage B polish
+        //   3. `exportHint8PcStreaming(...)` when `!opts.no_export` (honoring `opts.export_hint8_pc` / `opts.export_hint8`)
+        try out.print(
+            "[3/4] Streaming Stage B / HINT8-PC export seam ready (export_hint8={} export_hint8_pc={} offline_cache={s})\n",
+            .{
+                opts.export_hint8,
+                opts.export_hint8_pc,
+                opts.offline_teacher_cache orelse "none",
+            },
+        );
+        try out.print(
+            "WSP Streaming Adapters-Only Complete: total_wall={d:.2}s | peak_device_alloc={d:.2} GiB | live_buffers={d}\n",
+            .{
+                formatSec(nowNs() -| t_pipeline_start),
+                @as(f64, @floatFromInt(device.accounting.peak_allocated_bytes)) / (1024.0 * 1024.0 * 1024.0),
+                device.accounting.live_buffer_count,
+            },
+        );
+        try out.flush();
+        return;
+    }
+
     var weights: photon.PhotonWeights = undefined;
     var peak_stage_a_gpu: u64 = 0;
     if (opts.resume_path) |rp| {
@@ -2891,14 +2996,7 @@ fn runWspPipeline(
             .{
                 .preset = opts.preset,
                 .layer_map_mode = opts.layer_map,
-                .overrides = .{
-                    .enc1_layers = opts.enc1_layers,
-                    .enc2_layers = opts.enc2_layers,
-                    .dec2_layers = opts.dec2_layers,
-                    .dec1_layers = opts.dec1_layers,
-                    .level1_chunker_type = opts.l1_chunker,
-                    .use_stride_rope = opts.stride_rope,
-                },
+                .overrides = wsp_overrides,
                 .swa_window = opts.swa_window,
                 .sparse_recall_k = if (opts.sparse_recall_k_explicit) opts.sparse_recall_k else photon.DEFAULT_SPARSE_RECALL_TOP_K,
                 .indexer_dim = opts.indexer_dim,
@@ -3121,11 +3219,28 @@ fn runWspPipeline(
     // 5. Export validated RFRT v1 checkpoint (with folded LoRA weights — zero runtime overhead!)
     if (!opts.no_export) {
         const out_fname = opts.out_name orelse "photon-wsp.rfrt";
-        const exp = try conv_init.exportConvertedCheckpointFileEx(gpa, io, &weights, opts.out_dir, out_fname, opts.seed + 401, max_seq_len_u32, opts.export_hint8);
+        const wsp_hint8_fmt: generation.weights_io.Hint8Format = if (opts.export_hint8_pc) .pc else .b256;
+        const exp = try conv_init.exportConvertedCheckpointFileWithFormat(
+            gpa,
+            io,
+            &weights,
+            opts.out_dir,
+            out_fname,
+            opts.seed + 401,
+            max_seq_len_u32,
+            opts.export_hint8,
+            wsp_hint8_fmt,
+        );
         const hex = exp.formatHex();
+        const fmt_label: []const u8 = if (opts.export_hint8_pc)
+            "hint8_pc"
+        else if (opts.export_hint8)
+            "hint8_b256"
+        else
+            "f32";
         try out.print(
             "[4/4] Exported RFRT v1 ({s}): {s}/{s} ({d} bytes, {d} params, sha256={s})\n",
-            .{ if (opts.export_hint8) "hint8_b256" else "f32", opts.out_dir, out_fname, exp.byte_size, exp.total_params, hex[0..64] },
+            .{ fmt_label, opts.out_dir, out_fname, exp.byte_size, exp.total_params, hex[0..64] },
         );
         try out.flush();
     }
