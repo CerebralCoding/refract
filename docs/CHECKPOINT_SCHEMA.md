@@ -9,10 +9,13 @@
 
 ## 1. Design Principles
 
-1. **Unified Refract-Native Hierarchy**: Every checkpoint explicitly declares its hierarchical depth $L$, per-level chunk sizes $C_1 \dots C_L$, converter prefix lengths $R_1 \dots R_L$, encoder/decoder dimensions, layer counts, chunker variants, starting latent mode, `dec[1]` split-region sliding window $W > 0$, sparse fine-block recall default $K > 0$, and trainable Lightning Indexer geometry ($D_{\text{idx}} > 0, H_{\text{idx}} > 0$).
-2. **Zero-Copy Apple Silicon Alignment**: All tensor payloads are stored in canonical row-major little-endian layout with strict **64-byte alignment** (both section base and per-tensor relative offsets), ready for zero-copy `mmap` and Metal `newBufferWithBytesNoCopy`.
-3. **Strict Provenance & Synthetic Fixture Marking**: Synthetic test fixtures MUST set `is_synthetic_fixture = 1` in the Base Metadata Block and record their deterministic `provenance_seed` and `spec_version`. Never present synthetic fixtures as trained weights.
-4. **Hard Anti-Spoofing & Integrity**: Foreign formats (including `"GGUF"`), non-PHOTON architecture tags, unknown format versions, unknown flag bits, missing/extra/duplicate/mismatched tensors, overlapping/unaligned payloads, integer overflows, truncations, and 1-bit payload corruptions fail explicitly with typed errors.
+1. **Unified Multi-Architecture Container (`arch_tag` Dispatch)**: Every `RFRT v1` file shares a 128-byte fixed header (`magic = "RFRT"`, `format_version = 1`) and dispatches via the 32-byte `arch_tag` at offset `16..48` into one of three supported architectures:
+   - `"photon-hierarchical"` — ACL 2026 PHOTON hierarchical encoder/decoder (`src/model/**`), with Section B hierarchy metadata ($L, C_l, R_l$, SWA $W$, sparse recall $K$, Lightning Indexer $D_{\text{idx}}, H_{\text{idx}}$), optional SigLIP `VisionHeader`, and whole-file SHA-256 trailer.
+   - `"qwen38-hybrid-photon"` — Native `Qwen3.8-27B` / `Qwen3.5` GDN+Attention + optional coarse PHOTON + Qwen-VL Vision + `DFlash-2` (`src/qwen38/q38p_io.zig`), with a 512-byte metadata block (`meta_size = 512`) and whole-file SHA-256 trailer.
+   - `"qwen4-moe"` — Native `Qwen4-35B-A3B` MoE + GDN + QSA + 4-stream HC + CPU-mmap Engram + Vision + `DFlash-2` (`src/qwen4/rfrt_io.zig`, non-PHOTON), with a 512-byte metadata block (`header_size = 640`), 4 KiB-aligned CPU-mmap Engram zone, and header+table SHA-256 trailer.
+2. **Zero-Copy Apple Silicon Alignment**: All tensor payloads are stored in canonical row-major little-endian layout with strict **64-byte alignment** (and 4 KiB zone alignment for `qwen4-moe` CPU-mmap Engram tables), ready for zero-copy `mmap` and Metal `newBufferWithBytesNoCopy`.
+3. **Strict Provenance & Synthetic Fixture Marking**: Synthetic test fixtures MUST set `is_synthetic_fixture = 1` (or `FLAG_Q38P_SYNTHETIC_FIXTURE`) and record their deterministic `provenance_seed` and `spec_version`. Never present synthetic fixtures as trained weights.
+4. **Hard Anti-Spoofing & Integrity**: Foreign formats (including `"GGUF"`), unrecognized `arch_tag` values, unknown format versions, unknown flag bits, missing/extra/duplicate/mismatched tensors, overlapping/unaligned payloads, integer overflows, truncations, and 1-bit corruptions fail explicitly with typed errors.
 
 ---
 
@@ -50,7 +53,7 @@
 | `48` | 16 | `[16]u8` | `spec_version` | Non-empty printable ASCII (e.g. `"photon-spec-g0"`) followed by `0x00` padding to 16 bytes (`InvalidMetadata`). |
 | `64` | 8 | `u64` | `provenance_seed` | Deterministic fixture/run RNG seed (`0` if unseeded). |
 | `72` | 8 | `u64` | `meta_offset` | MUST equal `128`. |
-| `80` | 8 | `u64` | `meta_size` | MUST equal `48 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0)`. |
+| `80` | 8 | `u64` | `meta_size` | `48 + 40 * num_levels + (96 if FLAG_HAS_VISION_TOWER else 0)` for `"photon-hierarchical"`; `512` for `"qwen38-hybrid-photon"` and `"qwen4-moe"`. |
 | `88` | 8 | `u64` | `table_offset` | MUST equal `meta_offset + meta_size`. |
 | `96` | 8 | `u64` | `table_size` | Exact byte length of Section C. |
 | `104` | 8 | `u64` | `payload_offset` | MUST equal `alignUp(table_offset + table_size, 64)` and `payload_offset % 64 == 0`. |
@@ -60,7 +63,9 @@
 
 Total file length MUST satisfy `file_size == payload_offset + payload_size + 32` (checked arithmetic; shorter fails with `TruncatedFile`, longer fails with `TrailingData`).
 
-### 2.2 Section B — Hierarchy Metadata (`48 + 40 * L` bytes)
+### 2.2 Section B — `"photon-hierarchical"` Metadata (`48 + 40 * L` bytes)
+
+*(Sections 2.2–4 below specify the `"photon-hierarchical"` payload contract enforced by `src/model/validate.zig`. For `"qwen38-hybrid-photon"` and `"qwen4-moe"`, the 512-byte metadata block, 128-byte tensor table entries, and trailer checksums are validated by `src/qwen38/q38p_io.zig` and `src/qwen4/rfrt_io.zig` respectively.)*
 
 #### Base Metadata Block (48 bytes)
 
@@ -280,7 +285,7 @@ Let $N_p = (\text{image\_size} / \text{patch\_size})^2$, $D_{\text{proj\_in}} = 
    - Prefix $\neq$ `"RFRT"` $\to$ `error.InvalidMagic`.
    - `format_version != 1` $\to$ `error.UnsupportedFormatVersion`.
 2. **Header, Flags, Architecture & Provenance Validation**:
-   - Rejects truncated headers (`TruncatedFile`), wrong `header_size` (`InvalidHeader`), any flag bit outside `FLAG_HAS_VISION_TOWER (1 << 0)` (`UnsupportedFlags`), `payload_alignment != 64` (`InvalidAlignment`), non-PHOTON `arch_tag` (`UnsupportedArchitecture`), invalid `spec_version` (`InvalidMetadata`).
+   - Rejects truncated headers (`TruncatedFile`), wrong `header_size` (`InvalidHeader`), any flag bit outside `0x3F` (`FLAG_HAS_VISION_TOWER | FLAG_HAS_QKV_BIAS | FLAG_HAS_QK_NORM | FLAG_HAS_NOPE_MASK | FLAG_HAS_STRIDE_ROPE | FLAG_HAS_HINT8_WEIGHTS`) (`UnsupportedFlags`), `payload_alignment != 64` (`InvalidAlignment`), unrecognized `arch_tag` (`UnsupportedArchitecture`), invalid `spec_version` (`InvalidMetadata`).
    - Rejects section offset/size integer overflow (`IntegerOverflow`), non-contiguous sections (`InvalidHeader`), unaligned `payload_offset` / `payload_size` (`InvalidAlignment`), truncated or oversized files (`TruncatedFile` / `TrailingData`), and non-zero header-to-payload gap bytes (`NonZeroPadding`).
 3. **Hierarchy & Vision Metadata Invariants**:
    - Validates `L`, `V`, `D_0_enc`, `D_0_dec`, `max_seq_len`, `rope_theta`, `norm_eps`, `start_latent_mode`, floating-point `dtype`, `is_synthetic_fixture in {0, 1}`, zeroed reserved bytes, required `local_swa_window >= 1`, `1 <= sparse_recall_top_k <= 64`, `1 <= lightning_indexer_dim <= 1024`, `1 <= lightning_indexer_heads <= 64` dividing `lightning_indexer_dim`, and every `LevelMeta` (`C_l`, `R_l`, `D_l`, `d_ff`, `n_heads`, `n_kv_heads`, `head_dim % 2 == 0`, `n_heads % n_kv_heads == 0`, `concat` dimension identity `D_l == C_l * prev_enc_dim`, checked cumulative strides and total parameter count).

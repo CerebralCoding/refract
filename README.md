@@ -8,9 +8,9 @@
 Hardware-native **Zig + Metal 4** inference and hierarchical autoregressive engine for **Apple Silicon** (`macOS 26.0+ arm64`), supporting:
 
 - **Canonical Pure 8-Bit `HINT8-PC` + Apple M5 NAX W8A8:** 256-point signed Walsh–Hadamard rotated per-channel `int8` weights with native `int8 × int8 → int32` Apple M5 (`MTLGPUFamilyApple10`) Neural Accelerator (NAX) execution, native Metal 4 command queues & residency sets, and `INT8` KV caches.
-- **`Qwen4-35B-A3B` MoE (`qwen4-moe`):** 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention + 256-expert top-8 MoE + 4-stream Hyper-Connections + 1M context, 20 GiB CPU-mmap Engram N-gram tables (`0 B` GPU VRAM), embedded 27-layer Vision tower, embedded INT8 `DFlash-2` block-diffusion + SuffixDecoding cascade drafter, and continuous batched MoE decode.
-- **`Qwen3.8-27B` / `Qwen3.5` Hybrid PHOTON (`qwen38-hybrid-photon`):** Gated DeltaNet + full attention + Asymmetric Hybrid PHOTON coarse compression, embedded Vision tower (3D M-RoPE), and lossless speculative drafting (`MTP-1`, `SuffixDecoding`, `DFlash-2`, and `cascade`).
-- **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation.
+- **`Qwen4-35B-A3B` MoE (`qwen4-moe`, native architecture — non-PHOTON):** 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention + 256-expert top-8 MoE + 4-stream Hyper-Connections + 1M context, 20 GiB CPU-mmap Engram N-gram tables (`0 B` GPU VRAM), embedded 27-layer Vision tower, embedded INT8 `DFlash-2` block-diffusion + SuffixDecoding cascade drafter, and continuous batched MoE decode.
+- **`Qwen3.8-27B` / `Qwen3.5` (`qwen38-hybrid-photon`, native GDN+Attention default with optional coarse PHOTON):** 48 Gated DeltaNet + 16 full-attention layers running lossless dense NAX attention up to 256K by default (`--recall-mode exact`), with optional `--recall-mode coarse` Hybrid PHOTON KV compression, embedded Vision tower (3D M-RoPE), and lossless speculative drafting (`MTP-1`, `SuffixDecoding`, `DFlash-2`, and `cascade`).
+- **PHOTON Hierarchical Architecture (`photon-hierarchical`):** Clean-room implementation of the ACL 2026 **PHOTON** hierarchical architecture with Split-Region SWA (`W=128`), JEPA/EMA + scheduled `RecGen` (`0` lower-encoder decode dispatches), `INT8 KV^(2)`, trainable Lightning-Indexer sparse recall (`H=16` halo), optional SigLIP Vision tower, and pure-Zig + Metal training/distillation (`refract-train`, `refract-convert`).
 
 > [!WARNING]
 > **Experimental / Pre-Release Software (`0.3.0-experimental`)**
@@ -60,7 +60,7 @@ Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `prefill_chunk = 
 
 ### 2. `Qwen3.8-27B` Pure 8-Bit Showdown (`llmprobe`, Apple M5 Max 128 GiB)
 
-Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, official [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) weights on both sides) comparing **Refract ([CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8): `HINT8-PC` + embedded Vision + `incoai/Qwen3.8-27B-DFlash2` block-16 + SuffixDecoding cascade, `28.88 GiB` GPU weights, zero-blit ping-pong GDN verify & 32-row GQA NAX SDPA)** against **`mlx-serve 26.12.3` ([ddalcu/Qwen3.8-27B-MLX-Serve-8bit](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit): 8-bit Affine-G64 + MTP + DFlash-2 + PLD, `kv8`)**:
+Head-to-head `llmprobe` v2 benchmark (192-token forced decode, `kv_quant = i8`, default `--recall-mode exact` lossless dense NAX attention, official [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) weights on both sides) comparing **Refract ([CerebralCoding/Qwen3.8-27B-Refract-HINT8](https://huggingface.co/CerebralCoding/Qwen3.8-27B-Refract-HINT8): native `Qwen3.8-27B` in `HINT8-PC` + embedded Vision + `incoai/Qwen3.8-27B-DFlash2` block-16 + SuffixDecoding cascade, `28.88 GiB` GPU weights, zero-blit ping-pong GDN verify & 32-row GQA NAX SDPA)** against **`mlx-serve 26.12.3` ([ddalcu/Qwen3.8-27B-MLX-Serve-8bit](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit): 8-bit Affine-G64 + MTP + DFlash-2 + PLD, `kv8`)**:
 
 | Metric | Refract (`HINT8-PC` + `DFlash-2` cascade) | `mlx-serve 26.12.3` (`8-bit` + MTP/DFlash/PLD) | Delta |
 |---|---:|---:|---:|
@@ -98,7 +98,7 @@ zig build test --summary all
 ### Standalone `refract` CLI Examples
 
 ```sh
-# Convert official BF16 (or 8-bit MLX) Qwen4-35B-A3B checkpoint (+ optional DFlash-2 drafter) to canonical pure 8-bit HINT8-PC RFRT v1
+# Pack official BF16 (or 8-bit MLX) Qwen4-35B-A3B into native qwen4-moe HINT8-PC RFRT v1 (+ optional DFlash-2; preserves Qwen4 architecture)
 ./zig-out/bin/refract convert-qwen4 \
   --source /path/to/Qwen4-35B-A3B \
   --dflash2-dir /path/to/Qwen4-35B-A3B-DFlash2-Agent \
@@ -118,7 +118,7 @@ zig build test --summary all
   --chat --prompt "Explain Hadamard-rotated INT8 quantization concisely." \
   --max-tokens 256
 
-# Convert & generate with Qwen3.8-27B Hybrid PHOTON + Vision + DFlash-2
+# Pack Qwen3.8-27B into native HINT8-PC RFRT v1 (+ Vision + DFlash-2; runs exact dense attention by default) & generate
 ./zig-out/bin/refract convert-qwen38 \
   --teacher-dir /path/to/Qwen3.8-27B \
   --draft-dir /path/to/Qwen3.8-27B-DFlash2 \
@@ -146,7 +146,7 @@ zig build test --summary all
 - `src/serve/` — OpenAI HTTP/1.1 + SSE server, pure-Zig HF Jinja2 template engine (`jinja.zig`), streaming `<think>`/tool-call parser, JSON Schema logit masking, LRU prefix cache, and `refract chat`
 - `src/cli.zig`, `src/main.zig` — Standalone `refract` CLI
 - `kernels/` — Independently authored Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`probe.metal`, `photon_ops.metal`, `photon_int8.metal`, `photon_train.metal`, `vision_ops.metal`, `qwen38_gdn.metal`, `qwen38_dflash2.metal`, `qwen4_moe.metal`)
-- `tests/` — 46 verification suites covering core ABI, PHOTON parity/long-context/vision/serving, Jinja2/JSON Schema, NAX W8A8, pure 8-bit GPTQ, `Qwen3.8-27B` Hybrid PHOTON + `DFlash-2`, and `Qwen4-35B-A3B` MoE `HINT8-PC`
+- `tests/` — 47 verification suites covering core ABI, PHOTON parity/long-context/vision/serving/scale-training, Jinja2/JSON Schema, NAX W8A8, pure 8-bit GPTQ, `Qwen3.8-27B` Hybrid PHOTON + `DFlash-2`, and `Qwen4-35B-A3B` MoE `HINT8-PC`
 - `benchmarks/` — Serialized benchmark driver (`bench.zig`) and flat Vanilla comparison baseline (`vanilla_metal.zig`)
 - `docs/` — [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [PROVENANCE.md](docs/PROVENANCE.md), and ADRs (`docs/adr/`)
 - `research/` — [sources.lock.md](research/sources.lock.md), [EXPOSURE_LOG.md](research/EXPOSURE_LOG.md), and [PAPER_DISCREPANCIES.md](research/PAPER_DISCREPANCIES.md)
